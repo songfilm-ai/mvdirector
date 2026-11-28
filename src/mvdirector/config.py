@@ -1306,6 +1306,14 @@ class RetryConfig(_Section):
             "2-cutaway run limit, inspired by VisualFrisson/ComfyUI-OneShotMV)."
         ),
     )
+    keep_vision_passing_lipsync: bool = Field(
+        default=True,
+        description=(
+            "When a singing shot exhausts its retries but one take failed only the lip-sync "
+            "check while passing Vision QC, keep that take (queued for review) instead of "
+            "applying lipsync_fallback. Lip-sync scoring misreads soft and reverb-heavy vocals."
+        ),
+    )
     smart_cutaway_rescue: bool = Field(
         default=False,
         description=(

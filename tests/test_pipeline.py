@@ -468,3 +468,97 @@ def test_the_fallback_can_be_turned_off(planned, sample_png):
     assert shot.video.status is AssetStatus.EXHAUSTED
     kinds = [e.kind for e in events]
     assert "asset_exhausted" in kinds and "shot_converted" not in kinds
+
+
+class ReportGate:
+    """Quality gate returning prepared QC reports in order (the last one repeats)."""
+
+    def __init__(self, reports):
+        self._reports = list(reports)
+        self.calls = 0
+
+    def evaluate(self, *args, **kwargs):
+        report = self._reports[min(self.calls, len(self._reports) - 1)]
+        self.calls += 1
+        return report.model_copy(deep=True)
+
+
+def _check(name, passed, *, score=None, correlation=None):
+    return CheckResult(
+        name=name,
+        status=CheckStatus.PASSED if passed else CheckStatus.FAILED,
+        hard=True,
+        score=score,
+        metrics={} if correlation is None else {"correlation": correlation},
+    )
+
+
+def _singing_take(score, *, lipsync_ok=False, vision_ok=True):
+    """A singing take that lip-sync QC rejects; Vision QC passes unless ``vision_ok`` is false."""
+    checks = [
+        _check("lipsync", lipsync_ok, score=0.0, correlation=0.0),
+        _check("vision_spec", vision_ok, score=0.72 if vision_ok else 0.4),
+        _check("vision_artifacts", True, score=0.74),
+    ]
+    return QCReport(passed=False, score=score, checks=checks)
+
+
+def _lipsync_run(planned, sample_png, reports, **retry):
+    project, manifest = planned
+    for key, value in retry.items():
+        setattr(project.config.retry, key, value)
+    shot = manifest.shot("s002")
+    shot.type = ShotType.LIPSYNC
+    events = []
+    runner = _runner(
+        project,
+        manifest,
+        FakeComfy(png=sample_png, mp4=b"video"),
+        ScriptedGate([True]),
+        ReportGate(reports),
+        observer=events.append,
+    )
+    runner.run([AssetKind.STILL, AssetKind.VIDEO], shot_ids=["s002"])
+    return project, manifest, shot, events
+
+
+def test_a_take_failing_only_lipsync_is_kept_instead_of_falling_back(planned, sample_png):
+    reports = [
+        _singing_take(0.55, vision_ok=False),
+        _singing_take(0.61),
+        _singing_take(0.70, vision_ok=False),  # higher score, but Vision QC failed it
+        _singing_take(0.66),
+    ]
+    project, manifest, shot, events = _lipsync_run(planned, sample_png, reports)
+    assert shot.type is ShotType.LIPSYNC and shot.fallback_from is None
+    assert shot.video.status is AssetStatus.EXHAUSTED
+    assert len(shot.video.attempts) == 4 and shot.video.selected_attempt == 4
+    kinds = [e.kind for e in events]
+    assert "asset_exhausted" in kinds and "shot_converted" not in kinds
+    review.refresh_reviews(manifest, project.config)
+    assert shot.review.required
+    assert shot.review.reasons == [review.ReviewReason.EXHAUSTED, review.ReviewReason.LIPSYNC]
+    saved = project.load_manifest().shot("s002")
+    assert saved.type is ShotType.LIPSYNC and saved.video.selected_attempt == 4
+
+
+def test_fallback_still_runs_when_no_take_passed_vision_qc(planned, sample_png):
+    reports = [_singing_take(0.5, vision_ok=False)] * 4 + [QCReport(passed=True, score=0.9)]
+    _, _, shot, events = _lipsync_run(planned, sample_png, reports)
+    assert shot.type is ShotType.PERFORMANCE and shot.fallback_from is ShotType.LIPSYNC
+    assert "shot_converted" in [e.kind for e in events]
+
+
+def test_fallback_still_runs_when_vision_qc_did_not_run(planned, sample_png):
+    lipsync_only = QCReport(
+        passed=False, score=0.6, checks=[_check("lipsync", False, score=0.0, correlation=0.0)]
+    )
+    reports = [lipsync_only] * 4 + [QCReport(passed=True, score=0.9)]
+    _, _, shot, _ = _lipsync_run(planned, sample_png, reports)
+    assert shot.type is ShotType.PERFORMANCE  # no independent visual evidence for the take
+
+
+def test_keeping_lipsync_only_failures_can_be_turned_off(planned, sample_png):
+    reports = [_singing_take(0.6)] * 4 + [QCReport(passed=True, score=0.9)]
+    _, _, shot, _ = _lipsync_run(planned, sample_png, reports, keep_vision_passing_lipsync=False)
+    assert shot.type is ShotType.PERFORMANCE and shot.fallback_from is ShotType.LIPSYNC
