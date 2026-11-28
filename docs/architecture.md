@@ -160,6 +160,7 @@ flowchart TD
   - `mvd bench plan` — run planning across arms and export `summary.csv` / `summary.md`
   - `mvd bench viewer` — generate an anonymized blind HTML review sheet (`blind_review.html`)
   - `mvd bench init-qc-dataset` & `mvd bench qc` — evaluate Vision QC arms against labeled clips (`qc_labels.csv`)
+  - `mvd bench lipsync` — label-free check of whether a lip-sync backend (and the optional decoy rule) tells each take's own vocal from other shots' vocals
 - **Entry-Point Plugins (`plugins.py`):** Four allowlisted Python entry-point groups (`mvdirector.qc_checks`, `mvdirector.audio_conditioners`, `mvdirector.pacing`, `mvdirector.clip_selectors`) let external packages extend QC, vocal conditioning, cut pacing, and clip in-point selection without modifying core code.
 
 ---

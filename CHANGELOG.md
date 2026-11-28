@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Decoy lip-sync scoring:** `qc.video.lipsync_decoy_shifts` (default empty, so off) scores each singing clip against its vocal circularly shifted by each amount, and passes lip-sync only when the real vocal beats the best shifted copy by more than `qc.video.lipsync_decoy_margin` (default `0.0`). `decoy_best` and `decoy_margin` are recorded on the `lipsync` check's metrics. Works with both backends; shifts must exceed `qc.video.lipsync_max_lag_seconds`, and shifts that wrap back into the lag window on a short clip are skipped.
+- **`mvd bench lipsync`:** label-free benchmark of whether a lip-sync backend tells each rendered take's own vocal from the other singing shots' vocals (mean rank percentile, AUC, pass rates at `lipsync_min`, and optional decoy-rule pass rates), via `mvdirector.bench.lipsync.run_lipsync_benchmark`.
+
 ## [1.0.0] - 2026-11-27
 
 First **stable** release. It adds a pre-spend reference coverage lint (`mvd assets --lint`), generic N-slot reference binding for props and secondary faces, opening-hook priority, rejection-aware attempt statistics, age-based cleanup retention, and ComfyUI interrupts; switches Whisper's default model to `large-v3-turbo` with wider non-Latin and Cyrillic auto-tuning; and includes QA fixes to cleanup symlink handling, still restarts after video exhaustion, durable rejection counts, and corrupt-FPS frame lookup hangs. Manifests from `0.8.x` load unchanged (`schema_version` `1`).
