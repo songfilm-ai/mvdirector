@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Concurrent upscaling:** `mvdirector.api.upscale` and `generation.upscale.upscale_videos` take `max_concurrency` (default `comfy.max_concurrency`) and upscale that many shots at once. Each extra worker leases its own endpoint from a pooled `comfy_provider` (for example serverless); a static provider shares the primary client, so a single server behaves as before. Manifest saves and `on_shot_done` calls stay one at a time, results return in shot order, and the first failure stops shots not yet started.
+
 ## [1.0.0] - 2026-11-27
 
 First **stable** release. It adds a pre-spend reference coverage lint (`mvd assets --lint`), generic N-slot reference binding for props and secondary faces, opening-hook priority, rejection-aware attempt statistics, age-based cleanup retention, and ComfyUI interrupts; switches Whisper's default model to `large-v3-turbo` with wider non-Latin and Cyrillic auto-tuning; and includes QA fixes to cleanup symlink handling, still restarts after video exhaustion, durable rejection counts, and corrupt-FPS frame lookup hangs. Manifests from `0.8.x` load unchanged (`schema_version` `1`).
