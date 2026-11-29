@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **ComfyUI cleanup after download (`comfy.cleanup_after_download`, default `true`):** once a generated file is saved locally, its ComfyUI history entry is deleted via `POST /history`. When `comfy.output_dir` (which may use `${COMFY_OUTPUT_DIR}`) points at ComfyUI's output folder, the downloaded file is also removed from it; symlinks and paths outside that folder are never touched. Both steps are best-effort and never fail a render. Set `cleanup_after_download: false` to keep ComfyUI's history and outputs as before.
+
 ## [1.0.0] - 2026-11-27
 
 First **stable** release. It adds a pre-spend reference coverage lint (`mvd assets --lint`), generic N-slot reference binding for props and secondary faces, opening-hook priority, rejection-aware attempt statistics, age-based cleanup retention, and ComfyUI interrupts; switches Whisper's default model to `large-v3-turbo` with wider non-Latin and Cyrillic auto-tuning; and includes QA fixes to cleanup symlink handling, still restarts after video exhaustion, durable rejection counts, and corrupt-FPS frame lookup hangs. Manifests from `0.8.x` load unchanged (`schema_version` `1`).

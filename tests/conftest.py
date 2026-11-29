@@ -254,6 +254,7 @@ class FakeComfy:
         self.upload_files: list[str] = []  # original filenames, in upload order
         self.free_calls: list[dict[str, Any]] = []
         self.interrupt_calls: list[dict[str, Any]] = []
+        self.history_delete_calls: list[dict[str, Any]] = []
         self.fail_next_jobs = 0
 
     def transport(self) -> httpx.MockTransport:
@@ -268,6 +269,9 @@ class FakeComfy:
             return httpx.Response(200, json={})
         if path == "/interrupt":
             self.interrupt_calls.append(json.loads(request.content) if request.content else {})
+            return httpx.Response(200, json={})
+        if path == "/history" and request.method == "POST":
+            self.history_delete_calls.append(json.loads(request.content) if request.content else {})
             return httpx.Response(200, json={})
         if path == "/upload/image":
             name = f"upload_{len(self.uploads)}"
