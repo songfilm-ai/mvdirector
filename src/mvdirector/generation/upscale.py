@@ -6,22 +6,26 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import queue
 import threading
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mvdirector import media
 from mvdirector.assemble import validate_override_size
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import validate_max_concurrency
-from mvdirector.errors import ConfigError
+from mvdirector.errors import ConfigError, MediaToolError
 from mvdirector.generation.candidates import ensure_upload_audio_track
 from mvdirector.models import AssetStatus, Attempt, Manifest, Shot
 from mvdirector.project import Project
@@ -37,6 +41,82 @@ class _UpscaleJob:
     selected: Attempt
     source_path: Path
     destination: Path
+    #: Scale the source to this size before upload (an oversized outlier), else ``None``.
+    fit: tuple[int, int] | None
+    #: Fingerprint stored with the result; see ``AssetState.upscaled_key``.
+    key: str
+
+
+#: A clip this much larger (by area) than the usual clip counts as an outlier.
+_OVERSIZE_AREA_RATIO = 1.2
+#: Outliers are only scaled when their aspect ratio is this close to the usual clip's.
+_OVERSIZE_ASPECT_TOLERANCE = 0.05
+_FIT_CACHE_DIR = "assets/cache/upscale_inputs"
+
+
+def _reference_size(sizes: Iterable[tuple[int, int]]) -> tuple[int, int] | None:
+    """The most common source size, the smaller one on a tie, or ``None`` with no sizes."""
+    counts = Counter(sizes)
+    if not counts:
+        return None
+    return min(counts, key=lambda size: (-counts[size], size[0] * size[1]))
+
+
+def _fit_size(
+    size: tuple[int, int] | None, reference: tuple[int, int] | None
+) -> tuple[int, int] | None:
+    """``reference`` when ``size`` is a clearly larger clip of the same shape, else ``None``.
+
+    FlashVSR-style upscalers cost roughly with the pixels they produce, so one 720p clip among
+    draft-size clips can take several times as long as its neighbours (or time out). Scaling such
+    an outlier down to the usual size keeps every shot's cost, and look, consistent. A smaller
+    clip, or one of a different shape, is left alone.
+    """
+    if size is None or reference is None or size == reference:
+        return None
+    area, ref_area = size[0] * size[1], reference[0] * reference[1]
+    if area <= ref_area * _OVERSIZE_AREA_RATIO:
+        return None
+    aspect, ref_aspect = size[0] / size[1], reference[0] / reference[1]
+    if abs(aspect - ref_aspect) / ref_aspect > _OVERSIZE_ASPECT_TOLERANCE:
+        return None
+    return reference
+
+
+def _upscale_key(
+    *,
+    template_digest: str,
+    attempt: int,
+    width: int,
+    height: int,
+    fps: int,
+    seed: int,
+    source_size: tuple[int, int] | None,
+) -> str:
+    """Fingerprint of everything that decides what an upscale of one shot looks like."""
+    canonical = json.dumps(
+        {
+            "workflow": template_digest,
+            "attempt": attempt,
+            "target": [width, height],
+            "fps": fps,
+            "seed": seed,
+            "source": list(source_size) if source_size else None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "v1:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _probe_size(path: Path) -> tuple[int, int] | None:
+    try:
+        info = media.probe(path)
+    except MediaToolError:
+        return None
+    if info.width and info.height:
+        return (info.width, info.height)
+    return None
 
 
 class _ClientPool:
@@ -93,7 +173,13 @@ def upscale_videos(
 ) -> list[Path]:
     """Run the ``upscale`` ComfyUI workflow on selected shots that are ready (or ``force``).
 
-    Skips shots whose selected attempt has already been upscaled unless ``overwrite`` is true.
+    Skips a shot whose selected attempt was already upscaled with the same workflow, target size,
+    fps and seed (see ``AssetState.upscaled_key``), so re-running after a stop, a failure or a
+    single re-approved shot only does the missing work. ``overwrite=True`` redoes everything.
+    Clips upscaled before the key existed are redone once.
+
+    One clip much larger than the rest (a leftover full-resolution take among drafts) is scaled
+    down to the usual clip size before upload, so it does not cost several times as much.
 
     ``max_concurrency`` (default ``comfy.max_concurrency``) upscales that many shots at once. It
     only speeds things up when each worker has its own GPU endpoint, which needs a pooled
@@ -115,6 +201,14 @@ def upscale_videos(
     target_h = height if height is not None else video.height
     target_shots = [s for s in manifest.shots if shot_ids is None or s.id in shot_ids]
     total = len(target_shots)
+    template_digest = template.digest()
+
+    source_sizes: dict[str, tuple[int, int] | None] = {}
+    for candidate in target_shots:
+        chosen = candidate.video.selected or (candidate.video.best_attempt() if force else None)
+        if chosen is not None and chosen.path and project.path(chosen.path).is_file():
+            source_sizes[candidate.id] = _probe_size(project.path(chosen.path))
+    reference_size = _reference_size(s for s in source_sizes.values() if s is not None)
 
     state_lock = threading.Lock()  # guards the manifest, its saves, the counter and callbacks
     abort = threading.Event()
@@ -132,9 +226,17 @@ def upscale_videos(
         if abort.is_set():
             return
         shot, selected = job.shot, job.selected
+        source = job.source_path
+        if job.fit is not None:
+            try:
+                source = media.with_size(source, project.path(_FIT_CACHE_DIR), *job.fit)
+            except MediaToolError as exc:
+                log.warning(
+                    "%s: could not scale to %dx%d (%s); using the original", shot.id, *job.fit, exc
+                )
         with pool.borrow() as client:
             params: dict[str, Any] = {
-                "video": client.upload(ensure_upload_audio_track(project, job.source_path)),
+                "video": client.upload(ensure_upload_audio_track(project, source)),
                 "width": target_w,
                 "height": target_h,
                 "fps": video.fps,
@@ -154,6 +256,7 @@ def upscale_videos(
         with state_lock:
             shot.video.upscaled_path = project.rel(job.destination)
             shot.video.upscaled_from_attempt = selected.number
+            shot.video.upscaled_key = job.key
             project.save_manifest(manifest)
             results[job.position] = job.destination
         log.info("%s: upscaled attempt %d -> %s", shot.id, selected.number, job.destination)
@@ -180,24 +283,49 @@ def upscale_videos(
                 log.info("%s: awaiting review decision; skipping upscale", shot.id)
             _report(shot.id)
             return None
+        source_path = project.path(selected.path)
+        if not source_path.is_file():
+            raise ConfigError(f"Selected video file for {shot.id} is missing: {source_path}")
+        source_size = source_sizes.get(shot.id)
+        fit = _fit_size(source_size, reference_size)
+        key = _upscale_key(
+            template_digest=template_digest,
+            attempt=selected.number,
+            width=target_w,
+            height=target_h,
+            fps=video.fps,
+            seed=project.config.seed + shot.index,
+            source_size=fit or source_size,
+        )
         if (
             not overwrite
             and shot.video.upscaled_path
             and shot.video.upscaled_from_attempt == selected.number
+            and shot.video.upscaled_key == key
             and project.path(shot.video.upscaled_path).is_file()
         ):
-            log.info("%s: attempt %d already upscaled; skipping", shot.id, selected.number)
+            log.info(
+                "%s: attempt %d already upscaled with these settings; skipping",
+                shot.id,
+                selected.number,
+            )
             _report(shot.id)
             return None
-        source_path = project.path(selected.path)
-        if not source_path.is_file():
-            raise ConfigError(f"Selected video file for {shot.id} is missing: {source_path}")
+        if fit is not None and source_size is not None:
+            log.warning(
+                "%s: clip is %dx%d but most clips are %dx%d; scaling it down so it costs the same",
+                shot.id,
+                *source_size,
+                *fit,
+            )
         return _UpscaleJob(
             position=idx,
             shot=shot,
             selected=selected,
             source_path=source_path,
             destination=project.upscaled_video_path(shot.id, selected.number),
+            fit=fit,
+            key=key,
         )
 
     with ExitStack() as stack:

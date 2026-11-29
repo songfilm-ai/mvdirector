@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **Concurrent upscaling:** `mvdirector.api.upscale` and `generation.upscale.upscale_videos` take `max_concurrency` (default `comfy.max_concurrency`) and upscale that many shots at once. Each extra worker leases its own endpoint from a pooled `comfy_provider` (for example serverless); a static provider shares the primary client, so a single server behaves as before. Manifest saves and `on_shot_done` calls stay one at a time, results return in shot order, and the first failure stops shots not yet started.
+- **Upscale resume:** an upscale pass now skips a shot whose result is still valid, so re-running after a stop, a failure or one re-approved shot only does the missing work instead of redoing every clip. Each result is stored with a fingerprint (`AssetState.upscaled_key`) of the workflow content (`WorkflowTemplate.digest()`), target size, fps, seed, source take and source size. A different workflow, size or take makes only the affected shots stale. `overwrite=True` (`mvd upscale --overwrite`) still redoes everything.
+- **Oversize-clip guard:** when most source clips share one size and a clip is clearly larger with the same shape (for example a leftover 720p take among 576x320 drafts), the upscale scales it down to the usual size before upload, so one clip no longer costs several times as much or times out. The original file is never changed; the scaled copy is cached under `assets/cache/upscale_inputs/`. Smaller clips and clips of a different shape are left alone.
+
+### Changed
+
+- Clips upscaled by an earlier version have no fingerprint and are redone once on the next upscale pass. `manifest.json` gains the optional `upscaled_key` field (the committed schema is updated), so an older mvdirector cannot read a manifest written by this version.
 
 ## [1.0.0] - 2026-11-27
 

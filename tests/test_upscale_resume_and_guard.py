@@ -1,0 +1,226 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Upscale resume (skip shots whose result is still valid) and the oversize-clip guard."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from mvdirector import media
+from mvdirector.generation import upscale
+from mvdirector.generation.runner import load_templates
+from mvdirector.generation.upscale import _fit_size, _reference_size
+from tests.conftest import needs_ffmpeg, write_upscale_workflow
+from tests.test_upscale_concurrency import _Probe, _ready_shots, _StubClient
+
+
+class _RecordingClient(_StubClient):
+    """Stub that also records the size of every file it was asked to upload."""
+
+    def __init__(self, *args: Any, fail_on_call: int | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.uploaded: dict[str, tuple[int | None, int | None]] = {}
+        self._fail_on_call = fail_on_call
+        self._calls = 0
+
+    def upload(self, path: Path) -> str:
+        info = media.probe(Path(path))
+        self.uploaded[Path(path).stem.split("_")[0]] = (info.width, info.height)
+        return super().upload(path)
+
+    def run(self, graph: dict[str, Any], output: Any, destination: Path) -> Path:
+        self._calls += 1
+        if self._fail_on_call is not None and self._calls == self._fail_on_call:
+            raise RuntimeError("comfy exploded")
+        return super().run(graph, output, destination)
+
+
+def _run(project, manifest, tpl, mp4, **kwargs: Any) -> tuple[list[Path], _Probe, _RecordingClient]:
+    probe = _Probe()
+    client = _RecordingClient(probe, mp4, fail_on_call=kwargs.pop("fail_on_call", None))
+    out = upscale.upscale_videos(
+        project,
+        manifest,
+        client,  # type: ignore[arg-type]
+        tpl,
+        max_concurrency=kwargs.pop("max_concurrency", 1),
+        **kwargs,
+    )
+    return out, probe, client
+
+
+# --- pure helpers ----------------------------------------------------------------------------
+
+
+def test_reference_size_is_the_most_common_and_the_smaller_on_a_tie() -> None:
+    assert _reference_size([]) is None
+    assert _reference_size([(576, 320)] * 3 + [(1280, 704)]) == (576, 320)
+    assert _reference_size([(1280, 704), (576, 320)]) == (576, 320)  # tie: the smaller one
+
+
+def test_fit_size_only_scales_clearly_larger_clips_of_the_same_shape() -> None:
+    ref = (576, 320)
+    assert _fit_size((1280, 704), ref) == ref  # 720p leftover among drafts
+    assert _fit_size((576, 320), ref) is None  # already the usual size
+    assert _fit_size((600, 330), ref) is None  # within the 20% area allowance
+    assert _fit_size((320, 176), ref) is None  # smaller: leave alone
+    assert _fit_size((1280, 320), ref) is None  # very different shape: do not distort
+    assert _fit_size(None, ref) is None and _fit_size((1280, 704), None) is None
+
+
+def test_template_digest_changes_with_the_graph_and_is_stable_otherwise(project) -> None:
+    write_upscale_workflow(project)
+    project.config.comfy.workflows["upscale"] = "upscale.bindings.json"
+    first = load_templates(project, ["upscale"])["upscale"].digest()
+    assert first == load_templates(project, ["upscale"])["upscale"].digest()
+    write_upscale_workflow(project, length=25)
+    assert first != load_templates(project, ["upscale"])["upscale"].digest()
+
+
+# --- resume ----------------------------------------------------------------------------------
+
+
+def test_a_second_run_does_no_work_and_the_key_is_saved(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    out, probe, _ = _run(project, manifest, tpl, sample_mp4)
+    total = len(manifest.shots)
+    assert len(out) == total and probe.started == total
+    saved = project.load_manifest()
+    assert all((s.video.upscaled_key or "").startswith("v1:") for s in saved.shots)
+
+    again, probe2, _ = _run(project, saved, tpl, sample_mp4)
+    assert again == [] and probe2.started == 0
+
+
+def test_a_changed_target_size_or_workflow_redoes_the_work_but_the_same_does_not(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    total = len(manifest.shots)
+    _run(project, manifest, tpl, sample_mp4)
+
+    _, bigger, _ = _run(project, manifest, tpl, sample_mp4, width=1920, height=1080)
+    assert bigger.started == total, "a different target size must be redone"
+    _, same, _ = _run(project, manifest, tpl, sample_mp4, width=1920, height=1080)
+    assert same.started == 0, "the same settings must be skipped"
+
+    write_upscale_workflow(project, length=25)  # a changed workflow graph
+    changed = load_templates(project, ["upscale"])["upscale"]
+    _, redo, _ = _run(project, manifest, changed, sample_mp4, width=1920, height=1080)
+    assert redo.started == total, "a changed workflow must be redone"
+
+
+def test_clips_upscaled_before_the_key_existed_are_redone_once(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    total = len(manifest.shots)
+    _run(project, manifest, tpl, sample_mp4)
+    for shot in manifest.shots:
+        shot.video.upscaled_key = None  # what an older manifest looks like
+
+    _, first, _ = _run(project, manifest, tpl, sample_mp4)
+    assert first.started == total
+    _, second, _ = _run(project, manifest, tpl, sample_mp4)
+    assert second.started == 0
+
+
+def test_overwrite_still_forces_a_redo(project, analysis, sample_png, sample_mp4) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    _run(project, manifest, tpl, sample_mp4)
+    _, forced, _ = _run(project, manifest, tpl, sample_mp4, overwrite=True)
+    assert forced.started == len(manifest.shots)
+
+
+def test_resuming_after_a_failure_only_does_the_missing_shots(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    total = len(manifest.shots)
+    with pytest.raises(RuntimeError, match="comfy exploded"):
+        _run(project, manifest, tpl, sample_mp4, fail_on_call=3)
+
+    saved = project.load_manifest()
+    assert sum(1 for s in saved.shots if s.video.upscaled_key) == 2
+    _, resumed, _ = _run(project, saved, tpl, sample_mp4)
+    assert resumed.started == total - 2
+
+
+def test_sending_a_shot_back_for_regeneration_clears_its_key(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    _run(project, manifest, tpl, sample_mp4)
+    shot = manifest.shots[0]
+    assert shot.video.upscaled_key
+    shot.video.reset(2, note="redo")
+    assert shot.video.upscaled_key is None and shot.video.upscaled_path is None
+
+
+# --- oversize guard --------------------------------------------------------------------------
+
+
+def _scale_clip(path: Path, factor_w: float, factor_h: float) -> None:
+    """Rewrite ``path`` as the same clip scaled by the factors (ffmpeg cannot edit in place)."""
+    info = media.probe(path)
+    w, h = int(info.width * factor_w) // 2 * 2, int(info.height * factor_h) // 2 * 2
+    tmp = path.with_name(f"{path.stem}.scaled.mp4")
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vf", f"scale={w}:{h}", str(tmp)],
+        check=True,
+    )
+    tmp.replace(path)
+
+
+@needs_ffmpeg
+def test_one_oversized_clip_is_scaled_down_to_the_usual_size(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    usual = media.probe(project.path(manifest.shots[0].video.selected.path))
+    odd = manifest.shots[2]
+    odd_path = project.path(odd.video.selected.path)
+    _scale_clip(odd_path, 2, 2)  # a clip with 4x the area, same shape
+    big = media.probe(odd_path)
+    assert big.width > usual.width
+    size_before = odd_path.stat().st_size
+
+    _, probe, client = _run(project, manifest, tpl, sample_mp4)
+
+    assert client.uploaded[odd.id] == (usual.width, usual.height)
+    others = {sid: dims for sid, dims in client.uploaded.items() if sid != odd.id}
+    assert set(others.values()) == {(usual.width, usual.height)}
+    assert odd_path.stat().st_size == size_before, "the original clip must not be modified"
+    assert (project.path("assets/cache/upscale_inputs")).is_dir()
+
+    _, again, _ = _run(project, project.load_manifest(), tpl, sample_mp4)
+    assert again.started == 0, "the guard must not make shots look stale on the next run"
+
+
+@needs_ffmpeg
+def test_clips_that_all_match_are_not_touched_and_odd_shapes_are_left_alone(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    usual = media.probe(project.path(manifest.shots[0].video.selected.path))
+    _, _, client = _run(project, manifest, tpl, sample_mp4)
+    assert not project.path("assets/cache/upscale_inputs").exists()
+    assert set(client.uploaded.values()) == {(usual.width, usual.height)}
+
+    # A clip that is much wider (a different shape) is not distorted to fit.
+    for shot in manifest.shots:
+        shot.video.upscaled_key = None
+    odd = manifest.shots[1]
+    odd_path = project.path(odd.video.selected.path)
+    _scale_clip(odd_path, 3, 1)
+    wide = media.probe(odd_path)
+    _, _, client2 = _run(project, manifest, tpl, sample_mp4)
+    assert client2.uploaded[odd.id] == (wide.width, wide.height)

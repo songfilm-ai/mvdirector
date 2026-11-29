@@ -697,6 +697,15 @@ class AssetState(StrictModel):
     upscaled_from_attempt: int | None = Field(
         default=None, description="Attempt number that upscaled_path was generated from."
     )
+    upscaled_key: str | None = Field(
+        default=None,
+        description=(
+            "Fingerprint of what upscaled_path was made from (workflow content, target size, fps, "
+            "seed, source take and source size). A later upscale pass skips the shot only while "
+            "this still matches. None on clips upscaled before the field existed, which are "
+            "redone once."
+        ),
+    )
     pending_strategy: RetryStrategy | None = Field(
         default=None,
         description=(
@@ -769,6 +778,7 @@ class AssetState(StrictModel):
         self.accepted_by_reviewer = False
         self.upscaled_path = None
         self.upscaled_from_attempt = None
+        self.upscaled_key = None
         self.attempts_allowed = len(self.attempts) + extra_attempts
         self.director_note = note
         self.clear_pending_overrides()
