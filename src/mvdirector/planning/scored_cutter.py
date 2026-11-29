@@ -23,6 +23,7 @@ per-section global pathfinding -> transition typing.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 from collections.abc import Sequence
@@ -117,18 +118,22 @@ def _bar_energy(analysis: Analysis, feats: CutFeatures) -> list[float]:
 
 
 def _bar_index(bars: Sequence[float], time: float) -> int:
+    # Bisect the (sorted) grid directly: this runs per candidate clip in the DP, and converting
+    # the whole list to an array on every call dominated the runtime on long tracks.
     if not bars:
         return 0
-    idx = int(np.searchsorted(np.asarray(bars), time, side="right")) - 1
+    idx = bisect.bisect_right(bars, time) - 1
     return max(0, min(len(bars) - 1, idx))
 
 
 def _beat_index(beats: Sequence[float], time: float, tol: float = 0.03) -> int | None:
+    """Index of the beat nearest ``time`` (the earlier one on a tie) if within ``tol``."""
     if not beats:
         return None
-    arr = np.asarray(beats, dtype=np.float64)
-    idx = int(np.argmin(np.abs(arr - time)))
-    return idx if abs(arr[idx] - time) <= tol else None
+    hi = bisect.bisect_left(beats, time)
+    candidates = [k for k in (hi - 1, hi) if 0 <= k < len(beats)]
+    idx = min(candidates, key=lambda k: (abs(beats[k] - time), k))
+    return idx if abs(beats[idx] - time) <= tol else None
 
 
 def _section_slope(values: Sequence[float]) -> float:
@@ -557,7 +562,8 @@ def _solve_section(
     pts = [a, *(t for t, _ in inner), b]
     sal = [0.0, *(s for _, s in inner), 0.0]
     n = len(pts)
-    windows = ctx.analysis.vocal_windows
+    # Only vocal windows reaching into this section can sit inside one of its clips.
+    windows = [w for w in ctx.analysis.vocal_windows if w.end > a - 0.2 and w.start < b + 0.2]
     bars = ctx.analysis.bars
     fills = _fill_bars(ctx.analysis, ctx.feats)
     profile = section.profile

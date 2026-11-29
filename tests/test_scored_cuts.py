@@ -254,3 +254,20 @@ def test_scored_mode_ignores_min_clip_seconds() -> None:
     loose = sg.cut_points(analysis, _video(min_clip_seconds=0.5))
     assert strict == loose
     assert min(np.diff(strict)) < 6.0
+
+
+def test_grid_index_helpers_match_the_array_reference_including_ties_and_edges() -> None:
+    """The bisect lookups behave exactly like the nearest-beat / last-bar array search."""
+    rng = np.random.default_rng(7)
+    beats = sorted({round(float(x), 3) for x in np.cumsum(rng.uniform(0.2, 0.8, 300))})
+    bars = beats[::4]
+    probes = [*rng.uniform(-1.0, beats[-1] + 1.0, 400), *beats, *bars]
+    probes += [(a + b) / 2 for a, b in zip(beats[:-1], beats[1:])]  # exact ties pick the earlier
+    arr, bar_arr = np.asarray(beats), np.asarray(bars)
+    for t in probes:
+        idx = int(np.argmin(np.abs(arr - t)))
+        expected = idx if abs(arr[idx] - t) <= 0.03 else None
+        assert sc._beat_index(beats, t) == expected
+        bar = int(np.searchsorted(bar_arr, t, side="right")) - 1
+        assert sc._bar_index(bars, t) == max(0, min(len(bars) - 1, bar))
+    assert sc._beat_index([], 1.0) is None and sc._bar_index([], 1.0) == 0
