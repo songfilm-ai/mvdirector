@@ -201,25 +201,33 @@ def upscale_videos(
         )
 
     with ExitStack() as stack:
-        pool = _build_client_pool(project, comfy, comfy_provider, workers, stack)
         if workers <= 1:
+            pool = _build_client_pool(project, comfy, comfy_provider, 1, stack)
             for idx, shot in enumerate(target_shots, start=1):
                 job = _plan(idx, shot)
                 if job is not None:
                     _upscale_one(job, pool)
+            return [results[i] for i in sorted(results)]
+
+        # Plan every shot before leasing anything: a pooled provider may cold-start a GPU per
+        # lease, so lease only as many endpoints as there are shots to upscale.
+        jobs = [job for idx, shot in enumerate(target_shots, start=1) if (job := _plan(idx, shot))]
+        active = min(workers, len(jobs))
+        pool = _build_client_pool(project, comfy, comfy_provider, active, stack)
+        if active <= 1:
+            for job in jobs:
+                _upscale_one(job, pool)
         else:
             executor = stack.enter_context(
-                ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mvd-upscale")
+                ThreadPoolExecutor(max_workers=active, thread_name_prefix="mvd-upscale")
             )
             futures: list[Future[None]] = []
             first_error: BaseException | None = None
             try:
-                for idx, shot in enumerate(target_shots, start=1):
+                for job in jobs:
                     if abort.is_set():
                         break
-                    job = _plan(idx, shot)
-                    if job is not None:
-                        futures.append(executor.submit(_guarded, job, pool))
+                    futures.append(executor.submit(_guarded, job, pool))
             except BaseException as exc:
                 first_error = exc
                 abort.set()

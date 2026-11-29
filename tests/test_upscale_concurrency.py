@@ -259,3 +259,29 @@ def test_upscale_rejects_an_invalid_concurrency(
             tpl,
             max_concurrency=bad,  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize(("ready", "expected_leases"), [(0, 0), (1, 0), (2, 1)])
+def test_pooled_provider_leases_only_for_shots_that_need_upscaling(
+    project, analysis, sample_png, sample_mp4, ready, expected_leases
+) -> None:
+    """Endpoints are leased for real work only, never for idle workers above the job count."""
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    for shot in manifest.shots[ready:]:
+        shot.video.selected_attempt = None  # nothing selected: skipped without a job
+    project.save_manifest(manifest)
+    probe = _Probe()
+    provider = _PooledProvider(probe, sample_mp4)
+
+    done = upscale.upscale_videos(
+        project,
+        manifest,
+        _StubClient(probe, sample_mp4),  # type: ignore[arg-type]
+        tpl,
+        max_concurrency=8,
+        comfy_provider=provider,  # type: ignore[arg-type]
+    )
+
+    assert len(done) == ready
+    assert provider.leases == expected_leases
+    assert provider.releases == expected_leases
