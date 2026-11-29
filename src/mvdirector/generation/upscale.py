@@ -92,8 +92,13 @@ def _upscale_key(
     fps: int,
     seed: int,
     source_size: tuple[int, int] | None,
+    inputs: dict[str, Any] | None = None,
 ) -> str:
-    """Fingerprint of everything that decides what an upscale of one shot looks like."""
+    """Fingerprint of everything that decides what an upscale of one shot looks like.
+
+    ``inputs`` holds the other values the workflow binds (negative prompt, guide still, audio
+    slice), only for bindings the workflow actually has, so an unused input never forces a redo.
+    """
     canonical = json.dumps(
         {
             "workflow": template_digest,
@@ -102,6 +107,7 @@ def _upscale_key(
             "fps": fps,
             "seed": seed,
             "source": list(source_size) if source_size else None,
+            "inputs": inputs or {},
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -270,6 +276,18 @@ def upscale_videos(
             abort.set()
             raise
 
+    def _bound_inputs(shot: Shot) -> dict[str, Any]:
+        """The non-video inputs ``_upscale_one`` sends for ``shot``, for bound params only."""
+        found: dict[str, Any] = {}
+        if template.accepts("negative_prompt"):
+            found["negative_prompt"] = manifest.visual_bible.negative_prompt
+        if template.accepts("audio"):
+            found["audio"] = shot.audio_slice.path or None
+        if template.accepts("image"):
+            still = shot.still.selected
+            found["image"] = [still.number, still.path] if still and still.path else None
+        return found
+
     def _plan(idx: int, shot: Shot) -> _UpscaleJob | None:
         """The job for ``shot``, or ``None`` after reporting why it is skipped."""
         selected = shot.video.selected or (shot.video.best_attempt() if force else None)
@@ -296,6 +314,7 @@ def upscale_videos(
             fps=video.fps,
             seed=project.config.seed + shot.index,
             source_size=fit or source_size,
+            inputs=_bound_inputs(shot),
         )
         if (
             not overwrite

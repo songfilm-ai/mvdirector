@@ -224,3 +224,41 @@ def test_clips_that_all_match_are_not_touched_and_odd_shapes_are_left_alone(
     wide = media.probe(odd_path)
     _, _, client2 = _run(project, manifest, tpl, sample_mp4)
     assert client2.uploaded[odd.id] == (wide.width, wide.height)
+
+
+def test_a_changed_negative_prompt_redoes_the_work_only_when_the_workflow_uses_it(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
+    total = len(manifest.shots)
+    _run(project, manifest, tpl, sample_mp4)
+    manifest.visual_bible.negative_prompt = "blurry, extra fingers, watermark"
+    _, unused, _ = _run(project, manifest, tpl, sample_mp4)
+    assert unused.started == 0, "a negative prompt the workflow ignores must not force a redo"
+
+    write_upscale_workflow(
+        project, extra_inputs={"negative_prompt": [{"node": "3", "field": "set"}]}
+    )
+    bound = load_templates(project, ["upscale"])["upscale"]
+    _run(project, manifest, bound, sample_mp4)
+    _, same, _ = _run(project, manifest, bound, sample_mp4)
+    assert same.started == 0
+    manifest.visual_bible.negative_prompt = "low quality"
+    _, redo, _ = _run(project, manifest, bound, sample_mp4)
+    assert redo.started == total, "a changed negative prompt the workflow uses must be redone"
+
+
+def test_a_newly_selected_guide_still_redoes_that_shot(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest, _ = _ready_shots(project, analysis, sample_png, sample_mp4)
+    write_upscale_workflow(project, extra_inputs={"image": [{"node": "3", "field": "image"}]})
+    tpl = load_templates(project, ["upscale"])["upscale"]
+    _run(project, manifest, tpl, sample_mp4)
+
+    shot = manifest.shots[0]
+    first = shot.still.attempts[0]
+    shot.still.attempts.append(first.model_copy(update={"number": 2}))
+    shot.still.selected_attempt = 2
+    _, redo, _ = _run(project, manifest, tpl, sample_mp4)
+    assert redo.started == 1, "only the shot whose guide still changed is redone"
