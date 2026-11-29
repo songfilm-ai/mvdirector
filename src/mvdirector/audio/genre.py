@@ -214,12 +214,22 @@ _KEY_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _HALF_TIME_RE = re.compile(r"\bhalf[- ]time\b", re.IGNORECASE)
+# "80-90 BPM" / "80 to 90 bpm": a range, not a tempo to hold the beat tracker to.
+_BPM_RANGE_PREFIX_RE = re.compile(r"\d(?:\.\d+)?\s*(?:-|–|—|to)\s*$", re.IGNORECASE)
+# A key setting as people write it: "A minor", "F#m", "Bbm", "Eb", "G", "C# min", "F sharp".
+_KEY_SETTING_RE = re.compile(
+    r"([A-G])\s*(#|b|♯|♭|-?sharp|-?flat)?\s*(major|minor|maj|min|m)?",
+    re.IGNORECASE,
+)
 
 
 def parse_bpm(text: str) -> float | None:
-    """A tempo stated in free text ("148 BPM"), or None."""
-    match = _BPM_RE.search(text or "")
+    """A tempo stated in free text ("148 BPM"), or None (also for a range like "80-90 BPM")."""
+    text = text or ""
+    match = _BPM_RE.search(text)
     if not match:
+        return None
+    if _BPM_RANGE_PREFIX_RE.search(text[: match.start()]):
         return None
     value = float(match.group(1))
     return value if 40.0 <= value <= 260.0 else None
@@ -237,6 +247,27 @@ def parse_key(text: str) -> tuple[str, str] | None:
     elif accidental in ("b", "♭", "-flat", "flat"):
         tonic += "b"
     mode = "major" if match.group(3).lower().startswith("maj") else "minor"
+    return tonic, mode
+
+
+def parse_key_setting(text: str) -> tuple[str, str] | None:
+    """``music.key`` as written in config: also accepts "Am", "F#m", "Bb" or "G" (major).
+
+    Stricter than ``parse_key``: the whole value must be a key, so shorthand is safe here while
+    free style text still needs "A minor" (a bare "A" there is usually just a word).
+    """
+    match = _KEY_SETTING_RE.fullmatch(" ".join((text or "").split()))
+    if not match:
+        return None
+    tonic = match.group(1).upper()
+    accidental = (match.group(2) or "").lower().lstrip("-")
+    if accidental in ("#", "♯", "sharp"):
+        tonic += "#"
+    elif accidental in ("b", "♭", "flat"):
+        tonic += "b"
+    mode_word = match.group(3) or ""
+    # "m" alone is minor ("Am"); "M" is not used for major, so case does not matter.
+    mode = "major" if not mode_word or mode_word.lower().startswith("maj") else "minor"
     return tonic, mode
 
 

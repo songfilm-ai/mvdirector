@@ -293,7 +293,9 @@ class MusicConfig(_Section):
     )
     key: str | None = Field(
         default=None,
-        description="Known key such as 'F major' or 'A minor' (overrides the detected key).",
+        description=(
+            "Known key such as 'F major', 'A minor', 'Am' or 'Bb' (overrides the detected key)."
+        ),
     )
 
     @field_validator("bpm", mode="before")
@@ -309,7 +311,18 @@ class MusicConfig(_Section):
         if value is None:
             return None
         cleaned = " ".join(value.split())
-        return cleaned or None
+        if not cleaned:
+            return None
+        from mvdirector.audio.genre import parse_key_setting  # lazy: genre imports models
+
+        if parse_key_setting(cleaned) is None:
+            # Fail loudly: an unreadable key would otherwise be ignored without a word, and it
+            # also stops the key in style.md from being used.
+            raise ValueError(
+                f"music.key {cleaned!r} is not a key; write it like 'A minor', 'F# major', "
+                "'Am', 'Bb' or 'G'."
+            )
+        return cleaned
 
 
 class VideoConfig(_Section):

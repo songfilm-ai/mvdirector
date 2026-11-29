@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from pydantic import ValidationError
 
 from mvdirector.audio import cut_features as cf
 from mvdirector.audio import genre as genre_mod
-from mvdirector.config import ProjectConfig, VideoConfig
+from mvdirector.config import MusicConfig, ProjectConfig, VideoConfig
 from mvdirector.models import (
     Analysis,
     CutFeatures,
@@ -347,3 +348,65 @@ def test_beat_grid_is_extended_across_a_drumless_intro_and_break() -> None:
     assert np.allclose(np.diff(filled), BEAT, atol=0.03)
     assert filled[-1] > 31.0
     assert set(drummed) <= {round(b, 3) for b in filled}
+
+
+@pytest.mark.parametrize("text", ["80-90 BPM", "80–90 bpm", "80 to 90 BPM", "a 92.5-96 bpm groove"])
+def test_a_tempo_range_is_not_held_as_an_exact_tempo(text: str) -> None:
+    """A tight +/-3% prior at the top of a range would exclude the real tempo."""
+    assert genre_mod.parse_bpm(text) is None
+
+
+@pytest.mark.parametrize("text", ["148 BPM", "dark trap, 148 bpm", "1999 vibes, 120 BPM"])
+def test_a_single_stated_tempo_is_still_read(text: str) -> None:
+    assert genre_mod.parse_bpm(text) is not None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("A minor", ("A", "minor")),
+        ("Am", ("A", "minor")),
+        ("F#m", ("F#", "minor")),
+        ("Bbm", ("Bb", "minor")),
+        ("Bb", ("Bb", "major")),
+        ("G", ("G", "major")),
+        ("C# min", ("C#", "minor")),
+        ("Eb maj", ("Eb", "major")),
+        ("F sharp minor", ("F#", "minor")),
+        ("B♭ major", ("Bb", "major")),
+    ],
+)
+def test_music_key_accepts_common_shorthand(value: str, expected: tuple[str, str]) -> None:
+    assert genre_mod.parse_key_setting(value) == expected
+    assert MusicConfig(key=value).key == " ".join(value.split())
+
+
+@pytest.mark.parametrize("value", ["H minor", "dorian", "A minor please", "123", "Am7"])
+def test_an_unreadable_music_key_is_rejected_at_load(value: str) -> None:
+    """Silently ignoring it would also block the key stated in style.md."""
+    with pytest.raises(ValidationError, match="is not a key"):
+        MusicConfig(key=value)
+
+
+def test_tight_tempo_prior_falls_back_when_librosa_has_no_prior(monkeypatch) -> None:
+    """pyproject allows librosa versions whose beat_track lacks ``prior``."""
+    import librosa
+
+    from mvdirector.audio import analysis
+
+    real = librosa.beat.beat_track
+    calls: list[dict] = []
+
+    def no_prior(*args, **kwargs):
+        calls.append(kwargs)
+        if "prior" in kwargs:
+            raise TypeError("beat_track() got an unexpected keyword argument 'prior'")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(librosa.beat, "beat_track", no_prior)
+    sr = 22050
+    clicks = np.zeros(sr * 8)
+    clicks[:: int(sr * 0.5)] = 1.0  # 120 BPM
+    tempo, beats = analysis.detect_beats(clicks, sr, hint_bpm=120.0, tight_prior=True)
+    assert len(calls) == 2 and "prior" not in calls[1] and calls[1]["start_bpm"] == 120.0
+    assert beats and 110.0 <= tempo <= 130.0

@@ -23,7 +23,7 @@ inputs:
 music:                           # optional facts about the song; unset values come from style.md, else the audio
   genre: auto                    # auto | pop | ballad | rock | dance_pop | edm | hiphop (scored cut profile)
   bpm: null                      # known tempo, e.g. 83.3 (tight beat-tracker prior)
-  key: null                      # known key, e.g. F major
+  key: null                      # known key, e.g. F major, A minor, Am, F#m, Bb
 
 prepare:
   stem_model: htdemucs           # Demucs model for `mvd prepare` stem separation

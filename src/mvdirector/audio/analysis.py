@@ -222,13 +222,21 @@ def detect_beats(
         from scipy import stats
 
         assert hint_bpm is not None
-        tempo, frames = librosa.beat.beat_track(
-            y=samples,
-            sr=sr,
-            hop_length=HOP_LENGTH,
-            start_bpm=hint_bpm,
-            prior=stats.uniform(loc=hint_bpm * 0.97, scale=hint_bpm * 0.06),
-        )
+        try:
+            tempo, frames = librosa.beat.beat_track(
+                y=samples,
+                sr=sr,
+                hop_length=HOP_LENGTH,
+                start_bpm=hint_bpm,
+                prior=stats.uniform(loc=hint_bpm * 0.97, scale=hint_bpm * 0.06),
+            )
+        except TypeError:
+            # pyproject allows librosa versions whose beat_track has no ``prior``; start the
+            # tracker at the stated tempo instead (the result is still folded to it below).
+            log.info("This librosa has no beat-tracker prior; starting at %.1f BPM", hint_bpm)
+            tempo, frames = librosa.beat.beat_track(
+                y=samples, sr=sr, hop_length=HOP_LENGTH, start_bpm=hint_bpm
+            )
     else:
         tempo, frames = librosa.beat.beat_track(y=samples, sr=sr, hop_length=HOP_LENGTH)
     times = librosa.frames_to_time(frames, sr=sr, hop_length=HOP_LENGTH)
@@ -1380,7 +1388,7 @@ def analyze_project(project: Project) -> Analysis:
         log.log(level, "Broadcast audio QA: %s", bqa_report.summary())
 
     key_text = music.key or ""
-    stated_key = genre_mod.parse_key(key_text) or (
+    stated_key = genre_mod.parse_key_setting(key_text) or (
         None if music.key else genre_mod.parse_key(music_style)
     )
     if stated_key is not None:
