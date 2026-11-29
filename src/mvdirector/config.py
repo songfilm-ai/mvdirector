@@ -266,6 +266,52 @@ def _snap_size(
     )
 
 
+Genre = Literal["auto", "pop", "ballad", "rock", "dance_pop", "edm", "hiphop"]
+
+
+class MusicConfig(_Section):
+    """What the artist knows about the song: genre, tempo and key.
+
+    Every field is optional. Unset values are read from ``inputs.style`` (for example
+    "melancholic trap, 148 BPM, A minor"), and failing that inferred from the lyrics and the audio.
+    """
+
+    genre: Genre = Field(
+        default="auto",
+        description=(
+            "Cutting profile: 'auto' reads the style text, else infers from lyrics, tempo, key "
+            "and the mix. Sets clip-length targets, readability floor, cut-signal weights and "
+            "transition bias for cut_mode 'scored'."
+        ),
+    )
+    bpm: float | None = Field(
+        default=None,
+        gt=20.0,
+        le=300.0,
+        allow_inf_nan=False,
+        description="Known tempo, used as a tight prior for the beat tracker.",
+    )
+    key: str | None = Field(
+        default=None,
+        description="Known key such as 'F major' or 'A minor' (overrides the detected key).",
+    )
+
+    @field_validator("bpm", mode="before")
+    @classmethod
+    def _reject_bool_bpm(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("music.bpm must be a number, not a boolean.")
+        return value
+
+    @field_validator("key")
+    @classmethod
+    def _clean_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        return cleaned or None
+
+
 class VideoConfig(_Section):
     width: int = Field(default=1280, ge=64)
     height: int = Field(default=720, ge=64)
@@ -295,7 +341,15 @@ class VideoConfig(_Section):
         ),
     )
     max_clip_seconds: float = Field(default=8.0, gt=0.0, allow_inf_nan=False)
-    min_clip_seconds: float = Field(default=2.5, gt=0.0, allow_inf_nan=False)
+    min_clip_seconds: float = Field(
+        default=2.5,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Shortest shot for cut_mode 'bars' and 'phrases'. Ignored by cut_mode 'scored', "
+            "where the genre profile's readability floor (0.5-2.5 s) sets the shortest shot."
+        ),
+    )
     broll_min_clip_seconds: float | None = Field(
         default=None,
         gt=0.0,
@@ -315,11 +369,53 @@ class VideoConfig(_Section):
     frame_multiple: int = Field(default=8, ge=1)
     frame_offset: int = Field(default=1, ge=0)
     beats_per_bar: int = Field(default=4, ge=1)
-    cut_mode: Literal["bars", "phrases"] = Field(
+    cut_mode: Literal["bars", "phrases", "scored"] = Field(
         default="bars",
         description=(
             "'bars' cuts on musical bar lines (best for 2-8s LTX/Wan clips); 'phrases' cuts on "
-            "vocal phrase and section boundaries (best for 5-15s MiniMax H3 clips)."
+            "vocal phrase and section boundaries (best for 5-15s MiniMax H3 clips); 'scored' "
+            "scores every beat as a candidate cut (downbeats, snares, fills, energy spikes, "
+            "breaths), locks section boundaries as hard anchors, and picks clip lengths per "
+            "section by dynamic programming against an energy/slope pacing table."
+        ),
+    )
+    pacing_scale: float = Field(
+        default=1.0,
+        ge=0.25,
+        le=4.0,
+        allow_inf_nan=False,
+        description=(
+            "cut_mode 'scored' only: multiplies every section's target clip length in beats "
+            "(below 1 = faster hyper-cut edit, above 1 = longer dreamy holds). Clip lengths "
+            "stay between the genre's readability floor and max_clip_seconds."
+        ),
+    )
+    anti_monotony_weight: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=10.0,
+        allow_inf_nan=False,
+        description=(
+            "cut_mode 'scored' only: penalty for a third consecutive clip of the same length "
+            "in beats (0 allows 4-4-4-4 phrasing; higher forces more varied rhythm)."
+        ),
+    )
+    transition_typing: Literal["auto", "global"] = Field(
+        default="auto",
+        description=(
+            "cut_mode 'scored' only: 'auto' picks each cut's transition from the genre and the "
+            "music at that moment (hard cut on drums, dissolve into calm low-percussion "
+            "passages for ballad/EDM profiles, white flash onto an EDM drop); 'global' uses "
+            "video.transition everywhere."
+        ),
+    )
+    cut_anticipation_frames: int = Field(
+        default=2,
+        ge=0,
+        le=3,
+        description=(
+            "cut_mode 'scored' only: move each cut this many frames ahead of its beat so it "
+            "reads as on the groove (vision registers a cut later than the ear hears a hit)."
         ),
     )
     dynamic_pacing: bool = Field(
@@ -519,6 +615,9 @@ class VideoConfig(_Section):
         "assembly_workers",
         "assembly_intercut_min_intensity",
         "assembly_intercut_anticipation_frames",
+        "pacing_scale",
+        "anti_monotony_weight",
+        "cut_anticipation_frames",
         mode="before",
     )
     @classmethod
@@ -1513,6 +1612,7 @@ class ProjectConfig(_Section):
         ),
     )
     inputs: InputsConfig = Field(default_factory=InputsConfig)
+    music: MusicConfig = Field(default_factory=MusicConfig)
     prepare: PrepareConfig = Field(default_factory=PrepareConfig)
     video: VideoConfig = Field(default_factory=VideoConfig)
     mix: MixConfig = Field(default_factory=MixConfig)
