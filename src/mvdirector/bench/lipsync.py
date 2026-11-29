@@ -14,6 +14,7 @@ against its own vocal and a wrong vocal circularly shifted, to estimate how ofte
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -143,9 +144,9 @@ def run_lipsync_benchmark(
     project = Project.open(project_root)
     cfg = project.config.qc.video
     shifts = list(decoy_shifts or [])
-    if any(s <= cfg.lipsync_max_lag_seconds for s in shifts):
+    if any(not math.isfinite(s) or s <= cfg.lipsync_max_lag_seconds for s in shifts):
         raise ConfigError(
-            f"decoy shifts must each exceed qc.video.lipsync_max_lag_seconds "
+            f"decoy shifts must be finite and each exceed qc.video.lipsync_max_lag_seconds "
             f"({cfg.lipsync_max_lag_seconds}); got {shifts}"
         )
     manifest = project.load_manifest()
@@ -153,9 +154,17 @@ def run_lipsync_benchmark(
     audio: dict[str, tuple[np.ndarray, int]] = {}
     for shot in shots:
         path = project.path(shot.audio_slice.path)
-        if path.is_file():
-            samples, sr = sf.read(str(path), always_2d=True)
-            audio[shot.id] = (samples.mean(axis=1), int(sr))
+        if not path.is_file():
+            continue
+        samples, sr = sf.read(str(path), always_2d=True)
+        mono = samples.mean(axis=1)
+        # A silent slice (an instrumental gap) scores ~0 against every clip, so keeping it would
+        # hand each take a free "win" and push a backend that ignores the audio above chance.
+        # VideoQC skips these slices for the same reason.
+        frames_at_25 = max(1, round(len(mono) / sr * 25.0)) if sr > 0 else 0
+        if sr <= 0 or lipsync.is_silent(lipsync.envelope_at_fps(mono, sr, 25.0, frames_at_25)):
+            continue
+        audio[shot.id] = (mono, int(sr))
     if len(audio) < 2:
         raise ConfigError("need audio slices for at least two singing shots to compare vocals")
     score = scorer or build_scorer(backend, cfg.lipsync_max_lag_seconds)

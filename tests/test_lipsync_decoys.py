@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from mvdirector import media
 from mvdirector.bench.lipsync import run_lipsync_benchmark, summarize
 from mvdirector.config import ProjectConfig, VideoQCConfig
+from mvdirector.errors import ConfigError
 from mvdirector.models import (
     Attempt,
     AudioSlice,
@@ -209,3 +210,48 @@ def test_summary_reports_chance_for_a_backend_that_ignores_the_audio() -> None:
     s = summarize(takes, "mediapipe", 0.4, 0.0, [])
     assert s.auc == pytest.approx(0.5) and s.top1_rate == 0.0
     assert s.decoy_own_pass_rate is None
+
+
+@needs_ffmpeg
+def test_bench_drops_silent_slices_so_a_deaf_backend_scores_chance(project, analysis) -> None:
+    """A silent slice must not count as a 'wrong vocal' every take beats for free."""
+    project.config.video.max_clip_seconds = 4.0
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    assert len(manifest.shots) >= 4
+    (project.root / "assets" / "audio_slices").mkdir(parents=True, exist_ok=True)
+    for i, shot in enumerate(manifest.shots[:4]):
+        shot.type = ShotType.LIPSYNC
+        slice_rel = f"assets/audio_slices/{shot.id}.wav"
+        if i < 3:
+            _vocal(project.path(slice_rel), 2.0, seed=i)
+        else:  # an instrumental gap: a singing shot whose slice holds no vocal
+            sf.write(project.path(slice_rel), np.zeros(int(2.0 * 16000)), 16000)
+        shot.audio_slice = AudioSlice(path=slice_rel, start=0.0, end=2.0, head_handle=0.0)
+        clip_rel = f"assets/videos/{shot.id}_a01.mp4"
+        _clip(project.path(clip_rel), 2.0)
+        shot.video.attempts = [
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="sing",
+                path=clip_rel,
+                qc=_sung(),
+            )
+        ]
+    project.save_manifest(manifest)
+
+    def deaf(frames, fps, mono, sr):  # ignores the audio, except that silence scores zero
+        return 0.0 if float(np.abs(mono).max(initial=0.0)) < 1e-6 else 0.5
+
+    report = run_lipsync_benchmark(project.root, "mediapipe", scorer=deaf)
+    s = report.summary
+    assert s.takes == 3, "the silent shot has no vocal to rank against"
+    assert s.mean_rank_pct == 0.0 and s.auc == 0.5
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, 0.1])
+def test_bench_rejects_non_finite_or_too_short_decoy_shifts(project, analysis, bad) -> None:
+    project.save_manifest(build_manifest(project.config, analysis, "lyrics", "style", llm=None))
+    with pytest.raises(ConfigError, match=r"decoy shifts must be finite and each exceed"):
+        run_lipsync_benchmark(project.root, "mediapipe", decoy_shifts=[bad], scorer=lambda *a: 0.5)
