@@ -78,6 +78,8 @@ comfy:
   job_timeout: 1800
   poll_interval: 3
   max_concurrency: 1             # shots rendered in parallel per wave (>1 for serverless / multi-pod)
+  cleanup_after_download: true   # delete each finished prompt from ComfyUI's history once downloaded
+  output_dir: null               # ComfyUI's output folder (e.g. ${COMFY_OUTPUT_DIR}) to also delete downloaded files
   workflows_dir: workflows
   reference_notation: prose      # prose ('first/second reference image') | tags ('@image1', '@video1')
   workflows:                     # starter examples; point these at bindings for any model you prefer
