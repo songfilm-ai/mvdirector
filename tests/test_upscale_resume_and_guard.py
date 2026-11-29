@@ -262,3 +262,21 @@ def test_a_newly_selected_guide_still_redoes_that_shot(
     shot.still.selected_attempt = 2
     _, redo, _ = _run(project, manifest, tpl, sample_mp4)
     assert redo.started == 1, "only the shot whose guide still changed is redone"
+
+
+@needs_ffmpeg
+def test_concurrent_rescales_of_one_source_do_not_share_a_temp_file(tmp_path, sample_mp4) -> None:
+    """Upscale workers are threads: simultaneous rescales must not clobber each other."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    src = tmp_path / "take.mp4"
+    src.write_bytes(sample_mp4)
+    cache = tmp_path / "cache"
+    info = media.probe(src)
+    target = (max(16, (info.width // 2) // 2 * 2), max(16, (info.height // 2) // 2 * 2))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outs = list(pool.map(lambda _: media.with_size(src, cache, *target), range(8)))
+    assert len(set(outs)) == 1
+    scaled = media.probe(outs[0])
+    assert (scaled.width, scaled.height) == target
+    assert [p.name for p in cache.rglob(".*")] == [], "no temp files are left behind"

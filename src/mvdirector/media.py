@@ -689,7 +689,11 @@ def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Pat
     if dst.is_file() and dst.stat().st_mtime_ns >= video_path.stat().st_mtime_ns:
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst.with_name(f".{dst.stem}.{os.getpid()}.tmp.mp4")
+    # A unique temp file per call: upscale workers are threads of one process, so a pid-based
+    # name would let two concurrent rescales of the same source write the same temp file.
+    fd, tmp_name = tempfile.mkstemp(prefix=".mvd_fit_", suffix=".mp4", dir=dst.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
     try:
         run(
             [
