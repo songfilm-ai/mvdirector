@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Keep vision-passing singing takes (`retry.keep_vision_passing_lipsync`, default `true`):** when a singing shot runs out of retries and its best take failed only the lip-sync check while passing Vision QC, that take is kept and queued for review (reasons `exhausted` and `lipsync`) instead of `retry.lipsync_fallback` turning the shot into a non-singing one. Lip-sync scoring misreads soft, whispered and reverb-heavy vocals. The fallback still applies when no take passed Vision QC or Vision QC did not run. Set it to `false` for the previous behaviour.
+
+### Fixed
+- **Silent listeners no longer get added as singers:** a section label names its singers before the first comma and the rest is direction, so "Bridge: the Winder, turning gently to Ned" now resolves to the Winder only. An explicit single-singer tag ("Verse 1: the Winder") is no longer upgraded to a duet when diarization hears harmony or reverb as two voices; untagged sections keep that upgrade.
+
 ## [1.0.0] - 2026-11-27
 
 First **stable** release. It adds a pre-spend reference coverage lint (`mvd assets --lint`), generic N-slot reference binding for props and secondary faces, opening-hook priority, rejection-aware attempt statistics, age-based cleanup retention, and ComfyUI interrupts; switches Whisper's default model to `large-v3-turbo` with wider non-Latin and Cyrillic auto-tuning; and includes QA fixes to cleanup symlink handling, still restarts after video exhaustion, durable rejection counts, and corrupt-FPS frame lookup hangs. Manifests from `0.8.x` load unchanged (`schema_version` `1`).
