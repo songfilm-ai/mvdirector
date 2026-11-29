@@ -25,7 +25,9 @@ from mvdirector.audio import alignment_qa as alignment_qa_mod
 from mvdirector.audio import broadcast_qa as broadcast_qa_mod
 from mvdirector.audio import cues as cues_mod
 from mvdirector.audio import cut_features as cut_features_mod
+from mvdirector.audio import downbeats as downbeats_mod
 from mvdirector.audio import genre as genre_mod
+from mvdirector.audio import harmony as harmony_mod
 from mvdirector.audio import lyrics as lyrics_mod
 from mvdirector.audio import stem_pack as stem_pack_mod
 from mvdirector.errors import MediaToolError
@@ -59,7 +61,14 @@ _MIN_KEY_CORRELATION = 0.25
 # Reject flat/atonal spectra whose mean-centered residuals spuriously correlate with a key profile
 # (ported from sherwinlu/weaveshift: weaveshift/audio.py).
 _MIN_CHROMA_CONTRAST = 0.12
-_MIN_PHASE_CONFIDENCE = 0.12  # kick/bass margin needed before moving Beat 1 off the first beat
+_MIN_PHASE_CONFIDENCE = 0.05  # downbeat evidence needed before moving Beat 1 off the first beat
+_DRIFT_FRACTION = 0.04  # local tempo spread (10th-90th percentile) that counts as live drift
+_MAX_DRIFT_FRACTION = 0.15  # wider spreads are tempo changes or an unreliable tempo curve
+# A full-mix beat grid replaces a rhythm-stem one only when the tempi genuinely disagree (not
+# an octave, 3:2 or 4:3 apart) and mix onsets land on its beats 25% more often above chance.
+_GRID_HIT_WINDOW = 0.05
+_GRID_TEMPO_TOLERANCE = 0.03
+_GRID_SWITCH_LIFT = 1.25
 _CAMELOT_MAJOR: dict[str, str] = {
     "B": "1B",
     "F#": "2B",
@@ -203,16 +212,146 @@ def fold_tempo_to_hint(
     return fold_tempo(tempo, beats, low=hint_bpm * (2.0 / 3.0), high=hint_bpm * (4.0 / 3.0))
 
 
+def _onset_hit_score(oenv: np.ndarray, frames: np.ndarray) -> float:
+    """Mean onset strength on the beat frames (+/-1 hop), relative to the envelope's mean."""
+    if frames.size == 0 or oenv.size == 0:
+        return 0.0
+    idx = np.clip(np.asarray(frames, dtype=np.int64), 1, oenv.size - 2)
+    hits = np.maximum(np.maximum(oenv[idx - 1], oenv[idx]), oenv[idx + 1])
+    return float(hits.mean() / max(float(oenv.mean()), 1e-9))
+
+
+def grid_onset_lift(onset_times: np.ndarray, beats: Sequence[float]) -> float:
+    """How much more often onsets land within 50 ms of a beat than chance would put them there."""
+    grid = np.asarray(beats, dtype=np.float64)
+    if grid.size < 2 or onset_times.size == 0:
+        return 0.0
+    period = float(np.median(np.diff(grid)))
+    idx = np.clip(np.searchsorted(grid, onset_times), 1, grid.size - 1)
+    nearest = np.minimum(np.abs(onset_times - grid[idx - 1]), np.abs(onset_times - grid[idx]))
+    chance = min(1.0, 2 * _GRID_HIT_WINDOW / max(period, 1e-6))
+    return float(np.mean(nearest < _GRID_HIT_WINDOW)) / chance
+
+
+def _metrically_related(a: float, b: float) -> bool:
+    """True when two tempi are the same pulse counted differently (octave, 3:2 or 4:3)."""
+    ratio = max(a, b) / max(min(a, b), 1e-6)
+    return any(abs(ratio - r) / r < _GRID_TEMPO_TOLERANCE for r in (1.0, 2.0, 1.5, 4 / 3))
+
+
+def prefer_mix_grid(
+    mix: np.ndarray,
+    sr: int,
+    stem_grid: tuple[float, list[float]],
+    mix_grid: tuple[float, list[float]],
+) -> bool:
+    """Whether the full mix's beat grid should replace one tracked on a drum/rhythm source.
+
+    Soft or sparse percussion (an ambient ballad's shaker, a brush kit that drops out) can lock
+    the tracker onto a tempo the rest of the band is not playing. When the two tempi genuinely
+    disagree, the grid that the mix's own onsets keep landing on wins; tempi that are the same
+    pulse counted differently are left to the stem grid and the half/double-time logic.
+    """
+    import librosa
+
+    (stem_tempo, stem_beats), (mix_tempo, mix_beats) = stem_grid, mix_grid
+    if len(mix_beats) < 8 or _metrically_related(stem_tempo, mix_tempo):
+        return False
+    oenv = librosa.onset.onset_strength(y=mix, sr=sr, hop_length=512)
+    onsets = librosa.frames_to_time(
+        librosa.onset.onset_detect(onset_envelope=oenv, sr=sr, hop_length=512),
+        sr=sr,
+        hop_length=512,
+    )
+    stem_lift = grid_onset_lift(onsets, stem_beats)
+    mix_lift = grid_onset_lift(onsets, mix_beats)
+    if mix_lift >= _GRID_SWITCH_LIFT * stem_lift:
+        log.info(
+            "Beat grid from the full mix (%.1f BPM): the rhythm stems' %.1f BPM grid matches "
+            "only %.0f%% as many mix onsets",
+            mix_tempo,
+            stem_tempo,
+            100 * stem_lift / max(mix_lift, 1e-9),
+        )
+        return True
+    return False
+
+
+def track_tempo_drift(
+    samples: np.ndarray,
+    sr: int = ANALYSIS_SR,
+    *,
+    hint_bpm: float | None = None,
+    fixed_tempo: float | None = None,
+    fixed_frames: np.ndarray | None = None,
+) -> tuple[float, list[float], tuple[float, float]] | None:
+    """Re-track beats along a time-varying tempo when the performance drifts (live takes).
+
+    The local tempo curve is octave-folded to the fixed-tempo estimate (or its own median) and
+    smoothed over ~12 s. When it spans ``_DRIFT_FRACTION`` to ``_MAX_DRIFT_FRACTION`` of the
+    median (wider is a tempo change or an unreliable curve, not drift), beats are re-tracked
+    against that curve (held to +/-3% of ``hint_bpm`` when one is stated) and kept only if they
+    land on onsets clearly (3%) better than the fixed-tempo ``fixed_frames``.
+
+    Returns (median tempo, beat times, (slowest, fastest BPM)), or None to keep the fixed grid.
+    """
+    import librosa
+    from scipy.ndimage import uniform_filter1d
+
+    oenv = librosa.onset.onset_strength(y=samples, sr=sr, hop_length=HOP_LENGTH)
+    if oenv.size < 64:
+        return None
+    curve = np.asarray(
+        librosa.feature.tempo(
+            onset_envelope=oenv, sr=sr, hop_length=HOP_LENGTH, aggregate=None, std_bpm=4.0
+        ),
+        dtype=np.float64,
+    ).ravel()
+    if curve.size == 0 or not np.all(np.isfinite(curve) & (curve > 0)):
+        return None
+    if hint_bpm is not None:
+        ref = float(hint_bpm)
+    elif fixed_tempo is not None and math.isfinite(fixed_tempo) and fixed_tempo > 0:
+        ref = float(fixed_tempo)
+    else:
+        ref = float(np.median(curve))
+    folded = curve * np.power(2.0, np.round(np.log2(ref / curve)))
+    # A moving mean (not a median) over ~12 s: the tempogram is quantised to bins ~5% apart, and
+    # averaging gives the sub-bin resolution that separates real drift from bin flicker.
+    window = max(3, int(12.0 * sr / HOP_LENGTH))
+    smooth = uniform_filter1d(folded, size=window, mode="nearest")
+    if hint_bpm is not None:
+        smooth = np.clip(smooth, 0.97 * hint_bpm, 1.03 * hint_bpm)
+    lo, hi = float(np.percentile(smooth, 10)), float(np.percentile(smooth, 90))
+    median = float(np.median(smooth))
+    if median <= 0 or not _DRIFT_FRACTION <= (hi - lo) / median <= _MAX_DRIFT_FRACTION:
+        return None
+    _, frames = librosa.beat.beat_track(
+        onset_envelope=oenv, sr=sr, hop_length=HOP_LENGTH, bpm=smooth
+    )
+    frames = np.asarray(frames)
+    if frames.size < 8:
+        return None
+    if fixed_frames is not None and _onset_hit_score(oenv, frames) < 1.03 * _onset_hit_score(
+        oenv, np.asarray(fixed_frames)
+    ):
+        return None  # no clearer than the fixed grid: keep the steadier one
+    times = librosa.frames_to_time(frames, sr=sr, hop_length=HOP_LENGTH)
+    return median, [float(t) for t in times], (round(lo, 1), round(hi, 1))
+
+
 def detect_beats(
     samples: np.ndarray,
     sr: int = ANALYSIS_SR,
     *,
     hint_bpm: float | None = None,
     tight_prior: bool = False,
+    follow_drift: bool = False,
 ) -> tuple[float, list[float]]:
     """Return (tempo in BPM, beat times in seconds), folded to ``hint_bpm`` or default range.
 
     ``tight_prior`` (an artist-supplied tempo) also constrains the tracker itself to +/-3%.
+    ``follow_drift`` re-tracks along a time-varying tempo when a live performance drifts.
     """
     import librosa
 
@@ -242,6 +381,21 @@ def detect_beats(
     times = librosa.frames_to_time(frames, sr=sr, hop_length=HOP_LENGTH)
     raw_tempo = float(np.atleast_1d(tempo)[0])
     beat_list = [float(t) for t in times]
+    if follow_drift:
+        try:
+            drift = track_tempo_drift(
+                samples,
+                sr,
+                hint_bpm=hint_bpm if has_hint and tight_prior else None,
+                fixed_tempo=raw_tempo,
+                fixed_frames=np.asarray(frames),
+            )
+        except Exception as exc:  # noqa: BLE001 - the fixed-tempo grid is always usable
+            log.debug("Tempo drift tracking skipped: %s", exc)
+            drift = None
+        if drift is not None:
+            raw_tempo, beat_list, (slow, fast) = drift
+            log.info("Tempo drifts %.1f-%.1f BPM; the beat grid follows it", slow, fast)
     if has_hint:
         assert hint_bpm is not None
         return fold_tempo_to_hint(raw_tempo, hint_bpm, beat_list)
@@ -249,44 +403,56 @@ def detect_beats(
 
 
 def fill_beat_gaps(beats: list[float], duration: float) -> list[float]:
-    """Extend the grid at the median beat period across drumless stretches.
+    """Extend the grid across drumless stretches at the local beat period.
 
     A drum or percussion stem is silent in an a-cappella or piano intro, an outro or a break, so
     the tracker finds no beats there and those passages have no grid to cut on. Beats are
-    extrapolated back to the start and forward to the end, and gaps longer than 1.5 periods are
-    filled with evenly spaced beats, so the grid stays phase-continuous with the drummed parts.
+    extrapolated back to the start and forward to the end at the period of the nearest drummed
+    beats, and gaps longer than 1.5 periods are filled with evenly spaced beats whose count
+    follows the periods on either side, so a tempo that drifts across the gap stays in phase.
     """
     if len(beats) < 4 or duration <= 0.0:
         return beats
-    period = float(np.median(np.diff(beats)))
+    iois = np.diff(np.asarray(beats, dtype=np.float64))
+    period = float(np.median(iois))
     if not math.isfinite(period) or period <= 0.0:
         return beats
+
+    def _local(k: int) -> float:
+        """Median beat period of the (up to) eight intervals around interval ``k``."""
+        lo, hi = max(0, k - 4), min(iois.size, k + 4)
+        value = float(np.median(iois[lo:hi])) if hi > lo else period
+        return value if math.isfinite(value) and 0.5 * period < value < 2.0 * period else period
+
     filled: list[float] = []
-    t = beats[0] - period
+    head_period = _local(0)
+    t = beats[0] - head_period
     head: list[float] = []
     while t >= 0.0:
         head.append(t)
-        t -= period
+        t -= head_period
     filled.extend(reversed(head))
-    for a, b in zip(beats[:-1], beats[1:]):
+    for k, (a, b) in enumerate(zip(beats[:-1], beats[1:])):
         filled.append(a)
         gap = b - a
-        if gap > 1.5 * period:
-            steps = round(gap / period)
-            filled.extend(a + gap * k / steps for k in range(1, steps))
+        local = 0.5 * (_local(k - 1) + _local(k + 1))
+        if gap > 1.5 * local:
+            steps = max(2, round(gap / local))
+            filled.extend(a + gap * j / steps for j in range(1, steps))
     filled.append(beats[-1])
-    t = beats[-1] + period
-    while t < duration - 0.25 * period:
+    tail_period = _local(iois.size - 1)
+    t = beats[-1] + tail_period
+    while t < duration - 0.25 * tail_period:
         filled.append(t)
-        t += period
+        t += tail_period
     return [round(b, 4) for b in filled]
 
 
 def bars_from_beats(beats: list[float], beats_per_bar: int) -> list[float]:
     """Bar start times, assuming the first detected beat is a downbeat.
 
-    librosa has no downbeat detector, so the bar phase can be off by a beat or two.
-    Cuts still land on beats; edit ``bars`` in analysis.json to fix the phase.
+    Only for quick paths without the tracker: ``analyze_project`` labels Beat 1 with
+    :func:`mvdirector.audio.downbeats.track_downbeats` instead.
     """
     return beats[:: max(1, beats_per_bar)]
 
@@ -1213,8 +1379,20 @@ def analyze_project(project: Project) -> Analysis:
     bpm_source: Literal["config", "style", "detected"] = (
         "config" if music.bpm is not None else ("style" if style_bpm is not None else "detected")
     )
-    tempo, beats = detect_beats(beat_source, hint_bpm=hint_bpm, tight_prior=hint_bpm is not None)
-    if beat_source is not mix:
+    tempo, beats = detect_beats(
+        beat_source,
+        hint_bpm=hint_bpm,
+        tight_prior=hint_bpm is not None,
+        follow_drift=True,
+    )
+    mix_grid = (
+        detect_beats(mix, hint_bpm=hint_bpm, tight_prior=hint_bpm is not None, follow_drift=True)
+        if beat_source is not mix
+        else None
+    )
+    if mix_grid is not None and prefer_mix_grid(mix, ANALYSIS_SR, (tempo, beats), mix_grid):
+        tempo, beats = mix_grid
+    elif beat_source is not mix:
         filled = fill_beat_gaps(beats, duration)
         if len(filled) > len(beats):
             log.info(
@@ -1225,52 +1403,82 @@ def analyze_project(project: Project) -> Analysis:
     if hint_bpm is not None:
         log.info("Beat tracking held to the %s tempo of %.1f BPM", bpm_source, hint_bpm)
 
-    # Phase-lock Beat 1 on the kick (drum band) and bass instead of assuming the first beat.
+    # Beat 1: label every beat with its bar position from kick, bass, backbeat and chord-change
+    # accents instead of assuming the first detected beat starts a bar.
     bass_stems = [s for s in discovered_stems if s.role == "bass"]
     bass_audio = (
         stem_pack_mod.load_stems_mono_sum(bass_stems, ANALYSIS_SR, loader=load_mono)
         if bass_stems
         else None
     )
-    downbeat_phase, downbeat_confidence, half_time = 0, 0.0, False
+    harmonic_stems = stem_pack_mod.select_harmonic_stems(discovered_stems)
+    harmonic_audio = (
+        stem_pack_mod.load_stems_mono_sum(harmonic_stems, ANALYSIS_SR, loader=load_mono)
+        if harmonic_stems
+        else None
+    )
+    beat_chroma: tuple[np.ndarray, np.ndarray] | None = None
+    downbeat_confidence, half_time = 0.0, False
+    positions = [i % max(1, effective_beats_per_bar) for i in range(len(beats))]
     try:
-        bands, band_times = cut_features_mod.drum_bands(beat_source, ANALYSIS_SR)
-        bass_env = bass_times = None
-        if bass_audio is not None:
-            import librosa
-
-            bass_env = librosa.onset.onset_strength(
-                y=bass_audio, sr=ANALYSIS_SR, hop_length=HOP_LENGTH
-            )
-            bass_times = librosa.frames_to_time(
-                np.arange(bass_env.size), sr=ANALYSIS_SR, hop_length=HOP_LENGTH
-            )
-        downbeat_phase, downbeat_confidence = cut_features_mod.estimate_downbeat_phase(
-            beats,
-            bands[0],
-            band_times,
-            effective_beats_per_bar,
-            bass_env=bass_env,
-            bass_times=bass_times,
+        beat_chroma = harmony_mod.beat_chroma(
+            harmonic_audio if harmonic_audio is not None else mix, ANALYSIS_SR, beats
         )
-        half_time = genre_mod.mentions_half_time(music_style) or (
-            cut_features_mod.is_half_time(
-                beats, bands[2], band_times, downbeat_phase, effective_beats_per_bar, tempo
+        harmonic_change = harmony_mod.harmony_from_chroma(*beat_chroma, beats).beat_change
+        cues = downbeats_mod.measure_cues(beats, ANALYSIS_SR, drums=beat_source, bass=bass_audio)
+        kick_cue, bass_cue, snare_cue = cues.get("kick"), cues.get("bass"), cues.get("snare")
+        harmony_cue = harmonic_change or None
+        # With no meter given (the 4/4 default, no cue in style or lyrics) the audio decides
+        # between 3 and 4 beats per bar; an explicit or text-hinted meter is kept as is.
+        if (
+            project.config.auto_tune
+            and effective_beats_per_bar == 4
+            and pre_profile.beats_per_bar_hint is None
+        ):
+            result = downbeats_mod.track_meter(
+                beats, default=4, kick=kick_cue, bass=bass_cue, snare=snare_cue, harmony=harmony_cue
             )
+        else:
+            result = downbeats_mod.track_downbeats(
+                beats,
+                effective_beats_per_bar,
+                kick=kick_cue,
+                bass=bass_cue,
+                snare=snare_cue,
+                harmony=harmony_cue,
+            )
+        downbeat_confidence = result.confidence
+        if downbeat_confidence >= _MIN_PHASE_CONFIDENCE:
+            if result.beats_per_bar != effective_beats_per_bar:
+                log.info(
+                    "Meter from audio: %d beats per bar (kick, bass and chords repeat every %d)",
+                    result.beats_per_bar,
+                    result.beats_per_bar,
+                )
+                effective_beats_per_bar = result.beats_per_bar
+            positions = result.positions
+            relocks = downbeats_mod.phase_changes(positions, effective_beats_per_bar)
+            log.info(
+                "Beat 1 tracked from %s (confidence %.2f, %s backbeat%s)",
+                "/".join(sorted(result.cue_margins)),
+                downbeat_confidence,
+                result.backbeat,
+                f", phase re-locked {relocks}x" if relocks else "",
+            )
+        snare = cues.get("snare")
+        half_time = genre_mod.mentions_half_time(music_style) or (
+            snare is not None
+            and result.backbeat == "half"
+            and cut_features_mod.is_half_time(snare, positions, effective_beats_per_bar, tempo)
         )
     except Exception as exc:  # noqa: BLE001 - fall back to the first beat as Beat 1
-        log.warning("Skipped downbeat phase detection: %s", exc)
-    if downbeat_confidence < _MIN_PHASE_CONFIDENCE:
-        downbeat_phase = 0
-    elif downbeat_phase:
-        log.info(
-            "Beat 1 is detected beat %d (kick/bass confidence %.2f)",
-            downbeat_phase + 1,
-            downbeat_confidence,
-        )
-    bars = bars_from_beats(beats[downbeat_phase:], effective_beats_per_bar)
+        log.warning("Skipped downbeat tracking: %s", exc)
+    bars = downbeats_mod.bars_from_positions(beats, positions)
+    double_time = not half_time and genre_mod.is_double_time(tempo, music_style)
     if half_time:
         log.info("Half-time feel: clip lengths count two beats as one visual beat")
+    elif double_time:
+        log.info("Double-time feel at %.0f BPM: cuts count two beats as one visual beat", tempo)
     log.info("Tempo %.1f BPM, %d beats, %d bars, %.1fs", tempo, len(beats), len(bars), duration)
     if len(bars) < 2:
         log.warning("No usable beat grid was found; shots will be cut at equal intervals.")
@@ -1340,12 +1548,6 @@ def analyze_project(project: Project) -> Analysis:
             len({t.voice for t in vocal_turns}),
         )
 
-    harmonic_stems = stem_pack_mod.select_harmonic_stems(discovered_stems)
-    harmonic_audio = (
-        stem_pack_mod.load_stems_mono_sum(harmonic_stems, ANALYSIS_SR, loader=load_mono)
-        if harmonic_stems
-        else None
-    )
     musical_features = analyze_musical_features(
         mix, ANALYSIS_SR, tempo_bpm=tempo, harmonic_mix=harmonic_audio
     )
@@ -1424,12 +1626,28 @@ def analyze_project(project: Project) -> Analysis:
             ]
             cut_features = cut_features.model_copy(
                 update={
-                    "visual_beat_multiple": 2 if half_time else 1,
+                    "visual_beat_multiple": 2 if half_time or double_time else 1,
                     "downbeat_confidence": downbeat_confidence,
                     "bpm_source": bpm_source,
                     "bass_entries": cut_features_mod.bass_entries(bass_spans),
                 }
             )
+            if beat_chroma is not None:
+                key = harmony_mod.key_from_label(musical_features.key)
+                harmony = harmony_mod.harmony_from_chroma(*beat_chroma, beats, key=key)
+                cut_features = cut_features.model_copy(
+                    update={
+                        "beat_harmonic_change": harmony.beat_change,
+                        "chord_changes": harmony.chord_changes,
+                        "cadences": harmony.cadences,
+                    }
+                )
+                log.info(
+                    "Harmony: %d chord change(s), %d cadence(s)%s",
+                    len(harmony.chord_changes),
+                    len(harmony.cadences),
+                    f" in {musical_features.key}" if key is not None else "",
+                )
 
     analysis = Analysis(
         duration=round(duration, 3),
@@ -1456,7 +1674,7 @@ def analyze_project(project: Project) -> Analysis:
     genre = genre_mod.infer_genre(
         style_text=music_style,
         lyrics_text=lyrics_for_tuning,
-        tempo_bpm=tempo / 2 if half_time else tempo,
+        tempo_bpm=tempo / 2 if half_time or double_time else tempo,
         mode=musical_features.mode if musical_features else None,
         profile=profile,
         features=musical_features,

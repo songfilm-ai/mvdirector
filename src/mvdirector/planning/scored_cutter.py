@@ -5,20 +5,27 @@
 """The scored cutting engine (``video.cut_mode: scored``).
 
 Editing is treated as a constrained optimisation: feature extraction -> candidate scoring ->
-per-section global pathfinding -> transition typing.
+per-section global pathfinding -> micro-timing -> transition typing.
 
 * Every beat (plus every breath between vocal phrases) is a candidate cut with a salience score.
-  Downbeats, snares, cymbal crashes, the downbeat after a drum fill, energy spikes, macro phrase
-  starts and breaths score up; cuts mid-word or inside a sustained vocal climax score down.
+  Downbeats (tracked, not assumed), snares, cymbal crashes, the downbeat after a drum fill,
+  key-anchored chord changes and cadences, energy spikes, macro phrase starts and breaths score
+  up; cuts mid-word or inside a sustained vocal climax score down.
 * Lyric section boundaries, singer handoffs and the outro tail are hard anchors. Audio-only
   structure signals (self-similarity boundaries, energy jumps, drum mutes and re-entries, bass
-  entries, rhythm drops, crashes) become anchors only when two of them agree, or when the genre
-  promotes one on its own (crashes in rock, drum mutes in hip-hop); a lone signal just scores up.
+  entries, rhythm drops, build-up edges, crashes) become anchors only when two of them agree, or
+  when the genre promotes one on its own (crashes in rock, drum mutes in hip-hop); a lone signal
+  just scores up.
 * Between anchors, a dynamic program picks clip lengths against the section's pacing target in
   beats (from the genre profile, blended by how hard the beat drives that section), with a
-  penalty for a third equal-length clip in a row and a bonus for clips that hold a whole phrase.
+  penalty for a third equal-length clip in a row, a bonus for clips that hold a whole phrase and
+  an optional soft pull toward practical source-clip lengths. A section compresses like a riser
+  only when its energy climbs and its onsets accelerate.
+* Cuts move a few frames ahead of the beat; in calm vocal sections a cut on a breath becomes an
+  L- or J-cut, offset into the neighbouring line.
 * Each cut then gets a transition: hard cuts where drums drive, dissolves into calm low-percussion
-  passages for genres that use them, a white flash onto an EDM drop.
+  passages and onto chord changes the drums do not mark (for genres that use them), a white
+  flash onto an EDM drop.
 """
 
 from __future__ import annotations
@@ -54,6 +61,9 @@ _SALIENCE_WEIGHT = 1.0
 _MIN_VOCAL_GAP = 0.25
 _LONE_SIGNAL_BONUS = 0.8
 _DEFAULT_AUTO_TRANSITION_SECONDS = 0.33
+_BUCKET_WEIGHT = 0.8  # most a clip can lose for missing every video.clip_bucket_seconds length
+_LJ_RANGE = (0.2, 0.5)  # L/J-cut offset off the breath, seconds
+_LJ_ATTACK = 0.15  # never cut within this long of a sung word's attack
 
 _CONTRAST_WORDS = ("bridge", "solo", "breakdown", "interlude", "middle 8", "middle eight")
 _RISING_WORDS = ("pre-chorus", "pre chorus", "prechorus", "pre-hook", "build", "lift", "climb")
@@ -227,6 +237,9 @@ def _structure_signals(ctx: _Context) -> list[tuple[float, str]]:
     if analysis.stems is not None:
         for t in analysis.stems.rhythm_drops:
             _add(t, "drop")
+    for span in feats.build_spans or []:
+        _add(span.start, "build")
+        _add(span.end, "build")
     if len(feats.beat_crash) == len(beats) and len(feats.beat_strength) == len(beats):
         bar_set = {round(b, 3) for b in bars}
         for i, b in enumerate(beats):
@@ -362,6 +375,14 @@ def _classify_sections(
     raw: list[tuple[float, float, str, str | None, str | None, float, float]] = []
     # "Loud" is relative: a modern master sits near full scale for most of the song.
     high_energy = max(_HIGH_ENERGY, float(np.percentile(ctx.energy, 65))) if ctx.energy else 0.7
+    builds = ctx.feats.build_spans  # None: not measured (older analysis), so slope alone decides
+
+    def _build_cover(a: float, b: float) -> float | None:
+        if builds is None:
+            return None
+        covered = sum(max(0.0, min(b, s.end) - max(a, s.start)) for s in builds)
+        return covered / max(1e-6, b - a)
+
     for a, b in zip(anchors[:-1], anchors[1:]):
         label = _section_between(analysis, timeline, a, b)
         hint, family = _section_family(label)
@@ -373,8 +394,8 @@ def _classify_sections(
             kind = "tail"
         elif hint in ("contrast", "rising", "high", "low"):
             kind = hint  # the lyric tags name the section; trust them over loudness
-        elif sl >= _RISING_SLOPE and e < high_energy:
-            kind = "rising"
+        elif e < high_energy and _is_build(sl, _build_cover(a, b)):
+            kind = "rising"  # energy climbs and the drums accelerate: compress toward the drop
         elif e >= high_energy:
             kind = "high"
         else:
@@ -451,6 +472,17 @@ def _classify_sections(
     return sections
 
 
+def _is_build(slope: float, cover: float | None) -> bool:
+    """A build-up needs a rising energy slope and accelerating onsets (when those are measured).
+
+    A steady slope alone (a verse that just gets louder) keeps its section pacing; accelerating
+    onsets over most of a section with any upward trend still count when the slope is gentle.
+    """
+    if cover is None:
+        return slope >= _RISING_SLOPE
+    return slope > 0.0 and ((slope >= _RISING_SLOPE and cover > 0.0) or cover >= 0.5)
+
+
 def _target_window(
     section: ScoredSection, mid: float, beat_s: float, in_fill: bool
 ) -> tuple[float, float]:
@@ -483,6 +515,9 @@ def _candidate_salience(
     crash_ok = len(feats.beat_crash) == n_beats
     fills = _fill_bars(analysis, feats)
     first_downbeat = _beat_index(beats, bars[0]) if bars else None
+    harmonic = feats.beat_harmonic_change if len(feats.beat_harmonic_change) == n_beats else []
+    chord_set = {round(t, 3) for t in feats.chord_changes}
+    cadence_set = {round(t, 3) for t in feats.cadences}
     lines = [
         (ln.start, ln.end)
         for ln in analysis.lyric_lines
@@ -502,6 +537,12 @@ def _candidate_salience(
                 score += 0.5 * profile.drum_weight * feats.beat_snare[b_idx]
             if crash_ok and is_downbeat:
                 score += 0.6 * profile.drum_weight * feats.beat_crash[b_idx]
+            beat_t = round(beats[b_idx], 3)
+            if beat_t in chord_set:
+                strength = 0.5 + 0.5 * harmonic[b_idx] if harmonic else 1.0
+                score += profile.harmony_weight * strength  # the chord moves here
+            if beat_t in cadence_set:
+                score += 0.5 * profile.harmony_weight  # V->I resolution: the strongest of them
             if profile.phrase_beats and first_downbeat is not None:
                 offset = b_idx - first_downbeat
                 if offset >= 0 and offset % profile.phrase_beats == 0:
@@ -549,6 +590,18 @@ def _equal_split(a: float, b: float, max_clip: float) -> list[float]:
     return [round(a + (b - a) * k / parts, 3) for k in range(parts + 1)]
 
 
+def _bucket_cost(duration: float, buckets: Sequence[float]) -> float:
+    """Soft cost for a clip that misses every practical source-clip length.
+
+    Clips well under the shortest bucket are slices of a longer take and cost nothing; the rest
+    cost up to ``_BUCKET_WEIGHT`` as they move half an octave away from the nearest bucket.
+    """
+    if not buckets or duration < 0.75 * buckets[0]:
+        return 0.0
+    miss = min(abs(math.log2(duration / b)) for b in buckets)
+    return _BUCKET_WEIGHT * min(1.0, miss / 0.5)
+
+
 def _solve_section(
     ctx: _Context, section: ScoredSection, times: list[float], salience: list[float]
 ) -> list[float]:
@@ -568,6 +621,7 @@ def _solve_section(
     fills = _fill_bars(ctx.analysis, ctx.feats)
     profile = section.profile
     monotony_weight = video.anti_monotony_weight * profile.anti_monotony
+    buckets = list(video.clip_bucket_seconds)
     # dp[j]: {(clip length in beats, run of equal lengths): (cost, prev node, prev state)}
     dp: list[dict[tuple[int, int], tuple[float, int, tuple[int, int] | None]]] = [
         {} for _ in range(n)
@@ -597,7 +651,10 @@ def _solve_section(
                 if pts[i] - 0.12 <= w.start and w.end <= pts[j] + 0.12
             )
             clip_cost = (
-                _FIT_WEIGHT * fit - _SALIENCE_WEIGHT * sal[j] - profile.phrase_weight * continuity
+                _FIT_WEIGHT * fit
+                - _SALIENCE_WEIGHT * sal[j]
+                - profile.phrase_weight * continuity
+                + _bucket_cost(dur, buckets)
             )
             length = max(1, round(dur / ctx.beat_s))
             for (prev_len, prev_run), (cost, _, _) in dp[i].items():
@@ -622,7 +679,122 @@ def _solve_section(
     return [round(t, 3) for t in chosen]
 
 
-def _apply_anticipation(ctx: _Context, cuts: list[float]) -> list[float]:
+def _vocal_lines(analysis: Analysis) -> list[tuple[float, float]]:
+    """Sung phrases with real breaths between them: aligned lyric lines, else vocal windows.
+
+    Estimated line timings tile the vocal windows end to end and carry no breath information.
+    """
+    lines = sorted(
+        (ln.start, ln.end)
+        for ln in analysis.lyric_lines
+        if ln.start is not None
+        and ln.end is not None
+        and ln.end > ln.start
+        and ln.timing_source == "aligned"
+    )
+    if len(lines) >= 2:
+        return lines
+    return [(w.start, w.end) for w in analysis.vocal_windows]
+
+
+def _lj_target(
+    side: str,
+    line_end: float,
+    next_start: float,
+    offset: float,
+    words: Sequence[TimeSpan],
+) -> float | None:
+    """Where an L-cut (picture changes under the outgoing line's tail) or a J-cut (the incoming
+    line starts over the old picture) puts the cut, or None if it would clip a word's attack."""
+    lo, hi = _LJ_RANGE
+    if side == "L":
+        target = line_end - offset
+        if not words:
+            return target  # a line usually ends on a held note; cut inside its sustain
+        held = [w for w in words if w.start < target < w.end]
+        if not held:
+            return target
+        w = held[0]
+        # Inside the outgoing line's last, sustained word is the classic L-cut; any other word
+        # is only usable away from its attack.
+        return target if target - w.start >= _LJ_ATTACK else None
+    if not words:
+        return None  # without word timing a J-cut would land on an unknown syllable
+    # J-cut: the next earliest word boundary 0.2-0.5 s into the incoming line.
+    edges = sorted({round(w.start, 3) for w in words} | {round(w.end, 3) for w in words})
+    for edge in edges:
+        if next_start + lo <= edge <= next_start + hi and not any(
+            w.start < edge < w.end for w in words
+        ):
+            return edge
+    return None
+
+
+def _apply_lj_cuts(
+    ctx: _Context,
+    sections: Sequence[ScoredSection],
+    cuts: list[float],
+    anchors: Sequence[float],
+) -> tuple[list[float], set[float]]:
+    """Offset cuts that sit in a vocal breath of a calm section into an L- or J-cut.
+
+    Applies where the section's profile sets ``lj_offset_seconds`` (ballads, and blended into
+    the quiet sections of pop, rock and EDM). L and J alternate so the device does not become a
+    pattern; anchors (section tags, handoffs, tail) never move, and both neighbouring clips stay
+    within their length bounds.
+    """
+    video = ctx.video
+    if not video.lj_cuts or len(cuts) < 3:
+        return cuts, set()
+    lines = _vocal_lines(ctx.analysis)
+    if len(lines) < 2:
+        return cuts, set()
+    words = ctx.feats.word_spans
+    fps = max(1, video.fps)
+    max_clip = max(0.1, video.max_clip_seconds)
+    fixed = {round(a, 3) for a in anchors}
+    out = list(cuts)
+    moved: set[float] = set()
+    use_l = True
+    for k in range(1, len(out) - 1):
+        t = out[k]
+        if round(t, 3) in fixed:
+            continue
+        section = next((s for s in sections if s.start <= t < s.end), None)
+        if section is None or section.kind not in ("low", "stretch"):
+            continue
+        offset = section.profile.lj_offset_seconds
+        if offset < 0.15:
+            continue
+        offset = min(_LJ_RANGE[1], max(_LJ_RANGE[0], offset))
+        gap = next(
+            (
+                (a_end, b_start)
+                for (_, a_end), (b_start, _) in zip(lines[:-1], lines[1:])
+                if a_end - 0.05 <= t <= b_start + 0.05 and b_start - a_end >= _MIN_VOCAL_GAP
+            ),
+            None,
+        )
+        if gap is None:
+            continue
+        floor = _floor(ctx, out[k - 1], out[k + 1], section.profile, section.kind)
+        for side in ("L", "J") if use_l else ("J", "L"):
+            target = _lj_target(side, gap[0], gap[1], offset, words)
+            if target is None:
+                continue
+            target = round(round(target * fps) / fps, 3)
+            left, right = target - out[k - 1], out[k + 1] - target
+            if min(left, right) >= floor - 1e-6 and max(left, right) <= max_clip + 1e-6:
+                out[k] = target
+                moved.add(target)
+                use_l = not use_l
+                break
+    return out, moved
+
+
+def _apply_anticipation(
+    ctx: _Context, cuts: list[float], keep: set[float] | None = None
+) -> list[float]:
     """Move each interior cut a few frames ahead of its beat (pre-beat anticipation).
 
     A cut is left on its beat when moving it would land inside a sung word (or a lyric line when
@@ -654,7 +826,9 @@ def _apply_anticipation(ctx: _Context, cuts: list[float]) -> list[float]:
     out = [cuts[0]]
     for k in range(1, len(cuts) - 1):
         moved = round(cuts[k] - delta, 3)
-        if (
+        if keep and cuts[k] in keep:
+            out.append(cuts[k])  # an L/J cut is placed off the beat on purpose
+        elif (
             moved > out[-1]
             and not _lands_in_vocal(moved, cuts[k])
             and _fits(out[-1], moved)
@@ -752,7 +926,10 @@ def scored_cut_points(
         len(cuts) - 1,
         ", ".join(f"{s.kind}@{s.start:.1f}s" for s in sections),
     )
-    return _apply_anticipation(ctx, cuts)
+    cuts, lj = _apply_lj_cuts(ctx, sections, cuts, anchors)
+    if lj:
+        log.info("Scored cutter: %d L/J cut(s) offset off vocal breaths", len(lj))
+    return _apply_anticipation(ctx, cuts, lj)
 
 
 def scored_transitions(
@@ -765,8 +942,9 @@ def scored_transitions(
 ) -> list[str]:
     """The transition into each shot ``[cuts[k], cuts[k+1]]`` ('cut', 'blend' or 'flash').
 
-    Hard cuts where the drums drive the moment; a dissolve into calm, low-percussion passages
-    and into the outro tail for genres that use them (ballads, EDM breakdowns); a white flash
+    Hard cuts where the drums drive the moment; a dissolve into calm, low-percussion passages,
+    onto a chord change the drums do not mark, and into the outro tail for genres that use them
+    (ballads, EDM breakdowns); a white flash
     onto a sudden energy spike in genres that mark drops that way. The first shot is always 'cut'.
     """
     n_shots = max(0, len(cuts) - 1)
@@ -777,6 +955,9 @@ def scored_transitions(
     sections = _classify_sections(ctx, anchors, tail)
     beats, bars = analysis.beats, analysis.bars
     strength = ctx.feats.beat_strength if len(ctx.feats.beat_strength) == len(beats) else []
+    harmonic = (
+        ctx.feats.beat_harmonic_change if len(ctx.feats.beat_harmonic_change) == len(beats) else []
+    )
     tol = (video.cut_anticipation_frames + 1) / max(1, video.fps)
 
     def _section_at(t: float) -> ScoredSection | None:
@@ -812,6 +993,15 @@ def scored_transitions(
             and drums < 0.35
         ):
             out.append("blend")
+        elif (
+            section.kind != "rising"
+            and profile.calm_transition == "blend"
+            and drums < 0.25
+            and harmonic
+            and b_idx is not None
+            and harmonic[b_idx] >= 0.5
+        ):
+            out.append("blend")  # the harmony, not the drums, moves here: dissolve on the chord
         else:
             out.append("cut")
     return out

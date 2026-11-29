@@ -251,28 +251,21 @@ def test_hiphop_drum_mute_anchors_on_its_own() -> None:
 # ----------------------------------------------------------------------- grid anchoring
 
 
-def _env_with_accents(beats: list[float], accents: dict[int, float], hop: float = 0.0232):
-    times = np.arange(0, beats[-1] + 1.0, hop)
-    env = np.zeros_like(times)
-    for i, b in enumerate(beats):
-        env[int(np.argmin(np.abs(times - b)))] = accents.get(i % 4, 0.2)
-    return env, times
-
-
-def test_downbeat_phase_locks_onto_the_kick() -> None:
-    beats = [round(0.4 + k * BEAT, 3) for k in range(64)]
-    env, times = _env_with_accents(beats, {2: 1.0})  # kick on the third detected beat
-    phase, confidence = cf.estimate_downbeat_phase(beats, env, times, 4)
-    assert phase == 2 and confidence > 0.5
-
-
 def test_half_time_detection_needs_a_beat_three_snare() -> None:
-    beats = [round(k * 0.405, 3) for k in range(64)]  # ~148 BPM
-    trap, times = _env_with_accents(beats, {2: 1.0})
-    backbeat, _ = _env_with_accents(beats, {1: 1.0, 3: 1.0})
-    assert cf.is_half_time(beats, trap, times, 0, 4, 148.0)
-    assert not cf.is_half_time(beats, backbeat, times, 0, 4, 148.0)
-    assert not cf.is_half_time(beats, trap, times, 0, 4, 90.0)
+    positions = [k % 4 for k in range(64)]
+    trap = [1.0 if k % 4 == 2 else 0.2 for k in range(64)]
+    backbeat = [1.0 if k % 4 in (1, 3) else 0.2 for k in range(64)]
+    assert cf.is_half_time(trap, positions, 4, 148.0)
+    assert not cf.is_half_time(backbeat, positions, 4, 148.0)
+    assert not cf.is_half_time(trap, positions, 4, 90.0)
+
+
+def test_double_time_needs_a_fast_grid_or_a_named_style() -> None:
+    assert genre_mod.is_double_time(174.0)
+    assert not genre_mod.is_double_time(128.0)
+    assert genre_mod.is_double_time(140.0, "liquid drum and bass, rolling breaks")
+    assert not genre_mod.is_double_time(87.0, "drum & bass at half speed")
+    assert not genre_mod.is_double_time(140.0, "big room house")
 
 
 def test_drum_mutes_and_bass_entries() -> None:
@@ -420,3 +413,127 @@ def test_tight_tempo_prior_falls_back_when_librosa_has_no_prior(monkeypatch) -> 
     tempo, beats = analysis.detect_beats(clicks, sr, hint_bpm=120.0, tight_prior=True)
     assert len(calls) == 2 and "prior" not in calls[1] and calls[1]["start_bpm"] == 120.0
     assert beats and 110.0 <= tempo <= 130.0
+
+
+# ------------------------------------------------------- harmony, builds, buckets, L/J cuts
+
+
+def _ballad_verse(n_lines: int = 7, line: float = 7.6, gap: float = 1.0):
+    """Ballad verse lines with breaths between them and 0.4 s words every 0.5 s."""
+    lines, words, t = [], [], 0.3
+    for _ in range(n_lines):
+        lines.append(
+            LyricLine(text="la", section="Verse 1", start=t, end=t + line, timing_source="aligned")
+        )
+        words.extend(
+            TimeSpan(start=round(t + 0.5 * j, 3), end=round(t + 0.5 * j + 0.4, 3))
+            for j in range(int(line / 0.5))
+        )
+        # The last word of each line is held to the line end.
+        words[-1] = TimeSpan(start=words[-1].start, end=round(t + line, 3))
+        t += line + gap
+    return lines, words
+
+
+def test_ballad_breath_cuts_become_l_and_j_cuts() -> None:
+    lines, words = _ballad_verse()
+    windows = [TimeSpan(start=ln.start, end=ln.end) for ln in lines]
+    calm = {"beat_strength": [0.05] * 128, "bar_onset_density": [0.05] * 32, "word_spans": words}
+    analysis = _analysis(genre="ballad", lines=lines, features=calm).model_copy(
+        update={"vocal_windows": windows}
+    )
+    plain = sg.cut_points(analysis, _video(lj_cuts=False))
+    offset = sg.cut_points(analysis, _video(lj_cuts=True))
+    assert plain != offset
+    ends = [ln.end for ln in lines]
+    starts = [ln.start for ln in lines]
+    moved = [c for c in offset if c not in plain]
+    l_cuts = [c for c in moved if any(0.15 <= e - c <= 0.55 for e in ends)]
+    j_cuts = [c for c in moved if any(0.15 <= c - s <= 0.55 for s in starts)]
+    assert l_cuts and j_cuts  # the two devices alternate
+    for c in moved:  # an L-cut sits in a held last word, a J-cut on a word edge
+        inside = [w for w in words if w.start < c < w.end]
+        assert not inside or c - inside[0].start >= 0.15
+    assert all(c * 24 == pytest.approx(round(c * 24), abs=0.05) for c in moved)
+
+
+def test_l_and_j_cuts_stay_out_of_driving_sections() -> None:
+    lines, words = _ballad_verse()
+    windows = [TimeSpan(start=ln.start, end=ln.end) for ln in lines]
+    driving = {"beat_strength": [0.9] * 128, "bar_onset_density": [0.9] * 32, "word_spans": words}
+    analysis = _analysis(genre="dance_pop", lines=lines, features=driving).model_copy(
+        update={"vocal_windows": windows}
+    )
+    assert sg.cut_points(analysis, _video(lj_cuts=True)) == sg.cut_points(
+        analysis, _video(lj_cuts=False)
+    )
+
+
+def test_a_rising_slope_needs_accelerating_onsets_to_count_as_a_build() -> None:
+    energy = [round(v, 3) for v in np.linspace(0.1, 0.65, 16)]
+    unmeasured = _analysis(duration=32.0, energy=energy)
+    steady = _analysis(duration=32.0, energy=energy, features={"build_spans": []})
+    roll = _analysis(
+        duration=32.0, energy=energy, features={"build_spans": [TimeSpan(start=8.0, end=32.0)]}
+    )
+    kinds = {
+        name: {s.kind for s in sc.scored_sections(a, _video())}
+        for name, a in (("unmeasured", unmeasured), ("steady", steady), ("roll", roll))
+    }
+    assert kinds["unmeasured"] == {"rising"}  # older analyses: the slope alone still decides
+    assert kinds["steady"] == {"low"}
+    assert kinds["roll"] == {"rising"}
+
+
+def test_chord_changes_and_cadences_raise_salience_most_in_ballads() -> None:
+    features = {"chord_changes": [8.0, 16.0], "cadences": [16.0]}
+    ballad = _analysis(genre="ballad", features=features)
+    rock = _analysis(genre="rock", features=features)
+    times = [7.5, 8.0, 16.0]
+    for analysis, genre in ((ballad, "ballad"), (rock, "rock")):
+        ctx = sc._context(analysis, _video(), "auto")
+        assert ctx is not None
+        plain, chord, cadence = sc._candidate_salience(ctx, times, genre_mod.profile_for(genre), {})
+        assert plain < chord < cadence
+    ballad_ctx = sc._context(ballad, _video(), "auto")
+    rock_ctx = sc._context(rock, _video(), "auto")
+    assert ballad_ctx is not None and rock_ctx is not None
+    b = sc._candidate_salience(ballad_ctx, [7.5, 8.0], genre_mod.profile_for("ballad"), {})
+    r = sc._candidate_salience(rock_ctx, [7.5, 8.0], genre_mod.profile_for("rock"), {})
+    assert b[1] - b[0] > r[1] - r[0]
+
+
+def test_ballad_dissolves_on_a_chord_change_the_drums_do_not_mark() -> None:
+    n_beats = 128
+    harmonic = [0.9 if k % 8 == 0 else 0.0 for k in range(n_beats)]
+    lines = [LyricLine(text="c", section="Chorus", start=0.1, end=0.5, timing_source="aligned")]
+    features = {
+        "beat_strength": [0.1] * n_beats,
+        "beat_harmonic_change": harmonic,
+        "chord_changes": [k * BEAT for k in range(0, n_beats, 8)],
+    }
+    analysis = _analysis(genre="ballad", energy=[0.9] * 32, lines=lines, features=features)
+    cuts = sg.cut_points(analysis, _video())
+    kinds = sc.scored_transitions(analysis, _video(), cuts)
+    assert {s.kind for s in sc.scored_sections(analysis, _video())} == {"high"}
+    for t, kind in zip(cuts[1:-1], kinds[1:]):
+        on_chord = harmonic[round(t / BEAT)] >= 0.5
+        assert kind == ("blend" if on_chord else "cut")
+    assert "blend" in kinds
+
+
+def test_clip_buckets_pull_lengths_toward_source_clip_sizes() -> None:
+    assert sc._bucket_cost(1.4, [3.0, 6.0]) == 0.0  # a slice of a longer take
+    assert sc._bucket_cost(2.9, [3.0, 6.0]) < sc._bucket_cost(4.2, [3.0, 6.0])
+    assert sc._bucket_cost(5.8, [3.0, 6.0]) < 0.1
+    assert sc._bucket_cost(3.0, []) == 0.0
+    analysis = _analysis(duration=96.0)
+    free = np.diff(sg.cut_points(analysis, _video()))
+    leaning = np.diff(sg.cut_points(analysis, _video(clip_bucket_seconds=[3.0])))
+    assert np.mean(np.abs(leaning - 3.0)) < np.mean(np.abs(free - 3.0))
+
+
+def test_clip_bucket_setting_is_validated() -> None:
+    assert VideoConfig(clip_bucket_seconds=[6, 3, 3]).clip_bucket_seconds == [3.0, 6.0]
+    with pytest.raises(ValidationError):
+        VideoConfig(clip_bucket_seconds=[0.0])

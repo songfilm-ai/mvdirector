@@ -223,7 +223,8 @@ def test_audio_syllable_rate_drops_instrumental_and_waltz_tuning(
     assert analyzed.track_profile is not None
     assert analyzed.track_profile.beats_per_bar_hint == 3
     assert analyzed.track_profile.languages == ["fr"]
-    assert analyzed.bars == analyzed.beats[::3]
+    first = analyzed.beats.index(analyzed.bars[0])  # Beat 1 is tracked, not assumed
+    assert first < 3 and analyzed.bars == analyzed.beats[first::3]
     assert captured_whisper["model_size"] == "large-v3-turbo"
     assert captured_whisper["language"] == "fr"
 

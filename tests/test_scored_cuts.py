@@ -149,7 +149,7 @@ def test_cuts_avoid_words_and_prefer_breaths() -> None:
     analysis = _analysis(
         duration=48.0, lines=lines, windows=windows, features={"word_spans": words}
     )
-    cuts = sg.cut_points(analysis, _video(cut_anticipation_frames=2))
+    cuts = sg.cut_points(analysis, _video(cut_anticipation_frames=2, lj_cuts=False))
     assert not [c for c in cuts if any(w.start < c < w.end for w in words)]
     assert any(23.9 <= c <= 24.6 for c in cuts)
 

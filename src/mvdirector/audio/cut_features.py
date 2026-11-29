@@ -88,59 +88,26 @@ def drum_bands(samples: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
     return bands, times
 
 
-def estimate_downbeat_phase(
-    beats: Sequence[float],
-    low_env: np.ndarray,
-    env_times: np.ndarray,
-    beats_per_bar: int,
-    *,
-    bass_env: np.ndarray | None = None,
-    bass_times: np.ndarray | None = None,
-) -> tuple[int, float]:
-    """(index of the first downbeat in ``beats``, confidence 0-1) from kick and bass accents.
-
-    Beat 1 of a bar carries the strongest kick and bass onsets in almost every style, so each
-    candidate phase is scored by the mean low-band onset strength on the beats it calls
-    downbeats. Confidence is the margin of the best phase over the runner-up.
-    """
-    n = len(beats)
-    if beats_per_bar < 2 or n < 2 * beats_per_bar:
-        return 0, 0.0
-    accent = _value_at(beats, low_env, env_times)
-    if bass_env is not None and bass_times is not None and bass_env.size:
-        bass = _value_at(beats, bass_env, bass_times)
-        if bass.max() > 0:
-            accent = accent / max(accent.max(), 1e-9) + bass / bass.max()
-    scores = [float(accent[p::beats_per_bar].mean()) for p in range(beats_per_bar)]
-    order = sorted(range(beats_per_bar), key=lambda p: -scores[p])
-    best, second = scores[order[0]], scores[order[1]]
-    if best <= 1e-9:
-        return 0, 0.0
-    return order[0], round(max(0.0, min(1.0, (best - second) / best)), 3)
-
-
 def is_half_time(
-    beats: Sequence[float],
-    snare_env: np.ndarray,
-    env_times: np.ndarray,
-    phase: int,
+    snare: Sequence[float] | np.ndarray,
+    positions: Sequence[int],
     beats_per_bar: int,
     tempo_bpm: float,
 ) -> bool:
     """True when the backbeat lands on beat 3 rather than 2 and 4 (trap / half-time feel).
 
-    Only checked in 4/4 above 110 BPM: a 148 BPM trap beat with its snare on 3 reads, and should
-    be cut, as a 74 BPM groove.
+    ``snare`` is the snare accent at each beat and ``positions`` each beat's place in the bar
+    (0 = Beat 1). Only checked in 4/4 above 110 BPM: a 148 BPM trap beat with its snare on 3
+    reads, and should be cut, as a 74 BPM groove.
     """
-    if beats_per_bar != 4 or tempo_bpm < 110.0 or len(beats) < 4 * beats_per_bar:
+    n = len(snare)
+    if beats_per_bar != 4 or tempo_bpm < 110.0 or n < 4 * beats_per_bar or len(positions) != n:
         return False
-    snare = _value_at(beats, snare_env, env_times)
     by_pos = [0.0] * beats_per_bar
     counts = [0] * beats_per_bar
-    for i, v in enumerate(snare):
-        pos = (i - phase) % beats_per_bar
-        by_pos[pos] += float(v)
-        counts[pos] += 1
+    for value, pos in zip(snare, positions):
+        by_pos[pos % beats_per_bar] += float(value)
+        counts[pos % beats_per_bar] += 1
     means = [by_pos[k] / max(1, counts[k]) for k in range(beats_per_bar)]
     backbeat = max(means[1], means[3])
     return means[2] > 1.4 * backbeat and means[2] > 0.0
@@ -174,6 +141,55 @@ def detect_drum_mutes(
             out.append(TimeSpan(start=round(beats[k], 3), end=round(stop, 3)))
         k = end
     return out
+
+
+def detect_builds(
+    bars: Sequence[float],
+    beats: Sequence[float],
+    onset_times: np.ndarray,
+    duration: float,
+    *,
+    min_bars: int = 3,
+    min_ratio: float = 1.5,
+) -> list[TimeSpan]:
+    """Runs of bars whose onset rate accelerates: a snare roll going 1/4 -> 1/8 -> 1/16.
+
+    A run needs ``min_bars`` bars of non-decreasing onsets per beat, at least two real steps up
+    (10% or more each) and ``min_ratio`` between its last and first bar, so a verse stepping
+    straight into a busier chorus (one step) is not a build.
+    """
+    if len(bars) < min_bars:
+        return []
+    edges = [*bars, duration]
+    rate: list[float] = []
+    for start, end in zip(edges[:-1], edges[1:]):
+        n_beats = sum(1 for b in beats if start <= b < end) or 1
+        count = int(np.count_nonzero((onset_times >= start) & (onset_times < end)))
+        rate.append(count / n_beats)
+    spans: list[TimeSpan] = []
+    i = 0
+    n = len(rate)
+    while i < n - 1:
+        j = i
+        steps = 0
+        while j + 1 < n and rate[j + 1] >= 0.95 * rate[j]:
+            if rate[j + 1] >= 1.1 * max(rate[j], 1e-9):
+                steps += 1
+            j += 1
+        if (
+            j - i + 1 >= min_bars
+            and steps >= 2
+            and rate[j] >= min_ratio * max(rate[i], 1e-9)
+            and rate[i] > 0
+        ):
+            # Start where the acceleration does: skip flat bars at the head of the run.
+            start = i
+            while start < j and rate[start + 1] < 1.1 * rate[start]:
+                start += 1
+            if j - start + 1 >= 2:
+                spans.append(TimeSpan(start=round(edges[start], 3), end=round(edges[j + 1], 3)))
+        i = max(j, i + 1)
+    return spans
 
 
 def bass_entries(active_spans: Sequence[TimeSpan], *, min_rest: float = 1.5) -> list[float]:
@@ -355,6 +371,7 @@ def compute_cut_features(
     beat_snare: list[float] = []
     beat_crash: list[float] = []
     mutes: list[TimeSpan] = []
+    builds: list[TimeSpan] = []
     if beats:
         drum_env = librosa.onset.onset_strength(y=drums, sr=sr, hop_length=_HOP)
         drum_times = librosa.frames_to_time(np.arange(drum_env.size), sr=sr, hop_length=_HOP)
@@ -372,6 +389,10 @@ def compute_cut_features(
             for v in _scale_unit(_value_at(beats, bands[3], band_times), quantile=0.98)
         ]
         mutes = detect_drum_mutes(beats, beat_strength, duration)
+        drum_onsets = librosa.onset.onset_detect(
+            onset_envelope=drum_env, sr=sr, hop_length=_HOP, units="time"
+        )
+        builds = detect_builds(bars, beats, np.asarray(drum_onsets), duration)
 
     try:
         boundaries = novelty_boundaries(mix, sr, beats, bars, beats_per_bar=beats_per_bar)
@@ -394,4 +415,5 @@ def compute_cut_features(
         ],
         beat_crash=beat_crash,
         drum_mutes=mutes,
+        build_spans=builds,
     )
