@@ -356,7 +356,17 @@ def test_a_tempo_range_is_not_held_as_an_exact_tempo(text: str) -> None:
     assert genre_mod.parse_bpm(text) is None
 
 
-@pytest.mark.parametrize("text", ["148 BPM", "dark trap, 148 bpm", "1999 vibes, 120 BPM"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "148 BPM",
+        "dark trap, 148 bpm",
+        "1999 vibes, 120 BPM",
+        "released 2019 - 120 BPM",
+        "v1.2 - 128 bpm",
+        "Track-2 120 BPM",
+    ],
+)
 def test_a_single_stated_tempo_is_still_read(text: str) -> None:
     assert genre_mod.parse_bpm(text) is not None
 

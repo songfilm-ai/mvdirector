@@ -214,8 +214,9 @@ _KEY_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _HALF_TIME_RE = re.compile(r"\bhalf[- ]time\b", re.IGNORECASE)
-# "80-90 BPM" / "80 to 90 bpm": a range, not a tempo to hold the beat tracker to.
-_BPM_RANGE_PREFIX_RE = re.compile(r"\d(?:\.\d+)?\s*(?:-|–|—|to)\s*$", re.IGNORECASE)
+# "80-90 BPM" / "80 to 90 bpm": a range, not a tempo to hold the beat tracker to. The lower
+# bound must itself look like a tempo, so "2019 - 120 BPM" or "v1.2 - 128 bpm" still count.
+_BPM_RANGE_PREFIX_RE = re.compile(r"(?<![\d.])\d{2,3}(?:\.\d+)?\s*(?:-|–|—|to)\s*$", re.IGNORECASE)
 # A key setting as people write it: "A minor", "F#m", "Bbm", "Eb", "G", "C# min", "F sharp".
 _KEY_SETTING_RE = re.compile(
     r"([A-G])\s*(#|b|♯|♭|-?sharp|-?flat)?\s*(major|minor|maj|min|m)?",
