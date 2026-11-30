@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Decoy lip-sync scoring:** `qc.video.lipsync_decoy_shifts` (default empty, so off) scores each singing clip against its vocal circularly shifted by each amount, and passes lip-sync only when the real vocal beats the best shifted copy by more than `qc.video.lipsync_decoy_margin` (default `0.0`). `decoy_best` and `decoy_margin` are recorded on the `lipsync` check's metrics. Works with both backends; shifts must exceed `qc.video.lipsync_max_lag_seconds`, and shifts that wrap back into the lag window on a short clip are skipped.
+- **`mvd bench lipsync`:** label-free benchmark of whether a lip-sync backend tells each rendered take's own vocal from the other singing shots' vocals (mean rank percentile, AUC, pass rates at `lipsync_min`, and optional decoy-rule pass rates), via `mvdirector.bench.lipsync.run_lipsync_benchmark`.
 - **Keep vision-passing singing takes (`retry.keep_vision_passing_lipsync`, default `true`):** when a singing shot runs out of retries and its best take failed only the lip-sync check while passing Vision QC, that take is kept and queued for review (reasons `exhausted` and `lipsync`) instead of `retry.lipsync_fallback` turning the shot into a non-singing one. Lip-sync scoring misreads soft, whispered and reverb-heavy vocals. The fallback still applies when no take passed Vision QC or Vision QC did not run. Set it to `false` for the previous behaviour.
 
 ### Fixed

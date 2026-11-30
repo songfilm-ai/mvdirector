@@ -11,6 +11,7 @@ Connection and workflow-default strings may reference allowed environment variab
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -1048,6 +1049,22 @@ class VideoQCConfig(_Section):
     # clips a person judged in sync from ones out of sync, so a low score sends the shot to
     # review (with the score shown) instead of failing it. Set true to reject and retry.
     lipsync_blocking: bool = False
+    lipsync_decoy_shifts: list[float] = Field(
+        default_factory=list,
+        description=(
+            "Seconds to circularly shift the vocal for decoy scoring (e.g. [0.6, 0.9, 1.2, 1.5]). "
+            "When set, a clip passes lip-sync only if its real vocal also beats every shifted "
+            "copy by more than lipsync_decoy_margin, and the margin is recorded either way. "
+            "Each shift must exceed lipsync_max_lag_seconds. Empty disables decoys."
+        ),
+    )
+    lipsync_decoy_margin: float = Field(
+        default=0.0,
+        ge=-1.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="How far the real vocal's correlation must exceed the best decoy's.",
+    )
     lipsync_framings: list[Framing] = Field(
         default_factory=lambda: [Framing.CLOSE_UP, Framing.MEDIUM_CLOSE, Framing.MEDIUM],
         description="Mouths are too small to measure in wider shots.",
@@ -1082,6 +1099,24 @@ class VideoQCConfig(_Section):
         if self.vision_identity_good < self.vision_identity_hard_min:
             raise ValueError(
                 "qc.video.vision_identity_good must be >= qc.video.vision_identity_hard_min"
+            )
+        return self
+
+    @field_validator("lipsync_decoy_shifts", mode="before")
+    @classmethod
+    def _reject_bool_decoy_shifts(cls, value: Any) -> Any:
+        if isinstance(value, list) and any(isinstance(v, bool) for v in value):
+            raise ValueError("qc.video.lipsync_decoy_shifts must be numbers, not booleans.")
+        return value
+
+    @model_validator(mode="after")
+    def _check_decoy_shifts(self) -> VideoQCConfig:
+        too_short = [s for s in self.lipsync_decoy_shifts if s <= self.lipsync_max_lag_seconds]
+        if too_short or any(not math.isfinite(s) for s in self.lipsync_decoy_shifts):
+            raise ValueError(
+                "qc.video.lipsync_decoy_shifts must be finite and each greater than "
+                f"qc.video.lipsync_max_lag_seconds ({self.lipsync_max_lag_seconds}); "
+                f"got {self.lipsync_decoy_shifts}"
             )
         return self
 
