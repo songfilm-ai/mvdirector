@@ -27,6 +27,8 @@ from mvdirector.project import Project
         "A" + " " * 20_000 + "&",  # trailing singer delimiter
         "Verse" + " -" * 10_000,  # endless dash separators
         "Chorus:" + " and " * 4_000 + "Bob",  # long cue full of empty singer slots
+        "Verse" + "1" * 20_000 + "x",  # trailing-numeral strip once retried from every digit
+        "Verse" + "一" * 20_000 + "x",
     ],
 )
 def test_section_labels_with_long_blank_runs_parse_in_linear_time(label: str) -> None:
@@ -50,6 +52,12 @@ def test_section_labels_with_long_blank_runs_parse_in_linear_time(label: str) ->
         ("Verse   (Alice)  ×2", {"alice"}),
         ("Chorus: Male + Female", {"male", "female"}),
         ("Hook: Singer 1 、Singer 2", {"singer 1", "singer 2"}),
+        # Ordinals around structural words are stripped, so only the designator remains.
+        ("Verse: Verse2 Male", {"male"}),
+        ("Chorus: 第1番 Female", {"female"}),
+        ("Hook: Aメロ Male", {"male"}),
+        ("Verse: 1Chorus Male", {"male"}),
+        ("Verse: Chorus١ Male", {"chorus١ male"}),  # only ASCII/CJK numerals trail a section word
     ],
 )
 def test_section_label_parsing_is_unchanged(label: str, expected: set[str]) -> None:
@@ -149,3 +157,18 @@ def test_a_missing_input_still_reports_not_found(project: Project) -> None:
     project.path(project.config.inputs.lyrics or "").unlink()
     with pytest.raises(ConfigError, match="not found"):
         project.input_path(project.config.inputs.lyrics, "lyrics")
+
+
+def test_a_symlink_loop_input_is_a_config_error_not_a_crash(project: Project) -> None:
+    loop = project.root / "inputs" / "loop.txt"
+    loop.symlink_to(loop.name)
+    with pytest.raises(ConfigError, match="cannot be used"):
+        project.input_path("inputs/loop.txt", "lyrics")
+    with pytest.raises(ConfigError, match="cannot be used"):
+        project.rel(loop)
+
+
+def test_a_nul_byte_in_an_input_path_is_a_config_error_not_a_crash(project: Project) -> None:
+    # project.yaml can spell one as a quoted "\0".
+    with pytest.raises(ConfigError, match="cannot be used"):
+        project.input_path("inputs/a\x00b.txt", "lyrics")

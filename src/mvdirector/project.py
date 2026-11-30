@@ -29,6 +29,18 @@ from mvdirector.store import (
 _ASSET_EXTENSION = {AssetKind.STILL: ".png", AssetKind.VIDEO: ".mp4"}
 
 
+def _resolve(path: Path, shown: str | Path) -> Path:
+    """``path.resolve()`` that reports an unusable path as a ``ConfigError``, not a traceback.
+
+    A symlink loop raises ``RuntimeError`` (``OSError`` from Python 3.13) and a NUL byte, which a
+    quoted ``"\\0"`` in project.yaml produces, raises ``ValueError``.
+    """
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError(f"Path '{shown}' cannot be used: {exc}") from exc
+
+
 def _path_exists(path: Path) -> bool:
     """``Path.exists()`` that answers False for a path the OS rejects (e.g. ENAMETOOLONG)."""
     try:
@@ -94,7 +106,7 @@ class Project:
             raise ConfigError(
                 f"Path '{relative}' must be relative to the project folder ({self.root})."
             )
-        resolved = (self.root / raw).resolve()
+        resolved = _resolve(self.root / raw, relative)
         if not resolved.is_relative_to(self.root):
             raise ConfigError(f"Path '{relative}' escapes the project folder ({self.root}).")
         return resolved
@@ -107,7 +119,7 @@ class Project:
 
     def rel(self, absolute: Path) -> str:
         """Project-relative POSIX string, the form stored in the manifest."""
-        resolved = Path(absolute).resolve()
+        resolved = _resolve(Path(absolute), absolute)
         if not resolved.is_relative_to(self.root):
             raise ConfigError(f"Path '{absolute}' is outside the project folder ({self.root}).")
         return resolved.relative_to(self.root).as_posix()
