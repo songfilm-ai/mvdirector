@@ -209,13 +209,15 @@ _STYLE_KEYWORDS: dict[str, re.Pattern[str]] = {
 
 _BPM_RE = re.compile(r"\b(\d{2,3}(?:\.\d+)?)\s*(?:bpm|beats per minute)\b", re.IGNORECASE)
 # Outside "key of ..." a lowercase "a" is the article ("a minor key"), never the tonic A.
+# Whitespace is consumed once on each side of the optional accidental, never by two adjacent
+# runs, so long blank stretches in style.md cannot make the match backtrack polynomially.
 _KEY_TEXT_RE = re.compile(
     r"\b((?i:key)(?:\s+(?i:of))?[:\s]+)?([A-Ga-g])\s*"
-    r"(#|b|♯|♭|(?i:-sharp|-flat|\s+sharp|\s+flat))?\s*"
+    r"(?:(#|b|♯|♭|(?i:-sharp|-flat|sharp|flat))\s*)?"
     r"((?i:major|minor|maj|min))\b"
 )
 # "A minor key" / "A major-key anthem" opening a sentence: the article again, not a key.
-_ARTICLE_KEY_RE = re.compile(r"\s*-?\s*key\b", re.IGNORECASE)
+_ARTICLE_KEY_RE = re.compile(r"\s*(?:-\s*)?key\b", re.IGNORECASE)
 _HALF_TIME_RE = re.compile(r"\bhalf[- ]time\b", re.IGNORECASE)
 # "80-90 BPM" / "80 to 90 bpm": a range, not a tempo to hold the beat tracker to. The lower
 # bound must itself look like a tempo, so "2019 - 120 BPM" or "v1.2 - 128 bpm" still count.

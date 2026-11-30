@@ -1021,6 +1021,9 @@ def extract_section_tags(text: str) -> list[str]:
     return tags
 
 
+_MAX_MARKER_BYTES = 64 * 1024
+
+
 def inferred_lyrics_marker(lyrics_path: Path) -> Path:
     """Sidecar recording that ``mvd prepare`` derived this lyrics file (and its section tags)."""
     return lyrics_path.with_name(f".{lyrics_path.name}.inferred.json")
@@ -1051,9 +1054,11 @@ def lyrics_tags_inferred(lyrics_path: Path | None, lyrics_text: str | None = Non
         return False
     marker = inferred_lyrics_marker(lyrics_path)
     try:
+        if marker.stat().st_size > _MAX_MARKER_BYTES:
+            return False  # not a marker prepare wrote (those are ~200 bytes)
         recorded = json.loads(marker.read_text("utf-8")).get("sha256")
         text = lyrics_text if lyrics_text is not None else lyrics_path.read_text("utf-8-sig")
-    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError, RecursionError):
         return False
     return isinstance(recorded, str) and recorded == _lyrics_digest(text)
 

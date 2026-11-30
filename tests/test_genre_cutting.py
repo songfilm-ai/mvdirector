@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 from pydantic import ValidationError
@@ -166,6 +168,22 @@ def test_parse_bpm_key_and_half_time() -> None:
 )
 def test_parse_key_ignores_the_article_a(text: str, expected: tuple[str, str] | None) -> None:
     assert genre_mod.parse_key(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A" + " " * 20_000 + "x",
+        "A" + " " * 5_000 + "sharp" + " " * 5_000 + "x",
+        "A minor" + " " * 20_000 + "x",
+        "key of " + " " * 20_000 + "x",
+    ],
+)
+def test_parse_key_stays_linear_on_long_blank_runs(text: str) -> None:
+    """Long whitespace in style.md must not make the key regex backtrack for seconds."""
+    start = time.perf_counter()
+    genre_mod.parse_key(text)
+    assert time.perf_counter() - start < 0.25
 
 
 def test_music_config_section() -> None:
