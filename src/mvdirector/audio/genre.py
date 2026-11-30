@@ -47,6 +47,8 @@ class GenreProfile:
     calm_transition: str  # transition into calm sections: 'cut' or 'blend'
     drop_transition: str  # transition onto a sudden energy spike: 'cut' or 'flash'
     anchor_signals: tuple[str, ...] = field(default=())  # signals that anchor on their own
+    harmony_weight: float = 0.5  # chord changes and cadences (key-anchored HCDF)
+    lj_offset_seconds: float = 0.0  # L/J-cut offset off a vocal breath in calm sections (0 = off)
 
 
 PROFILES: dict[str, GenreProfile] = {
@@ -68,6 +70,8 @@ PROFILES: dict[str, GenreProfile] = {
         anti_monotony=1.0,
         calm_transition="cut",
         drop_transition="cut",
+        harmony_weight=0.5,
+        lj_offset_seconds=0.0,
     ),
     "ballad": GenreProfile(
         name="ballad",
@@ -87,6 +91,8 @@ PROFILES: dict[str, GenreProfile] = {
         anti_monotony=0.4,
         calm_transition="blend",
         drop_transition="cut",
+        harmony_weight=1.2,
+        lj_offset_seconds=0.3,
     ),
     "rock": GenreProfile(
         name="rock",
@@ -107,6 +113,8 @@ PROFILES: dict[str, GenreProfile] = {
         calm_transition="cut",
         drop_transition="cut",
         anchor_signals=("crash",),
+        harmony_weight=0.3,
+        lj_offset_seconds=0.0,
     ),
     "dance_pop": GenreProfile(
         name="dance_pop",
@@ -126,6 +134,8 @@ PROFILES: dict[str, GenreProfile] = {
         anti_monotony=2.0,
         calm_transition="cut",
         drop_transition="cut",
+        harmony_weight=0.3,
+        lj_offset_seconds=0.0,
     ),
     "edm": GenreProfile(
         name="edm",
@@ -145,6 +155,8 @@ PROFILES: dict[str, GenreProfile] = {
         anti_monotony=0.5,
         calm_transition="blend",
         drop_transition="flash",
+        harmony_weight=0.4,
+        lj_offset_seconds=0.0,
     ),
     "hiphop": GenreProfile(
         name="hiphop",
@@ -165,6 +177,8 @@ PROFILES: dict[str, GenreProfile] = {
         calm_transition="cut",
         drop_transition="cut",
         anchor_signals=("mute",),
+        harmony_weight=0.2,
+        lj_offset_seconds=0.0,
     ),
 }
 
@@ -219,6 +233,12 @@ _KEY_TEXT_RE = re.compile(
 # "A minor key" / "A major-key anthem" opening a sentence: the article again, not a key.
 _ARTICLE_KEY_RE = re.compile(r"\s*(?:-\s*)?key\b", re.IGNORECASE)
 _HALF_TIME_RE = re.compile(r"\bhalf[- ]time\b", re.IGNORECASE)
+_DOUBLE_TIME_RE = re.compile(
+    r"\bdouble[- ]time\b|\bdrum\s*(?:and|&|n|'n')\s*bass\b|\bdnb\b|\bd&b\b|\bjungle\b"
+    r"|\bfootwork\b|\bjuke\b",
+    re.IGNORECASE,
+)
+_DOUBLE_TIME_BPM = 158.0  # above this a single beat (< 0.38 s) is too short to read as a shot
 # "80-90 BPM" / "80 to 90 bpm": a range, not a tempo to hold the beat tracker to. The lower
 # bound must itself look like a tempo, so "2019 - 120 BPM" or "v1.2 - 128 bpm" still count.
 _BPM_RANGE_PREFIX_RE = re.compile(r"(?<![\d.])\d{2,3}(?:\.\d+)?\s*(?:-|–|—|to)\s*$", re.IGNORECASE)
@@ -285,6 +305,25 @@ def parse_key_setting(text: str) -> tuple[str, str] | None:
 
 def mentions_half_time(text: str) -> bool:
     return bool(_HALF_TIME_RE.search(text or ""))
+
+
+def mentions_double_time(text: str) -> bool:
+    return bool(_DOUBLE_TIME_RE.search(text or ""))
+
+
+def is_double_time(tempo_bpm: float, style_text: str = "") -> bool:
+    """True when the tracked beat runs at a double-time rate the picture should not follow.
+
+    Drum & bass at 174 BPM or trap hi-hats at 166 put a beat every ~0.36 s; cuts still read best
+    on the 0.72 s / 1.44 s pulse, so the visual beat counts two tracked beats. Applies above
+    158 BPM, or above 120 BPM when the style names a double-time genre (a style that says
+    "double-time" over an 83 BPM track is already on the readable pulse).
+    """
+    if not tempo_bpm or tempo_bpm <= 0:
+        return False
+    if tempo_bpm >= _DOUBLE_TIME_BPM:
+        return True
+    return tempo_bpm >= 120.0 and mentions_double_time(style_text)
 
 
 def _style_scores(style_text: str) -> dict[str, float]:

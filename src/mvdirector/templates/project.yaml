@@ -52,6 +52,8 @@ video:
   anti_monotony_weight: 1.0      # scored only: penalty for 3+ equal-length clips in a row
   cut_anticipation_frames: 2     # scored only: cut this many frames ahead of the beat (0-3)
   transition_typing: auto       # scored only: auto (per-cut cut/blend/flash from genre + music) | global
+  clip_bucket_seconds: []        # scored only: source clip lengths to lean toward, e.g. [3, 6]
+  lj_cuts: true                  # scored only: L/J cuts off vocal breaths in calm ballad-like sections
   dynamic_pacing: false          # true = cut faster on high-intensity bars and snap to sections
   snap_sections: auto            # auto (snap when section tags name >1 singer) | always | never
   lipsync_min_vocal_fraction: 0.25

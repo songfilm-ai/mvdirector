@@ -432,6 +432,24 @@ class VideoConfig(_Section):
             "reads as on the groove (vision registers a cut later than the ear hears a hit)."
         ),
     )
+    clip_bucket_seconds: list[float] = Field(
+        default_factory=list,
+        max_length=8,
+        description=(
+            "cut_mode 'scored' only: source clip lengths to lean toward (e.g. [3, 6] for a "
+            "model that renders 3 s and 6 s takes), so generated clips need little trimming. "
+            "A soft bias inside each section's pacing window; empty (default) disables it."
+        ),
+    )
+    lj_cuts: bool = Field(
+        default=True,
+        description=(
+            "cut_mode 'scored' only: in calm, vocal-led sections of genres that use them "
+            "(ballads and the quiet passages of pop, rock and EDM), offset a cut that falls in "
+            "a breath 0.2-0.5 s into the neighbouring line (an L- or J-cut) so the picture "
+            "change does not sit exactly on the pause."
+        ),
+    )
     dynamic_pacing: bool = Field(
         default=False,
         description="Cut faster during high-intensity bars and snap cuts to section boundaries.",
@@ -639,6 +657,14 @@ class VideoConfig(_Section):
         if isinstance(value, bool):
             raise ValueError(f"video.{info.field_name} must be a number, not a boolean.")
         return value
+
+    @field_validator("clip_bucket_seconds")
+    @classmethod
+    def _check_clip_buckets(cls, value: list[float]) -> list[float]:
+        for bucket in value:
+            if not math.isfinite(bucket) or bucket <= 0.0:
+                raise ValueError("video.clip_bucket_seconds entries must be positive seconds.")
+        return sorted(set(value))
 
     @model_validator(mode="after")
     def _check_draft_dimensions(self) -> VideoConfig:

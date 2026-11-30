@@ -565,6 +565,28 @@ class CutFeatures(StrictModel):
     bpm_source: Literal["config", "style", "detected"] = Field(
         default="detected", description="Where the tempo prior came from."
     )
+    beat_harmonic_change: list[float] = Field(
+        default_factory=list,
+        description=(
+            "0-1 harmonic change at each beat (tonal-centroid distance across the beat, on the "
+            "harmony stems when present)."
+        ),
+    )
+    chord_changes: list[float] = Field(
+        default_factory=list,
+        description="Beat times where the decoded chord changes (anchored to the song's key).",
+    )
+    cadences: list[float] = Field(
+        default_factory=list,
+        description="Beat times of dominant- or subdominant-to-tonic resolutions in the key.",
+    )
+    build_spans: list[TimeSpan] | None = Field(
+        default=None,
+        description=(
+            "Build-ups: runs of bars whose drum onset rate keeps accelerating (snare rolls, "
+            "risers). None when not measured, so older analyses keep slope-only build detection."
+        ),
+    )
 
 
 class Analysis(StrictModel):
