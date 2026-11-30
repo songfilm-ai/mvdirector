@@ -393,8 +393,8 @@ def _classify_sections(
         label = section_lines.between(timeline, a, b)
         hint, family = _section_family(label)
         # Bars are sorted, so the bars starting in [a, b) are one contiguous run.
-        lo, hi = bisect.bisect_left(bars, a - 1e-3), bisect.bisect_left(bars, b - 1e-3)
-        idxs = list(range(lo, hi)) or [_bar_index(bars, a)]
+        first_bar = bisect.bisect_left(bars, a - 1e-3)
+        idxs = list(range(first_bar, bisect.bisect_left(bars, b - 1e-3))) or [_bar_index(bars, a)]
         values = [ctx.energy[i] for i in idxs] if ctx.energy else [0.5]
         e = float(np.mean(values))
         sl = _section_slope(values)
