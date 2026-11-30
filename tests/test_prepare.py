@@ -466,3 +466,37 @@ def test_analyze_ignores_the_tempo_in_a_style_brief_prepare_wrote(
     with caplog.at_level("INFO", logger="mvdirector.audio.analysis"):
         api_mod.analyze(proj_dir)
     assert "held to the style tempo" in caplog.text
+
+
+def test_markers_follow_symlinked_inputs_to_the_files_analyze_reads(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A symlinked style.md / lyrics.txt gets its marker beside the real file analyze resolves."""
+    proj_dir = tmp_path / "song"
+    api_mod.init_project(proj_dir)
+    cfg_path = proj_dir / "project.yaml"
+    cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["llm"]["enabled"] = False
+    cfg_path.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+    shared = proj_dir / "inputs" / "shared"
+    shared.mkdir()
+    for name in ("style.md", "lyrics.txt"):
+        link = proj_dir / "inputs" / name
+        (shared / name).write_text(link.read_text(encoding="utf-8"), encoding="utf-8")
+        link.unlink()
+        link.symlink_to(Path("shared") / name)
+    raw_wav = _write_synthetic_song_wav(tmp_path / "source.wav", duration=12.0)
+
+    api_mod.prepare(
+        proj_dir,
+        audio=raw_wav,
+        separator=_FakeSeparator(duration=12.0),
+        transcriber=_FakeTranscriber(),
+    )
+    assert (shared / ".style.md.inferred.json").is_file()
+    assert (shared / ".lyrics.txt.inferred.json").is_file()
+
+    with caplog.at_level("INFO", logger="mvdirector.audio.analysis"):
+        _, analysis = api_mod.analyze(proj_dir)
+    assert "Ignoring the tempo in style.md" in caplog.text
+    assert analysis.lyric_tags_inferred
