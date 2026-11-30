@@ -427,6 +427,14 @@
           "title": "Cadences",
           "type": "array"
         },
+        "beat_pulse": {
+          "description": "0-1 per beat: how closely the mix's onsets keep to the beat grid locally (0 in rubato, ritardando or free-time passages, where cuts follow vocal phrases instead).",
+          "items": {
+            "type": "number"
+          },
+          "title": "Beat Pulse",
+          "type": "array"
+        },
         "build_spans": {
           "anyOf": [
             {

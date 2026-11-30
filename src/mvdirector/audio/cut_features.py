@@ -31,6 +31,14 @@ log = logging.getLogger(__name__)
 
 _HOP = 512
 _MAX_NOVELTY_BEATS = 2000  # self-similarity is O(n^2); 2000 beats is ~16 minutes at 120 BPM
+# Local grid fit (onset hits over chance), as a share of the song's typical fit above chance,
+# that reads as off-grid (0) and as locked (1); songs whose typical fit is under the minimum have
+# no grid to leave.
+_PULSE_LOOSE_SHARE = 0.25
+_PULSE_TIGHT_SHARE = 0.65
+_PULSE_MIN_TYPICAL_LIFT = 1.4
+_PULSE_HALF_WINDOW = 6  # beats each side
+_PULSE_MIN_ONSETS = 4
 
 
 def _scale_unit(values: np.ndarray, *, quantile: float = 0.95) -> np.ndarray:
@@ -322,6 +330,57 @@ def detect_tail_start(
     return round(start, 3)
 
 
+def beat_pulse(
+    beats: Sequence[float],
+    onset_times: np.ndarray,
+    *,
+    half_window: int = _PULSE_HALF_WINDOW,
+) -> list[float]:
+    """0-1 per beat: how well the music's own onsets keep to the grid around that beat.
+
+    For each beat, the onsets within +/-``half_window`` beats are tested against the grid: the
+    share landing within 50 ms of a beat, over the share chance would put there (the lift). Sung
+    syllables and ornaments keep even a locked song's lift well under its ideal, so each passage
+    is read against the song's own typical lift: near it scores 1, near chance (a rubato bridge,
+    a ritardando, a free-time spoken tag) scores 0. Too few onsets to judge (a held chord,
+    silence), or a song with no grid fit anywhere, scores a neutral 0.5.
+    """
+    grid = np.asarray(beats, dtype=np.float64)
+    n = grid.size
+    if n < 4:
+        return [1.0] * n
+    onsets = np.sort(np.asarray(onset_times, dtype=np.float64))
+    lift = np.full(n, np.nan)
+    for i in range(n):
+        lo, hi = max(0, i - half_window), min(n - 1, i + half_window)
+        if hi - lo < 2:
+            continue
+        seg = grid[lo : hi + 1]
+        inside = onsets[(onsets >= seg[0] - 0.05) & (onsets <= seg[-1] + 0.05)]
+        if inside.size < _PULSE_MIN_ONSETS:
+            continue
+        period = float(np.median(np.diff(seg)))
+        idx = np.clip(np.searchsorted(seg, inside), 1, seg.size - 1)
+        nearest = np.minimum(np.abs(inside - seg[idx - 1]), np.abs(inside - seg[idx]))
+        chance = min(1.0, 0.1 / max(period, 1e-6))
+        lift[i] = float(np.mean(nearest < 0.05)) / chance
+    judged = lift[np.isfinite(lift)]
+    typical = float(np.median(judged)) if judged.size else 0.0
+    if typical < _PULSE_MIN_TYPICAL_LIFT:
+        return [0.5] * n
+    # Share of the song's typical lift above chance: <= LOOSE reads as off-grid, >= TIGHT as on it.
+    share = (lift - 1.0) / (typical - 1.0)
+    raw = np.where(
+        np.isfinite(share),
+        (share - _PULSE_LOOSE_SHARE) / (_PULSE_TIGHT_SHARE - _PULSE_LOOSE_SHARE),
+        0.5,
+    )
+    raw = np.clip(raw, 0.0, 1.0)
+    smoothed = np.convolve(raw, np.ones(3) / 3.0, mode="same")
+    smoothed[0], smoothed[-1] = raw[0], raw[-1]
+    return [round(float(v), 3) for v in smoothed]
+
+
 def compute_cut_features(
     mix: np.ndarray,
     sr: int,
@@ -372,6 +431,7 @@ def compute_cut_features(
     beat_crash: list[float] = []
     mutes: list[TimeSpan] = []
     builds: list[TimeSpan] = []
+    pulse: list[float] = []
     if beats:
         drum_env = librosa.onset.onset_strength(y=drums, sr=sr, hop_length=_HOP)
         drum_times = librosa.frames_to_time(np.arange(drum_env.size), sr=sr, hop_length=_HOP)
@@ -393,6 +453,7 @@ def compute_cut_features(
             onset_envelope=drum_env, sr=sr, hop_length=_HOP, units="time"
         )
         builds = detect_builds(bars, beats, np.asarray(drum_onsets), duration)
+        pulse = beat_pulse(beats, np.asarray(onset_times))
 
     try:
         boundaries = novelty_boundaries(mix, sr, beats, bars, beats_per_bar=beats_per_bar)
@@ -416,4 +477,5 @@ def compute_cut_features(
         beat_crash=beat_crash,
         drum_mutes=mutes,
         build_spans=builds,
+        beat_pulse=pulse,
     )

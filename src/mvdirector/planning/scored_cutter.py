@@ -67,6 +67,11 @@ _DEFAULT_AUTO_TRANSITION_SECONDS = 0.33
 _BUCKET_WEIGHT = 0.8  # most a clip can lose for missing every video.clip_bucket_seconds length
 _LJ_RANGE = (0.2, 0.5)  # L/J-cut offset off the breath, seconds
 _LJ_ATTACK = 0.15  # never cut within this long of a sung word's attack
+# Off-grid passages (CutFeatures.beat_pulse): below _LOOSE_PULSE breaths stay unsnapped, phrase
+# entries become candidates and cuts are not anticipated; grid cues lose up to 70% of their score.
+_LOOSE_PULSE = 0.4
+_LOOSE_GRID_DISCOUNT = 0.7
+_PHRASE_ENTRY_LEAD = 0.2  # seconds ahead of a sung phrase that still counts as its entry
 
 _CONTRAST_WORDS = ("bridge", "solo", "breakdown", "interlude", "middle 8", "middle eight")
 _RISING_WORDS = ("pre-chorus", "pre chorus", "prechorus", "pre-hook", "build", "lift", "climb")
@@ -188,6 +193,14 @@ def _drive(ctx: _Context, start: float, end: float) -> float:
 
 
 # ------------------------------------------------------------------------------- anchors
+
+
+def _pulse_at(ctx: _Context, time: float) -> float:
+    """Local grid fit (``CutFeatures.beat_pulse``) at ``time``; 1.0 when it was not measured."""
+    pulse, beats = ctx.feats.beat_pulse, ctx.analysis.beats
+    if len(pulse) != len(beats) or len(beats) < 2:
+        return 1.0
+    return float(np.interp(time, beats, pulse))
 
 
 def _snap(time: float, grid: Sequence[float], tolerance: float) -> float | None:
@@ -580,6 +593,13 @@ def _candidate_salience(
                 score += profile.spike_weight  # sudden energy spike lands here
             if bar_i - 1 in fills:
                 score += profile.fill_weight  # downbeat right after a drum fill
+        # Where the music has left the grid (rubato, a ritardando, a free-time tag), the grid's
+        # beats and downbeats are not what the ear follows: they count for less, and the singer's
+        # phrasing (breaths, phrase entries) counts for more.
+        loose = 1.0 - _pulse_at(ctx, t)
+        score *= 1.0 - _LOOSE_GRID_DISCOUNT * loose
+        if loose > 0.0 and any(0.0 <= w.start - t <= _PHRASE_ENTRY_LEAD for w in windows):
+            score += profile.breath_weight * loose  # just ahead of a sung phrase
         hint = hints.get(round(t, 3))
         if hint is not None:
             score += _LONE_SIGNAL_BONUS
@@ -594,7 +614,7 @@ def _candidate_salience(
                 for a, b in zip(windows[:-1], windows[1:])
             )
             if between:
-                score += profile.breath_weight  # breath between lyric phrases
+                score += profile.breath_weight * (1.0 + loose)  # breath between phrases
         else:
             score -= 0.5
             bar_i = _bar_index(bars, t)
@@ -854,6 +874,8 @@ def _apply_anticipation(
         moved = round(cuts[k] - delta, 3)
         if keep and cuts[k] in keep:
             out.append(cuts[k])  # an L/J cut is placed off the beat on purpose
+        elif _pulse_at(ctx, cuts[k]) < _LOOSE_PULSE:
+            out.append(cuts[k])  # no pulse to anticipate: the cut follows the phrasing
         elif (
             moved > out[-1]
             and not _lands_in_vocal(moved, cuts[k])
@@ -931,7 +953,12 @@ def scored_cut_points(
             mid = 0.5 * (prev_w.end + next_w.start)
             nearest = float(beat_arr[int(np.argmin(np.abs(beat_arr - mid)))])
             in_gap = prev_w.end <= nearest <= next_w.start
-            pool.add(round(nearest if in_gap else mid, 3))
+            on_grid = in_gap and _pulse_at(ctx, mid) >= _LOOSE_PULSE
+            pool.add(round(nearest if on_grid else mid, 3))
+    for w in analysis.vocal_windows:
+        entry = w.start - _PHRASE_ENTRY_LEAD / 2
+        if entry > 0.0 and _pulse_at(ctx, entry) < _LOOSE_PULSE:
+            pool.add(round(entry, 3))  # off the grid, the phrase entry is the cut point
     pool.update(hints)
     times = sorted(t for t in pool if 0.0 < t < duration)
 
