@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Keep vision-passing singing takes (`retry.keep_vision_passing_lipsync`, default `true`):** when a singing shot runs out of retries and its best take failed only the lip-sync check while passing Vision QC, that take is kept and queued for review (reasons `exhausted` and `lipsync`) instead of `retry.lipsync_fallback` turning the shot into a non-singing one. Lip-sync scoring misreads soft, whispered and reverb-heavy vocals. The fallback still applies when no take passed Vision QC or Vision QC did not run. Set it to `false` for the previous behaviour.
+
+### Fixed
+- **Silent listeners no longer get added as singers:** a section label names its singers before the first comma and the rest is direction, so "Bridge: the Winder, turning gently to Ned" now resolves to the Winder only. An explicit single-singer tag ("Verse 1: the Winder") is no longer upgraded to a duet when diarization hears harmony or reverb as two voices; untagged sections keep that upgrade.
 ### Fixed
 - **Long section labels no longer stall analysis:** a `lyrics.txt` section header with a long blank run (for example a pasted label padded with spaces) took cubic time to read its singers: 1,600 spaces took about 11 s. A long run of numerals (such as `Verse111…`) took quadratic time. Both are now linear (64,000 characters in under 20 ms), and every label parses to the same singers as before.
 - **Faster planning on dense lyrics:** each shot's section is now looked up through an index of the timed lyric lines instead of a scan of all of them, halving `segment()` time on a dense 40-minute song with identical shots.
