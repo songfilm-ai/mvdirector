@@ -734,13 +734,21 @@ _SECTION_ORDINAL_RE = re.compile(
     r"^(?:第?[0-9一二三四五六七八九十]+番?|\d+)|[0-9一二三四五六七八九十]+$"
 )
 _JP_MELO_RE = re.compile(r"^[a-z]メロ$")
+# Long blank stretches in a section label must stay linear (they were cubic). The singer split
+# carries no whitespace of its own: every part it yields is stripped by its caller. The patterns
+# that look for their first match open with ``(?<!\s)`` so a search tries a whitespace run once,
+# from its first character, rather than again from every space in it, and adjacent optional runs
+# (``\s*[(]?\s*``) are folded into one. That first match is unchanged: anything that matches from
+# inside a run also matches from the run's start, which is further left.
 _SINGER_SPLIT = re.compile(
-    r"\s*(?:&|\+|/|・|、|\b(?:and|y|e|et|und|и)\b)\s*",
+    r"&|\+|/|・|、|\b(?:and|y|e|et|und|и)\b",
     flags=re.IGNORECASE,
 )
-_REPEAT_MARKER = re.compile(r"\s*[(\[【]?\s*(?:x|×)\s*\d+\s*[)\]】]?\s*$", flags=re.IGNORECASE)
-_BRACKETED_CUE = re.compile(r"^(.*?)\s*[(\[【]([^()\[\]【】]+)[)\]】]\s*$")
-_DASH_SPLIT = re.compile(r"\s+[-—–]\s+")
+_REPEAT_MARKER = re.compile(
+    r"(?<!\s)\s*(?:[(\[【]\s*)?(?:x|×)\s*\d+\s*(?:[)\]】]\s*)?$", flags=re.IGNORECASE
+)
+_BRACKETED_CUE = re.compile(r"^(.*?)(?<!\s)\s*[(\[【]([^()\[\]【】]+)[)\]】]\s*$")
+_DASH_SPLIT = re.compile(r"(?<!\s)\s+[-—–]\s+")
 # Pre-chorus and post-chorus equivalents excluded before checking hook/chorus markers.
 _NON_HOOK_CHORUS_RE = re.compile(
     r"(?:\b(?:pre|post|pré|pós|pos)[\s-]?"

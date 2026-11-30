@@ -29,6 +29,14 @@ from mvdirector.store import (
 _ASSET_EXTENSION = {AssetKind.STILL: ".png", AssetKind.VIDEO: ".mp4"}
 
 
+def _path_exists(path: Path) -> bool:
+    """``Path.exists()`` that answers False for a path the OS rejects (e.g. ENAMETOOLONG)."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def require_safe_id(value: str, label: str) -> str:
     try:
         return validate_safe_id(value, label)
@@ -208,6 +216,9 @@ class Project:
             raise ConfigError(f"inputs.{label} is not set in {CONFIG_FILENAME}")
         path = self.path(relative)
         if not path_is_file(path):
+            if _path_exists(path):
+                # A directory, FIFO or device: refused before any read, since a FIFO would block.
+                raise ConfigError(f"Input for '{label}' is not a regular file: {path}")
             raise ConfigError(f"Input file for '{label}' not found: {path}")
         return path
 
