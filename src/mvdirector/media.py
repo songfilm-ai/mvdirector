@@ -673,6 +673,66 @@ def _write_with_silent_audio(video_path: Path, dst: Path) -> None:
         raise
 
 
+def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Path:
+    """``video_path`` if it is already ``width`` x ``height``, else a cached copy scaled to it.
+
+    Used to keep one oversized clip from costing far more than its neighbours in an upscale
+    pass. The source is never modified. The copy keeps the source's name inside a per-source,
+    per-size folder of ``cache_dir`` and is rebuilt only when the source is newer than it.
+    Audio is copied unchanged.
+    """
+    info = probe(video_path)
+    if info.width == width and info.height == height:
+        return video_path
+    key = hashlib.sha256(f"{video_path.resolve()}|{width}x{height}".encode()).hexdigest()[:12]
+    dst = cache_dir / key / f"{video_path.stem}.mp4"
+    if dst.is_file() and dst.stat().st_mtime_ns >= video_path.stat().st_mtime_ns:
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    # A unique temp file per call: upscale workers are threads of one process, so a pid-based
+    # name would let two concurrent rescales of the same source write the same temp file.
+    fd, tmp_name = tempfile.mkstemp(prefix=".mvd_fit_", suffix=".mp4", dir=dst.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                str(video_path.resolve()),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-vf",
+                f"scale={width}:{height}:flags=lanczos,setsar=1",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "14",
+                "-preset",
+                "fast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(tmp_path.resolve()),
+            ]
+        )
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dst
+
+
 def ensure_audio_track(video_path: Path, dst: Path) -> Path:
     """Return ``video_path`` if it has an audio stream, else write an MP4 copy with silent audio.
 

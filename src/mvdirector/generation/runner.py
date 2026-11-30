@@ -823,6 +823,10 @@ class ShotRunner:
                 if self._abort_event.is_set():
                     break
                 if len(state.attempts) >= state.attempts_allowed:
+                    if kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(
+                        shot, state
+                    ):
+                        break
                     if kind is AssetKind.VIDEO and self._fall_back_from_lipsync(
                         shot, state, client=active_client
                     ):
@@ -1923,6 +1927,43 @@ class ShotRunner:
             shot.id,
         )
         self._emit(RunEvent("shot_converted", shot_id=shot.id, asset=AssetKind.VIDEO.value))
+        return True
+
+    def _keep_vision_passing_singing_take(self, shot: Shot, state: AssetState) -> bool:
+        """Keep an exhausted singing shot's best take that failed only the lip-sync check.
+
+        The mouth-vs-vocal measurement misreads soft, whispered and reverb-heavy vocals
+        (correlation 0.00 on clips a person judges in sync), so when Vision QC passed a take
+        that lip-sync alone rejected, falling back to a non-singing shot would throw away the
+        better clip. The take is selected and the shot goes to review instead.
+        """
+        if not self._project.config.retry.keep_vision_passing_lipsync:
+            return False
+        with self._manifest_lock:
+            if shot.type is not ShotType.LIPSYNC:
+                return False
+            take = state.best_lipsync_only_failure()
+            if take is None:
+                return False
+            state.status = AssetStatus.EXHAUSTED
+            state.selected_attempt = take.number
+            state.clear_pending_overrides()
+            self._project.save_manifest(self._manifest)
+        log.warning(
+            "%s: lip-sync QC rejected every take, but attempt %d passed Vision QC, so it is kept "
+            "as a singing take for review instead of falling back to a non-singing shot",
+            shot.id,
+            take.number,
+        )
+        self._emit(
+            RunEvent(
+                "asset_exhausted",
+                asset=AssetKind.VIDEO.value,
+                shot_id=shot.id,
+                attempt=take.number,
+                generations_used=self._budget.used,
+            )
+        )
         return True
 
     def _fall_back_from_lipsync(

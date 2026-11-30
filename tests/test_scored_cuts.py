@@ -347,3 +347,28 @@ def test_beat_pulse_scores_grid_fit_locally() -> None:
     assert max(pulse[37:59]) < 0.4
     assert min(pulse[68:92]) > 0.9
     assert beat_pulse(beats, np.asarray([]))[10] == 0.5  # nothing to judge: neutral
+
+
+def test_out_of_range_beat_pulse_is_clamped_to_its_documented_effect() -> None:
+    # A hand-edited analysis.json can hold any finite pulse; it must act like the nearest bound.
+    video = _video(cut_anticipation_frames=2, fps=24, lj_cuts=False)
+    assert sg.cut_points(_rubato_analysis(-50.0), video) == sg.cut_points(
+        _rubato_analysis(0.0), video
+    )
+    assert sg.cut_points(_rubato_analysis(50.0), video) == sg.cut_points(
+        _rubato_analysis(1.0), video
+    )
+
+
+def test_beat_pulse_stays_fast_on_a_very_long_song() -> None:
+    import time
+
+    from mvdirector.audio.cut_features import beat_pulse
+
+    beats = np.arange(21_600) * 0.5  # three hours at 120 BPM
+    onsets = np.sort(np.random.default_rng(5).uniform(0.0, beats[-1], beats.size * 4))
+    started = time.perf_counter()
+    pulse = beat_pulse(beats, onsets)
+    # Masking every onset for every beat took ~2.7 s here; bisecting the window takes ~0.35 s.
+    assert time.perf_counter() - started < 1.5
+    assert len(pulse) == beats.size

@@ -10,6 +10,8 @@ lines and the shots always cover the whole song.
 
 from __future__ import annotations
 
+import bisect
+import itertools
 import logging
 import math
 from collections.abc import Sequence
@@ -815,14 +817,51 @@ def dominant_voice(turns: list[VocalTurn], start: float, end: float) -> str | No
     return best_voice if best_seconds >= 0.05 else None
 
 
+class _SectionLines:
+    """Timed, sectioned lyric lines indexed so each shot visits only the lines it can overlap.
+
+    Scanning every line for every shot is O(shots x lines), and building a ``TimeSpan`` per pair
+    made a dense, long song spend seconds there. Lines are ordered by start for a bisect, and a
+    running maximum of their ends rules out the prefix that finishes before a shot begins. Hits
+    are summed in lyric order, so the totals and the tie-break between equally long sections
+    match a full scan exactly.
+    """
+
+    def __init__(self, analysis: Analysis) -> None:
+        timed = sorted(
+            (
+                (line.start, line.end, line.section, index)
+                for index, line in enumerate(analysis.lyric_lines)
+                if line.section and line.start is not None and line.end is not None
+            ),
+            key=lambda row: row[0],
+        )
+        self._lines = timed
+        self._starts = [row[0] for row in timed]
+        self._max_ends = list(itertools.accumulate((row[1] for row in timed), max))
+
+    def between(self, timeline: list[tuple[float, str]], start: float, end: float) -> str | None:
+        """Section of the lyric lines sung in ``[start, end]``, else the timeline's at midpoint."""
+        lo = bisect.bisect_right(self._max_ends, start)
+        hi = bisect.bisect_left(self._starts, end)
+        totals: dict[str, float] = {}
+        for line_start, line_end, section, _ in sorted(self._lines[lo:hi], key=lambda r: r[3]):
+            shared = max(0.0, min(line_end, end) - max(line_start, start))
+            if shared > 0:
+                totals[section] = totals.get(section, 0.0) + shared
+        if totals:
+            return max(totals.items(), key=lambda pair: pair[1])[0]
+        return section_at(timeline, (start + end) / 2)
+
+
 def _section_between(
     analysis: Analysis, timeline: list[tuple[float, str]], start: float, end: float
 ) -> str | None:
-    """Section of lyric lines sung in ``[start, end]``, else the timeline section at midpoint."""
+    """One-off form of :meth:`_SectionLines.between`; build a ``_SectionLines`` for many spans."""
     totals: dict[str, float] = {}
     for line in analysis.lyric_lines:
         if line.section and line.start is not None and line.end is not None:
-            shared = TimeSpan(start=line.start, end=line.end).overlap(start, end)
+            shared = max(0.0, min(line.end, end) - max(line.start, start))
             if shared > 0:
                 totals[line.section] = totals.get(line.section, 0.0) + shared
     if totals:
@@ -860,6 +899,7 @@ def segment(
         )
     timeline = section_timeline(analysis)
     lyric_spans = _effective_aligned_lyric_spans(analysis)
+    section_lines = _SectionLines(analysis)
     segments = []
     for k, (start, end) in enumerate(zip(points[:-1], points[1:])):
         if end <= start:
@@ -874,7 +914,7 @@ def segment(
                 type=ShotType.LIPSYNC if is_lipsync else ShotType.PERFORMANCE,
                 lyrics=_lyrics_between(analysis, start, end),
                 intensity=_intensity_between(analysis, start, end),
-                section=_section_between(analysis, timeline, start, end),
+                section=section_lines.between(timeline, start, end),
                 voice=dominant_voice(analysis.vocal_turns, start, end),
                 transition=transitions[k] if k < len(transitions) else None,
             )

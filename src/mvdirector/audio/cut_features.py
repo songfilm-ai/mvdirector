@@ -356,7 +356,10 @@ def beat_pulse(
         if hi - lo < 2:
             continue
         seg = grid[lo : hi + 1]
-        inside = onsets[(onsets >= seg[0] - 0.05) & (onsets <= seg[-1] + 0.05)]
+        # Sorted onsets: bisect the window instead of masking every onset for every beat.
+        first = np.searchsorted(onsets, seg[0] - 0.05, side="left")
+        last = np.searchsorted(onsets, seg[-1] + 0.05, side="right")
+        inside = onsets[first:last]
         if inside.size < _PULSE_MIN_ONSETS:
             continue
         period = float(np.median(np.diff(seg)))

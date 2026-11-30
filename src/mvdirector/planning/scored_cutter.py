@@ -44,7 +44,7 @@ from mvdirector.config import VideoConfig
 from mvdirector.models import Analysis, CutFeatures, TimeSpan
 from mvdirector.planning.segmenter import (
     _effective_aligned_lyric_spans,
-    _section_between,
+    _SectionLines,
     section_timeline,
 )
 
@@ -196,11 +196,15 @@ def _drive(ctx: _Context, start: float, end: float) -> float:
 
 
 def _pulse_at(ctx: _Context, time: float) -> float:
-    """Local grid fit (``CutFeatures.beat_pulse``) at ``time``; 1.0 when it was not measured."""
+    """Local grid fit (``CutFeatures.beat_pulse``) at ``time``; 1.0 when it was not measured.
+
+    Clamped to 0-1 so a hand-edited analysis.json cannot scale grid cues past their documented
+    discount (a pulse of 50 would multiply them, a negative one flip their sign).
+    """
     pulse, beats = ctx.feats.beat_pulse, ctx.analysis.beats
     if len(pulse) != len(beats) or len(beats) < 2:
         return 1.0
-    return float(np.interp(time, beats, pulse))
+    return min(1.0, max(0.0, float(np.interp(time, beats, pulse))))
 
 
 def _snap(time: float, grid: Sequence[float], tolerance: float) -> float | None:
@@ -422,10 +426,13 @@ def _classify_sections(
         covered = sum(max(0.0, min(b, s.end) - max(a, s.start)) for s in builds)
         return covered / max(1e-6, b - a)
 
+    section_lines = _SectionLines(analysis)  # one index for every span, not a scan per span
     for a, b in zip(anchors[:-1], anchors[1:]):
-        label = _section_between(analysis, timeline, a, b)
+        label = section_lines.between(timeline, a, b)
         hint, family = _section_family(label)
-        idxs = [i for i, t in enumerate(bars) if a - 1e-3 <= t < b - 1e-3] or [_bar_index(bars, a)]
+        # Bars are sorted, so the bars starting in [a, b) are one contiguous run.
+        first_bar = bisect.bisect_left(bars, a - 1e-3)
+        idxs = list(range(first_bar, bisect.bisect_left(bars, b - 1e-3))) or [_bar_index(bars, a)]
         values = [ctx.energy[i] for i in idxs] if ctx.energy else [0.5]
         e = float(np.mean(values))
         sl = _section_slope(values)
