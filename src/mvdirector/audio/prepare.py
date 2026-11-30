@@ -38,6 +38,8 @@ from mvdirector.audio.lyrics import (
     Transcript,
     WhisperTranscriber,
     format_transcript_as_lyrics,
+    inferred_lyrics_marker,
+    inferred_lyrics_marker_text,
     parse_lyrics,
     segment_speaker_label,
     tokenize,
@@ -810,6 +812,10 @@ def prepare_project(
     with project.run_lock():
         ensure_writable(project, overwrite=overwrite)
         lyrics_path = project.write_text(lyrics_rel, lyrics_text)
+        project.write_text(
+            inferred_lyrics_marker(Path(lyrics_rel)),
+            inferred_lyrics_marker_text(lyrics_text, source="llm" if used_llm else "heuristic"),
+        )
         style_path = project.write_text(style_rel, style_text)
         word_timestamps_path: Path | None = None
         if timestamps_rel is not None:

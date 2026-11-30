@@ -374,6 +374,10 @@ def test_prepare_end_to_end_from_mp3_to_lipsync_manifest(tmp_path: Path) -> None
     _, analysis = api_mod.analyze(proj_dir)
     assert len(analysis.vocal_windows) >= 1
     assert any(ln.timing_source == "aligned" for ln in analysis.lyric_lines)
+    # Derived lyrics are marked, so their section/singer tags carry less weight than the user's.
+    marker = proj_dir / "inputs" / ".lyrics.txt.inferred.json"
+    assert json.loads(marker.read_text(encoding="utf-8"))["source"] == "llm"
+    assert analysis.lyric_tags_inferred is True
 
     _, manifest = api_mod.plan(proj_dir)
     assert any(shot.type == ShotType.LIPSYNC for shot in manifest.shots)

@@ -60,6 +60,9 @@ _FIT_WEIGHT = 3.0
 _SALIENCE_WEIGHT = 1.0
 _MIN_VOCAL_GAP = 0.25
 _LONE_SIGNAL_BONUS = 0.8
+# Closest two singer handoffs may sit as hard anchors: a lip-sync shot shorter than this
+# is unreadable. Closer handoffs merge into one shot staged from its dominant voice.
+_HANDOFF_FLOOR_SECONDS = 2.0
 _DEFAULT_AUTO_TRANSITION_SECONDS = 0.33
 _BUCKET_WEIGHT = 0.8  # most a clip can lose for missing every video.clip_bucket_seconds length
 _LJ_RANGE = (0.2, 0.5)  # L/J-cut offset off the breath, seconds
@@ -248,6 +251,26 @@ def _structure_signals(ctx: _Context) -> list[tuple[float, str]]:
     return out
 
 
+def _spaced_handoffs(ctx: _Context, handoff_cuts: Sequence[float]) -> list[float]:
+    """Singer handoffs kept as hard anchors: at least ``_HANDOFF_FLOOR_SECONDS`` apart.
+
+    Rapid duet back-and-forth (or noisy voice turns) would otherwise force sub-second lip-sync
+    shots that ignore the genre's pacing. A handoff too close to the previous kept one, or to
+    either end of the song, is dropped; the shot spanning it is staged from its dominant voice.
+    """
+    duration = ctx.analysis.duration
+    spacing = min(max(_HANDOFF_FLOOR_SECONDS, _min_floor(ctx)), ctx.video.max_clip_seconds)
+    kept: list[float] = []
+    last = 0.0
+    for t in sorted({round(c, 3) for c in handoff_cuts}):
+        if not 0.0 < t < duration:
+            continue
+        if t - last >= spacing - 1e-6 and duration - t >= spacing - 1e-6:
+            kept.append(t)
+            last = t
+    return kept
+
+
 def _hard_anchors(
     ctx: _Context, handoff_cuts: Sequence[float]
 ) -> tuple[list[float], float | None, dict[float, str]]:
@@ -260,10 +283,13 @@ def _hard_anchors(
         if 0.0 < t < duration:
             ranked[t] = max(priority, ranked.get(t, 0))
 
+    # User-written section tags are hard anchors; tags `mvd prepare` derived compete like any
+    # audio structure signal (they may be dropped near stronger anchors and become hints).
+    section_priority = 1 if analysis.lyric_tags_inferred else 2
     for t, _ in section_timeline(analysis):
-        _put(_snap_anchor(t, bars, beats), 2)
-    for t in handoff_cuts:
-        _put(round(t, 3), 3)  # already placed inside the silent handoff gap
+        _put(_snap_anchor(t, bars, beats), section_priority)
+    for t in _spaced_handoffs(ctx, handoff_cuts):
+        _put(t, 3)  # already placed inside the silent handoff gap
     tail = ctx.feats.tail_start
     if tail is not None and 0.0 < tail < duration:
         tail = _snap_anchor(tail, bars, beats)

@@ -271,3 +271,35 @@ def test_grid_index_helpers_match_the_array_reference_including_ties_and_edges()
         bar = int(np.searchsorted(bar_arr, t, side="right")) - 1
         assert sc._bar_index(bars, t) == max(0, min(len(bars) - 1, bar))
     assert sc._beat_index([], 1.0) is None and sc._bar_index([], 1.0) == 0
+
+
+def test_rapid_singer_handoffs_are_thinned_to_readable_lipsync_shots() -> None:
+    """A duet trading lines every 0.75s must not force sub-second shots; spaced ones stay."""
+    analysis = _analysis()
+    video = _video()
+    rapid = [round(20.0 + 0.75 * k, 3) for k in range(14)]  # 20.0 .. 29.75
+    spaced = [40.0, 46.0]
+    handoffs = [*rapid, *spaced]
+
+    ctx = sc._context(analysis, video, "auto")
+    assert ctx is not None
+    kept = sc._spaced_handoffs(ctx, handoffs)
+    assert all(b - a >= sc._HANDOFF_FLOOR_SECONDS - 1e-6 for a, b in zip(kept[:-1], kept[1:]))
+    assert set(spaced) <= set(kept)
+    assert len([t for t in kept if t in rapid]) <= 5  # 9.75s of handoffs at >= 2s apart
+
+    anchors, _, _ = sc._hard_anchors(ctx, handoffs)
+    forced = [t for t in anchors if t in rapid]
+    assert all(b - a >= sc._HANDOFF_FLOOR_SECONDS - 1e-6 for a, b in zip(forced[:-1], forced[1:]))
+    cuts = sc.scored_cut_points(analysis, video, handoff_cuts=handoffs)
+    assert 40.0 in cuts and 46.0 in cuts
+    assert len([c for c in cuts if 20.0 <= c <= 29.75]) < len(rapid)
+
+
+def test_handoff_spacing_never_exceeds_a_tiny_max_clip() -> None:
+    analysis = _analysis()
+    video = _video(max_clip_seconds=1.5, min_clip_seconds=0.5)
+    ctx = sc._context(analysis, video, "auto")
+    assert ctx is not None
+    handoffs = [10.0, 11.5, 13.0]
+    assert sc._spaced_handoffs(ctx, handoffs) == handoffs

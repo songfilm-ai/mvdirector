@@ -602,6 +602,14 @@ class Analysis(StrictModel):
         description="Diarized vocal turns grouped by acoustic voice pitch and timbre.",
     )
     lyric_lines: list[LyricLine] = Field(default_factory=list)
+    lyric_tags_inferred: bool = Field(
+        default=False,
+        description=(
+            "True when lyrics.txt is still the file `mvd prepare` derived, so its section and "
+            "singer tags are guesses: they no longer force two-voice diarization or singer-handoff "
+            "cuts, and scored mode treats their section starts as soft anchors."
+        ),
+    )
     alignment_warnings: list[AlignmentWarning] = Field(
         default_factory=list,
         description="Pre-spend acoustic/boundary lyric alignment diagnostics.",

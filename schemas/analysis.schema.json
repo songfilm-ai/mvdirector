@@ -1019,6 +1019,12 @@
       "title": "Lyric Lines",
       "type": "array"
     },
+    "lyric_tags_inferred": {
+      "default": false,
+      "description": "True when lyrics.txt is still the file `mvd prepare` derived, so its section and singer tags are guesses: they no longer force two-voice diarization or singer-handoff cuts, and scored mode treats their section starts as soft anchors.",
+      "title": "Lyric Tags Inferred",
+      "type": "boolean"
+    },
     "alignment_warnings": {
       "description": "Pre-spend acoustic/boundary lyric alignment diagnostics.",
       "items": {
