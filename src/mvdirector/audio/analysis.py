@@ -1380,7 +1380,16 @@ def analyze_project(project: Project) -> Analysis:
         beat_source = rhythm_audio if rhythm_audio is not None else mix
     music = project.config.music
     music_style = tuning_mod.musical_style_text(style_for_tuning)
-    style_bpm = genre_mod.parse_bpm(music_style)
+    # A style.md that `mvd prepare` wrote restates prepare's own tempo estimate; holding beat
+    # tracking to it would lock in that estimate's errors. Only a tempo the user gave counts.
+    style_rel = (inputs.style or "").strip()  # resolved exactly as read_optional_project_inputs
+    style_path = project.path(style_rel) if style_rel else None
+    style_inferred = style_path is not None and lyrics_mod.input_inferred(
+        style_path, style_for_tuning
+    )
+    if style_inferred and genre_mod.parse_bpm(music_style) is not None:
+        log.info("Ignoring the tempo in style.md: `mvd prepare` wrote it (edit it to count)")
+    style_bpm = None if style_inferred else genre_mod.parse_bpm(music_style)
     hint_bpm = music.bpm if music.bpm is not None else style_bpm
     bpm_source: Literal["config", "style", "detected"] = (
         "config" if music.bpm is not None else ("style" if style_bpm is not None else "detected")

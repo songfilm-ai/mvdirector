@@ -423,10 +423,19 @@ def _singer_handoff_windows(analysis: Analysis) -> list[tuple[float, float]]:
     return windows
 
 
+# How far a gapless singer hand-off may move to reach the beat (vocal bleed it accepts).
+_HANDOFF_SNAP_SECONDS = 0.35
+_GAPLESS_SECONDS = 0.05
+
+
 def _pick_handoff_cut(
     gap_start: float, gap_end: float, bars: list[float], beats: list[float]
 ) -> float:
-    """Cut inside a singer-handoff gap, snapping to a bar or beat only if it avoids vocal bleed."""
+    """Cut inside a singer-handoff gap on a bar or beat it contains, else at its silent midpoint.
+
+    A gapless (overlapping) handoff has no silence to protect, so it snaps to the nearest beat
+    within ``_HANDOFF_SNAP_SECONDS`` instead.
+    """
     mid = 0.5 * (gap_start + gap_end)
     bars_in_gap = [b for b in bars if gap_start - 0.05 <= b <= gap_end + 0.05]
     if bars_in_gap:
@@ -436,6 +445,15 @@ def _pick_handoff_cut(
     if beats_in_gap:
         best_beat = min(beats_in_gap, key=lambda bt: abs(bt - mid))
         return round(best_beat, 3)
+    # Overlapping voices leave a zero-width window (where one voice enters or the other stops),
+    # and cutting exactly there lands anywhere up to half a beat off the grid. Both singers are
+    # audible around it, so the nearest beat costs no clean silence. A real gap keeps its
+    # silent midpoint.
+    if beats and gap_end - gap_start < _GAPLESS_SECONDS:
+        point = gap_end
+        nearest = min(beats, key=lambda bt: (abs(bt - point), bt))
+        if abs(nearest - point) <= _HANDOFF_SNAP_SECONDS:
+            return round(nearest, 3)
     return round(mid, 3)
 
 

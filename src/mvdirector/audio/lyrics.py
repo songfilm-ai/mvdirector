@@ -1037,7 +1037,7 @@ _MAX_MARKER_BYTES = 64 * 1024
 
 
 def inferred_lyrics_marker(lyrics_path: Path) -> Path:
-    """Sidecar recording that ``mvd prepare`` derived this lyrics file (and its section tags)."""
+    """Sidecar recording that ``mvd prepare`` derived this file (lyrics.txt or style.md)."""
     return lyrics_path.with_name(f".{lyrics_path.name}.inferred.json")
 
 
@@ -1046,12 +1046,14 @@ def _lyrics_digest(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def inferred_lyrics_marker_text(lyrics_text: str, *, source: str) -> str:
-    """Marker JSON for lyrics ``mvd prepare`` derived (``source``: 'llm' or 'heuristic')."""
+def inferred_lyrics_marker_text(
+    lyrics_text: str, *, source: str, file_name: str = "lyrics.txt"
+) -> str:
+    """Marker JSON for a file ``mvd prepare`` derived (``source``: 'llm' or 'heuristic')."""
     payload = {
         "source": source,
         "sha256": _lyrics_digest(lyrics_text),
-        "note": "Written by mvd prepare. Edit lyrics.txt and its tags count as your own.",
+        "note": f"Written by mvd prepare. Edit {file_name} and its contents count as your own.",
     }
     return json.dumps(payload, indent=2) + "\n"
 
@@ -1062,6 +1064,11 @@ def lyrics_tags_inferred(lyrics_path: Path | None, lyrics_text: str | None = Non
     Section/singer tags the user wrote (or edited) outweigh derived ones: once the file
     changes, the marker no longer matches and every tag in it counts as user-supplied.
     """
+    return input_inferred(lyrics_path, lyrics_text)
+
+
+def input_inferred(lyrics_path: Path | None, lyrics_text: str | None = None) -> bool:
+    """True when a project input (lyrics.txt, style.md) is still exactly what prepare wrote."""
     if lyrics_path is None:
         return False
     marker = inferred_lyrics_marker(lyrics_path)

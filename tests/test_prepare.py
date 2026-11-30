@@ -422,3 +422,47 @@ def test_prepare_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert (proj_dir / "inputs" / "vocals.wav").is_file()
     assert (proj_dir / "inputs" / "lyrics.txt").is_file()
     assert (proj_dir / "inputs" / "style.md").is_file()
+
+
+def test_analyze_ignores_the_tempo_in_a_style_brief_prepare_wrote(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """prepare's fallback brief restates its own tempo guess; analyze must not hold to it."""
+    proj_dir = tmp_path / "song"
+    api_mod.init_project(proj_dir)
+    cfg_path = proj_dir / "project.yaml"
+    cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["llm"]["enabled"] = False
+    cfg_path.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+    raw_wav = _write_synthetic_song_wav(tmp_path / "source.wav", duration=12.0)
+
+    result = api_mod.prepare(
+        proj_dir,
+        audio=raw_wav,
+        separator=_FakeSeparator(duration=12.0),
+        transcriber=_FakeTranscriber(),
+    )
+    style = result.style_path.read_text(encoding="utf-8")
+    assert "BPM" in style
+    marker = json.loads((proj_dir / "inputs" / ".style.md.inferred.json").read_text("utf-8"))
+    assert marker["source"] == "heuristic"
+
+    with caplog.at_level("INFO", logger="mvdirector.audio.analysis"):
+        api_mod.analyze(proj_dir)
+    assert "Ignoring the tempo in style.md" in caplog.text
+    assert "held to the style tempo" not in caplog.text
+
+    # A padded inputs.style path resolves to the same file and marker as the style text read.
+    cfg_data["inputs"]["style"] = f"  {cfg_data['inputs']['style']}  "
+    cfg_path.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level("INFO", logger="mvdirector.audio.analysis"):
+        api_mod.analyze(proj_dir)
+    assert "Ignoring the tempo in style.md" in caplog.text
+
+    # Once the user edits the brief, its stated tempo is theirs and beat tracking holds to it.
+    result.style_path.write_text(style.replace("BPM", "BPM, half-time feel"), encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level("INFO", logger="mvdirector.audio.analysis"):
+        api_mod.analyze(proj_dir)
+    assert "held to the style tempo" in caplog.text
