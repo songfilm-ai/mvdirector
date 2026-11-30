@@ -452,6 +452,14 @@ def test_analyze_ignores_the_tempo_in_a_style_brief_prepare_wrote(
     assert "Ignoring the tempo in style.md" in caplog.text
     assert "held to the style tempo" not in caplog.text
 
+    # A padded inputs.style path resolves to the same file and marker as the style text read.
+    cfg_data["inputs"]["style"] = f"  {cfg_data['inputs']['style']}  "
+    cfg_path.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level("INFO", logger="mvdirector.audio.analysis"):
+        api_mod.analyze(proj_dir)
+    assert "Ignoring the tempo in style.md" in caplog.text
+
     # Once the user edits the brief, its stated tempo is theirs and beat tracking holds to it.
     result.style_path.write_text(style.replace("BPM", "BPM, half-time feel"), encoding="utf-8")
     caplog.clear()
