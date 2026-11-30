@@ -30,6 +30,7 @@ from mvdirector.audio.lyrics import (
     is_syllabic_char,
     labels_have_multiple_singers,
     parse_lyrics,
+    section_cue,
     section_singers,
 )
 from mvdirector.audio.stem_pack import active_stems_in_span
@@ -1280,6 +1281,30 @@ def _resolve_designator_cue(
     return None
 
 
+def _section_named_singers(label: str, characters: dict[str, Character]) -> list[str]:
+    """Characters named as singers by a section label, ignoring its performance notes.
+
+    A cue lists its singers before the first comma; what follows is direction, so "Bridge: the
+    Winder, turning gently to Ned" names only the Winder (as ``singers_in_cue`` reads it).
+    Falls back to the label minus those notes when the cue names nobody ("Ned's Verse: softly").
+    """
+    cue, _ = section_cue(label)
+    head, _, notes = cue.partition(",")
+    named = _characters_in_text(head, characters)
+    if named:
+        return named
+    notes = notes.strip()
+    return _characters_in_text(label.replace(notes, "") if notes else label, characters)
+
+
+def _section_is_explicit_tag(label: str | None) -> bool:
+    """True when ``label`` is an explicit speaker tag ("Verse 1: Ned", "[Chorus: Ned]")."""
+    if not label:
+        return False
+    _, explicit = section_cue(label)
+    return explicit
+
+
 def _section_singers_for_shot(
     shot: Shot,
     characters: dict[str, Character],
@@ -1291,7 +1316,7 @@ def _section_singers_for_shot(
     cues = section_singers(shot.section)
     if cues is None:
         return _duet_character_ids(characters, voice_map)
-    named = _characters_in_text(shot.section, characters)
+    named = _section_named_singers(shot.section, characters)
     if named:
         return named
     resolved: list[str] = []
@@ -1339,7 +1364,14 @@ def _resolve_shot_singers(
             return together
         if len(sec_singers) >= 2:
             return together
-        if len(sec_singers) == 1 and share >= 0.75 and seconds >= 0.30:
+        # An explicit speaker tag naming one singer outranks the diarizer: harmonies, a humming
+        # choir or reverb tails read as "both" and would put a silent listener in shot.singers.
+        if (
+            len(sec_singers) == 1
+            and share >= 0.75
+            and seconds >= 0.30
+            and not _section_is_explicit_tag(shot.section)
+        ):
             return together
     if voice_map and best_voice in voice_map:
         acoustic_char = voice_map[best_voice]

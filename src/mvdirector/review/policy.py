@@ -27,6 +27,7 @@ from mvdirector.models import (
     ReviewDecision,
     ReviewReason,
     Shot,
+    ShotType,
     utc_now,
 )
 
@@ -88,6 +89,16 @@ def review_reasons(shot: Shot, manifest: Manifest, config: ProjectConfig) -> lis
         return reasons
 
     if AssetStatus.EXHAUSTED in (shot.still.status, shot.video.status):
+        kept = shot.video.selected
+        if (
+            shot.video.status is AssetStatus.EXHAUSTED
+            and shot.type is ShotType.LIPSYNC
+            and kept is not None
+            and kept.qc is not None
+            and kept.qc.lipsync_is_only_failure
+        ):
+            # A singing take kept despite lip-sync QC: the reviewer judges the mouth sync.
+            return [ReviewReason.EXHAUSTED, ReviewReason.LIPSYNC]
         return [ReviewReason.EXHAUSTED]
     if shot.video.status is not AssetStatus.PASSED or config.review.mode is ReviewMode.STRICT:
         return []

@@ -574,6 +574,15 @@ class QCReport(StrictModel):
         return any(c.hard for c in self.failed_checks)
 
     @property
+    def lipsync_is_only_failure(self) -> bool:
+        """True when lip-sync is the only failed check and a ``vision_*`` check passed."""
+        failed = {c.name for c in self.failed_checks}
+        vision_passed = any(
+            c.name.startswith("vision_") and c.status is CheckStatus.PASSED for c in self.checks
+        )
+        return failed == {"lipsync"} and vision_passed
+
+    @property
     def issues(self) -> list[str]:
         return [f"{c.name}: {c.detail}" if c.detail else c.name for c in self.failed_checks]
 
@@ -697,6 +706,15 @@ class AssetState(StrictModel):
     upscaled_from_attempt: int | None = Field(
         default=None, description="Attempt number that upscaled_path was generated from."
     )
+    upscaled_key: str | None = Field(
+        default=None,
+        description=(
+            "Fingerprint of what upscaled_path was made from (workflow content, target size, fps, "
+            "seed, source take and source size). A later upscale pass skips the shot only while "
+            "this still matches. None on clips upscaled before the field existed, which are "
+            "redone once."
+        ),
+    )
     pending_strategy: RetryStrategy | None = Field(
         default=None,
         description=(
@@ -748,15 +766,33 @@ class AssetState(StrictModel):
         ]
         return self.attempts[starts[-1] :] if len(starts) >= 2 else []
 
-    def best_attempt(self) -> Attempt | None:
-        """Highest-scoring non-regressed attempt with a file; hard failures rank last."""
+    def _current_pass(self) -> list[Attempt]:
         starts = [
             i
             for i, a in enumerate(self.attempts)
             if a.strategy in (RetryStrategy.INITIAL, RetryStrategy.HANDOFF)
         ]
-        current_pass = self.attempts[starts[-1] :] if starts else self.attempts
-        candidates = [a for a in current_pass if a.path and a.qc]
+        return self.attempts[starts[-1] :] if starts else self.attempts
+
+    def best_lipsync_only_failure(self) -> Attempt | None:
+        """Highest-scoring current-pass take whose only failed check is ``lipsync``.
+
+        Vision QC must have run and passed on it, so a person-like judgment backs the clip.
+        """
+        takes = [
+            a
+            for a in self._current_pass()
+            if a.path
+            and a.qc is not None
+            and a.error is None
+            and not a.regressed
+            and a.qc.lipsync_is_only_failure
+        ]
+        return max(takes, key=lambda a: a.qc.score) if takes else None  # type: ignore[union-attr]
+
+    def best_attempt(self) -> Attempt | None:
+        """Highest-scoring non-regressed attempt with a file; hard failures rank last."""
+        candidates = [a for a in self._current_pass() if a.path and a.qc]
         usable = [a for a in candidates if not a.regressed] or candidates
         if not usable:
             return None
@@ -769,6 +805,7 @@ class AssetState(StrictModel):
         self.accepted_by_reviewer = False
         self.upscaled_path = None
         self.upscaled_from_attempt = None
+        self.upscaled_key = None
         self.attempts_allowed = len(self.attempts) + extra_attempts
         self.director_note = note
         self.clear_pending_overrides()
