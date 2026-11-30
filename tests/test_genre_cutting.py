@@ -145,6 +145,29 @@ def test_parse_bpm_key_and_half_time() -> None:
     assert genre_mod.mentions_half_time("half-time groove")
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # The article "a" is not the tonic A (LLM-written style.md says this all the time).
+        ("rooted in a minor key with a slow, deliberate tempo", None),
+        ("Written in a minor key, around 90 BPM", None),
+        ("sung in a major key", None),
+        ("A major-key anthem for the summer", None),
+        ("A minor key change lifts the bridge, then E major", ("E", "major")),
+        # Real keys still parse, including after a "key" prefix in lowercase.
+        ("A minor ballad", ("A", "minor")),
+        ("a melancholic song in A minor", ("A", "minor")),
+        ("in the key: a minor", ("A", "minor")),
+        ("key of f# minor", ("F#", "minor")),
+        ("verse in e minor", ("E", "minor")),
+        ("F sharp minor", ("F#", "minor")),
+        ("C# MINOR", ("C#", "minor")),
+    ],
+)
+def test_parse_key_ignores_the_article_a(text: str, expected: tuple[str, str] | None) -> None:
+    assert genre_mod.parse_key(text) == expected
+
+
 def test_music_config_section() -> None:
     cfg = ProjectConfig.model_validate({"music": {"genre": "edm", "bpm": 128, "key": " F  major "}})
     assert cfg.music.genre == "edm" and cfg.music.bpm == 128 and cfg.music.key == "F major"

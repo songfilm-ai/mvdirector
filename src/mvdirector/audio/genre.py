@@ -208,11 +208,14 @@ _STYLE_KEYWORDS: dict[str, re.Pattern[str]] = {
 }
 
 _BPM_RE = re.compile(r"\b(\d{2,3}(?:\.\d+)?)\s*(?:bpm|beats per minute)\b", re.IGNORECASE)
+# Outside "key of ..." a lowercase "a" is the article ("a minor key"), never the tonic A.
 _KEY_TEXT_RE = re.compile(
-    r"\b(?:key(?:\s+of)?[:\s]+)?([A-G])\s*(#|b|♯|♭|-sharp|-flat|\s+sharp|\s+flat)?\s*"
-    r"(major|minor|maj|min)\b",
-    re.IGNORECASE,
+    r"\b((?i:key)(?:\s+(?i:of))?[:\s]+)?([A-Ga-g])\s*"
+    r"(#|b|♯|♭|(?i:-sharp|-flat|\s+sharp|\s+flat))?\s*"
+    r"((?i:major|minor|maj|min))\b"
 )
+# "A minor key" / "A major-key anthem" opening a sentence: the article again, not a key.
+_ARTICLE_KEY_RE = re.compile(r"\s*-?\s*key\b", re.IGNORECASE)
 _HALF_TIME_RE = re.compile(r"\bhalf[- ]time\b", re.IGNORECASE)
 # "80-90 BPM" / "80 to 90 bpm": a range, not a tempo to hold the beat tracker to. The lower
 # bound must itself look like a tempo, so "2019 - 120 BPM" or "v1.2 - 128 bpm" still count.
@@ -238,17 +241,23 @@ def parse_bpm(text: str) -> float | None:
 
 def parse_key(text: str) -> tuple[str, str] | None:
     """``(tonic, 'major'|'minor')`` stated in free text ("A minor", "key of F# major"), or None."""
-    match = _KEY_TEXT_RE.search(text or "")
-    if not match:
-        return None
-    accidental = (match.group(2) or "").strip().lower()
-    tonic = match.group(1).upper()
-    if accidental in ("#", "♯", "-sharp", "sharp"):
-        tonic += "#"
-    elif accidental in ("b", "♭", "-flat", "flat"):
-        tonic += "b"
-    mode = "major" if match.group(3).lower().startswith("maj") else "minor"
-    return tonic, mode
+    text = text or ""
+    for match in _KEY_TEXT_RE.finditer(text):
+        prefixed, letter, accidental_raw, mode_word = match.groups()
+        if not prefixed and (
+            letter == "a"  # "in a minor key": the article
+            or (letter == "A" and not accidental_raw and _ARTICLE_KEY_RE.match(text, match.end()))
+        ):
+            continue
+        accidental = (accidental_raw or "").strip().lower()
+        tonic = letter.upper()
+        if accidental in ("#", "♯", "-sharp", "sharp"):
+            tonic += "#"
+        elif accidental in ("b", "♭", "-flat", "flat"):
+            tonic += "b"
+        mode = "major" if mode_word.lower().startswith("maj") else "minor"
+        return tonic, mode
+    return None
 
 
 def parse_key_setting(text: str) -> tuple[str, str] | None:
