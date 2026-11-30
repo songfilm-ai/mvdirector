@@ -1311,7 +1311,9 @@ class RetryConfig(_Section):
         description=(
             "When a singing shot exhausts its retries but one take failed only the lip-sync "
             "check while passing Vision QC, keep that take (queued for review) instead of "
-            "applying lipsync_fallback. Lip-sync scoring misreads soft and reverb-heavy vocals."
+            "applying lipsync_fallback. Lip-sync scoring misreads soft and reverb-heavy vocals. "
+            "Such a take is also kept when keep_still_on_video_fail is false, rather than "
+            "restarting from a new still and discarding it."
         ),
     )
     smart_cutaway_rescue: bool = Field(

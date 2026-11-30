@@ -562,3 +562,17 @@ def test_keeping_lipsync_only_failures_can_be_turned_off(planned, sample_png):
     reports = [_singing_take(0.6)] * 4 + [QCReport(passed=True, score=0.9)]
     _, _, shot, _ = _lipsync_run(planned, sample_png, reports, keep_vision_passing_lipsync=False)
     assert shot.type is ShotType.PERFORMANCE and shot.fallback_from is ShotType.LIPSYNC
+
+
+def test_a_kept_singing_take_is_not_discarded_by_a_still_restart(planned, sample_png):
+    # keep_still_on_video_fail=false restarts an exhausted video from a new still; a take Vision
+    # QC passed (lip-sync alone rejected it) is kept for review instead of being thrown away.
+    reports = [_singing_take(0.6)] * 4 + [QCReport(passed=True, score=0.9)]
+    _, _, shot, events = _lipsync_run(
+        planned, sample_png, reports, keep_still_on_video_fail=False, max_still_restarts=1
+    )
+    assert shot.type is ShotType.LIPSYNC and shot.still_restarts == 0
+    assert shot.video.status is AssetStatus.EXHAUSTED
+    kept = shot.video.selected
+    assert kept is not None and kept.qc is not None and kept.qc.lipsync_is_only_failure
+    assert "asset_restarted" not in [e.kind for e in events]
