@@ -14,9 +14,10 @@ import logging
 import math
 import os
 import tempfile
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +36,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
 )
+from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.color_drift import fit_color_drift_affine
 from mvdirector.review.policy import is_ready, refresh_reviews
@@ -106,6 +108,7 @@ class ClipPlan:
     drop_first_frame: bool = False
     continuity: ContinuityMode = ContinuityMode.CUT
     tail_handle: float = 0.0
+    transition_in: str | None = None  # 'cut' | 'blend' | 'whip' | 'flash'; None = video.transition
 
 
 def frame_counts(shots: list[Shot], fps: int) -> list[int]:
@@ -260,12 +263,24 @@ def plan_clips(
                     drop_first_frame=timing.drop_first_frame,
                     continuity=timing.continuity,
                     tail_handle=tail_handle,
+                    transition_in=shot.transition_in,
                 )
             )
         elif still is not None and still.path:  # draft: hold the still
-            plans.append(ClipPlan(shot_id, frames, project.path(still.path), False, 0.0))
+            plans.append(
+                ClipPlan(
+                    shot_id,
+                    frames,
+                    project.path(still.path),
+                    False,
+                    0.0,
+                    transition_in=shot.transition_in,
+                )
+            )
         else:  # draft: black placeholder
-            plans.append(ClipPlan(shot_id, frames, None, False, 0.0))
+            plans.append(
+                ClipPlan(shot_id, frames, None, False, 0.0, transition_in=shot.transition_in)
+            )
     return plans
 
 
@@ -616,6 +631,11 @@ def _intercut_window(
     # frames that will appear in a later sub-clip from that same source.
     last_pos: dict[int, int] = {src_idx: pos for pos, src_idx in enumerate(sub_sources)}
     final_plans: list[ClipPlan] = []
+    # Beat-locked sub-cuts are hard cuts; only the run's first cut keeps the shot's transition.
+    sub_plans = [
+        replace(plan, transition_in=originals[0].transition_in if pos == 0 else "cut")
+        for pos, plan in enumerate(sub_plans)
+    ]
     for pos, (plan, src_idx) in enumerate(zip(sub_plans, sub_sources)):
         if pos == last_pos[src_idx] and remaining_frames[src_idx] > 0:
             final_plans.append(
@@ -629,6 +649,7 @@ def _intercut_window(
                     drop_first_frame=plan.drop_first_frame,
                     continuity=plan.continuity,
                     tail_handle=round(remaining_frames[src_idx] / fps, 4),
+                    transition_in=plan.transition_in,
                 )
             )
         else:
@@ -862,7 +883,7 @@ def _transition_pieces(
     clips: list[tuple[ClipPlan, Path, int]],
     work: Path,
     fps: int,
-    transition: str,
+    transition: str | Sequence[str],
     *,
     encode_args: list[str] | None = None,
     workers: int = 1,
@@ -905,13 +926,14 @@ def _transition_pieces(
             )
         head_skip = 0
         if overlap > 0 and idx + 1 < len(clips):
+            name = transition if isinstance(transition, str) else transition[idx]
             blend = work / f"{clip_path.stem}_xfade.mp4"
             tail_end = plan.frames + overlap
             graph = (
                 f"[0:v]trim=start_frame={plan.frames}:end_frame={tail_end},"
                 f"setpts=PTS-STARTPTS,settb={tb}[a];"
                 f"[1:v]trim=start_frame=0:end_frame={overlap},setpts=PTS-STARTPTS,settb={tb}[b];"
-                f"[a][b]xfade=transition={transition}:duration={overlap / fps:.6f}:offset=0[v]"
+                f"[a][b]xfade=transition={name}:duration={overlap / fps:.6f}:offset=0[v]"
             )
             tasks.append(
                 (
@@ -989,8 +1011,15 @@ def assemble(
     output.parent.mkdir(parents=True, exist_ok=True)
 
     grade_vf = color_grade_filter(video_cfg.color_grade, video_cfg.film_grain)
-    xfade_name = _XFADE_MAP.get(video_cfg.transition)
-    use_xfade = xfade_name is not None and video_cfg.transition_seconds > 0.0
+
+    def _pair_transition(plan: ClipPlan) -> str | None:
+        """xfade name for the cut into ``plan``, or None for a hard cut."""
+        return _XFADE_MAP.get(plan.transition_in or video_cfg.transition)
+
+    def _pair_seconds(plan: ClipPlan) -> float:
+        if plan.transition_in is not None:  # typed per cut by the scored cutter
+            return auto_transition_seconds(video_cfg)
+        return video_cfg.transition_seconds
 
     with tempfile.TemporaryDirectory(prefix="mvd_assemble_") as tmp:
         work = Path(tmp)
@@ -998,14 +1027,12 @@ def assemble(
         if not active_plans:
             raise MVDError("No shots with frames to assemble.")
 
-        xfade_frames = (
-            max(1, round(video_cfg.transition_seconds * manifest.fps)) if use_xfade else 0
-        )
         encoder = media.resolve_video_encoder(video_cfg.encoder)
         encode_args = media.encode_args_for(encoder)
         workers = max(1, min(8, video_cfg.assembly_workers))
 
         clips: list[tuple[ClipPlan, Path, int]] = []
+        pair_names: list[str | None] = []
         for idx, plan in enumerate(active_plans):
             safe_id = require_safe_id(plan.shot_id, "shot id")
             clip = work / f"{idx:04d}_{safe_id}.mp4"
@@ -1017,13 +1044,17 @@ def assemble(
             next_is_continue = (
                 next_plan is not None and next_plan.continuity is ContinuityMode.CONTINUE
             )
+            pair_name = _pair_transition(next_plan) if next_plan is not None else None
+            pair_seconds = _pair_seconds(next_plan) if next_plan is not None else 0.0
             if (
-                use_xfade
+                pair_name is not None
+                and pair_seconds > 0.0
                 and not is_last
                 and not next_is_continue
                 and plan.frames >= 3
                 and next_frames >= 3
             ):
+                xfade_frames = max(1, round(pair_seconds * manifest.fps))
                 overlap = min(xfade_frames, plan.frames // 3, next_frames // 3)
                 if plan.is_video:
                     avail_tail = max(
@@ -1035,6 +1066,7 @@ def assemble(
             else:
                 overlap = 0
             clips.append((plan, clip, overlap))
+            pair_names.append(pair_name if overlap > 0 else None)
 
         # Partition clips into independent chains so CONTINUE color-drift joins run sequentially
         # while all independent CUT clips conform in parallel.
@@ -1126,17 +1158,17 @@ def assemble(
 
         silent = work / "picture.mp4"
         post_grade_vf = grade_vf if video_cfg.color_drift_correction else None
-        has_any_xfade = use_xfade and len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
+        has_any_xfade = len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
         pieces = (
             _transition_pieces(
                 clips,
                 work,
                 manifest.fps,
-                xfade_name,
+                [name or "fade" for name in pair_names],
                 encode_args=encode_args,
                 workers=workers,
             )
-            if has_any_xfade and xfade_name is not None
+            if has_any_xfade
             else [clip_path for _, clip_path, _ in clips]
         )
         entries = [f"file '{piece.name}'" for piece in pieces]

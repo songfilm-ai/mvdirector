@@ -483,6 +483,90 @@ class BroadcastAudioQA(StrictModel):
     splice_clicks: list[float] = Field(default_factory=list)
 
 
+class GenreInference(StrictModel):
+    """Which cutting profile the scored cutter uses, and why."""
+
+    genre: Literal["pop", "ballad", "rock", "dance_pop", "edm", "hiphop"]
+    source: Literal["config", "style", "inferred"] = Field(
+        description="music.genre in project.yaml, keywords in the style text, or inferred."
+    )
+    confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class CutFeatures(StrictModel):
+    """Time-aligned signals the scored cutting engine (``video.cut_mode: scored``) reads.
+
+    Every list is optional so older ``analysis.json`` files stay valid; the cutter falls back to
+    ``bar_intensity`` and the beat grid when a signal is missing or its length does not match.
+    """
+
+    bar_energy: list[float] = Field(
+        default_factory=list,
+        description=(
+            "Smoothed 0-1 energy per bar combining loudness, onset density and spectral flux."
+        ),
+    )
+    bar_energy_slope: list[float] = Field(
+        default_factory=list,
+        description="Per-bar change in bar_energy (positive while a section builds).",
+    )
+    bar_onset_density: list[float] = Field(
+        default_factory=list,
+        description="Onsets per beat in each bar, scaled so the busiest bar is 1.0 (fills).",
+    )
+    beat_strength: list[float] = Field(
+        default_factory=list,
+        description="0-1 drum transient strength at each beat (aligned with Analysis.beats).",
+    )
+    beat_snare: list[float] = Field(
+        default_factory=list,
+        description="0-1 snare-likeness of each beat: high-band versus low-band onset share.",
+    )
+    novelty_boundaries: list[float] = Field(
+        default_factory=list,
+        description="Section boundaries (seconds) found from a self-similarity novelty curve.",
+    )
+    tail_start: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Start of the outro's final decaying energy tail, held as one uncut shot.",
+    )
+    word_spans: list[TimeSpan] = Field(
+        default_factory=list,
+        description="Sung word timings, so cuts can avoid landing mid-word.",
+    )
+    beat_crash: list[float] = Field(
+        default_factory=list,
+        description="0-1 cymbal-crash strength at each beat (very high band drum onsets).",
+    )
+    drum_mutes: list[TimeSpan] = Field(
+        default_factory=list,
+        description="Short 1-4 beat drum dropouts; start and re-entry are strong cut points.",
+    )
+    bass_entries: list[float] = Field(
+        default_factory=list,
+        description="Times the bass stem comes in after a rest (structural transitions).",
+    )
+    visual_beat_multiple: int = Field(
+        default=1,
+        ge=1,
+        le=2,
+        description="2 when the song reads half-time: clip targets count two audio beats as one.",
+    )
+    downbeat_confidence: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="How clearly the kick/bass pattern located Beat 1 (0 = phase assumed).",
+    )
+    bpm_source: Literal["config", "style", "detected"] = Field(
+        default="detected", description="Where the tempo prior came from."
+    )
+
+
 class Analysis(StrictModel):
     schema_version: int = ANALYSIS_SCHEMA_VERSION
     duration: float
@@ -496,6 +580,14 @@ class Analysis(StrictModel):
         description="Diarized vocal turns grouped by acoustic voice pitch and timbre.",
     )
     lyric_lines: list[LyricLine] = Field(default_factory=list)
+    lyric_tags_inferred: bool = Field(
+        default=False,
+        description=(
+            "True when lyrics.txt is still the file `mvd prepare` derived, so its section and "
+            "singer tags are guesses: they no longer force two-voice diarization or singer-handoff "
+            "cuts, and scored mode treats their section starts as soft anchors."
+        ),
+    )
     alignment_warnings: list[AlignmentWarning] = Field(
         default_factory=list,
         description="Pre-spend acoustic/boundary lyric alignment diagnostics.",
@@ -523,6 +615,14 @@ class Analysis(StrictModel):
     chapters: list[AnalyzedChapter] = Field(
         default_factory=list,
         description="Per-track segments measured in long-form mix mode.",
+    )
+    cut_features: CutFeatures | None = Field(
+        default=None,
+        description="Energy, transient, structure and tail signals for the scored cutter.",
+    )
+    genre: GenreInference | None = Field(
+        default=None,
+        description="Cutting genre profile for the scored cutter and where it came from.",
     )
 
     @field_validator("schema_version")
@@ -956,6 +1056,13 @@ class Shot(StrictModel):
     continuity: ContinuityMode = Field(
         default=ContinuityMode.CUT,
         description="Shot continuity link to the preceding shot ('cut', 'reframe', or 'continue').",
+    )
+    transition_in: Literal["cut", "blend", "whip", "flash"] | None = Field(
+        default=None,
+        description=(
+            "Transition from the previous shot into this one; null uses video.transition. Set "
+            "per cut by the scored cutter's transition typing."
+        ),
     )
     end_frame_path: str | None = Field(
         default=None,

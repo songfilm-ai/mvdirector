@@ -20,6 +20,11 @@ inputs:
   tracklist: null                # optional cue sheet / WeaveShift tracklist (.json, .yaml, .cue, .txt, .csv) for mode: mix
   exclusions: []                 # optional list of things never to show in any shot
 
+music:                           # optional facts about the song; unset values come from style.md, else the audio
+  genre: auto                    # auto | pop | ballad | rock | dance_pop | edm | hiphop (scored cut profile)
+  bpm: null                      # known tempo, e.g. 83.3 (tight beat-tracker prior)
+  key: null                      # known key, e.g. F major, A minor, Am, F#m, Bb
+
 prepare:
   stem_model: htdemucs           # Demucs model for `mvd prepare` stem separation
   stem_device: auto              # auto | cpu | cuda | mps
@@ -36,13 +41,17 @@ video:
   size_multiple: 1               # grid your workflow renders on (LTX: 64); sizes snap to it, keeping the aspect
   fps: 24
   max_clip_seconds: 8.0          # longest clip your video workflow handles well
-  min_clip_seconds: 2.5
+  min_clip_seconds: 2.5          # bars/phrases only; scored uses the genre's readability floor
   broll_min_clip_seconds: null   # optional shorter min clip for high-intensity non-vocal B-roll drops
   handle_seconds: 0.25           # extra on each side of a shot, trimmed at assembly
   frame_multiple: 8              # frame rule multiple*n+offset (LTX: 8/1, Wan: 4/1, MiniMax: 1/0)
   frame_offset: 1
   beats_per_bar: 4
-  cut_mode: bars                 # bars (musical grid) | phrases (vocal/section phrases, e.g. MiniMax H3)
+  cut_mode: bars                 # bars (musical grid) | phrases (vocal/section phrases, e.g. MiniMax H3) | scored (beat-salience DP per section)
+  pacing_scale: 1.0              # scored only: <1 faster hyper-cut, >1 longer dreamy holds
+  anti_monotony_weight: 1.0      # scored only: penalty for 3+ equal-length clips in a row
+  cut_anticipation_frames: 2     # scored only: cut this many frames ahead of the beat (0-3)
+  transition_typing: auto       # scored only: auto (per-cut cut/blend/flash from genre + music) | global
   dynamic_pacing: false          # true = cut faster on high-intensity bars and snap to sections
   snap_sections: auto            # auto (snap when section tags name >1 singer) | always | never
   lipsync_min_vocal_fraction: 0.25

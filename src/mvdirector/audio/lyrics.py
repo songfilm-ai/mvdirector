@@ -13,10 +13,12 @@ Timing comes from the best available source, in this order:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import queue
 import re
+import stat
 import threading
 import unicodedata
 from collections.abc import Iterable
@@ -1029,6 +1031,49 @@ def extract_section_tags(text: str) -> list[str]:
             if tag:
                 tags.append(tag)
     return tags
+
+
+_MAX_MARKER_BYTES = 64 * 1024
+
+
+def inferred_lyrics_marker(lyrics_path: Path) -> Path:
+    """Sidecar recording that ``mvd prepare`` derived this lyrics file (and its section tags)."""
+    return lyrics_path.with_name(f".{lyrics_path.name}.inferred.json")
+
+
+def _lyrics_digest(text: str) -> str:
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def inferred_lyrics_marker_text(lyrics_text: str, *, source: str) -> str:
+    """Marker JSON for lyrics ``mvd prepare`` derived (``source``: 'llm' or 'heuristic')."""
+    payload = {
+        "source": source,
+        "sha256": _lyrics_digest(lyrics_text),
+        "note": "Written by mvd prepare. Edit lyrics.txt and its tags count as your own.",
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def lyrics_tags_inferred(lyrics_path: Path | None, lyrics_text: str | None = None) -> bool:
+    """True when ``lyrics_path`` is still exactly the file ``mvd prepare`` derived.
+
+    Section/singer tags the user wrote (or edited) outweigh derived ones: once the file
+    changes, the marker no longer matches and every tag in it counts as user-supplied.
+    """
+    if lyrics_path is None:
+        return False
+    marker = inferred_lyrics_marker(lyrics_path)
+    try:
+        info = marker.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_MARKER_BYTES:
+            return False  # not a marker prepare wrote (a ~200-byte file); a FIFO would block
+        recorded = json.loads(marker.read_text("utf-8")).get("sha256")
+        text = lyrics_text if lyrics_text is not None else lyrics_path.read_text("utf-8-sig")
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError, RecursionError):
+        return False
+    return isinstance(recorded, str) and recorded == _lyrics_digest(text)
 
 
 def labels_have_multiple_singers(labels: Iterable[str | None]) -> bool:

@@ -526,7 +526,12 @@ Rules:
   intensity (0 calm to 1 peak). In the last shots before a chorus or drop, tighten the framing and
   add movement in the frame; land the first shot of the chorus or drop on the section's most
   striking, open frame.
-- Vary framing between neighbouring shots, and stay consistent with the shots already directed.
+- Never give two neighbouring shots the same framing: step the scale (wide, medium, medium_close,
+  close_up) at every cut so no cut reads as an accidental jump cut, and stay consistent with the
+  shots already directed.
+- Match visual complexity to shot duration. Shots under about 1.5 seconds get one simple,
+  high-contrast subject the eye reads instantly (a face, a hand, a single bright object). Holds of
+  4 seconds or longer can carry wide environments, slow camera moves or intricate action.
 - Eye trace: across short neighbouring shots (under about 2.5 seconds), keep the main subject in
   roughly the same part of the frame while changing shot scale, so the eye lands without
   searching. When cutting on movement, keep the direction of movement or camera travel the same

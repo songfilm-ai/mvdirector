@@ -729,6 +729,7 @@ def _timed_shots(
             video,
             snap_sections=snap_sections,
             pacing_plugin=config.plugins.pacing,
+            genre_override=config.music.genre,
         )
     ):
         shot_id = f"s{index + 1:03d}"
@@ -763,6 +764,7 @@ def _timed_shots(
                 num_frames=num_frames,
                 still=AssetState(attempts_allowed=shot_attempts),
                 video=AssetState(attempts_allowed=shot_attempts),
+                transition_in=seg.transition,  # type: ignore[arg-type]
             )
         )
     return shots
@@ -885,6 +887,24 @@ def _report_pace(shots: list[Shot]) -> None:
             shots[0].framing.value,
         )
         return
+    repeats = [
+        b.id for a, b in zip(shots[:-1], shots[1:]) if a.framing is b.framing and a.end == b.start
+    ]
+    if len(repeats) > len(shots) // 4:
+        log.warning(
+            "%d cut(s) join two shots of the same framing (%s...): they can read as jump cuts. "
+            "Alternate the shot scale across each cut.",
+            len(repeats),
+            ", ".join(repeats[:5]),
+        )
+    busy_short = [s.id for s in shots if s.duration < 1.5 and s.framing is Framing.WIDE]
+    if busy_short:
+        log.warning(
+            "%d shot(s) under 1.5s use wide framing (%s...): too short to read a wide frame. "
+            "Use one simple, tight subject on very short shots.",
+            len(busy_short),
+            ", ".join(busy_short[:5]),
+        )
     if len({s.intensity for s in shots}) < 2:
         return
     fit = statistics.correlation(

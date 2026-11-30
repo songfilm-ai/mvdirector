@@ -24,6 +24,8 @@ from mvdirector import tuning as tuning_mod
 from mvdirector.audio import alignment_qa as alignment_qa_mod
 from mvdirector.audio import broadcast_qa as broadcast_qa_mod
 from mvdirector.audio import cues as cues_mod
+from mvdirector.audio import cut_features as cut_features_mod
+from mvdirector.audio import genre as genre_mod
 from mvdirector.audio import lyrics as lyrics_mod
 from mvdirector.audio import stem_pack as stem_pack_mod
 from mvdirector.errors import MediaToolError
@@ -57,6 +59,7 @@ _MIN_KEY_CORRELATION = 0.25
 # Reject flat/atonal spectra whose mean-centered residuals spuriously correlate with a key profile
 # (ported from sherwinlu/weaveshift: weaveshift/audio.py).
 _MIN_CHROMA_CONTRAST = 0.12
+_MIN_PHASE_CONFIDENCE = 0.12  # kick/bass margin needed before moving Beat 1 off the first beat
 _CAMELOT_MAJOR: dict[str, str] = {
     "B": "1B",
     "F#": "2B",
@@ -205,17 +208,78 @@ def detect_beats(
     sr: int = ANALYSIS_SR,
     *,
     hint_bpm: float | None = None,
+    tight_prior: bool = False,
 ) -> tuple[float, list[float]]:
-    """Return (tempo in BPM, beat times in seconds), folded to ``hint_bpm`` or default range."""
+    """Return (tempo in BPM, beat times in seconds), folded to ``hint_bpm`` or default range.
+
+    ``tight_prior`` (an artist-supplied tempo) also constrains the tracker itself to +/-3%.
+    """
     import librosa
 
-    tempo, frames = librosa.beat.beat_track(y=samples, sr=sr, hop_length=HOP_LENGTH)
+    has_hint = hint_bpm is not None and math.isfinite(hint_bpm) and hint_bpm > 0.0
+    if has_hint and tight_prior:
+        # Known tempo: hold the tracker within +/-3% of it rather than letting it drift an octave.
+        from scipy import stats
+
+        assert hint_bpm is not None
+        try:
+            tempo, frames = librosa.beat.beat_track(
+                y=samples,
+                sr=sr,
+                hop_length=HOP_LENGTH,
+                start_bpm=hint_bpm,
+                prior=stats.uniform(loc=hint_bpm * 0.97, scale=hint_bpm * 0.06),
+            )
+        except TypeError:
+            # pyproject allows librosa versions whose beat_track has no ``prior``; start the
+            # tracker at the stated tempo instead (the result is still folded to it below).
+            log.info("This librosa has no beat-tracker prior; starting at %.1f BPM", hint_bpm)
+            tempo, frames = librosa.beat.beat_track(
+                y=samples, sr=sr, hop_length=HOP_LENGTH, start_bpm=hint_bpm
+            )
+    else:
+        tempo, frames = librosa.beat.beat_track(y=samples, sr=sr, hop_length=HOP_LENGTH)
     times = librosa.frames_to_time(frames, sr=sr, hop_length=HOP_LENGTH)
     raw_tempo = float(np.atleast_1d(tempo)[0])
     beat_list = [float(t) for t in times]
-    if hint_bpm is not None and math.isfinite(hint_bpm) and hint_bpm > 0.0:
+    if has_hint:
+        assert hint_bpm is not None
         return fold_tempo_to_hint(raw_tempo, hint_bpm, beat_list)
     return fold_tempo(raw_tempo, beat_list)
+
+
+def fill_beat_gaps(beats: list[float], duration: float) -> list[float]:
+    """Extend the grid at the median beat period across drumless stretches.
+
+    A drum or percussion stem is silent in an a-cappella or piano intro, an outro or a break, so
+    the tracker finds no beats there and those passages have no grid to cut on. Beats are
+    extrapolated back to the start and forward to the end, and gaps longer than 1.5 periods are
+    filled with evenly spaced beats, so the grid stays phase-continuous with the drummed parts.
+    """
+    if len(beats) < 4 or duration <= 0.0:
+        return beats
+    period = float(np.median(np.diff(beats)))
+    if not math.isfinite(period) or period <= 0.0:
+        return beats
+    filled: list[float] = []
+    t = beats[0] - period
+    head: list[float] = []
+    while t >= 0.0:
+        head.append(t)
+        t -= period
+    filled.extend(reversed(head))
+    for a, b in zip(beats[:-1], beats[1:]):
+        filled.append(a)
+        gap = b - a
+        if gap > 1.5 * period:
+            steps = round(gap / period)
+            filled.extend(a + gap * k / steps for k in range(1, steps))
+    filled.append(beats[-1])
+    t = beats[-1] + period
+    while t < duration - 0.25 * period:
+        filled.append(t)
+        t += period
+    return [round(b, 4) for b in filled]
 
 
 def bars_from_beats(beats: list[float], beats_per_bar: int) -> list[float]:
@@ -1093,6 +1157,12 @@ def analyze_project(project: Project) -> Analysis:
         lyrics_path = None
 
     lyrics_raw = lyrics_path.read_text("utf-8-sig") if lyrics_path is not None else ""
+    tags_inferred = lyrics_mod.lyrics_tags_inferred(lyrics_path, lyrics_raw)
+    if tags_inferred:
+        log.info(
+            "lyrics.txt tags were derived by `mvd prepare`; audio voice turns outweigh them "
+            "(edit the file to make its tags authoritative)"
+        )
     lyrics_for_tuning = (
         ""
         if lyrics_path is None or tuning_mod.is_starter_input(lyrics_path, "lyrics.txt")
@@ -1142,8 +1212,71 @@ def analyze_project(project: Project) -> Analysis:
             else None
         )
         beat_source = rhythm_audio if rhythm_audio is not None else mix
-    tempo, beats = detect_beats(beat_source)
-    bars = bars_from_beats(beats, effective_beats_per_bar)
+    music = project.config.music
+    music_style = tuning_mod.musical_style_text(style_for_tuning)
+    style_bpm = genre_mod.parse_bpm(music_style)
+    hint_bpm = music.bpm if music.bpm is not None else style_bpm
+    bpm_source: Literal["config", "style", "detected"] = (
+        "config" if music.bpm is not None else ("style" if style_bpm is not None else "detected")
+    )
+    tempo, beats = detect_beats(beat_source, hint_bpm=hint_bpm, tight_prior=hint_bpm is not None)
+    if beat_source is not mix:
+        filled = fill_beat_gaps(beats, duration)
+        if len(filled) > len(beats):
+            log.info(
+                "Extended the beat grid by %d beat(s) across drumless passages",
+                len(filled) - len(beats),
+            )
+            beats = filled
+    if hint_bpm is not None:
+        log.info("Beat tracking held to the %s tempo of %.1f BPM", bpm_source, hint_bpm)
+
+    # Phase-lock Beat 1 on the kick (drum band) and bass instead of assuming the first beat.
+    bass_stems = [s for s in discovered_stems if s.role == "bass"]
+    bass_audio = (
+        stem_pack_mod.load_stems_mono_sum(bass_stems, ANALYSIS_SR, loader=load_mono)
+        if bass_stems
+        else None
+    )
+    downbeat_phase, downbeat_confidence, half_time = 0, 0.0, False
+    try:
+        bands, band_times = cut_features_mod.drum_bands(beat_source, ANALYSIS_SR)
+        bass_env = bass_times = None
+        if bass_audio is not None:
+            import librosa
+
+            bass_env = librosa.onset.onset_strength(
+                y=bass_audio, sr=ANALYSIS_SR, hop_length=HOP_LENGTH
+            )
+            bass_times = librosa.frames_to_time(
+                np.arange(bass_env.size), sr=ANALYSIS_SR, hop_length=HOP_LENGTH
+            )
+        downbeat_phase, downbeat_confidence = cut_features_mod.estimate_downbeat_phase(
+            beats,
+            bands[0],
+            band_times,
+            effective_beats_per_bar,
+            bass_env=bass_env,
+            bass_times=bass_times,
+        )
+        half_time = genre_mod.mentions_half_time(music_style) or (
+            cut_features_mod.is_half_time(
+                beats, bands[2], band_times, downbeat_phase, effective_beats_per_bar, tempo
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - fall back to the first beat as Beat 1
+        log.warning("Skipped downbeat phase detection: %s", exc)
+    if downbeat_confidence < _MIN_PHASE_CONFIDENCE:
+        downbeat_phase = 0
+    elif downbeat_phase:
+        log.info(
+            "Beat 1 is detected beat %d (kick/bass confidence %.2f)",
+            downbeat_phase + 1,
+            downbeat_confidence,
+        )
+    bars = bars_from_beats(beats[downbeat_phase:], effective_beats_per_bar)
+    if half_time:
+        log.info("Half-time feel: clip lengths count two beats as one visual beat")
     log.info("Tempo %.1f BPM, %d beats, %d bars, %.1fs", tempo, len(beats), len(bars), duration)
     if len(bars) < 2:
         log.warning("No usable beat grid was found; shots will be cut at equal intervals.")
@@ -1200,7 +1333,9 @@ def analyze_project(project: Project) -> Analysis:
             len(alignment_warnings),
         )
 
-    multi_singer_hint = lyrics_mod.labels_have_multiple_singers(line.section for line in lines)
+    multi_singer_hint = not tags_inferred and lyrics_mod.labels_have_multiple_singers(
+        line.section for line in lines
+    )
     vocal_turns = (
         detect_vocal_turns(vocals, ANALYSIS_SR, force_two_voices=multi_singer_hint)
         if vocals is not None
@@ -1260,6 +1395,50 @@ def analyze_project(project: Project) -> Analysis:
         level = logging.WARNING if bqa_report.problems() else logging.INFO
         log.log(level, "Broadcast audio QA: %s", bqa_report.summary())
 
+    key_text = music.key or ""
+    stated_key = genre_mod.parse_key_setting(key_text) or (
+        None if music.key else genre_mod.parse_key(music_style)
+    )
+    if stated_key is not None:
+        tonic, mode_name = stated_key
+        key_label = f"{tonic} {mode_name}"
+        musical_features = musical_features.model_copy(
+            update={"key": key_label, "mode": mode_name, "camelot": camelot_key(key_label)}
+        )
+        log.info("Using the stated key %s", key_label)
+
+    cut_features = None
+    if video.cut_mode == "scored":
+        try:
+            cut_features = cut_features_mod.compute_cut_features(
+                mix,
+                ANALYSIS_SR,
+                beats=beats,
+                bars=bars,
+                duration=duration,
+                beat_source=beat_source,
+                vocal_windows=windows,
+                word_spans=[(w.start, w.end) for w in words],
+                beats_per_bar=effective_beats_per_bar,
+            )
+        except Exception as exc:  # noqa: BLE001 - the cutter falls back to bar_intensity
+            log.warning("Skipped scored-cut feature extraction: %s", exc)
+        else:
+            bass_spans = [
+                span
+                for info in (stem_arrangement.stems if stem_arrangement else [])
+                if info.role == "bass"
+                for span in info.active_spans
+            ]
+            cut_features = cut_features.model_copy(
+                update={
+                    "visual_beat_multiple": 2 if half_time else 1,
+                    "downbeat_confidence": downbeat_confidence,
+                    "bpm_source": bpm_source,
+                    "bass_entries": cut_features_mod.bass_entries(bass_spans),
+                }
+            )
+
     analysis = Analysis(
         duration=round(duration, 3),
         tempo_bpm=round(tempo, 2),
@@ -1269,11 +1448,13 @@ def analyze_project(project: Project) -> Analysis:
         vocal_windows=windows,
         vocal_turns=vocal_turns,
         lyric_lines=lines,
+        lyric_tags_inferred=tags_inferred,
         alignment_warnings=alignment_warnings,
         broadcast_qa=broadcast_qa_model,
         musical_features=musical_features,
         cues=audio_cues,
         stems=stem_arrangement,
+        cut_features=cut_features,
     )
     profile = tuning_mod.profile_track(
         lyrics_text=lyrics_for_tuning,
@@ -1281,4 +1462,20 @@ def analyze_project(project: Project) -> Analysis:
         title_hint=project.config.title,
         analysis=analysis,
     )
-    return analysis.model_copy(update={"track_profile": profile})
+    genre = genre_mod.infer_genre(
+        style_text=music_style,
+        lyrics_text=lyrics_for_tuning,
+        tempo_bpm=tempo / 2 if half_time else tempo,
+        mode=musical_features.mode if musical_features else None,
+        profile=profile,
+        features=musical_features,
+        override=music.genre,
+    )
+    log.info(
+        "Cutting genre: %s (%s, confidence %.2f): %s",
+        genre.genre,
+        genre.source,
+        genre.confidence,
+        "; ".join(genre.reasons),
+    )
+    return analysis.model_copy(update={"track_profile": profile, "genre": genre})

@@ -590,6 +590,11 @@ _EXPLICIT_FEMALE_VOCAL_RE = re.compile(
 )
 
 
+def musical_style_text(style_text: str) -> str:
+    """The positive musical part of ``style.md``: no Visual/Exclusions sections, no ``-tags``."""
+    return strip_negative_style_tags(_musical_style_portion(style_text))
+
+
 def _musical_style_portion(style_text: str) -> str:
     """Return only the musical/style portion of ``style.md`` before Visual/Exclusions sections."""
     stops = [

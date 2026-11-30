@@ -278,6 +278,183 @@
       "title": "BroadcastAudioQA",
       "type": "object"
     },
+    "CutFeatures": {
+      "additionalProperties": false,
+      "description": "Time-aligned signals the scored cutting engine (``video.cut_mode: scored``) reads.\n\nEvery list is optional so older ``analysis.json`` files stay valid; the cutter falls back to\n``bar_intensity`` and the beat grid when a signal is missing or its length does not match.",
+      "properties": {
+        "bar_energy": {
+          "description": "Smoothed 0-1 energy per bar combining loudness, onset density and spectral flux.",
+          "items": {
+            "type": "number"
+          },
+          "title": "Bar Energy",
+          "type": "array"
+        },
+        "bar_energy_slope": {
+          "description": "Per-bar change in bar_energy (positive while a section builds).",
+          "items": {
+            "type": "number"
+          },
+          "title": "Bar Energy Slope",
+          "type": "array"
+        },
+        "bar_onset_density": {
+          "description": "Onsets per beat in each bar, scaled so the busiest bar is 1.0 (fills).",
+          "items": {
+            "type": "number"
+          },
+          "title": "Bar Onset Density",
+          "type": "array"
+        },
+        "beat_strength": {
+          "description": "0-1 drum transient strength at each beat (aligned with Analysis.beats).",
+          "items": {
+            "type": "number"
+          },
+          "title": "Beat Strength",
+          "type": "array"
+        },
+        "beat_snare": {
+          "description": "0-1 snare-likeness of each beat: high-band versus low-band onset share.",
+          "items": {
+            "type": "number"
+          },
+          "title": "Beat Snare",
+          "type": "array"
+        },
+        "novelty_boundaries": {
+          "description": "Section boundaries (seconds) found from a self-similarity novelty curve.",
+          "items": {
+            "type": "number"
+          },
+          "title": "Novelty Boundaries",
+          "type": "array"
+        },
+        "tail_start": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Start of the outro's final decaying energy tail, held as one uncut shot.",
+          "title": "Tail Start"
+        },
+        "word_spans": {
+          "description": "Sung word timings, so cuts can avoid landing mid-word.",
+          "items": {
+            "$ref": "#/$defs/TimeSpan"
+          },
+          "title": "Word Spans",
+          "type": "array"
+        },
+        "beat_crash": {
+          "description": "0-1 cymbal-crash strength at each beat (very high band drum onsets).",
+          "items": {
+            "type": "number"
+          },
+          "title": "Beat Crash",
+          "type": "array"
+        },
+        "drum_mutes": {
+          "description": "Short 1-4 beat drum dropouts; start and re-entry are strong cut points.",
+          "items": {
+            "$ref": "#/$defs/TimeSpan"
+          },
+          "title": "Drum Mutes",
+          "type": "array"
+        },
+        "bass_entries": {
+          "description": "Times the bass stem comes in after a rest (structural transitions).",
+          "items": {
+            "type": "number"
+          },
+          "title": "Bass Entries",
+          "type": "array"
+        },
+        "visual_beat_multiple": {
+          "default": 1,
+          "description": "2 when the song reads half-time: clip targets count two audio beats as one.",
+          "maximum": 2,
+          "minimum": 1,
+          "title": "Visual Beat Multiple",
+          "type": "integer"
+        },
+        "downbeat_confidence": {
+          "default": 0.0,
+          "description": "How clearly the kick/bass pattern located Beat 1 (0 = phase assumed).",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Downbeat Confidence",
+          "type": "number"
+        },
+        "bpm_source": {
+          "default": "detected",
+          "description": "Where the tempo prior came from.",
+          "enum": [
+            "config",
+            "style",
+            "detected"
+          ],
+          "title": "Bpm Source",
+          "type": "string"
+        }
+      },
+      "title": "CutFeatures",
+      "type": "object"
+    },
+    "GenreInference": {
+      "additionalProperties": false,
+      "description": "Which cutting profile the scored cutter uses, and why.",
+      "properties": {
+        "genre": {
+          "enum": [
+            "pop",
+            "ballad",
+            "rock",
+            "dance_pop",
+            "edm",
+            "hiphop"
+          ],
+          "title": "Genre",
+          "type": "string"
+        },
+        "source": {
+          "description": "music.genre in project.yaml, keywords in the style text, or inferred.",
+          "enum": [
+            "config",
+            "style",
+            "inferred"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "confidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "reasons": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reasons",
+          "type": "array"
+        }
+      },
+      "required": [
+        "genre",
+        "source",
+        "confidence"
+      ],
+      "title": "GenreInference",
+      "type": "object"
+    },
     "LyricLine": {
       "additionalProperties": false,
       "properties": {
@@ -802,6 +979,12 @@
       "title": "Lyric Lines",
       "type": "array"
     },
+    "lyric_tags_inferred": {
+      "default": false,
+      "description": "True when lyrics.txt is still the file `mvd prepare` derived, so its section and singer tags are guesses: they no longer force two-voice diarization or singer-handoff cuts, and scored mode treats their section starts as soft anchors.",
+      "title": "Lyric Tags Inferred",
+      "type": "boolean"
+    },
     "alignment_warnings": {
       "description": "Pre-spend acoustic/boundary lyric alignment diagnostics.",
       "items": {
@@ -877,6 +1060,30 @@
       },
       "title": "Chapters",
       "type": "array"
+    },
+    "cut_features": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CutFeatures"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Energy, transient, structure and tail signals for the scored cutter."
+    },
+    "genre": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GenreInference"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Cutting genre profile for the scored cutter and where it came from."
     }
   },
   "required": [

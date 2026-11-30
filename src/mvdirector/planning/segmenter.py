@@ -41,6 +41,7 @@ class Segment:
     intensity: float
     section: str | None = None
     voice: str | None = None
+    transition: str | None = None  # into this shot; None = video.transition
 
     @property
     def duration(self) -> float:
@@ -393,7 +394,12 @@ def _singer_handoff_windows(analysis: Analysis) -> list[tuple[float, float]]:
     prev_singers: set[str] | None | object = False
     prev_end = 0.0
     timed_lines = sorted(
-        (ln for ln in analysis.lyric_lines if ln.start is not None and ln.end is not None),
+        (
+            ln
+            for ln in analysis.lyric_lines
+            # Derived singer tags are guesses: only the audio's voice turns place handoffs then.
+            if ln.start is not None and ln.end is not None and not analysis.lyric_tags_inferred
+        ),
         key=lambda ln: ln.start,  # type: ignore[arg-type, return-value]
     )
     for line in timed_lines:
@@ -482,8 +488,14 @@ def _validate_pacing_cuts(
     duration: float,
     video: VideoConfig,
     analysis: Analysis | None = None,
+    *,
+    floor_override: float | None = None,
 ) -> list[float] | None:
-    """Validate plugin cut points are finite, increasing, cover [0, duration], and obey bounds."""
+    """Validate plugin cut points are finite, increasing, cover [0, duration], and obey bounds.
+
+    ``floor_override`` replaces the min-clip settings as the floor (scored mode uses the genre's
+    readability floor instead of ``video.min_clip_seconds``).
+    """
     if not isinstance(candidate, list) or len(candidate) < 2:
         return None
     pts: list[float] = []
@@ -511,15 +523,30 @@ def _validate_pacing_cuts(
     )
     for prev, nxt in zip(pts[:-1], pts[1:]):
         span = nxt - prev
-        raw_min = (
-            _min_clip_for_span(analysis, video, prev, nxt, lyric_spans)
-            if analysis is not None
-            else fallback_min
-        )
+        if floor_override is not None:
+            raw_min = floor_override
+        elif analysis is not None:
+            raw_min = _min_clip_for_span(analysis, video, prev, nxt, lyric_spans)
+        else:
+            raw_min = fallback_min
         min_clip = min(raw_min, duration)
         if span <= 0.0 or span < min_clip - 1e-2 or span > max_clip + 1e-2:
             return None
     return pts
+
+
+def _handoff_cuts(analysis: Analysis, video: VideoConfig, *, snap_sections: bool) -> list[float]:
+    """Cuts inside the silent gap whenever the active singer changes (when handoffs apply)."""
+    duration, bars = analysis.duration, analysis.bars
+    solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    use_handoffs = snap_sections or video.cut_mode == "phrases" or len(solo_voices) >= 2
+    if not use_handoffs:
+        return []
+    return [
+        cut
+        for gs, ge in _singer_handoff_windows(analysis)
+        if 0.0 < (cut := _pick_handoff_cut(gs, ge, bars, analysis.beats)) < duration
+    ]
 
 
 def cut_points(
@@ -528,6 +555,7 @@ def cut_points(
     *,
     snap_sections: bool = False,
     pacing_plugin: str | None = None,
+    genre_override: str = "auto",
 ) -> list[float]:
     """Shot boundaries from 0 to the song's end, on bar lines or phrase boundaries.
 
@@ -541,17 +569,22 @@ def cut_points(
     if not math.isfinite(duration) or duration <= 0.0:
         return [0.0]
     max_clip_seconds = max(0.1, video.max_clip_seconds)
-    solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
-    use_handoffs = snap_sections or video.cut_mode == "phrases" or len(solo_voices) >= 2
-    handoff_cuts = (
-        [
-            cut
-            for gs, ge in _singer_handoff_windows(analysis)
-            if 0.0 < (cut := _pick_handoff_cut(gs, ge, bars, analysis.beats)) < duration
-        ]
-        if use_handoffs
-        else []
-    )
+    handoff_cuts = _handoff_cuts(analysis, video, snap_sections=snap_sections)
+    if video.cut_mode == "scored":
+        from mvdirector.planning.scored_cutter import minimum_floor, scored_cut_points
+
+        scored = scored_cut_points(
+            analysis, video, handoff_cuts=handoff_cuts, genre_override=genre_override
+        )
+        if scored:
+            return _run_pacing_plugin(
+                scored,
+                analysis,
+                video,
+                pacing_plugin,
+                floor_override=minimum_floor(analysis, video, genre_override),
+            )
+        log.warning("Scored cutter needs a beat grid; falling back to bar cuts.")
     points = [0.0]
     if video.cut_mode == "phrases":
         points = _phrase_points(analysis, bars)
@@ -678,21 +711,36 @@ def cut_points(
     cuts = [round(p, 3) for p in final]
     if video.prefer_vocal_onset and analysis.vocal_windows and not handoff_cuts:
         cuts = shift_to_vocal_onset(cuts, analysis.vocal_windows, video)
-    if pacing_plugin:
-        try:
-            fn = plugins.load_plugin(plugins.PACING_GROUP, pacing_plugin)
-            proposed = fn(list(cuts), analysis, video)
-            validated = _validate_pacing_cuts(proposed, duration, video, analysis=analysis)
-            if validated is not None:
-                return validated
-            log.warning(
-                "Pacing plugin %r returned invalid cut points; falling back to default cuts.",
-                pacing_plugin,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "Pacing plugin %r failed (%s); falling back to default cuts.", pacing_plugin, exc
-            )
+    return _run_pacing_plugin(cuts, analysis, video, pacing_plugin)
+
+
+def _run_pacing_plugin(
+    cuts: list[float],
+    analysis: Analysis,
+    video: VideoConfig,
+    pacing_plugin: str | None,
+    *,
+    floor_override: float | None = None,
+) -> list[float]:
+    """Let a pacing plugin replace ``cuts``; keep them when it fails or returns invalid points."""
+    if not pacing_plugin:
+        return cuts
+    try:
+        fn = plugins.load_plugin(plugins.PACING_GROUP, pacing_plugin)
+        proposed = fn(list(cuts), analysis, video)
+        validated = _validate_pacing_cuts(
+            proposed, analysis.duration, video, analysis=analysis, floor_override=floor_override
+        )
+        if validated is not None:
+            return validated
+        log.warning(
+            "Pacing plugin %r returned invalid cut points; falling back to default cuts.",
+            pacing_plugin,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "Pacing plugin %r failed (%s); falling back to default cuts.", pacing_plugin, exc
+        )
     return cuts
 
 
@@ -809,13 +857,33 @@ def segment(
     *,
     snap_sections: bool = False,
     pacing_plugin: str | None = None,
+    genre_override: str = "auto",
 ) -> list[Segment]:
-    points = cut_points(analysis, video, snap_sections=snap_sections, pacing_plugin=pacing_plugin)
+    points = cut_points(
+        analysis,
+        video,
+        snap_sections=snap_sections,
+        pacing_plugin=pacing_plugin,
+        genre_override=genre_override,
+    )
+    transitions: list[str | None] = [None] * max(0, len(points) - 1)
+    if video.cut_mode == "scored" and video.transition_typing == "auto":
+        from mvdirector.planning.scored_cutter import scored_transitions
+
+        transitions = list(
+            scored_transitions(
+                analysis,
+                video,
+                points,
+                handoff_cuts=_handoff_cuts(analysis, video, snap_sections=snap_sections),
+                genre_override=genre_override,
+            )
+        )
     timeline = section_timeline(analysis)
     lyric_spans = _effective_aligned_lyric_spans(analysis)
     section_lines = _SectionLines(analysis)
     segments = []
-    for start, end in zip(points[:-1], points[1:]):
+    for k, (start, end) in enumerate(zip(points[:-1], points[1:])):
         if end <= start:
             continue
         is_lipsync = _is_sung_span(
@@ -830,6 +898,7 @@ def segment(
                 intensity=_intensity_between(analysis, start, end),
                 section=section_lines.between(timeline, start, end),
                 voice=dominant_voice(analysis.vocal_turns, start, end),
+                transition=transitions[k] if k < len(transitions) else None,
             )
         )
     return segments

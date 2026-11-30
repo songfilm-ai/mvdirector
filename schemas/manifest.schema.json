@@ -1186,6 +1186,25 @@
           "default": "cut",
           "description": "Shot continuity link to the preceding shot ('cut', 'reframe', or 'continue')."
         },
+        "transition_in": {
+          "anyOf": [
+            {
+              "enum": [
+                "cut",
+                "blend",
+                "whip",
+                "flash"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Transition from the previous shot into this one; null uses video.transition. Set per cut by the scored cutter's transition typing.",
+          "title": "Transition In"
+        },
         "end_frame_path": {
           "anyOf": [
             {
