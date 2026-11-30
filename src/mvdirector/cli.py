@@ -2388,6 +2388,52 @@ def bench_qc(
         raise _fail(exc) from exc
 
 
+@bench_app.command("lipsync")
+def bench_lipsync(
+    project: Path = typer.Option(
+        Path("."), "--project", "-p", help="Project folder with rendered singing takes."
+    ),
+    backend: str = typer.Option(
+        "stable_syncnet", "--backend", "-b", help="Lip-sync scorer: stable_syncnet or mediapipe."
+    ),
+    decoy_shift: list[float] | None = typer.Option(
+        None,
+        "--decoy-shift",
+        "-d",
+        help="Also test the decoy rule with this shift in seconds (repeatable: -d 0.6 -d 1.2).",
+    ),
+    output: Path = typer.Option(
+        Path("benchmarks/lipsync.json"), "--output", "-o", help="Per-take results (JSON)."
+    ),
+) -> None:
+    """Measure whether a lip-sync backend tells each take's own vocal from other shots' vocals.
+
+    Needs no labels. Each take is scored once per singing shot (plus 2 x decoys), so SyncNet
+    takes about a second per score on a GPU.
+    """
+    from mvdirector.bench.lipsync import render_lipsync_markdown, run_lipsync_benchmark
+
+    if backend not in ("stable_syncnet", "mediapipe"):
+        raise typer.BadParameter("must be stable_syncnet or mediapipe", param_hint="--backend")
+    try:
+        report = run_lipsync_benchmark(
+            project,
+            backend,  # type: ignore[arg-type]
+            decoy_shifts=decoy_shift,
+            progress=lambda t: typer.echo(
+                f"{t.shot} attempt {t.attempt}: own {t.own:.2f}, ranks above "
+                f"{t.rank_pct:.0%} of other vocals"
+            ),
+        )
+    except MVDError as exc:
+        raise _fail(exc) from exc
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(report.to_json(), encoding="utf-8")
+    typer.echo("")
+    typer.echo(render_lipsync_markdown(report))
+    typer.echo(f"Per-take results written to {output}")
+
+
 @app.command()
 def schema(
     directory: Path = typer.Argument(Path("schemas"), help="Where to write schemas."),
