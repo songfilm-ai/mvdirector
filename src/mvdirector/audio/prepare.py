@@ -811,15 +811,17 @@ def prepare_project(
     )
     with project.run_lock():
         ensure_writable(project, overwrite=overwrite)
+        # Each marker sits beside the file actually written (write_text resolves symlinks), which
+        # is where analyze looks for it; beside a symlinked input's link it would never be found.
         lyrics_path = project.write_text(lyrics_rel, lyrics_text)
         project.write_text(
-            inferred_lyrics_marker(Path(lyrics_rel)),
+            project.rel(inferred_lyrics_marker(lyrics_path)),
             inferred_lyrics_marker_text(lyrics_text, source="llm" if used_llm else "heuristic"),
         )
         style_path = project.write_text(style_rel, style_text)
         # The brief restates prepare's own tempo estimate; analyze must not take it as the user's.
         project.write_text(
-            inferred_lyrics_marker(Path(style_rel)),
+            project.rel(inferred_lyrics_marker(style_path)),
             inferred_lyrics_marker_text(
                 style_text, source="llm" if used_llm else "heuristic", file_name="style.md"
             ),
