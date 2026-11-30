@@ -1157,6 +1157,12 @@ def analyze_project(project: Project) -> Analysis:
         lyrics_path = None
 
     lyrics_raw = lyrics_path.read_text("utf-8-sig") if lyrics_path is not None else ""
+    tags_inferred = lyrics_mod.lyrics_tags_inferred(lyrics_path, lyrics_raw)
+    if tags_inferred:
+        log.info(
+            "lyrics.txt tags were derived by `mvd prepare`; audio voice turns outweigh them "
+            "(edit the file to make its tags authoritative)"
+        )
     lyrics_for_tuning = (
         ""
         if lyrics_path is None or tuning_mod.is_starter_input(lyrics_path, "lyrics.txt")
@@ -1327,7 +1333,9 @@ def analyze_project(project: Project) -> Analysis:
             len(alignment_warnings),
         )
 
-    multi_singer_hint = lyrics_mod.labels_have_multiple_singers(line.section for line in lines)
+    multi_singer_hint = not tags_inferred and lyrics_mod.labels_have_multiple_singers(
+        line.section for line in lines
+    )
     vocal_turns = (
         detect_vocal_turns(vocals, ANALYSIS_SR, force_two_voices=multi_singer_hint)
         if vocals is not None
@@ -1440,6 +1448,7 @@ def analyze_project(project: Project) -> Analysis:
         vocal_windows=windows,
         vocal_turns=vocal_turns,
         lyric_lines=lines,
+        lyric_tags_inferred=tags_inferred,
         alignment_warnings=alignment_warnings,
         broadcast_qa=broadcast_qa_model,
         musical_features=musical_features,

@@ -392,7 +392,12 @@ def _singer_handoff_windows(analysis: Analysis) -> list[tuple[float, float]]:
     prev_singers: set[str] | None | object = False
     prev_end = 0.0
     timed_lines = sorted(
-        (ln for ln in analysis.lyric_lines if ln.start is not None and ln.end is not None),
+        (
+            ln
+            for ln in analysis.lyric_lines
+            # Derived singer tags are guesses: only the audio's voice turns place handoffs then.
+            if ln.start is not None and ln.end is not None and not analysis.lyric_tags_inferred
+        ),
         key=lambda ln: ln.start,  # type: ignore[arg-type, return-value]
     )
     for line in timed_lines:
