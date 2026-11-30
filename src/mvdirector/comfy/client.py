@@ -753,6 +753,20 @@ class ComfyClient:
         except httpx.TransportError as exc:
             log.debug("ComfyUI /interrupt request failed (%s); ignoring", exc)
 
+    def delete_history(self, prompt_id: str) -> None:
+        """Best-effort removal of a finished prompt from ComfyUI's ``/history`` store."""
+        validated = _validate_prompt_id(prompt_id, label="Invalid ComfyUI prompt_id")
+        try:
+            response = self._http.post(
+                "/history",
+                json={"delete": [validated]},
+                timeout=min(self._config.request_timeout, 10.0),
+            )
+            if response.status_code >= 400:
+                log.debug("ComfyUI POST /history returned HTTP %d; ignoring", response.status_code)
+        except httpx.TransportError as exc:
+            log.debug("ComfyUI POST /history request failed (%s); ignoring", exc)
+
     def upload(
         self,
         path: Path,
@@ -829,6 +843,8 @@ class ComfyClient:
             )
         )
         path = self.download_output(entry, output, destination)
+        if self._config.cleanup_after_download:
+            self.delete_history(prompt_id)
         self._emit_progress(
             ComfyProgress(
                 prompt_id=prompt_id,
@@ -1037,6 +1053,8 @@ class ComfyClient:
                                     )
                                 handle.write(chunk)
                         temp_path.replace(destination)
+                        if self._config.cleanup_after_download:
+                            self._cleanup_local_output_file(filename, subfolder, file_type)
                         return destination
             except ComfyJobError:
                 temp_path.unlink(missing_ok=True)
@@ -1053,6 +1071,35 @@ class ComfyClient:
         )
 
     # --------------------------------------------------------------- private
+
+    def _cleanup_local_output_file(self, filename: str, subfolder: str, file_type: str) -> None:
+        """Best-effort unlink of a downloaded ComfyUI output file when ``output_dir`` is set."""
+        raw_output_dir = self._config.output_dir
+        if not raw_output_dir or file_type != "output":
+            return
+        if not _is_safe_comfy_path(filename, subfolder):
+            return
+        try:
+            root = Path(raw_output_dir).expanduser().resolve()
+            if not root.is_dir():
+                return
+            rel = Path(subfolder) / filename if subfolder else Path(filename)
+            current = root
+            for part in rel.parts:
+                if part in ("", "."):
+                    continue
+                current = current / part
+                if current.is_symlink():
+                    log.debug("Refusing to unlink symlinked ComfyUI output path: %s", current)
+                    return
+            resolved = current.resolve()
+            if resolved == root or not resolved.is_relative_to(root):
+                log.debug("Refusing to unlink ComfyUI output path outside output_dir: %s", current)
+                return
+            if current.is_file():
+                current.unlink(missing_ok=True)
+        except OSError as exc:
+            log.debug("Failed to remove ComfyUI output '%s' from output_dir: %s", filename, exc)
 
     def _request(
         self,

@@ -1772,8 +1772,13 @@ def upscale(
     width: int | None = None,
     height: int | None = None,
     on_shot_done: Callable[[str, int, int], None] | None = None,
+    max_concurrency: int | None = None,
 ) -> list[Path]:
-    """Upscale winning/approved draft clips through the optional 'upscale' workflow."""
+    """Upscale winning/approved draft clips through the optional 'upscale' workflow.
+
+    ``max_concurrency`` (default ``comfy.max_concurrency``) upscales several shots at once; each
+    extra worker leases its own endpoint from ``comfy_provider`` when that provider is pooled.
+    """
     project = open_project(project_dir)
     if "upscale" not in project.config.comfy.workflows:
         raise MVDError(
@@ -1799,6 +1804,8 @@ def upscale(
             width=width,
             height=height,
             on_shot_done=on_shot_done,
+            max_concurrency=max_concurrency,
+            comfy_provider=comfy_provider,
         )
 
 

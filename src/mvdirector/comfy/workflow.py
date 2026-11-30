@@ -12,6 +12,7 @@ your own exported workflow, so workflows can be swapped or upgraded without code
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -190,6 +191,20 @@ class WorkflowTemplate:
         if output_node is not None and output_node not in self._graph:
             found.append(f"Output node {output_node} does not exist")
         return found
+
+    def digest(self) -> str:
+        """Short hash of this template's graph and bindings, for "is the result still valid?".
+
+        Changes when the workflow graph or its bindings (inputs, defaults, output) change, so a
+        cached result made by an older version of the workflow is recognised as stale.
+        """
+        canonical = json.dumps(
+            {"graph": self._graph, "bindings": self.bindings.model_dump(mode="json")},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
     def render(self, params: dict[str, Any]) -> dict[str, Any]:
         """Return a copy of the graph with ``params`` (over ``defaults``) written in.

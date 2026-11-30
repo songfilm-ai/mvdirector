@@ -124,7 +124,7 @@ flowchart LR
 - **Priority-ordered N-slot binding & node pruning:** For each shot, `ShotRunner` fills available reference slots in priority order (`lead > set > secondaries > props`), aligns `@imageN` handles when `comfy.reference_notation: tags`, and **prunes unused optional `LoadImage` / `LoadVideo` nodes** from the per-shot graph so missing optional inputs never leak stale placeholder filenames.
 - **HTTP client & caching (`comfy/client.py`, `comfy/cache.py`, `comfy/provider.py`):**
   - Uses ComfyUI's core HTTP endpoints (`/system_stats`, `/upload/image`, `/prompt`, `/history/{id}`, `/view`) with polling instead of relying on WebSockets for job completion, ensuring reliability across local, LAN, SSH-tunnel, and cloud reverse proxies. Optional endpoints (`/free`, `/object_info`, `HEAD /view`) degrade gracefully across ComfyUI versions.
-  - Supports opt-in content-addressed render caching (`comfy.cache_enabled` under `<project>/.comfy_cache`), SHA-256 upload deduplication (`comfy.dedup_uploads`), VRAM pre-checks (`comfy.min_free_vram_gb`), VRAM unloading between stills and videos (`POST /free`), and explicit opt-in Comfy.org API key forwarding (`comfy.api_key_comfy_org`).
+  - Supports opt-in content-addressed render caching (`comfy.cache_enabled` under `<project>/.comfy_cache`), SHA-256 upload deduplication (`comfy.dedup_uploads`), VRAM pre-checks (`comfy.min_free_vram_gb`), VRAM unloading between stills and videos (`POST /free`), explicit opt-in Comfy.org API key forwarding (`comfy.api_key_comfy_org`), and post-download cleanup (`comfy.cleanup_after_download`, on by default: deletes the finished prompt's `/history` entry and, when `comfy.output_dir` is set, the downloaded file from ComfyUI's output folder).
   - `ComfyEndpointProvider.lease(project)` abstracts endpoint routing (`StaticComfyProvider` by default; swappable for GPU pod pools in hosted deployments).
 
 ### 3.5 Generation, QC & Retry Closed Loop (`generation/runner.py`, `qc/`, `retry.py`)
@@ -144,7 +144,7 @@ flowchart TD
   - `ImageQC` checks dimensions, sharpness, MediaPipe/InsightFace face presence & framing, `no_people` on b-roll, identity, and `VisionJudge` (`vision_spec`, `vision_artifacts`, `vision_character`, optional two-pass `vision_blind_observer`).
   - `VideoQC` checks dimensions, duration, temporal stability (static/jump-cut/flicker, relaxed for `allow_cuts`), face presence, advisory lip-sync (`MediaPipeMouthTracker` or `StableSyncNetScorer`), identity, `join_continuity`, `beat_motion`, `color_drift`, and sampled-frame `VisionJudge`.
   - Any hard-check failure rejects the attempt; otherwise the weighted average (`qc.weights`) must meet `qc.pass_score` (plus `qc.opening_threshold_margin` for shots in `planning.opening_seconds`).
-- **Retry ladder (`retry.py`):** Escalates `new_seed` → `rewrite_prompt` (LLM rewrites from QC failure reasons) → `adjust_params` (e.g. higher `steps`). Supports `keep_still_on_video_fail`, targeted `in_place_repair`, `lipsync_fallback` (downgrade exhausted singing shot to `performance` or `broll`), and `smart_cutaway_rescue`.
+- **Retry ladder (`retry.py`):** Escalates `new_seed` → `rewrite_prompt` (LLM rewrites from QC failure reasons) → `adjust_params` (e.g. higher `steps`). Supports `keep_still_on_video_fail`, targeted `in_place_repair`, `lipsync_fallback` (downgrade exhausted singing shot to `performance` or `broll`), `keep_vision_passing_lipsync` (before that fallback, keep a take that failed only lip-sync while passing Vision QC, and queue it for review), and `smart_cutaway_rescue`.
 - **Event stream:** `ShotRunner` emits typed `RunEvent` objects (`warning`, `qc_summary`, `phase_started`, `attempt_started`, `attempt_finished`, `asset_passed`, `shot_converted`, `asset_exhausted`, `asset_restarted` (video exhausted with `retry.keep_still_on_video_fail: false`, so the still and video go back to pending), `run_finished`) to any `observer` callback (CLI printer, MCP async job tracker, or host service).
 
 ### 3.6 Review, Assembly & Mix Mode (`review/`, `assemble.py`, `mix_assemble.py`)
@@ -160,6 +160,7 @@ flowchart TD
   - `mvd bench plan` — run planning across arms and export `summary.csv` / `summary.md`
   - `mvd bench viewer` — generate an anonymized blind HTML review sheet (`blind_review.html`)
   - `mvd bench init-qc-dataset` & `mvd bench qc` — evaluate Vision QC arms against labeled clips (`qc_labels.csv`)
+  - `mvd bench lipsync` — label-free check of whether a lip-sync backend (and the optional decoy rule) tells each take's own vocal from other shots' vocals
 - **Entry-Point Plugins (`plugins.py`):** Four allowlisted Python entry-point groups (`mvdirector.qc_checks`, `mvdirector.audio_conditioners`, `mvdirector.pacing`, `mvdirector.clip_selectors`) let external packages extend QC, vocal conditioning, cut pacing, and clip in-point selection without modifying core code.
 
 ---

@@ -622,3 +622,38 @@ def test_prepare_overwrite_keeps_the_stem_packs_own_drum_stem(
     # The surviving drum stem is the pack's kick, not a Demucs rewrite of the master tone.
     pack_drums, _ = sf.read(str(result.drums_path))
     assert float(np.abs(pack_drums).max()) > 0.0
+
+
+def _silent_wav_bytes(seconds: float = 0.05, sr: int = 8000) -> bytes:
+    import io
+
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(int(seconds * sr)), sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+def test_extract_zip_enforces_the_total_budget_across_entries(tmp_path: Path) -> None:
+    """Each entry fits on its own; together they exceed the pack budget (zip-bomb guard)."""
+    wav = _silent_wav_bytes()
+    pack = tmp_path / "pack.zip"
+    with zipfile.ZipFile(pack, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Drums.wav", wav)
+        zf.writestr("Bass.wav", wav)
+    with pytest.raises(ConfigError, match="size limits"):
+        stem_pack.extract_zip_stems(pack, tmp_path / "out", budget_bytes=[len(wav) + len(wav) // 2])
+
+
+def test_extract_zip_gives_duplicate_names_distinct_files(tmp_path: Path) -> None:
+    """Same basename in different folders (or case) must never overwrite another stem."""
+    a, b, c = (_silent_wav_bytes(s) for s in (0.05, 0.06, 0.07))
+    pack = tmp_path / "dups.zip"
+    with zipfile.ZipFile(pack, "w") as zf:
+        zf.writestr("take1/Vocals.wav", a)
+        zf.writestr("take2/Vocals.wav", b)
+        zf.writestr("VOCALS.wav", c)
+    out = tmp_path / "out"
+    stems = stem_pack.extract_zip_stems(pack, out)
+    paths = [s.path for s in stems]
+    assert len({p.resolve() for p in paths}) == 3
+    assert all(p.resolve().parent == out.resolve() for p in paths)
+    assert sorted(p.stat().st_size for p in paths) == sorted(len(x) for x in (a, b, c))
