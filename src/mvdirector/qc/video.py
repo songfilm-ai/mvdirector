@@ -439,67 +439,14 @@ class VideoQC:
         needed_singers = min(singing_count, 2) if singing_count >= 2 else 1
         visible_count = max(len(manifest.visible_characters(shot)), needed_singers)
         max_faces = min(max(visible_count, 1), 4)
-        multi_capable = False
-        if self._lipsync_scorer is not None:
-            score_all = getattr(self._lipsync_scorer, "score_all", None)
-            if visible_count > 1 and callable(score_all):
-                measurements = score_all(
-                    frames,
-                    fps,
-                    mono,
-                    sample_rate,
-                    self._cfg.lipsync_max_lag_seconds,
-                    max_faces=max_faces,
-                )
-                multi_capable = True
-            else:
-                measurements = [
-                    self._lipsync_scorer.score(
-                        frames,
-                        fps,
-                        mono,
-                        sample_rate,
-                        self._cfg.lipsync_max_lag_seconds,
-                        max_faces=max_faces,
-                    )
-                ]
-        else:
-            assert self._mouth is not None
-            max_lag = max(1, round(self._cfg.lipsync_max_lag_seconds * fps))
-            track_all = getattr(self._mouth, "track_all", None)
-            if visible_count > 1 and callable(track_all):
-                series_list = track_all(frames, max_faces=max_faces)
-                multi_capable = True
-            else:
-                series_list = [self._mouth.track(frames)]
-            measurements = [
-                lipsync.measure_sync(series, envelope, max_lag) for series in series_list
-            ]
-
-        if needed_singers >= 2 and multi_capable:
-            if len(measurements) < needed_singers:
-                result = lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
-            else:
-                ordered = sorted(
-                    measurements,
-                    key=lambda m: (
-                        m.face_presence >= self._cfg.face_presence_min,
-                        m.correlation,
-                        m.face_presence,
-                    ),
-                    reverse=True,
-                )
-                result = ordered[needed_singers - 1]
-        else:
-            present_measurements = [
-                m for m in measurements if m.face_presence >= self._cfg.face_presence_min
-            ]
-            if present_measurements:
-                result = max(present_measurements, key=lambda m: (m.correlation, m.face_presence))
-            elif measurements:
-                result = max(measurements, key=lambda m: (m.face_presence, m.correlation))
-            else:
-                result = lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
+        mouth_tracks: list[list[np.ndarray]] = []  # MediaPipe tracks, reused for decoy audio
+        measurements, multi_capable = self._sync_measurements(
+            frames, fps, mono, sample_rate, visible_count, max_faces, mouth_tracks
+        )
+        result = self._select_sync_result(measurements, needed_singers, multi_capable)
+        decoy_best = self._decoy_best_correlation(
+            frames, fps, mono, sample_rate, visible_count, max_faces, mouth_tracks, needed_singers
+        )
 
         presence_ok = result.face_presence >= self._cfg.face_presence_min
         tracked_singers = sum(
@@ -535,6 +482,13 @@ class VideoQC:
             "correlation": round(result.correlation, 4),
             "lag_seconds": lag_seconds,
         }
+        beats_decoys = True
+        if decoy_best is not None:
+            margin = result.correlation - decoy_best
+            sync_metrics["decoy_best"] = round(decoy_best, 4)
+            sync_metrics["decoy_margin"] = round(margin, 4)
+            beats_decoys = margin > self._cfg.lipsync_decoy_margin
+            in_sync = in_sync and beats_decoys
         if result.confidence is not None:
             sync_metrics["sync_confidence"] = round(result.confidence, 4)
         # Compute recommended playback offset compensation (sync_delay_seconds) and viewer-visible
@@ -561,6 +515,15 @@ class VideoQC:
                 sync_metrics["desync_risk"] = round(abs(lag_seconds) * visible_weight, 4)
         if in_sync:
             sync_detail, sync_hint = "", None
+        elif not beats_decoys and result.correlation >= self._cfg.lipsync_min:
+            sync_detail = (
+                "mouth movement follows a time-shifted copy of the vocal as well as the real one "
+                f"(correlation {result.correlation:.2f}, best shifted {decoy_best:.2f})"
+            )
+            sync_hint = (
+                "Keep the face frontal with the mouth unobstructed, and make the mouth shapes "
+                "follow each sung syllable rather than opening and closing at a steady rhythm."
+            )
         elif needed_singers >= 2 and multi_capable:
             sync_detail = (
                 "both singers must lip-sync together; co-singer mouth movement does not follow "
@@ -604,6 +567,107 @@ class VideoQC:
             metrics=sync_metrics,
         )
         return [presence, sync]
+
+    def _sync_measurements(
+        self,
+        frames: list[np.ndarray],
+        fps: float,
+        mono: np.ndarray,
+        sample_rate: int,
+        visible_count: int,
+        max_faces: int,
+        mouth_tracks: list[list[np.ndarray]],
+    ) -> tuple[list[lipsync.SyncMeasurement], bool]:
+        """Per-face sync of ``frames`` against ``mono``, and whether faces were scored separately.
+
+        MediaPipe mouth tracks only depend on the frames, so the first call stores them in
+        ``mouth_tracks`` and later calls (decoy audio) reuse them.
+        """
+        max_lag_seconds = self._cfg.lipsync_max_lag_seconds
+        if self._lipsync_scorer is not None:
+            score_all = getattr(self._lipsync_scorer, "score_all", None)
+            if visible_count > 1 and callable(score_all):
+                found = score_all(
+                    frames, fps, mono, sample_rate, max_lag_seconds, max_faces=max_faces
+                )
+                return list(found), True
+            single = self._lipsync_scorer.score(
+                frames, fps, mono, sample_rate, max_lag_seconds, max_faces=max_faces
+            )
+            return [single], False
+        assert self._mouth is not None
+        track_all = getattr(self._mouth, "track_all", None)
+        multi_capable = visible_count > 1 and callable(track_all)
+        if not mouth_tracks:
+            if multi_capable:
+                assert track_all is not None
+                mouth_tracks.append(list(track_all(frames, max_faces=max_faces)))
+            else:
+                mouth_tracks.append([self._mouth.track(frames)])
+        envelope = lipsync.envelope_at_fps(mono, sample_rate, fps, len(frames))
+        max_lag = max(1, round(max_lag_seconds * fps))
+        return [
+            lipsync.measure_sync(series, envelope, max_lag) for series in mouth_tracks[0]
+        ], multi_capable
+
+    def _select_sync_result(
+        self,
+        measurements: list[lipsync.SyncMeasurement],
+        needed_singers: int,
+        multi_capable: bool,
+    ) -> lipsync.SyncMeasurement:
+        """The measurement that decides the shot: the weakest needed singer, or the best face."""
+        if needed_singers >= 2 and multi_capable:
+            if len(measurements) < needed_singers:
+                return lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
+            ordered = sorted(
+                measurements,
+                key=lambda m: (
+                    m.face_presence >= self._cfg.face_presence_min,
+                    m.correlation,
+                    m.face_presence,
+                ),
+                reverse=True,
+            )
+            return ordered[needed_singers - 1]
+        present = [m for m in measurements if m.face_presence >= self._cfg.face_presence_min]
+        if present:
+            return max(present, key=lambda m: (m.correlation, m.face_presence))
+        if measurements:
+            return max(measurements, key=lambda m: (m.face_presence, m.correlation))
+        return lipsync.SyncMeasurement(correlation=0.0, lag_frames=0, face_presence=0.0)
+
+    def _decoy_best_correlation(
+        self,
+        frames: list[np.ndarray],
+        fps: float,
+        mono: np.ndarray,
+        sample_rate: int,
+        visible_count: int,
+        max_faces: int,
+        mouth_tracks: list[list[np.ndarray]],
+        needed_singers: int,
+    ) -> float | None:
+        """Best sync against the vocal circularly shifted by each ``lipsync_decoy_shifts`` value.
+
+        A clip that really follows its vocal scores the real vocal above the same vocal played at
+        the wrong time; the absolute correlation alone varies too much from shot to shot to tell.
+        Shifts that land within ``lipsync_max_lag_seconds`` of either end are skipped: a circular
+        shift by s also lines up at duration - s. Returns ``None`` when no shift applies.
+        """
+        duration = len(mono) / sample_rate
+        window = self._cfg.lipsync_max_lag_seconds
+        best: float | None = None
+        for shift in self._cfg.lipsync_decoy_shifts:
+            if min(shift, duration - shift) <= window:
+                continue
+            shifted = np.roll(mono, int(round(shift * sample_rate)))
+            found, multi = self._sync_measurements(
+                frames, fps, shifted, sample_rate, visible_count, max_faces, mouth_tracks
+            )
+            correlation = self._select_sync_result(found, needed_singers, multi).correlation
+            best = correlation if best is None else max(best, correlation)
+        return best
 
     def _identity_check(
         self,
