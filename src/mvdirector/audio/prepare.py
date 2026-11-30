@@ -817,6 +817,13 @@ def prepare_project(
             inferred_lyrics_marker_text(lyrics_text, source="llm" if used_llm else "heuristic"),
         )
         style_path = project.write_text(style_rel, style_text)
+        # The brief restates prepare's own tempo estimate; analyze must not take it as the user's.
+        project.write_text(
+            inferred_lyrics_marker(Path(style_rel)),
+            inferred_lyrics_marker_text(
+                style_text, source="llm" if used_llm else "heuristic", file_name="style.md"
+            ),
+        )
         word_timestamps_path: Path | None = None
         if timestamps_rel is not None:
             payload = json.dumps(

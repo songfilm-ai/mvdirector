@@ -108,3 +108,18 @@ def test_a_fifo_marker_is_ignored_instead_of_blocking(tmp_path: Path) -> None:
     marker.unlink()
     os.mkfifo(marker)
     assert not lyrics_mod.lyrics_tags_inferred(lyrics)  # would block forever reading the pipe
+
+
+def test_gapless_handoff_cuts_snap_to_the_nearest_beat() -> None:
+    beats = [i * 0.6 for i in range(40)]
+    bars = beats[::4]
+    # Overlapping turns give a zero-width window at 7.95 s: the beat at 7.8 s is 0.15 s away.
+    assert sg._pick_handoff_cut(7.95, 7.95, bars, beats) == pytest.approx(7.8)
+    # A real gap with a beat inside keeps that beat; a bar inside the gap still wins.
+    assert sg._pick_handoff_cut(8.3, 8.5, bars, beats) == pytest.approx(8.4)
+    assert sg._pick_handoff_cut(9.5, 9.7, bars, beats) == pytest.approx(9.6)
+    # A real silent gap with no beat inside keeps its midpoint: snapping out of it would bleed.
+    assert sg._pick_handoff_cut(8.6, 8.8, bars, beats) == pytest.approx(8.7)
+    # A slow grid whose nearest beat is too far away keeps the overlap (no long vocal bleed).
+    slow = [i * 1.2 for i in range(20)]
+    assert sg._pick_handoff_cut(6.6, 6.6, slow[::4], slow) == pytest.approx(6.6)
