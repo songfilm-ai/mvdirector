@@ -730,17 +730,27 @@ _FOREIGN_NUMBERED_DESIGNATORS = frozenset(
 )
 _NUMBERED_DESIGNATORS = _ENGLISH_NUMBERED_DESIGNATORS | _FOREIGN_NUMBERED_DESIGNATORS
 _COMPACT_NUMBERED_RE = re.compile(r"^([^\W\d_]+)(\d+)$")
-_SECTION_ORDINAL_RE = re.compile(
-    r"^(?:第?[0-9一二三四五六七八九十]+番?|\d+)|[0-9一二三四五六七八九十]+$"
-)
+# A section word's leading ordinal ("2", "第2番"); trailing numerals are stripped separately in
+# ``_strip_section_affixes``. A ``[...]+$`` regex alternative was retried from every character of
+# a numeral run, so a long one took quadratic time.
+_SECTION_ORDINAL_RE = re.compile(r"^(?:第?[0-9一二三四五六七八九十]+番?|\d+)")
+_SECTION_TRAILING_NUMERALS = "0123456789一二三四五六七八九十"
 _JP_MELO_RE = re.compile(r"^[a-z]メロ$")
+# Long blank stretches in a section label must stay linear (they were cubic). The singer split
+# carries no whitespace of its own: every part it yields is stripped by its caller. The patterns
+# that look for their first match open with ``(?<!\s)`` so a search tries a whitespace run once,
+# from its first character, rather than again from every space in it, and adjacent optional runs
+# (``\s*[(]?\s*``) are folded into one. That first match is unchanged: anything that matches from
+# inside a run also matches from the run's start, which is further left.
 _SINGER_SPLIT = re.compile(
-    r"\s*(?:&|\+|/|・|、|\b(?:and|y|e|et|und|и)\b)\s*",
+    r"&|\+|/|・|、|\b(?:and|y|e|et|und|и)\b",
     flags=re.IGNORECASE,
 )
-_REPEAT_MARKER = re.compile(r"\s*[(\[【]?\s*(?:x|×)\s*\d+\s*[)\]】]?\s*$", flags=re.IGNORECASE)
-_BRACKETED_CUE = re.compile(r"^(.*?)\s*[(\[【]([^()\[\]【】]+)[)\]】]\s*$")
-_DASH_SPLIT = re.compile(r"\s+[-—–]\s+")
+_REPEAT_MARKER = re.compile(
+    r"(?<!\s)\s*(?:[(\[【]\s*)?(?:x|×)\s*\d+\s*(?:[)\]】]\s*)?$", flags=re.IGNORECASE
+)
+_BRACKETED_CUE = re.compile(r"^(.*?)(?<!\s)\s*[(\[【]([^()\[\]【】]+)[)\]】]\s*$")
+_DASH_SPLIT = re.compile(r"(?<!\s)\s+[-—–]\s+")
 # Pre-chorus and post-chorus equivalents excluded before checking hook/chorus markers.
 _NON_HOOK_CHORUS_RE = re.compile(
     r"(?:\b(?:pre|post|pré|pós|pos)[\s-]?"
@@ -848,7 +858,8 @@ def is_hook_section(section: str | None) -> bool:
 
 
 def _strip_section_affixes(word: str) -> str:
-    stripped = _SECTION_ORDINAL_RE.sub("", word)
+    leading = _SECTION_ORDINAL_RE.match(word)
+    stripped = (word[leading.end() :] if leading else word).rstrip(_SECTION_TRAILING_NUMERALS)
     return "メロ" if _JP_MELO_RE.match(stripped) else stripped
 
 
