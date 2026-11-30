@@ -602,7 +602,7 @@ class ComfyConfig(_Section):
         ),
     )
 
-    @field_validator("base_url", "headers", "api_key_comfy_org", mode="before")
+    @field_validator("base_url", "headers", "api_key_comfy_org", "output_dir", mode="before")
     @classmethod
     def _expand_connection_env(cls, value: Any, info: ValidationInfo) -> Any:
         """Expand ``${NAME}`` here (defaults included) rather than on the raw YAML."""
@@ -618,6 +618,18 @@ class ComfyConfig(_Section):
             return None
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
             raise ValueError("comfy.api_key_comfy_org must not contain control characters.")
+        return cleaned
+
+    @field_validator("output_dir")
+    @classmethod
+    def _check_output_dir(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("comfy.output_dir must not contain control characters.")
         return cleaned
 
     @field_validator("headers")
@@ -664,6 +676,22 @@ class ComfyConfig(_Section):
         description=(
             "Upload reference files under content-addressed SHA-256 names and skip re-uploading "
             "when ComfyUI confirms via HEAD /view (inspired by afj176/open-cinema-studio)."
+        ),
+    )
+    cleanup_after_download: bool = Field(
+        default=True,
+        description=(
+            "Best-effort cleanup after downloading a generated asset locally: deletes the prompt's "
+            "ComfyUI history entry via POST /history and, when comfy.output_dir is configured, "
+            "unlinks the downloaded file from ComfyUI's output directory."
+        ),
+    )
+    output_dir: str | None = Field(
+        default=None,
+        description=(
+            "Optional local or mounted path to ComfyUI's output directory (may reference "
+            "${COMFY_OUTPUT_DIR}). When set alongside cleanup_after_download, downloaded output "
+            "files are removed from it after saving locally."
         ),
     )
     sort_batch_for_cache: bool = Field(
