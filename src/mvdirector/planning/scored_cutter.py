@@ -37,7 +37,7 @@ from mvdirector.config import VideoConfig
 from mvdirector.models import Analysis, CutFeatures, TimeSpan
 from mvdirector.planning.segmenter import (
     _effective_aligned_lyric_spans,
-    _section_between,
+    _SectionLines,
     section_timeline,
 )
 
@@ -388,10 +388,13 @@ def _classify_sections(
     raw: list[tuple[float, float, str, str | None, str | None, float, float]] = []
     # "Loud" is relative: a modern master sits near full scale for most of the song.
     high_energy = max(_HIGH_ENERGY, float(np.percentile(ctx.energy, 65))) if ctx.energy else 0.7
+    section_lines = _SectionLines(analysis)  # one index for every span, not a scan per span
     for a, b in zip(anchors[:-1], anchors[1:]):
-        label = _section_between(analysis, timeline, a, b)
+        label = section_lines.between(timeline, a, b)
         hint, family = _section_family(label)
-        idxs = [i for i, t in enumerate(bars) if a - 1e-3 <= t < b - 1e-3] or [_bar_index(bars, a)]
+        # Bars are sorted, so the bars starting in [a, b) are one contiguous run.
+        lo, hi = bisect.bisect_left(bars, a - 1e-3), bisect.bisect_left(bars, b - 1e-3)
+        idxs = list(range(lo, hi)) or [_bar_index(bars, a)]
         values = [ctx.energy[i] for i in idxs] if ctx.energy else [0.5]
         e = float(np.mean(values))
         sl = _section_slope(values)
