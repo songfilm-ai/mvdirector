@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+import pytest
 
 from mvdirector.audio import lyrics as lyrics_mod
 from mvdirector.config import VideoConfig
@@ -96,3 +99,12 @@ def test_hostile_markers_are_ignored_not_fatal(tmp_path: Path) -> None:
     real = lyrics_mod.inferred_lyrics_marker_text(TEXT, source="llm")
     marker.write_text(" " * 70_000 + real, encoding="utf-8")
     assert not lyrics_mod.lyrics_tags_inferred(lyrics)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX named pipes")
+def test_a_fifo_marker_is_ignored_instead_of_blocking(tmp_path: Path) -> None:
+    lyrics = _write(tmp_path)
+    marker = lyrics_mod.inferred_lyrics_marker(lyrics)
+    marker.unlink()
+    os.mkfifo(marker)
+    assert not lyrics_mod.lyrics_tags_inferred(lyrics)  # would block forever reading the pipe

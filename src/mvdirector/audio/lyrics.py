@@ -18,6 +18,7 @@ import json
 import logging
 import queue
 import re
+import stat
 import threading
 import unicodedata
 from collections.abc import Iterable
@@ -1054,8 +1055,9 @@ def lyrics_tags_inferred(lyrics_path: Path | None, lyrics_text: str | None = Non
         return False
     marker = inferred_lyrics_marker(lyrics_path)
     try:
-        if marker.stat().st_size > _MAX_MARKER_BYTES:
-            return False  # not a marker prepare wrote (those are ~200 bytes)
+        info = marker.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_MARKER_BYTES:
+            return False  # not a marker prepare wrote (a ~200-byte file); a FIFO would block
         recorded = json.loads(marker.read_text("utf-8")).get("sha256")
         text = lyrics_text if lyrics_text is not None else lyrics_path.read_text("utf-8-sig")
     except (OSError, UnicodeDecodeError, ValueError, AttributeError, RecursionError):
