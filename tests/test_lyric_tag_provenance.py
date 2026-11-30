@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+import pytest
 
 from mvdirector.audio import lyrics as lyrics_mod
 from mvdirector.config import VideoConfig
@@ -83,3 +86,25 @@ def test_derived_section_starts_are_soft_anchors_in_scored_mode() -> None:
     # 18.2s sits within two bars of 16.2s: a user tag keeps both, a derived one yields.
     assert {16.0, 18.0} <= set(user_anchors)
     assert 18.0 not in derived_anchors and 18.0 in hints
+
+
+def test_hostile_markers_are_ignored_not_fatal(tmp_path: Path) -> None:
+    """A marker is only ever a hint: junk in it must never crash `mvd analyze`."""
+    lyrics = _write(tmp_path)
+    marker = lyrics_mod.inferred_lyrics_marker(lyrics)
+    for payload in ("[" * 100_000 + "]" * 100_000, '{"a":' * 50_000 + "1" + "}" * 50_000):
+        marker.write_text(payload, encoding="utf-8")
+        assert not lyrics_mod.lyrics_tags_inferred(lyrics)
+    # An oversized file is not something prepare wrote, even if it ends with a valid digest.
+    real = lyrics_mod.inferred_lyrics_marker_text(TEXT, source="llm")
+    marker.write_text(" " * 70_000 + real, encoding="utf-8")
+    assert not lyrics_mod.lyrics_tags_inferred(lyrics)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX named pipes")
+def test_a_fifo_marker_is_ignored_instead_of_blocking(tmp_path: Path) -> None:
+    lyrics = _write(tmp_path)
+    marker = lyrics_mod.inferred_lyrics_marker(lyrics)
+    marker.unlink()
+    os.mkfifo(marker)
+    assert not lyrics_mod.lyrics_tags_inferred(lyrics)  # would block forever reading the pipe
