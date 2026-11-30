@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Long section labels no longer stall analysis:** a `lyrics.txt` section header with a long blank run (for example a pasted label padded with spaces) took cubic time to read its singers: 1,600 spaces took about 11 s. A long run of numerals (such as `Verse111…`) took quadratic time. Both are now linear (64,000 characters in under 20 ms), and every label parses to the same singers as before.
+- **Faster planning on dense lyrics:** each shot's section is now looked up through an index of the timed lyric lines instead of a scan of all of them, halving `segment()` time on a dense 40-minute song with identical shots.
+- **Clearer error for an input that is not a file:** an input path that exists but is a directory, named pipe or device now reports "is not a regular file" instead of "not found". Such inputs were already refused before any read. An input path that is a symlink loop, or contains a NUL byte (a quoted `"\0"` in `project.yaml`), now reports "cannot be used" instead of crashing with a traceback.
+
 ## [1.0.0] - 2026-11-27
 
 First **stable** release. It adds a pre-spend reference coverage lint (`mvd assets --lint`), generic N-slot reference binding for props and secondary faces, opening-hook priority, rejection-aware attempt statistics, age-based cleanup retention, and ComfyUI interrupts; switches Whisper's default model to `large-v3-turbo` with wider non-Latin and Cyrillic auto-tuning; and includes QA fixes to cleanup symlink handling, still restarts after video exhaustion, durable rejection counts, and corrupt-FPS frame lookup hangs. Manifests from `0.8.x` load unchanged (`schema_version` `1`).
