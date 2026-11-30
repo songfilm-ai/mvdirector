@@ -88,16 +88,16 @@ def build_scorer(
     from mvdirector.qc.faces import MediaPipeMouthTracker
 
     tracker = MediaPipeMouthTracker()
-    cache: dict[int, np.ndarray] = {}
+    # One clip at a time. The cached frames list is held, not just its id(): once a list is
+    # freed Python may hand its id to the next clip's frames, which would reuse a stale track.
+    cached: list[tuple[list[np.ndarray], np.ndarray]] = []
 
     def mediapipe(frames: list[np.ndarray], fps: float, mono: np.ndarray, sr: int) -> float:
-        key = id(frames)
-        if key not in cache:
-            cache.clear()  # one clip at a time
-            cache[key] = tracker.track(frames)
+        if not cached or cached[0][0] is not frames:
+            cached[:] = [(frames, tracker.track(frames))]
         envelope = lipsync.envelope_at_fps(mono, sr, fps, len(frames))
         lag = max(1, round(max_lag_seconds * fps))
-        return lipsync.measure_sync(cache[key], envelope, lag).correlation
+        return lipsync.measure_sync(cached[0][1], envelope, lag).correlation
 
     return mediapipe
 

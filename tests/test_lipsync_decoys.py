@@ -255,3 +255,27 @@ def test_bench_rejects_non_finite_or_too_short_decoy_shifts(project, analysis, b
     project.save_manifest(build_manifest(project.config, analysis, "lyrics", "style", llm=None))
     with pytest.raises(ConfigError, match=r"decoy shifts must be finite and each exceed"):
         run_lipsync_benchmark(project.root, "mediapipe", decoy_shifts=[bad], scorer=lambda *a: 0.5)
+
+
+def test_mediapipe_bench_scorer_never_reuses_another_clips_mouth_track(monkeypatch) -> None:
+    import mvdirector.qc.faces as faces
+    from mvdirector.bench.lipsync import build_scorer
+
+    tracked: list[int] = []
+
+    class Tracker:
+        def track(self, frames):
+            tracked.append(len(frames))
+            return np.full(len(frames), float(len(frames)))
+
+    monkeypatch.setattr(faces, "MediaPipeMouthTracker", Tracker)
+    score = build_scorer("mediapipe", 0.2)
+    mono = np.zeros(8000)
+    # Fresh lists each call, freed right after: their id() can repeat, their tracks must not.
+    for n in (10, 12, 14, 16):
+        score([np.zeros((2, 2, 3)) for _ in range(n)], 25.0, mono, 8000)
+    assert tracked == [10, 12, 14, 16]
+    clip = [np.zeros((2, 2, 3))] * 9
+    score(clip, 25.0, mono, 8000)
+    score(clip, 25.0, mono, 8000)  # the same clip against another vocal reuses its track
+    assert tracked == [10, 12, 14, 16, 9]
