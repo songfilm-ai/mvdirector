@@ -303,3 +303,72 @@ def test_handoff_spacing_never_exceeds_a_tiny_max_clip() -> None:
     assert ctx is not None
     handoffs = [10.0, 11.5, 13.0]
     assert sc._spaced_handoffs(ctx, handoffs) == handoffs
+
+
+def _rubato_analysis(pulse_in_bridge: float) -> Analysis:
+    """Grid-locked song with a free-time bridge (32-48 s) whose phrases ignore the grid."""
+    duration = 64.0
+    starts = [32.37, 35.81, 39.43, 43.12]
+    windows = [TimeSpan(start=s, end=s + 2.6) for s in starts]
+    beats = [round(k * BEAT, 3) for k in range(int(duration / BEAT))]
+    pulse = [pulse_in_bridge if 32.0 <= b < 48.0 else 1.0 for b in beats]
+    return _analysis(duration=duration, windows=windows, features={"beat_pulse": pulse})
+
+
+def test_cuts_follow_phrasing_where_the_music_leaves_the_grid() -> None:
+    video = _video(cut_anticipation_frames=2, fps=24, lj_cuts=False)
+    loose = sg.cut_points(_rubato_analysis(0.0), video)
+    tight = sg.cut_points(_rubato_analysis(1.0), video)
+    entries = {round(s - 0.1, 3) for s in (32.37, 35.81, 39.43, 43.12)}
+    bridge_loose = [c for c in loose if 32.0 < c < 48.0]
+    bridge_tight = [c for c in tight if 32.0 < c < 48.0]
+    # Off the grid, cuts land on the phrase entries, un-anticipated.
+    assert len(entries & set(bridge_loose)) >= 2
+    # On the grid, the same passage cuts on (anticipated) beats and ignores the entries.
+    assert not entries & set(bridge_tight)
+    assert all(abs((c + 2 / 24) / BEAT - round((c + 2 / 24) / BEAT)) < 0.01 for c in bridge_tight)
+    # Outside the bridge both plans keep to the anticipated beat grid.
+    outside = [c for c in loose if 0.0 < c < 31.0]
+    assert outside and all(
+        abs((c + 2 / 24) / BEAT - round((c + 2 / 24) / BEAT)) < 0.01 for c in outside
+    )
+
+
+def test_beat_pulse_scores_grid_fit_locally() -> None:
+    from mvdirector.audio.cut_features import beat_pulse
+
+    beats = [k * BEAT for k in range(96)]
+    rng = np.random.default_rng(3)
+    locked = np.asarray([b + 0.01 for b in beats[:32]])
+    free = np.sort(rng.uniform(16.0, 32.0, 80))  # 16-32 s (beats 32-63): onsets ignore the grid
+    tail = np.asarray([b for b in beats[64:]])
+    pulse = beat_pulse(beats, np.concatenate([locked, free, tail]))
+    assert min(pulse[4:28]) > 0.9
+    assert max(pulse[37:59]) < 0.4
+    assert min(pulse[68:92]) > 0.9
+    assert beat_pulse(beats, np.asarray([]))[10] == 0.5  # nothing to judge: neutral
+
+
+def test_out_of_range_beat_pulse_is_clamped_to_its_documented_effect() -> None:
+    # A hand-edited analysis.json can hold any finite pulse; it must act like the nearest bound.
+    video = _video(cut_anticipation_frames=2, fps=24, lj_cuts=False)
+    assert sg.cut_points(_rubato_analysis(-50.0), video) == sg.cut_points(
+        _rubato_analysis(0.0), video
+    )
+    assert sg.cut_points(_rubato_analysis(50.0), video) == sg.cut_points(
+        _rubato_analysis(1.0), video
+    )
+
+
+def test_beat_pulse_stays_fast_on_a_very_long_song() -> None:
+    import time
+
+    from mvdirector.audio.cut_features import beat_pulse
+
+    beats = np.arange(21_600) * 0.5  # three hours at 120 BPM
+    onsets = np.sort(np.random.default_rng(5).uniform(0.0, beats[-1], beats.size * 4))
+    started = time.perf_counter()
+    pulse = beat_pulse(beats, onsets)
+    # Masking every onset for every beat took ~2.7 s here; bisecting the window takes ~0.35 s.
+    assert time.perf_counter() - started < 1.5
+    assert len(pulse) == beats.size

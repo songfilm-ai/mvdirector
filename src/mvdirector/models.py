@@ -580,6 +580,13 @@ class CutFeatures(StrictModel):
         default_factory=list,
         description="Beat times of dominant- or subdominant-to-tonic resolutions in the key.",
     )
+    beat_pulse: list[float] = Field(
+        default_factory=list,
+        description=(
+            "0-1 per beat: how closely the mix's onsets keep to the beat grid locally (0 in "
+            "rubato, ritardando or free-time passages, where cuts follow vocal phrases instead)."
+        ),
+    )
     build_spans: list[TimeSpan] | None = Field(
         default=None,
         description=(
