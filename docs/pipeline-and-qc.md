@@ -261,6 +261,19 @@ By hand, compare your labels with the `metrics` recorded on each check in `manif
 
 The lip-sync score assumes the mouth opens when the voice is loud. It is reliable on close and medium shots of clearly sung lines and weaker on mumbled, heavily processed, or very fast vocals. In a manual comparison on sung vocals (9 clips judged by eye), it did not separate in-sync from out-of-sync clips, so it is advisory by default: a weak score queues the shot for review with the score shown instead of failing and retrying it. Set `qc.video.lipsync_blocking: true` to make it a hard check. By default `qc.video.lipsync_max_lag_seconds` is `0.25` (±6 frames at 24 fps) so small workflow AV offsets do not trigger a cliff of failures; tighten it (e.g. `0.125`) if your workflow is tightly aligned, or widen it (e.g. `0.35`) if your encoder adds constant latency.
 
+#### Measuring a lip-sync backend, and decoy scoring
+
+`mvd bench lipsync -p <project> -b stable_syncnet` measures, without labels, whether a backend can tell each rendered singing take's own vocal from the other singing shots' vocals. A backend that measures sync ranks the own vocal first; one that does not ranks it at chance (rank percentile 0.5). It scores a single face per take, so two-shots can read lower than in QC, which keeps the best face. On the 55 singing takes of one 71-shot music video:
+
+| | MediaPipe | StableSyncNet |
+|---|---|---|
+| Mean rank percentile of the own vocal (0.5 = chance) | 0.51 | 0.82 |
+| AUC, own vs wrong vocals | 0.56 | 0.75 |
+| Own vocal passes `lipsync_min` 0.40 | 42% | 95% |
+| A wrong vocal passes `lipsync_min` 0.40 | 35% | 76% |
+
+SyncNet separates right from wrong audio, but its absolute score shifts from shot to shot, so no single `lipsync_min` works: at 0.40 it accepts most wrong vocals, and at 0.60 it rejects most right ones. Decoy scoring compares each clip with itself instead. Set `qc.video.lipsync_decoy_shifts` (seconds, each greater than `lipsync_max_lag_seconds`; for example `[0.6, 0.9, 1.2, 1.5]`) and the clip is also scored against its vocal circularly shifted by each amount. It passes only when the real vocal beats the best shifted copy by more than `qc.video.lipsync_decoy_margin` (default `0.0`), and `decoy_best` and `decoy_margin` are recorded on the check's metrics either way. Shifts within the lag window of either end of the clip are skipped. On the same project with those four shifts, SyncNet plus decoys passed the own vocal 75% of the time and a wrong vocal 29%; at a flat threshold with the same own-vocal pass rate, about half of wrong vocals pass. Of the takes a person had confirmed in sync but MediaPipe had rejected, 96% passed. Decoys multiply lip-sync scoring time by one plus the number of shifts (about one second per score for SyncNet on a GPU). Run `mvd bench lipsync -d 0.6 -d 1.2 ...` on your own renders before making the rule blocking.
+
 ---
 
 ## Review Modes

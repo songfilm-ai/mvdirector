@@ -427,6 +427,185 @@ def test_convert_ui_workflow_supports_dict_links_and_control_after_generate():
     }
 
 
+def test_run_deletes_history_and_local_output_file_after_download(tmp_path, monkeypatch):
+    comfy_output = tmp_path / "comfy_output"
+    comfy_output.mkdir()
+    server_file = comfy_output / "out.png"
+    server_file.write_bytes(b"PNGDATA")
+    monkeypatch.setenv("COMFY_OUTPUT_DIR", str(comfy_output))
+
+    fake = FakeComfy(png=b"PNGDATA")
+    config = ComfyConfig(
+        base_url="http://comfy.test",
+        poll_interval=0.0,
+        output_dir="${COMFY_OUTPUT_DIR}",
+    )
+    destination = tmp_path / "local" / "still.png"
+    with ComfyClient(config, transport=fake.transport(), sleep=lambda _: None) as comfy:
+        result = comfy.run(WORKFLOW_GRAPH, OutputSpec(node="9"), destination)
+
+    assert result.read_bytes() == b"PNGDATA"
+    assert fake.history_delete_calls == [{"delete": ["p1"]}]
+    assert not server_file.exists()
+
+
+def test_cleanup_after_download_can_be_disabled(tmp_path):
+    comfy_output = tmp_path / "comfy_output"
+    comfy_output.mkdir()
+    server_file = comfy_output / "out.png"
+    server_file.write_bytes(b"PNGDATA")
+
+    fake = FakeComfy(png=b"PNGDATA")
+    config = ComfyConfig(
+        base_url="http://comfy.test",
+        poll_interval=0.0,
+        cleanup_after_download=False,
+        output_dir=str(comfy_output),
+    )
+    destination = tmp_path / "local" / "still.png"
+    with ComfyClient(config, transport=fake.transport(), sleep=lambda _: None) as comfy:
+        result = comfy.run(WORKFLOW_GRAPH, OutputSpec(node="9"), destination)
+
+    assert result.read_bytes() == b"PNGDATA"
+    assert fake.history_delete_calls == []
+    assert server_file.exists()
+
+
+def test_cleanup_skipped_when_download_fails(tmp_path):
+    comfy_output = tmp_path / "comfy_output"
+    comfy_output.mkdir()
+    server_file = comfy_output / "out.png"
+    server_file.write_bytes(b"PNGDATA")
+    history_deletes: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "p1"})
+        if request.url.path == "/history/p1":
+            return httpx.Response(
+                200,
+                json={
+                    "p1": {
+                        "status": {"status_str": "success", "completed": True},
+                        "outputs": {
+                            "9": {
+                                "images": [
+                                    {"filename": "out.png", "subfolder": "", "type": "output"}
+                                ]
+                            }
+                        },
+                    }
+                },
+            )
+        if request.url.path == "/history" and request.method == "POST":
+            history_deletes.append(json.loads(request.content))
+            return httpx.Response(200, json={})
+        if request.url.path == "/view":
+            return httpx.Response(404, text="not found")
+        return httpx.Response(404)
+
+    config = ComfyConfig(
+        base_url="http://comfy.test",
+        poll_interval=0.0,
+        output_dir=str(comfy_output),
+    )
+    with (
+        ComfyClient(config, transport=httpx.MockTransport(handler), sleep=lambda _: None) as comfy,
+        pytest.raises(ComfyJobError, match="GET /view returned 404"),
+    ):
+        comfy.run(WORKFLOW_GRAPH, OutputSpec(node="9"), tmp_path / "local" / "still.png")
+
+    assert history_deletes == []
+    assert server_file.exists()
+
+
+def test_cleanup_output_dir_unlinks_subfolder_and_refuses_symlinks_or_non_output(tmp_path):
+    comfy_output = tmp_path / "comfy_output"
+    sub = comfy_output / "renders"
+    sub.mkdir(parents=True)
+    sub_file = sub / "shot.png"
+    sub_file.write_bytes(b"SUBDATA")
+
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"KEEP")
+    symlink_file = comfy_output / "link.png"
+    symlink_file.symlink_to(outside)
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_nested = outside_dir / "nested.png"
+    outside_nested.write_bytes(b"KEEP_NESTED")
+    (comfy_output / "linkdir").symlink_to(outside_dir)
+
+    input_named = comfy_output / "ref.png"
+    input_named.write_bytes(b"KEEP_INPUT")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/view":
+            return httpx.Response(200, content=b"DATA")
+        return httpx.Response(500)
+
+    config = ComfyConfig(base_url="http://comfy.test", output_dir=str(comfy_output))
+    with ComfyClient(config, transport=httpx.MockTransport(handler), sleep=lambda _: None) as comfy:
+        # Subfolder output file IS unlinked.
+        entry_sub = {
+            "outputs": {
+                "9": {
+                    "images": [{"filename": "shot.png", "subfolder": "renders", "type": "output"}]
+                }
+            }
+        }
+        comfy.download_output(entry_sub, OutputSpec(node="9"), tmp_path / "a.png")
+        assert not sub_file.exists()
+
+        # Symlinked file is NOT unlinked and its target is untouched.
+        entry_link = {
+            "outputs": {
+                "9": {"images": [{"filename": "link.png", "subfolder": "", "type": "output"}]}
+            }
+        }
+        comfy.download_output(entry_link, OutputSpec(node="9"), tmp_path / "b.png")
+        assert symlink_file.is_symlink()
+        assert outside.exists()
+
+        # File behind a symlinked subfolder is NOT unlinked.
+        entry_linkdir = {
+            "outputs": {
+                "9": {
+                    "images": [{"filename": "nested.png", "subfolder": "linkdir", "type": "output"}]
+                }
+            }
+        }
+        comfy.download_output(entry_linkdir, OutputSpec(node="9"), tmp_path / "c.png")
+        assert outside_nested.exists()
+
+        # Non-"output" type (e.g. "input") is NOT unlinked from output_dir.
+        entry_input = {
+            "outputs": {
+                "9": {"images": [{"filename": "ref.png", "subfolder": "", "type": "input"}]}
+            }
+        }
+        comfy.download_output(entry_input, OutputSpec(node="9"), tmp_path / "d.png")
+        assert input_named.exists()
+
+
+def test_delete_history_is_best_effort_and_validates_prompt_id(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/history" and request.method == "POST":
+            raise httpx.ConnectError("gone")
+        return httpx.Response(200, json={})
+
+    config = ComfyConfig(base_url="http://comfy.test")
+    with ComfyClient(config, transport=httpx.MockTransport(handler), sleep=lambda _: None) as comfy:
+        # Transport error is swallowed (best-effort).
+        comfy.delete_history("p1")
+        with pytest.raises(ComfyJobError, match="Invalid ComfyUI prompt_id"):
+            comfy.delete_history("../bad")
+
+    with pytest.raises(ValueError, match="control characters"):
+        ComfyConfig(output_dir="/tmp/bad\npath")
+
+
 def test_render_candidate_batch_parallel_preserves_order(tmp_path, template) -> None:
     import threading
 
