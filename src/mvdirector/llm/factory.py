@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -99,18 +100,40 @@ def _normalize_base_url(
     return _validate_base_url(url)
 
 
+_ANTHROPIC_35_RE = re.compile(r"(?:^|[:/._-])claude-3[-.]5(?=$|[:/._-])")
+_ANTHROPIC_3_LEGACY_RE = re.compile(r"(?:^|[:/._-])claude-3(?![-.](?:5|7))(?=$|[:/._-])")
+_ANTHROPIC_OPUS_4_CAP_RE = re.compile(
+    r"(?:^|[:/._-])claude-opus-4(?:[-.](?:0|1|2025\d+)(?=$|[:/._-])|(?=$|[:/@]))"
+)
+_GEMINI_8K_RE = re.compile(r"(?:^|[:/._-])gemini-(?:1\.5|2\.0)(?=$|[:/._-])")
+_OPENAI_32K_RE = re.compile(r"(?:^|[:/._-])(?:o[134]|gpt-(?:4\.1|5|6))(?=$|[:/._-])")
+_OPENAI_4K_RE = re.compile(
+    r"(?:^|[:/._-])(?:gpt-3\.5|gpt-4-turbo|gpt-4-0|gpt-4o-2024-05-13|gpt-4)(?=$|[:/._-])"
+)
+
+
 def resolve_max_tokens(provider: str, model: str, configured: int | None) -> int:
     """Return configured max_tokens, or infer a safe output-token capacity for the model."""
-    if configured is not None and configured != 8000:
+    if configured is not None:
         return configured
-    m = (model or "").lower()
+    m = (model or "").strip().lower()
     if provider == "anthropic":
+        if _ANTHROPIC_35_RE.search(m):
+            return 8192
+        if _ANTHROPIC_3_LEGACY_RE.search(m):
+            return 4096
+        if _ANTHROPIC_OPUS_4_CAP_RE.search(m):
+            return 32000
         return 32768
     if provider == "gemini":
+        if _GEMINI_8K_RE.search(m):
+            return 8192
         return 32768
     if provider == "openai":
-        if any(tag in m for tag in ("o1", "o3", "o4", "gpt-5", "gpt-4.1")):
+        if _OPENAI_32K_RE.search(m):
             return 32768
+        if _OPENAI_4K_RE.search(m):
+            return 4096
         return 16384
     return 8192
 
@@ -130,15 +153,15 @@ def build_llm(
     key, key_hint = _api_key(config, info, environ)
     base_url = _normalize_base_url(config, info, environ)
     json_mode = info.json_mode if config.json_mode == "auto" else config.json_mode
+    effective_max_tokens = resolve_max_tokens(config.provider, config.model, config.max_tokens)
     log.debug(
-        "LLM: provider=%s model=%s base_url=%s json_mode=%s",
+        "LLM: provider=%s model=%s base_url=%s json_mode=%s max_tokens=%d",
         config.provider,
         config.model,
         redact_url(base_url) if base_url else None,
         json_mode,
+        effective_max_tokens,
     )
-
-    effective_max_tokens = resolve_max_tokens(config.provider, config.model, config.max_tokens)
 
     if config.provider == "anthropic":
         if transport is not None:

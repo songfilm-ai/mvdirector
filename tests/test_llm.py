@@ -194,6 +194,53 @@ def test_a_reply_cut_off_by_the_token_limit_says_so_and_is_not_retried():
     assert len(server.requests) == 1
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "configured", "expected"),
+    [
+        # Explicit configuration (including legacy 8000) is always respected.
+        ("anthropic", "claude-sonnet-4-6", 8000, 8000),
+        ("anthropic", "claude-sonnet-4-6", 4096, 4096),
+        ("ollama", "gemma3:12b", 8000, 8000),
+        # Anthropic model-aware auto-detection.
+        ("anthropic", "claude-3-haiku-20240307", None, 4096),
+        ("anthropic", "claude-3-5-sonnet-20241022", None, 8192),
+        ("anthropic", "claude-3-7-sonnet-20250219", None, 32768),
+        ("anthropic", "claude-opus-4-20250514", None, 32000),
+        ("anthropic", "claude-opus-4-1", None, 32000),
+        ("anthropic", "claude-opus-4-6", None, 32768),
+        ("anthropic", "claude-sonnet-4-6", None, 32768),
+        ("anthropic", "claude-opus-5-5", None, 32768),
+        # Gemini model-aware auto-detection.
+        ("gemini", "gemini-1.5-pro", None, 8192),
+        ("gemini", "gemini-2.0-flash", None, 8192),
+        ("gemini", "gemini-2.5-flash", None, 32768),
+        ("gemini", "gemini-3.8-flash", None, 32768),
+        # OpenAI model-aware auto-detection (including anchored boundaries & gpt-6).
+        ("openai", "gpt-3.5-turbo", None, 4096),
+        ("openai", "gpt-4", None, 4096),
+        ("openai", "gpt-4-turbo", None, 4096),
+        ("openai", "gpt-4o-2024-05-13", None, 4096),
+        ("openai", "gpt-4o", None, 16384),
+        ("openai", "ft:gpt-4o-mini-2024-07-18:org:demo1:abc", None, 16384),
+        ("openai", "o1", None, 32768),
+        ("openai", "o3-mini", None, 32768),
+        ("openai", "o4-mini", None, 32768),
+        ("openai", "gpt-4.1", None, 32768),
+        ("openai", "gpt-5", None, 32768),
+        ("openai", "gpt-6.2-sol", None, 32768),
+        # Ollama & OpenAI-compatible default safely to 8192.
+        ("ollama", "gemma3:12b", None, 8192),
+        ("openai_compatible", "local-model", None, 8192),
+    ],
+)
+def test_resolve_max_tokens_matrix(
+    provider: str, model: str, configured: int | None, expected: int
+) -> None:
+    from mvdirector.llm.factory import resolve_max_tokens
+
+    assert resolve_max_tokens(provider, model, configured) == expected
+
+
 def test_a_large_request_warns_once_about_the_context_window(caplog):
     server = FakeServer(openai_reply(GOOD))
     client = build(server, context_tokens=1024)
