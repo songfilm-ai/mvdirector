@@ -16,6 +16,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -299,7 +300,8 @@ def _load_compatible_cached_verdicts(
     )
     metrics_file = arm_dir / "metrics.json"
     if metrics_file.is_file():
-        try:
+        with suppress(OSError, ValueError):
+            # Corrupt or unreadable metrics.json falls back to per-verdict fingerprint checks.
             prev_metrics = VisionQCArmResult.model_validate_json(
                 metrics_file.read_text(encoding="utf-8")
             )
@@ -312,8 +314,6 @@ def _load_compatible_cached_verdicts(
                 )
             ):
                 return {}
-        except (OSError, ValueError):
-            pass
     cached_by_id: dict[str, QCItemVerdict] = {}
     try:
         raw_list = json.loads(verdicts_file.read_text(encoding="utf-8"))
@@ -816,14 +816,20 @@ def _format_check_cell(result: VisionQCArmResult, name: str) -> str:
 
 def render_vision_qc_markdown(results: Sequence[VisionQCArmResult]) -> str:
     """Render Track 2 Vision QC results including balanced accuracy, FP/FN, and effective cost."""
+    header = (
+        "| Arm | Model | Spec Bal.Acc (cut) | Art. Bal.Acc (cut) | Char. Bal.Acc (cut) | "
+        "Gate Bal.Acc (def / cal) | FP Rate (def / cal) | FN Rate (def / cal) | "
+        "Refusal | Mean Lat (s) | QC API / 90s | **Net Eff. Cost / 90s (def / cal)** |"
+    )
+    separator = (
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | "
+        ":---: | :---: | :---: | :---: |"
+    )
     lines = [
         "# Track 2: Vision QC Benchmark Summary",
         "",
-        "| Arm | Model | Spec Bal.Acc (cut) | Art. Bal.Acc (cut) | Char. Bal.Acc (cut) | "
-        "Gate Bal.Acc (def / cal) | FP Rate (def / cal) | FN Rate (def / cal) | "
-        "Refusal | Mean Lat (s) | QC API / 90s | **Net Eff. Cost / 90s (def / cal)** |",
-        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | "
-        ":---: | :---: | :---: | :---: |",
+        header,
+        separator,
     ]
     for r in results:
         dg = r.default_gate

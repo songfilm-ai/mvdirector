@@ -144,7 +144,7 @@ In `project.yaml`, configure either a **single cloud LLM** or the recommended **
 llm:
   provider: anthropic          # or: gemini | openai | openai_compatible
   model: claude-sonnet-4-6     # use any current model name your provider offers
-  max_tokens: 8000
+  # max_tokens: 32768          # auto-detected per provider/model if omitted
   timeout_seconds: 180
 
 planning:

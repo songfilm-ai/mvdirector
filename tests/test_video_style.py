@@ -69,6 +69,7 @@ class _RecordingLLM(LLMClient):
 
     def complete_json(
         self,
+        *,
         system: str,
         content: list[dict[str, Any]],
         schema: type[Any],

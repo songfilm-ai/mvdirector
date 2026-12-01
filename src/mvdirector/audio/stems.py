@@ -44,7 +44,8 @@ class StemSeparator(Protocol):
         vocals_out: Path,
         *,
         drums_out: Path | None = None,
-    ) -> StemResult: ...
+    ) -> StemResult:
+        """Separate ``mix_path`` into a vocal stem (and optional drum stem)."""
 
 
 def atomic_copy(src: Path, dst: Path) -> Path:

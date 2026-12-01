@@ -364,9 +364,6 @@ def retry_delay(response: httpx.Response | None, attempt: int) -> float:
     return 2.0 * (attempt + 1)
 
 
-_retry_delay = retry_delay
-
-
 def error_message(response: httpx.Response) -> str:
     """The server's own explanation, from whichever JSON shape it used."""
     try:

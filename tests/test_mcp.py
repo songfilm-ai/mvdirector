@@ -51,13 +51,10 @@ class _FakeProvider:
 
     @contextmanager
     def lease(self, project):
-        client = ComfyClient(
+        with ComfyClient(
             project.config.comfy, transport=self._fake.transport(), sleep=lambda _: None
-        )
-        try:
+        ) as client:
             yield client
-        finally:
-            client.close()
 
 
 def _call_tool(

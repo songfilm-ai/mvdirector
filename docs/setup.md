@@ -107,7 +107,7 @@ llm:
                              #   provider except ollama
   base_url: null             # server address (or set MVD_LLM_URL); required for openai_compatible
   api_key_env: null          # override the key variable (MVD_* or listed in MVD_ALLOWED_ENV_VARS)
-  max_tokens: 8000
+  # max_tokens: 32768        # auto-detected per provider/model if omitted
   shots_per_request: 20      # use 5 to 10 for small models
   timeout_seconds: 600       # a local model can be slow when the GPU is busy
   json_mode: auto            # auto | off | object | schema

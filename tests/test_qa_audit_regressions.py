@@ -458,10 +458,9 @@ def test_llm_url_redaction_retry_delay_and_validation() -> None:
 
 
 def test_llm_gemini_model_traversal_and_malformed_shapes() -> None:
-    http = HttpJSON(
+    with HttpJSON(
         headers={}, timeout=5.0, transport=httpx.MockTransport(lambda _r: httpx.Response(200))
-    )
-    try:
+    ) as http:
         with pytest.raises(ConfigError, match="Invalid Gemini model"):
             GeminiChat(
                 model="../evil",
@@ -480,8 +479,6 @@ def test_llm_gemini_model_traversal_and_malformed_shapes() -> None:
                 json_mode="schema",
                 key_hint="GEMINI_API_KEY",
             )
-    finally:
-        http.close()
 
     # Null text chunk does not raise TypeError; malformed container shapes raise LLMError cleanly.
     assert GeminiChat._parse({"candidates": [{"content": {"parts": [{"text": None}]}}]}).text == ""
@@ -548,12 +545,11 @@ def test_extract_json_skips_leading_braces_and_rejects_nan() -> None:
 def test_comfy_client_validation_and_workflow_confinement(tmp_path: Path) -> None:
     from mvdirector.comfy.workflow import OutputSpec
 
-    client = ComfyClient(
+    with ComfyClient(
         ComfyConfig(base_url="http://user:pw@comfy.test", poll_interval=0.0),
         transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"prompt_id": "../bad"})),
         sleep=lambda _: None,
-    )
-    try:
+    ) as client:
         with pytest.raises(ComfyError, match="invalid prompt_id"):
             client.queue({})
         bad_entry = {
@@ -561,8 +557,6 @@ def test_comfy_client_validation_and_workflow_confinement(tmp_path: Path) -> Non
         }
         with pytest.raises(ComfyError, match="unsafe output path"):
             client.download_output(bad_entry, OutputSpec(node="1"), tmp_path / "out.png")
-    finally:
-        client.close()
 
     # Bindings file outside project root is rejected.
     outside = tmp_path / "outside.json"
@@ -1229,17 +1223,14 @@ def test_pass3_comfy_wait_zero_poll_timeout_and_mcp_503_socket_drain() -> None:
         polls += 1
         return httpx.Response(200, json={})
 
-    client = ComfyClient(
+    with ComfyClient(
         ComfyConfig(base_url="http://comfy.test", poll_interval=0.0, job_timeout=0.5),
         transport=httpx.MockTransport(_empty_history),
         sleep=lambda _: None,
-    )
-    try:
+    ) as client:
         with pytest.raises(ComfyJobError, match="timed out"):
             client.wait("pid-never-finishes")
         assert 1 <= polls <= 20
-    finally:
-        client.close()
 
     # 2. _MCPHTTPServer overload rejection drains unread client request bytes and returns clean 503.
     server_stub = object.__new__(_MCPHTTPServer)
@@ -1367,20 +1358,17 @@ def test_pr_review_pass1_symlink_target_decimal_split_stdio_eof_and_comfy_null_s
         seen_params.append(dict(req.url.params))
         return httpx.Response(200, content=b"PNG")
 
-    comfy = ComfyClient(
+    with ComfyClient(
         ComfyConfig(base_url="http://comfy.test", poll_interval=0.0),
         transport=httpx.MockTransport(_view_handler),
         sleep=lambda _: None,
-    )
-    try:
+    ) as comfy:
         entry = {
             "outputs": {
                 "1": {"images": [{"filename": "out.png", "subfolder": None, "type": "output"}]}
             }
         }
         comfy.download_output(entry, OutputSpec(node="1"), tmp_path / "out.png")
-    finally:
-        comfy.close()
     assert seen_params == [{"filename": "out.png", "subfolder": "", "type": "output"}]
 
     # 6. tuning flow-section expansion preserves CRLF line endings.
@@ -1755,8 +1743,7 @@ def test_pr_review_statusless_history_entry_fails_fast(tmp_path: Path) -> None:
         raise AssertionError(f"Unexpected path {request.url.path}")
 
     config = ComfyConfig(base_url="http://comfy.test", poll_interval=0.0, job_timeout=1800.0)
-    comfy = ComfyClient(config, transport=httpx.MockTransport(handler), sleep=lambda _: None)
-    try:
+    with ComfyClient(config, transport=httpx.MockTransport(handler), sleep=lambda _: None) as comfy:
         started = time.monotonic()
         entry = comfy.wait("p1")
         elapsed = time.monotonic() - started
@@ -1767,8 +1754,6 @@ def test_pr_review_statusless_history_entry_fails_fast(tmp_path: Path) -> None:
         # The entry is handed back so the caller reports the real problem.
         with pytest.raises(ComfyError, match="produced no"):
             comfy.download_output(entry, OutputSpec(node="9"), tmp_path / "out.png")
-    finally:
-        comfy.close()
 
     # A status-less entry that *does* carry outputs still returns on the first poll.
     def ready(request: httpx.Request) -> httpx.Response:
@@ -1786,11 +1771,8 @@ def test_pr_review_statusless_history_entry_fails_fast(tmp_path: Path) -> None:
             )
         raise AssertionError(f"Unexpected path {request.url.path}")
 
-    quick = ComfyClient(config, transport=httpx.MockTransport(ready), sleep=lambda _: None)
-    try:
+    with ComfyClient(config, transport=httpx.MockTransport(ready), sleep=lambda _: None) as quick:
         assert quick.wait("p1")["outputs"]["9"]["images"][0]["filename"] == "a.png"
-    finally:
-        quick.close()
 
 
 def test_pr_review_splice_click_dedup_is_not_quadratic() -> None:

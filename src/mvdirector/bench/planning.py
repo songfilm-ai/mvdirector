@@ -702,14 +702,20 @@ def md_cell(value: str) -> str:
 
 def render_planning_markdown(results: Sequence[PlanningArmResult]) -> str:
     """Render a concise GitHub-flavored Markdown comparison table for Track 1 results."""
+    header = (
+        "| Track | Arm | Model | Audio | Status | 1st-Pass JSON | Retries | Trunc | Refusals | "
+        "Fallback Shots | Invariants (`Always:`) | Framing OK | Affirm. OK | Sets | "
+        "Latency (s) | Est. USD |"
+    )
+    separator = (
+        "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | "
+        ":---: | :---: | :---: | :---: | :---: | :---: | :---: |"
+    )
     lines = [
         "# Track 1: Planning Benchmark Summary",
         "",
-        "| Track | Arm | Model | Audio | Status | 1st-Pass JSON | Retries | Trunc | Refusals | "
-        "Fallback Shots | Invariants (`Always:`) | Framing OK | Affirm. OK | Sets | "
-        "Latency (s) | Est. USD |",
-        "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | "
-        ":---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        header,
+        separator,
     ]
     for r in results:
         t = r.telemetry

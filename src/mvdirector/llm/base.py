@@ -49,7 +49,6 @@ _MAX_CORRECTION_CHARS = 1500
 class LLMClient(Protocol):
     def complete_json(self, *, system: str, content: list[ContentBlock], schema: type[T]) -> T:
         """Send one request and return the reply parsed into ``schema``."""
-        ...
 
 
 def text_block(text: str) -> ContentBlock:
