@@ -603,24 +603,16 @@ def upscale_videos(
                 ThreadPoolExecutor(max_workers=active, thread_name_prefix="mvd-upscale")
             )
             futures: list[Future[None]] = []
-            first_error: BaseException | None = None
             try:
                 for job in jobs:
                     if abort.is_set():
                         break
                     futures.append(executor.submit(_guarded, job, pool))
-            except BaseException as exc:
-                first_error = exc
-                abort.set()
-            for fut in futures:
-                try:
+                for fut in futures:
                     fut.result()
-                except BaseException as exc:
-                    abort.set()
-                    if first_error is None:
-                        first_error = exc
-                    for pending in futures:
-                        pending.cancel()
-            if first_error is not None:
-                raise first_error
+            except BaseException:
+                abort.set()
+                for pending in futures:
+                    pending.cancel()
+                raise
     return [results[i] for i in sorted(results)]

@@ -377,11 +377,10 @@ def test_cancel_at_attempt_started_refunds_the_unspent_generation(
 
         @contextmanager
         def lease(self, proj):
-            client = ComfyClient(proj.config.comfy, transport=fake.transport(), sleep=lambda _: 0)
-            try:
+            with ComfyClient(
+                proj.config.comfy, transport=fake.transport(), sleep=lambda _: 0
+            ) as client:
                 yield client
-            finally:
-                client.close()
 
     started = 0
     finished: list[int] = []

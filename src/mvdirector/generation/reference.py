@@ -169,9 +169,6 @@ def is_base_state(
     return state_id is None or not wardrobe or state_id == wardrobe[0]
 
 
-_is_base_state = is_base_state
-
-
 def _check_state(manifest: Manifest, state_id: str | None, character_id: str | None = None) -> None:
     if state_id is not None:
         require_safe_id(state_id, "wardrobe state")

@@ -253,11 +253,14 @@ def test_a_failed_save_does_not_hide_the_runs_own_error(project, analysis, monke
     manifest = custom.load_manifest()
     custom.storage = BrokenStorage()
 
-    with pytest.raises(MVDError, match="the real failure"):
+    def _failing_run() -> None:
         try:
             raise MVDError("the real failure")
         finally:
             api._save_after_run(custom, manifest)
+
+    with pytest.raises(MVDError, match="the real failure"):
+        _failing_run()
     assert "Could not save the manifest" in caplog.text
 
     with pytest.raises(OSError, match="bucket unreachable"):  # no run error: surface the save

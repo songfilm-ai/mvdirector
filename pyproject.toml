@@ -39,6 +39,32 @@ align = ["faster-whisper>=1.1,<2"]
 stems = ["demucs>=4.0,<5"]
 # Review UI.
 ui = ["streamlit>=1.33,<2"]
+# Core DSP, ITU-R BS.1770-4 loudness, MoSQITo psychoacoustics, and blind RT60 (permissive CPU).
+core-dsp = [
+    "numpy>=1.26,<3",
+    "scipy>=1.11,<2",
+    "soundfile>=0.12,<1",
+    "soxr>=0.3",
+    "librosa>=0.10,<2",
+    "pyloudnorm>=0.1.1",
+    "mosqito>=1.2.1",
+    "blind-rt60>=0.1",
+]
+# Neural MIR hooks (beat_this, torchcrepe, silero-vad, Hugging Face transformers CLAP).
+ml-mir = [
+    "torch>=2.1",
+    "torchaudio>=2.1",
+    "transformers>=4.40",
+    "beat-this",
+    "torchcrepe",
+    "silero-vad",
+    "einops",
+    "rotary-embedding-torch",
+]
+# Fallback stem separation & vocal sub-splitting (BS-RoFormer / HTDemucs).
+stem-sep = ["audio-separator[cpu]>=0.20", "audioread>=3.0"]
+# Optional GPLv3 Praat prosody / clinical vocal phonation metrics (HNR, jitter, shimmer).
+prosody-gpl = ["praat-parselmouth>=0.4.3"]
 dev = ["anthropic>=0.40,<3", "pytest>=8.0,<10", "ruff>=0.5,<1", "mypy>=1.10,<3"]
 
 [project.scripts]

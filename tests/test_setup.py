@@ -1310,3 +1310,61 @@ def test_detect_project_mode_ignores_symlinked_project_yaml(tmp_path: Path) -> N
     proj.mkdir()
     (proj / CONFIG_FILENAME).symlink_to(outside)
     assert detect_project_mode(proj) is None
+
+
+# ------------------------------------------------------------------ MIR extras
+
+
+def test_check_extras_includes_mir_and_dsp_groups() -> None:
+    from mvdirector.setup import check_extras
+
+    extras = {item.name: item for item in check_extras()}
+    for name in ("core-dsp", "ml-mir", "stem-sep", "prosody-gpl"):
+        assert name in extras
+        assert extras[name].purpose
+
+    report = EnvironmentReport(
+        python_version="3.12.8",
+        platform_label="Darwin arm64",
+        ffmpeg_ok=True,
+        ffprobe_ok=True,
+        extras=list(extras.values()),
+        ollama=OllamaProbe("http://127.0.0.1:11434", False, error="Unreachable"),
+        comfy=ComfyProbe("http://127.0.0.1:8188", False, error="Unreachable"),
+    )
+    rendered = render_environment_report(report)
+    for name in ("core-dsp", "ml-mir", "stem-sep", "prosody-gpl"):
+        assert name in rendered
+
+
+def test_pyproject_defines_mir_extras_and_omits_banned_packages() -> None:
+    import tomllib
+
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    optional = data["project"]["optional-dependencies"]
+
+    for group in (
+        "anthropic",
+        "qc",
+        "syncnet",
+        "insightface",
+        "align",
+        "stems",
+        "ui",
+        "dev",
+        "core-dsp",
+        "ml-mir",
+        "stem-sep",
+        "prosody-gpl",
+    ):
+        assert group in optional
+
+    all_specs = [
+        spec.lower()
+        for specs in [data["project"]["dependencies"], *optional.values()]
+        for spec in specs
+    ]
+    banned = ("essentia", "madmom", "spleeter", "laion-clap")
+    for pkg in banned:
+        assert not any(pkg in spec for spec in all_specs), f"Banned package {pkg} found"

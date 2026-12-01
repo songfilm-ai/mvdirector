@@ -82,7 +82,6 @@ class RetryPolicy:
                 seed=self.seed_for(shot, kind, number),
             )
         if pending is not None:
-            can_repair = False
             if pending is RetryStrategy.REWRITE_PROMPT:
                 state.prompt_override = self._rewrite(
                     shot, kind, state, after_fallback=after_fallback

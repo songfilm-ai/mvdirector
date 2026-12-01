@@ -78,7 +78,8 @@ class Transcript(BaseModel):
 class Transcriber(Protocol):
     """Protocol for transcribing a vocal stem into timestamped segments and words."""
 
-    def transcribe(self, audio_path: Path) -> Transcript: ...
+    def transcribe(self, audio_path: Path) -> Transcript:
+        """Transcribe ``audio_path`` into timestamped segments and words."""
 
 
 def collapse_repetitions(text: str, *, max_ngram: int = 8, min_repeats: int = 4) -> str:
@@ -212,7 +213,7 @@ def _drain_segments_with_timeout(
                 if cancelled.is_set() or not _put(("item", item)):
                     return
             _put(("done", sentinel))
-        except BaseException as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             _put(("error", exc))
 
     thread = threading.Thread(target=_worker, daemon=True)
@@ -1320,7 +1321,7 @@ def is_syllabic_char(ch: str) -> bool:
     if cp < 0x0E00:
         return False
     in_range = (
-        0x0E00 <= cp <= 0x109F  # Thai, Lao, Tibetan, Myanmar
+        cp <= 0x109F  # 0x0E00..0x109F: Thai, Lao, Tibetan, Myanmar
         or 0x1780 <= cp <= 0x17FF  # Khmer
         or 0x3005 <= cp <= 0x3006  # CJK iteration marks (々, 〆)
         or 0x3040 <= cp <= 0x312F  # Hiragana, Katakana, Bopomofo

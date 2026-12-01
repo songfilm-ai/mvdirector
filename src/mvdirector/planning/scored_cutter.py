@@ -45,6 +45,8 @@ from mvdirector.models import Analysis, CutFeatures, TimeSpan
 from mvdirector.planning.segmenter import (
     _effective_aligned_lyric_spans,
     _SectionLines,
+    _split_preserving_locks,
+    editorial_lock_spans,
     section_timeline,
 )
 
@@ -265,6 +267,10 @@ def _structure_signals(ctx: _Context) -> list[tuple[float, str]]:
         for i, b in enumerate(beats):
             if round(b, 3) in bar_set and feats.beat_crash[i] >= 0.85:
                 _add(b, "crash")
+    if analysis.blind_gut is not None:
+        for zone in analysis.blind_gut.fatigue_zones:
+            if zone.severity > 0.70:
+                _add(zone.start_sec, "fatigue")
     return out
 
 
@@ -305,7 +311,9 @@ def _hard_anchors(
     section_priority = 1 if analysis.lyric_tags_inferred else 2
     for t, _ in section_timeline(analysis):
         _put(_snap_anchor(t, bars, beats), section_priority)
-    for t in _spaced_handoffs(ctx, handoff_cuts):
+    kept_handoffs = _spaced_handoffs(ctx, handoff_cuts)
+    handoff_set = {round(t, 3) for t in kept_handoffs}
+    for t in kept_handoffs:
         _put(t, 3)  # already placed inside the silent handoff gap
     tail = ctx.feats.tail_start
     if tail is not None and 0.0 < tail < duration:
@@ -339,6 +347,18 @@ def _hard_anchors(
         start = _snap(mute.start, beats, 0.25 * ctx.beat_s)
         if start is not None and 0.0 < start < duration:
             hints.setdefault(start, "mute_start")
+
+    max_clip = max(0.1, ctx.video.max_clip_seconds)
+    locks = [
+        sp
+        for sp in editorial_lock_spans(analysis, split_at=handoff_cuts)
+        if sp.duration <= max_clip + 1e-6
+    ]
+    if locks:
+        for t in list(ranked):
+            if round(t, 3) not in handoff_set and _in_lock_interior(t, locks):
+                hints.setdefault(t, "structure")
+                del ranked[t]
 
     # Audio-only anchors need two bars of room from any other anchor, or they chop one section
     # into slivers; the stronger anchor (lyric tags, handoffs, tail) wins.
@@ -571,6 +591,11 @@ def _candidate_salience(
     ]
     windows = analysis.vocal_windows
     words = feats.word_spans
+    locked_spans = [
+        (e.audio_start_sec, e.audio_end_sec)
+        for e in (analysis.stem_autopsy.events if analysis.stem_autopsy is not None else ())
+        if e.editorial_lock and e.audio_end_sec > e.audio_start_sec
+    ]
     scores: list[float] = []
     for t in times:
         score = 0.0
@@ -634,6 +659,8 @@ def _candidate_salience(
                 score -= 0.5  # between words inside a line: allowed, but a line break is better
         elif any(s + 0.08 < t < e - 0.08 for s, e in lines):
             score -= 1.0  # no word timing: a line interior may be mid-word
+        if locked_spans and any(s + 0.05 < t < e - 0.05 for s, e in locked_spans):
+            score -= 2.5  # hard editorial lock (e.g. drum dropout or vocal vulnerability peak)
         scores.append(round(score, 4))
     return scores
 
@@ -655,19 +682,39 @@ def _bucket_cost(duration: float, buckets: Sequence[float]) -> float:
     return _BUCKET_WEIGHT * min(1.0, miss / 0.5)
 
 
+def _in_lock_interior(t: float, locks: Sequence[TimeSpan]) -> bool:
+    return any(sp.start + 1e-3 < t < sp.end - 1e-3 for sp in locks)
+
+
 def _solve_section(
-    ctx: _Context, section: ScoredSection, times: list[float], salience: list[float]
+    ctx: _Context,
+    section: ScoredSection,
+    times: list[float],
+    salience: list[float],
+    *,
+    locks: Sequence[TimeSpan] = (),
 ) -> list[float]:
     """Best cut sequence from ``section.start`` to ``section.end`` (both included)."""
     a, b = section.start, section.end
     video = ctx.video
     max_clip = max(0.1, video.max_clip_seconds)
+    section_locks = [
+        sp
+        for sp in (
+            TimeSpan(start=max(a, lk.start), end=min(b, lk.end))
+            for lk in locks
+            if min(b, lk.end) > max(a, lk.start) + 1e-3
+        )
+        if sp.duration <= max_clip + 1e-6
+    ]
     if section.kind == "tail":
+        if section_locks:
+            return [
+                round(a, 3),
+                *(round(t, 3) for t in _split_preserving_locks(a, b, max_clip, section_locks)),
+            ]
         return _equal_split(a, b, max_clip)  # one uncut hold over the fading tail
     inner = [(t, s) for t, s in zip(times, salience) if a + 1e-6 < t < b - 1e-6]
-    pts = [a, *(t for t, _ in inner), b]
-    sal = [0.0, *(s for _, s in inner), 0.0]
-    n = len(pts)
     # Only vocal windows reaching into this section can sit inside one of its clips.
     windows = [w for w in ctx.analysis.vocal_windows if w.end > a - 0.2 and w.start < b + 0.2]
     bars = ctx.analysis.bars
@@ -675,61 +722,96 @@ def _solve_section(
     profile = section.profile
     monotony_weight = video.anti_monotony_weight * profile.anti_monotony
     buckets = list(video.clip_bucket_seconds)
-    # dp[j]: {(clip length in beats, run of equal lengths): (cost, prev node, prev state)}
-    dp: list[dict[tuple[int, int], tuple[float, int, tuple[int, int] | None]]] = [
-        {} for _ in range(n)
-    ]
-    dp[0][(-1, 0)] = (0.0, -1, None)
-    for j in range(1, n):
-        for i in range(j - 1, -1, -1):
-            dur = pts[j] - pts[i]
-            if dur > max_clip + 1e-6:
-                break
-            if not dp[i]:
-                continue
-            mid = 0.5 * (pts[i] + pts[j])
-            in_fill = bool(fills) and _bar_index(bars, mid) in fills
-            floor = _floor(ctx, pts[i], pts[j], profile, "rising" if in_fill else section.kind)
-            if dur < floor - 1e-6:
-                continue
-            lo_s, hi_s = _target_window(section, mid, ctx.beat_s, in_fill)
-            # A target below the floor would make every legal clip equally "too long" and push the
-            # solver toward fewer, longer clips; the shortest legal clip is the closest fit.
-            lo_s, hi_s = max(lo_s, floor), max(hi_s, floor)
-            miss = math.log2(lo_s / dur) if dur < lo_s else max(0.0, math.log2(dur / hi_s))
-            fit = miss + miss * miss
-            continuity = sum(
-                min(1.0, w.duration)
-                for w in windows
-                if pts[i] - 0.12 <= w.start and w.end <= pts[j] + 0.12
-            )
-            clip_cost = (
-                _FIT_WEIGHT * fit
-                - _SALIENCE_WEIGHT * sal[j]
-                - profile.phrase_weight * continuity
-                + _bucket_cost(dur, buckets)
-            )
-            length = max(1, round(dur / ctx.beat_s))
-            for (prev_len, prev_run), (cost, _, _) in dp[i].items():
-                run = prev_run + 1 if prev_len == length else 1
-                monotony = monotony_weight * (run - 2) if run >= 3 else 0.0
-                total = cost + clip_cost + monotony
-                state = (length, min(run, 3))
-                best = dp[j].get(state)
-                if best is None or total < best[0]:
-                    dp[j][state] = (total, i, (prev_len, prev_run))
-    if not dp[n - 1]:
-        return _equal_split(a, b, max_clip)
-    state = min(dp[n - 1], key=lambda k: dp[n - 1][k][0])
-    node = n - 1
-    chosen = [pts[node]]
-    while node > 0:
-        _, prev_node, prev_state = dp[node][state]
-        node = prev_node
-        state = prev_state  # type: ignore[assignment]
-        chosen.append(pts[node])
-    chosen.reverse()
-    return [round(t, 3) for t in chosen]
+
+    def _run_dp(cand_inner: list[tuple[float, float]]) -> list[float] | None:
+        pts = [a, *(t for t, _ in cand_inner), b]
+        sal = [0.0, *(s for _, s in cand_inner), 0.0]
+        n = len(pts)
+        # dp[j]: {(clip length in beats, run of equal lengths): (cost, prev node, prev state)}
+        dp: list[dict[tuple[int, int], tuple[float, int, tuple[int, int] | None]]] = [
+            {} for _ in range(n)
+        ]
+        dp[0][(-1, 0)] = (0.0, -1, None)
+        for j in range(1, n):
+            for i in range(j - 1, -1, -1):
+                dur = pts[j] - pts[i]
+                if dur > max_clip + 1e-6:
+                    break
+                if not dp[i]:
+                    continue
+                mid = 0.5 * (pts[i] + pts[j])
+                in_fill = bool(fills) and _bar_index(bars, mid) in fills
+                floor = _floor(ctx, pts[i], pts[j], profile, "rising" if in_fill else section.kind)
+                if dur < floor - 1e-6:
+                    continue
+                lo_s, hi_s = _target_window(section, mid, ctx.beat_s, in_fill)
+                # A target below the floor would make every legal clip equally "too long" and push
+                # the solver toward fewer, longer clips; the shortest legal clip is closest.
+                lo_s, hi_s = max(lo_s, floor), max(hi_s, floor)
+                miss = math.log2(lo_s / dur) if dur < lo_s else max(0.0, math.log2(dur / hi_s))
+                fit = miss + miss * miss
+                continuity = sum(
+                    min(1.0, w.duration)
+                    for w in windows
+                    if pts[i] - 0.12 <= w.start and w.end <= pts[j] + 0.12
+                )
+                clip_cost = (
+                    _FIT_WEIGHT * fit
+                    - _SALIENCE_WEIGHT * sal[j]
+                    - profile.phrase_weight * continuity
+                    + _bucket_cost(dur, buckets)
+                )
+                length = max(1, round(dur / ctx.beat_s))
+                for (prev_len, prev_run), (cost, _, _) in dp[i].items():
+                    run = prev_run + 1 if prev_len == length else 1
+                    monotony = monotony_weight * (run - 2) if run >= 3 else 0.0
+                    total = cost + clip_cost + monotony
+                    state = (length, min(run, 3))
+                    best = dp[j].get(state)
+                    if best is None or total < best[0]:
+                        dp[j][state] = (total, i, (prev_len, prev_run))
+        if not dp[n - 1]:
+            return None
+        state = min(dp[n - 1], key=lambda k: dp[n - 1][k][0])
+        node = n - 1
+        chosen = [pts[node]]
+        while node > 0:
+            _, prev_node, prev_state = dp[node][state]
+            node = prev_node
+            state = prev_state  # type: ignore[assignment]
+            chosen.append(pts[node])
+        chosen.reverse()
+        return [round(t, 3) for t in chosen]
+
+    if section_locks:
+        filtered = [(t, s) for t, s in inner if not _in_lock_interior(t, section_locks)]
+        cand_map = {round(t, 3): s for t, s in filtered}
+        pts_check = [a, *sorted(cand_map), b]
+        need_edges = any(p2 - p1 > max_clip - 1e-6 for p1, p2 in zip(pts_check[:-1], pts_check[1:]))
+        if need_edges:
+            for sp in section_locks:
+                for edge in (round(sp.start, 3), round(sp.end, 3)):
+                    if a + 1e-6 < edge < b - 1e-6 and edge not in cand_map:
+                        cand_map[edge] = 0.0
+            filtered = sorted(cand_map.items())
+        chosen = _run_dp(filtered)
+        if chosen is not None:
+            return chosen
+        if not need_edges:
+            for sp in section_locks:
+                for edge in (round(sp.start, 3), round(sp.end, 3)):
+                    if a + 1e-6 < edge < b - 1e-6 and edge not in cand_map:
+                        cand_map[edge] = 0.0
+            chosen = _run_dp(sorted(cand_map.items()))
+            if chosen is not None:
+                return chosen
+        return [
+            round(a, 3),
+            *(round(t, 3) for t in _split_preserving_locks(a, b, max_clip, section_locks)),
+        ]
+
+    chosen = _run_dp(inner)
+    return chosen if chosen is not None else _equal_split(a, b, max_clip)
 
 
 def _vocal_lines(analysis: Analysis) -> list[tuple[float, float]]:
@@ -788,6 +870,7 @@ def _apply_lj_cuts(
     sections: Sequence[ScoredSection],
     cuts: list[float],
     anchors: Sequence[float],
+    locks: Sequence[TimeSpan] = (),
 ) -> tuple[list[float], set[float]]:
     """Offset cuts that sit in a vocal breath of a calm section into an L- or J-cut.
 
@@ -836,6 +919,8 @@ def _apply_lj_cuts(
             if target is None:
                 continue
             target = round(round(target * fps) / fps, 3)
+            if locks and _in_lock_interior(target, locks):
+                continue
             left, right = target - out[k - 1], out[k + 1] - target
             if min(left, right) >= floor - 1e-6 and max(left, right) <= max_clip + 1e-6:
                 out[k] = target
@@ -846,7 +931,10 @@ def _apply_lj_cuts(
 
 
 def _apply_anticipation(
-    ctx: _Context, cuts: list[float], keep: set[float] | None = None
+    ctx: _Context,
+    cuts: list[float],
+    keep: set[float] | None = None,
+    locks: Sequence[TimeSpan] = (),
 ) -> list[float]:
     """Move each interior cut a few frames ahead of its beat (pre-beat anticipation).
 
@@ -886,6 +974,7 @@ def _apply_anticipation(
         elif (
             moved > out[-1]
             and not _lands_in_vocal(moved, cuts[k])
+            and not (locks and _in_lock_interior(moved, locks))
             and _fits(out[-1], moved)
             and _fits(moved, cuts[k + 1])
         ):
@@ -969,11 +1058,16 @@ def scored_cut_points(
     pool.update(hints)
     times = sorted(t for t in pool if 0.0 < t < duration)
 
+    locks = [
+        sp
+        for sp in editorial_lock_spans(analysis, split_at=handoff_cuts)
+        if sp.duration <= max(0.1, video.max_clip_seconds) + 1e-6
+    ]
     cuts: list[float] = [0.0]
     for section in sections:
         inside = [t for t in times if section.start < t < section.end]
         salience = _candidate_salience(ctx, inside, section.profile, hints)
-        cuts.extend(_solve_section(ctx, section, inside, salience)[1:])
+        cuts.extend(_solve_section(ctx, section, inside, salience, locks=locks)[1:])
     cuts = sorted({round(c, 3) for c in cuts})
     if cuts[0] != 0.0:
         cuts.insert(0, 0.0)
@@ -986,10 +1080,10 @@ def scored_cut_points(
         len(cuts) - 1,
         ", ".join(f"{s.kind}@{s.start:.1f}s" for s in sections),
     )
-    cuts, lj = _apply_lj_cuts(ctx, sections, cuts, anchors)
+    cuts, lj = _apply_lj_cuts(ctx, sections, cuts, anchors, locks=locks)
     if lj:
         log.info("Scored cutter: %d L/J cut(s) offset off vocal breaths", len(lj))
-    return _apply_anticipation(ctx, cuts, lj)
+    return _apply_anticipation(ctx, cuts, lj, locks=locks)
 
 
 def scored_transitions(

@@ -927,7 +927,7 @@ class LLMConfig(_Section):
     api_key_env: str | None = Field(
         default=None, description="Name of the environment variable that holds the API key."
     )
-    max_tokens: int = Field(default=8000, ge=256)
+    max_tokens: int | None = Field(default=None, ge=256)
     shots_per_request: int = Field(default=20, ge=1)
     timeout_seconds: float = Field(default=600.0, gt=0, allow_inf_nan=False)
     json_mode: Literal["auto", "off", "object", "schema"] = Field(

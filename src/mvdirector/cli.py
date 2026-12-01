@@ -565,7 +565,6 @@ def setup(
             if not chosen_llm_enabled:
                 if pending_llm_secret is not None:
                     pending_secrets.pop(pending_llm_secret, None)
-                    pending_llm_secret = None
                 chosen_provider = setup_mod.DEFAULT_LLM_PROVIDER
                 chosen_model = None
                 chosen_llm_base_url = None

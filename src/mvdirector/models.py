@@ -554,6 +554,372 @@ class BroadcastAudioQA(StrictModel):
     splice_clicks: list[float] = Field(default_factory=list)
 
 
+def _reject_bool_number(value: Any, info: ValidationInfo) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{info.field_name} must be a number, not a boolean.")
+    return value
+
+
+def _strip_nonempty_str(value: str, info: ValidationInfo) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{info.field_name} must not be blank.")
+    return cleaned
+
+
+class DspProfile(StrictModel):
+    """Stage 1 Module A track-level spectral, psychoacoustic, dynamic, and spatial DSP metrics."""
+
+    spectral_centroid_hz_mean: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    warmth_to_brightness_ratio: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
+    psychoacoustic_roughness_asper: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    psychoacoustic_sharpness_acum: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    estimated_rt60_sec: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    stereo_width_mid_side_ratio: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    integrated_lufs: float = Field(default=-70.0, allow_inf_nan=False)
+    crest_factor_db: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    spectral_rolloff_hz_mean: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    spectral_slope: float = Field(default=0.0, allow_inf_nan=False)
+    high_freq_energy_ratio: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    zwicker_loudness_sone: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    loudness_range_lu: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    phase_correlation: float = Field(default=1.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+
+    @field_validator(
+        "spectral_centroid_hz_mean",
+        "warmth_to_brightness_ratio",
+        "psychoacoustic_roughness_asper",
+        "psychoacoustic_sharpness_acum",
+        "estimated_rt60_sec",
+        "stereo_width_mid_side_ratio",
+        "integrated_lufs",
+        "crest_factor_db",
+        "spectral_rolloff_hz_mean",
+        "spectral_slope",
+        "high_freq_energy_ratio",
+        "zwicker_loudness_sone",
+        "loudness_range_lu",
+        "phase_correlation",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+
+class TemperatureWindow(StrictModel):
+    """5-to-10 second windowed trajectory of Module A physical temperature features."""
+
+    start_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    end_sec: float = Field(gt=0.0, allow_inf_nan=False)
+    spectral_centroid_hz: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    warmth_to_brightness_ratio: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
+    roughness_asper: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    sharpness_acum: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    short_term_lufs: float = Field(default=-70.0, allow_inf_nan=False)
+    crest_factor_db: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    stereo_width_mid_side_ratio: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    phase_correlation: float = Field(default=1.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+
+    @field_validator(
+        "start_sec",
+        "end_sec",
+        "spectral_centroid_hz",
+        "warmth_to_brightness_ratio",
+        "roughness_asper",
+        "sharpness_acum",
+        "short_term_lufs",
+        "crest_factor_db",
+        "stereo_width_mid_side_ratio",
+        "phase_correlation",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @model_validator(mode="after")
+    def _check_span(self) -> TemperatureWindow:
+        if self.end_sec <= self.start_sec:
+            raise ValueError(
+                f"TemperatureWindow end_sec ({self.end_sec}) must exceed start_sec "
+                f"({self.start_sec})."
+            )
+        return self
+
+
+class SensoryCoordinates(StrictModel):
+    """Four bipolar [-1.0, 1.0] cross-modal sensory axes from Stage 1 Module A."""
+
+    temperature_warm_to_cold: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    space_dry_to_wet: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    texture_glossy_to_gritty: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    scale_intimate_to_massive: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+
+    @field_validator(
+        "temperature_warm_to_cold",
+        "space_dry_to_wet",
+        "texture_glossy_to_gritty",
+        "scale_intimate_to_massive",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+
+class PhysicalTemperature(StrictModel):
+    """Stage 1 Module A timbral, spatial, and cross-modal sensory profile."""
+
+    dsp_profile: DspProfile = Field(default_factory=DspProfile)
+    sensory_coordinates: SensoryCoordinates = Field(default_factory=SensoryCoordinates)
+    clap_semantic_anchors: list[str] = Field(default_factory=list)
+    windowed_trajectories: list[TemperatureWindow] = Field(default_factory=list)
+
+
+class EmotionalGravityAnchor(StrictModel):
+    """Salience peak or tension void detected in Stage 1 Module B."""
+
+    timestamp_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    prominence_z: float = Field(ge=0.0, allow_inf_nan=False)
+    primary_drivers: list[str] = Field(default_factory=list)
+    role: str = Field(default="primary_spine", min_length=1)
+
+    @field_validator("timestamp_sec", "prominence_z", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("role")
+    @classmethod
+    def _check_role(cls, value: str, info: ValidationInfo) -> str:
+        return _strip_nonempty_str(value, info)
+
+
+class FatigueZone(StrictModel):
+    """Low-novelty / high-repetition habituation span detected in Stage 1 Module C."""
+
+    start_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    end_sec: float = Field(gt=0.0, allow_inf_nan=False)
+    severity: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    cause: str = Field(default="high_ssm_repetition_low_spectral_flux", min_length=1)
+    director_flag: str = Field(
+        default="requires_visual_escalation_or_perspective_flip", min_length=1
+    )
+
+    @field_validator("start_sec", "end_sec", "severity", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("cause", "director_flag")
+    @classmethod
+    def _check_text(cls, value: str, info: ValidationInfo) -> str:
+        return _strip_nonempty_str(value, info)
+
+    @model_validator(mode="after")
+    def _check_span(self) -> FatigueZone:
+        if self.end_sec <= self.start_sec:
+            raise ValueError(
+                f"FatigueZone end_sec ({self.end_sec}) must exceed start_sec ({self.start_sec})."
+            )
+        return self
+
+
+class BlindGutProfile(StrictModel):
+    """Stage 1 unimodal two-pass Blind Gut Pass profile (``blind_gut_profile.json``)."""
+
+    pass_type: str = Field(default="unimodal_blind_gut_pass", min_length=1)
+    duration_sec: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    physical_temperature: PhysicalTemperature = Field(default_factory=PhysicalTemperature)
+    emotional_gravity_anchors: list[EmotionalGravityAnchor] = Field(default_factory=list)
+    fatigue_zones: list[FatigueZone] = Field(default_factory=list)
+
+    @field_validator("duration_sec", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("pass_type")
+    @classmethod
+    def _check_pass_type(cls, value: str, info: ValidationInfo) -> str:
+        return _strip_nonempty_str(value, info)
+
+
+StemAutopsyStem = Literal["vocals", "drums", "bass", "harmony_fx"]
+StemAutopsyLayer = Literal[
+    "performance_and_framing",
+    "edit_cadence",
+    "camera_weight_and_lens",
+    "lighting_and_atmosphere",
+]
+StemAutopsyCueType = Literal[
+    "vocal_breath_intake",
+    "vocal_delivery_regime",
+    "vocal_vulnerability_peak",
+    "vocal_stereo_stack",
+    "drum_fill_transition",
+    "percussive_swell",
+    "drum_dropout_void",
+    "sub_bass_impact",
+    "sub_bass_dropout",
+    "bass_pitch_glide",
+    "bass_register_shift",
+    "harmonic_riser_sweep",
+    "harmonic_ostinato_entry",
+    "harmonic_pivot_cue",
+    "reverb_tail_linger",
+    "master_silence_gap",
+]
+StemAutopsyPriority = Literal["critical", "high", "medium", "low"]
+
+STEM_AUTOPSY_LAYER_MAP: dict[str, str] = {
+    "vocals": "performance_and_framing",
+    "drums": "edit_cadence",
+    "bass": "camera_weight_and_lens",
+    "harmony_fx": "lighting_and_atmosphere",
+}
+
+
+class StemRoutingSummary(StrictModel):
+    """Canonical Step 5 stem-to-filmmaking-layer routing summary."""
+
+    vocals: str = Field(default="performance_and_framing", min_length=1)
+    drums: str = Field(default="edit_cadence", min_length=1)
+    bass: str = Field(default="camera_weight_and_lens", min_length=1)
+    harmony_fx: str = Field(default="lighting_and_atmosphere", min_length=1)
+
+    @field_validator("vocals", "drums", "bass", "harmony_fx")
+    @classmethod
+    def _check_layer_name(cls, value: str, info: ValidationInfo) -> str:
+        return _strip_nonempty_str(value, info)
+
+
+class StemAutopsyEvent(StrictModel):
+    """Single layer-routed musical event from Stage 5 Isolated Stem Autopsy."""
+
+    event_id: str = Field(min_length=1)
+    stem: StemAutopsyStem
+    type: StemAutopsyCueType
+    audio_start_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    audio_end_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    visual_trigger_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    bar_beat: str = Field(default="1.1.1", min_length=1)
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
+    priority: StemAutopsyPriority = "medium"
+    metrics: dict[str, float] = Field(default_factory=dict)
+    director_cue: str = Field(min_length=1)
+    layer: StemAutopsyLayer
+    editorial_lock: bool = False
+    fatigue_override: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_layer_and_metrics(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+        stem = updated.get("stem")
+        if "layer" not in updated and isinstance(stem, str) and stem in STEM_AUTOPSY_LAYER_MAP:
+            updated["layer"] = STEM_AUTOPSY_LAYER_MAP[stem]
+        metrics = updated.get("metrics")
+        if isinstance(metrics, dict):
+            cleaned_metrics: dict[str, float] = {}
+            for key, val in metrics.items():
+                if isinstance(val, bool):
+                    raise ValueError(f"metrics[{key!r}] must be a finite float, not a boolean.")
+                try:
+                    num = float(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"metrics[{key!r}] must be a finite float, got {val!r}."
+                    ) from exc
+                if not math.isfinite(num):
+                    raise ValueError(f"metrics[{key!r}] must be finite, got {val!r}.")
+                cleaned_metrics[key] = num
+            updated["metrics"] = cleaned_metrics
+        return updated
+
+    @field_validator("event_id")
+    @classmethod
+    def _check_event_id(cls, value: str) -> str:
+        return validate_safe_id(value, "event id")
+
+    @field_validator("bar_beat", "director_cue")
+    @classmethod
+    def _check_nonempty(cls, value: str, info: ValidationInfo) -> str:
+        return _strip_nonempty_str(value, info)
+
+    @field_validator(
+        "audio_start_sec",
+        "audio_end_sec",
+        "visual_trigger_sec",
+        "confidence",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @model_validator(mode="after")
+    def _check_span_and_layer(self) -> StemAutopsyEvent:
+        if self.audio_end_sec < self.audio_start_sec:
+            raise ValueError(
+                f"StemAutopsyEvent audio_end_sec ({self.audio_end_sec}) must be >= "
+                f"audio_start_sec ({self.audio_start_sec})."
+            )
+        expected_layer = STEM_AUTOPSY_LAYER_MAP[self.stem]
+        if self.layer != expected_layer:
+            raise ValueError(
+                f"StemAutopsyEvent stem {self.stem!r} must route to layer "
+                f"{expected_layer!r}, got {self.layer!r}."
+            )
+        return self
+
+
+class StemAutopsyReport(StrictModel):
+    """Stage 5 Isolated Stem Autopsy output contract (``stem_autopsy_events.json``)."""
+
+    track_id: str = ""
+    bpm: float = Field(default=120.0, gt=0.0, allow_inf_nan=False)
+    target_fps: int = Field(default=24, ge=1, le=1000)
+    pre_beat_anticipation_frames: int = Field(default=2, ge=1, le=3)
+    stem_routing_summary: dict[str, str] = Field(
+        default_factory=lambda: dict(STEM_AUTOPSY_LAYER_MAP)
+    )
+    events: list[StemAutopsyEvent] = Field(default_factory=list)
+    fatigue_override_zones: list[FatigueZone] = Field(default_factory=list)
+
+    @field_validator("bpm", "target_fps", "pre_beat_anticipation_frames", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("stem_routing_summary", mode="before")
+    @classmethod
+    def _coerce_routing_summary(cls, value: Any) -> dict[str, str]:
+        if isinstance(value, StemRoutingSummary):
+            return value.model_dump()
+        if not isinstance(value, dict):
+            raise ValueError("stem_routing_summary must be a StemRoutingSummary or dict[str, str].")
+        cleaned: dict[str, str] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not isinstance(v, str) or not v.strip():
+                raise ValueError("stem_routing_summary entries must be non-empty strings.")
+            cleaned[k] = v.strip()
+        if set(cleaned.keys()) != set(STEM_AUTOPSY_LAYER_MAP.keys()):
+            raise ValueError(
+                "stem_routing_summary keys must match "
+                f"{sorted(STEM_AUTOPSY_LAYER_MAP.keys())}, got {sorted(cleaned.keys())}."
+            )
+        for k, expected in STEM_AUTOPSY_LAYER_MAP.items():
+            if cleaned[k] != expected:
+                raise ValueError(
+                    f"stem_routing_summary[{k!r}] must be {expected!r}, got {cleaned[k]!r}."
+                )
+        return cleaned
+
+
 class GenreInference(StrictModel):
     """Which cutting profile the scored cutter uses, and why."""
 
@@ -695,6 +1061,19 @@ class Analysis(StrictModel):
     broadcast_qa: BroadcastAudioQA | None = Field(
         default=None,
         description="Broadcast loudness, 4x true-peak headroom, and splice-click diagnostics.",
+    )
+    blind_gut: BlindGutProfile | None = Field(
+        default=None,
+        description=(
+            "Stage 1 unimodal Blind Gut Pass profile "
+            "(physical temperature, emotional gravity anchors, fatigue zones)."
+        ),
+    )
+    stem_autopsy: StemAutopsyReport | None = Field(
+        default=None,
+        description=(
+            "Stage 5 Isolated Stem Autopsy report across Vocals, Drums, Bass, and Harmony/FX."
+        ),
     )
     track_profile: TrackProfile | None = Field(
         default=None,
@@ -1098,6 +1477,28 @@ class Shot(StrictModel):
         description="Wardrobe state id per visible character in multi-character shots.",
     )
     lyrics: str = ""
+    anchor_line: str = Field(
+        default="",
+        description="Step 4 emotional-thesis anchor line tagged onto this hero/eye-contact shot.",
+    )
+    visual_setup: str = Field(
+        default="",
+        description="Step 6 Setup tier ('A'-'E') active during this shot.",
+    )
+    music_direction_cues: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Deterministic musical/stem/CutFeatures/fatigue direction cues active on this shot."
+        ),
+    )
+    pre_beat_anticipation_frames: int = Field(
+        default=0,
+        ge=0,
+        le=3,
+        description=(
+            "Step 5/7 pre-beat visual anticipation lead in frames (1-3 ahead of downbeat/impact)."
+        ),
+    )
     fallback_from: ShotType | None = Field(
         default=None,
         description="Set when the shot was converted from this type after it could not be made.",
@@ -1268,6 +1669,11 @@ class Shot(StrictModel):
     @classmethod
     def _check_driving_video(cls, value: str | None) -> str | None:
         return validate_relative_asset_path(value, "driving_video")
+
+    @field_validator("pre_beat_anticipation_frames", mode="before")
+    @classmethod
+    def _reject_bool_anticipation(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
 
     @field_validator("id")
     @classmethod
@@ -1556,6 +1962,27 @@ class SectionBeat(StrictModel):
             "How camera language, pacing, and performance energy should feel in this section."
         ),
     )
+    target_asl_sec: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Step 7 target average shot length (seconds) for this section.",
+    )
+    shot_scale_progression: list[Framing] = Field(
+        default_factory=list,
+        description=(
+            "Step 7 ordered framing progression across this section (e.g. wide -> close_up)."
+        ),
+    )
+    visual_setup: str = Field(
+        default="",
+        description="Step 6 Setup A-E tier assigned to this section.",
+    )
+
+    @field_validator("target_asl_sec", mode="before")
+    @classmethod
+    def _no_bool_asl(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
 
 
 class SongInterpretation(StrictModel):
@@ -1579,10 +2006,91 @@ class SongInterpretation(StrictModel):
         default_factory=list,
         description="2 to 5 recurring visual metaphors or motifs grounded in the song's meaning.",
     )
+    literal_traps: list[str] = Field(
+        default_factory=list,
+        description="Step 4 Pass 1 literal-illustration lyric cliches to avoid depicting directly.",
+    )
+    lyric_music_friction: str = Field(
+        default="",
+        description="Step 4 Pass 2 contrast/irony between the lyrics and musical arrangement.",
+    )
+    anchor_lines: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Step 4 Pass 3 (3-5) emotional-thesis lines reserved for hero/eye-contact frames."
+        ),
+    )
+    napkin_motif: str = Field(
+        default="",
+        description="Iconic, 5-second-sketchable Napkin Test thumbnail silhouette/visual motif.",
+    )
     section_beats: list[SectionBeat] = Field(
         default_factory=list,
         description="Section-by-section emotional and narrative arc across the song.",
     )
+
+
+class SetupBlueprintSlot(StrictModel):
+    """Single slot in the Step 6 Setup A-E Visual Escalation Curve."""
+
+    setup: str = Field(
+        min_length=1,
+        description="Setup tier code (e.g. 'A', 'B', 'C', 'D', 'E').",
+    )
+    section: str = Field(
+        default="",
+        description="Primary song section assigned to this setup slot.",
+    )
+    sections: list[str] = Field(
+        default_factory=list,
+        description="Song sections assigned to this setup slot.",
+    )
+    label: str = Field(
+        default="",
+        description="Short descriptive name for this visual world or lighting state.",
+    )
+    start_sec: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    end_sec: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    energy: int | float = Field(
+        default=5,
+        ge=0,
+        le=10,
+        description="Musical/visual energy rating on a 0-10 scale.",
+    )
+    description: str = Field(
+        default="",
+        description="Visual world, lighting setup, or staging treatment for this slot.",
+    )
+    notes: str = Field(
+        default="",
+        description="Escalation role or rationale (e.g. 'Introduce visual thesis').",
+    )
+
+    @field_validator("setup")
+    @classmethod
+    def _check_setup(cls, value: str, info: ValidationInfo) -> str:
+        return _strip_nonempty_str(value, info)
+
+    @field_validator("start_sec", "end_sec", "energy", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("energy")
+    @classmethod
+    def _check_energy_finite(cls, value: int | float) -> int | float:
+        if not math.isfinite(float(value)):
+            raise ValueError("energy must be finite.")
+        return value
+
+    @model_validator(mode="after")
+    def _check_span(self) -> SetupBlueprintSlot:
+        if self.end_sec < self.start_sec:
+            raise ValueError(
+                f"SetupBlueprintSlot end_sec ({self.end_sec}) must be >= start_sec "
+                f"({self.start_sec})."
+            )
+        return self
 
 
 class WorldFact(StrictModel):
@@ -1609,6 +2117,33 @@ class VisualBible(StrictModel):
     style: str = ""
     palette: str = ""
     lighting: str = ""
+    dominant_hues: list[str] = Field(
+        default_factory=list,
+        description="Mute Test deliberate color restraint: 2 to 3 dominant color hues.",
+    )
+    camera_physics: str = Field(
+        default="",
+        description=(
+            "Step 3 genre-derived camera physics and texture "
+            "(e.g. handheld inertia vs locked dolly)."
+        ),
+    )
+    deliberate_subversion: str = Field(
+        default="",
+        description="Intentional genre-to-visual subversion note, preserved when specified.",
+    )
+    setup_blueprint: list[SetupBlueprintSlot] = Field(
+        default_factory=list,
+        description=(
+            "Step 6 Song Blueprint rationing 4-5 distinct visual setups (A-E) across the arc."
+        ),
+    )
+    escalation_anchor_sec: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Step 2/6 90-second slump escalation anchor timestamp (<=90s on tracks >=90s).",
+    )
     negative_prompt: str = ""
     settings: list[SetDesign] = Field(default_factory=list)
     props: list[PropDesign] = Field(default_factory=list)
@@ -1649,6 +2184,11 @@ class VisualBible(StrictModel):
             "Banned lighting setups or color casts enforced across planning, prompts, and QC."
         ),
     )
+
+    @field_validator("escalation_anchor_sec", mode="before")
+    @classmethod
+    def _no_bool_escalation(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
 
     @model_validator(mode="before")
     @classmethod

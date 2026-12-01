@@ -18,12 +18,14 @@ import statistics
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mvdirector import tuning as tuning_mod
+from mvdirector.audio import genre as genre_mod
 from mvdirector.audio.analysis import describe_vocal_register
 from mvdirector.audio.cues import format_cues_summary
 from mvdirector.audio.lyrics import (
@@ -49,6 +51,7 @@ from mvdirector.models import (
     PropDesign,
     SectionBeat,
     SetDesign,
+    SetupBlueprintSlot,
     Shot,
     ShotType,
     SongInterpretation,
@@ -64,7 +67,9 @@ from mvdirector.models import (
 from mvdirector.planning import prompts
 from mvdirector.planning.segmenter import (
     dominant_voice,
+    editorial_lock_spans,
     frames_for,
+    section_timeline,
     segment,
     voice_activity_in_span,
 )
@@ -251,16 +256,128 @@ class AudioListeningNotes(_Reply):
         return "\n".join(lines)
 
 
+_ENERGY_LABEL_MAP: dict[str, int] = {
+    "calm": 2,
+    "low": 3,
+    "restrained": 3,
+    "moderate": 5,
+    "medium": 5,
+    "high": 8,
+    "surge": 8,
+    "peak": 10,
+    "climax": 10,
+}
+
+
+def _coerce_optional_positive_float(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return num
+
+
+def _coerce_optional_nonneg_float(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0.0:
+        return None
+    return num
+
+
+class SetupBlueprintReply(_Reply):
+    setup: str = ""
+    section: str = ""
+    sections: list[str] = Field(default_factory=list)
+    label: str = ""
+    start_sec: float = 0.0
+    end_sec: float = 0.0
+    energy: int | float = 5
+    description: str = ""
+    notes: str = ""
+
+    @field_validator("setup", "section", "label", "description", "notes", mode="before")
+    @classmethod
+    def _coerce_slot_str(cls, value: object) -> object:
+        return _none_to_str(value)
+
+    @field_validator("sections", mode="before")
+    @classmethod
+    def _coerce_slot_sections(cls, value: object) -> object:
+        return _none_to_list(value)
+
+    @field_validator("start_sec", "end_sec", mode="before")
+    @classmethod
+    def _coerce_slot_time(cls, value: object) -> float:
+        num = _coerce_optional_nonneg_float(value)
+        return 0.0 if num is None else num
+
+    @field_validator("energy", mode="before")
+    @classmethod
+    def _coerce_slot_energy(cls, value: object) -> int | float:
+        if value is None or isinstance(value, bool):
+            return 5
+        if isinstance(value, str):
+            key = value.strip().lower()
+            if key in _ENERGY_LABEL_MAP:
+                return _ENERGY_LABEL_MAP[key]
+            try:
+                num = float(key)
+            except ValueError:
+                return 5
+        elif isinstance(value, (int, float)):
+            num = float(value)
+        else:
+            return 5
+        if not math.isfinite(num):
+            return 5
+        if 0.0 <= num <= 1.0 and isinstance(value, float):
+            num = round(num * 10.0, 2)
+        return max(0.0, min(10.0, num))
+
+
 class SectionBeatReply(_Reply):
     section: str = ""
     emotion: str = ""
     visual_beat: str = ""
     camera_energy: str = ""
+    target_asl_sec: float | None = None
+    shot_scale_progression: list[Framing] = Field(default_factory=list)
+    visual_setup: str = ""
 
-    @field_validator("section", "emotion", "visual_beat", "camera_energy", mode="before")
+    @field_validator(
+        "section", "emotion", "visual_beat", "camera_energy", "visual_setup", mode="before"
+    )
     @classmethod
     def _coerce_null_str(cls, value: object) -> object:
         return _none_to_str(value)
+
+    @field_validator("target_asl_sec", mode="before")
+    @classmethod
+    def _coerce_asl(cls, value: object) -> float | None:
+        return _coerce_optional_positive_float(value)
+
+    @field_validator("shot_scale_progression", mode="before")
+    @classmethod
+    def _coerce_scale_progression(cls, value: object) -> list[str]:
+        raw = _none_to_list(value)
+        if not isinstance(raw, list):
+            return []
+        valid = {f.value for f in Framing}
+        out: list[str] = []
+        for item in raw:
+            norm = _normalize_choice(item)
+            if isinstance(norm, str) and norm in valid:
+                out.append(norm)
+        return out
 
 
 class SongInterpretationReply(_Reply):
@@ -268,14 +385,22 @@ class SongInterpretationReply(_Reply):
     tone: str = ""
     music_feel: str = ""
     visual_motifs: list[str] = Field(default_factory=list)
+    literal_traps: list[str] = Field(default_factory=list)
+    lyric_music_friction: str = ""
+    anchor_lines: list[str] = Field(default_factory=list)
+    napkin_motif: str = ""
     section_beats: list[SectionBeatReply] = Field(default_factory=list)
 
-    @field_validator("meaning", "tone", "music_feel", mode="before")
+    @field_validator(
+        "meaning", "tone", "music_feel", "lyric_music_friction", "napkin_motif", mode="before"
+    )
     @classmethod
     def _coerce_null_str(cls, value: object) -> object:
-        return _none_to_str(value)
+        return _coerce_text(value)
 
-    @field_validator("visual_motifs", "section_beats", mode="before")
+    @field_validator(
+        "visual_motifs", "literal_traps", "anchor_lines", "section_beats", mode="before"
+    )
     @classmethod
     def _coerce_null_list(cls, value: object) -> object:
         return _none_to_list(value)
@@ -288,6 +413,11 @@ class BibleReply(_Reply):
     style: str
     palette: str
     lighting: str
+    dominant_hues: list[str] = Field(default_factory=list)
+    camera_physics: str = ""
+    deliberate_subversion: str = ""
+    setup_blueprint: list[SetupBlueprintReply] = Field(default_factory=list)
+    escalation_anchor_sec: float | None = None
     negative_prompt: str
     settings: list[SetReply]
     props: list[PropReply] = Field(default_factory=list)
@@ -301,6 +431,16 @@ class BibleReply(_Reply):
     @classmethod
     def _normalize_exclusions(cls, value: object) -> list[str]:
         return normalize_exclusions(value)
+
+    @field_validator("dominant_hues", "setup_blueprint", mode="before")
+    @classmethod
+    def _coerce_bible_lists(cls, value: object) -> object:
+        return _none_to_list(value)
+
+    @field_validator("escalation_anchor_sec", mode="before")
+    @classmethod
+    def _coerce_escalation_anchor(cls, value: object) -> float | None:
+        return _coerce_optional_nonneg_float(value)
 
     @field_validator("interpretation", mode="before")
     @classmethod
@@ -316,6 +456,8 @@ class BibleReply(_Reply):
         "style",
         "palette",
         "lighting",
+        "camera_physics",
+        "deliberate_subversion",
         "negative_prompt",
         "concept",
         mode="before",
@@ -361,8 +503,16 @@ class ShotCreative(_Reply):
     props: list[str] = Field(default_factory=list)
     camera_angle: str = ""
     camera_side: Literal["", "left", "center", "right"] = ""
+    anchor_line: str = ""
+    visual_setup: str = ""
+    music_direction_cues: list[str] = Field(default_factory=list)
 
-    @field_validator("characters", "props", mode="before")
+    @field_validator("anchor_line", "visual_setup", mode="before")
+    @classmethod
+    def _coerce_shot_doc2_str(cls, value: object) -> object:
+        return _none_to_str(value)
+
+    @field_validator("characters", "props", "music_direction_cues", mode="before")
     @classmethod
     def _coerce_null_list(cls, value: object) -> object:
         return _none_to_list(value)
@@ -492,6 +642,31 @@ def build_manifest(
             exclusions=merged_exclusions,
             max_props=config.planning.max_props,
         )
+    explicit_asl_sections = {
+        b.section.strip().casefold()
+        for b in (
+            manifest.visual_bible.interpretation.section_beats
+            if manifest.visual_bible.interpretation
+            else ()
+        )
+        if b.section.strip() and b.target_asl_sec is not None
+    }
+    _finalize_visual_bible(
+        manifest,
+        config,
+        analysis,
+        lyrics_text,
+        style_text,
+        video_style=video_style,
+        from_llm=llm is not None,
+    )
+    _retime_shots_for_section_asl(
+        manifest,
+        config,
+        analysis,
+        explicit_sections=explicit_asl_sections,
+        from_llm=llm is not None,
+    )
     solo_vocals = config.planning.vocals == "solo"
     voice_map = (
         _map_voices_to_characters(analysis, manifest)
@@ -516,7 +691,12 @@ def build_manifest(
         style_text=style_text,
     )
     _populate_slice_mutes(manifest, analysis, voice_map)
-    _report_mix(manifest.shots, has_bible=llm is not None)
+    _report_mix(
+        manifest.shots,
+        has_bible=llm is not None,
+        visual_bible=manifest.visual_bible,
+        duration=analysis.duration,
+    )
     return manifest
 
 
@@ -524,12 +704,19 @@ def _build_interpretation(raw: SongInterpretationReply | None) -> SongInterpreta
     if raw is None:
         return None
     motifs = [m.strip() for m in raw.visual_motifs if m.strip()]
+    literal_traps = [t.strip() for t in raw.literal_traps if t.strip()]
+    anchor_lines = [a.strip() for a in raw.anchor_lines if a.strip()]
+    lyric_music_friction = raw.lyric_music_friction.strip()
+    napkin_motif = raw.napkin_motif.strip()
     beats = [
         SectionBeat(
             section=b.section.strip(),
             emotion=b.emotion.strip(),
             visual_beat=b.visual_beat.strip(),
             camera_energy=b.camera_energy.strip(),
+            target_asl_sec=b.target_asl_sec,
+            shot_scale_progression=list(b.shot_scale_progression),
+            visual_setup=b.visual_setup.strip().upper(),
         )
         for b in raw.section_beats
         if b.section.strip()
@@ -537,13 +724,27 @@ def _build_interpretation(raw: SongInterpretationReply | None) -> SongInterpreta
     meaning = raw.meaning.strip()
     tone = raw.tone.strip()
     music_feel = raw.music_feel.strip()
-    if not (meaning or tone or music_feel or motifs or beats):
+    if not (
+        meaning
+        or tone
+        or music_feel
+        or motifs
+        or beats
+        or literal_traps
+        or lyric_music_friction
+        or anchor_lines
+        or napkin_motif
+    ):
         return None
     return SongInterpretation(
         meaning=meaning,
         tone=tone,
         music_feel=music_feel,
         visual_motifs=motifs,
+        literal_traps=literal_traps,
+        lyric_music_friction=lyric_music_friction,
+        anchor_lines=anchor_lines,
+        napkin_motif=napkin_motif,
         section_beats=beats,
     )
 
@@ -621,6 +822,52 @@ def _write_bible(
             "GLOBAL EXCLUSIONS (NEVER SHOW IN ANY SHOT):\n"
             + "\n".join(f"- {item}" for item in exclusions)
         )
+    if analysis is not None:
+        if analysis.blind_gut is not None:
+            bg = analysis.blind_gut
+            sc = bg.physical_temperature.sensory_coordinates
+            coords = (
+                f"temperature_warm_to_cold={sc.temperature_warm_to_cold:+.2f}, "
+                f"space_dry_to_wet={sc.space_dry_to_wet:+.2f}, "
+                f"texture_glossy_to_gritty={sc.texture_glossy_to_gritty:+.2f}, "
+                f"scale_intimate_to_massive={sc.scale_intimate_to_massive:+.2f}"
+            )
+            bg_lines = [f"Sensory temperature: {coords}"]
+            if bg.emotional_gravity_anchors:
+                bg_lines.append(
+                    "Emotional gravity anchors: "
+                    + ", ".join(
+                        f"{a.timestamp_sec:.1f}s ({a.role})"
+                        for a in bg.emotional_gravity_anchors[:3]
+                    )
+                )
+            if bg.fatigue_zones:
+                bg_lines.append(
+                    "Fatigue zones (require visual escalation / setup flip): "
+                    + ", ".join(
+                        f"{z.start_sec:.1f}-{z.end_sec:.1f}s (severity={z.severity:.2f})"
+                        for z in bg.fatigue_zones
+                    )
+                )
+            parts.append("BLIND GUT PROFILE (STEP 1):\n" + "\n".join(bg_lines))
+        if analysis.stem_autopsy is not None and analysis.stem_autopsy.events:
+            sa_lines = [
+                f"- {e.stem} {e.type} [{e.audio_start_sec:.1f}-{e.audio_end_sec:.1f}s]: "
+                f"{e.director_cue}" + (" [editorial_lock]" if e.editorial_lock else "")
+                for e in analysis.stem_autopsy.events[:12]
+            ]
+            parts.append("ISOLATED STEM AUTOPSY HIGHLIGHTS (STEP 5):\n" + "\n".join(sa_lines))
+    duration_sec = analysis.duration if analysis is not None else manifest.duration
+    doc2_targets = [
+        f"Track duration: {duration_sec:.1f}s",
+        "Setup A-E rationing: keep <= 2 visual setups before 45s and reserve C/D/E for > 45s.",
+        "Mute Test restraint: choose strictly 2-3 dominant_hues.",
+    ]
+    if duration_sec >= 90.0:
+        doc2_targets.append(
+            "90s slump anchor: set escalation_anchor_sec <= 90.0 for the Second-Act Escalation."
+        )
+    parts.append("DIRECTION TARGETS (DOC 2):\n" + "\n".join(f"- {t}" for t in doc2_targets))
     parts.append(f"SONG SECTIONS, IN ORDER:\n{section_list}")
     parts.append(f"LYRICS:\n{lyrics_text}")
     if video_style is VideoStyle.VISUAL:
@@ -699,6 +946,25 @@ def _write_bible(
         )
         for p in bible.props[:max_props]
     ]
+    blueprint_slots: list[SetupBlueprintSlot] = []
+    for idx, slot in enumerate(bible.setup_blueprint):
+        code = slot.setup.strip().upper() or chr(ord("A") + min(idx, 4))
+        end_sec = max(slot.start_sec, slot.end_sec)
+        secs = [sec.strip() for sec in slot.sections if sec.strip()]
+        sec_primary = slot.section.strip() or (secs[0] if secs else "")
+        blueprint_slots.append(
+            SetupBlueprintSlot(
+                setup=code,
+                section=sec_primary,
+                sections=secs,
+                label=slot.label.strip(),
+                start_sec=slot.start_sec,
+                end_sec=end_sec,
+                energy=slot.energy,
+                description=slot.description.strip(),
+                notes=slot.notes.strip(),
+            )
+        )
     manifest.visual_bible = prompts.sync_bible_exclusions(
         VisualBible(
             interpretation=_build_interpretation(bible.interpretation),
@@ -706,6 +972,11 @@ def _write_bible(
             style=bible.style,
             palette=bible.palette,
             lighting=bible.lighting,
+            dominant_hues=[h.strip() for h in bible.dominant_hues if h.strip()],
+            camera_physics=bible.camera_physics.strip(),
+            deliberate_subversion=bible.deliberate_subversion.strip(),
+            setup_blueprint=blueprint_slots,
+            escalation_anchor_sec=bible.escalation_anchor_sec,
             negative_prompt=bible.negative_prompt,
             settings=[SetDesign(**s.model_dump()) for s in bible.settings if s.name.strip()],
             props=props,
@@ -872,7 +1143,13 @@ def singing_share(shots: list[Shot]) -> float:
     return sung / total if total else 0.0
 
 
-def _report_mix(shots: list[Shot], *, has_bible: bool = True) -> None:
+def _report_mix(
+    shots: list[Shot],
+    *,
+    has_bible: bool = True,
+    visual_bible: VisualBible | None = None,
+    duration: float | None = None,
+) -> None:
     """Log how the plan splits screen time, and warn when it is all one look."""
     share = singing_share(shots)
     looks = {s.setting.strip().lower() for s in shots if s.setting.strip()}
@@ -882,16 +1159,32 @@ def _report_mix(shots: list[Shot], *, has_bible: bool = True) -> None:
         share * 100,
         len(looks),
     )
-    _report_pace(shots)
+    _report_pace(shots, visual_bible=visual_bible)
     if has_bible and len(shots) >= 3 and len(looks) < 3:
         log.warning(
             "Only %d distinct set(s) in the plan. Three or more looks keep a video from "
             "feeling like one setup; add sets to the visual bible.",
             len(looks),
         )
+    if duration is not None and duration >= 90.0 and visual_bible is not None:
+        anchor = visual_bible.escalation_anchor_sec
+        if anchor is None or anchor > 90.0:
+            log.warning(
+                "Track duration is %.1fs (>=90s) without a valid <=90s escalation_anchor_sec (%r).",
+                duration,
+                anchor,
+            )
+    if duration is not None and duration > 45.0:
+        early_setups = {s.visual_setup for s in shots if s.end <= 45.0 and s.visual_setup}
+        if len(early_setups) > 2:
+            log.warning(
+                "Early 45s window used %d visual setups (%s); exceeding 2 risks visual burnout.",
+                len(early_setups),
+                ", ".join(sorted(early_setups)),
+            )
 
 
-def _report_pace(shots: list[Shot]) -> None:
+def _report_pace(shots: list[Shot], *, visual_bible: VisualBible | None = None) -> None:
     """Warn when shot scale does not follow the song's intensity.
 
     Pace is built from cut speed, movement in frame, shot scale and camera movement together. Scale
@@ -924,6 +1217,37 @@ def _report_pace(shots: list[Shot]) -> None:
             len(busy_short),
             ", ".join(busy_short[:5]),
         )
+    if visual_bible is not None and visual_bible.interpretation is not None:
+        runs: list[tuple[str, list[Shot]]] = []
+        for s in shots:
+            if not s.section:
+                continue
+            if runs and runs[-1][0].casefold() == s.section.casefold():
+                runs[-1][1].append(s)
+            else:
+                runs.append((s.section, [s]))
+        for sec_name, run in runs:
+            if len(run) < 2:
+                continue
+            beat = visual_bible.find_section_beat(sec_name)
+            if beat is None:
+                continue
+            if beat.target_asl_sec is not None:
+                mean_dur = sum(s.duration for s in run) / len(run)
+                if mean_dur > beat.target_asl_sec * 1.5:
+                    log.info(
+                        "Section %r mean shot duration %.2fs exceeds target_asl_sec %.2fs.",
+                        sec_name,
+                        mean_dur,
+                        beat.target_asl_sec,
+                    )
+            if len(beat.shot_scale_progression) >= 2:
+                ranks = [_SCALE[s.framing] for s in run]
+                if len(set(ranks)) < 2:
+                    log.warning(
+                        "Section %r flattened to a single framing despite shot_scale_progression.",
+                        sec_name,
+                    )
     if len({s.intensity for s in shots}) < 2:
         return
     fit = statistics.correlation(
@@ -1645,6 +1969,7 @@ def _direct_shots(
         cid: _Wardrobe(char.wardrobe_ids, monotonic) for cid, char in manifest.characters.items()
     }
     size = config.llm.shots_per_request if llm else max(1, len(manifest.shots))
+    creative_by_id: dict[str, ShotCreative] = {}
     for offset in range(0, len(manifest.shots), size):
         batch = manifest.shots[offset : offset + size]
         creative: dict[str, ShotCreative] = {}
@@ -1685,6 +2010,7 @@ def _direct_shots(
                     batch[-1].id,
                     exc,
                 )
+        creative_by_id.update(creative)
         cast_for_guards = manifest.characters or (
             {"_solo": manifest.character} if manifest.character.name else {}
         )
@@ -1799,6 +2125,8 @@ def _direct_shots(
                     ]
                     if shot.framing is Framing.CLOSE_UP:
                         shot.framing = Framing.MEDIUM_CLOSE
+                        if item is not None:
+                            _reconcile_shot_framing_prompts(shot)
                     mentioned_singers = set(
                         _characters_in_text(shot.still_prompt, manifest.characters)
                     )
@@ -1848,6 +2176,7 @@ def _direct_shots(
                 if w is not None:
                     char_wardrobes[cid] = w
             shot.character_wardrobes = char_wardrobes
+    _apply_doc2_guards(manifest, config, analysis, creative_by_id)
     for warning in check_consecutive_camera_repetition(manifest.shots):
         log.warning("Camera anti-repetition: %s", warning)
 
@@ -1949,6 +2278,16 @@ def _ask_for_batch(
             interp_lines.append(f"Music feel: {interp.music_feel}")
         if interp.visual_motifs:
             interp_lines.append("Visual motifs: " + "; ".join(interp.visual_motifs))
+        if interp.napkin_motif:
+            interp_lines.append(f"Napkin motif: {interp.napkin_motif}")
+        if interp.lyric_music_friction:
+            interp_lines.append(f"Lyric-music friction: {interp.lyric_music_friction}")
+        if interp.literal_traps:
+            interp_lines.append("Literal traps to avoid: " + "; ".join(interp.literal_traps))
+        if interp.anchor_lines:
+            interp_lines.append(
+                "Anchor lines (reserve hero/eye-contact frames): " + "; ".join(interp.anchor_lines)
+            )
         if len(interp_lines) > 1:
             lines.append("\n".join(interp_lines))
     if style_text.strip() and not (interp and interp.music_feel):
@@ -1973,6 +2312,15 @@ def _ask_for_batch(
                     ("emotion", beat.emotion),
                     ("visual beat", beat.visual_beat),
                     ("camera/energy", beat.camera_energy),
+                    ("visual setup", beat.visual_setup),
+                    (
+                        "target ASL",
+                        f"{beat.target_asl_sec:.1f}s" if beat.target_asl_sec is not None else "",
+                    ),
+                    (
+                        "shot_scale_progression",
+                        " -> ".join(f.value for f in beat.shot_scale_progression),
+                    ),
                 )
                 if val
             ]
@@ -1997,9 +2345,18 @@ def _ask_for_batch(
             "BANNED LIGHTING CHOICES (never use):\n"
             + "\n".join(f"- {ban}" for ban in bible.lighting_bans)
         )
-    lines.append(
+    bible_summary = [
         f"VISUAL BIBLE\nStyle: {bible.style}\nPalette: {bible.palette}\nLighting: {bible.lighting}"
-    )
+    ]
+    if bible.dominant_hues:
+        bible_summary.append("Dominant hues (Mute Test): " + ", ".join(bible.dominant_hues))
+    if bible.camera_physics:
+        bible_summary.append(f"Camera physics: {bible.camera_physics}")
+    if bible.deliberate_subversion:
+        bible_summary.append(f"Deliberate subversion: {bible.deliberate_subversion}")
+    if bible.escalation_anchor_sec is not None:
+        bible_summary.append(f"Escalation anchor: {bible.escalation_anchor_sec:.1f}s")
+    lines.append("\n".join(bible_summary))
     if len(manifest.characters) > 1:
         char_lines = ["CHARACTERS (use these exact character ids):"]
         for cid, char in manifest.characters.items():
@@ -2104,11 +2461,17 @@ def _ask_for_batch(
             if active_stems:
                 stem_hint = f" stems=[{', '.join(active_stems)}]"
         opening_flag = "opening=true " if s.is_opening_at(opening_seconds) else ""
+        cue_bundle = _collect_shot_musical_cues(s, analysis)
+        extra_tail = ""
+        if cue_bundle.cues:
+            extra_tail += " cues=[" + "; ".join(cue_bundle.cues[:4]) + "]"
+        if cue_bundle.editorial_lock:
+            extra_tail += " editorial_lock=true"
         shot_lines.append(
             f"- id={s.id} {opening_flag}section={s.section or '(instrumental lead-in)'!r} "
             f"{singer_hint}at={_clock(s.start)} ({s.start / total:.0%} through the song) "
             f"type={s.type.value} duration={s.duration:.1f}s intensity={s.intensity:.2f} "
-            f"{pace_note}{stem_hint} lyrics={s.lyrics or '(instrumental)'!r}"
+            f"{pace_note}{stem_hint} lyrics={s.lyrics or '(instrumental)'!r}{extra_tail}"
         )
     lines.append("SHOTS\n" + "\n".join(shot_lines))
     if opening_seconds > 0.0 and any(s.is_opening_at(opening_seconds) for s in batch):
@@ -2174,10 +2537,19 @@ def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> 
     return found
 
 
-_WIDER_SHOT_LABEL_RE = re.compile(r"\b(?:wide|full[\s-]body|medium)\s+shot\b", re.IGNORECASE)
+_ANY_SHOT_LABEL_RE = re.compile(
+    r"\b(?:(?:extreme|tight|medium)\s+)?close[\s-]?ups?(?:\s+shot)?\b"
+    r"|\b(?:wide|full[\s-]body|medium)\s+shot\b",
+    re.IGNORECASE,
+)
 _LOWER_CROP_PHRASE_RE = re.compile(
     r"\bfrom\s+(?:the|his|her|their)\s+(?:waist|hips?|knees?)\s+up\b", re.IGNORECASE
 )
+_TIGHT_CROP_PHRASE_RE = re.compile(
+    r"\b(?:head[\s-]and[\s-]shoulders|from\s+(?:the|his|her|their)\s+(?:chest|shoulders?|neck)\s+up)\b",
+    re.IGNORECASE,
+)
+_WIDE_CROP_PHRASE_RE = re.compile(r"\bfull[\s-]+body\b", re.IGNORECASE)
 _TIGHT_FEET_SENTENCE_RE = re.compile(
     r"\b(?:(?:around|at)\s+(?:his|her|their)\s+feet|bare\s+feet|is\s+barefoot)\b",
     re.IGNORECASE,
@@ -2188,25 +2560,73 @@ _UPPER_BODY_KEEP_RE = re.compile(
 )
 
 
-def _reconcile_tight_framing_prompt(text: str, framing: Framing) -> str:
-    """Align raw wide/waist-up prose with clamped ``close_up``/``medium_close`` framing."""
-    if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) or not text:
+def _shot_label_framing(raw: str) -> Framing:
+    lower = raw.lower()
+    if "close" in lower:
+        return Framing.MEDIUM_CLOSE if lower.startswith("medium") else Framing.CLOSE_UP
+    return Framing.MEDIUM if lower.startswith("medium") else Framing.WIDE
+
+
+def _reconcile_tight_framing_prompt(
+    text: str, framing: Framing, *, shows_singer: bool = True
+) -> str:
+    """Align framing prose with tightened or widened ``Shot.framing``."""
+    if not text:
         return text
-    shot_label = "close-up" if framing is Framing.CLOSE_UP else "medium close-up"
-    crop_label = "head-and-shoulders" if framing is Framing.CLOSE_UP else "from the chest up"
 
-    def _sub_label(match: re.Match[str]) -> str:
+    target_label = _FRAMING_PHRASE[framing].lower()
+
+    def _sub_shot_label(match: re.Match[str]) -> str:
         raw = match.group(0)
-        return shot_label.capitalize() if raw[0].isupper() else shot_label
+        if _shot_label_framing(raw) is framing:
+            return raw
+        return target_label.capitalize() if raw[0].isupper() else target_label
 
-    updated = _WIDER_SHOT_LABEL_RE.sub(_sub_label, text)
-    updated = _LOWER_CROP_PHRASE_RE.sub(crop_label, updated)
+    def _sub_preserving_case(label: str):
+        def _repl(match: re.Match[str]) -> str:
+            raw = match.group(0)
+            return label.capitalize() if raw[0].isupper() else label
+
+        return _repl
+
+    updated = _ANY_SHOT_LABEL_RE.sub(_sub_shot_label, text)
+    if not shows_singer:
+        return updated
+
+    if framing in (Framing.MEDIUM, Framing.WIDE):
+        crop_label = "from the waist up" if framing is Framing.MEDIUM else "full-body"
+        repl = _sub_preserving_case(crop_label)
+        updated = _TIGHT_CROP_PHRASE_RE.sub(repl, updated)
+        if framing is Framing.WIDE:
+            updated = _LOWER_CROP_PHRASE_RE.sub(repl, updated)
+        else:
+            updated = _WIDE_CROP_PHRASE_RE.sub(repl, updated)
+        return updated
+
+    if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        return updated
+    crop_label = "head-and-shoulders" if framing is Framing.CLOSE_UP else "from the chest up"
+    repl = _sub_preserving_case(crop_label)
+    updated = _WIDE_CROP_PHRASE_RE.sub(repl, updated)
+    updated = _LOWER_CROP_PHRASE_RE.sub(repl, updated)
+    updated = _TIGHT_CROP_PHRASE_RE.sub(repl, updated)
     kept_sentences = [
         s
         for s in re.split(r"(?<=[.!?])\s+", updated.strip())
         if s and not (_TIGHT_FEET_SENTENCE_RE.search(s) and not _UPPER_BODY_KEEP_RE.search(s))
     ]
     return " ".join(kept_sentences) if kept_sentences else updated
+
+
+def _reconcile_shot_framing_prompts(shot: Shot) -> None:
+    """Keep both still_prompt and motion_prompt aligned with ``shot.framing``."""
+    shows_singer = shot.type.shows_singer
+    shot.still_prompt = _reconcile_tight_framing_prompt(
+        shot.still_prompt, shot.framing, shows_singer=shows_singer
+    )
+    shot.motion_prompt = _reconcile_tight_framing_prompt(
+        shot.motion_prompt, shot.framing, shows_singer=shows_singer
+    )
 
 
 def _apply_creative(
@@ -2311,11 +2731,7 @@ def _apply_creative(
     shot.props = _resolve_props(bible, creative.props, shot.id)
     shot.camera_angle = creative.camera_angle
     shot.camera_side = creative.camera_side
-    shot.still_prompt = (
-        _reconcile_tight_framing_prompt(creative.still_prompt, shot.framing)
-        if shot.type.shows_singer
-        else creative.still_prompt
-    )
+    shot.still_prompt = creative.still_prompt
     if (
         shot.type is ShotType.BROLL
         and creative.type is ShotType.PERFORMANCE
@@ -2327,6 +2743,7 @@ def _apply_creative(
         shot.motion_prompt = _BROLL_PACE_MOTION[pace_label(shot.intensity)]
     else:
         shot.motion_prompt = creative.motion_prompt
+    _reconcile_shot_framing_prompts(shot)
 
 
 def _resolve_props(bible: VisualBible, raw_props: list[str], shot_id: str) -> list[str]:
@@ -2424,3 +2841,1331 @@ def _apply_rule_based(
     shot.motion_prompt = (
         f"The singer moves with the music, mouth closed, not singing. {_PACE_MOTION[pace]}"
     )
+
+
+# ------------------------------------------------------------------- Doc 2 direction & guards
+
+_SETUP_TIERS = ("A", "B", "C", "D", "E")
+
+_ROCK_PUNK_PHYSICS_RE = re.compile(
+    r"\b(?:rock|punk|grunge|metal|hardcore|garage|grime|emo|indie rock|live energy)\b",
+    re.IGNORECASE,
+)
+_SYNTH_PRECISION_PHYSICS_RE = re.compile(
+    r"\b(?:synth[\s-]*pop|trance|edm|techno|house|dubstep|electronic|synthwave|cyber|electro)\b",
+    re.IGNORECASE,
+)
+_BALLAD_ACOUSTIC_PHYSICS_RE = re.compile(
+    r"\b(?:ballad|acoustic|folk|singer-songwriter|ambient|piano|lullaby)\b",
+    re.IGNORECASE,
+)
+_HIPHOP_PHYSICS_RE = re.compile(
+    r"\b(?:hip[\s-]*hop|rap|trap|boom[\s-]*bap|drill|r&b|rnb)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _ShotCueBundle:
+    cues: list[str]
+    editorial_lock: bool
+    in_fatigue_zone: bool
+    still_hints: list[str]
+    motion_hints: list[str]
+    has_anticipation_cue: bool
+    hold_no_anticipation: bool
+
+
+def _is_instrumental_track(analysis: Analysis, lyrics_text: str, video_style: VideoStyle) -> bool:
+    del video_style
+    has_lyric_text = bool(parse_lyrics(lyrics_text))
+    has_analysis_lyrics = any(ln.text.strip() for ln in analysis.lyric_lines)
+    return not has_lyric_text and not has_analysis_lyrics
+
+
+def _normalize_dominant_hues(
+    existing: Sequence[str],
+    palette: str,
+    style_text: str,
+    analysis: Analysis,
+) -> list[str]:
+    hues: list[str] = []
+    seen: set[str] = set()
+
+    def _add_hue(raw: str) -> None:
+        cleaned = " ".join(raw.strip().split())
+        if not cleaned:
+            return
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            hues.append(cleaned)
+
+    for item in existing:
+        _add_hue(item)
+    if len(hues) >= 3:
+        return hues[:3]
+    if len(hues) == 2:
+        return hues
+
+    for part in re.split(r"[,;/]+", palette):
+        _add_hue(part)
+        if len(hues) >= 3:
+            return hues[:3]
+
+    style_low = style_text.lower()
+    palette_candidates: list[str] = []
+    if any(w in style_low for w in ("neon", "cyber", "synth", "noir")):
+        palette_candidates.extend(["cobalt blue", "sodium amber"])
+    if any(w in style_low for w in ("pastel", "dream", "pop")):
+        palette_candidates.extend(["warm rose", "sky blue"])
+    if analysis.blind_gut is not None:
+        temp = analysis.blind_gut.physical_temperature.sensory_coordinates.temperature_warm_to_cold
+        if temp >= 0.2:
+            palette_candidates.extend(["steel blue", "icy silver"])
+        elif temp <= -0.2:
+            palette_candidates.extend(["warm amber", "burnt umber"])
+    palette_candidates.extend(["slate blue", "warm amber", "deep charcoal"])
+    for cand in palette_candidates:
+        if len(hues) >= 2:
+            break
+        _add_hue(cand)
+    return hues[:3]
+
+
+def _derive_camera_physics(style_text: str, analysis: Analysis, config: ProjectConfig) -> str:
+    combined = f"{style_text} {config.music.genre}".strip()
+    if not combined:
+        if analysis.genre is not None:
+            combined = analysis.genre.genre
+        else:
+            features = analysis.musical_features
+            combined = genre_mod.infer_genre(
+                tempo_bpm=analysis.tempo_bpm,
+                mode=features.mode if features else None,
+                profile=analysis.track_profile,
+                features=features,
+            ).genre
+    if _ROCK_PUNK_PHYSICS_RE.search(combined):
+        return "Handheld camera with organic inertia, tactile 16mm film grain, and raw live energy."
+    if _SYNTH_PRECISION_PHYSICS_RE.search(combined):
+        return (
+            "Locked architectural dolly tracking and geometric precision symmetry with crisp "
+            "specular reflections."
+        )
+    if _BALLAD_ACOUSTIC_PHYSICS_RE.search(combined):
+        return "Measured slow dolly push-ins with organic steadiness and shallow depth of field."
+    if _HIPHOP_PHYSICS_RE.search(combined):
+        return "Weighted low-angle dolly tracking and deliberate kinetic push-ins."
+    return "Motivated dolly push-ins and steady framing aligned with the song's rhythmic inertia."
+
+
+def _section_spans_for_bible(
+    analysis: Analysis, lyrics_text: str
+) -> list[tuple[str, float, float, float]]:
+    """Return ``(section_name, start_sec, end_sec, mean_intensity)`` in song order."""
+    timeline = section_timeline(analysis)
+    duration = max(0.1, analysis.duration)
+    spans: list[tuple[str, float, float, float]] = []
+    if timeline:
+        for idx, (start_t, name) in enumerate(timeline):
+            end_t = timeline[idx + 1][0] if idx + 1 < len(timeline) else duration
+            if end_t <= start_t:
+                continue
+            vals = [
+                analysis.bar_intensity[i]
+                for i, b in enumerate(analysis.bars)
+                if i < len(analysis.bar_intensity) and start_t - 0.1 <= b < end_t
+            ]
+            energy = sum(vals) / len(vals) if vals else 0.5
+            spans.append((name, round(start_t, 3), round(end_t, 3), energy))
+        return spans
+    order = _section_order(lyrics_text)
+    if order:
+        step = duration / len(order)
+        return [
+            (name, round(i * step, 3), round((i + 1) * step, 3), 0.5)
+            for i, name in enumerate(order)
+        ]
+    return []
+
+
+def _default_asl_for_section(name: str, bpm: float, energy: float) -> float:
+    safe_bpm = bpm if bpm > 0.0 else 120.0
+    bpm_scale = max(0.55, min(1.5, 120.0 / safe_bpm))
+    low = name.lower()
+    if any(w in low for w in ("chorus", "drop", "hook", "climax")):
+        base = 2.0
+    elif any(w in low for w in ("bridge", "breakdown", "intro", "outro")):
+        base = 4.0
+    else:
+        base = 3.4 - 0.8 * max(0.0, min(1.0, energy))
+    return round(max(1.2, min(7.5, base * bpm_scale)), 2)
+
+
+def _default_scale_progression(name: str) -> list[Framing]:
+    low = name.lower()
+    if any(w in low for w in ("bridge", "breakdown")):
+        return [Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
+    if any(w in low for w in ("chorus", "drop", "hook")):
+        return [Framing.WIDE, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
+    if "intro" in low or "outro" in low:
+        return [Framing.WIDE, Framing.MEDIUM]
+    return [Framing.WIDE, Framing.MEDIUM, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
+
+
+def _default_setup_for_section(name: str, start_sec: float, duration: float) -> str:
+    low = name.lower()
+    if duration <= 45.0:
+        return "A" if start_sec < duration * 0.5 else "B"
+    if start_sec < 45.0:
+        if "intro" in low or "verse 1" in low or start_sec < 22.5:
+            return "A"
+        return "B"
+    if "intro" in low or "verse 1" in low:
+        return "A"
+    if "final" in low or "outro" in low:
+        return "E"
+    if "bridge" in low or "breakdown" in low:
+        return "D"
+    if "chorus 2" in low or "post" in low:
+        return "D" if start_sec >= max(65.0, duration * 0.65) else "C"
+    if "verse 2" in low:
+        return "C"
+    if "chorus 1" in low:
+        return "B"
+    if start_sec <= 60.0:
+        if "chorus" in low:
+            return "B"
+        if start_sec == 60.0:
+            return "C"
+    elif start_sec < 88.0:
+        return "C"
+    elif start_sec >= 96.0:
+        return "E"
+    frac = start_sec / max(1.0, duration)
+    idx = min(len(_SETUP_TIERS) - 1, max(2, int(frac * len(_SETUP_TIERS))))
+    return _SETUP_TIERS[idx]
+
+
+def _blueprint_slot_for_time(
+    blueprint: Sequence[SetupBlueprintSlot],
+    t: float,
+) -> SetupBlueprintSlot | None:
+    if not blueprint:
+        return None
+    for slot in blueprint:
+        if slot.start_sec - 1e-6 <= t <= slot.end_sec + 1e-6:
+            return slot
+    return min(
+        blueprint,
+        key=lambda slot: min(abs(t - slot.start_sec), abs(t - slot.end_sec)),
+    )
+
+
+def _sync_section_beats_to_blueprint(
+    beats: Sequence[SectionBeat],
+    blueprint: Sequence[SetupBlueprintSlot],
+    spans: Sequence[tuple[str, float, float, float]],
+    duration: float,
+    *,
+    only_beats: set[int] | None = None,
+) -> None:
+    if not beats or not blueprint:
+        return
+    by_exact: dict[str, list[tuple[float, float]]] = {}
+    by_base: dict[str, list[tuple[float, float]]] = {}
+    for name, s0, s1, _ in spans:
+        key = name.strip().casefold()
+        by_exact.setdefault(key, []).append((s0, s1))
+        base = key.split(":", 1)[0].strip()
+        by_base.setdefault(base, []).append((s0, s1))
+
+    exact_used: dict[str, int] = {}
+    base_used: dict[str, int] = {}
+    for idx, beat in enumerate(beats):
+        if only_beats is not None and id(beat) not in only_beats:
+            continue
+        sec_key = beat.section.strip().casefold()
+        sec_base = sec_key.split(":", 1)[0].strip()
+        span: tuple[float, float] | None = None
+        if sec_key in by_exact:
+            occ = exact_used.get(sec_key, 0)
+            span_list = by_exact[sec_key]
+            span = span_list[min(occ, len(span_list) - 1)]
+            exact_used[sec_key] = occ + 1
+        elif sec_base in by_base:
+            occ = base_used.get(sec_base, 0)
+            span_list = by_base[sec_base]
+            span = span_list[min(occ, len(span_list) - 1)]
+            base_used[sec_base] = occ + 1
+
+        code = ""
+        if span is not None:
+            sec_start, sec_end = span
+            mid = 0.5 * (sec_start + sec_end)
+            slot = _blueprint_slot_for_time(blueprint, mid)
+            if slot is not None:
+                code = slot.setup.strip().upper()
+                if duration > 45.0 and sec_end <= 45.0 and code not in ("A", "B"):
+                    code = "A" if sec_end <= 24.0 else "B"
+        if not code:
+            for slot in blueprint:
+                if sec_key and (
+                    slot.section.strip().casefold() == sec_key
+                    or any(s.strip().casefold() == sec_key for s in slot.sections)
+                ):
+                    code = slot.setup.strip().upper()
+                    if duration > 45.0 and slot.end_sec <= 45.0 and code not in ("A", "B"):
+                        code = "A" if slot.end_sec <= 24.0 else "B"
+                    break
+        if not code:
+            slot = blueprint[min(idx, len(blueprint) - 1)]
+            code = slot.setup.strip().upper()
+            if duration > 45.0 and slot.end_sec <= 45.0 and code not in ("A", "B"):
+                code = "A" if slot.end_sec <= 24.0 else "B"
+        if code:
+            beat.visual_setup = code
+            if beat.visual_beat.startswith(f"Visual staging for {beat.section} under setup "):
+                beat.visual_beat = f"Visual staging for {beat.section} under setup {code}."
+
+
+def _build_default_section_beats(analysis: Analysis, lyrics_text: str) -> list[SectionBeat]:
+    spans = _section_spans_for_bible(analysis, lyrics_text)
+    beats: list[SectionBeat] = []
+    for name, start_t, _end_t, energy in spans:
+        asl = _default_asl_for_section(name, analysis.tempo_bpm, energy)
+        prog = _default_scale_progression(name)
+        setup = _default_setup_for_section(name, start_t, analysis.duration)
+        beats.append(
+            SectionBeat(
+                section=name,
+                emotion="peak" if energy >= 0.7 else ("restrained" if energy < 0.4 else "building"),
+                visual_beat=f"Visual staging for {name} under setup {setup}.",
+                camera_energy=f"Target ASL {asl:.1f}s with {' -> '.join(f.value for f in prog)}.",
+                target_asl_sec=asl,
+                shot_scale_progression=prog,
+                visual_setup=setup,
+            )
+        )
+    return beats
+
+
+def _pick_anchor_lines(analysis: Analysis, lyrics_text: str) -> list[str]:
+    candidates: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for ln in parse_lyrics(lyrics_text):
+        txt = " ".join(ln.text.split())
+        if not txt or txt.casefold() in seen:
+            continue
+        seen.add(txt.casefold())
+        prio = 2 if is_hook_section(ln.section) else 1
+        candidates.append((prio, txt))
+    for aln in analysis.lyric_lines:
+        txt = " ".join(aln.text.split())
+        if not txt or txt.casefold() in seen:
+            continue
+        seen.add(txt.casefold())
+        prio = 2 if is_hook_section(aln.section) else 1
+        candidates.append((prio, txt))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [txt for _, txt in candidates[:5]]
+
+
+def _build_rule_based_interpretation(
+    analysis: Analysis,
+    lyrics_text: str,
+    style_text: str,
+    video_style: VideoStyle,
+) -> SongInterpretation:
+    instrumental = _is_instrumental_track(analysis, lyrics_text, video_style)
+    beats = _build_default_section_beats(analysis, lyrics_text)
+    napkin = (
+        "Single backlit architectural threshold in stark silhouette."
+        if video_style is VideoStyle.VISUAL
+        else "Single figure framed in an architectural doorway backlit by high-contrast key light."
+    )
+    anchor_lines = [] if instrumental else _pick_anchor_lines(analysis, lyrics_text)
+    literal_traps: list[str] = []
+    if not instrumental:
+        all_lyrics = " ".join([lyrics_text, *(ln.text for ln in analysis.lyric_lines)]).lower()
+        for trap in ("driving through the rain", "crying on the floor", "looking in the mirror"):
+            if trap in all_lyrics:
+                literal_traps.append(trap)
+        if not literal_traps and anchor_lines:
+            literal_traps.append(f"literal enactment of '{anchor_lines[0][:40]}'")
+    return SongInterpretation(
+        meaning=(
+            f"Rule-based visual arc shaped around {style_text.strip() or 'the musical dynamics'}."
+        ),
+        tone="restrained and atmospheric",
+        music_feel=f"~{analysis.tempo_bpm or 120:.0f} BPM pulse driving lighting and framing.",
+        visual_motifs=[napkin, "threshold light shift"],
+        literal_traps=literal_traps,
+        lyric_music_friction=""
+        if instrumental
+        else "Emotional subtext contrasted with sonic drive.",
+        anchor_lines=anchor_lines,
+        napkin_motif=napkin,
+        section_beats=beats,
+    )
+
+
+def _build_default_setup_blueprint(
+    analysis: Analysis, beats: Sequence[SectionBeat], lyrics_text: str
+) -> list[SetupBlueprintSlot]:
+    duration = max(1.0, analysis.duration)
+    spans = _section_spans_for_bible(analysis, lyrics_text)
+    if duration > 45.0:
+        if spans:
+            grouped: dict[str, list[tuple[str, float, float, float]]] = {}
+            for name, start_t, end_t, energy in spans:
+                code = _default_setup_for_section(name, start_t, duration)
+                grouped.setdefault(code, []).append((name, start_t, end_t, energy))
+            slots: list[SetupBlueprintSlot] = []
+            for code in _SETUP_TIERS:
+                items = grouped.get(code)
+                if not items:
+                    continue
+                s0 = min(x[1] for x in items)
+                s1 = max(x[2] for x in items)
+                avg_e = sum(x[3] for x in items) / len(items)
+                sec_names = list(dict.fromkeys(x[0] for x in items))
+                slots.append(
+                    SetupBlueprintSlot(
+                        setup=code,
+                        section=sec_names[0],
+                        sections=sec_names,
+                        label=f"Setup {code}: {sec_names[0]}",
+                        start_sec=s0,
+                        end_sec=s1,
+                        energy=max(1, min(10, round(avg_e * 10))),
+                        description=f"Visual world {code} serving {', '.join(sec_names)}.",
+                        notes=f"Escalation tier {code}",
+                    )
+                )
+            min_slots = 5 if (duration - 45.0) >= 1.5 else 4
+            if (
+                len(slots) >= min_slots
+                and all(s.start_sec >= 45.0 for s in slots if s.setup in ("C", "D", "E"))
+                and any(s.setup in ("C", "D", "E") and s.end_sec > 45.0 for s in slots)
+            ):
+                if slots[0].setup in ("A", "B") and slots[0].start_sec > 0.0:
+                    slots[0].start_sec = 0.0
+                if slots[-1].end_sec < duration - 0.5:
+                    slots[-1].end_sec = round(duration, 2)
+                if all(abs(a.end_sec - b.start_sec) <= 0.5 for a, b in zip(slots[:-1], slots[1:])):
+                    return slots
+        # Uniform escalation across duration respecting <= 45s rationing
+        # (A/B in [0, 45], C/D/E > 45s).
+        b1 = 22.5
+        b2 = 45.0
+        rem = duration - 45.0
+        dur_end = round(duration, 3) if round(duration, 2) <= 45.0 else round(duration, 2)
+        if rem >= 1.5:
+            b3 = round(45.0 + rem / 3.0, 2)
+            b4 = round(45.0 + (2.0 * rem) / 3.0, 2)
+            windows = [
+                ("A", "Intro / Verse 1", 0.0, b1, 3),
+                ("B", "Chorus 1", b1, b2, 7),
+                ("C", "Verse 2 Flip", b2, b3, 6),
+                ("D", "Bridge Strip-back", b3, b4, 4),
+                ("E", "Final Chorus Peak", b4, dur_end, 9),
+            ]
+        elif rem >= 0.5:
+            b3 = round(45.0 + rem * 0.5, 2)
+            windows = [
+                ("A", "Intro / Verse 1", 0.0, b1, 3),
+                ("B", "Chorus 1", b1, b2, 7),
+                ("C", "Verse 2 Flip", b2, b3, 6),
+                ("E", "Final Chorus Peak", b3, dur_end, 9),
+            ]
+        else:
+            windows = [
+                ("A", "Intro / Verse 1", 0.0, b1, 3),
+                ("B", "Chorus 1", b1, b2, 7),
+                ("C", "Final Peak", b2, dur_end, 9),
+            ]
+        return [
+            SetupBlueprintSlot(
+                setup=code,
+                section=label,
+                sections=[label],
+                label=label,
+                start_sec=s0,
+                end_sec=s1,
+                energy=e_val,
+                description=f"Setup {code} visual treatment.",
+                notes=f"Tier {code}",
+            )
+            for code, label, s0, s1, e_val in windows
+            if s1 > s0
+        ]
+    half = round(duration * 0.5, 2)
+    sec_names = [b.section for b in beats] if beats else ["Part 1", "Part 2"]
+    return [
+        SetupBlueprintSlot(
+            setup="A",
+            section=sec_names[0],
+            sections=sec_names[:1],
+            label="Opening Setup A",
+            start_sec=0.0,
+            end_sec=half,
+            energy=4,
+            description="Initial visual setup.",
+            notes="Establish world",
+        ),
+        SetupBlueprintSlot(
+            setup="B",
+            section=sec_names[-1],
+            sections=sec_names[1:] or sec_names[:1],
+            label="Escalation Setup B",
+            start_sec=half,
+            end_sec=round(duration, 2),
+            energy=8,
+            description="Escalated visual setup.",
+            notes="Second-half payoff",
+        ),
+    ]
+
+
+def _resolve_escalation_anchor_sec(analysis: Analysis) -> float | None:
+    if analysis.duration < 90.0:
+        return None
+    timeline = section_timeline(analysis)
+    late_sections = [t for t, _ in timeline if 55.0 <= t <= 90.0]
+    if late_sections:
+        return round(late_sections[0], 3)
+    mid_sections = [t for t, _ in timeline if 35.0 <= t < 55.0]
+    if mid_sections:
+        return round(mid_sections[-1], 3)
+    if analysis.blind_gut is not None:
+        for z in analysis.blind_gut.fatigue_zones:
+            if z.severity > 0.70 and 0.0 < z.start_sec <= 90.0:
+                return round(z.start_sec, 3)
+        for anchor in analysis.blind_gut.emotional_gravity_anchors:
+            if 30.0 <= anchor.timestamp_sec <= 90.0:
+                return round(anchor.timestamp_sec, 3)
+    if analysis.cues is not None:
+        for cue_t in (
+            analysis.cues.second_peak,
+            analysis.cues.main_peak,
+            analysis.cues.breakdown,
+            analysis.cues.first_lift,
+        ):
+            if cue_t is not None and 30.0 <= cue_t <= 90.0:
+                return round(cue_t, 3)
+    return round(min(85.0, analysis.duration * 0.72), 3)
+
+
+def _finalize_visual_bible(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis,
+    lyrics_text: str,
+    style_text: str,
+    *,
+    video_style: VideoStyle,
+    from_llm: bool,
+) -> None:
+    bible = manifest.visual_bible
+    bible.dominant_hues = _normalize_dominant_hues(
+        bible.dominant_hues, bible.palette, style_text, analysis
+    )
+    if not bible.deliberate_subversion.strip() and not bible.camera_physics.strip():
+        bible.camera_physics = _derive_camera_physics(style_text, analysis, config)
+
+    sync_all_beats = not from_llm
+    beats_missing_setup: set[int] = set()
+    if not from_llm:
+        bible.interpretation = _build_rule_based_interpretation(
+            analysis, lyrics_text, style_text, video_style
+        )
+    elif bible.interpretation is not None:
+        interp = bible.interpretation
+        if not interp.section_beats:
+            interp.section_beats = _build_default_section_beats(analysis, lyrics_text)
+            sync_all_beats = True
+        else:
+            for beat in interp.section_beats:
+                if beat.target_asl_sec is None:
+                    beat.target_asl_sec = _default_asl_for_section(
+                        beat.section, analysis.tempo_bpm, 0.5
+                    )
+                if not beat.shot_scale_progression:
+                    beat.shot_scale_progression = _default_scale_progression(beat.section)
+                if not beat.visual_setup:
+                    beats_missing_setup.add(id(beat))
+
+    if bible.interpretation is not None and _is_instrumental_track(
+        analysis, lyrics_text, video_style
+    ):
+        bible.interpretation.literal_traps = []
+        bible.interpretation.anchor_lines = []
+
+    beats = bible.interpretation.section_beats if bible.interpretation else []
+    if not bible.setup_blueprint:
+        bible.setup_blueprint = _build_default_setup_blueprint(analysis, beats, lyrics_text)
+    if (
+        bible.interpretation is not None
+        and bible.interpretation.section_beats
+        and bible.setup_blueprint
+        and (sync_all_beats or beats_missing_setup)
+    ):
+        spans = _section_spans_for_bible(analysis, lyrics_text)
+        _sync_section_beats_to_blueprint(
+            bible.interpretation.section_beats,
+            bible.setup_blueprint,
+            spans,
+            analysis.duration,
+            only_beats=None if sync_all_beats else beats_missing_setup,
+        )
+
+    if analysis.duration >= 90.0:
+        if (
+            bible.escalation_anchor_sec is None
+            or bible.escalation_anchor_sec <= 0.0
+            or bible.escalation_anchor_sec > 90.0
+        ):
+            bible.escalation_anchor_sec = _resolve_escalation_anchor_sec(analysis)
+    elif bible.escalation_anchor_sec is not None and (
+        bible.escalation_anchor_sec <= 0.0 or bible.escalation_anchor_sec > analysis.duration
+    ):
+        bible.escalation_anchor_sec = None
+
+
+def _subdivide_span_on_beats(
+    start: float,
+    end: float,
+    target_asl: float,
+    beats: Sequence[float],
+    min_seg: float,
+) -> list[tuple[float, float]]:
+    duration = end - start
+    if duration <= target_asl * 1.25 or duration < 2.0 * min_seg:
+        return [(start, end)]
+    count = max(2, min(int(duration // max(0.5, min_seg)), round(duration / target_asl)))
+    if count <= 1:
+        return [(start, end)]
+    cuts = [start]
+    for k in range(1, count):
+        ideal = start + duration * k / count
+        lo = cuts[-1] + min_seg
+        hi = end - (count - k) * min_seg
+        if hi < lo - 1e-6:
+            break
+        candidates = [b for b in beats if lo - 1e-6 <= b <= hi + 1e-6]
+        chosen = min(candidates, key=lambda b: abs(b - ideal)) if candidates else ideal
+        chosen = round(max(lo, min(hi, chosen)), 3)
+        if chosen > cuts[-1] + 0.05 and end - chosen >= min_seg - 1e-6:
+            cuts.append(chosen)
+    cuts.append(end)
+    return list(zip(cuts[:-1], cuts[1:]))
+
+
+def _retime_shots_for_section_asl(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis,
+    *,
+    explicit_sections: set[str],
+    from_llm: bool,
+) -> None:
+    video = config.video
+    if video.cut_mode == "scored":
+        return
+    interp = manifest.visual_bible.interpretation
+    if from_llm and not explicit_sections:
+        return
+    # Preserve short/standard BPM deterministic bar cuts; adjust high-BPM long tracks for
+    # Step 7 BPM pacing physics so fast BPM tracks naturally cut shorter than slow ballads.
+    if not from_llm and (analysis.tempo_bpm < 130.0 or analysis.duration <= 30.0):
+        return
+    if interp is None or not interp.section_beats:
+        return
+
+    locks = editorial_lock_spans(analysis)
+    new_shots: list[Shot] = []
+    changed = False
+    for shot in manifest.shots:
+        if locks and any(min(shot.end, lk.end) > max(shot.start, lk.start) + 1e-3 for lk in locks):
+            new_shots.append(shot)
+            continue
+        beat = manifest.visual_bible.find_section_beat(shot.section)
+        if beat is None or beat.target_asl_sec is None:
+            new_shots.append(shot)
+            continue
+        sec_key = beat.section.strip().casefold()
+        if from_llm and sec_key not in explicit_sections:
+            new_shots.append(shot)
+            continue
+        target_asl = beat.target_asl_sec
+        min_seg = max(0.8, min(video.min_clip_seconds, target_asl * 0.65))
+        if shot.duration <= target_asl * 1.25 or shot.duration < 2.0 * min_seg:
+            new_shots.append(shot)
+            continue
+        sub_spans = _subdivide_span_on_beats(
+            shot.start, shot.end, target_asl, analysis.beats, min_seg
+        )
+        if len(sub_spans) <= 1:
+            new_shots.append(shot)
+            continue
+        changed = True
+        for sub_s, sub_e in sub_spans:
+            sub_lyrics_parts = [
+                ln.text.strip()
+                for ln in analysis.lyric_lines
+                if (
+                    ln.start is not None
+                    and ln.end is not None
+                    and min(sub_e, ln.end) > max(sub_s, ln.start)
+                    and ln.text.strip()
+                )
+            ]
+            sub_lyrics = " / ".join(sub_lyrics_parts) if sub_lyrics_parts else shot.lyrics
+            bar_vals = [
+                analysis.bar_intensity[i]
+                for i, b in enumerate(analysis.bars)
+                if i < len(analysis.bar_intensity) and sub_s - 0.1 <= b < sub_e
+            ]
+            sub_intensity = round(sum(bar_vals) / len(bar_vals), 3) if bar_vals else shot.intensity
+            new_shots.append(
+                shot.model_copy(
+                    deep=True,
+                    update={
+                        "start": sub_s,
+                        "end": sub_e,
+                        "lyrics": sub_lyrics,
+                        "intensity": sub_intensity,
+                    },
+                )
+            )
+    if not changed:
+        return
+    for idx, shot in enumerate(new_shots):
+        shot_id = f"s{idx + 1:03d}"
+        slice_start = max(0.0, shot.start - video.handle_seconds)
+        slice_end = min(analysis.duration, shot.end + video.handle_seconds)
+        shot.id = shot_id
+        shot.index = idx
+        shot.audio_slice = AudioSlice(
+            path=f"assets/audio_slices/{shot_id}.wav",
+            start=round(slice_start, 3),
+            end=round(slice_end, 3),
+            head_handle=round(shot.start - slice_start, 3),
+        )
+        shot.num_frames = frames_for(
+            slice_end - slice_start, video.fps, video.frame_multiple, video.frame_offset
+        )
+        shot.still.attempts_allowed = config.attempt_budget(shot.start)
+        shot.video.attempts_allowed = config.attempt_budget(shot.start)
+    manifest.shots = new_shots
+
+
+def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCueBundle:
+    if analysis is None:
+        return _ShotCueBundle([], False, False, [], [], False, False)
+
+    cues: list[str] = []
+    still_hints: list[str] = []
+    motion_hints: list[str] = []
+    editorial_lock = False
+    in_fatigue_zone = False
+    has_anticipation_cue = False
+    hold_no_anticipation = False
+    is_broll = shot.type is ShotType.BROLL
+
+    def _add(
+        cue: str,
+        *,
+        still_hint: str = "",
+        motion_hint: str = "",
+    ) -> None:
+        if cue not in cues:
+            cues.append(cue)
+        if still_hint and still_hint not in still_hints:
+            still_hints.append(still_hint)
+        if motion_hint and motion_hint not in motion_hints:
+            motion_hints.append(motion_hint)
+
+    # 1. Step 5 Isolated Stem Autopsy events
+    if analysis.stem_autopsy is not None:
+        for evt in analysis.stem_autopsy.events:
+            ev_s = min(evt.visual_trigger_sec, evt.audio_start_sec)
+            ev_e = max(evt.audio_end_sec, evt.audio_start_sec + 0.05)
+            if min(shot.end, ev_e) <= max(shot.start, ev_s):
+                continue
+            if evt.editorial_lock:
+                editorial_lock = True
+            if evt.fatigue_override:
+                in_fatigue_zone = True
+            if (
+                evt.visual_trigger_sec < evt.audio_start_sec
+                and abs(shot.start - evt.audio_start_sec) <= 0.6
+            ):
+                has_anticipation_cue = True
+            etype = evt.type
+            if etype == "harmonic_pivot_cue":
+                _add(
+                    "harmonic_pivot_cue: color-temperature shift and lighting pivot",
+                    still_hint="Color temperature and lighting pivot at harmonic shift.",
+                )
+            elif etype == "harmonic_riser_sweep":
+                _add(
+                    "harmonic_riser_sweep: rising tension and tightening light",
+                    motion_hint="Rising light intensity and tightening push-in.",
+                )
+                has_anticipation_cue = True
+            elif etype == "harmonic_ostinato_entry":
+                _add(
+                    "harmonic_ostinato_entry: internal-frame motion or light flicker",
+                    motion_hint=(
+                        "Rhythmic internal frame motion and subtle light flicker on the ostinato."
+                    ),
+                )
+            elif etype in ("reverb_tail_linger", "master_silence_gap"):
+                _add(
+                    f"{etype}: atmospheric hold and camera glide",
+                    motion_hint="Slow atmospheric camera glide holding on the lingering decay.",
+                )
+                if etype == "master_silence_gap":
+                    editorial_lock = True
+                hold_no_anticipation = True
+            elif etype == "sub_bass_impact":
+                _add(
+                    "sub_bass_impact: low-angle wide-lens dolly weight",
+                    motion_hint="Low-angle wide-lens dolly push carrying sub-bass weight.",
+                )
+                has_anticipation_cue = True
+            elif etype == "sub_bass_dropout":
+                _add(
+                    "sub_bass_dropout: weightless elevated framing",
+                    motion_hint="Weightless floating camera drift as sub-bass drops out.",
+                )
+            elif etype == "bass_pitch_glide":
+                _add(
+                    "bass_pitch_glide: elastic lateral glide",
+                    motion_hint="Smooth elastic lateral camera glide following the bass slide.",
+                )
+            elif etype == "bass_register_shift":
+                _add(
+                    "bass_register_shift: camera height and lens shift",
+                    motion_hint="Camera height shifts with the bass register change.",
+                )
+            elif etype == "vocal_breath_intake":
+                _add(
+                    "vocal_breath_intake: push tight eyeline anticipation",
+                    motion_hint=(
+                        "Intimate lens push-in on the breath intake."
+                        if is_broll
+                        else "Intimate push-in onto the singer's eye-line as breath draws."
+                    ),
+                )
+                has_anticipation_cue = True
+            elif etype == "vocal_vulnerability_peak":
+                _add(
+                    "vocal_vulnerability_peak: lock unbroken eyeline intimacy",
+                    motion_hint=(
+                        "Unbroken intimate lens lock in a single steady take."
+                        if is_broll
+                        else "Unbroken intimate eyeline lock in a single steady take."
+                    ),
+                )
+                editorial_lock = True
+            elif etype == "vocal_delivery_regime":
+                _add("vocal_delivery_regime: delivery distance match")
+            elif etype == "vocal_stereo_stack":
+                _add("vocal_stereo_stack: layered ensemble scale")
+            elif etype == "drum_fill_transition":
+                _add(
+                    "drum_fill_transition: kinetic anticipation bridge",
+                    motion_hint="Brisk kinetic anticipation leading into the downbeat.",
+                )
+                has_anticipation_cue = True
+            elif etype == "percussive_swell":
+                _add(
+                    "percussive_swell: accelerating frame motion",
+                    motion_hint="Accelerating movement in frame with the percussive swell.",
+                )
+            elif etype == "drum_dropout_void":
+                _add(
+                    "drum_dropout_void: suppress cuts enforce camera glide",
+                    motion_hint="Smooth unbroken camera glide through the drum dropout void.",
+                )
+                editorial_lock = True
+                hold_no_anticipation = True
+
+    # 2. CutFeatures signals (works even when stem_autopsy / blind_gut are None)
+    if analysis.cut_features is not None:
+        cf = analysis.cut_features
+        tol = 0.15
+        if any(shot.start - tol <= t <= shot.end + tol for t in (*cf.chord_changes, *cf.cadences)):
+            _add(
+                "chord_pivot: color-temperature shift and lighting pivot",
+                still_hint="Color temperature and lighting pivot at harmonic shift.",
+            )
+        if any(shot.start - tol <= t <= shot.end + tol for t in cf.bass_entries):
+            _add(
+                "bass_entry: low-angle wide-lens dolly weight",
+                motion_hint="Low-angle wide-lens dolly push carrying bass weight.",
+            )
+            has_anticipation_cue = True
+        if any(min(shot.end, sp.end) > max(shot.start, sp.start) for sp in cf.drum_mutes):
+            _add(
+                "drum_mute_void: suppress cuts enforce camera glide",
+                motion_hint="Smooth unbroken camera glide through the drum mute.",
+            )
+            editorial_lock = True
+            hold_no_anticipation = True
+        if cf.build_spans and any(
+            min(shot.end, sp.end) > max(shot.start, sp.start) for sp in cf.build_spans
+        ):
+            _add(
+                "build_span: rising tension push",
+                motion_hint="Tightening push-in as the build rises.",
+            )
+            has_anticipation_cue = True
+        if cf.tail_start is not None and shot.end > cf.tail_start:
+            _add(
+                "outro_tail: lingering atmospheric hold",
+                motion_hint="Lingering atmospheric camera hold across the outro tail.",
+            )
+            hold_no_anticipation = True
+
+    # 3. Step 1 Blind Gut fatigue zones & emotional gravity anchors
+    if analysis.blind_gut is not None:
+        for zone in analysis.blind_gut.fatigue_zones:
+            if zone.severity > 0.70 and min(shot.end, zone.end_sec) > max(
+                shot.start, zone.start_sec
+            ):
+                in_fatigue_zone = True
+                _add(
+                    "fatigue_zone_escalation: perspective flip and setup shift",
+                    still_hint="Perspective flip and fresh lighting setup to break visual fatigue.",
+                )
+        for anchor in analysis.blind_gut.emotional_gravity_anchors:
+            if shot.start - 0.5 <= anchor.timestamp_sec <= shot.end + 0.5:
+                _add(f"emotional_gravity_anchor: {anchor.role} climax")
+                has_anticipation_cue = True
+
+    if analysis.stem_autopsy is not None:
+        for zone in analysis.stem_autopsy.fatigue_override_zones:
+            if zone.severity > 0.70 and min(shot.end, zone.end_sec) > max(
+                shot.start, zone.start_sec
+            ):
+                in_fatigue_zone = True
+                _add(
+                    "fatigue_zone_escalation: perspective flip and setup shift",
+                    still_hint="Perspective flip and fresh lighting setup to break visual fatigue.",
+                )
+
+    return _ShotCueBundle(
+        cues=cues,
+        editorial_lock=editorial_lock,
+        in_fatigue_zone=in_fatigue_zone,
+        still_hints=still_hints,
+        motion_hints=motion_hints,
+        has_anticipation_cue=has_anticipation_cue,
+        hold_no_anticipation=hold_no_anticipation,
+    )
+
+
+_TRAP_STRIP_CHARS = " \t\r\n.,!?;:'\"-–—"
+
+
+def _format_trap_replacement(base_rep: str, prefix: str) -> str:
+    if not base_rep:
+        return ""
+    stripped_before = prefix.rstrip(" \t\r")
+    at_sentence_start = not stripped_before or stripped_before.endswith((".", "!", "?", "\n"))
+    first = base_rep[0]
+    if at_sentence_start:
+        return first.upper() + base_rep[1:]
+    if first.isupper() and (len(base_rep) == 1 or not base_rep[1].isupper()):
+        return first.lower() + base_rep[1:]
+    return base_rep
+
+
+def _scrub_literal_traps(text: str, traps: Sequence[str], replacement: str) -> str:
+    base_rep = replacement.strip().rstrip(".!?") or "atmospheric light and shadow"
+    cleaned_traps = sorted(
+        {clean for trap in traps if (clean := trap.strip(_TRAP_STRIP_CHARS))},
+        key=len,
+        reverse=True,
+    )
+    updated = text
+    if cleaned_traps:
+        branches: list[str] = []
+        for clean in cleaned_traps:
+            start_bound = r"\b" if (clean[0].isalnum() or clean[0] == "_") else ""
+            end_bound = r"\b" if (clean[-1].isalnum() or clean[-1] == "_") else ""
+            branches.append(f"{start_bound}{re.escape(clean)}{end_bound}")
+        pattern = re.compile("|".join(branches), re.IGNORECASE)
+
+        def _sub_match(match: re.Match[str]) -> str:
+            return _format_trap_replacement(base_rep, text[: match.start()])
+
+        updated = pattern.sub(_sub_match, text)
+    updated = re.sub(r",\s*,", ",", updated)
+    updated = re.sub(r"\s{2,}", " ", updated).strip(" ,")
+    return updated
+
+
+def _is_early_45s_shot(shot: Shot) -> bool:
+    return shot.end <= 45.0 + 1e-6 or (
+        shot.start < 45.0 - 1e-6 and 0.5 * (shot.start + shot.end) <= 45.0 + 1e-6
+    )
+
+
+def _resolve_initial_setup(
+    shot: Shot,
+    creative: ShotCreative | None,
+    bible: VisualBible,
+    duration: float,
+) -> str:
+    if creative is not None and creative.visual_setup.strip():
+        return creative.visual_setup.strip().upper()
+    mid = 0.5 * (shot.start + shot.end)
+    slot = _blueprint_slot_for_time(bible.setup_blueprint, mid)
+    if slot is not None:
+        code = slot.setup.strip().upper()
+        if duration > 45.0 and _is_early_45s_shot(shot) and code not in ("A", "B"):
+            return "A" if mid <= 22.5 + 1e-6 else "B"
+        return code
+    beat = bible.find_section_beat(shot.section)
+    if beat is not None and beat.visual_setup.strip():
+        return beat.visual_setup.strip().upper()
+    return _default_setup_for_section(shot.section or "", shot.start, duration)
+
+
+def _is_ordered_subsequence(target: Sequence[Framing], observed: Sequence[Framing]) -> bool:
+    it = iter(observed)
+    return all(scale in it for scale in target)
+
+
+def _enforce_section_scale_progression(
+    shots: list[Shot],
+    bible: VisualBible,
+    lipsync_widest: Framing,
+) -> None:
+    if bible.interpretation is None or not bible.interpretation.section_beats:
+        return
+    runs: list[tuple[str, list[Shot]]] = []
+    for shot in shots:
+        if not shot.section:
+            continue
+        if runs and runs[-1][0].casefold() == shot.section.casefold():
+            runs[-1][1].append(shot)
+        else:
+            runs.append((shot.section, [shot]))
+    for sec_name, run in runs:
+        if len(run) < 2:
+            continue
+        beat = bible.find_section_beat(sec_name)
+        if beat is None or len(beat.shot_scale_progression) < 2:
+            continue
+        prog: list[Framing] = []
+        for f in beat.shot_scale_progression:
+            if not prog or f is not prog[-1]:
+                prog.append(f)
+        if len(prog) < 2:
+            continue
+        framings = [s.framing for s in run]
+        if _is_ordered_subsequence(prog, framings):
+            continue
+        # Step across the section's progression while honoring lipsync_widest.
+        widest_idx = _TIGHT_TO_WIDE.index(lipsync_widest)
+        n = len(run)
+        for idx, shot in enumerate(run):
+            p_idx = round(idx * (len(prog) - 1) / (n - 1))
+            chosen = prog[p_idx]
+            if shot.type is ShotType.LIPSYNC and _TIGHT_TO_WIDE.index(chosen) > widest_idx:
+                chosen = lipsync_widest
+            if (
+                shot.type is ShotType.LIPSYNC
+                and len(shot.singers) >= 2
+                and chosen is Framing.CLOSE_UP
+            ):
+                chosen = Framing.MEDIUM_CLOSE
+            if chosen is not shot.framing:
+                shot.framing = chosen
+                _reconcile_shot_framing_prompts(shot)
+
+
+def _match_anchor_line(lyrics: str, anchor_lines: Sequence[str]) -> str:
+    lyr_cf = " ".join(lyrics.split()).casefold()
+    if not lyr_cf:
+        return ""
+    for anchor in anchor_lines:
+        anc_cf = " ".join(anchor.split()).casefold()
+        if anc_cf and (anc_cf in lyr_cf or lyr_cf in anc_cf):
+            return anchor
+    lyr_words = set(re.findall(r"[a-z0-9']+", lyr_cf))
+    if not lyr_words:
+        return ""
+    best_anchor = ""
+    best_overlap = 0.0
+    for anchor in anchor_lines:
+        anc_words = set(re.findall(r"[a-z0-9']+", anchor.casefold()))
+        if not anc_words:
+            continue
+        overlap = len(lyr_words & anc_words) / len(anc_words)
+        if overlap >= 0.6 and overlap > best_overlap:
+            best_overlap = overlap
+            best_anchor = anchor
+    return best_anchor
+
+
+def _apply_doc2_guards(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis | None,
+    creative_by_id: dict[str, ShotCreative],
+) -> None:
+    bible = manifest.visual_bible
+    interp = bible.interpretation
+    duration = max(1.0, analysis.duration if analysis is not None else manifest.duration)
+
+    # 1. Cue wiring, hard editorial locks, rule-based prompt weaving, and literal trap scrubbing
+    bundles: dict[str, _ShotCueBundle] = {}
+    for shot in manifest.shots:
+        creative = creative_by_id.get(shot.id)
+        bundle = _collect_shot_musical_cues(shot, analysis)
+        bundles[shot.id] = bundle
+        merged_cues: list[str] = []
+        for cue in (*(creative.music_direction_cues if creative else ()), *bundle.cues):
+            cleaned = cue.strip()
+            if cleaned and cleaned not in merged_cues:
+                merged_cues.append(cleaned)
+        shot.music_direction_cues = merged_cues
+        if bundle.editorial_lock:
+            shot.allow_cuts = False
+        if creative is None:
+            if bundle.still_hints:
+                hint_str = " ".join(h for h in bundle.still_hints if h not in shot.still_prompt)
+                if hint_str:
+                    shot.still_prompt = f"{shot.still_prompt.rstrip()} {hint_str}".strip()
+            if bundle.motion_hints:
+                m_hint = " ".join(h for h in bundle.motion_hints if h not in shot.motion_prompt)
+                if m_hint:
+                    shot.motion_prompt = f"{shot.motion_prompt.rstrip()} {m_hint}".strip()
+        if interp is not None and interp.literal_traps:
+            replacement = (
+                "uninhabited atmospheric light and shadow"
+                if shot.type is ShotType.BROLL
+                else (interp.napkin_motif or "atmospheric light and shadow")
+            )
+            shot.still_prompt = _scrub_literal_traps(
+                shot.still_prompt, interp.literal_traps, replacement
+            )
+            shot.motion_prompt = _scrub_literal_traps(
+                shot.motion_prompt, interp.literal_traps, replacement
+            )
+        shot.visual_setup = _resolve_initial_setup(shot, creative, bible, duration)
+
+    # 2. Setup A-E <= 45s early-burn rationing guard
+    promote_tail: Shot | None = None
+    if duration > 45.0:
+        early = [s for s in manifest.shots if _is_early_45s_shot(s)]
+        early_ids = {id(s) for s in early}
+        late = [s for s in manifest.shots if id(s) not in early_ids]
+        tail_shots = [s for s in manifest.shots if s.end > 45.0 + 1e-6]
+        early_setups = {s.visual_setup for s in early if s.visual_setup}
+        late_setups = {s.visual_setup for s in late if s.visual_setup}
+        bp_early_setups = {
+            slot.setup.strip().upper()
+            for slot in bible.setup_blueprint
+            if slot.start_sec < 45.0 - 1e-6 and slot.setup.strip()
+        }
+        bp_violated = (
+            len(bp_early_setups) > 2
+            or any(
+                slot.setup.strip().upper() in ("C", "D", "E") and slot.start_sec < 45.0 - 1e-6
+                for slot in bible.setup_blueprint
+            )
+            or not any(
+                slot.end_sec > 45.0 + 1e-6 and slot.setup.strip().upper() not in bp_early_setups
+                for slot in bible.setup_blueprint
+            )
+        )
+        tail_setups = {s.visual_setup for s in tail_shots if s.visual_setup}
+        if not late and tail_shots and tail_setups <= early_setups:
+            promote_tail = tail_shots[-1]
+        shots_burned = bool(early) and (
+            len(early_setups) > 2
+            or bool(early_setups & {"C", "D", "E"})
+            or (bool(late) and not (late_setups - early_setups))
+        )
+        if shots_burned or bp_violated or promote_tail is not None:
+            if shots_burned or bp_violated:
+                log.warning(
+                    "Early 45s setup burn detected (early=%s, late=%s, bp_early=%s); "
+                    "rationing A/B <=45s and C/D/E >45s.",
+                    sorted(early_setups),
+                    sorted(late_setups),
+                    sorted(bp_early_setups),
+                )
+                if bp_violated or not bible.setup_blueprint:
+                    beats = interp.section_beats if interp else []
+                    bp_analysis = (
+                        analysis
+                        if analysis is not None
+                        else Analysis(
+                            duration=duration,
+                            tempo_bpm=120.0,
+                            beats=[],
+                            bars=[],
+                            bar_intensity=[],
+                            vocal_windows=[],
+                        )
+                    )
+                    bible.setup_blueprint = _build_default_setup_blueprint(bp_analysis, beats, "")
+                    if interp is not None and interp.section_beats:
+                        spans = _section_spans_for_bible(bp_analysis, "")
+                        _sync_section_beats_to_blueprint(
+                            interp.section_beats, bible.setup_blueprint, spans, duration
+                        )
+            post_45_slot = next(
+                (
+                    slot
+                    for slot in bible.setup_blueprint
+                    if slot.end_sec > 45.0 + 1e-6 and slot.setup.strip().upper() not in ("A", "B")
+                ),
+                None,
+            )
+            if post_45_slot is None:
+                post_45_slot = next(
+                    (slot for slot in bible.setup_blueprint if slot.end_sec > 45.0 + 1e-6),
+                    None,
+                )
+            post_45_setup = (
+                post_45_slot.setup.strip().upper()
+                if post_45_slot is not None and post_45_slot.setup.strip()
+                else "C"
+            )
+            if shots_burned or bp_violated:
+                for s in manifest.shots:
+                    if promote_tail is not None and id(s) == id(promote_tail):
+                        s.visual_setup = post_45_setup
+                        continue
+                    mid = 0.5 * (s.start + s.end)
+                    matched_slot = _blueprint_slot_for_time(bible.setup_blueprint, mid)
+                    if matched_slot is not None:
+                        code = matched_slot.setup.strip().upper()
+                        if id(s) in early_ids and code not in ("A", "B"):
+                            code = "A" if mid <= 22.5 + 1e-6 else "B"
+                        s.visual_setup = code
+                    else:
+                        s.visual_setup = "A" if mid <= 22.5 + 1e-6 else "B"
+            elif promote_tail is not None:
+                promote_tail.visual_setup = post_45_setup
+
+    # 3. Fatigue-zone forced visual setup transition (severity > 0.70)
+    fatigue_zones: list[tuple[float, float]] = []
+    if analysis is not None:
+        if analysis.blind_gut is not None:
+            for z in analysis.blind_gut.fatigue_zones:
+                if z.severity > 0.70:
+                    fatigue_zones.append((z.start_sec, z.end_sec))
+        if analysis.stem_autopsy is not None:
+            for z in analysis.stem_autopsy.fatigue_override_zones:
+                if z.severity > 0.70:
+                    fatigue_zones.append((z.start_sec, z.end_sec))
+    for z_s, z_e in fatigue_zones:
+        pre = [s for s in manifest.shots if s.end <= z_s + 1e-6]
+        in_or_post = [
+            s
+            for s in manifest.shots
+            if s.end > z_s and s.start >= (pre[-1].end if pre else 0.0) - 1e-6
+        ]
+        in_zone = [s for s in manifest.shots if min(s.end, z_e) > max(s.start, z_s)]
+        if not in_zone:
+            continue
+        pre_setups = {s.visual_setup for s in pre if s.visual_setup}
+        zone_setups = {s.visual_setup for s in in_zone if s.visual_setup}
+        last_pre = pre[-1].visual_setup if pre else ""
+        if not zone_setups or zone_setups <= pre_setups or zone_setups == {last_pre}:
+            early_cur = last_pre or next(iter(zone_setups), "A")
+            early_tier = "B" if early_cur == "A" else "A"
+            late_tier = next(
+                (t for t in ("C", "D", "E", "B", "A") if t not in pre_setups and t != last_pre),
+                "D" if last_pre != "D" else "E",
+            )
+            for s in in_or_post:
+                if s.start < z_e or s in in_zone:
+                    is_early_shot = (
+                        duration > 45.0
+                        and _is_early_45s_shot(s)
+                        and (promote_tail is None or id(s) != id(promote_tail))
+                    )
+                    s.visual_setup = early_tier if is_early_shot else late_tier
+                if s in in_zone and (
+                    "fatigue_zone_escalation: perspective flip and setup shift"
+                    not in s.music_direction_cues
+                ):
+                    s.music_direction_cues.append(
+                        "fatigue_zone_escalation: perspective flip and setup shift"
+                    )
+
+    # 4. Step 7 per-section shot-scale progression enforcement
+    _enforce_section_scale_progression(
+        manifest.shots, bible, config.planning.lipsync_widest_framing
+    )
+
+    # 5. Step 4 anchor-line hero tagging
+    if interp is not None and interp.anchor_lines:
+        canon_by_cf = {a.strip().casefold(): a.strip() for a in interp.anchor_lines if a.strip()}
+        tagged_shots: list[Shot] = []
+        for shot in manifest.shots:
+            creative = creative_by_id.get(shot.id)
+            raw_anchor = creative.anchor_line.strip() if creative else ""
+            if raw_anchor and raw_anchor.casefold() in canon_by_cf:
+                shot.anchor_line = canon_by_cf[raw_anchor.casefold()]
+            elif not shot.anchor_line:
+                matched = _match_anchor_line(shot.lyrics, interp.anchor_lines)
+                if matched:
+                    shot.anchor_line = matched
+            if shot.anchor_line:
+                tagged_shots.append(shot)
+        if not tagged_shots and manifest.shots:
+            candidates = [s for s in manifest.shots if s.type.shows_singer] or manifest.shots
+            hero = max(candidates, key=lambda s: (s.intensity, s.start))
+            hero.anchor_line = interp.anchor_lines[0]
+            tagged_shots.append(hero)
+        for shot in tagged_shots:
+            if (
+                "hero_anchor_line: direct eyeline napkin silhouette"
+                not in shot.music_direction_cues
+            ):
+                shot.music_direction_cues.append(
+                    "hero_anchor_line: direct eyeline napkin silhouette"
+                )
+        if tagged_shots and not any(
+            s.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) for s in tagged_shots
+        ):
+            hero_tight = max(
+                [s for s in tagged_shots if s.type.shows_singer] or tagged_shots,
+                key=lambda s: (s.intensity, s.index),
+            )
+            hero_tight.framing = Framing.MEDIUM_CLOSE
+            _reconcile_shot_framing_prompts(hero_tight)
+
+    # 6. Step 5 / Step 7 pre-beat anticipation frames (0..3)
+    sa_frames = (
+        max(1, min(3, analysis.stem_autopsy.pre_beat_anticipation_frames))
+        if (analysis is not None and analysis.stem_autopsy is not None)
+        else max(0, min(3, config.video.cut_anticipation_frames))
+    )
+    beat_set = set(round(b, 2) for b in (analysis.beats if analysis is not None else ()))
+    for shot in manifest.shots:
+        bundle = bundles[shot.id]
+        if shot.start <= 0.0 or (bundle.hold_no_anticipation and not bundle.has_anticipation_cue):
+            shot.pre_beat_anticipation_frames = 0
+        elif (
+            bundle.has_anticipation_cue
+            or round(shot.start, 2) in beat_set
+            or (analysis is not None and analysis.stem_autopsy is not None)
+        ):
+            shot.pre_beat_anticipation_frames = sa_frames
+        else:
+            shot.pre_beat_anticipation_frames = 0

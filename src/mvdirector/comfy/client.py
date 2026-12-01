@@ -787,7 +787,8 @@ class ComfyClient:
         if dedup and path.is_file():
             digest = file_sha256(path)[:12]
             upload_name = f"{path.stem}_{digest}{path.suffix}"
-            try:
+            with suppress(httpx.TransportError):
+                # Dedup HEAD probe is best-effort; fall through to upload on transport error.
                 probe_resp = self._http.head(
                     "/view",
                     params={
@@ -799,8 +800,6 @@ class ComfyClient:
                 if probe_resp.status_code == 200:
                     log.debug("ComfyUI upload dedup hit: %s/%s", target_subfolder, upload_name)
                     return f"{target_subfolder}/{upload_name}" if target_subfolder else upload_name
-            except httpx.TransportError:
-                pass
         with path.open("rb") as handle:
             response = self._request(
                 "POST",

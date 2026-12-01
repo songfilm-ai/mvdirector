@@ -27,6 +27,7 @@ from mvdirector.project import Project
 _GENERATION_NAME = re.compile(r"[\w-]+_a\d{2,}(_upscaled)?\.(png|mp4)")
 _SEGMENT_CACHE_NAME = re.compile(r"[\w-]+(_draft)?\.(mp4|mp4\.json|loop\.mp4|hud\.png)")
 _GENERATION_FOLDERS = ("assets/stills", "assets/videos")
+_ASSET_KINDS: tuple[AssetKind, ...] = (AssetKind.STILL, AssetKind.VIDEO)
 
 
 @dataclass
@@ -124,7 +125,7 @@ def plan_cleanup(
     superseded_candidates: list[Path] = []
     superseded_timestamps: dict[Path, list[datetime]] = {}
     for shot in manifest.shots:
-        for kind in AssetKind:
+        for kind in _ASSET_KINDS:
             state = shot.asset(kind)
             if state.upscaled_path:
                 upscaled = _resolve_in_project(project, state.upscaled_path)
@@ -223,7 +224,7 @@ def apply_cleanup(project: Project, manifest: Manifest, plan: CleanupPlan) -> No
     """Delete the planned files and clear the superseded attempts' paths in the manifest."""
     gone = set(plan.superseded)
     for shot in manifest.shots:
-        for kind in AssetKind:
+        for kind in _ASSET_KINDS:
             for attempt in shot.asset(kind).attempts:
                 if (
                     attempt.path

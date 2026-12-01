@@ -37,7 +37,8 @@ class LipSyncScorer(Protocol):
         sample_rate: int,
         max_lag_seconds: float,
         max_faces: int = 1,
-    ) -> SyncMeasurement: ...
+    ) -> SyncMeasurement:
+        """Score audio-visual lip synchronization for ``frames`` against ``samples``."""
 
 
 def envelope_at_fps(samples: np.ndarray, sample_rate: int, fps: float, n_frames: int) -> np.ndarray:
