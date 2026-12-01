@@ -1247,7 +1247,7 @@ def test_stem_autopsy_ml_hooks_nan_and_mismatch_fall_back(
     harm = _to_stereo(0.20 * np.sin(2 * np.pi * 330.0 * t))
 
     fake_torch = types.ModuleType("torch")
-    fake_torch.from_numpy = lambda arr: _FakeTensor(arr)  # type: ignore[attr-defined]
+    fake_torch.from_numpy = _FakeTensor  # type: ignore[attr-defined]
     fake_crepe = types.ModuleType("torchcrepe")
     crepe_calls = 0
 
@@ -1261,7 +1261,7 @@ def test_stem_autopsy_ml_hooks_nan_and_mismatch_fall_back(
 
     fake_crepe.predict = _predict_nan  # type: ignore[attr-defined]
     fake_vad = types.ModuleType("silero_vad")
-    fake_vad.load_silero_vad = lambda: object()  # type: ignore[attr-defined]
+    fake_vad.load_silero_vad = object  # type: ignore[attr-defined]
     fake_vad.get_speech_timestamps = lambda *_a, **_kw: [{"start": 0, "end": 16000}]  # type: ignore[attr-defined]
 
     fake_pm = types.ModuleType("parselmouth")
@@ -1404,7 +1404,7 @@ def test_r2_bug2_torchcrepe_nan_periodicity_inside_bass_glide(
     pd_arr[415] = np.nan
 
     fake_torch = types.ModuleType("torch")
-    fake_torch.from_numpy = lambda arr: _FakeTensor(arr)  # type: ignore[attr-defined]
+    fake_torch.from_numpy = _FakeTensor  # type: ignore[attr-defined]
     fake_crepe = types.ModuleType("torchcrepe")
     crepe_calls = 0
 

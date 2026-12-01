@@ -928,6 +928,7 @@ def _load_clap_from_pretrained(cls_obj: Any, model_id: str) -> Any:
         try:
             return cls_obj.from_pretrained(model_id, local_files_only=True)
         except TypeError:
+            # Mock or legacy from_pretrained that rejects local_files_only; retry without it.
             pass
     return cls_obj.from_pretrained(model_id)
 
@@ -980,6 +981,7 @@ def _try_clap_projection(
             ):
                 proc_kwargs["padding"] = True
         except (TypeError, ValueError):
+            # Callables without introspectable signatures (e.g. C extensions) keep default kwargs.
             pass
         proc_kwargs[audio_key] = audio_chunks
         inputs = processor(**proc_kwargs)

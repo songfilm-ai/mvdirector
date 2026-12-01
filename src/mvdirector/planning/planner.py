@@ -2730,7 +2730,6 @@ def _apply_rule_based(
 # ------------------------------------------------------------------- Doc 2 direction & guards
 
 _SETUP_TIERS = ("A", "B", "C", "D", "E")
-_FRAMING_ORDER = [Framing.WIDE, Framing.MEDIUM, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
 
 _ROCK_PUNK_PHYSICS_RE = re.compile(
     r"\b(?:rock|punk|grunge|metal|hardcore|garage|grime|emo|indie rock|live energy)\b",
@@ -2917,11 +2916,16 @@ def _default_setup_for_section(name: str, start_sec: float, duration: float) -> 
         return "D" if start_sec >= max(65.0, duration * 0.65) else "C"
     if "verse 2" in low:
         return "C"
-    if "chorus 1" in low or (start_sec <= 60.0 and "chorus" in low):
+    if "chorus 1" in low:
         return "B"
-    if 60.0 <= start_sec < 88.0:
+    if start_sec <= 60.0:
+        if "chorus" in low:
+            return "B"
+        if start_sec == 60.0:
+            return "C"
+    elif start_sec < 88.0:
         return "C"
-    if start_sec >= 96.0:
+    elif start_sec >= 96.0:
         return "E"
     frac = start_sec / max(1.0, duration)
     idx = min(len(_SETUP_TIERS) - 1, max(2, int(frac * len(_SETUP_TIERS))))

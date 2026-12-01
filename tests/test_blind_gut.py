@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import math
 import sys
 import types
@@ -43,6 +44,25 @@ def _write_wav(path: Path, samples: np.ndarray, sr: int = 44100) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(path), samples, sr)
     return path
+
+
+class _FakeClapTensor:
+    """Minimal pure-NumPy stand-in for PyTorch CLAP logit tensors when torch is absent."""
+
+    def __init__(self, arr: np.ndarray) -> None:
+        self._arr = arr
+
+    def mean(self, dim: int = 0) -> _FakeClapTensor:
+        return _FakeClapTensor(self._arr.mean(axis=dim))
+
+    def detach(self) -> _FakeClapTensor:
+        return self
+
+    def cpu(self) -> _FakeClapTensor:
+        return self
+
+    def numpy(self) -> np.ndarray:
+        return self._arr
 
 
 def _sine_chord(
@@ -390,19 +410,19 @@ def test_optional_hooks_fallback_and_mock_invocation(monkeypatch: pytest.MonkeyP
     fake_rt60 = types.ModuleType("blind_rt60")
     fake_rt60.estimate_rt60 = lambda *_a, **_kw: calls.append("blind_rt60") or 1.25  # type: ignore[attr-defined]
 
+    fake_torch = types.ModuleType("torch")
+    fake_torch.no_grad = contextlib.nullcontext  # type: ignore[attr-defined]
     fake_transformers = types.ModuleType("transformers")
 
     class _FakeOutput:
         def __init__(self) -> None:
-            import torch
-
             # 8 bipolar axis prompts + 12 anchor bank prompts = 20 logits
-            row = torch.zeros(20, dtype=torch.float32)
-            row[1] = 2.0  # cold
-            row[12] = 5.0  # "wet nocturnal concrete"
-            row[13] = 4.0  # "distant neon haze"
-            row[14] = 3.0  # "hollow cavern"
-            self.logits_per_audio = row.unsqueeze(0)
+            row = np.zeros((1, 20), dtype=np.float32)
+            row[0, 1] = 2.0  # cold
+            row[0, 12] = 5.0  # "wet nocturnal concrete"
+            row[0, 13] = 4.0  # "distant neon haze"
+            row[0, 14] = 3.0  # "hollow cavern"
+            self.logits_per_audio = _FakeClapTensor(row)
 
     clap_kwargs: list[dict[str, Any]] = []
 
@@ -437,6 +457,7 @@ def test_optional_hooks_fallback_and_mock_invocation(monkeypatch: pytest.MonkeyP
     monkeypatch.setitem(sys.modules, "mosqito", fake_mosqito)
     monkeypatch.setitem(sys.modules, "mosqito.sq_metrics", fake_sq)
     monkeypatch.setitem(sys.modules, "blind_rt60", fake_rt60)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
 
     hooked = analyze_blind_gut_array(stereo, sr, use_ml=True)
@@ -938,22 +959,6 @@ def test_blind_rt60_class_api_and_clap_v5_audio_kwarg(monkeypatch: pytest.Monkey
     assert seen["rt60_fs"] == 8000
     assert seen["rt60_sr"] == sr
 
-    class _FakeTensor:
-        def __init__(self, arr: np.ndarray) -> None:
-            self._arr = arr
-
-        def mean(self, dim: int = 0) -> _FakeTensor:
-            return _FakeTensor(self._arr.mean(axis=dim))
-
-        def detach(self) -> _FakeTensor:
-            return self
-
-        def cpu(self) -> _FakeTensor:
-            return self
-
-        def numpy(self) -> np.ndarray:
-            return self._arr
-
     class _FakeClapV5Processor:
         @classmethod
         def from_pretrained(cls, _name: str, **_kw: Any) -> _FakeClapV5Processor:
@@ -983,14 +988,15 @@ def test_blind_rt60_class_api_and_clap_v5_audio_kwarg(monkeypatch: pytest.Monkey
         def __call__(self, **_kw: Any) -> Any:
             scores = np.zeros((1, 8 + len(blind_gut_mod._SENSORY_ANCHOR_BANK)), dtype=np.float64)
             scores[0, 8] = 5.0
-            return types.SimpleNamespace(logits_per_audio=_FakeTensor(scores))
+            return types.SimpleNamespace(logits_per_audio=_FakeClapTensor(scores))
 
+    fake_torch = types.ModuleType("torch")
+    fake_torch.no_grad = contextlib.nullcontext  # type: ignore[attr-defined]
     fake_tr = types.ModuleType("transformers")
     fake_tr.ClapProcessor = _FakeClapV5Processor  # type: ignore[attr-defined]
     fake_tr.ClapModel = _FakeClapModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "transformers", fake_tr)
-
-    from mvdirector.models import SensoryCoordinates
 
     res = blind_gut_mod._try_clap_projection(
         mono,
