@@ -351,6 +351,14 @@ as id='sakura' with name='さくら').
     and vocal delivery translate into visual rhythm, lighting contrast, and movement.
   - visual_motifs: 2 to 5 short recurring visual metaphors or symbols grounded in the song's
     meaning (not merely literal objects named once in a lyric).
+  - literal_traps: 2 to 5 literal-illustration lyric cliches to cross out and avoid depicting
+    directly (for example, never stage literal 'driving through the rain' if the lyric says so;
+    translate the emotion into visual subtext; leave empty [] on instrumental tracks).
+  - lyric_music_friction: one sentence on any irony, contrast, or tension between the lyrics and
+    the musical arrangement.
+  - anchor_lines: 3 to 5 key lyric phrases carrying the song's emotional thesis, reserved for
+    hero/eye-contact frames (empty [] on instrumental tracks).
+  - napkin_motif: one concrete, 5-second-sketchable thumbnail silhouette or frame (The Napkin Test).
   - section_beats: one entry per song section, in order, using the EXACT section names listed
     under SONG SECTIONS (do not invent or rename sections), each with:
     - section: exact section name from SONG SECTIONS.
@@ -358,6 +366,11 @@ as id='sakura' with name='さくら').
     - visual_beat: what happens visually or narratively here to express the lyrics and music,
       including how light, contrast, and color temperature shift with the section's energy.
     - camera_energy: how shot scale, pacing, and performance intensity should feel here.
+    - target_asl_sec: Step 7 target average shot length in seconds for this section (shorter in
+      choruses/peaks, longer in verses/breakdowns).
+    - shot_scale_progression: ordered list of framings from wide, medium, medium_close, close_up
+      charting the section's scale arc.
+    - visual_setup: Step 6 Setup tier ('A'-'E') active in this section.
 - concept: two to four sentences on the visual idea that ties the video together, grounded directly
   in 'interpretation' (meaning, tone, music_feel, and visual_motifs). Weave three threads through
   the video rather than illustrating it lyric by lyric: a grounded performance anchor (the
@@ -407,6 +420,19 @@ as id='sakura' with name='さくら').
 - wardrobe: copy the primary/lead singer's wardrobe states here as well.
 - style, palette, lighting: short phrases an image model can act on. Keep a consistent film stock
   and color grade across all sets while letting practical light sources vary per location.
+- dominant_hues: Mute Test color restraint — list strictly 2 to 3 dominant color hues that govern
+  the entire film's palette (avoid rainbow clutter).
+- camera_physics: Step 3 genre-to-camera-physics rule (e.g. raw rock/punk/grime/boom-bap ->
+  handheld inertia and organic grain; synth-pop/trance/R&B -> locked dolly and architectural
+  symmetry).
+- deliberate_subversion: optional intentional genre-to-visual subversion note (leave empty ""
+  unless deliberately subverting the genre from frame one).
+- setup_blueprint: 4 to 5 Setup A-E slots rationing visual worlds across the full song without
+  burning all setups in the first 45 seconds (A: Intro/Verse 1, B: Chorus 1, C: Verse 2
+  perspective flip, D: Bridge strip-back, E: Final Chorus collision). Each slot specifies setup
+  ('A'-'E'), label, description, sections, start_sec, end_sec, energy (1-10), and notes.
+- escalation_anchor_sec: timestamp in seconds (<= 90.0 on tracks >= 90s) of the non-negotiable
+  Second-Act Escalation overcoming the 90-second slump.
 - negative_prompt: comma-separated things to avoid.
 - settings: 3 to 6 distinct sets. Each has a name, the sections of the song it serves
   (sections), a description of how it looks (for an image model, describing the room/environment
@@ -592,7 +618,19 @@ Rules:
   flicker or unintended scene cuts. Every shot MUST remain a single continuous take with no
   internal cuts and no subtitles or on-screen text. For shots 4.0 seconds or longer with distinct
   movement beats or camera shifts, you may structure motion_prompt as timestamped sub-beats
-  covering the shot duration (e.g. '0-2.0s: ... 2.0-4.0s: ...')."""
+  covering the shot duration (e.g. '0-2.0s: ... 2.0-4.0s: ...').
+- Step 4 & Step 7 Doc 2 direction rules:
+  * Honor each section's target_asl_sec and shot_scale_progression, stepping framing along the
+    section arc rather than flattening consecutive shots to one scale.
+  * Follow visual_setup ('A'-'E'), dominant_hues (2-3 hue Mute Test restraint), camera_physics,
+    and deliberate_subversion, and populate visual_setup on every shot.
+  * Never depict phrases listed under Literal traps to avoid in still_prompt or motion_prompt;
+    translate them into visual subtext.
+  * Populate anchor_line when the shot's lyric matches one of Anchor lines, staging a hero
+    eye-contact or Napkin-motif frame and setting anchor_line to that exact anchor string.
+  * Honor any fatigue-zone, stem-cue, or pre-beat hints attached to the shot (force a visual
+    escalation or perspective flip inside fatigue zones; obey editorial_lock single-take camera
+    glides during drum dropouts or vocal vulnerability peaks)."""
 
 NARRATIVE_BIBLE_ADDENDUM = """VIDEO STYLE — NARRATIVE / NON-LIPSYNC PERFORMANCE:
 - This video has NO on-camera lip-sync. Characters NEVER sing or mouth lyrics to the camera.
@@ -617,9 +655,18 @@ letters, digits, and underscores only.
     dynamics translate into visual rhythm, lighting contrast, and camera movement.
   - visual_motifs: 2 to 5 short recurring visual metaphors, objects, or natural phenomena grounded
     in the music's mood.
+  - literal_traps: 2 to 5 literal-illustration lyric cliches to cross out and avoid depicting
+    directly (empty [] on instrumental tracks).
+  - lyric_music_friction: one sentence on any irony or contrast between the lyrics (if any) and
+    the musical arrangement.
+  - anchor_lines: 3 to 5 key lyric phrases carrying the song's emotional thesis (empty [] on
+    instrumental tracks).
+  - napkin_motif: one concrete, 5-second-sketchable thumbnail silhouette or frame (The Napkin Test).
   - section_beats: one entry per song section, in order, using the EXACT section names listed
     under SONG SECTIONS (empty list if SONG SECTIONS is '(none)'), each with section, emotion,
-    visual_beat, and camera_energy.
+    visual_beat, camera_energy, target_asl_sec (Step 7 target average shot length in seconds),
+    shot_scale_progression (ordered wide/medium/medium_close/close_up list), and visual_setup
+    ('A'-'E').
 - concept: two to four sentences on the overarching visual journey that ties the film together.
 - characters: ALWAYS return an empty list []. There are NO recurring human performers or singers.
 - appearance: ALWAYS return an empty string "".
@@ -627,6 +674,15 @@ letters, digits, and underscores only.
 - wardrobe: ALWAYS return an empty list [].
 - style, palette, lighting: short phrases an image model can act on. Keep a consistent film stock
   and color grade across all sets while letting practical light sources evolve per location.
+- dominant_hues: Mute Test color restraint — list strictly 2 to 3 dominant color hues.
+- camera_physics: Step 3 genre-to-camera-physics rule (raw rock/grime -> handheld inertia and
+  organic grain; synth-pop/trance -> locked dolly and architectural symmetry).
+- deliberate_subversion: optional intentional genre-to-visual subversion note (leave empty ""
+  unless deliberately subverting the genre from frame one).
+- setup_blueprint: 4 to 5 Setup A-E slots rationing visual environments across the full song
+  without burning all setups in the first 45 seconds.
+- escalation_anchor_sec: timestamp in seconds (<= 90.0 on tracks >= 90s) of the Second-Act
+  Escalation overcoming the 90-second slump.
 - negative_prompt: comma-separated things to avoid (include people, faces, singers, text).
 - settings: 3 to 6 distinct uninhabited environments or visual worlds. Each has a name, the
   sections of the song it serves (sections), a concrete description of how it looks (naming one
@@ -681,7 +737,11 @@ Rules:
 - motion_prompt: in English, describes ONLY what moves in the scene (light, weather, particles,
   objects) and how the camera moves—never re-describe static architecture, set dressing, or
   materials fixed in the first frame. Every shot MUST remain a single continuous take with no
-  internal cuts and no subtitles or on-screen text."""
+  internal cuts and no subtitles or on-screen text.
+- Honor each section's shot_scale_progression, target_asl_sec, visual_setup ('A'-'E'),
+  dominant_hues (2-3 hue Mute Test restraint), camera_physics, and deliberate_subversion. Never
+  depict phrases under Literal traps to avoid; honor any fatigue-zone or stem-cue hints attached to
+  the shot."""
 
 REWRITE_SYSTEM = """You fix prompts for an AI image or video model after a quality check
 rejected the result. Rewrite the prompt in English so the listed problems are less likely, keeping

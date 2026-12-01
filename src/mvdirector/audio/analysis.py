@@ -22,6 +22,7 @@ import numpy as np
 
 from mvdirector import tuning as tuning_mod
 from mvdirector.audio import alignment_qa as alignment_qa_mod
+from mvdirector.audio import blind_gut as blind_gut_mod
 from mvdirector.audio import broadcast_qa as broadcast_qa_mod
 from mvdirector.audio import cues as cues_mod
 from mvdirector.audio import cut_features as cut_features_mod
@@ -29,18 +30,22 @@ from mvdirector.audio import downbeats as downbeats_mod
 from mvdirector.audio import genre as genre_mod
 from mvdirector.audio import harmony as harmony_mod
 from mvdirector.audio import lyrics as lyrics_mod
+from mvdirector.audio import stem_autopsy as stem_autopsy_mod
 from mvdirector.audio import stem_pack as stem_pack_mod
 from mvdirector.errors import MediaToolError
 from mvdirector.models import (
     BOTH_VOICES,
     Analysis,
+    BlindGutProfile,
     BroadcastAudioQA,
     MusicalFeatures,
+    StemAutopsyReport,
     TimeSpan,
     VideoStyle,
     VocalTurn,
 )
 from mvdirector.project import Project
+from mvdirector.store import LocalStateStore
 
 log = logging.getLogger(__name__)
 
@@ -1450,10 +1455,25 @@ def analyze_musical_features(
 
 
 def analyze_project(project: Project) -> Analysis:
-    """Analyze the project's mix and stems and return the result (does not save it)."""
+    """Analyze the project's mix and stems and return the result.
+
+    Writes the Stage 1 ``blind_gut_profile.json`` sidecar alongside ``analysis.json`` when
+    using ``LocalStateStore``; ``analysis.json`` itself is persisted by the caller.
+    """
     inputs, video = project.config.inputs, project.config.video
     require_vocals = project.config.planning.video_style is VideoStyle.LIPSYNC
     mix_path = project.input_path(inputs.mix, "mix")
+    blind_gut: BlindGutProfile | None = None
+    try:
+        blind_gut = blind_gut_mod.analyze_blind_gut(mix_path)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Skipped blind gut pass on %s: %s", mix_path.name, exc)
+    else:
+        log.info(
+            "Blind gut pass: %d gravity anchor(s), %d fatigue zone(s)",
+            len(blind_gut.emotional_gravity_anchors),
+            len(blind_gut.fatigue_zones),
+        )
     mix = load_mono(mix_path)
     vocals_path = project.path(inputs.vocals) if inputs.vocals else None
     if require_vocals:
@@ -1821,6 +1841,56 @@ def analyze_project(project: Project) -> Analysis:
                     f" in {musical_features.key}" if key is not None else "",
                 )
 
+    stem_autopsy: StemAutopsyReport | None = None
+    try:
+        stem_buckets: dict[str, list[Path]] = {}
+        for disc in discovered_stems:
+            if disc.role in stem_pack_mod.VOCAL_ROLES:
+                bucket = "vocals"
+            elif disc.role in stem_pack_mod.RHYTHM_ROLES:
+                bucket = "drums"
+            elif disc.role == "bass":
+                bucket = "bass"
+            else:
+                bucket = "harmony_fx"
+            stem_buckets.setdefault(bucket, []).append(disc.path)
+        if vocals_path is not None and vocals_path.is_file() and "vocals" not in stem_buckets:
+            stem_buckets["vocals"] = [vocals_path]
+        if inputs.drums:
+            drums_path = project.path(inputs.drums)
+            if drums_path.is_file() and "drums" not in stem_buckets:
+                stem_buckets["drums"] = [drums_path]
+
+        stem_inputs: dict[str, Path | np.ndarray] = {}
+        for bucket, paths in stem_buckets.items():
+            if len(paths) == 1:
+                stem_inputs[bucket] = paths[0]
+            elif paths:
+                stem_inputs[bucket] = stem_autopsy_mod.load_and_sum_stereo_stems(
+                    paths, sr=stem_autopsy_mod.STEM_DSP_SR
+                )
+
+        anticipation_frames = max(1, min(3, int(video.cut_anticipation_frames)))
+        stem_autopsy = stem_autopsy_mod.analyze_stem_autopsy(
+            stem_inputs or None,
+            master_audio=mix_path,
+            beats=beats,
+            downbeats=bars,
+            bpm=tempo if (math.isfinite(tempo) and tempo > 0.0) else 120.0,
+            target_fps=max(1, int(video.fps)),
+            pre_beat_anticipation_frames=anticipation_frames,
+            blind_gut=blind_gut,
+            track_id=project.config.title,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Skipped stem autopsy on %s: %s", mix_path.name, exc)
+    else:
+        log.info(
+            "Stem autopsy: %d event(s), %d fatigue override zone(s)",
+            len(stem_autopsy.events),
+            len(stem_autopsy.fatigue_override_zones),
+        )
+
     analysis = Analysis(
         duration=round(duration, 3),
         tempo_bpm=round(tempo, 2),
@@ -1833,6 +1903,8 @@ def analyze_project(project: Project) -> Analysis:
         lyric_tags_inferred=tags_inferred,
         alignment_warnings=alignment_warnings,
         broadcast_qa=broadcast_qa_model,
+        blind_gut=blind_gut,
+        stem_autopsy=stem_autopsy,
         musical_features=musical_features,
         cues=audio_cues,
         stems=stem_arrangement,
@@ -1860,4 +1932,20 @@ def analyze_project(project: Project) -> Analysis:
         genre.confidence,
         "; ".join(genre.reasons),
     )
+    if isinstance(project.state, LocalStateStore):
+        bg_sidecar = project.analysis_path.with_name("blind_gut_profile.json")
+        if bg_sidecar.is_symlink() or bg_sidecar.is_dir():
+            log.warning("Skipping unsafe blind_gut sidecar path: %s", bg_sidecar)
+        elif blind_gut is not None:
+            blind_gut_mod.write_blind_gut_profile(blind_gut, bg_sidecar)
+        else:
+            bg_sidecar.unlink(missing_ok=True)
+
+        sa_sidecar = project.analysis_path.with_name("stem_autopsy_events.json")
+        if sa_sidecar.is_symlink() or sa_sidecar.is_dir():
+            log.warning("Skipping unsafe stem_autopsy sidecar path: %s", sa_sidecar)
+        elif stem_autopsy is not None:
+            stem_autopsy_mod.write_stem_autopsy_events(stem_autopsy, sa_sidecar)
+        else:
+            sa_sidecar.unlink(missing_ok=True)
     return analysis.model_copy(update={"track_profile": profile, "genre": genre})
