@@ -180,11 +180,11 @@ specification. You do NOT see the image; rely ONLY on the observed facts and the
 Score from 0 to 1:
 - spec_match: whether observed framing, people count, setting, props, vocal delivery, camera and
   lighting bans, and all explicit exclusions ('Must NOT appear') satisfy the specification. If a
-  element or banned camera/lighting choice was observed, or a required element clearly contradicted
-  the observation, score <= 0.2. On b-roll shots ('No singer should be visible'), fail (<= 0.2) if
-  any recognizable human face, named cast member, or unrequested person was observed, but allow
-  anonymous backlit silhouettes, distant blurred crowds, inanimate figurines, or hands-only inserts
-  when the first-frame description explicitly requests them. Do not
+  forbidden element or banned camera/lighting choice was observed, or a required element clearly
+  contradicted the observation, score <= 0.2. On b-roll shots ('No singer should be visible'), fail
+  (<= 0.2) if any recognizable human face, named cast member, or unrequested person was observed,
+  but allow anonymous backlit silhouettes, distant blurred crowds, inanimate figurines, or
+  hands-only inserts when the first-frame description explicitly requests them. Do not
   penalize spec_match for minor text-vs-reference discrepancies (such as anatomical left/right
   accessory side or skin details covered by the reference garment) when the observation matches
   the reference portrait/sheet.

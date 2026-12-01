@@ -134,14 +134,17 @@ def atomic_save_png(image: Image.Image, dst: Path) -> Path:
     return dst
 
 
-def ensure_upload_audio_track(project: Project, video_path: Path) -> Path:
+def ensure_upload_audio_track(
+    project: Project, video_path: Path, *, cache_dir: Path | None = None
+) -> Path:
     """Return ``video_path`` or a cached copy with a silent audio track for ComfyUI loaders.
 
     ComfyUI video loaders such as ``VHS_LoadVideoPath`` fail on files without an audio stream.
     The original file is never rewritten; failures fall back to uploading ``video_path`` unchanged.
     """
+    target_cache = cache_dir if cache_dir is not None else project.path("assets/cache/audio")
     try:
-        return media.with_audio_track(video_path, project.path("assets/cache/audio"))
+        return media.with_audio_track(video_path, target_cache)
     except MediaToolError as exc:
         log.warning(
             "Could not add a silent audio track to %s (%s); uploading it unchanged",

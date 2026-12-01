@@ -32,7 +32,7 @@ from mvdirector.audio.stems import atomic_copy
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import ReferenceConfig
-from mvdirector.errors import ConfigError, LLMError, MVDError
+from mvdirector.errors import ConfigError, LLMError, MediaToolError, MVDError
 from mvdirector.generation.candidates import (
     atomic_save_png,
     ensure_upload_audio_track,
@@ -65,7 +65,7 @@ _ASPECT_RANGE = {
     "headless_3panel": (1.1, 2.2),
 }
 _ALLOWED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".webm", ".mkv"})
-SEED_ANGLE_NAMES = ("front", "profile", "three_quarter", "face", "back")
+SEED_ANGLE_NAMES = ("front", "profile", "side", "three_quarter", "face", "back")
 SEED_GRID_PANEL_NAMES = ("front", "profile", "back", "face")
 MAX_SEED_PHOTOS = 10
 _TURNAROUND_ANGLES = ("0°", "90°", "180°", "270°", "360°")
@@ -548,7 +548,14 @@ def evaluate_turnaround_candidate(
     min_vision_score: float = _DEFAULT_TURNAROUND_MIN_VISION_SCORE,
 ) -> dict[str, Any]:
     """Extract 5 evenly spaced turnaround frames, run static-camera + Vision QC, and save JSON."""
-    all_frames = media.extract_frames(video_path, width=512)
+    sample_fps: float | None = None
+    try:
+        duration = media.probe(video_path).duration
+    except MediaToolError:
+        duration = 0.0
+    if math.isfinite(duration) and duration > 5.0:
+        sample_fps = max(0.05, round(10.0 / duration, 4))
+    all_frames = media.extract_frames(video_path, width=512, fps=sample_fps)
     if not all_frames:
         raise MVDError(f"No frames could be extracted from turnaround video: {video_path}")
     count = len(_TURNAROUND_ANGLES)
@@ -1012,11 +1019,12 @@ def seed_from_photos(
                 f"Unknown sheet layout '{effective_layout}'. "
                 "Use 'row', 'grid', 'columns' or 'headless_3panel'."
             )
-        default_order = (
-            ("front", "profile", "face", "back", "three_quarter")
-            if effective_layout == "columns"
-            else ("front", "profile", "three_quarter", "face", "back")
-        )
+        if effective_layout == "headless_3panel":
+            default_order: tuple[str, ...] = HEADLESS_3PANEL_NAMES
+        elif effective_layout == "columns":
+            default_order = ("front", "profile", "face", "back", "three_quarter")
+        else:
+            default_order = ("front", "profile", "three_quarter", "face", "back")
         project.reference_dir.mkdir(parents=True, exist_ok=True)
         panel_dir = project.path(Path("assets") / "reference" / prefix)
         panel_dir.mkdir(parents=True, exist_ok=True)
@@ -1036,14 +1044,24 @@ def seed_from_photos(
             panel_rel_map[angle_name] = project.rel(dst)
             panel_paths[angle_name] = dst
 
-        if len(loaded_images) <= 4:
+        grid: tuple[int, int] | None = None
+        if effective_layout == "headless_3panel" and len(loaded_images) <= 3:
+            sheet_size = (
+                config.size()
+                if config.layout == "headless_3panel"
+                else ReferenceConfig(layout="headless_3panel").size()
+            )
+            grid = (3, 1)
+        elif len(loaded_images) <= 4:
             sheet_size = (
                 config.size() if config.layout == "grid" else ReferenceConfig(layout="grid").size()
             )
         else:
             cols = (len(loaded_images) + 1) // 2
             sheet_size = (cols * 512, 1024)
-        sheet_img = _compose_photo_grid(loaded_images, sheet_size, background=config.background)
+        sheet_img = _compose_photo_grid(
+            loaded_images, sheet_size, background=config.background, grid=grid
+        )
         sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
         atomic_save_png(sheet_img, sheet_path)
 

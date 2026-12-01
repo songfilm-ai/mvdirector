@@ -1530,6 +1530,208 @@ def test_chunked_upscale_silent_clip_without_audio_stream(project, analysis, sam
     out_info = media.probe(out[0])
     assert out_info.has_audio is False
     assert out_info.duration == pytest.approx(5.0, abs=0.5)
+    # Silent chunk inputs must not leak temp-hashed copies into permanent project audio cache.
+    audio_cache = project.path("assets/cache/audio")
+    assert not audio_cache.exists() or not list(audio_cache.rglob("*.mp4"))
+
+
+@needs_ffmpeg
+def test_chunked_upscale_omits_audio_past_audio_slice_duration(
+    project, analysis, sample_png
+) -> None:
+    project.config.review.mode = "strict"
+    project.config.upscale.max_chunk_seconds = 2.0
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    shot = manifest.shots[0]
+    still_p = _write_png(project.asset_path(shot, AssetKind.STILL, 1))
+    shot.still = AssetState(
+        status=AssetStatus.PASSED,
+        selected_attempt=1,
+        attempts_allowed=4,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="s",
+                path=project.rel(still_p),
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ],
+    )
+    # 5s video split into 3 chunks (~1.67s each), but shot audio slice is only 2.0s long:
+    # chunks 0 & 1 get sliced audio, chunk 2 (start ~3.33s) MUST omit audio instead of
+    # falling back to the un-sliced shot.audio_slice.path from t=0.
+    short_audio = project.path("assets/audio/short_slice.wav")
+    short_audio.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.0",
+            str(short_audio),
+        ],
+        check=True,
+    )
+    shot.audio_slice.path = project.rel(short_audio)
+    src_vid = _make_video_mp4(
+        project.asset_path(shot, AssetKind.VIDEO, 1), duration=5.0, with_audio=True
+    )
+    shot.video = AssetState(
+        status=AssetStatus.PASSED,
+        selected_attempt=1,
+        attempts_allowed=4,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="motion",
+                path=project.rel(src_vid),
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ],
+    )
+    shot.review.decision = ReviewDecision.APPROVED
+    echo_chunk = _make_video_mp4(
+        project.path("assets/cache/echo_short_audio.mp4"), duration=1.67, with_audio=True
+    )
+    upscale_tpl = _make_template(
+        "upscale", ["video", "audio"], with_video_length=True, required=["video"]
+    )
+    fake = FakeComfy(mp4=echo_chunk.read_bytes())
+    client = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+    out = upscale.upscale_videos(project, manifest, client, upscale_tpl, shot_ids=[shot.id])
+    assert len(out) == 1
+    assert len(fake.queued) == 3
+    # Node "11" is the optional "audio" loader node from _make_template("upscale", ...).
+    assert "11" in fake.queued[0]
+    assert "11" in fake.queued[1]
+    assert "11" not in fake.queued[2]
+    assert short_audio.name not in fake.upload_files
+
+
+def test_repair_still_preserves_mask_and_markup_across_transient_retry(
+    project, analysis, sample_png
+) -> None:
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    shot = next(s for s in manifest.shots if s.type is ShotType.LIPSYNC)
+    orig_still = _write_png(project.asset_path(shot, AssetKind.STILL, 1))
+    mask_file = _write_png(project.path("assets/stills/transient_mask.png"))
+    markup_file = _write_png(project.path("assets/stills/transient_markup.png"))
+
+    shot.still = AssetState(
+        status=AssetStatus.PENDING,
+        attempts_allowed=4,
+        selected_attempt=None,
+        pending_strategy=RetryStrategy.REPAIR_STILL,
+        repair_instruction="fix collar seam",
+        repair_source_attempt=1,
+        param_overrides={
+            "repair_mask": project.rel(mask_file),
+            "repair_markup": project.rel(markup_file),
+        },
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="orig",
+                path=project.rel(orig_still),
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ],
+    )
+
+    still_tpl = _make_template("still", ["reference_image", "mask_image", "markup_image"])
+    fake = FakeComfy(png=sample_png)
+    fake.fail_next_jobs = 1
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=ScriptedGate([True]), video=ScriptedGate([True]), face_analyzer=None),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {"t2i": still_tpl, "still": still_tpl},
+        RunBudget(10),
+    )
+    runner.run([AssetKind.STILL], shot_ids=[shot.id])
+
+    assert shot.still.status is AssetStatus.PASSED
+    assert len(shot.still.attempts) == 3
+    assert shot.still.attempts[1].error is not None
+    assert shot.still.attempts[1].strategy is RetryStrategy.REPAIR_STILL
+    assert shot.still.attempts[2].error is None
+    assert shot.still.attempts[2].strategy is RetryStrategy.REPAIR_STILL
+    # Both the errored attempt and the retry bound mask_image ("11") and markup_image ("12").
+    assert len(fake.queued) == 2
+    for graph in fake.queued:
+        assert "11" in graph  # mask_image
+        assert "12" in graph  # markup_image
+    assert shot.still.attempts[2].params["repair_mask"] == project.rel(mask_file)
+    assert shot.still.attempts[2].params["repair_markup"] == project.rel(markup_file)
+    # Cleared once the repair succeeded.
+    assert "repair_mask" not in shot.still.param_overrides
+    assert "repair_markup" not in shot.still.param_overrides
+
+
+def test_explicit_workflow_class_overrides_opening_and_broll_fallbacks(
+    project, analysis, sample_png, sample_mp4
+) -> None:
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    project.config.planning.opening_seconds = 10.0
+    opening_shot = manifest.shots[0]
+    opening_shot.start = 0.0
+    opening_shot.end = 3.0
+    opening_shot.type = ShotType.PERFORMANCE
+
+    broll_shot = manifest.shots[1]
+    broll_shot.start = 20.0
+    broll_shot.end = 24.0
+    broll_shot.type = ShotType.BROLL
+
+    fake = FakeComfy(png=sample_png, mp4=sample_mp4)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=ScriptedGate([True]), video=ScriptedGate([True]), face_analyzer=None),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {
+            "t2i": _make_template("t2i", []),
+            "still": _make_template("still", ["reference_image"]),
+            "lipsync": _make_template("lipsync", ["image", "audio"], with_video_length=True),
+            "i2v": _make_template("i2v", ["image"], with_video_length=True),
+            "hero_video": _make_template("hero_video", ["image", "audio"], with_video_length=True),
+            "broll_video": _make_template("broll_video", ["image"], with_video_length=True),
+        },
+        RunBudget(10),
+    )
+
+    # Default (unset) uses implicit opening -> hero_video and BROLL -> broll_video.
+    opening_shot.workflow_class = ""
+    broll_shot.workflow_class = ""
+    assert runner._video_template(opening_shot).name == "hero_video"
+    assert runner._video_template(broll_shot).name == "broll_video"
+
+    # Explicit "standard" overrides implicit opening-hero and BROLL routing.
+    opening_shot.workflow_class = "standard"
+    broll_shot.workflow_class = "standard"
+    assert runner._video_template(opening_shot).name == "i2v"
+    assert runner._video_template(broll_shot).name == "i2v"
+
+    # Explicit "broll" on opening shot overrides implicit opening-hero routing.
+    opening_shot.workflow_class = "broll"
+    assert runner._video_template(opening_shot).name == "broll_video"
+
+    # Explicit "hero" on BROLL shot overrides implicit BROLL routing.
+    broll_shot.workflow_class = "hero"
+    assert runner._video_template(broll_shot).name == "hero_video"
 
 
 def test_runner_propagates_planning_learned_rules_into_still_and_motion_prompts(

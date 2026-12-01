@@ -1278,7 +1278,7 @@ def reference_seed(
         None,
         "--angle",
         "-a",
-        help="Angle per photo (front, profile, three_quarter, face, back).",
+        help="Angle per photo (front, profile, side, three_quarter, face, back).",
     ),
     state: str = StateOption,
     character: str = CharacterOption,
@@ -1287,10 +1287,10 @@ def reference_seed(
         "--generate",
         help="Synthesize a locked 4-panel turnaround sheet (with back view) via ComfyUI.",
     ),
-    layout: Literal["row", "grid", "columns"] | None = typer.Option(
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = typer.Option(
         None,
         "--layout",
-        help="Target sheet layout ('row', 'grid', or 'columns').",
+        help="Target sheet layout ('row', 'grid', 'columns', or 'headless_3panel').",
     ),
     include_back: bool = typer.Option(
         True,

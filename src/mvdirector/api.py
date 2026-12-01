@@ -900,7 +900,7 @@ def seed_reference_from_photos(
     state: str | None = None,
     character: str | None = None,
     mode: Literal["direct", "generate"] = "direct",
-    layout: Literal["row", "grid", "columns"] | None = None,
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = None,
     include_back: bool = True,
     count: int = 1,
     lock: bool = True,

@@ -702,12 +702,6 @@ class ShotRunner:
             template, "grade_ref_image", exclude_param=exclude_param, used_targets=used_targets
         ):
             return None
-        for attr in ("grade_ref_image", "grade_reference"):
-            raw = getattr(self._manifest.visual_bible, attr, None)
-            if isinstance(raw, str) and raw.strip():
-                path = self._project.path(raw.strip())
-                if path.is_file():
-                    return path
         for rel in (
             "inputs/grade_ref.png",
             "inputs/grade_ref.jpg",
@@ -1140,11 +1134,12 @@ class ShotRunner:
                         repair_instruction=repair_instruction,
                         client=active_client,
                     )
-                finally:
+                except ConfigError:
                     if plan.strategy is RetryStrategy.REPAIR_STILL:
                         with self._manifest_lock:
                             state.param_overrides.pop("repair_mask", None)
                             state.param_overrides.pop("repair_markup", None)
+                    raise
                 # Anti-regression guard for targeted in-place still repair
                 # (inspired by afj176/open-cinema-studio studio.py:_repair_frame).
                 if (
@@ -1745,11 +1740,14 @@ class ShotRunner:
                     )
                     if is_rear_view:
                         primary_panel = (
-                            _first_existing_panel(reference, ("back", "profile", "front")) or front
+                            _first_existing_panel(reference, ("back", "profile", "side", "front"))
+                            or front
                         )
                     elif is_profile_view:
                         primary_panel = (
-                            _first_existing_panel(reference, ("profile", "three_quarter", "front"))
+                            _first_existing_panel(
+                                reference, ("profile", "side", "three_quarter", "front")
+                            )
                             or front
                         )
                     elif use_face and face_rel is not None:
@@ -1814,10 +1812,12 @@ class ShotRunner:
                         used_targets=used_targets,
                     ):
                         if is_rear_view:
-                            sec_panel = _first_existing_panel(sec_ref, ("back", "profile", "front"))
+                            sec_panel = _first_existing_panel(
+                                sec_ref, ("back", "profile", "side", "front")
+                            )
                         elif is_profile_view:
                             sec_panel = _first_existing_panel(
-                                sec_ref, ("profile", "three_quarter", "front")
+                                sec_ref, ("profile", "side", "three_quarter", "front")
                             )
                         else:
                             sec_panel = sec_ref.panel("front") if sec_ref else None
@@ -2128,17 +2128,19 @@ class ShotRunner:
             if not is_lipsync or self._template_supports_lipsync_audio(draft_tpl):
                 return draft_tpl
             return self._templates["lipsync"]
-        is_hero = shot.workflow_class == "hero" or shot.is_opening_at(
-            self._project.config.planning.opening_seconds
+        is_hero = shot.workflow_class == "hero" or (
+            not shot.workflow_class
+            and shot.is_opening_at(self._project.config.planning.opening_seconds)
         )
         if is_hero and "hero_video" in self._templates:
             hero_tpl = self._templates["hero_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(hero_tpl):
                 return hero_tpl
             return self._templates["lipsync"]
-        if (shot.type is ShotType.BROLL or shot.workflow_class == "broll") and (
-            "broll_video" in self._templates
-        ):
+        is_broll = shot.workflow_class == "broll" or (
+            not shot.workflow_class and shot.type is ShotType.BROLL
+        )
+        if is_broll and "broll_video" in self._templates:
             broll_tpl = self._templates["broll_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(broll_tpl):
                 return broll_tpl

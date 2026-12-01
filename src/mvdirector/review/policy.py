@@ -28,6 +28,7 @@ from mvdirector.models import (
     ReviewReason,
     Shot,
     ShotType,
+    sanitize_prompt_text,
     utc_now,
 )
 
@@ -39,14 +40,8 @@ MAX_LEARNED_RULES = 20
 
 
 def sanitize_learned_rule(text: str) -> str | None:
-    """Strip control chars/newlines, collapse whitespace, and cap at 200 chars (None if empty)."""
-    no_ctrl = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in text)
-    cleaned = " ".join(no_ctrl.split())
-    if not cleaned:
-        return None
-    if len(cleaned) > MAX_LEARNED_RULE_CHARS:
-        cleaned = cleaned[:MAX_LEARNED_RULE_CHARS].rstrip()
-    return cleaned or None
+    """Strip control/format chars, collapse whitespace, and cap at 200 chars (None if empty)."""
+    return sanitize_prompt_text(text, max_chars=MAX_LEARNED_RULE_CHARS) or None
 
 
 def _checked_note(note: str) -> str:

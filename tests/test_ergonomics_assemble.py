@@ -752,3 +752,40 @@ def test_mcp_bootstrap_resource_listed_and_readable(tmp_path: Path) -> None:
     parsed_bindings = WorkflowBindings.model_validate_json(json_blocks[0])
     assert parsed_bindings.slot_priority == "lead_first"
     assert parsed_bindings.job_timeout == 900.0
+
+
+def test_evaluate_turnaround_candidate_bounds_fps_on_long_videos(
+    project, analysis, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    manifest.character = Character(name="Nova", appearance="Silver jacket")
+    vid = tmp_path / "long_turnaround.mp4"
+    vid.write_bytes(b"fake")
+
+    seen_fps: list[float | None] = []
+    frames = [np.full((32, 32, 3), 120, dtype=np.uint8) for _ in range(8)]
+
+    def _fake_extract(_p: Path, width: int = 512, fps: float | None = None):
+        del width
+        seen_fps.append(fps)
+        return frames
+
+    monkeypatch.setattr(media, "extract_frames", _fake_extract)
+
+    # Long video (> 5s) passes a bounded fps (~10 / duration).
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(duration=60.0, width=512, height=512, fps=24.0, has_audio=False),
+    )
+    reference.evaluate_turnaround_candidate(vid, manifest.character, manifest, vision_judge=None)
+    assert seen_fps[-1] is not None and 0.05 <= seen_fps[-1] <= 0.25
+
+    # Short video (<= 5s) leaves fps=None.
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(duration=4.0, width=512, height=512, fps=24.0, has_audio=False),
+    )
+    reference.evaluate_turnaround_candidate(vid, manifest.character, manifest, vision_judge=None)
+    assert seen_fps[-1] is None

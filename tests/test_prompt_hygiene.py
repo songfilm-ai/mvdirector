@@ -639,3 +639,126 @@ def test_planning_config_learned_rules_merge_into_prompts_and_planner() -> None:
     assert "- Avoid red lens flares" in captured_prompts[0]
     assert captured_prompts[0].lower().count("keep hands steady") == 1
     assert manifest.visual_bible.learned_rules == original_bible_rules
+
+
+def test_sanitize_plastic_skin_strips_negated_clauses_without_inverting() -> None:
+    text = (
+        "Dry matte skin with visible pores: no airbrushing, no dewy or glass-skin sheen, "
+        "no highlighter. Warm amber lamp glow on cheek."
+    )
+    out = prompts.sanitize_plastic_skin_words(text, style="35mm live-action film")
+    assert "no matte" not in out.lower()
+    assert "highlighter" not in out.lower()
+    assert "glass-skin" not in out.lower()
+    assert "lamp glow" in out.lower()
+    assert ".." not in out
+
+
+def test_unicode_bidi_cf_and_cc_sanitization_and_palette_hex_none() -> None:
+    from mvdirector.models import sanitize_prompt_text
+    from mvdirector.review.policy import sanitize_learned_rule
+
+    dirty = "Keep\u200b \u202ehands\u202c steady\ufeff\x07\n\x85now\u2066!"
+    assert sanitize_prompt_text(dirty) == "Keep hands steady now!"
+    assert sanitize_learned_rule(dirty) == "Keep hands steady now!"
+    assert sanitize_learned_rule("\u200b\u202e\u200f \n\t") is None
+
+    bible = VisualBible.model_validate(
+        {
+            "palette_hex": None,
+            "learned_rules": None,
+            "camera_bans": None,
+            "lighting_bans": None,
+        }
+    )
+    assert bible.palette_hex == []
+    assert bible.learned_rules == []
+
+
+def test_inject_multicut_timestamps_strictly_monotonic_on_short_durations() -> None:
+    import re
+
+    subs = ["Wide establishing shot.", "Close on hands.", "Insert on eyes.", "Cut back wide."]
+    for beats in (None, [0.05, 0.14, 0.19]):
+        out = prompts.inject_multicut_timestamps(subs, shot_duration=0.2, beat_offsets=beats)
+        stamps = [float(s) for s in re.findall(r"At 00:(\d+\.\d+)", out)]
+        assert len(stamps) == 4
+        assert stamps[0] == 0.0
+        assert all(a < b for a, b in zip(stamps, stamps[1:])), f"Non-monotonic: {stamps}"
+
+
+def test_headless_3panel_direct_seed_and_profile_side_panel_resolution(
+    project, analysis, tmp_path: Path, sample_png: bytes
+) -> None:
+    from mvdirector import api
+    from mvdirector.comfy.client import ComfyClient
+    from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
+    from mvdirector.planning.planner import build_manifest
+    from tests.conftest import FakeComfy, offline_gates
+
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    manifest.characters = {
+        "lead": Character(name="Lead", appearance="Dark coat."),
+        "co": Character(name="Co", appearance="Red scarf."),
+    }
+    manifest.character = manifest.characters["lead"]
+    project.save_manifest(manifest)
+
+    photos: list[Path] = []
+    for idx in range(3):
+        p = tmp_path / f"p_{idx}.png"
+        Image.new("RGB", (120, 240), (40 + idx * 60, 100, 160)).save(p)
+        photos.append(p)
+
+    # Default angles for headless_3panel -> ("front", "side", "back"), (3, 1) sheet at (1536, 1024).
+    res_lead = api.seed_reference_from_photos(
+        project.root, photos, character="lead", mode="direct", layout="headless_3panel"
+    )
+    assert res_lead.layout == "headless_3panel"
+    assert set(res_lead.panels) == {"front", "side", "back"}
+    assert res_lead.sheet is not None and res_lead.sheet.is_file()
+    with Image.open(res_lead.sheet) as sheet_img:
+        assert sheet_img.size == ReferenceConfig(layout="headless_3panel").size()
+
+    # Explicit "side" angle is accepted by normalize_seed_angles.
+    res_co = api.seed_reference_from_photos(
+        project.root,
+        photos,
+        angles=["front", "side", "back"],
+        character="co",
+        mode="direct",
+        layout="headless_3panel",
+    )
+    assert set(res_co.panels) == {"front", "side", "back"}
+
+    # Profile shot resolves base_side.png for BOTH primary and secondary cast.
+    reloaded = project.load_manifest()
+    shot = reloaded.shots[0]
+    shot.type = ShotType.PERFORMANCE
+    shot.characters = ["lead", "co"]
+    shot.camera_angle = "side profile"
+    shot.still_prompt = "Side profile two-shot walking down the hall."
+
+    from mvdirector.comfy.workflow import Binding
+
+    templates = load_templates(project, ["still", "t2i", "lipsync", "i2v"])
+    still_tpl = templates["still"]
+    # Give reference_image_2 a distinct target node so _has_distinct_ref_target accepts it.
+    still_tpl.bindings.inputs["reference_image_2"] = [Binding(node="99", field="image")]
+
+    fake = FakeComfy(png=sample_png)
+    runner = ShotRunner(
+        project,
+        reloaded,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        offline_gates(project.config),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(5),
+    )
+    refs = runner._collect_reference_paths(
+        shot, still_tpl, plate=None, require_primary_reference=True
+    )
+    by_param = {param: path for param, _role, path in refs}
+    assert by_param["reference_image"] == res_lead.panels["side"]
+    assert by_param["reference_image_2"] == res_co.panels["side"]

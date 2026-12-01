@@ -43,9 +43,17 @@ _MAX_RULE_ITEMS = 64
 
 
 def sanitize_prompt_text(value: str, *, max_chars: int = _MAX_RULE_CHARS) -> str:
-    """Strip ASCII control characters, normalize whitespace, and bound length."""
-    no_ctrl = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in value)
-    cleaned = " ".join(no_ctrl.split())
+    """Strip control/format characters, normalize whitespace, and bound length."""
+    chars: list[str] = []
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if cat == "Cc":
+            chars.append(" ")
+        elif cat == "Cf":
+            continue
+        else:
+            chars.append(ch)
+    cleaned = " ".join("".join(chars).split())
     if max_chars > 0 and len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars].rstrip()
     return cleaned
@@ -946,6 +954,8 @@ class AssetState(StrictModel):
         self.pending_strategy = None
         self.repair_instruction = None
         self.repair_source_attempt = None
+        self.param_overrides.pop("repair_mask", None)
+        self.param_overrides.pop("repair_markup", None)
 
     def pass_attempts(self, *, after_fallback: bool = False) -> list[Attempt]:
         """Attempts belonging to the active pass (after a fallback conversion, if any)."""
@@ -1655,12 +1665,20 @@ class VisualBible(StrictModel):
     def _sanitize_rule_lists(cls, value: Any, info: ValidationInfo) -> list[str]:
         return sanitize_rule_list(value, field_name=info.field_name or "rules")
 
-    @field_validator("palette_hex")
+    @field_validator("palette_hex", mode="before")
     @classmethod
-    def _validate_palette_hex(cls, value: list[str]) -> list[str]:
+    def _validate_palette_hex(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("palette_hex must be a list of '#RRGGBB' color strings.")
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in value:
+            if not isinstance(raw, str):
+                raise ValueError(
+                    f"Invalid palette_hex color {raw!r}: expected '#RRGGBB' (6 hex digits)."
+                )
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
                 raise ValueError(
                     f"Invalid palette_hex color {raw!r}: must not contain control characters."

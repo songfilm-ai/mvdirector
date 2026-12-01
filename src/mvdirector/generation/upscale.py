@@ -364,9 +364,13 @@ def upscale_videos(
         video_source: Path,
         *,
         audio_override: Path | None = None,
+        use_default_audio: bool = True,
+        audio_cache_dir: Path | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
-            "video": client.upload(ensure_upload_audio_track(project, video_source)),
+            "video": client.upload(
+                ensure_upload_audio_track(project, video_source, cache_dir=audio_cache_dir)
+            ),
             "width": target_w,
             "height": target_h,
             "fps": video.fps,
@@ -375,11 +379,13 @@ def upscale_videos(
             "negative_prompt": manifest.visual_bible.negative_prompt,
         }
         if template.accepts("audio"):
-            audio_path = (
-                audio_override
-                if audio_override is not None
-                else (project.path(shot.audio_slice.path) if shot.audio_slice.path else None)
-            )
+            audio_path: Path | None
+            if audio_override is not None:
+                audio_path = audio_override
+            elif use_default_audio and shot.audio_slice.path:
+                audio_path = project.path(shot.audio_slice.path)
+            else:
+                audio_path = None
             if audio_path is not None and audio_path.is_file():
                 params["audio"] = client.upload(audio_path)
         if template.accepts("image") and shot.still.selected and shot.still.selected.path:
@@ -459,6 +465,8 @@ def upscale_videos(
                             selected,
                             chunk_in,
                             audio_override=chunk_audio,
+                            use_default_audio=False,
+                            audio_cache_dir=tmp / "audio_cache",
                         )
                         _run_client(
                             client,

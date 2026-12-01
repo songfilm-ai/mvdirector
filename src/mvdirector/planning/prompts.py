@@ -207,8 +207,9 @@ def sanitize_plastic_skin_words(text: str, *, style: str) -> str:
         cleaned = pattern.sub(replacement, cleaned)
     cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
     cleaned = re.sub(r":\s*[,;.]+", ".", cleaned)
-    cleaned = re.sub(r"\.{2,}", ".", cleaned)
     cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"[,;:]+\.", ".", cleaned)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
     cleaned = re.sub(r"(^|[.!?]\s+)[,;:]+\s*", r"\1", cleaned)
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
@@ -406,17 +407,21 @@ def inject_multicut_timestamps(
         return ""
     n = len(cleaned)
     dur = max(0.2, shot_duration)
+    min_gap = min(0.1, (dur - 0.05) / max(1, n - 1)) if n > 1 else 0.1
     raw_times = [dur * k / n for k in range(n)]
     times = [0.0]
-    for target in raw_times[1:]:
+    for idx, target in enumerate(raw_times[1:], start=1):
+        max_time = (dur - 0.05) - (n - 1 - idx) * min_gap
         if beat_offsets:
             nearest = min(beat_offsets, key=lambda b: abs(b - target))
             chosen = (
-                nearest if abs(nearest - target) <= 0.35 and nearest > times[-1] + 0.1 else target
+                nearest
+                if abs(nearest - target) <= 0.35 and times[-1] + min_gap < nearest <= max_time
+                else target
             )
         else:
             chosen = target
-        times.append(min(dur - 0.05, max(times[-1] + 0.1, chosen)))
+        times.append(min(max_time, max(times[-1] + min_gap, chosen)))
 
     lines: list[str] = []
     for idx, (t, desc) in enumerate(zip(times, cleaned), start=1):
