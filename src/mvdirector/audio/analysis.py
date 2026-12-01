@@ -658,6 +658,34 @@ def _interp_matrix(target_freqs: np.ndarray, bin_freqs: np.ndarray) -> np.ndarra
     return mat
 
 
+def _mask_to_windows(
+    samples: np.ndarray, sr: int, active_windows: Sequence[TimeSpan] | None
+) -> np.ndarray:
+    """Zero out ``samples`` outside ``active_windows`` (returns ``samples`` unchanged if None)."""
+    if (
+        active_windows is None
+        or samples.size == 0
+        or samples.ndim != 1
+        or isinstance(sr, bool)
+        or sr <= 0
+    ):
+        return samples
+    n = samples.shape[0]
+    dur = n / float(sr)
+    mask = np.zeros(n, dtype=bool)
+    for win in active_windows:
+        start_s, end_s = float(win.start), float(win.end)
+        if not (math.isfinite(start_s) and math.isfinite(end_s)) or end_s <= start_s:
+            continue
+        if end_s <= 0.0 or start_s >= dur:
+            continue
+        lo = max(0, min(n, int(math.floor(max(0.0, start_s) * sr))))
+        hi = max(0, min(n, int(math.ceil(min(dur, end_s) * sr))))
+        if hi > lo:
+            mask[lo:hi] = True
+    return np.where(mask, samples, samples.dtype.type(0))
+
+
 def _comb_pitch_and_polyphony(
     stft_mag: np.ndarray, freqs: np.ndarray, voiced: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -674,8 +702,28 @@ def _comb_pitch_and_polyphony(
 
     sal = np.sqrt(np.maximum(m_f0 @ mag32, 0.0) * np.maximum(m_harm @ mag32, 0.0))
     best_idx = np.argmax(sal, axis=0)
-    f0 = cand_f[best_idx]
+    f0 = cand_f[best_idx].copy()
     m1 = sal[best_idx, np.arange(n_frames)].astype(np.float64)
+
+    # Guard against octave-doubling: when a voice's 2nd harmonic sits inside vocal formant F1,
+    # sal(2*f0) can beat sal(f0), producing both a fake +12 st jump and spurious odd-harmonic
+    # residual energy in `r2`. Demote to f/2 whenever the sub-harmonic carries strong salience.
+    oct_bins = int(round(1.0 / math.log2(float(cand_f[1] / cand_f[0]))))
+    check_frames = np.flatnonzero(voiced & (m1 > 1e-6) & (best_idx >= oct_bins))
+    if check_frames.size:
+        sub_center = best_idx[check_frames] - oct_bins
+        offsets = np.array([-1, 0, 1], dtype=np.intp)[:, None]
+        sub_rows = np.clip(sub_center[None, :] + offsets, 0, len(cand_f) - 1)
+        sub_vals = sal[sub_rows, check_frames[None, :]]
+        best_off = np.argmax(sub_vals, axis=0)
+        sub_sal = sub_vals[best_off, np.arange(check_frames.size)]
+        demote = sub_sal >= 0.55 * m1[check_frames]
+        if np.any(demote):
+            demoted_frames = check_frames[demote]
+            new_idx = sub_rows[best_off[demote], np.flatnonzero(demote)]
+            best_idx[demoted_frames] = new_idx
+            f0[demoted_frames] = cand_f[new_idx]
+            m1[demoted_frames] = sub_sal[demote].astype(np.float64)
 
     r2 = np.zeros(n_frames, dtype=np.float64)
     v_idx = np.flatnonzero(voiced & (m1 > 1e-6))
@@ -766,9 +814,17 @@ def _cluster_two_solo_voices(
     durs: np.ndarray,
     *,
     force_two_voices: bool,
+    formant_mfcc: np.ndarray | None = None,
+    rms_vals: np.ndarray | None = None,
 ) -> dict[int, str] | None:
     """Cluster solo phrases into ``voice_1`` (low) and ``voice_2`` (high), or None if 1 singer."""
-    if len(oct_vals) < 2:
+    if (
+        len(oct_vals) < 2
+        or not (
+            np.isfinite(oct_vals).all() and np.isfinite(mfcc_mat).all() and np.isfinite(durs).all()
+        )
+        or bool((durs < 0).any())
+    ):
         return None
     feat_pitch = ((oct_vals - oct_vals.mean()) * 2.0)[:, None]
     mfcc_scale = np.maximum(mfcc_mat.std(axis=0), 6.0)
@@ -799,8 +855,10 @@ def _cluster_two_solo_voices(
         c1 = features[labels == 1].mean(axis=0)
 
     total_dur = float(durs.sum())
+    if total_dur <= 0.0:
+        return None
     min_cluster_dur = min(float(durs[labels == 0].sum()), float(durs[labels == 1].sum()))
-    if min_cluster_dur < min(0.8, 0.12 * total_dur):
+    if min_cluster_dur <= 0.0 or min_cluster_dur < min(0.8, 0.12 * total_dur):
         return None
 
     oct_0 = float(np.median(oct_vals[labels == 0]))
@@ -812,20 +870,70 @@ def _cluster_two_solo_voices(
     intra_1 = float(np.mean(np.linalg.norm(features[labels == 1] - c1, axis=1)))
     fisher = inter_dist / max(0.5 * (intra_0 + intra_1), 0.25)
 
-    # A single singer shifting from chest voice to chorus belt stays within one vocal register
-    # (both >=250 Hz or both <=210 Hz) with nearly identical vocal-tract MFCCs. Require stronger
-    # pitch or timbral separation before splitting same-register vocals into two singers.
     m0 = mfcc_mat[labels == 0].mean(axis=0)
     m1 = mfcc_mat[labels == 1].mean(axis=0)
-    mfcc_cos = float(np.dot(m0, m1) / max(float(np.linalg.norm(m0) * np.linalg.norm(m1)), 1e-12))
+    m_denom = float(np.linalg.norm(m0) * np.linalg.norm(m1))
+    mfcc_cos = float(np.dot(m0, m1) / m_denom) if m_denom > 1e-12 else 1.0
     same_register = (hz_0 >= 250.0 and hz_1 >= 250.0) or (hz_0 <= 210.0 and hz_1 <= 210.0)
+
+    # Bimodality check: a true two-singer duet leaves a sparse pitch valley between cluster
+    # medians, whereas a solo singer sweeping into falsetto or belting fills the middle band.
+    oct_lo, oct_hi = (oct_0, oct_1) if oct_0 <= oct_1 else (oct_1, oct_0)
+    if oct_hi > oct_lo:
+        mid_lo = oct_lo + 0.30 * (oct_hi - oct_lo)
+        mid_hi = oct_lo + 0.70 * (oct_hi - oct_lo)
+        valley_share = float(durs[(oct_vals >= mid_lo) & (oct_vals <= mid_hi)].sum()) / max(
+            total_dur, 1e-9
+        )
+    else:
+        valley_share = 0.0
 
     if force_two_voices:
         distinct = delta_semitones >= 2.0 or inter_dist >= 0.75
+    elif formant_mfcc is not None:
+        if (
+            formant_mfcc.ndim != 2
+            or formant_mfcc.shape[0] != len(oct_vals)
+            or formant_mfcc.shape[1] == 0
+            or not np.isfinite(formant_mfcc).all()
+        ):
+            return None
+        # Higher MFCCs (c3..c12) isolate vocal-tract formant differences without being fooled by
+        # c1/c2 spectral tilt (whispered verse vs belted/bright chorus of the same singer).
+        fm0 = formant_mfcc[labels == 0].mean(axis=0)
+        fm1 = formant_mfcc[labels == 1].mean(axis=0)
+        fm_denom = float(np.linalg.norm(fm0) * np.linalg.norm(fm1))
+        formant_cos = float(np.dot(fm0, fm1) / fm_denom) if fm_denom > 1e-12 else 1.0
+        loudness_ok = True
+        if rms_vals is not None and len(rms_vals) == len(oct_vals):
+            r0 = float(np.median(rms_vals[labels == 0]))
+            r1 = float(np.median(rms_vals[labels == 1]))
+            if math.isfinite(r0) and math.isfinite(r1):
+                delta_db = abs(20.0 * math.log10(max(r1, 1e-9) / max(r0, 1e-9)))
+                # Co-lead duet vocalists are mixed at comparable volume; large level jumps
+                # between pitch clusters indicate belting unless vocal tracts clearly differ.
+                loudness_ok = delta_db <= 2.2 or formant_cos < 0.50
+            else:
+                loudness_ok = False
+        if (
+            not math.isfinite(formant_cos)
+            or valley_share > 0.22
+            or not loudness_ok
+            or formant_cos >= 0.78
+        ):
+            distinct = False
+        elif same_register:
+            distinct = delta_semitones >= 4.5 and mfcc_cos < 0.88 and fisher >= 1.6
+        else:
+            distinct = (delta_semitones >= 9.0 and fisher >= 1.65) or (
+                delta_semitones >= 4.5 and mfcc_cos < 0.88 and fisher >= 1.5
+            )
+    elif valley_share > 0.22:
+        distinct = False
+    elif mfcc_cos >= 0.88:
+        distinct = delta_semitones >= 10.5 and fisher >= 1.75
     elif same_register:
-        distinct = (delta_semitones >= 10.5 and fisher >= 1.8) or (
-            delta_semitones >= 4.5 and mfcc_cos < 0.88 and fisher >= 1.6
-        )
+        distinct = delta_semitones >= 4.5 and fisher >= 1.6
     else:
         distinct = (delta_semitones >= 4.5 and fisher >= 1.5) or (
             inter_dist >= 1.6 and fisher >= 2.4
@@ -894,18 +1002,22 @@ def detect_vocal_turns(
     sr: int = ANALYSIS_SR,
     *,
     force_two_voices: bool = False,
+    active_windows: Sequence[TimeSpan] | None = None,
 ) -> list[VocalTurn]:
     """Diarize singing into ``voice_1`` (solo low), ``voice_2`` (solo high), and ``both``.
 
     Combines a gated harmonic-comb pitch & polyphony detector (catching simultaneous harmony and
     counter-melody) with vocal-tract MFCC clustering and non-negative spectral mixture fitting
-    (catching octave unison). Returns ``[]`` on single-singer or silent tracks.
+    (catching octave unison). When ``active_windows`` is given (e.g. word-filtered vocal windows),
+    audio outside those spans is masked out so instrumental stem bleed (strings, erhu, synth leads)
+    cannot be clustered as a second vocalist. Returns ``[]`` on single-singer or silent tracks.
     """
-    if samples.size < 2048 or sr < 4000:
+    if samples.ndim != 1 or samples.size < 2048 or isinstance(sr, bool) or sr < 4000:
         return []
     clean_samples = np.nan_to_num(
         np.asarray(samples, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
     )
+    clean_samples = _mask_to_windows(clean_samples, sr, active_windows)
     rms, times = rms_envelope(clean_samples, sr)
     peak = float(rms.max()) if rms.size else 0.0
     if not math.isfinite(peak) or peak <= 0.0:
@@ -928,13 +1040,15 @@ def detect_vocal_turns(
     mel = np.sqrt(
         librosa.feature.melspectrogram(S=stft_mag**2, sr=sr, n_mels=40, fmin=70.0, fmax=mel_fmax)
     )
-    mfcc = librosa.feature.mfcc(S=librosa.power_to_db(stft_mag**2 + 1e-12), n_mfcc=13)[1:9]
+    mfcc_all = librosa.feature.mfcc(S=librosa.power_to_db(stft_mag**2 + 1e-12), n_mfcc=13)
+    mfcc = mfcc_all[1:9]
+    formant_mfcc = mfcc_all[3:13]
 
     n = min(len(rms), len(times), stft_mag.shape[1], len(flatness), mel.shape[1], mfcc.shape[1])
     if n < 8:
         return []
     rms_n, times_n = rms[:n], times[:n]
-    stft_n, mfcc_n, mel_n = stft_mag[:, :n], mfcc[:, :n], mel[:, :n]
+    stft_n, mfcc_n, formant_n, mel_n = stft_mag[:, :n], mfcc[:, :n], formant_mfcc[:, :n], mel[:, :n]
     mel_norms = np.maximum(np.linalg.norm(mel_n, axis=0, keepdims=True), 1e-12)
     mel_unit = mel_n / mel_norms
 
@@ -944,7 +1058,9 @@ def detect_vocal_turns(
     log_f0 = np.log2(np.clip(f0_n, 75.0, 550.0))
     hop = float(times_n[1] - times_n[0]) if n > 1 else HOP_LENGTH / sr
 
-    phrases: list[tuple[float, float, float, np.ndarray, np.ndarray, float, float]] = []
+    phrases: list[
+        tuple[float, float, float, np.ndarray, np.ndarray, float, float, np.ndarray, float]
+    ] = []
     for span in raw_phrases:
         s_idx = max(0, int(np.searchsorted(times_n, span.start, side="left")))
         e_idx = min(n, int(np.searchsorted(times_n, span.end, side="right")))
@@ -961,10 +1077,24 @@ def detect_vocal_turns(
             oct_med = float(np.median(log_f0[sub_s:sub_e][v_mask]))
             hz_med = float(np.median(f0_n[sub_s:sub_e][v_mask]))
             r2_med = float(np.median(r2_n[sub_s:sub_e][v_mask]))
+            rms_med = float(np.median(rms_n[sub_s:sub_e][v_mask]))
             mfcc_med = np.median(mfcc_n[:, sub_s:sub_e][:, v_mask], axis=1)
+            formant_med = np.median(formant_n[:, sub_s:sub_e][:, v_mask], axis=1)
             prof_med = np.median(mel_unit[:, sub_s:sub_e][:, v_mask], axis=1)
             prof_med = prof_med / max(float(np.linalg.norm(prof_med)), 1e-12)
-            phrases.append((sub_start, sub_end, oct_med, mfcc_med, prof_med, r2_med, hz_med))
+            phrases.append(
+                (
+                    sub_start,
+                    sub_end,
+                    oct_med,
+                    mfcc_med,
+                    prof_med,
+                    r2_med,
+                    hz_med,
+                    formant_med,
+                    rms_med,
+                )
+            )
 
     if not phrases:
         return []
@@ -978,14 +1108,20 @@ def detect_vocal_turns(
     for idx in np.flatnonzero(poly_mask).tolist():
         voice_labels[idx] = BOTH_VOICES
 
+    solo_dur_total = float(durs[solo_indices].sum()) if len(solo_indices) else 0.0
+    can_split_solo = len(solo_indices) >= 2 and (
+        force_two_voices or solo_dur_total >= 0.25 * total_dur
+    )
     solo_clusters = (
         _cluster_two_solo_voices(
             np.array([phrases[i][2] for i in solo_indices], dtype=np.float64),
             np.array([phrases[i][3] for i in solo_indices], dtype=np.float64),
             durs[solo_indices],
             force_two_voices=force_two_voices,
+            formant_mfcc=np.array([phrases[i][7] for i in solo_indices], dtype=np.float64),
+            rms_vals=np.array([phrases[i][8] for i in solo_indices], dtype=np.float64),
         )
-        if len(solo_indices) >= 2
+        if can_split_solo
         else None
     )
 
@@ -1008,7 +1144,9 @@ def detect_vocal_turns(
         return []
 
     merged: list[tuple[float, float, str, list[tuple[float, float]]]] = []
-    for (p_start, p_end, _oct, _mfcc, _prof, _r2, hz_med), voice in zip(phrases, voice_labels):
+    for (p_start, p_end, _oct, _mfcc, _prof, _r2, hz_med, _fm, _rms), voice in zip(
+        phrases, voice_labels
+    ):
         dur = p_end - p_start
         if merged and merged[-1][2] == voice and p_start - merged[-1][1] <= 0.6:
             prev_s, _prev_e, prev_v, hz_weights = merged[-1]
@@ -1032,17 +1170,29 @@ def detect_vocal_turns(
     ]
 
 
-def estimate_vocal_pitch_hz(vocals: np.ndarray, sr: int = ANALYSIS_SR) -> float | None:
+def estimate_vocal_pitch_hz(
+    vocals: np.ndarray,
+    sr: int = ANALYSIS_SR,
+    *,
+    active_windows: Sequence[TimeSpan] | None = None,
+) -> float | None:
     """Return the median voiced fundamental frequency (Hz) of a vocal track, or None if silent."""
-    if vocals.size == 0 or sr < 12000 or not np.isfinite(vocals).all():
+    if (
+        vocals.ndim != 1
+        or vocals.size == 0
+        or isinstance(sr, bool)
+        or sr < 12000
+        or not np.isfinite(vocals).all()
+    ):
         return None
     import librosa
 
-    rms = librosa.feature.rms(y=vocals, frame_length=2048, hop_length=512)[0]
+    masked = _mask_to_windows(np.asarray(vocals, dtype=np.float32), sr, active_windows)
+    rms = librosa.feature.rms(y=masked, frame_length=2048, hop_length=512)[0]
     peak_rms = float(np.max(rms)) if rms.size else 0.0
     if peak_rms < 1e-4:
         return None
-    f0 = librosa.yin(vocals, fmin=70.0, fmax=700.0, sr=sr, frame_length=2048, hop_length=512)
+    f0 = librosa.yin(masked, fmin=70.0, fmax=700.0, sr=sr, frame_length=2048, hop_length=512)
     n = min(len(rms), len(f0))
     active = (
         (rms[:n] >= peak_rms * 0.08) & np.isfinite(f0[:n]) & (f0[:n] >= 75.0) & (f0[:n] <= 650.0)
@@ -1075,13 +1225,13 @@ def describe_vocal_register(
         return None
     if f0 < 175.0:
         return (
-            f"low male vocal register (baritone/bass, ~{f0:.0f} Hz median pitch — cast a male "
-            "lead vocalist unless the lyrics or style brief explicitly specify otherwise)"
+            f"low male vocal register (baritone/bass, ~{f0:.0f} Hz median pitch — male vocalist(s) "
+            "unless the lyrics, style brief, or audio clearly indicate otherwise)"
         )
     if f0 >= 235.0:
         return (
-            f"high female vocal register (soprano/mezzo/alto, ~{f0:.0f} Hz median pitch — cast a "
-            "female lead vocalist unless the lyrics or style brief explicitly specify otherwise)"
+            f"high female vocal register (soprano/mezzo/alto, ~{f0:.0f} Hz median pitch — female "
+            "vocalist(s) unless the lyrics, style brief, or audio clearly indicate otherwise)"
         )
     return f"mid vocal register (~{f0:.0f} Hz median pitch — tenor male or contralto female)"
 
@@ -1554,7 +1704,12 @@ def analyze_project(project: Project) -> Analysis:
         line.section for line in lines
     )
     vocal_turns = (
-        detect_vocal_turns(vocals, ANALYSIS_SR, force_two_voices=multi_singer_hint)
+        detect_vocal_turns(
+            vocals,
+            ANALYSIS_SR,
+            force_two_voices=multi_singer_hint,
+            active_windows=windows if words else None,
+        )
         if vocals is not None
         else []
     )

@@ -722,8 +722,17 @@ brightness, percussiveness, dynamic range, vocal coverage, energy arc), and opti
 track itself, return:
 
 - lyrics: the transcribed words organized under English [Section] headers ([Intro], [Verse 1],
-  [Pre-Chorus], [Chorus], [Verse 2], [Bridge], [Outro]; for duets or alternating vocalists, tag
-  solo sections like [Verse 1: Singer 1] and simultaneous duet sections like [Chorus: Both]).
+  [Pre-Chorus], [Chorus], [Verse 2], [Bridge], [Outro]). Listen carefully to the audio (when
+  provided) to determine the true vocal arrangement:
+  * Solo vocalist: use plain headers like [Verse 1] and [Chorus]—do NOT invent multiple singers or
+    [...: Both] tags just because one singer shifts between whisper, chest voice, belt, falsetto,
+    or layered backing harmonies.
+  * Duet (2 distinct vocalists): tag alternating turns ([Verse 1: Singer 1], [Verse 2: Singer 2])
+    and simultaneous duet sections like [Chorus: Both].
+  * Vocal group (3+ distinct vocalists, e.g. girl group, boy group, K-pop group, ensemble, or
+    choir—including same-register groups whose members share one pitch band): tag distinct members
+    trading lines or call-and-response like [Verse 1: Singer 1], [Verse 1: Singer 2],
+    [Verse 1: Singer 3] and unison/chant hooks like [Chorus: All].
   Strictly preserve the actual sung words, original language(s), and script(s) from the transcript
   (never translate non-English or code-switching lyrics into another language)
   so word-level audio alignment for lip-sync stays accurate—fix only capitalization, punctuation,
@@ -733,12 +742,14 @@ track itself, return:
   parentheses. If the track is instrumental with no transcribed words, return "[Instrumental]".
 - music_style: a concise musical style description in English grounded in the audio/musical
   character (key/mode, timbre, percussiveness, dynamics, instrumentation if heard) and the lyrics'
-  tone, language(s), structure, and energy arc (genre, vocal language and register/delivery,
-  rhythm feel, and production mood).
+  tone, language(s), structure, and energy arc (genre, vocal language, register/delivery, and
+  explicit vocal arrangement: solo male/female vocal, duet, or girl group / boy group / vocal
+  group when 3+ distinct singers or group chants are heard, rhythm feel, and production mood).
 - visual_direction: a concrete creative brief in English for mvdirector's visual bible grounded in
   the song's deeper meaning, emotional subtext, musical feel, and lyrical imagery. State what the
-  song is conveying emotionally, then cover the singer/performer's look and costume arc, 3 to 5
-  concrete locations/sets, recurring visual motifs, lighting, color palette, and story beats.
+  song is conveying emotionally, then cover the performer(s)' look and costume arc (matching solo
+  singer, duet pair, or multi-member group), 3 to 5 concrete locations/sets, recurring visual
+  motifs, lighting, color palette, and story beats.
   Explicitly design for on-camera lip-synced singing performance during vocal hooks and key verses
   (clear, well-lit, unobstructed face and mouth with no masks or foreground obstructions) intercut
   with atmospheric/narrative cutaways inspired by the song's meaning.

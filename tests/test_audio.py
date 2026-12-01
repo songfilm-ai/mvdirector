@@ -251,3 +251,239 @@ def test_detect_vocal_turns_handles_non_finite_and_low_sample_rate_cleanly():
     assert audio.detect_vocal_turns(poisoned_nan, SR) == []
     assert audio.detect_vocal_turns(poisoned_inf, SR) == []
     assert audio.detect_vocal_turns(low_sr, 8000) == []
+
+
+def test_comb_pitch_guard_avoids_octave_doubling_and_false_polyphony():
+    """A solo voice with a formant-boosted 2nd harmonic tracks f0 (not 2*f0) with low r2."""
+    import librosa
+
+    seconds = 3.0
+    t = np.arange(int(seconds * SR), dtype=np.float64) / SR
+    f0_true = 200.0
+    # Boost 2nd harmonic (400 Hz) above fundamental (200 Hz), typical of chest-voice F1 resonance.
+    sig = (
+        0.55 * np.sin(2.0 * np.pi * f0_true * t)
+        + 1.00 * np.sin(2.0 * np.pi * 2 * f0_true * t)
+        + 0.45 * np.sin(2.0 * np.pi * 3 * f0_true * t)
+        + 0.35 * np.sin(2.0 * np.pi * 4 * f0_true * t)
+    ).astype(np.float32)
+    stft_mag = np.abs(librosa.stft(sig, n_fft=2048, hop_length=audio.HOP_LENGTH))
+    freqs = librosa.fft_frequencies(sr=SR, n_fft=2048)
+    voiced = np.ones(stft_mag.shape[1], dtype=bool)
+    f0_est, r2 = audio._comb_pitch_and_polyphony(stft_mag, freqs, voiced)
+    assert float(np.median(f0_est)) == pytest.approx(f0_true, abs=12.0)
+    assert float(np.median(r2)) < 0.25
+
+
+def test_cluster_two_solo_voices_keeps_cross_register_solo_tenor_belt():
+    """A solo tenor/baritone crossing 210-250 Hz with matching MFCCs must not split into a duet."""
+    base_mfcc = np.array([12.0, -4.0, 6.0, -3.0, 2.5, -1.5, 1.0, -0.8])
+    verse = np.log2([198.0, 202.0, 206.0, 208.0, 204.0, 210.0])
+    chorus_belt = np.log2([295.0, 305.0, 310.0, 315.0, 308.0, 318.0])
+    oct_vals = np.concatenate([verse, chorus_belt])
+    mfcc_mat = np.vstack(
+        [
+            np.tile(base_mfcc, (6, 1)) + np.linspace(-0.2, 0.2, 6)[:, None],
+            np.tile(base_mfcc * 1.06 + 0.25, (6, 1)) + np.linspace(-0.2, 0.2, 6)[:, None],
+        ]
+    )
+    durs = np.full(12, 3.0)
+    assert audio._cluster_two_solo_voices(oct_vals, mfcc_mat, durs, force_two_voices=False) is None
+
+
+def test_cluster_two_solo_voices_formant_loudness_and_valley_guards():
+    """Formant MFCCs, loudness balance, and pitch valley reject solo falsetto yet keep duets."""
+    low_oct = np.log2([185.0, 190.0, 194.0, 198.0, 192.0, 196.0])
+    high_oct = np.log2([335.0, 342.0, 348.0, 355.0, 345.0, 352.0])
+    oct_vals = np.concatenate([low_oct, high_oct])
+    durs = np.full(12, 3.0)
+
+    # Low MFCCs (c1..c8) look similar (warm acoustic mix), while formant MFCCs (c3..c12) diverge.
+    base_mfcc = np.array([12.0, -4.0, 6.0, -3.0, 2.5, -1.5, 1.0, -0.8])
+    mfcc_similar_tilt = np.vstack([np.tile(base_mfcc, (6, 1)), np.tile(base_mfcc * 1.02, (6, 1))])
+    fm_a = np.array([5.0, -3.0, 4.0, -2.0, 3.0, -1.5, 2.0, -1.0, 1.5, -0.8])
+    fm_b = np.array([-2.0, 4.0, -1.0, 3.5, 1.0, -2.5, 1.5, 2.0, -1.0, 1.2])
+    formant_distinct = np.vstack([np.tile(fm_a, (6, 1)), np.tile(fm_b, (6, 1))])
+    formant_same_singer = np.vstack([np.tile(fm_a, (6, 1)), np.tile(fm_a * 1.05 + 0.1, (6, 1))])
+    rms_balanced = np.concatenate([np.full(6, 0.10), np.full(6, 0.095)])
+    rms_belt_jump = np.concatenate([np.full(6, 0.06), np.full(6, 0.12)])  # +6 dB jump
+
+    # Balanced co-lead duet with distinct vocal-tract formants splits cleanly (even if c1..8 match).
+    duet = audio._cluster_two_solo_voices(
+        oct_vals,
+        mfcc_similar_tilt,
+        durs,
+        force_two_voices=False,
+        formant_mfcc=formant_distinct,
+        rms_vals=rms_balanced,
+    )
+    assert duet is not None and set(duet.values()) == {"voice_1", "voice_2"}
+
+    # Same vocal-tract formants (e.g. solo whispered verse + falsetto/belt chorus) stays solo.
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals,
+            mfcc_similar_tilt,
+            durs,
+            force_two_voices=False,
+            formant_mfcc=formant_same_singer,
+            rms_vals=rms_balanced,
+        )
+        is None
+    )
+
+    # Large +6 dB chorus loudness jump with moderate formant shift stays solo.
+    fm_moderate = 0.65 * fm_a + 0.35 * fm_b
+    formant_mod = np.vstack([np.tile(fm_a, (6, 1)), np.tile(fm_moderate, (6, 1))])
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals,
+            mfcc_similar_tilt,
+            durs,
+            force_two_voices=False,
+            formant_mfcc=formant_mod,
+            rms_vals=rms_belt_jump,
+        )
+        is None
+    )
+
+    # Dense mid-pitch valley (>22% duration between modes) stays solo.
+    oct_filled = np.concatenate([low_oct[:4], np.log2([250.0, 260.0, 265.0, 270.0]), high_oct[:4]])
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_filled,
+            mfcc_similar_tilt,
+            durs,
+            force_two_voices=False,
+            formant_mfcc=formant_distinct,
+            rms_vals=rms_balanced,
+        )
+        is None
+    )
+
+
+def test_detect_vocal_turns_and_pitch_ignore_instrumental_bleed_outside_active_windows():
+    """Masking to word-filtered active_windows drops intro instrumental bleed from diarization."""
+    from mvdirector.models import TimeSpan
+
+    seconds = 14.0
+    t = np.arange(int(seconds * SR), dtype=np.float64) / SR
+    samples = np.zeros_like(t, dtype=np.float32)
+    # 0.5-4.5s: high pitched bowed-string / erhu bleed at 460 Hz (no sung words).
+    intro = (t >= 0.5) & (t < 4.5)
+    # 6.0-13.0s: solo male vocalist around 195 Hz.
+    verse = (t >= 6.0) & (t < 13.0)
+    samples[intro] = _harmonic_voice(t[intro], 460.0, rolloff=0.8)
+    samples[verse] = _harmonic_voice(t[verse], 195.0, rolloff=1.5)
+
+    # Without active_windows, the 460 Hz instrumental bleed gets clustered as voice_2.
+    unfiltered = audio.detect_vocal_turns(samples, SR)
+    assert {turn.voice for turn in unfiltered} >= {"voice_1", "voice_2"}
+
+    # Restricting to the sung window eliminates the false duet and keeps pitch on the singer.
+    sung_windows = [TimeSpan(start=5.5, end=13.5)]
+    assert audio.detect_vocal_turns(samples, SR, active_windows=sung_windows) == []
+    assert audio.estimate_vocal_pitch_hz(samples, SR, active_windows=sung_windows) == pytest.approx(
+        195.0, abs=10.0
+    )
+    # Empty active_windows cleanly yields no turns and no pitch.
+    assert audio.detect_vocal_turns(samples, SR, active_windows=[]) == []
+    assert audio.estimate_vocal_pitch_hz(samples, SR, active_windows=[]) is None
+
+
+def test_mask_to_windows_and_vocal_detectors_handle_boundary_inputs():
+    """Huge finite windows, bool sr, and 2D stereo inputs fail closed without OverflowError."""
+    from mvdirector.models import TimeSpan
+
+    t = np.arange(int(2.0 * SR), dtype=np.float64) / SR
+    mono = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+    # Huge finite spans must not overflow float * sr before int conversion, and preserve dtype.
+    masked_hi = audio._mask_to_windows(mono, SR, [TimeSpan(start=1e305, end=1e308)])
+    assert masked_hi.dtype == np.float32
+    assert float(np.max(np.abs(masked_hi))) == 0.0
+
+    masked_all = audio._mask_to_windows(mono, SR, [TimeSpan(start=-1e308, end=1e308)])
+    assert masked_all.dtype == np.float32
+    assert np.array_equal(masked_all, mono)
+
+    # Boolean sample rate is rejected instead of coerced to sr=1.
+    assert audio._mask_to_windows(mono, True, [TimeSpan(start=0.0, end=1.0)]) is mono  # type: ignore[arg-type]
+    assert audio.detect_vocal_turns(mono, True) == []  # type: ignore[arg-type]
+    assert audio.estimate_vocal_pitch_hz(mono, True) is None  # type: ignore[arg-type]
+
+    # 2D stereo inputs fail closed rather than bypassing 1D window masking.
+    stereo = np.vstack([mono, mono])
+    assert audio.detect_vocal_turns(stereo, SR, active_windows=[]) == []
+    assert audio.estimate_vocal_pitch_hz(stereo, SR, active_windows=[]) is None
+
+
+def test_cluster_two_solo_voices_fails_closed_on_malformed_or_zero_features():
+    """Malformed formant shapes, NaN/zero features, and non-positive durations stay solo."""
+    low_oct = np.log2([185.0, 190.0, 194.0, 198.0, 192.0, 196.0])
+    high_oct = np.log2([335.0, 342.0, 348.0, 355.0, 345.0, 352.0])
+    oct_vals = np.concatenate([low_oct, high_oct])
+    durs = np.full(12, 3.0)
+    mfcc_a = np.array([12.0, -4.0, 6.0, -3.0, 2.5, -1.5, 1.0, -0.8])
+    mfcc_b = np.array([-3.0, 8.0, -5.0, 4.0, -2.0, 3.0, -1.5, 2.0])
+    mfcc_diff = np.vstack([np.tile(mfcc_a, (6, 1)), np.tile(mfcc_b, (6, 1))])
+    fm_a = np.array([5.0, -3.0, 4.0, -2.0, 3.0, -1.5, 2.0, -1.0, 1.5, -0.8])
+    fm_b = np.array([-2.0, 4.0, -1.0, 3.5, 1.0, -2.5, 1.5, 2.0, -1.0, 1.2])
+    fm_diff = np.vstack([np.tile(fm_a, (6, 1)), np.tile(fm_b, (6, 1))])
+
+    # Mismatched row count, 1D formant array, NaN formant, and all-zero formant all fail closed.
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, durs, force_two_voices=False, formant_mfcc=fm_diff[:5]
+        )
+        is None
+    )
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, durs, force_two_voices=False, formant_mfcc=np.ones(12)
+        )
+        is None
+    )
+    fm_nan = fm_diff.copy()
+    fm_nan[0, 0] = np.nan
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, durs, force_two_voices=False, formant_mfcc=fm_nan
+        )
+        is None
+    )
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, durs, force_two_voices=False, formant_mfcc=np.zeros_like(fm_diff)
+        )
+        is None
+    )
+
+    # Non-finite RMS and zero/negative durations fail closed.
+    rms_nan = np.full(12, 0.1)
+    rms_nan[0] = np.nan
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals,
+            mfcc_diff,
+            durs,
+            force_two_voices=False,
+            formant_mfcc=fm_diff,
+            rms_vals=rms_nan,
+        )
+        is None
+    )
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, np.zeros(12), force_two_voices=False, formant_mfcc=fm_diff
+        )
+        is None
+    )
+    neg_durs = durs.copy()
+    neg_durs[0] = -1.0
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, neg_durs, force_two_voices=False, formant_mfcc=fm_diff
+        )
+        is None
+    )
