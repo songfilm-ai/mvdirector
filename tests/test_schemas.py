@@ -281,12 +281,14 @@ def test_comfy_subfolder_is_portable_across_host_paths(tmp_path: Path) -> None:
     moved = tmp_path / "machine_b" / "song"
     moved.parent.mkdir(parents=True)
     shutil.copytree(proj_1, moved)
-    assert Project.open(moved).comfy_subfolder == sub_1
+    moved_project = Project.open(moved)
+    assert moved_project.comfy_subfolder == sub_1
 
     proj_2 = tmp_path / "machine_c" / "song"
     proj_2.mkdir(parents=True)
     (proj_2 / CONFIG_FILENAME).write_text("title: Song\n", encoding="utf-8")
-    assert Project.open(proj_2).comfy_subfolder != sub_1
+    p2 = Project.open(proj_2)
+    assert p2.comfy_subfolder != sub_1
 
 
 def test_exclusions_and_do_not_show_alias_preserve_strict_forbid(tmp_path: Path) -> None:

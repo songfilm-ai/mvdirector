@@ -586,24 +586,23 @@ class _MCPHTTPServer(ThreadingHTTPServer):
                 + body
             )
             try:
-                # Drain any already-sent request bytes so closing the socket emits a clean TCP
-                # FIN rather than a kernel RST that drops the 503 body in transit.
-                request.settimeout(0.02)
                 with contextlib.suppress(OSError):
-                    request.recv(8192)
-                request.settimeout(0.5)
-                request.sendall(response)
-                with contextlib.suppress(OSError):
-                    request.shutdown(socket.SHUT_WR)
-                request.setblocking(False)
-                for _ in range(8):
-                    try:
-                        if not request.recv(8192):
+                    # Best-effort 503 reply; drain any already-sent request bytes so closing the
+                    # socket emits a clean TCP FIN rather than a kernel RST that drops the body.
+                    request.settimeout(0.02)
+                    with contextlib.suppress(OSError):
+                        request.recv(8192)
+                    request.settimeout(0.5)
+                    request.sendall(response)
+                    with contextlib.suppress(OSError):
+                        request.shutdown(socket.SHUT_WR)
+                    request.setblocking(False)
+                    for _ in range(8):
+                        try:
+                            if not request.recv(8192):
+                                break
+                        except OSError:
                             break
-                    except OSError:
-                        break
-            except OSError:
-                pass
             finally:
                 self.close_request(request)
             return
@@ -813,8 +812,7 @@ def serve_http(
     bound_host, bound_port = httpd.server_address[:2]
     log.info("mvdirector MCP Streamable HTTP listening on http://%s:%s/mcp", bound_host, bound_port)
     try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        with contextlib.suppress(KeyboardInterrupt):
+            httpd.serve_forever()
     finally:
         httpd.server_close()

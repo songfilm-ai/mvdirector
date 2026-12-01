@@ -1056,7 +1056,7 @@ def detect_vocal_turns(
     f0_n, r2_n = _comb_pitch_and_polyphony(stft_n, freqs, voiced)
     voiced &= (f0_n >= 75.0) & (f0_n <= 550.0)
     log_f0 = np.log2(np.clip(f0_n, 75.0, 550.0))
-    hop = float(times_n[1] - times_n[0]) if n > 1 else HOP_LENGTH / sr
+    hop = float(times_n[1] - times_n[0])
 
     phrases: list[
         tuple[float, float, float, np.ndarray, np.ndarray, float, float, np.ndarray, float]

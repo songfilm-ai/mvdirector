@@ -19,7 +19,7 @@ import sys
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from importlib import resources
@@ -2006,13 +2006,12 @@ def audio_qc(project_dir: ProjectRef, audio_path: Path | None = None) -> Broadca
     )
     boundary_times: list[float] | None = None
     drum_onsets: list[float] = []
-    try:
+    with suppress(MVDError):
+        # Analysis is optional; fall back to unguided click scanning when absent.
         analysis = project.load_analysis()
         drum_onsets = list(analysis.beats)
         if analysis.chapters:
             boundary_times = [ch.start for ch in analysis.chapters if ch.start > 0.0]
-    except MVDError:
-        pass
     return analyze_broadcast_audio(
         target,
         boundary_times=boundary_times,
