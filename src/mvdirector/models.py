@@ -37,6 +37,77 @@ ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
 DEFAULT_OPENING_SECONDS = 8.0
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
+_MAX_RULE_CHARS = 240
+_MAX_RULE_ITEMS = 64
+
+
+def sanitize_prompt_text(value: str, *, max_chars: int = _MAX_RULE_CHARS) -> str:
+    """Strip control/format characters, normalize whitespace, and bound length."""
+    chars: list[str] = []
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if cat == "Cc":
+            chars.append(" ")
+        elif cat == "Cf":
+            continue
+        else:
+            chars.append(ch)
+    cleaned = " ".join("".join(chars).split())
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip()
+    return cleaned
+
+
+def sanitize_rule_list(
+    raw: Any,
+    *,
+    field_name: str = "rules",
+    max_items: int = _MAX_RULE_ITEMS,
+    max_chars: int = _MAX_RULE_CHARS,
+) -> list[str]:
+    """Validate and sanitize a list of short prompt rules or bans."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of strings.")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"{field_name} entries must be strings.")
+        norm = sanitize_prompt_text(item, max_chars=max_chars)
+        if not norm:
+            continue
+        key = norm.casefold()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(norm)
+            if len(cleaned) >= max_items:
+                break
+    return cleaned
+
+
+def validate_relative_asset_path(value: str | None, label: str = "path") -> str | None:
+    """Reject control characters, absolute paths, and parent-directory traversal."""
+    if value is None:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Invalid {label}: must not contain control characters.")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    normalized = cleaned.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p]
+    if (
+        normalized.startswith("/")
+        or (parts and ":" in parts[0])
+        or any(part == ".." for part in parts)
+    ):
+        raise ValueError(
+            f"Invalid {label} {value!r}: must be a relative path inside the project folder."
+        )
+    return cleaned
 
 
 def ascii_fold(value: str) -> str:
@@ -1262,6 +1333,8 @@ class AssetState(StrictModel):
         self.pending_strategy = None
         self.repair_instruction = None
         self.repair_source_attempt = None
+        self.param_overrides.pop("repair_mask", None)
+        self.param_overrides.pop("repair_markup", None)
 
     def pass_attempts(self, *, after_fallback: bool = False) -> list[Attempt]:
         """Attempts belonging to the active pass (after a fallback conversion, if any)."""
@@ -1529,6 +1602,34 @@ class Shot(StrictModel):
         allow_inf_nan=False,
         description="Music ducking attenuation in dB while shot.sfx_path plays.",
     )
+    camera_angle: str = Field(
+        default="",
+        description=(
+            "Optional planned camera angle descriptor (e.g. 'low three-quarter', 'eye-level')."
+        ),
+    )
+    camera_side: Literal["", "left", "center", "right"] = Field(
+        default="",
+        description="Optional planned camera side placement relative to the subject.",
+    )
+    workflow_class: Literal["", "hero", "standard", "broll"] = Field(
+        default="",
+        description="Optional workflow routing tier ('hero', 'standard', or 'broll').",
+    )
+    motion_speed: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Optional motion speed multiplier hint for video generation.",
+    )
+    driving_video: str | None = Field(
+        default=None,
+        description="Optional project-relative driving motion video path.",
+    )
+    lock_mouth: bool = Field(
+        default=False,
+        description="Keep the subject's mouth closed and steady during non-singing shots.",
+    )
     audio_slice: AudioSlice
     num_frames: int = Field(ge=0)
     still: AssetState = Field(default_factory=AssetState)
@@ -1552,12 +1653,22 @@ class Shot(StrictModel):
         ),
     )
 
-    @field_validator("rejection_count", "still_restarts", mode="before")
+    @field_validator("rejection_count", "still_restarts", "motion_speed", mode="before")
     @classmethod
     def _reject_bool_counts(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, bool):
-            raise ValueError(f"{info.field_name} must be an integer, not a boolean.")
+            raise ValueError(f"{info.field_name} must be a number, not a boolean.")
         return value
+
+    @field_validator("camera_angle")
+    @classmethod
+    def _sanitize_camera_angle(cls, value: str) -> str:
+        return sanitize_prompt_text(value, max_chars=120)
+
+    @field_validator("driving_video")
+    @classmethod
+    def _check_driving_video(cls, value: str | None) -> str | None:
+        return validate_relative_asset_path(value, "driving_video")
 
     @field_validator("pre_beat_anticipation_frames", mode="before")
     @classmethod
@@ -1650,6 +1761,7 @@ class WardrobeState(StrictModel):
 
 PANEL_NAMES = ("front", "profile", "three_quarter", "face")
 COLUMNS_PANEL_NAMES = ("face", "profile", "front", "back")
+HEADLESS_3PANEL_NAMES = ("front", "side", "back")
 PLATE_ANGLE_NAMES = ("wide", "reverse", "side", "detail")
 PlateAngle = Literal["wide", "reverse", "side", "detail"]
 BASE_STATE = "base"  # reference key used when a character has no wardrobe states
@@ -1791,6 +1903,15 @@ class SetDesign(StrictModel):
         default_factory=dict,
         description="Cropped set plate panels keyed by angle (wide, reverse, side, detail).",
     )
+    spot_path: str | None = Field(
+        default=None,
+        description="Optional project-relative spatial/relighting spot plate path.",
+    )
+
+    @field_validator("spot_path")
+    @classmethod
+    def _check_spot_path(cls, value: str | None) -> str | None:
+        return validate_relative_asset_path(value, "spot_path")
 
     def panel(self, angle: str | None = None) -> str | None:
         """Return the requested angle panel, falling back to primary plate or 'wide'."""
@@ -2039,6 +2160,30 @@ class VisualBible(StrictModel):
             "Global story exclusions ('never show' list) synced into rules and negative_prompt."
         ),
     )
+    learned_rules: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Sanitized production lessons learned across takes and injected into planning and "
+            "generation prompts."
+        ),
+    )
+    palette_hex: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Validated #RRGGBB color swatches for grading/tooling only (never injected raw into "
+            "diffusion prompts)."
+        ),
+    )
+    camera_bans: list[str] = Field(
+        default_factory=list,
+        description="Banned camera moves or angles enforced across planning, prompts, and QC.",
+    )
+    lighting_bans: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Banned lighting setups or color casts enforced across planning, prompts, and QC."
+        ),
+    )
 
     @field_validator("escalation_anchor_sec", mode="before")
     @classmethod
@@ -2054,6 +2199,40 @@ class VisualBible(StrictModel):
     @classmethod
     def _normalize_exclusions(cls, value: Any) -> list[str]:
         return normalize_exclusions(value)
+
+    @field_validator("learned_rules", "camera_bans", "lighting_bans", mode="before")
+    @classmethod
+    def _sanitize_rule_lists(cls, value: Any, info: ValidationInfo) -> list[str]:
+        return sanitize_rule_list(value, field_name=info.field_name or "rules")
+
+    @field_validator("palette_hex", mode="before")
+    @classmethod
+    def _validate_palette_hex(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("palette_hex must be a list of '#RRGGBB' color strings.")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            if not isinstance(raw, str):
+                raise ValueError(
+                    f"Invalid palette_hex color {raw!r}: expected '#RRGGBB' (6 hex digits)."
+                )
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+                raise ValueError(
+                    f"Invalid palette_hex color {raw!r}: must not contain control characters."
+                )
+            code = raw.strip(" ")
+            if not _HEX_COLOR_RE.match(code):
+                raise ValueError(
+                    f"Invalid palette_hex color {raw!r}: expected '#RRGGBB' (6 hex digits)."
+                )
+            key = code.upper()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(code)
+        return cleaned
 
     def find_section_beat(self, section: str | None) -> SectionBeat | None:
         """Look up the section beat for ``section`` (exact match, then base without singer tag)."""

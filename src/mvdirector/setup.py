@@ -143,6 +143,8 @@ class VideoPreset:
     frame_offset: int | None = None
     size_multiple: int | None = None
     max_clip_seconds: float | None = None
+    prompt_profile: str | None = None
+    lipsync_widest_framing: str | None = None
     workflow_note: str | None = None
 
 
@@ -154,6 +156,8 @@ VIDEO_PRESETS: dict[str, VideoPreset] = {
         frame_offset=1,
         size_multiple=64,
         max_clip_seconds=8.0,
+        prompt_profile="ltx",
+        lipsync_widest_framing="close_up",
     ),
     "wan": VideoPreset(
         key="wan",
@@ -1121,6 +1125,19 @@ def apply_setup_config(project_dir: Path, options: SetupOptions) -> Path:
         if preset.max_clip_seconds is not None:
             formatted_updates.append(
                 ("video", "max_clip_seconds", format_yaml_scalar(preset.max_clip_seconds), False)
+            )
+        if preset.prompt_profile is not None:
+            formatted_updates.append(
+                ("comfy", "prompt_profile", format_yaml_scalar(preset.prompt_profile), False)
+            )
+        if preset.lipsync_widest_framing is not None:
+            formatted_updates.append(
+                (
+                    "planning",
+                    "lipsync_widest_framing",
+                    format_yaml_scalar(preset.lipsync_widest_framing),
+                    False,
+                )
             )
 
     for section, field_name, formatted_val, replace_block in formatted_updates:

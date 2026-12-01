@@ -1257,10 +1257,13 @@ def reference_lock_video(
     project_dir: Path = ProjectDir,
     state: str = StateOption,
     character: str = CharacterOption,
+    force: bool = typer.Option(
+        False, "--force", help="Lock the turnaround video even if its QC sidecar reported failure."
+    ),
 ) -> None:
     """Lock a silent turnaround reference video for this character/wardrobe state."""
     try:
-        locked = api.lock_reference_video(project_dir, video, state, character)
+        locked = api.lock_reference_video(project_dir, video, state, character, force=force)
     except MVDError as exc:
         raise _fail(exc) from exc
     typer.echo(f"Locked reference video: {locked}")
@@ -1274,7 +1277,7 @@ def reference_seed(
         None,
         "--angle",
         "-a",
-        help="Angle per photo (front, profile, three_quarter, face, back).",
+        help="Angle per photo (front, profile, side, three_quarter, face, back).",
     ),
     state: str = StateOption,
     character: str = CharacterOption,
@@ -1283,10 +1286,10 @@ def reference_seed(
         "--generate",
         help="Synthesize a locked 4-panel turnaround sheet (with back view) via ComfyUI.",
     ),
-    layout: Literal["row", "grid", "columns"] | None = typer.Option(
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = typer.Option(
         None,
         "--layout",
-        help="Target sheet layout ('row', 'grid', or 'columns').",
+        help="Target sheet layout ('row', 'grid', 'columns', or 'headless_3panel').",
     ),
     include_back: bool = typer.Option(
         True,
@@ -1339,11 +1342,34 @@ def plates_generate(
     from_set: str = typer.Option(
         None, "--from-set", help="Derive this set's plate by editing another locked set plate."
     ),
+    dual: bool = typer.Option(
+        False,
+        "--dual",
+        help="Generate paired wide-room + close-up spot plates for each set.",
+    ),
     count: int | None = typer.Option(
         None, min=1, help="Candidates per set. Defaults to plates.candidates."
     ),
 ) -> None:
     """Generate candidate images of the empty sets."""
+    if dual:
+        if any(opt is not None for opt in (style_ref, embed_set, from_set)):
+            raise _fail(
+                ConfigError(
+                    "--dual cannot be combined with --style-ref, --embed-set, or --from-set."
+                )
+            )
+        try:
+            dual_results = api.generate_dual_plates(project_dir, set_name, count=count)
+        except MVDError as exc:
+            raise _fail(exc) from exc
+        for name, item in dual_results.items():
+            typer.echo(f"{name} (wide):\n" + _lines(item.wide_candidates))
+            typer.echo(f"{name} (spot):\n" + _lines(item.spot_candidates))
+        typer.echo(
+            'Lock a pair with: mvd plates lock <wide_path> --spot <spot_path> --set "<set name>"'
+        )
+        return
     try:
         results = api.generate_plates(
             project_dir,
@@ -1364,14 +1390,20 @@ def plates_generate(
 def plates_lock(
     image: Path = typer.Argument(..., help="Image to use for the set."),
     set_name: str = typer.Option(..., "--set", help="Set name."),
+    spot: Path | None = typer.Option(
+        None,
+        "--spot",
+        help="Optional close-up spot plate image to lock alongside the wide room plate.",
+    ),
     project_dir: Path = ProjectDir,
 ) -> None:
     """Lock an image as a set's plate, used as a second reference for stills."""
     try:
-        locked = api.lock_plate(project_dir, image, set_name)
+        locked = api.lock_plate(project_dir, image, set_name, spot=spot)
     except MVDError as exc:
         raise _fail(exc) from exc
-    typer.echo(f"Locked plate: {locked}")
+    spot_note = " (with spot plate)" if spot is not None else ""
+    typer.echo(f"Locked plate: {locked}{spot_note}")
 
 
 @plates_app.command("turnaround")
@@ -1592,6 +1624,7 @@ def _generate(
     draft: bool = False,
     chapters: list[str] | None = None,
     max_concurrency: int | None = None,
+    canary: bool = False,
 ) -> None:
     try:
         result = api.generate(
@@ -1604,6 +1637,7 @@ def _generate(
             observer=_progress,
             chapters=chapters,
             max_concurrency=max_concurrency,
+            canary=canary,
         )
     except MVDError as exc:
         raise _fail(exc) from exc
@@ -1641,6 +1675,11 @@ def videos(
     chapter: list[str] = ChaptersOption,
     review_mode: ReviewMode = ModeOption,
     draft: bool = DraftOption,
+    canary: bool = typer.Option(
+        False,
+        "--canary",
+        help="Render 1 representative hero shot as a fast smoke test before the full batch.",
+    ),
     concurrency: int | None = ConcurrencyOption,
 ) -> None:
     """Generate and quality-check videos for shots whose still has passed."""
@@ -1652,6 +1691,7 @@ def videos(
         draft=draft,
         chapters=chapter or None,
         max_concurrency=concurrency,
+        canary=canary,
     )
 
 
@@ -1898,6 +1938,12 @@ def repair_still_cmd(
     instruction: str = typer.Option(
         "", "--instruction", "-i", help="Targeted edit instruction for the current still."
     ),
+    mask: Path | None = typer.Option(
+        None, "--mask", help="Optional binary repair mask image (white = region to repair)."
+    ),
+    markup: Path | None = typer.Option(
+        None, "--markup", help="Optional annotated still image highlighting the region to repair."
+    ),
     skip_preflight: bool = SkipPreflight,
     draft: bool = DraftOption,
     concurrency: int | None = ConcurrencyOption,
@@ -1913,6 +1959,8 @@ def repair_still_cmd(
             draft=draft,
             observer=_progress,
             max_concurrency=concurrency,
+            mask=mask,
+            markup=markup,
         )
     except MVDError as exc:
         raise _fail(exc) from exc
@@ -1927,6 +1975,12 @@ def regenerate_still_cmd(
     ),
     instruction: str = typer.Option(
         "", "--instruction", "-i", help="Edit instruction (repair) or rewrite note (recreate)."
+    ),
+    mask: Path | None = typer.Option(
+        None, "--mask", help="Optional binary repair mask image (only for --strategy repair)."
+    ),
+    markup: Path | None = typer.Option(
+        None, "--markup", help="Optional annotated still markup image (only for --strategy repair)."
     ),
     skip_preflight: bool = SkipPreflight,
     draft: bool = DraftOption,
@@ -1947,6 +2001,8 @@ def regenerate_still_cmd(
             draft=draft,
             observer=_progress,
             max_concurrency=concurrency,
+            mask=mask,
+            markup=markup,
         )
     except MVDError as exc:
         raise _fail(exc) from exc
@@ -1960,11 +2016,17 @@ def reject(
     target: AssetKind = typer.Option(
         AssetKind.VIDEO, help="Regenerate the video, or the still too."
     ),
+    remember: bool = typer.Option(
+        False,
+        "--remember",
+        "-r",
+        help="Remember this note as a learned rule in the Visual Bible for future shots.",
+    ),
     project_dir: Path = ProjectDir,
 ) -> None:
     """Reject a shot and send it back for regeneration with your note."""
     try:
-        api.reject(project_dir, shot_id, note, target)
+        api.reject(project_dir, shot_id, note, target, remember=remember)
     except MVDError as exc:
         raise _fail(exc) from exc
     typer.echo("Saved.")

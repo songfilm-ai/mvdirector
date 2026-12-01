@@ -9,12 +9,17 @@ Each workflow is a pair of files in the project's `workflows/` folder:
 
 | Name | Used for |
 |---|---|
-| `t2i` | Base character reference sheets, set plate candidates, hero prop candidates, and b-roll stills (e.g. Qwen-Image, Z-Image, Flux, Seedream) |
-| `still` | Singer stills edited from a reference sheet panel, derived character/outfit sheets, derived/embedded set plates, and derived prop sheets (e.g. Qwen-Image-Edit, Flux Redux/Kontext, Seedream Edit, or a T2I/LoRA workflow without `reference_image`) |
+| `t2i` | Base character reference sheets, set plate candidates, hero prop candidates, and b-roll stills (e.g. Qwen-Image, MOSS-Image Turbo, Z-Image, Flux, Seedream) |
+| `still` | Singer stills edited from a reference sheet panel, derived character/outfit sheets, derived/embedded set plates, in-place `--mask`/`--markup` still repairs, and derived prop sheets (e.g. Qwen-Image-Edit, Flux Redux/Kontext, Seedream Edit, or a T2I/LoRA workflow without `reference_image`) |
 | `lipsync` | Image + vocal audio (or `audio_video` black-screen MP4) to video for singing shots (e.g. LTX, Wan + InfiniteTalk/LatentSync, Seedance, MiniMax H3) |
 | `i2v` | Image to video for non-singing shots and silent character turnaround reference videos (e.g. LTX, Wan 2.1/2.2, Seedance, MiniMax H3, HunyuanVideo) |
+| `plates_image` *(optional)* | Dedicated architecture/environment model used by `mvd plates` and `mvd plates --dual` (falls back to `t2i` when absent) |
+| `skin_fix` *(optional)* | Post-still skin-texture restoration pass enabled when `skin_fix.enabled: true`, scaled by shot framing (`skin_fix.strength_by_framing`) |
+| `hero_video` *(optional)* | Higher-quality video workflow routed automatically for hero/opening/close-up shots (falls back to `lipsync` / `i2v`) |
+| `broll_video` *(optional)* | Specialized or faster video workflow routed automatically for non-singer B-roll shots (falls back to `i2v`) |
+| `draft_video` *(optional)* | Fast distilled video workflow used automatically when running with `--draft` (falls back to `lipsync` / `i2v`) |
 | `r2v` *(optional)* | Multi-reference video model used by `mvd draft-grid --mode r2v` to render one montage clip per section from its storyboard sheet (falls back to `lipsync`, then `i2v`, when absent) |
-| `upscale` *(optional)* | Video upscaler used by `mvd upscale` to promote `--draft` clips to final resolution |
+| `upscale` *(optional)* | Video upscaler used by `mvd upscale` to promote `--draft` clips to final resolution (supports `upscale.max_chunk_seconds` chunking) |
 
 `workflows/README.md` in each initialized project has the step-by-step setup and the full parameter list. When `mvd run` finishes all stills and moves to videos, it sends `POST /free` to ComfyUI to unload the image model from VRAM before loading the video model.
 
@@ -27,9 +32,13 @@ Each workflow is a pair of files in the project's `workflows/` folder:
 1. **Build and test the workflow in ComfyUI** (local GPU, another GPU computer on your home LAN/Tailscale, remote cloud GPU, or CPU-only ComfyUI if using cloud API nodes).
 2. **Export it with Save (API Format)** into your project's `workflows/` folder.
 3. **Map its inputs in `<name>.bindings.json`**. The pipeline only sends parameters you bind; unbound parameters are ignored:
-   - **Stills (`t2i`, `still`):** `positive_prompt`, `negative_prompt`, `seed`, `width`, `height`, plus `reference_image` (and optional `reference_profile`, `reference_three_quarter`, `reference_face`, `reference_image_2`, `reference_image_3`, … for multi-character/band shots — on solo shots where the workflow binds `reference_image_2` without `reference_face`, the singer's `face` panel goes into `reference_image_2`, skipped on rear-view non-lip-sync shots — `set_image`, `prop_image`, `prop_image_2`, `previous_frame` for `reframe` shots, and `sketch_image` for a shot's attached framing sketch — without it the sketch goes into `reference_image` on b-roll, or else a free `reference_image_N` slot) on `still`.
-   - **Videos (`lipsync`, `i2v`):** `positive_prompt`, `negative_prompt`, `lyrics`, `seed`, `image`, `end_image` (optional FLF2V target frame or `camera_path_zoom` crop guide on empty shots), optional R2V identity/location references (`reference_image`, `reference_profile`, `reference_three_quarter`, `reference_face`, `reference_image_2`, `reference_image_3`, …, `set_image`, `prop_image`, `prop_image_2` — unused optional `LoadImage` nodes are pruned automatically per shot), `audio` (on `lipsync`, or on `i2v` if listed in `required`), `audio_video` (optional black-screen `.mp4` carrying the shot's audio track for video-to-video lip-sync nodes such as Seedance), `reference_video` (optional locked turnaround video), `previz_video` / `previz_depth_video` (optional locked 3D camera-blocking & depth videos), `draft_grid_image` (optional section storyboard sheet from `mvd draft-grid`; on `allow_cuts` shots it falls back to a free `reference_image_N` slot), `width`, `height`, `num_frames`, `duration` (seconds), and `fps`.
-   - **Upscale (`upscale`):** `video`, `width`, `height`, `seed`, `fps`, `positive_prompt`, `negative_prompt`, plus optional `audio` and `image` (useful for two-stage 3D latent upscaler + 1-step tiled refine graphs that preserve skin texture and audio-locked lip-sync on 16–24 GB GPUs; see `latent_refine_upscale.bindings.json`).
+   - **Workflow metadata keys:**
+     - `job_timeout`: optional per-workflow timeout in seconds (overrides `comfy.job_timeout` so long video/upscale graphs do not force huge timeouts on fast still jobs).
+     - `slot_priority`: optional ordered list of reference parameter names declaring which conditioning slots win when a model enforces a hard reference cap.
+   - **Stills (`t2i`, `still`, `plates_image`, `skin_fix`):** `positive_prompt`, `negative_prompt`, `seed`, `width`, `height`, plus `reference_image` (and optional `reference_profile`, `reference_three_quarter`, `reference_face`, `reference_image_2`, `reference_image_3`, … for multi-character/band shots — on solo shots where the workflow binds `reference_image_2` without `reference_face`, the singer's `face` panel goes into `reference_image_2`, skipped on rear-view non-lip-sync shots), `set_image` (wide room plate), `set_spot_image` (optional close-up spot plate from `mvd plates generate --dual` / `SetDesign.spot_path`), `grade_ref_image` (optional color-grade anchor), `prop_image`, `prop_image_2`, `previous_frame` for `reframe` shots, `sketch_image` for a shot's attached framing sketch (without it the sketch goes into `reference_image` on b-roll, or else a free `reference_image_N` slot), `mask_image` (binary white-on-black mask from `mvd repair-still --mask` or the Streamlit review markup tool), and `skin_fix` (framing-scaled restoration strength when `skin_fix.enabled: true`).
+   - **Videos (`lipsync`, `i2v`, `hero_video`, `broll_video`, `draft_video`, `r2v`):** `positive_prompt`, `negative_prompt`, `lyrics`, `seed`, `image`, `end_image` (optional FLF2V target frame or `camera_path_zoom` crop guide on empty shots), optional R2V identity/location references (`reference_image`, `reference_profile`, `reference_three_quarter`, `reference_face`, `reference_image_2`, `reference_image_3`, …, `set_image`, `set_spot_image`, `grade_ref_image`, `prop_image`, `prop_image_2` — unused optional `LoadImage` nodes are pruned automatically per shot), `keyframe_image_1`..`keyframe_image_10` (multi-keyframe anchor slots), `audio` (on `lipsync`, or on `i2v` if listed in `required`), `audio_video` (optional black-screen `.mp4` carrying the shot's audio track for video-to-video lip-sync nodes such as Seedance), `reference_video` and `reference_video_1`..`reference_video_N` (locked turnaround videos for single or multi-character casts), `driving_video` (optional 24fps live-action performance/motion driver video for character-swap workflows), `context_video` (optional trailing context clip from the preceding shot on `CONTINUE` chains when `video.continue_context_seconds > 0`), `previz_video` / `previz_depth_video` (optional locked 3D camera-blocking & depth videos), `draft_grid_image` (optional section storyboard sheet from `mvd draft-grid`; on `allow_cuts` shots it falls back to a free `reference_image_N` slot), `motion_speed` (normalized motion pacing scalar), `width`, `height`, `num_frames`, `duration` (seconds), and `fps`.
+   - **Upscale (`upscale`):** `video`, `width`, `height`, `seed`, `fps`, `positive_prompt`, `negative_prompt`, plus optional `audio` and `image` (useful for two-stage 3D latent upscaler + 1-step tiled refine graphs that preserve skin texture and audio-locked lip-sync on 16–24 GB GPUs; see `latent_refine_upscale.bindings.json` and Relay VSR 2× below).
+   - **Shot-class workflow routing (`comfy.workflows` in `project.yaml`):** Alongside the core `t2i`, `still`, `lipsync`, and `i2v` entries, you can configure optional `hero_video`, `broll_video`, `draft_video`, `plates_image`, and `skin_fix` workflows. Whenever configured and present on disk, `mvdirector` loads them automatically and falls back cleanly to the core workflow when absent.
 4. **Point `comfy.workflows` in `project.yaml`** at your new `.bindings.json` files and set the matching `video:` timing rules. Optional ComfyUI runner flags include `comfy.cache_enabled` (opt-in local render cache under `<project>/.comfy_cache`, cleared by `mvd clean`; note that replacing checkpoint weights under the same filename is not hashed), `comfy.dedup_uploads`, `comfy.sort_batch_for_cache`, `comfy.min_free_vram_gb`, `comfy.max_prompt_chars`, and `comfy.cleanup_after_download` / `comfy.output_dir` (on by default; set `cleanup_after_download: false` to keep ComfyUI's history and outputs).
 5. **Run `mvd validate`**—it checks every node ID and input field name against your `.api.json` (and probes ComfyUI's live `/object_info` when reachable to flag missing custom nodes or checkpoints).
 
@@ -62,6 +71,116 @@ For lip-sync models that ingest an audio-bearing video clip rather than a raw `.
 | **Seedance** (paid audio-driven video API node) | `frame_multiple: 1`, `frame_offset: 0`, `cut_mode: bars`, `max_clip_seconds: 10.0` (or `15.0`) | Point `comfy.workflows.lipsync` at `seedance_lipsync.bindings.json` to send `audio_video` (black-screen `.mp4`), `reference_video`, `previz_video`, and `lyrics`, and set `comfy.reference_notation: tags` if your node expects `@image1`/`@video1` handles. |
 | **Kling / Runway** (paid I2V API nodes in ComfyUI) | `frame_multiple: 1`, `frame_offset: 0`, `cut_mode: bars`, `max_clip_seconds: 5.0` or `10.0` | Bind `image`, `positive_prompt`, `seed`, and `duration` (or `num_frames`). For lip-sync, chain the I2V node into a ComfyUI lip-sync node (or use the vendor's lip-sync node). |
 | **P-H3 / MiniMax H3** (hosted API or commercially licensed open weights in ComfyUI) | `frame_multiple: 1`, `frame_offset: 0`, `cut_mode: phrases`, `min_clip_seconds: 5.0`, `max_clip_seconds: 15.0` | Start from `r2v_audiolock_lipsync.bindings.json` to bind `duration`, `image`, isolated vocal `audio` (for Audio-Lock nodes), and optional R2V `reference_image` / `set_image` slots. Pair `--draft` + `latent_refine_upscale.bindings.json` for two-stage 1080p tiled latent refinement. *Licensing note:* the free MiniMax H3 Community License excludes self-hosting in the US, EU, UK, and South Korea; use MiniMax's hosted API or obtain a commercial license in those regions. |
+
+---
+
+## Local & Cloudless Workflow Recipes
+
+The four recipes below run natively through ComfyUI without modifying Python code. Pair them with `mvd validate` and `mvd videos --canary --draft` before committing to a full song render.
+
+### 1. Audio-Lock 16 GB 1080p MV (Two-Stage Draft + Tiled Latent Refine)
+
+- **VRAM footprint:** ~14–16 GB VRAM (RTX 4070 Ti Super / 4080 / 5070 Ti or 24 GB+ GPU).
+- **How it works:**
+  1. **Stage 1 (`--draft`):** Generate audio-locked lip-sync clips at half resolution (`video.draft_width: 960`, `video.draft_height: 544`, `video.size_multiple: 64`) using `draft_video` or `lipsync` with `audio` bound to the isolated vocal stem.
+  2. **Stage 2 (`mvd upscale`):** Run a 2× 3D latent upscaler chained into a **1-step tiled DMD refiner** (`workflows/latent_refine_upscale.bindings.json`), feeding `video`, `audio`, and optionally the shot's approved `image` still so skin pores, teeth, and mouth shapes stay locked to the audio at 1080p without OOMing a 16 GB card.
+- **Example `upscale` bindings:**
+  ```json
+  {
+    "workflow": "audiolock_latent_refine_upscale.api.json",
+    "output": { "node": "42", "field": "videos" },
+    "job_timeout": 900,
+    "inputs": {
+      "video": [{ "node": "10", "field": "video" }],
+      "audio": [{ "node": "11", "field": "audio" }],
+      "image": [{ "node": "12", "field": "image" }],
+      "positive_prompt": [{ "node": "15", "field": "text" }],
+      "width": [{ "node": "20", "field": "width" }],
+      "height": [{ "node": "20", "field": "height" }],
+      "seed": [{ "node": "30", "field": "noise_seed" }],
+      "fps": [{ "node": "42", "field": "frame_rate" }]
+    }
+  }
+  ```
+- **Guardrails & Licensing:** Keep `comfy.max_concurrency: 1` and `video.audio_vae_offset_seconds` calibrated to your VAE (`0.046` for LTX-2.3/2.5; `0.0125` for MiniMax H3). **Regional licensing note:** if using MiniMax H3 local weights for Audio-Lock, the free MiniMax H3 Community License **excludes self-hosting in the US, EU, UK, and South Korea** — use MiniMax's hosted API or obtain a commercial license in those jurisdictions.
+
+### 2. MOSS-Image Turbo (8 GB VRAM, Apache-2.0 Stills & Signage)
+
+- **VRAM footprint:** ~8 GB VRAM (RTX 3060/4060/4070 or 16 GB Apple Silicon), commercially permissive **Apache-2.0** weights.
+- **How it works:** Fast **8-step, CFG 1.0** distilled text-to-image workflow for `t2i` and `plates_image`. Excels at crisp typography and bilingual CJK/English diegetic signage when text is wrapped in double quotes (e.g. `neon alley sign reading "MIDNIGHT 深夜"`).
+- **Example `t2i` / `plates_image` bindings:**
+  ```json
+  {
+    "workflow": "moss_image_turbo.api.json",
+    "output": { "node": "9", "field": "images" },
+    "job_timeout": 180,
+    "inputs": {
+      "positive_prompt": [{ "node": "6", "field": "text" }],
+      "width": [{ "node": "5", "field": "width" }],
+      "height": [{ "node": "5", "field": "height" }],
+      "seed": [{ "node": "3", "field": "seed" }]
+    },
+    "defaults": {
+      "steps": 8,
+      "cfg": 1.0
+    }
+  }
+  ```
+- **Guardrails & Caveats:**
+  - Always wrap intentional diegetic CJK or English signage text in `"double quotes"` inside `still_prompt` (automatic in `mvdirector` planner prompts).
+  - Strong on single-subject portraits, hero props, and architectural set plates (`plates_image`); **avoid dense multi-person background crowds** on 8-step CFG-1 models, where distant faces soften or clone — route crowd-heavy or multi-character edit shots to `still` (e.g. Qwen-Image-Edit) or simplify crowd staging.
+
+### 3. Relay VSR 2× (Chunked Video Super-Resolution)
+
+- **VRAM footprint:** ~10–16 GB VRAM at **2×** scale (`1280x720` or `960x544` -> `1920x1080`).
+- **How it works:** Dedicated `upscale` workflow running Relay VSR at **2×** with `upscale.max_chunk_seconds: 10` in `project.yaml`. `mvdirector` automatically splits clips longer than 10 seconds into chunks, upscales each chunk cleanly, preserves exact source FPS and audio synchronization, and rejoins them.
+- **Example `project.yaml` + `upscale` bindings:**
+  ```yaml
+  upscale:
+    max_chunk_seconds: 10
+  comfy:
+    workflows:
+      upscale: relay_vsr_2x.bindings.json
+  ```
+  ```json
+  {
+    "workflow": "relay_vsr_2x.api.json",
+    "output": { "node": "18", "field": "videos" },
+    "job_timeout": 600,
+    "inputs": {
+      "video": [{ "node": "2", "field": "video" }],
+      "width": [{ "node": "8", "field": "width" }],
+      "height": [{ "node": "8", "field": "height" }],
+      "fps": [{ "node": "18", "field": "frame_rate" }],
+      "seed": [{ "node": "12", "field": "seed" }]
+    }
+  }
+  ```
+- **Guardrails:** **Always use 2× (never 4×) on 12–24 GB GPUs** — 4× spatial tensors quadruple peak VRAM and trigger OOM kills on long clips. Keep `upscale.max_chunk_seconds: 10` so long phrase-mode takes stay within VRAM limits without audio drift or FPS changes.
+
+### 4. Viggle Remake 24fps Character Swap (Live-Action Performance Capture)
+
+- **VRAM footprint:** ~16–24 GB VRAM (or hosted ComfyUI API node).
+- **How it works:** Combines a **24fps live-action source video** (`driving_video`) with **1 edited hero keyframe** (`image`) to transfer authentic human performance capture — including tight natural lip-sync, micro-expressions, and complex multi-character dance choreography — onto your locked MV character and set.
+- **Example `hero_video` / `lipsync` bindings:**
+  ```json
+  {
+    "workflow": "viggle_remake_24fps.api.json",
+    "output": { "node": "30", "field": "videos" },
+    "job_timeout": 900,
+    "slot_priority": ["image", "driving_video", "reference_image", "set_image"],
+    "inputs": {
+      "image": [{ "node": "10", "field": "image" }],
+      "driving_video": [{ "node": "11", "field": "video" }],
+      "positive_prompt": [{ "node": "14", "field": "text" }],
+      "width": [{ "node": "20", "field": "width" }],
+      "height": [{ "node": "20", "field": "height" }],
+      "fps": [{ "node": "30", "field": "frame_rate" }],
+      "seed": [{ "node": "22", "field": "seed" }]
+    }
+  }
+  ```
+- **Guardrails:** Conform your source performance footage to **24fps** (`video.fps: 24`) and match the initial pose/framing of the edited hero keyframe (`image`) to frame 0 of `driving_video` so limbs and faces lock cleanly on frame 1 without pop-in. Use `mvd repair-still --mask ... --markup ...` to polish the hero keyframe before running the swap.
 
 ---
 

@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.errors import ConfigError
-from mvdirector.models import Manifest, ascii_fold
+from mvdirector.models import Manifest, ShotType, ascii_fold
 from mvdirector.project import Project
 
 
@@ -65,7 +65,14 @@ def check_assets(
     still = templates.get("still")
     lipsync = templates.get("lipsync")
     i2v = templates.get("i2v")
-    video_templates = [t for t in (lipsync, i2v) if t is not None]
+    hero_video = templates.get("hero_video")
+    broll_video = templates.get("broll_video")
+    draft_video = templates.get("draft_video")
+    skin_fix = templates.get("skin_fix")
+    plates_image = templates.get("plates_image")
+    video_templates = [
+        t for t in (lipsync, i2v, hero_video, broll_video, draft_video) if t is not None
+    ]
     needs_ref = (
         (still is None and not video_templates)
         or (still is not None and still.accepts("reference_image"))
@@ -119,7 +126,9 @@ def check_assets(
                 for path in [reference.sheet, *reference.panels.values()]:
                     if path and not project.path(path).is_file():
                         result.problems.append(f"Reference file for '{key}' is missing: {path}")
-    plate_templates = [t for t in (still, lipsync, i2v) if t is not None and t.accepts("set_image")]
+    plate_templates = [
+        t for t in (still, *video_templates) if t is not None and t.accepts("set_image")
+    ]
     if still is not None and still.accepts("set_image"):
         for name in sorted({s.setting for s in singer if s.setting}):
             scene = bible.find_set(name)
@@ -203,6 +212,50 @@ def check_assets(
                 f"Prop sheets are locked for {', '.join(locked_props)}, but the workflow has "
                 "no 'prop_image' binding, so they will not be used."
             )
+
+    optional_workflows: tuple[tuple[str, WorkflowTemplate | None], ...] = (
+        ("hero_video", hero_video),
+        ("broll_video", broll_video),
+        ("draft_video", draft_video),
+        ("skin_fix", skin_fix),
+        ("plates_image", plates_image),
+    )
+    for wf_name, tpl in optional_workflows:
+        if tpl is None:
+            continue
+        for problem in tpl.problems():
+            result.problems.append(f"Optional workflow '{wf_name}' has a binding error: {problem}")
+
+    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
+    for wf_name, tpl in (("hero_video", hero_video), ("draft_video", draft_video)):
+        if (
+            tpl is not None
+            and has_lipsync
+            and not (tpl.accepts("audio") or tpl.accepts("audio_video"))
+        ):
+            result.warnings.append(
+                f"Optional workflow '{wf_name}' has no 'audio' or 'audio_video' binding, "
+                "so lip-sync singing shots will fall back to 'lipsync'."
+            )
+    if broll_video is not None and not (
+        broll_video.accepts("image") or broll_video.accepts("positive_prompt")
+    ):
+        result.warnings.append(
+            "Optional workflow 'broll_video' has neither an 'image' nor a 'positive_prompt' "
+            "binding."
+        )
+    if skin_fix is not None and not skin_fix.accepts("image"):
+        result.warnings.append(
+            "Optional workflow 'skin_fix' has no 'image' binding, so approved stills cannot be "
+            "refined by it."
+        )
+    if project.config.skin_fix.enabled and skin_fix is None:
+        result.warnings.append(
+            "skin_fix.enabled is true, but no 'skin_fix' workflow is loaded; the skin-fix pass "
+            "will be skipped."
+        )
+    if plates_image is not None and not plates_image.accepts("positive_prompt"):
+        result.warnings.append("Optional workflow 'plates_image' has no 'positive_prompt' binding.")
     return result
 
 

@@ -90,7 +90,11 @@ Follow this track if you want everything running locally with zero cloud API cal
 ### A2. Start Local ComfyUI
 
 - **Native install (recommended for macOS Apple Silicon; works on Linux/Windows too):**
-  1. Install [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (or ComfyUI Desktop) and place checkpoints/custom nodes for your chosen open-weight models (e.g., Qwen-Image + Qwen-Image-Edit for stills; LTX-2.x or Wan 2.1 + InfiniteTalk for video).
+  1. Install [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (or ComfyUI Desktop) and place checkpoints/custom nodes for your chosen open-weight models — see the [Local & Cloudless Workflow Recipes](workflows.md#local--cloudless-workflow-recipes) for VRAM-matched stacks:
+     - **8 GB VRAM:** **MOSS-Image Turbo** (Apache-2.0, 8-step CFG-1) for stills & set plates.
+     - **16 GB VRAM:** **Audio-Lock 16 GB 1080p** (draft -> 2× 3D latent upscale -> 1-step tiled DMD refiner) or **LTX-2** / **Wan 2.1 + InfiniteTalk** + **Relay VSR 2×** (`upscale.max_chunk_seconds: 10`).
+     - **24 GB+ VRAM:** Full Qwen-Image + Qwen-Image-Edit, Wan 2.1/2.2, LTX-2.3/2.5, **Viggle Remake 24fps** (`driving_video`) character swap.
+     - *(Coding agents driving `mvdirector` via MCP can read resource `mvdirector://bootstrap` to probe `/system_stats` and `/object_info` and auto-select the right stack.)*
   2. Start ComfyUI on loopback:
      ```bash
      python main.py --listen 127.0.0.1 --port 8188
@@ -317,13 +321,14 @@ mvd plan
 # Generate and lock your character reference sheet and set plates
 mvd reference generate
 mvd reference lock assets/reference/<best_candidate>.png
-mvd plates generate
-mvd plates lock assets/plates/<best_candidate>.png --set "<Set Name>"
+mvd plates generate --dual                      # paired wide-room + close-up spot plates
+mvd plates lock assets/plates/<wide>.png --spot assets/plates/<spot>.png --set "<Set Name>"
 mvd assets --lint                               # confirm required assets are locked
 
-# Render a fast 2-shot draft preview
-mvd run --draft --shot s001 --shot s002
-mvd review                                      # opens Streamlit UI at http://127.0.0.1:8501
+# Render a fast 1-shot canary smoke test before the full batch
+mvd stills --draft --shot s001
+mvd videos --canary --draft                     # tests 1 representative hero shot end-to-end
+mvd review                                      # opens Streamlit UI (with region markup repair)
 mvd assemble --force --draft                    # preview output/<title>.mp4
 ```
 

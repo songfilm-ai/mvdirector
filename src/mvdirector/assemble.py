@@ -51,6 +51,38 @@ _XFADE_MAP = {
 }
 
 
+_LETTERBOX_ASPECT_RATIOS: dict[str, float] = {
+    "21:9": 21.0 / 9.0,
+    "2.39:1": 2.39,
+}
+
+
+def letterbox_filter(width: int, height: int, aspect: str) -> str | None:
+    """Build black top/bottom FFmpeg ``drawbox`` matte bars preserving container dimensions.
+
+    Returns ``None`` when ``aspect`` is ``'none'``/empty or when the frame is already at least as
+    wide as the target aspect ratio.
+    """
+    cleaned = (aspect or "").strip().lower()
+    if not cleaned or cleaned == "none":
+        return None
+    target_ar = _LETTERBOX_ASPECT_RATIOS.get(cleaned)
+    if target_ar is None:
+        raise ConfigError(
+            f"Unsupported letterbox_aspect {aspect!r}; expected 'none', '21:9', or '2.39:1'."
+        )
+    if width <= 0 or height <= 0:
+        return None
+    bar_h = max(0, int(round((height - width / target_ar) / 2.0)))
+    bar_h = min(bar_h, max(0, (height - 2) // 2))
+    if bar_h <= 0:
+        return None
+    return (
+        f"drawbox=x=0:y=0:w=iw:h={bar_h}:color=black:t=fill,"
+        f"drawbox=x=0:y=ih-{bar_h}:w=iw:h={bar_h}:color=black:t=fill"
+    )
+
+
 def color_grade_filter(grade: str, film_grain: float = 0.0) -> str | None:
     """Build an RGB-space (``gbrp``) FFmpeg film color grade + optional grain filter chain.
 
@@ -765,6 +797,7 @@ def clip_command(
     *,
     extra_frames: int = 0,
     extra_vf: str | None = None,
+    letterbox_aspect: str = "none",
     encode_args: list[str] | None = None,
 ) -> list[str]:
     """ffmpeg command that conforms one source to ``plan.frames + extra_frames`` frames.
@@ -812,6 +845,8 @@ def clip_command(
         filters = fit
     if extra_vf:
         filters = f"{filters},{extra_vf}"
+    if lb_vf := letterbox_filter(width, height, letterbox_aspect):
+        filters = f"{filters},{lb_vf}"
     return [
         "ffmpeg",
         "-y",
@@ -1011,6 +1046,7 @@ def assemble(
     output.parent.mkdir(parents=True, exist_ok=True)
 
     grade_vf = color_grade_filter(video_cfg.color_grade, video_cfg.film_grain)
+    letterbox_vf = letterbox_filter(out_w, out_h, video_cfg.letterbox_aspect)
 
     def _pair_transition(plan: ClipPlan) -> str | None:
         """xfade name for the cut into ``plan``, or None for a hard cut."""
@@ -1067,6 +1103,9 @@ def assemble(
                 overlap = 0
             clips.append((plan, clip, overlap))
             pair_names.append(pair_name if overlap > 0 else None)
+
+        has_any_xfade = len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
+        defer_letterbox = bool(letterbox_vf) and (video_cfg.color_drift_correction or has_any_xfade)
 
         # Partition clips into independent chains so CONTINUE color-drift joins run sequentially
         # while all independent CUT clips conform in parallel.
@@ -1142,6 +1181,7 @@ def assemble(
                         manifest.fps,
                         extra_frames=overlap,
                         extra_vf=",".join(vf_parts) if vf_parts else None,
+                        letterbox_aspect="none" if defer_letterbox else video_cfg.letterbox_aspect,
                         encode_args=encode_args,
                     )
                 )
@@ -1158,7 +1198,10 @@ def assemble(
 
         silent = work / "picture.mp4"
         post_grade_vf = grade_vf if video_cfg.color_drift_correction else None
-        has_any_xfade = len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
+        post_vf_parts = [
+            part for part in (post_grade_vf, letterbox_vf if defer_letterbox else None) if part
+        ]
+        post_vf = ",".join(post_vf_parts) if post_vf_parts else None
         pieces = (
             _transition_pieces(
                 clips,
@@ -1174,7 +1217,7 @@ def assemble(
         entries = [f"file '{piece.name}'" for piece in pieces]
         concat_list = work / "clips.txt"
         concat_list.write_text("\n".join(entries) + "\n", encoding="utf-8")
-        concat_codec = ["-vf", post_grade_vf, *encode_args] if post_grade_vf else ["-c", "copy"]
+        concat_codec = ["-vf", post_vf, *encode_args] if post_vf else ["-c", "copy"]
         media.run(
             [
                 "ffmpeg",

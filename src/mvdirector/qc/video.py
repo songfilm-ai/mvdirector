@@ -160,19 +160,28 @@ class VideoQC:
                     frames, fps, reference, margin=margin, pass_score=effective_pass
                 )
             )
-        checks += vision_checks(
-            self._vision,
-            self._sample(frames, self._cfg.vision_frames),
-            shot,
-            manifest,
-            AssetKind.VIDEO,
-            min(1.0, self._cfg.vision_hard_min + margin),
-            min(1.0, self._cfg.vision_character_hard_min + margin),
-            reference_image,
-            extra_references=extra_references,
-            spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
-        )
         checks += self._plugin_checks(frames, fps, shot, manifest, audio_slice)
+        hard_failures = [c.name for c in checks if c.status is CheckStatus.FAILED and c.hard]
+        if self._qc.skip_vision_on_hard_fail and hard_failures:
+            checks.append(
+                skipped(
+                    "vision_fast_failed",
+                    f"skipped vision QC after hard failure in: {', '.join(hard_failures)}",
+                )
+            )
+        else:
+            checks += vision_checks(
+                self._vision,
+                self._sample(frames, self._cfg.vision_frames),
+                shot,
+                manifest,
+                AssetKind.VIDEO,
+                min(1.0, self._cfg.vision_hard_min + margin),
+                min(1.0, self._cfg.vision_character_hard_min + margin),
+                reference_image,
+                extra_references=extra_references,
+                spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
+            )
         return aggregate(checks, self._qc.weights, effective_pass)
 
     def _plugin_checks(

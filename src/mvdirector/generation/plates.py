@@ -35,6 +35,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     ascii_fold,
+    validate_relative_asset_path,
 )
 from mvdirector.planning import prompts
 from mvdirector.project import Project
@@ -71,6 +72,15 @@ class PlateTurnaroundResult:
     candidates: list[Path]
     sheet: str | None = None
     panels: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DualPlateResult:
+    set_name: str
+    wide_candidates: list[Path]
+    spot_candidates: list[Path]
+    plate: str | None = None
+    spot_path: str | None = None
 
 
 def plate_slug(name: str) -> str:
@@ -110,6 +120,14 @@ def resolve_ref_workflow(
     return edit_template, ref_param
 
 
+def _select_base_plate_template(templates: dict[str, WorkflowTemplate]) -> WorkflowTemplate:
+    """Prefer dedicated ``plates_image`` workflow when configured, else ``t2i`` or ``still``."""
+    chosen = templates.get("plates_image") or templates.get("t2i") or templates.get("still")
+    if chosen is None:
+        raise ConfigError("A 'plates_image' or 't2i' workflow is required to generate set plates.")
+    return chosen
+
+
 def generate_candidates(
     project: Project,
     manifest: Manifest,
@@ -144,9 +162,7 @@ def generate_candidates(
         if not set_name:
             raise ConfigError("Pass --set when using --from-set so only the target set is edited.")
     templates = template if isinstance(template, dict) else {"t2i": template, "still": template}
-    t2i = templates.get("t2i") or templates.get("still")
-    if t2i is None:
-        raise ConfigError("A 't2i' workflow is required to generate set plates.")
+    t2i = _select_base_plate_template(templates)
     scenes = [find_set(manifest, set_name)] if set_name else bible.settings
     base_negative = prompts.merge_negative_prompt(bible.negative_prompt, bible.exclusions)
     negative = f"{base_negative}, {prompts.PLATE_NEGATIVE}".strip(", ")
@@ -245,6 +261,143 @@ def lock_plate(project: Project, manifest: Manifest, image: Path, set_name: str)
     atomic_save_png(plate, locked)
     scene.plate = project.rel(locked)
     return locked
+
+
+def lock_spot_plate(project: Project, manifest: Manifest, image: Path, set_name: str) -> Path:
+    """Copy the chosen close-up spot plate into the project and record ``SetDesign.spot_path``."""
+    spot = load_rgb_candidate(image, "Spot plate")
+    scene = find_set(manifest, set_name)
+    project.plates_dir.mkdir(parents=True, exist_ok=True)
+    locked = project.path(Path("assets") / "plates" / f"{plate_slug(scene.name)}_spot.png")
+    atomic_save_png(spot, locked)
+    rel = validate_relative_asset_path(project.rel(locked), "spot_path")
+    if not rel:
+        raise ConfigError(f"Could not compute valid relative spot_path for set '{scene.name}'.")
+    scene.spot_path = rel
+    return locked
+
+
+def lock_dual_plates(
+    project: Project,
+    manifest: Manifest,
+    wide_image: Path,
+    spot_image: Path,
+    set_name: str,
+) -> SetDesign:
+    """Lock both the wide room plate and close-up spot plate onto ``set_name``."""
+    scene = find_set(manifest, set_name)
+    lock_plate(project, manifest, wide_image, scene.name)
+    lock_spot_plate(project, manifest, spot_image, scene.name)
+    return scene
+
+
+def plate_spot_prompt(manifest: Manifest, set_name: str, *, from_wide: bool = False) -> str:
+    """Build a close-up performance-spot plate prompt matching the empty location."""
+    base = prompts.plate_prompt(manifest, set_name)
+    if from_wide:
+        lead = (
+            "Create an intimate close-up performance spot photograph from INSIDE the exact empty "
+            "location shown in the reference image, matching its architecture, practical light "
+            "sources, surface patina, and color grade at chest-to-head-height background depth."
+        )
+    else:
+        lead = (
+            "Intimate close-up performance spot photograph of the hero background area inside "
+            "this empty location at chest-to-head-height depth, shallow optical falloff."
+        )
+    return f"{lead} {base}"
+
+
+def generate_dual_plate_candidates(
+    project: Project,
+    manifest: Manifest,
+    comfy: ComfyClient,
+    template: WorkflowTemplate | dict[str, WorkflowTemplate],
+    set_name: str | None,
+    count: int,
+    *,
+    lock: bool = False,
+) -> dict[str, DualPlateResult]:
+    """Generate paired wide-room + close-up spot plate candidates for one or every set."""
+    bible, video = manifest.visual_bible, project.config.video
+    if not bible.settings:
+        raise ConfigError("The visual bible has no sets. Run `mvd plan` with the LLM enabled.")
+    templates = template if isinstance(template, dict) else {"t2i": template, "still": template}
+    base_tpl = _select_base_plate_template(templates)
+    spot_edit_tpl: WorkflowTemplate | None = None
+    spot_ref_param: str | None = None
+    if "still" in templates:
+        still_tpl = templates["still"]
+        if still_tpl.accepts("reference_image"):
+            spot_edit_tpl, spot_ref_param = still_tpl, "reference_image"
+        elif still_tpl.accepts("set_image"):
+            spot_edit_tpl, spot_ref_param = still_tpl, "set_image"
+
+    scenes = [find_set(manifest, set_name)] if set_name else bible.settings
+    base_negative = prompts.merge_negative_prompt(bible.negative_prompt, bible.exclusions)
+    negative = f"{base_negative}, {prompts.PLATE_NEGATIVE}".strip(", ")
+
+    results: dict[str, DualPlateResult] = {}
+    for scene_index, scene in enumerate(scenes):
+        slug = plate_slug(scene.name)
+        wide_params = {
+            "positive_prompt": (
+                f"Wide establishing room photograph showing the full empty space. "
+                f"{prompts.plate_prompt(manifest, scene.name)}"
+            ),
+            "negative_prompt": negative,
+            "width": video.width,
+            "height": video.height,
+        }
+        wide_candidates = render_candidate_batch(
+            comfy=comfy,
+            template=base_tpl,
+            base_params=wide_params,
+            base_seed=project.config.seed + 1000 + scene_index * 100,
+            count=count,
+            folder=project.plates_dir,
+            prefix=f"{slug}_wide",
+            label=f"Wide plate for '{scene.name}'",
+            max_concurrency=project.config.comfy.max_concurrency,
+        )
+        if spot_edit_tpl is not None and spot_ref_param is not None:
+            spot_tpl = spot_edit_tpl
+            spot_params = {
+                "positive_prompt": plate_spot_prompt(manifest, scene.name, from_wide=True),
+                "negative_prompt": negative,
+                "width": video.width,
+                "height": video.height,
+                spot_ref_param: comfy.upload(wide_candidates[0]),
+            }
+        else:
+            spot_tpl = base_tpl
+            spot_params = {
+                "positive_prompt": plate_spot_prompt(manifest, scene.name, from_wide=False),
+                "negative_prompt": negative,
+                "width": video.width,
+                "height": video.height,
+            }
+        spot_candidates = render_candidate_batch(
+            comfy=comfy,
+            template=spot_tpl,
+            base_params=spot_params,
+            base_seed=project.config.seed + 1050 + scene_index * 100,
+            count=count,
+            folder=project.plates_dir,
+            prefix=f"{slug}_spot",
+            label=f"Spot plate for '{scene.name}'",
+            max_concurrency=project.config.comfy.max_concurrency,
+        )
+        if lock:
+            lock_dual_plates(project, manifest, wide_candidates[0], spot_candidates[0], scene.name)
+        results[scene.name] = DualPlateResult(
+            set_name=scene.name,
+            wide_candidates=wide_candidates,
+            spot_candidates=spot_candidates,
+            plate=scene.plate if lock else None,
+            spot_path=scene.spot_path if lock else None,
+        )
+    return results
 
 
 def select_plate_angle(shot: Shot, scene: SetDesign | None = None) -> str | None:

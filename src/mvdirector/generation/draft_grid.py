@@ -365,6 +365,33 @@ def select_r2v_template(
     raise ConfigError("Configure an 'r2v', 'lipsync', or 'i2v' workflow for draft_grid mode='r2v'.")
 
 
+def _run_comfy(
+    comfy: ComfyClient,
+    graph: dict[str, Any],
+    output: Any,
+    destination: Path,
+    job_timeout: float | None,
+) -> Path:
+    if job_timeout is not None:
+        return comfy.run(graph, output, destination, job_timeout=job_timeout)
+    return comfy.run(graph, output, destination)
+
+
+def _collect_keyframe_slots(
+    template: WorkflowTemplate, *, excluded_targets: set[tuple[str, str]]
+) -> list[str]:
+    """Return declared ``keyframe_image_1..10`` slots with distinct node targets."""
+    seen = set(excluded_targets)
+    slots: list[str] = []
+    for n in range(1, 11):
+        slot = f"keyframe_image_{n}"
+        targets = _has_distinct_target(template, slot, excluded_targets=seen)
+        if targets is not None:
+            seen.update(targets)
+            slots.append(slot)
+    return slots
+
+
 def _slice_video_clip(src: Path, dst: Path, start: float, duration: float) -> Path:
     """Slice [start, start+duration] seconds from ``src`` into ``dst`` atomically."""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -508,7 +535,13 @@ def generate_section_sheet(
             }
             for param, _, path in refs:
                 params[param] = comfy.upload(path)
-            comfy.run(sheet_tpl.render(params), sheet_tpl.bindings.output, sheet_path)
+            _run_comfy(
+                comfy,
+                sheet_tpl.render(params),
+                sheet_tpl.bindings.output,
+                sheet_path,
+                sheet_tpl.bindings.job_timeout,
+            )
 
         sheet_img = load_rgb_candidate(sheet_path, f"Draft grid '{sheet_id}'")
         panel_paths: dict[str, Path] = {}
@@ -588,21 +621,53 @@ def generate_section_sheet(
                 used_targets.update(
                     (t.node, t.field) for t in r2v_template.bindings.inputs.get("image", ())
                 )
-            if _has_distinct_target(
+            grid_targets = _has_distinct_target(
                 r2v_template, "draft_grid_image", excluded_targets=used_targets
-            ):
+            )
+            if grid_targets is not None:
+                used_targets.update(grid_targets)
                 video_refs.append(("draft_grid_image", "draft_grid_image", sheet_path))
             else:
                 for n in range(2, 11):
                     slot = f"reference_image_{n}"
-                    if _has_distinct_target(r2v_template, slot, excluded_targets=used_targets):
+                    slot_targets = _has_distinct_target(
+                        r2v_template, slot, excluded_targets=used_targets
+                    )
+                    if slot_targets is not None:
+                        used_targets.update(slot_targets)
                         video_refs.append((slot, "draft_grid_image", sheet_path))
                         break
                 else:
-                    if _has_distinct_target(
+                    ref_targets = _has_distinct_target(
                         r2v_template, "reference_image", excluded_targets=used_targets
-                    ):
+                    )
+                    if ref_targets is not None:
+                        used_targets.update(ref_targets)
                         video_refs.append(("reference_image", "draft_grid_image", sheet_path))
+
+            keyframe_slots = _collect_keyframe_slots(r2v_template, excluded_targets=used_targets)
+            keyframe_paths: list[Path] = []
+            if keyframe_slots:
+                sliced_panels: list[Image.Image] | None = None
+                for idx, shot in enumerate(chunk_shots[: len(keyframe_slots)]):
+                    existing_panel = panel_paths.get(shot.id)
+                    if existing_panel is not None and existing_panel.is_file():
+                        keyframe_paths.append(existing_panel)
+                        continue
+                    selected_still = shot.still.selected
+                    if selected_still is not None and selected_still.path:
+                        approved_path = project.path(selected_still.path)
+                        if approved_path.is_file():
+                            keyframe_paths.append(approved_path)
+                            continue
+                    if sliced_panels is None:
+                        sliced_panels = slice_contact_sheet(
+                            sheet_img, eff_layout, len(chunk_shots), inset, target_size=cell_size
+                        )
+                    kf_dst = project.draft_grid_path(sheet_id, f"_panel{idx + 1}.png")
+                    if not kf_dst.is_file():
+                        atomic_save_png(sliced_panels[idx], kf_dst)
+                    keyframe_paths.append(kf_dst)
 
             rel_beats = [
                 round(b - chunk_start, 4) for b in beat_offsets_all if chunk_start <= b <= chunk_end
@@ -621,6 +686,8 @@ def generate_section_sheet(
                 reference_notation=notation,
                 has_audio_video=uses_audio_video,
                 bound_references=[role for _, role, _ in video_refs] or None,
+                prompt_profile=project.config.comfy.prompt_profile,
+                extra_learned_rules=project.config.planning.learned_rules,
             )
             if max_chars is not None:
                 motion_prompt = prompts.fit_prompt_budget(motion_prompt, max_chars)
@@ -639,6 +706,8 @@ def generate_section_sheet(
                 v_params["image"] = comfy.upload(panel1_path)
             for param, _, ref_path in video_refs:
                 v_params[param] = comfy.upload(ref_path)
+            for kf_slot, kf_path in zip(keyframe_slots, keyframe_paths):
+                v_params[kf_slot] = comfy.upload(kf_path)
 
             if has_lipsync or "audio" in r2v_template.bindings.required or uses_audio_video:
                 audio_source = (
@@ -661,7 +730,13 @@ def generate_section_sheet(
                     media.audio_to_black_video(audio_dst, av_dst, fps=video_cfg.fps)
                     v_params["audio_video"] = comfy.upload(av_dst)
 
-            comfy.run(r2v_template.render(v_params), r2v_template.bindings.output, video_path)
+            _run_comfy(
+                comfy,
+                r2v_template.render(v_params),
+                r2v_template.bindings.output,
+                video_path,
+                r2v_template.bindings.job_timeout,
+            )
             rel_video = project.rel(video_path)
 
             if apply_to_shots:

@@ -9,7 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import os
 import queue
+import tempfile
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -92,6 +95,7 @@ def _upscale_key(
     fps: int,
     seed: int,
     source_size: tuple[int, int] | None,
+    max_chunk_seconds: float | None = None,
     inputs: dict[str, Any] | None = None,
 ) -> str:
     """Fingerprint of everything that decides what an upscale of one shot looks like.
@@ -107,12 +111,135 @@ def _upscale_key(
             "fps": fps,
             "seed": seed,
             "source": list(source_size) if source_size else None,
+            "max_chunk_seconds": max_chunk_seconds,
             "inputs": inputs or {},
         },
         sort_keys=True,
         separators=(",", ":"),
     )
     return "v1:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _run_client(
+    client: ComfyClient,
+    graph: dict[str, Any],
+    output: Any,
+    destination: Path,
+    job_timeout: float | None,
+) -> Path:
+    if job_timeout is not None:
+        return client.run(graph, output, destination, job_timeout=job_timeout)
+    return client.run(graph, output, destination)
+
+
+def _split_chunk(source: Path, dst: Path, start: float, duration: float, fps: float) -> Path:
+    """Extract ``[start, start + duration]`` from ``source`` preserving ``fps``."""
+    media.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            f"{max(0.0, start):.4f}",
+            "-t",
+            f"{max(0.05, duration):.4f}",
+            "-i",
+            str(source.resolve()),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-r",
+            f"{fps:.6g}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "14",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(dst.resolve()),
+        ]
+    )
+    return dst
+
+
+def _concat_upscaled_chunks(
+    chunks: list[Path],
+    original_source: Path,
+    destination: Path,
+    *,
+    fps: float,
+    has_audio: bool,
+) -> Path:
+    """Concatenate upscaled chunks via FFmpeg concat demuxer and remux original audio if present."""
+    if not chunks:
+        raise MediaToolError("No upscaled chunks to concatenate.")
+    work_dir = chunks[0].parent
+    concat_list = work_dir / "concat.txt"
+    entries = []
+    for chunk in chunks:
+        escaped = chunk.name.replace("'", "'\\''")
+        entries.append(f"file '{escaped}'")
+    concat_list.write_text("\n".join(entries) + "\n", encoding="utf-8")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{destination.stem}.", suffix=".mp4", dir=destination.parent
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        cmd: list[str] = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "concat",
+            "-i",
+            str(concat_list.resolve()),
+        ]
+        if has_audio:
+            cmd.extend(["-protocol_whitelist", "file", "-i", str(original_source.resolve())])
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        else:
+            cmd.extend(["-map", "0:v:0", "-an"])
+        cmd.extend(
+            [
+                "-r",
+                f"{fps:.6g}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "14",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        )
+        if has_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
+        cmd.extend(["-movflags", "+faststart", str(tmp_path.resolve())])
+        media.run(cmd)
+        os.replace(tmp_path, destination)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return destination
 
 
 def _probe_size(path: Path) -> tuple[int, int] | None:
@@ -228,6 +355,45 @@ def upscale_videos(
             if on_shot_done is not None:
                 on_shot_done(shot_id, finished, total)
 
+    max_chunk_seconds = project.config.upscale.max_chunk_seconds
+
+    def _build_params(
+        client: ComfyClient,
+        shot: Shot,
+        selected: Attempt,
+        video_source: Path,
+        *,
+        audio_override: Path | None = None,
+        use_default_audio: bool = True,
+        audio_cache_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "video": client.upload(
+                ensure_upload_audio_track(project, video_source, cache_dir=audio_cache_dir)
+            ),
+            "width": target_w,
+            "height": target_h,
+            "fps": video.fps,
+            "seed": project.config.seed + shot.index,
+            "positive_prompt": selected.prompt,
+            "negative_prompt": manifest.visual_bible.negative_prompt,
+        }
+        if template.accepts("audio"):
+            audio_path: Path | None
+            if audio_override is not None:
+                audio_path = audio_override
+            elif use_default_audio and shot.audio_slice.path:
+                audio_path = project.path(shot.audio_slice.path)
+            else:
+                audio_path = None
+            if audio_path is not None and audio_path.is_file():
+                params["audio"] = client.upload(audio_path)
+        if template.accepts("image") and shot.still.selected and shot.still.selected.path:
+            still_path = project.path(shot.still.selected.path)
+            if still_path.is_file():
+                params["image"] = client.upload(still_path)
+        return params
+
     def _upscale_one(job: _UpscaleJob, pool: _ClientPool) -> None:
         if abort.is_set():
             return
@@ -240,25 +406,92 @@ def upscale_videos(
                 log.warning(
                     "%s: could not scale to %dx%d (%s); using the original", shot.id, *job.fit, exc
                 )
+        chunk_info: media.MediaInfo | None = None
+        if max_chunk_seconds is not None:
+            try:
+                probed = media.probe(source)
+                if probed.duration > max_chunk_seconds:
+                    chunk_info = probed
+            except MediaToolError as exc:
+                log.warning(
+                    "%s: could not probe duration for chunking (%s); upscaling in one pass",
+                    shot.id,
+                    exc,
+                )
         with pool.borrow() as client:
-            params: dict[str, Any] = {
-                "video": client.upload(ensure_upload_audio_track(project, source)),
-                "width": target_w,
-                "height": target_h,
-                "fps": video.fps,
-                "seed": project.config.seed + shot.index,
-                "positive_prompt": selected.prompt,
-                "negative_prompt": manifest.visual_bible.negative_prompt,
-            }
-            if template.accepts("audio") and shot.audio_slice.path:
-                audio_path = project.path(shot.audio_slice.path)
-                if audio_path.is_file():
-                    params["audio"] = client.upload(audio_path)
-            if template.accepts("image") and shot.still.selected and shot.still.selected.path:
-                still_path = project.path(shot.still.selected.path)
-                if still_path.is_file():
-                    params["image"] = client.upload(still_path)
-            client.run(template.render(params), template.bindings.output, job.destination)
+            if chunk_info is not None and max_chunk_seconds is not None:
+                n_chunks = math.ceil(chunk_info.duration / max_chunk_seconds)
+                chunk_dur = chunk_info.duration / n_chunks
+                src_fps = (
+                    chunk_info.fps
+                    if (chunk_info.fps is not None and chunk_info.fps > 0)
+                    else float(video.fps)
+                )
+                audio_slice_path = (
+                    project.path(shot.audio_slice.path)
+                    if (template.accepts("audio") and shot.audio_slice.path)
+                    else None
+                )
+                if audio_slice_path is not None and not audio_slice_path.is_file():
+                    audio_slice_path = None
+                audio_slice_dur = 0.0
+                if audio_slice_path is not None:
+                    try:
+                        audio_slice_dur = media.probe(audio_slice_path).duration
+                    except MediaToolError:
+                        audio_slice_dur = 0.0
+                with tempfile.TemporaryDirectory(prefix=f"mvd_upscale_{shot.id}_") as tmp_dir:
+                    tmp = Path(tmp_dir)
+                    upscaled_chunks: list[Path] = []
+                    for chunk_idx in range(n_chunks):
+                        if abort.is_set():
+                            return
+                        chunk_start = chunk_idx * chunk_dur
+                        chunk_in = tmp / f"chunk_{chunk_idx:03d}_in.mp4"
+                        chunk_out = tmp / f"chunk_{chunk_idx:03d}_out.mp4"
+                        _split_chunk(source, chunk_in, chunk_start, chunk_dur, src_fps)
+                        chunk_audio: Path | None = None
+                        if audio_slice_path is not None and audio_slice_dur > chunk_start + 0.05:
+                            chunk_audio = tmp / f"chunk_{chunk_idx:03d}_audio.wav"
+                            media.slice_audio(
+                                audio_slice_path,
+                                chunk_audio,
+                                chunk_start,
+                                min(audio_slice_dur, chunk_start + chunk_dur),
+                            )
+                        params = _build_params(
+                            client,
+                            shot,
+                            selected,
+                            chunk_in,
+                            audio_override=chunk_audio,
+                            use_default_audio=False,
+                            audio_cache_dir=tmp / "audio_cache",
+                        )
+                        _run_client(
+                            client,
+                            template.render(params),
+                            template.bindings.output,
+                            chunk_out,
+                            template.bindings.job_timeout,
+                        )
+                        upscaled_chunks.append(chunk_out)
+                    _concat_upscaled_chunks(
+                        upscaled_chunks,
+                        source,
+                        job.destination,
+                        fps=src_fps,
+                        has_audio=chunk_info.has_audio,
+                    )
+            else:
+                params = _build_params(client, shot, selected, source)
+                _run_client(
+                    client,
+                    template.render(params),
+                    template.bindings.output,
+                    job.destination,
+                    template.bindings.job_timeout,
+                )
         with state_lock:
             shot.video.upscaled_path = project.rel(job.destination)
             shot.video.upscaled_from_attempt = selected.number
@@ -314,6 +547,7 @@ def upscale_videos(
             fps=video.fps,
             seed=project.config.seed + shot.index,
             source_size=fit or source_size,
+            max_chunk_seconds=max_chunk_seconds,
             inputs=_bound_inputs(shot),
         )
         if (

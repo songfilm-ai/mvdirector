@@ -53,6 +53,7 @@ from mvdirector.models import (
     VideoStyle,
     accept_do_not_show_alias,
     normalize_exclusions,
+    sanitize_rule_list,
 )
 
 CONFIG_FILENAME = "project.yaml"
@@ -624,6 +625,23 @@ class VideoConfig(_Section):
             "prevents on-the-beat cuts from feeling perceptually late)."
         ),
     )
+    letterbox_aspect: Literal["none", "21:9", "2.39:1"] = Field(
+        default="none",
+        description=(
+            "Optional widescreen theatrical matte applied during assembly "
+            "('none', '21:9', or '2.39:1')."
+        ),
+    )
+    continue_context_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=10.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional trailing context duration in seconds carried from the preceding clip into "
+            "CONTINUE shots (0 disables)."
+        ),
+    )
 
     @field_validator(
         "width",
@@ -650,6 +668,7 @@ class VideoConfig(_Section):
         "pacing_scale",
         "anti_monotony_weight",
         "cut_anticipation_frames",
+        "continue_context_seconds",
         mode="before",
     )
     @classmethod
@@ -712,6 +731,8 @@ class VideoConfig(_Section):
 
 
 MAX_COMFY_CONCURRENCY = 64
+
+PromptProfile = Literal["generic", "ltx", "h3", "seedance", "magi2", "kling"]
 
 
 def validate_max_concurrency(value: object) -> int:
@@ -798,6 +819,13 @@ class ComfyConfig(_Section):
         description=(
             "How composed prompts refer to multi-image/video workflow inputs: 'prose' "
             "('first/second reference image') or 'tags' ('@image1', '@image2', '@video1')."
+        ),
+    )
+    prompt_profile: PromptProfile = Field(
+        default="generic",
+        description=(
+            "Model-family prompt adapter applied when composing still and motion prompts "
+            "('generic', 'ltx', 'h3', 'seedance', 'magi2', or 'kling')."
         ),
     )
     cache_enabled: bool = Field(
@@ -1054,6 +1082,18 @@ class PlanningConfig(_Section):
             "Append each character's pinned invariants to generated still and motion prompts."
         ),
     )
+    learned_rules: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional ephemeral production lessons merged with visual_bible.learned_rules across "
+            "planning, prompt composition, and Vision QC without mutating manifest.json."
+        ),
+    )
+
+    @field_validator("learned_rules", mode="before")
+    @classmethod
+    def _sanitize_learned_rules(cls, value: Any) -> list[str]:
+        return sanitize_rule_list(value, field_name="planning.learned_rules")
 
     @field_validator("max_props", "opening_seconds", mode="before")
     @classmethod
@@ -1064,18 +1104,26 @@ class PlanningConfig(_Section):
 
 
 class ReferenceConfig(_Section):
-    layout: Literal["row", "grid", "columns"] = Field(
+    layout: Literal["row", "grid", "columns", "headless_3panel"] = Field(
         default="row",
         description=(
-            "Reference sheet layout: 'row' (1x4), 'grid' (2x2), or 'columns' (left stacked "
-            "headshots + full-height neck-down front/back body panels)."
+            "Reference sheet layout: 'row' (1x4), 'grid' (2x2), 'columns' (left stacked "
+            "headshots + full-height neck-down front/back body panels), or 'headless_3panel' "
+            "(three equal neck-down full-body front/side/back columns)."
         ),
     )
     background: Literal["white", "grey"] = Field(
         default="white",
         description=(
-            "Studio background for reference sheets: 'white' seamless or 'grey' neutral flat-lit "
-            "(avoids clipping on bright or glowing outfits)."
+            "Studio background for reference sheets: 'white' seamless or 'grey' flat-lit "
+            "18% mid-grey seamless (avoids clipping on bright or glowing outfits)."
+        ),
+    )
+    reuse_base_turnaround_for_states: bool = Field(
+        default=False,
+        description=(
+            "Reuse the locked base character turnaround sheet/video as the structural anchor "
+            "when generating subsequent wardrobe states."
         ),
     )
     width: int | None = Field(
@@ -1106,7 +1154,12 @@ class ReferenceConfig(_Section):
     )
 
     def size(self) -> tuple[int, int]:
-        defaults = {"row": (2048, 896), "grid": (1536, 1536), "columns": (1536, 1024)}
+        defaults = {
+            "row": (2048, 896),
+            "grid": (1536, 1536),
+            "columns": (1536, 1024),
+            "headless_3panel": (1536, 1024),
+        }
         default = defaults[self.layout]
         return (self.width or default[0], self.height or default[1])
 
@@ -1363,6 +1416,13 @@ class QCConfig(_Section):
             "Run two-pass Blind-Observer / Split-Auditor vision checks (Pass 1 describes the "
             "image without seeing requirements; Pass 2 audits text-only against the spec; "
             "inspired by afj176/open-cinema-studio)."
+        ),
+    )
+    skip_vision_on_hard_fail: bool = Field(
+        default=False,
+        description=(
+            "Skip Vision QC calls when an earlier deterministic or plugin check has already "
+            "recorded a hard failure, saving VLM latency and tokens on doomed takes."
         ),
     )
     face_backend: Literal["mediapipe", "insightface"] = Field(
@@ -1708,6 +1768,76 @@ class PluginsConfig(_Section):
             raise ValueError(str(exc)) from exc
 
 
+_SKIN_FIX_FRAMINGS = frozenset({"close_up", "medium_close", "medium", "medium_wide", "wide"})
+
+
+class SkinFixConfig(_Section):
+    """Optional post-generation skin-texture restoration pass, scaled by shot framing."""
+
+    enabled: bool = Field(
+        default=False,
+        description="Enable optional framing-scaled skin-texture restoration pass.",
+    )
+    strength_by_framing: dict[str, float] = Field(
+        default_factory=lambda: {
+            "close_up": 0.4,
+            "medium_close": 0.35,
+            "medium": 0.3,
+            "medium_wide": 0.3,
+            "wide": 0.25,
+        },
+        description="Denoise/blend strength per framing tier (0.0-1.0).",
+    )
+
+    @field_validator("strength_by_framing", mode="before")
+    @classmethod
+    def _check_strength_by_framing(cls, value: Any) -> dict[str, float]:
+        if not isinstance(value, dict):
+            raise ValueError(
+                "skin_fix.strength_by_framing must be a mapping of framing -> strength."
+            )
+        cleaned: dict[str, float] = {}
+        for key, strength in value.items():
+            if not isinstance(key, str) or key not in _SKIN_FIX_FRAMINGS:
+                allowed = ", ".join(sorted(_SKIN_FIX_FRAMINGS))
+                raise ValueError(
+                    f"Unknown framing key {key!r} in skin_fix.strength_by_framing; "
+                    f"expected one of: {allowed}."
+                )
+            if (
+                isinstance(strength, bool)
+                or not isinstance(strength, (int, float))
+                or not math.isfinite(float(strength))
+                or not (0.0 <= float(strength) <= 1.0)
+            ):
+                raise ValueError(
+                    f"skin_fix.strength_by_framing[{key!r}] must be a number in [0.0, 1.0]."
+                )
+            cleaned[key] = float(strength)
+        return cleaned
+
+
+class UpscaleConfig(_Section):
+    """Settings for post-approval video upscaling (`mvd upscale`)."""
+
+    max_chunk_seconds: float | None = Field(
+        default=None,
+        gt=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional maximum clip chunk duration in seconds before splitting long takes for "
+            "upscaling (null disables chunking)."
+        ),
+    )
+
+    @field_validator("max_chunk_seconds", mode="before")
+    @classmethod
+    def _reject_bool_max_chunk_seconds(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("upscale.max_chunk_seconds must be a number, not a boolean.")
+        return value
+
+
 class ProjectConfig(_Section):
     title: str = "Untitled"
     mode: ProjectMode = Field(
@@ -1738,6 +1868,8 @@ class ProjectConfig(_Section):
     retry: RetryConfig = Field(default_factory=RetryConfig)
     review: ReviewConfig = Field(default_factory=ReviewConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
+    skin_fix: SkinFixConfig = Field(default_factory=SkinFixConfig)
+    upscale: UpscaleConfig = Field(default_factory=UpscaleConfig)
 
     def attempt_budget(self, start: float) -> int:
         """Attempts granted to a shot starting at ``start``: retry.max_attempts, plus

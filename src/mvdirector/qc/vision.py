@@ -7,27 +7,58 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mvdirector.llm import LLMClient, image_block, text_block
-from mvdirector.models import AssetKind, Framing, Manifest, Shot, ShotType
-from mvdirector.planning.prompts import exclusion_core, extract_negative_exclusions, join_names
+from mvdirector.models import AssetKind, Character, Framing, Manifest, Shot, ShotType
+from mvdirector.planning.prompts import (
+    exclusion_core,
+    extract_negative_exclusions,
+    join_names,
+    merged_learned_rules,
+)
 
 _SCORING_CALIBRATION = """Scoring calibration:
 - Score >= 0.85 on a dimension when there are no concrete defects to report in 'issues'.
 - Reserve scores below 0.70 strictly for concrete, named defects listed in 'issues'.
 - Never assign a lukewarm 0.60-0.69 score to a clean image or clip with an empty 'issues' list."""
 
+_FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect explicitly for these AI
+    video/image failure tells:
+    1. Teeth collapse: blurred, fused, melting, or flickering tooth bars during speech, singing,
+       or smiles.
+    2. Eyelines & blink physics: dead glassy stare, asymmetric/desynchronized blinks, drifting
+       pupils, or wandering gaze.
+    3. Contact physics: feet, hands, or props hovering, sliding, or clipping through floors,
+       tables, rails, or fingers without weight transfer.
+    4. Lockstep crowds: background people moving in unnatural synchronized unison or showing
+       cloned/warped faces.
+    5. Shadow pops & lighting flicker: shadows snapping, disappearing, detaching from subjects,
+       or contradicting light direction across frames.
+    6. Waxy / plastic skin: unnaturally smooth, glossy, porcelain, or plastic skin sheen lacking
+       realistic pores and light falloff (when targeting live-action photorealism).
+    7. Extra or morphing handheld props: objects spontaneously appearing, duplicating, vanishing,
+       or fusing into hands/fingers mid-shot.
+    8. Chirality flips: asymmetric scars, moles, tattoos, jewelry, hair partings, or handedness
+       flipping left-to-right against the reference image or between frames.
+    A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
+    hovering, shadow pop, extra handheld prop, or chirality flip) or a cluster of 2+ simultaneous
+    tells MUST be named in 'issues' and penalized clearly in artifact_free (<= 0.45) or
+    character_match."""
+
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
   generation cannot change static framing distance, set layout, or minor left/right accessory
   placement inherited from frame 1. Judge spec_match and artifact_free on motion, action
   continuity, lip-sync/expression, and temporal stability (no flicker, morphing, melting,
-  identity drift, or unintended scene cuts) rather than re-penalizing static framing or small
+  identity drift, unintended scene cuts, teeth collapse, broken eyelines/blinks, hovering/clipping
+  contact physics, lockstep crowds, shadow pops, waxy plastic skin drift, extra/vanishing handheld
+  props, or mid-clip chirality flips) rather than re-penalizing static framing or small
   left/right mark/jewelry placement already present in frame 1."""
 
 _SYSTEM = (
@@ -71,6 +102,9 @@ Score from 0 to 1:
     height-to-width proportions carefully. Vertically squashed or compressed bodies, dwarf or
     stubby legs beneath a wide coat or torso, oversized heads, or stiff front-facing reference
     cutout poses pasted onto a scene MUST score artifact_free <= 0.3.
+"""
+    + _FORENSIC_TELLS_RUBRIC
+    + """
 - character_match: the singer matches the character description and, when a reference
   sheet or portrait is given, looks like the same person. A sheet shows the same person from
   several angles. Judge only details large enough to resolve at the stated framing. Check face
@@ -119,18 +153,24 @@ Describe concretely:
 - people_count: integer count of visible people or human figures (0 if empty scene).
 - framing: observed shot distance (extreme_close_up, close_up, medium_close, medium, wide).
 - subjects: who is visible, their pose, facing direction, mouth state (open/singing vs closed),
-  hair, clothing layers and neckline coverage (e.g. high-neck turtleneck/undershirt vs. open
-  neckline/bare skin, coat, sleeves, accessories), anatomical proportions (hands, limbs, face,
-  body scale), and any visible identity or garment-coverage differences from the reference image
-  when one is provided.
-- setting: visible location, architecture, lighting sources, and mood.
+  teeth clarity, eyelines and blink naturalness, skin texture (natural pores vs waxy/plastic
+  sheen), hair, clothing layers and neckline coverage (e.g. high-neck turtleneck/undershirt vs.
+  open neckline/bare skin, coat, sleeves, accessories), exact left/right placement (chirality) of
+  any asymmetric marks/accessories, anatomical proportions (hands, limbs, face, body scale),
+  contact physics (feet/hands/props resting firmly vs hovering or clipping), background crowd
+  behavior (natural vs lockstep clones), and any visible identity or garment-coverage differences
+  from the reference image when one is provided.
+- setting: visible location, architecture, lighting sources, shadow consistency (any shadow pops
+  or lighting jumps across frames), and mood.
 - props_and_objects: notable foreground/midground objects and their physical state (e.g. lit vs
-  unlit, intact vs broken, hands on a clock).
+  unlit, intact vs broken, hands on a clock, any extra/spontaneous/vanishing handheld props).
 - artifacts_or_text: any visible garbled text, warped faces/hands, unnatural body compression,
-  or morphing across frames, plus any typography overlaid on the picture (title cards, opening
-  credits, subtitles, captions, logos, watermarks) even when it is clean and legible. Say for
-  each piece of text whether it is overlaid on the picture or physically part of the scene (a
-  sign, a book cover, a clothing print). Empty list if none."""
+  morphing across frames, teeth collapse, dead eyelines/broken blinks, contact hovering/clipping,
+  lockstep crowds, shadow pops, waxy plastic skin, extra handheld props, or chirality flips, plus
+  any typography overlaid on the picture (title cards, opening credits, subtitles, captions, logos,
+  watermarks) even when it is clean and legible. Say for each piece of text whether it is overlaid
+  on the picture or physically part of the scene (a sign, a book cover, a clothing print). Empty
+  list if none."""
 
 _BLIND_AUDITOR_SYSTEM = (
     """You are a strict continuity auditor comparing neutral visual
@@ -138,23 +178,27 @@ observations (produced by a blind observer who never saw the requirements) again
 specification. You do NOT see the image; rely ONLY on the observed facts and the specification.
 
 Score from 0 to 1:
-- spec_match: whether observed framing, people count, setting, props, vocal delivery, and all
-  explicit exclusions ('Must NOT appear') satisfy the specification. If a forbidden element was
-  observed, or a required element clearly contradicted the observation, score <= 0.2. On b-roll
-  shots ('No singer should be visible'), fail (<= 0.2) if any recognizable human face, named cast
-  member, or unrequested person was observed, but allow anonymous backlit silhouettes, distant
-  blurred crowds, inanimate figurines, or hands-only inserts when the first-frame description
-  explicitly requests them. Do not
+- spec_match: whether observed framing, people count, setting, props, vocal delivery, camera and
+  lighting bans, and all explicit exclusions ('Must NOT appear') satisfy the specification. If a
+  forbidden element or banned camera/lighting choice was observed, or a required element clearly
+  contradicted the observation, score <= 0.2. On b-roll shots ('No singer should be visible'), fail
+  (<= 0.2) if any recognizable human face, named cast member, or unrequested person was observed,
+  but allow anonymous backlit silhouettes, distant blurred crowds, inanimate figurines, or
+  hands-only inserts when the first-frame description explicitly requests them. Do not
   penalize spec_match for minor text-vs-reference discrepancies (such as anatomical left/right
   accessory side or skin details covered by the reference garment) when the observation matches
   the reference portrait/sheet.
 - artifact_free: whether observed anatomy, proportions, faces, hands, and absence of garbled
-  text/watermarks/morphing are clean. Any observed overlaid typography (title cards, opening
-  credits, subtitles, captions, logos, watermarks), even clean and legible, MUST score
-  artifact_free <= 0.2 unless the specification explicitly asks for text; text that physically
-  belongs to the scene is penalized only when it is garbled.
-- character_match: whether observed appearance, hair, pinned details, and wardrobe match the
-  character specification and reference portrait/sheet (use null when the spec says no singer
+  text/watermarks/morphing are clean. Apply the Cluster-of-Tells Forensic Rubric: penalize clearly
+  (<= 0.45) when the observer reports any severe tell or cluster of 2+ tells among teeth collapse,
+  broken eyelines/blinks, hovering/clipping contact physics, lockstep crowds, shadow pops, waxy or
+  plastic skin (in realistic styles), extra/morphing handheld props, or chirality flips. Any
+  observed overlaid typography (title cards, opening credits, subtitles, captions, logos,
+  watermarks), even clean and legible, MUST score artifact_free <= 0.2 unless the specification
+  explicitly asks for text; text that physically belongs to the scene is penalized only when it is
+  garbled.
+- character_match: whether observed appearance, hair, pinned details, chirality, and wardrobe match
+  the character specification and reference portrait/sheet (use null when the spec says no singer
   should be visible). If the observer reports a garment-layer or neckline-coverage mismatch
   against the reference portrait/sheet (such as dropping a turtleneck or undershirt shown in the
   reference to expose bare skin), score character_match <= 0.4.{video_scope}
@@ -165,6 +209,29 @@ Score from 0 to 1:
 
 List concrete contradictions in 'issues' (empty if none). In 'fix', give one affirmative prompt
 instruction avoiding the worst contradiction without repeating 'no <part>'."""
+)
+
+_TURNAROUND_VIDEO_SYSTEM = (
+    """You are a character-continuity supervisor auditing a multi-angle character turnaround
+reference video. You are shown keyframes sampled from distinct turnaround angles (such as front,
+side/profile, three-quarter, back, and close-up face) plus an optional locked reference sheet.
+
+Score from 0 to 1:
+- spec_match: every requested turnaround angle is clearly readable with consistent studio
+  background, flat diffuse lighting, and stable framing (no unintended cuts, text, or props).
+- artifact_free: no anatomical distortions, warped hands/faces, teeth collapse, waxy/plastic skin
+  drift, shadow pops, extra handheld props, or panel/divider warping across angles.
+- character_match: the same person, body proportions, hairline, hair cut, wardrobe construction
+  (collar, sleeves, hemlines, footwear), and exact left/right chirality of asymmetric marks or
+  accessories stay locked consistently across EVERY turnaround angle. Score <= 0.4 if identity,
+  wardrobe layers, or left/right chirality drift between angles.
+
+"""
+    + _SCORING_CALIBRATION
+    + """
+
+List concrete cross-angle defects in 'issues' (empty if none). In 'fix', give one concise
+affirmative instruction to stabilize the turnaround."""
 )
 
 
@@ -231,6 +298,160 @@ different person. Give a one-sentence reason naming the features you compared.""
 MAX_UNAVAILABLE_IN_A_ROW = 3
 
 
+class _SpecificationCallable(Protocol):
+    def __call__(
+        self,
+        shot: Shot,
+        manifest: Manifest,
+        *,
+        extra_learned_rules: Sequence[str] | None = None,
+    ) -> str:
+        """Build a vision QC specification for ``shot``."""
+
+
+class _SpecificationDescriptor:
+    """Support ``VisionJudge.specification(...)`` and ``judge.specification(...)``."""
+
+    def __get__(
+        self, instance: VisionJudge | None, owner: type[VisionJudge] | None = None
+    ) -> _SpecificationCallable:
+        if instance is None:
+            return _build_specification
+
+        def _bound(
+            shot: Shot,
+            manifest: Manifest,
+            *,
+            extra_learned_rules: Sequence[str] | None = None,
+        ) -> str:
+            combined: tuple[str, ...] = (
+                (*instance._extra_learned_rules, *extra_learned_rules)
+                if extra_learned_rules
+                else instance._extra_learned_rules
+            )
+            return _build_specification(shot, manifest, extra_learned_rules=combined)
+
+        return _bound
+
+
+def _build_specification(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    extra_learned_rules: Sequence[str] | None = None,
+) -> str:
+    bible = manifest.visual_bible
+    character = manifest.shot_character(shot)
+    scene = bible.find_set(shot.setting)
+    lines = [
+        "SHOT SPECIFICATION",
+        f"Type: {shot.type.value}",
+        f"Framing: {shot.framing.value}",
+        f"Section of the song: {shot.section or 'n/a'}",
+        f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else ""),
+        f"First frame: {shot.still_prompt}",
+        f"Action: {shot.motion_prompt}",
+        f"Look: {bible.style}",
+    ]
+    if shot.type.shows_singer and len(manifest.characters) > 1:
+        singing = manifest.singing_characters(shot)
+        visible = manifest.visible_characters(shot)
+        if shot.type is ShotType.LIPSYNC and len(singing) >= 2:
+            names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
+            lead = f"BOTH {names}" if len(singing) == 2 else names
+            lines.append(
+                f"Vocal delivery: Simultaneous duet — {lead} are singing TOGETHER; "
+                "all singing faces must be clearly visible with unobstructed singing mouths."
+            )
+        elif shot.type is ShotType.LIPSYNC and len(singing) == 1 and len(visible) > 1:
+            solo_id, solo_char, _ = singing[0]
+            solo_label = solo_char.name or solo_id or "lead"
+            listener_list = [
+                c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id
+            ]
+            listeners = join_names(listener_list)
+            be_verb = "are" if len(listener_list) > 1 else "is"
+            mouth_noun = "mouths" if len(listener_list) > 1 else "mouth"
+            lines.append(
+                f"Vocal delivery: Solo in two-shot — ONLY {solo_label} is singing; "
+                f"{listeners} {be_verb} listening with {mouth_noun} closed."
+            )
+        elif shot.type is ShotType.LIPSYNC and len(singing) == 1:
+            solo_id, solo_char, _ = singing[0]
+            solo_label = solo_char.name or solo_id or "lead"
+            lines.append(f"Vocal delivery: Solo — ONLY {solo_label} is singing.")
+        else:
+            lines.append("Vocal delivery: Non-singing performance — mouths closed, nobody singing.")
+    if shot.type.shows_singer:
+        lines.append(
+            f"Detail level for a {shot.framing.value} shot: {DETAIL_BY_FRAMING[shot.framing]}"
+        )
+        if character.appearance:
+            lines.append(f"Singer (must match exactly): {character.appearance}")
+        if pinned := character.pinned():
+            lines.append(
+                f"Pinned details (expected wherever the framing and angle show them): {pinned}"
+            )
+        state = character.state(shot.wardrobe)
+        if state is not None:
+            lines.append(f"Wardrobe state '{state.id}' for this shot: {state.description}")
+        visible = manifest.visible_characters(shot)
+        for sec_id, sec_char, sec_state in visible[1:]:
+            if sec_char.appearance:
+                label = sec_char.name or sec_id or "performer"
+                sec_w = sec_char.state(sec_state)
+                w_text = f" Wardrobe: {sec_w.description}" if sec_w else ""
+                lines.append(
+                    f"Additional character in shot ({label}): {sec_char.appearance}{w_text}"
+                )
+                if sec_pinned := sec_char.pinned():
+                    lines.append(f"Pinned details for {label}: {sec_pinned}")
+    else:
+        lines.append(
+            "No singer should be visible in this shot (no recognizable human faces or named "
+            "cast members; anonymous silhouettes, distant backlit crowds, inanimate figurines, "
+            "or hands-only inserts are acceptable only when explicitly requested in the "
+            "first-frame description)."
+        )
+    if shot.allow_cuts:
+        lines.append(
+            "Multi-angle montage (allow_cuts=true): deliberate camera angle cuts between "
+            "frames are expected; verify character, wardrobe, and set consistency across cuts."
+        )
+    for prop in bible.resolve_props(shot.props):
+        desc = f": {prop.description}" if prop.description else ""
+        lines.append(f"Hero prop ({prop.name}){desc}")
+    exclusions: list[str] = []
+    seen_exclusions: set[str] = set()
+    for item in [
+        *(exclusion_core(e) for e in bible.exclusions),
+        *extract_negative_exclusions(shot.still_prompt),
+    ]:
+        cleaned = " ".join(item.split())
+        if cleaned and cleaned.casefold() not in seen_exclusions:
+            seen_exclusions.add(cleaned.casefold())
+            exclusions.append(cleaned)
+    if exclusions:
+        lines.append("Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions))
+    if bible.camera_bans:
+        lines.append(
+            "Banned camera choices (fail spec_match if violated): " + "; ".join(bible.camera_bans)
+        )
+    if bible.lighting_bans:
+        lines.append(
+            "Banned lighting choices (fail spec_match if violated): "
+            + "; ".join(bible.lighting_bans)
+        )
+    if bible.rules:
+        lines.append("Production rules:\n" + "\n".join(f"- {rule}" for rule in bible.rules))
+    learned_rules = merged_learned_rules(manifest, extra_learned_rules)
+    if learned_rules:
+        lines.append(
+            "Learned production rules:\n" + "\n".join(f"- {rule}" for rule in learned_rules)
+        )
+    return "\n".join(lines)
+
+
 class VisionJudge:
     """Model-based visual judge supporting single-pass and two-pass Blind-Observer auditing.
 
@@ -242,9 +463,16 @@ class VisionJudge:
         ``custom_nodes/comfyui-open-cinema/director.py`` & ``app/graphs.py``).
     """
 
-    def __init__(self, llm: LLMClient, *, blind_observer: bool = False) -> None:
+    def __init__(
+        self,
+        llm: LLMClient,
+        *,
+        blind_observer: bool = False,
+        extra_learned_rules: Sequence[str] = (),
+    ) -> None:
         self._llm = llm
         self._blind_observer = blind_observer
+        self._extra_learned_rules: tuple[str, ...] = tuple(extra_learned_rules)
         self._lock = threading.Lock()
         self._disabled_reason: str | None = None
         self._unavailable_in_a_row = 0
@@ -428,105 +656,62 @@ class VisionJudge:
         self.record_success()
         return verdict
 
-    @staticmethod
-    def specification(shot: Shot, manifest: Manifest) -> str:
+    specification = _SpecificationDescriptor()
+
+    def judge_turnaround_video(
+        self,
+        frames_by_angle: Mapping[str, Path | np.ndarray],
+        character: Character,
+        manifest: Manifest,
+        *,
+        reference_image: Path | None = None,
+    ) -> VisionVerdict:
+        """Audit multi-angle character turnaround video frames for cross-angle consistency."""
+        if not frames_by_angle:
+            raise ValueError("frames_by_angle must contain at least one angle frame.")
         bible = manifest.visual_bible
-        character = manifest.shot_character(shot)
-        scene = bible.find_set(shot.setting)
-        lines = [
-            "SHOT SPECIFICATION",
-            f"Type: {shot.type.value}",
-            f"Framing: {shot.framing.value}",
-            f"Section of the song: {shot.section or 'n/a'}",
-            f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else ""),
-            f"First frame: {shot.still_prompt}",
-            f"Action: {shot.motion_prompt}",
-            f"Look: {bible.style}",
+        content: list[dict[str, Any]] = []
+        if reference_image is not None:
+            content += [
+                text_block("REFERENCE character turnaround sheet:"),
+                image_block(reference_image),
+            ]
+        for angle_name, frame in frames_by_angle.items():
+            clean_angle = " ".join(str(angle_name).split()) or "angle"
+            content += [
+                text_block(f"TURNAROUND ANGLE ({clean_angle}):"),
+                image_block(frame),
+            ]
+        spec_lines = [
+            "CHARACTER TURNAROUND SPECIFICATION",
+            f"Character: {character.name or 'lead'}",
+            f"Angles provided: {', '.join(str(k) for k in frames_by_angle)}",
         ]
-        if shot.type.shows_singer and len(manifest.characters) > 1:
-            singing = manifest.singing_characters(shot)
-            visible = manifest.visible_characters(shot)
-            if shot.type is ShotType.LIPSYNC and len(singing) >= 2:
-                names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
-                lead = f"BOTH {names}" if len(singing) == 2 else names
-                lines.append(
-                    f"Vocal delivery: Simultaneous duet — {lead} are singing TOGETHER; "
-                    "all singing faces must be clearly visible with unobstructed singing mouths."
-                )
-            elif shot.type is ShotType.LIPSYNC and len(singing) == 1 and len(visible) > 1:
-                solo_id, solo_char, _ = singing[0]
-                solo_label = solo_char.name or solo_id or "lead"
-                listener_list = [
-                    c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id
-                ]
-                listeners = join_names(listener_list)
-                be_verb = "are" if len(listener_list) > 1 else "is"
-                mouth_noun = "mouths" if len(listener_list) > 1 else "mouth"
-                lines.append(
-                    f"Vocal delivery: Solo in two-shot — ONLY {solo_label} is singing; "
-                    f"{listeners} {be_verb} listening with {mouth_noun} closed."
-                )
-            elif shot.type is ShotType.LIPSYNC and len(singing) == 1:
-                solo_id, solo_char, _ = singing[0]
-                solo_label = solo_char.name or solo_id or "lead"
-                lines.append(f"Vocal delivery: Solo — ONLY {solo_label} is singing.")
-            else:
-                lines.append(
-                    "Vocal delivery: Non-singing performance — mouths closed, nobody singing."
-                )
-        if shot.type.shows_singer:
-            lines.append(
-                f"Detail level for a {shot.framing.value} shot: {DETAIL_BY_FRAMING[shot.framing]}"
+        if character.appearance:
+            spec_lines.append(f"Appearance: {character.appearance}")
+        if pinned := character.pinned():
+            spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
+        if character.wardrobe:
+            spec_lines.append(
+                "Wardrobe states: "
+                + "; ".join(f"{w.id}: {w.description}" for w in character.wardrobe)
             )
-            if character.appearance:
-                lines.append(f"Singer (must match exactly): {character.appearance}")
-            if pinned := character.pinned():
-                lines.append(
-                    f"Pinned details (expected wherever the framing and angle show them): {pinned}"
-                )
-            state = character.state(shot.wardrobe)
-            if state is not None:
-                lines.append(f"Wardrobe state '{state.id}' for this shot: {state.description}")
-            visible = manifest.visible_characters(shot)
-            for sec_id, sec_char, sec_state in visible[1:]:
-                if sec_char.appearance:
-                    label = sec_char.name or sec_id or "performer"
-                    sec_w = sec_char.state(sec_state)
-                    w_text = f" Wardrobe: {sec_w.description}" if sec_w else ""
-                    lines.append(
-                        f"Additional character in shot ({label}): {sec_char.appearance}{w_text}"
-                    )
-                    if sec_pinned := sec_char.pinned():
-                        lines.append(f"Pinned details for {label}: {sec_pinned}")
-        else:
-            lines.append(
-                "No singer should be visible in this shot (no recognizable human faces or named "
-                "cast members; anonymous silhouettes, distant backlit crowds, inanimate figurines, "
-                "or hands-only inserts are acceptable only when explicitly requested in the "
-                "first-frame description)."
+        if bible.style:
+            spec_lines.append(f"Look: {bible.style}")
+        if bible.camera_bans:
+            spec_lines.append("Banned camera choices: " + "; ".join(bible.camera_bans))
+        if bible.lighting_bans:
+            spec_lines.append("Banned lighting choices: " + "; ".join(bible.lighting_bans))
+        learned_rules = merged_learned_rules(manifest, self._extra_learned_rules)
+        if learned_rules:
+            spec_lines.append(
+                "Learned production rules:\n" + "\n".join(f"- {rule}" for rule in learned_rules)
             )
-        if shot.allow_cuts:
-            lines.append(
-                "Multi-angle montage (allow_cuts=true): deliberate camera angle cuts between "
-                "frames are expected; verify character, wardrobe, and set consistency across cuts."
-            )
-        for prop in bible.resolve_props(shot.props):
-            desc = f": {prop.description}" if prop.description else ""
-            lines.append(f"Hero prop ({prop.name}){desc}")
-        exclusions: list[str] = []
-        seen_exclusions: set[str] = set()
-        for item in [
-            *(exclusion_core(e) for e in bible.exclusions),
-            *extract_negative_exclusions(shot.still_prompt),
-        ]:
-            cleaned = " ".join(item.split())
-            if cleaned and cleaned.casefold() not in seen_exclusions:
-                seen_exclusions.add(cleaned.casefold())
-                exclusions.append(cleaned)
-        if exclusions:
-            lines.append(
-                "Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions)
-            )
-        if bible.rules:
-            lines.append("Production rules:\n" + "\n".join(f"- {rule}" for rule in bible.rules))
-        return "\n".join(lines)
+        content.append(text_block("\n".join(spec_lines)))
+        verdict = self._llm.complete_json(
+            system=_TURNAROUND_VIDEO_SYSTEM,
+            content=content,
+            schema=VisionVerdict,
+        )
+        self.record_success()
+        return verdict

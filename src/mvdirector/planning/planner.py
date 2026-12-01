@@ -20,6 +20,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -60,6 +61,7 @@ from mvdirector.models import (
     WardrobeState,
     ascii_fold,
     normalize_exclusions,
+    sanitize_prompt_text,
     validate_safe_id,
 )
 from mvdirector.planning import prompts
@@ -499,6 +501,8 @@ class ShotCreative(_Reply):
     characters: list[str] = Field(default_factory=list)
     allow_cuts: bool = False
     props: list[str] = Field(default_factory=list)
+    camera_angle: str = ""
+    camera_side: Literal["", "left", "center", "right"] = ""
     anchor_line: str = ""
     visual_setup: str = ""
     music_direction_cues: list[str] = Field(default_factory=list)
@@ -512,6 +516,21 @@ class ShotCreative(_Reply):
     @classmethod
     def _coerce_null_list(cls, value: object) -> object:
         return _none_to_list(value)
+
+    @field_validator("camera_angle", mode="before")
+    @classmethod
+    def _coerce_camera_angle(cls, value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        return sanitize_prompt_text(value, max_chars=120)
+
+    @field_validator("camera_side", mode="before")
+    @classmethod
+    def _tolerate_camera_side(cls, value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        norm = value.strip().lower()
+        return norm if norm in ("left", "center", "right") else ""
 
     @field_validator("id")
     @classmethod
@@ -1970,6 +1989,7 @@ def _direct_shots(
                     video_style=config.planning.video_style,
                     solo_vocals=config.planning.vocals == "solo",
                     opening_seconds=config.planning.opening_seconds,
+                    extra_learned_rules=config.planning.learned_rules,
                 )
             except LLMUnavailableError as exc:
                 log.warning(
@@ -2157,6 +2177,71 @@ def _direct_shots(
                     char_wardrobes[cid] = w
             shot.character_wardrobes = char_wardrobes
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
+    for warning in check_consecutive_camera_repetition(manifest.shots):
+        log.warning("Camera anti-repetition: %s", warning)
+
+
+def _motion_summary(motion_prompt: str, max_chars: int = 96) -> str:
+    """Return a concise single-line summary of ``motion_prompt`` for cross-batch continuity."""
+    cleaned = sanitize_prompt_text(motion_prompt, max_chars=0)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
+def check_consecutive_camera_repetition(shots: Sequence[Shot]) -> list[str]:
+    """Deterministically flag consecutive shots that repeat camera setup (30-degree rule).
+
+    Flags:
+    - Adjacent shots in the same setting with identical ``camera_angle`` and ``camera_side``
+      (when ``camera_angle`` is specified), or identical framing with no angle shift.
+    - Three or more consecutive shots locked to the exact same ``camera_angle`` and
+      ``camera_side`` across cuts.
+    """
+    if len(shots) < 2:
+        return []
+    warnings: list[str] = []
+    same_setup_run = 1
+    for prev, curr in zip(shots, shots[1:]):
+        prev_setting = prev.setting.strip().casefold()
+        curr_setting = curr.setting.strip().casefold()
+        prev_angle = " ".join(prev.camera_angle.split()).casefold()
+        curr_angle = " ".join(curr.camera_angle.split()).casefold()
+        prev_side = prev.camera_side.strip().casefold()
+        curr_side = curr.camera_side.strip().casefold()
+        same_setting = bool(prev_setting and prev_setting == curr_setting)
+        same_explicit_angle = bool(
+            prev_angle and prev_angle == curr_angle and prev_side == curr_side
+        )
+
+        if same_setting and same_explicit_angle:
+            side_note = f" ({curr.camera_side})" if curr.camera_side else ""
+            warnings.append(
+                f"{prev.id} -> {curr.id}: consecutive shots in {curr.setting!r} repeat "
+                f"camera_angle={curr.camera_angle!r}{side_note} (shift axis by >= 30°)."
+            )
+        elif (
+            same_setting
+            and prev.framing is curr.framing
+            and not prev_angle
+            and not curr_angle
+            and prev_side == curr_side
+        ):
+            warnings.append(
+                f"{prev.id} -> {curr.id}: consecutive shots in {curr.setting!r} repeat "
+                f"framing={curr.framing.value} with no camera angle change."
+            )
+
+        if same_explicit_angle:
+            same_setup_run += 1
+            if same_setup_run >= 3 and not same_setting:
+                warnings.append(
+                    f"{prev.id} -> {curr.id}: {same_setup_run} consecutive shots locked to "
+                    f"camera_angle={curr.camera_angle!r} side={curr.camera_side or 'unspecified'}."
+                )
+        else:
+            same_setup_run = 1
+    return warnings
 
 
 def _clock(seconds: float) -> str:
@@ -2178,6 +2263,7 @@ def _ask_for_batch(
     video_style: VideoStyle = VideoStyle.LIPSYNC,
     solo_vocals: bool = False,
     opening_seconds: float = 8.0,
+    extra_learned_rules: Sequence[str] | None = None,
 ) -> dict[str, ShotCreative]:
     bible, character = manifest.visual_bible, manifest.character
     lines = []
@@ -2244,6 +2330,21 @@ def _ask_for_batch(
             lines.append("SECTION ARCS FOR THIS BATCH:\n" + "\n".join(beat_lines))
     if bible.rules:
         lines.append("PRODUCTION RULES:\n" + "\n".join(f"- {rule}" for rule in bible.rules))
+    learned_rules = prompts.merged_learned_rules(manifest, extra_learned_rules)
+    if learned_rules:
+        lines.append(
+            "LEARNED PRODUCTION RULES:\n" + "\n".join(f"- {rule}" for rule in learned_rules)
+        )
+    if bible.camera_bans:
+        lines.append(
+            "BANNED CAMERA CHOICES (never use):\n"
+            + "\n".join(f"- {ban}" for ban in bible.camera_bans)
+        )
+    if bible.lighting_bans:
+        lines.append(
+            "BANNED LIGHTING CHOICES (never use):\n"
+            + "\n".join(f"- {ban}" for ban in bible.lighting_bans)
+        )
     bible_summary = [
         f"VISUAL BIBLE\nStyle: {bible.style}\nPalette: {bible.palette}\nLighting: {bible.lighting}"
     ]
@@ -2297,14 +2398,27 @@ def _ask_for_batch(
         )
     previous = manifest.shots[max(0, offset - _CONTEXT_SHOTS) : offset]
     if previous:
+        prev_lines = []
+        for s in previous:
+            bits = [
+                f"{s.id}",
+                f"section={s.section!r}",
+                f"setting={s.setting!r}",
+                f"framing={s.framing.value}",
+                f"wardrobe={s.wardrobe}",
+            ]
+            if s.character:
+                bits.append(f"character={s.character}")
+            if s.camera_angle:
+                bits.append(f"camera_angle={s.camera_angle!r}")
+            if s.camera_side:
+                bits.append(f"camera_side={s.camera_side}")
+            if s.motion_prompt:
+                bits.append(f"motion={_motion_summary(s.motion_prompt)!r}")
+            prev_lines.append("- " + " ".join(bits))
         lines.append(
-            "ALREADY DIRECTED (for continuity):\n"
-            + "\n".join(
-                f"- {s.id} section={s.section!r} setting={s.setting!r} "
-                f"framing={s.framing.value} wardrobe={s.wardrobe}"
-                + (f" character={s.character}" if s.character else "")
-                for s in previous
-            )
+            "ALREADY DIRECTED (for continuity — vary framing, camera_angle by >= 30°, and "
+            "camera_side on the next cut):\n" + "\n".join(prev_lines)
         )
     if current_wardrobe:
         lines.append(f"CURRENT WARDROBE STATE: {current_wardrobe}")
@@ -2615,6 +2729,8 @@ def _apply_creative(
     shot.setting = _resolve_set(bible, creative.setting, shot.id)
     shot.allow_cuts = bool(allow_multicut and creative.allow_cuts)
     shot.props = _resolve_props(bible, creative.props, shot.id)
+    shot.camera_angle = creative.camera_angle
+    shot.camera_side = creative.camera_side
     shot.still_prompt = creative.still_prompt
     if (
         shot.type is ShotType.BROLL

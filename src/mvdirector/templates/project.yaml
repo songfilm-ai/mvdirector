@@ -93,6 +93,7 @@ comfy:
   output_dir: null               # ComfyUI's output folder (e.g. ${COMFY_OUTPUT_DIR}) to also delete downloaded files
   workflows_dir: workflows
   reference_notation: prose      # prose ('first/second reference image') | tags ('@image1', '@video1')
+  prompt_profile: generic        # generic | ltx | h3 | seedance | magi2 | kling
   workflows:                     # starter examples; point these at bindings for any model you prefer
     t2i: qwen_t2i.bindings.json            # reference portrait and b-roll stills
     still: qwen_edit_still.bindings.json   # singer stills from the reference portrait
@@ -126,6 +127,7 @@ planning:
   vocals: auto                   # auto | solo (lock singing to primary protagonist) | multi (duet/ensemble)
   wardrobe_monotonic: true       # a costume change is one-way (a cape taken off stays off)
   allow_multicut_shots: false    # allow the planner to emit multi-angle montage cuts (allow_cuts)
+  lipsync_widest_framing: medium_close  # close_up | medium_close | medium | wide (widest framing for singing shots)
   max_lipsync_share: 0.45        # cap on screen time the singer sings to camera: 0.7 performance,
                                  #   0.45 hybrid, 0.2 narrative; the rest becomes cutaways (null = no cap)
   audio_listen: auto             # auto | always | never: run a 1-call Gemini MP3 listen when planner is text-only
@@ -137,8 +139,8 @@ planning:
   #   model: gemini-3.8-flash
 
 reference:
-  layout: row                    # row (1x4) | grid (2x2) | columns (headshots + front/back body)
-  background: white              # white | grey (neutral grey avoids clipping glowing outfits)
+  layout: row                    # row (1x4) | grid (2x2) | columns (headshots + front/back body) | headless_3panel
+  background: white              # white | grey (flat-lit 18% mid-grey avoids clipping bright/glowing outfits)
   width: null                    # sheet size; defaults depend on layout
   height: null
   candidates: 4

@@ -153,7 +153,11 @@ def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> Quality
             closer()
         raise
     vision = (
-        VisionJudge(llm, blind_observer=config.qc.vision_blind_observer)
+        VisionJudge(
+            llm,
+            blind_observer=config.qc.vision_blind_observer,
+            extra_learned_rules=config.planning.learned_rules,
+        )
         if (llm is not None and config.qc.vision_enabled)
         else None
     )

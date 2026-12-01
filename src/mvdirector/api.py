@@ -57,7 +57,7 @@ from mvdirector.generation import reference as reference_mod
 from mvdirector.generation import upscale as upscale_mod
 from mvdirector.generation.candidates import atomic_save_png, load_rgb_candidate
 from mvdirector.generation.draft_grid import DraftGridResult
-from mvdirector.generation.plates import PlateTurnaroundResult
+from mvdirector.generation.plates import DualPlateResult, PlateTurnaroundResult
 from mvdirector.generation.preflight import CoverageFinding, check_assets, lint_reference_coverage
 from mvdirector.generation.reference import SeedReferenceResult
 from mvdirector.generation.runner import RunBudget, RunEvent, ShotRunner, load_templates
@@ -67,23 +67,28 @@ from mvdirector.llm.http import redact_url
 from mvdirector.models import (
     Analysis,
     AssetKind,
+    AssetStatus,
+    Framing,
     Manifest,
     ProjectMode,
     ReferenceSet,
     RetryStrategy,
     Review,
     SetDesign,
+    Shot,
     ShotType,
     TrackProfile,
     VideoStyle,
     normalize_exclusions,
+    validate_relative_asset_path,
 )
 from mvdirector.planning import previz as previz_plan_mod
 from mvdirector.planning.brief import ensure_writable, generate_brief, write_brief
 from mvdirector.planning.mix_planner import build_mix_manifest
 from mvdirector.planning.planner import build_manifest
-from mvdirector.project import Project
+from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.factory import build_quality_gates
+from mvdirector.qc.vision import VisionJudge
 from mvdirector.report import AttemptBucketStats, AttemptStatsSummary
 from mvdirector.retry import RetryPolicy
 from mvdirector.review import policy as review_policy
@@ -99,6 +104,7 @@ __all__ = [
     "ComfyWiringReport",
     "CoverageFinding",
     "DraftGridResult",
+    "DualPlateResult",
     "EnvironmentReport",
     "GenerateResult",
     "LLMCheckOutcome",
@@ -125,6 +131,7 @@ __all__ = [
     "export_schemas",
     "generate",
     "generate_draft_grid",
+    "generate_dual_plates",
     "generate_plate_turnaround",
     "generate_plates",
     "generate_previz",
@@ -135,6 +142,7 @@ __all__ = [
     "inspect_environment",
     "lint_assets",
     "load_status",
+    "lock_dual_plates",
     "lock_plate",
     "lock_plate_turnaround",
     "lock_previz",
@@ -150,6 +158,7 @@ __all__ = [
     "reject",
     "repair_still",
     "seed_reference_from_photos",
+    "select_canary_shot",
     "setup_project",
     "status_counts",
     "tune",
@@ -891,7 +900,7 @@ def seed_reference_from_photos(
     state: str | None = None,
     character: str | None = None,
     mode: Literal["direct", "generate"] = "direct",
-    layout: Literal["row", "grid", "columns"] | None = None,
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = None,
     include_back: bool = True,
     count: int = 1,
     lock: bool = True,
@@ -974,28 +983,68 @@ def seed_reference_from_photos(
     return result
 
 
+def _workflow_bindings_exist(project: Project, name: str) -> bool:
+    """True when ``name`` is configured in ``comfy.workflows`` and its bindings file exists."""
+    rel = project.config.comfy.workflows.get(name)
+    if not rel:
+        return False
+    try:
+        return project.path(Path(project.config.comfy.workflows_dir) / rel).is_file()
+    except ConfigError:
+        return False
+
+
 def generate_reference_videos(
     project_dir: ProjectRef,
     state: str | None = None,
     character: str | None = None,
     count: int | None = None,
     comfy_provider: ComfyEndpointProvider | None = None,
+    *,
+    vision_judge: VisionJudge | None = None,
 ) -> list[Path]:
     """Generate candidate silent turnaround reference videos from a locked sheet."""
     project = open_project(project_dir)
     manifest = project.load_manifest()
     workflow_name = "ref_video" if "ref_video" in project.config.comfy.workflows else "i2v"
     templates = load_templates(project, [workflow_name])
-    with _lease(project, comfy_provider) as comfy:
-        result = reference_mod.generate_video_candidates(
-            project,
-            manifest,
-            comfy,
-            templates,
-            state,
-            project.config.reference.video_candidates if count is None else count,
-            character_id=character,
-        )
+    if vision_judge is not None:
+        with _lease(project, comfy_provider) as comfy:
+            result = reference_mod.generate_video_candidates(
+                project,
+                manifest,
+                comfy,
+                templates,
+                state,
+                project.config.reference.video_candidates if count is None else count,
+                character_id=character,
+                vision_judge=vision_judge,
+            )
+    else:
+        with (
+            _close_llm(_build_project_llm(project)) as llm,
+            _open_qc_llm(project, llm) as qc_llm,
+            _lease(project, comfy_provider) as comfy,
+        ):
+            judge = (
+                VisionJudge(
+                    qc_llm,
+                    blind_observer=project.config.qc.vision_blind_observer,
+                    extra_learned_rules=project.config.planning.learned_rules,
+                )
+                if qc_llm is not None
+                else None
+            )
+            result = reference_mod.generate_video_candidates(
+                project,
+                manifest,
+                comfy,
+                templates,
+                state,
+                project.config.reference.video_candidates if count is None else count,
+                character_id=character,
+                vision_judge=judge,
+            )
     project.storage.push()  # candidates are not in the manifest yet; publish them now
     return result
 
@@ -1005,12 +1054,14 @@ def lock_reference_video(
     video: Path,
     state: str | None = None,
     character: str | None = None,
+    *,
+    force: bool = False,
 ) -> str:
     """Lock a silent turnaround reference video for this character/wardrobe state."""
     project = open_project(project_dir)
     with project.edit_manifest() as manifest:
         return reference_mod.lock_reference_video(
-            project, manifest, video, state, character_id=character
+            project, manifest, video, state, character_id=character, force=force
         )
 
 
@@ -1037,13 +1088,15 @@ def generate_plates(
             else any(s.parent_set for s in manifest.visual_bible.settings)
         )
     )
-    templates = load_templates(project, ["t2i", "still"] if needs_still else ["t2i"])
+    base_name = "plates_image" if _workflow_bindings_exist(project, "plates_image") else "t2i"
+    wf_names = [base_name, "still"] if needs_still else [base_name]
+    templates = load_templates(project, wf_names)
     with _lease(project, comfy_provider) as comfy:
         result = plates_mod.generate_candidates(
             project,
             manifest,
             comfy,
-            templates if needs_still else templates["t2i"],
+            templates if (needs_still or base_name == "plates_image") else templates[base_name],
             set_name,
             project.config.plates.candidates if count is None else count,
             style_ref=style_ref,
@@ -1054,11 +1107,77 @@ def generate_plates(
     return result
 
 
-def lock_plate(project_dir: ProjectRef, image: Path, set_name: str) -> Path:
-    """Lock an image as a set's plate, used as a second reference for stills."""
+def generate_dual_plates(
+    project_dir: ProjectRef,
+    set_name: str | None = None,
+    count: int | None = None,
+    *,
+    lock: bool = False,
+    comfy_provider: ComfyEndpointProvider | None = None,
+) -> dict[str, DualPlateResult]:
+    """Generate paired wide-room + close-up spot plate candidates for one or every set."""
+    project = open_project(project_dir)
+    manifest = project.load_manifest()
+    base_name = "plates_image" if _workflow_bindings_exist(project, "plates_image") else "t2i"
+    wf_names = [base_name]
+    if _workflow_bindings_exist(project, "still"):
+        wf_names.append("still")
+    templates = load_templates(project, wf_names)
+    cand_count = project.config.plates.candidates if count is None else count
+    if lock:
+        with project.run_lock(), _lease(project, comfy_provider) as comfy:
+            manifest = project.load_manifest()
+            result = plates_mod.generate_dual_plate_candidates(
+                project,
+                manifest,
+                comfy,
+                templates,
+                set_name,
+                cand_count,
+                lock=True,
+            )
+            project.save_manifest(manifest)
+            return result
+    with _lease(project, comfy_provider) as comfy:
+        result = plates_mod.generate_dual_plate_candidates(
+            project,
+            manifest,
+            comfy,
+            templates,
+            set_name,
+            cand_count,
+            lock=False,
+        )
+    project.storage.push()
+    return result
+
+
+def lock_plate(
+    project_dir: ProjectRef,
+    image: Path,
+    set_name: str,
+    *,
+    spot: Path | None = None,
+) -> Path:
+    """Lock an image as a set's plate (and optional close-up spot plate on ``spot_path``)."""
     project = open_project(project_dir)
     with project.edit_manifest() as manifest:
-        return plates_mod.lock_plate(project, manifest, image, set_name)
+        locked = plates_mod.lock_plate(project, manifest, image, set_name)
+        if spot is not None:
+            plates_mod.lock_spot_plate(project, manifest, spot, set_name)
+        return locked
+
+
+def lock_dual_plates(
+    project_dir: ProjectRef,
+    wide_image: Path,
+    spot_image: Path,
+    set_name: str,
+) -> SetDesign:
+    """Lock paired wide-room and close-up spot plates onto ``set_name``."""
+    project = open_project(project_dir)
+    with project.edit_manifest() as manifest:
+        return plates_mod.lock_dual_plates(project, manifest, wide_image, spot_image, set_name)
 
 
 def generate_plate_turnaround(
@@ -1291,6 +1410,43 @@ def _resolve_target_shots(
     return combined
 
 
+def select_canary_shot(manifest: Manifest) -> str:
+    """Pick 1 representative hero shot for a fast pre-batch canary smoke test.
+
+    Prefers the first ``LIPSYNC`` close-up/medium-close shot with an approved still (or any
+    ``LIPSYNC`` shot with a still), falling back to the first renderable shot.
+    """
+    if not manifest.shots:
+        raise MVDError("Manifest has no shots to select a canary shot from.")
+
+    def _has_approved_still(shot: Shot) -> bool:
+        return (
+            shot.still.status is AssetStatus.PASSED or shot.still.accepted_by_reviewer
+        ) and shot.still.active_attempt() is not None
+
+    def _has_any_still(shot: Shot) -> bool:
+        return shot.still.active_attempt() is not None
+
+    close_framings = (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+    tiers: tuple[Callable[[Shot], bool], ...] = (
+        lambda s: (
+            s.type is ShotType.LIPSYNC and s.framing in close_framings and _has_approved_still(s)
+        ),
+        lambda s: s.type is ShotType.LIPSYNC and _has_approved_still(s),
+        lambda s: s.type is ShotType.LIPSYNC and s.framing in close_framings and _has_any_still(s),
+        lambda s: s.type is ShotType.LIPSYNC and _has_any_still(s),
+        lambda s: _has_approved_still(s),
+        lambda s: _has_any_still(s),
+        lambda s: s.type is ShotType.LIPSYNC and s.framing in close_framings,
+        lambda s: s.type is ShotType.LIPSYNC,
+    )
+    for pred in tiers:
+        for shot in manifest.shots:
+            if pred(shot):
+                return shot.id
+    return manifest.shots[0].id
+
+
 def generate(
     project_dir: ProjectRef,
     kinds: list[AssetKind],
@@ -1303,6 +1459,7 @@ def generate(
     *,
     chapters: list[str] | None = None,
     max_concurrency: int | None = None,
+    canary: bool = False,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -1318,12 +1475,19 @@ def generate(
         if observer is not None:
             observer(event)
 
+    if canary and (shots is not None or chapters is not None):
+        raise ConfigError("Cannot combine --canary with --shot or --chapter.")
+
     project = open_project(project_dir, review_mode)
     effective_concurrency = validate_max_concurrency(
         project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
     )
     manifest = project.load_manifest()
-    selected_shots = _resolve_target_shots(manifest, shots, chapters)
+    selected_shots = (
+        [select_canary_shot(manifest)]
+        if canary
+        else _resolve_target_shots(manifest, shots, chapters)
+    )
 
     effective_kinds = list(kinds)
     if manifest.mode is ProjectMode.MIX and project.config.mix.visual_source == "stills":
@@ -1338,12 +1502,10 @@ def generate(
         active_shots = [
             s for s in manifest.shots if selected_shots is None or s.id in selected_shots
         ]
-        still_wf = project.config.comfy.workflows.get("still")
         needs_still_for_repair = (
             AssetKind.STILL in effective_kinds
             and any(s.still.pending_strategy is RetryStrategy.REPAIR_STILL for s in active_shots)
-            and bool(still_wf)
-            and project.path(Path(project.config.comfy.workflows_dir) / str(still_wf)).is_file()
+            and _workflow_bindings_exist(project, "still")
         )
         if manifest.mode is ProjectMode.MIX:
             names = ["t2i"] if AssetKind.STILL in effective_kinds else []
@@ -1374,14 +1536,20 @@ def generate(
                 if (
                     wants_broll_rescue
                     and "t2i" not in names
-                    and "t2i" in project.config.comfy.workflows
+                    and _workflow_bindings_exist(project, "t2i")
                 ):
-                    t2i_bindings = project.path(
-                        Path(project.config.comfy.workflows_dir)
-                        / project.config.comfy.workflows["t2i"]
-                    )
-                    if t2i_bindings.is_file():
-                        names.append("t2i")
+                    names.append("t2i")
+        if (
+            AssetKind.STILL in effective_kinds
+            and project.config.skin_fix.enabled
+            and "skin_fix" not in names
+            and _workflow_bindings_exist(project, "skin_fix")
+        ):
+            names.append("skin_fix")
+        if AssetKind.VIDEO in effective_kinds:
+            for opt_video_wf in ("hero_video", "broll_video", "draft_video"):
+                if opt_video_wf not in names and _workflow_bindings_exist(project, opt_video_wf):
+                    names.append(opt_video_wf)
         templates = load_templates(project, names)
         if manifest.mode is not ProjectMode.MIX and (
             AssetKind.STILL in effective_kinds or AssetKind.VIDEO in effective_kinds
@@ -1427,7 +1595,11 @@ def generate(
             effective_provider: ComfyEndpointProvider = comfy_provider or StaticComfyProvider()
             with project.run_lock(), effective_provider.lease(project) as comfy:
                 manifest = result.manifest = project.load_manifest()
-                locked_shots = _resolve_target_shots(manifest, shots, chapters)
+                locked_shots = (
+                    [select_canary_shot(manifest)]
+                    if canary
+                    else _resolve_target_shots(manifest, shots, chapters)
+                )
                 comfy.ping()
                 runner = ShotRunner(
                     project,
@@ -1453,6 +1625,69 @@ def generate(
         return result
 
 
+def _resolve_repair_image(project: Project, raw_path: Path, label: str) -> tuple[Path, bool]:
+    """Validate an existing repair image path, preventing project-relative path traversal.
+
+    Returns ``(resolved_path, is_inside_project)``.
+    """
+    if "\x00" in str(raw_path):
+        raise ConfigError(f"Invalid {label} path: must not contain NUL bytes.")
+    src = Path(raw_path)
+    try:
+        if not src.is_absolute():
+            if ".." in src.parts:
+                raise ConfigError(
+                    f"Invalid {label} path '{raw_path}': relative path traversal ('..') "
+                    "is not allowed."
+                )
+            if path_is_file(src):
+                resolved = src.resolve()
+            else:
+                candidate = project.path(src)
+                if not path_is_file(candidate):
+                    raise ConfigError(f"{label} image not found: {raw_path}")
+                resolved = candidate.resolve()
+        else:
+            if not path_is_file(src):
+                raise ConfigError(f"{label} image not found: {raw_path}")
+            resolved = src.resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ConfigError(f"Invalid {label} path '{raw_path}': {exc}") from exc
+
+    # Decode upfront so non-images or corrupt files fail immediately before acquiring locks.
+    load_rgb_candidate(resolved, label)
+    project_root = project.root.resolve()
+    inside = resolved.is_relative_to(project_root) and not src.is_symlink()
+    return resolved, inside
+
+
+def _stage_repair_artifact(
+    project: Project,
+    shot_id: str,
+    resolved: Path,
+    *,
+    inside_project: bool,
+    suffix: Literal["mask", "markup"],
+) -> str:
+    """Return a validated project-relative path for a repair mask or markup PNG."""
+    safe_id = require_safe_id(shot_id, "shot id")
+    if inside_project:
+        rel = project.rel(resolved)
+        # Re-verify through project.path() and model relative-path rules.
+        project.path(rel)
+        validated = validate_relative_asset_path(rel, f"repair_{suffix}")
+        if not validated:
+            raise ConfigError(f"Invalid repair {suffix} path: {resolved}")
+        return validated
+    img = load_rgb_candidate(resolved, f"Repair {suffix}")
+    dst = project.path(Path("assets") / "repairs" / f"{safe_id}_{suffix}.png")
+    atomic_save_png(img, dst)
+    validated = validate_relative_asset_path(project.rel(dst), f"repair_{suffix}")
+    if not validated:
+        raise ConfigError(f"Invalid repair {suffix} path: {dst}")
+    return validated
+
+
 def regenerate_still(
     project_dir: ProjectRef,
     shot_id: str,
@@ -1467,6 +1702,8 @@ def regenerate_still(
     observer: Observer | None = None,
     comfy_provider: ComfyEndpointProvider | None = None,
     max_concurrency: int | None = None,
+    mask: Path | None = None,
+    markup: Path | None = None,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
 
@@ -1478,6 +1715,8 @@ def regenerate_still(
         raise ConfigError(
             f"Invalid still regeneration strategy {strategy!r}; expected 'repair' or 'recreate'."
         )
+    if strategy != "repair" and (mask is not None or markup is not None):
+        raise ConfigError("--mask and --markup are only supported with strategy='repair'.")
     try:
         cleaned_instruction = review_policy._checked_note(instruction)
     except ValueError as exc:
@@ -1495,11 +1734,12 @@ def regenerate_still(
     _require_known_shots(manifest, [shot_id])
     shot = manifest.shot(shot_id)
 
-    def _has_workflow(name: str) -> bool:
-        rel = project.config.comfy.workflows.get(name)
-        if not rel:
-            return False
-        return project.path(Path(project.config.comfy.workflows_dir) / rel).is_file()
+    resolved_mask = (
+        _resolve_repair_image(project, mask, "Repair mask") if mask is not None else None
+    )
+    resolved_markup = (
+        _resolve_repair_image(project, markup, "Repair markup") if markup is not None else None
+    )
 
     if strategy == "repair":
         source = shot.still.active_attempt()
@@ -1507,19 +1747,25 @@ def regenerate_still(
             raise ConfigError(f"{shot_id}: no active still image on disk to repair.")
         if manifest.mode is ProjectMode.MIX:
             names = ["t2i"]
-            if _has_workflow("still"):
+            if _workflow_bindings_exist(project, "still"):
                 names.append("still")
         elif shot.type.shows_singer:
             names = ["still"]
         else:
             names = ["t2i"]
-            if _has_workflow("still"):
+            if _workflow_bindings_exist(project, "still"):
                 names.append("still")
     else:
         if manifest.mode is ProjectMode.MIX:
             names = ["t2i"]
         else:
             names = ["still"] if shot.type.shows_singer else ["t2i"]
+    if (
+        project.config.skin_fix.enabled
+        and "skin_fix" not in names
+        and _workflow_bindings_exist(project, "skin_fix")
+    ):
+        names.append("skin_fix")
 
     with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
         templates = load_templates(project, names)
@@ -1596,6 +1842,26 @@ def regenerate_still(
                     target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
                     target_shot.still.repair_instruction = cleaned_instruction or None
                     target_shot.still.repair_source_attempt = source_number
+                    if resolved_mask is not None:
+                        target_shot.still.param_overrides["repair_mask"] = _stage_repair_artifact(
+                            project,
+                            shot_id,
+                            resolved_mask[0],
+                            inside_project=resolved_mask[1],
+                            suffix="mask",
+                        )
+                    else:
+                        target_shot.still.param_overrides.pop("repair_mask", None)
+                    if resolved_markup is not None:
+                        target_shot.still.param_overrides["repair_markup"] = _stage_repair_artifact(
+                            project,
+                            shot_id,
+                            resolved_markup[0],
+                            inside_project=resolved_markup[1],
+                            suffix="markup",
+                        )
+                    else:
+                        target_shot.still.param_overrides.pop("repair_markup", None)
                 else:
                     extra = (
                         attempts
@@ -1658,6 +1924,8 @@ def repair_still(
     observer: Observer | None = None,
     comfy_provider: ComfyEndpointProvider | None = None,
     max_concurrency: int | None = None,
+    mask: Path | None = None,
+    markup: Path | None = None,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
     return regenerate_still(
@@ -1673,6 +1941,8 @@ def repair_still(
         observer=observer,
         comfy_provider=comfy_provider,
         max_concurrency=max_concurrency,
+        mask=mask,
+        markup=markup,
     )
 
 
@@ -1848,13 +2118,18 @@ def approve(
 
 
 def reject(
-    project_dir: ProjectRef, shot_id: str, note: str, target: AssetKind = AssetKind.VIDEO
+    project_dir: ProjectRef,
+    shot_id: str,
+    note: str,
+    target: AssetKind = AssetKind.VIDEO,
+    *,
+    remember: bool = False,
 ) -> None:
     """Reject a shot and send it back for regeneration with the reviewer's note."""
     _decide(
         project_dir,
         lambda manifest, project: review_policy.reject(
-            manifest, shot_id, note, target, project.config
+            manifest, shot_id, note, target, project.config, remember=remember
         ),
     )
 

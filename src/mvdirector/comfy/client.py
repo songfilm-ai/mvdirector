@@ -816,6 +816,18 @@ class ComfyClient:
         assert isinstance(name, str) and isinstance(subfolder_str, str)
         return f"{subfolder_str}/{name}" if subfolder_str else name
 
+    def _resolve_job_timeout(self, job_timeout: float | None) -> float:
+        if job_timeout is None:
+            return self._config.job_timeout
+        if (
+            isinstance(job_timeout, bool)
+            or not isinstance(job_timeout, (int, float))
+            or not math.isfinite(job_timeout)
+            or job_timeout <= 0.0
+        ):
+            raise ConfigError(f"job_timeout must be a finite number > 0, got {job_timeout!r}.")
+        return float(job_timeout)
+
     def run(
         self,
         graph: dict[str, Any],
@@ -823,8 +835,10 @@ class ComfyClient:
         destination: Path,
         *,
         partial_execution_targets: list[str] | None = None,
+        job_timeout: float | None = None,
     ) -> Path:
         """Queue ``graph``, wait for it and download its output to ``destination``."""
+        effective_timeout = self._resolve_job_timeout(job_timeout)
         with self._vram_lock:
             if not self._vram_floor_checked:
                 self.check_vram_floor()
@@ -832,7 +846,7 @@ class ComfyClient:
         started = time.monotonic()
         prompt_id = self.queue(graph, partial_execution_targets=partial_execution_targets)
         self._emit_progress(ComfyProgress(prompt_id=prompt_id, state="queued", elapsed_seconds=0.0))
-        entry = self.wait(prompt_id)
+        entry = self.wait(prompt_id, job_timeout=effective_timeout)
         self._emit_progress(
             ComfyProgress(
                 prompt_id=prompt_id,
@@ -884,8 +898,9 @@ class ComfyClient:
         log.debug("Queued prompt %s", prompt_id)
         return prompt_id
 
-    def wait(self, prompt_id: str) -> dict[str, Any]:
+    def wait(self, prompt_id: str, *, job_timeout: float | None = None) -> dict[str, Any]:
         """Block until the prompt finishes; return its history entry."""
+        effective_timeout = self._resolve_job_timeout(job_timeout)
         _validate_prompt_id(prompt_id, label="Invalid ComfyUI prompt_id")
         encoded_id = urllib.parse.quote(prompt_id, safe="")
         started = time.monotonic()
@@ -893,7 +908,7 @@ class ComfyClient:
         min_step = (
             self._config.poll_interval
             if self._config.poll_interval > 0.0
-            else max(0.05, self._config.job_timeout / 1000.0)
+            else max(0.05, effective_timeout / 1000.0)
         )
         statusless_polls = 0
         ws_listener: _ComfyWsProgressListener | None = None
@@ -908,7 +923,7 @@ class ComfyClient:
             )
             ws_listener.start()
         try:
-            while waited <= self._config.job_timeout:
+            while waited <= effective_timeout:
                 history = _json_dict(self._request("GET", f"/history/{encoded_id}"), "GET /history")
                 entry = history.get(prompt_id)
                 if isinstance(entry, dict):
@@ -944,9 +959,7 @@ class ComfyClient:
                         self._poll_queue_progress(prompt_id, elapsed=now - started)
                 self._sleep(self._config.poll_interval)
                 waited = max(waited + min_step, time.monotonic() - started)
-            raise ComfyJobError(
-                f"ComfyUI job {prompt_id} timed out after {self._config.job_timeout}s"
-            )
+            raise ComfyJobError(f"ComfyUI job {prompt_id} timed out after {effective_timeout}s")
         finally:
             if ws_listener is not None:
                 ws_listener.stop()
