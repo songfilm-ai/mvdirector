@@ -172,7 +172,7 @@ _CAMERA_BRAND_JARGON_RE = re.compile(
     r"Sony\s+Venice(?:\s*2)?|"
     r"Cooke(?:\s+(?:Anamorphic(?:/i)?|S4(?:/i)?|Panchro|Speed\s+Panchro))?|"
     r"Aputure(?:\s+(?:1200d|600d|300d|300x|600x|Nova|Amaran|LS|Pro|Storm|Electro)[A-Za-z0-9-]*)*|"
-    r"Profoto(?:\s+(?:B10X?|D2|Pro-11|A10|Softbox)[A-Za-z0-9-]*)*|"
+    r"Profoto(?:\s+(?:B10|D2|Pro-11|A10|Softbox)[A-Za-z0-9-]*)*|"
     r"Zeiss\s+Supreme(?:\s+Primes?)?"
     r")\b(?:\s+(?:cinema\s+camera|camera|lens(?:es)?|primes?|anamorphic|lights?|lighting|strobes?))?",
     re.IGNORECASE,

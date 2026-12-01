@@ -255,9 +255,7 @@ def check_assets(
             "will be skipped."
         )
     if plates_image is not None and not plates_image.accepts("positive_prompt"):
-        result.warnings.append(
-            "Optional workflow 'plates_image' has no 'positive_prompt' binding."
-        )
+        result.warnings.append("Optional workflow 'plates_image' has no 'positive_prompt' binding.")
     return result
 
 

@@ -252,8 +252,7 @@ def reject(
         rule = sanitize_learned_rule(note)
         if rule is not None:
             existing = manifest.visual_bible.learned_rules
-            if (
-                len(existing) < MAX_LEARNED_RULES
-                and rule.casefold() not in {r.casefold() for r in existing}
-            ):
+            if len(existing) < MAX_LEARNED_RULES and rule.casefold() not in {
+                r.casefold() for r in existing
+            }:
                 existing.append(rule)

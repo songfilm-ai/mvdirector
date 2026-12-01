@@ -147,8 +147,9 @@ def test_turnaround_qc_sidecar_and_prelock_guard(
         )
     )
     fake = FakeComfy(mp4=sample_mp4)
-    comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
-    try:
+    with ComfyClient(
+        project.config.comfy, transport=fake.transport(), sleep=lambda _: None
+    ) as comfy:
         templates = load_templates(project, ["i2v"])
         candidates = reference.generate_video_candidates(
             project,
@@ -159,8 +160,6 @@ def test_turnaround_qc_sidecar_and_prelock_guard(
             count=1,
             vision_judge=failing_judge,  # type: ignore[arg-type]
         )
-    finally:
-        comfy.close()
 
     cand = candidates[0]
     sidecar = reference.turnaround_qc_sidecar_path(cand)
@@ -431,9 +430,7 @@ def test_letterbox_filter_math_and_validation() -> None:
         assemble.letterbox_filter(1920, 1080, "4:3")
 
 
-def test_assemble_applies_letterbox_preserving_16_9_dimensions(
-    project, analysis, tmp_path
-) -> None:
+def test_assemble_applies_letterbox_preserving_16_9_dimensions(project, analysis, tmp_path) -> None:
     project.config.video.width = 320
     project.config.video.height = 180
     project.config.video.letterbox_aspect = "2.39:1"
@@ -517,8 +514,9 @@ def test_plates_prefers_plates_image_and_dual_plates_sets_spot_path(
         return real_render(**kwargs)
 
     fake = FakeComfy(png=sample_png)
-    comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
-    try:
+    with ComfyClient(
+        project.config.comfy, transport=fake.transport(), sleep=lambda _: None
+    ) as comfy:
         orig = plates.render_candidate_batch
         plates.render_candidate_batch = _spy_render  # type: ignore[assignment]
         try:
@@ -544,8 +542,6 @@ def test_plates_prefers_plates_image_and_dual_plates_sets_spot_path(
             )
         finally:
             plates.render_candidate_batch = orig  # type: ignore[assignment]
-    finally:
-        comfy.close()
 
     assert used_templates == ["plates_image", "still"]
     res = dual["Velvet Lounge"]

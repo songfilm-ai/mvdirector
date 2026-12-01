@@ -445,10 +445,7 @@ def upscale_videos(
                         chunk_out = tmp / f"chunk_{chunk_idx:03d}_out.mp4"
                         _split_chunk(source, chunk_in, chunk_start, chunk_dur, src_fps)
                         chunk_audio: Path | None = None
-                        if (
-                            audio_slice_path is not None
-                            and audio_slice_dur > chunk_start + 0.05
-                        ):
+                        if audio_slice_path is not None and audio_slice_dur > chunk_start + 0.05:
                             chunk_audio = tmp / f"chunk_{chunk_idx:03d}_audio.wav"
                             media.slice_audio(
                                 audio_slice_path,

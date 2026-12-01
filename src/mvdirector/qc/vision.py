@@ -305,7 +305,8 @@ class _SpecificationCallable(Protocol):
         manifest: Manifest,
         *,
         extra_learned_rules: Sequence[str] | None = None,
-    ) -> str: ...
+    ) -> str:
+        """Build a vision QC specification for ``shot``."""
 
 
 class _SpecificationDescriptor:

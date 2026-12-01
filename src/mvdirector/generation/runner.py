@@ -749,9 +749,7 @@ class ShotRunner:
     ) -> tuple[Path | None, bool]:
         """Resolve turnaround video for ``character`` in ``state_id`` without outfit bleed."""
         default_key = character.wardrobe[0].id if character.wardrobe else BASE_STATE
-        is_non_default_state = bool(
-            state_id and state_id != default_key and state_id != BASE_STATE
-        )
+        is_non_default_state = bool(state_id and state_id != default_key and state_id != BASE_STATE)
         if is_non_default_state:
             assert state_id is not None
             state_ref = character.references.get(state_id)
@@ -828,10 +826,12 @@ class ShotRunner:
     def _extract_context_video(self, prev: Shot, video_path: Path, last_idx: int) -> Path:
         """Extract trailing ``continue_context_seconds`` from ``prev``'s clip via FFmpeg."""
         ctx_seconds = float(self._project.config.video.continue_context_seconds)
-        probed_dur = 0.0
         source_fps = float(self._manifest.fps)
-        with suppress(MediaToolError):
+        try:
             info = media.probe(video_path)
+        except MediaToolError:
+            probed_dur = 0.0
+        else:
             probed_dur = info.duration
             if info.fps is not None and info.fps > 0:
                 source_fps = info.fps
@@ -2266,9 +2266,7 @@ class ShotRunner:
                 self._with_audio(previz_depth), client=client
             )
         resolved_driving = (
-            driving_video
-            if driving_video is not None
-            else self._driving_video_for(shot, template)
+            driving_video if driving_video is not None else self._driving_video_for(shot, template)
         )
         if resolved_driving is not None:
             params["driving_video"] = self._upload(

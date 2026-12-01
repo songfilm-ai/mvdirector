@@ -1105,9 +1105,7 @@ def assemble(
             pair_names.append(pair_name if overlap > 0 else None)
 
         has_any_xfade = len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
-        defer_letterbox = bool(letterbox_vf) and (
-            video_cfg.color_drift_correction or has_any_xfade
-        )
+        defer_letterbox = bool(letterbox_vf) and (video_cfg.color_drift_correction or has_any_xfade)
 
         # Partition clips into independent chains so CONTINUE color-drift joins run sequentially
         # while all independent CUT clips conform in parallel.

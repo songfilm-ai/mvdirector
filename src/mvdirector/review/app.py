@@ -115,9 +115,7 @@ def _circle_bbox(width: int, height: int, cx: float, cy: float, radius: float) -
     return (px - r, py - r, px + r, py + r)
 
 
-def _draw_markup_preview(
-    image: Image.Image, *, cx: float, cy: float, radius: float
-) -> Image.Image:
+def _draw_markup_preview(image: Image.Image, *, cx: float, cy: float, radius: float) -> Image.Image:
     """Return an annotated RGB copy of ``image`` with a crisp red circle outline."""
     fcx, fcy, frad = _validate_circle_params(cx, cy, radius)
     annotated = image.convert("RGB").copy()
@@ -308,9 +306,7 @@ def _render_shot(project: Project, shot: Shot, *, stills_only: bool = False) -> 
                     st.error(str(exc))
             if run_repair:
                 if project.is_locked:
-                    st.error(
-                        "A generation run is in progress. Repair can run once it finishes."
-                    )
+                    st.error("A generation run is in progress. Repair can run once it finishes.")
                 else:
                     try:
                         mask_path, markup_path = render_markup_and_mask(

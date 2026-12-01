@@ -1429,9 +1429,9 @@ def select_canary_shot(manifest: Manifest) -> str:
 
     close_framings = (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
     tiers: tuple[Callable[[Shot], bool], ...] = (
-        lambda s: s.type is ShotType.LIPSYNC
-        and s.framing in close_framings
-        and _has_approved_still(s),
+        lambda s: (
+            s.type is ShotType.LIPSYNC and s.framing in close_framings and _has_approved_still(s)
+        ),
         lambda s: s.type is ShotType.LIPSYNC and _has_approved_still(s),
         lambda s: s.type is ShotType.LIPSYNC and s.framing in close_framings and _has_any_still(s),
         lambda s: s.type is ShotType.LIPSYNC and _has_any_still(s),
@@ -1853,14 +1853,12 @@ def regenerate_still(
                     else:
                         target_shot.still.param_overrides.pop("repair_mask", None)
                     if resolved_markup is not None:
-                        target_shot.still.param_overrides["repair_markup"] = (
-                            _stage_repair_artifact(
-                                project,
-                                shot_id,
-                                resolved_markup[0],
-                                inside_project=resolved_markup[1],
-                                suffix="markup",
-                            )
+                        target_shot.still.param_overrides["repair_markup"] = _stage_repair_artifact(
+                            project,
+                            shot_id,
+                            resolved_markup[0],
+                            inside_project=resolved_markup[1],
+                            suffix="markup",
                         )
                     else:
                         target_shot.still.param_overrides.pop("repair_markup", None)

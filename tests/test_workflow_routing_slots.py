@@ -1564,4 +1564,3 @@ def test_runner_propagates_planning_learned_rules_into_still_and_motion_prompts(
         assert "Keep microphone stand out of close-up foreground" in prompt_text
         assert prompt_text.lower().count("preserve natural matte skin texture") == 1
     assert manifest.visual_bible.learned_rules == ["preserve natural matte skin texture"]
-
