@@ -18,9 +18,9 @@ import logging
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
 from mvdirector.config import expand_env
 from mvdirector.errors import ConfigError, WorkflowBindingError
@@ -37,16 +37,22 @@ OPTIONAL_FILE_PARAMS = frozenset(
         "reference_face",
         "reference_image_2",
         "set_image",
+        "set_spot_image",
         "prop_image",
         "prop_image_2",
         "audio_video",
         "reference_video",
         "previz_video",
         "previz_depth_video",
+        "driving_video",
+        "context_video",
         "end_image",
         "previous_frame",
         "draft_grid_image",
         "sketch_image",
+        "grade_ref_image",
+        "mask_image",
+        "markup_image",
     }
 )
 
@@ -54,6 +60,8 @@ OPTIONAL_FILE_PARAMS = frozenset(
 _EXTRA_REF_IMAGE_RE = re.compile(r"^reference_image_([1-9][0-9]*)\Z")
 _EXTRA_PROP_IMAGE_RE = re.compile(r"^prop_image_([1-9][0-9]*)\Z")
 _EXTRA_REF_FACE_RE = re.compile(r"^reference_image_([1-9][0-9]*)_face\Z")
+_EXTRA_REF_VIDEO_RE = re.compile(r"^reference_video_([1-9][0-9]*)\Z")
+_EXTRA_KEYFRAME_RE = re.compile(r"^keyframe_image_([1-9][0-9]*)\Z")
 
 
 def is_optional_file_param(name: str) -> bool:
@@ -63,6 +71,10 @@ def is_optional_file_param(name: str) -> bool:
     for pattern in (_EXTRA_REF_IMAGE_RE, _EXTRA_PROP_IMAGE_RE, _EXTRA_REF_FACE_RE):
         match = pattern.match(name)
         if match is not None and int(match.group(1)) >= 2:
+            return True
+    for pattern in (_EXTRA_REF_VIDEO_RE, _EXTRA_KEYFRAME_RE):
+        match = pattern.match(name)
+        if match is not None and int(match.group(1)) >= 1:
             return True
     return False
 
@@ -89,6 +101,42 @@ class WorkflowBindings(BaseModel):
     required: list[str] = Field(default_factory=list)
     defaults: dict[str, Any] = Field(default_factory=dict)
     output: OutputSpec = Field(default_factory=OutputSpec)
+    job_timeout: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional per-workflow HTTP poll timeout in seconds overriding comfy.job_timeout."
+        ),
+    )
+    slot_priority: Literal["lead_first", "set_first"] = Field(
+        default="lead_first",
+        description=(
+            "Reference slot ordering for multi-image editors: 'lead_first' (default) or "
+            "'set_first' (canvas-first editors placing set_image in slot 1)."
+        ),
+    )
+    min_chain_steps: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Minimum sampling steps enforced when latent-context chaining binds context_video."
+        ),
+    )
+    single_pass_chain: bool = Field(
+        default=False,
+        description=(
+            "When true and context_video is bound on a CONTINUE shot, pass "
+            "skip_inline_upscale=True if declared in bindings.inputs."
+        ),
+    )
+
+    @field_validator("job_timeout", "min_chain_steps", mode="before")
+    @classmethod
+    def _reject_bool_for_number(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(f"{info.field_name} must be a number, not a boolean.")
+        return value
 
 
 class WorkflowTemplate:

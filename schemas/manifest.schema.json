@@ -936,6 +936,19 @@
           "description": "Cropped set plate panels keyed by angle (wide, reverse, side, detail).",
           "title": "Panels",
           "type": "object"
+        },
+        "spot_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional project-relative spatial/relighting spot plate path.",
+          "title": "Spot Path"
         }
       },
       "required": [
@@ -1262,6 +1275,69 @@
           "title": "Sfx Duck Db",
           "type": "number"
         },
+        "camera_angle": {
+          "default": "",
+          "description": "Optional planned camera angle descriptor (e.g. 'low three-quarter', 'eye-level').",
+          "title": "Camera Angle",
+          "type": "string"
+        },
+        "camera_side": {
+          "default": "",
+          "description": "Optional planned camera side placement relative to the subject.",
+          "enum": [
+            "",
+            "left",
+            "center",
+            "right"
+          ],
+          "title": "Camera Side",
+          "type": "string"
+        },
+        "workflow_class": {
+          "default": "",
+          "description": "Optional workflow routing tier ('hero', 'standard', or 'broll').",
+          "enum": [
+            "",
+            "hero",
+            "standard",
+            "broll"
+          ],
+          "title": "Workflow Class",
+          "type": "string"
+        },
+        "motion_speed": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional motion speed multiplier hint for video generation.",
+          "title": "Motion Speed"
+        },
+        "driving_video": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional project-relative driving motion video path.",
+          "title": "Driving Video"
+        },
+        "lock_mouth": {
+          "default": false,
+          "description": "Keep the subject's mouth closed and steady during non-singing shots.",
+          "title": "Lock Mouth",
+          "type": "boolean"
+        },
         "audio_slice": {
           "$ref": "#/$defs/AudioSlice"
         },
@@ -1452,6 +1528,38 @@
             "type": "string"
           },
           "title": "Exclusions",
+          "type": "array"
+        },
+        "learned_rules": {
+          "description": "Sanitized production lessons learned across takes and injected into planning and generation prompts.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Learned Rules",
+          "type": "array"
+        },
+        "palette_hex": {
+          "description": "Validated #RRGGBB color swatches for grading/tooling only (never injected raw into diffusion prompts).",
+          "items": {
+            "type": "string"
+          },
+          "title": "Palette Hex",
+          "type": "array"
+        },
+        "camera_bans": {
+          "description": "Banned camera moves or angles enforced across planning, prompts, and QC.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Camera Bans",
+          "type": "array"
+        },
+        "lighting_bans": {
+          "description": "Banned lighting setups or color casts enforced across planning, prompts, and QC.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Lighting Bans",
           "type": "array"
         }
       },

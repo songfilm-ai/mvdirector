@@ -14,12 +14,17 @@ edits of the first, changing only the clothes, so it is the same person in every
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import os
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 from mvdirector import media
@@ -27,27 +32,47 @@ from mvdirector.audio.stems import atomic_copy
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import ReferenceConfig
-from mvdirector.errors import ConfigError
+from mvdirector.errors import ConfigError, LLMError, MVDError
 from mvdirector.generation.candidates import (
     atomic_save_png,
     ensure_upload_audio_track,
     load_rgb_candidate,
     render_candidate_batch,
 )
-from mvdirector.models import COLUMNS_PANEL_NAMES, PANEL_NAMES, Manifest, ReferenceSet
+from mvdirector.models import (
+    COLUMNS_PANEL_NAMES,
+    HEADLESS_3PANEL_NAMES,
+    PANEL_NAMES,
+    Character,
+    Manifest,
+    ReferenceSet,
+)
 from mvdirector.planning import prompts
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.project import Project, require_safe_id
-from mvdirector.store import path_is_file
+from mvdirector.store import atomic_write, path_is_file
+
+if TYPE_CHECKING:
+    from mvdirector.qc.vision import VisionJudge
 
 log = logging.getLogger(__name__)
 
 # Allowed width/height ratios, to catch an image that is not a sheet in the configured layout.
-_ASPECT_RANGE = {"row": (1.6, 10.0), "grid": (0.75, 1.35), "columns": (1.1, 2.2)}
+_ASPECT_RANGE = {
+    "row": (1.6, 10.0),
+    "grid": (0.75, 1.35),
+    "columns": (1.1, 2.2),
+    "headless_3panel": (1.1, 2.2),
+}
 _ALLOWED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 SEED_ANGLE_NAMES = ("front", "profile", "three_quarter", "face", "back")
 SEED_GRID_PANEL_NAMES = ("front", "profile", "back", "face")
 MAX_SEED_PHOTOS = 10
+_TURNAROUND_ANGLES = ("0°", "90°", "180°", "270°", "360°")
+_DEFAULT_TURNAROUND_BORDER_FRACTION = 0.08
+_DEFAULT_TURNAROUND_MAX_BORDER_DIFF = 12.0
+_DEFAULT_TURNAROUND_MIN_VISION_SCORE = 0.70
+_MAX_TURNAROUND_SIDECAR_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -67,15 +92,19 @@ def split_sheet(
     *,
     panel_names: tuple[str, ...] | None = None,
 ) -> dict[str, Image.Image]:
-    """Cut a four-panel sheet into panels.
+    """Cut a multi-panel reference sheet into individual angle panels.
 
     ``row`` is four panels left to right (front, profile, three_quarter, face). ``grid`` is a 2x2
     grid read left to right, top to bottom. ``columns`` has two stacked headshots on the left
     (face, profile) and full-height front and back columns across the center and right.
+    ``headless_3panel`` has three equal full-height neck-down columns (front, side, back).
     ``inset`` trims that share of each panel on every side to drop dividers and labels.
     """
-    if panel_names is not None and len(panel_names) != 4:
-        raise ConfigError(f"Expected 4 panel names for '{layout}' sheet, got {len(panel_names)}.")
+    expected_count = 3 if layout == "headless_3panel" else 4
+    if panel_names is not None and len(panel_names) != expected_count:
+        raise ConfigError(
+            f"Expected {expected_count} panel names for '{layout}' sheet, got {len(panel_names)}."
+        )
     width, height = image.size
     if layout == "row":
         names: tuple[str, ...] = panel_names or PANEL_NAMES
@@ -96,8 +125,13 @@ def split_sheet(
             (c1, 0, c2, height),
             (c2, 0, width, height),
         ]
+    elif layout == "headless_3panel":
+        names = panel_names or HEADLESS_3PANEL_NAMES
+        cells = [(i * width // 3, 0, (i + 1) * width // 3, height) for i in range(3)]
     else:
-        raise ConfigError(f"Unknown sheet layout '{layout}'. Use 'row', 'grid' or 'columns'.")
+        raise ConfigError(
+            f"Unknown sheet layout '{layout}'. Use 'row', 'grid', 'columns' or 'headless_3panel'."
+        )
     panels = {}
     for name, (left, top, right, bottom) in zip(names, cells):
         dx, dy = int((right - left) * inset), int((bottom - top) * inset)
@@ -340,6 +374,265 @@ def _existing_reference(
     )
 
 
+def turnaround_qc_sidecar_path(video_path: Path) -> Path:
+    """Return the ``<candidate>.qc.json`` sidecar path next to a turnaround video candidate."""
+    return video_path.with_name(f"{video_path.name}.qc.json")
+
+
+def measure_turnaround_camera_stability(
+    frames: Sequence[np.ndarray],
+    *,
+    border_fraction: float = _DEFAULT_TURNAROUND_BORDER_FRACTION,
+    max_mean_diff: float = _DEFAULT_TURNAROUND_MAX_BORDER_DIFF,
+) -> tuple[bool, float]:
+    """Measure outer-border pixel stability across turnaround frames to verify a static camera.
+
+    Returns ``(passed, max_border_mean_abs_diff)`` on the 0–255 pixel scale.
+    """
+    if (
+        isinstance(border_fraction, bool)
+        or not math.isfinite(border_fraction)
+        or not (0.0 < border_fraction < 0.5)
+    ):
+        raise ConfigError(
+            f"border_fraction must be a finite float in (0.0, 0.5), got {border_fraction!r}."
+        )
+    if isinstance(max_mean_diff, bool) or not math.isfinite(max_mean_diff) or max_mean_diff < 0.0:
+        raise ConfigError(
+            f"max_mean_diff must be a non-negative finite float, got {max_mean_diff!r}."
+        )
+    if len(frames) < 2:
+        return True, 0.0
+
+    first = np.asarray(frames[0])
+    if first.ndim < 2 or first.shape[0] == 0 or first.shape[1] == 0:
+        return False, 255.0
+    height, width = int(first.shape[0]), int(first.shape[1])
+    bh = max(1, int(round(height * border_fraction)))
+    bw = max(1, int(round(width * border_fraction)))
+
+    mask = np.zeros((height, width), dtype=bool)
+    mask[:bh, :] = True
+    mask[-bh:, :] = True
+    mask[:, :bw] = True
+    mask[:, -bw:] = True
+
+    base = first[mask].astype(np.float32)
+    worst_diff = 0.0
+    for frame in frames[1:]:
+        arr = np.asarray(frame)
+        if arr.shape != first.shape:
+            return False, 255.0
+        diff = float(np.mean(np.abs(arr[mask].astype(np.float32) - base)))
+        if diff > worst_diff:
+            worst_diff = diff
+    return worst_diff <= max_mean_diff, worst_diff
+
+
+def _turnaround_qc_score(
+    *,
+    camera_stable: bool,
+    border_diff: float,
+    max_border_diff: float,
+    vision_summary: dict[str, Any] | None,
+) -> float:
+    """Compute a normalized [0.0, 1.0] QC score from turnaround vision & camera-stability data."""
+    if max_border_diff <= 0.0:
+        camera_score = 1.0 if camera_stable else 0.0
+    elif camera_stable:
+        camera_score = max(0.7, 1.0 - 0.3 * (border_diff / max_border_diff))
+    else:
+        camera_score = max(0.0, min(0.45, 0.45 * (max_border_diff / max(border_diff, 1e-6))))
+
+    if (
+        isinstance(vision_summary, dict)
+        and isinstance(vision_summary.get("spec_match"), (int, float))
+        and not isinstance(vision_summary.get("spec_match"), bool)
+        and isinstance(vision_summary.get("artifact_free"), (int, float))
+        and not isinstance(vision_summary.get("artifact_free"), bool)
+    ):
+        components = [float(vision_summary["spec_match"]), float(vision_summary["artifact_free"])]
+        char_match = vision_summary.get("character_match")
+        if isinstance(char_match, (int, float)) and not isinstance(char_match, bool):
+            components.append(float(char_match))
+        vision_avg = sum(components) / len(components)
+        raw = vision_avg if camera_stable else min(vision_avg * 0.5, camera_score)
+    else:
+        raw = camera_score
+    return round(max(0.0, min(1.0, raw)), 4)
+
+
+def _read_turnaround_sidecar(
+    sidecar: Path, *, force: bool
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Safely read a regular, bounded turnaround ``.qc.json`` sidecar, rejecting symlinks.
+
+    Returns ``(raw_text, parsed_dict)`` when a valid regular JSON object file exists and is
+    within ``_MAX_TURNAROUND_SIDECAR_BYTES``, or ``(None, None)`` when absent/ignored.
+    """
+    if sidecar.is_symlink():
+        raise MVDError(f"Refusing to read symlinked turnaround QC sidecar: {sidecar}")
+    try:
+        st = os.lstat(sidecar)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        if not force:
+            raise MVDError(f"Could not inspect turnaround QC sidecar {sidecar}: {exc}") from exc
+        return None, None
+
+    if stat.S_ISLNK(st.st_mode):
+        raise MVDError(f"Refusing to read symlinked turnaround QC sidecar: {sidecar}")
+    if not stat.S_ISREG(st.st_mode):
+        if not force:
+            raise MVDError(f"Turnaround QC sidecar is not a regular file: {sidecar}")
+        return None, None
+    if st.st_size > _MAX_TURNAROUND_SIDECAR_BYTES:
+        if not force:
+            raise MVDError(
+                f"Turnaround QC sidecar exceeds {_MAX_TURNAROUND_SIDECAR_BYTES} byte limit "
+                f"({st.st_size} bytes): {sidecar}"
+            )
+        log.warning("Skipping oversized turnaround QC sidecar (%d bytes): %s", st.st_size, sidecar)
+        return None, None
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(sidecar, flags)
+    except OSError as exc:
+        if sidecar.is_symlink():
+            raise MVDError(f"Refusing to read symlinked turnaround QC sidecar: {sidecar}") from exc
+        if not force:
+            raise MVDError(f"Could not read turnaround QC sidecar {sidecar}: {exc}") from exc
+        return None, None
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
+            if not force:
+                raise MVDError(f"Turnaround QC sidecar is not a regular file: {sidecar}")
+            return None, None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(_MAX_TURNAROUND_SIDECAR_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw_bytes) > _MAX_TURNAROUND_SIDECAR_BYTES:
+        if not force:
+            raise MVDError(
+                f"Turnaround QC sidecar exceeds {_MAX_TURNAROUND_SIDECAR_BYTES} byte limit: "
+                f"{sidecar}"
+            )
+        log.warning("Skipping oversized turnaround QC sidecar: %s", sidecar)
+        return None, None
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+        parsed = json.loads(raw_text)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    return raw_text, parsed
+
+
+def evaluate_turnaround_candidate(
+    video_path: Path,
+    character: Character,
+    manifest: Manifest,
+    vision_judge: VisionJudge | None = None,
+    *,
+    reference_image: Path | None = None,
+    max_border_diff: float = _DEFAULT_TURNAROUND_MAX_BORDER_DIFF,
+    min_vision_score: float = _DEFAULT_TURNAROUND_MIN_VISION_SCORE,
+) -> dict[str, Any]:
+    """Extract 5 evenly spaced turnaround frames, run static-camera + Vision QC, and save JSON."""
+    all_frames = media.extract_frames(video_path, width=512)
+    if not all_frames:
+        raise MVDError(f"No frames could be extracted from turnaround video: {video_path}")
+    count = len(_TURNAROUND_ANGLES)
+    if len(all_frames) <= count:
+        indices = [min(len(all_frames) - 1, idx) for idx in range(count)]
+    else:
+        indices = [round(idx * (len(all_frames) - 1) / (count - 1)) for idx in range(count)]
+    sampled = [all_frames[idx] for idx in indices]
+    frames_by_angle = dict(zip(_TURNAROUND_ANGLES, sampled))
+
+    camera_stable, border_diff = measure_turnaround_camera_stability(
+        sampled, max_mean_diff=max_border_diff
+    )
+    issues: list[str] = []
+    if not camera_stable:
+        issues.append(
+            f"Camera not static across turnaround (outer border diff {border_diff:.2f} > "
+            f"{max_border_diff:.2f})"
+        )
+
+    vision_summary: dict[str, Any] | None = None
+    vision_passed = True
+    if vision_judge is not None and vision_judge.disabled_reason is None:
+        try:
+            verdict = vision_judge.judge_turnaround_video(
+                frames_by_angle,
+                character,
+                manifest,
+                reference_image=reference_image,
+            )
+        except LLMError as exc:
+            log.warning("Turnaround vision QC skipped for %s: %s", video_path.name, exc)
+            vision_summary = {"skipped": True, "error": str(exc)}
+        else:
+            vision_passed = (
+                verdict.spec_match >= min_vision_score
+                and verdict.artifact_free >= min_vision_score
+                and (verdict.character_match is None or verdict.character_match >= min_vision_score)
+            )
+            vision_summary = {
+                "passed": vision_passed,
+                "spec_match": verdict.spec_match,
+                "artifact_free": verdict.artifact_free,
+                "character_match": verdict.character_match,
+                "issues": list(verdict.issues),
+                "fix": verdict.fix,
+            }
+            if not vision_passed:
+                if verdict.issues:
+                    issues.extend(verdict.issues)
+                else:
+                    char_note = (
+                        f", character={verdict.character_match:.2f}"
+                        if verdict.character_match is not None
+                        else ""
+                    )
+                    issues.append(
+                        f"Vision turnaround QC below {min_vision_score:.2f} "
+                        f"(spec={verdict.spec_match:.2f}, artifacts={verdict.artifact_free:.2f}"
+                        f"{char_note})"
+                    )
+
+    score = _turnaround_qc_score(
+        camera_stable=bool(camera_stable),
+        border_diff=border_diff,
+        max_border_diff=max_border_diff,
+        vision_summary=vision_summary,
+    )
+    summary: dict[str, Any] = {
+        "video": video_path.name,
+        "passed": bool(camera_stable and vision_passed),
+        "score": score,
+        "camera_stable": bool(camera_stable),
+        "border_diff": round(border_diff, 4),
+        "max_border_diff": max_border_diff,
+        "angles_sampled": list(frames_by_angle),
+        "vision": vision_summary,
+        "issues": issues,
+    }
+    sidecar = turnaround_qc_sidecar_path(video_path)
+    atomic_write(sidecar, json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
 def generate_video_candidates(
     project: Project,
     manifest: Manifest,
@@ -348,6 +641,8 @@ def generate_video_candidates(
     state_id: str | None,
     count: int,
     character_id: str | None = None,
+    *,
+    vision_judge: VisionJudge | None = None,
 ) -> list[Path]:
     """Render ``count`` silent character turnaround reference videos from a locked sheet."""
     char_id, character, key, prefix = target_state(manifest, state_id, character_id)
@@ -401,7 +696,7 @@ def generate_video_candidates(
         chained_from_base=chained,
     )
     offset = _seed_offset(manifest, char_id, character, key) + 50
-    return render_candidate_batch(
+    candidates = render_candidate_batch(
         comfy=comfy,
         template=template,
         base_params=params,
@@ -413,6 +708,16 @@ def generate_video_candidates(
         extension=".mp4",
         max_concurrency=project.config.comfy.max_concurrency,
     )
+    if vision_judge is not None:
+        for candidate in candidates:
+            evaluate_turnaround_candidate(
+                candidate,
+                character,
+                manifest,
+                vision_judge,
+                reference_image=sheet_path,
+            )
+    return candidates
 
 
 def lock_reference_video(
@@ -421,6 +726,8 @@ def lock_reference_video(
     video_path: Path,
     state_id: str | None = None,
     character_id: str | None = None,
+    *,
+    force: bool = False,
 ) -> str:
     """Copy a chosen turnaround reference video into the project and record it on the state."""
     if not path_is_file(video_path):
@@ -434,6 +741,20 @@ def lock_reference_video(
     info = media.probe(video_path)
     if info.width is None or info.height is None:
         raise ConfigError(f"Reference video has no video stream: {video_path}")
+    sidecar = turnaround_qc_sidecar_path(video_path)
+    sidecar_text, qc_data = _read_turnaround_sidecar(sidecar, force=force)
+    if not force and isinstance(qc_data, dict) and qc_data.get("passed") is False:
+        raw_issues = qc_data.get("issues")
+        issue_list = (
+            [str(item).strip() for item in raw_issues if str(item).strip()]
+            if isinstance(raw_issues, list)
+            else []
+        )
+        detail = "; ".join(issue_list) if issue_list else "QC sidecar reported passed=false"
+        raise MVDError(
+            f"Turnaround QC failed for {video_path.name}: {detail}. "
+            "Pass --force (force=True) to lock anyway."
+        )
     char_id, character, key, prefix = target_state(manifest, state_id, character_id)
     ref_set = _existing_reference(manifest, character, key, state_id, character_id)
     if ref_set is None:
@@ -442,8 +763,17 @@ def lock_reference_video(
         )
     project.reference_dir.mkdir(parents=True, exist_ok=True)
     dest = project.path(Path("assets") / "reference" / f"{prefix}_video{suffix}")
+    dest_sidecar = turnaround_qc_sidecar_path(dest)
     if video_path.resolve() != dest.resolve():
         atomic_copy(video_path, dest)
+        if sidecar_text is not None:
+            if dest_sidecar.is_symlink():
+                raise MVDError(
+                    f"Refusing to overwrite symlinked turnaround QC sidecar: {dest_sidecar}"
+                )
+            atomic_write(dest_sidecar, sidecar_text)
+        elif not dest_sidecar.is_symlink() and dest_sidecar.exists():
+            dest_sidecar.unlink(missing_ok=True)
     rel = project.rel(dest)
     ref_set.video = rel
     if (char_id is None or char_id == manifest.primary_character_id()) and (
@@ -648,7 +978,7 @@ def seed_from_photos(
     state_id: str | None = None,
     character_id: str | None = None,
     mode: Literal["direct", "generate"] = "direct",
-    layout: Literal["row", "grid", "columns"] | None = None,
+    layout: Literal["row", "grid", "columns", "headless_3panel"] | None = None,
     include_back: bool = True,
     count: int = 1,
     lock: bool = True,
@@ -677,9 +1007,10 @@ def seed_from_photos(
 
     if mode == "direct":
         effective_layout = layout or "grid"
-        if effective_layout not in ("row", "grid", "columns"):
+        if effective_layout not in ("row", "grid", "columns", "headless_3panel"):
             raise ConfigError(
-                f"Unknown sheet layout '{effective_layout}'. Use 'row', 'grid' or 'columns'."
+                f"Unknown sheet layout '{effective_layout}'. "
+                "Use 'row', 'grid', 'columns' or 'headless_3panel'."
             )
         default_order = (
             ("front", "profile", "face", "back", "three_quarter")
@@ -747,9 +1078,10 @@ def seed_from_photos(
         raise ConfigError("A ComfyUI client is required when mode='generate'.")
 
     effective_layout = layout or ("columns" if include_back else config.layout)
-    if effective_layout not in ("row", "grid", "columns"):
+    if effective_layout not in ("row", "grid", "columns", "headless_3panel"):
         raise ConfigError(
-            f"Unknown sheet layout '{effective_layout}'. Use 'row', 'grid' or 'columns'."
+            f"Unknown sheet layout '{effective_layout}'. "
+            "Use 'row', 'grid', 'columns' or 'headless_3panel'."
         )
     width, height = (
         config.size()

@@ -173,8 +173,12 @@ class RetryPolicy:
         self, shot: Shot, kind: AssetKind, state: AssetState, *, after_fallback: bool = False
     ) -> str:
         base = shot.still_prompt if kind is AssetKind.STILL else shot.motion_prompt
-        current = state.prompt_override or base
         prior = state.pass_attempts(after_fallback=after_fallback)
+        prior_rewrites = sum(
+            1 for a in prior if a.strategy is RetryStrategy.REWRITE_PROMPT and a.error is None
+        )
+        clean_slate = prior_rewrites >= 1
+        source_prompt = base if clean_slate else (state.prompt_override or base)
         last_report = next((a.qc for a in reversed(prior) if a.qc is not None), None)
         issues = last_report.issues if last_report else []
         hints = last_report.fix_hints if last_report else []
@@ -183,16 +187,20 @@ class RetryPolicy:
 
         llm = self._llm
         if llm is not None:
+            prompt_label = "ORIGINAL PROMPT" if clean_slate else "CURRENT PROMPT"
+            system_prompt = (
+                prompts.REWRITE_CLEAN_SLATE_SYSTEM if clean_slate else prompts.REWRITE_SYSTEM
+            )
             request = (
                 f"ASSET: {kind.value} for a {shot.type.value} shot, framing {shot.framing.value}\n"
-                f"CURRENT PROMPT:\n{current}\n\nPROBLEMS FOUND:\n"
+                f"{prompt_label}:\n{source_prompt}\n\nPROBLEMS FOUND:\n"
                 + "\n".join(f"- {issue}" for issue in issues or ["(none recorded)"])
                 + "\n\nSUGGESTED FIXES:\n"
                 + "\n".join(f"- {hint}" for hint in hints or ["(none)"])
             )
             try:
                 reply = llm.complete_json(
-                    system=prompts.REWRITE_SYSTEM,
+                    system=system_prompt,
                     content=[text_block(request)],
                     schema=_RewriteReply,
                 )
@@ -208,5 +216,16 @@ class RetryPolicy:
             except LLMError as exc:
                 log.warning("Prompt rewrite failed for %s (%s); appending fix hints", shot.id, exc)
 
-        additions = [hint for hint in dict.fromkeys(hints) if hint not in current]
-        return " ".join([current, *additions]).strip()
+        base_norm = " ".join(source_prompt.split()).casefold()
+        seen_keys: set[str] = set()
+        additions: list[str] = []
+        for raw_hint in hints:
+            cleaned = " ".join(raw_hint.split())
+            if not cleaned:
+                continue
+            key = cleaned.rstrip(".!?").casefold()
+            if not key or key in seen_keys or key in base_norm:
+                continue
+            seen_keys.add(key)
+            additions.append(cleaned)
+        return " ".join([source_prompt, *additions]).strip()

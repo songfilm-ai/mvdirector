@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 SKILL_RESOURCE_URI = "mvdirector://skill"
+BOOTSTRAP_RESOURCE_URI = "mvdirector://bootstrap"
 MAX_HTTP_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_CONCURRENT_HTTP_REQUESTS = 64
 # Total time a client gets to deliver its request line, headers and body. The socket timeout only
@@ -47,7 +48,8 @@ _SERVER_INSTRUCTIONS = (
     "GPU-heavy stages (mvd_generate, mvd_upscale, mvd_assemble, reference/plate/prop/previz "
     "generation) run asynchronously by default and return a job_id; poll progress with "
     "mvd_task_status and cancel cooperatively with mvd_task_stop. Read resource "
-    "'mvdirector://skill' for the recommended end-to-end directing workflow."
+    "'mvdirector://skill' for the recommended end-to-end directing workflow, or "
+    "'mvdirector://bootstrap' for inspecting ComfyUI VRAM/nodes and bootstrapping workflows."
 )
 
 
@@ -154,6 +156,11 @@ def load_skill_markdown() -> str:
     return (resources.files("mvdirector.mcp") / "SKILL.md").read_text(encoding="utf-8")
 
 
+def load_bootstrap_markdown() -> str:
+    """Load the bundled agent self-bootstrapping onboarding guide shipped inside the package."""
+    return (resources.files("mvdirector.mcp") / "BOOTSTRAP.md").read_text(encoding="utf-8")
+
+
 class MCPServer:
     """Protocol-level MCP JSON-RPC 2.0 server wrapping ``mvdirector.api``."""
 
@@ -246,27 +253,49 @@ class MCPServer:
                                 "End-to-end guide for directing music videos via mvdirector MCP."
                             ),
                             "mimeType": "text/markdown",
-                        }
+                        },
+                        {
+                            "uri": BOOTSTRAP_RESOURCE_URI,
+                            "name": "mvdirector Bootstrap Guide",
+                            "description": (
+                                "Self-bootstrapping ComfyUI VRAM/node inspection, workflow "
+                                "stack selection, bindings generation, and canary smoke-test guide."
+                            ),
+                            "mimeType": "text/markdown",
+                        },
                     ]
                 },
             )
 
         if method == "resources/read":
             uri = params.get("uri")
-            if uri != SKILL_RESOURCE_URI:
-                return _rpc_error(req_id, -32602, f"Unknown resource URI: {uri!r}")
-            return _rpc_result(
-                req_id,
-                {
-                    "contents": [
-                        {
-                            "uri": SKILL_RESOURCE_URI,
-                            "mimeType": "text/markdown",
-                            "text": load_skill_markdown(),
-                        }
-                    ]
-                },
-            )
+            if uri == SKILL_RESOURCE_URI:
+                return _rpc_result(
+                    req_id,
+                    {
+                        "contents": [
+                            {
+                                "uri": SKILL_RESOURCE_URI,
+                                "mimeType": "text/markdown",
+                                "text": load_skill_markdown(),
+                            }
+                        ]
+                    },
+                )
+            if uri == BOOTSTRAP_RESOURCE_URI:
+                return _rpc_result(
+                    req_id,
+                    {
+                        "contents": [
+                            {
+                                "uri": BOOTSTRAP_RESOURCE_URI,
+                                "mimeType": "text/markdown",
+                                "text": load_bootstrap_markdown(),
+                            }
+                        ]
+                    },
+                )
+            return _rpc_error(req_id, -32602, f"Unknown resource URI: {uri!r}")
 
         return _rpc_error(req_id, -32601, f"Method not found: {method!r}")
 

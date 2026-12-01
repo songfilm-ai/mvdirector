@@ -23,6 +23,7 @@ from mvdirector.models import (
     ShotType,
     VisualBible,
     normalize_exclusions,
+    sanitize_prompt_text,
 )
 from mvdirector.planning.world_state import build_ledger_from_facts, filter_look_for_state
 
@@ -107,6 +108,121 @@ _HANDS_DETAIL_EXCLUDE_RE = re.compile(
     r"nose|gaze|gazing|portrait|head[\s-]+and[\s-]+shoulders|singing|smiles?|smiling)\b",
     re.IGNORECASE,
 )
+
+_ASYMMETRIC_INVARIANT_RE = re.compile(
+    r"\b(?:left|right|scars?|tattoos?|patch(?:es)?|prosthetics?|piercings?|"
+    r"watch(?:es)?|rings?|moles?|birthmarks?)\b",
+    re.IGNORECASE,
+)
+
+_NON_REALISTIC_STYLE_RE = re.compile(
+    r"\b(?:stylized|anime|manga|cartoon|cel[\s-]?shad\w*|2d\s+animat\w*|"
+    r"3d(?:\s+render\w*|\s+animat\w*|\s+cgi)?|cgi|pixar|disney|claymation|stop[\s-]?motion|"
+    r"watercolor|oil\s+painting|painterly|comic(?:\s+book)?|illustrat\w+|vector\s+art|"
+    r"pixel\s+art|low[\s-]?poly|neon|synthwave|vaporwave|cyberpunk|pop\s+art|ukiyo[\s-]?e|"
+    r"glossy)\b",
+    re.IGNORECASE,
+)
+
+_PLASTIC_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bglass[\s-]+skin\b", re.IGNORECASE), "matte natural skin"),
+    (
+        re.compile(r"\bdewy\s+(?:skin|complexion|cheeks?|face|finish)\b", re.IGNORECASE),
+        "matte natural skin",
+    ),
+    (
+        re.compile(
+            r"\b(?:glowing|luminous|radiant|glossy|oily|shiny|waxy|plastic|poreless|smooth)"
+            r"\s+(?:skin|complexion)\b",
+            re.IGNORECASE,
+        ),
+        "matte natural skin",
+    ),
+    (re.compile(r"\bwet\s+skin\b", re.IGNORECASE), "dry matte skin"),
+    (re.compile(r"\bporcelain\s+(?:skin|complexion)\b", re.IGNORECASE), "natural textured skin"),
+    (re.compile(r"\bflawless\s+(?:skin|complexion)\b", re.IGNORECASE), "natural textured skin"),
+    (
+        re.compile(r"\bairbrushed\s+(?:skin|complexion)\b", re.IGNORECASE),
+        "unretouched natural skin",
+    ),
+    (
+        re.compile(r"\b(?:skin|facial|cheek(?:bone)?)\s+glow\b", re.IGNORECASE),
+        "matte skin tone",
+    ),
+    (
+        re.compile(
+            r"\bshimmer(?:ing|y)?\s+(?:skin|makeup|cheeks?|face|complexion)\b", re.IGNORECASE
+        ),
+        "matte skin",
+    ),
+    (re.compile(r"\bdewy\b", re.IGNORECASE), "matte"),
+    (re.compile(r"\bporeless\b", re.IGNORECASE), "textured"),
+    (re.compile(r"\bflawless\b", re.IGNORECASE), "natural"),
+    (re.compile(r"\bairbrushed\b", re.IGNORECASE), "unretouched"),
+    (re.compile(r"\bhighlighter\b", re.IGNORECASE), "matte finish"),
+)
+
+_CAMERA_BRAND_JARGON_RE = re.compile(
+    r"(?:(?:shot|filmed|captured|lit)\s+)?(?:(?:on|with|by|using)\s+(?:an?\s+)?)?"
+    r"\b(?:"
+    r"ARRI(?:\s+(?:Alexa(?:\s+(?:Mini(?:\s+LF)?|LF|35|XT|SXT))?|Signature\s+Primes?|Master\s+Anamorphic))?|"
+    r"Alexa(?:\s+(?:Mini(?:\s+LF)?|LF|35|XT|SXT))?|"
+    r"Panavision(?:\s+(?:C-Series|G-Series|Primo|Millennium|DXL2?))?|"
+    r"RED\s+V-?Raptor(?:\s+(?:XL|VV|X))?|"
+    r"Sony\s+Venice(?:\s*2)?|"
+    r"Cooke(?:\s+(?:Anamorphic(?:/i)?|S4(?:/i)?|Panchro|Speed\s+Panchro))?|"
+    r"Aputure(?:\s+(?:1200d|600d|300d|300x|600x|Nova|Amaran|LS|Pro|Storm|Electro)[A-Za-z0-9-]*)*|"
+    r"Profoto(?:\s+(?:B10X?|D2|Pro-11|A10|Softbox)[A-Za-z0-9-]*)*|"
+    r"Zeiss\s+Supreme(?:\s+Primes?)?"
+    r")\b(?:\s+(?:cinema\s+camera|camera|lens(?:es)?|primes?|anamorphic|lights?|lighting|strobes?))?",
+    re.IGNORECASE,
+)
+
+
+_PLASTIC_SKIN_NEG_TERMS = (
+    r"(?:airbrushing|airbrushed|dewy|oily|wet|glass[- ]skin(?:ned)?|"
+    r"porcelain|highlighter|glossy?|shimmer(?:ing|y)?|sheen|glow(?:ing)?)"
+)
+_NEGATED_PLASTIC_SKIN_RE = re.compile(
+    rf"\b(?:no|never|without)\s+(?:visible\s+)?{_PLASTIC_SKIN_NEG_TERMS}"
+    rf"(?:\s*(?:,|or|and)\s*{_PLASTIC_SKIN_NEG_TERMS})*"
+    r"(?:\s+(?:skin|sheen|finish|rendering|glow))?\b",
+    re.IGNORECASE,
+)
+
+
+def is_realistic_style(style: str) -> bool:
+    """True when ``style`` targets live-action photorealism (not stylized/anime/3D/neon)."""
+    if not style or not style.strip():
+        return True
+    return not bool(_NON_REALISTIC_STYLE_RE.search(style))
+
+
+def sanitize_plastic_skin_words(text: str, *, style: str) -> str:
+    """Replace oily/plastic-skin triggers with natural matte vocabulary for realistic styles."""
+    if not text or not is_realistic_style(style):
+        return text
+    cleaned = _NEGATED_PLASTIC_SKIN_RE.sub("", text)
+    for pattern, replacement in _PLASTIC_SKIN_REPLACEMENTS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r":\s*[,;.]+", ".", cleaned)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"(^|[.!?]\s+)[,;:]+\s*", r"\1", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def strip_camera_brand_jargon(text: str) -> str:
+    """Remove camera, lens, and lighting hardware brand names in favor of optical descriptions."""
+    if not text:
+        return text
+    cleaned = _CAMERA_BRAND_JARGON_RE.sub("", text)
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"(^|[.!?]\s+)[,;:]+\s*", r"\1", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
 def strip_still_words(motion_text: str) -> str:
@@ -377,14 +493,15 @@ as id='sakura' with name='さくら').
   - name: display name or role invented specifically for this song (never copy generic example
     names from instructions).
   - appearance: one dense paragraph on that person's PERMANENT physical look: age range, gender
-    presentation, face shape, skin tone, natural skin texture (visible pores, subtle natural
-    unevenness, real facial asymmetry), eyes, brows, nose, lips, hair (cut, length, parting,
-    individual strands and flyaways), makeup, build, and any identifying marks. Give the side of
-    any mark as the person's anatomical left or right. Forbid idealized, airbrushed, or glass-skin
-    rendering so the person reads as a real unretouched photograph. Unless the style brief
-    explicitly calls for surreal, fantasy, or stylized fashion figures, ground characters as
-    ordinary, relatable real-world people (everyday faces and believable proportions rather than
-    hyper-idealized supermodels). Do not describe clothing here.
+    presentation, face shape, skin tone, matte natural skin texture (dry matte finish with visible
+    pores, subtle natural unevenness, and real facial asymmetry), eyes, brows, nose, lips, hair
+    (cut, length, parting, individual strands and flyaways), makeup, build, and any identifying
+    marks. Give the side of any mark as the person's anatomical left or right. Forbid idealized,
+    airbrushed, dewy, highlighter, or glass-skin rendering so the person reads as a real
+    unretouched photograph. Unless the style brief explicitly calls for surreal, fantasy, or
+    stylized fashion figures, ground characters as ordinary, relatable real-world people (everyday
+    faces and believable proportions rather than hyper-idealized supermodels). Do not describe
+    clothing here.
     It must be precise enough that an image model draws the same person every time. Do not
     describe a real, identifiable person.
   - wardrobe: that person's costume states in the order they appear in the song. Each has a short
@@ -406,18 +523,24 @@ as id='sakura' with name='さくら').
 - invariants: copy the primary/lead singer's invariants here as well.
 - wardrobe: copy the primary/lead singer's wardrobe states here as well.
 - style, palette, lighting: short phrases an image model can act on. Keep a consistent film stock
-  and color grade across all sets while letting practical light sources vary per location.
+  and color grade across all sets while letting practical light sources vary per location. Describe
+  optical behavior (shallow depth of field, soft highlight rolloff, warm tungsten key, natural 35mm
+  grain) rather than camera, lens, or lighting hardware brand names (never name ARRI, Alexa,
+  Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure, Profoto, or Zeiss Supreme). Use natural
+  color words in 'palette', never hex codes like '#RRGGBB'.
 - negative_prompt: comma-separated things to avoid.
 - settings: 3 to 6 distinct sets. Each has a name, the sections of the song it serves
   (sections), a description of how it looks (for an image model, describing the room/environment
-  layout and one mid-depth landmark without camera-framing directives like 'focus on a close-up'),
-  how the performers move and the camera works there (movement), and an optional parent_set naming
-  an earlier set when this location is a stripped, altered, or nested variant of it. Unless the
-  style brief explicitly calls for fantasy, sci-fi, or surreal worlds, ground sets in physically
-  shootable real-world locations (everyday streets, apartments, transit, cafés, rooftops) that an
-  indie crew could film on location. Unless the style brief explicitly asks for sleek, pristine, or
-  futuristic looks, give sets subtle lived-in wear and patina (light floor scuffs, weathered paint,
-  handling marks, natural surface imperfections) rather than brand-new CGI perfection.
+  layout and one mid-depth landmark without camera-framing directives like 'focus on a close-up';
+  for wet/winter weather, describe wet surfaces, puddles, reflections, or mist—never frozen
+  mid-air rain or snow streaks in static set descriptions), how the performers move and the camera
+  works there (movement), and an optional parent_set naming an earlier set when this location is a
+  stripped, altered, or nested variant of it. Unless the style brief explicitly calls for fantasy,
+  sci-fi, or surreal worlds, ground sets in physically shootable real-world locations (everyday
+  streets, apartments, transit, cafés, rooftops) that an indie crew could film on location. Unless
+  the style brief explicitly asks for sleek, pristine, or futuristic looks, give sets subtle
+  lived-in wear and patina (light floor scuffs, weathered paint, handling marks, natural surface
+  imperfections) rather than brand-new CGI perfection.
 - props: 0 to 3 recurring hero objects grounded specifically in this song's lyrics or concept (use
   an empty list if none are needed; never invent generic sci-fi discs or unrelated props). Each
   has id (short lowercase identifier), name, sections, and a purely visual description with
@@ -529,6 +652,11 @@ Rules:
 - Never give two neighbouring shots the same framing: step the scale (wide, medium, medium_close,
   close_up) at every cut so no cut reads as an accidental jump cut, and stay consistent with the
   shots already directed.
+- 30-degree camera-angle rule & anti-repetition: across every cut in the same setting, shift the
+  camera axis by at least 30 degrees and vary both 'camera_angle' (short angle descriptor such as
+  'eye-level', 'low three-quarter', 'high oblique', 'side three-quarter') and 'camera_side'
+  ('left', 'center', or 'right') so consecutive shots never repeat the same camera setup. Populate
+  'camera_angle' and 'camera_side' on every shot.
 - Match visual complexity to shot duration. Shots under about 1.5 seconds get one simple,
   high-contrast subject the eye reads instantly (a face, a hand, a single bright object). Holds of
   4 seconds or longer can carry wide environments, slow camera moves or intricate action.
@@ -566,10 +694,24 @@ Rules:
   on lipsync shots.
 - Aim for one striking, printable frame in every 30 seconds: strong symmetry, a silhouette, or a
   single bright light against dark.
-- still_prompt: in English, describes the first frame only: framing, physical camera placement in
-  open space, who is in frame, pose, action, camera angle. Keep each still_prompt concise and
-  focused (roughly 40 to 75 words, one clear visual beat) so image models stay faithful without
-  prompt drift. Never write raw schema enum names (such as 'medium_close' or 'close_up') or
+- Grounded natural realism & optical language: when targeting live-action realism, describe
+  ordinary, relatable human behavior and matte natural skin texture (never 'glass skin', 'dewy',
+  'flawless', 'airbrushed', or 'highlighter'). Describe optical behavior (shallow depth of field,
+  soft highlight rolloff, warm practical tungsten spill) rather than camera, lens, or lighting
+  hardware brand names (never write ARRI, Alexa, Panavision, RED V-Raptor, Sony Venice, Cooke,
+  Aputure, Profoto, or Zeiss Supreme).
+- No frozen mid-air rain or snow in stills: in still_prompt, depict weather through wet surfaces,
+  puddles, damp pavement reflections, mist, or wet hair/shoulders—NEVER describe frozen mid-air
+  raindrops or snow streaks in a still. Put falling rain, drifting snow, or moving droplets in
+  motion_prompt only.
+- still_prompt: in English, describes the first frame only using a top-loaded single-fact-per-slot
+  spine: framing and camera angle first, then subject and in-motion pose, then physical placement
+  in open space and lighting cue (roughly 40 to 75 words, one clear visual beat, without stacking
+  redundant adjectives). Stage Frame 1 already in-motion (mid-stride, mid-breath, leaning into a
+  turn, fingers already touching a rail) rather than a static posed standby so video animation
+  begins organically. Whenever diegetic signage or printed text is intentionally requested in a
+  shot, wrap the exact literal string in double quotes (for example, a weathered cafe sign reading
+  "OPEN"). Never write raw schema enum names (such as 'medium_close' or 'close_up') or
   post-production/VFX compositing jargon (such as 'isolated light plate', 'alpha matte', or
   'CGI pass') inside still_prompt or motion_prompt. Whenever motion_prompt reveals an emerging
   detail (such as a glowing ember under ash, a tear, or light flaring through a seam), plant a
@@ -579,10 +721,13 @@ Rules:
   It is sent to an image-edit model together with a reference portrait of the primary singer, and
   the set and character descriptions are added automatically, so do not repeat full physical
   descriptions.
-- motion_prompt: in English, what happens in the clip: performance, body movement, and physical
-  camera operation (describe handheld physics such as subtle operator breathing sway, small weight
-  shifts, and soft starts and stops rather than bare labels). Describe movement, acting/expression
-  changes, ambient motion, and camera motion ONLY—never re-describe locked wardrobe items,
+- motion_prompt: in English, what happens in the clip: concrete physical micro-actions (fingers
+  tightening on a coat lapel, chin tilting toward window light, weight shifting onto the back
+  heel, exhale misting in cold air—never vague adverbs like 'sadly' or 'passionately') and
+  physical camera operation (describe handheld physics such as subtle operator breathing sway,
+  small weight shifts, and soft starts and stops rather than bare labels). Describe movement,
+  acting/expression changes, ambient motion (including falling rain or drifting snow when the
+  scene is rainy/snowy), and camera motion ONLY—never re-describe locked wardrobe items,
   permanent facial features, hair details, or static room/set decor already fixed in the first
   frame (re-describing static details causes video models to drift off the starting still). Keep
   camera moves gentle and stable
@@ -627,10 +772,16 @@ letters, digits, and underscores only.
 - wardrobe: ALWAYS return an empty list [].
 - style, palette, lighting: short phrases an image model can act on. Keep a consistent film stock
   and color grade across all sets while letting practical light sources evolve per location.
+  Describe optical behavior (shallow depth of field, soft highlight rolloff, warm tungsten key,
+  35mm grain) rather than hardware camera, lens, or lighting brand names (never name ARRI, Alexa,
+  Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure, Profoto, or Zeiss Supreme). Use natural
+  color words in 'palette', never hex codes like '#RRGGBB'.
 - negative_prompt: comma-separated things to avoid (include people, faces, singers, text).
 - settings: 3 to 6 distinct uninhabited environments or visual worlds. Each has a name, the
   sections of the song it serves (sections), a concrete description of how it looks (naming one
-  primary mid-depth focal object so the lens has a clear plane of focus), how light/atmosphere and
+  primary mid-depth focal object so the lens has a clear plane of focus; for wet or winter
+  weather, depict wet surfaces, puddles, reflections, or mist rather than frozen mid-air rain or
+  snow streaks), how light/atmosphere and
   the camera move there (movement), and an optional parent_set when a location is an altered
   variant of an earlier set. Unless the style brief explicitly asks for sleek, pristine, or
   futuristic looks, give environments subtle lived-in wear and patina (light scuffs, weathered
@@ -665,6 +816,14 @@ Rules:
   between neighbouring shots to create visual rhythm. Match detail to shot size: small textures and
   object details belong in close_up/medium_close; architecture, scale, and atmosphere belong in
   medium/wide.
+- 30-degree camera-angle rule & anti-repetition: shift the camera axis by at least 30 degrees and
+  vary 'camera_angle' and 'camera_side' ('left', 'center', or 'right') across consecutive shots in
+  the same setting so no two neighbouring cuts repeat the same camera setup.
+- Optical language & precipitation: describe optical behavior rather than camera/lens/lighting
+  hardware brand names (never ARRI, Alexa, Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure,
+  Profoto, or Zeiss Supreme). In still_prompt, depict wet weather via wet surfaces, puddles, and
+  reflections only—never frozen mid-air rain or snow streaks (put falling precipitation in
+  motion_prompt only). Wrap any intentionally requested diegetic signage text in double quotes.
 - State absences affirmatively (describe what IS visibly present rather than bare 'no X').
 - Physical camera placement: position the camera in open space with clear sightlines, never
   clipping through walls, floors, or solid objects.
@@ -674,14 +833,15 @@ Rules:
   build tension into peaks, strip back in calmer passages, and close on a lingering image.
 - Use at least three distinct sets or lighting looks across the video. Something should visibly
   evolve every 2 to 4 seconds (light shifting, particles, water, fog, shadows, camera glide).
-- still_prompt: in English, describes the first frame only—framing, camera placement, subject
-  object/environment, lighting, and atmosphere in an uninhabited scene (roughly 40 to 75 words,
-  no raw schema enum names or VFX compositing jargon; plant a subtle starting visual anchor
-  whenever motion_prompt reveals an emerging light or object).
-- motion_prompt: in English, describes ONLY what moves in the scene (light, weather, particles,
-  objects) and how the camera moves—never re-describe static architecture, set dressing, or
-  materials fixed in the first frame. Every shot MUST remain a single continuous take with no
-  internal cuts and no subtitles or on-screen text."""
+- still_prompt: in English, describes the first frame only using a top-loaded single-fact-per-slot
+  spine—framing and angle first, then primary focal subject in active state, then lighting and
+  atmosphere in an uninhabited scene (roughly 40 to 75 words, no raw schema enum names or VFX
+  compositing jargon; plant a subtle starting visual anchor whenever motion_prompt reveals an
+  emerging light or object).
+- motion_prompt: in English, describes ONLY concrete physical movement in the scene (light,
+  falling rain/snow, particles, water ripples, objects) and how the camera moves—never re-describe
+  static architecture, set dressing, or materials fixed in the first frame. Every shot MUST remain
+  a single continuous take with no internal cuts and no subtitles or on-screen text."""
 
 REWRITE_SYSTEM = """You fix prompts for an AI image or video model after a quality check
 rejected the result. Rewrite the prompt in English so the listed problems are less likely, keeping
@@ -699,6 +859,21 @@ the shot's intent, framing and setting.
 - When rewriting a video motion_prompt, keep it strictly about movement, acting, and camera
   motion; strip any re-described locked wardrobe, facial features, or static room details.
 Return the new prompt only, in the 'prompt' field."""
+
+REWRITE_CLEAN_SLATE_SYSTEM = """You rewrite a prompt from a CLEAN SLATE after earlier patched
+rewrites still failed quality checks. You are given the ORIGINAL shot prompt and the concrete
+problems found. Do NOT patch or stack negative clauses onto a previous failed prompt.
+- Write a fresh, concise, purely AFFIRMATIVE English prompt grounded in the original shot's
+  intent, framing, and setting.
+- Zero negative stacking: never pile up 'no X', 'without Y', 'do not Z', or 'avoid W' lists.
+  State positively what IS visibly in frame or physically happening instead (for example, 'hands
+  resting out of frame below the collar', 'dry matte natural skin with visible pores', 'calm
+  steady eye-level framing in open space').
+- Top-load one clear visual beat or physical micro-action per clause and simplify busy staging so
+  the model renders cleanly on the first pass.
+- When rewriting a video motion_prompt, describe ONLY movement, acting micro-actions, and camera
+  motion—never re-describe static wardrobe, facial features, or room decor.
+Return the fresh affirmative prompt only, in the 'prompt' field."""
 
 BRIEF_SYSTEM = """You are a music video writer and Suno song producer. Given a short video
 concept, optional target duration, and musical/visual vibe, write:
@@ -790,6 +965,11 @@ PANEL_LAYOUT = {
         "horizontally into two equal-height stacked panels (top and bottom), while the CENTER "
         "and RIGHT columns are each one full-height panel."
     ),
+    "headless_3panel": (
+        "Three equal full-height vertical columns side by side with thin neutral grey dividers "
+        "(left column front, center column side profile, right column back), each framed from the "
+        "neck down with the head cropped above the collar."
+    ),
 }
 PANEL_LIST = (
     "Panel 1, FULL BODY, straight-on frontal, arms at sides, feet in frame, eyes to camera. "
@@ -817,14 +997,24 @@ PANEL_LIST_COLUMNS = (
     "directly away, showing the back of the outfit, back hair, and heels. "
     "The face appears only in the two left-column headshots."
 )
+PANEL_LIST_HEADLESS_3PANEL = (
+    "Left column, FULL-BODY FRONT: framed from the neck down (head cropped cleanly at the base of "
+    "the neck), relaxed upright pose, arms at sides, hands visible and empty, feet in frame. "
+    "Center column, FULL-BODY SIDE PROFILE: framed from the neck down at the exact same crop "
+    "height, 90-degree profile facing frame-right, showing garment drape and footwear, feet in "
+    "frame. "
+    "Right column, FULL-BODY BACK: framed from the neck down at the exact same crop height, "
+    "facing directly away, showing the back of the outfit and heels, feet in frame. "
+    "No face appears in any panel."
+)
 _SHEET_BACKGROUNDS = {
     "white": (
         "Pure white seamless studio background in every panel. Soft even key light, identical in "
         "all panels."
     ),
     "grey": (
-        "Plain empty neutral grey studio background in every panel. Soft, even, flat diffuse "
-        "lighting, identical in all panels."
+        "Flat-lit 18% mid-grey, neutral grey studio background in every panel. Soft, even, flat "
+        "diffuse lighting with zero hot spots or harsh cast shadows, identical in all panels."
     ),
 }
 _SHEET_BODY_REALISM = (
@@ -876,7 +1066,8 @@ PLATE_CAMERA_LIMITATIONS = (
     "Brightest practical lights roll off and bloom softly; deep corner shadows crush naturally. "
     "Restrained texture: do not render uniform etched micro-detail across every surface; "
     "off-focus surfaces resolve as soft shape and tone only. Subtle 35mm film grain and natural "
-    "lens vignette."
+    "lens vignette. For wet or winter weather, show wet surfaces, puddles, and reflections only "
+    "without frozen mid-air rain or snow streaks."
 )
 _SUBTLE_PATINA_CUE = (
     "Subtle realistic surface patina, light lived-in wear, and natural material texture."
@@ -1206,7 +1397,11 @@ def _still_reference_note(
 
 
 def _sheet_panels(layout: str) -> str:
-    return PANEL_LIST_COLUMNS if layout == "columns" else PANEL_LIST
+    if layout == "columns":
+        return PANEL_LIST_COLUMNS
+    if layout == "headless_3panel":
+        return PANEL_LIST_HEADLESS_3PANEL
+    return PANEL_LIST
 
 
 def _sheet_studio(layout: str, background: str) -> str:
@@ -1331,7 +1526,9 @@ def seed_sheet_prompt(
         if photo_count > 1
         else "a reference photo"
     )
-    has_back_panel = layout == "columns" or (layout == "grid" and include_grid_back)
+    has_back_panel = layout in ("columns", "headless_3panel") or (
+        layout == "grid" and include_grid_back
+    )
     if include_back and has_back_panel:
         infer_note = (
             "consistently infer any unseen angles including the rear/back view from the visible "
@@ -1342,11 +1539,12 @@ def seed_sheet_prompt(
             "consistently infer any unseen angles from the visible hair, silhouette, and clothing"
         )
     else:
-        infer_note = "maintain consistent proportions and clothing across all four angles"
+        panel_word = "three" if layout == "headless_3panel" else "four"
+        infer_note = f"maintain consistent proportions and clothing across all {panel_word} angles"
     panels = (
         SEED_GRID_PANEL_LIST if (layout == "grid" and include_grid_back) else _sheet_panels(layout)
     )
-    return SEED_SHEET_TEMPLATE.format(
+    formatted = SEED_SHEET_TEMPLATE.format(
         source_desc=source_desc,
         infer_note=infer_note,
         layout=PANEL_LAYOUT[layout],
@@ -1355,6 +1553,9 @@ def seed_sheet_prompt(
         invariants_note=invariants_note,
         studio=_sheet_studio(layout, background),
     )
+    if layout == "headless_3panel":
+        formatted = formatted.replace("4-panel", "3-panel", 1)
+    return formatted
 
 
 def reference_video_prompt(
@@ -1368,7 +1569,7 @@ def reference_video_prompt(
 ) -> str:
     """Prompt for generating a silent multi-angle character turnaround reference video."""
     character = manifest.character_for(character_id)
-    bg_label = "neutral grey" if background == "grey" else "plain white"
+    bg_label = "flat-lit 18% mid-grey, neutral grey" if background == "grey" else "plain white"
     parts = [
         "A silent character reference video laid out in the exact multi-panel grid of the "
         "reference sheet, showing the same person from multiple angles and with natural "
@@ -1388,6 +1589,12 @@ def reference_video_prompt(
             "silhouettes then faces away again. Left top frontal headshot: slowly turns head and "
             "shoulders around to show both profiles and back of the hair. Left bottom profile "
             "headshot: moves naturally through expressions (calm, subtle smirk, serious gaze)."
+        )
+    elif layout == "headless_3panel":
+        parts.append(
+            "All three neck-down full-body panels (front, side profile, and back) keep the head "
+            "cropped above the collar while shifting weight casually with small natural steps so "
+            "garment drape, seams, and footwear read cleanly from every side."
         )
     else:
         parts.append(
@@ -1634,6 +1841,125 @@ def _look(
     return _with_pinned(character, described, framing=framing)
 
 
+_PROMPT_PROFILE_STILL_CUES: dict[str, str] = {
+    "ltx": "Single-paragraph present-tense live-action frame with natural optical depth.",
+    "h3": "Clean single-beat composition with clear subject focus and natural depth.",
+    "seedance": "Lock subject identity, wardrobe, and environment layout cleanly.",
+    "magi2": "Physically grounded lighting and spatial layout ready for continuous motion.",
+    "kling": "Sharp subject focus with natural optical depth separation.",
+}
+_PROMPT_PROFILE_MOTION_CUES: dict[str, str] = {
+    "ltx": "Present-tense continuous physical motion with natural camera inertia.",
+    "h3": "Single continuous camera trajectory with grounded physical motion.",
+    "seedance": "Follow rhythmic motion beats smoothly while keeping subject and wardrobe locked.",
+    "magi2": (
+        "Continuous unbroken physical trajectory with steady exposure and lighting progression."
+    ),
+    "kling": "Smooth subject-led physical action with steady optical camera motion.",
+}
+
+
+def merged_learned_rules(
+    manifest: Manifest | VisualBible,
+    extra_rules: Sequence[str] | None = None,
+) -> list[str]:
+    """Merge ``visual_bible.learned_rules`` with optional ephemeral ``extra_rules``.
+
+    Sanitizes control characters and whitespace, preserves order, and deduplicates
+    case-insensitively without mutating the manifest.
+    """
+    bible = manifest.visual_bible if isinstance(manifest, Manifest) else manifest
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in (*bible.learned_rules, *(extra_rules or ())):
+        if not raw:
+            continue
+        norm = sanitize_prompt_text(raw)
+        if not norm:
+            continue
+        key = norm.casefold()
+        if key not in seen:
+            seen.add(key)
+            merged.append(norm)
+    return merged
+
+
+def _bible_constraint_clauses(
+    bible: VisualBible,
+    *,
+    extra_learned_rules: Sequence[str] | None = None,
+) -> list[str]:
+    """Build sanitized prompt clauses from learned_rules, camera_bans, and lighting_bans.
+
+    Deliberately excludes ``palette_hex`` so raw ``#RRGGBB`` codes never enter diffusion prompts.
+    """
+    clauses: list[str] = []
+    rules = merged_learned_rules(bible, extra_learned_rules)
+    if rules:
+        clauses.append(f"Production notes: {'; '.join(rules)}.")
+    if bible.camera_bans:
+        bans = [sanitize_prompt_text(b) for b in bible.camera_bans if b and b.strip()]
+        if bans:
+            clauses.append(f"Avoid camera choices: {'; '.join(bans)}.")
+    if bible.lighting_bans:
+        bans = [sanitize_prompt_text(b) for b in bible.lighting_bans if b and b.strip()]
+        if bans:
+            clauses.append(f"Avoid lighting choices: {'; '.join(bans)}.")
+    return clauses
+
+
+def _montage_synopsis(manifest: Manifest, shots: Sequence[Shot]) -> str:
+    """Build a synopsis-first header summarizing subject, setting, and continuity for montages."""
+    settings = list(
+        dict.fromkeys(s.setting.strip() for s in shots if s.setting and s.setting.strip())
+    )
+    cast_names: list[str] = []
+    seen_cast: set[str] = set()
+    for s in shots:
+        if not s.type.shows_singer:
+            continue
+        for cid, char, _ in manifest.visible_characters(s):
+            label = (char.name or cid or "the performer").strip()
+            key = label.casefold()
+            if label and key not in seen_cast:
+                seen_cast.add(key)
+                cast_names.append(label)
+    loc_text = ", ".join(settings) if settings else "the scene"
+    subject_text = (
+        f"featuring {join_names(cast_names)}" if cast_names else "across uninhabited environments"
+    )
+    return (
+        f"Synopsis: multi-angle montage sequence in {loc_text} {subject_text}; "
+        "maintain consistent identity, wardrobe, lighting, and location across all cuts."
+    )
+
+
+def _apply_prompt_profile(prompt: str, *, profile: str, is_motion: bool) -> str:
+    """Apply lightweight, vendor-blind prompt shaping for ``profile`` ('generic' is a no-op)."""
+    cleaned = prompt.strip()
+    if not cleaned or not profile or profile == "generic":
+        return cleaned
+    normalized = " ".join(cleaned.split())
+    cues = _PROMPT_PROFILE_MOTION_CUES if is_motion else _PROMPT_PROFILE_STILL_CUES
+    cue = cues.get(profile)
+    if not cue or cue in normalized:
+        return normalized
+    return f"{_sentence(normalized)} {cue}"
+
+
+def _finalize_prompt(
+    parts: Sequence[str],
+    *,
+    style: str,
+    prompt_profile: str,
+    is_motion: bool,
+) -> str:
+    joined = " ".join(part.strip() for part in parts if part and part.strip())
+    joined = strip_camera_brand_jargon(joined)
+    joined = sanitize_plastic_skin_words(joined, style=style)
+    return _apply_prompt_profile(joined, profile=prompt_profile, is_motion=is_motion)
+
+
 def compose_still_prompt(
     manifest: Manifest,
     shot: Shot,
@@ -1646,6 +1972,8 @@ def compose_still_prompt(
     sketch_attached: bool = False,
     sketch_guidance: str | None = None,
     pin_character_details: bool = True,
+    prompt_profile: str = "generic",
+    extra_learned_rules: Sequence[str] | None = None,
 ) -> str:
     """The prompt for a shot's still.
 
@@ -1877,7 +2205,13 @@ def compose_still_prompt(
             parts.append(_style_line(bible.style, palette, lighting))
     else:
         parts.append(_style_line(bible.style, palette, lighting))
-    return " ".join(part.strip() for part in parts if part.strip())
+    parts.extend(_bible_constraint_clauses(bible, extra_learned_rules=extra_learned_rules))
+    return _finalize_prompt(
+        parts,
+        style=bible.style,
+        prompt_profile=prompt_profile,
+        is_motion=False,
+    )
 
 
 def _video_reference_note(
@@ -1939,6 +2273,20 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
             clauses.append(f"Always ({label}): {_sentence(pinned)}")
         else:
             clauses.append(f"Always: {_sentence(pinned)}")
+        asym_clauses = [
+            clause.strip()
+            for clause in re.split(r"[,;.]", pinned)
+            if clause.strip() and _ASYMMETRIC_INVARIANT_RE.search(clause)
+        ]
+        if asym_clauses:
+            asym_text = ", ".join(asym_clauses)
+            if multi:
+                label = char.name or cid or "performer"
+                clauses.append(
+                    f"Preserve exact left/right placement: {label} — {_sentence(asym_text)}"
+                )
+            else:
+                clauses.append(f"Preserve exact left/right placement: {_sentence(asym_text)}")
     return clauses
 
 
@@ -1953,6 +2301,8 @@ def compose_motion_prompt(
     bound_references: list[str] | None = None,
     bound_prop_names: Mapping[str, str] | None = None,
     pin_character_details: bool = True,
+    prompt_profile: str = "generic",
+    extra_learned_rules: Sequence[str] | None = None,
 ) -> str:
     """Assemble the full motion prompt for video generation."""
     single_take = video_config.motion_single_take if video_config is not None else True
@@ -1968,6 +2318,8 @@ def compose_motion_prompt(
         )
         if shot.previz_mapping.strip():
             parts.append(f"Stand-in mapping: {shot.previz_mapping.strip()}")
+    if shot.allow_cuts:
+        parts.append(_montage_synopsis(manifest, [shot]))
     parts.append(strip_still_words(shot.video.prompt_override or shot.motion_prompt))
     if reference_notation == "tags":
         parts.append("Animate starting from @image1.")
@@ -2013,6 +2365,8 @@ def compose_motion_prompt(
         lyrics = " ".join(shot.lyrics.replace('"', "'").split())
         if include_lyrics and lyrics:
             parts.append(f'The song lyrics are: "{lyrics}".')
+    elif shot.lock_mouth and shot.type.shows_singer:
+        parts.append("Keep the subject's mouth relaxed and closed throughout.")
     if single_take and not shot.allow_cuts:
         framing = _FRAMING_LABEL[shot.framing]
         parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")
@@ -2024,7 +2378,15 @@ def compose_motion_prompt(
         parts.extend(_pinned_motion_clauses(manifest, shot))
     if manifest.visual_bible.style:
         parts.append(f"Style: {manifest.visual_bible.style}.")
-    return " ".join(part.strip() for part in parts if part.strip())
+    parts.extend(
+        _bible_constraint_clauses(manifest.visual_bible, extra_learned_rules=extra_learned_rules)
+    )
+    return _finalize_prompt(
+        parts,
+        style=manifest.visual_bible.style,
+        prompt_profile=prompt_profile,
+        is_motion=True,
+    )
 
 
 def _style_line(style: str, palette: str, lighting: str) -> str:
@@ -2127,11 +2489,15 @@ def draft_grid_motion_prompt(
     reference_notation: str = "prose",
     has_audio_video: bool = False,
     bound_references: list[str] | None = None,
+    prompt_profile: str = "generic",
+    extra_learned_rules: Sequence[str] | None = None,
 ) -> str:
     """Multi-cut R2V motion prompt driving a single section render across ``shots``."""
     no_subtitles = video_config.motion_no_subtitles if video_config is not None else True
     no_music = video_config.motion_no_music if video_config is not None else True
     parts: list[str] = []
+    if shots:
+        parts.append(_montage_synopsis(manifest, shots))
     sub_descriptions = [
         strip_still_words((s.video.prompt_override or s.motion_prompt or s.still_prompt).strip())
         or f"{_FRAMING_LABEL.get(s.framing, 'medium')} shot in {s.setting or 'the scene'}"
@@ -2167,4 +2533,12 @@ def draft_grid_motion_prompt(
         parts.append("No music.")
     if manifest.visual_bible.style:
         parts.append(f"Style: {manifest.visual_bible.style}.")
-    return " ".join(part.strip() for part in parts if part.strip())
+    parts.extend(
+        _bible_constraint_clauses(manifest.visual_bible, extra_learned_rules=extra_learned_rules)
+    )
+    return _finalize_prompt(
+        parts,
+        style=manifest.visual_bible.style,
+        prompt_profile=prompt_profile,
+        is_motion=True,
+    )

@@ -12,15 +12,18 @@ breakdown and approve/reject controls. All decision logic lives in
 from __future__ import annotations
 
 import argparse
+import math
 import re
 from pathlib import Path
 
 import streamlit as st
+from PIL import Image, ImageDraw
 
-from mvdirector import mix_assemble
+from mvdirector import api, mix_assemble
 from mvdirector.audio.tracklist import format_chapter_label, format_youtube_chapters
 from mvdirector.config import ReviewMode
 from mvdirector.errors import ConfigError, MVDError, ProjectLocked
+from mvdirector.generation.candidates import atomic_save_png, load_rgb_candidate
 from mvdirector.models import (
     AssetKind,
     AssetStatus,
@@ -30,7 +33,7 @@ from mvdirector.models import (
     ProjectMode,
     Shot,
 )
-from mvdirector.project import Project
+from mvdirector.project import Project, require_safe_id
 from mvdirector.review import policy
 
 # Every Markdown-significant ASCII character, plus ':' (Streamlit's `:color[...]`/emoji
@@ -93,6 +96,69 @@ def _safe_asset_path(project: Project, rel: str | None) -> Path | None:
     return resolved if resolved.is_file() else None
 
 
+def _validate_circle_params(cx: float, cy: float, radius: float) -> tuple[float, float, float]:
+    for name, val in (("cx", cx), ("cy", cy), ("radius", radius)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ConfigError(f"Repair markup '{name}' must be a finite number, got {val!r}.")
+    fcx, fcy, frad = float(cx), float(cy), float(radius)
+    if not (0.0 <= fcx <= 1.0) or not (0.0 <= fcy <= 1.0):
+        raise ConfigError(f"Repair markup center (cx={fcx}, cy={fcy}) must be within [0.0, 1.0].")
+    if not (0.0 < frad <= 1.0):
+        raise ConfigError(f"Repair markup radius ({frad}) must be in (0.0, 1.0].")
+    return fcx, fcy, frad
+
+
+def _circle_bbox(width: int, height: int, cx: float, cy: float, radius: float) -> tuple[float, ...]:
+    px = cx * width
+    py = cy * height
+    r = max(2.0, radius * min(width, height))
+    return (px - r, py - r, px + r, py + r)
+
+
+def _draw_markup_preview(
+    image: Image.Image, *, cx: float, cy: float, radius: float
+) -> Image.Image:
+    """Return an annotated RGB copy of ``image`` with a crisp red circle outline."""
+    fcx, fcy, frad = _validate_circle_params(cx, cy, radius)
+    annotated = image.convert("RGB").copy()
+    w, h = annotated.size
+    draw = ImageDraw.Draw(annotated)
+    stroke = max(3, min(w, h) // 120)
+    draw.ellipse(_circle_bbox(w, h, fcx, fcy, frad), outline=(255, 40, 40), width=stroke)
+    return annotated
+
+
+def render_markup_and_mask(
+    still_path: Path,
+    *,
+    cx: float,
+    cy: float,
+    radius: float,
+    out_dir: Path,
+    shot_id: str,
+) -> tuple[Path, Path]:
+    """Render a binary white-on-black mask PNG and red-circle annotated markup PNG for a still."""
+    safe_id = require_safe_id(shot_id, "shot id")
+    fcx, fcy, frad = _validate_circle_params(cx, cy, radius)
+    img = load_rgb_candidate(Path(still_path), "Still")
+    w, h = img.size
+    bbox = _circle_bbox(w, h, fcx, fcy, frad)
+
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).ellipse(bbox, fill=255)
+    markup = _draw_markup_preview(img, cx=fcx, cy=fcy, radius=frad)
+
+    resolved_dir = Path(out_dir).resolve()
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    mask_path = (resolved_dir / f"{safe_id}_mask.png").resolve()
+    markup_path = (resolved_dir / f"{safe_id}_markup.png").resolve()
+    if not mask_path.is_relative_to(resolved_dir) or not markup_path.is_relative_to(resolved_dir):
+        raise ConfigError(f"Repair output path escapes {resolved_dir}.")
+    atomic_save_png(mask, mask_path)
+    atomic_save_png(markup, markup_path)
+    return mask_path, markup_path
+
+
 def _render_shot(project: Project, shot: Shot, *, stills_only: bool = False) -> None:
     reasons = ", ".join(reason.value for reason in shot.review.reasons)
     st.subheader(f"{shot.id} · {shot.type.value} · {shot.framing.value}")
@@ -145,6 +211,12 @@ def _render_shot(project: Project, shot: Shot, *, stills_only: bool = False) -> 
         placeholder="e.g. calmer drift, warmer lighting",
         max_chars=policy.MAX_REVIEW_NOTE_CHARS,
     )
+    remember_rule = st.checkbox(
+        "Remember rule in Visual Bible",
+        key=f"remember_{shot.id}",
+        value=False,
+        help="Save this rejection note as a learned rule for future shots.",
+    )
     can_approve_video = shot.video.selected is not None and video_file is not None
     can_approve_still = shot.still.selected is not None and still_file is not None
     still_blocked = (
@@ -173,13 +245,93 @@ def _render_shot(project: Project, shot: Shot, *, stills_only: bool = False) -> 
         "Redo video", key=f"video_{shot.id}", disabled=still_blocked
     ):
         _save_decision(
-            project, lambda m: policy.reject(m, shot.id, note, AssetKind.VIDEO, project.config)
+            project,
+            lambda m: policy.reject(
+                m, shot.id, note, AssetKind.VIDEO, project.config, remember=remember_rule
+            ),
         )
     redo_label = "Redo still" if stills_only else "Redo still + video"
     if still_col.button(redo_label, key=f"still_{shot.id}"):
         _save_decision(
-            project, lambda m: policy.reject(m, shot.id, note, AssetKind.STILL, project.config)
+            project,
+            lambda m: policy.reject(
+                m, shot.id, note, AssetKind.STILL, project.config, remember=remember_rule
+            ),
         )
+
+    if still_file is not None:
+        with st.expander("Repair still (region markup)"):
+            ctrl_col, preview_col = st.columns([1, 2])
+            with ctrl_col:
+                cx = st.slider(
+                    "Center X",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=0.5,
+                    step=0.01,
+                    key=f"repair_cx_{shot.id}",
+                )
+                cy = st.slider(
+                    "Center Y",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=0.5,
+                    step=0.01,
+                    key=f"repair_cy_{shot.id}",
+                )
+                radius = st.slider(
+                    "Radius",
+                    min_value=0.05,
+                    max_value=0.5,
+                    value=0.15,
+                    step=0.01,
+                    key=f"repair_radius_{shot.id}",
+                )
+                repair_instruction = st.text_input(
+                    "Repair instruction",
+                    key=f"repair_instr_{shot.id}",
+                    placeholder="e.g. fix extra finger, remove stray microphone",
+                    max_chars=policy.MAX_REVIEW_NOTE_CHARS,
+                )
+                run_repair = st.button(
+                    "Repair still",
+                    key=f"repair_btn_{shot.id}",
+                    disabled=project.is_locked,
+                )
+            with preview_col:
+                try:
+                    preview_img = _draw_markup_preview(
+                        load_rgb_candidate(still_file, "Still"), cx=cx, cy=cy, radius=radius
+                    )
+                    st.image(preview_img, caption="Marked repair region")
+                except MVDError as exc:
+                    st.error(str(exc))
+            if run_repair:
+                if project.is_locked:
+                    st.error(
+                        "A generation run is in progress. Repair can run once it finishes."
+                    )
+                else:
+                    try:
+                        mask_path, markup_path = render_markup_and_mask(
+                            still_file,
+                            cx=cx,
+                            cy=cy,
+                            radius=radius,
+                            out_dir=project.path("assets/repairs"),
+                            shot_id=shot.id,
+                        )
+                        api.repair_still(
+                            project.root,
+                            shot.id,
+                            instruction=repair_instruction,
+                            mask=mask_path,
+                            markup=markup_path,
+                        )
+                    except MVDError as exc:
+                        st.error(str(exc))
+                    else:
+                        st.rerun()
     st.divider()
 
 

@@ -1,0 +1,641 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Tests for M1/M2 prompt hygiene, chirality, continuity, clean-slate retries, and setup presets."""
+
+from __future__ import annotations
+
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
+from pydantic import ValidationError
+
+from mvdirector.config import (
+    ComfyConfig,
+    ProjectConfig,
+    ReferenceConfig,
+    SkinFixConfig,
+    UpscaleConfig,
+    VideoConfig,
+    load_config,
+)
+from mvdirector.errors import ConfigError
+from mvdirector.generation import reference
+from mvdirector.models import (
+    AssetKind,
+    Attempt,
+    AudioSlice,
+    Character,
+    CheckResult,
+    CheckStatus,
+    Framing,
+    Manifest,
+    QCReport,
+    RetryStrategy,
+    SetDesign,
+    Shot,
+    ShotType,
+    VisualBible,
+    WardrobeState,
+)
+from mvdirector.planning import planner, prompts
+from mvdirector.retry import RetryPolicy
+from mvdirector.setup import VIDEO_PRESETS, SetupOptions, apply_setup_config
+
+
+def _make_shot(
+    shot_id: str = "s001",
+    index: int = 0,
+    *,
+    shot_type: ShotType = ShotType.LIPSYNC,
+    framing: Framing = Framing.MEDIUM_CLOSE,
+    setting: str = "Alley",
+    still_prompt: str = "Medium close-up of Mara leaning into the doorway.",
+    motion_prompt: str = "Mara shifts weight onto her back heel as camera pushes in slowly.",
+    camera_angle: str = "",
+    camera_side: str = "",
+    allow_cuts: bool = False,
+    lock_mouth: bool = False,
+) -> Shot:
+    return Shot(
+        id=shot_id,
+        index=index,
+        start=index * 3.0,
+        end=(index + 1) * 3.0,
+        num_frames=73,
+        type=shot_type,
+        framing=framing,
+        setting=setting,
+        wardrobe="coat" if shot_type.shows_singer else None,
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+        camera_angle=camera_angle,
+        camera_side=camera_side,  # type: ignore[arg-type]
+        allow_cuts=allow_cuts,
+        lock_mouth=lock_mouth,
+        audio_slice=AudioSlice(
+            path=f"assets/audio_slices/{shot_id}.wav",
+            start=index * 3.0,
+            end=(index + 1) * 3.0,
+            head_handle=0.0,
+        ),
+    )
+
+
+def _make_manifest(
+    *,
+    style: str = "35mm live-action film photography, natural tungsten light",
+    invariants: str = "",
+    learned_rules: list[str] | None = None,
+    palette_hex: list[str] | None = None,
+    camera_bans: list[str] | None = None,
+    lighting_bans: list[str] | None = None,
+    shots: list[Shot] | None = None,
+    characters: dict[str, Character] | None = None,
+) -> Manifest:
+    shot_list = shots or [_make_shot()]
+    base_char = Character(
+        name="Mara",
+        appearance="Woman in her late twenties with dark cropped hair and matte skin.",
+        invariants=invariants,
+        wardrobe=[WardrobeState(id="coat", description="Charcoal wool coat over dark knit top.")],
+    )
+    return Manifest(
+        title="Test",
+        duration=12.0,
+        fps=24,
+        character=base_char,
+        characters=characters or {},
+        visual_bible=VisualBible(
+            style=style,
+            palette="slate blue, warm amber",
+            lighting="soft practical streetlight",
+            settings=[SetDesign(name="Alley", description="Wet brick alleyway with sodium lamps.")],
+            learned_rules=learned_rules or [],
+            palette_hex=palette_hex or [],
+            camera_bans=camera_bans or [],
+            lighting_bans=lighting_bans or [],
+        ),
+        shots=shot_list,
+    )
+
+
+# --------------------------------------------------------------------------- config & models
+
+
+def test_config_defaults_and_validators() -> None:
+    cfg = ProjectConfig()
+    assert cfg.comfy.prompt_profile == "generic"
+    assert cfg.qc.skip_vision_on_hard_fail is False
+    assert cfg.reference.layout == "row"
+    assert cfg.reference.background == "white"  # backwards-compatible default
+    assert cfg.reference.reuse_base_turnaround_for_states is False
+    assert cfg.video.letterbox_aspect == "none"
+    assert cfg.video.continue_context_seconds == 0.0
+    assert isinstance(cfg.skin_fix, SkinFixConfig)
+    assert cfg.skin_fix.enabled is False
+    assert isinstance(cfg.upscale, UpscaleConfig)
+    assert cfg.upscale.max_chunk_seconds is None
+
+    assert ReferenceConfig(background="grey").background == "grey"
+    assert ReferenceConfig(layout="headless_3panel").size() == (1536, 1024)
+    assert ComfyConfig(prompt_profile="ltx").prompt_profile == "ltx"
+    vid_cfg = VideoConfig(letterbox_aspect="2.39:1", continue_context_seconds=2.5)
+    assert vid_cfg.letterbox_aspect == "2.39:1"
+    assert vid_cfg.continue_context_seconds == 2.5
+    assert UpscaleConfig(max_chunk_seconds=6.0).max_chunk_seconds == 6.0
+
+    with pytest.raises(ValidationError):
+        ComfyConfig(prompt_profile="unknown")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        VideoConfig(continue_context_seconds=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        UpscaleConfig(max_chunk_seconds=1.0)
+    with pytest.raises(ValidationError):
+        UpscaleConfig(max_chunk_seconds=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        SkinFixConfig(strength_by_framing={"invalid_framing": 0.5})
+    with pytest.raises(ValidationError):
+        SkinFixConfig(strength_by_framing={"close_up": 1.5})
+
+
+def test_model_validators_palette_hex_rules_and_paths() -> None:
+    bible = VisualBible(
+        palette_hex=["#1a2B3c", "#1A2b3C", "#FF8800"],
+        learned_rules=["  keep camera steady\n\t ", "keep camera steady"],
+        camera_bans=["whip pan\x00"],
+        lighting_bans=["neon magenta wash"],
+    )
+    assert bible.palette_hex == ["#1a2B3c", "#FF8800"]
+    assert bible.learned_rules == ["keep camera steady"]
+    assert bible.camera_bans == ["whip pan"]
+    assert bible.lighting_bans == ["neon magenta wash"]
+
+    for bad_hex in ("#FFF", "112233", "#GGGGGG", "#11223344", "#112233\n"):
+        with pytest.raises(ValidationError):
+            VisualBible(palette_hex=[bad_hex])
+
+    # Safe relative paths allowed; traversal & absolute paths rejected
+    shot = _make_shot()
+    shot_ok = shot.model_copy(update={"driving_video": "inputs/driving/walk.mp4"})
+    assert shot_ok.driving_video == "inputs/driving/walk.mp4"
+    plate_ok = SetDesign(name="Studio", spot_path="assets/plates/studio_spot.png")
+    assert plate_ok.spot_path == "assets/plates/studio_spot.png"
+
+    for bad_path in ("../escape.mp4", "/etc/passwd", "a/../../b.mp4", "bad\x00path.mp4"):
+        with pytest.raises(ValidationError):
+            Shot.model_validate({**shot.model_dump(), "driving_video": bad_path})
+        with pytest.raises(ValidationError):
+            SetDesign(name="Studio", spot_path=bad_path)
+
+    with pytest.raises(ValidationError):
+        Shot.model_validate({**shot.model_dump(), "motion_speed": True})
+
+
+# --------------------------------------------------------------------------- prompt hygiene
+
+
+def test_plastic_skin_sanitization_respects_style_and_preserves_lighting_words() -> None:
+    assert prompts.is_realistic_style("") is True
+    assert prompts.is_realistic_style("35mm live-action film") is True
+    assert prompts.is_realistic_style("cel-shaded anime") is False
+    assert prompts.is_realistic_style("stylized 3D render") is False
+    assert prompts.is_realistic_style("cyberpunk neon synthwave") is False
+
+    text = (
+        "Close-up of Mara with glass-skin, dewy complexion, cheekbone highlighter, "
+        "and flawless airbrushed finish under warm rooftop glow and shimmering puddles."
+    )
+    realistic_out = prompts.sanitize_plastic_skin_words(text, style="35mm live-action film")
+    assert "glass-skin" not in realistic_out.lower()
+    assert "dewy" not in realistic_out.lower()
+    assert "highlighter" not in realistic_out.lower()
+    assert "airbrushed" not in realistic_out.lower()
+    assert "flawless" not in realistic_out.lower()
+    assert "matte" in realistic_out.lower()
+    # Non-skin environmental light words remain untouched
+    assert "warm rooftop glow" in realistic_out
+    assert "shimmering puddles" in realistic_out
+
+    # Non-realistic styles are never mangled
+    anime_out = prompts.sanitize_plastic_skin_words(text, style="2D anime illustration")
+    assert anime_out == text
+
+
+def test_strip_camera_brand_jargon_removes_hardware_names_cleanly() -> None:
+    raw = (
+        "Close-up portrait shot on ARRI Alexa Mini LF with Cooke Anamorphic lenses, "
+        "lit by Aputure 600d and Profoto B10 strobes, captured with a RED V-Raptor XL "
+        "and Sony Venice 2, Panavision C-Series, Zeiss Supreme Primes, shallow depth of field."
+    )
+    cleaned = prompts.strip_camera_brand_jargon(raw)
+    for forbidden in (
+        "ARRI",
+        "Alexa",
+        "Cooke",
+        "Aputure",
+        "Profoto",
+        "V-Raptor",
+        "Sony Venice",
+        "Panavision",
+        "Zeiss",
+    ):
+        assert forbidden.lower() not in cleaned.lower()
+    assert "shallow depth of field." in cleaned
+    assert "with." not in cleaned
+    assert ", ," not in cleaned
+
+
+def test_compose_prompts_inject_rules_and_bans_never_palette_hex_and_apply_hygiene() -> None:
+    shot = _make_shot(
+        still_prompt=(
+            "Medium close-up shot on ARRI Alexa Mini LF with glass-skin finish in the wet alley."
+        ),
+        motion_prompt="Shot on Sony Venice 2, Mara tilts her chin toward warm sodium light.",
+    )
+    manifest = _make_manifest(
+        learned_rules=["Keep hands relaxed near coat lapels"],
+        palette_hex=["#1A2B3C", "#FFAA00"],
+        camera_bans=["whip pan", "360 orbit"],
+        lighting_bans=["magenta club strobe"],
+        shots=[shot],
+    )
+    still = prompts.compose_still_prompt(manifest, shot)
+    motion = prompts.compose_motion_prompt(manifest, shot)
+
+    for composed in (still, motion):
+        assert "Keep hands relaxed near coat lapels" in composed
+        assert "whip pan" in composed
+        assert "magenta club strobe" in composed
+        assert "#1A2B3C" not in composed
+        assert "#FFAA00" not in composed
+        assert "ARRI" not in composed
+        assert "Sony Venice" not in composed
+    assert "glass-skin" not in still.lower()
+    assert "matte natural skin" in still.lower()
+
+
+def test_chirality_aware_pinned_motion_clauses() -> None:
+    asym_shot = _make_shot(framing=Framing.MEDIUM_CLOSE)
+    asym_manifest = _make_manifest(
+        invariants="scar above left eyebrow, silver hoop earrings",
+        shots=[asym_shot],
+    )
+    asym_motion = prompts.compose_motion_prompt(asym_manifest, asym_shot)
+    assert "Always: scar above left eyebrow, silver hoop earrings." in asym_motion
+    assert "Preserve exact left/right placement: scar above left eyebrow." in asym_motion
+    assert (
+        "Preserve exact left/right placement: scar above left eyebrow, silver hoop"
+        not in asym_motion
+    )
+
+    sym_shot = _make_shot(framing=Framing.MEDIUM_CLOSE)
+    sym_manifest = _make_manifest(invariants="silver hoop earrings", shots=[sym_shot])
+    sym_motion = prompts.compose_motion_prompt(sym_manifest, sym_shot)
+    assert "Always: silver hoop earrings." in sym_motion
+    assert "Preserve exact left/right placement:" not in sym_motion
+
+
+def test_montage_synopsis_header_lock_mouth_and_prompt_profiles() -> None:
+    shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        allow_cuts=True,
+        lock_mouth=True,
+        motion_prompt="0-1.5s: Low angle turn. 1.5-3.0s: Overhead pullback.",
+    )
+    manifest = _make_manifest(shots=[shot])
+    montage_motion = prompts.compose_motion_prompt(manifest, shot)
+    expected_prefix = "Synopsis: multi-angle montage sequence in Alley featuring Mara;"
+    assert montage_motion.startswith(expected_prefix)
+    assert "Keep the subject's mouth relaxed and closed throughout." in montage_motion
+
+    grid_motion = prompts.draft_grid_motion_prompt(manifest, [shot], total_duration=3.0)
+    assert grid_motion.startswith(expected_prefix)
+    assert "[Shot 1] At 00:00.000" in grid_motion
+
+    # Prompt profiles: generic is clean no-op; non-generic appends profile-specific shaping
+    still_generic = prompts.compose_still_prompt(manifest, shot, prompt_profile="generic")
+    still_ltx = prompts.compose_still_prompt(manifest, shot, prompt_profile="ltx")
+    motion_h3 = prompts.compose_motion_prompt(manifest, shot, prompt_profile="h3")
+    assert still_ltx != still_generic
+    assert "present-tense" in still_ltx.lower()
+    assert "camera trajectory" in motion_h3.lower()
+
+    # LIPSYNC shots do NOT get lock_mouth override
+    lipsync_shot = _make_shot(shot_type=ShotType.LIPSYNC, lock_mouth=True)
+    lipsync_manifest = _make_manifest(shots=[lipsync_shot])
+    lipsync_motion = prompts.compose_motion_prompt(lipsync_manifest, lipsync_shot)
+    assert "Keep the subject's mouth relaxed and closed" not in lipsync_motion
+
+
+def test_grey_18_percent_background_and_headless_3panel_layout() -> None:
+    manifest = _make_manifest()
+    white_sheet = prompts.sheet_prompt(manifest, "row")
+    grey_sheet = prompts.sheet_prompt(manifest, "headless_3panel", background="grey")
+    assert "Pure white seamless studio background" in white_sheet
+    assert "18% mid-grey" in grey_sheet
+    assert "neck down" in grey_sheet.lower()
+    assert "No face appears in any panel." in grey_sheet
+
+    seed_3p = prompts.seed_sheet_prompt(manifest, "headless_3panel", background="grey")
+    assert "3-panel" in seed_3p
+    assert "18% mid-grey" in seed_3p
+
+    ref_vid = prompts.reference_video_prompt(manifest, layout="headless_3panel", background="grey")
+    assert "18% mid-grey" in ref_vid
+    assert "three neck-down full-body panels" in ref_vid
+
+    # split_sheet crops headless_3panel into ('front', 'side', 'back')
+    img = Image.new("RGB", (1536, 1024), (128, 128, 128))
+    panels = reference.split_sheet(img, "headless_3panel", 0.01)
+    assert tuple(panels.keys()) == ("front", "side", "back")
+    for panel in panels.values():
+        assert panel.width > 480 and panel.height > 980
+    with pytest.raises(ConfigError, match="Expected 3 panel names"):
+        reference.split_sheet(img, "headless_3panel", 0.01, panel_names=("a", "b", "c", "d"))
+
+
+def test_system_prompts_document_m1_m2_craft_rules() -> None:
+    bible_norm = " ".join(prompts.BIBLE_SYSTEM.split()).lower()
+    shots_norm = " ".join(prompts.SHOTS_SYSTEM.split()).lower()
+    plate_norm = " ".join(prompts.PLATE_CAMERA_LIMITATIONS.split()).lower()
+    clean_slate_norm = " ".join(prompts.REWRITE_CLEAN_SLATE_SYSTEM.split()).lower()
+
+    assert "matte natural skin" in bible_norm
+    assert "arri" in bible_norm and "optical behavior" in bible_norm
+    assert "frozen mid-air rain or snow streaks" in bible_norm
+
+    assert "30-degree" in shots_norm
+    assert "matte natural skin" in shots_norm
+    assert "frozen mid-air rain" in shots_norm
+    assert "top-loaded single-fact-per-slot" in shots_norm
+    assert "frame 1 already in-motion" in shots_norm
+    assert "concrete physical micro-actions" in shots_norm
+    assert "double quotes" in shots_norm
+
+    assert "frozen mid-air rain or snow streaks" in plate_norm
+    assert "clean slate" in clean_slate_norm and "affirmative" in clean_slate_norm
+
+
+# --------------------------------------------------------------------------- planner & retry
+
+
+def test_check_consecutive_camera_repetition_flags_30_degree_violations() -> None:
+    s1 = _make_shot(
+        "s001", 0, framing=Framing.CLOSE_UP, camera_angle="eye-level", camera_side="center"
+    )
+    s2 = _make_shot(
+        "s002", 1, framing=Framing.MEDIUM_CLOSE, camera_angle="eye-level", camera_side="center"
+    )
+    s3 = _make_shot(
+        "s003", 2, framing=Framing.MEDIUM, camera_angle="low three-quarter", camera_side="left"
+    )
+    s4 = _make_shot(
+        "s004", 3, framing=Framing.CLOSE_UP, camera_angle="high oblique", camera_side="right"
+    )
+
+    warnings = planner.check_consecutive_camera_repetition([s1, s2, s3, s4])
+    assert len(warnings) == 1
+    assert "s001 -> s002" in warnings[0] and "30°" in warnings[0]
+    assert planner.check_consecutive_camera_repetition([s1, s3, s4]) == []
+
+    # Same setting + same framing with empty angle descriptors also flagged
+    u1 = _make_shot("s010", 0, framing=Framing.CLOSE_UP)
+    u2 = _make_shot("s011", 1, framing=Framing.CLOSE_UP)
+    untagged = planner.check_consecutive_camera_repetition([u1, u2])
+    assert len(untagged) == 1 and "repeat framing=close_up" in untagged[0]
+
+
+def test_planner_batch_context_includes_continuity_camera_motion_and_bans() -> None:
+    captured: list[str] = []
+
+    class _CapturingLLM:
+        def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            del system
+            captured.append(content[0]["text"])
+            return schema(
+                shots=[
+                    {
+                        "id": "s002",
+                        "type": "performance",
+                        "framing": "medium",
+                        "setting": "Alley",
+                        "still_prompt": "Medium shot of Mara walking left.",
+                        "motion_prompt": "Mara turns toward the doorway.",
+                        "camera_angle": "low three-quarter",
+                        "camera_side": "left",
+                    }
+                ]
+            )
+
+    prev_shot = _make_shot(
+        "s001",
+        0,
+        camera_angle="eye-level",
+        camera_side="center",
+        motion_prompt="Slow steady push-in as Mara exhales in cold alley air.",
+    )
+    next_shot = _make_shot("s002", 1, shot_type=ShotType.PERFORMANCE)
+    manifest = _make_manifest(
+        learned_rules=["Keep lens clear of foreground railings"],
+        camera_bans=["whip pan"],
+        lighting_bans=["purple neon cast"],
+        shots=[prev_shot, next_shot],
+    )
+    out = planner._ask_for_batch(
+        manifest,
+        [next_shot],
+        offset=1,
+        current_wardrobe="coat",
+        cast_wardrobes=None,
+        llm=_CapturingLLM(),  # type: ignore[arg-type]
+    )
+    assert out["s002"].camera_angle == "low three-quarter"
+    assert out["s002"].camera_side == "left"
+    prompt_text = captured[0]
+    assert "LEARNED PRODUCTION RULES:" in prompt_text
+    assert "BANNED CAMERA CHOICES" in prompt_text and "whip pan" in prompt_text
+    assert "BANNED LIGHTING CHOICES" in prompt_text and "purple neon cast" in prompt_text
+    assert "camera_angle='eye-level'" in prompt_text
+    assert "camera_side=center" in prompt_text
+    assert "motion='Slow steady push-in as Mara exhales in cold alley air.'" in prompt_text
+
+
+def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
+    calls: list[tuple[str, str]] = []
+
+    class _RecordingLLM:
+        def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            calls.append((system, content[0]["text"]))
+            return schema(prompt="Affirmative rewritten shot prompt.")
+
+    cfg = ProjectConfig()
+    cfg.retry.strategies = [RetryStrategy.REWRITE_PROMPT, RetryStrategy.REWRITE_PROMPT]
+    policy = RetryPolicy(cfg.retry, cfg.seed, llm=_RecordingLLM())  # type: ignore[arg-type]
+    shot = _make_shot(still_prompt="Original base still prompt.")
+
+    def _fail_attempt(number: int, strategy: RetryStrategy, hint: str) -> Attempt:
+        return Attempt(
+            number=number,
+            strategy=strategy,
+            seed=number,
+            prompt="p",
+            path=f"a{number}.png",
+            qc=QCReport(
+                passed=False,
+                score=0.2,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        hard=True,
+                        detail="framing mismatch",
+                        fix_hint=hint,
+                    )
+                ],
+            ),
+        )
+
+    # First rewrite: uses REWRITE_SYSTEM and current override/base
+    shot.still.attempts.append(_fail_attempt(1, RetryStrategy.INITIAL, "Hold eye-level framing."))
+    shot.still.prompt_override = "Patched v1 prompt."
+    plan1 = policy.prepare(shot, AssetKind.STILL, can_repair=False)
+    assert plan1.strategy is RetryStrategy.REWRITE_PROMPT
+    assert calls[0][0] == prompts.REWRITE_SYSTEM
+    assert "CURRENT PROMPT:\nPatched v1 prompt." in calls[0][1]
+
+    # Second rewrite (prior_rewrites >= 1): resets to original base with REWRITE_CLEAN_SLATE_SYSTEM
+    shot.still.attempts.append(
+        _fail_attempt(2, RetryStrategy.REWRITE_PROMPT, "Keep shoulders open.")
+    )
+    shot.still.prompt_override = "Patched v1 with stacked no-hands no-blur."
+    plan2 = policy.prepare(shot, AssetKind.STILL, can_repair=False)
+    assert plan2.strategy is RetryStrategy.REWRITE_PROMPT
+    assert calls[1][0] == prompts.REWRITE_CLEAN_SLATE_SYSTEM
+    assert "ORIGINAL PROMPT:\nOriginal base still prompt." in calls[1][1]
+    assert "Patched v1 with stacked" not in calls[1][1]
+
+    # Non-LLM fallback resets to base on retry 2+ and deduplicates case-insensitively
+    no_llm_policy = RetryPolicy(cfg.retry, cfg.seed, llm=None)
+    shot2 = _make_shot(motion_prompt="Slow steady push-in.")
+    shot2.video.attempts.append(
+        _fail_attempt(1, RetryStrategy.REWRITE_PROMPT, "Keep face frontal.")
+    )
+    shot2.video.prompt_override = "Slow steady push-in. Old stacked hint."
+    shot2.video.director_note = "keep face frontal"
+    no_llm_policy.prepare(shot2, AssetKind.VIDEO)
+    assert shot2.video.prompt_override == "Slow steady push-in. keep face frontal"
+    assert "Old stacked hint." not in shot2.video.prompt_override
+
+
+# --------------------------------------------------------------------------- setup & template
+
+
+def test_ltx_preset_and_project_yaml_template_defaults(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("COMFY_URL", raising=False)
+    monkeypatch.delenv("MVD_LLM_URL", raising=False)
+    template_res = resources.files("mvdirector") / "templates" / "project.yaml"
+    template_text = template_res.read_text(encoding="utf-8")
+    assert "prompt_profile: generic" in template_text
+    assert "lipsync_widest_framing: medium_close" in template_text
+    assert "background: white" in template_text
+    assert "18% mid-grey" in template_text
+
+    # Applying the ltx preset configures prompt_profile=ltx and lipsync_widest_framing=close_up
+    assert VIDEO_PRESETS["ltx"].prompt_profile == "ltx"
+    assert VIDEO_PRESETS["ltx"].lipsync_widest_framing == "close_up"
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    yaml_path = proj_dir / "project.yaml"
+    yaml_path.write_text(template_text, encoding="utf-8")
+    apply_setup_config(proj_dir, SetupOptions(video_preset="ltx"))
+    loaded = load_config(yaml_path)
+    assert loaded.comfy.prompt_profile == "ltx"
+    assert loaded.planning.lipsync_widest_framing is Framing.CLOSE_UP
+    assert loaded.reference.background == "white"
+
+
+def test_planning_config_learned_rules_merge_into_prompts_and_planner() -> None:
+    from mvdirector.config import PlanningConfig
+
+    cfg = ProjectConfig()
+    assert cfg.planning.learned_rules == []
+
+    planning_cfg = PlanningConfig(
+        learned_rules=[
+            "  Keep hands\tsteady\n ",
+            "keep hands steady",
+            "Avoid red lens flares",
+            "   ",
+        ]
+    )
+    assert planning_cfg.learned_rules == ["Keep hands steady", "Avoid red lens flares"]
+
+    with pytest.raises(ValidationError):
+        PlanningConfig(learned_rules="not a list")  # type: ignore[arg-type]
+
+    shot = _make_shot()
+    manifest = _make_manifest(
+        learned_rules=["Keep hands steady", "Hold warm tungsten balance"],
+        shots=[shot],
+    )
+    original_bible_rules = list(manifest.visual_bible.learned_rules)
+
+    merged = prompts.merged_learned_rules(
+        manifest,
+        ["hold warm tungsten balance", "  Keep collar\x07closed  ", "Avoid red lens flares"],
+    )
+    assert merged == [
+        "Keep hands steady",
+        "Hold warm tungsten balance",
+        "Keep collar closed",
+        "Avoid red lens flares",
+    ]
+    assert manifest.visual_bible.learned_rules == original_bible_rules
+
+    still = prompts.compose_still_prompt(
+        manifest, shot, extra_learned_rules=planning_cfg.learned_rules
+    )
+    motion = prompts.compose_motion_prompt(
+        manifest, shot, extra_learned_rules=planning_cfg.learned_rules
+    )
+    grid_motion = prompts.draft_grid_motion_prompt(
+        manifest, [shot], 3.0, extra_learned_rules=planning_cfg.learned_rules
+    )
+    for text in (still, motion, grid_motion):
+        assert "Hold warm tungsten balance" in text
+        assert "Avoid red lens flares" in text
+        assert text.lower().count("keep hands steady") == 1
+    assert manifest.visual_bible.learned_rules == original_bible_rules
+
+    # Planner _ask_for_batch merges extra_learned_rules without mutating visual_bible.learned_rules.
+    captured_prompts: list[str] = []
+
+    class _RecordingLLM:
+        def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            del system
+            captured_prompts.append(
+                "\n".join(b["text"] for b in content if b.get("type") == "text")
+            )
+            return schema(shots=[])
+
+    planner._ask_for_batch(
+        manifest,
+        [shot],
+        0,
+        "coat",
+        None,
+        _RecordingLLM(),  # type: ignore[arg-type]
+        extra_learned_rules=planning_cfg.learned_rules,
+    )
+    assert len(captured_prompts) == 1
+    assert "LEARNED PRODUCTION RULES:" in captured_prompts[0]
+    assert "- Hold warm tungsten balance" in captured_prompts[0]
+    assert "- Avoid red lens flares" in captured_prompts[0]
+    assert captured_prompts[0].lower().count("keep hands steady") == 1
+    assert manifest.visual_bible.learned_rules == original_bible_rules

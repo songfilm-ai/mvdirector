@@ -34,6 +34,19 @@ from mvdirector.models import (
 # A reviewer note is fed into prompt rewrites (or appended to the prompt when no LLM runs)
 # and stored twice in the manifest, so an unbounded note bloats both.
 MAX_REVIEW_NOTE_CHARS = 2000
+MAX_LEARNED_RULE_CHARS = 200
+MAX_LEARNED_RULES = 20
+
+
+def sanitize_learned_rule(text: str) -> str | None:
+    """Strip control chars/newlines, collapse whitespace, and cap at 200 chars (None if empty)."""
+    no_ctrl = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in text)
+    cleaned = " ".join(no_ctrl.split())
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_LEARNED_RULE_CHARS:
+        cleaned = cleaned[:MAX_LEARNED_RULE_CHARS].rstrip()
+    return cleaned or None
 
 
 def _checked_note(note: str) -> str:
@@ -198,12 +211,20 @@ def accept_still(manifest: Manifest, shot_id: str) -> None:
 
 
 def reject(
-    manifest: Manifest, shot_id: str, note: str, target: AssetKind, config: ProjectConfig
+    manifest: Manifest,
+    shot_id: str,
+    note: str,
+    target: AssetKind,
+    config: ProjectConfig,
+    *,
+    remember: bool = False,
 ) -> None:
     """Send a shot back for regeneration with the reviewer's note as direction.
 
     Rejecting the still also resets the video, since the video is built from it.
     The shot's type is escalated so similar shots are all spot-checked from now on.
+    When ``remember=True`` and ``note`` is non-empty, appends a sanitized rule to
+    ``manifest.visual_bible.learned_rules`` (case-insensitive dedup, capped at 20 rules).
     """
     note = _checked_note(note)
     shot = manifest.shot(shot_id)
@@ -227,3 +248,12 @@ def reject(
     )
     if shot.type not in manifest.escalated_types:
         manifest.escalated_types.append(shot.type)
+    if remember and note:
+        rule = sanitize_learned_rule(note)
+        if rule is not None:
+            existing = manifest.visual_bible.learned_rules
+            if (
+                len(existing) < MAX_LEARNED_RULES
+                and rule.casefold() not in {r.casefold() for r in existing}
+            ):
+                existing.append(rule)

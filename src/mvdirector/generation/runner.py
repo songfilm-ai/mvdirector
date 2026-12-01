@@ -11,12 +11,14 @@ run can be interrupted and resumed at any point.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
 import re
 import sys
+import tempfile
 import threading
 import weakref
 from collections.abc import Callable, Iterable
@@ -36,10 +38,12 @@ from mvdirector.errors import BudgetExceeded, ComfyJobError, ConfigError, MediaT
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
 from mvdirector.models import (
+    BASE_STATE,
     AssetKind,
     AssetState,
     AssetStatus,
     Attempt,
+    Character,
     ContinuityMode,
     Framing,
     Manifest,
@@ -669,6 +673,250 @@ class ShotRunner:
         path = self._project.path(shot.previz_depth_video)
         return path if path.is_file() else None
 
+    def _spot_plate_for(
+        self,
+        shot: Shot,
+        template: WorkflowTemplate,
+        *,
+        exclude_param: str | None = None,
+        used_targets: set[tuple[str, str]] | None = None,
+    ) -> Path | None:
+        if not self._has_distinct_ref_target(
+            template, "set_spot_image", exclude_param=exclude_param, used_targets=used_targets
+        ):
+            return None
+        scene = self._manifest.visual_bible.find_set(shot.setting)
+        if scene is None or not scene.spot_path:
+            return None
+        path = self._project.path(scene.spot_path)
+        return path if path.is_file() else None
+
+    def _grade_ref_for(
+        self,
+        template: WorkflowTemplate,
+        *,
+        exclude_param: str | None = None,
+        used_targets: set[tuple[str, str]] | None = None,
+    ) -> Path | None:
+        if not self._has_distinct_ref_target(
+            template, "grade_ref_image", exclude_param=exclude_param, used_targets=used_targets
+        ):
+            return None
+        for attr in ("grade_ref_image", "grade_reference"):
+            raw = getattr(self._manifest.visual_bible, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                path = self._project.path(raw.strip())
+                if path.is_file():
+                    return path
+        for rel in (
+            "inputs/grade_ref.png",
+            "inputs/grade_ref.jpg",
+            "inputs/grade_ref.jpeg",
+            "inputs/grade_ref.webp",
+            "assets/grade_ref.png",
+            "assets/grade_ref.jpg",
+            "assets/grade_ref.jpeg",
+            "assets/grade_ref.webp",
+        ):
+            path = self._project.path(rel)
+            if path.is_file():
+                return path
+        return None
+
+    def _driving_video_for(self, shot: Shot, template: WorkflowTemplate) -> Path | None:
+        if not shot.driving_video or not template.accepts("driving_video"):
+            return None
+        path = self._project.path(shot.driving_video)
+        return path if path.is_file() else None
+
+    @staticmethod
+    def _ref_video_slot_names(template: WorkflowTemplate) -> list[str]:
+        slots: list[tuple[int, int, str]] = []
+        for name in template.bindings.inputs:
+            if name == "reference_video":
+                slots.append((1, 0, name))
+            elif name.startswith("reference_video_"):
+                suffix = name[len("reference_video_") :]
+                if suffix.isascii() and suffix.isdigit() and not suffix.startswith("0"):
+                    slot_num = int(suffix)
+                    if slot_num >= 1:
+                        slots.append((slot_num, 1, name))
+        slots.sort(key=lambda item: (item[0], item[1]))
+        return [name for _, _, name in slots]
+
+    def _resolve_character_ref_video(
+        self, character: Character, state_id: str | None
+    ) -> tuple[Path | None, bool]:
+        """Resolve turnaround video for ``character`` in ``state_id`` without outfit bleed."""
+        default_key = character.wardrobe[0].id if character.wardrobe else BASE_STATE
+        is_non_default_state = bool(
+            state_id and state_id != default_key and state_id != BASE_STATE
+        )
+        if is_non_default_state:
+            assert state_id is not None
+            state_ref = character.references.get(state_id)
+            if state_ref is not None and state_ref.video:
+                path = self._project.path(state_ref.video)
+                if path.is_file():
+                    return path, False
+            if (
+                state_ref is not None
+                and self._project.config.reference.reuse_base_turnaround_for_states
+            ):
+                base_ref = character.default_reference
+                if base_ref is not None and base_ref.video:
+                    base_path = self._project.path(base_ref.video)
+                    if base_path.is_file():
+                        return base_path, True
+            return None, False
+        ref = character.reference_for(state_id)
+        if ref is not None and ref.video:
+            path = self._project.path(ref.video)
+            if path.is_file():
+                return path, False
+        return None, False
+
+    def _collect_character_ref_videos(
+        self, shot: Shot, template: WorkflowTemplate
+    ) -> list[tuple[str, str, Path, bool]]:
+        """Ordered ``(slot_param, label, video_path, reused_base_for_state)`` for visible cast."""
+        if not shot.type.shows_singer:
+            return []
+        slots = self._ref_video_slot_names(template)
+        if not slots:
+            return []
+        used_targets: set[tuple[str, str]] = set()
+        if self._video_uses_audio_video(shot, template):
+            used_targets.update(self._targets_for_params(template, ("audio_video",)))
+        available_slots: list[str] = []
+        for slot in slots:
+            if self._has_distinct_ref_target(template, slot, used_targets=used_targets):
+                available_slots.append(slot)
+                used_targets.update(self._targets_for_params(template, (slot,)))
+        if not available_slots:
+            return []
+        bound: list[tuple[str, str, Path, bool]] = []
+        slot_iter = iter(available_slots)
+        for cid, char, state_id in self._manifest.visible_characters(shot):
+            vpath, reused_base = self._resolve_character_ref_video(char, state_id)
+            if vpath is None:
+                continue
+            try:
+                slot = next(slot_iter)
+            except StopIteration:
+                break
+            label = char.name or cid or "the performer"
+            bound.append((slot, label, vpath, reused_base))
+        return bound
+
+    def _context_video_source(
+        self, shot: Shot, template: WorkflowTemplate
+    ) -> tuple[Shot, Path, int] | None:
+        if (
+            shot.continuity is not ContinuityMode.CONTINUE
+            or self._project.config.video.continue_context_seconds <= 0.0
+            or not template.accepts("context_video")
+        ):
+            return None
+        prev = self._previous_shot(shot)
+        tail = self._played_tail(prev) if prev is not None else None
+        if prev is None or tail is None:
+            return None
+        video_path, last_idx, _ = tail
+        return prev, video_path, last_idx
+
+    def _extract_context_video(self, prev: Shot, video_path: Path, last_idx: int) -> Path:
+        """Extract trailing ``continue_context_seconds`` from ``prev``'s clip via FFmpeg."""
+        ctx_seconds = float(self._project.config.video.continue_context_seconds)
+        probed_dur = 0.0
+        source_fps = float(self._manifest.fps)
+        with suppress(MediaToolError):
+            info = media.probe(video_path)
+            probed_dur = info.duration
+            if info.fps is not None and info.fps > 0:
+                source_fps = info.fps
+        tail_end = (last_idx + 1) / max(source_fps, 1.0)
+        if probed_dur > 0.0:
+            tail_end = min(probed_dur, tail_end)
+            if tail_end <= 0.05:
+                tail_end = probed_dur
+        ctx_dur = max(0.05, min(tail_end, ctx_seconds) if tail_end > 0.0 else ctx_seconds)
+        ctx_start = max(0.0, tail_end - ctx_dur) if tail_end > 0.0 else 0.0
+
+        stat = video_path.stat()
+        key = hashlib.sha256(
+            f"{video_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|"
+            f"{ctx_start:.4f}|{ctx_dur:.4f}".encode()
+        ).hexdigest()[:12]
+        safe_prev_id = require_safe_id(prev.id, "shot id")
+        dst = self._project.path(f"assets/cache/context/{safe_prev_id}_{key}.mp4")
+        with self._media_cache_lock:
+            if dst.is_file() and dst.stat().st_size > 0:
+                return dst
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.stem}.", suffix=".mp4", dir=dst.parent)
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                media.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-v",
+                        "error",
+                        "-protocol_whitelist",
+                        "file",
+                        "-ss",
+                        f"{ctx_start:.4f}",
+                        "-t",
+                        f"{ctx_dur:.4f}",
+                        "-i",
+                        str(video_path.resolve()),
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "0:a:0?",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "fast",
+                        "-crf",
+                        "16",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "128k",
+                        "-movflags",
+                        "+faststart",
+                        str(tmp_path.resolve()),
+                    ]
+                )
+                os.replace(tmp_path, dst)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        return dst
+
+    @staticmethod
+    def _resolve_effective_steps(template: WorkflowTemplate, params: dict[str, Any]) -> int:
+        raw: Any = params.get("steps")
+        if raw is None:
+            raw = template.bindings.defaults.get("steps")
+        if raw is None:
+            targets = template.bindings.inputs.get("steps") or []
+            for target in targets:
+                node = template.graph.get(target.node)
+                if isinstance(node, dict):
+                    val = (node.get("inputs") or {}).get(target.field)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        raw = val
+                        break
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+            return max(0, int(raw))
+        return 0
+
     def _previous_shot(self, shot: Shot) -> Shot | None:
         shots = self._manifest.shots
         pos = next((i for i, item in enumerate(shots) if item.id == shot.id), None)
@@ -883,14 +1131,20 @@ class ShotRunner:
                     )
                 if prev_attempt is None and state.attempts:
                     prev_attempt = state.attempts[-1]
-                attempt = self._attempt(
-                    shot,
-                    kind,
-                    plan,
-                    previous_attempt=prev_attempt,
-                    repair_instruction=repair_instruction,
-                    client=active_client,
-                )
+                try:
+                    attempt = self._attempt(
+                        shot,
+                        kind,
+                        plan,
+                        previous_attempt=prev_attempt,
+                        repair_instruction=repair_instruction,
+                        client=active_client,
+                    )
+                finally:
+                    if plan.strategy is RetryStrategy.REPAIR_STILL:
+                        with self._manifest_lock:
+                            state.param_overrides.pop("repair_mask", None)
+                            state.param_overrides.pop("repair_markup", None)
                 # Anti-regression guard for targeted in-place still repair
                 # (inspired by afj176/open-cinema-studio studio.py:_repair_frame).
                 if (
@@ -1006,6 +1260,11 @@ class ShotRunner:
         still_targets: set[tuple[str, str]] = set()
         video_refs: list[tuple[str, str, Path]] = []
         video_targets: set[tuple[str, str]] = set()
+        video_spot_plate: Path | None = None
+        video_grade_ref: Path | None = None
+        video_char_ref_videos: list[tuple[str, str, Path, bool]] = []
+        video_driving: Path | None = None
+        video_context_source: tuple[Shot, Path, int] | None = None
         prop_refs = self._prop_paths(shot)
         repair_source: Path | None = None
         if kind is AssetKind.STILL:
@@ -1062,6 +1321,25 @@ class ShotRunner:
                 sketch_binding = self._sketch_binding(shot, still_tpl, still_refs)
                 if sketch_binding is not None:
                     still_refs = [*still_refs, sketch_binding]
+                    still_targets.update(self._targets_for_params(still_tpl, (sketch_binding[0],)))
+                still_all_targets = still_targets | self._targets_for_params(
+                    still_tpl, (p for p, _, _ in bound_props)
+                )
+                still_spot_plate = self._spot_plate_for(
+                    shot, still_tpl, used_targets=still_all_targets
+                )
+                recognized_still_refs = sum(
+                    1
+                    for _, role, _ in still_refs
+                    if prompts._still_ref_role(role, prop_name=(bound_prop_names or {}).get(role))
+                    is not None
+                )
+                if still_spot_plate is not None:
+                    still_refs = [
+                        *still_refs,
+                        ("set_spot_image", "set_spot_image", still_spot_plate),
+                    ]
+                    still_targets.update(self._targets_for_params(still_tpl, ("set_spot_image",)))
                 bound_ref_roles = [role for _, role, _ in still_refs] if still_refs else None
                 prompt = prompts.compose_still_prompt(
                     self._manifest,
@@ -1074,10 +1352,29 @@ class ShotRunner:
                     sketch_attached=sketch_binding is not None,
                     sketch_guidance=shot.sketch_guidance.strip() or None,
                     pin_character_details=self._project.config.planning.pin_character_details,
+                    prompt_profile=self._project.config.comfy.prompt_profile,
+                    extra_learned_rules=self._project.config.planning.learned_rules,
                 )
+                if still_spot_plate is not None:
+                    spot_idx = recognized_still_refs + 1
+                    if notation == "tags":
+                        prompt = (
+                            f"{prompt} @image{spot_idx} shows the spatial spot plate for the "
+                            "location: match its lighting, atmosphere, and spatial placement."
+                        )
+                    else:
+                        prompt = (
+                            f"{prompt} Picture {spot_idx} defines the location spatial spot plate "
+                            "lighting and placement."
+                        )
         else:
             video_template = self._video_template(shot)
-            video_refs = self._video_reference_paths(shot, video_template)
+            video_context_source = self._context_video_source(shot, video_template)
+            video_refs = self._video_reference_paths(
+                shot,
+                video_template,
+                drop_wide_set_image=video_context_source is not None,
+            )
             video_targets = self._targets_for_params(
                 video_template, ("image", *(param for param, _, _ in video_refs))
             )
@@ -1098,19 +1395,128 @@ class ShotRunner:
                     *bound_props,
                     *video_refs[grid_idx:],
                 ]
+            video_all_targets = video_targets | self._targets_for_params(
+                video_template, (p for p, _, _ in bound_props)
+            )
+            video_spot_plate = self._spot_plate_for(
+                shot, video_template, exclude_param="image", used_targets=video_all_targets
+            )
+            if video_spot_plate is not None:
+                spot_targets = self._targets_for_params(video_template, ("set_spot_image",))
+                video_targets.update(spot_targets)
+                video_all_targets.update(spot_targets)
+            video_grade_ref = self._grade_ref_for(
+                video_template, exclude_param="image", used_targets=video_all_targets
+            )
+            if video_grade_ref is not None:
+                grade_targets = self._targets_for_params(video_template, ("grade_ref_image",))
+                video_targets.update(grade_targets)
+                video_all_targets.update(grade_targets)
+            video_char_ref_videos = self._collect_character_ref_videos(shot, video_template)
             video_ref_roles = [role for _, role, _ in video_refs] if video_refs else None
             previz = self._previz_for(shot, video_template)
+            video_driving = self._driving_video_for(shot, video_template)
+            uses_audio_video = self._video_uses_audio_video(shot, video_template)
             prompt = prompts.compose_motion_prompt(
                 self._manifest,
                 shot,
                 video_config=self._project.config.video,
                 reference_notation=notation,
-                has_audio_video=self._video_uses_audio_video(shot, video_template),
+                has_audio_video=uses_audio_video,
                 previz_attached=previz is not None,
                 bound_references=video_ref_roles,
                 bound_prop_names=bound_prop_names or None,
                 pin_character_details=self._project.config.planning.pin_character_details,
+                prompt_profile=self._project.config.comfy.prompt_profile,
+                extra_learned_rules=self._project.config.planning.learned_rules,
             )
+            extra_cues: list[str] = []
+            recognized_vid_img_refs = sum(
+                1
+                for role in (video_ref_roles or ())
+                if prompts._still_ref_role(role, prop_name=(bound_prop_names or {}).get(role))
+                is not None
+            )
+            next_img_idx = 2 + recognized_vid_img_refs
+            if video_spot_plate is not None:
+                if notation == "tags":
+                    extra_cues.append(
+                        f"@image{next_img_idx} shows the spatial spot plate for the location: "
+                        "match its lighting, atmosphere, and spatial placement."
+                    )
+                else:
+                    extra_cues.append(
+                        "Use the attached spatial spot plate to match the location's lighting and "
+                        "spatial placement."
+                    )
+                next_img_idx += 1
+            if video_grade_ref is not None:
+                if notation == "tags":
+                    extra_cues.append(
+                        f"@image{next_img_idx} shows the color grade reference: match its color "
+                        "palette, contrast, and tonal look."
+                    )
+                else:
+                    extra_cues.append(
+                        "Match the color grade, contrast, and tonal look of the attached grade "
+                        "reference image."
+                    )
+                next_img_idx += 1
+
+            next_vid_idx = 2 if uses_audio_video else 1
+            for _slot, char_label, _vpath, reused_base in video_char_ref_videos:
+                if notation == "tags":
+                    if reused_base:
+                        extra_cues.append(
+                            f"@video{next_vid_idx} shows {char_label}'s turnaround reference "
+                            f"video: prioritize facial identity and natural movement from "
+                            f"@video{next_vid_idx} while wearing the outfit shown in the state "
+                            "reference sheet and @image1."
+                        )
+                    else:
+                        extra_cues.append(
+                            f"@video{next_vid_idx} shows {char_label}'s turnaround reference "
+                            "video: match their facial identity, hair, and natural movement."
+                        )
+                elif reused_base:
+                    extra_cues.append(
+                        f"Prioritize {char_label}'s facial identity and natural movement from the "
+                        "base turnaround reference video while wearing the outfit shown in the "
+                        "state reference sheet."
+                    )
+                next_vid_idx += 1
+            if previz is not None:
+                if notation == "tags":
+                    extra_cues.append(
+                        f"@video{next_vid_idx} is the previz blocking video: follow its camera "
+                        "movement, timing, and staging."
+                    )
+                next_vid_idx += 1
+            if video_driving is not None:
+                if notation == "tags":
+                    extra_cues.append(
+                        f"@video{next_vid_idx} is the driving motion video: follow its motion "
+                        "trajectory and timing."
+                    )
+                else:
+                    extra_cues.append(
+                        "Follow the motion trajectory and timing from the attached driving video."
+                    )
+                next_vid_idx += 1
+            if video_context_source is not None:
+                if notation == "tags":
+                    extra_cues.append(
+                        f"@video{next_vid_idx} provides the preceding shot's trailing context "
+                        "video: continue seamlessly from its motion, lighting, and room geometry."
+                    )
+                else:
+                    extra_cues.append(
+                        "Continue seamlessly from the motion, lighting, and room geometry of the "
+                        "preceding context video."
+                    )
+                next_vid_idx += 1
+            if extra_cues:
+                prompt = f"{prompt} {' '.join(extra_cues)}".strip()
         if max_chars is not None:
             prompt = prompts.fit_prompt_budget(prompt, max_chars)
         attempt = Attempt(
@@ -1142,11 +1548,23 @@ class ShotRunner:
                     prop_refs,
                     video_refs=video_refs,
                     used_targets=video_targets,
+                    spot_plate=video_spot_plate,
+                    grade_ref=video_grade_ref,
+                    char_ref_videos=video_char_ref_videos,
+                    driving_video=video_driving,
+                    context_source=video_context_source,
                     client=client,
                 )
             attempt.path = self._project.rel(destination)
             with self._qc_lock:
                 attempt.qc = self._check(shot, kind, destination)
+            if (
+                kind is AssetKind.STILL
+                and attempt.qc is not None
+                and attempt.qc.passed
+                and plan.strategy not in (RetryStrategy.REPAIR_STILL, RetryStrategy.HANDOFF)
+            ):
+                self._maybe_apply_skin_fix(shot, attempt, destination, client=client)
             if kind is AssetKind.VIDEO and attempt.qc is not None:
                 attempt.sync_delay_seconds = self._extract_sync_delay(shot, attempt.qc)
                 if (
@@ -1265,6 +1683,10 @@ class ShotRunner:
             ):
                 _append_ref("set_image", "set_image", plate)
 
+        set_first = template.bindings.slot_priority == "set_first"
+        if set_first:
+            _append_set_plate()
+
         if shot.type.shows_singer:
             reference = self._reference_set(shot)
             front = reference.panel("front") if reference else None
@@ -1378,7 +1800,8 @@ class ShotRunner:
                     )
                     if not same_as_front and face_path.is_file():
                         _append_ref("reference_image_2", "reference_face", face_path)
-            _append_set_plate()
+            if not set_first:
+                _append_set_plate()
             if len(visible) > 1:
                 for idx, (_, sec_char, sec_state) in enumerate(visible[1:], start=2):
                     param = f"reference_image_{idx}"
@@ -1424,7 +1847,8 @@ class ShotRunner:
                             if not same_as_primary and sec_face_path.is_file():
                                 _append_ref(face_param, face_param, sec_face_path)
         else:
-            _append_set_plate()
+            if not set_first:
+                _append_set_plate()
         return refs
 
     def _still_reference_paths(self, shot: Shot, plate: Path | None) -> list[tuple[str, str, Path]]:
@@ -1439,10 +1863,14 @@ class ShotRunner:
         )
 
     def _video_reference_paths(
-        self, shot: Shot, template: WorkflowTemplate
+        self,
+        shot: Shot,
+        template: WorkflowTemplate,
+        *,
+        drop_wide_set_image: bool = False,
     ) -> list[tuple[str, str, Path]]:
         """Optional R2V character/scene reference triples uploaded to ``lipsync`` / ``i2v``."""
-        plate = self._plate_for(shot, template=template)
+        plate = None if drop_wide_set_image else self._plate_for(shot, template=template)
         refs = self._collect_reference_paths(
             shot,
             template,
@@ -1477,15 +1905,19 @@ class ShotRunner:
         return refs
 
     def _still_repair_template(self, shot: Shot) -> WorkflowTemplate | None:
-        """Workflow template capable of in-place still editing (``reference_image``)."""
+        """Workflow template capable of in-place still editing (``reference_image`` / ``image``)."""
         if shot.type.shows_singer:
             tpl = self._templates.get("still")
-            return tpl if tpl is not None and tpl.accepts("reference_image") else None
+            return (
+                tpl
+                if tpl is not None and (tpl.accepts("reference_image") or tpl.accepts("image"))
+                else None
+            )
         t2i = self._templates.get("t2i")
-        if t2i is not None and t2i.accepts("reference_image"):
+        if t2i is not None and (t2i.accepts("reference_image") or t2i.accepts("image")):
             return t2i
         still = self._templates.get("still")
-        if still is not None and still.accepts("reference_image"):
+        if still is not None and (still.accepts("reference_image") or still.accepts("image")):
             return still
         return None
 
@@ -1524,10 +1956,46 @@ class ShotRunner:
             "height": height,
             **attempt.params,
         }
+        raw_mask = params.pop("repair_mask", None)
+        raw_markup = params.pop("repair_markup", None)
         if repair_source is not None:
             template = self._still_repair_template(shot)
             assert template is not None  # guarded in _attempt
-            params["reference_image"] = self._upload(repair_source, client=client)
+            if raw_mask is None:
+                raw_mask = shot.still.param_overrides.get("repair_mask")
+            if raw_markup is None:
+                raw_markup = shot.still.param_overrides.get("repair_markup")
+            if raw_mask is not None and raw_mask != "":
+                if not isinstance(raw_mask, str):
+                    raise ConfigError(
+                        f"repair_mask must be a relative path string, got {raw_mask!r}"
+                    )
+                mask_path = self._project.path(raw_mask)
+                if mask_path.is_file() and template.accepts("mask_image"):
+                    params["mask_image"] = self._upload(mask_path, client=client)
+            substituted_markup = False
+            if raw_markup is not None and raw_markup != "":
+                if not isinstance(raw_markup, str):
+                    raise ConfigError(
+                        f"repair_markup must be a relative path string, got {raw_markup!r}"
+                    )
+                markup_path = self._project.path(raw_markup)
+                if markup_path.is_file():
+                    uploaded_markup = self._upload(markup_path, client=client)
+                    if template.accepts("markup_image"):
+                        params["markup_image"] = uploaded_markup
+                    else:
+                        substituted_markup = True
+                        if template.accepts("image"):
+                            params["image"] = uploaded_markup
+                        if template.accepts("reference_image"):
+                            params["reference_image"] = uploaded_markup
+            if not substituted_markup:
+                uploaded_source = self._upload(repair_source, client=client)
+                if template.accepts("reference_image"):
+                    params["reference_image"] = uploaded_source
+                if template.accepts("image"):
+                    params["image"] = uploaded_source
         elif shot.type.shows_singer:
             template = self._templates["still"]
             for param, _, ref_path in still_refs:
@@ -1554,13 +2022,128 @@ class ShotRunner:
                 used_targets=used_targets,
             )
         self._run_comfy(
-            template.render(params), template.bindings.output, destination, client=client
+            template.render(params),
+            template.bindings.output,
+            destination,
+            client=client,
+            job_timeout=template.bindings.job_timeout,
         )
 
-    def _video_template(self, shot: Shot) -> WorkflowTemplate:
-        return (
-            self._templates["lipsync"] if shot.type is ShotType.LIPSYNC else self._templates["i2v"]
+    def _maybe_apply_skin_fix(
+        self,
+        shot: Shot,
+        attempt: Attempt,
+        destination: Path,
+        *,
+        client: ComfyClient | None = None,
+    ) -> None:
+        """Run optional 1-pass skin_fix refinement on an approved singer still with QC guard."""
+        skin_cfg = self._project.config.skin_fix
+        if (
+            not skin_cfg.enabled
+            or not shot.type.shows_singer
+            or "skin_fix" not in self._templates
+            or attempt.qc is None
+            or not attempt.qc.passed
+            or not destination.is_file()
+        ):
+            return
+        skin_template = self._templates["skin_fix"]
+        if not skin_template.accepts("image"):
+            log.warning(
+                "%s skipping skin_fix: workflow 'skin_fix' has no 'image' binding",
+                shot.id,
+            )
+            return
+        video = self._project.config.video
+        width, height = video.generation_size(draft=self._draft)
+        strength = float(skin_cfg.strength_by_framing.get(shot.framing.value, 0.3))
+        params: dict[str, Any] = {
+            "image": self._upload(destination, client=client),
+            "positive_prompt": attempt.prompt,
+            "negative_prompt": self._still_negative_prompt(shot),
+            "seed": attempt.seed,
+            "width": width,
+            "height": height,
+        }
+        if skin_template.accepts("lora_strength"):
+            params["lora_strength"] = strength
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{destination.stem}_skinfix.",
+            suffix=destination.suffix or ".png",
+            dir=destination.parent,
         )
+        os.close(fd)
+        skin_dst = Path(tmp_name)
+        try:
+            self._run_comfy(
+                skin_template.render(params),
+                skin_template.bindings.output,
+                skin_dst,
+                client=client,
+                job_timeout=skin_template.bindings.job_timeout,
+            )
+            with self._qc_lock:
+                skin_qc = self._check(shot, AssetKind.STILL, skin_dst)
+            orig_qc = attempt.qc
+            if skin_qc.passed and (orig_qc.score - skin_qc.score) <= 0.05 + 1e-9:
+                os.replace(skin_dst, destination)
+                attempt.qc = skin_qc
+                attempt.params["skin_fix"] = True
+                if skin_template.accepts("lora_strength"):
+                    attempt.params["skin_fix_lora_strength"] = strength
+                log.info(
+                    "%s still skin_fix adopted (QC %.2f -> %.2f, lora_strength=%.2f)",
+                    shot.id,
+                    orig_qc.score,
+                    skin_qc.score,
+                    strength,
+                )
+            else:
+                skin_dst.unlink(missing_ok=True)
+                log.info(
+                    "%s still skin_fix rejected (passed=%s, QC %.2f -> %.2f); keeping original",
+                    shot.id,
+                    skin_qc.passed,
+                    orig_qc.score,
+                    skin_qc.score,
+                )
+        except (ComfyJobError, MediaToolError) as exc:
+            skin_dst.unlink(missing_ok=True)
+            log.warning(
+                "%s still skin_fix errored (%s); keeping original approved still", shot.id, exc
+            )
+        except BaseException:
+            skin_dst.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _template_supports_lipsync_audio(template: WorkflowTemplate) -> bool:
+        return template.accepts("audio") or template.accepts("audio_video")
+
+    def _video_template(self, shot: Shot) -> WorkflowTemplate:
+        is_lipsync = shot.type is ShotType.LIPSYNC
+        if self._draft and "draft_video" in self._templates:
+            draft_tpl = self._templates["draft_video"]
+            if not is_lipsync or self._template_supports_lipsync_audio(draft_tpl):
+                return draft_tpl
+            return self._templates["lipsync"]
+        is_hero = shot.workflow_class == "hero" or shot.is_opening_at(
+            self._project.config.planning.opening_seconds
+        )
+        if is_hero and "hero_video" in self._templates:
+            hero_tpl = self._templates["hero_video"]
+            if not is_lipsync or self._template_supports_lipsync_audio(hero_tpl):
+                return hero_tpl
+            return self._templates["lipsync"]
+        if (shot.type is ShotType.BROLL or shot.workflow_class == "broll") and (
+            "broll_video" in self._templates
+        ):
+            broll_tpl = self._templates["broll_video"]
+            if not is_lipsync or self._template_supports_lipsync_audio(broll_tpl):
+                return broll_tpl
+            return self._templates["lipsync"]
+        return self._templates["lipsync"] if is_lipsync else self._templates["i2v"]
 
     @staticmethod
     def _video_uses_audio_video(shot: Shot, template: WorkflowTemplate) -> bool:
@@ -1577,6 +2160,11 @@ class ShotRunner:
         *,
         video_refs: list[tuple[str, str, Path]] | None = None,
         used_targets: set[tuple[str, str]] | None = None,
+        spot_plate: Path | None = None,
+        grade_ref: Path | None = None,
+        char_ref_videos: list[tuple[str, str, Path, bool]] | None = None,
+        driving_video: Path | None = None,
+        context_source: tuple[Shot, Path, int] | None = None,
         client: ComfyClient | None = None,
     ) -> None:
         video = self._project.config.video
@@ -1605,6 +2193,8 @@ class ShotRunner:
             "fps": gen_fps,
             **attempt.params,
         }
+        if shot.motion_speed is not None and template.accepts("motion_speed"):
+            params.setdefault("motion_speed", float(shot.motion_speed))
         for param, _, ref_path in video_refs or ():
             params[param] = self._upload(ref_path, client=client)
         if shot.type is ShotType.LIPSYNC or "audio" in template.bindings.required:
@@ -1618,14 +2208,13 @@ class ShotRunner:
             params["audio_video"] = self._upload(
                 self._ensure_audio_video_slice(shot), client=client
             )
-        if shot.type.shows_singer and template.accepts("reference_video"):
-            ref = self._reference_set(shot)
-            if ref is not None and ref.video:
-                ref_video_path = self._project.path(ref.video)
-                if ref_video_path.is_file():
-                    params["reference_video"] = self._upload(
-                        self._with_audio(ref_video_path), client=client
-                    )
+        resolved_char_videos = (
+            char_ref_videos
+            if char_ref_videos is not None
+            else self._collect_character_ref_videos(shot, template)
+        )
+        for ref_slot, _label, ref_video_path, _reused in resolved_char_videos:
+            params[ref_slot] = self._upload(self._with_audio(ref_video_path), client=client)
         if template.accepts("end_image"):
             if shot.end_frame_path:
                 end_path = self._project.path(shot.end_frame_path)
@@ -1650,6 +2239,24 @@ class ShotRunner:
             exclude_param="image",
             used_targets=used_targets,
         )
+        bound_targets = set(used_targets or ()) | self._targets_for_params(template, params.keys())
+        resolved_spot = (
+            spot_plate
+            if spot_plate is not None
+            else self._spot_plate_for(
+                shot, template, exclude_param="image", used_targets=bound_targets
+            )
+        )
+        if resolved_spot is not None and "set_spot_image" not in params:
+            params["set_spot_image"] = self._upload(resolved_spot, client=client)
+            bound_targets.update(self._targets_for_params(template, ("set_spot_image",)))
+        resolved_grade = (
+            grade_ref
+            if grade_ref is not None
+            else self._grade_ref_for(template, exclude_param="image", used_targets=bound_targets)
+        )
+        if resolved_grade is not None and "grade_ref_image" not in params:
+            params["grade_ref_image"] = self._upload(resolved_grade, client=client)
         previz = self._previz_for(shot, template)
         if previz is not None:
             params["previz_video"] = self._upload(self._with_audio(previz), client=client)
@@ -1658,8 +2265,36 @@ class ShotRunner:
             params["previz_depth_video"] = self._upload(
                 self._with_audio(previz_depth), client=client
             )
+        resolved_driving = (
+            driving_video
+            if driving_video is not None
+            else self._driving_video_for(shot, template)
+        )
+        if resolved_driving is not None:
+            params["driving_video"] = self._upload(
+                self._with_audio(resolved_driving), client=client
+            )
+        resolved_context = (
+            context_source
+            if context_source is not None
+            else self._context_video_source(shot, template)
+        )
+        if resolved_context is not None:
+            prev_shot, prev_video_path, last_idx = resolved_context
+            ctx_path = self._extract_context_video(prev_shot, prev_video_path, last_idx)
+            params["context_video"] = self._upload(self._with_audio(ctx_path), client=client)
+            if template.accepts("steps"):
+                floor_steps = template.bindings.min_chain_steps or 8
+                current_steps = self._resolve_effective_steps(template, params)
+                params["steps"] = max(current_steps, floor_steps)
+            if template.bindings.single_pass_chain and template.accepts("skip_inline_upscale"):
+                params["skip_inline_upscale"] = True
         self._run_comfy(
-            template.render(params), template.bindings.output, destination, client=client
+            template.render(params),
+            template.bindings.output,
+            destination,
+            client=client,
+            job_timeout=template.bindings.job_timeout,
         )
 
     def _with_audio(self, video_path: Path) -> Path:
@@ -1674,6 +2309,7 @@ class ShotRunner:
         destination: Path,
         *,
         client: ComfyClient | None = None,
+        job_timeout: float | None = None,
     ) -> Path:
         """Render ``graph``, using the content-addressed cache when it can.
 
@@ -1714,7 +2350,10 @@ class ShotRunner:
                         return destination
                 except (ValueError, OSError) as exc:
                     log.warning("ComfyUI cache lookup failed; rendering instead: %s", exc)
-        result = active_client.run(graph, output, destination)
+        if job_timeout is not None:
+            result = active_client.run(graph, output, destination, job_timeout=job_timeout)
+        else:
+            result = active_client.run(graph, output, destination)
         if self._cache is not None and key is not None:
             try:
                 with cache_lock:
