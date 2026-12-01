@@ -37,6 +37,7 @@ from mvdirector.audio.lyrics import (
     Transcriber,
     Transcript,
     WhisperTranscriber,
+    Word,
     format_transcript_as_lyrics,
     inferred_lyrics_marker,
     inferred_lyrics_marker_text,
@@ -148,6 +149,7 @@ def summarize_audio(
     harmonic_mix: np.ndarray | None = None,
     stems: Sequence[stem_pack_mod.IngestedStem] = (),
     project_root: Path | None = None,
+    words: Sequence[Word] = (),
 ) -> AudioSummary:
     """Compute compact tempo, vocal coverage, and energy-arc cues for lyric/style inference."""
     duration = len(mix) / analysis_mod.ANALYSIS_SR
@@ -157,8 +159,15 @@ def summarize_audio(
     mix_rms, mix_times = analysis_mod.rms_envelope(mix)
     vocal_rms, vocal_times = analysis_mod.rms_envelope(vocals)
     windows = analysis_mod.detect_vocal_windows(vocal_rms, vocal_times)
-    vocal_turns = analysis_mod.detect_vocal_turns(vocals)
-    vocal_pitch_hz = analysis_mod.estimate_vocal_pitch_hz(vocals) if windows else None
+    if words and windows:
+        windows = analysis_mod.filter_vocal_windows_by_words(windows, words)
+    active_windows = windows if words else None
+    vocal_turns = analysis_mod.detect_vocal_turns(vocals, active_windows=active_windows)
+    vocal_pitch_hz = (
+        analysis_mod.estimate_vocal_pitch_hz(vocals, active_windows=active_windows)
+        if windows
+        else None
+    )
     intensities = analysis_mod.bar_intensity(mix_rms, mix_times, bars, duration)
     musical_features = analysis_mod.analyze_musical_features(
         mix, analysis_mod.ANALYSIS_SR, tempo_bpm=tempo, harmonic_mix=harmonic_mix
@@ -728,38 +737,8 @@ def prepare_project(
             log.info("Using existing vocal stem at %s", vocals_target)
             vocals_path = vocals_target
 
-    # 4. Extract tempo/energy/vocal summary and transcribe the isolated vocals.
-    mix_samples = analysis_mod.load_mono(mix_path)
-    vocal_samples = analysis_mod.load_mono(vocals_path)
-    if drums_path is not None and drums_path.is_file():
-        drum_samples: np.ndarray | None = analysis_mod.load_mono(drums_path)
-    else:
-        rhythm_stems = stem_pack_mod.select_rhythm_stems(ingested_stems)
-        drum_samples = (
-            stem_pack_mod.load_stems_mono_sum(
-                rhythm_stems, analysis_mod.ANALYSIS_SR, loader=analysis_mod.load_mono
-            )
-            if rhythm_stems
-            else None
-        )
-    harmonic_stems = stem_pack_mod.select_harmonic_stems(ingested_stems)
-    harmonic_samples = (
-        stem_pack_mod.load_stems_mono_sum(
-            harmonic_stems, analysis_mod.ANALYSIS_SR, loader=analysis_mod.load_mono
-        )
-        if harmonic_stems
-        else None
-    )
-    summary = summarize_audio(
-        mix_samples,
-        vocal_samples,
-        project.config.video.beats_per_bar,
-        drums=drum_samples,
-        harmonic_mix=harmonic_samples,
-        stems=ingested_stems,
-        project_root=project.root,
-    )
-
+    # 4. Transcribe the isolated vocals first so word timestamps can filter out instrumental
+    # stem bleed (e.g. solo strings/erhu/synth leads) before vocal diarization and pitch analysis.
     if transcriber is not None:
         trans = transcriber
     else:
@@ -797,6 +776,38 @@ def prepare_project(
             "No words were transcribed from %s; lip-sync shots will rely on vocal activity.",
             vocals_path,
         )
+
+    mix_samples = analysis_mod.load_mono(mix_path)
+    vocal_samples = analysis_mod.load_mono(vocals_path)
+    if drums_path is not None and drums_path.is_file():
+        drum_samples: np.ndarray | None = analysis_mod.load_mono(drums_path)
+    else:
+        rhythm_stems = stem_pack_mod.select_rhythm_stems(ingested_stems)
+        drum_samples = (
+            stem_pack_mod.load_stems_mono_sum(
+                rhythm_stems, analysis_mod.ANALYSIS_SR, loader=analysis_mod.load_mono
+            )
+            if rhythm_stems
+            else None
+        )
+    harmonic_stems = stem_pack_mod.select_harmonic_stems(ingested_stems)
+    harmonic_samples = (
+        stem_pack_mod.load_stems_mono_sum(
+            harmonic_stems, analysis_mod.ANALYSIS_SR, loader=analysis_mod.load_mono
+        )
+        if harmonic_stems
+        else None
+    )
+    summary = summarize_audio(
+        mix_samples,
+        vocal_samples,
+        project.config.video.beats_per_bar,
+        drums=drum_samples,
+        harmonic_mix=harmonic_samples,
+        stems=ingested_stems,
+        project_root=project.root,
+        words=transcript.words,
+    )
 
     # 5. Infer structured lyrics.txt and lip-sync-ready style.md from the transcript.
     inferred, used_llm = infer_inputs_from_transcript(

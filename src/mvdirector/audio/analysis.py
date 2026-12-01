@@ -658,6 +658,25 @@ def _interp_matrix(target_freqs: np.ndarray, bin_freqs: np.ndarray) -> np.ndarra
     return mat
 
 
+def _mask_to_windows(
+    samples: np.ndarray, sr: int, active_windows: Sequence[TimeSpan] | None
+) -> np.ndarray:
+    """Zero out ``samples`` outside ``active_windows`` (returns ``samples`` unchanged if None)."""
+    if active_windows is None or samples.size == 0 or samples.ndim != 1 or sr <= 0:
+        return samples
+    n = samples.shape[0]
+    mask = np.zeros(n, dtype=bool)
+    for win in active_windows:
+        start_s, end_s = float(win.start), float(win.end)
+        if not (math.isfinite(start_s) and math.isfinite(end_s)) or end_s <= start_s:
+            continue
+        lo = max(0, min(n, int(math.floor(start_s * sr))))
+        hi = max(0, min(n, int(math.ceil(end_s * sr))))
+        if hi > lo:
+            mask[lo:hi] = True
+    return np.where(mask, samples, 0)
+
+
 def _comb_pitch_and_polyphony(
     stft_mag: np.ndarray, freqs: np.ndarray, voiced: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -674,8 +693,28 @@ def _comb_pitch_and_polyphony(
 
     sal = np.sqrt(np.maximum(m_f0 @ mag32, 0.0) * np.maximum(m_harm @ mag32, 0.0))
     best_idx = np.argmax(sal, axis=0)
-    f0 = cand_f[best_idx]
+    f0 = cand_f[best_idx].copy()
     m1 = sal[best_idx, np.arange(n_frames)].astype(np.float64)
+
+    # Guard against octave-doubling: when a voice's 2nd harmonic sits inside vocal formant F1,
+    # sal(2*f0) can beat sal(f0), producing both a fake +12 st jump and spurious odd-harmonic
+    # residual energy in `r2`. Demote to f/2 whenever the sub-harmonic carries strong salience.
+    oct_bins = int(round(1.0 / math.log2(float(cand_f[1] / cand_f[0]))))
+    check_frames = np.flatnonzero(voiced & (m1 > 1e-6) & (best_idx >= oct_bins))
+    if check_frames.size:
+        sub_center = best_idx[check_frames] - oct_bins
+        offsets = np.array([-1, 0, 1], dtype=np.intp)[:, None]
+        sub_rows = np.clip(sub_center[None, :] + offsets, 0, len(cand_f) - 1)
+        sub_vals = sal[sub_rows, check_frames[None, :]]
+        best_off = np.argmax(sub_vals, axis=0)
+        sub_sal = sub_vals[best_off, np.arange(check_frames.size)]
+        demote = sub_sal >= 0.55 * m1[check_frames]
+        if np.any(demote):
+            demoted_frames = check_frames[demote]
+            new_idx = sub_rows[best_off[demote], np.flatnonzero(demote)]
+            best_idx[demoted_frames] = new_idx
+            f0[demoted_frames] = cand_f[new_idx]
+            m1[demoted_frames] = sub_sal[demote].astype(np.float64)
 
     r2 = np.zeros(n_frames, dtype=np.float64)
     v_idx = np.flatnonzero(voiced & (m1 > 1e-6))
@@ -812,9 +851,10 @@ def _cluster_two_solo_voices(
     intra_1 = float(np.mean(np.linalg.norm(features[labels == 1] - c1, axis=1)))
     fisher = inter_dist / max(0.5 * (intra_0 + intra_1), 0.25)
 
-    # A single singer shifting from chest voice to chorus belt stays within one vocal register
-    # (both >=250 Hz or both <=210 Hz) with nearly identical vocal-tract MFCCs. Require stronger
-    # pitch or timbral separation before splitting same-register vocals into two singers.
+    # A single singer shifting from chest voice to chorus belt keeps nearly identical vocal-tract
+    # MFCCs even when their pitch crosses the 210-250 Hz male/female overlap (e.g. a tenor or
+    # high baritone belting a chorus). Require near-octave separation whenever vocal-tract timbre
+    # matches closely, and stronger separation when both clusters stay in the same register.
     m0 = mfcc_mat[labels == 0].mean(axis=0)
     m1 = mfcc_mat[labels == 1].mean(axis=0)
     mfcc_cos = float(np.dot(m0, m1) / max(float(np.linalg.norm(m0) * np.linalg.norm(m1)), 1e-12))
@@ -822,10 +862,10 @@ def _cluster_two_solo_voices(
 
     if force_two_voices:
         distinct = delta_semitones >= 2.0 or inter_dist >= 0.75
+    elif mfcc_cos >= 0.88:
+        distinct = delta_semitones >= 10.5 and fisher >= 1.75
     elif same_register:
-        distinct = (delta_semitones >= 10.5 and fisher >= 1.8) or (
-            delta_semitones >= 4.5 and mfcc_cos < 0.88 and fisher >= 1.6
-        )
+        distinct = delta_semitones >= 4.5 and fisher >= 1.6
     else:
         distinct = (delta_semitones >= 4.5 and fisher >= 1.5) or (
             inter_dist >= 1.6 and fisher >= 2.4
@@ -894,18 +934,22 @@ def detect_vocal_turns(
     sr: int = ANALYSIS_SR,
     *,
     force_two_voices: bool = False,
+    active_windows: Sequence[TimeSpan] | None = None,
 ) -> list[VocalTurn]:
     """Diarize singing into ``voice_1`` (solo low), ``voice_2`` (solo high), and ``both``.
 
     Combines a gated harmonic-comb pitch & polyphony detector (catching simultaneous harmony and
     counter-melody) with vocal-tract MFCC clustering and non-negative spectral mixture fitting
-    (catching octave unison). Returns ``[]`` on single-singer or silent tracks.
+    (catching octave unison). When ``active_windows`` is given (e.g. word-filtered vocal windows),
+    audio outside those spans is masked out so instrumental stem bleed (strings, erhu, synth leads)
+    cannot be clustered as a second vocalist. Returns ``[]`` on single-singer or silent tracks.
     """
     if samples.size < 2048 or sr < 4000:
         return []
     clean_samples = np.nan_to_num(
         np.asarray(samples, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
     )
+    clean_samples = _mask_to_windows(clean_samples, sr, active_windows)
     rms, times = rms_envelope(clean_samples, sr)
     peak = float(rms.max()) if rms.size else 0.0
     if not math.isfinite(peak) or peak <= 0.0:
@@ -1032,17 +1076,23 @@ def detect_vocal_turns(
     ]
 
 
-def estimate_vocal_pitch_hz(vocals: np.ndarray, sr: int = ANALYSIS_SR) -> float | None:
+def estimate_vocal_pitch_hz(
+    vocals: np.ndarray,
+    sr: int = ANALYSIS_SR,
+    *,
+    active_windows: Sequence[TimeSpan] | None = None,
+) -> float | None:
     """Return the median voiced fundamental frequency (Hz) of a vocal track, or None if silent."""
     if vocals.size == 0 or sr < 12000 or not np.isfinite(vocals).all():
         return None
     import librosa
 
-    rms = librosa.feature.rms(y=vocals, frame_length=2048, hop_length=512)[0]
+    masked = _mask_to_windows(np.asarray(vocals, dtype=np.float32), sr, active_windows)
+    rms = librosa.feature.rms(y=masked, frame_length=2048, hop_length=512)[0]
     peak_rms = float(np.max(rms)) if rms.size else 0.0
     if peak_rms < 1e-4:
         return None
-    f0 = librosa.yin(vocals, fmin=70.0, fmax=700.0, sr=sr, frame_length=2048, hop_length=512)
+    f0 = librosa.yin(masked, fmin=70.0, fmax=700.0, sr=sr, frame_length=2048, hop_length=512)
     n = min(len(rms), len(f0))
     active = (
         (rms[:n] >= peak_rms * 0.08) & np.isfinite(f0[:n]) & (f0[:n] >= 75.0) & (f0[:n] <= 650.0)
@@ -1554,7 +1604,12 @@ def analyze_project(project: Project) -> Analysis:
         line.section for line in lines
     )
     vocal_turns = (
-        detect_vocal_turns(vocals, ANALYSIS_SR, force_two_voices=multi_singer_hint)
+        detect_vocal_turns(
+            vocals,
+            ANALYSIS_SR,
+            force_two_voices=multi_singer_hint,
+            active_windows=windows if words else None,
+        )
         if vocals is not None
         else []
     )

@@ -500,3 +500,64 @@ def test_markers_follow_symlinked_inputs_to_the_files_analyze_reads(
         _, analysis = api_mod.analyze(proj_dir)
     assert "Ignoring the tempo in style.md" in caplog.text
     assert analysis.lyric_tags_inferred
+
+
+def test_prepare_filters_instrumental_intro_bleed_before_duet_diarization(tmp_path: Path) -> None:
+    """High-pitched intro instrument bleed in vocals.wav must not trigger duet Singer 1/2 tags."""
+    proj_dir = tmp_path / "solo_ballad"
+    api_mod.init_project(proj_dir)
+    cfg_path = proj_dir / "project.yaml"
+    cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["llm"]["enabled"] = False
+    cfg_path.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+
+    duration = 14.0
+    sr = 22050
+    raw_wav = _write_synthetic_song_wav(tmp_path / "source.wav", duration=duration, sr=sr)
+
+    class _BleedSeparator:
+        def separate(
+            self, mix_path: Path, vocals_out: Path, *, drums_out: Path | None = None
+        ) -> StemResult:
+            t = np.arange(int(duration * sr), dtype=np.float64) / sr
+            voc = np.zeros_like(t, dtype=np.float32)
+            # 0.5-4.5s: erhu/string intro bleed at 460 Hz (untranscribed).
+            intro = (t >= 0.5) & (t < 4.5)
+            # 6.0-13.0s: solo baritone/tenor singing at 195 Hz.
+            verse = (t >= 6.0) & (t < 13.0)
+            for h in range(1, 6):
+                voc[intro] += (0.25 / (h**0.8)) * np.sin(2.0 * np.pi * 460.0 * h * t[intro])
+                voc[verse] += (0.25 / (h**1.5)) * np.sin(2.0 * np.pi * 195.0 * h * t[verse])
+            vocals_out.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(vocals_out), voc, sr, subtype="PCM_16")
+            return StemResult(vocals=vocals_out, drums=None)
+
+    transcriber = _FakeTranscriber(
+        Transcript(
+            segments=[
+                TranscriptSegment(text="first sung line", start=6.2, end=9.0),
+                TranscriptSegment(text="second sung line", start=9.5, end=12.6),
+            ],
+            words=[
+                Word(word="first", start=6.2, end=7.0),
+                Word(word="sung", start=7.0, end=8.0),
+                Word(word="line", start=8.0, end=9.0),
+                Word(word="second", start=9.5, end=10.5),
+                Word(word="sung", start=10.5, end=11.5),
+                Word(word="line", start=11.5, end=12.6),
+            ],
+            language="en",
+        )
+    )
+
+    result = api_mod.prepare(
+        proj_dir,
+        audio=raw_wav,
+        separator=_BleedSeparator(),
+        transcriber=transcriber,
+    )
+    lyrics_text = result.lyrics_path.read_text(encoding="utf-8")
+    assert "Singer 1" not in lyrics_text
+    assert "Singer 2" not in lyrics_text
+    assert "Both" not in lyrics_text
+    assert result.vocal_windows == 1

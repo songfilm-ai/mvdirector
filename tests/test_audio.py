@@ -251,3 +251,70 @@ def test_detect_vocal_turns_handles_non_finite_and_low_sample_rate_cleanly():
     assert audio.detect_vocal_turns(poisoned_nan, SR) == []
     assert audio.detect_vocal_turns(poisoned_inf, SR) == []
     assert audio.detect_vocal_turns(low_sr, 8000) == []
+
+
+def test_comb_pitch_guard_avoids_octave_doubling_and_false_polyphony():
+    """A solo voice with a formant-boosted 2nd harmonic tracks f0 (not 2*f0) with low r2."""
+    import librosa
+
+    seconds = 3.0
+    t = np.arange(int(seconds * SR), dtype=np.float64) / SR
+    f0_true = 200.0
+    # Boost 2nd harmonic (400 Hz) above fundamental (200 Hz), typical of chest-voice F1 resonance.
+    sig = (
+        0.55 * np.sin(2.0 * np.pi * f0_true * t)
+        + 1.00 * np.sin(2.0 * np.pi * 2 * f0_true * t)
+        + 0.45 * np.sin(2.0 * np.pi * 3 * f0_true * t)
+        + 0.35 * np.sin(2.0 * np.pi * 4 * f0_true * t)
+    ).astype(np.float32)
+    stft_mag = np.abs(librosa.stft(sig, n_fft=2048, hop_length=audio.HOP_LENGTH))
+    freqs = librosa.fft_frequencies(sr=SR, n_fft=2048)
+    voiced = np.ones(stft_mag.shape[1], dtype=bool)
+    f0_est, r2 = audio._comb_pitch_and_polyphony(stft_mag, freqs, voiced)
+    assert float(np.median(f0_est)) == pytest.approx(f0_true, abs=12.0)
+    assert float(np.median(r2)) < 0.25
+
+
+def test_cluster_two_solo_voices_keeps_cross_register_solo_tenor_belt():
+    """A solo tenor/baritone crossing 210-250 Hz with matching MFCCs must not split into a duet."""
+    base_mfcc = np.array([12.0, -4.0, 6.0, -3.0, 2.5, -1.5, 1.0, -0.8])
+    verse = np.log2([198.0, 202.0, 206.0, 208.0, 204.0, 210.0])
+    chorus_belt = np.log2([295.0, 305.0, 310.0, 315.0, 308.0, 318.0])
+    oct_vals = np.concatenate([verse, chorus_belt])
+    mfcc_mat = np.vstack(
+        [
+            np.tile(base_mfcc, (6, 1)) + np.linspace(-0.2, 0.2, 6)[:, None],
+            np.tile(base_mfcc * 1.06 + 0.25, (6, 1)) + np.linspace(-0.2, 0.2, 6)[:, None],
+        ]
+    )
+    durs = np.full(12, 3.0)
+    assert audio._cluster_two_solo_voices(oct_vals, mfcc_mat, durs, force_two_voices=False) is None
+
+
+def test_detect_vocal_turns_and_pitch_ignore_instrumental_bleed_outside_active_windows():
+    """Masking to word-filtered active_windows drops intro instrumental bleed from diarization."""
+    from mvdirector.models import TimeSpan
+
+    seconds = 14.0
+    t = np.arange(int(seconds * SR), dtype=np.float64) / SR
+    samples = np.zeros_like(t, dtype=np.float32)
+    # 0.5-4.5s: high pitched bowed-string / erhu bleed at 460 Hz (no sung words).
+    intro = (t >= 0.5) & (t < 4.5)
+    # 6.0-13.0s: solo male vocalist around 195 Hz.
+    verse = (t >= 6.0) & (t < 13.0)
+    samples[intro] = _harmonic_voice(t[intro], 460.0, rolloff=0.8)
+    samples[verse] = _harmonic_voice(t[verse], 195.0, rolloff=1.5)
+
+    # Without active_windows, the 460 Hz instrumental bleed gets clustered as voice_2.
+    unfiltered = audio.detect_vocal_turns(samples, SR)
+    assert {turn.voice for turn in unfiltered} >= {"voice_1", "voice_2"}
+
+    # Restricting to the sung window eliminates the false duet and keeps pitch on the singer.
+    sung_windows = [TimeSpan(start=5.5, end=13.5)]
+    assert audio.detect_vocal_turns(samples, SR, active_windows=sung_windows) == []
+    assert audio.estimate_vocal_pitch_hz(samples, SR, active_windows=sung_windows) == pytest.approx(
+        195.0, abs=10.0
+    )
+    # Empty active_windows cleanly yields no turns and no pitch.
+    assert audio.detect_vocal_turns(samples, SR, active_windows=[]) == []
+    assert audio.estimate_vocal_pitch_hz(samples, SR, active_windows=[]) is None
