@@ -262,11 +262,10 @@ def test_corrupt_cached_syncnet_checkpoint_redownloads_once(tmp_path, monkeypatc
     monkeypatch.setenv("MVD_SYNCNET_CACHE_DIR", str(cache_dir))
     cached = cache_dir / "stable_syncnet.pt"
     cached.write_bytes(b"corrupt-zip")
-    downloads = 0
+    downloads: list[str] = []
 
     def handler(request):
-        nonlocal downloads
-        downloads += 1
+        downloads.append(str(request.url))
         return httpx.Response(200, content=b"valid-checkpoint", request=request)
 
     real_client = httpx.Client
@@ -296,7 +295,7 @@ def test_corrupt_cached_syncnet_checkpoint_redownloads_once(tmp_path, monkeypatc
     monkeypatch.setattr(syncnet, "build_stable_syncnet", lambda torch_mod: FakeModel())
     loaded = syncnet._load_stable_syncnet_checkpoint(FakeTorch, None, "cpu")
     assert isinstance(loaded, FakeModel)
-    assert downloads == 1
+    assert len(downloads) == 1
     assert cached.read_bytes() == b"valid-checkpoint"
 
     # Explicit model_path is never deleted or re-downloaded.
@@ -304,7 +303,8 @@ def test_corrupt_cached_syncnet_checkpoint_redownloads_once(tmp_path, monkeypatc
     explicit.write_bytes(b"corrupt-zip")
     with pytest.raises(DependencyMissing, match="could not load"):
         syncnet._load_stable_syncnet_checkpoint(FakeTorch, explicit, "cpu")
-    assert explicit.read_bytes() == b"corrupt-zip" and downloads == 1
+    assert explicit.read_bytes() == b"corrupt-zip"
+    assert len(downloads) == 1
 
 
 def test_mediapipe_face_analyzer_populates_clipped_bbox(tmp_path, monkeypatch):
@@ -335,13 +335,13 @@ def test_mediapipe_face_analyzer_populates_clipped_bbox(tmp_path, monkeypatch):
     )
     fake_vision = SimpleNamespace(
         FaceDetector=FakeDetector,
-        FaceDetectorOptions=lambda **kw: SimpleNamespace(**kw),
+        FaceDetectorOptions=SimpleNamespace,
         RunningMode=SimpleNamespace(IMAGE="IMAGE", VIDEO="VIDEO"),
     )
     monkeypatch.setattr(
         faces_mod,
         "_import_mediapipe_tasks",
-        lambda feature: (fake_mp, lambda **kw: SimpleNamespace(**kw), fake_vision),
+        lambda feature: (fake_mp, SimpleNamespace, fake_vision),
     )
     model_file = tmp_path / "blaze.tflite"
     model_file.write_bytes(b"fake")
@@ -356,7 +356,7 @@ def test_mediapipe_face_analyzer_populates_clipped_bbox(tmp_path, monkeypatch):
 def test_factory_wires_stable_syncnet_and_reuses_mediapipe(monkeypatch):
     constructed: dict[str, object] = {}
 
-    class FakeMPAnalyzer(MediaPipeFaceAnalyzer):
+    class FakeMPAnalyzer:
         def __init__(self):
             self.closed = False
 

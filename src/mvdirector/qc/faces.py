@@ -135,13 +135,11 @@ class Face:
 class FaceAnalyzer(Protocol):
     def faces(self, image: np.ndarray) -> list[Face]:
         """Faces in an RGB image, largest first."""
-        ...
 
 
 class MouthTracker(Protocol):
     def track(self, frames: list[np.ndarray]) -> np.ndarray:
         """Mouth opening per frame (lip gap / face height); NaN where no face is found."""
-        ...
 
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:

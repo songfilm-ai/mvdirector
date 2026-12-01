@@ -591,7 +591,6 @@ def start_ollama_server(
         return OllamaProbe(url=normalized, reachable=False, error=f"Failed to start Ollama: {exc}")
 
     deadline = time.monotonic() + max(0.5, wait_seconds)
-    last_probe = OllamaProbe(url=normalized, reachable=False, error="Timed out starting Ollama")
     while True:
         last_probe = probe_ollama(normalized, timeout=2.0, transport=transport)
         if last_probe.reachable or time.monotonic() >= deadline:
