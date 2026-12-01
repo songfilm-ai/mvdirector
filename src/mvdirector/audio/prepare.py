@@ -281,6 +281,16 @@ def _build_inference_prompt(transcript: Transcript, summary: AudioSummary) -> st
         )
         if reg_hint:
             header.append(f"DETECTED VOCAL REGISTER: {reg_hint}")
+        total_turn_dur = sum(t.duration for t in summary.vocal_turns)
+        both_turn_dur = sum(t.duration for t in summary.vocal_turns if t.voice == BOTH_VOICES)
+        if total_turn_dur > 0 and both_turn_dur / total_turn_dur >= 0.25:
+            both_pct = int(round(100.0 * both_turn_dur / total_turn_dur))
+            header.append(
+                f"VOCAL LAYERING: ~{both_pct}% simultaneous/layered vocal sections detected "
+                "(acoustic pitch alone cannot separate a same-register vocal group such as a "
+                "girl/boy group or choir from a solo singer with backing harmonies — trust the "
+                "audio to identify solo vs. same-register duet vs. vocal group)"
+            )
 
     if transcript.segments:
         lines = []

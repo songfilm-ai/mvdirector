@@ -1184,13 +1184,13 @@ def describe_vocal_register(
         return None
     if f0 < 175.0:
         return (
-            f"low male vocal register (baritone/bass, ~{f0:.0f} Hz median pitch — cast a male "
-            "lead vocalist unless the lyrics or style brief explicitly specify otherwise)"
+            f"low male vocal register (baritone/bass, ~{f0:.0f} Hz median pitch — male vocalist(s) "
+            "unless the lyrics, style brief, or audio clearly indicate otherwise)"
         )
     if f0 >= 235.0:
         return (
-            f"high female vocal register (soprano/mezzo/alto, ~{f0:.0f} Hz median pitch — cast a "
-            "female lead vocalist unless the lyrics or style brief explicitly specify otherwise)"
+            f"high female vocal register (soprano/mezzo/alto, ~{f0:.0f} Hz median pitch — female "
+            "vocalist(s) unless the lyrics, style brief, or audio clearly indicate otherwise)"
         )
     return f"mid vocal register (~{f0:.0f} Hz median pitch — tenor male or contralto female)"
 

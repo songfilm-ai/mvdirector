@@ -528,3 +528,12 @@ def test_greek_and_indic_language_detection_and_syllable_counting() -> None:
     )
     assert langs_clean == ["en"]
     assert multi_clean is False
+
+
+def test_profile_track_recognizes_vocal_group_and_kpop_group_cues() -> None:
+    for cue in ("K-pop group dance track", "Energetic vocal group anthem", "Girl group EDM"):
+        prof = tuning.profile_track(
+            lyrics_text="[Verse 1]\nDancing under neon lights\n",
+            style_text=f"Music style: {cue}\n",
+        )
+        assert prof.vocal_mode == "group", f"Expected group for {cue!r}, got {prof.vocal_mode!r}"

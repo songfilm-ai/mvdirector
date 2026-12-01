@@ -249,8 +249,9 @@ _INSTRUMENTAL_STYLE_RE = re.compile(
     r"\b(?:instrumental only|no vocals|purely instrumental)\b", re.IGNORECASE
 )
 _GROUP_CUE_RE = re.compile(
-    r"\b(?:choir|choral|ensemble|girl group|boy group|group vocals?|gang vocals?|"
-    r"crowd chants?|multiple vocalists|trio|quartet|full female group|full male group)\b",
+    r"\b(?:choir|choral|ensemble|girl group|boy group|vocal group|k-pop group|"
+    r"group vocals?|gang vocals?|crowd chants?|multiple vocalists|trio|quartet|"
+    r"full female group|full male group)\b",
     re.IGNORECASE,
 )
 _DUET_CUE_RE = re.compile(

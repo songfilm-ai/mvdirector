@@ -561,3 +561,32 @@ def test_prepare_filters_instrumental_intro_bleed_before_duet_diarization(tmp_pa
     assert "Singer 2" not in lyrics_text
     assert "Both" not in lyrics_text
     assert result.vocal_windows == 1
+
+
+def test_inference_prompt_surfaces_vocal_layering_without_forcing_solo_cast() -> None:
+    """Single-register tracks with heavy simultaneous vocals get a neutral VOCAL LAYERING cue."""
+    from mvdirector.audio.prepare import _build_inference_prompt
+    from mvdirector.models import BOTH_VOICES, VocalTurn
+
+    summary = AudioSummary(
+        duration=180.0,
+        tempo_bpm=128.0,
+        vocal_windows=[TimeSpan(start=10.0, end=120.0)],
+        vocal_fraction=0.61,
+        energy_arc=[],
+        vocal_turns=[
+            VocalTurn(start=10.0, end=70.0, voice="voice_1", median_f0_hz=340.0),
+            VocalTurn(start=70.0, end=110.0, voice=BOTH_VOICES, median_f0_hz=None),
+        ],
+        vocal_pitch_hz=340.0,
+    )
+    transcript = Transcript(
+        segments=[TranscriptSegment(text="Te perdiste", start=10.0, end=15.0)],
+        words=[],
+        language="es",
+    )
+    prompt = _build_inference_prompt(transcript, summary)
+    assert "DETECTED VOICES: 2 distinct vocalists" not in prompt
+    assert "VOCAL LAYERING: ~40%" in prompt
+    assert "cast a female lead vocalist" not in prompt.lower()
+    assert "female" in prompt.lower()
