@@ -537,3 +537,36 @@ def test_profile_track_recognizes_vocal_group_and_kpop_group_cues() -> None:
             style_text=f"Music style: {cue}\n",
         )
         assert prof.vocal_mode == "group", f"Expected group for {cue!r}, got {prof.vocal_mode!r}"
+
+
+def test_profile_track_ignores_instrumental_quartet_and_solo_call_and_response() -> None:
+    jazz_solo = tuning.profile_track(
+        lyrics_text="[Verse 1]\nSmoke curling up toward the ceiling\n",
+        style_text=(
+            "Music style: Nocturnal jazz noir ballad driven by a velvety solo female vocal "
+            "performance over a classic acoustic quartet and string ensemble.\n"
+        ),
+    )
+    assert jazz_solo.vocal_mode == "solo"
+
+    pop_solo = tuning.profile_track(
+        lyrics_text="[Verse 1]\nAll systems ready tonight\n",
+        style_text=(
+            "Music style: Modern dance pop with confident solo female lead vocal, stacked "
+            "self-harmonies, and call-and-response ad-libs in the chorus.\n"
+        ),
+    )
+    assert pop_solo.vocal_mode == "solo"
+
+    # Explicit vocal quartet and duet call-and-response still classify as group/duet.
+    vocal_quartet = tuning.profile_track(
+        lyrics_text="[Verse 1]\nHold the harmony\n",
+        style_text="Music style: A cappella vocal quartet in close harmony.\n",
+    )
+    assert vocal_quartet.vocal_mode == "group"
+
+    duet_cr = tuning.profile_track(
+        lyrics_text="[Verse 1]\nWhere did you go\n",
+        style_text="Music style: Indie folk with call-and-response male and female vocals.\n",
+    )
+    assert duet_cr.vocal_mode == "duet"
