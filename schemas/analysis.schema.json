@@ -251,6 +251,43 @@
       "title": "AudioCues",
       "type": "object"
     },
+    "BlindGutProfile": {
+      "additionalProperties": false,
+      "description": "Stage 1 unimodal two-pass Blind Gut Pass profile (``blind_gut_profile.json``).",
+      "properties": {
+        "pass_type": {
+          "default": "unimodal_blind_gut_pass",
+          "minLength": 1,
+          "title": "Pass Type",
+          "type": "string"
+        },
+        "duration_sec": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Duration Sec",
+          "type": "number"
+        },
+        "physical_temperature": {
+          "$ref": "#/$defs/PhysicalTemperature"
+        },
+        "emotional_gravity_anchors": {
+          "items": {
+            "$ref": "#/$defs/EmotionalGravityAnchor"
+          },
+          "title": "Emotional Gravity Anchors",
+          "type": "array"
+        },
+        "fatigue_zones": {
+          "items": {
+            "$ref": "#/$defs/FatigueZone"
+          },
+          "title": "Fatigue Zones",
+          "type": "array"
+        }
+      },
+      "title": "BlindGutProfile",
+      "type": "object"
+    },
     "BroadcastAudioQA": {
       "additionalProperties": false,
       "description": "Broadcast loudness (ITU-R BS.1770-4 LUFS), 4x True Peak, and splice-click diagnostics.",
@@ -453,6 +490,174 @@
         }
       },
       "title": "CutFeatures",
+      "type": "object"
+    },
+    "DspProfile": {
+      "additionalProperties": false,
+      "description": "Stage 1 Module A track-level spectral, psychoacoustic, dynamic, and spatial DSP metrics.",
+      "properties": {
+        "spectral_centroid_hz_mean": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Spectral Centroid Hz Mean",
+          "type": "number"
+        },
+        "warmth_to_brightness_ratio": {
+          "default": 1.0,
+          "minimum": 0.0,
+          "title": "Warmth To Brightness Ratio",
+          "type": "number"
+        },
+        "psychoacoustic_roughness_asper": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Psychoacoustic Roughness Asper",
+          "type": "number"
+        },
+        "psychoacoustic_sharpness_acum": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Psychoacoustic Sharpness Acum",
+          "type": "number"
+        },
+        "estimated_rt60_sec": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Estimated Rt60 Sec",
+          "type": "number"
+        },
+        "stereo_width_mid_side_ratio": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Stereo Width Mid Side Ratio",
+          "type": "number"
+        },
+        "integrated_lufs": {
+          "default": -70.0,
+          "title": "Integrated Lufs",
+          "type": "number"
+        },
+        "crest_factor_db": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Crest Factor Db",
+          "type": "number"
+        },
+        "spectral_rolloff_hz_mean": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Spectral Rolloff Hz Mean",
+          "type": "number"
+        },
+        "spectral_slope": {
+          "default": 0.0,
+          "title": "Spectral Slope",
+          "type": "number"
+        },
+        "high_freq_energy_ratio": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "High Freq Energy Ratio",
+          "type": "number"
+        },
+        "zwicker_loudness_sone": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Zwicker Loudness Sone",
+          "type": "number"
+        },
+        "loudness_range_lu": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Loudness Range Lu",
+          "type": "number"
+        },
+        "phase_correlation": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Phase Correlation",
+          "type": "number"
+        }
+      },
+      "title": "DspProfile",
+      "type": "object"
+    },
+    "EmotionalGravityAnchor": {
+      "additionalProperties": false,
+      "description": "Salience peak or tension void detected in Stage 1 Module B.",
+      "properties": {
+        "timestamp_sec": {
+          "minimum": 0.0,
+          "title": "Timestamp Sec",
+          "type": "number"
+        },
+        "prominence_z": {
+          "minimum": 0.0,
+          "title": "Prominence Z",
+          "type": "number"
+        },
+        "primary_drivers": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Primary Drivers",
+          "type": "array"
+        },
+        "role": {
+          "default": "primary_spine",
+          "minLength": 1,
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "timestamp_sec",
+        "prominence_z"
+      ],
+      "title": "EmotionalGravityAnchor",
+      "type": "object"
+    },
+    "FatigueZone": {
+      "additionalProperties": false,
+      "description": "Low-novelty / high-repetition habituation span detected in Stage 1 Module C.",
+      "properties": {
+        "start_sec": {
+          "minimum": 0.0,
+          "title": "Start Sec",
+          "type": "number"
+        },
+        "end_sec": {
+          "exclusiveMinimum": 0.0,
+          "title": "End Sec",
+          "type": "number"
+        },
+        "severity": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Severity",
+          "type": "number"
+        },
+        "cause": {
+          "default": "high_ssm_repetition_low_spectral_flux",
+          "minLength": 1,
+          "title": "Cause",
+          "type": "string"
+        },
+        "director_flag": {
+          "default": "requires_visual_escalation_or_perspective_flip",
+          "minLength": 1,
+          "title": "Director Flag",
+          "type": "string"
+        }
+      },
+      "required": [
+        "start_sec",
+        "end_sec",
+        "severity"
+      ],
+      "title": "FatigueZone",
       "type": "object"
     },
     "GenreInference": {
@@ -686,6 +891,70 @@
       "title": "MusicalFeatures",
       "type": "object"
     },
+    "PhysicalTemperature": {
+      "additionalProperties": false,
+      "description": "Stage 1 Module A timbral, spatial, and cross-modal sensory profile.",
+      "properties": {
+        "dsp_profile": {
+          "$ref": "#/$defs/DspProfile"
+        },
+        "sensory_coordinates": {
+          "$ref": "#/$defs/SensoryCoordinates"
+        },
+        "clap_semantic_anchors": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Clap Semantic Anchors",
+          "type": "array"
+        },
+        "windowed_trajectories": {
+          "items": {
+            "$ref": "#/$defs/TemperatureWindow"
+          },
+          "title": "Windowed Trajectories",
+          "type": "array"
+        }
+      },
+      "title": "PhysicalTemperature",
+      "type": "object"
+    },
+    "SensoryCoordinates": {
+      "additionalProperties": false,
+      "description": "Four bipolar [-1.0, 1.0] cross-modal sensory axes from Stage 1 Module A.",
+      "properties": {
+        "temperature_warm_to_cold": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Temperature Warm To Cold",
+          "type": "number"
+        },
+        "space_dry_to_wet": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Space Dry To Wet",
+          "type": "number"
+        },
+        "texture_glossy_to_gritty": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Texture Glossy To Gritty",
+          "type": "number"
+        },
+        "scale_intimate_to_massive": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Scale Intimate To Massive",
+          "type": "number"
+        }
+      },
+      "title": "SensoryCoordinates",
+      "type": "object"
+    },
     "StemArrangement": {
       "additionalProperties": false,
       "description": "Multi-stem instrumentation and arrangement analysis derived from extracted song stems.",
@@ -722,6 +991,186 @@
         }
       },
       "title": "StemArrangement",
+      "type": "object"
+    },
+    "StemAutopsyEvent": {
+      "additionalProperties": false,
+      "description": "Single layer-routed musical event from Stage 5 Isolated Stem Autopsy.",
+      "properties": {
+        "event_id": {
+          "minLength": 1,
+          "title": "Event Id",
+          "type": "string"
+        },
+        "stem": {
+          "enum": [
+            "vocals",
+            "drums",
+            "bass",
+            "harmony_fx"
+          ],
+          "title": "Stem",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "vocal_breath_intake",
+            "vocal_delivery_regime",
+            "vocal_vulnerability_peak",
+            "vocal_stereo_stack",
+            "drum_fill_transition",
+            "percussive_swell",
+            "drum_dropout_void",
+            "sub_bass_impact",
+            "sub_bass_dropout",
+            "bass_pitch_glide",
+            "bass_register_shift",
+            "harmonic_riser_sweep",
+            "harmonic_ostinato_entry",
+            "harmonic_pivot_cue",
+            "reverb_tail_linger",
+            "master_silence_gap"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "audio_start_sec": {
+          "minimum": 0.0,
+          "title": "Audio Start Sec",
+          "type": "number"
+        },
+        "audio_end_sec": {
+          "minimum": 0.0,
+          "title": "Audio End Sec",
+          "type": "number"
+        },
+        "visual_trigger_sec": {
+          "minimum": 0.0,
+          "title": "Visual Trigger Sec",
+          "type": "number"
+        },
+        "bar_beat": {
+          "default": "1.1.1",
+          "minLength": 1,
+          "title": "Bar Beat",
+          "type": "string"
+        },
+        "confidence": {
+          "default": 0.5,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "priority": {
+          "default": "medium",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "metrics": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Metrics",
+          "type": "object"
+        },
+        "director_cue": {
+          "minLength": 1,
+          "title": "Director Cue",
+          "type": "string"
+        },
+        "layer": {
+          "enum": [
+            "performance_and_framing",
+            "edit_cadence",
+            "camera_weight_and_lens",
+            "lighting_and_atmosphere"
+          ],
+          "title": "Layer",
+          "type": "string"
+        },
+        "editorial_lock": {
+          "default": false,
+          "title": "Editorial Lock",
+          "type": "boolean"
+        },
+        "fatigue_override": {
+          "default": false,
+          "title": "Fatigue Override",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "event_id",
+        "stem",
+        "type",
+        "audio_start_sec",
+        "audio_end_sec",
+        "visual_trigger_sec",
+        "director_cue",
+        "layer"
+      ],
+      "title": "StemAutopsyEvent",
+      "type": "object"
+    },
+    "StemAutopsyReport": {
+      "additionalProperties": false,
+      "description": "Stage 5 Isolated Stem Autopsy output contract (``stem_autopsy_events.json``).",
+      "properties": {
+        "track_id": {
+          "default": "",
+          "title": "Track Id",
+          "type": "string"
+        },
+        "bpm": {
+          "default": 120.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Bpm",
+          "type": "number"
+        },
+        "target_fps": {
+          "default": 24,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Target Fps",
+          "type": "integer"
+        },
+        "pre_beat_anticipation_frames": {
+          "default": 2,
+          "maximum": 3,
+          "minimum": 1,
+          "title": "Pre Beat Anticipation Frames",
+          "type": "integer"
+        },
+        "stem_routing_summary": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Stem Routing Summary",
+          "type": "object"
+        },
+        "events": {
+          "items": {
+            "$ref": "#/$defs/StemAutopsyEvent"
+          },
+          "title": "Events",
+          "type": "array"
+        },
+        "fatigue_override_zones": {
+          "items": {
+            "$ref": "#/$defs/FatigueZone"
+          },
+          "title": "Fatigue Override Zones",
+          "type": "array"
+        }
+      },
+      "title": "StemAutopsyReport",
       "type": "object"
     },
     "StemTrackInfo": {
@@ -796,6 +1245,76 @@
         "path"
       ],
       "title": "StemTrackInfo",
+      "type": "object"
+    },
+    "TemperatureWindow": {
+      "additionalProperties": false,
+      "description": "5-to-10 second windowed trajectory of Module A physical temperature features.",
+      "properties": {
+        "start_sec": {
+          "minimum": 0.0,
+          "title": "Start Sec",
+          "type": "number"
+        },
+        "end_sec": {
+          "exclusiveMinimum": 0.0,
+          "title": "End Sec",
+          "type": "number"
+        },
+        "spectral_centroid_hz": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Spectral Centroid Hz",
+          "type": "number"
+        },
+        "warmth_to_brightness_ratio": {
+          "default": 1.0,
+          "minimum": 0.0,
+          "title": "Warmth To Brightness Ratio",
+          "type": "number"
+        },
+        "roughness_asper": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Roughness Asper",
+          "type": "number"
+        },
+        "sharpness_acum": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Sharpness Acum",
+          "type": "number"
+        },
+        "short_term_lufs": {
+          "default": -70.0,
+          "title": "Short Term Lufs",
+          "type": "number"
+        },
+        "crest_factor_db": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Crest Factor Db",
+          "type": "number"
+        },
+        "stereo_width_mid_side_ratio": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Stereo Width Mid Side Ratio",
+          "type": "number"
+        },
+        "phase_correlation": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Phase Correlation",
+          "type": "number"
+        }
+      },
+      "required": [
+        "start_sec",
+        "end_sec"
+      ],
+      "title": "TemperatureWindow",
       "type": "object"
     },
     "TimeSpan": {
@@ -1052,6 +1571,30 @@
       ],
       "default": null,
       "description": "Broadcast loudness, 4x true-peak headroom, and splice-click diagnostics."
+    },
+    "blind_gut": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BlindGutProfile"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Stage 1 unimodal Blind Gut Pass profile (physical temperature, emotional gravity anchors, fatigue zones)."
+    },
+    "stem_autopsy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StemAutopsyReport"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Stage 5 Isolated Stem Autopsy report across Vocals, Drums, Bass, and Harmony/FX."
     },
     "track_profile": {
       "anyOf": [

@@ -855,6 +855,34 @@
           "description": "How camera language, pacing, and performance energy should feel in this section.",
           "title": "Camera Energy",
           "type": "string"
+        },
+        "target_asl_sec": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Step 7 target average shot length (seconds) for this section.",
+          "title": "Target Asl Sec"
+        },
+        "shot_scale_progression": {
+          "description": "Step 7 ordered framing progression across this section (e.g. wide -> close_up).",
+          "items": {
+            "$ref": "#/$defs/Framing"
+          },
+          "title": "Shot Scale Progression",
+          "type": "array"
+        },
+        "visual_setup": {
+          "default": "",
+          "description": "Step 6 Setup A-E tier assigned to this section.",
+          "title": "Visual Setup",
+          "type": "string"
         }
       },
       "required": [
@@ -942,6 +970,82 @@
         "name"
       ],
       "title": "SetDesign",
+      "type": "object"
+    },
+    "SetupBlueprintSlot": {
+      "additionalProperties": false,
+      "description": "Single slot in the Step 6 Setup A-E Visual Escalation Curve.",
+      "properties": {
+        "setup": {
+          "description": "Setup tier code (e.g. 'A', 'B', 'C', 'D', 'E').",
+          "minLength": 1,
+          "title": "Setup",
+          "type": "string"
+        },
+        "section": {
+          "default": "",
+          "description": "Primary song section assigned to this setup slot.",
+          "title": "Section",
+          "type": "string"
+        },
+        "sections": {
+          "description": "Song sections assigned to this setup slot.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Sections",
+          "type": "array"
+        },
+        "label": {
+          "default": "",
+          "description": "Short descriptive name for this visual world or lighting state.",
+          "title": "Label",
+          "type": "string"
+        },
+        "start_sec": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Start Sec",
+          "type": "number"
+        },
+        "end_sec": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "End Sec",
+          "type": "number"
+        },
+        "energy": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": 5,
+          "description": "Musical/visual energy rating on a 0-10 scale.",
+          "ge": 0,
+          "le": 10,
+          "title": "Energy"
+        },
+        "description": {
+          "default": "",
+          "description": "Visual world, lighting setup, or staging treatment for this slot.",
+          "title": "Description",
+          "type": "string"
+        },
+        "notes": {
+          "default": "",
+          "description": "Escalation role or rationale (e.g. 'Introduce visual thesis').",
+          "title": "Notes",
+          "type": "string"
+        }
+      },
+      "required": [
+        "setup"
+      ],
+      "title": "SetupBlueprintSlot",
       "type": "object"
     },
     "Shot": {
@@ -1056,6 +1160,34 @@
           "default": "",
           "title": "Lyrics",
           "type": "string"
+        },
+        "anchor_line": {
+          "default": "",
+          "description": "Step 4 emotional-thesis anchor line tagged onto this hero/eye-contact shot.",
+          "title": "Anchor Line",
+          "type": "string"
+        },
+        "visual_setup": {
+          "default": "",
+          "description": "Step 6 Setup tier ('A'-'E') active during this shot.",
+          "title": "Visual Setup",
+          "type": "string"
+        },
+        "music_direction_cues": {
+          "description": "Deterministic musical/stem/CutFeatures/fatigue direction cues active on this shot.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Music Direction Cues",
+          "type": "array"
+        },
+        "pre_beat_anticipation_frames": {
+          "default": 0,
+          "description": "Step 5/7 pre-beat visual anticipation lead in frames (1-3 ahead of downbeat/impact).",
+          "maximum": 3,
+          "minimum": 0,
+          "title": "Pre Beat Anticipation Frames",
+          "type": "integer"
         },
         "fallback_from": {
           "anyOf": [
@@ -1345,6 +1477,34 @@
           "title": "Visual Motifs",
           "type": "array"
         },
+        "literal_traps": {
+          "description": "Step 4 Pass 1 literal-illustration lyric cliches to avoid depicting directly.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Literal Traps",
+          "type": "array"
+        },
+        "lyric_music_friction": {
+          "default": "",
+          "description": "Step 4 Pass 2 contrast/irony between the lyrics and musical arrangement.",
+          "title": "Lyric Music Friction",
+          "type": "string"
+        },
+        "anchor_lines": {
+          "description": "Step 4 Pass 3 (3-5) emotional-thesis lines reserved for hero/eye-contact frames.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Anchor Lines",
+          "type": "array"
+        },
+        "napkin_motif": {
+          "default": "",
+          "description": "Iconic, 5-second-sketchable Napkin Test thumbnail silhouette/visual motif.",
+          "title": "Napkin Motif",
+          "type": "string"
+        },
         "section_beats": {
           "description": "Section-by-section emotional and narrative arc across the song.",
           "items": {
@@ -1410,6 +1570,48 @@
           "default": "",
           "title": "Lighting",
           "type": "string"
+        },
+        "dominant_hues": {
+          "description": "Mute Test deliberate color restraint: 2 to 3 dominant color hues.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Dominant Hues",
+          "type": "array"
+        },
+        "camera_physics": {
+          "default": "",
+          "description": "Step 3 genre-derived camera physics and texture (e.g. handheld inertia vs locked dolly).",
+          "title": "Camera Physics",
+          "type": "string"
+        },
+        "deliberate_subversion": {
+          "default": "",
+          "description": "Intentional genre-to-visual subversion note, preserved when specified.",
+          "title": "Deliberate Subversion",
+          "type": "string"
+        },
+        "setup_blueprint": {
+          "description": "Step 6 Song Blueprint rationing 4-5 distinct visual setups (A-E) across the arc.",
+          "items": {
+            "$ref": "#/$defs/SetupBlueprintSlot"
+          },
+          "title": "Setup Blueprint",
+          "type": "array"
+        },
+        "escalation_anchor_sec": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Step 2/6 90-second slump escalation anchor timestamp (<=90s on tracks >=90s).",
+          "title": "Escalation Anchor Sec"
         },
         "negative_prompt": {
           "default": "",

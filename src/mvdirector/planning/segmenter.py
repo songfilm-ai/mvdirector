@@ -121,12 +121,14 @@ def dp_phrase_cuts(
     analysis: Analysis,
     video: VideoConfig,
     candidate_points: list[float],
+    *,
+    locks: Sequence[TimeSpan] | None = None,
 ) -> list[float]:
     """Shortest-path DP over ``candidate_points`` minimizing mid-phrase/mid-lyric splits.
 
     Selects a subset of ``candidate_points`` (keeping ``0.0`` and ``analysis.duration``) such
     that every segment stays within ``[min_clip_seconds, max_clip_seconds]`` when possible and
-    avoids slicing through active lyric lines or vocal windows.
+    avoids slicing through active lyric lines, vocal windows, or editorial locks.
 
     Credits & Attribution:
         Global shortest-path phrase-aware slicing inspired by ``JavaDerek/music-video-pipeline``
@@ -134,9 +136,31 @@ def dp_phrase_cuts(
     """
     if analysis.duration <= 0.0:
         return [0.0]
+    max_clip = max(0.1, video.max_clip_seconds)
+    active_locks = [
+        lk
+        for lk in (editorial_lock_spans(analysis) if locks is None else locks)
+        if lk.duration <= max_clip + 1e-6
+    ]
     interior = sorted(
         {round(p, 3) for p in candidate_points if 1e-6 < p < analysis.duration - 1e-6}
     )
+    if active_locks:
+        filtered = [
+            p
+            for p in interior
+            if not any(lk.start + 1e-3 < p < lk.end - 1e-3 for lk in active_locks)
+        ]
+        # Add lock edges if filtering interior candidates leaves a span > max_clip_seconds.
+        check_pts = [0.0, *filtered, analysis.duration]
+        if any(b - a > max_clip - 1e-6 for a, b in zip(check_pts[:-1], check_pts[1:])):
+            cand_set = set(filtered)
+            for lk in active_locks:
+                for edge in (round(lk.start, 3), round(lk.end, 3)):
+                    if 1e-6 < edge < analysis.duration - 1e-6:
+                        cand_set.add(edge)
+            filtered = sorted(cand_set)
+        interior = filtered
     pts = [0.0, *[p for p in interior if p < analysis.duration - 1e-6], analysis.duration]
     n = len(pts)
     if n <= 2:
@@ -145,6 +169,8 @@ def dp_phrase_cuts(
     def _split_penalty(cut_time: float) -> float:
         if cut_time <= 0.0 or cut_time >= analysis.duration:
             return 0.0
+        if active_locks and any(lk.start + 1e-3 < cut_time < lk.end - 1e-3 for lk in active_locks):
+            return float("inf")
         penalty = 0.0
         for line in analysis.lyric_lines:
             if (
@@ -217,6 +243,7 @@ def shift_to_vocal_onset(
     video: VideoConfig,
     *,
     max_shift_seconds: float = 0.45,
+    locks: Sequence[TimeSpan] = (),
 ) -> list[float]:
     """Locally nudge cut boundaries (zero cascade) to trim leading silence before vocal onsets.
 
@@ -242,6 +269,8 @@ def shift_to_vocal_onset(
         if not upcoming:
             continue
         onset = round(min(upcoming), 3)
+        if locks and any(lk.start + 1e-3 < onset < lk.end - 1e-3 for lk in locks):
+            continue
         if (
             onset - prev_cut <= video.max_clip_seconds + 1e-6
             and next_cut - onset >= video.min_clip_seconds - 1e-6
@@ -264,15 +293,16 @@ def _allowed_bar_steps(
     return steps or [max_bars]
 
 
-def _merge_time_spans(spans: Sequence[TimeSpan]) -> list[TimeSpan]:
-    """Merge overlapping or adjacent ``TimeSpan`` intervals into disjoint sorted spans."""
+def _merge_time_spans(spans: Sequence[TimeSpan], *, merge_touching: bool = True) -> list[TimeSpan]:
+    """Merge overlapping (and optionally adjacent) ``TimeSpan`` intervals into disjoint spans."""
     ordered = sorted((s for s in spans if s.end > s.start), key=lambda s: (s.start, s.end))
     if not ordered:
         return []
     merged: list[TimeSpan] = [ordered[0]]
     for span in ordered[1:]:
         prev = merged[-1]
-        if span.start <= prev.end:
+        overlaps = span.start <= prev.end if merge_touching else span.start < prev.end - 1e-3
+        if overlaps:
             merged[-1] = TimeSpan(start=prev.start, end=max(prev.end, span.end))
         else:
             merged.append(span)
@@ -289,6 +319,215 @@ def _span_overlap_total(spans: Sequence[TimeSpan], start: float, end: float) -> 
         if min(end, s.end) > max(start, s.start)
     ]
     return sum(s.duration for s in _merge_time_spans(clipped))
+
+
+def editorial_lock_spans(
+    analysis: Analysis | None,
+    *,
+    split_at: Sequence[float] = (),
+) -> list[TimeSpan]:
+    """Disjoint ``TimeSpan`` intervals from Step 5 ``editorial_lock`` events.
+
+    Splits any lock span at interior ``split_at`` boundaries (e.g., duet singer handoff cuts) so
+    hard editorial locks never merge separate singers into one lip-sync shot.
+    """
+    if analysis is None or analysis.stem_autopsy is None or analysis.duration <= 0.0:
+        return []
+    dur = round(analysis.duration, 3)
+    raw = [
+        TimeSpan(
+            start=max(0.0, round(ev.audio_start_sec, 3)),
+            end=min(dur, round(ev.audio_end_sec, 3)),
+        )
+        for ev in analysis.stem_autopsy.events
+        if ev.editorial_lock and ev.audio_end_sec > ev.audio_start_sec
+    ]
+    merged = _merge_time_spans(
+        [sp for sp in raw if sp.end > sp.start + 1e-6],
+        merge_touching=False,
+    )
+    if not merged or not split_at:
+        return merged
+    splits = sorted({round(t, 3) for t in split_at})
+    out: list[TimeSpan] = []
+    for sp in merged:
+        cur = sp.start
+        for t in splits:
+            if cur + 0.05 < t < sp.end - 0.05:
+                out.append(TimeSpan(start=cur, end=t))
+                cur = t
+        if sp.end > cur + 1e-6:
+            out.append(TimeSpan(start=cur, end=sp.end))
+    return out
+
+
+def _split_preserving_locks(
+    start: float,
+    end: float,
+    max_clip: float,
+    locks: Sequence[TimeSpan],
+) -> list[float]:
+    """Split ``(start, end]`` into segments ``<= max_clip`` without cutting inside ``locks``."""
+    span = end - start
+    if span <= max_clip + 1e-6:
+        return [end]
+    overlapping = [
+        lk
+        for lk in locks
+        if lk.duration <= max_clip + 1e-6 and min(end - 1e-3, lk.end) > max(start + 1e-3, lk.start)
+    ]
+    if not overlapping:
+        parts = max(1, math.ceil(span / max_clip - 1e-9))
+        return [start + span * k / parts for k in range(1, parts + 1)]
+    lk = overlapping[0]
+    end_edge = round(lk.end, 3)
+    if end_edge - start <= max_clip + 1e-6 and start + 1e-6 < end_edge < end - 1e-6:
+        return [end_edge, *_split_preserving_locks(end_edge, end, max_clip, locks)]
+    start_edge = round(lk.start, 3)
+    if start + 1e-6 < start_edge < end - 1e-6:
+        return [
+            *_split_preserving_locks(start, start_edge, max_clip, locks),
+            *_split_preserving_locks(start_edge, end, max_clip, locks),
+        ]
+    parts = max(1, math.ceil(span / max_clip - 1e-9))
+    return [start + span * k / parts for k in range(1, parts + 1)]
+
+
+def _absorb_lock_stubs(
+    cuts: list[float],
+    analysis: Analysis,
+    video: VideoConfig,
+    locks: Sequence[TimeSpan],
+    protected: set[float],
+    lyric_spans: list[TimeSpan],
+) -> list[float]:
+    """Absorb ``< min_clip`` stubs around lock splits without violating ``max_clip`` or locks."""
+    if not locks or len(cuts) < 3:
+        return cuts
+    max_clip = max(0.1, video.max_clip_seconds)
+    bar_set = {round(b, 3) for b in analysis.bars if 0.0 < b < analysis.duration}
+    grid_cands = sorted(
+        {
+            *bar_set,
+            *(round(b, 3) for b in analysis.beats if 0.0 < b < analysis.duration),
+        }
+    )
+    out = list(cuts)
+
+    def _is_fixed(idx: int) -> bool:
+        return idx <= 0 or idx >= len(out) - 1 or round(out[idx], 3) in protected
+
+    def _is_lock_edge(t: float) -> bool:
+        return any(abs(t - lk.start) <= 1e-3 or abs(t - lk.end) <= 1e-3 for lk in locks)
+
+    def _in_lock_int(t: float) -> bool:
+        return any(lk.start + 1e-3 < t < lk.end - 1e-3 for lk in locks)
+
+    def _span_ok(lo: float, hi: float) -> bool:
+        min_req = _min_clip_for_span(analysis, video, lo, hi, lyric_spans)
+        return min_req - 1e-6 <= hi - lo <= max_clip + 1e-6
+
+    def _best_split_between(lo: float, hi: float) -> float | None:
+        cands = [c for c in grid_cands if lo + 1e-3 < c < hi - 1e-3]
+        mid = round(0.5 * (lo + hi), 3)
+        if lo + 1e-3 < mid < hi - 1e-3:
+            cands.append(mid)
+        valid = [c for c in cands if not _in_lock_int(c) and _span_ok(lo, c) and _span_ok(c, hi)]
+        if not valid:
+            return None
+        return max(valid, key=lambda c: (1 if c in bar_set else 0, -abs(c - mid)))
+
+    def _valid_shift(idx: int) -> float | None:
+        if _is_fixed(idx) or _is_lock_edge(out[idx]):
+            return None
+        return _best_split_between(out[idx - 1], out[idx + 1])
+
+    def _swap_lock_edge(idx: int) -> bool:
+        a, b = out[idx], out[idx + 1]
+        if idx >= 1 and not _is_fixed(idx):
+            for lk in locks:
+                if abs(a - lk.end) > 1e-3:
+                    continue
+                new_a = round(lk.start, 3)
+                if new_a <= out[idx - 1] + 1e-3 or _in_lock_int(new_a) or not _span_ok(new_a, b):
+                    continue
+                if _span_ok(out[idx - 1], new_a):
+                    out[idx] = new_a
+                    return True
+                if idx >= 2 and not _is_fixed(idx - 1):
+                    if _span_ok(out[idx - 2], new_a):
+                        out[idx] = new_a
+                        out.pop(idx - 1)
+                        return True
+                    if not _is_lock_edge(out[idx - 1]):
+                        shifted = _best_split_between(out[idx - 2], new_a)
+                        if shifted is not None:
+                            out[idx - 1] = shifted
+                            out[idx] = new_a
+                            return True
+        if idx + 2 < len(out) and not _is_fixed(idx + 1):
+            for lk in locks:
+                if abs(b - lk.start) > 1e-3:
+                    continue
+                new_b = round(lk.end, 3)
+                if new_b >= out[idx + 2] - 1e-3 or _in_lock_int(new_b) or not _span_ok(a, new_b):
+                    continue
+                if _span_ok(new_b, out[idx + 2]):
+                    out[idx + 1] = new_b
+                    return True
+                if idx + 3 < len(out) and not _is_fixed(idx + 2):
+                    if _span_ok(new_b, out[idx + 3]):
+                        out[idx + 1] = new_b
+                        out.pop(idx + 2)
+                        return True
+                    if not _is_lock_edge(out[idx + 2]):
+                        shifted = _best_split_between(new_b, out[idx + 3])
+                        if shifted is not None:
+                            out[idx + 1] = new_b
+                            out[idx + 2] = shifted
+                            return True
+        return False
+
+    changed = True
+    while changed and len(out) >= 3:
+        changed = False
+        for i in range(len(out) - 1):
+            a, b = out[i], out[i + 1]
+            min_req = _min_clip_for_span(analysis, video, a, b, lyric_spans)
+            if b - a >= min_req - 1e-6:
+                continue
+            options: list[tuple[tuple[int, int, int, float], int]] = []
+            for drop_idx in (i, i + 1):
+                if _is_fixed(drop_idx):
+                    continue
+                left, right = out[drop_idx - 1], out[drop_idx + 1]
+                merged_span = right - left
+                if merged_span <= max_clip + 1e-6:
+                    new_min = _min_clip_for_span(analysis, video, left, right, lyric_spans)
+                    score = (
+                        1 if merged_span >= new_min - 1e-6 else 0,
+                        0 if _is_lock_edge(out[drop_idx]) else 1,
+                        0 if round(out[drop_idx], 3) in bar_set else 1,
+                        -abs(merged_span - max_clip),
+                    )
+                    options.append((score, drop_idx))
+            if options:
+                _, drop_idx = max(options, key=lambda item: item[0])
+                out.pop(drop_idx)
+                changed = True
+                break
+            for shift_idx in (i + 1, i):
+                shifted = _valid_shift(shift_idx)
+                if shifted is not None:
+                    out[shift_idx] = shifted
+                    changed = True
+                    break
+            if changed:
+                break
+            if _swap_lock_edge(i):
+                changed = True
+                break
+    return out
 
 
 def _aligned_lyric_spans(analysis: Analysis) -> list[TimeSpan]:
@@ -677,6 +916,11 @@ def cut_points(
                         next_idx = candidate
                         break
                 idx = next_idx
+    locks = [
+        lk
+        for lk in editorial_lock_spans(analysis, split_at=handoff_cuts)
+        if lk.duration <= max_clip_seconds + 1e-6
+    ]
     if video.phrase_dp_slicing:
         candidates = sorted(
             {
@@ -685,7 +929,7 @@ def cut_points(
                 if 0.0 <= p <= duration
             }
         )
-        dp_points = dp_phrase_cuts(analysis, video, candidates)
+        dp_points = dp_phrase_cuts(analysis, video, candidates, locks=locks)
         if dp_points:
             points = dp_points
 
@@ -701,6 +945,94 @@ def cut_points(
 
     def _span_min_clip(span_start: float, span_end: float) -> float:
         return _min_clip_for_span(analysis, video, span_start, span_end, merge_lyric_spans)
+
+    if locks:
+
+        def _in_lock_interior(t: float) -> bool:
+            return any(other.start + 1e-3 < t < other.end - 1e-3 for other in locks)
+
+        points = [
+            p
+            for p in points
+            if p in (0.0, duration) or round(p, 3) in protected or not _in_lock_interior(p)
+        ]
+        bar_set = {round(b, 3) for b in bars if 0.0 < b < duration}
+        grid_set = bar_set | {round(b, 3) for b in analysis.beats if 0.0 < b < duration}
+        grid_cands = [c for c in sorted(grid_set) if not _in_lock_interior(c)]
+        for lk in locks:
+            idx = bisect.bisect_right(points, lk.start + 1e-3) - 1
+            if idx < 0 or idx + 1 >= len(points):
+                continue
+            p_left, p_right = points[idx], points[idx + 1]
+            if p_right - p_left <= max_clip_seconds + 1e-6:
+                continue
+            left_edge = round(lk.start, 3)
+            left_cands = [c for c in grid_cands if p_left < c <= lk.start + 1e-6]
+            if (
+                left_edge > p_left + 1e-6
+                and left_edge not in left_cands
+                and not _in_lock_interior(left_edge)
+            ):
+                left_cands.append(left_edge)
+            valid_left = [
+                c
+                for c in left_cands
+                if _span_min_clip(p_left, c) - 1e-6 <= c - p_left <= max_clip_seconds + 1e-6
+            ]
+            right_edge = round(lk.end, 3)
+            right_cands = [c for c in grid_cands if lk.end - 1e-6 <= c < p_right]
+            if (
+                right_edge < p_right - 1e-6
+                and right_edge not in right_cands
+                and not _in_lock_interior(right_edge)
+            ):
+                right_cands.append(right_edge)
+            valid_right = [
+                c
+                for c in right_cands
+                if _span_min_clip(c, p_right) - 1e-6 <= p_right - c <= max_clip_seconds + 1e-6
+            ]
+            single_cands = [
+                c
+                for c in valid_left
+                if _span_min_clip(c, p_right) - 1e-6 <= p_right - c <= max_clip_seconds + 1e-6
+            ] + [
+                c
+                for c in valid_right
+                if _span_min_clip(p_left, c) - 1e-6 <= c - p_left <= max_clip_seconds + 1e-6
+            ]
+            added: list[float] = []
+            if single_cands:
+                chosen = max(
+                    single_cands,
+                    key=lambda c: (
+                        1 if c in bar_set else 0,
+                        1 if c in grid_set else 0,
+                        -min(abs(c - lk.start), abs(c - lk.end)),
+                    ),
+                )
+                added.append(chosen)
+            else:
+                if valid_left:
+                    added.append(
+                        max(
+                            valid_left,
+                            key=lambda c: (1 if c in bar_set else 0, 1 if c in grid_set else 0, c),
+                        )
+                    )
+                if valid_right:
+                    added.append(
+                        max(
+                            valid_right,
+                            key=lambda c: (
+                                1 if c in bar_set else 0,
+                                1 if c in grid_set else 0,
+                                -c,
+                            ),
+                        )
+                    )
+            if added:
+                points = sorted({*points, *added})
 
     # Drop boundaries that would leave a sliver; prefer keeping singer-handoff cuts over bar cuts.
     merged = [points[0]]
@@ -722,13 +1054,18 @@ def cut_points(
     # Split anything too long (merged slivers, very slow songs, no beat grid) into equal parts.
     final = [merged[0]]
     for point in merged[1:]:
-        span = point - final[-1]
-        parts = max(1, math.ceil(span / max_clip_seconds - 1e-9))
-        origin = final[-1]
-        final += [origin + span * k / parts for k in range(1, parts + 1)]
+        if locks:
+            final.extend(_split_preserving_locks(final[-1], point, max_clip_seconds, locks))
+        else:
+            span = point - final[-1]
+            parts = max(1, math.ceil(span / max_clip_seconds - 1e-9))
+            origin = final[-1]
+            final += [origin + span * k / parts for k in range(1, parts + 1)]
     cuts = [round(p, 3) for p in final]
+    if locks:
+        cuts = _absorb_lock_stubs(cuts, analysis, video, locks, protected, merge_lyric_spans)
     if video.prefer_vocal_onset and analysis.vocal_windows and not handoff_cuts:
-        cuts = shift_to_vocal_onset(cuts, analysis.vocal_windows, video)
+        cuts = shift_to_vocal_onset(cuts, analysis.vocal_windows, video, locks=locks)
     return _run_pacing_plugin(cuts, analysis, video, pacing_plugin)
 
 

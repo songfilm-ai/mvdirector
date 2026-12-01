@@ -109,6 +109,27 @@ _EXTRAS_SPEC: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("ui", ("streamlit",), "Streamlit browser review UI (`mvd review`)"),
     ("anthropic", ("anthropic",), "Anthropic Claude LLM backend"),
     ("syncnet", ("torch", "mediapipe"), "Neural Stable-SyncNet lip-sync check"),
+    (
+        "core-dsp",
+        ("numpy", "scipy", "soundfile", "soxr", "librosa", "pyloudnorm", "mosqito", "blind_rt60"),
+        "Core DSP, BS.1770-4 loudness, MoSQITo psychoacoustics & blind RT60",
+    ),
+    (
+        "ml-mir",
+        (
+            "torch",
+            "torchaudio",
+            "transformers",
+            "beat_this",
+            "torchcrepe",
+            "silero_vad",
+            "einops",
+            "rotary_embedding_torch",
+        ),
+        "PyTorch MIR stack (beat_this, torchcrepe, silero-vad, CLAP via transformers)",
+    ),
+    ("stem-sep", ("audio_separator",), "RoFormer/HTDemucs fallback stem separation"),
+    ("prosody-gpl", ("parselmouth",), "Optional GPLv3 Praat vocal phonation metrics"),
 )
 
 
@@ -1161,7 +1182,7 @@ def render_environment_report(report: EnvironmentReport) -> str:
     lines.append("Python extras:")
     for extra in report.extras:
         tag = "OK  " if extra.installed else "----"
-        lines.append(f"  {tag} {extra.name:<10} {extra.purpose}")
+        lines.append(f"  {tag} {extra.name:<12} {extra.purpose}")
     if not report.extra_installed("qc") or not report.extra_installed("align"):
         lines.append(
             '  -> Recommended local extras: `pip install -c constraints.txt -e ".[qc,align,ui]"`'
