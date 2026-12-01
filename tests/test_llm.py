@@ -189,7 +189,7 @@ def test_two_invalid_replies_raise(caplog):
 
 def test_a_reply_cut_off_by_the_token_limit_says_so_and_is_not_retried():
     server = FakeServer(openai_reply('{"color": "te', finish="length"))
-    with pytest.raises(LLMError, match=r"cut off at max_tokens \(8000\).*llm.max_tokens"):
+    with pytest.raises(LLMError, match=r"cut off at max_tokens \(8192\).*llm.max_tokens"):
         ask(build(server))
     assert len(server.requests) == 1
 

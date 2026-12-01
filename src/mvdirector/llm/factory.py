@@ -99,6 +99,22 @@ def _normalize_base_url(
     return _validate_base_url(url)
 
 
+def resolve_max_tokens(provider: str, model: str, configured: int | None) -> int:
+    """Return configured max_tokens, or infer a safe output-token capacity for the model."""
+    if configured is not None and configured != 8000:
+        return configured
+    m = (model or "").lower()
+    if provider == "anthropic":
+        return 32768
+    if provider == "gemini":
+        return 32768
+    if provider == "openai":
+        if any(tag in m for tag in ("o1", "o3", "o4", "gpt-5", "gpt-4.1")):
+            return 32768
+        return 16384
+    return 8192
+
+
 def build_llm(
     config: LLMConfig,
     *,
@@ -122,6 +138,8 @@ def build_llm(
         json_mode,
     )
 
+    effective_max_tokens = resolve_max_tokens(config.provider, config.model, config.max_tokens)
+
     if config.provider == "anthropic":
         if transport is not None:
             raise ConfigError(
@@ -130,7 +148,7 @@ def build_llm(
             )
         return AnthropicChat(
             model=config.model,
-            max_tokens=config.max_tokens,
+            max_tokens=effective_max_tokens,
             api_key=key,
             base_url=base_url,
             timeout=config.timeout_seconds,
@@ -151,7 +169,7 @@ def build_llm(
     if config.provider == "gemini":
         return GeminiChat(
             model=config.model,
-            max_tokens=config.max_tokens,
+            max_tokens=effective_max_tokens,
             base_url=base_url,
             http=http,
             json_mode=json_mode,
@@ -161,7 +179,7 @@ def build_llm(
     if config.provider == "ollama":
         return OllamaChat(
             model=config.model,
-            max_tokens=config.max_tokens,
+            max_tokens=effective_max_tokens,
             base_url=base_url,
             http=http,
             json_mode=json_mode,
@@ -170,7 +188,7 @@ def build_llm(
     return OpenAIChat(
         provider="OpenAI" if config.provider == "openai" else "The server",
         model=config.model,
-        max_tokens=config.max_tokens,
+        max_tokens=effective_max_tokens,
         base_url=base_url,
         http=http,
         json_mode=json_mode,
