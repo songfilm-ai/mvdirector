@@ -109,7 +109,7 @@ llm:
   api_key_env: null              # env var holding the key; defaults: ANTHROPIC_API_KEY,
                                  #   OPENAI_API_KEY, GEMINI_API_KEY (ollama needs none). Custom
                                  #   names must be MVD_* or listed in MVD_ALLOWED_ENV_VARS.
-  max_tokens: 8000               # response limit; raise it if replies are cut off
+  # max_tokens: 32768            # auto-detected per model if omitted; raise if replies are cut off
   shots_per_request: 20          # shots directed per call; use fewer (5-10) for small models
   timeout_seconds: 600           # a local model can be slow when the GPU is busy
   json_mode: auto                # auto | off | object | schema
