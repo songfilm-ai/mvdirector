@@ -291,6 +291,77 @@ def test_cluster_two_solo_voices_keeps_cross_register_solo_tenor_belt():
     assert audio._cluster_two_solo_voices(oct_vals, mfcc_mat, durs, force_two_voices=False) is None
 
 
+def test_cluster_two_solo_voices_formant_loudness_and_valley_guards():
+    """Formant MFCCs, loudness balance, and pitch valley reject solo falsetto yet keep duets."""
+    low_oct = np.log2([185.0, 190.0, 194.0, 198.0, 192.0, 196.0])
+    high_oct = np.log2([335.0, 342.0, 348.0, 355.0, 345.0, 352.0])
+    oct_vals = np.concatenate([low_oct, high_oct])
+    durs = np.full(12, 3.0)
+
+    # Low MFCCs (c1..c8) look similar (warm acoustic mix), while formant MFCCs (c3..c12) diverge.
+    base_mfcc = np.array([12.0, -4.0, 6.0, -3.0, 2.5, -1.5, 1.0, -0.8])
+    mfcc_similar_tilt = np.vstack([np.tile(base_mfcc, (6, 1)), np.tile(base_mfcc * 1.02, (6, 1))])
+    fm_a = np.array([5.0, -3.0, 4.0, -2.0, 3.0, -1.5, 2.0, -1.0, 1.5, -0.8])
+    fm_b = np.array([-2.0, 4.0, -1.0, 3.5, 1.0, -2.5, 1.5, 2.0, -1.0, 1.2])
+    formant_distinct = np.vstack([np.tile(fm_a, (6, 1)), np.tile(fm_b, (6, 1))])
+    formant_same_singer = np.vstack([np.tile(fm_a, (6, 1)), np.tile(fm_a * 1.05 + 0.1, (6, 1))])
+    rms_balanced = np.concatenate([np.full(6, 0.10), np.full(6, 0.095)])
+    rms_belt_jump = np.concatenate([np.full(6, 0.06), np.full(6, 0.12)])  # +6 dB jump
+
+    # Balanced co-lead duet with distinct vocal-tract formants splits cleanly (even if c1..8 match).
+    duet = audio._cluster_two_solo_voices(
+        oct_vals,
+        mfcc_similar_tilt,
+        durs,
+        force_two_voices=False,
+        formant_mfcc=formant_distinct,
+        rms_vals=rms_balanced,
+    )
+    assert duet is not None and set(duet.values()) == {"voice_1", "voice_2"}
+
+    # Same vocal-tract formants (e.g. solo whispered verse + falsetto/belt chorus) stays solo.
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals,
+            mfcc_similar_tilt,
+            durs,
+            force_two_voices=False,
+            formant_mfcc=formant_same_singer,
+            rms_vals=rms_balanced,
+        )
+        is None
+    )
+
+    # Large +6 dB chorus loudness jump with moderate formant shift stays solo.
+    fm_moderate = 0.65 * fm_a + 0.35 * fm_b
+    formant_mod = np.vstack([np.tile(fm_a, (6, 1)), np.tile(fm_moderate, (6, 1))])
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals,
+            mfcc_similar_tilt,
+            durs,
+            force_two_voices=False,
+            formant_mfcc=formant_mod,
+            rms_vals=rms_belt_jump,
+        )
+        is None
+    )
+
+    # Dense mid-pitch valley (>22% duration between modes) stays solo.
+    oct_filled = np.concatenate([low_oct[:4], np.log2([250.0, 260.0, 265.0, 270.0]), high_oct[:4]])
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_filled,
+            mfcc_similar_tilt,
+            durs,
+            force_two_voices=False,
+            formant_mfcc=formant_distinct,
+            rms_vals=rms_balanced,
+        )
+        is None
+    )
+
+
 def test_detect_vocal_turns_and_pitch_ignore_instrumental_bleed_outside_active_windows():
     """Masking to word-filtered active_windows drops intro instrumental bleed from diarization."""
     from mvdirector.models import TimeSpan
