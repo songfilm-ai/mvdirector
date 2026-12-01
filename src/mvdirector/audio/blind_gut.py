@@ -38,7 +38,7 @@ from mvdirector.models import (
     SensoryCoordinates,
     TemperatureWindow,
 )
-from mvdirector.store import atomic_write
+from mvdirector.store import atomic_write, path_is_file
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +103,12 @@ _SALENCE_SR = 10.0  # 10 Hz salience grid
 _SALENCE_WEIGHTS = (0.28, 0.22, 0.18, 0.16, 0.16)
 
 
+def _validate_sr(sr: int) -> int:
+    if isinstance(sr, bool) or not isinstance(sr, (int, np.integer)) or int(sr) <= 0:
+        raise MediaToolError(f"Sample rate must be a positive integer, got {sr!r}.")
+    return int(sr)
+
+
 def analyze_blind_gut(
     audio_path: Path | str,
     *,
@@ -114,10 +120,11 @@ def analyze_blind_gut(
     Accepts ONLY the audio path (plus optional target ``sr`` and ``use_ml`` flag);
     never accepts lyrics, BPM, stems, or genre metadata.
     """
-    if sr <= 0:
-        raise MediaToolError(f"Sample rate must be positive, got {sr}.")
+    sr = _validate_sr(sr)
+    if isinstance(audio_path, str) and "\x00" in audio_path:
+        raise MediaToolError(f"Invalid audio path containing NUL byte: {audio_path!r}")
     path = Path(audio_path)
-    if not path.is_file():
+    if not path_is_file(path):
         raise MediaToolError(f"Audio file not found: {path}")
 
     stereo, file_sr = _load_stereo_file(path)
@@ -183,6 +190,10 @@ def analyze_blind_gut_array(
 
 def write_blind_gut_profile(profile: BlindGutProfile, out_path: Path) -> Path:
     """Atomically write ``blind_gut_profile.json`` to ``out_path``."""
+    if out_path.is_symlink():
+        raise MediaToolError(f"Refusing to write blind gut profile to symlink: {out_path}")
+    if out_path.is_dir():
+        raise MediaToolError(f"Refusing to write blind gut profile to directory: {out_path}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(out_path, profile.model_dump_json(indent=2) + "\n")
     return out_path
@@ -233,8 +244,7 @@ def _resample_stereo(stereo: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray
 
 
 def _normalize_stereo(audio: np.ndarray, sr: int) -> tuple[np.ndarray, bool]:
-    if sr <= 0:
-        raise MediaToolError(f"Sample rate must be positive, got {sr}.")
+    _validate_sr(sr)
     arr = np.asarray(audio)
     if arr.ndim == 0 or arr.ndim > 2:
         raise MediaToolError(
@@ -1273,15 +1283,19 @@ def _causal_past_mean(arr: np.ndarray, *, win_frames: int, default_val: float) -
     return out
 
 
+_CAUSAL_HISTORY_MAX_FRAMES = 1800  # 180s causal lookback at 10 Hz: O(N) on long mixes
+
+
 def _causal_running_p95(arr: np.ndarray, *, floor: float) -> np.ndarray:
     n = arr.shape[0]
     out = np.empty(n, dtype=np.float64)
-    # 95th percentile computed over causal history [0..k]
+    # 95th percentile computed over strictly causal history [max(0, k+1-W)..k]
     for k in range(n):
         if k < 4:
             out[k] = floor
         else:
-            p95 = float(np.percentile(arr[: k + 1], 95.0))
+            lo = max(0, k + 1 - _CAUSAL_HISTORY_MAX_FRAMES)
+            p95 = float(np.percentile(arr[lo : k + 1], 95.0))
             out[k] = max(p95, floor)
     return out
 
@@ -1290,7 +1304,8 @@ def _causal_robust_z(arr: np.ndarray) -> np.ndarray:
     n = arr.shape[0]
     out = np.zeros(n, dtype=np.float64)
     for k in range(4, n):
-        hist = arr[: k + 1]
+        lo = max(0, k + 1 - _CAUSAL_HISTORY_MAX_FRAMES)
+        hist = arr[lo : k + 1]
         med = float(np.median(hist))
         mad = float(np.median(np.abs(hist - med)))
         scale = max(1.4826 * mad, 0.25 * float(np.std(hist)), 0.15)
@@ -1644,14 +1659,14 @@ def _compute_fatigue_zones(
         c_mask = (frame_times >= t0) & (frame_times <= t1)
         cent_05[i] = float(np.mean(centroids[c_mask])) if np.any(c_mask) else float(centroids[0])
 
-    # Pairwise cosine SSM R(i, j)
+    # Banded cosine self-similarity: Foote novelty and causal repetition only read a local
+    # diagonal band (width <= max(2*half, lookback+1)), avoiding O(N^2) dense matrix memory.
     f_mean = np.mean(feat_mat, axis=1, keepdims=True)
     f_std = np.std(feat_mat, axis=1, keepdims=True)
     # Use mild floor on std so constant features remain constant (similarity ~ 1.0)
     f_scaled = (feat_mat - f_mean) / np.maximum(f_std, 0.25)
     f_norms = np.linalg.norm(f_scaled, axis=0, keepdims=True)
     unit = f_scaled / np.where(f_norms > 1e-9, f_norms, 1.0)
-    ssm = np.clip(unit.T @ unit, -1.0, 1.0)
 
     # Foote novelty N(t): 16-32s checkerboard kernel (half=16 -> 16.0s kernel)
     half = min(16, max(2, n_ssm // 3))
@@ -1661,11 +1676,13 @@ def _compute_fatigue_zones(
     kernel = np.outer(sign * taper, sign * taper)
     max_contrast = max(1e-9, 0.5 * float(np.sum(np.abs(kernel))))
 
-    padded = np.pad(ssm, half, mode="edge")
+    offsets = np.arange(-half, half, dtype=np.int64)
     novelty = np.zeros(n_ssm, dtype=np.float64)
     for i in range(n_ssm):
-        window = padded[i : i + 2 * half, i : i + 2 * half]
-        novelty[i] = max(0.0, float(np.sum(window * kernel)) / max_contrast)
+        win_idx = np.clip(i + offsets, 0, n_ssm - 1)
+        u_win = unit[:, win_idx]
+        local_ssm = np.clip(u_win.T @ u_win, -1.0, 1.0)
+        novelty[i] = max(0.0, float(np.sum(local_ssm * kernel)) / max_contrast)
 
     # Causal rolling repetition density D(t) over 14s lookback (28 frames)
     lookback = 28
@@ -1678,11 +1695,12 @@ def _compute_fatigue_zones(
         lo = max(0, i - lookback)
         if i - lo < 4:
             continue
-        sub = ssm[lo : i + 1, lo : i + 1]
+        u_sub = unit[:, lo : i + 1]
+        sub = np.clip(u_sub.T @ u_sub, -1.0, 1.0)
         m = sub.shape[0]
         idx_a, idx_b = np.triu_indices(m, k=2)  # off-diagonal >= 1.0s apart
         pair_sim = float(np.mean(sub[idx_a, idx_b] > 0.90)) if idx_a.size > 0 else 0.0
-        cur_sim = float(np.mean(ssm[i, lo : max(lo + 1, i - 1)] > 0.90))
+        cur_sim = float(np.mean(sub[-1, : max(1, m - 2)] > 0.90))
         high_sim = max(pair_sim, cur_sim)
 
         v_lo = max(0, i - local_var_win)

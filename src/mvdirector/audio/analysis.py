@@ -1779,13 +1779,17 @@ def analyze_project(project: Project) -> Analysis:
     )
     if isinstance(project.state, LocalStateStore):
         bg_sidecar = project.analysis_path.with_name("blind_gut_profile.json")
-        if blind_gut is not None:
+        if bg_sidecar.is_symlink() or bg_sidecar.is_dir():
+            log.warning("Skipping unsafe blind_gut sidecar path: %s", bg_sidecar)
+        elif blind_gut is not None:
             blind_gut_mod.write_blind_gut_profile(blind_gut, bg_sidecar)
         else:
             bg_sidecar.unlink(missing_ok=True)
 
         sa_sidecar = project.analysis_path.with_name("stem_autopsy_events.json")
-        if stem_autopsy is not None:
+        if sa_sidecar.is_symlink() or sa_sidecar.is_dir():
+            log.warning("Skipping unsafe stem_autopsy sidecar path: %s", sa_sidecar)
+        elif stem_autopsy is not None:
             stem_autopsy_mod.write_stem_autopsy_events(stem_autopsy, sa_sidecar)
         else:
             sa_sidecar.unlink(missing_ok=True)

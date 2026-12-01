@@ -21,6 +21,7 @@ import hashlib
 import importlib.util
 import logging
 import math
+import os
 import tempfile
 import warnings
 from collections.abc import Mapping, Sequence
@@ -42,7 +43,7 @@ from mvdirector.models import (
     StemAutopsyPriority,
     StemAutopsyReport,
 )
-from mvdirector.store import atomic_write
+from mvdirector.store import atomic_write, path_is_file
 
 log = logging.getLogger(__name__)
 
@@ -319,6 +320,10 @@ def analyze_stem_autopsy(
 
 def write_stem_autopsy_events(report: StemAutopsyReport, out_path: Path) -> Path:
     """Atomically write ``stem_autopsy_events.json`` to ``out_path``."""
+    if out_path.is_symlink():
+        raise MediaToolError(f"Refusing to write stem autopsy events to symlink: {out_path}")
+    if out_path.is_dir():
+        raise MediaToolError(f"Refusing to write stem autopsy events to directory: {out_path}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(out_path, report.model_dump_json(indent=2) + "\n")
     return out_path
@@ -339,6 +344,11 @@ def load_and_sum_stereo_stems(paths: Sequence[Path], *, sr: int = STEM_DSP_SR) -
 # --------------------------------------------------------------------------- Validation & I/O
 
 
+_MIN_BPM = 10.0
+_MAX_BPM = 600.0
+_MAX_TARGET_FPS = 1000
+
+
 def _validate_args(
     *,
     sr: int,
@@ -348,12 +358,24 @@ def _validate_args(
     stems: Mapping[str, Path | str | np.ndarray] | None,
     master_audio: Path | str | np.ndarray | None,
 ) -> None:
-    if isinstance(sr, bool) or sr <= 0:
+    if isinstance(sr, bool) or not isinstance(sr, (int, np.integer)) or int(sr) <= 0:
         raise MediaToolError(f"Sample rate must be a positive integer, got {sr!r}.")
-    if isinstance(bpm, bool) or not math.isfinite(float(bpm)) or float(bpm) <= 0.0:
-        raise MediaToolError(f"BPM must be a positive finite number, got {bpm!r}.")
-    if isinstance(target_fps, bool) or target_fps < 1:
-        raise MediaToolError(f"target_fps must be >= 1, got {target_fps!r}.")
+    if (
+        isinstance(bpm, bool)
+        or not math.isfinite(float(bpm))
+        or not (_MIN_BPM <= float(bpm) <= _MAX_BPM)
+    ):
+        raise MediaToolError(
+            f"BPM must be a finite number in [{_MIN_BPM}, {_MAX_BPM}], got {bpm!r}."
+        )
+    if (
+        isinstance(target_fps, bool)
+        or not isinstance(target_fps, (int, np.integer))
+        or not (1 <= int(target_fps) <= _MAX_TARGET_FPS)
+    ):
+        raise MediaToolError(
+            f"target_fps must be an integer in [1, {_MAX_TARGET_FPS}], got {target_fps!r}."
+        )
     if isinstance(pre_beat_anticipation_frames, bool) or not (
         1 <= pre_beat_anticipation_frames <= 3
     ):
@@ -385,8 +407,10 @@ def _load_stereo_input(
     target_sr: int = STEM_DSP_SR,
 ) -> np.ndarray:
     if isinstance(item, (str, Path)):
+        if isinstance(item, str) and "\x00" in item:
+            raise MediaToolError(f"Invalid audio path containing NUL byte: {item!r}")
         item_path = Path(item)
-        if not item_path.is_file():
+        if not path_is_file(item_path):
             raise MediaToolError(f"Audio file not found: {item_path}")
         stereo, file_sr = _load_stereo_file(item_path)
         src_sr = file_sr if file_sr > 0 else input_sr
@@ -547,6 +571,17 @@ def _audio_sha256(source: Path | str | np.ndarray | None, fallback_arr: np.ndarr
     return h.hexdigest()
 
 
+def _is_safe_cache_file(path: Path, cache_root: Path) -> bool:
+    """True only for regular non-symlink files contained inside ``cache_root``."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        path.resolve().relative_to(cache_root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _try_ml_separate(
     master_stereo: np.ndarray,
     master_source: Path | str | np.ndarray | None,
@@ -558,6 +593,9 @@ def _try_ml_separate(
     """Optional SHA-256 cached stem separation via ``audio_separator`` when installed."""
     sha = _audio_sha256(master_source, master_stereo)
     cache_dir = Path.home() / ".cache" / "mvdirector" / "stem_autopsy" / sha
+    if cache_dir.is_symlink():
+        log.warning("Refusing symlinked stem-autopsy cache directory: %s", cache_dir)
+        return {}
     expected_map = {
         "vocals": ("vocals.wav",),
         "drums": ("drums.wav",),
@@ -569,23 +607,26 @@ def _try_ml_separate(
 
     def _load_cached() -> dict[str, np.ndarray]:
         found: dict[str, np.ndarray] = {}
-        if not cache_dir.is_dir():
+        if cache_dir.is_symlink() or not cache_dir.is_dir():
             return found
+        cache_root = cache_dir.resolve()
         for canon, names in expected_map.items():
             for fname in names:
                 cand = cache_dir / fname
-                if cand.is_file():
-                    try:
-                        arr = _load_stereo_input(cand, input_sr=sr, target_sr=sr)
-                    except (MediaToolError, sf.LibsndfileError, OSError) as exc:
-                        log.debug("Ignoring corrupt cached stem %s: %s", cand, exc)
+                if not _is_safe_cache_file(cand, cache_root):
+                    continue
+                try:
+                    arr = _load_stereo_input(cand, input_sr=sr, target_sr=sr)
+                except (MediaToolError, sf.LibsndfileError, OSError) as exc:
+                    log.debug("Ignoring corrupt cached stem %s: %s", cand, exc)
+                    if _is_safe_cache_file(cand, cache_root):
                         cand.unlink(missing_ok=True)
-                        continue
-                    buf = np.zeros((n_samples, 2), dtype=np.float64)
-                    copy_n = min(bound_n, arr.shape[0])
-                    buf[:copy_n] = arr[:copy_n]
-                    found[canon] = buf
-                    break
+                    continue
+                buf = np.zeros((n_samples, 2), dtype=np.float64)
+                copy_n = min(bound_n, arr.shape[0])
+                buf[:copy_n] = arr[:copy_n]
+                found[canon] = buf
+                break
         if "drums" in found and "bass" in found:
             found.pop("instrumental", None)
         return found
@@ -601,9 +642,21 @@ def _try_ml_separate(
         from audio_separator.separator import Separator
 
         cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_root = cache_dir.resolve()
         mix_wav = cache_dir / "mix_input.wav"
+        if mix_wav.is_symlink():
+            log.warning("Refusing symlinked mix cache file: %s", mix_wav)
+            return {}
         if not mix_wav.is_file():
-            sf.write(str(mix_wav), master_stereo.astype(np.float32), sr)
+            fd, tmp_name = tempfile.mkstemp(prefix=".mix_input_", suffix=".wav", dir=cache_dir)
+            os.close(fd)
+            tmp_mix = Path(tmp_name)
+            try:
+                sf.write(str(tmp_mix), master_stereo.astype(np.float32), sr)
+                os.replace(tmp_mix, mix_wav)
+            except BaseException:
+                tmp_mix.unlink(missing_ok=True)
+                raise
         sep = Separator(output_dir=str(cache_dir), output_format="wav")
         sep.load_model()
         out_files = sep.separate(str(mix_wav))
@@ -612,19 +665,22 @@ def _try_ml_separate(
             out_path = Path(raw_out)
             if not out_path.is_absolute():
                 out_path = cache_dir / out_path
-            if out_path.is_file():
-                role = stem_pack_mod.classify_stem_name(out_path.stem)
-                canon = (
-                    "instrumental"
-                    if role == "instrumental"
-                    else _canonical_stem_name(out_path.stem)
-                )
-                mapped.append((out_path, canon))
+            if not _is_safe_cache_file(out_path, cache_root):
+                log.warning("Ignoring unsafe separator output outside cache dir: %s", raw_out)
+                continue
+            role = stem_pack_mod.classify_stem_name(out_path.stem)
+            canon = (
+                "instrumental" if role == "instrumental" else _canonical_stem_name(out_path.stem)
+            )
+            mapped.append((out_path, canon))
         has_drums_or_bass = any(c in ("drums", "bass") for _, c in mapped)
         for out_path, canon in mapped:
             if canon == "instrumental" and has_drums_or_bass:
                 continue
             target_wav = cache_dir / f"{canon}.wav"
+            if target_wav.is_symlink():
+                log.warning("Refusing symlinked target cache file: %s", target_wav)
+                continue
             if out_path != target_wav and not target_wav.is_file():
                 out_path.replace(target_wav)
         return _load_cached()
@@ -750,6 +806,8 @@ def _resolve_beat_grid(
     duration_sec: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     beat_step = 60.0 / max(1e-6, bpm)
+    if any(isinstance(b, bool) for b in beats) or any(isinstance(d, bool) for d in downbeats):
+        raise MediaToolError("beats and downbeats must contain numeric timestamps, not booleans.")
     beat_list = [float(b) for b in beats if math.isfinite(float(b)) and float(b) >= 0.0]
     if not beat_list:
         n_b = max(1, int(math.ceil(max(duration_sec, beat_step) / beat_step)))
@@ -1455,7 +1513,7 @@ def _analyze_vocals(
         if np.any(active_w):
             baseline_sm = max(-40.0, float(np.percentile(sm_dbs[active_w], 25)))
             p_voc_4096 = _stereo_stft_power(clean_stereo, n_fft=4096, hop_length=hop_n)
-            chroma = librosa.feature.chroma_stft(S=p_voc_4096, sr=sr)
+            chroma = librosa.feature.chroma_stft(S=p_voc_4096, sr=sr, tuning=0.0)
             cw = min(n_w, chroma.shape[1])
             c_slice = chroma[:, :cw] + 1e-12
             c_prob = c_slice / np.sum(c_slice, axis=0, keepdims=True)
@@ -2229,7 +2287,7 @@ def _analyze_harmony_fx(
 
         p_stft_4096 = _stereo_stft_power(clean_stereo, n_fft=4096, hop_length=_STFT_HOP)
         if onset_env.size >= win_len + lag_8th:
-            chroma_stft = librosa.feature.chroma_stft(S=p_stft_4096, sr=sr)
+            chroma_stft = librosa.feature.chroma_stft(S=p_stft_4096, sr=sr, tuning=0.0)
             ost_mask = np.zeros(onset_env.size, dtype=bool)
             ost_windows: list[tuple[int, int, float, float, float]] = []
             sq_stereo = 0.5 * (clean_stereo[:, 0] ** 2 + clean_stereo[:, 1] ** 2)
@@ -2333,7 +2391,7 @@ def _analyze_harmony_fx(
         if grid_t.size >= 4:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                chroma_h = librosa.feature.chroma_stft(S=p_stft_4096, sr=sr)
+                chroma_h = librosa.feature.chroma_stft(S=p_stft_4096, sr=sr, tuning=0.0)
                 rms_h = librosa.feature.rms(S=np.sqrt(p_stft_512))[0]
             frames_g = librosa.time_to_frames(grid_t, sr=sr, hop_length=_STFT_HOP)
             n_g = grid_t.size

@@ -1486,3 +1486,92 @@ def test_r3_bug1_stem_autopsy_short_active_audio_below_2048_samples(n_samples: i
         )
         == []
     )
+
+
+def test_qa_stem_autopsy_validation_and_symlink_writer(tmp_path: Path) -> None:
+    tone = np.zeros((44100, 2), dtype=np.float64)
+    with pytest.raises(MediaToolError):
+        analyze_stem_autopsy({"vocals": tone}, sr=44100, target_fps=5000, use_ml=False)
+    with pytest.raises(MediaToolError):
+        analyze_stem_autopsy({"vocals": tone}, sr=44100, bpm=50000.0, use_ml=False)
+    with pytest.raises(MediaToolError):
+        analyze_stem_autopsy({"vocals": tone}, sr=44100, bpm=2.0, use_ml=False)
+    with pytest.raises(MediaToolError):
+        analyze_stem_autopsy({"vocals": tone}, sr=44100, beats=[True, 1.0], use_ml=False)  # type: ignore[list-item]
+    with pytest.raises(MediaToolError):
+        analyze_stem_autopsy({"vocals": "bad\x00path.wav"}, sr=44100, use_ml=False)
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("SECRET", encoding="utf-8")
+    link = tmp_path / "stem_autopsy_events.json"
+    link.symlink_to(victim)
+    with pytest.raises(MediaToolError):
+        sa.write_stem_autopsy_events(StemAutopsyReport(), link)
+    assert victim.read_text(encoding="utf-8") == "SECRET"
+
+    out_dir = tmp_path / "as_dir"
+    out_dir.mkdir()
+    with pytest.raises(MediaToolError):
+        sa.write_stem_autopsy_events(StemAutopsyReport(), out_dir)
+
+
+def test_qa_ml_cache_blocks_symlinks_and_outside_separator_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    outside = tmp_path / "outside_victim.wav"
+    outside.write_bytes(b"PRECIOUS_DATA")
+    dangling_target = tmp_path / "dangling_target.wav"
+
+    arr = np.zeros((4410, 2), dtype=np.float64)
+    sha = sa._audio_sha256(None, arr)
+    cdir = fake_home / ".cache" / "mvdirector" / "stem_autopsy" / sha
+    cdir.mkdir(parents=True)
+
+    # 1. Symlinked cached stem must neither be loaded nor unlinked.
+    cached_link = cdir / "vocals.wav"
+    cached_link.symlink_to(outside)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    orig_find_spec = sa.importlib.util.find_spec
+    monkeypatch.setattr(
+        sa.importlib.util,
+        "find_spec",
+        lambda name, pkg=None: None if name == "audio_separator" else orig_find_spec(name, pkg),
+    )
+    assert sa._try_ml_separate(arr, None, sr=44100, n_samples=4410, master_len=4410) == {}
+    assert cached_link.is_symlink()
+    assert outside.read_bytes() == b"PRECIOUS_DATA"
+
+    # 2. Dangling symlink on mix_input.wav must be refused without creating external target.
+    mix_link = cdir / "mix_input.wav"
+    mix_link.symlink_to(dangling_target)
+
+    fake_pkg = types.ModuleType("audio_separator")
+    fake_sub = types.ModuleType("audio_separator.separator")
+
+    class _BadSeparator:
+        def __init__(self, output_dir: str, output_format: str = "wav") -> None:
+            self.output_dir = output_dir
+
+        def load_model(self) -> None:
+            pass
+
+        def separate(self, _path: str) -> list[str]:
+            return [str(outside)]
+
+    fake_sub.Separator = _BadSeparator  # type: ignore[attr-defined]
+    fake_pkg.separator = fake_sub  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "audio_separator", fake_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", fake_sub)
+    monkeypatch.setattr(
+        sa.importlib.util,
+        "find_spec",
+        lambda name, pkg=None: object() if name == "audio_separator" else orig_find_spec(name, pkg),
+    )
+    assert sa._try_ml_separate(arr, None, sr=44100, n_samples=4410, master_len=4410) == {}
+    assert not dangling_target.exists()
+
+    # 3. Separator returning an outside path must NOT move or delete the external file.
+    mix_link.unlink()
+    assert sa._try_ml_separate(arr, None, sr=44100, n_samples=4410, master_len=4410) == {}
+    assert outside.exists() and outside.read_bytes() == b"PRECIOUS_DATA"

@@ -880,3 +880,36 @@ def test_blind_gut_bad_optional_hook_returns_fall_back_safely(
 
     prof = analyze_blind_gut_array(stereo, sr, use_ml=True)
     assert BlindGutProfile.model_validate(prof.model_dump()) == prof
+
+
+def test_qa_blind_gut_rejects_bool_sr_nul_path_and_symlink_writer(tmp_path: Path) -> None:
+    with pytest.raises(MediaToolError):
+        analyze_blind_gut_array(np.zeros((1000, 2)), sr=True, use_ml=False)  # type: ignore[arg-type]
+    with pytest.raises(MediaToolError):
+        analyze_blind_gut("bad\x00name.wav", use_ml=False)
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("SECRET", encoding="utf-8")
+    link = tmp_path / "blind_gut_profile.json"
+    link.symlink_to(victim)
+    with pytest.raises(MediaToolError):
+        blind_gut_mod.write_blind_gut_profile(BlindGutProfile(), link)
+    assert victim.read_text(encoding="utf-8") == "SECRET"
+
+    out_dir = tmp_path / "as_dir"
+    out_dir.mkdir()
+    with pytest.raises(MediaToolError):
+        blind_gut_mod.write_blind_gut_profile(BlindGutProfile(), out_dir)
+
+
+def test_qa_blind_gut_causal_stats_bounded_and_prefix_invariant() -> None:
+    rng = np.random.default_rng(7)
+    prefix = rng.standard_normal(2200)
+    extended = np.concatenate([prefix, rng.standard_normal(500) * 100.0])
+    p95_short = blind_gut_mod._causal_running_p95(prefix, floor=0.1)
+    p95_long = blind_gut_mod._causal_running_p95(extended, floor=0.1)
+    assert float(np.max(np.abs(p95_short - p95_long[: prefix.size]))) == 0.0
+
+    z_short = blind_gut_mod._causal_robust_z(prefix)
+    z_long = blind_gut_mod._causal_robust_z(extended)
+    assert float(np.max(np.abs(z_short - z_long[: prefix.size]))) == 0.0
