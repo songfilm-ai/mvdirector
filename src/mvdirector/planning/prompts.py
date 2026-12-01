@@ -1380,13 +1380,16 @@ def reference_video_prompt(
     """Prompt for generating a silent multi-angle character turnaround reference video."""
     character = manifest.character_for(character_id)
     bg_label = "neutral grey" if background == "grey" else "plain white"
-    parts = [
+    parts: list[str] = []
+    parts.append(
         "A silent character reference video laid out in the exact multi-panel grid of the "
         "reference sheet, showing the same person from multiple angles and with natural "
-        "expressions so face, hair and outfit stay consistent.",
+        "expressions so face, hair and outfit stay consistent."
+    )
+    parts.append(
         "Static camera in every panel. Single continuous shot with no cuts. All panel dividers "
-        "stay fixed in place.",
-    ]
+        "stay fixed in place."
+    )
     if chained_from_base:
         parts.append(
             "Preserve the exact face, body proportions, and natural movement style from the base "

@@ -301,7 +301,7 @@ class ShotRunner:
                 return
             try:
                 self._run_asset(shot, kind)
-            except BaseException as exc:
+            except Exception as exc:
                 _record_error(exc)
 
         with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-shot") as pool:

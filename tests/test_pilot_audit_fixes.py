@@ -239,13 +239,12 @@ def test_ollama_chat_sends_think_false_and_falls_back_if_unsupported():
             return httpx.Response(400, json={"error": "unknown field 'think'"})
         return httpx.Response(200, json={"message": {"content": '{"meaning": "ok"}'}, "done": True})
 
-    http = HttpJSON(
+    with HttpJSON(
         headers={},
         timeout=5.0,
         transport=httpx.MockTransport(handler),
         sleep=lambda _: None,
-    )
-    try:
+    ) as http:
         chat = OllamaChat(
             model="qwen3.8:27b-mlx",
             max_tokens=512,
@@ -259,8 +258,6 @@ def test_ollama_chat_sends_think_false_and_falls_back_if_unsupported():
         assert reply.text == '{"meaning": "ok"}'
         assert seen[0]["think"] is False
         assert "think" not in seen[1]
-    finally:
-        http.close()
 
 
 @pytest.mark.parametrize(

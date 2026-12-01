@@ -29,7 +29,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import Protocol, TypeVar, runtime_checkable
 
@@ -48,17 +48,18 @@ class StateStore(Protocol):
 
     def load_analysis(self) -> Analysis:
         """Return the stored analysis, or raise `ConfigError` if there is none."""
-        ...
 
-    def save_analysis(self, analysis: Analysis) -> None: ...
+    def save_analysis(self, analysis: Analysis) -> None:
+        """Persist ``analysis`` to the store."""
 
     def load_manifest(self) -> Manifest:
         """Return the stored manifest, or raise `ConfigError` if there is none."""
-        ...
 
-    def save_manifest(self, manifest: Manifest) -> None: ...
+    def save_manifest(self, manifest: Manifest) -> None:
+        """Persist ``manifest`` to the store."""
 
-    def has_manifest(self) -> bool: ...
+    def has_manifest(self) -> bool:
+        """Return True if a manifest has been saved."""
 
     @property
     def project_id(self) -> str:
@@ -68,12 +69,10 @@ class StateStore(Protocol):
         recreated for every job should return its own id (a database key), otherwise each job
         re-uploads its inputs into a new, never-cleaned subfolder.
         """
-        ...
 
     @property
     def is_locked(self) -> bool:
         """True while another writer holds the lock."""
-        ...
 
     def lock(self) -> AbstractContextManager[None]:
         """Context manager granting exclusive write access, or raising `ProjectLocked`.
@@ -82,7 +81,6 @@ class StateStore(Protocol):
         (a lease with a heartbeat or TTL). Otherwise one crashed worker blocks the project
         forever. The local store does this by probing the holder's PID.
         """
-        ...
 
 
 @runtime_checkable
@@ -91,11 +89,9 @@ class AssetStorage(Protocol):
 
     def pull(self) -> None:
         """Make inputs and earlier assets available in the workspace before a run."""
-        ...
 
     def push(self) -> None:
         """Publish new or changed workspace files. Must be safe to call repeatedly."""
-        ...
 
 
 class LocalAssetStorage:
@@ -145,15 +141,14 @@ class LocalStateStore:
     def project_id(self) -> str:
         """A random id persisted in `.mvd_id`, so copying the folder keeps the identity."""
         id_file = self.root / ".mvd_id"
-        try:
+        with suppress(OSError):
+            # Read-only or transient filesystem errors fall back to deriving an id from config.
             if id_file.is_file():
                 return id_file.read_text(encoding="utf-8").strip()
             if (self.root / CONFIG_FILENAME).is_file():
                 token = uuid.uuid4().hex[:16]
                 atomic_write(id_file, token + "\n")
                 return token
-        except OSError:
-            pass
         return ""
 
     @property
@@ -194,11 +189,10 @@ class LocalStateStore:
         try:
             reclaim_fd = os.open(self._reclaim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            try:
+            with suppress(OSError):
+                # Reclaim marker may have been removed concurrently by the winning reclaimer.
                 if time.time() - self._reclaim_path.stat().st_mtime > 30.0:
                     self._reclaim_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             return False
         except OSError:
             return False
@@ -277,15 +271,14 @@ class LocalStateStore:
         try:
             yield
         finally:
-            try:
+            with suppress(OSError):
+                # Best-effort lock release; ignore if already removed or inaccessible.
                 if owner_id is None:
                     self.lock_path.unlink(missing_ok=True)
                 else:
                     st = self.lock_path.stat()
                     if (st.st_dev, st.st_ino) == owner_id:
                         self.lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def _pid_is_alive(pid: int) -> bool:

@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 class ComfyEndpointProvider(Protocol):
     def lease(self, project: Project) -> AbstractContextManager[ComfyClient]:
         """Return a context manager yielding a ready client; exiting it releases the endpoint."""
-        ...
 
 
 class StaticComfyProvider:

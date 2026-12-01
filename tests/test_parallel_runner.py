@@ -817,27 +817,24 @@ def test_policy_prepare_serialized_under_qc_lock_and_refunds_budget_on_error(
             raise RuntimeError("boom during prepare")
 
     fake = FakeComfy(png=sample_png)
-    comfy = ComfyClient(
+    budget = RunBudget(limit=5)
+    with ComfyClient(
         ComfyConfig(base_url="http://comfy.test", poll_interval=0.0),
         transport=httpx.MockTransport(fake._handle),
         sleep=lambda _: None,
-    )
-    budget = RunBudget(limit=5)
-    runner = ShotRunner(
-        project=proj,
-        manifest=manifest,
-        comfy=comfy,
-        gates=QualityGates(image=None, video=None, face_analyzer=None),  # type: ignore[arg-type]
-        policy=_CheckingPolicy(proj.config.retry, proj.config.seed, llm=None),
-        templates=load_templates(proj, ["t2i", "still", "i2v", "lipsync"]),
-        budget=budget,
-        max_concurrency=2,
-    )
-    try:
+    ) as comfy:
+        runner = ShotRunner(
+            project=proj,
+            manifest=manifest,
+            comfy=comfy,
+            gates=QualityGates(image=None, video=None, face_analyzer=None),  # type: ignore[arg-type]
+            policy=_CheckingPolicy(proj.config.retry, proj.config.seed, llm=None),
+            templates=load_templates(proj, ["t2i", "still", "i2v", "lipsync"]),
+            budget=budget,
+            max_concurrency=2,
+        )
         with pytest.raises(RuntimeError, match="boom during prepare"):
             runner.run([AssetKind.STILL], shot_ids=[manifest.shots[0].id])
-    finally:
-        comfy.close()
 
     assert lock_held_during_prepare == [True]
     assert budget.used == 0
