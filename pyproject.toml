@@ -62,7 +62,7 @@ ml-mir = [
     "rotary-embedding-torch",
 ]
 # Fallback stem separation & vocal sub-splitting (BS-RoFormer / HTDemucs).
-stem-sep = ["audio-separator[cpu]>=0.20"]
+stem-sep = ["audio-separator[cpu]>=0.20", "audioread>=3.0"]
 # Optional GPLv3 Praat prosody / clinical vocal phonation metrics (HNR, jitter, shimmer).
 prosody-gpl = ["praat-parselmouth>=0.4.3"]
 dev = ["anthropic>=0.40,<3", "pytest>=8.0,<10", "ruff>=0.5,<1", "mypy>=1.10,<3"]

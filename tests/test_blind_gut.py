@@ -913,3 +913,96 @@ def test_qa_blind_gut_causal_stats_bounded_and_prefix_invariant() -> None:
     z_short = blind_gut_mod._causal_robust_z(prefix)
     z_long = blind_gut_mod._causal_robust_z(extended)
     assert float(np.max(np.abs(z_short - z_long[: prefix.size]))) == 0.0
+
+
+def test_blind_rt60_class_api_and_clap_v5_audio_kwarg(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real blind_rt60.BlindRT60 class API and transformers>=5 ClapProcessor(audio=...) work."""
+    sr = 16000
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    mono = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+    seen: dict[str, Any] = {}
+
+    class _FakeBlindRT60:
+        def __init__(self, fs: int = 8000) -> None:
+            seen["rt60_fs"] = fs
+
+        def estimate(self, x: np.ndarray, sample_rate: int) -> float:
+            seen["rt60_len"] = x.shape[0]
+            seen["rt60_sr"] = sample_rate
+            return 1.85
+
+    fake_rt60 = types.ModuleType("blind_rt60")
+    fake_rt60.BlindRT60 = _FakeBlindRT60  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "blind_rt60", fake_rt60)
+    assert blind_gut_mod._try_blind_rt60(mono, sr) == pytest.approx(1.85)
+    assert seen["rt60_fs"] == 8000
+    assert seen["rt60_sr"] == sr
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def mean(self, dim: int = 0) -> _FakeTensor:
+            return _FakeTensor(self._arr.mean(axis=dim))
+
+        def detach(self) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    class _FakeClapV5Processor:
+        @classmethod
+        def from_pretrained(cls, _name: str, **_kw: Any) -> _FakeClapV5Processor:
+            return cls()
+
+        def __call__(
+            self,
+            text: Any = None,
+            audio: Any = None,
+            **kw: Any,
+        ) -> dict[str, Any]:
+            if "audios" in kw:
+                raise TypeError("deprecated audios kwarg")
+            seen["clap_audio_count"] = len(audio)
+            seen["clap_audio_dtype"] = audio[0].dtype
+            seen["clap_padding"] = kw.get("padding")
+            return {"input_features": None}
+
+    class _FakeClapModel:
+        @classmethod
+        def from_pretrained(cls, _name: str, **_kw: Any) -> _FakeClapModel:
+            return cls()
+
+        def eval(self) -> None:
+            pass
+
+        def __call__(self, **_kw: Any) -> Any:
+            scores = np.zeros((1, 8 + len(blind_gut_mod._SENSORY_ANCHOR_BANK)), dtype=np.float64)
+            scores[0, 8] = 5.0
+            return types.SimpleNamespace(logits_per_audio=_FakeTensor(scores))
+
+    fake_tr = types.ModuleType("transformers")
+    fake_tr.ClapProcessor = _FakeClapV5Processor  # type: ignore[attr-defined]
+    fake_tr.ClapModel = _FakeClapModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", fake_tr)
+
+    from mvdirector.models import SensoryCoordinates
+
+    res = blind_gut_mod._try_clap_projection(
+        mono,
+        sr,
+        SensoryCoordinates(
+            temperature_warm_to_cold=0.0,
+            space_dry_to_wet=0.0,
+            texture_glossy_to_gritty=0.0,
+            scale_intimate_to_massive=0.0,
+        ),
+    )
+    assert res is not None
+    assert seen["clap_audio_count"] == 1
+    assert seen["clap_audio_dtype"] == np.float32
+    assert seen["clap_padding"] is True

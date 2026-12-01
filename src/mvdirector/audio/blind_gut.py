@@ -345,8 +345,8 @@ def _compute_physical_temperature(
     roughness_env_ctx = _compute_bark_roughness_envelopes(mono, sr)
     roughness_asper = _roughness_from_envelopes(roughness_env_ctx, 0, roughness_env_ctx["n_env"])
 
-    # Optional MoSQITo override (if installed)
-    mosqito_metrics = _try_mosqito_metrics(mono, sr)
+    # Optional MoSQITo override (if installed and ML/heavy MIR hooks enabled)
+    mosqito_metrics = _try_mosqito_metrics(mono, sr) if use_ml else None
     if mosqito_metrics is not None:
         zwicker_sone, sharpness_acum, roughness_asper = mosqito_metrics
 
@@ -363,7 +363,7 @@ def _compute_physical_temperature(
 
     # Spatial & room envelope
     ms_ratio, phase_corr = _spatial_metrics(stereo)
-    rt60_sec = _try_blind_rt60(mono, sr)
+    rt60_sec = _try_blind_rt60(mono, sr) if use_ml else None
     if rt60_sec is None:
         rt60_sec = _estimate_rt60_scipy(mono, sr, ms_ratio)
 
@@ -589,12 +589,13 @@ def _try_mosqito_metrics(mono: np.ndarray, sr: int) -> tuple[float, float, float
         return None
     try:
         sig_48 = _resample_stereo(mono[:, None], sr, 48000)[:, 0] if sr != 48000 else mono
-        max_len = 60 * 48000
+        max_len = 30 * 48000
         if sig_48.shape[0] > max_len:
-            sig_48 = sig_48[:max_len]
+            start = (sig_48.shape[0] - max_len) // 2
+            sig_48 = sig_48[start : start + max_len]
         n_total, n_spec, _ = sq_metrics.loudness_zwst(sig_48, 48000, field_type="free")
         sharp = sq_metrics.sharpness_din_from_loudness(n_total, n_spec, weighting="din")
-        r_total, _, _, _ = sq_metrics.roughness_dw(sig_48, 48000, overlap=0.5)
+        r_total, _, _, _ = sq_metrics.roughness_dw(sig_48, 48000, overlap=0.0)
         sone_val = float(np.mean(n_total))
         sharp_val = float(np.mean(sharp))
         rough_val = float(np.mean(r_total))
@@ -606,16 +607,17 @@ def _try_mosqito_metrics(mono: np.ndarray, sr: int) -> tuple[float, float, float
 
 
 def _compute_integrated_lufs(stereo: np.ndarray, sr: int) -> float:
-    try:
-        import pyloudnorm as pyln  # type: ignore[import-not-found]
+    if sr >= 8000:
+        try:
+            import pyloudnorm as pyln  # type: ignore[import-not-found]
 
-        meter = pyln.Meter(sr)
-        if stereo.shape[0] >= max(1, int(round(0.400 * sr))):
-            lufs = float(meter.integrated_loudness(stereo))
-            if math.isfinite(lufs):
-                return max(-70.0, lufs)
-    except Exception as exc:  # noqa: BLE001
-        log.debug("pyloudnorm hook unavailable/failed; using broadcast_qa fallback: %s", exc)
+            meter = pyln.Meter(sr)
+            if stereo.shape[0] >= max(1, int(round(0.400 * sr))):
+                lufs = float(meter.integrated_loudness(stereo))
+                if math.isfinite(lufs):
+                    return max(-70.0, lufs)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("pyloudnorm hook unavailable/failed; using broadcast_qa fallback: %s", exc)
     return float(broadcast_qa_mod.integrated_lufs(stereo, sr))
 
 
@@ -672,10 +674,22 @@ def _try_blind_rt60(mono: np.ndarray, sr: int) -> float | None:
     except ImportError:
         return None
     try:
+        max_len = 20 * sr
+        if mono.shape[0] > max_len:
+            start = (mono.shape[0] - max_len) // 2
+            seg = mono[start : start + max_len]
+        else:
+            seg = mono
+        estimator_cls = getattr(blind_rt60, "BlindRT60", None)
+        if callable(estimator_cls) and sr >= 4000:
+            est = estimator_cls(fs=min(8000, sr))
+            val = float(est.estimate(np.asarray(seg, dtype=np.float64), sr))
+            if math.isfinite(val) and 0.02 <= val <= 10.0:
+                return val
         for fn_name in ("estimate_rt60", "blind_rt60", "rt60"):
             fn = getattr(blind_rt60, fn_name, None)
             if callable(fn):
-                val = float(fn(mono, sr))
+                val = float(fn(seg, sr))
                 if math.isfinite(val) and 0.02 <= val <= 10.0:
                     return val
     except Exception as exc:  # noqa: BLE001
@@ -950,20 +964,24 @@ def _try_clap_projection(
             "massive aggressive heavy wall of sound",
             *[label for label, _ in _SENSORY_ANCHOR_BANK],
         ]
+        audio_chunks = [np.asarray(c, dtype=np.float32) for c in chunks]
+        audio_key = "audios"
         proc_kwargs: dict[str, Any] = {
             "text": prompts,
-            "audios": chunks,
             "sampling_rate": 48000,
             "return_tensors": "pt",
         }
         try:
             proc_sig = inspect.signature(processor)
+            if "audio" in proc_sig.parameters and "audios" not in proc_sig.parameters:
+                audio_key = "audio"
             if "padding" in proc_sig.parameters or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in proc_sig.parameters.values()
             ):
                 proc_kwargs["padding"] = True
         except (TypeError, ValueError):
             pass
+        proc_kwargs[audio_key] = audio_chunks
         inputs = processor(**proc_kwargs)
         with torch.no_grad():
             outputs = model(**inputs)

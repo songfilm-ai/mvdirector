@@ -2369,7 +2369,7 @@ def _analyze_harmony_fx(
                 from mosqito.sq_metrics import roughness_dw
 
                 mono_sq = _stereo_to_analysis_mono(clean_stereo)
-                res = roughness_dw(mono_sq.astype(np.float64), sr, overlap=0.5)
+                res = roughness_dw(mono_sq.astype(np.float64), sr, overlap=0.0)
                 r_raw = res[0] if isinstance(res, tuple) else res
                 r_arr = np.asarray(r_raw, dtype=np.float64).ravel()
                 if (
