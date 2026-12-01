@@ -250,9 +250,14 @@ _INSTRUMENTAL_STYLE_RE = re.compile(
 )
 _GROUP_CUE_RE = re.compile(
     r"\b(?:choir|choral|(?:vocal|singing|a\s+cappella)\s+(?:ensemble|trio|quartet)|"
-    r"girl group|boy group|vocal group|k-pop group|"
+    r"girl group|boy group|vocal group|k-?pop group|"
     r"group vocals?|gang vocals?|crowd chants?|multiple vocalists|"
     r"full female group|full male group)\b",
+    re.IGNORECASE,
+)
+_INSTRUMENTAL_ENSEMBLE_SECTION_RE = re.compile(
+    r"\b(?:string|jazz|brass|wind|woodwind|chamber|acoustic|piano|guitar|"
+    r"horn|percussion|rhythm|orchestral|instrumental)\s+(?:ensemble|trio|quartet)\b",
     re.IGNORECASE,
 )
 _GROUP_SECTION_CUE_RE = re.compile(r"\b(?:ensemble|choir|trio|quartet|group)\b", re.IGNORECASE)
@@ -261,8 +266,8 @@ _DUET_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_SOLO_VOCAL_RE = re.compile(
-    r"\bsolo\s+(?:(?:male|female|tenor|baritone|bass|alto|soprano|mezzo|lead)\s+){0,2}"
-    r"(?:lead\s+)?vocal(?:ist|s)?\b",
+    r"\bsolo\s+(?:(?:male|female|tenor|baritone|bass|alto|soprano|mezzo(?:-soprano)?|contralto)\s+){0,2}"
+    r"(?:lead\s+)?(?:vocal(?:ist|s)?|singer)\b",
     re.IGNORECASE,
 )
 _RAP_CUE_RE = re.compile(
@@ -637,7 +642,13 @@ def _detect_vocal_mode(
         if vocal_cov < 0.05 and len(analysis.lyric_lines) == 0:
             return "instrumental", f"near-zero vocal activity ({vocal_cov * 100:.0f}% coverage)"
 
-    if _GROUP_CUE_RE.search(combined_cues) or _GROUP_SECTION_CUE_RE.search(tags_text):
+    vocal_tags_text = _INSTRUMENTAL_ENSEMBLE_SECTION_RE.sub(
+        "",
+        " | ".join(
+            t for t in section_tags if not re.match(r"^\s*instrumental\b", t, re.IGNORECASE)
+        ),
+    )
+    if _GROUP_CUE_RE.search(combined_cues) or _GROUP_SECTION_CUE_RE.search(vocal_tags_text):
         return "group", "group/choir/chant vocals indicated in style or section cues"
 
     named_singers: set[str] = set()
@@ -659,13 +670,16 @@ def _detect_vocal_mode(
 
     if len(named_singers) >= 3:
         return "group", f"{len(named_singers)} distinct singers named in section tags"
+    has_male = bool(_EXPLICIT_MALE_VOCAL_RE.search(music_style))
+    has_female = bool(_EXPLICIT_FEMALE_VOCAL_RE.search(music_style))
     duet_match = _DUET_CUE_RE.search(combined_cues)
     # "call-and-response ad-libs" inside an explicitly solo style brief (e.g. solo female pop with
-    # self-harmonized ad-libs) is not a two-singer duet unless section tags also name 2+ singers.
+    # self-harmonized ad-libs) is not a two-singer duet unless both genders or 2+ singers appear.
     is_solo_call_response = (
         duet_match is not None
         and "call" in duet_match.group(0).lower()
         and bool(_EXPLICIT_SOLO_VOCAL_RE.search(music_style))
+        and not (has_male and has_female)
         and not _DUET_CUE_RE.search(
             _DUET_CUE_RE.sub(
                 lambda m: "" if "call" in m.group(0).lower() else m.group(0),
@@ -683,8 +697,6 @@ def _detect_vocal_mode(
     # If the musical style brief explicitly names a single vocal gender (and not both, and no
     # duet/group cues matched above), respect it instead of letting chest-to-belt acoustic pitch
     # shifts hallucinate a second vocalist.
-    has_male = bool(_EXPLICIT_MALE_VOCAL_RE.search(music_style))
-    has_female = bool(_EXPLICIT_FEMALE_VOCAL_RE.search(music_style))
     if has_male ^ has_female:
         return "solo", None
 

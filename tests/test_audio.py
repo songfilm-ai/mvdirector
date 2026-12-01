@@ -389,3 +389,101 @@ def test_detect_vocal_turns_and_pitch_ignore_instrumental_bleed_outside_active_w
     # Empty active_windows cleanly yields no turns and no pitch.
     assert audio.detect_vocal_turns(samples, SR, active_windows=[]) == []
     assert audio.estimate_vocal_pitch_hz(samples, SR, active_windows=[]) is None
+
+
+def test_mask_to_windows_and_vocal_detectors_handle_boundary_inputs():
+    """Huge finite windows, bool sr, and 2D stereo inputs fail closed without OverflowError."""
+    from mvdirector.models import TimeSpan
+
+    t = np.arange(int(2.0 * SR), dtype=np.float64) / SR
+    mono = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+    # Huge finite spans must not overflow float * sr before int conversion, and preserve dtype.
+    masked_hi = audio._mask_to_windows(mono, SR, [TimeSpan(start=1e305, end=1e308)])
+    assert masked_hi.dtype == np.float32
+    assert float(np.max(np.abs(masked_hi))) == 0.0
+
+    masked_all = audio._mask_to_windows(mono, SR, [TimeSpan(start=-1e308, end=1e308)])
+    assert masked_all.dtype == np.float32
+    assert np.array_equal(masked_all, mono)
+
+    # Boolean sample rate is rejected instead of coerced to sr=1.
+    assert audio._mask_to_windows(mono, True, [TimeSpan(start=0.0, end=1.0)]) is mono  # type: ignore[arg-type]
+    assert audio.detect_vocal_turns(mono, True) == []  # type: ignore[arg-type]
+    assert audio.estimate_vocal_pitch_hz(mono, True) is None  # type: ignore[arg-type]
+
+    # 2D stereo inputs fail closed rather than bypassing 1D window masking.
+    stereo = np.vstack([mono, mono])
+    assert audio.detect_vocal_turns(stereo, SR, active_windows=[]) == []
+    assert audio.estimate_vocal_pitch_hz(stereo, SR, active_windows=[]) is None
+
+
+def test_cluster_two_solo_voices_fails_closed_on_malformed_or_zero_features():
+    """Malformed formant shapes, NaN/zero features, and non-positive durations stay solo."""
+    low_oct = np.log2([185.0, 190.0, 194.0, 198.0, 192.0, 196.0])
+    high_oct = np.log2([335.0, 342.0, 348.0, 355.0, 345.0, 352.0])
+    oct_vals = np.concatenate([low_oct, high_oct])
+    durs = np.full(12, 3.0)
+    mfcc_a = np.array([12.0, -4.0, 6.0, -3.0, 2.5, -1.5, 1.0, -0.8])
+    mfcc_b = np.array([-3.0, 8.0, -5.0, 4.0, -2.0, 3.0, -1.5, 2.0])
+    mfcc_diff = np.vstack([np.tile(mfcc_a, (6, 1)), np.tile(mfcc_b, (6, 1))])
+    fm_a = np.array([5.0, -3.0, 4.0, -2.0, 3.0, -1.5, 2.0, -1.0, 1.5, -0.8])
+    fm_b = np.array([-2.0, 4.0, -1.0, 3.5, 1.0, -2.5, 1.5, 2.0, -1.0, 1.2])
+    fm_diff = np.vstack([np.tile(fm_a, (6, 1)), np.tile(fm_b, (6, 1))])
+
+    # Mismatched row count, 1D formant array, NaN formant, and all-zero formant all fail closed.
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, durs, force_two_voices=False, formant_mfcc=fm_diff[:5]
+        )
+        is None
+    )
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, durs, force_two_voices=False, formant_mfcc=np.ones(12)
+        )
+        is None
+    )
+    fm_nan = fm_diff.copy()
+    fm_nan[0, 0] = np.nan
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, durs, force_two_voices=False, formant_mfcc=fm_nan
+        )
+        is None
+    )
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, durs, force_two_voices=False, formant_mfcc=np.zeros_like(fm_diff)
+        )
+        is None
+    )
+
+    # Non-finite RMS and zero/negative durations fail closed.
+    rms_nan = np.full(12, 0.1)
+    rms_nan[0] = np.nan
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals,
+            mfcc_diff,
+            durs,
+            force_two_voices=False,
+            formant_mfcc=fm_diff,
+            rms_vals=rms_nan,
+        )
+        is None
+    )
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, np.zeros(12), force_two_voices=False, formant_mfcc=fm_diff
+        )
+        is None
+    )
+    neg_durs = durs.copy()
+    neg_durs[0] = -1.0
+    assert (
+        audio._cluster_two_solo_voices(
+            oct_vals, mfcc_diff, neg_durs, force_two_voices=False, formant_mfcc=fm_diff
+        )
+        is None
+    )

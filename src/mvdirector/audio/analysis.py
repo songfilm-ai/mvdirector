@@ -662,19 +662,28 @@ def _mask_to_windows(
     samples: np.ndarray, sr: int, active_windows: Sequence[TimeSpan] | None
 ) -> np.ndarray:
     """Zero out ``samples`` outside ``active_windows`` (returns ``samples`` unchanged if None)."""
-    if active_windows is None or samples.size == 0 or samples.ndim != 1 or sr <= 0:
+    if (
+        active_windows is None
+        or samples.size == 0
+        or samples.ndim != 1
+        or isinstance(sr, bool)
+        or sr <= 0
+    ):
         return samples
     n = samples.shape[0]
+    dur = n / float(sr)
     mask = np.zeros(n, dtype=bool)
     for win in active_windows:
         start_s, end_s = float(win.start), float(win.end)
         if not (math.isfinite(start_s) and math.isfinite(end_s)) or end_s <= start_s:
             continue
-        lo = max(0, min(n, int(math.floor(start_s * sr))))
-        hi = max(0, min(n, int(math.ceil(end_s * sr))))
+        if end_s <= 0.0 or start_s >= dur:
+            continue
+        lo = max(0, min(n, int(math.floor(max(0.0, start_s) * sr))))
+        hi = max(0, min(n, int(math.ceil(min(dur, end_s) * sr))))
         if hi > lo:
             mask[lo:hi] = True
-    return np.where(mask, samples, 0)
+    return np.where(mask, samples, samples.dtype.type(0))
 
 
 def _comb_pitch_and_polyphony(
@@ -809,7 +818,13 @@ def _cluster_two_solo_voices(
     rms_vals: np.ndarray | None = None,
 ) -> dict[int, str] | None:
     """Cluster solo phrases into ``voice_1`` (low) and ``voice_2`` (high), or None if 1 singer."""
-    if len(oct_vals) < 2:
+    if (
+        len(oct_vals) < 2
+        or not (
+            np.isfinite(oct_vals).all() and np.isfinite(mfcc_mat).all() and np.isfinite(durs).all()
+        )
+        or bool((durs < 0).any())
+    ):
         return None
     feat_pitch = ((oct_vals - oct_vals.mean()) * 2.0)[:, None]
     mfcc_scale = np.maximum(mfcc_mat.std(axis=0), 6.0)
@@ -840,8 +855,10 @@ def _cluster_two_solo_voices(
         c1 = features[labels == 1].mean(axis=0)
 
     total_dur = float(durs.sum())
+    if total_dur <= 0.0:
+        return None
     min_cluster_dur = min(float(durs[labels == 0].sum()), float(durs[labels == 1].sum()))
-    if min_cluster_dur < min(0.8, 0.12 * total_dur):
+    if min_cluster_dur <= 0.0 or min_cluster_dur < min(0.8, 0.12 * total_dur):
         return None
 
     oct_0 = float(np.median(oct_vals[labels == 0]))
@@ -855,37 +872,55 @@ def _cluster_two_solo_voices(
 
     m0 = mfcc_mat[labels == 0].mean(axis=0)
     m1 = mfcc_mat[labels == 1].mean(axis=0)
-    mfcc_cos = float(np.dot(m0, m1) / max(float(np.linalg.norm(m0) * np.linalg.norm(m1)), 1e-12))
+    m_denom = float(np.linalg.norm(m0) * np.linalg.norm(m1))
+    mfcc_cos = float(np.dot(m0, m1) / m_denom) if m_denom > 1e-12 else 1.0
     same_register = (hz_0 >= 250.0 and hz_1 >= 250.0) or (hz_0 <= 210.0 and hz_1 <= 210.0)
 
     # Bimodality check: a true two-singer duet leaves a sparse pitch valley between cluster
     # medians, whereas a solo singer sweeping into falsetto or belting fills the middle band.
     oct_lo, oct_hi = (oct_0, oct_1) if oct_0 <= oct_1 else (oct_1, oct_0)
-    mid_lo = oct_lo + 0.30 * (oct_hi - oct_lo)
-    mid_hi = oct_lo + 0.70 * (oct_hi - oct_lo)
-    valley_share = float(durs[(oct_vals >= mid_lo) & (oct_vals <= mid_hi)].sum()) / max(
-        total_dur, 1e-9
-    )
+    if oct_hi > oct_lo:
+        mid_lo = oct_lo + 0.30 * (oct_hi - oct_lo)
+        mid_hi = oct_lo + 0.70 * (oct_hi - oct_lo)
+        valley_share = float(durs[(oct_vals >= mid_lo) & (oct_vals <= mid_hi)].sum()) / max(
+            total_dur, 1e-9
+        )
+    else:
+        valley_share = 0.0
 
     if force_two_voices:
         distinct = delta_semitones >= 2.0 or inter_dist >= 0.75
     elif formant_mfcc is not None:
+        if (
+            formant_mfcc.ndim != 2
+            or formant_mfcc.shape[0] != len(oct_vals)
+            or formant_mfcc.shape[1] == 0
+            or not np.isfinite(formant_mfcc).all()
+        ):
+            return None
         # Higher MFCCs (c3..c12) isolate vocal-tract formant differences without being fooled by
         # c1/c2 spectral tilt (whispered verse vs belted/bright chorus of the same singer).
         fm0 = formant_mfcc[labels == 0].mean(axis=0)
         fm1 = formant_mfcc[labels == 1].mean(axis=0)
-        formant_cos = float(
-            np.dot(fm0, fm1) / max(float(np.linalg.norm(fm0) * np.linalg.norm(fm1)), 1e-12)
-        )
+        fm_denom = float(np.linalg.norm(fm0) * np.linalg.norm(fm1))
+        formant_cos = float(np.dot(fm0, fm1) / fm_denom) if fm_denom > 1e-12 else 1.0
         loudness_ok = True
         if rms_vals is not None and len(rms_vals) == len(oct_vals):
             r0 = float(np.median(rms_vals[labels == 0]))
             r1 = float(np.median(rms_vals[labels == 1]))
-            delta_db = abs(20.0 * math.log10(max(r1, 1e-9) / max(r0, 1e-9)))
-            # Co-lead duet vocalists are mixed at comparable volume; large level jumps between
-            # pitch clusters indicate verse-to-chorus belting unless vocal tracts clearly differ.
-            loudness_ok = delta_db <= 2.2 or formant_cos < 0.50
-        if valley_share > 0.22 or not loudness_ok or formant_cos >= 0.78:
+            if math.isfinite(r0) and math.isfinite(r1):
+                delta_db = abs(20.0 * math.log10(max(r1, 1e-9) / max(r0, 1e-9)))
+                # Co-lead duet vocalists are mixed at comparable volume; large level jumps
+                # between pitch clusters indicate belting unless vocal tracts clearly differ.
+                loudness_ok = delta_db <= 2.2 or formant_cos < 0.50
+            else:
+                loudness_ok = False
+        if (
+            not math.isfinite(formant_cos)
+            or valley_share > 0.22
+            or not loudness_ok
+            or formant_cos >= 0.78
+        ):
             distinct = False
         elif same_register:
             distinct = delta_semitones >= 4.5 and mfcc_cos < 0.88 and fisher >= 1.6
@@ -977,7 +1012,7 @@ def detect_vocal_turns(
     audio outside those spans is masked out so instrumental stem bleed (strings, erhu, synth leads)
     cannot be clustered as a second vocalist. Returns ``[]`` on single-singer or silent tracks.
     """
-    if samples.size < 2048 or sr < 4000:
+    if samples.ndim != 1 or samples.size < 2048 or isinstance(sr, bool) or sr < 4000:
         return []
     clean_samples = np.nan_to_num(
         np.asarray(samples, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
@@ -1142,7 +1177,13 @@ def estimate_vocal_pitch_hz(
     active_windows: Sequence[TimeSpan] | None = None,
 ) -> float | None:
     """Return the median voiced fundamental frequency (Hz) of a vocal track, or None if silent."""
-    if vocals.size == 0 or sr < 12000 or not np.isfinite(vocals).all():
+    if (
+        vocals.ndim != 1
+        or vocals.size == 0
+        or isinstance(sr, bool)
+        or sr < 12000
+        or not np.isfinite(vocals).all()
+    ):
         return None
     import librosa
 

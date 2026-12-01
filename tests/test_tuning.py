@@ -531,7 +531,12 @@ def test_greek_and_indic_language_detection_and_syllable_counting() -> None:
 
 
 def test_profile_track_recognizes_vocal_group_and_kpop_group_cues() -> None:
-    for cue in ("K-pop group dance track", "Energetic vocal group anthem", "Girl group EDM"):
+    for cue in (
+        "K-pop group dance track",
+        "Kpop group dance track",
+        "Energetic vocal group anthem",
+        "Girl group EDM",
+    ):
         prof = tuning.profile_track(
             lyrics_text="[Verse 1]\nDancing under neon lights\n",
             style_text=f"Music style: {cue}\n",
@@ -549,24 +554,59 @@ def test_profile_track_ignores_instrumental_quartet_and_solo_call_and_response()
     )
     assert jazz_solo.vocal_mode == "solo"
 
-    pop_solo = tuning.profile_track(
-        lyrics_text="[Verse 1]\nAll systems ready tonight\n",
-        style_text=(
-            "Music style: Modern dance pop with confident solo female lead vocal, stacked "
-            "self-harmonies, and call-and-response ad-libs in the chorus.\n"
-        ),
-    )
-    assert pop_solo.vocal_mode == "solo"
+    # Instrumental ensemble/quartet/trio section headers must not trigger group vocals either.
+    for section_hdr in (
+        "String Quartet Solo",
+        "Jazz Trio Break",
+        "Brass Ensemble Interlude",
+        "Instrumental: Quartet",
+    ):
+        inst_break = tuning.profile_track(
+            lyrics_text=f"[Verse 1]\nSmoke in the night\n\n[{section_hdr}]\n\n[Chorus]\nStay\n",
+            style_text="Music style: Slow jazz ballad with solo female vocal.\n",
+        )
+        assert inst_break.vocal_mode == "solo", (
+            f"Unexpected {inst_break.vocal_mode!r} for {section_hdr!r}"
+        )
 
-    # Explicit vocal quartet and duet call-and-response still classify as group/duet.
+    for solo_style in (
+        "Modern dance pop with confident solo female lead vocal, stacked "
+        "self-harmonies, and call-and-response ad-libs in the chorus.",
+        "Upbeat pop with solo female singer and call-and-response ad-libs.",
+        "Electro-pop with solo singer and call-and-response vocal hooks.",
+    ):
+        pop_solo = tuning.profile_track(
+            lyrics_text="[Verse 1]\nAll systems ready tonight\n",
+            style_text=f"Music style: {solo_style}\n",
+        )
+        assert pop_solo.vocal_mode == "solo", (
+            f"Unexpected {pop_solo.vocal_mode!r} for {solo_style!r}"
+        )
+
+    # Explicit vocal quartet and duet call-and-response (including both genders) stay group/duet.
     vocal_quartet = tuning.profile_track(
         lyrics_text="[Verse 1]\nHold the harmony\n",
         style_text="Music style: A cappella vocal quartet in close harmony.\n",
     )
     assert vocal_quartet.vocal_mode == "group"
 
+    vocal_ensemble_section = tuning.profile_track(
+        lyrics_text="[Verse 1]\nLift it up\n\n[Chorus: Ensemble]\nHigher now\n",
+        style_text="Music style: Uplifting pop anthem.\n",
+    )
+    assert vocal_ensemble_section.vocal_mode == "group"
+
     duet_cr = tuning.profile_track(
         lyrics_text="[Verse 1]\nWhere did you go\n",
         style_text="Music style: Indie folk with call-and-response male and female vocals.\n",
     )
     assert duet_cr.vocal_mode == "duet"
+
+    duet_both_genders = tuning.profile_track(
+        lyrics_text="[Verse 1]\nWhere did you go\n",
+        style_text=(
+            "Music style: Indie folk with solo female vocal in the verse and "
+            "male vocal in a call-and-response chorus.\n"
+        ),
+    )
+    assert duet_both_genders.vocal_mode == "duet"
