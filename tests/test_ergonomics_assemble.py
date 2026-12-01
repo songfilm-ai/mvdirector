@@ -37,7 +37,6 @@ from mvdirector.models import (
 from mvdirector.planning.planner import build_manifest
 from mvdirector.qc.factory import QualityGates
 from mvdirector.qc.vision import VisionVerdict
-from mvdirector.review import app as review_app
 from mvdirector.review import policy as review_policy
 from tests.conftest import FakeComfy
 from tests.test_api_stages import _LeaseRecorder
@@ -596,6 +595,9 @@ def test_plates_prefers_plates_image_and_dual_plates_sets_spot_path(
 
 
 def test_render_markup_and_mask_outputs_and_validation(tmp_path: Path) -> None:
+    pytest.importorskip("streamlit")
+    from mvdirector.review import app as review_app
+
     still = _make_solid_png(tmp_path / "still.png", color=(80, 120, 160), size=(200, 100))
     out_dir = tmp_path / "repairs"
     mask_path, markup_path = review_app.render_markup_and_mask(
