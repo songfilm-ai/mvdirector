@@ -49,7 +49,7 @@ jobs:
         run: mypy
 
       - name: Run tests
-        run: pytest
+        run: pytest -n auto --dist worksteal
 
       - name: Audit dependencies
         run: |
