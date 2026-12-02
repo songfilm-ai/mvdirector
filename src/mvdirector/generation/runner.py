@@ -374,11 +374,14 @@ class ShotRunner:
     ) -> AssetKind | None:
         """Generate fallback stills + videos for CONTINUE shots whose predecessor had no clip."""
         roots = list(initial_roots)
+        attempted_roots: set[str] = set()
         max_passes = len(wave_shots) + 1
         for _ in range(max_passes):
+            roots = [s for s in roots if s.id not in attempted_roots]
             if not roots:
                 break
             root_ids = {s.id for s in roots}
+            attempted_roots.update(root_ids)
             _, dependents = self._build_dag(wave_shots, AssetKind.VIDEO)
             chain_ids = set(root_ids)
             queue: deque[str] = deque(root_ids)
@@ -407,8 +410,6 @@ class ShotRunner:
                 sort_ready=False,
                 fallback_still_roots=next_roots,
             )
-            if {s.id for s in next_roots} == root_ids:
-                break
             roots = next_roots
         return previous_kind
 
@@ -509,23 +510,26 @@ class ShotRunner:
                 cond.notify_all()
 
         def _cleanup_aborted_item(item: _WorkItem | _QCJob) -> None:
-            if item.skin_fix is not None:
-                job = item.skin_fix
-                if job.skin_dst is not None:
-                    job.skin_dst.unlink(missing_ok=True)
-                    job.skin_dst = None
-                if isinstance(item, _WorkItem) and item.cutaway_rescue is None:
-                    # The still already rendered and passed initial QC before abort fired;
-                    # record and save the passing attempt instead of discarding paid GPU work.
-                    prepared = job.prepared
-                    state = prepared.shot.asset(prepared.kind)
-                    self._apply_anti_regression_and_record(prepared)
-                    if prepared.attempt.qc is not None and prepared.attempt.qc.passed:
-                        self._complete_passed_attempt(
-                            prepared.shot, prepared.kind, state, prepared.attempt
-                        )
-            if item.cutaway_rescue is not None:
-                self._restore_cutaway_rescue(item.cutaway_rescue)
+            try:
+                if item.skin_fix is not None:
+                    job = item.skin_fix
+                    if job.skin_dst is not None:
+                        job.skin_dst.unlink(missing_ok=True)
+                        job.skin_dst = None
+                    if isinstance(item, _WorkItem) and item.cutaway_rescue is None:
+                        # The still already rendered and passed initial QC before abort fired;
+                        # record and save the passing attempt instead of discarding paid GPU work.
+                        prepared = job.prepared
+                        state = prepared.shot.asset(prepared.kind)
+                        self._apply_anti_regression_and_record(prepared)
+                        if prepared.attempt.qc is not None and prepared.attempt.qc.passed:
+                            self._complete_passed_attempt(
+                                prepared.shot, prepared.kind, state, prepared.attempt
+                            )
+                if item.cutaway_rescue is not None:
+                    self._restore_cutaway_rescue(item.cutaway_rescue)
+            except BaseException as exc:
+                _record_error(exc)
 
         def _unlock_dependents_locked(completed_shot_id: str | None) -> None:
             if completed_shot_id is None or self._abort_event.is_set():
@@ -850,7 +854,7 @@ class ShotRunner:
             while True:
                 dropped_items: list[_WorkItem] = []
                 with cond:
-                    while not ready_queue and not done:
+                    while not ready_queue and not done and not self._abort_event.is_set():
                         _check_done_locked()
                         if done:
                             cond.notify_all()
@@ -3579,33 +3583,37 @@ class ShotRunner:
         if mute_spans:
             stamp["mute_spans"] = [list(span) for span in mute_spans]
         marker = path.with_name(f"{path.name}.json")
-        if not path.is_file() or _read_stamp(marker) != stamp:
-            media.prepare_audio_slice(
-                source_path,
-                path,
-                shot.audio_slice.start,
-                shot.audio_slice.end,
-                target_duration=target_dur if video_cfg.audio_mirror_pad else None,
-                vae_offset_seconds=video_cfg.audio_vae_offset_seconds,
-                mirror_pad=video_cfg.audio_mirror_pad,
-            )
-            if mute_spans:
-                # Align relative mute offsets with prepare_audio_slice's VAE-shifted start.
-                effective_slice_start = shot.audio_slice.start + video_cfg.audio_vae_offset_seconds
-                rel_mutes = [
-                    (a - effective_slice_start, b - effective_slice_start) for a, b in mute_spans
-                ]
-                # If the slice end itself was muted (duet handoff) and mirror-padded, keep the
-                # padded overrun region muted too so foreign vocals are never mirrored back in.
-                slice_len = shot.audio_slice.end - shot.audio_slice.start
-                if (
-                    video_cfg.audio_mirror_pad
-                    and target_dur > slice_len
-                    and any(b >= slice_len - 0.02 for _, b in rel_mutes)
-                ):
-                    rel_mutes.append((slice_len, target_dur))
-                media.mute_audio_spans(path, rel_mutes)
-            atomic_write(marker, json.dumps(stamp))
+        with self._media_cache_lock:
+            if not path.is_file() or _read_stamp(marker) != stamp:
+                media.prepare_audio_slice(
+                    source_path,
+                    path,
+                    shot.audio_slice.start,
+                    shot.audio_slice.end,
+                    target_duration=target_dur if video_cfg.audio_mirror_pad else None,
+                    vae_offset_seconds=video_cfg.audio_vae_offset_seconds,
+                    mirror_pad=video_cfg.audio_mirror_pad,
+                )
+                if mute_spans:
+                    # Align relative mute offsets with prepare_audio_slice's VAE-shifted start.
+                    effective_slice_start = (
+                        shot.audio_slice.start + video_cfg.audio_vae_offset_seconds
+                    )
+                    rel_mutes = [
+                        (a - effective_slice_start, b - effective_slice_start)
+                        for a, b in mute_spans
+                    ]
+                    # If the slice end itself was muted (duet handoff) and mirror-padded, keep the
+                    # padded overrun region muted too so foreign vocals are never mirrored back in.
+                    slice_len = shot.audio_slice.end - shot.audio_slice.start
+                    if (
+                        video_cfg.audio_mirror_pad
+                        and target_dur > slice_len
+                        and any(b >= slice_len - 0.02 for _, b in rel_mutes)
+                    ):
+                        rel_mutes.append((slice_len, target_dur))
+                    media.mute_audio_spans(path, rel_mutes)
+                atomic_write(marker, json.dumps(stamp))
         return path
 
     def _ensure_conditioning_audio(self, shot: Shot) -> Path:
@@ -3701,9 +3709,10 @@ class ShotRunner:
             "fps": fps,
         }
         marker = mp4_path.with_name(f"{mp4_path.name}.json")
-        if not mp4_path.is_file() or _read_stamp(marker) != stamp:
-            media.audio_to_black_video(wav_path, mp4_path, fps=fps)
-            atomic_write(marker, json.dumps(stamp))
+        with self._media_cache_lock:
+            if not mp4_path.is_file() or _read_stamp(marker) != stamp:
+                media.audio_to_black_video(wav_path, mp4_path, fps=fps)
+                atomic_write(marker, json.dumps(stamp))
         return mp4_path
 
     def _upload_table_for(self, client: ComfyClient) -> _UploadTable:

@@ -658,14 +658,13 @@ class StableSyncNetScorer:
     def _encode_visual(self, visual_windows: np.ndarray) -> np.ndarray:
         torch_mod = self._torch
         parts: list[np.ndarray] = []
-        with self._lock:
-            if self._closed or self._model is None:
-                raise RuntimeError("StableSyncNetScorer has been closed")
-            with torch_mod.no_grad():
-                for start in range(0, len(visual_windows), self._batch_size):
-                    batch = torch_mod.from_numpy(
-                        visual_windows[start : start + self._batch_size]
-                    ).to(self._device, dtype=torch_mod.float32)
+        for start in range(0, len(visual_windows), self._batch_size):
+            chunk = visual_windows[start : start + self._batch_size]
+            with self._lock:
+                if self._closed or self._model is None:
+                    raise RuntimeError("StableSyncNetScorer has been closed")
+                with torch_mod.no_grad():
+                    batch = torch_mod.from_numpy(chunk).to(self._device, dtype=torch_mod.float32)
                     parts.append(self._model.encode_visual(batch).cpu().numpy())
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
@@ -693,14 +692,13 @@ class StableSyncNetScorer:
     def _encode_audio(self, audio_windows: np.ndarray) -> np.ndarray:
         torch_mod = self._torch
         parts: list[np.ndarray] = []
-        with self._lock:
-            if self._closed or self._model is None:
-                raise RuntimeError("StableSyncNetScorer has been closed")
-            with torch_mod.no_grad():
-                for start in range(0, len(audio_windows), self._batch_size):
-                    batch = torch_mod.from_numpy(
-                        audio_windows[start : start + self._batch_size]
-                    ).to(self._device, dtype=torch_mod.float32)
+        for start in range(0, len(audio_windows), self._batch_size):
+            chunk = audio_windows[start : start + self._batch_size]
+            with self._lock:
+                if self._closed or self._model is None:
+                    raise RuntimeError("StableSyncNetScorer has been closed")
+                with torch_mod.no_grad():
+                    batch = torch_mod.from_numpy(chunk).to(self._device, dtype=torch_mod.float32)
                     parts.append(self._model.encode_audio(batch).cpu().numpy())
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
@@ -721,8 +719,9 @@ class StableSyncNetScorer:
         max_faces: int = 1,
     ) -> list[SyncMeasurement]:
         """Score every tracked face in ``frames`` (up to ``max_faces``)."""
-        if self._closed:
-            raise RuntimeError("StableSyncNetScorer has been closed")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("StableSyncNetScorer has been closed")
         frames_25 = resample_frames_to_25fps(frames, fps)
         if not frames_25:
             return []

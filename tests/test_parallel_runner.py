@@ -1363,3 +1363,140 @@ def test_native_qc_backends_serialize_native_calls_under_concurrency(
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(lambda _: scorer._encode_audio(audio_win), range(6)))
     assert not fwd_overlap
+
+
+def test_skin_fix_abort_preserves_already_passed_initial_still(planned_six, sample_png) -> None:
+    """BudgetExceeded firing while skin_fix is queued must not discard paid passing stills."""
+    import json
+
+    project, manifest = planned_six
+    project.config.skin_fix.enabled = True
+    still_wf = project.path(
+        Path(project.config.comfy.workflows_dir) / project.config.comfy.workflows["still"]
+    )
+    skin_wf = still_wf.with_name("skin_fix.bindings.json")
+    bindings = json.loads(still_wf.read_text("utf-8"))
+    bindings.setdefault("inputs", {})["image"] = [{"node": "3", "field": "image"}]
+    skin_wf.write_text(json.dumps(bindings), encoding="utf-8")
+    project.config.comfy.workflows["skin_fix"] = skin_wf.name
+    for shot in manifest.shots:
+        shot.type = ShotType.LIPSYNC
+
+    comfy = _ConcurrentStubComfy("serverless", sample_png, delay=0.02)
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v", "skin_fix"])
+    budget = RunBudget(2)
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        QualityGates(
+            image=_TrackingGate(delay=0.01),
+            video=_TrackingGate(delay=0.01),
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        budget,
+        max_concurrency=4,
+    )
+    with pytest.raises(BudgetExceeded):
+        runner.run([AssetKind.STILL])
+
+    saved = project.load_manifest()
+    passed = [s for s in saved.shots if s.still.status is AssetStatus.PASSED]
+    assert budget.used == 2
+    assert len(passed) == 2
+    assert saved.total_generations == 2
+    assert not list(project.path("assets/stills").glob(".*_skinfix.*"))
+
+
+def test_cutaway_rescue_rollback_restores_shot_on_failed_rescue_still(
+    planned_six, sample_png, sample_mp4
+) -> None:
+    """When rescue cutaway stills fail under concurrency, shots roll back and keep their video."""
+    project, manifest = planned_six
+    project.config.retry.smart_cutaway_rescue = True
+    project.config.retry.smart_cutaway_max_correlation = 0.25
+    for shot in manifest.shots[:4]:
+        shot.type = ShotType.LIPSYNC
+        shot.still.attempts_allowed = 2
+        shot.video.attempts_allowed = 2
+
+    comfy = _ConcurrentStubComfy("serverless", sample_png, sample_mp4, delay=0.005)
+    runner_stills = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(delay=0.005),
+        _TrackingGate(delay=0.005),
+        max_concurrency=4,
+    )
+    runner_stills.run([AssetKind.STILL], shot_ids=["s001", "s002", "s003", "s004"])
+
+    runner_vid = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(pass_all=False, delay=0.005),
+        _TrackingGate(pass_all=True, correlation=0.05, delay=0.005),
+        max_concurrency=4,
+    )
+    runner_vid.run([AssetKind.VIDEO], shot_ids=["s001", "s002", "s003", "s004"])
+
+    for sid in ("s001", "s002", "s003", "s004"):
+        shot = manifest.shot(sid)
+        assert shot.type is ShotType.LIPSYNC
+        assert shot.still.status is AssetStatus.PASSED
+        assert shot.video.status is AssetStatus.PASSED
+
+
+@needs_ffmpeg
+def test_continue_fallback_passes_never_retry_same_error_root_twice(
+    planned_six, sample_png, sample_mp4
+) -> None:
+    """A CONTINUE fallback root that stopped on same-error-twice is not re-attempted in pass 2."""
+    project, manifest = planned_six
+    # Two independent CONTINUE chains whose predecessors both exhaust video with no clip:
+    # s001 -> s002 (fallback still succeeds) and s003 -> s004 (same error twice on still).
+    manifest.shots[0].continuity = ContinuityMode.CUT
+    manifest.shots[0].video.attempts_allowed = 1
+    manifest.shots[1].continuity = ContinuityMode.CONTINUE
+    manifest.shots[2].continuity = ContinuityMode.CUT
+    manifest.shots[2].video.attempts_allowed = 1
+    manifest.shots[3].continuity = ContinuityMode.CONTINUE
+
+    s004_still_attempts = 0
+    err_idx = 0
+    lock = threading.Lock()
+
+    class _MixedFallbackComfy(_ConcurrentStubComfy):
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            nonlocal s004_still_attempts, err_idx
+            shot_id = destination.name.split("_")[0]
+            is_video = ".mp4" in output.extensions
+            if is_video and shot_id in {"s001", "s003"}:
+                with lock:
+                    err_idx += 1
+                    n = err_idx
+                raise ComfyJobError(f"{shot_id} video failed #{n}")
+            if not is_video and shot_id == "s004":
+                with lock:
+                    s004_still_attempts += 1
+                raise ComfyJobError("persistent s004 still failure")
+            return super().run(graph, output, destination)
+
+    comfy = _MixedFallbackComfy("serverless", sample_png, sample_mp4, delay=0.005)
+    runner = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(delay=0.005),
+        _TrackingGate(delay=0.005),
+        max_concurrency=2,
+    )
+    runner.run([AssetKind.STILL, AssetKind.VIDEO], shot_ids=["s001", "s002", "s003", "s004"])
+
+    assert manifest.shot("s002").still.status is AssetStatus.PASSED
+    assert manifest.shot("s002").video.status is AssetStatus.PASSED
+    # s004 stopped after 2 identical errors in fallback pass 1 and was never retried in pass 2.
+    assert s004_still_attempts == 2

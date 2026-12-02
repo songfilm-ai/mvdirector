@@ -131,7 +131,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Pre["Preflight: check_assets + LLM ping + qc_summary"] --> Waves["Split shots into Dependency Waves\n(CUT = parallel up to max_concurrency;\nCONTINUE / REFRAME = sequential chains)"]
+    Pre["Preflight: check_assets + LLM ping + qc_summary"] --> Waves["Schedule DAG ready-queue\n(pipelined GPU pool up to max_concurrency\n+ parallel QC pool; CONTINUE unlocks dynamically)"]
     Waves --> Stills["Phase 1: Stills\n(generate -> ImageQC -> RetryPolicy)"]
     Stills --> Free["POST /free (flush image model VRAM)"]
     Free --> Videos["Phase 2: Videos (only shots with passed/approved stills)\n(generate -> VideoQC -> RetryPolicy)"]
@@ -139,7 +139,7 @@ flowchart TD
 ```
 
 - **Preflight (`generation/preflight.py`):** Verifies locked character sheets, set plates (when `set_image` is bound), and hero props (when `prop_image` is bound) before spending GPU time; `mvd assets --lint` runs zero-LLM noun-phrase extraction (`lint_reference_coverage`) to catch recurring undeclared props/sets.
-- **Dependency-wave parallelism:** Independent `CUT` shots run concurrently up to `comfy.max_concurrency` (`-j N`) via `ThreadPoolExecutor`, while `CONTINUE` / `REFRAME` chains execute in topological waves so each chained shot extracts its exact assembly handoff frame from the preceding clip. Budget accounting (`RunBudget`), manifest persistence, and QC stay synchronized.
+- **Pipelined GPU/QC & dynamic DAG parallelism:** When `comfy.max_concurrency > 1` (default `2`, `-j N`), `ShotRunner` separates GPU dispatch (`mvd-gpu` pool up to `max_concurrency`) from quality checking (`mvd-qc` pool) so GPU workers release client leases immediately after download and start the next ready shot while SyncNet, MediaPipe, and Vision QC run concurrently (with fine-grained native locks). `CONTINUE` chains unlock dynamically via a DAG ready-queue as soon as their immediate predecessor completes (only `REFRAME` chains split waves in multi-kind runs), while retries, `skin_fix`, and cutaway rescues re-queue at high priority and `RunBudget` + manifest writes stay synchronized.
 - **Quality gates (`qc/`):**
   - `ImageQC` checks dimensions, sharpness, MediaPipe/InsightFace face presence & framing, `no_people` on b-roll, identity, and `VisionJudge` (`vision_spec`, `vision_artifacts`, `vision_character`, optional two-pass `vision_blind_observer`).
   - `VideoQC` checks dimensions, duration, temporal stability (static/jump-cut/flicker, relaxed for `allow_cuts`), face presence, advisory lip-sync (`MediaPipeMouthTracker` or `StableSyncNetScorer`), identity, `join_continuity`, `beat_motion`, `color_drift`, plugin checks, and sampled-frame `VisionJudge` (with `qc.skip_vision_on_hard_fail: true` by default, fast deterministic checks run first and short-circuit `VisionJudge` when a hard check fails).

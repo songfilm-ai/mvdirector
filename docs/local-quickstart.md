@@ -231,7 +231,7 @@ Before running a full song against paid cloud APIs or billed GPU hours:
     dedup_uploads: true     # content-addressed SHA-256 uploads checked via HEAD /view
     cache_enabled: true     # local .comfy_cache for identical graph + input hashes
   ```
-- **Parallelize on serverless / multi-pod ComfyUI:** Set `comfy.max_concurrency: 4` (or pass `-j 4`) when your cloud ComfyUI endpoint fans out across multiple workers. Keep `1` for a single GPU box.
+- **Parallelize on serverless / multi-pod ComfyUI:** Set `comfy.max_concurrency: 4` (or pass `-j 4`) when your cloud ComfyUI endpoint fans out across multiple workers. The default (`2`) overlaps GPU rendering with background QC even on a single GPU box (use `1` for strictly sequential execution).
 - **Always test 2 shots in `--draft` mode first** (`mvd run --draft --shot s001 --shot s002`) before running the whole song.
 
 ---
