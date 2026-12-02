@@ -88,7 +88,7 @@ ConcurrencyOption = typer.Option(
     "-j",
     min=1,
     max=MAX_COMFY_CONCURRENCY,
-    help="Parallel shots per dependency wave (defaults to comfy.max_concurrency).",
+    help="Parallel shots (defaults to comfy.max_concurrency, 2; use 1 for strict sequential).",
 )
 StateOption = typer.Option(None, "--state", help="Wardrobe state id. Defaults to the first.")
 CharacterOption = typer.Option(

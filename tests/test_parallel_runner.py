@@ -40,25 +40,50 @@ from mvdirector.retry import RetryPolicy
 from tests.conftest import FakeComfy, needs_ffmpeg
 
 
-class _StrictSerialGate:
-    """QC gate that fails immediately if invoked concurrently from two threads."""
+class _TrackingGate:
+    """Thread-safe stub QC gate tracking concurrent overlap and call counts."""
 
-    def __init__(self, *, pass_all: bool = True, correlation: float | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        pass_all: bool = True,
+        correlation: float | None = None,
+        delay: float = 0.01,
+        barrier: threading.Barrier | None = None,
+        fail_attempts_by_shot: dict[str, int] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._active = 0
+        self.peak_active = 0
         self.overlap_detected = False
         self.calls = 0
         self._pass_all = pass_all
         self._correlation = correlation
+        self._delay = delay
+        self._barrier = barrier
+        self._barrier_done = threading.Event()
+        self._fail_remaining = dict(fail_attempts_by_shot or {})
 
     def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
         with self._lock:
             self._active += 1
+            self.peak_active = max(self.peak_active, self._active)
             if self._active > 1:
                 self.overlap_detected = True
             self.calls += 1
+            shot = args[1] if len(args) > 1 else kwargs.get("shot")
+            shot_id = getattr(shot, "id", "")
+            should_fail = False
+            if shot_id and self._fail_remaining.get(shot_id, 0) > 0:
+                self._fail_remaining[shot_id] -= 1
+                should_fail = True
         try:
-            time.sleep(0.01)
+            if self._barrier is not None and not self._barrier_done.is_set():
+                self._barrier.wait()
+                self._barrier_done.set()
+            if self._delay:
+                time.sleep(self._delay)
+            passed = False if should_fail else self._pass_all
             checks = []
             if self._correlation is not None:
                 checks.append(
@@ -69,12 +94,26 @@ class _StrictSerialGate:
                         metrics={"correlation": self._correlation},
                     )
                 )
+            if not passed:
+                checks.append(
+                    CheckResult(
+                        name="synthetic",
+                        status=CheckStatus.FAILED,
+                        score=0.2,
+                        detail="synthetic qc failure",
+                    )
+                )
             return QCReport(
-                passed=self._pass_all, score=0.9 if self._pass_all else 0.2, checks=checks
+                passed=passed,
+                score=0.9 if passed else 0.2,
+                checks=checks,
             )
         finally:
             with self._lock:
                 self._active -= 1
+
+
+_StrictSerialGate = _TrackingGate
 
 
 class _ConcurrentStubComfy:
@@ -197,12 +236,13 @@ def _make_runner(
 
 
 def test_parallel_wave_executes_concurrently_and_dedups_shared_uploads(planned_six, sample_png):
-    """Shared client (Serverless pattern): 3 shots run in parallel and upload portrait once."""
+    """Shared client (Serverless): 3 shots run in parallel, QC overlaps, portrait uploads once."""
     project, manifest = planned_six
     barrier = threading.Barrier(3, timeout=5.0)
+    qc_barrier = threading.Barrier(2, timeout=5.0)
     comfy = _ConcurrentStubComfy("serverless", sample_png, barrier=barrier, delay=0.02)
-    image_gate = _StrictSerialGate()
-    video_gate = _StrictSerialGate()
+    image_gate = _TrackingGate(barrier=qc_barrier, delay=0.02)
+    video_gate = _TrackingGate()
 
     observer_lock = threading.Lock()
     observer_active = 0
@@ -239,7 +279,7 @@ def test_parallel_wave_executes_concurrently_and_dedups_shared_uploads(planned_s
     assert len(comfy.uploads) == 1
     assert all(s.still.status is AssetStatus.PASSED for s in manifest.shots)
     assert manifest.total_generations == 6
-    assert not image_gate.overlap_detected
+    assert image_gate.peak_active >= 2
     assert not observer_overlap
     assert events[-1].kind == "run_finished" and events[-1].generations_used == 6
     saved = project.load_manifest()
@@ -377,8 +417,10 @@ def test_parallel_waves_respect_continuity_chain_dependencies(planned_six, sampl
             if not is_video and shot_id in {"s001", "s003"}:
                 wave0_barrier.wait()
             with events_lock:
-                if shot_id in {"s002", "s004"} and not {"s001", "s003"} <= wave0_video_done:
-                    order_violations.append(f"{shot_id} started before wave 0 videos finished")
+                if shot_id == "s002" and "s001" not in wave0_video_done:
+                    order_violations.append("s002 started before predecessor s001 video finished")
+                if shot_id == "s004" and "s003" not in wave0_video_done:
+                    order_violations.append("s004 started before predecessor s003 video finished")
             result = super().run(graph, output, destination)
             with events_lock:
                 if shot_id in {"s001", "s003"}:
@@ -648,6 +690,7 @@ def test_concurrency_validation_and_api_generate_integration(planned_six, sample
     import sys
 
     project, manifest = planned_six
+    assert ComfyConfig().max_concurrency == 2
     with pytest.raises(ValidationError):
         ComfyConfig(max_concurrency=0)
     with pytest.raises(ValidationError):
@@ -794,10 +837,11 @@ def test_non_weakrefable_clients_avoid_aba_upload_cache_collision(tmp_path: Path
         gc.collect()
 
 
-def test_policy_prepare_serialized_under_qc_lock_and_refunds_budget_on_error(
-    planned_six, sample_png
+@pytest.mark.parametrize("shot_count", [1, 3])
+def test_policy_prepare_refunds_budget_on_error_and_has_no_global_qc_lock(
+    planned_six, sample_png, shot_count: int
 ) -> None:
-    """RetryPolicy.prepare runs under _qc_lock and refunds RunBudget if prepare raises."""
+    """RetryPolicy.prepare runs without a global _qc_lock and refunds RunBudget on error."""
     from mvdirector.generation.runner import load_templates
     from mvdirector.models import ReferenceSet
 
@@ -809,11 +853,9 @@ def test_policy_prepare_serialized_under_qc_lock_and_refunds_budget_on_error(
         sheet="assets/reference/base_front.png",
         panels={"front": "assets/reference/base_front.png"},
     )
-    lock_held_during_prepare: list[bool] = []
 
-    class _CheckingPolicy(RetryPolicy):
+    class _ExplodingPolicy(RetryPolicy):
         def prepare(self, shot, kind, *, can_repair: bool = False):  # type: ignore[override]
-            lock_held_during_prepare.append(runner._qc_lock.locked())
             raise RuntimeError("boom during prepare")
 
     fake = FakeComfy(png=sample_png)
@@ -828,13 +870,633 @@ def test_policy_prepare_serialized_under_qc_lock_and_refunds_budget_on_error(
             manifest=manifest,
             comfy=comfy,
             gates=QualityGates(image=None, video=None, face_analyzer=None),  # type: ignore[arg-type]
-            policy=_CheckingPolicy(proj.config.retry, proj.config.seed, llm=None),
+            policy=_ExplodingPolicy(proj.config.retry, proj.config.seed, llm=None),
             templates=load_templates(proj, ["t2i", "still", "i2v", "lipsync"]),
             budget=budget,
             max_concurrency=2,
         )
+        assert not hasattr(runner, "_qc_lock")
         with pytest.raises(RuntimeError, match="boom during prepare"):
-            runner.run([AssetKind.STILL], shot_ids=[manifest.shots[0].id])
+            runner.run([AssetKind.STILL], shot_ids=[s.id for s in manifest.shots[:shot_count]])
 
-    assert lock_held_during_prepare == [True]
     assert budget.used == 0
+
+
+def test_pipelined_gpu_dispatch_does_not_idle_during_slow_qc(planned_six, sample_png) -> None:
+    """GPU workers immediately start the next shots while earlier shots are still in QC."""
+    project, manifest = planned_six
+    first_two_in_qc = threading.Event()
+    release_qc = threading.Event()
+    qc_lock = threading.Lock()
+    qc_started: list[str] = []
+    gpu_completed: list[str] = []
+    gpu_lock = threading.Lock()
+
+    class _PipelinedComfy(_ConcurrentStubComfy):
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            result = super().run(graph, output, destination)
+            shot_id = destination.name.split("_")[0]
+            with gpu_lock:
+                gpu_completed.append(shot_id)
+                # As soon as 4 GPU renders have finished while QC is still blocked on the first
+                # 2 shots, we have proved GPU workers did not wait for QC; release QC now!
+                if len(gpu_completed) >= 4:
+                    release_qc.set()
+            return result
+
+    class _BlockingGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            shot = args[1]
+            with qc_lock:
+                qc_started.append(shot.id)
+                if len(qc_started) >= 2:
+                    first_two_in_qc.set()
+            assert release_qc.wait(timeout=5.0), "GPU workers stalled waiting for slow QC"
+            return QCReport(passed=True, score=0.95)
+
+    comfy = _PipelinedComfy("serverless", sample_png, delay=0.01)
+    runner = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _BlockingGate(),
+        _TrackingGate(),
+        max_concurrency=2,
+    )
+    runner.run([AssetKind.STILL], shot_ids=["s001", "s002", "s003", "s004"])
+
+    assert first_two_in_qc.is_set()
+    assert release_qc.is_set()
+    assert len(gpu_completed) == 4
+    assert all(
+        manifest.shot(sid).still.status is AssetStatus.PASSED
+        for sid in ("s001", "s002", "s003", "s004")
+    )
+
+
+def test_pipelined_qc_runs_in_parallel_and_requeues_retries(planned_six, sample_png) -> None:
+    """Failed QC attempts re-queue back to GPU while other shots keep rendering and QCing."""
+    project, manifest = planned_six
+    qc_barrier = threading.Barrier(2, timeout=5.0)
+    gate = _TrackingGate(
+        barrier=qc_barrier,
+        delay=0.02,
+        fail_attempts_by_shot={"s001": 1, "s002": 1},
+    )
+    comfy = _ConcurrentStubComfy("serverless", sample_png, delay=0.01)
+    runner = _make_runner(
+        project,
+        manifest,
+        comfy,
+        gate,
+        _TrackingGate(),
+        max_concurrency=2,
+    )
+    runner.run([AssetKind.STILL], shot_ids=["s001", "s002", "s003", "s004"])
+
+    assert gate.peak_active >= 2
+    assert comfy.runs == 6  # 4 initial + 2 retries
+    assert manifest.total_generations == 6
+    assert len(manifest.shot("s001").still.attempts) == 2
+    assert len(manifest.shot("s002").still.attempts) == 2
+    assert all(
+        manifest.shot(sid).still.status is AssetStatus.PASSED
+        for sid in ("s001", "s002", "s003", "s004")
+    )
+
+
+@needs_ffmpeg
+def test_dag_ready_queue_eliminates_wave_tail_stalls(planned_six, sample_png, sample_mp4) -> None:
+    """CONTINUE child s002 starts right after s001 finishes even while s003 is still running."""
+    project, manifest = planned_six
+    # s001 (CUT) -> s002 (CONTINUE), s003 (CUT) -> s004 (CONTINUE)
+    manifest.shots[0].continuity = ContinuityMode.CUT
+    manifest.shots[1].continuity = ContinuityMode.CONTINUE
+    manifest.shots[2].continuity = ContinuityMode.CUT
+    manifest.shots[3].continuity = ContinuityMode.CONTINUE
+
+    release_s003 = threading.Event()
+    s002_finished_before_s003 = False
+
+    class _SlowS003Comfy(_ConcurrentStubComfy):
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            nonlocal s002_finished_before_s003
+            shot_id = destination.name.split("_")[0]
+            is_video = ".mp4" in output.extensions
+            if is_video and shot_id == "s003":
+                # Block s003 video until s002 has ALREADY finished its video.
+                # A wave barrier would deadlock here!
+                assert release_s003.wait(timeout=5.0), "Wave barrier stalled s002 behind s003"
+            result = super().run(graph, output, destination)
+            if is_video and shot_id == "s002":
+                s002_finished_before_s003 = not release_s003.is_set()
+                release_s003.set()
+            return result
+
+    comfy = _SlowS003Comfy("serverless", sample_png, sample_mp4, delay=0.01)
+    runner = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(delay=0.005),
+        _TrackingGate(delay=0.005),
+        max_concurrency=3,
+    )
+    runner.run([AssetKind.STILL, AssetKind.VIDEO], shot_ids=["s001", "s002", "s003", "s004"])
+
+    assert s002_finished_before_s003
+    for sid in ("s001", "s002", "s003", "s004"):
+        assert manifest.shot(sid).still.status is AssetStatus.PASSED
+        assert manifest.shot(sid).video.status is AssetStatus.PASSED
+
+
+@needs_ffmpeg
+def test_continue_fallback_still_when_predecessor_video_fails_in_parallel_dag(
+    planned_six, sample_png, sample_mp4
+) -> None:
+    """When s001 video fails completely, CONTINUE child s002 gets a fallback still + video."""
+    project, manifest = planned_six
+    manifest.shots[0].continuity = ContinuityMode.CUT
+    manifest.shots[0].video.attempts_allowed = 2
+    manifest.shots[1].continuity = ContinuityMode.CONTINUE
+    manifest.shots[2].continuity = ContinuityMode.CUT
+    err_counter = 0
+
+    class _FailS001VideoComfy(_ConcurrentStubComfy):
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            nonlocal err_counter
+            shot_id = destination.name.split("_")[0]
+            is_video = ".mp4" in output.extensions
+            if is_video and shot_id == "s001":
+                err_counter += 1
+                raise ComfyJobError(f"s001 video broken attempt {err_counter}")
+            return super().run(graph, output, destination)
+
+    comfy = _FailS001VideoComfy("serverless", sample_png, sample_mp4, delay=0.005)
+    runner = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(delay=0.005),
+        _TrackingGate(delay=0.005),
+        max_concurrency=2,
+    )
+    runner.run([AssetKind.STILL, AssetKind.VIDEO], shot_ids=["s001", "s002", "s003"])
+
+    assert manifest.shot("s001").still.status is AssetStatus.PASSED
+    assert manifest.shot("s001").video.selected is None
+    assert manifest.shot("s002").still.status is AssetStatus.PASSED
+    assert manifest.shot("s002").video.status is AssetStatus.PASSED
+    assert manifest.shot("s003").video.status is AssetStatus.PASSED
+
+
+def test_pipelined_skin_fix_respects_concurrency_and_adopts_refinement(
+    planned_six, sample_png
+) -> None:
+    """Pipelined skin_fix schedules through GPU + QC pools without exceeding max_concurrency."""
+    project, manifest = planned_six
+    project.config.skin_fix.enabled = True
+    still_wf = project.path(
+        Path(project.config.comfy.workflows_dir) / project.config.comfy.workflows["still"]
+    )
+    skin_wf = still_wf.with_name("skin_fix.bindings.json")
+    skin_wf.write_text(still_wf.read_text("utf-8"), encoding="utf-8")
+    # Ensure skin_fix bindings accept "image"
+    import json
+
+    bindings = json.loads(skin_wf.read_text("utf-8"))
+    bindings.setdefault("inputs", {})["image"] = [{"node": "3", "field": "image"}]
+    skin_wf.write_text(json.dumps(bindings), encoding="utf-8")
+    project.config.comfy.workflows["skin_fix"] = skin_wf.name
+
+    for shot in manifest.shots[:4]:
+        shot.type = ShotType.LIPSYNC
+
+    comfy = _ConcurrentStubComfy("serverless", sample_png, delay=0.01)
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v", "skin_fix"])
+    gates = QualityGates(
+        image=_TrackingGate(delay=0.01),
+        video=_TrackingGate(delay=0.01),
+        face_analyzer=None,
+    )
+    policy = RetryPolicy(project.config.retry, project.config.seed, llm=None)
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        gates,
+        policy,
+        templates,
+        RunBudget(50),
+        max_concurrency=2,
+    )
+    runner.run([AssetKind.STILL], shot_ids=["s001", "s002", "s003", "s004"])
+
+    assert comfy.peak_active <= 2
+    assert comfy.runs == 8  # 4 stills + 4 skin_fix passes
+    for sid in ("s001", "s002", "s003", "s004"):
+        shot = manifest.shot(sid)
+        assert shot.still.status is AssetStatus.PASSED
+        assert shot.still.selected is not None
+        assert shot.still.selected.params.get("skin_fix") is True
+
+
+def test_llm_backends_and_retry_policy_are_thread_safe(planned_six) -> None:
+    """OpenAIChat, OllamaChat, telemetry hooks, and RetryPolicy handle concurrent calls safely."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pydantic import BaseModel
+
+    from mvdirector.errors import LLMUnavailableError
+    from mvdirector.llm.base import text_block
+    from mvdirector.llm.http import HttpJSON
+    from mvdirector.llm.ollama_backend import OllamaChat
+    from mvdirector.llm.openai_backend import OpenAIChat
+
+    class _Reply(BaseModel):
+        ok: bool
+
+    openai_calls = 0
+    openai_lock = threading.Lock()
+
+    def openai_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal openai_calls
+        import json
+
+        body = json.loads(request.content.decode())
+        with openai_lock:
+            openai_calls += 1
+        if "response_format" in body:
+            return httpx.Response(400, json={"error": {"message": "response_format unsupported"}})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}]},
+        )
+
+    telemetry_count = 0
+    telemetry_overlap = False
+    telemetry_active = 0
+    t_lock = threading.Lock()
+
+    def on_call(_t: Any) -> None:
+        nonlocal telemetry_count, telemetry_overlap, telemetry_active
+        with t_lock:
+            telemetry_active += 1
+            if telemetry_active > 1:
+                telemetry_overlap = True
+            telemetry_count += 1
+        try:
+            time.sleep(0.005)
+        finally:
+            with t_lock:
+                telemetry_active -= 1
+
+    oai_http = HttpJSON(
+        headers={}, timeout=5.0, transport=httpx.MockTransport(openai_handler), sleep=lambda _: None
+    )
+    oai = OpenAIChat(
+        provider="Test",
+        model="m",
+        max_tokens=100,
+        base_url="http://llm.test",
+        http=oai_http,
+        json_mode="object",
+        token_param="max_tokens",
+        key_hint="",
+    )
+    oai.set_telemetry_hook(on_call)
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.content.decode())
+        if "think" in body:
+            return httpx.Response(400, json={"error": "think parameter unsupported"})
+        if "format" in body:
+            return httpx.Response(400, json={"error": "format option unsupported"})
+        return httpx.Response(
+            200, json={"message": {"content": '{"ok": true}'}, "done_reason": "stop"}
+        )
+
+    ol_http = HttpJSON(
+        headers={}, timeout=5.0, transport=httpx.MockTransport(ollama_handler), sleep=lambda _: None
+    )
+    ol = OllamaChat(
+        model="m", max_tokens=100, base_url="http://ollama.test", http=ol_http, json_mode="object"
+    )
+
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            oai_results = list(
+                pool.map(
+                    lambda _: oai.complete_json(
+                        system="s", content=[text_block("hi")], schema=_Reply
+                    ),
+                    range(6),
+                )
+            )
+            ol_results = list(
+                pool.map(
+                    lambda _: ol.complete_json(
+                        system="s", content=[text_block("hi")], schema=_Reply
+                    ),
+                    range(6),
+                )
+            )
+        assert all(r.ok for r in oai_results)
+        assert all(r.ok for r in ol_results)
+        assert telemetry_count == 6
+        assert not telemetry_overlap
+    finally:
+        oai.close()
+        ol.close()
+
+    # RetryPolicy safely disables unavailable LLM across concurrent _rewrite calls.
+    project, manifest = planned_six
+
+    class _DownLLM:
+        def complete_json(self, *, system: str, content: Any, schema: Any) -> Any:
+            time.sleep(0.01)
+            raise LLMUnavailableError("offline")
+
+    policy = RetryPolicy(project.config.retry, project.config.seed, llm=_DownLLM())
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rewrites = list(
+            pool.map(
+                lambda s: policy._rewrite(s, AssetKind.STILL, s.still),
+                manifest.shots[:4],
+            )
+        )
+    assert len(rewrites) == 4 and all(rewrites)
+    assert policy._llm is None
+
+
+def test_native_qc_backends_serialize_native_calls_under_concurrency(
+    tmp_path: Path, sample_png: bytes
+) -> None:
+    """MediaPipeFaceAnalyzer, IdentityReference, and StableSyncNetScorer guard native calls."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+
+    from mvdirector.qc.faces import Face, IdentityReference, MediaPipeFaceAnalyzer
+    from mvdirector.qc.syncnet import StableSyncNetScorer
+
+    # 1. IdentityReference computes embedding once across concurrent callers.
+    ref_path = tmp_path / "ref.png"
+    ref_path.write_bytes(sample_png)
+    ref_calls = 0
+    ref_lock = threading.Lock()
+
+    class _CountingFaces:
+        def faces(self, image: np.ndarray) -> list[Face]:
+            nonlocal ref_calls
+            with ref_lock:
+                ref_calls += 1
+            time.sleep(0.01)
+            return [Face(height_fraction=0.3, embedding=np.array([1.0, 0.0], dtype=np.float64))]
+
+    identity = IdentityReference(_CountingFaces(), [ref_path])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        embeds = list(pool.map(lambda _: identity.embedding, range(4)))
+    assert ref_calls == 1
+    assert all(np.allclose(e, embeds[0]) for e in embeds)
+
+    # 2. MediaPipeFaceAnalyzer serializes calls into its native detector.
+    detect_active = 0
+    detect_overlap = False
+    d_lock = threading.Lock()
+
+    class _FakeDetector:
+        def detect(self, _img: Any) -> Any:
+            nonlocal detect_active, detect_overlap
+            with d_lock:
+                detect_active += 1
+                if detect_active > 1:
+                    detect_overlap = True
+            try:
+                time.sleep(0.01)
+                return type("Res", (), {"detections": []})()
+            finally:
+                with d_lock:
+                    detect_active -= 1
+
+        def close(self) -> None:
+            pass
+
+    class _FakeMP:
+        class ImageFormat:
+            SRGB = 1
+
+        @staticmethod
+        def Image(image_format: Any, data: Any) -> Any:
+            return data
+
+    mp_analyzer = MediaPipeFaceAnalyzer.__new__(MediaPipeFaceAnalyzer)
+    mp_analyzer._mp = _FakeMP
+    mp_analyzer._detector = _FakeDetector()
+    mp_analyzer._closed = False
+    mp_analyzer._lock = threading.Lock()
+
+    rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: mp_analyzer.faces(rgb), range(6)))
+    assert not detect_overlap
+
+    # 3. StableSyncNetScorer serializes PyTorch forward passes cleanly.
+    fwd_active = 0
+    fwd_overlap = False
+    f_lock = threading.Lock()
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def to(self, *_args: Any, **_kwargs: Any) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    class _FakeTorch:
+        float32 = "float32"
+
+        @staticmethod
+        def no_grad() -> Any:
+            from contextlib import nullcontext
+
+            return nullcontext()
+
+        @staticmethod
+        def from_numpy(arr: np.ndarray) -> _FakeTensor:
+            return _FakeTensor(arr)
+
+    class _FakeModel:
+        def encode_audio(self, batch: _FakeTensor) -> _FakeTensor:
+            nonlocal fwd_active, fwd_overlap
+            with f_lock:
+                fwd_active += 1
+                if fwd_active > 1:
+                    fwd_overlap = True
+            try:
+                time.sleep(0.01)
+                return _FakeTensor(np.ones((len(batch._arr), 4), dtype=np.float32))
+            finally:
+                with f_lock:
+                    fwd_active -= 1
+
+    scorer = StableSyncNetScorer.__new__(StableSyncNetScorer)
+    scorer._batch_size = 4
+    scorer._closed = False
+    scorer._lock = threading.Lock()
+    scorer._owns_faces = False
+    scorer._faces = _CountingFaces()
+    scorer._encoder = None
+    scorer._torch = _FakeTorch
+    scorer._device = "cpu"
+    scorer._model = _FakeModel()
+
+    audio_win = np.zeros((4, 1, 80, 52), dtype=np.float32)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: scorer._encode_audio(audio_win), range(6)))
+    assert not fwd_overlap
+
+
+def test_skin_fix_abort_preserves_already_passed_initial_still(planned_six, sample_png) -> None:
+    """BudgetExceeded firing while skin_fix is queued must not discard paid passing stills."""
+    import json
+
+    project, manifest = planned_six
+    project.config.skin_fix.enabled = True
+    still_wf = project.path(
+        Path(project.config.comfy.workflows_dir) / project.config.comfy.workflows["still"]
+    )
+    skin_wf = still_wf.with_name("skin_fix.bindings.json")
+    bindings = json.loads(still_wf.read_text("utf-8"))
+    bindings.setdefault("inputs", {})["image"] = [{"node": "3", "field": "image"}]
+    skin_wf.write_text(json.dumps(bindings), encoding="utf-8")
+    project.config.comfy.workflows["skin_fix"] = skin_wf.name
+    for shot in manifest.shots:
+        shot.type = ShotType.LIPSYNC
+
+    comfy = _ConcurrentStubComfy("serverless", sample_png, delay=0.02)
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v", "skin_fix"])
+    budget = RunBudget(2)
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        QualityGates(
+            image=_TrackingGate(delay=0.01),
+            video=_TrackingGate(delay=0.01),
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        budget,
+        max_concurrency=4,
+    )
+    with pytest.raises(BudgetExceeded):
+        runner.run([AssetKind.STILL])
+
+    saved = project.load_manifest()
+    passed = [s for s in saved.shots if s.still.status is AssetStatus.PASSED]
+    assert budget.used == 2
+    assert len(passed) == 2
+    assert saved.total_generations == 2
+    assert not list(project.path("assets/stills").glob(".*_skinfix.*"))
+
+
+def test_cutaway_rescue_rollback_restores_shot_on_failed_rescue_still(
+    planned_six, sample_png, sample_mp4
+) -> None:
+    """When rescue cutaway stills fail under concurrency, shots roll back and keep their video."""
+    project, manifest = planned_six
+    project.config.retry.smart_cutaway_rescue = True
+    project.config.retry.smart_cutaway_max_correlation = 0.25
+    for shot in manifest.shots[:4]:
+        shot.type = ShotType.LIPSYNC
+        shot.still.attempts_allowed = 2
+        shot.video.attempts_allowed = 2
+
+    comfy = _ConcurrentStubComfy("serverless", sample_png, sample_mp4, delay=0.005)
+    runner_stills = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(delay=0.005),
+        _TrackingGate(delay=0.005),
+        max_concurrency=4,
+    )
+    runner_stills.run([AssetKind.STILL], shot_ids=["s001", "s002", "s003", "s004"])
+
+    runner_vid = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(pass_all=False, delay=0.005),
+        _TrackingGate(pass_all=True, correlation=0.05, delay=0.005),
+        max_concurrency=4,
+    )
+    runner_vid.run([AssetKind.VIDEO], shot_ids=["s001", "s002", "s003", "s004"])
+
+    for sid in ("s001", "s002", "s003", "s004"):
+        shot = manifest.shot(sid)
+        assert shot.type is ShotType.LIPSYNC
+        assert shot.still.status is AssetStatus.PASSED
+        assert shot.video.status is AssetStatus.PASSED
+
+
+@needs_ffmpeg
+def test_continue_fallback_passes_never_retry_same_error_root_twice(
+    planned_six, sample_png, sample_mp4
+) -> None:
+    """A CONTINUE fallback root that stopped on same-error-twice is not re-attempted in pass 2."""
+    project, manifest = planned_six
+    # Two independent CONTINUE chains whose predecessors both exhaust video with no clip:
+    # s001 -> s002 (fallback still succeeds) and s003 -> s004 (same error twice on still).
+    manifest.shots[0].continuity = ContinuityMode.CUT
+    manifest.shots[0].video.attempts_allowed = 1
+    manifest.shots[1].continuity = ContinuityMode.CONTINUE
+    manifest.shots[2].continuity = ContinuityMode.CUT
+    manifest.shots[2].video.attempts_allowed = 1
+    manifest.shots[3].continuity = ContinuityMode.CONTINUE
+
+    s004_still_attempts = 0
+    err_idx = 0
+    lock = threading.Lock()
+
+    class _MixedFallbackComfy(_ConcurrentStubComfy):
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            nonlocal s004_still_attempts, err_idx
+            shot_id = destination.name.split("_")[0]
+            is_video = ".mp4" in output.extensions
+            if is_video and shot_id in {"s001", "s003"}:
+                with lock:
+                    err_idx += 1
+                    n = err_idx
+                raise ComfyJobError(f"{shot_id} video failed #{n}")
+            if not is_video and shot_id == "s004":
+                with lock:
+                    s004_still_attempts += 1
+                raise ComfyJobError("persistent s004 still failure")
+            return super().run(graph, output, destination)
+
+    comfy = _MixedFallbackComfy("serverless", sample_png, sample_mp4, delay=0.005)
+    runner = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(delay=0.005),
+        _TrackingGate(delay=0.005),
+        max_concurrency=2,
+    )
+    runner.run([AssetKind.STILL, AssetKind.VIDEO], shot_ids=["s001", "s002", "s003", "s004"])
+
+    assert manifest.shot("s002").still.status is AssetStatus.PASSED
+    assert manifest.shot("s002").video.status is AssetStatus.PASSED
+    # s004 stopped after 2 identical errors in fallback pass 1 and was never retried in pass 2.
+    assert s004_still_attempts == 2

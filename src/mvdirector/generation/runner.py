@@ -21,8 +21,9 @@ import sys
 import tempfile
 import threading
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -141,6 +142,75 @@ class _UploadTable:
     in_flight: dict[tuple[Path, int, int], threading.Event] = field(default_factory=dict)
 
 
+@dataclass
+class _PreparedAttempt:
+    """Inputs computed once before dispatching one ComfyUI render."""
+
+    shot: Shot
+    kind: AssetKind
+    plan: AttemptPlan
+    attempt: Attempt
+    destination: Path
+    prev_attempt: Attempt | None
+    has_explicit_instruction: bool
+    still_refs: list[tuple[str, str, Path]] = field(default_factory=list)
+    still_targets: set[tuple[str, str]] = field(default_factory=set)
+    prop_refs: list[tuple[str, Path]] = field(default_factory=list)
+    repair_source: Path | None = None
+    video_refs: list[tuple[str, str, Path]] = field(default_factory=list)
+    video_targets: set[tuple[str, str]] = field(default_factory=set)
+    video_spot_plate: Path | None = None
+    video_grade_ref: Path | None = None
+    video_char_ref_videos: list[tuple[str, str, Path, bool]] = field(default_factory=list)
+    video_driving: Path | None = None
+    video_context_source: tuple[Shot, Path, int] | None = None
+
+
+@dataclass
+class _CutawayRescueContext:
+    """Rollback state while a lip-sync shot generates its rescue b-roll still."""
+
+    shot: Shot
+    video_state: AssetState
+    snapshot: tuple[Any, ...]
+    on_fail: str  # "keep_passed_video" or "fallback_to_performance"
+    passed_attempt: Attempt | None = None
+    restored: bool = False
+
+
+@dataclass
+class _SkinFixJob:
+    """Deferred GPU skin_fix refinement for a still that already passed initial QC."""
+
+    prepared: _PreparedAttempt
+    cutaway_rescue: _CutawayRescueContext | None
+    skin_dst: Path | None = None
+    strength: float = 0.3
+    error: str | None = None
+
+
+@dataclass
+class _WorkItem:
+    """One unit of work queued for a GPU worker in the pipelined DAG runner."""
+
+    shot: Shot
+    kind: AssetKind
+    cutaway_rescue: _CutawayRescueContext | None = None
+    skin_fix: _SkinFixJob | None = None
+
+
+@dataclass
+class _QCJob:
+    """One completed GPU render handed off to the parallel QC pool."""
+
+    prepared: _PreparedAttempt
+    cutaway_rescue: _CutawayRescueContext | None = None
+    skin_fix: _SkinFixJob | None = None
+
+
+_MAX_QC_WORKERS = 16
+
+
 def load_templates(project: Project, names: Iterable[str]) -> dict[str, WorkflowTemplate]:
     comfy = project.config.comfy
     templates = {}
@@ -218,9 +288,8 @@ class ShotRunner:
             else None
         )
 
-        # Lock hierarchy (strictly one-way to prevent deadlocks):
-        # _qc_lock -> {_state_lock, _manifest_lock}; all remaining locks are leaves.
-        self._qc_lock = threading.Lock()
+        # All runner locks are independent leaf locks (never nested inside each other) to
+        # guarantee deadlock freedom while GPU renders and QC/Vision calls run in parallel.
         self._manifest_lock = threading.RLock()
         self._observer_lock = threading.Lock()
         self._upload_lock = threading.Lock()
@@ -237,30 +306,112 @@ class ShotRunner:
         """Process the given asset kinds for the selected shots (all shots by default)."""
         self._abort_event.clear()
         shots = [s for s in self._manifest.shots if shot_ids is None or s.id in shot_ids]
-        has_chained = any(s.continuity is not ContinuityMode.CUT for s in shots)
-        # Chained shots run after the shot they continue from, whichever kinds this run covers:
-        # a video-only run must render the previous clip before taking a deferred handoff still.
-        waves = self._chain_waves(shots) if has_chained else [shots]
         previous_kind: AssetKind | None = None
         try:
-            for wave_idx, wave_shots in enumerate(waves):
-                for kind in kinds:  # stills first: failures are cheapest there
-                    if previous_kind is not None and kind is not previous_kind:
-                        self._comfy.free_memory()  # unload the previous phase's model
-                    previous_kind = kind
-                    self._emit(RunEvent("phase_started", asset=kind.value))
-                    ordered = (
-                        self._sort_for_cache(wave_shots, kind, video=self._project.config.video)
-                        if (self._project.config.comfy.sort_batch_for_cache and wave_idx == 0)
-                        else wave_shots
-                    )
-                    self._run_wave(ordered, kind)
+            if self._max_concurrency <= 1:
+                has_chained = any(s.continuity is not ContinuityMode.CUT for s in shots)
+                waves = self._chain_waves(shots) if has_chained else [shots]
+                for wave_idx, wave_shots in enumerate(waves):
+                    for kind in kinds:  # stills first: failures are cheapest there
+                        if previous_kind is not None and kind is not previous_kind:
+                            self._comfy.free_memory()  # unload the previous phase's model
+                        previous_kind = kind
+                        self._emit(RunEvent("phase_started", asset=kind.value))
+                        ordered = (
+                            self._sort_for_cache(wave_shots, kind, video=self._project.config.video)
+                            if (self._project.config.comfy.sort_batch_for_cache and wave_idx == 0)
+                            else wave_shots
+                        )
+                        for shot in ordered:
+                            self._run_asset(shot, kind, client=self._comfy)
+            else:
+                # For parallel runs, CONTINUE chains run dynamically inside the VIDEO DAG ready
+                # queue (their handoff still is extracted via FFmpeg without switching GPU models).
+                # Only REFRAME chains in multi-kind runs need a wave split so the predecessor's
+                # video finishes before the next wave's GPU still phase begins.
+                needs_reframe_waves = len(kinds) > 1 and any(
+                    s.continuity is ContinuityMode.REFRAME for s in shots
+                )
+                waves = (
+                    self._chain_waves(shots, reframe_only=True) if needs_reframe_waves else [shots]
+                )
+                allow_still_fallback = AssetKind.STILL in kinds
+                for wave_idx, wave_shots in enumerate(waves):
+                    for kind in kinds:  # stills first: failures are cheapest there
+                        if previous_kind is not None and kind is not previous_kind:
+                            self._comfy.free_memory()  # unload the previous phase's model
+                        previous_kind = kind
+                        self._emit(RunEvent("phase_started", asset=kind.value))
+                        fallback_roots: list[Shot] = []
+                        self._run_dag(
+                            wave_shots,
+                            kind,
+                            sort_ready=(
+                                self._project.config.comfy.sort_batch_for_cache and wave_idx == 0
+                            ),
+                            fallback_still_roots=(
+                                fallback_roots
+                                if (kind is AssetKind.VIDEO and allow_still_fallback)
+                                else None
+                            ),
+                        )
+                        if kind is AssetKind.VIDEO and allow_still_fallback and fallback_roots:
+                            previous_kind = self._run_continue_fallback_passes(
+                                wave_shots, fallback_roots, previous_kind
+                            )
         finally:
             with self._upload_lock:
                 self._unweakref_upload_tables.clear()
             with self._manifest_lock:
                 self._project.save_manifest(self._manifest)
             self._emit(RunEvent("run_finished", generations_used=self._budget.used))
+
+    def _run_continue_fallback_passes(
+        self,
+        wave_shots: list[Shot],
+        initial_roots: list[Shot],
+        previous_kind: AssetKind | None,
+    ) -> AssetKind | None:
+        """Generate fallback stills + videos for CONTINUE shots whose predecessor had no clip."""
+        roots = list(initial_roots)
+        attempted_roots: set[str] = set()
+        max_passes = len(wave_shots) + 1
+        for _ in range(max_passes):
+            roots = [s for s in roots if s.id not in attempted_roots]
+            if not roots:
+                break
+            root_ids = {s.id for s in roots}
+            attempted_roots.update(root_ids)
+            _, dependents = self._build_dag(wave_shots, AssetKind.VIDEO)
+            chain_ids = set(root_ids)
+            queue: deque[str] = deque(root_ids)
+            while queue:
+                cur = queue.popleft()
+                for dep in dependents.get(cur, ()):
+                    if dep.id not in chain_ids:
+                        chain_ids.add(dep.id)
+                        queue.append(dep.id)
+            still_targets = [s for s in wave_shots if s.id in root_ids]
+            video_targets = [s for s in wave_shots if s.id in chain_ids]
+
+            if previous_kind is not None and previous_kind is not AssetKind.STILL:
+                self._comfy.free_memory()
+            previous_kind = AssetKind.STILL
+            self._emit(RunEvent("phase_started", asset=AssetKind.STILL.value))
+            self._run_dag(still_targets, AssetKind.STILL, sort_ready=False)
+
+            self._comfy.free_memory()
+            previous_kind = AssetKind.VIDEO
+            self._emit(RunEvent("phase_started", asset=AssetKind.VIDEO.value))
+            next_roots: list[Shot] = []
+            self._run_dag(
+                video_targets,
+                AssetKind.VIDEO,
+                sort_ready=False,
+                fallback_still_roots=next_roots,
+            )
+            roots = next_roots
+        return previous_kind
 
     @staticmethod
     def _shot_needs_work(shot: Shot, kind: AssetKind) -> bool:
@@ -274,22 +425,78 @@ class ShotRunner:
             return shot.still.status is AssetStatus.PASSED
         return True
 
-    def _run_wave(self, ordered: list[Shot], kind: AssetKind) -> None:
-        """Execute one dependency wave, concurrently when ``max_concurrency > 1``."""
-        if self._max_concurrency <= 1:
-            for shot in ordered:
-                self._run_asset(shot, kind, client=self._comfy)
-            return
-        work_count = sum(1 for shot in ordered if self._shot_needs_work(shot, kind))
+    def _build_dag(
+        self, shots: list[Shot], kind: AssetKind
+    ) -> tuple[dict[str, int], dict[str, list[Shot]]]:
+        """Build per-phase predecessor counts and dependent adjacency list for ``shots``."""
+        in_degree: dict[str, int] = {s.id: 0 for s in shots}
+        dependents: dict[str, list[Shot]] = {}
+        if kind is not AssetKind.VIDEO:
+            return in_degree, dependents
+        selected_ids = set(in_degree)
+        all_shots = self._manifest.shots
+        pos_by_id = {s.id: i for i, s in enumerate(all_shots)}
+        for shot in shots:
+            pos = pos_by_id.get(shot.id)
+            if (
+                shot.continuity is not ContinuityMode.CUT
+                and pos is not None
+                and pos > 0
+                and all_shots[pos - 1].id in selected_ids
+            ):
+                prev_id = all_shots[pos - 1].id
+                in_degree[shot.id] = 1
+                dependents.setdefault(prev_id, []).append(shot)
+        return in_degree, dependents
+
+    def _run_dag(
+        self,
+        shots: list[Shot],
+        kind: AssetKind,
+        *,
+        sort_ready: bool = False,
+        fallback_still_roots: list[Shot] | None = None,
+    ) -> None:
+        """Execute one phase via a dynamic DAG ready-queue and pipelined GPU + QC pools."""
+        in_degree, dependents = self._build_dag(shots, kind)
+        initial_ready = [s for s in shots if in_degree[s.id] == 0]
+        if sort_ready:
+            initial_ready = self._sort_for_cache(
+                initial_ready, kind, video=self._project.config.video
+            )
+        work_count = sum(1 for shot in shots if self._shot_needs_work(shot, kind))
         worker_count = min(self._max_concurrency, work_count)
         if worker_count <= 1:
-            for shot in ordered:
-                self._run_asset(shot, kind, client=self._comfy)
+            # Topological sequential execution: never leases extra provider clients.
+            seq_queue: deque[Shot] = deque(initial_ready)
+            while seq_queue:
+                shot = seq_queue.popleft()
+                deferred = self._run_asset(
+                    shot,
+                    kind,
+                    client=self._comfy,
+                    defer_continue_fallback=fallback_still_roots is not None,
+                )
+                if deferred and fallback_still_roots is not None:
+                    fallback_still_roots.append(shot)
+                    continue
+                for dep in dependents.get(shot.id, ()):
+                    in_degree[dep.id] -= 1
+                    if in_degree[dep.id] == 0:
+                        seq_queue.append(dep)
             return
 
         self._abort_event.clear()
+        qc_worker_count = min(_MAX_QC_WORKERS, max(4, worker_count * 2))
+        cond = threading.Condition()
+        ready_queue: deque[_WorkItem] = deque(_WorkItem(shot=s, kind=kind) for s in initial_ready)
+        active_gpu = 0
+        active_qc = 0
+        done = False
+
         first_error: BaseException | None = None
         error_lock = threading.Lock()
+        fallback_lock = threading.Lock()
 
         def _record_error(exc: BaseException) -> None:
             nonlocal first_error
@@ -299,28 +506,428 @@ class ShotRunner:
                 ):
                     first_error = exc
             self._abort_event.set()
+            with cond:
+                cond.notify_all()
 
-        def _worker(shot: Shot) -> None:
-            if self._abort_event.is_set():
-                return
+        def _cleanup_aborted_item(item: _WorkItem | _QCJob) -> None:
             try:
-                self._run_asset(shot, kind)
-            except Exception as exc:
+                if item.skin_fix is not None:
+                    job = item.skin_fix
+                    if job.skin_dst is not None:
+                        job.skin_dst.unlink(missing_ok=True)
+                        job.skin_dst = None
+                    if isinstance(item, _WorkItem) and item.cutaway_rescue is None:
+                        # The still already rendered and passed initial QC before abort fired;
+                        # record and save the passing attempt instead of discarding paid GPU work.
+                        prepared = job.prepared
+                        state = prepared.shot.asset(prepared.kind)
+                        self._apply_anti_regression_and_record(prepared)
+                        if prepared.attempt.qc is not None and prepared.attempt.qc.passed:
+                            self._complete_passed_attempt(
+                                prepared.shot, prepared.kind, state, prepared.attempt
+                            )
+                if item.cutaway_rescue is not None:
+                    self._restore_cutaway_rescue(item.cutaway_rescue)
+            except BaseException as exc:
                 _record_error(exc)
 
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-shot") as pool:
-            futures = [pool.submit(_worker, shot) for shot in ordered]
+        def _unlock_dependents_locked(completed_shot_id: str | None) -> None:
+            if completed_shot_id is None or self._abort_event.is_set():
+                return
+            for dep in dependents.get(completed_shot_id, ()):
+                in_degree[dep.id] -= 1
+                if in_degree[dep.id] == 0:
+                    ready_queue.append(_WorkItem(shot=dep, kind=kind))
+
+        def _check_done_locked() -> None:
+            nonlocal done
+            if (
+                active_gpu == 0
+                and active_qc == 0
+                and (not ready_queue or self._abort_event.is_set())
+            ):
+                done = True
+
+        def _handle_exhausted_shot(
+            shot: Shot,
+            item_kind: AssetKind,
+            state: AssetState,
+            cutaway_rescue: _CutawayRescueContext | None,
+        ) -> tuple[_WorkItem | None, str | None]:
+            if cutaway_rescue is not None:
+                # Cutaway rescue still exhausted -> mark still exhausted, then roll back snapshot.
+                self._mark_exhausted(shot, item_kind, state)
+                return _finish_cutaway_rescue_still(cutaway_rescue)
+            if item_kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(shot, state):
+                return None, shot.id
+            if (
+                item_kind is AssetKind.VIDEO
+                and self._project.config.retry.lipsync_fallback
+                and shot.type is ShotType.LIPSYNC
+                and "i2v" in self._templates
+            ):
+                if self._project.config.retry.lipsync_fallback_mode == "broll":
+                    rescue = self._begin_cutaway_rescue(
+                        shot, state, on_fail="fallback_to_performance"
+                    )
+                    if rescue is not None:
+                        return (
+                            _WorkItem(shot=shot, kind=AssetKind.STILL, cutaway_rescue=rescue),
+                            None,
+                        )
+                if self._fall_back_to_performance(shot, state):
+                    return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
+            self._mark_exhausted(shot, item_kind, state)
+            return None, shot.id
+
+        def _finish_cutaway_rescue_still(
+            ctx: _CutawayRescueContext,
+        ) -> tuple[_WorkItem | None, str | None]:
+            shot = ctx.shot
+            if shot.still.status is AssetStatus.PASSED:
+                self._commit_cutaway_rescue(ctx)
+                if self._abort_event.is_set():
+                    return None, None
+                return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
+            self._restore_cutaway_rescue(ctx)
+            if self._abort_event.is_set():
+                return None, None
+            if ctx.on_fail == "keep_passed_video" and ctx.passed_attempt is not None:
+                self._complete_passed_attempt(
+                    shot, AssetKind.VIDEO, ctx.video_state, ctx.passed_attempt
+                )
+                return None, shot.id
+            if self._fall_back_to_performance(shot, ctx.video_state):
+                return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
+            self._mark_exhausted(shot, AssetKind.VIDEO, ctx.video_state)
+            return None, shot.id
+
+        def _execute_gpu_item(
+            item: _WorkItem,
+        ) -> tuple[_QCJob | None, _WorkItem | None, str | None]:
+            # Special case: skin_fix GPU pass for an already-rendered passing still.
+            if item.skin_fix is not None:
+                job = item.skin_fix
+                if self._abort_event.is_set():
+                    job.error = "aborted"
+                    return (
+                        _QCJob(
+                            prepared=job.prepared,
+                            cutaway_rescue=job.cutaway_rescue,
+                            skin_fix=job,
+                        ),
+                        None,
+                        None,
+                    )
+                client, lease_handle = self._acquire_shot_client()
+                exc_info: tuple[Any, Any, Any] = (None, None, None)
+                try:
+                    self._render_skin_fix(job, client=client)
+                except BaseException:
+                    exc_info = sys.exc_info()
+                    raise
+                finally:
+                    self._release_shot_client(client, lease_handle, exc_info)
+                return (
+                    _QCJob(
+                        prepared=job.prepared,
+                        cutaway_rescue=job.cutaway_rescue,
+                        skin_fix=job,
+                    ),
+                    None,
+                    None,
+                )
+
+            shot = item.shot
+            item_kind = item.kind
+            state = shot.asset(item_kind)
+            if (
+                item.cutaway_rescue is None
+                and shot.continuity is ContinuityMode.CONTINUE
+                and shot.still.status is AssetStatus.PENDING
+                and shot.still.pending_strategy is None
+            ):
+                settled = self._take_handoff_still(shot, shot.still)
+                if item_kind is AssetKind.STILL and settled:
+                    return None, None, shot.id
+                if (
+                    item_kind is AssetKind.VIDEO
+                    and not settled
+                    and fallback_still_roots is not None
+                ):
+                    with fallback_lock:
+                        fallback_still_roots.append(shot)
+                    return None, None, None
+            if item_kind is AssetKind.VIDEO and shot.still.status is not AssetStatus.PASSED:
+                log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
+                return None, None, shot.id
+            if state.status is not AssetStatus.PENDING:
+                if item.cutaway_rescue is not None:
+                    next_item, done_id = _finish_cutaway_rescue_still(item.cutaway_rescue)
+                    return None, next_item, done_id
+                return None, None, shot.id
+            if len(state.attempts) >= state.attempts_allowed:
+                next_item, done_id = _handle_exhausted_shot(
+                    shot, item_kind, state, item.cutaway_rescue
+                )
+                return None, next_item, done_id
+            if self._abort_event.is_set():
+                if item.cutaway_rescue is not None:
+                    self._restore_cutaway_rescue(item.cutaway_rescue)
+                return None, None, None
+
+            generations_used = self._budget.consume()
+            can_repair = (
+                item_kind is AssetKind.STILL and self._still_repair_template(shot) is not None
+            )
             try:
-                for fut in as_completed(futures):
+                plan = self._policy.prepare(shot, item_kind, can_repair=can_repair)
+            except BaseException:
+                self._budget.refund()
+                raise
+            try:
+                active_client, lease_handle = self._acquire_shot_client()
+            except BaseException:
+                self._budget.refund()
+                raise
+
+            exc_info = (None, None, None)
+            try:
+                with self._manifest_lock:
+                    shot.review = Review()
+                try:
+                    self._emit(
+                        RunEvent(
+                            "attempt_started",
+                            asset=item_kind.value,
+                            shot_id=shot.id,
+                            attempt=plan.number,
+                            strategy=plan.strategy.value,
+                            generations_used=generations_used,
+                        )
+                    )
+                except BaseException:
+                    self._budget.refund()
+                    raise
+                prev_attempt, repair_instruction, has_explicit_instruction = (
+                    self._resolve_prev_attempt(shot, item_kind, plan)
+                )
+                prepared = self._prepare_attempt_render(
+                    shot,
+                    item_kind,
+                    plan,
+                    previous_attempt=prev_attempt,
+                    repair_instruction=repair_instruction,
+                    has_explicit_instruction=has_explicit_instruction,
+                )
+                self._render_prepared_attempt(prepared, client=active_client)
+            except BaseException:
+                exc_info = sys.exc_info()
+                raise
+            finally:
+                self._release_shot_client(active_client, lease_handle, exc_info)
+
+            return _QCJob(prepared=prepared, cutaway_rescue=item.cutaway_rescue), None, None
+
+        def _execute_qc_job(qc_job: _QCJob) -> tuple[_WorkItem | None, str | None]:
+            prepared = qc_job.prepared
+            shot = prepared.shot
+            item_kind = prepared.kind
+            state = shot.asset(item_kind)
+            attempt = prepared.attempt
+
+            if qc_job.skin_fix is not None:
+                self._evaluate_skin_fix(qc_job.skin_fix)
+            else:
+                self._evaluate_prepared_attempt(prepared)
+                if (
+                    attempt.error is None
+                    and not self._abort_event.is_set()
+                    and self._needs_skin_fix(prepared)
+                ):
+                    skin_job = _SkinFixJob(
+                        prepared=prepared,
+                        cutaway_rescue=qc_job.cutaway_rescue,
+                    )
+                    return (
+                        _WorkItem(
+                            shot=shot,
+                            kind=item_kind,
+                            cutaway_rescue=qc_job.cutaway_rescue,
+                            skin_fix=skin_job,
+                        ),
+                        None,
+                    )
+                if (
+                    attempt.error is None
+                    and item_kind is AssetKind.VIDEO
+                    and attempt.qc is not None
+                ):
+                    attempt.sync_delay_seconds = self._extract_sync_delay(shot, attempt.qc)
+                    if (
+                        attempt.qc.passed
+                        and shot.type is not ShotType.LIPSYNC
+                        and shot.continuity is not ContinuityMode.CONTINUE
+                    ):
+                        attempt.optimal_in_offset = self._select_optimal_in_offset(
+                            shot, prepared.destination
+                        )
+
+            self._apply_anti_regression_and_record(prepared)
+
+            if attempt.qc is not None and attempt.qc.passed:
+                if (
+                    qc_job.cutaway_rescue is None
+                    and item_kind is AssetKind.VIDEO
+                    and not self._abort_event.is_set()
+                    and self._should_rescue_weak_lipsync(shot, attempt)
+                ):
+                    rescue = self._begin_cutaway_rescue(
+                        shot, state, on_fail="keep_passed_video", passed_attempt=attempt
+                    )
+                    if rescue is not None:
+                        return (
+                            _WorkItem(shot=shot, kind=AssetKind.STILL, cutaway_rescue=rescue),
+                            None,
+                        )
+                self._complete_passed_attempt(shot, item_kind, state, attempt)
+                if qc_job.cutaway_rescue is not None:
+                    return _finish_cutaway_rescue_still(qc_job.cutaway_rescue)
+                return None, shot.id
+
+            with self._manifest_lock:
+                self._project.save_manifest(self._manifest)
+
+            if self._same_error_twice(state, attempt):
+                with self._manifest_lock:
+                    state.clear_pending_overrides()
+                log.error(
+                    "%s %s: the same error twice in a row, so more attempts would not help. "
+                    "Fix it and run again: %s",
+                    shot.id,
+                    item_kind.value,
+                    attempt.error,
+                )
+                if qc_job.cutaway_rescue is not None:
+                    return _finish_cutaway_rescue_still(qc_job.cutaway_rescue)
+                return None, shot.id
+
+            if len(state.attempts) >= state.attempts_allowed:
+                return _handle_exhausted_shot(shot, item_kind, state, qc_job.cutaway_rescue)
+
+            if self._abort_event.is_set():
+                if qc_job.cutaway_rescue is not None:
+                    self._restore_cutaway_rescue(qc_job.cutaway_rescue)
+                return None, None
+
+            return (
+                _WorkItem(shot=shot, kind=item_kind, cutaway_rescue=qc_job.cutaway_rescue),
+                None,
+            )
+
+        def _run_qc_worker(qc_job: _QCJob) -> None:
+            nonlocal active_qc
+            next_item: _WorkItem | None = None
+            completed_shot_id: str | None = None
+            try:
+                next_item, completed_shot_id = _execute_qc_job(qc_job)
+            except BaseException as exc:
+                _record_error(exc)
+                _cleanup_aborted_item(qc_job)
+            dropped_next: _WorkItem | None = None
+            with cond:
+                if next_item is not None:
+                    if not self._abort_event.is_set():
+                        # High priority for retries, skin_fix, and cutaway rescue stages.
+                        ready_queue.appendleft(next_item)
+                    else:
+                        dropped_next = next_item
+                _unlock_dependents_locked(completed_shot_id)
+                active_qc -= 1
+                _check_done_locked()
+                cond.notify_all()
+            if dropped_next is not None:
+                _cleanup_aborted_item(dropped_next)
+
+        def _gpu_worker_loop(qc_pool: ThreadPoolExecutor) -> None:
+            nonlocal active_gpu, active_qc
+            while True:
+                dropped_items: list[_WorkItem] = []
+                with cond:
+                    while not ready_queue and not done and not self._abort_event.is_set():
+                        _check_done_locked()
+                        if done:
+                            cond.notify_all()
+                            return
+                        cond.wait()
+                    if done:
+                        return
                     if self._abort_event.is_set():
-                        for pending in futures:
-                            pending.cancel()
-                    if not fut.cancelled():
-                        fut.result()
+                        while ready_queue:
+                            dropped_items.append(ready_queue.popleft())
+                        _check_done_locked()
+                        cond.notify_all()
+                        item = None
+                    else:
+                        item = ready_queue.popleft()
+                        active_gpu += 1
+                if item is None:
+                    for dropped in dropped_items:
+                        _cleanup_aborted_item(dropped)
+                    return
+
+                try:
+                    qc_job, immediate_next, completed_shot_id = _execute_gpu_item(item)
+                except BaseException as exc:
+                    _record_error(exc)
+                    _cleanup_aborted_item(item)
+                    with cond:
+                        active_gpu -= 1
+                        _check_done_locked()
+                        cond.notify_all()
+                    continue
+
+                if qc_job is not None:
+                    with cond:
+                        active_qc += 1
+                        active_gpu -= 1
+                    try:
+                        qc_pool.submit(_run_qc_worker, qc_job)
+                    except BaseException as exc:
+                        _record_error(exc)
+                        _cleanup_aborted_item(qc_job)
+                        with cond:
+                            active_qc -= 1
+                            _check_done_locked()
+                            cond.notify_all()
+                    continue
+
+                dropped_next: _WorkItem | None = None
+                with cond:
+                    if immediate_next is not None:
+                        if not self._abort_event.is_set():
+                            ready_queue.appendleft(immediate_next)
+                        else:
+                            dropped_next = immediate_next
+                    _unlock_dependents_locked(completed_shot_id)
+                    active_gpu -= 1
+                    _check_done_locked()
+                    cond.notify_all()
+                if dropped_next is not None:
+                    _cleanup_aborted_item(dropped_next)
+
+        with (
+            ThreadPoolExecutor(max_workers=qc_worker_count, thread_name_prefix="mvd-qc") as qc_pool,
+            ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-gpu") as gpu_pool,
+        ):
+            gpu_futures = [gpu_pool.submit(_gpu_worker_loop, qc_pool) for _ in range(worker_count)]
+            try:
+                for fut in gpu_futures:
+                    fut.result()
             except BaseException:
                 self._abort_event.set()
-                for pending in futures:
-                    pending.cancel()
+                with cond:
+                    cond.notify_all()
                 raise
 
         if first_error is not None:
@@ -361,7 +968,7 @@ class ShotRunner:
         assert not isinstance(lease_handle, str)
         lease_handle.__exit__(*exc_info)
 
-    def _chain_waves(self, shots: list[Shot]) -> list[list[Shot]]:
+    def _chain_waves(self, shots: list[Shot], *, reframe_only: bool = False) -> list[list[Shot]]:
         """Partition shots into dependency waves so CUT shots batch while chains run in order."""
         selected_ids = {s.id for s in shots}
         all_shots = self._manifest.shots
@@ -370,13 +977,23 @@ class ShotRunner:
         waves: dict[int, list[Shot]] = {}
         for shot in shots:
             pos = pos_by_id.get(shot.id)
-            if (
-                shot.continuity is not ContinuityMode.CUT
+            chained = (
+                shot.continuity is ContinuityMode.REFRAME
+                if reframe_only
+                else shot.continuity is not ContinuityMode.CUT
+            )
+            if chained and pos is not None and pos > 0 and all_shots[pos - 1].id in selected_ids:
+                depth = depth_by_id.get(all_shots[pos - 1].id, 0) + 1
+            elif (
+                reframe_only
+                and shot.continuity is ContinuityMode.CONTINUE
                 and pos is not None
                 and pos > 0
                 and all_shots[pos - 1].id in selected_ids
             ):
-                depth = depth_by_id.get(all_shots[pos - 1].id, 0) + 1
+                # Keep CONTINUE descendants in the same wave as their predecessor so the wave's
+                # dynamic VIDEO DAG unlocks them immediately without a wave barrier.
+                depth = depth_by_id.get(all_shots[pos - 1].id, 0)
             else:
                 depth = 0
             depth_by_id[shot.id] = depth
@@ -473,11 +1090,14 @@ class ShotRunner:
         images = tuple(reference.identity_images())
         if not images:
             return None
-        if images not in self._identities:
-            self._identities[images] = IdentityReference(
-                self._gates.face_analyzer, [self._project.path(path) for path in images]
-            )
-        return self._identities[images]
+        with self._state_lock:
+            identity = self._identities.get(images)
+            if identity is None:
+                identity = IdentityReference(
+                    self._gates.face_analyzer, [self._project.path(path) for path in images]
+                )
+                self._identities[images] = identity
+            return identity
 
     def _plate_for(self, shot: Shot, template: WorkflowTemplate | None = None) -> Path | None:
         """The shot's set plate when the target workflow accepts ``set_image`` and one exists."""
@@ -1039,9 +1659,116 @@ class ShotRunner:
         )
         return True
 
-    def _run_asset(self, shot: Shot, kind: AssetKind, *, client: ComfyClient | None = None) -> None:
+    @staticmethod
+    def _resolve_prev_attempt(
+        shot: Shot, kind: AssetKind, plan: AttemptPlan
+    ) -> tuple[Attempt | None, str | None, bool]:
+        state = shot.asset(kind)
+        repair_instruction = state.repair_instruction
+        has_explicit_instruction = bool(repair_instruction and repair_instruction.strip())
+        prev_attempt = None
+        if plan.strategy is RetryStrategy.REPAIR_STILL and state.repair_source_attempt is not None:
+            prev_attempt = next(
+                (a for a in state.attempts if a.number == state.repair_source_attempt),
+                None,
+            )
+        if prev_attempt is None and state.attempts:
+            prev_attempt = state.attempts[-1]
+        return prev_attempt, repair_instruction, has_explicit_instruction
+
+    @staticmethod
+    def _same_error_twice(state: AssetState, attempt: Attempt) -> bool:
+        return (
+            attempt.error is not None
+            and len(state.attempts) > 1
+            and state.attempts[-2].error == attempt.error
+        )
+
+    def _apply_anti_regression_and_record(self, prepared: _PreparedAttempt) -> None:
+        shot = prepared.shot
+        kind = prepared.kind
+        plan = prepared.plan
+        attempt = prepared.attempt
+        prev_attempt = prepared.prev_attempt
+        state = shot.asset(kind)
+        # Anti-regression guard for targeted in-place still repair
+        # (inspired by afj176/open-cinema-studio studio.py:_repair_frame).
+        if (
+            plan.strategy is RetryStrategy.REPAIR_STILL
+            and prev_attempt is not None
+            and prev_attempt.qc is not None
+            and attempt.qc is not None
+            and not attempt.qc.passed
+        ):
+            if prepared.has_explicit_instruction and not prev_attempt.qc.passed:
+                regressed = (
+                    attempt.qc.has_hard_failure and not prev_attempt.qc.has_hard_failure
+                ) or attempt.qc.score < prev_attempt.qc.score
+            else:
+                old_failed = {c.name for c in prev_attempt.qc.failed_checks}
+                new_failed = {c.name for c in attempt.qc.failed_checks}
+                improved = new_failed <= old_failed and len(attempt.qc.issues) < len(
+                    prev_attempt.qc.issues
+                )
+                regressed = not improved
+            if regressed:
+                attempt.regressed = True
+                log.info(
+                    "%s still repair did not improve on attempt %d (%s -> %s); "
+                    "excluding regressed repair from best_attempt selection",
+                    shot.id,
+                    prev_attempt.number,
+                    len(prev_attempt.qc.issues),
+                    len(attempt.qc.issues),
+                )
+        with self._manifest_lock:
+            if attempt.error is None or plan.strategy is not RetryStrategy.REPAIR_STILL:
+                state.clear_pending_overrides()
+            state.attempts.append(attempt)
+            self._manifest.total_generations += 1
+        self._emit(
+            RunEvent(
+                "attempt_finished",
+                asset=kind.value,
+                shot_id=shot.id,
+                attempt=attempt.number,
+                strategy=attempt.strategy.value,
+                passed=attempt.qc.passed if attempt.qc else None,
+                score=attempt.qc.score if attempt.qc else None,
+                issues=attempt.qc.issues if attempt.qc else [],
+                error=attempt.error,
+                generations_used=self._budget.used,
+            )
+        )
+
+    def _complete_passed_attempt(
+        self, shot: Shot, kind: AssetKind, state: AssetState, attempt: Attempt
+    ) -> None:
+        with self._manifest_lock:
+            state.status = AssetStatus.PASSED
+            state.selected_attempt = attempt.number
+        self._emit(
+            RunEvent(
+                "asset_passed",
+                asset=kind.value,
+                shot_id=shot.id,
+                attempt=attempt.number,
+            )
+        )
+        with self._manifest_lock:
+            self._project.save_manifest(self._manifest)
+
+    def _run_asset(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        *,
+        client: ComfyClient | None = None,
+        defer_continue_fallback: bool = False,
+    ) -> bool:
+        """Process one shot sequentially. Returns True only if CONTINUE handoff needs fallback."""
         if self._abort_event.is_set():
-            return
+            return False
         state = shot.asset(kind)
         if (
             shot.continuity is ContinuityMode.CONTINUE
@@ -1052,11 +1779,13 @@ class ShotRunner:
             # phase takes it as well, for stills an earlier still-only run had to defer.
             settled = self._take_handoff_still(shot, shot.still)
             if kind is AssetKind.STILL and settled:
-                return
+                return False
+            if kind is AssetKind.VIDEO and not settled and defer_continue_fallback:
+                return True
         if kind is AssetKind.VIDEO and shot.still.status is not AssetStatus.PASSED:
             # Never spend video time on a still that has not passed QC or been accepted.
             log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
-            return
+            return False
         active_client: ComfyClient | None = client
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
         exc_info: tuple[Any, Any, Any] = (None, None, None)
@@ -1076,23 +1805,20 @@ class ShotRunner:
                     self._mark_exhausted(shot, kind, state)
                     break
                 generations_used = self._budget.consume()
+                can_repair = (
+                    kind is AssetKind.STILL and self._still_repair_template(shot) is not None
+                )
+                try:
+                    plan = self._policy.prepare(shot, kind, can_repair=can_repair)
+                except BaseException:
+                    self._budget.refund()
+                    raise
                 if active_client is None:
                     try:
                         active_client, lease_handle = self._acquire_shot_client()
                     except BaseException:
                         self._budget.refund()
                         raise
-                can_repair = (
-                    kind is AssetKind.STILL and self._still_repair_template(shot) is not None
-                )
-                try:
-                    # Serialize RetryPolicy.prepare under _qc_lock so prompt rewrites and Vision QC
-                    # never race on the shared LLMClient instance (_qc_lock -> _manifest_lock).
-                    with self._qc_lock:
-                        plan = self._policy.prepare(shot, kind, can_repair=can_repair)
-                except BaseException:
-                    self._budget.refund()
-                    raise
                 with self._manifest_lock:
                     shot.review = Review()  # any earlier review no longer describes this shot
                 try:
@@ -1112,83 +1838,36 @@ class ShotRunner:
                     # reserved slot was never spent.
                     self._budget.refund()
                     raise
-                repair_instruction = state.repair_instruction
-                has_explicit_instruction = bool(repair_instruction and repair_instruction.strip())
-                prev_attempt = None
-                if (
-                    plan.strategy is RetryStrategy.REPAIR_STILL
-                    and state.repair_source_attempt is not None
-                ):
-                    prev_attempt = next(
-                        (a for a in state.attempts if a.number == state.repair_source_attempt),
-                        None,
-                    )
-                if prev_attempt is None and state.attempts:
-                    prev_attempt = state.attempts[-1]
-                try:
-                    attempt = self._attempt(
-                        shot,
-                        kind,
-                        plan,
-                        previous_attempt=prev_attempt,
-                        repair_instruction=repair_instruction,
-                        client=active_client,
-                    )
-                except ConfigError:
-                    if plan.strategy is RetryStrategy.REPAIR_STILL:
-                        with self._manifest_lock:
-                            state.param_overrides.pop("repair_mask", None)
-                            state.param_overrides.pop("repair_markup", None)
-                    raise
-                # Anti-regression guard for targeted in-place still repair
-                # (inspired by afj176/open-cinema-studio studio.py:_repair_frame).
-                if (
-                    plan.strategy is RetryStrategy.REPAIR_STILL
-                    and prev_attempt is not None
-                    and prev_attempt.qc is not None
-                    and attempt.qc is not None
-                    and not attempt.qc.passed
-                ):
-                    if has_explicit_instruction and not prev_attempt.qc.passed:
-                        regressed = (
-                            attempt.qc.has_hard_failure and not prev_attempt.qc.has_hard_failure
-                        ) or attempt.qc.score < prev_attempt.qc.score
-                    else:
-                        old_failed = {c.name for c in prev_attempt.qc.failed_checks}
-                        new_failed = {c.name for c in attempt.qc.failed_checks}
-                        improved = new_failed <= old_failed and len(attempt.qc.issues) < len(
-                            prev_attempt.qc.issues
-                        )
-                        regressed = not improved
-                    if regressed:
-                        attempt.regressed = True
-                        log.info(
-                            "%s still repair did not improve on attempt %d (%s -> %s); "
-                            "excluding regressed repair from best_attempt selection",
-                            shot.id,
-                            prev_attempt.number,
-                            len(prev_attempt.qc.issues),
-                            len(attempt.qc.issues),
-                        )
-                with self._manifest_lock:
-                    if attempt.error is None or plan.strategy is not RetryStrategy.REPAIR_STILL:
-                        state.clear_pending_overrides()
-                    state.attempts.append(attempt)
-                    self._manifest.total_generations += 1
-                self._emit(
-                    RunEvent(
-                        "attempt_finished",
-                        asset=kind.value,
-                        shot_id=shot.id,
-                        attempt=attempt.number,
-                        strategy=attempt.strategy.value,
-                        passed=attempt.qc.passed if attempt.qc else None,
-                        score=attempt.qc.score if attempt.qc else None,
-                        issues=attempt.qc.issues if attempt.qc else [],
-                        error=attempt.error,
-                        generations_used=self._budget.used,
-                    )
+                prev_attempt, repair_instruction, has_explicit_instruction = (
+                    self._resolve_prev_attempt(shot, kind, plan)
                 )
+                prepared = self._prepare_attempt_render(
+                    shot,
+                    kind,
+                    plan,
+                    previous_attempt=prev_attempt,
+                    repair_instruction=repair_instruction,
+                    has_explicit_instruction=has_explicit_instruction,
+                )
+                self._render_prepared_attempt(prepared, client=active_client)
+                self._evaluate_prepared_attempt(prepared)
+                attempt = prepared.attempt
+                if attempt.error is None:
+                    if self._needs_skin_fix(prepared):
+                        self._maybe_apply_skin_fix(
+                            shot, attempt, prepared.destination, client=active_client
+                        )
+                    if kind is AssetKind.VIDEO and attempt.qc is not None:
+                        attempt.sync_delay_seconds = self._extract_sync_delay(shot, attempt.qc)
+                        if (
+                            attempt.qc.passed
+                            and shot.type is not ShotType.LIPSYNC
+                            and shot.continuity is not ContinuityMode.CONTINUE
+                        ):
+                            attempt.optimal_in_offset = self._select_optimal_in_offset(
+                                shot, prepared.destination
+                            )
+                self._apply_anti_regression_and_record(prepared)
                 if attempt.qc is not None and attempt.qc.passed:
                     # Smart Cutaway Rescue: if lip-sync correlation is critically low on an
                     # advisory pass and smart_cutaway_rescue is enabled, convert to a b-roll
@@ -1200,24 +1879,11 @@ class ShotRunner:
                         and self._convert_lipsync_to_broll(shot, state, client=active_client)
                     ):
                         continue
+                    self._complete_passed_attempt(shot, kind, state, attempt)
+                else:
                     with self._manifest_lock:
-                        state.status = AssetStatus.PASSED
-                        state.selected_attempt = attempt.number
-                    self._emit(
-                        RunEvent(
-                            "asset_passed",
-                            asset=kind.value,
-                            shot_id=shot.id,
-                            attempt=attempt.number,
-                        )
-                    )
-                with self._manifest_lock:
-                    self._project.save_manifest(self._manifest)
-                if (
-                    attempt.error is not None
-                    and len(state.attempts) > 1
-                    and state.attempts[-2].error == attempt.error
-                ):
+                        self._project.save_manifest(self._manifest)
+                if self._same_error_twice(state, attempt):
                     # A different seed or prompt cannot fix a missing model or a dead network,
                     # so stop here and leave the shot pending for the next run.
                     with self._manifest_lock:
@@ -1236,8 +1902,9 @@ class ShotRunner:
         finally:
             if active_client is not None and lease_handle is not None:
                 self._release_shot_client(active_client, lease_handle, exc_info)
+        return False
 
-    def _attempt(
+    def _prepare_attempt_render(
         self,
         shot: Shot,
         kind: AssetKind,
@@ -1245,8 +1912,8 @@ class ShotRunner:
         *,
         previous_attempt: Attempt | None = None,
         repair_instruction: str | None = None,
-        client: ComfyClient | None = None,
-    ) -> Attempt:
+        has_explicit_instruction: bool = False,
+    ) -> _PreparedAttempt:
         state = shot.asset(kind)
         plate = self._plate_for(shot) if kind is AssetKind.STILL else None
         notation = self._project.config.comfy.reference_notation
@@ -1522,57 +2189,88 @@ class ShotRunner:
             params=dict(state.param_overrides),
         )
         destination = self._project.asset_path(shot, kind, plan.number)
+        return _PreparedAttempt(
+            shot=shot,
+            kind=kind,
+            plan=plan,
+            attempt=attempt,
+            destination=destination,
+            prev_attempt=previous_attempt,
+            has_explicit_instruction=has_explicit_instruction,
+            still_refs=still_refs,
+            still_targets=still_targets,
+            prop_refs=prop_refs,
+            repair_source=repair_source,
+            video_refs=video_refs,
+            video_targets=video_targets,
+            video_spot_plate=video_spot_plate,
+            video_grade_ref=video_grade_ref,
+            video_char_ref_videos=video_char_ref_videos,
+            video_driving=video_driving,
+            video_context_source=video_context_source,
+        )
+
+    def _render_prepared_attempt(
+        self, prepared: _PreparedAttempt, *, client: ComfyClient | None = None
+    ) -> None:
+        shot = prepared.shot
+        kind = prepared.kind
+        plan = prepared.plan
+        attempt = prepared.attempt
+        state = shot.asset(kind)
         log.info("%s %s attempt %d (%s)", shot.id, kind.value, plan.number, plan.strategy.value)
         try:
             if kind is AssetKind.STILL:
                 self._generate_still(
                     shot,
                     attempt,
-                    destination,
-                    still_refs,
-                    prop_refs,
-                    repair_source=repair_source,
-                    used_targets=still_targets,
+                    prepared.destination,
+                    prepared.still_refs,
+                    prepared.prop_refs,
+                    repair_source=prepared.repair_source,
+                    used_targets=prepared.still_targets,
                     client=client,
                 )
             else:
                 self._generate_video(
                     shot,
                     attempt,
-                    destination,
-                    prop_refs,
-                    video_refs=video_refs,
-                    used_targets=video_targets,
-                    spot_plate=video_spot_plate,
-                    grade_ref=video_grade_ref,
-                    char_ref_videos=video_char_ref_videos,
-                    driving_video=video_driving,
-                    context_source=video_context_source,
+                    prepared.destination,
+                    prepared.prop_refs,
+                    video_refs=prepared.video_refs,
+                    used_targets=prepared.video_targets,
+                    spot_plate=prepared.video_spot_plate,
+                    grade_ref=prepared.video_grade_ref,
+                    char_ref_videos=prepared.video_char_ref_videos,
+                    driving_video=prepared.video_driving,
+                    context_source=prepared.video_context_source,
                     client=client,
                 )
-            attempt.path = self._project.rel(destination)
-            with self._qc_lock:
-                attempt.qc = self._check(shot, kind, destination)
-            if (
-                kind is AssetKind.STILL
-                and attempt.qc is not None
-                and attempt.qc.passed
-                and plan.strategy not in (RetryStrategy.REPAIR_STILL, RetryStrategy.HANDOFF)
-            ):
-                self._maybe_apply_skin_fix(shot, attempt, destination, client=client)
-            if kind is AssetKind.VIDEO and attempt.qc is not None:
-                attempt.sync_delay_seconds = self._extract_sync_delay(shot, attempt.qc)
-                if (
-                    attempt.qc.passed
-                    and shot.type is not ShotType.LIPSYNC
-                    and shot.continuity is not ContinuityMode.CONTINUE
-                ):
-                    attempt.optimal_in_offset = self._select_optimal_in_offset(shot, destination)
+        except ConfigError:
+            if plan.strategy is RetryStrategy.REPAIR_STILL:
+                with self._manifest_lock:
+                    state.param_overrides.pop("repair_mask", None)
+                    state.param_overrides.pop("repair_markup", None)
+            raise
         except (ComfyJobError, MediaToolError) as exc:
-            # The job itself failed. Record it and let the loop try again.
+            # The job itself failed. Record it and let the retry loop try again.
             log.warning("%s %s attempt %d errored: %s", shot.id, kind.value, plan.number, exc)
             attempt.error = str(exc)
-            return attempt
+
+    def _evaluate_prepared_attempt(self, prepared: _PreparedAttempt) -> None:
+        attempt = prepared.attempt
+        if attempt.error is not None:
+            return
+        shot = prepared.shot
+        kind = prepared.kind
+        plan = prepared.plan
+        try:
+            attempt.path = self._project.rel(prepared.destination)
+            attempt.qc = self._check(shot, kind, prepared.destination)
+        except (ComfyJobError, MediaToolError) as exc:
+            log.warning("%s %s attempt %d errored: %s", shot.id, kind.value, plan.number, exc)
+            attempt.error = str(exc)
+            return
         outcome = "passed" if attempt.qc.passed else "failed: " + "; ".join(attempt.qc.issues)
         log.info(
             "%s %s attempt %d QC %.2f %s",
@@ -1582,7 +2280,6 @@ class ShotRunner:
             attempt.qc.score,
             outcome,
         )
-        return attempt
 
     @staticmethod
     def _extract_sync_delay(shot: Shot, report: QCReport) -> float:
@@ -2029,35 +2726,43 @@ class ShotRunner:
             job_timeout=template.bindings.job_timeout,
         )
 
-    def _maybe_apply_skin_fix(
-        self,
-        shot: Shot,
-        attempt: Attempt,
-        destination: Path,
-        *,
-        client: ComfyClient | None = None,
-    ) -> None:
-        """Run optional 1-pass skin_fix refinement on an approved singer still with QC guard."""
+    def _needs_skin_fix(self, prepared: _PreparedAttempt) -> bool:
+        """True when an approved singer still qualifies for 1-pass skin_fix refinement."""
         skin_cfg = self._project.config.skin_fix
+        shot = prepared.shot
+        attempt = prepared.attempt
         if (
-            not skin_cfg.enabled
+            prepared.kind is not AssetKind.STILL
+            or prepared.plan.strategy in (RetryStrategy.REPAIR_STILL, RetryStrategy.HANDOFF)
+            or not skin_cfg.enabled
             or not shot.type.shows_singer
             or "skin_fix" not in self._templates
             or attempt.qc is None
             or not attempt.qc.passed
-            or not destination.is_file()
+            or not prepared.destination.is_file()
         ):
-            return
+            return False
         skin_template = self._templates["skin_fix"]
         if not skin_template.accepts("image"):
             log.warning(
                 "%s skipping skin_fix: workflow 'skin_fix' has no 'image' binding",
                 shot.id,
             )
-            return
+            return False
+        return True
+
+    def _render_skin_fix(self, job: _SkinFixJob, *, client: ComfyClient | None = None) -> None:
+        """Run the GPU render portion of skin_fix into a temp file on disk."""
+        prepared = job.prepared
+        shot = prepared.shot
+        attempt = prepared.attempt
+        destination = prepared.destination
+        skin_cfg = self._project.config.skin_fix
+        skin_template = self._templates["skin_fix"]
         video = self._project.config.video
         width, height = video.generation_size(draft=self._draft)
         strength = float(skin_cfg.strength_by_framing.get(shot.framing.value, 0.3))
+        job.strength = strength
         params: dict[str, Any] = {
             "image": self._upload(destination, client=client),
             "positive_prompt": attempt.prompt,
@@ -2075,6 +2780,7 @@ class ShotRunner:
         )
         os.close(fd)
         skin_dst = Path(tmp_name)
+        job.skin_dst = skin_dst
         try:
             self._run_comfy(
                 skin_template.render(params),
@@ -2083,24 +2789,49 @@ class ShotRunner:
                 client=client,
                 job_timeout=skin_template.bindings.job_timeout,
             )
-            with self._qc_lock:
-                skin_qc = self._check(shot, AssetKind.STILL, skin_dst)
+        except (ComfyJobError, MediaToolError) as exc:
+            skin_dst.unlink(missing_ok=True)
+            job.skin_dst = None
+            job.error = str(exc)
+            log.warning(
+                "%s still skin_fix errored (%s); keeping original approved still", shot.id, exc
+            )
+        except BaseException:
+            skin_dst.unlink(missing_ok=True)
+            job.skin_dst = None
+            raise
+
+    def _evaluate_skin_fix(self, job: _SkinFixJob) -> None:
+        """Run QC on the rendered skin_fix candidate and adopt or reject it."""
+        skin_dst = job.skin_dst
+        if skin_dst is None or job.error is not None:
+            return
+        prepared = job.prepared
+        shot = prepared.shot
+        attempt = prepared.attempt
+        destination = prepared.destination
+        skin_template = self._templates["skin_fix"]
+        assert attempt.qc is not None
+        try:
+            skin_qc = self._check(shot, AssetKind.STILL, skin_dst)
             orig_qc = attempt.qc
             if skin_qc.passed and (orig_qc.score - skin_qc.score) <= 0.05 + 1e-9:
                 os.replace(skin_dst, destination)
+                job.skin_dst = None
                 attempt.qc = skin_qc
                 attempt.params["skin_fix"] = True
                 if skin_template.accepts("lora_strength"):
-                    attempt.params["skin_fix_lora_strength"] = strength
+                    attempt.params["skin_fix_lora_strength"] = job.strength
                 log.info(
                     "%s still skin_fix adopted (QC %.2f -> %.2f, lora_strength=%.2f)",
                     shot.id,
                     orig_qc.score,
                     skin_qc.score,
-                    strength,
+                    job.strength,
                 )
             else:
                 skin_dst.unlink(missing_ok=True)
+                job.skin_dst = None
                 log.info(
                     "%s still skin_fix rejected (passed=%s, QC %.2f -> %.2f); keeping original",
                     shot.id,
@@ -2110,12 +2841,38 @@ class ShotRunner:
                 )
         except (ComfyJobError, MediaToolError) as exc:
             skin_dst.unlink(missing_ok=True)
+            job.skin_dst = None
             log.warning(
                 "%s still skin_fix errored (%s); keeping original approved still", shot.id, exc
             )
         except BaseException:
             skin_dst.unlink(missing_ok=True)
+            job.skin_dst = None
             raise
+
+    def _maybe_apply_skin_fix(
+        self,
+        shot: Shot,
+        attempt: Attempt,
+        destination: Path,
+        *,
+        client: ComfyClient | None = None,
+    ) -> None:
+        """Run optional 1-pass skin_fix refinement on an approved singer still with QC guard."""
+        prepared = _PreparedAttempt(
+            shot=shot,
+            kind=AssetKind.STILL,
+            plan=AttemptPlan(number=attempt.number, strategy=attempt.strategy, seed=attempt.seed),
+            attempt=attempt,
+            destination=destination,
+            prev_attempt=None,
+            has_explicit_instruction=False,
+        )
+        if not self._needs_skin_fix(prepared):
+            return
+        job = _SkinFixJob(prepared=prepared, cutaway_rescue=None)
+        self._render_skin_fix(job, client=client)
+        self._evaluate_skin_fix(job)
 
     @staticmethod
     def _template_supports_lipsync_audio(template: WorkflowTemplate) -> bool:
@@ -2438,16 +3195,18 @@ class ShotRunner:
 
     def _beats_for_shot(self, shot: Shot) -> list[float] | None:
         """Beat timestamps relative to ``shot.audio_slice.start`` for beat-motion telemetry."""
-        if self._analysis_beats is None:
-            try:
-                self._analysis_beats = list(self._project.load_analysis().beats)
-            except Exception:  # noqa: BLE001
-                self._analysis_beats = []
-        if not self._analysis_beats:
+        with self._state_lock:
+            if self._analysis_beats is None:
+                try:
+                    self._analysis_beats = list(self._project.load_analysis().beats)
+                except Exception:  # noqa: BLE001
+                    self._analysis_beats = []
+            beats = self._analysis_beats
+        if not beats:
             return None
         start = shot.audio_slice.start
         end = shot.audio_slice.end
-        rel = [round(b - start, 4) for b in self._analysis_beats if start <= b <= end]
+        rel = [round(b - start, 4) for b in beats if start <= b <= end]
         return rel if len(rel) >= 2 else None
 
     def _can_become_cutaway(self, shot: Shot) -> bool:
@@ -2476,26 +3235,22 @@ class ShotRunner:
             return False
         return sync_check.metrics["correlation"] < retry_cfg.smart_cutaway_max_correlation
 
-    def _convert_lipsync_to_broll(
+    def _begin_cutaway_rescue(
         self,
         shot: Shot,
         state: AssetState,
         *,
-        client: ComfyClient | None = None,
-    ) -> bool:
-        """Convert a weak or exhausted singing shot into a cutaway if within the cutaway run cap.
-
-        Credits & Attribution:
-            Smart Cutaway rescue prioritizing weak-lip-sync singing shots inspired by
-            ``VisualFrisson/ComfyUI-OneShotMV`` (``fv/broll.py``).
-        """
+        on_fail: str,
+        passed_attempt: Attempt | None = None,
+    ) -> _CutawayRescueContext | None:
+        """Reserve a cutaway slot under ``_manifest_lock`` and snapshot ``shot`` for rollback."""
         with self._manifest_lock:
             if (
                 not self._can_become_cutaway(shot)
                 or "t2i" not in self._templates
                 or "i2v" not in self._templates
             ):
-                return False
+                return None
             # Snapshot mutable shot fields so a failed cutaway still or exception rolls back
             # cleanly. Mutating shot.type to BROLL under _manifest_lock also reserves this
             # slot against adjacent parallel workers checking the 2-cutaway run cap.
@@ -2530,32 +3285,41 @@ class ShotRunner:
             shot.still.reset(self._project.config.attempt_budget(shot.start))
             shot.still.prompt_override = None
             shot.still.param_overrides = {}
+            return _CutawayRescueContext(
+                shot=shot,
+                video_state=state,
+                snapshot=snapshot,
+                on_fail=on_fail,
+                passed_attempt=passed_attempt,
+            )
 
-        def _restore() -> None:
-            with self._manifest_lock:
-                (
-                    shot.fallback_from,
-                    shot.type,
-                    shot.continuity,
-                    shot.character,
-                    shot.characters,
-                    shot.singers,
-                    shot.wardrobe,
-                    shot.character_wardrobes,
-                    shot.still_prompt,
-                    shot.motion_prompt,
-                    shot.still,
-                ) = snapshot
-
-        try:
-            self._run_asset(shot, AssetKind.STILL, client=client)
-        except BaseException:
-            _restore()
-            raise
-        if shot.still.status is not AssetStatus.PASSED:
-            _restore()
-            return False
+    def _restore_cutaway_rescue(self, ctx: _CutawayRescueContext) -> None:
+        """Idempotently roll back a cutaway rescue snapshot."""
         with self._manifest_lock:
+            if ctx.restored:
+                return
+            ctx.restored = True
+            shot = ctx.shot
+            (
+                shot.fallback_from,
+                shot.type,
+                shot.continuity,
+                shot.character,
+                shot.characters,
+                shot.singers,
+                shot.wardrobe,
+                shot.character_wardrobes,
+                shot.still_prompt,
+                shot.motion_prompt,
+                shot.still,
+            ) = ctx.snapshot
+
+    def _commit_cutaway_rescue(self, ctx: _CutawayRescueContext) -> None:
+        """Finalize conversion to b-roll after the cutaway still passes QC."""
+        shot = ctx.shot
+        state = ctx.video_state
+        with self._manifest_lock:
+            ctx.restored = True  # committed; must not roll back
             state.reset(self._project.config.attempt_budget(shot.start))
             state.prompt_override = None
             state.param_overrides = {}
@@ -2566,6 +3330,32 @@ class ShotRunner:
             shot.id,
         )
         self._emit(RunEvent("shot_converted", shot_id=shot.id, asset=AssetKind.VIDEO.value))
+
+    def _convert_lipsync_to_broll(
+        self,
+        shot: Shot,
+        state: AssetState,
+        *,
+        client: ComfyClient | None = None,
+    ) -> bool:
+        """Convert a weak or exhausted singing shot into a cutaway if within the cutaway run cap.
+
+        Credits & Attribution:
+            Smart Cutaway rescue prioritizing weak-lip-sync singing shots inspired by
+            ``VisualFrisson/ComfyUI-OneShotMV`` (``fv/broll.py``).
+        """
+        ctx = self._begin_cutaway_rescue(shot, state, on_fail="keep_passed_video")
+        if ctx is None:
+            return False
+        try:
+            self._run_asset(shot, AssetKind.STILL, client=client)
+        except BaseException:
+            self._restore_cutaway_rescue(ctx)
+            raise
+        if shot.still.status is not AssetStatus.PASSED:
+            self._restore_cutaway_rescue(ctx)
+            return False
+        self._commit_cutaway_rescue(ctx)
         return True
 
     def _keep_vision_passing_singing_take(self, shot: Shot, state: AssetState) -> bool:
@@ -2793,33 +3583,37 @@ class ShotRunner:
         if mute_spans:
             stamp["mute_spans"] = [list(span) for span in mute_spans]
         marker = path.with_name(f"{path.name}.json")
-        if not path.is_file() or _read_stamp(marker) != stamp:
-            media.prepare_audio_slice(
-                source_path,
-                path,
-                shot.audio_slice.start,
-                shot.audio_slice.end,
-                target_duration=target_dur if video_cfg.audio_mirror_pad else None,
-                vae_offset_seconds=video_cfg.audio_vae_offset_seconds,
-                mirror_pad=video_cfg.audio_mirror_pad,
-            )
-            if mute_spans:
-                # Align relative mute offsets with prepare_audio_slice's VAE-shifted start.
-                effective_slice_start = shot.audio_slice.start + video_cfg.audio_vae_offset_seconds
-                rel_mutes = [
-                    (a - effective_slice_start, b - effective_slice_start) for a, b in mute_spans
-                ]
-                # If the slice end itself was muted (duet handoff) and mirror-padded, keep the
-                # padded overrun region muted too so foreign vocals are never mirrored back in.
-                slice_len = shot.audio_slice.end - shot.audio_slice.start
-                if (
-                    video_cfg.audio_mirror_pad
-                    and target_dur > slice_len
-                    and any(b >= slice_len - 0.02 for _, b in rel_mutes)
-                ):
-                    rel_mutes.append((slice_len, target_dur))
-                media.mute_audio_spans(path, rel_mutes)
-            atomic_write(marker, json.dumps(stamp))
+        with self._media_cache_lock:
+            if not path.is_file() or _read_stamp(marker) != stamp:
+                media.prepare_audio_slice(
+                    source_path,
+                    path,
+                    shot.audio_slice.start,
+                    shot.audio_slice.end,
+                    target_duration=target_dur if video_cfg.audio_mirror_pad else None,
+                    vae_offset_seconds=video_cfg.audio_vae_offset_seconds,
+                    mirror_pad=video_cfg.audio_mirror_pad,
+                )
+                if mute_spans:
+                    # Align relative mute offsets with prepare_audio_slice's VAE-shifted start.
+                    effective_slice_start = (
+                        shot.audio_slice.start + video_cfg.audio_vae_offset_seconds
+                    )
+                    rel_mutes = [
+                        (a - effective_slice_start, b - effective_slice_start)
+                        for a, b in mute_spans
+                    ]
+                    # If the slice end itself was muted (duet handoff) and mirror-padded, keep the
+                    # padded overrun region muted too so foreign vocals are never mirrored back in.
+                    slice_len = shot.audio_slice.end - shot.audio_slice.start
+                    if (
+                        video_cfg.audio_mirror_pad
+                        and target_dur > slice_len
+                        and any(b >= slice_len - 0.02 for _, b in rel_mutes)
+                    ):
+                        rel_mutes.append((slice_len, target_dur))
+                    media.mute_audio_spans(path, rel_mutes)
+                atomic_write(marker, json.dumps(stamp))
         return path
 
     def _ensure_conditioning_audio(self, shot: Shot) -> Path:
@@ -2915,9 +3709,10 @@ class ShotRunner:
             "fps": fps,
         }
         marker = mp4_path.with_name(f"{mp4_path.name}.json")
-        if not mp4_path.is_file() or _read_stamp(marker) != stamp:
-            media.audio_to_black_video(wav_path, mp4_path, fps=fps)
-            atomic_write(marker, json.dumps(stamp))
+        with self._media_cache_lock:
+            if not mp4_path.is_file() or _read_stamp(marker) != stamp:
+                media.audio_to_black_video(wav_path, mp4_path, fps=fps)
+                atomic_write(marker, json.dumps(stamp))
         return mp4_path
 
     def _upload_table_for(self, client: ComfyClient) -> _UploadTable:

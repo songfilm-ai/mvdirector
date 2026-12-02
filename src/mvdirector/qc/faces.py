@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -166,6 +167,7 @@ class IdentityReference:
             [reference_images] if isinstance(reference_images, Path) else list(reference_images)
         )
         self._embedding: np.ndarray | None = None
+        self._lock = threading.Lock()
 
     @property
     def paths(self) -> list[Path]:
@@ -174,19 +176,23 @@ class IdentityReference:
 
     @property
     def embedding(self) -> np.ndarray:
-        if self._embedding is None:
-            vectors = []
-            for path in self._paths:
-                faces = self._analyzer.faces(load_rgb(path))
-                if faces and faces[0].embedding is not None:
-                    vector = np.asarray(faces[0].embedding, dtype=np.float64)
-                    vectors.append(vector / max(float(np.linalg.norm(vector)), 1e-12))
-            if not vectors:
-                names = ", ".join(path.name for path in self._paths)
-                raise ValueError(f"No face found in the reference image(s): {names}")
-            mean = np.mean(vectors, axis=0)
-            self._embedding = mean / max(float(np.linalg.norm(mean)), 1e-12)
-        return self._embedding
+        cached = self._embedding
+        if cached is not None:
+            return cached
+        with self._lock:
+            if self._embedding is None:
+                vectors = []
+                for path in self._paths:
+                    faces = self._analyzer.faces(load_rgb(path))
+                    if faces and faces[0].embedding is not None:
+                        vector = np.asarray(faces[0].embedding, dtype=np.float64)
+                        vectors.append(vector / max(float(np.linalg.norm(vector)), 1e-12))
+                if not vectors:
+                    names = ", ".join(path.name for path in self._paths)
+                    raise ValueError(f"No face found in the reference image(s): {names}")
+                mean = np.mean(vectors, axis=0)
+                self._embedding = mean / max(float(np.linalg.norm(mean)), 1e-12)
+            return self._embedding
 
     def similarity(self, face: Face) -> float | None:
         if face.embedding is None:
@@ -215,12 +221,14 @@ class MediaPipeFaceAnalyzer:
 
         self._detector, _ = _load_mediapipe_model(create, *_FACE_DETECTOR_MODEL, model_path)
         self._closed = False
+        self._lock = threading.Lock()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._detector.close()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._detector.close()
 
     def __enter__(self) -> MediaPipeFaceAnalyzer:
         return self
@@ -229,12 +237,17 @@ class MediaPipeFaceAnalyzer:
         self.close()
 
     def faces(self, image: np.ndarray) -> list[Face]:
-        if self._closed:
-            raise RuntimeError("MediaPipeFaceAnalyzer has been closed")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("MediaPipeFaceAnalyzer has been closed")
         if not _validate_rgb_image(image):
             return []
         frame_height, frame_width = image.shape[0], image.shape[1]
-        result = self._detector.detect(_to_mp_image(self._mp, image))
+        mp_image = _to_mp_image(self._mp, image)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("MediaPipeFaceAnalyzer has been closed")
+            result = self._detector.detect(mp_image)
         found: list[Face] = []
         for detection in result.detections or []:
             box = detection.bounding_box
@@ -274,13 +287,17 @@ class InsightFaceAnalyzer:
             ) from exc
         self._app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
         self._app.prepare(ctx_id=-1, det_size=(640, 640))
+        self._lock = threading.Lock()
 
     def faces(self, image: np.ndarray) -> list[Face]:
         if not _validate_rgb_image(image):
             return []
         height, width = image.shape[0], image.shape[1]
+        bgr = image[:, :, ::-1]
+        with self._lock:
+            detected = self._app.get(bgr)
         found = []
-        for f in self._app.get(image[:, :, ::-1]):  # insightface expects BGR
+        for f in detected:  # insightface expects BGR
             x1 = max(0, min(width, int(round(float(f.bbox[0])))))
             y1 = max(0, min(height, int(round(float(f.bbox[1])))))
             x2 = max(x1, min(width, int(round(float(f.bbox[2])))))

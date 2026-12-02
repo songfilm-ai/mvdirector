@@ -123,9 +123,11 @@ class OpenAIChat(ChatBackend):
         return wire
 
     def _response_format(self, schema: type[BaseModel]) -> dict[str, Any] | None:
-        if self._json_mode == "object":
+        with self._lock:
+            json_mode = self._json_mode
+        if json_mode == "object":
             return {"type": "json_object"}
-        if self._json_mode == "schema":
+        if json_mode == "schema":
             return {
                 "type": "json_schema",
                 "json_schema": {"name": schema.__name__, "schema": schema.model_json_schema()},
@@ -150,13 +152,16 @@ class OpenAIChat(ChatBackend):
         response = self._http.post(self._url, payload, unreachable_hint=hint, no_retry_words=words)
         if response_format and response.status_code == 400 and _mentions_json_mode(response.text):
             # Some servers do not support it. Remember that and ask in the prompt alone.
-            log.warning(
-                "%s does not accept response_format (%s); continuing with the prompt alone. "
-                "Set llm.json_mode: off to silence this.",
-                self._provider,
-                error_message(response),
-            )
-            self._json_mode = "off"
+            with self._lock:
+                first_disable = self._json_mode != "off"
+                self._json_mode = "off"
+            if first_disable:
+                log.warning(
+                    "%s does not accept response_format (%s); continuing with the prompt alone. "
+                    "Set llm.json_mode: off to silence this.",
+                    self._provider,
+                    error_message(response),
+                )
             payload.pop("response_format")
             response = self._http.post(
                 self._url, payload, unreachable_hint=hint, no_retry_words=words
@@ -175,7 +180,9 @@ class OpenAIChat(ChatBackend):
         images: bool,
     ) -> Reply:
         payload["stream"] = True
-        if self._stream_include_usage:
+        with self._lock:
+            include_usage = self._stream_include_usage
+        if include_usage:
             payload["stream_options"] = {"include_usage": True}
         response, events = self._http.post_sse(
             self._url, payload, unreachable_hint=hint, no_retry_words=words
@@ -185,7 +192,8 @@ class OpenAIChat(ChatBackend):
                 break
             retried = False
             if "stream_options" in payload and _mentions_stream_options(response.text):
-                self._stream_include_usage = False
+                with self._lock:
+                    self._stream_include_usage = False
                 payload.pop("stream_options", None)
                 retried = True
             if (
@@ -193,13 +201,16 @@ class OpenAIChat(ChatBackend):
                 and response_format
                 and _mentions_json_mode(response.text)
             ):
-                log.warning(
-                    "%s does not accept response_format (%s); continuing with the prompt alone. "
-                    "Set llm.json_mode: off to silence this.",
-                    self._provider,
-                    error_message(response),
-                )
-                self._json_mode = "off"
+                with self._lock:
+                    first_disable = self._json_mode != "off"
+                    self._json_mode = "off"
+                if first_disable:
+                    log.warning(
+                        "%s does not accept response_format (%s); continuing with the prompt "
+                        "alone. Set llm.json_mode: off to silence this.",
+                        self._provider,
+                        error_message(response),
+                    )
                 payload.pop("response_format", None)
                 retried = True
             if not retried:

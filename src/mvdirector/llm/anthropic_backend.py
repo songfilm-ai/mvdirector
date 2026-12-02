@@ -79,11 +79,13 @@ class AnthropicChat(ChatBackend):
         self._client = client
 
     def close(self) -> None:
-        if self._owned_client:
-            closer = getattr(self._client, "close", None)
-            if callable(closer):
-                closer()
+        with self._lock:
+            if not self._owned_client:
+                return
             self._owned_client = False
+        closer = getattr(self._client, "close", None)
+        if callable(closer):
+            closer()
 
     def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:
         try:

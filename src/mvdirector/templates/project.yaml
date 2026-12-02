@@ -88,7 +88,7 @@ comfy:
   request_timeout: 60
   job_timeout: 1800
   poll_interval: 3
-  max_concurrency: 1             # shots rendered in parallel per wave (>1 for serverless / multi-pod)
+  max_concurrency: 2             # shots rendered in parallel (2 overlaps GPU + QC; raise for serverless / multi-pod)
   cleanup_after_download: true   # delete each finished prompt from ComfyUI's history once downloaded
   output_dir: null               # ComfyUI's output folder (e.g. ${COMFY_OUTPUT_DIR}) to also delete downloaded files
   workflows_dir: workflows

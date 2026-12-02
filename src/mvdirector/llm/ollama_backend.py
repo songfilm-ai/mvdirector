@@ -105,11 +105,14 @@ class OllamaChat(ChatBackend):
             "stream": False,
             "options": {"num_ctx": self._num_ctx, "num_predict": self._max_tokens},
         }
-        if self._disable_think:
+        with self._lock:
+            disable_think = self._disable_think
+            json_mode = self._json_mode
+        if disable_think:
             payload["think"] = False
-        if self._json_mode == "object":
+        if json_mode == "object":
             payload["format"] = "json"
-        elif self._json_mode == "schema":
+        elif json_mode == "schema":
             payload["format"] = schema.model_json_schema()
         hint = f"Is Ollama running at {redact_url(self._base_url)}? Start it with `ollama serve`."
         images = has_images(messages)
@@ -120,7 +123,8 @@ class OllamaChat(ChatBackend):
             and response.status_code in (400, 501)
             and _is_think_error(response.text)
         ):
-            self._disable_think = False
+            with self._lock:
+                self._disable_think = False
             payload.pop("think")
             response = self._http.post(
                 self._url, payload, unreachable_hint=hint, no_retry_words=words
@@ -130,12 +134,15 @@ class OllamaChat(ChatBackend):
             and response.status_code in (400, 501)
             and _is_format_error(response.text)
         ):
-            log.warning(
-                "Ollama does not accept this JSON format option (%s); continuing with the prompt "
-                "alone. Set llm.json_mode: off to silence this.",
-                error_message(response),
-            )
-            self._json_mode = "off"
+            with self._lock:
+                first_disable = self._json_mode != "off"
+                self._json_mode = "off"
+            if first_disable:
+                log.warning(
+                    "Ollama does not accept this JSON format option (%s); continuing with the "
+                    "prompt alone. Set llm.json_mode: off to silence this.",
+                    error_message(response),
+                )
             payload.pop("format")
             response = self._http.post(
                 self._url, payload, unreachable_hint=hint, no_retry_words=words
