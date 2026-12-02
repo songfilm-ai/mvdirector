@@ -4,7 +4,7 @@
 
 ## Supported Topologies (Setup- & Model-Neutral)
 
-`mvdirector` (`v1.0.0`) has been tested end-to-end **both fully locally and with ComfyUI running on a remote host**. Both ComfyUI and the LLM can run wherever works best for your hardware, using whichever models you choose:
+`mvdirector` (`v1.1.0`) has been tested end-to-end **both fully locally and with ComfyUI running on a remote host**. Both ComfyUI and the LLM can run wherever works best for your hardware, using whichever models you choose:
 
 | Topology | Where ComfyUI runs | Where `mvd` & LLM run | Example `COMFY_URL` |
 |---|---|---|---|
@@ -48,6 +48,10 @@ The extras let you install only what you use; by default `qc.on_missing_dependen
 | `syncnet` | PyTorch + MediaPipe for `qc.lipsync_backend: stable_syncnet` (ByteDance LatentSync's pixel-space `stable_syncnet.pt` under OpenRAIL++ paired with Apache-2.0 MediaPipe Face Detector for face cropping, avoiding Oxford VGG's research-only `syncnet_v2.model` and S3FD). Checkpoint (~1.6 GB) downloads once into `~/.cache/mvdirector/syncnet` (override with `MVD_SYNCNET_CACHE_DIR` or `qc.syncnet_model_path`). | Uses the default CPU-only MediaPipe mouth-vs-loudness check. |
 | `align` | `faster-whisper` word timestamps | Lyric timing is estimated from vocal activity. |
 | `stems` | MIT-licensed Demucs (`mvd prepare`) | Supply your own `inputs/vocals.wav` (and optional `drums.wav`). |
+| `core-dsp` | `scipy`, `soxr`, `pyloudnorm`, `mosqito`, `blind-rt60` for Blind Gut Pass & Stem Autopsy psychoacoustics/loudness | Falls back to built-in `numpy` / `librosa` heuristics. |
+| `ml-mir` | Neural MIR hooks (`beat-this`, `torchcrepe`, `silero-vad`, `transformers` CLAP) | Uses non-neural DSP analysis only. |
+| `stem-sep` | `audio-separator[cpu]` + `audioread` for BS-RoFormer / HTDemucs fallback stem sub-splitting | Uses Demucs (`stems`) or user-supplied stems. |
+| `prosody-gpl` | Optional GPLv3 Praat prosody / clinical vocal phonation metrics (`praat-parselmouth`: HNR, jitter, shimmer) | Skips Praat phonation metrics; omitted from default permissive installs. |
 | `ui` | Streamlit review UI | Use `mvd status`, `mvd approve`, `mvd reject`. |
 | `insightface` | InsightFace `buffalo_l` face-embedding similarity (`qc.face_backend: insightface`) | Identity is checked by the multimodal LLM (`vision_character`) against the reference sheet. |
 

@@ -71,6 +71,9 @@ Pass `background: false` on any async tool when you want to run synchronously (f
 | **Generate, Review & Export** | `mvd_generate`, `mvd_upscale`, `mvd_approve`, `mvd_reject`, `mvd_assemble`, `mvd_clean` |
 | **Async Job Control** | `mvd_task_status`, `mvd_task_stop` |
 
-## Bundled Agent Skill
+## Bundled Agent Guides
 
-The server exposes its workflow guide as MCP resource `mvdirector://skill` (`src/mvdirector/mcp/SKILL.md`), which MCP-capable agents can read via `resources/read` to learn the recommended stage order and operational guardrails.
+The server exposes two Markdown guides as MCP resources that MCP-capable agents can read via `resources/read`:
+
+- `mvdirector://skill` (`src/mvdirector/mcp/SKILL.md`) — the recommended end-to-end directing workflow, stage order, and operational guardrails.
+- `mvdirector://bootstrap` (`src/mvdirector/mcp/BOOTSTRAP.md`) — hardware/VRAM and ComfyUI `/object_info` probing, workflow stack selection, `.api.json`/`.bindings.json` authoring, and 1-shot canary smoke testing.
