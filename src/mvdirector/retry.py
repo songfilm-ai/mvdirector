@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import random
+import threading
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict
@@ -57,6 +58,7 @@ class RetryPolicy:
         self._config = config
         self._project_seed = project_seed
         self._llm = llm
+        self._lock = threading.Lock()
 
     def prepare(self, shot: Shot, kind: AssetKind, *, can_repair: bool = True) -> AttemptPlan:
         """Choose the next attempt's strategy and apply it to the asset's overrides."""
@@ -184,7 +186,8 @@ class RetryPolicy:
         if state.director_note and state.director_note.strip():
             hints = [state.director_note.strip(), *hints]
 
-        llm = self._llm
+        with self._lock:
+            llm = self._llm
         if llm is not None:
             prompt_label = "ORIGINAL PROMPT" if clean_slate else "CURRENT PROMPT"
             system_prompt = (
@@ -206,12 +209,16 @@ class RetryPolicy:
                 if reply.prompt.strip():
                     return reply.prompt.strip()
             except LLMUnavailableError as exc:
-                log.warning(
-                    "Prompt rewrite unavailable for %s (%s); disabling LLM rewrites for this run",
-                    shot.id,
-                    exc,
-                )
-                self._llm = None
+                with self._lock:
+                    first_disable = self._llm is not None
+                    self._llm = None
+                if first_disable:
+                    log.warning(
+                        "Prompt rewrite unavailable for %s (%s); disabling LLM rewrites for "
+                        "this run",
+                        shot.id,
+                        exc,
+                    )
             except LLMError as exc:
                 log.warning("Prompt rewrite failed for %s (%s); appending fix hints", shot.id, exc)
 

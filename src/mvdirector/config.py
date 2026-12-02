@@ -805,12 +805,13 @@ class ComfyConfig(_Section):
     job_timeout: float = Field(default=1800.0, gt=0.0, allow_inf_nan=False)
     poll_interval: float = Field(default=3.0, ge=0.0, allow_inf_nan=False)
     max_concurrency: int = Field(
-        default=1,
+        default=2,
         ge=1,
         le=MAX_COMFY_CONCURRENCY,
         description=(
-            "Maximum shots generated concurrently within each dependency wave "
-            "(1 = sequential; set >1 for RunPod Serverless or multi-pod pools)."
+            "Maximum shots generated concurrently (1 = strictly sequential; 2 = default, "
+            "pipelines GPU rendering with background QC even on a single ComfyUI server; "
+            "set higher for RunPod Serverless or multi-pod pools)."
         ),
     )
     workflows_dir: str = "workflows"

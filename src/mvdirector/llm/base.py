@@ -18,6 +18,7 @@ import logging
 import math
 import re
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -367,10 +368,13 @@ class ChatBackend(ABC):
         self._context_tokens = context_tokens
         self._warned_context = False
         self._on_call = on_call
+        self._lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
 
     def set_telemetry_hook(self, hook: Callable[[CallTelemetry], None] | None) -> None:
         """Attach or clear a callback invoked after each ``complete_json`` call."""
-        self._on_call = hook
+        with self._telemetry_lock:
+            self._on_call = hook
 
     def close(self) -> None:
         http = getattr(self, "_http", None)
@@ -388,7 +392,9 @@ class ChatBackend(ABC):
         system_prompt = schema_prompt(system, schema)
         messages: list[Message] = [{"role": "user", "content": content}]
         self._warn_if_large(system_prompt, messages)
-        started: float | None = time.monotonic() if self._on_call is not None else None
+        with self._telemetry_lock:
+            has_hook = self._on_call is not None
+        started: float | None = time.monotonic() if has_hook else None
         total_usage = TokenUsage()
         attempts = 0
         schema_retries = 0
@@ -476,37 +482,47 @@ class ChatBackend(ABC):
                 error_text = str(exc)
             raise
         finally:
-            if self._on_call is not None:
-                latency = (
-                    round(max(0.0, time.monotonic() - started), 4) if started is not None else 0.0
-                )
-                try:
-                    self._on_call(
-                        CallTelemetry(
-                            schema=schema.__name__,
-                            model=self._model,
-                            latency_seconds=latency,
-                            attempts=attempts,
-                            schema_retries=schema_retries,
-                            first_pass_ok=succeeded and schema_retries == 0,
-                            succeeded=succeeded,
-                            truncated=truncated,
-                            refused=refused,
-                            has_audio=has_audio(messages),
-                            has_images=has_images(messages),
-                            usage=total_usage,
-                            error=error_text,
-                        )
+            with self._telemetry_lock:
+                hook = self._on_call
+                if hook is not None:
+                    latency = (
+                        round(max(0.0, time.monotonic() - started), 4)
+                        if started is not None
+                        else 0.0
                     )
-                except Exception:
-                    log.warning("LLM telemetry hook raised an exception", exc_info=True)
+                    try:
+                        hook(
+                            CallTelemetry(
+                                schema=schema.__name__,
+                                model=self._model,
+                                latency_seconds=latency,
+                                attempts=attempts,
+                                schema_retries=schema_retries,
+                                first_pass_ok=succeeded and schema_retries == 0,
+                                succeeded=succeeded,
+                                truncated=truncated,
+                                refused=refused,
+                                has_audio=has_audio(messages),
+                                has_images=has_images(messages),
+                                usage=total_usage,
+                                error=error_text,
+                            )
+                        )
+                    except Exception:
+                        log.warning("LLM telemetry hook raised an exception", exc_info=True)
 
     def _warn_if_large(self, system: str, messages: list[Message]) -> None:
-        if self._context_tokens is None or self._warned_context:
+        if self._context_tokens is None:
             return
+        with self._lock:
+            if self._warned_context:
+                return
         estimate = estimate_tokens(system, messages)
         if estimate > 0.8 * self._context_tokens:
-            self._warned_context = True
+            with self._lock:
+                if self._warned_context:
+                    return
+                self._warned_context = True
             log.warning(
                 "This request is about %d tokens and the context window is %d. A server may "
                 "silently drop the start of an oversized prompt. Raise llm.context_tokens or "

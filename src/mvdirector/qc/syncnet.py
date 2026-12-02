@@ -19,6 +19,7 @@ import functools
 import logging
 import os
 import pickle
+import threading
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -619,6 +620,7 @@ class StableSyncNetScorer:
     ) -> None:
         self._batch_size = max(1, batch_size)
         self._closed = False
+        self._lock = threading.Lock()
         self._owns_faces = face_analyzer is None
         self._faces: FaceAnalyzer = (
             face_analyzer if face_analyzer is not None else MediaPipeFaceAnalyzer()
@@ -637,10 +639,11 @@ class StableSyncNetScorer:
                 raise
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._model = None
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._model = None
         if self._owns_faces:
             closer = getattr(self._faces, "close", None)
             if callable(closer):
@@ -655,41 +658,50 @@ class StableSyncNetScorer:
     def _encode_visual(self, visual_windows: np.ndarray) -> np.ndarray:
         torch_mod = self._torch
         parts: list[np.ndarray] = []
-        with torch_mod.no_grad():
-            for start in range(0, len(visual_windows), self._batch_size):
-                batch = torch_mod.from_numpy(visual_windows[start : start + self._batch_size]).to(
-                    self._device, dtype=torch_mod.float32
-                )
-                parts.append(self._model.encode_visual(batch).cpu().numpy())
+        with self._lock:
+            if self._closed or self._model is None:
+                raise RuntimeError("StableSyncNetScorer has been closed")
+            with torch_mod.no_grad():
+                for start in range(0, len(visual_windows), self._batch_size):
+                    batch = torch_mod.from_numpy(
+                        visual_windows[start : start + self._batch_size]
+                    ).to(self._device, dtype=torch_mod.float32)
+                    parts.append(self._model.encode_visual(batch).cpu().numpy())
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
     def _encode_visual_from_crops(self, crops: list[np.ndarray], n_windows: int) -> np.ndarray:
         """Stream visual windows per batch so long clips do not materialize gigabytes in RAM."""
         torch_mod = self._torch
         parts: list[np.ndarray] = []
-        with torch_mod.no_grad():
-            for start in range(0, n_windows, self._batch_size):
-                end = min(start + self._batch_size, n_windows)
-                batch_np = np.stack(
-                    [
-                        np.concatenate(crops[i : i + SYNCNET_NUM_FRAMES], axis=0)
-                        for i in range(start, end)
-                    ],
-                    axis=0,
-                ).astype(np.float32)
-                batch = torch_mod.from_numpy(batch_np).to(self._device, dtype=torch_mod.float32)
-                parts.append(self._model.encode_visual(batch).cpu().numpy())
+        for start in range(0, n_windows, self._batch_size):
+            end = min(start + self._batch_size, n_windows)
+            batch_np = np.stack(
+                [
+                    np.concatenate(crops[i : i + SYNCNET_NUM_FRAMES], axis=0)
+                    for i in range(start, end)
+                ],
+                axis=0,
+            ).astype(np.float32)
+            with self._lock:
+                if self._closed or self._model is None:
+                    raise RuntimeError("StableSyncNetScorer has been closed")
+                with torch_mod.no_grad():
+                    batch = torch_mod.from_numpy(batch_np).to(self._device, dtype=torch_mod.float32)
+                    parts.append(self._model.encode_visual(batch).cpu().numpy())
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
     def _encode_audio(self, audio_windows: np.ndarray) -> np.ndarray:
         torch_mod = self._torch
         parts: list[np.ndarray] = []
-        with torch_mod.no_grad():
-            for start in range(0, len(audio_windows), self._batch_size):
-                batch = torch_mod.from_numpy(audio_windows[start : start + self._batch_size]).to(
-                    self._device, dtype=torch_mod.float32
-                )
-                parts.append(self._model.encode_audio(batch).cpu().numpy())
+        with self._lock:
+            if self._closed or self._model is None:
+                raise RuntimeError("StableSyncNetScorer has been closed")
+            with torch_mod.no_grad():
+                for start in range(0, len(audio_windows), self._batch_size):
+                    batch = torch_mod.from_numpy(
+                        audio_windows[start : start + self._batch_size]
+                    ).to(self._device, dtype=torch_mod.float32)
+                    parts.append(self._model.encode_audio(batch).cpu().numpy())
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
     def _encode_batches(
