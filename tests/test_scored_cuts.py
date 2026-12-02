@@ -367,8 +367,8 @@ def test_beat_pulse_stays_fast_on_a_very_long_song() -> None:
 
     beats = np.arange(21_600) * 0.5  # three hours at 120 BPM
     onsets = np.sort(np.random.default_rng(5).uniform(0.0, beats[-1], beats.size * 4))
-    started = time.perf_counter()
+    started = time.process_time()
     pulse = beat_pulse(beats, onsets)
     # Masking every onset for every beat took ~2.7 s here; bisecting the window takes ~0.35 s.
-    assert time.perf_counter() - started < 1.5
+    assert time.process_time() - started < 1.5
     assert len(pulse) == beats.size
