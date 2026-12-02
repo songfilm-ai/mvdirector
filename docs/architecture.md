@@ -91,7 +91,7 @@ flowchart LR
 
 ### 3.1 State, Persistence, Locking & Security (`models.py`, `project.py`, `store.py`, `dotenv.py`)
 
-- **Two persisted state files:** `analysis.json` (`Analysis`) stores deterministic audio measurements (tempo, beats, bars, loudness, `musical_features`, `vocal_windows`, `vocal_turns`, aligned lyrics, `track_profile`, `broadcast_qa`). `manifest.json` (`Manifest`) stores the `VisualBible`, `characters`, locked reference sheets/plates/props, and the ordered `shots` list with every `Attempt`, `QCReport`, and `Review` decision.
+- **Two persisted state files:** `analysis.json` (`Analysis`) stores deterministic audio measurements (tempo, beats, bars, loudness, `musical_features`, `vocal_windows`, `vocal_turns`, aligned lyrics, `track_profile`, `broadcast_qa`, `stem_autopsy`), with a `blind_gut_profile.json` sidecar written beside it. `manifest.json` (`Manifest`) stores the `VisualBible`, `characters`, locked reference sheets/plates/props, and the ordered `shots` list with every `Attempt`, `QCReport`, and `Review` decision.
 - **Strict Pydantic models & schema migrations:** Every model uses `extra="forbid"` and `allow_inf_nan=False`. `MANIFEST_SCHEMA_VERSION` guards compatibility; breaking changes add `mode="before"` migration validators so existing projects upgrade in memory.
 - **Single-writer lock & atomic writes:** `Project.edit_manifest()` and generation runs acquire a lock through `StateStore` (`LocalStateStore` uses `.run.lock` with PID-based stale-lock cleanup on dead local processes). Every write goes through `atomic_write()` (temp file + `os.replace`) so an interrupted run never corrupts `manifest.json`.
 - **Storage hooks:** `AssetStorage.pull()` runs before opening workspace files on read/write stages, and `AssetStorage.push()` runs before every manifest save so remote storage (e.g. S3/R2 in a hosted service) never lags behind persisted state.
@@ -103,7 +103,7 @@ flowchart LR
 ### 3.2 Audio Analysis, Diarization & Auto-Tuning (`audio/`, `tuning.py`)
 
 - **`mvd prepare` (`audio/prepare.py`):** Accepts a single `.mp3`/`.wav`, transcodes `inputs/mix.wav`, separates `inputs/vocals.wav` (and optional drums) via Demucs (`audio/stems.py`), transcribes via `faster-whisper` (`audio/lyrics.py`), and drafts `[Section]`-tagged `lyrics.txt` and `style.md`.
-- **`mvd analyze` (`audio/analysis.py`):** Extracts beats, bars, per-bar loudness, structural energy landmarks (`audio/cues.py`), key/Camelot & acoustic `musical_features`, Whisper-refined `vocal_windows`, multi-singer `vocal_turns` (`voice_1`, `voice_2`, `both`), pre-spend alignment warnings (`audio/alignment_qa.py`), and ITU-R BS.1770-4 loudness/True Peak diagnostics (`audio/broadcast_qa.py`).
+- **`mvd analyze` (`audio/analysis.py`):** Extracts beats, bars, per-bar loudness, structural energy landmarks (`audio/cues.py`), key/Camelot & acoustic `musical_features`, Whisper-refined `vocal_windows`, multi-singer `vocal_turns` (`voice_1`, `voice_2`, `both`), pre-spend alignment warnings (`audio/alignment_qa.py`), ITU-R BS.1770-4 loudness/True Peak diagnostics (`audio/broadcast_qa.py`), Stage 1 Blind Gut Pass (`audio/blind_gut.py` -> `blind_gut_profile.json`), and Isolated Stem Autopsy (`audio/stem_autopsy.py` -> `StemAutopsyReport`).
 - **Auto-tuning (`tuning.py`):** Computes a `TrackProfile` (language/code-switching, vocal mode, rap density, drops, meter cues) and adjusts default transcription, pacing, and `max_lipsync_share` values when `auto_tune: true`.
 - **Mix Mode (`audio/tracklist.py`, `audio/mix_analysis.py`):** Parses JSON/YAML/CUE/CSV/TXT tracklists (or falls back to fixed energy-dip chapters) and computes windowed per-chapter BPM, downbeat, and energy in bounded memory.
 
@@ -142,7 +142,7 @@ flowchart TD
 - **Dependency-wave parallelism:** Independent `CUT` shots run concurrently up to `comfy.max_concurrency` (`-j N`) via `ThreadPoolExecutor`, while `CONTINUE` / `REFRAME` chains execute in topological waves so each chained shot extracts its exact assembly handoff frame from the preceding clip. Budget accounting (`RunBudget`), manifest persistence, and QC stay synchronized.
 - **Quality gates (`qc/`):**
   - `ImageQC` checks dimensions, sharpness, MediaPipe/InsightFace face presence & framing, `no_people` on b-roll, identity, and `VisionJudge` (`vision_spec`, `vision_artifacts`, `vision_character`, optional two-pass `vision_blind_observer`).
-  - `VideoQC` checks dimensions, duration, temporal stability (static/jump-cut/flicker, relaxed for `allow_cuts`), face presence, advisory lip-sync (`MediaPipeMouthTracker` or `StableSyncNetScorer`), identity, `join_continuity`, `beat_motion`, `color_drift`, and sampled-frame `VisionJudge`.
+  - `VideoQC` checks dimensions, duration, temporal stability (static/jump-cut/flicker, relaxed for `allow_cuts`), face presence, advisory lip-sync (`MediaPipeMouthTracker` or `StableSyncNetScorer`), identity, `join_continuity`, `beat_motion`, `color_drift`, plugin checks, and sampled-frame `VisionJudge` (with `qc.skip_vision_on_hard_fail: true` by default, fast deterministic checks run first and short-circuit `VisionJudge` when a hard check fails).
   - Any hard-check failure rejects the attempt; otherwise the weighted average (`qc.weights`) must meet `qc.pass_score` (plus `qc.opening_threshold_margin` for shots in `planning.opening_seconds`).
 - **Retry ladder (`retry.py`):** Escalates `new_seed` → `rewrite_prompt` (LLM rewrites from QC failure reasons) → `adjust_params` (e.g. higher `steps`). Supports `keep_still_on_video_fail`, targeted `in_place_repair`, `lipsync_fallback` (downgrade exhausted singing shot to `performance` or `broll`), `keep_vision_passing_lipsync` (before that fallback, keep a take that failed only lip-sync while passing Vision QC, and queue it for review), and `smart_cutaway_rescue`.
 - **Event stream:** `ShotRunner` emits typed `RunEvent` objects (`warning`, `qc_summary`, `phase_started`, `attempt_started`, `attempt_finished`, `asset_passed`, `shot_converted`, `asset_exhausted`, `asset_restarted` (video exhausted with `retry.keep_still_on_video_fail: false`, so the still and video go back to pending), `run_finished`) to any `observer` callback (CLI printer, MCP async job tracker, or host service).
@@ -187,9 +187,10 @@ src/mvdirector/
   calibrate.py        QC threshold suggestions from review labels (`mvd calibrate`)
   assemble.py         standard-mode FFmpeg frame-exact conform, intercut, grade, and mux
   mix_assemble.py     long-form mix circular loop synthesis, HUD cards, and chapter segment cache
-  audio/              analysis.py (beats, vocals, diarization, key/Camelot), cues.py, lyrics.py,
-                      alignment_qa.py, broadcast_qa.py, foley.py, stems.py (Demucs), stem_pack.py,
-                      prepare.py (`mvd prepare`), tracklist.py, mix_analysis.py
+  audio/              analysis.py (beats, vocals, diarization, key/Camelot), blind_gut.py,
+                      stem_autopsy.py, cues.py, lyrics.py, alignment_qa.py, broadcast_qa.py,
+                      foley.py, stems.py (Demucs), stem_pack.py, prepare.py (`mvd prepare`),
+                      tracklist.py, mix_analysis.py
   planning/           segmenter.py (timing, dynamic pacing, sections), planner.py (Visual Bible &
                       shot direction), mix_planner.py, prompts.py (prompt assembly), brief.py,
                       previz.py (3D camera plans), world_state.py
@@ -206,7 +207,7 @@ src/mvdirector/
                       (shared HTTP/retry/SSE), anthropic_backend.py, gemini_backend.py,
                       openai_backend.py, ollama_backend.py, factory.py (build_llm), check.py
   mcp/                zero-dependency MCP server (stdio + Streamable HTTP), jobs.py (async jobs),
-                      tools.py, SKILL.md (`mvdirector://skill`)
+                      tools.py, SKILL.md (`mvdirector://skill`), BOOTSTRAP.md (`mvdirector://bootstrap`)
   review/             policy.py (light/strict queue and decisions), app.py (Streamlit UI)
   bench/              config.py, dataset.py, planning.py, vision_qc.py, blind_viewer.py, telemetry.py
   templates/          starter project.yaml, inputs/, and workflows/*.bindings.json copied by `mvd init`
