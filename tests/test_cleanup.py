@@ -118,7 +118,7 @@ def test_clean_is_exported_and_pulls_workspace_storage(project, manifest):
 def test_retention_days_filters_by_created_at_and_mtime_and_preserves_active_assets(
     project, manifest
 ):
-    now = datetime(2026, 11, 27, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     old_iso = (now - timedelta(days=10)).isoformat().replace("+00:00", "Z")
     fresh_iso = (now - timedelta(days=2)).isoformat().replace("+00:00", "Z")
     old_ts = (now - timedelta(days=10)).timestamp()
