@@ -8,13 +8,25 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+# Isolate Numba's on-disk JIT cache per xdist worker (avoids cross-process cache races/segfaults)
+# and cap BLAS/Numba thread pools so parallel workers do not oversubscribe CI runner cores.
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ.setdefault(
+        "NUMBA_CACHE_DIR",
+        os.path.join(tempfile.gettempdir(), f"mvd-numba-cache-{os.getpid()}"),
+    )
+    for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
+        os.environ.setdefault(_var, "1")
 
 import httpx
 import numpy as np

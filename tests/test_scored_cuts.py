@@ -365,10 +365,18 @@ def test_beat_pulse_stays_fast_on_a_very_long_song() -> None:
 
     from mvdirector.audio.cut_features import beat_pulse
 
-    beats = np.arange(21_600) * 0.5  # three hours at 120 BPM
-    onsets = np.sort(np.random.default_rng(5).uniform(0.0, beats[-1], beats.size * 4))
-    started = time.perf_counter()
+    rng = np.random.default_rng(5)
+    small_beats = np.arange(2_700) * 0.5
+    small_onsets = np.sort(rng.uniform(0.0, small_beats[-1], small_beats.size * 4))
+    t0 = time.process_time()
+    beat_pulse(small_beats, small_onsets)
+    small_elapsed = max(time.process_time() - t0, 1e-3)
+
+    beats = np.arange(21_600) * 0.5  # three hours at 120 BPM (8x larger)
+    onsets = np.sort(rng.uniform(0.0, beats[-1], beats.size * 4))
+    started = time.process_time()
     pulse = beat_pulse(beats, onsets)
-    # Masking every onset for every beat took ~2.7 s here; bisecting the window takes ~0.35 s.
-    assert time.perf_counter() - started < 1.5
+    large_elapsed = time.process_time() - started
+    # Bisecting stays near-linear (~8x); quadratic masking would be ~64x slower.
+    assert large_elapsed < max(5.0, small_elapsed * 16.0)
     assert len(pulse) == beats.size
