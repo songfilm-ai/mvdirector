@@ -32,14 +32,19 @@ from tests.conftest import write_upscale_workflow
 
 
 class _Probe:
-    """Counts how many upscale jobs are in flight at once, across every stub client."""
+    """Counts how many upscale jobs are in flight at once, across every stub client.
 
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
+    With ``target`` set, each job holds until that many jobs have overlapped once (bounded by a
+    timeout), so the peak does not depend on how fast a loaded CI runner starts worker threads.
+    """
+
+    def __init__(self, target: int = 0) -> None:
+        self.lock = threading.Condition()
         self.active = 0
         self.peak = 0
         self.started = 0
         self.per_client: dict[str, int] = {}
+        self._target = target
 
     def enter(self, client_name: str) -> None:
         with self.lock:
@@ -47,6 +52,8 @@ class _Probe:
             self.started += 1
             self.peak = max(self.peak, self.active)
             self.per_client[client_name] = self.per_client.get(client_name, 0) + 1
+            self.lock.notify_all()
+            self.lock.wait_for(lambda: self.peak >= self._target, timeout=5.0)
 
     def leave(self) -> None:
         with self.lock:
@@ -146,7 +153,7 @@ def test_upscale_respects_the_concurrency_cap_and_keeps_the_manifest_consistent(
     manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
     if config_value is not None:
         project.config.comfy.max_concurrency = config_value
-    probe = _Probe()
+    probe = _Probe(target=expected_peak)
     done: list[tuple[str, int, int]] = []
 
     out = upscale.upscale_videos(
