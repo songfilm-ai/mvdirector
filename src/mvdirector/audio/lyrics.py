@@ -425,6 +425,9 @@ _STRUCTURAL_SECTION_WORDS = frozenset(
         "solo",
         "break",
         "breakdown",
+        "mambo",
+        "soneo",
+        "montuno",
         "drop",
         "build",
         "buildup",
@@ -478,6 +481,8 @@ _STRUCTURAL_SECTION_WORDS = frozenset(
         "slow",
         "high",
         "low",
+        "deep",
+        "hype",
         "emotional",
         "softly",
         "gently",
@@ -648,7 +653,6 @@ _ENSEMBLE_SECTION_WORDS = frozenset(
         "everyone",
         "choir",
         "group",
-        "harmony",
         "вместе",
         "оба",
         "дуэт",
@@ -832,10 +836,13 @@ _NON_SINGER_CUE_WORDS = frozenset(
         "atmospheric",
         "filtered",
         "stacked",
+        "harmony",
         "harmonies",
         "echoes",
         "half-spoken",
         "half-time",
+        "stop-time",
+        "cappella",
         "modern",
         "hybrid",
         "camera",
@@ -847,6 +854,39 @@ _NON_SINGER_CUE_WORDS = frozenset(
         "swell",
         "slows",
         "tempo",
+        "key",
+        "change",
+        "genre",
+        "mood",
+        "medium",
+        "medium-high",
+        "medium-low",
+        "guilty",
+        "rapid",
+        "staccato",
+        "assertive",
+        "measured",
+        "solemn",
+        "chaotic",
+        "rhythmic",
+        "laugh",
+        "laughs",
+        "giggle",
+        "snap",
+        "snaps",
+        "shout",
+        "shouts",
+        "clap",
+        "claps",
+        "handclaps",
+        "hit",
+        "hits",
+        "ends",
+        "crowd",
+        "fading",
+        "vocalise",
+        "sound",
+        "effect",
     }
 )
 
@@ -895,6 +935,32 @@ def _looks_like_name(text: str) -> bool:
     return all(w[:1].isupper() for w in text.split())
 
 
+def _unwrap_designator_dash(cue: str) -> str:
+    """Resolve a ``'<role> - <detail>'`` cue to the singers it actually names.
+
+    Upper-case member names after a pure gender/ensemble role (the K-pop/Suno convention,
+    ``'Female - LINA'``, ``'Both - JAE & MISO'``) unwrap to those members. Any other detail —
+    a delivery note such as ``'Female - Breathy'``, ``'Male - Powerful'`` or ``'Both - Quiet'`` —
+    keeps the role, so a capitalized adjective is never mistaken for a new singer.
+    """
+    if not _DASH_SPLIT.search(cue):
+        return cue
+    lhs, rhs = _DASH_SPLIT.split(cue, maxsplit=1)
+    lhs_words = lhs.casefold().split()
+    lhs_is_role = bool(lhs_words) and (
+        " ".join(lhs_words) in _ENSEMBLE_SECTION_WORDS
+        or all(w in _DESIGNATOR_WORDS for w in lhs_words)
+    )
+    if not lhs_is_role:
+        return cue
+    rhs_clean = rhs.strip()
+    if rhs_clean.isupper() and singers_in_cue(
+        rhs_clean, explicit=False, cased=True, allow_bare_names=True
+    ):
+        return rhs_clean
+    return lhs.strip()
+
+
 def _split_section_cue(label: str) -> tuple[str, bool, bool]:
     """Return ``(cue, explicit, after_structural_dash)`` for ``label``."""
     norm = unicodedata.normalize("NFKC", label.strip().strip(_BIDI_AND_BOM)).translate(
@@ -903,13 +969,20 @@ def _split_section_cue(label: str) -> tuple[str, bool, bool]:
     norm = _REPEAT_MARKER.sub("", norm)
     bracketed = _BRACKETED_CUE.match(norm)
     if bracketed:
-        return bracketed.group(2).strip(), True, False
+        return _unwrap_designator_dash(bracketed.group(2).strip()), True, False
     if ":" in norm:
-        return norm.split(":", 1)[1].strip(), True, False
+        lhs, rhs = norm.split(":", 1)
+        lhs_words = [w for w in lhs.casefold().split() if w]
+        if lhs_words and all(w in _NON_SINGER_CUE_WORDS for w in lhs_words):
+            return "", False, False
+        return _unwrap_designator_dash(rhs.strip()), True, False
     if _DASH_SPLIT.search(norm):
         lhs, rhs = _DASH_SPLIT.split(norm, maxsplit=1)
         lhs_structural = _is_structural(lhs.casefold().split())
-        return (rhs if lhs_structural else lhs).strip(), False, lhs_structural
+        if lhs_structural:
+            return rhs.strip(), False, True
+        unwrapped = _unwrap_designator_dash(norm)
+        return (unwrapped if unwrapped != norm else lhs.strip()), False, False
     return norm, False, False
 
 
@@ -933,13 +1006,16 @@ def singers_in_cue(
     """Performer keys named by one section cue, or ``None`` when the cue names an ensemble."""
     singers: set[str] = set()
     head = cue.split(",", 1)[0].strip()
+    head_norm = " ".join(head.casefold().replace("&", " and ").replace("-", " ").split())
+    if head_norm == "call and response":
+        return set()
     for raw in _SINGER_SPLIT.split(head):
         part = _REPEAT_MARKER.sub("", raw.strip())
         if not part:
             continue
         words = part.casefold().split()
         joined = " ".join(words)
-        if joined in _ENSEMBLE_SECTION_WORDS or joined in ("call and response",):
+        if joined in _ENSEMBLE_SECTION_WORDS:
             return None
         if len(words) == 1:
             compact = _COMPACT_NUMBERED_RE.match(words[0])
@@ -1165,10 +1241,14 @@ _DELIVERY_CUE_WORDS = frozenset(
         "slow",
         "high",
         "low",
+        "deep",
+        "hype",
         "melodic",
         "melody",
+        "harmony",
         "acapella",
         "capella",
+        "cappella",
         "acoustic",
         "stripped",
         "vocal",
@@ -1188,6 +1268,7 @@ _DELIVERY_CUE_WORDS = frozenset(
         "out",
         "up",
         "down",
+        "silence",
     }
 )
 
@@ -1216,13 +1297,20 @@ def _opens_section(cue: str) -> bool:
 
 
 def _is_arrangement_note(tag: str) -> bool:
-    """True for Suno arrangement/production cues (e.g. '[Kick drops out]') under a header."""
+    """True for Suno arrangement/delivery cues (e.g. '[Kick drops out]', '[Key Change]')."""
     if section_singers(tag) != set():
         return False
-    words = _cue_head_words(tag)
-    if _names_a_section(words):
+    if _opens_section(tag):
         return False
-    return len(words) >= 2 and any(w in _ARRANGEMENT_NOTE_WORDS for w in words)
+    words = _cue_head_words(tag)
+    if not words:
+        return False
+    if len(words) >= 2 and any(w in _ARRANGEMENT_NOTE_WORDS for w in words):
+        return True
+    head_norm = " ".join(words)
+    if head_norm in ("call response", "call and response", "a cappella"):
+        return True
+    return all(w in (_DELIVERY_CUE_WORDS | _NON_SINGER_CUE_WORDS) for w in words)
 
 
 def strip_romanization_guides(text: str) -> str:
@@ -1274,6 +1362,7 @@ def parse_lyrics(text: str) -> list[LyricLine]:
     """
     lines: list[LyricLine] = []
     section: str | None = None
+    base_section: str | None = None
     for raw in text.lstrip("\ufeff").splitlines():
         stripped = raw.strip()
         if not stripped:
@@ -1285,10 +1374,20 @@ def parse_lyrics(text: str) -> list[LyricLine]:
         if tag:
             matched = next((g for g in tag.groups() if g is not None), "")
             candidate = matched.strip().strip(_BIDI_AND_BOM).strip() or None
-            if candidate is not None and not (
-                section is not None and _is_arrangement_note(candidate)
-            ):
+            if candidate is None:
+                continue
+            if _opens_section(candidate):
                 section = candidate
+                base_section = candidate.split(":", 1)[0].strip() or candidate
+            elif section is not None and _is_arrangement_note(candidate):
+                pass
+            elif base_section is not None and section_singers(candidate) != set():
+                # Standalone speaker cue inside an active section (e.g. "[Chorus]\n[Both]\n...")
+                # qualifies the section rather than discarding "Chorus".
+                section = f"{base_section}: {candidate}"
+            else:
+                section = candidate
+                base_section = None
             continue
         line_section = section
         line_text = stripped.strip("\ufeff")
@@ -1301,10 +1400,11 @@ def parse_lyrics(text: str) -> list[LyricLine]:
                 line_text = rest
                 if _opens_section(cue):  # "[Verse 2] ..." or "[Verse 2: Singer 1] ..."
                     section = cue
+                    base_section = cue.split(":", 1)[0].strip() or cue
                     line_section = cue
                 elif section_singers(cue) != set():
                     # Swap any singer qualifier on the header ("Verse 1: Singer 1") for this one.
-                    base = section.split(":", 1)[0].strip() if section else ""
+                    base = base_section or (section.split(":", 1)[0].strip() if section else "")
                     line_section = f"{base}: {cue}" if base else cue
                 # Otherwise a delivery/production cue ("[whispered] ...", "[laughs] ..."):
                 # drop it from the sung text without renaming the surrounding section.

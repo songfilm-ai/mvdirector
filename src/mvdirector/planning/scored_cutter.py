@@ -33,6 +33,7 @@ from __future__ import annotations
 import bisect
 import logging
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -75,10 +76,24 @@ _LOOSE_PULSE = 0.4
 _LOOSE_GRID_DISCOUNT = 0.7
 _PHRASE_ENTRY_LEAD = 0.2  # seconds ahead of a sung phrase that still counts as its entry
 
-_CONTRAST_WORDS = ("bridge", "solo", "breakdown", "interlude", "middle 8", "middle eight")
-_RISING_WORDS = ("pre-chorus", "pre chorus", "prechorus", "pre-hook", "build", "lift", "climb")
-_HIGH_WORDS = ("chorus", "hook", "drop", "refrain")
-_LOW_WORDS = ("intro", "verse", "outro", "post-chorus", "post chorus")
+_CONTRAST_RE = re.compile(
+    r"\b(?:bridge|solo|breakdown|interlude|middle[\s-]+(?:8|eight)|mambo)\b",
+    re.IGNORECASE,
+)
+_INSTRUMENTAL_BREAK_RE = re.compile(r"\b(?:instrumental|break)\b", re.IGNORECASE)
+_RISING_RE = re.compile(
+    r"\b(?:pre[- ]?chorus|pre[- ]?hook|build(?:[- ]?up)?|lift|climb)\b",
+    re.IGNORECASE,
+)
+_HIGH_RE = re.compile(
+    r"\b(?:chorus|hook|drop|refrain|soneo)\b",
+    re.IGNORECASE,
+)
+_LOW_RE = re.compile(
+    r"\b(?:intro|verse|outro|post[- ]?chorus)\b",
+    re.IGNORECASE,
+)
+_ENDING_RE = re.compile(r"\b(?:fade\s*out|end|coda|tag)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -415,15 +430,20 @@ def _section_family(label: str | None) -> tuple[str | None, str | None]:
     if not label:
         return None, None
     low = label.lower()
-    if any(w in low for w in _CONTRAST_WORDS):
+    if _CONTRAST_RE.search(low):
         return "contrast", "bridge"
-    if any(w in low for w in _RISING_WORDS):
+    if _RISING_RE.search(low):
         return "rising", "pre-chorus"
-    if any(w in low for w in _LOW_WORDS):
-        family = next(w for w in _LOW_WORDS if w in low)
-        return "low", family.replace(" ", "-")
-    if any(w in low for w in _HIGH_WORDS):
+    m_low = _LOW_RE.search(low)
+    if m_low:
+        family = m_low.group(0)
+        return "low", "post-chorus" if family.startswith("post") else family
+    if _HIGH_RE.search(low):
         return "high", "chorus"
+    if _ENDING_RE.search(low):
+        return "low", "outro"
+    if _INSTRUMENTAL_BREAK_RE.search(low):
+        return "contrast", "bridge"
     return None, None
 
 

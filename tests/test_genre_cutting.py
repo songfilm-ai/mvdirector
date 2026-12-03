@@ -578,3 +578,51 @@ def test_clip_bucket_setting_is_validated() -> None:
     assert VideoConfig(clip_bucket_seconds=[6, 3, 3]).clip_bucket_seconds == [3.0, 6.0]
     with pytest.raises(ValidationError):
         VideoConfig(clip_bucket_seconds=[0.0])
+
+
+@pytest.mark.parametrize(
+    ("style", "expected"),
+    [
+        # Texture descriptors (cinematic/orchestral/piano/acoustic/808s) must not override
+        # explicit driving genres.
+        ("Epic uplifting tech-trance anthem, 138 BPM, cinematic orchestral strings, piano", "edm"),
+        ("Pop-disco with tight sidechain pump, bright staccato piano, rolling bass", "dance_pop"),
+        ("upbeat Latin dance-pop, driving congas, bright brass stabs, piano montuno", "dance_pop"),
+        ("dark pop, icy synth-pop, punchy 808 bass, detached vocal", "dance_pop"),
+        ("Pop rock, acoustic guitar, crunchy chorus guitars, 134 BPM", "rock"),
+        # Texture-only styles still select ballad, and pop ballads stay ballad over chorus rock.
+        ("Intimate solo piano and string quartet, sparse reverb", "ballad"),
+        ("90s pop ballad, slow tempo, power pop rock chorus, emotional guitar solo", "ballad"),
+    ],
+)
+def test_texture_descriptors_do_not_override_explicit_genres(style: str, expected: str) -> None:
+    assert genre_mod.infer_genre(style_text=style).genre == expected
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("Instrumental Intro", ("low", "intro")),
+        ("Drop – short instrumental with vocal chops", ("high", "chorus")),
+        ("Instrumental Break", ("contrast", "bridge")),
+        ("Mambo", ("contrast", "bridge")),
+        ("Soneo: Voice A", ("high", "chorus")),
+        ("Fade Out", ("low", "outro")),
+        ("End", ("low", "outro")),
+        ("Chorus: Both", ("high", "chorus")),
+        ("Chorus - big end", ("high", "chorus")),
+        # Word-boundary guard: "Unbreakable" must not trigger "break".
+        ("Unbreakable", (None, None)),
+        ("Universe", (None, None)),
+        # Spelling variants keep their family (and one canonical family name).
+        ("Buildup", ("rising", "pre-chorus")),
+        ("Build-Up", ("rising", "pre-chorus")),
+        ("Postchorus", ("low", "post-chorus")),
+        ("Post Chorus", ("low", "post-chorus")),
+        ("Middle-8", ("contrast", "bridge")),
+    ],
+)
+def test_section_family_handles_instrumental_end_and_word_boundaries(
+    label: str, expected: tuple[str | None, str | None]
+) -> None:
+    assert sc._section_family(label) == expected

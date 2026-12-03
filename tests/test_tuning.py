@@ -610,3 +610,173 @@ def test_profile_track_ignores_instrumental_quartet_and_solo_call_and_response()
         ),
     )
     assert duet_both_genders.vocal_mode == "duet"
+
+
+def test_prose_negative_exclusions_and_digit_tags_do_not_leak() -> None:
+    # Prose exclusions ("no trap", "avoid acoustic", "no rap") and digit-leading "-808s"
+    # must be stripped before profiling and genre inference, while "no vocals" stays instrumental.
+    dance_style = (
+        "dance pop anthem, modern EDM-pop, 130 BPM, four-on-the-floor drive, "
+        "no rap sections, no slow breakdowns, avoid trap, avoid lo-fi, avoid acoustic, "
+        "avoid folk, avoid rock, ‑808s"
+    )
+    profile = tuning.profile_track(
+        lyrics_text="[Verse 1]\nKeep the rhythm steady\n[Chorus]\nHold the pace\n",
+        style_text=dance_style,
+    )
+    assert profile.rap_or_fast_vocal is False
+    assert profile.vocal_mode == "solo"
+
+    inst_profile = tuning.profile_track(
+        lyrics_text="",
+        style_text="Cinematic synthwave, 118 BPM, no vocals, avoid trap",
+    )
+    assert inst_profile.vocal_mode == "instrumental"
+    assert inst_profile.rap_or_fast_vocal is False
+
+
+def test_vietnamese_french_horn_and_spanglish_language_detection() -> None:
+    import unicodedata
+
+    # Vietnamese detected from style cue and from NFC/NFD Vietnamese diacritics.
+    vi_style = "High-energy Vietnamese female vocal, 135 BPM, electronic dance-pop"
+    vi_lyrics = "[Verse 1]\nPhố lên đèn rồi, em cũng lên đồ thôi\nGió bay ngang đầu\n"
+    langs_vi, multi_vi = tuning.detect_languages(lyrics_text=vi_lyrics, style_text=vi_style)
+    assert langs_vi == ["vi"]
+    assert multi_vi is False
+
+    langs_nfd, _ = tuning.detect_languages(
+        lyrics_text=unicodedata.normalize("NFD", "[Verse 1]\nNhịp chạy thành phố\n")
+    )
+    assert langs_nfd == ["vi"]
+
+    # "French horn" / "English horn" are instruments, not vocal languages.
+    zh_style = "90s Mandopop power ballad, grand piano, subtle French horn, subtle English horn"
+    zh_lyrics = "[Verse 1]\n你推开门的那一刻\n时间忽然停在半空\n"
+    langs_zh, multi_zh = tuning.detect_languages(lyrics_text=zh_lyrics, style_text=zh_style)
+    assert langs_zh == ["zh"]
+    assert multi_zh is False
+
+    # Everyday Spanglish lyrics trigger bilingual es + en detection.
+    spanglish_lyrics = (
+        "[Verse 1: Male]\n"
+        "Dime tu nombre, sin presión\n"
+        "Una pregunta y esta canción\n"
+        "Say one real thing, and then we'll see\n"
+        "If you're even worth a dance with me\n"
+        "[Chorus]\n"
+        "Mitad y mitad, tú y yo, vamos a bailar otra vez\n"
+        "Every step through the night you never let go\n"
+    )
+    langs_sp, multi_sp = tuning.detect_languages(
+        lyrics_text=spanglish_lyrics,
+        style_text="upbeat Latin dance-pop, 122 BPM, piano montuno",
+    )
+    assert set(langs_sp) == {"en", "es"}
+    assert multi_sp is True
+
+
+def test_standalone_speaker_and_stage_direction_tags_preserve_sections_and_cast() -> None:
+    # Standalone [Female]/[Male]/[Both] qualify the active section instead of erasing [Chorus],
+    # and stage cues ([Key Change], [Call & Response], [Harmony], [Stop-time], [Snap]) never
+    # invent fake singers or overwrite the section.
+    duet_lyrics = (
+        "[Chorus]\n"
+        "[Female]\nFirst line\n"
+        "[Key Change]\n"
+        "[Male]\nSecond line\n"
+        "[Stop-time]\n"
+        "[Both]\nThird line\n"
+    )
+    parsed = lyrics_mod.parse_lyrics(duet_lyrics)
+    assert [(ln.section, ln.text) for ln in parsed] == [
+        ("Chorus: Female", "First line"),
+        ("Chorus: Male", "Second line"),
+        ("Chorus: Both", "Third line"),
+    ]
+    assert all(lyrics_mod.is_hook_section(ln.section) for ln in parsed)
+    assert tuning.profile_track(lyrics_text=duet_lyrics).vocal_mode == "duet"
+
+    # Solo track with [Call & Response], [Harmony], [Snap], [A Cappella], [genre: ...] stays solo.
+    solo_lyrics = (
+        "[Verse 1]\n[genre: edm dance pop]\n[Snap]\nWalking through the night\n"
+        "[Chorus]\n[Call & Response]\nLet it go\n[Harmony]\n(Let it go)\n"
+        "[A Cappella]\nStill standing\n[Vocals: Rapid, Staccato]\nKeep moving\n"
+    )
+    solo_parsed = lyrics_mod.parse_lyrics(solo_lyrics)
+    assert [ln.section for ln in solo_parsed] == [
+        "Verse 1",
+        "Chorus",
+        "Chorus",
+        "Chorus",
+        "Chorus",
+    ]
+    assert tuning.profile_track(lyrics_text=solo_lyrics).vocal_mode == "solo"
+
+    # Named members after a role dash unwrap to distinct singers; mood dashes keep the role.
+    assert lyrics_mod.section_singers("Female - LINA") == {"lina"}
+    assert lyrics_mod.section_singers("Verse 1: Female - JAE") == {"jae"}
+    assert lyrics_mod.section_singers("Both - JAE & MISO") == {"jae", "miso"}
+    assert lyrics_mod.section_singers("Both - Quiet") is None
+    assert lyrics_mod.section_singers("Female - veiled, sustained") == {"female"}
+    assert lyrics_mod.section_singers("Deep Male Hype") == {"male"}
+    assert lyrics_mod.section_singers("Female Laugh") == set()
+
+    group_lyrics = (
+        "[Verse 1]\n[Female - LINA]\nLine 1\n[Female - JAE]\nLine 2\n"
+        "[Chorus]\n[Female - MISO]\nLine 3\n[Both - JAE & MISO]\nLine 4\n"
+    )
+    group_parsed = lyrics_mod.parse_lyrics(group_lyrics)
+    assert [ln.section for ln in group_parsed] == [
+        "Verse 1: Female - LINA",
+        "Verse 1: Female - JAE",
+        "Chorus: Female - MISO",
+        "Chorus: Both - JAE & MISO",
+    ]
+    assert tuning.profile_track(lyrics_text=group_lyrics).vocal_mode == "group"
+
+    # Salsa sections [Mambo] and [Soneo] open structural sections without inventing a 3rd singer.
+    salsa_lyrics = "[Verse 1: Voice A]\nLine 1\n[Mambo]\n[Soneo: Voice B]\nLine 2\n"
+    assert tuning.profile_track(lyrics_text=salsa_lyrics).vocal_mode == "duet"
+
+
+@pytest.mark.parametrize(
+    ("cue", "expected"),
+    [
+        ("Female - Breathy", {"female"}),
+        ("Male - Powerful", {"male"}),
+        ("Verse 1: Female - Whispered", {"female"}),
+        ("Chorus: Male - Raspy", {"male"}),
+        ("Female - Soulful Belting", {"female"}),
+        ("Female - LINA", {"lina"}),
+    ],
+)
+def test_role_dash_keeps_role_for_capitalized_delivery_notes(cue: str, expected: set[str]) -> None:
+    # Suno writes "[Chorus: Male - Powerful]"; a capitalized delivery adjective is not a singer.
+    assert lyrics_mod.section_singers(cue) == expected
+
+
+def test_capitalized_delivery_notes_keep_a_solo_track_solo() -> None:
+    lyrics = "[Verse 1: Female - Breathy]\nline a\n[Chorus: Female - Powerful]\nline b\n"
+    assert tuning.profile_track(lyrics_text=lyrics).vocal_mode == "solo"
+
+
+def test_yoruba_igbo_and_portuguese_lyrics_avoid_false_language_hits() -> None:
+    # Yoruba/Igbo dot-below vowels (ẹ ọ ị ụ) are shared with Vietnamese and must not mean "vi".
+    yoruba = "[Verse 1]\nỌmọ mi, ẹ jẹ ka jo\nỌlọrun ṣe é fún wa\n"
+    assert "vi" not in tuning.detect_languages(lyrics_text=yoruba)[0]
+    igbo = "[Verse 1]\nObi m ụtọ, ị bụ onye m\n"
+    assert "vi" not in tuning.detect_languages(lyrics_text=igbo)[0]
+    # Portuguese "vamos" / "vez" are shared with Spanish and must not add "es".
+    portuguese = (
+        "[Verse 1]\nVamos dançar mais uma vez\nNão sei por que você\n"
+        "Toda vez que a noite vem\nVamos juntos outra vez\n"
+    )
+    assert "es" not in tuning.detect_languages(lyrics_text=portuguese)[0]
+
+
+def test_no_vocal_chops_is_stripped_but_no_vocals_is_kept() -> None:
+    stripped = tuning.strip_negative_style_tags("edm, no vocal chops, female vocals")
+    assert "vocal chops" not in stripped
+    assert "female vocals" in stripped
+    assert "no vocals at all" in tuning.strip_negative_style_tags("ambient, no vocals at all")

@@ -194,13 +194,13 @@ _BLEND_PAIRS: dict[str, tuple[str, str]] = {
 
 _STYLE_KEYWORDS: dict[str, re.Pattern[str]] = {
     "hiphop": re.compile(
-        r"\b(?:rap|rapping|hip[- ]?hop|trap|drill|boom[- ]?bap|grime|808s?|phonk|"
+        r"\b(?:rap|rapping|hip[- ]?hop|trap|drill|boom[- ]?bap|grime|phonk|"
         r"cloud rap|mumble rap)\b",
         re.IGNORECASE,
     ),
     "edm": re.compile(
         r"\b(?:edm|trance|techno|house|dubstep|drum (?:and|&|n) bass|dnb|hardstyle|big room|"
-        r"rave|electro|future bass|bass music|riser|breakbeat|garage)\b",
+        r"rave|electro|future bass|bass music|breakbeat|garage)\b",
         re.IGNORECASE,
     ),
     "rock": re.compile(
@@ -209,8 +209,8 @@ _STYLE_KEYWORDS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "ballad": re.compile(
-        r"\b(?:ballad|acoustic|piano|lullaby|singer[- ]songwriter|folk|slow jam|torch song|"
-        r"chill|lo[- ]?fi|ambient|orchestral|cinematic|string quartet|bossa)\b",
+        r"\b(?:ballad|lullaby|singer[- ]songwriter|folk|slow jam|torch song|"
+        r"lo[- ]?fi|bossa)\b",
         re.IGNORECASE,
     ),
     "dance_pop": re.compile(
@@ -220,6 +220,19 @@ _STYLE_KEYWORDS: dict[str, re.Pattern[str]] = {
     ),
     "pop": re.compile(r"\b(?:pop|indie pop|bedroom pop|power pop)\b", re.IGNORECASE),
 }
+
+# Instrumentation / production descriptors that suggest a genre when no explicit genre is named,
+# but are capped strictly below a single primary genre match so "cinematic orchestral trance" or
+# "pop-disco with piano" is never overridden by "piano"/"orchestral"/"cinematic" or "808s".
+_STYLE_TEXTURE_KEYWORDS: dict[str, re.Pattern[str]] = {
+    "hiphop": re.compile(r"\b808s?\b", re.IGNORECASE),
+    "edm": re.compile(r"\briser\b", re.IGNORECASE),
+    "ballad": re.compile(
+        r"\b(?:acoustic|piano|chill|ambient|orchestral|cinematic|string quartet)\b",
+        re.IGNORECASE,
+    ),
+}
+_TEXTURE_BONUS = 0.4
 
 _BPM_RE = re.compile(r"\b(\d{2,3}(?:\.\d+)?)\s*(?:bpm|beats per minute)\b", re.IGNORECASE)
 # Outside "key of ..." a lowercase "a" is the article ("a minor key"), never the tonic A.
@@ -328,15 +341,25 @@ def is_double_time(tempo_bpm: float, style_text: str = "") -> bool:
 
 def _style_scores(style_text: str) -> dict[str, float]:
     scores: dict[str, float] = {}
+    primary_genres: set[str] = set()
     for genre, pattern in _STYLE_KEYWORDS.items():
         hits = len(pattern.findall(style_text))
         if hits:
             scores[genre] = scores.get(genre, 0.0) + hits
-    # A plain "pop" mention is weaker than any specific genre named next to it.
-    if scores.get("pop") and len(scores) > 1:
+            primary_genres.add(genre)
+    for genre, pattern in _STYLE_TEXTURE_KEYWORDS.items():
+        if pattern.search(style_text):
+            scores[genre] = scores.get(genre, 0.0) + _TEXTURE_BONUS
+    # A plain "pop" mention is weaker than any specific primary genre named next to it.
+    if scores.get("pop") and len(primary_genres) > 1:
         scores["pop"] = min(scores["pop"], 0.5)
-    # "power ballad" and "rock ballad" are ballads that grow into rock (handled by blending).
-    if re.search(r"\b(?:power|rock) ballad\b", style_text, re.IGNORECASE):
+    # "<modifier> ballad" (power/rock/pop/piano ballad) is a ballad that may grow into rock
+    # in its chorus (handled by per-section blending).
+    if re.search(
+        r"\b(?:power|rock|pop|piano|soul|folk|country|mandopop|cantopop|orchestral)\s+ballad\b",
+        style_text,
+        re.IGNORECASE,
+    ):
         scores["ballad"] = scores.get("ballad", 0.0) + 2
     return scores
 

@@ -48,12 +48,17 @@ _DROP_CONTRAST_MIN = 0.35
 _DROP_PEAK_INTENSITY = 0.80
 _DROP_MAX_VOCAL_SHARE = 0.15
 
-_NEGATIVE_CLAUSE_RE = re.compile(r"(?:^|(?<=[,;\n]))\s*[-‑–—]\s*[A-Za-z][^,;\n]*")
+_NEGATIVE_CLAUSE_RE = re.compile(
+    # "no vocals" stays (it marks an instrumental); "no vocal chops" is a real exclusion.
+    r"(?:^|(?<=[,;\n]))\s*(?:[-‑–—]\s*[A-Za-z0-9]|(?:avoid|without)\s+"
+    r"|no\s+(?!vocals?\b(?!\s+chops?\b)))[^,;\n]*",
+    re.IGNORECASE,
+)
 
 # Explicit language mentions in positive style prompts or section headers -> ISO-639-1 codes.
 _STYLE_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("en", re.compile(r"\benglish\b", re.IGNORECASE)),
-    ("fr", re.compile(r"\b(?:french|français|francais)\b", re.IGNORECASE)),
+    ("en", re.compile(r"\benglish(?!\s+horns?\b)\b", re.IGNORECASE)),
+    ("fr", re.compile(r"\b(?:french(?!\s+horns?\b)|français|francais)\b", re.IGNORECASE)),
     ("es", re.compile(r"\b(?:spanish|español|espanol|spanglish)\b", re.IGNORECASE)),
     ("ko", re.compile(r"\b(?:korean|hangul)\b", re.IGNORECASE)),
     (
@@ -63,6 +68,7 @@ _STYLE_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     ("ja", re.compile(r"\b(?:japanese|j-pop|jpop)\b", re.IGNORECASE)),
+    ("vi", re.compile(r"\bvietnamese\b", re.IGNORECASE)),
     ("id", re.compile(r"\b(?:indonesian|bahasa indonesia)\b", re.IGNORECASE)),
     ("ms", re.compile(r"\b(?:malay|bahasa melayu)\b", re.IGNORECASE)),
     ("pt", re.compile(r"\b(?:portuguese)\b", re.IGNORECASE)),
@@ -144,6 +150,18 @@ _LATIN_STOPWORDS: dict[str, frozenset[str]] = {
             "porque",
             "estoy",
             "tengo",
+            "tú",
+            "dime",
+            "dilo",
+            "puedo",
+            "quiero",
+            "eres",
+            "estás",
+            "aquí",
+            "ahora",
+            "canción",
+            "bailar",
+            "otra",
         }
     ),
     "fr": frozenset(
@@ -336,6 +354,14 @@ _SCRIPT_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ka", re.compile(r"[\u10A0-\u10FF]")),
     ("am", re.compile(r"[\u1200-\u137F]")),
     ("km", re.compile(r"[\u1780-\u17FF]")),
+    # Vietnamese horn vowels (Ơ/ơ, Ư/ư) and Latin Extended Additional tone letters, minus the
+    # dot-below Ẹẹ Ịị Ọọ Ụụ that Yoruba and Igbo lyrics also use.
+    (
+        "vi",
+        re.compile(
+            r"[\u01A0\u01A1\u01AF\u01B0\u1EA0-\u1EB7\u1EBA-\u1EC9\u1ECE-\u1EE3\u1EE6-\u1EF9]"
+        ),
+    ),
 )
 
 
@@ -389,17 +415,18 @@ def strip_negative_style_tags(style_text: str) -> str:
 
 
 def _script_languages(text: str) -> list[str]:
+    norm = unicodedata.normalize("NFC", text)
     found: list[str] = []
-    has_kana = bool(re.search(r"[\u3040-\u309F\u30A0-\u30FF]", text))
-    if re.search(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]", text):
+    has_kana = bool(re.search(r"[\u3040-\u309F\u30A0-\u30FF]", norm))
+    if re.search(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]", norm):
         found.append("ko")
     if has_kana:
         found.append("ja")
-    if re.search(r"[\u4E00-\u9FFF]", text) and not has_kana:
+    if re.search(r"[\u4E00-\u9FFF]", norm) and not has_kana:
         found.append("zh")
     for code, pattern in _SCRIPT_LANG_PATTERNS:
-        if pattern.search(text):
-            found.append(_cyrillic_language(text) if code == "ru" else code)
+        if pattern.search(norm):
+            found.append(_cyrillic_language(norm) if code == "ru" else code)
     return found
 
 
