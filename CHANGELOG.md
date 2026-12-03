@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster YAML loading:** `project.yaml`, benchmark configs and YAML tracklists now parse with libyaml's C parser (about 5x faster on `project.yaml`, 4x on large tracklists) while keeping safe-loading rules. Deeply nested YAML still fails with a clean "nests collections too deeply" error instead of crashing, which PyYAML's stock C loader would do. Without libyaml, loading falls back to PyYAML's pure-Python safe loader. A few malformed documents that the pure-Python parser accepted or rejected may now behave the other way, matching libyaml.
+
+### Fixed
+
+- **Malformed YAML values no longer crash with a traceback:** bad explicit tags (`!!int nope`, `!!bool maybe`, `!!timestamp x`), integers over 4,300 digits, and setup values containing undecodable characters now report a clean configuration error. A self-referencing alias (`extra: &r [*r]`) in `project.yaml` no longer crashes `mvd setup`, `mvd tune` or `mvd bench` with a `RecursionError`.
+
 ## [1.1.0] - 2026-12-01
 
 Feature and hardening release adding the scored cutting engine with genre profiles, Beat 1 & meter tracking, key-anchored chord changes, rubato phrasing, L/J cuts, and per-cut transitions; Stage 1 Blind Gut Pass and Isolated Stem Autopsy audio analysis; shot-class workflow routing (`hero_video`, `broll_video`, `draft_video`, `plates_image`, `skin_fix`), dual set plates, `headless_3panel` sheets, chunked upscaling, and 1-shot `--canary` smoke testing; deterministic-first `VideoQC` ordering and decoy lip-sync scoring; concurrent candidate generation and upscaling; model-aware `llm.max_tokens` auto-detection; `mvd mcp` `mvdirector://bootstrap` onboarding; and CodeQL / Code Quality hardening across the codebase. Manifests from `1.0.0` load unchanged (`schema_version` `1`).
