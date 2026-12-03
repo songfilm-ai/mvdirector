@@ -28,4 +28,4 @@ If you distribute a modified version or fork of the codebase, or operate a hoste
 
 ## Questions & Permission Requests
 
-To request permission for a use not covered above, or to report potential trademark misuse, please contact the SongFilm maintainers through the [repository](https://github.com/sherwinlu/mvdirector).
+To request permission for a use not covered above, or to report potential trademark misuse, please contact the SongFilm maintainers through the [repository](https://github.com/songfilm-ai/mvdirector).
