@@ -11,7 +11,7 @@
 
 Please **do not** report security vulnerabilities through public GitHub issues.
 
-Instead, use **[GitHub Private Vulnerability Reporting](https://github.com/sherwinlu/mvdirector/security/advisories/new)** on this repository (under the **Security** tab -> **Report a vulnerability**) to disclose the issue privately. Include:
+Instead, use **[GitHub Private Vulnerability Reporting](https://github.com/songfilm-ai/mvdirector/security/advisories/new)** on this repository (under the **Security** tab -> **Report a vulnerability**) to disclose the issue privately. Include:
 
 - A description of the vulnerability and its potential impact.
 - Steps or a minimal configuration/manifest that reproduces the issue.

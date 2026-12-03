@@ -71,10 +71,10 @@ dev = ["anthropic>=0.40,<3", "pytest>=8.0,<10", "pytest-xdist>=3.6,<4", "ruff>=0
 mvd = "mvdirector.cli:app"
 
 [project.urls]
-Homepage = "https://github.com/sherwinlu/mvdirector"
-Repository = "https://github.com/sherwinlu/mvdirector"
-Issues = "https://github.com/sherwinlu/mvdirector/issues"
-Changelog = "https://github.com/sherwinlu/mvdirector/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/songfilm-ai/mvdirector"
+Repository = "https://github.com/songfilm-ai/mvdirector"
+Issues = "https://github.com/songfilm-ai/mvdirector/issues"
+Changelog = "https://github.com/songfilm-ai/mvdirector/blob/main/CHANGELOG.md"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mvdirector"]
