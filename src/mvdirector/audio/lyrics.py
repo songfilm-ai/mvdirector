@@ -935,12 +935,13 @@ def _looks_like_name(text: str) -> bool:
     return all(w[:1].isupper() for w in text.split())
 
 
-def _unwrap_designator_dash(cue: str, *, cased: bool) -> str:
-    """Turn ``'Female - LINA'`` or ``'Both - JAE & MISO'`` into ``'LINA'`` / ``'JAE & MISO'``.
+def _unwrap_designator_dash(cue: str) -> str:
+    """Resolve a ``'<role> - <detail>'`` cue to the singers it actually names.
 
-    Only unwraps when the left side is purely a gender/ensemble role and the right side names
-    concrete singer(s) — leaving mood/delivery notes like ``'Both - Quiet'`` or
-    ``'Female - veiled, sustained'`` intact on the role side.
+    Upper-case member names after a pure gender/ensemble role (the K-pop/Suno convention,
+    ``'Female - LINA'``, ``'Both - JAE & MISO'``) unwrap to those members. Any other detail —
+    a delivery note such as ``'Female - Breathy'``, ``'Male - Powerful'`` or ``'Both - Quiet'`` —
+    keeps the role, so a capitalized adjective is never mistaken for a new singer.
     """
     if not _DASH_SPLIT.search(cue):
         return cue
@@ -950,12 +951,14 @@ def _unwrap_designator_dash(cue: str, *, cased: bool) -> str:
         " ".join(lhs_words) in _ENSEMBLE_SECTION_WORDS
         or all(w in _DESIGNATOR_WORDS for w in lhs_words)
     )
+    if not lhs_is_role:
+        return cue
     rhs_clean = rhs.strip()
-    if lhs_is_role and rhs_clean:
-        named = singers_in_cue(rhs_clean, explicit=False, cased=cased, allow_bare_names=True)
-        if named:
-            return rhs_clean
-    return cue
+    if rhs_clean.isupper() and singers_in_cue(
+        rhs_clean, explicit=False, cased=True, allow_bare_names=True
+    ):
+        return rhs_clean
+    return lhs.strip()
 
 
 def _split_section_cue(label: str) -> tuple[str, bool, bool]:
@@ -964,22 +967,21 @@ def _split_section_cue(label: str) -> tuple[str, bool, bool]:
         _HYPHEN_TRANS
     )
     norm = _REPEAT_MARKER.sub("", norm)
-    cased = norm != norm.casefold()
     bracketed = _BRACKETED_CUE.match(norm)
     if bracketed:
-        return _unwrap_designator_dash(bracketed.group(2).strip(), cased=cased), True, False
+        return _unwrap_designator_dash(bracketed.group(2).strip()), True, False
     if ":" in norm:
         lhs, rhs = norm.split(":", 1)
         lhs_words = [w for w in lhs.casefold().split() if w]
         if lhs_words and all(w in _NON_SINGER_CUE_WORDS for w in lhs_words):
             return "", False, False
-        return _unwrap_designator_dash(rhs.strip(), cased=cased), True, False
+        return _unwrap_designator_dash(rhs.strip()), True, False
     if _DASH_SPLIT.search(norm):
         lhs, rhs = _DASH_SPLIT.split(norm, maxsplit=1)
         lhs_structural = _is_structural(lhs.casefold().split())
         if lhs_structural:
             return rhs.strip(), False, True
-        unwrapped = _unwrap_designator_dash(norm, cased=cased)
+        unwrapped = _unwrap_designator_dash(norm)
         return (unwrapped if unwrapped != norm else lhs.strip()), False, False
     return norm, False, False
 

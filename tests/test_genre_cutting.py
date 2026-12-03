@@ -613,6 +613,13 @@ def test_texture_descriptors_do_not_override_explicit_genres(style: str, expecte
         ("Chorus - big end", ("high", "chorus")),
         # Word-boundary guard: "Unbreakable" must not trigger "break".
         ("Unbreakable", (None, None)),
+        ("Universe", (None, None)),
+        # Spelling variants keep their family (and one canonical family name).
+        ("Buildup", ("rising", "pre-chorus")),
+        ("Build-Up", ("rising", "pre-chorus")),
+        ("Postchorus", ("low", "post-chorus")),
+        ("Post Chorus", ("low", "post-chorus")),
+        ("Middle-8", ("contrast", "bridge")),
     ],
 )
 def test_section_family_handles_instrumental_end_and_word_boundaries(

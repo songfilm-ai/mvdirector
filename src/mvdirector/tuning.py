@@ -49,7 +49,9 @@ _DROP_PEAK_INTENSITY = 0.80
 _DROP_MAX_VOCAL_SHARE = 0.15
 
 _NEGATIVE_CLAUSE_RE = re.compile(
-    r"(?:^|(?<=[,;\n]))\s*(?:[-‑–—]\s*[A-Za-z0-9]|(?:avoid|without)\s+|no\s+(?!vocals?\b))[^,;\n]*",
+    # "no vocals" stays (it marks an instrumental); "no vocal chops" is a real exclusion.
+    r"(?:^|(?<=[,;\n]))\s*(?:[-‑–—]\s*[A-Za-z0-9]|(?:avoid|without)\s+"
+    r"|no\s+(?!vocals?\b(?!\s+chops?\b)))[^,;\n]*",
     re.IGNORECASE,
 )
 
@@ -151,7 +153,6 @@ _LATIN_STOPWORDS: dict[str, frozenset[str]] = {
             "tú",
             "dime",
             "dilo",
-            "vamos",
             "puedo",
             "quiero",
             "eres",
@@ -161,7 +162,6 @@ _LATIN_STOPWORDS: dict[str, frozenset[str]] = {
             "canción",
             "bailar",
             "otra",
-            "vez",
         }
     ),
     "fr": frozenset(
@@ -354,8 +354,14 @@ _SCRIPT_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ka", re.compile(r"[\u10A0-\u10FF]")),
     ("am", re.compile(r"[\u1200-\u137F]")),
     ("km", re.compile(r"[\u1780-\u17FF]")),
-    # Vietnamese-only horn vowels (Ơ/ơ, Ư/ư) and Latin Extended Additional tone+diacritic letters.
-    ("vi", re.compile(r"[\u01A0\u01A1\u01AF\u01B0\u1EA0-\u1EF9]")),
+    # Vietnamese horn vowels (Ơ/ơ, Ư/ư) and Latin Extended Additional tone letters, minus the
+    # dot-below Ẹẹ Ịị Ọọ Ụụ that Yoruba and Igbo lyrics also use.
+    (
+        "vi",
+        re.compile(
+            r"[\u01A0\u01A1\u01AF\u01B0\u1EA0-\u1EB7\u1EBA-\u1EC9\u1ECE-\u1EE3\u1EE6-\u1EF9]"
+        ),
+    ),
 )
 
 

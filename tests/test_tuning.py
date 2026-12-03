@@ -738,3 +738,45 @@ def test_standalone_speaker_and_stage_direction_tags_preserve_sections_and_cast(
     # Salsa sections [Mambo] and [Soneo] open structural sections without inventing a 3rd singer.
     salsa_lyrics = "[Verse 1: Voice A]\nLine 1\n[Mambo]\n[Soneo: Voice B]\nLine 2\n"
     assert tuning.profile_track(lyrics_text=salsa_lyrics).vocal_mode == "duet"
+
+
+@pytest.mark.parametrize(
+    ("cue", "expected"),
+    [
+        ("Female - Breathy", {"female"}),
+        ("Male - Powerful", {"male"}),
+        ("Verse 1: Female - Whispered", {"female"}),
+        ("Chorus: Male - Raspy", {"male"}),
+        ("Female - Soulful Belting", {"female"}),
+        ("Female - LINA", {"lina"}),
+    ],
+)
+def test_role_dash_keeps_role_for_capitalized_delivery_notes(cue: str, expected: set[str]) -> None:
+    # Suno writes "[Chorus: Male - Powerful]"; a capitalized delivery adjective is not a singer.
+    assert lyrics_mod.section_singers(cue) == expected
+
+
+def test_capitalized_delivery_notes_keep_a_solo_track_solo() -> None:
+    lyrics = "[Verse 1: Female - Breathy]\nline a\n[Chorus: Female - Powerful]\nline b\n"
+    assert tuning.profile_track(lyrics_text=lyrics).vocal_mode == "solo"
+
+
+def test_yoruba_igbo_and_portuguese_lyrics_avoid_false_language_hits() -> None:
+    # Yoruba/Igbo dot-below vowels (ẹ ọ ị ụ) are shared with Vietnamese and must not mean "vi".
+    yoruba = "[Verse 1]\nỌmọ mi, ẹ jẹ ka jo\nỌlọrun ṣe é fún wa\n"
+    assert "vi" not in tuning.detect_languages(lyrics_text=yoruba)[0]
+    igbo = "[Verse 1]\nObi m ụtọ, ị bụ onye m\n"
+    assert "vi" not in tuning.detect_languages(lyrics_text=igbo)[0]
+    # Portuguese "vamos" / "vez" are shared with Spanish and must not add "es".
+    portuguese = (
+        "[Verse 1]\nVamos dançar mais uma vez\nNão sei por que você\n"
+        "Toda vez que a noite vem\nVamos juntos outra vez\n"
+    )
+    assert "es" not in tuning.detect_languages(lyrics_text=portuguese)[0]
+
+
+def test_no_vocal_chops_is_stripped_but_no_vocals_is_kept() -> None:
+    stripped = tuning.strip_negative_style_tags("edm, no vocal chops, female vocals")
+    assert "vocal chops" not in stripped
+    assert "female vocals" in stripped
+    assert "no vocals at all" in tuning.strip_negative_style_tags("ambient, no vocals at all")

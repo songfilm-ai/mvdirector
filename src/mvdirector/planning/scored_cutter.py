@@ -77,12 +77,12 @@ _LOOSE_GRID_DISCOUNT = 0.7
 _PHRASE_ENTRY_LEAD = 0.2  # seconds ahead of a sung phrase that still counts as its entry
 
 _CONTRAST_RE = re.compile(
-    r"\b(?:bridge|solo|breakdown|interlude|middle\s+8|middle\s+eight|mambo)\b",
+    r"\b(?:bridge|solo|breakdown|interlude|middle[\s-]+(?:8|eight)|mambo)\b",
     re.IGNORECASE,
 )
 _INSTRUMENTAL_BREAK_RE = re.compile(r"\b(?:instrumental|break)\b", re.IGNORECASE)
 _RISING_RE = re.compile(
-    r"\b(?:pre[- ]?chorus|pre[- ]?hook|build|lift|climb)\b",
+    r"\b(?:pre[- ]?chorus|pre[- ]?hook|build(?:[- ]?up)?|lift|climb)\b",
     re.IGNORECASE,
 )
 _HIGH_RE = re.compile(
@@ -436,7 +436,8 @@ def _section_family(label: str | None) -> tuple[str | None, str | None]:
         return "rising", "pre-chorus"
     m_low = _LOW_RE.search(low)
     if m_low:
-        return "low", " ".join(m_low.group(0).split()).replace(" ", "-")
+        family = m_low.group(0)
+        return "low", "post-chorus" if family.startswith("post") else family
     if _HIGH_RE.search(low):
         return "high", "chorus"
     if _ENDING_RE.search(low):
