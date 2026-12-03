@@ -4,10 +4,9 @@
 
 """Where a ComfyUI client comes from.
 
-The engine never decides which GPU endpoint serves a job. It asks a `ComfyEndpointProvider` for a
-leased client and releases it when the stage is done. The default provider reads the single
-`comfy.base_url` from the project config. A hosted service can implement the protocol to route
-each lease to a server pool, check health, enforce concurrency limits or cold-start capacity.
+The engine delegates ComfyUI client acquisition to a `ComfyEndpointProvider`, which yields a
+leased client and releases it when the stage is done. The default `StaticComfyProvider` reads
+`comfy.base_url` from the project config; callers can supply a custom implementation.
 """
 
 from __future__ import annotations

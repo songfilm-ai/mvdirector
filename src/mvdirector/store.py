@@ -8,11 +8,10 @@ The pipeline always works on a local *workspace* folder, because ffmpeg, OpenCV 
 uploads need real files. Two small interfaces decide what happens around that folder:
 
 - `StateStore` owns the two JSON documents (analysis, manifest) and the single-writer lock.
-  The local implementation uses files and a PID lock; a service can back it with a database
-  and per-job lock ownership.
-- `AssetStorage` moves the workspace to and from durable storage. The local implementation does
-  nothing because the workspace already is the storage; a service can pull inputs from, and push
-  finished assets to, an object store.
+  `LocalStateStore` uses local files and a PID lock; custom implementations can provide alternative
+  persistence and locking.
+- `AssetStorage` synchronizes the workspace with external storage. `LocalAssetStorage` is a no-op
+  because the local workspace already is the storage.
 
 `Project.save_manifest` calls `AssetStorage.push` before the state is written, so a stored
 manifest never points at an asset that was not published. `Project` also stamps

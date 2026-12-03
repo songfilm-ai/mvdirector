@@ -33,7 +33,7 @@ flowchart TB
 
     subgraph Adapters["Service Adapters & Protocols"]
         State["StateStore (LocalStateStore or DB-backed)"]
-        Storage["AssetStorage (LocalAssetStorage or S3/R2)"]
+        Storage["AssetStorage (LocalAssetStorage or custom)"]
         Comfy["ComfyEndpointProvider -> ComfyClient + WorkflowTemplate + ComfyRenderCache"]
         LLM["LLMClient (Ollama / Anthropic / Gemini / OpenAI / OpenAI-Compatible)"]
         Media["media.py (ffmpeg / ffprobe wrappers)"]
@@ -94,7 +94,7 @@ flowchart LR
 - **Two persisted state files:** `analysis.json` (`Analysis`) stores deterministic audio measurements (tempo, beats, bars, loudness, `musical_features`, `vocal_windows`, `vocal_turns`, aligned lyrics, `track_profile`, `broadcast_qa`, `stem_autopsy`), with a `blind_gut_profile.json` sidecar written beside it. `manifest.json` (`Manifest`) stores the `VisualBible`, `characters`, locked reference sheets/plates/props, and the ordered `shots` list with every `Attempt`, `QCReport`, and `Review` decision.
 - **Strict Pydantic models & schema migrations:** Every model uses `extra="forbid"` and `allow_inf_nan=False`. `MANIFEST_SCHEMA_VERSION` guards compatibility; breaking changes add `mode="before"` migration validators so existing projects upgrade in memory.
 - **Single-writer lock & atomic writes:** `Project.edit_manifest()` and generation runs acquire a lock through `StateStore` (`LocalStateStore` uses `.run.lock` with PID-based stale-lock cleanup on dead local processes). Every write goes through `atomic_write()` (temp file + `os.replace`) so an interrupted run never corrupts `manifest.json`.
-- **Storage hooks:** `AssetStorage.pull()` runs before opening workspace files on read/write stages, and `AssetStorage.push()` runs before every manifest save so remote storage (e.g. S3/R2 in a hosted service) never lags behind persisted state.
+- **Storage hooks:** `AssetStorage.pull()` runs before opening workspace files on read/write stages, and `AssetStorage.push()` runs before every manifest save so external storage never lags behind persisted state.
 - **Security boundaries:**
   - All paths resolved via `Project` and workflow bindings enforce strict containment inside the project root (`..` traversal and symlink escapes raise `ConfigError`).
   - Shot, wardrobe, character, and plugin IDs are validated against strict allowlist regexes (`SAFE_ID`).
@@ -125,7 +125,7 @@ flowchart LR
 - **HTTP client & caching (`comfy/client.py`, `comfy/cache.py`, `comfy/provider.py`):**
   - Uses ComfyUI's core HTTP endpoints (`/system_stats`, `/upload/image`, `/prompt`, `/history/{id}`, `/view`) with polling instead of relying on WebSockets for job completion, ensuring reliability across local, LAN, SSH-tunnel, and cloud reverse proxies. Optional endpoints (`/free`, `/object_info`, `HEAD /view`) degrade gracefully across ComfyUI versions.
   - Supports opt-in content-addressed render caching (`comfy.cache_enabled` under `<project>/.comfy_cache`), SHA-256 upload deduplication (`comfy.dedup_uploads`), VRAM pre-checks (`comfy.min_free_vram_gb`), VRAM unloading between stills and videos (`POST /free`), explicit opt-in Comfy.org API key forwarding (`comfy.api_key_comfy_org`), and post-download cleanup (`comfy.cleanup_after_download`, on by default: deletes the finished prompt's `/history` entry and, when `comfy.output_dir` is set, the downloaded file from ComfyUI's output folder).
-  - `ComfyEndpointProvider.lease(project)` abstracts endpoint routing (`StaticComfyProvider` by default; swappable for GPU pod pools in hosted deployments).
+  - `ComfyEndpointProvider.lease(project)` abstracts endpoint selection (`StaticComfyProvider` by default).
 
 ### 3.5 Generation, QC & Retry Closed Loop (`generation/runner.py`, `qc/`, `retry.py`)
 
@@ -247,7 +247,7 @@ When changing `src/mvdirector/models.py`, give new fields defaults, bump `MANIFE
 - **A new quality check:** return a `CheckResult` from `ImageQC` or `VideoQC` and add its weight under `qc.weights` (or register an external `mvdirector.qc_checks` plugin).
 - **A new retry strategy:** add it to `RetryStrategy` (`models.py`) and handle it in `RetryPolicy.prepare` (`retry.py`).
 - **Another LLM provider:** subclass `ChatBackend` in `llm/` (implement `_send`) and register it in `PROVIDERS` and `build_llm` (`llm/factory.py`).
-- **Hosted multi-tenant integration:** implement `StateStore`, `AssetStorage`, and `ComfyEndpointProvider` (see [Using mvdirector as a library](library.md)).
+- **Custom persistence, storage, or endpoint selection:** implement `StateStore`, `AssetStorage`, and `ComfyEndpointProvider` (see [Using mvdirector as a library](library.md)).
 
 ---
 
