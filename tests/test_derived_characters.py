@@ -49,7 +49,7 @@ def test_derived_character_edits_parent_sheet(project, analysis, tmp_path, sampl
         )
 
     sheet_img = tmp_path / "kira.png"
-    Image.new("RGB", (2048, 896), "grey").save(sheet_img)
+    Image.new("RGB", (2048, 896), "gray").save(sheet_img)
     reference.lock_reference(project, manifest, sheet_img, character_id="kira")
 
     # Self-derivation is rejected.
@@ -88,7 +88,7 @@ def test_derived_character_validates_parent_id_and_cli(
     }
     manifest.character = manifest.characters["kira"]
     sheet_img = tmp_path / "kira.png"
-    Image.new("RGB", (2048, 896), "grey").save(sheet_img)
+    Image.new("RGB", (2048, 896), "gray").save(sheet_img)
     reference.lock_reference(project, manifest, sheet_img, character_id="kira")
     project.save_manifest(manifest)
 

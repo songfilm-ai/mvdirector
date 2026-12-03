@@ -953,7 +953,7 @@ def _stereo_stft_power(
 
 
 def _stereo_to_analysis_mono(stereo: np.ndarray) -> np.ndarray:
-    """Collapse stereo to 1D without cancelling purely anti-phase (L = -R) signals."""
+    """Collapse stereo to 1D without canceling purely anti-phase (L = -R) signals."""
     l_ch = stereo[:, 0]
     r_ch = stereo[:, 1]
     if np.array_equal(l_ch, r_ch):

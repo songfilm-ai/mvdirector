@@ -321,7 +321,7 @@ def track_tempo_drift(
     else:
         ref = float(np.median(curve))
     folded = curve * np.power(2.0, np.round(np.log2(ref / curve)))
-    # A moving mean (not a median) over ~12 s: the tempogram is quantised to bins ~5% apart, and
+    # A moving mean (not a median) over ~12 s: the tempogram is quantized to bins ~5% apart, and
     # averaging gives the sub-bin resolution that separates real drift from bin flicker.
     window = max(3, int(12.0 * sr / HOP_LENGTH))
     smooth = uniform_filter1d(folded, size=window, mode="nearest")

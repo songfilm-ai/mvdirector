@@ -437,7 +437,7 @@ def setup(
         and not non_interactive
         and not typer.confirm(f"Create a new {mode.value} project in '{directory}'?", default=True)
     ):
-        typer.echo("Cancelled.")
+        typer.echo("Canceled.")
         raise typer.Exit(code=0)
 
     chosen_title = title or _default_project_title(directory)
@@ -1119,10 +1119,10 @@ def validate(project_dir: Path = ProjectDir) -> None:
     except MVDError as exc:
         raise _fail(exc) from exc
     for check in checks:
-        mark, colour = ("ok", typer.colors.GREEN) if check.ok else ("FAIL", typer.colors.RED)
+        mark, color = ("ok", typer.colors.GREEN) if check.ok else ("FAIL", typer.colors.RED)
         typer.secho(
             f"[{mark:>4}] {check.label}" + (f": {check.problem}" if check.problem else ""),
-            fg=colour,
+            fg=color,
         )
     if not all(check.ok for check in checks):
         raise typer.Exit(code=1)
@@ -1143,8 +1143,8 @@ def llm_check(
         return
 
     def line(ok: bool, text: str) -> None:
-        colour = typer.colors.GREEN if ok else typer.colors.RED
-        typer.secho(f"[{'ok' if ok else 'FAIL':>4}] {text}", fg=colour)
+        color = typer.colors.GREEN if ok else typer.colors.RED
+        typer.secho(f"[{'ok' if ok else 'FAIL':>4}] {text}", fg=color)
 
     result = outcome.result
     if outcome.enabled and result is not None:
@@ -1828,7 +1828,7 @@ def calibrate(
         help="CSV or JSON with shot, kind, attempt, label (good|bad). Default: review decisions.",
     ),
 ) -> None:
-    """Suggest QC thresholds from attempts you have labelled good or bad."""
+    """Suggest QC thresholds from attempts you have labeled good or bad."""
     try:
         text = api.calibrate(project_dir, labels)
     except MVDError as exc:

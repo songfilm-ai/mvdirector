@@ -127,7 +127,7 @@ def a_png_block():
     return image_block(np.zeros((16, 16, 3), dtype=np.uint8))
 
 
-# ============================================================ shared behaviour
+# ============================================================ shared behavior
 
 
 def test_extract_json_handles_fences_and_prose():

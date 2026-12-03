@@ -120,7 +120,7 @@ def test_planning_cache_invalidates_when_source_inputs_change(tmp_path: Path) ->
     analysis["tempo_bpm"] = 120.0
     (proj / "analysis.json").write_text(json.dumps(analysis), encoding="utf-8")
     run_planning_arm(proj, arm, out, llm_factory=factory)
-    assert calls[0] == 4, "re-analysed audio must invalidate the cache"
+    assert calls[0] == 4, "re-analyzed audio must invalidate the cache"
 
     cfg = (proj / "project.yaml").read_text(encoding="utf-8")
     (proj / "project.yaml").write_text(cfg + "seed: 99\n", encoding="utf-8")

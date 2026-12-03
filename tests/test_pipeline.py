@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Runner behaviour and a full pipeline pass against a fake ComfyUI server."""
+"""Runner behavior and a full pipeline pass against a fake ComfyUI server."""
 
 from __future__ import annotations
 

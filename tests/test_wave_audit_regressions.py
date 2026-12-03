@@ -177,7 +177,7 @@ def test_replacing_a_sketch_drops_guidance_written_for_the_old_one(
     shot_id = manifest.shots[0].id
     first = tmp_path / "first.png"
     second = tmp_path / "second.png"
-    Image.new("RGB", (128, 72), "grey").save(first)
+    Image.new("RGB", (128, 72), "gray").save(first)
     Image.new("RGB", (128, 72), "white").save(second)
 
     api.attach_shot_sketch(project.root, shot_id, first)
@@ -196,7 +196,7 @@ def test_lock_plate_turnaround_accepts_string_paths(project, analysis, tmp_path)
     manifest.visual_bible.settings = [SetDesign(name="Alley", description="Brick alley.")]
     project.save_manifest(manifest)
     sheet = tmp_path / "turnaround.png"
-    Image.new("RGB", (256, 256), "grey").save(sheet)
+    Image.new("RGB", (256, 256), "gray").save(sheet)
 
     scene = api.lock_plate_turnaround(project.root, str(sheet), "Alley")  # type: ignore[arg-type]
 

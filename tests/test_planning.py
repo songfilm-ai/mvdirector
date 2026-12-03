@@ -450,7 +450,7 @@ def test_broll_allows_inanimate_figurines_and_anonymous_hands_only_inserts():
             Framing.CLOSE_UP,
         ),
         (
-            "Close-up of a woman's pale grey shawl draped over an empty wooden pew.",
+            "Close-up of a woman's pale gray shawl draped over an empty wooden pew.",
             Framing.CLOSE_UP,
         ),
         (

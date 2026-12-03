@@ -4,12 +4,12 @@
 
 """Signals for the scored cutting engine: energy curve, drum transients, structure and tail.
 
-The scored cutter (``video.cut_mode: scored``) treats editing as an optimisation over candidate
+The scored cutter (``video.cut_mode: scored``) treats editing as an optimization over candidate
 cut points. It needs four time-aligned layers beyond the plain beat grid:
 
 * an energy and tension curve per bar (loudness, onset density and spectral flux, smoothed) and
   its slope, so builds read differently from flat sustains;
-* per-beat drum transient strength and snare-likeness, so cuts favour backbeats and hits;
+* per-beat drum transient strength and snare-likeness, so cuts favor backbeats and hits;
 * audio section boundaries from a self-similarity novelty curve, so structure is known even when
   the lyrics carry no section tags;
 * the start of the outro's decaying tail, so fading reverb is held rather than sliced.

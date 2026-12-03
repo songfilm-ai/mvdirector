@@ -28,7 +28,7 @@ class ComfyEndpointProvider(Protocol):
 
 
 class StaticComfyProvider:
-    """Use the endpoint named in the project's `comfy` config. This is the CLI behaviour."""
+    """Use the endpoint named in the project's `comfy` config. This is the CLI behavior."""
 
     def lease(self, project: Project) -> AbstractContextManager[ComfyClient]:
         return ComfyClient(project.config.comfy, upload_subfolder=project.comfy_subfolder)

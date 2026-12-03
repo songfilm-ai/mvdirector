@@ -332,21 +332,21 @@ def test_montage_synopsis_header_lock_mouth_and_prompt_profiles() -> None:
     assert "Keep the subject's mouth relaxed and closed" not in lipsync_motion
 
 
-def test_grey_18_percent_background_and_headless_3panel_layout() -> None:
+def test_gray_18_percent_background_and_headless_3panel_layout() -> None:
     manifest = _make_manifest()
     white_sheet = prompts.sheet_prompt(manifest, "row")
-    grey_sheet = prompts.sheet_prompt(manifest, "headless_3panel", background="grey")
+    gray_sheet = prompts.sheet_prompt(manifest, "headless_3panel", background="grey")
     assert "Pure white seamless studio background" in white_sheet
-    assert "18% mid-grey" in grey_sheet
-    assert "neck down" in grey_sheet.lower()
-    assert "No face appears in any panel." in grey_sheet
+    assert "18% mid-gray" in gray_sheet
+    assert "neck down" in gray_sheet.lower()
+    assert "No face appears in any panel." in gray_sheet
 
     seed_3p = prompts.seed_sheet_prompt(manifest, "headless_3panel", background="grey")
     assert "3-panel" in seed_3p
-    assert "18% mid-grey" in seed_3p
+    assert "18% mid-gray" in seed_3p
 
     ref_vid = prompts.reference_video_prompt(manifest, layout="headless_3panel", background="grey")
-    assert "18% mid-grey" in ref_vid
+    assert "18% mid-gray" in ref_vid
     assert "three neck-down full-body panels" in ref_vid
 
     # split_sheet crops headless_3panel into ('front', 'side', 'back')
@@ -543,7 +543,7 @@ def test_ltx_preset_and_project_yaml_template_defaults(tmp_path: Path, monkeypat
     assert "prompt_profile: generic" in template_text
     assert "lipsync_widest_framing: medium_close" in template_text
     assert "background: white" in template_text
-    assert "18% mid-grey" in template_text
+    assert "18% mid-gray" in template_text
 
     # Applying the ltx preset configures prompt_profile=ltx and lipsync_widest_framing=close_up
     assert VIDEO_PRESETS["ltx"].prompt_profile == "ltx"

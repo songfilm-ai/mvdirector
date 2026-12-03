@@ -12,9 +12,9 @@ import numpy as np
 from mvdirector.audio import lyrics
 
 
-def _install_fake_whisper(monkeypatch, behaviour):
+def _install_fake_whisper(monkeypatch, behavior):
     module = types.ModuleType("faster_whisper")
-    module.WhisperModel = behaviour
+    module.WhisperModel = behavior
     monkeypatch.setitem(sys.modules, "faster_whisper", module)
 
 

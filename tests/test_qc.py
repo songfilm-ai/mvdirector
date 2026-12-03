@@ -58,7 +58,7 @@ def test_low_score_fails_without_hard_failure():
     assert not report.passed and not report.has_hard_failure
 
 
-# ------------------------------------------------------------------ lip-sync maths
+# ------------------------------------------------------------------ lip-sync math
 
 
 def _singing(n_frames=120, fps=24.0, seed=0):

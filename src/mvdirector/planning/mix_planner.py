@@ -91,7 +91,7 @@ _THEME_ARCHETYPES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "Subterranean volcanic basalt gallery lit by channels of slow-moving molten glass",
-        "obsidian black, molten crimson, ember orange, and smoke grey",
+        "obsidian black, molten crimson, ember orange, and smoke gray",
         "warm under-lit magma glow contrasting against cool matte stone",
     ),
     (
@@ -106,7 +106,7 @@ _THEME_ARCHETYPES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "Industrial laser cathedral inside a vast turbine hall with geometric light planes",
-        "cobalt blue, tungsten white, gunmetal grey, and ruby laser accents",
+        "cobalt blue, tungsten white, gunmetal gray, and ruby laser accents",
         "structured volumetric light curtains sweeping slowly through haze",
     ),
     (

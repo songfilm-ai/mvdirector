@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Tests for columns sheet layout, neutral grey studio background, invariants, and ref videos."""
+"""Tests for columns sheet layout, neutral gray studio background, invariants, and ref videos."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ COL_COLORS = {
 
 
 def _make_columns_sheet(path, width=1536, height=1024):
-    image = Image.new("RGB", (width, height), "grey")
+    image = Image.new("RGB", (width, height), "gray")
     c1, c2, mid = width // 3, 2 * width // 3, height // 2
     boxes = {
         "face": (0, 0, c1, mid),
@@ -109,7 +109,7 @@ def test_grey_background_and_invariants_flow_from_bible_to_state_sheets(analysis
     assert manifest.character.invariants == "glowing cyan hoop earrings in both ears"
 
     base_prompt = prompts.sheet_prompt(manifest, "columns", background="grey")
-    assert "neutral grey studio background" in base_prompt
+    assert "neutral gray studio background" in base_prompt
     assert "FULL-BODY BACK" in base_prompt
 
     edit_prompt = prompts.state_sheet_prompt(manifest, "arcade", "columns", background="grey")
@@ -157,7 +157,7 @@ def test_reference_video_chaining_locking_and_runner_upload(
     manifest.shot("s004").wardrobe = "arcade"
 
     sheet_img = tmp_path / "sheet.png"
-    Image.new("RGB", (2048, 896), "grey").save(sheet_img)
+    Image.new("RGB", (2048, 896), "gray").save(sheet_img)
     reference.lock_reference(project, manifest, sheet_img, state_id="scifi")
     reference.lock_reference(project, manifest, sheet_img, state_id="arcade")
 

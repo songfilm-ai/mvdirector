@@ -680,7 +680,7 @@ Rules:
   intensity (0 calm to 1 peak). In the last shots before a chorus or drop, tighten the framing and
   add movement in the frame; land the first shot of the chorus or drop on the section's most
   striking, open frame.
-- Never give two neighbouring shots the same framing: step the scale (wide, medium, medium_close,
+- Never give two neighboring shots the same framing: step the scale (wide, medium, medium_close,
   close_up) at every cut so no cut reads as an accidental jump cut, and stay consistent with the
   shots already directed.
 - 30-degree camera-angle rule & anti-repetition: across every cut in the same setting, shift the
@@ -691,7 +691,7 @@ Rules:
 - Match visual complexity to shot duration. Shots under about 1.5 seconds get one simple,
   high-contrast subject the eye reads instantly (a face, a hand, a single bright object). Holds of
   4 seconds or longer can carry wide environments, slow camera moves or intricate action.
-- Eye trace: across short neighbouring shots (under about 2.5 seconds), keep the main subject in
+- Eye trace: across short neighboring shots (under about 2.5 seconds), keep the main subject in
   roughly the same part of the frame while changing shot scale, so the eye lands without
   searching. When cutting on movement, keep the direction of movement or camera travel the same
   across the cut.
@@ -874,12 +874,12 @@ Rules:
   section and energy. Follow each set's sections and movement notes.
 - props: list of hero prop ids from PROPS visible in this shot (empty list when none appear).
 - framing: always choose close_up, medium_close, medium, or wide (never null). Vary framing
-  between neighbouring shots to create visual rhythm. Match detail to shot size: small textures and
+  between neighboring shots to create visual rhythm. Match detail to shot size: small textures and
   object details belong in close_up/medium_close; architecture, scale, and atmosphere belong in
   medium/wide.
 - 30-degree camera-angle rule & anti-repetition: shift the camera axis by at least 30 degrees and
   vary 'camera_angle' and 'camera_side' ('left', 'center', or 'right') across consecutive shots in
-  the same setting so no two neighbouring cuts repeat the same camera setup.
+  the same setting so no two neighboring cuts repeat the same camera setup.
 - Optical language & precipitation: describe optical behavior rather than camera/lens/lighting
   hardware brand names (never ARRI, Alexa, Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure,
   Profoto, or Zeiss Supreme). In still_prompt, depict wet weather via wet surfaces, puddles, and
@@ -1010,9 +1010,9 @@ Rules:
 - Uninhabited environments only: depict empty architecture, landscapes, kinetic light sculptures,
   weather, interiors, or abstract/cybernetic spaces with zero people, faces, or performers. State
   absences affirmatively by describing the uninhabited space itself.
-- High chapter contrast: neighbouring chapters MUST differ clearly in color palette, lighting
+- High chapter contrast: neighboring chapters MUST differ clearly in color palette, lighting
   temperature, or spatial scale so timeline scrubbing gives instant visual chapter feedback. Write
-  color palettes using natural color words (e.g. 'deep teal, warm amber, slate grey'), never hex
+  color palettes using natural color words (e.g. 'deep teal, warm amber, slate gray'), never hex
   codes like '#FFA500'.
 - No text-bearing props or movie-title framing: avoid signage, neon signs, storefronts, books,
   screens, posters, or plaques; describe 'style' with photographic or architectural terms (e.g.
@@ -1031,18 +1031,18 @@ Rules:
   rendering on-screen text)."""
 
 PANEL_LAYOUT = {
-    "row": "Four equal panels in a single horizontal row, thin neutral grey dividers.",
+    "row": "Four equal panels in a single horizontal row, thin neutral gray dividers.",
     "grid": (
-        "Four equal panels in a 2x2 grid, thin neutral grey dividers. Panels 1 and 2 are the top "
+        "Four equal panels in a 2x2 grid, thin neutral gray dividers. Panels 1 and 2 are the top "
         "row and panels 3 and 4 are the bottom row."
     ),
     "columns": (
-        "Three-column layout with thin neutral grey dividers: the LEFT column is split "
+        "Three-column layout with thin neutral gray dividers: the LEFT column is split "
         "horizontally into two equal-height stacked panels (top and bottom), while the CENTER "
         "and RIGHT columns are each one full-height panel."
     ),
     "headless_3panel": (
-        "Three equal full-height vertical columns side by side with thin neutral grey dividers "
+        "Three equal full-height vertical columns side by side with thin neutral gray dividers "
         "(left column front, center column side profile, right column back), each framed from the "
         "neck down with the head cropped above the collar."
     ),
@@ -1089,7 +1089,7 @@ _SHEET_BACKGROUNDS = {
         "all panels."
     ),
     "grey": (
-        "Flat-lit 18% mid-grey, neutral grey studio background in every panel. Soft, even, flat "
+        "Flat-lit 18% mid-gray, neutral gray studio background in every panel. Soft, even, flat "
         "diffuse lighting with zero hot spots or harsh cast shadows, identical in all panels."
     ),
 }
@@ -1204,7 +1204,7 @@ PLATE_NEGATIVE = (
 )
 PROP_TEMPLATE = (
     "Generate a set of two real photographs of the same hero prop side by side, split down the "
-    "middle with a thin neutral grey divider line. Plain empty neutral grey background. Soft, "
+    "middle with a thin neutral gray divider line. Plain empty neutral gray background. Soft, "
     "even, flat diffuse lighting. Left panel: the prop seen flat-on from the front, filling most "
     "of the panel. Right panel: the same prop tilted at a three-quarter angle showing thickness, "
     "edge profile and depth. Same object, same scale and lighting in both panels. {description} "
@@ -1645,7 +1645,7 @@ def reference_video_prompt(
 ) -> str:
     """Prompt for generating a silent multi-angle character turnaround reference video."""
     character = manifest.character_for(character_id)
-    bg_label = "flat-lit 18% mid-grey, neutral grey" if background == "grey" else "plain white"
+    bg_label = "flat-lit 18% mid-gray, neutral gray" if background == "grey" else "plain white"
     parts: list[str] = []
     parts.append(
         "A silent character reference video laid out in the exact multi-panel grid of the "
@@ -1897,7 +1897,7 @@ def _look(
     """Appearance and costume, plus the details pinned for every still of this character.
 
     The reference images carry identity, but a second character in a two-shot gets fewer of them
-    and drifts (hair, sleeves, hair colour). Writing the pinned details into the prompt holds them.
+    and drifts (hair, sleeves, hair color). Writing the pinned details into the prompt holds them.
     Empty for a character with no appearance, so callers skip them (pinned details need a look
     to attach to, and a reference sheet is only made for a character with an appearance).
     If a non-empty ``state_id`` no longer matches any wardrobe state (e.g. after editing a
@@ -2469,8 +2469,8 @@ def compose_motion_prompt(
 
 
 def _style_line(style: str, palette: str, lighting: str) -> str:
-    labelled = [("Style", style), ("Palette", palette), ("Lighting", lighting)]
-    return " ".join(f"{label}: {value.rstrip('.')}." for label, value in labelled if value)
+    labeled = [("Style", style), ("Palette", palette), ("Lighting", lighting)]
+    return " ".join(f"{label}: {value.rstrip('.')}." for label, value in labeled if value)
 
 
 _DRAFT_GRID_SLOT_LABELS = {
@@ -2502,7 +2502,7 @@ def draft_grid_prompt(
     if layout == "2x2":
         parts.append(
             "Generate a single storyboard contact sheet with four equal widescreen panels in a "
-            "2x2 grid separated by thin neutral grey dividers (Panel 1 top-left, Panel 2 "
+            "2x2 grid separated by thin neutral gray dividers (Panel 1 top-left, Panel 2 "
             "top-right, Panel 3 bottom-left, Panel 4 bottom-right). Photorealistic live-action "
             "film frames in every panel; zero text, no panel numbers, no borders, no captions, "
             "no watermarks."
@@ -2510,7 +2510,7 @@ def draft_grid_prompt(
     else:
         parts.append(
             "Generate a single storyboard contact sheet with six equal widescreen panels in a "
-            "3x2 grid (3 columns across by 2 rows down) separated by thin neutral grey dividers "
+            "3x2 grid (3 columns across by 2 rows down) separated by thin neutral gray dividers "
             "(top row Panels 1-3 left to right; bottom row Panels 4-6 left to right). "
             "Photorealistic live-action film frames in every panel; zero text, no panel numbers, "
             "no borders, no captions, no watermarks."

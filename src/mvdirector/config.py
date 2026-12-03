@@ -299,8 +299,8 @@ def _snap_size(
     best: tuple[int, tuple[int, int]] | None = None
     first = max(multiple, (width // multiple - 4) * multiple)
     for w in range(first, width + 4 * multiple + 1, multiple):
-        centre = round(w / ratio / multiple)
-        for h in (max(multiple, (centre + k) * multiple) for k in (-1, 0, 1)):
+        center = round(w / ratio / multiple)
+        for h in (max(multiple, (center + k) * multiple) for k in (-1, 0, 1)):
             if abs(w / h / ratio - 1) > tolerance:
                 continue
             distance = abs(w - width) + abs(h - height)
@@ -493,7 +493,7 @@ class VideoConfig(_Section):
         description=(
             "cut_mode 'scored' only: in calm, vocal-led sections of genres that use them "
             "(ballads and the quiet passages of pop, rock and EDM), offset a cut that falls in "
-            "a breath 0.2-0.5 s into the neighbouring line (an L- or J-cut) so the picture "
+            "a breath 0.2-0.5 s into the neighboring line (an L- or J-cut) so the picture "
             "change does not sit exactly on the pause."
         ),
     )
@@ -1163,7 +1163,7 @@ class ReferenceConfig(_Section):
         default="white",
         description=(
             "Studio background for reference sheets: 'white' seamless or 'grey' flat-lit "
-            "18% mid-grey seamless (avoids clipping on bright or glowing outfits)."
+            "18% mid-gray seamless (avoids clipping on bright or glowing outfits)."
         ),
     )
     reuse_base_turnaround_for_states: bool = Field(

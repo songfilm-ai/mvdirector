@@ -24,7 +24,7 @@ Four design decisions shape the rest of the system:
 
 `mvdirector` `v1.0.0` is the **first stable release**. Everything in the pipeline has been tested end-to-end **both locally** (orchestrator, ComfyUI, and local LLM on one machine) **and on a remote ComfyUI setup** (orchestrator running locally against a remote ComfyUI server over HTTP/HTTPS—the same path used for another computer on your home LAN/Tailscale or a cloud GPU host), covering analysis, planning, reference sheet and plate locking, still and video generation, automated QC, review, and final `mvd assemble`.
 
-In addition, the repository includes an extensive automated test suite (`pytest`, `ruff`, `mypy`, JSON Schema checks, and security/QA regressions) covering full-pipeline execution against a fake ComfyUI server with real `ffmpeg`, socket-level tests against a fake multi-protocol LLM server (OpenAI, Ollama, Gemini), MCP server transport and security boundaries, and ComfyUI version-agnostic HTTP/workflow parsing. Default QC thresholds remain starting points that should be calibrated on your own labelled clips (`mvd calibrate`), and singing lip-sync quality depends on the ComfyUI video/lip-sync model you choose (for tight singing mouth sync, pair your workflow with a dedicated lip-sync model such as InfiniteTalk, LatentSync, or Seedance).
+In addition, the repository includes an extensive automated test suite (`pytest`, `ruff`, `mypy`, JSON Schema checks, and security/QA regressions) covering full-pipeline execution against a fake ComfyUI server with real `ffmpeg`, socket-level tests against a fake multi-protocol LLM server (OpenAI, Ollama, Gemini), MCP server transport and security boundaries, and ComfyUI version-agnostic HTTP/workflow parsing. Default QC thresholds remain starting points that should be calibrated on your own labeled clips (`mvd calibrate`), and singing lip-sync quality depends on the ComfyUI video/lip-sync model you choose (for tight singing mouth sync, pair your workflow with a dedicated lip-sync model such as InfiniteTalk, LatentSync, or Seedance).
 
 ## **Where to start reading**
 
@@ -324,13 +324,13 @@ classDiagram
 
 4. Find vocal windows: spans where the vocal-stem RMS is above \-30 dB relative to its peak. Gaps shorter than 0.6 s (breaths) are bridged and spans shorter than 0.3 s (stem bleed) are dropped.
 
-5. Parse the lyrics. A line in `[square brackets]` is a section label. Every other non-blank line, including `(parenthesised adlibs)`, is a lyric line.
+5. Parse the lyrics. A line in `[square brackets]` is a section label. Every other non-blank line, including `(parenthesized adlibs)`, is a lyric line.
 
 6. Get word timestamps from the JSON file named by `inputs.word_timestamps` if set, else from `faster-whisper` if installed, else none. The vocal stem is decoded with `librosa` at 16 kHz and passed to `faster-whisper` as samples, because its own decoder depends on a PyAV version that often conflicts. A transcription failure logs a warning and falls back to estimation.
 
 7. Align lines to words. `difflib.SequenceMatcher` matches lyric tokens to transcribed tokens, so transcription mistakes never change the lyric text. A matched line takes the earliest start and latest end of its words (`aligned`).
 
-8. Estimate the rest. Runs of untimed lines share the gap between their timed neighbours in proportion to text length. If no line was aligned, lines are spread across the vocal windows by length (`estimated`).
+8. Estimate the rest. Runs of untimed lines share the gap between their timed neighbors in proportion to text length. If no line was aligned, lines are spread across the vocal windows by length (`estimated`).
 
 Weak points to know about: the bar phase assumption, vocal-stem bleed that marks instrumental passages as sung, and the lower precision of estimated lyric timing. Check `vocal_windows` and `lyric_lines` in `analysis.json` after a first run.
 
@@ -581,7 +581,7 @@ flowchart LR
 | Check | Hard | What it measures | Skipped when |
 | :---- | :---- | :---- | :---- |
 | `dimensions` | Yes | Aspect ratio within 3 percent of the target and height at least half the target. | Never. |
-| `sharpness` | No | Variance of the Laplacian of a 512 px greyscale copy. 40 scores 0 and 150 scores 1\. | Never. |
+| `sharpness` | No | Variance of the Laplacian of a 512 px grayscale copy. 40 scores 0 and 150 scores 1\. | Never. |
 | `face_present` | Yes | At least one face is found (singer shots). | No face analyzer. |
 | `face_framing` | Lip-sync shots | Face height as a share of frame height meets the minimum for the framing: close-up 30%, medium close 18%, medium 9%, wide 3%. | No face analyzer. |
 | `identity` | Yes | Cosine similarity of the face embedding to the shot's reference sheet (averaged across `face`, `front`, and `three_quarter` panels). Hard below 0.30, full score at 0.55. | No analyzer or no reference. |
@@ -865,7 +865,7 @@ mvd schema schemas            # after any change to models.py
 
 # **Known limitations and risks**
 
-* **Calibrate QC thresholds per model.** While the full pipeline has been tested end-to-end both locally and with remote ComfyUI, default QC thresholds are starting values and vary across image/video models and vision LLMs. Calibrate on 20–30 labelled clips with `mvd calibrate`, and note that the default advisory MediaPipe lip-sync measure is a filter for obvious failures and is weaker on fast, mumbled, or heavily processed vocals.
+* **Calibrate QC thresholds per model.** While the full pipeline has been tested end-to-end both locally and with remote ComfyUI, default QC thresholds are starting values and vary across image/video models and vision LLMs. Calibrate on 20–30 labeled clips with `mvd calibrate`, and note that the default advisory MediaPipe lip-sync measure is a filter for obvious failures and is weaker on fast, mumbled, or heavily processed vocals.
 
 * **Bar phase and shot length.** Bars assume the first beat is a downbeat. With `video.dynamic_pacing: false`, shots are a fixed number of bars; with `video.dynamic_pacing: true`, shot length scales with bar intensity and snaps to section labels, but cuts still land on bar lines rather than mid-bar lyric phrases. If cuts feel a beat off, edit `bars` in `analysis.json` and run `mvd plan --overwrite`.
 

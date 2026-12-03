@@ -5,7 +5,7 @@
 """Lip-sync measurement: does the mouth open when the voice is loud?
 
 Singing has a strong, simple cue: mouth opening tracks vocal loudness. Correlating
-the two series gives an objective score with no trained sync model. The maths here
+the two series gives an objective score with no trained sync model. The math here
 is pure numpy; face tracking is supplied by a MouthTracker.
 """
 

@@ -488,7 +488,7 @@ def blended_profile(genre: str, drive: float) -> GenreProfile:
         f.name: _lerp(getattr(calm, f.name), getattr(full, f.name), w) for f in fields(calm)
     }
     values["name"] = f"{calm_name}->{drive_name}@{w:.2f}"
-    # Genre-defining behaviours stay with the base genre whatever the blend.
+    # Genre-defining behaviors stay with the base genre whatever the blend.
     base = PROFILES[genre]
     values["anchor_signals"] = base.anchor_signals
     values["phrase_beats"] = base.phrase_beats

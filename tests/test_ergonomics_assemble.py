@@ -93,7 +93,7 @@ class _StubTurnaroundJudge:
 
 
 def test_measure_turnaround_camera_stability_static_vs_moving() -> None:
-    # Static grey outer border with moving bright subject in the center.
+    # Static gray outer border with moving bright subject in the center.
     static_frames = []
     for i in range(5):
         frame = np.full((100, 100, 3), 128, dtype=np.uint8)
@@ -475,7 +475,7 @@ def test_assemble_applies_letterbox_preserving_16_9_dimensions(project, analysis
     frame_png = tmp_path / "check_frame.png"
     media.extract_frame_at_index(out, 0, frame_png)
     arr = np.asarray(Image.open(frame_png).convert("RGB"))
-    # Top and bottom matte bars must be pure black; center remains bright grey.
+    # Top and bottom matte bars must be pure black; center remains bright gray.
     assert arr[:15, :, :].mean() < 5.0
     assert arr[-15:, :, :].mean() < 5.0
     assert arr[90, 160, :].mean() > 180.0

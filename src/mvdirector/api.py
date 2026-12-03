@@ -2332,7 +2332,7 @@ def qc_report(project_dir: ProjectRef, markdown: bool = False) -> str:
 
 
 def calibrate(project_dir: ProjectRef, labels: Path | None = None) -> str:
-    """Suggest QC thresholds from attempts labelled good or bad."""
+    """Suggest QC thresholds from attempts labeled good or bad."""
     manifest = open_project(project_dir, pull=False).load_manifest()
     found = (
         calibrate_mod.load_labels(labels) if labels else calibrate_mod.labels_from_reviews(manifest)

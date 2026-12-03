@@ -86,7 +86,7 @@ nodes:
 Reference sheets are wide images (2048x896 for `row`, 1536x1536 for `grid`, or 1536x1024 for
 `columns`, configured under `reference:` in `project.yaml`), so `t2i` and `still` must bind
 `width` and `height` or the sheets come out at the wrong size. Use `reference.background: grey`
-for flat neutral-grey lighting when bright/neon costumes clip on pure white.
+for flat neutral-gray lighting when bright/neon costumes clip on pure white.
 
 You can also render and lock a silent 4-panel turnaround reference video per wardrobe state
 (`mvd reference video`, `mvd reference lock-video <mp4>`). When `lipsync` or `i2v` binds

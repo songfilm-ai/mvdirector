@@ -156,14 +156,14 @@ def test_locking_rejects_an_unknown_state(project, staged, tmp_path):
 
 def test_locking_rejects_an_image_that_is_not_a_row_sheet(project, staged, tmp_path):
     square = tmp_path / "portrait.png"
-    Image.new("RGB", (800, 800), "grey").save(square)
+    Image.new("RGB", (800, 800), "gray").save(square)
     with pytest.raises(ConfigError, match="does not look like a 'row' sheet.*--single"):
         reference.lock_reference(project, staged, square, state_id="cape")
 
 
 def test_single_image_is_kept_whole_as_the_front_reference(project, staged, tmp_path):
     square = tmp_path / "portrait.png"
-    Image.new("RGB", (800, 800), "grey").save(square)
+    Image.new("RGB", (800, 800), "gray").save(square)
     locked = reference.lock_reference(project, staged, square, state_id="cape", split=False)
     assert locked.panels == {} and locked.panel("front") == locked.sheet
 
@@ -227,7 +227,7 @@ def three_images(tmp_path):
     paths = []
     for i in range(3):
         path = tmp_path / f"p{i}.png"
-        Image.new("RGB", (8, 8), "grey").save(path)
+        Image.new("RGB", (8, 8), "gray").save(path)
         paths.append(path)
     return paths
 
@@ -404,7 +404,7 @@ def test_preflight_notices_a_missing_file(project, staged, tmp_path):
     assert "missing" in "\n".join(check_assets(project, staged, templates).problems)
 
 
-# -------------------------------------------------------------------- runner behaviour
+# -------------------------------------------------------------------- runner behavior
 
 
 def run_still(project, manifest, fake, shot_id):

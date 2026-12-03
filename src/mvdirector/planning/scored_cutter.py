@@ -4,7 +4,7 @@
 
 """The scored cutting engine (``video.cut_mode: scored``).
 
-Editing is treated as a constrained optimisation: feature extraction -> candidate scoring ->
+Editing is treated as a constrained optimization: feature extraction -> candidate scoring ->
 per-section global pathfinding -> micro-timing -> transition typing.
 
 * Every beat (plus every breath between vocal phrases) is a candidate cut with a salience score.
@@ -22,7 +22,7 @@ per-section global pathfinding -> micro-timing -> transition typing.
   an optional soft pull toward practical source-clip lengths. A section compresses like a riser
   only when its energy climbs and its onsets accelerate.
 * Cuts move a few frames ahead of the beat; in calm vocal sections a cut on a breath becomes an
-  L- or J-cut, offset into the neighbouring line.
+  L- or J-cut, offset into the neighboring line.
 * Each cut then gets a transition: hard cuts where drums drive, dissolves into calm low-percussion
   passages and onto chord changes the drums do not mark (for genres that use them), a white
   flash onto an EDM drop.
@@ -129,7 +129,7 @@ class _Context:
 
 
 def resolve_genre(analysis: Analysis, override: str = "auto") -> str:
-    """The cutting genre: ``music.genre`` override, the analysed genre, else a quick inference."""
+    """The cutting genre: ``music.genre`` override, the analyzed genre, else a quick inference."""
     if override and override != "auto":
         return override
     if analysis.genre is not None:
@@ -379,8 +379,8 @@ def _hard_anchors(
     # into slivers; the stronger anchor (lyric tags, handoffs, tail) wins.
     clearance = 2.0 * bar_s
     for t in sorted(t for t, p in ranked.items() if p == 1):
-        neighbours = [o for o in ranked if o != t and abs(o - t) < clearance]
-        if any(ranked[o] > 1 for o in neighbours) or any(o < t for o in neighbours):
+        neighbors = [o for o in ranked if o != t and abs(o - t) < clearance]
+        if any(ranked[o] > 1 for o in neighbors) or any(o < t for o in neighbors):
             hints.setdefault(t, "structure")
             del ranked[t]
 
@@ -520,8 +520,8 @@ def _classify_sections(
         prev_label = label
         if kind == "contrast":
             # Inverted polarity: after/before fast cutting, stretch long; otherwise ramp up.
-            neighbours = [raw[j][2] for j in (k - 1, k + 1) if 0 <= j < len(raw)]
-            kind = "stretch" if any(n in ("high", "rising") for n in neighbours) else "rising"
+            neighbors = [raw[j][2] for j in (k - 1, k + 1) if 0 <= j < len(raw)]
+            kind = "stretch" if any(n in ("high", "rising") for n in neighbors) else "rising"
         drive = run_drive[k]
         profile = genre_mod.blended_profile(ctx.genre, drive)
         scale = ctx.video.pacing_scale
@@ -896,7 +896,7 @@ def _apply_lj_cuts(
 
     Applies where the section's profile sets ``lj_offset_seconds`` (ballads, and blended into
     the quiet sections of pop, rock and EDM). L and J alternate so the device does not become a
-    pattern; anchors (section tags, handoffs, tail) never move, and both neighbouring clips stay
+    pattern; anchors (section tags, handoffs, tail) never move, and both neighboring clips stay
     within their length bounds.
     """
     video = ctx.video
@@ -959,7 +959,7 @@ def _apply_anticipation(
     """Move each interior cut a few frames ahead of its beat (pre-beat anticipation).
 
     A cut is left on its beat when moving it would land inside a sung word (or a lyric line when
-    no word timing exists) or push either neighbouring clip out of its length bounds.
+    no word timing exists) or push either neighboring clip out of its length bounds.
     """
     video, analysis = ctx.video, ctx.analysis
     frames = video.cut_anticipation_frames

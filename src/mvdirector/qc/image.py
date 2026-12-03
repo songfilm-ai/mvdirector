@@ -46,10 +46,10 @@ _SHARPNESS_SIDE = 512
 
 
 def sharpness(image: np.ndarray) -> float:
-    """Variance of the Laplacian of a downscaled greyscale copy; low means blurry."""
-    grey = Image.fromarray(image).convert("L")
-    grey.thumbnail((_SHARPNESS_SIDE, _SHARPNESS_SIDE))
-    pixels = np.asarray(grey, dtype=np.float64)
+    """Variance of the Laplacian of a downscaled grayscale copy; low means blurry."""
+    gray = Image.fromarray(image).convert("L")
+    gray.thumbnail((_SHARPNESS_SIDE, _SHARPNESS_SIDE))
+    pixels = np.asarray(gray, dtype=np.float64)
     if pixels.shape[0] < 3 or pixels.shape[1] < 3:
         return 0.0
     laplacian = (
