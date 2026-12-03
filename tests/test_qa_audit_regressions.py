@@ -1817,3 +1817,28 @@ def test_pr_review_splice_click_dedup_is_not_quadratic() -> None:
         b - a > bqa_mod._CLICK_MIN_GAP_SECONDS - 1e-9
         for a, b in zip(clicks, clicks[1:], strict=False)
     )
+
+
+def test_safe_load_yaml_matches_safe_load_and_guards_depth_and_tags(tmp_path: Path) -> None:
+    """C-accelerated ``safe_load_yaml`` preserves SafeLoader safety and depth limits."""
+    import yaml
+
+    from mvdirector.config import ProjectConfig, safe_load_yaml
+
+    dumped = yaml.safe_dump(ProjectConfig().model_dump(mode="json"), sort_keys=False)
+    assert safe_load_yaml(dumped) == yaml.safe_load(dumped)
+
+    # Unsafe Python object tags must be rejected just like yaml.safe_load.
+    with pytest.raises(yaml.YAMLError):
+        safe_load_yaml('!!python/object/apply:os.system ["echo nope"]')
+
+    # Deeply nested flow and block YAML must raise RecursionError cleanly (no C stack overflow).
+    with pytest.raises(RecursionError):
+        safe_load_yaml("a: " + "[" * 60_000 + "]" * 60_000)
+    with pytest.raises(RecursionError):
+        safe_load_yaml("- " * 2_000 + "1\n")
+
+    cfg = tmp_path / "project.yaml"
+    cfg.write_text("a: " + "[" * 60_000 + "]" * 60_000, encoding="utf-8")
+    with pytest.raises(ConfigError, match="too deeply"):
+        load_config(cfg)

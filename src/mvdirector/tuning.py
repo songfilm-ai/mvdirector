@@ -31,6 +31,7 @@ from mvdirector.config import (
     PrepareConfig,
     ProjectConfig,
     mask_unset_allowed_env_refs,
+    safe_load_yaml,
 )
 from mvdirector.dotenv import merged_project_environ
 from mvdirector.errors import ConfigError
@@ -1103,7 +1104,7 @@ def format_yaml_scalar(value: Any) -> str:
             and re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]*", value)
             and value.lower() not in _YAML_RESERVED_WORDS
         ):
-            parsed = yaml.safe_load(value)
+            parsed = safe_load_yaml(value)
             if isinstance(parsed, str) and parsed == value:
                 return value
         # JSON double-quoted strings are valid single-line YAML scalars that never wrap at 80 cols.
@@ -1172,7 +1173,7 @@ def _expand_inline_section_if_needed(lines: list[str], section: str) -> list[str
             lines[idx] = f"{section}:{_format_comment_suffix(comment)}{newline}"
             return lines
         try:
-            loaded = yaml.safe_load(val_stripped)
+            loaded = safe_load_yaml(val_stripped)
         except (yaml.YAMLError, RecursionError):
             return lines
         if isinstance(loaded, dict):
@@ -1266,7 +1267,7 @@ def apply_adjustments_to_yaml(yaml_path: Path, adjustments: list[Adjustment]) ->
         raise ConfigError(f"Config file not found: {yaml_path}")
     text = yaml_path.read_text(encoding="utf-8")
     try:
-        parsed_before = yaml.safe_load(text) or {}
+        parsed_before = safe_load_yaml(text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"{yaml_path} is not valid YAML: {exc}") from exc
     except RecursionError:
@@ -1313,7 +1314,7 @@ def apply_adjustments_to_yaml(yaml_path: Path, adjustments: list[Adjustment]) ->
         )
 
     try:
-        parsed_after = yaml.safe_load(updated_text) or {}
+        parsed_after = safe_load_yaml(updated_text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"Updated {yaml_path} failed YAML validation: {exc}") from exc
     except RecursionError:

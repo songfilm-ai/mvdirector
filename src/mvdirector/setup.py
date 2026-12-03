@@ -38,6 +38,7 @@ from mvdirector.config import (
     is_allowed_api_key_env,
     is_allowed_env_var,
     mask_unset_allowed_env_refs,
+    safe_load_yaml,
 )
 from mvdirector.dotenv import merged_project_environ, write_project_dotenv_var
 from mvdirector.errors import (
@@ -814,7 +815,7 @@ def read_project_yaml(project_dir: Path) -> dict[str, Any] | None:
     if yaml_path.is_symlink() or not yaml_path.is_file():
         return None
     try:
-        raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        raw = safe_load_yaml(yaml_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
         return None
     return raw if isinstance(raw, dict) else None
@@ -997,7 +998,7 @@ def apply_setup_config(project_dir: Path, options: SetupOptions) -> Path:
 
     text = yaml_path.read_text(encoding="utf-8")
     try:
-        parsed_before = yaml.safe_load(text) or {}
+        parsed_before = safe_load_yaml(text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"{yaml_path} is not valid YAML: {exc}") from exc
     except RecursionError:
@@ -1159,7 +1160,7 @@ def apply_setup_config(project_dir: Path, options: SetupOptions) -> Path:
             updated_text = update_yaml_scalar(updated_text, section, field_name, formatted_val)
 
     try:
-        parsed_after = yaml.safe_load(updated_text) or {}
+        parsed_after = safe_load_yaml(updated_text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"Updated {yaml_path} failed YAML validation: {exc}") from exc
     except RecursionError:

@@ -59,6 +59,42 @@ from mvdirector.models import (
 CONFIG_FILENAME = "project.yaml"
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
+try:
+    from yaml._yaml import CParser as _CParser
+    from yaml.composer import Composer as _Composer
+    from yaml.constructor import SafeConstructor as _SafeConstructor
+    from yaml.resolver import Resolver as _Resolver
+
+    class _FastSafeLoader(_Composer, _CParser, _SafeConstructor, _Resolver):
+        """libyaml C parser with Python's Composer so deep nesting raises RecursionError.
+
+        PyYAML's stock ``CSafeLoader`` recurses inside libyaml's C ``compose_node`` without a
+        depth guard, which segfaults on hostile deeply nested inputs. Combining ``CParser``
+        (iterative libyaml tokenizer/parser) with Python's ``Composer`` keeps C-level parsing
+        speed (~5x faster than pure-Python ``SafeLoader``) while turning excessive nesting into
+        a catchable ``RecursionError``.
+        """
+
+        def __init__(self, stream: Any) -> None:
+            _CParser.__init__(self, stream)
+            _Composer.__init__(self)
+            _SafeConstructor.__init__(self)
+            _Resolver.__init__(self)
+
+    def safe_load_yaml(text: str) -> Any:
+        """Parse a YAML document using libyaml's C parser with SafeConstructor and depth safety."""
+        loader = _FastSafeLoader(text)
+        try:
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
+
+except ImportError:  # pragma: no cover - pure-Python PyYAML without libyaml
+
+    def safe_load_yaml(text: str) -> Any:
+        """Parse a YAML document using PyYAML's SafeLoader."""
+        return yaml.safe_load(text)
+
 
 def _context_environ(info: ValidationInfo) -> Mapping[str, str] | None:
     if isinstance(info.context, dict):
@@ -1937,7 +1973,7 @@ def load_config(path: Path, *, environ: Mapping[str, str] | None = None) -> Proj
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"Could not read {path}: {exc}") from exc
     try:
-        raw = yaml.safe_load(text) or {}
+        raw = safe_load_yaml(text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path} is not valid YAML: {exc}") from exc
     except RecursionError:
