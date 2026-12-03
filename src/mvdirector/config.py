@@ -81,8 +81,7 @@ try:
             _SafeConstructor.__init__(self)
             _Resolver.__init__(self)
 
-    def safe_load_yaml(text: str) -> Any:
-        """Parse a YAML document using libyaml's C parser with SafeConstructor and depth safety."""
+    def _load_yaml(text: str) -> Any:
         loader = _FastSafeLoader(text)
         try:
             return loader.get_single_data()
@@ -90,10 +89,21 @@ try:
             loader.dispose()
 
 except ImportError:  # pragma: no cover - pure-Python PyYAML without libyaml
+    _load_yaml = yaml.safe_load
 
-    def safe_load_yaml(text: str) -> Any:
-        """Parse a YAML document using PyYAML's SafeLoader."""
-        return yaml.safe_load(text)
+
+def safe_load_yaml(text: str) -> Any:
+    """Safely parse one YAML document, raising only ``yaml.YAMLError`` or ``RecursionError``.
+
+    PyYAML's SafeConstructor leaks ``ValueError``/``LookupError``/``AttributeError`` on hostile
+    explicit tags (``!!int nope``, ``!!bool maybe``, ``!!timestamp x``) and oversized integers,
+    and libyaml raises ``UnicodeEncodeError`` on lone surrogates; normalize them so callers can
+    report malformed input cleanly.
+    """
+    try:
+        return _load_yaml(text)
+    except (ValueError, LookupError, AttributeError) as exc:
+        raise yaml.YAMLError(f"could not parse YAML: {exc}") from exc
 
 
 def _context_environ(info: ValidationInfo) -> Mapping[str, str] | None:
@@ -1948,7 +1958,16 @@ def expand_env(value: Any, *, environ: Mapping[str, str] | None = None) -> Any:
 
 def mask_unset_allowed_env_refs(value: Any, *, environ: Mapping[str, str] | None = None) -> Any:
     """Replace unset allowed ``${VAR}`` placeholders so validation works before export."""
-    env = os.environ if environ is None else environ
+    try:
+        return _mask_env_refs(value, os.environ if environ is None else environ)
+    except RecursionError:
+        # Self-referencing YAML aliases (``a: &r [*r]``) build cyclic containers.
+        raise ConfigError(
+            "Configuration nests too deeply or contains a self-referencing YAML alias."
+        ) from None
+
+
+def _mask_env_refs(value: Any, env: Mapping[str, str]) -> Any:
     if isinstance(value, str):
 
         def _sub(match: re.Match[str]) -> str:
@@ -1959,9 +1978,9 @@ def mask_unset_allowed_env_refs(value: Any, *, environ: Mapping[str, str] | None
 
         return _ENV_PATTERN.sub(_sub, value)
     if isinstance(value, dict):
-        return {key: mask_unset_allowed_env_refs(item, environ=env) for key, item in value.items()}
+        return {key: _mask_env_refs(item, env) for key, item in value.items()}
     if isinstance(value, list):
-        return [mask_unset_allowed_env_refs(item, environ=env) for item in value]
+        return [_mask_env_refs(item, env) for item in value]
     return value
 
 

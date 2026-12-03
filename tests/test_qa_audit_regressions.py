@@ -1842,3 +1842,52 @@ def test_safe_load_yaml_matches_safe_load_and_guards_depth_and_tags(tmp_path: Pa
     cfg.write_text("a: " + "[" * 60_000 + "]" * 60_000, encoding="utf-8")
     with pytest.raises(ConfigError, match="too deeply"):
         load_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "k: !!int nope\n",  # ValueError
+        "k: !!int\n",  # IndexError
+        "k: !!bool maybe\n",  # KeyError
+        "k: !!timestamp nope\n",  # AttributeError
+        "k: " + "9" * 5_000 + "\n",  # int max-str-digits ValueError
+        "k: \ud800\n",  # libyaml UnicodeEncodeError on lone surrogate
+    ],
+)
+def test_safe_load_yaml_normalizes_construction_errors_to_yaml_error(text: str) -> None:
+    """Hostile scalars must surface as ``yaml.YAMLError`` so callers report them cleanly."""
+    from mvdirector.config import safe_load_yaml
+
+    with pytest.raises(yaml.YAMLError, match="could not parse YAML"):
+        safe_load_yaml(text)
+
+
+def test_malformed_yaml_scalars_raise_config_error_at_entry_points(tmp_path: Path) -> None:
+    """``load_config`` and ``apply_setup_config`` reject hostile scalars without tracebacks."""
+    project_dir = tmp_path / "song"
+    api_mod.init_project(project_dir)
+    cfg = project_dir / "project.yaml"
+    original = cfg.read_text(encoding="utf-8")
+
+    # POSIX argv decodes undecodable bytes to lone surrogates via surrogateescape.
+    with pytest.raises(ConfigError, match="failed YAML validation"):
+        setup_mod.apply_setup_config(project_dir, setup_mod.SetupOptions(title="Song \udcff"))
+    assert cfg.read_text(encoding="utf-8") == original
+
+    cfg.write_text(original + "\nextra: !!timestamp nope\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="not valid YAML"):
+        load_config(cfg)
+
+
+def test_self_referencing_yaml_alias_raises_config_error_in_setup(tmp_path: Path) -> None:
+    """A cyclic alias must not escape ``apply_setup_config`` as a raw ``RecursionError``."""
+    project_dir = tmp_path / "song"
+    api_mod.init_project(project_dir)
+    cfg = project_dir / "project.yaml"
+    cyclic = cfg.read_text(encoding="utf-8") + "\nextra: &r [*r]\n"
+    cfg.write_text(cyclic, encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="self-referencing YAML alias"):
+        setup_mod.apply_setup_config(project_dir, setup_mod.SetupOptions(title="x"))
+    assert cfg.read_text(encoding="utf-8") == cyclic
