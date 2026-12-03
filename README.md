@@ -120,6 +120,8 @@ mvd assemble                                              # output/<title>.mp4
 - [Engineering Guide](mvdirector_engineering_guide.md) — Deep-dive reference on data models, algorithms, error handling, and configuration defaults.
 - [Changelog](CHANGELOG.md) — Versioned release notes and upgrade history.
 
-## License
+## License & Trademarks
 
-mvdirector is licensed under the [Mozilla Public License 2.0](LICENSE). You can use it in commercial and closed-source products. If you modify an MPL-covered file and distribute the result, you must make that file's source available under the MPL. Code you write that only calls the library stays yours.
+`mvdirector` is licensed under the [Mozilla Public License 2.0](LICENSE). You can use it in commercial and closed-source products. If you modify an MPL-covered file and distribute the result, you must make that file's source available under the MPL. Code you write that only calls the library stays yours.
+
+**mvdirector** and **SongFilm** are trademarks of SongFilm; the MPL-2.0 does not grant trademark rights (see [TRADEMARK.md](TRADEMARK.md)). Contributions to this repository are governed by the [SongFilm Contributor License Agreement](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md)).
