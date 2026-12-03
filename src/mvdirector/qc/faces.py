@@ -128,7 +128,7 @@ def _to_mp_image(mp_module: Any, image: np.ndarray) -> Any:
 @dataclass(frozen=True)
 class Face:
     height_fraction: float  # face box height / frame height
-    embedding: np.ndarray | None = None  # L2-normalised identity vector, when available
+    embedding: np.ndarray | None = None  # L2-normalized identity vector, when available
     bbox: tuple[int, int, int, int] | None = None  # (x1, y1, x2, y2) in frame pixels, when known
     confidence: float | None = None  # detector confidence in [0, 1], when reported
 

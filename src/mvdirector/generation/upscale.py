@@ -71,7 +71,7 @@ def _fit_size(
     """``reference`` when ``size`` is a clearly larger clip of the same shape, else ``None``.
 
     FlashVSR-style upscalers cost roughly with the pixels they produce, so one 720p clip among
-    draft-size clips can take several times as long as its neighbours (or time out). Scaling such
+    draft-size clips can take several times as long as its neighbors (or time out). Scaling such
     an outlier down to the usual size keeps every shot's cost, and look, consistent. A smaller
     clip, or one of a different shape, is left alone.
     """

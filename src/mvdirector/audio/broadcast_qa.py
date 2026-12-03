@@ -34,7 +34,7 @@ def _accept_click(clicks: list[float], t_sec: float) -> bool:
     Scanning the whole accumulated list per candidate is O(clicks^2), and both callers run over
     a complete mix with no boundary hints: a long set with thousands of accepted clicks turned a
     seconds-long QA step into minutes. ``clicks`` is kept sorted so only the candidate's own
-    neighbourhood has to be probed, which is the same answer in O(log n).
+    neighborhood has to be probed, which is the same answer in O(log n).
     """
     lo = bisect.bisect_left(clicks, t_sec - _CLICK_MIN_GAP_SECONDS)
     hi = bisect.bisect_right(clicks, t_sec + _CLICK_MIN_GAP_SECONDS)

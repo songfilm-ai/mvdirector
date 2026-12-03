@@ -140,7 +140,7 @@ planning:
 
 reference:
   layout: row                    # row (1x4) | grid (2x2) | columns (headshots + front/back body) | headless_3panel
-  background: white              # white | grey (flat-lit 18% mid-grey avoids clipping bright/glowing outfits)
+  background: white              # white | grey (flat-lit 18% mid-gray avoids clipping bright/glowing outfits)
   width: null                    # sheet size; defaults depend on layout
   height: null
   candidates: 4

@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Model-based visual judgement: does the frame match the shot, the character and the rules?"""
+"""Model-based visual judgment: does the frame match the shot, the character and the rules?"""
 
 from __future__ import annotations
 

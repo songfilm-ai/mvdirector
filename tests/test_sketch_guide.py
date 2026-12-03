@@ -119,7 +119,7 @@ def test_sketch_runner_forwarding_tiers_and_repair_skip(
     project.save_manifest(manifest)
 
     sketch_src = tmp_path / "sketch.png"
-    Image.new("RGB", (128, 72), "grey").save(sketch_src)
+    Image.new("RGB", (128, 72), "gray").save(sketch_src)
     api.attach_shot_sketch(project.root, shot.id, sketch_src)
     manifest = project.load_manifest()
     shot = manifest.shot(shot.id)
@@ -254,7 +254,7 @@ def test_broll_sketch_prose_prompt_includes_sketch_instruction_without_guidance(
     project.save_manifest(manifest)
 
     sketch_src = tmp_path / "broll_sketch.png"
-    Image.new("RGB", (128, 72), "grey").save(sketch_src)
+    Image.new("RGB", (128, 72), "gray").save(sketch_src)
     api.attach_shot_sketch(project.root, broll.id, sketch_src)
     manifest = project.load_manifest()
     broll = manifest.shot(broll.id)

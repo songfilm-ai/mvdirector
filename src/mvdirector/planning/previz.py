@@ -36,7 +36,7 @@ Rules:
 - Make camera motion smooth and continuous across keyframes over the shot duration: no jitter,
   no sudden jumps, and never place the camera inside or passing through solid objects.
 - Give the primary singer a dark charcoal color (around [38, 42, 52]) and any secondary figures
-  or extras a lighter neutral grey (around [155, 160, 170]) so the stand-in mapping is clear.
+  or extras a lighter neutral gray (around [155, 160, 170]) so the stand-in mapping is clear.
 - Write a concise 'stand_in_mapping' sentence in English explaining which colored blocks represent
   the real subjects, extras, and props."""
 
@@ -165,7 +165,7 @@ def default_previz_plan(shot: Shot, manifest: Manifest) -> PrevizPlan:
                     ],
                 )
             )
-            mapping_parts.append(f"The light grey figure at the side becomes {label}.")
+            mapping_parts.append(f"The light gray figure at the side becomes {label}.")
     if shot.type is ShotType.BROLL:
         mapping_parts.append("The geometric blocks define architectural framing and scale.")
 

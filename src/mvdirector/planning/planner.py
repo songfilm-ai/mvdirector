@@ -990,7 +990,7 @@ def has_multiple_section_singers(analysis: Analysis, lyrics_text: str = "") -> b
     """Detect deterministically from lyric section tags whether more than one singer performs.
 
     Only performer cues count: ``[Verse 1: Elias]``, ``[Chorus (Odalie)]``, ``[Female Verse]``,
-    ``[Singer 2]`` or a bare capitalised name such as ``[Elias]``. Structural descriptions
+    ``[Singer 2]`` or a bare capitalized name such as ``[Elias]``. Structural descriptions
     (``[Chorus - big hook]``, ``[Guitar Solo]``, ``[Chorus x2]``) and lower-case moods
     (``[Verse 1 - angry]``) never count, so a solo song is not mistaken for a duet. Ensemble
     cues (``[Chorus: Both]``) always count. ``video.snap_sections`` overrides the result.

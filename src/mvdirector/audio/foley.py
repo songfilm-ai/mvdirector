@@ -381,7 +381,7 @@ def write_leveled_foley(
 
     Accepts any format ffmpeg can decode (MP3, Opus, AAC/M4A, ...), not only WAV/FLAC: the
     output is always PCM because compressed source subtypes are not valid inside a WAV file.
-    Only the first ``max_seconds`` are read, levelled and written when it is given.
+    Only the first ``max_seconds`` are read, leveled and written when it is given.
     """
     samples, sr = _read_audio(src, max_seconds)
     leveled = level_active_rms(samples, sr, target_db=target_db)

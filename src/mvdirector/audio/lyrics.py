@@ -35,7 +35,7 @@ from mvdirector.project import Project
 
 log = logging.getLogger(__name__)
 
-# Square or CJK lenticular brackets mark a section. Parenthesised lines are sung adlibs.
+# Square or CJK lenticular brackets mark a section. Parenthesized lines are sung adlibs.
 _SECTION_TAG = re.compile(r"^\s*(?:\[([^\]]+)\]|［([^］]+)］|【([^】]+)】)\s*$")
 _INLINE_CUE_TAG = re.compile(r"^\s*(?:\[([^\]]+)\]|［([^］]+)］|【([^】]+)】)\s+(.+)$")
 _ROMANIZATION_PAREN = re.compile(r"\(([A-Za-z'’\s-]+)\)")
@@ -196,10 +196,10 @@ def _drain_segments_with_timeout(
         return list(raw_segments)
     sentinel = object()
     q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=4)
-    cancelled = threading.Event()
+    canceled = threading.Event()
 
     def _put(item: tuple[str, Any]) -> bool:
-        while not cancelled.is_set():
+        while not canceled.is_set():
             try:
                 q.put(item, timeout=0.1)
                 return True
@@ -210,7 +210,7 @@ def _drain_segments_with_timeout(
     def _worker() -> None:
         try:
             for item in raw_segments:
-                if cancelled.is_set() or not _put(("item", item)):
+                if canceled.is_set() or not _put(("item", item)):
                     return
             _put(("done", sentinel))
         except Exception as exc:  # noqa: BLE001
@@ -226,7 +226,7 @@ def _drain_segments_with_timeout(
             try:
                 kind, payload = q.get(timeout=wait)
             except queue.Empty as exc:
-                cancelled.set()
+                canceled.set()
                 raise TimeoutError(
                     f"Whisper decoder stalled for >{wait:.0f}s without producing a segment."
                 ) from exc
@@ -236,7 +236,7 @@ def _drain_segments_with_timeout(
                 raise payload
             collected.append(payload)
     finally:
-        cancelled.set()
+        canceled.set()
 
 
 class WhisperTranscriber:
@@ -1621,7 +1621,7 @@ def estimate_missing_timings(lines: list[LyricLine], windows: list[TimeSpan]) ->
 
     With no aligned lines at all, lines are spread across vocal activity in proportion
     to their estimated sung length. Otherwise each run of untimed lines shares the gap between its
-    timed neighbours.
+    timed neighbors.
     """
     if not lines or all(line.timing_source == "aligned" for line in lines):
         return lines

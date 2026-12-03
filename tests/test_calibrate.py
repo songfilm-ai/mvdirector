@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Threshold suggestions from labelled attempts (``mvd calibrate``)."""
+"""Threshold suggestions from labeled attempts (``mvd calibrate``)."""
 
 from __future__ import annotations
 
@@ -129,7 +129,7 @@ def test_suggestion_separates_good_from_bad_and_names_the_config_key():
     assert suggestion.balanced_accuracy == 1.0
 
     text = render([suggestion], len(labels))
-    assert "qc.video.lipsync_min" in text and ">=" in text and "6 labelled" in text
+    assert "qc.video.lipsync_min" in text and ">=" in text and "6 labeled" in text
 
 
 def test_overlapping_labels_report_low_balanced_accuracy():

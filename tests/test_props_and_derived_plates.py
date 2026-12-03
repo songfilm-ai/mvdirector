@@ -151,7 +151,7 @@ def test_props_preflight_runner_vision_and_cli(project, analysis, tmp_path, samp
     shot.props = ["light_disc", "visor"]
 
     sheet = tmp_path / "sheet.png"
-    Image.new("RGB", (2048, 896), "grey").save(sheet)
+    Image.new("RGB", (2048, 896), "gray").save(sheet)
     reference.lock_reference(project, manifest, sheet)
 
     templates = load_templates(project, ["t2i", "still"])

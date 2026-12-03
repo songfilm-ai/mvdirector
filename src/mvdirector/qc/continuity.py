@@ -66,7 +66,7 @@ def _to_luma(frame: np.ndarray, side: int = _FLOW_SIDE) -> np.ndarray:
 
 
 def estimate_frame_shift(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
-    """Estimate ``(dx, dy, mad)`` between two greyscale frames via FFT phase correlation.
+    """Estimate ``(dx, dy, mad)`` between two grayscale frames via FFT phase correlation.
 
     ``dx`` and ``dy`` are expressed in normalized units of the downscaled grid side.
     """

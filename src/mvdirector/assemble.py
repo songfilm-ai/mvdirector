@@ -1246,7 +1246,7 @@ def assemble(
                 continue
             safe_sfx_id = require_safe_id(shot.id, "shot id")
             leveled_sfx = work / f"{safe_sfx_id}_sfx.wav"
-            # Only the shot's span of the SFX is played, so only that much is read and levelled.
+            # Only the shot's span of the SFX is played, so only that much is read and leveled.
             foley_mod.write_leveled_foley(
                 sfx_src, leveled_sfx, max_seconds=max(0.05, shot.end - shot.start)
             )

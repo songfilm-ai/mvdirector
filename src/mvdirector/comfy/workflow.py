@@ -244,7 +244,7 @@ class WorkflowTemplate:
         """Short hash of this template's graph and bindings, for "is the result still valid?".
 
         Changes when the workflow graph or its bindings (inputs, defaults, output) change, so a
-        cached result made by an older version of the workflow is recognised as stale.
+        cached result made by an older version of the workflow is recognized as stale.
         """
         canonical = json.dumps(
             {"graph": self._graph, "bindings": self.bindings.model_dump(mode="json")},

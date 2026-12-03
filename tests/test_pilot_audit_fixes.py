@@ -142,7 +142,7 @@ def test_bible_reply_coerces_list_invariants_and_string_interpretation():
 def test_compose_still_prompt_falls_back_on_stale_wardrobe_and_narrative_label():
     char = Character(
         name="Odalie",
-        appearance="Woman in her sixties with deep-set grey-blue eyes and fine pores.",
+        appearance="Woman in her sixties with deep-set gray-blue eyes and fine pores.",
         wardrobe=[WardrobeState(id="dress1", description="Ivory and charcoal Victorian gown.")],
     )
     manifest = Manifest(
@@ -152,7 +152,7 @@ def test_compose_still_prompt_falls_back_on_stale_wardrobe_and_narrative_label()
         characters={"odalie": char},
         visual_bible=VisualBible(
             style="Gothic Victorian cinema",
-            palette="Winter greys",
+            palette="Winter grays",
             lighting="Candlelight",
             settings=[SetDesign(name="Hall", description="Grand hall with antique clocks.")],
         ),
@@ -181,7 +181,7 @@ def test_compose_still_prompt_falls_back_on_stale_wardrobe_and_narrative_label()
     assert "The character:" in composed
     assert "The singer" not in composed
     # Wide framing scrubs close-up facial clauses like "eyes".
-    assert "grey-blue eyes" not in composed
+    assert "gray-blue eyes" not in composed
 
 
 def test_broll_people_guard_and_missing_shot_uses_bible_setting():

@@ -6,8 +6,8 @@
 
 librosa finds beats but not bars, and assuming the first detected beat is Beat 1 is wrong
 whenever a song opens on a pickup, a count-in or leading silence. This tracker labels every beat
-with its position in the bar using four accent cues, each normalised against its own
-neighbourhood so loud and quiet passages count equally:
+with its position in the bar using four accent cues, each normalized against its own
+neighborhood so loud and quiet passages count equally:
 
 * kick: the low drum band peaks on Beat 1;
 * bass: the bass stem (when there is one) re-articulates on Beat 1;
@@ -58,7 +58,7 @@ class DownbeatResult:
 
 
 def _local_contrast(values: np.ndarray, window: int) -> np.ndarray:
-    """Each value against the mean and spread of its ``window``-beat neighbourhood."""
+    """Each value against the mean and spread of its ``window``-beat neighborhood."""
     arr = np.asarray(values, dtype=np.float64)
     n = arr.size
     if n == 0:
@@ -111,7 +111,7 @@ def _viterbi(emit: np.ndarray, penalty: float) -> tuple[list[int], float]:
 
 
 def _margin(emit: np.ndarray, path: Sequence[int], bars: float) -> float:
-    """Per-bar evidence of the decoded labels over the best constant re-labelling of them."""
+    """Per-bar evidence of the decoded labels over the best constant re-labeling of them."""
     n, b = emit.shape
     idx = np.arange(n)
     pos = np.asarray(path)
@@ -243,7 +243,7 @@ def measure_cues(
 
 
 def bars_from_positions(beats: Sequence[float], positions: Sequence[int]) -> list[float]:
-    """Bar start times: every beat labelled Beat 1."""
+    """Bar start times: every beat labeled Beat 1."""
     return [float(t) for t, p in zip(beats, positions) if p == 0]
 
 

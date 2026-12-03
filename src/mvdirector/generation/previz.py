@@ -242,8 +242,8 @@ def render_blocking_frame(
             depth = float(c_pts[:, 2].mean())
             if depth_pass:
                 norm_d = max(0.0, min(1.0, 1.0 - (depth - _NEAR_Z) / safe_range))
-                grey = int(round(norm_d * 255.0))
-                color = (grey, grey, grey)
+                gray = int(round(norm_d * 255.0))
+                color = (gray, gray, gray)
             else:
                 normal = np.cross(tri[1] - tri[0], tri[2] - tri[0])
                 norm = float(np.linalg.norm(normal))

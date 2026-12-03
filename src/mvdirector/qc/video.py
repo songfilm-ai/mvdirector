@@ -79,7 +79,7 @@ def _waive_static_for_passing_lipsync(checks: list[CheckResult]) -> list[CheckRe
 
 
 def frame_differences(frames: list[np.ndarray]) -> np.ndarray:
-    """Mean absolute difference (0-1) between consecutive frames, on tiny greyscale copies."""
+    """Mean absolute difference (0-1) between consecutive frames, on tiny grayscale copies."""
     small = [
         np.asarray(
             Image.fromarray(f).convert("L").resize((_MOTION_SIDE, _MOTION_SIDE)), dtype=np.float64

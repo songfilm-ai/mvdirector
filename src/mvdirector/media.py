@@ -676,7 +676,7 @@ def _write_with_silent_audio(video_path: Path, dst: Path) -> None:
 def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Path:
     """``video_path`` if it is already ``width`` x ``height``, else a cached copy scaled to it.
 
-    Used to keep one oversized clip from costing far more than its neighbours in an upscale
+    Used to keep one oversized clip from costing far more than its neighbors in an upscale
     pass. The source is never modified. The copy keeps the source's name inside a per-source,
     per-size folder of ``cache_dir`` and is rebuilt only when the source is newer than it.
     Audio is copied unchanged.

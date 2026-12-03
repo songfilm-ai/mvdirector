@@ -2,12 +2,12 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Suggest QC thresholds from clips a person has labelled good or bad.
+"""Suggest QC thresholds from clips a person has labeled good or bad.
 
 Every check records the number it measured under ``metrics`` in the manifest. Given labels for
 some attempts, this module finds, for each metric, the cut that best separates good from bad
 and names the config key it belongs to. It is a starting point for ``project.yaml``, not a
-verdict: twenty to thirty labelled clips per shot type is the minimum worth acting on.
+verdict: twenty to thirty labeled clips per shot type is the minimum worth acting on.
 
 Labels come from a CSV or JSON file, or from review decisions already in the manifest.
 """
@@ -190,7 +190,7 @@ def labels_from_reviews(manifest: Manifest) -> list[Label]:
 
 
 def collect_samples(manifest: Manifest, labels: list[Label]) -> dict[str, list[tuple[float, bool]]]:
-    """Metric name -> (value, is_good) for every labelled attempt that recorded it."""
+    """Metric name -> (value, is_good) for every labeled attempt that recorded it."""
     samples: dict[str, list[tuple[float, bool]]] = {}
     for label in labels:
         try:
@@ -246,7 +246,7 @@ def suggest(samples: dict[str, list[tuple[float, bool]]]) -> list[Suggestion]:
 
 
 def _best_cut(good: np.ndarray, bad: np.ndarray, higher_is_better: bool) -> tuple[float, float]:
-    """The cut between consecutive sorted values that maximises balanced accuracy."""
+    """The cut between consecutive sorted values that maximizes balanced accuracy."""
     values = np.unique(np.concatenate([good, bad]))
     if values.size == 1:
         return float(values[0]), 0.5
@@ -272,7 +272,7 @@ def render(suggestions: list[Suggestion], label_count: int) -> str:
             "Label some clips of each kind, or check that the checks ran (mvd qc-report).\n"
         )
     lines = [
-        f"Thresholds suggested from {label_count} labelled attempt(s). Treat fewer than 20 "
+        f"Thresholds suggested from {label_count} labeled attempt(s). Treat fewer than 20 "
         "labels per metric as a hint, not a setting.",
         "",
         f"  {'metric':<22}{'good':>5}{'bad':>5}{'good med':>10}{'bad med':>9}{'cut':>9}"
