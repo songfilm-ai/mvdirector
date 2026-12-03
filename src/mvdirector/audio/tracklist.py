@@ -24,6 +24,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from mvdirector.config import safe_load_yaml
 from mvdirector.errors import ConfigError
 from mvdirector.models import AnalyzedChapter, AudioCues, MixChapter
 from mvdirector.store import path_is_file
@@ -702,7 +703,7 @@ def load_tracklist(path: Path) -> TracklistSpec:
         return _parse_csv_tracklist(text)
 
     try:
-        raw = json.loads(text) if suffix == ".json" else yaml.safe_load(text)
+        raw = json.loads(text) if suffix == ".json" else safe_load_yaml(text)
     except (json.JSONDecodeError, yaml.YAMLError) as exc:
         raise ConfigError(f"Could not parse tracklist {path}: {exc}") from exc
     except RecursionError:

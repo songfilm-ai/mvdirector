@@ -30,7 +30,7 @@ from mvdirector.bench.config import (
     validate_budget_usd,
 )
 from mvdirector.bench.telemetry import CallRecord, InstrumentedLLM, TelemetrySummary
-from mvdirector.config import CONFIG_FILENAME, ProjectConfig
+from mvdirector.config import CONFIG_FILENAME, ProjectConfig, safe_load_yaml
 from mvdirector.errors import ConfigError, MVDError
 from mvdirector.llm.factory import build_llm
 from mvdirector.llm.http import redact_url
@@ -406,10 +406,10 @@ def _sanitized_arm_yaml(source_project: Project, arm: ModelArm, title: str) -> d
     raw_yaml: dict[str, Any] = {}
     if cfg_path.is_file():
         try:
-            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            loaded = safe_load_yaml(cfg_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 raw_yaml = loaded
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
             raw_yaml = {}
     raw_yaml["title"] = title
     raw_yaml["llm"] = {

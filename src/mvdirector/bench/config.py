@@ -23,6 +23,7 @@ from mvdirector.config import (
     ProjectConfig,
     is_allowed_api_key_env,
     mask_unset_allowed_env_refs,
+    safe_load_yaml,
 )
 from mvdirector.dotenv import read_project_dotenv
 from mvdirector.errors import ConfigError
@@ -416,7 +417,7 @@ def load_benchmark_config(path: Path | None) -> BenchmarkConfig:
     if not path.is_file():
         raise ConfigError(f"Benchmark config not found: {path}")
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        raw = safe_load_yaml(path.read_text(encoding="utf-8")) or {}
     except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError) as exc:
         raise ConfigError(f"Could not read benchmark config {path}: {exc}") from exc
     if not isinstance(raw, dict):
@@ -437,7 +438,7 @@ def open_bench_project(root: Path) -> Project:
     proj_dotenv = read_project_dotenv(root_path)
     effective_env = {**cwd_dotenv, **proj_dotenv, **os.environ}
     try:
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        raw = safe_load_yaml(cfg_path.read_text(encoding="utf-8")) or {}
     except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError) as exc:
         raise ConfigError(f"Could not read {cfg_path}: {exc}") from exc
     if not isinstance(raw, dict):
