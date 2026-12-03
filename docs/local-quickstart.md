@@ -47,7 +47,7 @@ winget install Python.Python.3.12 Gyan.FFmpeg
 
 **macOS / Linux:**
 ```bash
-git clone https://github.com/sherwinlu/mvdirector.git
+git clone https://github.com/songfilm-ai/mvdirector.git
 cd mvdirector
 python3 -m venv .venv
 source .venv/bin/activate
@@ -56,7 +56,7 @@ pip install -c constraints.txt -e ".[qc,align,ui]"
 
 **Windows (PowerShell):**
 ```powershell
-git clone https://github.com/sherwinlu/mvdirector.git
+git clone https://github.com/songfilm-ai/mvdirector.git
 cd mvdirector
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1   # if blocked, run: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
