@@ -17,8 +17,7 @@ LEGACY_GRADES = ("portra_dusk", "cinestill_night", "faded_pastel", "neutral_film
 def test_all_cinema_luts_produce_distinct_gbrp_filters() -> None:
     chains = [color_grade_filter(grade) for grade in CINEMA_LUTS]
     assert all(
-        c is not None and "format=gbrp" in c and c.endswith("format=yuv420p")
-        for c in chains
+        c is not None and "format=gbrp" in c and c.endswith("format=yuv420p") for c in chains
     )
     assert len(set(chains)) == len(CINEMA_LUTS)
 
