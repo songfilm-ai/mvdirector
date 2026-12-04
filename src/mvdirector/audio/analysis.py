@@ -543,10 +543,10 @@ def detect_vocal_windows(
     if not math.isfinite(peak) or peak < min_peak_rms or peak <= 0.0:
         return []
     hop = float(times[1] - times[0]) if len(times) > 1 else 0.0
-    if hop > 0.0 and local_window_seconds > 0.0 and safe_rms.size >= 4:
+    if math.isfinite(hop) and hop > 0.0 and local_window_seconds > 0.0 and safe_rms.size >= 4:
         from scipy.ndimage import maximum_filter1d
 
-        win_frames = max(3, int(round(local_window_seconds / hop)))
+        win_frames = min(safe_rms.size, max(3, int(round(local_window_seconds / hop))))
         local_peak = maximum_filter1d(safe_rms, size=win_frames, mode="nearest")
         floor_rms = max(min_peak_rms, peak * (10.0 ** ((threshold_db - 12.0) / 20.0)))
         ref = np.maximum(local_peak, floor_rms)

@@ -523,3 +523,293 @@ def test_tier2_framing_readability_and_jump_cut_repair() -> None:
     assert shots[0].framing is not Framing.WIDE
     # Consecutive same-framing lipsync jump cut in the same setting was stepped.
     assert shots[1].framing is not shots[2].framing
+
+
+def test_wb05_character_fail_restart_skips_when_still_template_unloaded(
+    project: Project, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """Video-only runs omit the still template; a character fail must retry video, not KeyError."""
+    manifest = _make_manifest()
+    shot = manifest.shots[0]
+    shot.type = ShotType.PERFORMANCE
+    shot.still.attempts_allowed = 2
+    shot.video.attempts_allowed = 2
+    still_rel = "assets/stills/s001_a01.png"
+    project.path(still_rel).parent.mkdir(parents=True, exist_ok=True)
+    project.path(still_rel).write_bytes(sample_png)
+    shot.still.status = AssetStatus.PASSED
+    shot.still.selected_attempt = 1
+    shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="initial still",
+            path=still_rel,
+            qc=QCReport(passed=True, score=0.9),
+        )
+    ]
+
+    class _CharFailThenPass:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            self.calls += 1
+            if self.calls == 1:
+                return QCReport(
+                    passed=False,
+                    score=0.4,
+                    checks=[
+                        CheckResult(
+                            name="vision_character",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.35,
+                            detail="wrong jacket",
+                        )
+                    ],
+                )
+            return QCReport(passed=True, score=0.92, checks=[])
+
+    fake = FakeComfy(png=sample_png, mp4=sample_mp4)
+    video_only_templates = load_templates(project, ["lipsync", "i2v"])
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=None, video=_CharFailThenPass(), face_analyzer=None),  # type: ignore[arg-type]
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        video_only_templates,
+        RunBudget(5),
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=[shot.id])
+    assert shot.still_restarts == 0
+    assert len(shot.still.attempts) == 1
+    assert shot.video.status is AssetStatus.PASSED
+    assert len(shot.video.attempts) == 2
+
+
+def test_wb15_opening_lipsync_shot_still_routes_to_rescue_when_hero_video_has_no_audio(
+    project: Project,
+) -> None:
+    """An opening lip-sync shot must not bypass lipsync_rescue when hero_video is i2v-only."""
+    project.config.qc.lipsync_backend = "stable_syncnet"
+    project.config.qc.video.lipsync_severe_hard_min = 0.35
+    manifest = _make_manifest()
+    shot = manifest.shots[0]  # start=0.0 -> opening/hero shot
+    shot.video.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path="assets/videos/s001_a01.mp4",
+            qc=QCReport(
+                passed=False,
+                score=0.2,
+                checks=[
+                    CheckResult(
+                        name="lipsync",
+                        status=CheckStatus.FAILED,
+                        hard=True,
+                        score=0.18,
+                        metrics={"correlation": 0.18},
+                    )
+                ],
+            ),
+        )
+    ]
+
+    ltx_tpl = WorkflowTemplate(
+        "lipsync",
+        WorkflowBindings(
+            workflow="ltx2_lipsync.api.json",
+            inputs={"audio": [Binding(node="1", field="audio")]},
+            output=OutputSpec(node="1", extensions=[".mp4"]),
+        ),
+        {"1": {"class_type": "N", "inputs": {"audio": "a.wav"}}},
+    )
+    rescue_tpl = WorkflowTemplate(
+        "lipsync_rescue",
+        WorkflowBindings(
+            workflow="infinitetalk_lipsync.api.json",
+            inputs={"audio": [Binding(node="1", field="audio")]},
+            output=OutputSpec(node="1", extensions=[".mp4"]),
+        ),
+        {"1": {"class_type": "N", "inputs": {"audio": "a.wav"}}},
+    )
+    hero_i2v_tpl = WorkflowTemplate(
+        "hero_video",
+        WorkflowBindings(
+            workflow="hero_i2v.api.json",
+            inputs={"image": [Binding(node="1", field="image")]},
+            output=OutputSpec(node="1", extensions=[".mp4"]),
+        ),
+        {"1": {"class_type": "N", "inputs": {"image": "still.png"}}},
+    )
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, sleep=lambda _: None),
+        QualityGates(image=None, video=None, face_analyzer=None),  # type: ignore[arg-type]
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {
+            "lipsync": ltx_tpl,
+            "lipsync_rescue": rescue_tpl,
+            "hero_video": hero_i2v_tpl,
+            "i2v": hero_i2v_tpl,
+        },
+        RunBudget(5),
+    )
+    assert runner._video_template(shot) is rescue_tpl
+
+
+def test_wb06_solo_shot_on_unified_duet_template_does_not_force_two_speakers(
+    project: Project, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """Optional audio_2/mask_1/mask_2 bindings must stay unset on solo lip-sync shots."""
+    manifest = _make_manifest()
+    solo_shot = manifest.shots[0]
+    solo_shot.video.attempts_allowed = 2
+    still_rel = "assets/stills/s001_a01.png"
+    still_path = project.path(still_rel)
+    still_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (320, 180), color=(40, 40, 40)).save(still_path)
+    solo_shot.still.status = AssetStatus.PASSED
+    solo_shot.still.selected_attempt = 1
+    solo_shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path=still_rel,
+            qc=QCReport(passed=True, score=0.95),
+        )
+    ]
+
+    unified_tpl = WorkflowTemplate(
+        "lipsync",
+        WorkflowBindings(
+            workflow="infinitetalk_unified.api.json",
+            inputs={
+                "image": [Binding(node="1", field="image")],
+                "num_frames": [Binding(node="2", field="length")],
+                "audio": [Binding(node="3", field="audio")],
+                "audio_2": [Binding(node="4", field="audio")],
+                "mask_1": [Binding(node="5", field="image")],
+                "mask_2": [Binding(node="6", field="image")],
+                "speaker_mode": [Binding(node="9", field="mode")],
+            },
+            required=["image", "audio"],
+            output=OutputSpec(node="9", extensions=[".mp4"]),
+        ),
+        {
+            "1": {"class_type": "LoadImage", "inputs": {"image": "s.png"}},
+            "2": {"class_type": "Sampler", "inputs": {"length": 81}},
+            "3": {"class_type": "LoadAudio", "inputs": {"audio": "a.wav"}},
+            "4": {"class_type": "LoadAudio", "inputs": {"audio": "b.wav"}},
+            "5": {"class_type": "LoadImage", "inputs": {"image": "m1.png"}},
+            "6": {"class_type": "LoadImage", "inputs": {"image": "m2.png"}},
+            "9": {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "image": ["1", 0],
+                    "latent": ["2", 0],
+                    "audio": ["3", 0],
+                    "audio_2": ["4", 0],
+                    "mask_1": ["5", 0],
+                    "mask_2": ["6", 0],
+                    "mode": "single_speaker",
+                },
+            },
+        },
+    )
+
+    class _PassGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95)
+
+    fake = FakeComfy(png=sample_png, mp4=sample_mp4)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=_PassGate(), video=_PassGate(), face_analyzer=None),  # type: ignore[arg-type]
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {"lipsync": unified_tpl, "i2v": unified_tpl},
+        RunBudget(5),
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=[solo_shot.id])
+    queued = fake.queued[-1]
+    assert "4" not in queued and "5" not in queued and "6" not in queued
+    assert queued["9"]["inputs"]["mode"] == "single_speaker"
+
+    # On a duet shot, the same unified template attaches audio_2, mask_1, mask_2, and two_speakers.
+    duet_shot = manifest.shots[1]
+    duet_shot.video.attempts_allowed = 2
+    duet_still_rel = "assets/stills/s002_a01.png"
+    Image.new("RGB", (320, 180), color=(40, 40, 40)).save(project.path(duet_still_rel))
+    duet_shot.still.status = AssetStatus.PASSED
+    duet_shot.still.selected_attempt = 1
+    duet_shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path=duet_still_rel,
+            qc=QCReport(passed=True, score=0.95),
+        )
+    ]
+    runner.run([AssetKind.VIDEO], shot_ids=[duet_shot.id])
+    duet_queued = fake.queued[-1]
+    assert "4" in duet_queued and "5" in duet_queued and "6" in duet_queued
+    assert duet_queued["9"]["inputs"]["mode"] == "two_speakers"
+
+
+def test_tier2_short_lipsync_never_steps_back_to_wide() -> None:
+    """Even when lipsync_widest is WIDE, a <1.5s lip-sync shot must stay tighter than WIDE."""
+    shots = [
+        Shot(
+            id="s001",
+            index=0,
+            start=0.0,
+            end=1.2,
+            type=ShotType.LIPSYNC,
+            framing=Framing.MEDIUM,
+            character="agnes",
+            characters=["agnes"],
+            singers=["agnes"],
+            setting="Alley",
+            camera_angle="eye-level",
+            camera_side="center",
+            intensity=0.3,
+            still_prompt="Medium shot of Agnes.",
+            motion_prompt="Sings.",
+            num_frames=33,
+            audio_slice=AudioSlice(path="inputs/vocals.wav", start=0.0, end=1.2, head_handle=0.0),
+        ),
+        Shot(
+            id="s002",
+            index=1,
+            start=1.2,
+            end=2.4,
+            type=ShotType.LIPSYNC,
+            framing=Framing.MEDIUM,
+            character="agnes",
+            characters=["agnes"],
+            singers=["agnes"],
+            setting="Alley",
+            camera_angle="eye-level",
+            camera_side="center",
+            intensity=0.3,
+            still_prompt="Medium shot of Agnes.",
+            motion_prompt="Sings.",
+            num_frames=33,
+            audio_slice=AudioSlice(path="inputs/vocals.wav", start=1.2, end=2.4, head_handle=0.0),
+        ),
+    ]
+    planner._enforce_framing_readability_and_cuts(shots, Framing.WIDE)
+    assert shots[1].framing is Framing.MEDIUM_CLOSE

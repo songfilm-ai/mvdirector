@@ -3927,7 +3927,10 @@ def _enforce_framing_readability_and_cuts(
     # 1. Shots under 1.5s cannot read a wide frame; tighten them deterministically.
     for shot in shots:
         if shot.duration < 1.5 and shot.framing is Framing.WIDE:
-            shot.framing = Framing.MEDIUM if len(shot.characters) >= 2 else Framing.MEDIUM_CLOSE
+            target_idx = 2 if len(shot.characters) >= 2 else 1
+            if shot.type is ShotType.LIPSYNC:
+                target_idx = min(target_idx, max_ls_idx)
+            shot.framing = scale_order[target_idx]
             _reconcile_shot_framing_prompts(shot)
 
     # 2. Break accidental consecutive same-framing jump cuts in the same setting:
@@ -3964,9 +3967,8 @@ def _enforce_framing_readability_and_cuts(
         if is_together:
             continue
         cur_idx = scale_order.index(curr.framing)
-        allowed_max = (
-            max_ls_idx if curr.type is ShotType.LIPSYNC else (2 if curr.duration < 1.5 else 3)
-        )
+        max_for_dur = 2 if curr.duration < 1.5 else 3
+        allowed_max = min(max_ls_idx, max_for_dur) if curr.type is ShotType.LIPSYNC else max_for_dur
         allowed_min = 1 if len(curr.characters) >= 2 else 0
         # Prefer stepping tighter on higher intensity, wider on lower intensity.
         step_order = (

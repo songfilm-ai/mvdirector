@@ -72,7 +72,8 @@ def test_analyze_refuses_to_write_while_another_writer_holds_the_run_lock(tmp_pa
     # With the lock free, analyze runs and releases it again.
     _, analyzed = api.analyze(proj_dir)
     assert analyzed.tempo_bpm > 0
-    assert not Project.open(proj_dir).state.is_locked
+    is_locked = Project.open(proj_dir).state.is_locked
+    assert not is_locked
 
 
 class _ScoredVideoGate:
@@ -280,7 +281,8 @@ def test_whisper_vocab_hint_skips_an_unreadable_lyrics_file(
 
     monkeypatch.setattr(lyrics_mod, "WhisperTranscriber", _FakeTranscriber)
     project.path("inputs/lyrics.txt").write_bytes(b"[Verse]\ncaf\xe9 au lait\n")
-    assert lyrics_mod.load_or_transcribe_words(project) == []
+    words = lyrics_mod.load_or_transcribe_words(project)
+    assert words == []
     assert hints == [None]
 
 
@@ -295,7 +297,8 @@ def test_a_corrupted_project_id_file_falls_back_instead_of_crashing(tmp_path: Pa
     assert project.state.project_id == ""
     assert project.comfy_subfolder.startswith("mvdirector/corrupt-id_")
     assert (root / ".mvd_id").read_bytes() == b"\xff\xfe\x00"  # left for the user to inspect
-    assert LocalStateStore(root).project_id == ""
+    store_id = LocalStateStore(root).project_id
+    assert store_id == ""
 
 
 @pytest.mark.parametrize("writer", ["setup", "tuning"])
@@ -348,7 +351,8 @@ def test_fallback_after_a_still_replacement_starts_a_clean_performance_pass(
         load_templates(project, ["t2i", "still", "lipsync", "i2v"]),
         RunBudget(10),
     )
-    assert runner._fall_back_to_performance(shot, shot.video)
+    fell_back = runner._fall_back_to_performance(shot, shot.video)
+    assert fell_back
     assert shot.fallback_from is ShotType.LIPSYNC
 
     # The first performance take opens the post-fallback pass...

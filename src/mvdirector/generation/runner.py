@@ -3033,6 +3033,26 @@ class ShotRunner:
             and template.accepts("mask_2")
         )
 
+    def _select_lipsync_template(self, shot: Shot, *, is_duet_lipsync: bool) -> WorkflowTemplate:
+        ls_tpl = self._templates["lipsync"]
+        if is_duet_lipsync and self._is_single_speaker_infinitetalk(ls_tpl):
+            rescue_tpl = self._templates.get("lipsync_rescue")
+            if (
+                rescue_tpl is not None
+                and self._template_supports_lipsync_audio(rescue_tpl)
+                and not self._is_single_speaker_infinitetalk(rescue_tpl)
+            ):
+                return rescue_tpl
+        if (
+            not is_duet_lipsync
+            and self._has_severe_lipsync_failure(shot)
+            and "ltx" in self._template_label(ls_tpl)
+        ):
+            rescue_tpl = self._templates.get("lipsync_rescue")
+            if rescue_tpl is not None and self._template_supports_lipsync_audio(rescue_tpl):
+                return rescue_tpl
+        return ls_tpl
+
     def _video_template(self, shot: Shot) -> WorkflowTemplate:
         is_lipsync = shot.type is ShotType.LIPSYNC
         is_duet_lipsync = is_lipsync and len(self._manifest.singing_characters(shot)) >= 2
@@ -3044,7 +3064,7 @@ class ShotRunner:
             draft_tpl = self._templates["draft_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(draft_tpl):
                 return draft_tpl
-            return self._templates["lipsync"]
+            return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
         is_hero = shot.workflow_class == "hero" or (
             not shot.workflow_class
             and shot.is_opening_at(self._project.config.planning.opening_seconds)
@@ -3053,7 +3073,7 @@ class ShotRunner:
             hero_tpl = self._templates["hero_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(hero_tpl):
                 return hero_tpl
-            return self._templates["lipsync"]
+            return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
         is_broll = shot.workflow_class == "broll" or (
             not shot.workflow_class and shot.type is ShotType.BROLL
         )
@@ -3061,26 +3081,9 @@ class ShotRunner:
             broll_tpl = self._templates["broll_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(broll_tpl):
                 return broll_tpl
-            return self._templates["lipsync"]
+            return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
         if is_lipsync:
-            ls_tpl = self._templates["lipsync"]
-            if is_duet_lipsync and self._is_single_speaker_infinitetalk(ls_tpl):
-                rescue_tpl = self._templates.get("lipsync_rescue")
-                if (
-                    rescue_tpl is not None
-                    and self._template_supports_lipsync_audio(rescue_tpl)
-                    and not self._is_single_speaker_infinitetalk(rescue_tpl)
-                ):
-                    return rescue_tpl
-            if (
-                not is_duet_lipsync
-                and self._has_severe_lipsync_failure(shot)
-                and "ltx" in self._template_label(ls_tpl)
-            ):
-                rescue_tpl = self._templates.get("lipsync_rescue")
-                if rescue_tpl is not None and self._template_supports_lipsync_audio(rescue_tpl):
-                    return rescue_tpl
-            return ls_tpl
+            return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
         return self._templates["i2v"]
 
     def _has_severe_lipsync_failure(self, shot: Shot) -> bool:
@@ -3189,9 +3192,22 @@ class ShotRunner:
             )
             uploaded_audio = self._upload(audio_path, client=client)
             params["audio"] = uploaded_audio
-            if template.accepts("audio_2"):
+            is_duet_lipsync = (
+                shot.type is ShotType.LIPSYNC and len(self._manifest.singing_characters(shot)) >= 2
+            )
+            if template.accepts("audio_2") and (
+                is_duet_lipsync or "audio_2" in template.bindings.required
+            ):
                 params["audio_2"] = uploaded_audio
-            if template.accepts("mask_1") and template.accepts("mask_2"):
+            if (
+                template.accepts("mask_1")
+                and template.accepts("mask_2")
+                and (
+                    is_duet_lipsync
+                    or "mask_1" in template.bindings.required
+                    or "mask_2" in template.bindings.required
+                )
+            ):
                 mask_1_path, mask_2_path = self._generate_duet_speaker_masks(shot, still_path)
                 params["mask_1"] = self._upload(mask_1_path, client=client)
                 params["mask_2"] = self._upload(mask_2_path, client=client)
@@ -3700,8 +3716,10 @@ class ShotRunner:
     ) -> bool:
         """Restart from a regenerated still when video attempt 1 fails ``vision_character``."""
         retry = self._project.config.retry
+        still_template_key = "still" if shot.type.shows_singer else "t2i"
         if (
             not retry.restart_still_on_character_fail
+            or still_template_key not in self._templates
             or attempt.error is not None
             or attempt.qc is None
             or attempt.qc.passed
