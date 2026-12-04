@@ -95,7 +95,37 @@ def color_grade_filter(grade: str, film_grain: float = 0.0) -> str | None:
         (https://github.com/hexeosis-prime/nightshift — ``nightshift/grade.py``).
     """
     stages: list[str] = []
-    if grade == "portra_dusk":
+    if grade == "kodak_2383":
+        stages.append(
+            "eq=contrast=1.10:saturation=1.12,format=gbrp,"
+            "colorbalance=rs=-0.03:gs=0.01:bs=0.04:rm=0.02:gm=0.0:bm=-0.02:rh=0.05:gh=0.02:bh=-0.04,"
+            "format=yuv420p"
+        )
+    elif grade == "teal_amber":
+        stages.append(
+            "eq=contrast=1.12:saturation=1.16,format=gbrp,"
+            "colorbalance=rs=-0.07:gs=0.02:bs=0.07:rm=-0.02:gm=0.01:bm=0.02:rh=0.08:gh=0.03:bh=-0.06,"
+            "format=yuv420p"
+        )
+    elif grade == "neon_noir":
+        stages.append(
+            "eq=contrast=1.20:brightness=-0.03:saturation=0.92,format=gbrp,"
+            "colorbalance=rs=-0.05:gs=-0.02:bs=0.08:rm=-0.02:gm=-0.01:bm=0.04:rh=0.04:gh=-0.01:bh=0.05,"
+            "format=yuv420p"
+        )
+    elif grade == "warm_35mm":
+        stages.append(
+            "eq=contrast=1.05:brightness=0.02:saturation=1.08,format=gbrp,"
+            "colorbalance=rs=0.05:gs=0.02:bs=-0.03:rm=0.05:gm=0.02:bm=-0.05:rh=0.07:gh=0.03:bh=-0.06,"
+            "format=yuv420p"
+        )
+    elif grade == "bleach_bypass":
+        stages.append(
+            "eq=contrast=1.28:brightness=0.01:saturation=0.48,format=gbrp,"
+            "colorbalance=rs=-0.02:gs=0.0:bs=0.02:rm=0.0:gm=0.0:bm=0.0:rh=0.02:gh=0.02:bh=0.01,"
+            "format=yuv420p"
+        )
+    elif grade == "portra_dusk":
         stages.append(
             "eq=contrast=1.04:saturation=1.06,format=gbrp,"
             "colorbalance=rs=0.03:gs=0.01:bs=-0.02:rm=0.02:gm=0.0:bm=-0.03:rh=0.04:gh=0.02:bh=-0.03,"
