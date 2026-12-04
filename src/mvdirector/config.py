@@ -609,7 +609,16 @@ class VideoConfig(_Section):
         description="Overlap duration in seconds for beat-preserving xfade transitions.",
     )
     color_grade: Literal[
-        "none", "portra_dusk", "cinestill_night", "faded_pastel", "neutral_film"
+        "none",
+        "kodak_2383",
+        "teal_amber",
+        "neon_noir",
+        "warm_35mm",
+        "bleach_bypass",
+        "portra_dusk",
+        "cinestill_night",
+        "faded_pastel",
+        "neutral_film",
     ] = Field(
         default="none",
         description=(
