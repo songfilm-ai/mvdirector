@@ -36,10 +36,26 @@ from mvdirector.errors import UnknownIdError
 ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
 DEFAULT_OPENING_SECONDS = 8.0
-SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
+_ANCHOR_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 _MAX_RULE_CHARS = 240
 _MAX_RULE_ITEMS = 64
+
+PromptProfile = Literal[
+    "generic",
+    "ltx",
+    "h3",
+    "wan",
+    "qwen",
+    "anima",
+    "moss",
+    "krea",
+    "zimage",
+    "seedance",
+    "magi2",
+    "kling",
+]
 
 
 def sanitize_prompt_text(value: str, *, max_chars: int = _MAX_RULE_CHARS) -> str:
@@ -126,6 +142,34 @@ def validate_safe_id(value: str, label: str = "id") -> str:
             f"Invalid {label} {value!r}: must contain only letters, digits, '_' or '-'."
         )
     return value
+
+
+def validate_anchor_asset_id(value: str, label: str = "anchor asset id") -> str:
+    """Validate a logical anchor asset id or safe project-relative anchor path."""
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {label}: expected a string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Invalid {label}: must not contain control characters.")
+    if not value.strip():
+        raise ValueError(f"Invalid {label}: must not be empty.")
+    if "\\" in value:
+        raise ValueError(
+            f"Invalid {label} {value!r}: backslashes are not allowed; use '/' separators."
+        )
+    if "/" in value:
+        cleaned = validate_relative_asset_path(value, label)
+        if cleaned is None:
+            raise ValueError(f"Invalid {label}: must not be empty.")
+        parts = [part for part in cleaned.split("/") if part]
+        if not parts or any(
+            part in {".", ".."} or not _ANCHOR_SEGMENT_RE.match(part) for part in parts
+        ):
+            raise ValueError(
+                f"Invalid {label} {value!r}: path segments must contain only "
+                "letters, digits, '.', '_' or '-'."
+            )
+        return cleaned
+    return validate_safe_id(value, label)
 
 
 def normalize_exclusions(raw: Any) -> list[str]:
@@ -557,6 +601,12 @@ class BroadcastAudioQA(StrictModel):
 def _reject_bool_number(value: Any, info: ValidationInfo) -> Any:
     if isinstance(value, bool):
         raise ValueError(f"{info.field_name} must be a number, not a boolean.")
+    return value
+
+
+def _reject_non_bool(value: Any, info: ValidationInfo) -> Any:
+    if not isinstance(value, bool):
+        raise ValueError(f"{info.field_name} must be a boolean.")
     return value
 
 
@@ -1212,6 +1262,34 @@ class ContinuityMode(str, Enum):
     CONTINUE = "continue"  # one-take continuation starting from previous shot's post-trim frame
 
 
+class ImageRole(str, Enum):
+    REFERENCE_SHEET = "reference_sheet"
+    SHEET_EDIT = "sheet_edit"
+    LOCATION_PLATE = "location_plate"
+    PLATE_REVERSE_EDIT = "plate_reverse_edit"
+    SCENE_STILL = "scene_still"
+    DRAFT_STILL = "draft_still"
+    ILLUSTRATED_KEYFRAME = "illustrated_keyframe"
+
+
+class VideoRole(str, Enum):
+    FIRST_LAST_HERO = "first_last_hero"
+    VOCAL_LIPSYNC_CLOSEUP = "vocal_lipsync_closeup"
+    MULTI_REF_PERFORMANCE = "multi_ref_performance"
+    POSE_CONTROLLED_ACTION = "pose_controlled_action"
+    HIGH_ENERGY_CUT = "high_energy_cut"
+    ATMOSPHERIC_CUTAWAY = "atmospheric_cutaway"
+    DRAFT_PREVIZ = "draft_previz"
+    DANCE_SEQUENCE = "dance_sequence"
+
+
+class PaletteMode(str, Enum):
+    GRAY = "gray"
+    BLUE = "blue"
+    WARM = "warm"
+    MEMORY = "memory"
+
+
 class RetryStrategy(str, Enum):
     INITIAL = "initial"
     HANDOFF = "handoff"
@@ -1219,6 +1297,7 @@ class RetryStrategy(str, Enum):
     REWRITE_PROMPT = "rewrite_prompt"
     REPAIR_STILL = "repair_still"
     ADJUST_PARAMS = "adjust_params"
+    ESCALATE_PROFILE = "escalate_profile"
 
 
 class Attempt(StrictModel):
@@ -1260,8 +1339,65 @@ class Attempt(StrictModel):
             "should be excluded from best_attempt selection."
         ),
     )
+    profile_id: str | None = Field(
+        default=None,
+        description="Workflow profile id used to render this attempt.",
+    )
+    render_seconds: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Wall-clock render duration in seconds.",
+    )
+    actual_fps: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Probed output frame rate for rendered video attempts.",
+    )
+    actual_duration_sec: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Probed output duration in seconds for rendered video attempts.",
+    )
+    has_audio: bool | None = Field(
+        default=None,
+        description="Whether the probed output video contains an audio stream.",
+    )
     error: str | None = None
     created_at: str = Field(default_factory=utc_now)
+
+    @field_validator("profile_id")
+    @classmethod
+    def _check_profile_id(cls, value: str | None) -> str | None:
+        return validate_safe_id(value, "profile id") if value is not None else None
+
+    @field_validator("render_seconds", "actual_fps", "actual_duration_sec", mode="before")
+    @classmethod
+    def _reject_bool_telemetry(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("has_audio", mode="before")
+    @classmethod
+    def _check_has_audio(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, info)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for key in (
+            "profile_id",
+            "render_seconds",
+            "actual_fps",
+            "actual_duration_sec",
+            "has_audio",
+        ):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class AssetState(StrictModel):
@@ -1660,6 +1796,62 @@ class Shot(StrictModel):
         default=False,
         description="Keep the subject's mouth closed and steady during non-singing shots.",
     )
+    image_role: ImageRole | None = Field(
+        default=None,
+        description="Semantic image generation role used by capability-based profile routing.",
+    )
+    video_role: VideoRole | None = Field(
+        default=None,
+        description="Semantic video generation role used by capability-based profile routing.",
+    )
+    palette_mode: PaletteMode | None = Field(
+        default=None,
+        description="Optional color mood directive ('gray', 'blue', 'warm', or 'memory').",
+    )
+    anchor_asset_ids: list[str] = Field(
+        default_factory=list,
+        description="Approved anchor asset identifiers or relative paths pinned to this shot.",
+    )
+    requires_audio_input: bool = Field(
+        default=False,
+        description="Whether video generation requires an audio stem/video input.",
+    )
+    requires_multi_image_ref: bool = Field(
+        default=False,
+        description="Whether still generation requires multi-image reference conditioning.",
+    )
+    requires_first_last_frame: bool = Field(
+        default=False,
+        description="Whether video generation requires first-and-last frame conditioning.",
+    )
+    requires_layout_sketch: bool = Field(
+        default=False,
+        description="Whether still generation requires layout sketch conditioning.",
+    )
+    image_profile_override: str | None = Field(
+        default=None,
+        description="Explicit profile id override for still generation.",
+    )
+    video_profile_override: str | None = Field(
+        default=None,
+        description="Explicit profile id override for video generation.",
+    )
+    image_profile: str | None = Field(
+        default=None,
+        description="Profile id used to render the latest still attempt.",
+    )
+    video_profile: str | None = Field(
+        default=None,
+        description="Profile id used to render the latest video attempt.",
+    )
+    post_recolor_mask: str | None = Field(
+        default=None,
+        description="Optional project-relative grayscale mask image for assembly-time recoloring.",
+    )
+    post_recolor_hex: str | None = Field(
+        default=None,
+        description="Optional '#RRGGBB' target tint color for assembly-time masked recoloring.",
+    )
     audio_slice: AudioSlice
     num_frames: int = Field(ge=0)
     still: AssetState = Field(default_factory=AssetState)
@@ -1699,6 +1891,88 @@ class Shot(StrictModel):
     @classmethod
     def _check_driving_video(cls, value: str | None) -> str | None:
         return validate_relative_asset_path(value, "driving_video")
+
+    @field_validator("palette_mode", mode="before")
+    @classmethod
+    def _normalize_palette_mode(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("anchor_asset_ids")
+    @classmethod
+    def _check_anchor_asset_ids(cls, value: list[str]) -> list[str]:
+        return [validate_anchor_asset_id(item) for item in value]
+
+    @field_validator(
+        "requires_audio_input",
+        "requires_multi_image_ref",
+        "requires_first_last_frame",
+        "requires_layout_sketch",
+        mode="before",
+    )
+    @classmethod
+    def _reject_non_bool_requirement_flags(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_non_bool(value, info)
+
+    @field_validator(
+        "image_profile_override",
+        "video_profile_override",
+        "image_profile",
+        "video_profile",
+    )
+    @classmethod
+    def _check_shot_profile_ids(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is None:
+            return None
+        return validate_safe_id(value, info.field_name or "profile id")
+
+    @field_validator("post_recolor_mask")
+    @classmethod
+    def _check_post_recolor_mask(cls, value: str | None) -> str | None:
+        return validate_relative_asset_path(value, "post_recolor_mask")
+
+    @field_validator("post_recolor_hex")
+    @classmethod
+    def _check_post_recolor_hex(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("Invalid post_recolor_hex: must not contain control characters.")
+        code = value.strip(" ")
+        if not _HEX_COLOR_RE.match(code):
+            raise ValueError(
+                f"Invalid post_recolor_hex {value!r}: expected '#RRGGBB' (6 hex digits)."
+            )
+        return code
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for key in (
+            "image_role",
+            "video_role",
+            "palette_mode",
+            "image_profile_override",
+            "video_profile_override",
+            "image_profile",
+            "video_profile",
+            "post_recolor_mask",
+            "post_recolor_hex",
+        ):
+            if data.get(key) is None:
+                data.pop(key, None)
+        if not data.get("anchor_asset_ids"):
+            data.pop("anchor_asset_ids", None)
+        for key in (
+            "requires_audio_input",
+            "requires_multi_image_ref",
+            "requires_first_last_frame",
+            "requires_layout_sketch",
+        ):
+            if not data.get(key):
+                data.pop(key, None)
+        return data
 
     @field_validator("pre_beat_anticipation_frames", mode="before")
     @classmethod

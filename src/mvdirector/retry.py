@@ -14,11 +14,12 @@ from __future__ import annotations
 import logging
 import random
 import threading
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict
 
-from mvdirector.config import RetryConfig
+from mvdirector.config import ProfileEscalationRule, RetryConfig
 from mvdirector.errors import ConfigError, LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.models import AssetKind, AssetState, RetryStrategy, Shot, ShotType
@@ -32,6 +33,58 @@ class AttemptPlan:
     number: int
     strategy: RetryStrategy
     seed: int
+    target_profile_id: str | None = None
+
+
+def select_escalation_profile(
+    state: AssetState,
+    rules: Iterable[ProfileEscalationRule],
+    current_profile_id: str | None,
+    available_profiles: Collection[str],
+    *,
+    after_fallback: bool = False,
+    policy_allows: Callable[[str], bool] | None = None,
+    capability_check: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Pick the first eligible escalation profile when prior QC failures match a rule."""
+    prior = state.pass_attempts(after_fallback=after_fallback)
+    if not prior:
+        return None
+    last_qc_attempt = next((a for a in reversed(prior) if a.qc is not None), None)
+    if last_qc_attempt is None or last_qc_attempt.qc is None:
+        return None
+    last_failed = {check.name for check in last_qc_attempt.qc.failed_checks}
+    if not last_failed:
+        return None
+
+    visited = {a.profile_id for a in prior if a.profile_id is not None and a.error is None}
+    if current_profile_id is not None:
+        visited.add(current_profile_id)
+
+    for rule in rules:
+        if rule.from_profile not in ("*", current_profile_id):
+            continue
+        trigger_checks = set(rule.on_failed_checks)
+        if not (last_failed & trigger_checks):
+            continue
+        matching_failures = sum(
+            1
+            for attempt in prior
+            if attempt.error is None
+            and attempt.qc is not None
+            and any(check.name in trigger_checks for check in attempt.qc.failed_checks)
+        )
+        if matching_failures < rule.min_failures:
+            continue
+        for cand in rule.to_profiles:
+            if (
+                cand not in visited
+                and cand in available_profiles
+                and (policy_allows is None or policy_allows(cand))
+                and (capability_check is None or capability_check(cand))
+            ):
+                return cand
+    return None
 
 
 class _RewriteReply(BaseModel):
@@ -60,7 +113,14 @@ class RetryPolicy:
         self._llm = llm
         self._lock = threading.Lock()
 
-    def prepare(self, shot: Shot, kind: AssetKind, *, can_repair: bool = True) -> AttemptPlan:
+    def prepare(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        *,
+        can_repair: bool = True,
+        available_escalation: str | None = None,
+    ) -> AttemptPlan:
         """Choose the next attempt's strategy and apply it to the asset's overrides."""
         state = shot.asset(kind)
         number = len(state.attempts) + 1
@@ -98,6 +158,9 @@ class RetryPolicy:
                 number=number,
                 strategy=pending,
                 seed=self.seed_for(shot, kind, number),
+                target_profile_id=(
+                    available_escalation if pending is RetryStrategy.ESCALATE_PROFILE else None
+                ),
             )
         has_note = bool(state.director_note and state.director_note.strip())
         if (
@@ -110,6 +173,13 @@ class RetryPolicy:
                 number=number,
                 strategy=RetryStrategy.REPAIR_STILL,
                 seed=self.seed_for(shot, kind, number),
+            )
+        if not has_note and available_escalation is not None and available_escalation.strip():
+            return AttemptPlan(
+                number=number,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=self.seed_for(shot, kind, number),
+                target_profile_id=available_escalation,
             )
         strategy = self._strategy_for(state, after_fallback=after_fallback)
         if strategy is RetryStrategy.REWRITE_PROMPT:

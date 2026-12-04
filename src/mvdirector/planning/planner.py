@@ -47,6 +47,7 @@ from mvdirector.models import (
     AudioSlice,
     Character,
     Framing,
+    ImageRole,
     Manifest,
     PropDesign,
     SectionBeat,
@@ -56,6 +57,7 @@ from mvdirector.models import (
     ShotType,
     SongInterpretation,
     TimeSpan,
+    VideoRole,
     VideoStyle,
     VisualBible,
     WardrobeState,
@@ -1954,6 +1956,70 @@ def _populate_slice_mutes(
         ]
 
 
+def infer_shot_roles(
+    shot: Shot,
+    *,
+    has_vocals: bool | None = None,
+    has_anchors: bool = False,
+) -> Shot:
+    """Deterministically infer semantic image/video roles and capability flags on ``shot``."""
+    shot.requires_first_last_frame |= bool(shot.end_frame_path)
+    shot.requires_layout_sketch |= bool(shot.sketch_image)
+    shot.requires_multi_image_ref |= len(shot.characters) > 1 or bool(shot.props)
+
+    if shot.image_role is None:
+        if shot.plate_angle == "reverse":
+            shot.image_role = ImageRole.PLATE_REVERSE_EDIT
+        elif shot.draft_grid_sheet:
+            shot.image_role = ImageRole.DRAFT_STILL
+        elif shot.sketch_image and not shot.type.shows_singer:
+            shot.image_role = ImageRole.ILLUSTRATED_KEYFRAME
+        elif not shot.type.shows_singer and shot.setting.strip() and shot.framing is Framing.WIDE:
+            shot.image_role = ImageRole.LOCATION_PLATE
+        else:
+            shot.image_role = ImageRole.SCENE_STILL
+
+    if shot.video_role is None:
+        effective_vocals = True if has_vocals is None else bool(has_vocals)
+        prompt_text = " ".join(
+            part.strip()
+            for part in (
+                shot.still.prompt_override or shot.still_prompt,
+                shot.video.prompt_override or shot.motion_prompt,
+            )
+            if part and part.strip()
+        )
+        hidden_mouth = (
+            shot.framing is Framing.WIDE
+            or prompts.is_rear_view_prompt(prompt_text)
+            or prompts.is_silhouette_prompt(prompt_text)
+        )
+        if shot.driving_video or shot.previz_video:
+            shot.video_role = VideoRole.POSE_CONTROLLED_ACTION
+        elif shot.end_frame_path or shot.requires_first_last_frame:
+            shot.video_role = VideoRole.FIRST_LAST_HERO
+        elif shot.type is ShotType.LIPSYNC and effective_vocals and not hidden_mouth:
+            shot.video_role = VideoRole.VOCAL_LIPSYNC_CLOSEUP
+        elif shot.type is ShotType.BROLL:
+            shot.video_role = (
+                VideoRole.HIGH_ENERGY_CUT
+                if shot.intensity >= 0.70
+                else VideoRole.ATMOSPHERIC_CUTAWAY
+            )
+        elif (
+            len(shot.characters) > 1
+            or has_anchors
+            or shot.requires_multi_image_ref
+            or shot.intensity < 0.75
+        ):
+            shot.video_role = VideoRole.MULTI_REF_PERFORMANCE
+        else:
+            shot.video_role = VideoRole.HIGH_ENERGY_CUT
+
+    shot.requires_audio_input |= shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP
+    return shot
+
+
 def _direct_shots(
     manifest: Manifest,
     config: ProjectConfig,
@@ -2177,6 +2243,16 @@ def _direct_shots(
                     char_wardrobes[cid] = w
             shot.character_wardrobes = char_wardrobes
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
+    has_anchors = bool(manifest.character.default_reference or manifest.characters)
+    for shot in manifest.shots:
+        shot_has_vocals: bool | None = None
+        if analysis is not None:
+            shot_has_vocals = (
+                bool(shot.lyrics.strip())
+                or any(w.overlap(shot.start, shot.end) > 0.0 for w in analysis.vocal_windows)
+                or any(t.overlap(shot.start, shot.end) > 0.0 for t in analysis.vocal_turns)
+            )
+        infer_shot_roles(shot, has_vocals=shot_has_vocals, has_anchors=has_anchors)
     for warning in check_consecutive_camera_repetition(manifest.shots):
         log.warning("Camera anti-repetition: %s", warning)
 

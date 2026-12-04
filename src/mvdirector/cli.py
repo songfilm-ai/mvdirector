@@ -12,7 +12,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import typer
 
@@ -1796,6 +1796,9 @@ def qc_report(
     json_output: bool = typer.Option(
         False, "--json", help="Emit QC summary and attempt statistics as JSON."
     ),
+    by_profile: bool = typer.Option(
+        False, "--by-profile", help="Break down telemetry and QC results per workflow profile."
+    ),
 ) -> None:
     """Count, per check, how many attempts passed, failed or were skipped, and why."""
     if json_output and markdown:
@@ -1807,13 +1810,24 @@ def qc_report(
             from mvdirector import report as report_mod
 
             manifest = api.open_project(project_dir, pull=False).load_manifest()
-            payload = {
+            payload: dict[str, Any] = {
                 "summary": report_mod.summarize(manifest).to_dict(),
                 "attempt_stats": report_mod.attempt_stats(manifest).to_dict(),
             }
+            has_non_legacy_profile = any(
+                attempt.profile_id is not None
+                for shot in manifest.shots
+                for state in (shot.still, shot.video)
+                for attempt in state.attempts
+            )
+            if by_profile or has_non_legacy_profile:
+                payload["by_profile"] = {
+                    pid: tally.to_dict()
+                    for pid, tally in report_mod.summarize_by_profile(manifest).items()
+                }
             typer.echo(json.dumps(payload, indent=2))
             return
-        text = api.qc_report(project_dir, markdown=markdown)
+        text = api.qc_report(project_dir, markdown=markdown, by_profile=by_profile)
     except MVDError as exc:
         raise _fail(exc) from exc
     typer.echo(text, nl=False)
@@ -1827,10 +1841,13 @@ def calibrate(
         "--labels",
         help="CSV or JSON with shot, kind, attempt, label (good|bad). Default: review decisions.",
     ),
+    by_profile: bool = typer.Option(
+        False, "--by-profile", help="Suggest per-profile QC thresholds."
+    ),
 ) -> None:
     """Suggest QC thresholds from attempts you have labeled good or bad."""
     try:
-        text = api.calibrate(project_dir, labels)
+        text = api.calibrate(project_dir, labels, by_profile=by_profile)
     except MVDError as exc:
         raise _fail(exc) from exc
     typer.echo(text, nl=False)

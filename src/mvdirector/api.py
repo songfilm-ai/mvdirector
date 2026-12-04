@@ -40,7 +40,10 @@ from mvdirector.audio.prepare import PrepareResult, prepare_project
 from mvdirector.audio.stems import StemSeparator
 from mvdirector.cleanup import CleanupPlan, apply_cleanup, plan_cleanup
 from mvdirector.comfy.client import ComfyClient
+from mvdirector.comfy.profiles import ProfileMetadata, ResolvedProfile
 from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
+from mvdirector.comfy.router import ProfileRouter, load_profile_registry
+from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import (
     CONFIG_FILENAME,
     LLMConfig,
@@ -1443,6 +1446,112 @@ def select_canary_shot(manifest: Manifest) -> str:
     return manifest.shots[0].id
 
 
+def _append_profile_workflow_names(
+    project: Project,
+    names: list[str],
+    active_shots: list[Shot],
+    kinds: list[AssetKind],
+) -> None:
+    """Append ``comfy.workflows`` keys referenced by rules, escalations, overrides, and audio."""
+    workflows = project.config.comfy.workflows
+    profiles_cfg = project.config.profiles
+
+    def _add_if_workflow(candidate: str | None) -> None:
+        if (
+            candidate
+            and candidate not in names
+            and candidate in workflows
+            and candidate not in profiles_cfg
+        ):
+            names.append(candidate)
+
+    if AssetKind.VIDEO in kinds and any(s.requires_audio_input for s in active_shots):
+        _add_if_workflow("lipsync")
+    kind_modalities = {"image" if k is AssetKind.STILL else "video" for k in kinds}
+    for rule in project.config.routing.rules:
+        if rule.modality is None or rule.modality in kind_modalities:
+            _add_if_workflow(rule.profile)
+    for esc in project.config.retry.profile_escalations:
+        if esc.from_profile != "*":
+            _add_if_workflow(esc.from_profile)
+        for target in esc.to_profiles:
+            _add_if_workflow(target)
+    for shot in active_shots:
+        if AssetKind.STILL in kinds:
+            _add_if_workflow(shot.image_profile_override)
+        if AssetKind.VIDEO in kinds:
+            _add_if_workflow(shot.video_profile_override)
+
+
+def _load_templates_and_router(
+    project: Project,
+    names: list[str],
+) -> tuple[dict[str, WorkflowTemplate], ProfileRouter]:
+    """Load configured workflow templates and assemble the run's ``ProfileRouter``."""
+    workflows = project.config.comfy.workflows
+    profiles_cfg = project.config.profiles
+    workflow_names: list[str] = []
+    for name in names:
+        if (name in workflows or name not in profiles_cfg) and name not in workflow_names:
+            workflow_names.append(name)
+    loaded_workflows = load_templates(project, workflow_names) if workflow_names else {}
+    registry: dict[str, ResolvedProfile] = {}
+    for name, tpl in loaded_workflows.items():
+        meta = (
+            tpl.effective_profile(profile_id=name)
+            if hasattr(tpl, "effective_profile")
+            else ProfileMetadata(id=name)
+        )
+        registry[name] = ShotRunner._normalize_legacy_profile(
+            name,
+            tpl,
+            ResolvedProfile(profile_id=name, template=tpl, metadata=meta),
+            project.config,
+        )
+    if profiles_cfg:
+        registry.update(load_profile_registry(project, names=()))
+    router = ProfileRouter(
+        registry,
+        routing=project.config.routing,
+        policy=project.config.policy,
+        video_config=project.config.video,
+        opening_seconds=project.config.planning.opening_seconds,
+        has_explicit_profiles=bool(profiles_cfg),
+    )
+    return dict(router.templates), router
+
+
+def _resolve_still_repair_template(
+    router: ProfileRouter,
+    templates: dict[str, WorkflowTemplate],
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    draft: bool,
+) -> WorkflowTemplate:
+    """Resolve a repair-capable still template or raise ``ConfigError``."""
+    repair_tpl: WorkflowTemplate | None = None
+    try:
+        resolved_still = router.resolve(shot, AssetKind.STILL, draft=draft, manifest=manifest)
+    except ConfigError:
+        resolved_still = None
+    if resolved_still is not None and resolved_still.template.accepts("reference_image"):
+        repair_tpl = resolved_still.template
+    elif shot.type.shows_singer and manifest.mode is not ProjectMode.MIX:
+        repair_tpl = templates.get("still")
+    else:
+        t2i = templates.get("t2i")
+        repair_tpl = (
+            t2i if (t2i is not None and t2i.accepts("reference_image")) else templates.get("still")
+        )
+    if repair_tpl is None or not repair_tpl.accepts("reference_image"):
+        raise ConfigError(
+            f"{shot.id}: cannot repair still because no configured still workflow "
+            "accepts 'reference_image'."
+        )
+    return repair_tpl
+
+
 def generate(
     project_dir: ProjectRef,
     kinds: list[AssetKind],
@@ -1503,11 +1612,22 @@ def generate(
             and any(s.still.pending_strategy is RetryStrategy.REPAIR_STILL for s in active_shots)
             and _workflow_bindings_exist(project, "still")
         )
+        has_profiles_cfg = bool(project.config.profiles)
         if manifest.mode is ProjectMode.MIX:
-            names = ["t2i"] if AssetKind.STILL in effective_kinds else []
+            names = (
+                ["t2i"]
+                if (
+                    AssetKind.STILL in effective_kinds
+                    and (not has_profiles_cfg or _workflow_bindings_exist(project, "t2i"))
+                )
+                else []
+            )
             if needs_still_for_repair:
                 names.append("still")
-            names += ["i2v"] if AssetKind.VIDEO in effective_kinds else []
+            if AssetKind.VIDEO in effective_kinds and (
+                not has_profiles_cfg or _workflow_bindings_exist(project, "i2v")
+            ):
+                names.append("i2v")
         else:
             names = []
             if AssetKind.STILL in effective_kinds:
@@ -1515,15 +1635,20 @@ def generate(
                     not active_shots
                     or needs_still_for_repair
                     or any(s.type.shows_singer for s in active_shots)
-                ):
+                ) and (not has_profiles_cfg or _workflow_bindings_exist(project, "still")):
                     names.append("still")
-                if not active_shots or any(not s.type.shows_singer for s in active_shots):
+                if (not active_shots or any(not s.type.shows_singer for s in active_shots)) and (
+                    not has_profiles_cfg or _workflow_bindings_exist(project, "t2i")
+                ):
                     names.append("t2i")
             if AssetKind.VIDEO in effective_kinds:
                 has_lipsync = any(s.type is ShotType.LIPSYNC for s in active_shots)
-                if has_lipsync:
+                if has_lipsync and (
+                    not has_profiles_cfg or _workflow_bindings_exist(project, "lipsync")
+                ):
                     names.append("lipsync")
-                names.append("i2v")
+                if not has_profiles_cfg or _workflow_bindings_exist(project, "i2v"):
+                    names.append("i2v")
                 retry_cfg = project.config.retry
                 wants_broll_rescue = has_lipsync and (
                     retry_cfg.smart_cutaway_rescue
@@ -1535,6 +1660,7 @@ def generate(
                     and _workflow_bindings_exist(project, "t2i")
                 ):
                     names.append("t2i")
+        _append_profile_workflow_names(project, names, active_shots, effective_kinds)
         if (
             AssetKind.STILL in effective_kinds
             and project.config.skin_fix.enabled
@@ -1552,7 +1678,7 @@ def generate(
             ):
                 if opt_video_wf not in names and _workflow_bindings_exist(project, opt_video_wf):
                     names.append(opt_video_wf)
-        templates = load_templates(project, names)
+        templates, router = _load_templates_and_router(project, names)
         if manifest.mode is not ProjectMode.MIX and (
             AssetKind.STILL in effective_kinds or AssetKind.VIDEO in effective_kinds
         ):
@@ -1615,6 +1741,7 @@ def generate(
                     draft=draft,
                     max_concurrency=effective_concurrency,
                     comfy_provider=effective_provider,
+                    router=router,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
@@ -1743,25 +1870,46 @@ def regenerate_still(
         _resolve_repair_image(project, markup, "Repair markup") if markup is not None else None
     )
 
+    has_profiles_cfg = bool(project.config.profiles)
     if strategy == "repair":
         source = shot.still.active_attempt()
         if source is None or not source.path or not project.path(source.path).is_file():
             raise ConfigError(f"{shot_id}: no active still image on disk to repair.")
         if manifest.mode is ProjectMode.MIX:
-            names = ["t2i"]
+            names = (
+                ["t2i"]
+                if (not has_profiles_cfg or _workflow_bindings_exist(project, "t2i"))
+                else []
+            )
             if _workflow_bindings_exist(project, "still"):
                 names.append("still")
         elif shot.type.shows_singer:
-            names = ["still"]
+            names = (
+                ["still"]
+                if (not has_profiles_cfg or _workflow_bindings_exist(project, "still"))
+                else []
+            )
         else:
-            names = ["t2i"]
+            names = (
+                ["t2i"]
+                if (not has_profiles_cfg or _workflow_bindings_exist(project, "t2i"))
+                else []
+            )
             if _workflow_bindings_exist(project, "still"):
                 names.append("still")
     else:
         if manifest.mode is ProjectMode.MIX:
-            names = ["t2i"]
+            names = (
+                ["t2i"]
+                if (not has_profiles_cfg or _workflow_bindings_exist(project, "t2i"))
+                else []
+            )
         else:
-            names = ["still"] if shot.type.shows_singer else ["t2i"]
+            slot = "still" if shot.type.shows_singer else "t2i"
+            names = (
+                [slot] if (not has_profiles_cfg or _workflow_bindings_exist(project, slot)) else []
+            )
+    _append_profile_workflow_names(project, names, [shot], [AssetKind.STILL])
     if (
         project.config.skin_fix.enabled
         and "skin_fix" not in names
@@ -1770,31 +1918,20 @@ def regenerate_still(
         names.append("skin_fix")
 
     with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
-        templates = load_templates(project, names)
+        templates, router = _load_templates_and_router(project, names)
         if strategy == "repair":
-            if shot.type.shows_singer and manifest.mode is not ProjectMode.MIX:
-                repair_tpl = templates.get("still")
-            else:
-                t2i = templates.get("t2i")
-                repair_tpl = (
-                    t2i
-                    if (t2i is not None and t2i.accepts("reference_image"))
-                    else templates.get("still")
-                )
-            if repair_tpl is None or not repair_tpl.accepts("reference_image"):
-                raise ConfigError(
-                    f"{shot_id}: cannot repair still because no configured still workflow "
-                    "accepts 'reference_image'."
-                )
-        elif manifest.mode is not ProjectMode.MIX:
-            ready = check_assets(project, manifest, templates, [shot_id])
-            for warning in ready.warnings:
-                emit(RunEvent("warning", message=f"Warning: {warning}"))
-            if skip_preflight:
-                for problem in ready.problems:
-                    emit(RunEvent("warning", message=f"Skipping check: {problem}"))
-            else:
-                ready.raise_if_blocked()
+            _resolve_still_repair_template(router, templates, shot, manifest, draft=draft)
+        else:
+            router.resolve(shot, AssetKind.STILL, draft=draft, manifest=manifest)
+            if manifest.mode is not ProjectMode.MIX:
+                ready = check_assets(project, manifest, templates, [shot_id])
+                for warning in ready.warnings:
+                    emit(RunEvent("warning", message=f"Warning: {warning}"))
+                if skip_preflight:
+                    for problem in ready.problems:
+                        emit(RunEvent("warning", message=f"Skipping check: {problem}"))
+                else:
+                    ready.raise_if_blocked()
         for label, active_llm, disable_hint in (
             ("language model", llm, "set llm.enabled: false to run without a model"),
             (
@@ -1828,6 +1965,12 @@ def regenerate_still(
             with project.run_lock(), effective_provider.lease(project) as comfy:
                 manifest = result.manifest = project.load_manifest()
                 target_shot = manifest.shot(shot_id)
+                if strategy == "repair":
+                    _resolve_still_repair_template(
+                        router, templates, target_shot, manifest, draft=draft
+                    )
+                else:
+                    router.resolve(target_shot, AssetKind.STILL, draft=draft, manifest=manifest)
                 shot_index = next(i for i, item in enumerate(manifest.shots) if item.id == shot_id)
                 shot_snapshot = target_shot.model_copy(deep=True)
                 attempts_before = len(target_shot.still.attempts)
@@ -1897,6 +2040,7 @@ def regenerate_still(
                     draft=draft,
                     max_concurrency=effective_concurrency,
                     comfy_provider=effective_provider,
+                    router=router,
                 )
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
@@ -2325,17 +2469,22 @@ def attempt_stats(source: ProjectRef | Manifest) -> AttemptStatsSummary:
     return report_mod.attempt_stats(manifest)
 
 
-def qc_report(project_dir: ProjectRef, markdown: bool = False) -> str:
+def qc_report(project_dir: ProjectRef, markdown: bool = False, *, by_profile: bool = False) -> str:
     """Count, per check, how many attempts passed, failed or were skipped, and why."""
     manifest = open_project(project_dir, pull=False).load_manifest()
-    summary_text = report_mod.render(report_mod.summarize(manifest), markdown=markdown).rstrip()
+    by_profile_tallies = report_mod.summarize_by_profile(manifest) if by_profile else None
+    summary_text = report_mod.render(
+        report_mod.summarize(manifest), markdown=markdown, by_profile=by_profile_tallies
+    ).rstrip()
     stats_text = report_mod.render_attempt_stats(
         report_mod.attempt_stats(manifest), markdown=markdown
     )
     return f"{summary_text}\n\n{stats_text}"
 
 
-def calibrate(project_dir: ProjectRef, labels: Path | None = None) -> str:
+def calibrate(
+    project_dir: ProjectRef, labels: Path | None = None, *, by_profile: bool = False
+) -> str:
     """Suggest QC thresholds from attempts labeled good or bad."""
     manifest = open_project(project_dir, pull=False).load_manifest()
     found = (
@@ -2345,6 +2494,10 @@ def calibrate(project_dir: ProjectRef, labels: Path | None = None) -> str:
         raise MVDError(
             "No labels. Approve or reject shots in the review UI, or pass --labels with a "
             "CSV of shot,kind,attempt,label rows."
+        )
+    if by_profile:
+        return calibrate_mod.render_by_profile(
+            calibrate_mod.suggest_by_profile(manifest, found), len(found)
         )
     samples = calibrate_mod.collect_samples(manifest, found)
     return calibrate_mod.render(calibrate_mod.suggest(samples), len(found))

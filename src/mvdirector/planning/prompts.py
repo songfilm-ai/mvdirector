@@ -18,6 +18,7 @@ from mvdirector.models import (
     Character,
     Framing,
     Manifest,
+    PaletteMode,
     ProjectMode,
     Shot,
     ShotType,
@@ -28,6 +29,7 @@ from mvdirector.models import (
 from mvdirector.planning.world_state import build_ledger_from_facts, filter_look_for_state
 
 if TYPE_CHECKING:
+    from mvdirector.comfy.profiles import PromptDialectSpec
     from mvdirector.config import VideoConfig
 
 # Still-photography tokens that can cause I2V/FLF2V video models (e.g. LTX) to freeze or crossfade.
@@ -1935,6 +1937,21 @@ def _look(
 _PROMPT_PROFILE_STILL_CUES: dict[str, str] = {
     "ltx": "Single-paragraph present-tense live-action frame with natural optical depth.",
     "h3": "Clean single-beat composition with clear subject focus and natural depth.",
+    "wan": "Balanced cinematic framing with coherent spatial geometry and consistent texture.",
+    "qwen": (
+        "Crisp photographic detail with faithful material texture, natural skin tones, and "
+        "exact composition."
+    ),
+    "anima": "Expressive keyframe composition with clear subject silhouette and atmospheric depth.",
+    "moss": (
+        "Naturalistic live-action framing with grounded physical lighting and crisp edge "
+        "separation."
+    ),
+    "krea": "High-clarity photographic frame with fine surface detail and natural tonal balance.",
+    "zimage": (
+        "Direct literal scene composition with clean lighting, sharp subject focus, and "
+        "minimal clutter."
+    ),
     "seedance": "Lock subject identity, wardrobe, and environment layout cleanly.",
     "magi2": "Physically grounded lighting and spatial layout ready for continuous motion.",
     "kling": "Sharp subject focus with natural optical depth separation.",
@@ -1942,11 +1959,32 @@ _PROMPT_PROFILE_STILL_CUES: dict[str, str] = {
 _PROMPT_PROFILE_MOTION_CUES: dict[str, str] = {
     "ltx": "Present-tense continuous physical motion with natural camera inertia.",
     "h3": "Single continuous camera trajectory with grounded physical motion.",
+    "wan": (
+        "Continuous fluid physical motion with coherent subject dynamics and steady camera pacing."
+    ),
+    "qwen": "Consistent subject identity and spatial layout through smooth continuous movement.",
+    "anima": (
+        "Expressive continuous character motion with clear silhouette readability and steady "
+        "framing."
+    ),
+    "moss": (
+        "Steady physically plausible subject movement with coherent lighting and natural timing."
+    ),
+    "krea": "Clean unbroken action with sharp subject continuity and smooth camera progression.",
+    "zimage": "Direct continuous physical action with stable framing and consistent lighting.",
     "seedance": "Follow rhythmic motion beats smoothly while keeping subject and wardrobe locked.",
     "magi2": (
         "Continuous unbroken physical trajectory with steady exposure and lighting progression."
     ),
     "kling": "Smooth subject-led physical action with steady optical camera motion.",
+}
+_PALETTE_MODE_CUES: dict[PaletteMode, str] = {
+    PaletteMode.GRAY: (
+        "Color mood: desaturated monochrome silver-gray tones with crisp shadow contrast."
+    ),
+    PaletteMode.BLUE: "Color mood: cool slate-blue and deep indigo nocturnal tones.",
+    PaletteMode.WARM: "Color mood: rich golden amber and warm tungsten color tones.",
+    PaletteMode.MEMORY: ("Color mood: nostalgic faded pastel and softly muted sunlit film tones."),
 }
 
 
@@ -2051,6 +2089,48 @@ def _finalize_prompt(
     return _apply_prompt_profile(joined, profile=prompt_profile, is_motion=is_motion)
 
 
+def _resolve_dialect(
+    prompt_profile: str,
+    reference_notation: str,
+    dialect: PromptDialectSpec | None,
+) -> tuple[str, str]:
+    if dialect is None:
+        return prompt_profile, reference_notation
+    effective_profile = (
+        dialect.prompt_profile if dialect.prompt_profile != "generic" else prompt_profile
+    )
+    effective_notation = (
+        dialect.reference_notation if dialect.reference_notation is not None else reference_notation
+    )
+    return effective_profile, effective_notation
+
+
+def format_negative_prompt(
+    negative_prompt: str,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    supports_nag: bool = True,
+    is_distilled: bool = False,
+) -> str:
+    """Format a negative prompt according to ``dialect`` and distillation/NAG support."""
+    cleaned = negative_prompt.strip()
+    if not cleaned:
+        return ""
+    if dialect is None:
+        return cleaned
+    if dialect.negative_style == "none":
+        return ""
+    if dialect.disable_negative_when_distilled and (is_distilled or not supports_nag):
+        return ""
+    if dialect.negative_style == "sentences":
+        items = [" ".join(part.split()).strip(" .;") for part in cleaned.split(",")]
+        non_empty = [item for item in items if item]
+        if not non_empty:
+            return ""
+        return f"Avoid: {', '.join(non_empty)}."
+    return cleaned
+
+
 def compose_still_prompt(
     manifest: Manifest,
     shot: Shot,
@@ -2065,12 +2145,16 @@ def compose_still_prompt(
     pin_character_details: bool = True,
     prompt_profile: str = "generic",
     extra_learned_rules: Sequence[str] | None = None,
+    dialect: PromptDialectSpec | None = None,
 ) -> str:
     """The prompt for a shot's still.
 
     With a set plate attached as a second reference image, the plate carries the location, so its
     text description is left out and a note explains the two images instead.
     """
+    prompt_profile, reference_notation = _resolve_dialect(
+        prompt_profile, reference_notation, dialect
+    )
     bible = manifest.visual_bible
     raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
     non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
@@ -2296,6 +2380,8 @@ def compose_still_prompt(
             parts.append(_style_line(bible.style, palette, lighting))
     else:
         parts.append(_style_line(bible.style, palette, lighting))
+    if shot.palette_mode is not None:
+        parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
     parts.extend(_bible_constraint_clauses(bible, extra_learned_rules=extra_learned_rules))
     return _finalize_prompt(
         parts,
@@ -2394,8 +2480,12 @@ def compose_motion_prompt(
     pin_character_details: bool = True,
     prompt_profile: str = "generic",
     extra_learned_rules: Sequence[str] | None = None,
+    dialect: PromptDialectSpec | None = None,
 ) -> str:
     """Assemble the full motion prompt for video generation."""
+    prompt_profile, reference_notation = _resolve_dialect(
+        prompt_profile, reference_notation, dialect
+    )
     single_take = video_config.motion_single_take if video_config is not None else True
     no_subtitles = video_config.motion_no_subtitles if video_config is not None else True
     no_music = video_config.motion_no_music if video_config is not None else True
@@ -2469,6 +2559,8 @@ def compose_motion_prompt(
         parts.extend(_pinned_motion_clauses(manifest, shot))
     if manifest.visual_bible.style:
         parts.append(f"Style: {manifest.visual_bible.style}.")
+    if shot.palette_mode is not None:
+        parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
     parts.extend(
         _bible_constraint_clauses(manifest.visual_bible, extra_learned_rules=extra_learned_rules)
     )

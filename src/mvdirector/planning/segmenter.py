@@ -21,6 +21,7 @@ import numpy as np
 
 from mvdirector import plugins
 from mvdirector.audio.lyrics import section_singers
+from mvdirector.comfy.profiles import frames_for as frames_for
 from mvdirector.config import VideoConfig
 from mvdirector.models import BOTH_VOICES, Analysis, ShotType, TimeSpan, VocalTurn
 
@@ -46,13 +47,6 @@ class Segment:
     @property
     def duration(self) -> float:
         return self.end - self.start
-
-
-def frames_for(duration: float, fps: int, multiple: int, offset: int) -> int:
-    """Smallest frame count of the form ``multiple * n + offset`` covering ``duration``."""
-    needed = math.ceil(duration * fps - 1e-6)
-    steps = max(1, math.ceil((needed - offset) / multiple))
-    return multiple * steps + offset
 
 
 def split_long_span_at_silences(

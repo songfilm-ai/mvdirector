@@ -30,6 +30,17 @@ from pydantic import (
     model_validator,
 )
 
+from mvdirector.comfy.profiles import (
+    LicenseSpec,
+    ProfileCapabilities,
+    PromptDialectSpec,
+    ResolutionSpec,
+    ResourceSpec,
+    TemporalSpec,
+)
+from mvdirector.comfy.profiles import (
+    snap_size as _snap_size,
+)
 from mvdirector.dotenv import (
     ALLOWED_ENV_PREFIXES as _ALLOWED_ENV_PREFIXES,
 )
@@ -50,14 +61,22 @@ from mvdirector.models import (
     Framing,
     ProjectMode,
     RetryStrategy,
+    ShotType,
     VideoStyle,
+    _reject_bool_number,
     accept_do_not_show_alias,
     normalize_exclusions,
     sanitize_rule_list,
+    validate_relative_asset_path,
+    validate_safe_id,
+)
+from mvdirector.models import (
+    PromptProfile as PromptProfile,
 )
 
 CONFIG_FILENAME = "project.yaml"
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_TERRITORY_RE = re.compile(r"^[A-Z]{2}\Z")
 
 try:
     from yaml._yaml import CParser as _CParser
@@ -280,38 +299,6 @@ class PrepareConfig(_Section):
                 "(for example 'small' or 'large-v3-turbo')."
             )
         return self
-
-
-_SNAP_ASPECT_TOLERANCE = 0.03  # the default qc aspect_tolerance
-
-
-def _snap_size(
-    width: int, height: int, multiple: int, tolerance: float = _SNAP_ASPECT_TOLERANCE
-) -> tuple[int, int]:
-    """The (width, height) on the ``multiple`` grid closest to the request.
-
-    Candidates must keep the aspect ratio within ``tolerance``; when none does, each side is
-    rounded to the grid on its own.
-    """
-    if multiple <= 1:
-        return (width, height)
-    ratio = width / height
-    best: tuple[int, tuple[int, int]] | None = None
-    first = max(multiple, (width // multiple - 4) * multiple)
-    for w in range(first, width + 4 * multiple + 1, multiple):
-        center = round(w / ratio / multiple)
-        for h in (max(multiple, (center + k) * multiple) for k in (-1, 0, 1)):
-            if abs(w / h / ratio - 1) > tolerance:
-                continue
-            distance = abs(w - width) + abs(h - height)
-            if best is None or distance < best[0]:
-                best = (distance, (w, h))
-    if best is not None:
-        return best[1]
-    return (
-        max(multiple, round(width / multiple) * multiple),
-        max(multiple, round(height / multiple) * multiple),
-    )
 
 
 Genre = Literal["auto", "pop", "ballad", "rock", "dance_pop", "edm", "hiphop"]
@@ -697,6 +684,24 @@ class VideoConfig(_Section):
             "CONTINUE shots (0 disables)."
         ),
     )
+    step_down_fps: int | None = Field(
+        default=None,
+        ge=1,
+        le=60,
+        description=(
+            "Optional assembly-time temporal step-down frame rate applied before conforming clips "
+            "to manifest fps (null disables)."
+        ),
+    )
+    paper_grain_strength: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=25.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional post-concat paper-grain strength applied during assembly (0 disables)."
+        ),
+    )
 
     @field_validator(
         "width",
@@ -724,6 +729,8 @@ class VideoConfig(_Section):
         "anti_monotony_weight",
         "cut_anticipation_frames",
         "continue_context_seconds",
+        "step_down_fps",
+        "paper_grain_strength",
         mode="before",
     )
     @classmethod
@@ -786,8 +793,6 @@ class VideoConfig(_Section):
 
 
 MAX_COMFY_CONCURRENCY = 64
-
-PromptProfile = Literal["generic", "ltx", "h3", "seedance", "magi2", "kling"]
 
 
 def validate_max_concurrency(value: object) -> int:
@@ -1582,6 +1587,151 @@ class QCConfig(_Section):
         return self
 
 
+class ProfileEntryConfig(_Section):
+    """Named workflow profile declared in ``project.yaml`` under ``profiles``."""
+
+    workflow: str
+    capabilities: ProfileCapabilities | None = None
+    temporal: TemporalSpec | None = None
+    resolution: ResolutionSpec | None = None
+    prompt_dialect: PromptDialectSpec | None = None
+    resources: ResourceSpec | None = None
+    license: LicenseSpec | None = None
+
+    @field_validator("workflow")
+    @classmethod
+    def _check_workflow(cls, value: str) -> str:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("profiles.<id>.workflow must not contain control characters.")
+        if not value.strip():
+            raise ValueError("profiles.<id>.workflow must not be empty.")
+        cleaned = validate_relative_asset_path(value, "profile workflow")
+        if cleaned is None:
+            raise ValueError("profiles.<id>.workflow must not be empty.")
+        return cleaned
+
+
+class RoutingRuleConfig(_Section):
+    """Ordered predicate rule mapping shot properties to a target workflow profile."""
+
+    modality: Literal["image", "video"] | None = None
+    roles: list[str] = Field(default_factory=list)
+    shot_types: list[ShotType] = Field(default_factory=list)
+    framings: list[Framing] = Field(default_factory=list)
+    draft: bool | None = None
+    min_intensity: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    max_intensity: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    style_tags: list[str] = Field(default_factory=list)
+    requires_audio: bool | None = None
+    requires_first_last: bool | None = None
+    is_duet: bool | None = None
+    workflow_classes: list[str] = Field(default_factory=list)
+    profile: str
+
+    @field_validator("min_intensity", "max_intensity", mode="before")
+    @classmethod
+    def _no_bool_intensity(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("roles")
+    @classmethod
+    def _check_roles(cls, value: list[str]) -> list[str]:
+        return [validate_safe_id(item, "routing role") for item in value]
+
+    @field_validator("profile")
+    @classmethod
+    def _check_profile(cls, value: str) -> str:
+        return validate_safe_id(value, "profile id")
+
+    @model_validator(mode="after")
+    def _check_intensity_bounds(self) -> RoutingRuleConfig:
+        if (
+            self.min_intensity is not None
+            and self.max_intensity is not None
+            and self.max_intensity < self.min_intensity
+        ):
+            raise ValueError(
+                f"routing rule max_intensity ({self.max_intensity}) must be >= "
+                f"min_intensity ({self.min_intensity})."
+            )
+        return self
+
+
+class RoutingConfig(_Section):
+    """Capability-based profile routing settings."""
+
+    rules: list[RoutingRuleConfig] = Field(default_factory=list)
+    skip_lipsync_when_mouth_hidden: bool = True
+    enforce_approved_anchors: bool = False
+
+
+class PolicyConfig(_Section):
+    """Permissive-by-default licensing, territory, hardware, and allow/block filters."""
+
+    commercial_only: bool = False
+    allow_non_commercial: bool = True
+    territory: str | None = None
+    max_vram_class: Literal["24gb", "48gb", "80gb"] | None = None
+    max_cost_tier: Literal["draft", "standard", "hero", "burst"] | None = None
+    blocked_profiles: list[str] = Field(default_factory=list)
+    allowed_profiles: list[str] = Field(default_factory=list)
+
+    @field_validator("territory")
+    @classmethod
+    def _check_territory(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value) or not _TERRITORY_RE.match(value):
+            raise ValueError(
+                f"Invalid policy.territory {value!r}: "
+                "expected two uppercase ASCII letters (e.g. 'US')."
+            )
+        return value
+
+    @field_validator("blocked_profiles", "allowed_profiles")
+    @classmethod
+    def _check_profile_lists(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        label = info.field_name or "profile id"
+        return [validate_safe_id(item, label) for item in value]
+
+
+class ProfileEscalationRule(_Section):
+    """Retry escalation rule switching to fallback profiles after matching QC failures."""
+
+    from_profile: str
+    on_failed_checks: list[str] = Field(min_length=1)
+    to_profiles: list[str] = Field(min_length=1)
+    min_failures: int = Field(default=1, ge=1)
+
+    @field_validator("min_failures", mode="before")
+    @classmethod
+    def _no_bool_min_failures(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("from_profile")
+    @classmethod
+    def _check_from_profile(cls, value: str) -> str:
+        if value == "*":
+            return value
+        return validate_safe_id(value, "from_profile")
+
+    @field_validator("on_failed_checks")
+    @classmethod
+    def _check_failed_checks(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("on_failed_checks entries must not be blank.")
+            cleaned.append(stripped)
+        return cleaned
+
+    @field_validator("to_profiles")
+    @classmethod
+    def _check_to_profiles(cls, value: list[str]) -> list[str]:
+        return [validate_safe_id(item, "to_profile") for item in value]
+
+
 class RetryConfig(_Section):
     max_attempts: int = Field(default=4, ge=1)
     opening_extra_attempts: int = Field(
@@ -1679,6 +1829,7 @@ class RetryConfig(_Section):
     adjust_params: dict[str, dict[str, Any]] = Field(
         default_factory=lambda: {"still": {"steps": 40}, "video": {"steps": 40}}
     )
+    profile_escalations: list[ProfileEscalationRule] = Field(default_factory=list)
 
     @field_validator("opening_extra_attempts", "max_still_restarts", mode="before")
     @classmethod
@@ -1946,6 +2097,22 @@ class ProjectConfig(_Section):
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
     skin_fix: SkinFixConfig = Field(default_factory=SkinFixConfig)
     upscale: UpscaleConfig = Field(default_factory=UpscaleConfig)
+    profiles: dict[str, ProfileEntryConfig] = Field(default_factory=dict)
+    routing: RoutingConfig = Field(default_factory=RoutingConfig)
+    policy: PolicyConfig = Field(default_factory=PolicyConfig)
+
+    @model_validator(mode="after")
+    def _check_profiles_and_routing(self) -> ProjectConfig:
+        for profile_id in self.profiles:
+            validate_safe_id(profile_id, "profile id")
+        known_profiles = set(self.profiles) | set(self.comfy.workflows)
+        for rule in self.routing.rules:
+            if rule.profile not in known_profiles:
+                raise ValueError(
+                    f"routing.rules target profile {rule.profile!r} is not defined in "
+                    "profiles or comfy.workflows."
+                )
+        return self
 
     def attempt_budget(self, start: float) -> int:
         """Attempts granted to a shot starting at ``start``: retry.max_attempts, plus

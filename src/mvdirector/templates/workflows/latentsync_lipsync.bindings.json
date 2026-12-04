@@ -14,5 +14,36 @@
   },
   "required": ["positive_prompt", "image", "audio", "seed", "num_frames"],
   "defaults": {},
-  "output": {"node": "65", "extensions": [".mp4"]}
+  "output": {"node": "65", "extensions": [".mp4"]},
+  "profile": {
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still", "audio_stem"],
+      "outputs_audio": true,
+      "supports_nag": true
+    },
+    "temporal": {
+      "native_fps": 25,
+      "quantizer": "exact",
+      "min_duration_sec": 1.0,
+      "max_duration_sec": 15.0
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 256,
+      "max_long_edge": 1280
+    },
+    "prompt_dialect": {
+      "prompt_profile": "generic"
+    },
+    "resources": {
+      "vram_class": "24gb",
+      "cost_tier": "standard"
+    },
+    "license": {
+      "name": "OpenRAIL++",
+      "tier": "community",
+      "commercial_safe": true
+    }
+  }
 }

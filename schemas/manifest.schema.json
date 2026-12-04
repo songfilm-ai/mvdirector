@@ -229,6 +229,74 @@
           "title": "Regressed",
           "type": "boolean"
         },
+        "profile_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Workflow profile id used to render this attempt.",
+          "title": "Profile Id"
+        },
+        "render_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Wall-clock render duration in seconds.",
+          "title": "Render Seconds"
+        },
+        "actual_fps": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Probed output frame rate for rendered video attempts.",
+          "title": "Actual Fps"
+        },
+        "actual_duration_sec": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Probed output duration in seconds for rendered video attempts.",
+          "title": "Actual Duration Sec"
+        },
+        "has_audio": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether the probed output video contains an audio stream.",
+          "title": "Has Audio"
+        },
         "error": {
           "anyOf": [
             {
@@ -516,6 +584,19 @@
       "title": "Framing",
       "type": "string"
     },
+    "ImageRole": {
+      "enum": [
+        "reference_sheet",
+        "sheet_edit",
+        "location_plate",
+        "plate_reverse_edit",
+        "scene_still",
+        "draft_still",
+        "illustrated_keyframe"
+      ],
+      "title": "ImageRole",
+      "type": "string"
+    },
     "MixChapter": {
       "additionalProperties": false,
       "description": "One track segment in a long-form mix, holding its visual theme and loop shot ids.",
@@ -625,6 +706,16 @@
       ],
       "title": "MixChapter",
       "type": "object"
+    },
+    "PaletteMode": {
+      "enum": [
+        "gray",
+        "blue",
+        "warm",
+        "memory"
+      ],
+      "title": "PaletteMode",
+      "type": "string"
     },
     "ProjectMode": {
       "enum": [
@@ -755,7 +846,8 @@
         "new_seed",
         "rewrite_prompt",
         "repair_still",
-        "adjust_params"
+        "adjust_params",
+        "escalate_profile"
       ],
       "title": "RetryStrategy",
       "type": "string"
@@ -1477,6 +1569,152 @@
           "title": "Lock Mouth",
           "type": "boolean"
         },
+        "image_role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Semantic image generation role used by capability-based profile routing."
+        },
+        "video_role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VideoRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Semantic video generation role used by capability-based profile routing."
+        },
+        "palette_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PaletteMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional color mood directive ('gray', 'blue', 'warm', or 'memory')."
+        },
+        "anchor_asset_ids": {
+          "description": "Approved anchor asset identifiers or relative paths pinned to this shot.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Anchor Asset Ids",
+          "type": "array"
+        },
+        "requires_audio_input": {
+          "default": false,
+          "description": "Whether video generation requires an audio stem/video input.",
+          "title": "Requires Audio Input",
+          "type": "boolean"
+        },
+        "requires_multi_image_ref": {
+          "default": false,
+          "description": "Whether still generation requires multi-image reference conditioning.",
+          "title": "Requires Multi Image Ref",
+          "type": "boolean"
+        },
+        "requires_first_last_frame": {
+          "default": false,
+          "description": "Whether video generation requires first-and-last frame conditioning.",
+          "title": "Requires First Last Frame",
+          "type": "boolean"
+        },
+        "requires_layout_sketch": {
+          "default": false,
+          "description": "Whether still generation requires layout sketch conditioning.",
+          "title": "Requires Layout Sketch",
+          "type": "boolean"
+        },
+        "image_profile_override": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Explicit profile id override for still generation.",
+          "title": "Image Profile Override"
+        },
+        "video_profile_override": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Explicit profile id override for video generation.",
+          "title": "Video Profile Override"
+        },
+        "image_profile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Profile id used to render the latest still attempt.",
+          "title": "Image Profile"
+        },
+        "video_profile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Profile id used to render the latest video attempt.",
+          "title": "Video Profile"
+        },
+        "post_recolor_mask": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional project-relative grayscale mask image for assembly-time recoloring.",
+          "title": "Post Recolor Mask"
+        },
+        "post_recolor_hex": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional '#RRGGBB' target tint color for assembly-time masked recoloring.",
+          "title": "Post Recolor Hex"
+        },
         "audio_slice": {
           "$ref": "#/$defs/AudioSlice"
         },
@@ -1618,6 +1856,20 @@
       ],
       "title": "TimeSpan",
       "type": "object"
+    },
+    "VideoRole": {
+      "enum": [
+        "first_last_hero",
+        "vocal_lipsync_closeup",
+        "multi_ref_performance",
+        "pose_controlled_action",
+        "high_energy_cut",
+        "atmospheric_cutaway",
+        "draft_previz",
+        "dance_sequence"
+      ],
+      "title": "VideoRole",
+      "type": "string"
     },
     "VisualBible": {
       "additionalProperties": false,
