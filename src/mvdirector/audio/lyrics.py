@@ -1523,7 +1523,12 @@ def load_or_transcribe_words(project: Project) -> list[Word]:
     if inputs.lyrics:
         lyrics_file = project.path(inputs.lyrics)
         if lyrics_file.is_file():
-            parsed_hint = parse_lyrics(lyrics_file.read_text("utf-8-sig"))
+            try:
+                parsed_hint = parse_lyrics(lyrics_file.read_text("utf-8-sig"))
+            except (OSError, UnicodeDecodeError) as exc:
+                # Only a vocabulary hint for Whisper: transcribe without it rather than crash.
+                log.warning("Ignoring unreadable lyrics file %s as a hint: %s", lyrics_file, exc)
+                parsed_hint = []
             if parsed_hint:
                 vocab_hint = " ".join(ln.text for ln in parsed_hint)[:800]
     transcriber = WhisperTranscriber(

@@ -996,7 +996,10 @@ def apply_setup_config(project_dir: Path, options: SetupOptions) -> Path:
     if not yaml_path.is_file():
         raise ConfigError(f"Config file not found: {yaml_path}")
 
-    text = yaml_path.read_text(encoding="utf-8")
+    try:
+        text = yaml_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Could not read {yaml_path}: {exc}") from exc
     try:
         parsed_before = safe_load_yaml(text) or {}
     except yaml.YAMLError as exc:

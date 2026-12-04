@@ -140,8 +140,9 @@ class LocalStateStore:
     def project_id(self) -> str:
         """A random id persisted in `.mvd_id`, so copying the folder keeps the identity."""
         id_file = self.root / ".mvd_id"
-        with suppress(OSError):
-            # Read-only or transient filesystem errors fall back to deriving an id from config.
+        with suppress(OSError, UnicodeDecodeError):
+            # Read-only or transient filesystem errors, or a corrupted (non-UTF-8) id file, fall
+            # back to deriving an id from config; undecodable bytes used to crash every command.
             if id_file.is_file():
                 return id_file.read_text(encoding="utf-8").strip()
             if (self.root / CONFIG_FILENAME).is_file():

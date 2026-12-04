@@ -634,30 +634,26 @@ def analyze(
     """Analyze the audio: beats, bars, vocal activity, lyric timing, profile, or mix chapters."""
     project = _with_mode(open_project(project_dir), mode)
     resolved_tracklist = _resolve_tracklist_arg(project, tracklist)
-    if project.config.mode is ProjectMode.MIX:
-        analysis = analyze_mix_project(project, tracklist_override=resolved_tracklist)
-        project.save_analysis(analysis)
-        return project, analysis
-    if resolved_tracklist is not None:
+    if project.config.mode is not ProjectMode.MIX and resolved_tracklist is not None:
         raise ConfigError(
             "--tracklist requires mix mode (--mode mix or mode: mix in project.yaml)."
         )
-    analysis = analyze_project(project)
-    if apply_tuning:
-        with project.run_lock():
+    # Hold the run lock across analysis and save, like `plan` and `tune`: `plan` reads and
+    # rewrites analysis.json under it, so an unlocked analyze running beside it (two MCP
+    # background jobs, or a CLI analyze during a run) could swap the analysis mid-plan and leave
+    # the manifest built from a different beat grid than the one on disk. Taking it up front
+    # fails fast with ProjectLocked instead of after minutes of audio analysis.
+    with project.run_lock():
+        if project.config.mode is ProjectMode.MIX:
+            analysis = analyze_mix_project(project, tracklist_override=resolved_tracklist)
             project.save_analysis(analysis)
-            if analysis.track_profile is not None:
-                adjustments = tuning_mod.recommend_adjustments(
-                    project.config, analysis.track_profile
-                )
-                if tuning_mod.apply_adjustments_to_yaml(
-                    project.root / CONFIG_FILENAME, adjustments
-                ):
-                    project = Project.open(
-                        project.root, state=project.state, storage=project.storage
-                    )
-    else:
+            return project, analysis
+        analysis = analyze_project(project)
         project.save_analysis(analysis)
+        if apply_tuning and analysis.track_profile is not None:
+            adjustments = tuning_mod.recommend_adjustments(project.config, analysis.track_profile)
+            if tuning_mod.apply_adjustments_to_yaml(project.root / CONFIG_FILENAME, adjustments):
+                project = Project.open(project.root, state=project.state, storage=project.storage)
     return project, analysis
 
 
@@ -1329,7 +1325,7 @@ def attach_shot_sketch(
             if reset_still:
                 budget = project.config.attempt_budget(shot.start)
                 shot.still.reset(budget)
-                shot.video.reset(budget)
+                shot.video.reset(budget, supersede=True)
         return None
     if image is None:
         raise ConfigError("Provide a sketch image path or pass clear=True.")
@@ -1357,7 +1353,7 @@ def attach_shot_sketch(
         if reset_still:
             budget = project.config.attempt_budget(shot.start)
             shot.still.reset(budget)
-            shot.video.reset(budget)
+            shot.video.reset(budget, supersede=True)
     return dst
 
 
@@ -1884,7 +1880,9 @@ def regenerate_still(
                     )
                 if prompt_override is not None and prompt_override.strip():
                     target_shot.still_prompt = prompt_override.strip()
-                target_shot.video.reset(project.config.attempt_budget(target_shot.start))
+                target_shot.video.reset(
+                    project.config.attempt_budget(target_shot.start), supersede=True
+                )
                 target_shot.review = Review()
                 comfy.ping()
                 runner = ShotRunner(

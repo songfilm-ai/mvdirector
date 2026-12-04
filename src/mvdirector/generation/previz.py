@@ -429,7 +429,7 @@ def refine_previz_shot(
         )
     try:
         current_plan = PrevizPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
-    except (OSError, ValidationError) as exc:
+    except (OSError, UnicodeDecodeError, ValidationError) as exc:
         raise ConfigError(f"Could not read previz plan {plan_path}: {exc}") from exc
 
     scene = manifest.visual_bible.find_set(shot.setting)

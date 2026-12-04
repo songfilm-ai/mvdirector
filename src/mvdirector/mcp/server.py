@@ -363,33 +363,45 @@ def serve_stdio(
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
     limit = max(1024, max_line_bytes)
+    # Read raw bytes when the stream has a binary buffer (real stdin) and decode each line
+    # ourselves. Through the text layer, one invalid UTF-8 byte raised UnicodeDecodeError out of
+    # readline() and killed the server, ending the client's session; now it is a parse error for
+    # that line, like the HTTP transport. Reading bytes also makes the size cap count bytes.
+    raw_readline = getattr(getattr(in_stream, "buffer", None), "readline", None)
+    binary = callable(raw_readline)
+    readline: Any = raw_readline if binary else in_stream.readline
+    newline: Any = b"\n" if binary else "\n"
     while True:
-        raw_line = in_stream.readline(limit + 1)
+        raw_line = readline(limit + 1)
         if not raw_line:
             break
         oversized = len(raw_line) > limit and not (
-            len(raw_line) == limit + 1 and raw_line.endswith("\n")
+            len(raw_line) == limit + 1 and raw_line.endswith(newline)
         )
+        response: dict[str, Any] | None
         if oversized:
             # Drain the rest of the oversized frame so the next newline-delimited message parses.
-            if not raw_line.endswith("\n"):
+            if not raw_line.endswith(newline):
                 while True:
-                    discard = in_stream.readline(limit)
-                    if not discard or discard.endswith("\n"):
+                    discard = readline(limit)
+                    if not discard or discard.endswith(newline):
                         break
-            response: dict[str, Any] | None = _rpc_error(
-                None, -32700, f"Message exceeds {limit} bytes."
-            )
+            response = _rpc_error(None, -32700, f"Message exceeds {limit} bytes.")
         else:
-            line = raw_line.strip()
-            if not line:
-                continue
             try:
-                message = _loads_strict_json(line)
-            except ValueError as exc:
+                line = raw_line.decode("utf-8") if binary else raw_line
+            except UnicodeDecodeError as exc:
                 response = _rpc_error(None, -32700, f"Parse error: {exc}")
             else:
-                response = server.handle_message(message)
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    message = _loads_strict_json(line)
+                except ValueError as exc:
+                    response = _rpc_error(None, -32700, f"Parse error: {exc}")
+                else:
+                    response = server.handle_message(message)
         if response is not None:
             out_stream.write(json.dumps(response, separators=(",", ":"), allow_nan=False) + "\n")
             out_stream.flush()

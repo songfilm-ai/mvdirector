@@ -3554,7 +3554,8 @@ class ShotRunner:
         state = ctx.video_state
         with self._manifest_lock:
             ctx.restored = True  # committed; must not roll back
-            state.reset(self._project.config.attempt_budget(shot.start))
+            # The lip-sync clips animate the replaced singer still, not the new cutaway.
+            state.reset(self._project.config.attempt_budget(shot.start), supersede=True)
             state.prompt_override = None
             state.param_overrides = {}
             shot.review = Review()
@@ -3678,7 +3679,10 @@ class ShotRunner:
             shot.fallback_from, shot.type = shot.type, ShotType.PERFORMANCE
             shot.singers = []
             shot.motion_prompt = prompts.PERFORMANCE_MOTION
-            state.reset(self._project.config.attempt_budget(shot.start))
+            # Retire the lip-sync takes: they are not candidates for the performance shot, and
+            # an INITIAL take opened after an earlier still replacement would otherwise be read
+            # as the fallback boundary, pulling a lip-sync clip into the performance pass.
+            state.reset(self._project.config.attempt_budget(shot.start), supersede=True)
             state.prompt_override = None
             state.param_overrides = {}
             shot.review = Review()
@@ -3729,7 +3733,7 @@ class ShotRunner:
                     "Video attempt 1 failed character likeness; fix in still: "
                     + " ".join(note_parts)
                 )
-            state.reset(budget)
+            state.reset(budget, supersede=True)
             self._project.save_manifest(self._manifest)
         self._emit(
             RunEvent(
@@ -3767,7 +3771,7 @@ class ShotRunner:
                 shot.still_restarts += 1
                 budget = self._project.config.attempt_budget(shot.start)
                 shot.still.reset(budget)
-                state.reset(budget)
+                state.reset(budget, supersede=True)
             self._project.save_manifest(self._manifest)
         # A restart is not an exhaustion: the shot is pending again, not queued for review.
         self._emit(

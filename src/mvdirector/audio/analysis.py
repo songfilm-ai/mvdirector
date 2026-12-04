@@ -32,7 +32,7 @@ from mvdirector.audio import harmony as harmony_mod
 from mvdirector.audio import lyrics as lyrics_mod
 from mvdirector.audio import stem_autopsy as stem_autopsy_mod
 from mvdirector.audio import stem_pack as stem_pack_mod
-from mvdirector.errors import MediaToolError
+from mvdirector.errors import ConfigError, MediaToolError
 from mvdirector.models import (
     BOTH_VOICES,
     Analysis,
@@ -1553,7 +1553,12 @@ def analyze_project(project: Project) -> Analysis:
     else:
         lyrics_path = None
 
-    lyrics_raw = lyrics_path.read_text("utf-8-sig") if lyrics_path is not None else ""
+    try:
+        lyrics_raw = lyrics_path.read_text("utf-8-sig") if lyrics_path is not None else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        # Same clean error `plan` gives for this file; unhandled, a stray non-UTF-8 byte (a
+        # lyrics file saved as Latin-1/CP1252) crashed `analyze` with a traceback.
+        raise ConfigError(f"Could not read lyrics file {lyrics_path}: {exc}") from exc
     tags_inferred = lyrics_mod.lyrics_tags_inferred(lyrics_path, lyrics_raw)
     if tags_inferred:
         log.info(
