@@ -65,6 +65,7 @@ video:
   assembly_intercut: false       # true = beat-lock intercut high-intensity non-lipsync runs at assembly
   assembly_intercut_min_intensity: 0.7  # minimum section intensity (0-1) to trigger assembly_intercut
   assembly_intercut_anticipation_frames: 1  # frames before beat for assembly_intercut cuts (0-3)
+  color_grade: none              # none | kodak_2383 | teal_amber | neon_noir | warm_35mm | bleach_bypass | portra_dusk | cinestill_night | faded_pastel | neutral_film
 
 mix:                             # used when mode: mix (30-90+ minute continuous mixes)
   default_segment_seconds: 240.0 # fallback 4-min chapters when inputs.tracklist is null
@@ -174,6 +175,7 @@ retry:
   opening_extra_attempts: 2
   keep_still_on_video_fail: true
   max_still_restarts: 1
+  restart_still_on_character_fail: true
   strategies: [new_seed, rewrite_prompt, adjust_params]
   max_generations_per_run: 300
   adjust_params:

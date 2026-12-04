@@ -2,9 +2,9 @@
 
 How the lip-synced music video pipeline works, how its code is organized, and how to change it.
 
-Version 1.1.0 (Stable Release, Manifest Schema v1). Updated December 2026\.
+Version 1.2.0 (Stable Release, Manifest Schema v1). Updated December 2026\.
 
-> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, and [Architecture, System Internals & Development](docs/architecture.md) for the up-to-date `v1.1.0` layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
+> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, and [Architecture, System Internals & Development](docs/architecture.md) for the up-to-date `v1.2.0` layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
 
 # **Summary**
 
@@ -877,7 +877,7 @@ mvd schema schemas            # after any change to models.py
 
 * **Cost scales with retries.** Each vision call sends up to six images, and every retry adds GPU time and API usage. `retry.max_generations_per_run` caps one run.
 
-* **Dependency-wave parallelism.** Independent `CUT` shots run concurrently up to `comfy.max_concurrency` across one or more leased ComfyUI endpoints, while `CONTINUE`/`REFRAME` chains remain ordered.
+* **Pipelined GPU/QC & dynamic DAG parallelism.** With `comfy.max_concurrency > 1` (default `2`), `ShotRunner` overlaps ComfyUI GPU dispatch with concurrent quality checks across a dynamic DAG ready-queue so `CONTINUE` children unlock as soon as their immediate predecessor finishes while `REFRAME` chains remain ordered.
 
 * **`mvd plan --overwrite` discards generation history.** Edit `manifest.json` by hand to change direction for individual shots.
 
