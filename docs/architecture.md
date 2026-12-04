@@ -74,7 +74,7 @@ flowchart LR
     Plan --> MJSON[("manifest.json")]
     MJSON --> Pre["Pre-Production Assets\nreference sheets, set plates,\nhero props, previz, sketches"]
     Pre --> AssetsPre[("assets/\nreference/, plates/,\nprops/, previz/")]
-    AssetsPre & MJSON --> Runner["ShotRunner (mvd stills / videos / run)\nPreflight -> Dependency Waves\n-> ComfyUI -> QC -> Retry"]
+    AssetsPre & MJSON --> Runner["ShotRunner (mvd stills / videos / run)\nPreflight -> DAG Ready-Queue\n-> ComfyUI -> Parallel QC -> Retry"]
     Runner <--> ComfySrv["ComfyUI Server\n(Local, LAN, or Cloud)"]
     Runner <--> LLMSrv["LLM Provider(s)\n(Planner / Vision QC / Audio)"]
     Runner --> AssetsGen[("assets/\naudio_slices/, stills/, videos/")]
@@ -93,7 +93,7 @@ flowchart LR
 
 - **Two persisted state files:** `analysis.json` (`Analysis`) stores deterministic audio measurements (tempo, beats, bars, loudness, `musical_features`, `vocal_windows`, `vocal_turns`, aligned lyrics, `track_profile`, `broadcast_qa`, `stem_autopsy`), with a `blind_gut_profile.json` sidecar written beside it. `manifest.json` (`Manifest`) stores the `VisualBible`, `characters`, locked reference sheets/plates/props, and the ordered `shots` list with every `Attempt`, `QCReport`, and `Review` decision.
 - **Strict Pydantic models & schema migrations:** Every model uses `extra="forbid"` and `allow_inf_nan=False`. `MANIFEST_SCHEMA_VERSION` guards compatibility; breaking changes add `mode="before"` migration validators so existing projects upgrade in memory.
-- **Single-writer lock & atomic writes:** `Project.edit_manifest()` and generation runs acquire a lock through `StateStore` (`LocalStateStore` uses `.run.lock` with PID-based stale-lock cleanup on dead local processes). Every write goes through `atomic_write()` (temp file + `os.replace`) so an interrupted run never corrupts `manifest.json`.
+- **Single-writer lock & atomic writes:** `mvd analyze`, `Project.edit_manifest()`, and generation runs acquire a lock through `StateStore` (`LocalStateStore` uses `.run.lock` with PID-based stale-lock cleanup on dead local processes). Every write goes through `atomic_write()` (temp file + `os.replace`) so an interrupted run never corrupts `analysis.json` or `manifest.json`.
 - **Storage hooks:** `AssetStorage.pull()` runs before opening workspace files on read/write stages, and `AssetStorage.push()` runs before every manifest save so external storage never lags behind persisted state.
 - **Security boundaries:**
   - All paths resolved via `Project` and workflow bindings enforce strict containment inside the project root (`..` traversal and symlink escapes raise `ConfigError`).
@@ -121,7 +121,7 @@ flowchart LR
 ### 3.4 ComfyUI Execution Engine (`comfy/`)
 
 - **Model- & version-agnostic workflow binding (`comfy/workflow.py`):** Every workflow is an exported `<name>.api.json` graph paired with `<name>.bindings.json` mapping logical names (`positive_prompt`, `seed`, `image`, `audio`, `audio_video`, `num_frames`, `duration`, `reference_image`, `set_image`, `prop_image`, etc.) to `node` + `field` pairs. `convert_ui_workflow()` can also convert LiteGraph UI exports, and `ComfySwitchNode` collapsing handles optional NAG nodes (`comfy.nag_enabled`).
-- **Priority-ordered N-slot binding & node pruning:** For each shot, `ShotRunner` fills available reference slots in priority order (`lead > set > secondaries > props`), aligns `@imageN` handles when `comfy.reference_notation: tags`, and **prunes unused optional `LoadImage` / `LoadVideo` nodes** from the per-shot graph so missing optional inputs never leak stale placeholder filenames.
+- **Priority-ordered N-slot binding, slot compaction & node pruning:** For each shot, `ShotRunner` fills available reference slots in priority order (`lead > set > secondaries > props`), aligns `@imageN` handles when `comfy.reference_notation: tags`, **prunes unused optional `LoadImage` / `LoadVideo` nodes** (compacting `images.image_<N>` autogrow slots contiguously), and routes optional `lipsync_duet` (with face-guided `mask_1`/`mask_2` and mod-16 `latent_width`/`latent_height`) and `lipsync_rescue` workflows when configured.
 - **HTTP client & caching (`comfy/client.py`, `comfy/cache.py`, `comfy/provider.py`):**
   - Uses ComfyUI's core HTTP endpoints (`/system_stats`, `/upload/image`, `/prompt`, `/history/{id}`, `/view`) with polling instead of relying on WebSockets for job completion, ensuring reliability across local, LAN, SSH-tunnel, and cloud reverse proxies. Optional endpoints (`/free`, `/object_info`, `HEAD /view`) degrade gracefully across ComfyUI versions.
   - Supports opt-in content-addressed render caching (`comfy.cache_enabled` under `<project>/.comfy_cache`), SHA-256 upload deduplication (`comfy.dedup_uploads`), VRAM pre-checks (`comfy.min_free_vram_gb`), VRAM unloading between stills and videos (`POST /free`), explicit opt-in Comfy.org API key forwarding (`comfy.api_key_comfy_org`), and post-download cleanup (`comfy.cleanup_after_download`, on by default: deletes the finished prompt's `/history` entry and, when `comfy.output_dir` is set, the downloaded file from ComfyUI's output folder).
@@ -144,7 +144,7 @@ flowchart TD
   - `ImageQC` checks dimensions, sharpness, MediaPipe/InsightFace face presence & framing, `no_people` on b-roll, identity, and `VisionJudge` (`vision_spec`, `vision_artifacts`, `vision_character`, optional two-pass `vision_blind_observer`).
   - `VideoQC` checks dimensions, duration, temporal stability (static/jump-cut/flicker, relaxed for `allow_cuts`), face presence, advisory lip-sync (`MediaPipeMouthTracker` or `StableSyncNetScorer`), identity, `join_continuity`, `beat_motion`, `color_drift`, plugin checks, and sampled-frame `VisionJudge` (with `qc.skip_vision_on_hard_fail: true` by default, fast deterministic checks run first and short-circuit `VisionJudge` when a hard check fails).
   - Any hard-check failure rejects the attempt; otherwise the weighted average (`qc.weights`) must meet `qc.pass_score` (plus `qc.opening_threshold_margin` for shots in `planning.opening_seconds`).
-- **Retry ladder (`retry.py`):** Escalates `new_seed` → `rewrite_prompt` (LLM rewrites from QC failure reasons) → `adjust_params` (e.g. higher `steps`). Supports `keep_still_on_video_fail`, targeted `in_place_repair`, `lipsync_fallback` (downgrade exhausted singing shot to `performance` or `broll`), `keep_vision_passing_lipsync` (before that fallback, keep a take that failed only lip-sync while passing Vision QC, and queue it for review), and `smart_cutaway_rescue`.
+- **Retry ladder (`retry.py`):** Escalates `new_seed` → `rewrite_prompt` (LLM rewrites from QC failure reasons) → `adjust_params` (e.g. higher `steps`). Supports `keep_still_on_video_fail`, `restart_still_on_character_fail` (regenerating the still when video attempt 1 fails `vision_character`, with `AssetState.superseded_through` preventing old clips from being re-selected), severe StableSyncNet gating (`qc.video.lipsync_severe_hard_min`), targeted `in_place_repair`, `lipsync_fallback` (downgrade exhausted singing shot to `performance` or `broll`), `keep_vision_passing_lipsync` (before that fallback, keep a take that failed only advisory lip-sync while passing Vision QC, and queue it for review), and `smart_cutaway_rescue`.
 - **Event stream:** `ShotRunner` emits typed `RunEvent` objects (`warning`, `qc_summary`, `phase_started`, `attempt_started`, `attempt_finished`, `asset_passed`, `shot_converted`, `asset_exhausted`, `asset_restarted` (video exhausted with `retry.keep_still_on_video_fail: false`, so the still and video go back to pending), `run_finished`) to any `observer` callback (CLI printer, MCP async job tracker, or host service).
 
 ### 3.6 Review, Assembly & Mix Mode (`review/`, `assemble.py`, `mix_assemble.py`)
@@ -197,7 +197,7 @@ src/mvdirector/
   comfy/              workflow.py (templates, bindings, UI-to-API converter, optional-node & switch
                       pruning), client.py (version-agnostic HTTP client), cache.py (content-addressed
                       render cache), provider.py (ComfyEndpointProvider)
-  generation/         runner.py (dependency-wave generate -> QC -> retry loop, N-slot ref binding),
+  generation/         runner.py (pipelined GPU/QC DAG generate -> QC -> retry loop, N-slot ref binding),
                       candidates.py, reference.py, plates.py, props.py, previz.py, draft_grid.py,
                       upscale.py, preflight.py (asset checks + zero-LLM lint_reference_coverage)
   qc/                 scoring.py, common.py, image.py, video.py, continuity.py, color_drift.py,
