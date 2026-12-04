@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -23,10 +24,47 @@ from mvdirector.planning.prompts import (
     merged_learned_rules,
 )
 
-_SCORING_CALIBRATION = """Scoring calibration:
+_SCORING_CALIBRATION_TEMPLATE = """Scoring calibration:
 - Score >= 0.85 on a dimension when there are no concrete defects to report in 'issues'.
-- Reserve scores below 0.70 strictly for concrete, named defects listed in 'issues'.
-- Never assign a lukewarm 0.60-0.69 score to a clean image or clip with an empty 'issues' list."""
+- Reserve scores below {cutoff:.2f} strictly for concrete, named defects listed in 'issues'.
+- Never assign a lukewarm {lo:.2f}-{hi:.2f} score to a clean image/clip with empty 'issues'."""
+
+
+def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) -> str:
+    """Build scoring calibration aligned to the active Vision QC hard-minimum thresholds."""
+    cutoff = 0.70
+    if thresholds:
+        valid = [
+            float(v)
+            for v in thresholds.values()
+            if not isinstance(v, bool)
+            and isinstance(v, (int, float))
+            and math.isfinite(float(v))
+            and 0.0 <= float(v) <= 1.0
+        ]
+        if valid:
+            cutoff = max(0.70, max(valid))
+    lo = max(0.0, cutoff - 0.10)
+    hi = max(lo, cutoff - 0.01)
+    text = _SCORING_CALIBRATION_TEMPLATE.format(cutoff=cutoff, lo=lo, hi=hi)
+    if thresholds and cutoff > 0.70:
+        parts = [
+            f"{dim} < {float(val):.2f}"
+            for dim, val in thresholds.items()
+            if not isinstance(val, bool)
+            and isinstance(val, (int, float))
+            and math.isfinite(float(val))
+            and 0.0 <= float(val) <= 1.0
+        ]
+        if parts:
+            text += (
+                f"\n- Active pass/fail cutoffs for this check ({', '.join(parts)}): any score "
+                "below its cutoff is a hard failure and MUST include a concrete issue and fix."
+            )
+    return text
+
+
+_SCORING_CALIBRATION = format_scoring_calibration()
 
 _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect explicitly for these AI
     video/image failure tells:
@@ -540,6 +578,8 @@ class VisionJudge:
         kind: AssetKind,
         reference_image: Path | None = None,
         extra_references: list[tuple[str, Path]] | None = None,
+        *,
+        thresholds: Mapping[str, float] | None = None,
     ) -> VisionVerdict:
         is_video = kind is AssetKind.VIDEO
         if self._blind_observer:
@@ -550,6 +590,7 @@ class VisionJudge:
                 is_video=is_video,
                 reference_image=reference_image,
                 extra_references=extra_references,
+                thresholds=thresholds,
             )
         system = _SYSTEM.format(
             subject=(
@@ -563,6 +604,8 @@ class VisionJudge:
             else "",
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
         )
+        if thresholds:
+            system = system.replace(_SCORING_CALIBRATION, format_scoring_calibration(thresholds), 1)
         show_singer = shot.type.shows_singer
         content = []
         if show_singer and reference_image is not None:
@@ -602,6 +645,7 @@ class VisionJudge:
         is_video: bool,
         reference_image: Path | None = None,
         extra_references: list[tuple[str, Path]] | None = None,
+        thresholds: Mapping[str, float] | None = None,
     ) -> VisionVerdict:
         """Two-pass blind-observer / split-auditor VLM check eliminating confirmation bias."""
         subject = (
@@ -648,8 +692,15 @@ class VisionJudge:
             f"Props & objects: {observation.props_and_objects}\n"
             f"Artifacts/text: {', '.join(observation.artifacts_or_text) or 'none'}"
         )
+        auditor_system = _BLIND_AUDITOR_SYSTEM.format(
+            video_scope=_VIDEO_SCOPE_NOTE if is_video else ""
+        )
+        if thresholds:
+            auditor_system = auditor_system.replace(
+                _SCORING_CALIBRATION, format_scoring_calibration(thresholds), 1
+            )
         verdict = self._llm.complete_json(
-            system=_BLIND_AUDITOR_SYSTEM.format(video_scope=_VIDEO_SCOPE_NOTE if is_video else ""),
+            system=auditor_system,
             content=[text_block(obs_summary), text_block(self.specification(shot, manifest))],
             schema=VisionVerdict,
         )

@@ -1324,6 +1324,17 @@ class VideoQCConfig(_Section):
     # clips a person judged in sync from ones out of sync, so a low score sends the shot to
     # review (with the score shown) instead of failing it. Set true to reject and retry.
     lipsync_blocking: bool = False
+    lipsync_severe_hard_min: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Under stable_syncnet, promote a failing lip-sync check to a hard failure when "
+            "correlation falls below this floor (even when lipsync_blocking is false), preventing "
+            "severely out-of-sync takes from silently passing."
+        ),
+    )
     lipsync_decoy_shifts: list[float] = Field(
         default_factory=list,
         description=(
@@ -1593,8 +1604,17 @@ class RetryConfig(_Section):
         ge=0,
         le=10,
         description=(
-            "With keep_still_on_video_fail false, how many times a shot whose video used up its "
-            "attempts restarts from a new still before it is queued for review instead."
+            "With keep_still_on_video_fail false (or restart_still_on_character_fail true), how "
+            "many times a shot whose video failed restarts from a new still before it is queued "
+            "for review instead."
+        ),
+    )
+    restart_still_on_character_fail: bool = Field(
+        default=True,
+        description=(
+            "When video attempt 1 fails vision_character, restart from a regenerated still "
+            "(up to max_still_restarts) instead of burning remaining video retries animating a "
+            "mismatched character still."
         ),
     )
     strategies: list[RetryStrategy] = Field(

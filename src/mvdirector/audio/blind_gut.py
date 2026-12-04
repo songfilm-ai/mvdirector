@@ -17,6 +17,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import os
 import tempfile
 import warnings
 from pathlib import Path
@@ -925,6 +926,11 @@ def _load_clap_from_pretrained(cls_obj: Any, model_id: str) -> Any:
     except (TypeError, ValueError):
         accepts_local_only = False
     if accepts_local_only:
+        # local_files_only does not stop transformers' safetensors auto-conversion: with a cached
+        # `.bin` checkpoint it starts a background thread that queries the Hub on every load and
+        # resolves weights from the conversion bot's unmerged `refs/pr/N` revision. The CLAP pass
+        # is meant to be cache-only, so turn that off (an explicit user setting still wins).
+        os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "1")
         try:
             return cls_obj.from_pretrained(model_id, local_files_only=True)
         except TypeError:

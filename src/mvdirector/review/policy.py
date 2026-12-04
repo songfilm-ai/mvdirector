@@ -226,10 +226,12 @@ def reject(
     extra = config.attempt_budget(shot.start)
     if target is AssetKind.STILL:
         shot.still.reset(extra, note)
-        shot.video.reset(extra)
+        # The old clips animate the rejected still; they must not come back for the new one.
+        shot.video.reset(extra, supersede=True)
     else:
-        shot.video.reset(extra, note)
-        if not config.retry.keep_still_on_video_fail:
+        replace_still = not config.retry.keep_still_on_video_fail
+        shot.video.reset(extra, note, supersede=replace_still)
+        if replace_still:
             shot.still.reset(extra)
     # The decision is recorded on the old review; the runner clears it on regeneration, so the
     # durable count is what reports read.

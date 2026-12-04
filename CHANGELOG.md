@@ -6,12 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Restart from a new still on a character miss (`retry.restart_still_on_character_fail`, default `true`):** when video attempt 1 fails the hard `vision_character` check, the shot regenerates its still (up to `retry.max_still_restarts`) instead of animating a mismatched character for its remaining retries.
+- **Severe lip-sync floor (`qc.video.lipsync_severe_hard_min`, default `0.35`):** under `qc.lipsync_backend: stable_syncnet`, a correlation below this floor is a hard failure even when `lipsync_blocking` is false, and such a take is never kept as a "lip-sync only" failure. Set it to `0` for the previous behavior.
+- **Duet and rescue lip-sync routing:** optional `lipsync_duet` and `lipsync_rescue` workflows are used for two-singer shots and after a severe lip-sync failure on LTX; two-speaker InfiniteTalk graphs get per-singer spatial masks.
+
 ### Changed
 
 - **Faster YAML loading:** `project.yaml`, benchmark configs and YAML tracklists now parse with libyaml's C parser (about 5x faster on `project.yaml`, 4x on large tracklists) while keeping safe-loading rules. Deeply nested YAML still fails with a clean "nests collections too deeply" error instead of crashing, which PyYAML's stock C loader would do. Without libyaml, loading falls back to PyYAML's pure-Python safe loader. A few malformed documents that the pure-Python parser accepted or rejected may now behave the other way, matching libyaml.
 
 ### Fixed
 
+- **A replaced still no longer gets an old clip back:** after a still was rejected, regenerated, restarted or reset from a sketch, an exhausted video could fall back to a clip animated from the *old* still. Those clips are now kept as history but never selected (`AssetState.superseded_through`, a new manifest field with a default, so existing manifests load unchanged).
+- **`mvd analyze` takes the project lock:** it wrote `analysis.json` without it (unless `--tune`), so an analyze running beside `plan` or another MCP job could swap the beat grid mid-plan. It now fails fast with "Another run holds..." instead.
+- **The stdio MCP server survives invalid UTF-8:** one undecodable byte on stdin crashed the server and ended the client's session; it is now a JSON-RPC parse error for that line, like the HTTP transport, and the line cap counts bytes.
+- **No Hugging Face network calls from the CLAP pass:** `local_files_only` did not stop transformers' safetensors auto-conversion, so every `analyze` with a cached CLAP model queried the Hub and resolved weights from an unmerged `refs/pr/N` revision. The cache-only load now disables that (`DISABLE_SAFETENSORS_CONVERSION`, unless you set it yourself).
+- **Non-UTF-8 files report clean errors instead of tracebacks:** a Latin-1 `lyrics.txt` in `analyze`, a `project.yaml` in `mvd setup` and tuning, a corrupted `.mvd_id`, and a previz plan. The lyrics file used only as a Whisper hint is skipped with a warning.
+- **Assembly frame accuracy:** FFmpeg seek times are truncated (not rounded) to 0.1 ms so a 24 fps cut no longer skips a frame, intercut cursors advance in whole frames, and transition pieces share the clip time base.
 - **Malformed YAML values no longer crash with a traceback:** bad explicit tags (`!!int nope`, `!!bool maybe`, `!!timestamp x`), integers over 4,300 digits, and setup values containing undecodable characters now report a clean configuration error. A self-referencing alias (`extra: &r [*r]`) in `project.yaml` no longer crashes `mvd setup`, `mvd tune` or `mvd bench` with a `RecursionError`.
 
 ## [1.1.0] - 2026-12-01

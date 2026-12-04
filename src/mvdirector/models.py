@@ -1308,6 +1308,15 @@ class AssetState(StrictModel):
         default=None,
         description="Attempt number whose rendered image serves as the source for in-place repair.",
     )
+    superseded_through: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Attempts numbered at or below this were made from an input that has since been "
+            "replaced (a video's clips once its still is regenerated). They stay in 'attempts' "
+            "as history but never count toward the current pass and are never selected."
+        ),
+    )
 
     @property
     def selected(self) -> Attempt | None:
@@ -1324,7 +1333,7 @@ class AssetState(StrictModel):
         if best is not None:
             return best
         for attempt in reversed(self.attempts):
-            if attempt.path:
+            if attempt.path and attempt.number > self.superseded_through:
                 return attempt
         return None
 
@@ -1337,15 +1346,24 @@ class AssetState(StrictModel):
         self.param_overrides.pop("repair_markup", None)
 
     def pass_attempts(self, *, after_fallback: bool = False) -> list[Attempt]:
-        """Attempts belonging to the active pass (after a fallback conversion, if any)."""
+        """Attempts belonging to the active pass (after a fallback conversion, if any).
+
+        Superseded attempts (``superseded_through``) are never part of it, so a regenerated
+        still starts its video on a fresh pass and strategy ladder.
+        """
         if not after_fallback:
-            return self.attempts
+            return self._live(self.attempts)
         starts = [
             i
             for i, a in enumerate(self.attempts)
             if a.strategy in (RetryStrategy.INITIAL, RetryStrategy.HANDOFF)
         ]
-        return self.attempts[starts[-1] :] if len(starts) >= 2 else []
+        return self._live(self.attempts[starts[-1] :]) if len(starts) >= 2 else []
+
+    def _live(self, attempts: list[Attempt]) -> list[Attempt]:
+        if self.superseded_through <= 0:
+            return attempts
+        return [a for a in attempts if a.number > self.superseded_through]
 
     def _current_pass(self) -> list[Attempt]:
         starts = [
@@ -1353,7 +1371,7 @@ class AssetState(StrictModel):
             for i, a in enumerate(self.attempts)
             if a.strategy in (RetryStrategy.INITIAL, RetryStrategy.HANDOFF)
         ]
-        return self.attempts[starts[-1] :] if starts else self.attempts
+        return self._live(self.attempts[starts[-1] :] if starts else self.attempts)
 
     def best_lipsync_only_failure(self) -> Attempt | None:
         """Highest-scoring current-pass take whose only failed check is ``lipsync``.
@@ -1379,8 +1397,20 @@ class AssetState(StrictModel):
             return None
         return max(usable, key=lambda a: (not a.qc.has_hard_failure, a.qc.score))  # type: ignore[union-attr]
 
-    def reset(self, extra_attempts: int, note: str | None = None) -> None:
-        """Send the asset back for regeneration, keeping history as an audit trail."""
+    def reset(
+        self, extra_attempts: int, note: str | None = None, *, supersede: bool = False
+    ) -> None:
+        """Send the asset back for regeneration, keeping history as an audit trail.
+
+        ``supersede=True`` is for a video whose still is being replaced: its existing clips were
+        animated from the old still, so they must never be selected for the new one (on
+        exhaustion ``best_attempt`` used to fall back to them, pairing the new still with a clip
+        of the old, often rejected, image).
+        """
+        if supersede and self.attempts:
+            self.superseded_through = max(
+                self.superseded_through, max(a.number for a in self.attempts)
+            )
         self.status = AssetStatus.PENDING
         self.selected_attempt = None
         self.accepted_by_reviewer = False

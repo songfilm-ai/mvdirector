@@ -34,7 +34,7 @@ from mvdirector.comfy.cache import ComfyRenderCache, canonical_graph_key, file_s
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
 from mvdirector.comfy.workflow import OutputSpec, WorkflowTemplate
-from mvdirector.config import VideoConfig, validate_max_concurrency
+from mvdirector.config import VideoConfig, _snap_size, validate_max_concurrency
 from mvdirector.errors import BudgetExceeded, ComfyJobError, ConfigError, MediaToolError
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
@@ -793,10 +793,22 @@ class ShotRunner:
                 self._complete_passed_attempt(shot, item_kind, state, attempt)
                 if qc_job.cutaway_rescue is not None:
                     return _finish_cutaway_rescue_still(qc_job.cutaway_rescue)
+                if item_kind is AssetKind.STILL and kind is AssetKind.VIDEO:
+                    if self._abort_event.is_set():
+                        return None, None
+                    return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
                 return None, shot.id
 
             with self._manifest_lock:
                 self._project.save_manifest(self._manifest)
+
+            if (
+                qc_job.cutaway_rescue is None
+                and item_kind is AssetKind.VIDEO
+                and not self._abort_event.is_set()
+                and self._maybe_restart_still_on_character_fail(shot, state, attempt)
+            ):
+                return _WorkItem(shot=shot, kind=AssetKind.STILL), None
 
             if self._same_error_twice(state, attempt):
                 with self._manifest_lock:
@@ -1883,6 +1895,15 @@ class ShotRunner:
                 else:
                     with self._manifest_lock:
                         self._project.save_manifest(self._manifest)
+                    if (
+                        kind is AssetKind.VIDEO
+                        and not self._abort_event.is_set()
+                        and self._maybe_restart_still_on_character_fail(shot, state, attempt)
+                    ):
+                        self._run_asset(shot, AssetKind.STILL, client=active_client)
+                        if shot.still.status is not AssetStatus.PASSED:
+                            break
+                        continue
                 if self._same_error_twice(state, attempt):
                     # A different seed or prompt cannot fix a missing model or a dead network,
                     # so stop here and leave the shot pending for the next run.
@@ -2618,6 +2639,17 @@ class ShotRunner:
             return still
         return None
 
+    _HAT_OFF_RE = re.compile(
+        r"\b(?:bareheaded|hat[- ]?off|without (?:a |his |her |their )?(?:hat|cap|beanie|fedora)|"
+        r"no (?:hat|cap|beanie|fedora)|removed (?:his |her |their )?(?:hat|cap|beanie|fedora))\b",
+        re.IGNORECASE,
+    )
+    _HOOD_DOWN_RE = re.compile(
+        r"\b(?:hood[- ]?down|without (?:a |his |her |their )?hood|no hood|"
+        r"lowered hood|unhooded)\b",
+        re.IGNORECASE,
+    )
+
     def _still_negative_prompt(self, shot: Shot) -> str:
         parts = [self._manifest.visual_bible.negative_prompt]
         raw_still = shot.still.prompt_override or shot.still_prompt
@@ -2628,8 +2660,50 @@ class ShotRunner:
             parts.append("vertically squashed body, stubby legs, oversized head")
             if shot.type is not ShotType.LIPSYNC and prompts.is_rear_view_prompt(raw_still):
                 parts.append("frontal face, looking at camera")
+            wardrobe_text = ""
+            char = self._manifest.character_for(shot.character)
+            if char is not None and shot.wardrobe:
+                state = char.state(shot.wardrobe)
+                if state is not None:
+                    wardrobe_text = f"{shot.wardrobe} {state.description}"
+            combined_wardrobe = f"{wardrobe_text} {raw_still}"
+            if self._HAT_OFF_RE.search(combined_wardrobe):
+                parts.append("hat, cap, beanie, fedora, headwear")
+            if self._HOOD_DOWN_RE.search(combined_wardrobe):
+                parts.append("raised hood, hood up, hooded head")
         combined = ", ".join(p.strip(", ") for p in parts if p and p.strip(", "))
         return prompts.merge_negative_prompt(combined, self._manifest.visual_bible.exclusions)
+
+    @staticmethod
+    def _sanitize_retry_params(template: WorkflowTemplate, attempt: Attempt) -> dict[str, Any]:
+        """Adapt ``ADJUST_PARAMS`` overrides to the active workflow's safe parameter range.
+
+        Distilled workflows (such as 6-step LightX2V InfiniteTalk or manual-sigma LTX-2.5)
+        either degrade at ``steps=40`` or use schedule/audio parameters instead of step count.
+        """
+        raw = dict(attempt.params)
+        if attempt.strategy is not RetryStrategy.ADJUST_PARAMS:
+            return raw
+        if "steps" in raw and template.accepts("steps"):
+            default_steps = template.bindings.defaults.get("steps")
+            req_steps = raw["steps"]
+            if (
+                isinstance(default_steps, int)
+                and not isinstance(default_steps, bool)
+                and 0 < default_steps <= 12
+                and isinstance(req_steps, int)
+                and not isinstance(req_steps, bool)
+            ):
+                # Cap distilled workflows (<=12 default steps) to modest +2..1.5x bump.
+                max_steps = max(default_steps + 2, int(round(default_steps * 1.5)))
+                raw["steps"] = min(req_steps, max_steps)
+        if template.accepts("audio_scale") and "audio_scale" not in raw:
+            base_scale = template.bindings.defaults.get("audio_scale", 1.0)
+            if isinstance(base_scale, (int, float)) and not isinstance(base_scale, bool):
+                raw["audio_scale"] = round(min(1.3, float(base_scale) + 0.15), 2)
+        if template.accepts("stage2_sigmas") and "stage2_sigmas" not in raw:
+            raw["stage2_sigmas"] = "0.90, 0.7250, 0.4219, 0.0"
+        return raw
 
     def _generate_still(
         self,
@@ -2653,11 +2727,19 @@ class ShotRunner:
             "height": height,
             **attempt.params,
         }
-        raw_mask = params.pop("repair_mask", None)
-        raw_markup = params.pop("repair_markup", None)
         if repair_source is not None:
             template = self._still_repair_template(shot)
             assert template is not None  # guarded in _attempt
+            params.update(self._sanitize_retry_params(template, attempt))
+        elif shot.type.shows_singer:
+            template = self._templates["still"]
+            params.update(self._sanitize_retry_params(template, attempt))
+        else:
+            template = self._templates["t2i"]
+            params.update(self._sanitize_retry_params(template, attempt))
+        raw_mask = params.pop("repair_mask", None)
+        raw_markup = params.pop("repair_markup", None)
+        if repair_source is not None:
             if raw_mask is None:
                 raw_mask = shot.still.param_overrides.get("repair_mask")
             if raw_markup is None:
@@ -2693,12 +2775,7 @@ class ShotRunner:
                     params["reference_image"] = uploaded_source
                 if template.accepts("image"):
                     params["image"] = uploaded_source
-        elif shot.type.shows_singer:
-            template = self._templates["still"]
-            for param, _, ref_path in still_refs:
-                params[param] = self._upload(ref_path, client=client)
         else:
-            template = self._templates["t2i"]
             for param, _, ref_path in still_refs:
                 params[param] = self._upload(ref_path, client=client)
         if (
@@ -2878,13 +2955,116 @@ class ShotRunner:
     def _template_supports_lipsync_audio(template: WorkflowTemplate) -> bool:
         return template.accepts("audio") or template.accepts("audio_video")
 
+    @staticmethod
+    def _compute_infinitetalk_latent_size(
+        width: int, height: int, *, max_area: int = 832 * 480, multiple: int = 16
+    ) -> tuple[int, int]:
+        """Compute aspect-preserving mod-16 native latent dimensions capped at 480p area.
+
+        Prevents 9:16 portrait or 1:1 square projects from rendering inside a hardcoded
+        832x480 landscape WanInfiniteTalkToVideo latent and stretching during post-decode upscale.
+        """
+        safe_w = max(multiple, int(width))
+        safe_h = max(multiple, int(height))
+        area = safe_w * safe_h
+        scale = math.sqrt(max_area / area) if area > max_area else 1.0
+        lat_w = max(256, int(round((safe_w * scale) / multiple)) * multiple)
+        lat_h = max(256, int(round((safe_h * scale) / multiple)) * multiple)
+        return (lat_w, lat_h)
+
+    def _generate_duet_speaker_masks(self, shot: Shot, still_path: Path) -> tuple[Path, Path]:
+        """Build left/right spatial masks isolating two simultaneous singers from ``still_path``."""
+        import numpy as np
+        from PIL import Image
+
+        from mvdirector.generation.candidates import atomic_save_png
+
+        safe_shot_id = require_safe_id(shot.id, "shot id")
+        mask_1_path = self._project.path(f"assets/stills/{safe_shot_id}_mask_1.png")
+        mask_2_path = self._project.path(f"assets/stills/{safe_shot_id}_mask_2.png")
+
+        with Image.open(still_path) as opened:
+            img_rgb = opened.convert("RGB")
+            w, h = img_rgb.size
+            arr = np.asarray(img_rgb)
+
+        split_x = w // 2
+        analyzer = self._gates.face_analyzer
+        if analyzer is not None:
+            try:
+                detected = analyzer.faces(arr)
+                bboxes = [f.bbox for f in detected if f.bbox is not None]
+                if len(bboxes) >= 2:
+                    # Pick the two largest faces by area, then sort left-to-right.
+                    top_two = sorted(
+                        bboxes,
+                        key=lambda b: max(0, b[2] - b[0]) * max(0, b[3] - b[1]),
+                        reverse=True,
+                    )[:2]
+                    centers = sorted((b[0] + b[2]) * 0.5 for b in top_two)
+                    mid = int(round((centers[0] + centers[1]) * 0.5))
+                    split_x = max(1, min(w - 1, mid))
+            except Exception as exc:  # noqa: BLE001 - fall back cleanly to frame midpoint
+                log.debug(
+                    "%s: face-based duet mask split failed (%s); using midpoint", shot.id, exc
+                )
+
+        m1 = np.zeros((h, w), dtype=np.uint8)
+        m2 = np.zeros((h, w), dtype=np.uint8)
+        m1[:, :split_x] = 255
+        m2[:, split_x:] = 255
+        atomic_save_png(Image.fromarray(m1, mode="L").convert("RGB"), mask_1_path)
+        atomic_save_png(Image.fromarray(m2, mode="L").convert("RGB"), mask_2_path)
+        return mask_1_path, mask_2_path
+
+    @staticmethod
+    def _template_label(template: Any) -> str:
+        name = getattr(template, "name", "") or ""
+        bindings = getattr(template, "bindings", None)
+        wf = getattr(bindings, "workflow", "") or ""
+        return f"{name} {wf}".lower()
+
+    @staticmethod
+    def _is_single_speaker_infinitetalk(template: WorkflowTemplate) -> bool:
+        wf_name = ShotRunner._template_label(template)
+        return "infinitetalk" in wf_name and not (
+            template.accepts("audio_2")
+            and template.accepts("mask_1")
+            and template.accepts("mask_2")
+        )
+
+    def _select_lipsync_template(self, shot: Shot, *, is_duet_lipsync: bool) -> WorkflowTemplate:
+        ls_tpl = self._templates["lipsync"]
+        if is_duet_lipsync and self._is_single_speaker_infinitetalk(ls_tpl):
+            rescue_tpl = self._templates.get("lipsync_rescue")
+            if (
+                rescue_tpl is not None
+                and self._template_supports_lipsync_audio(rescue_tpl)
+                and not self._is_single_speaker_infinitetalk(rescue_tpl)
+            ):
+                return rescue_tpl
+        if (
+            not is_duet_lipsync
+            and self._has_severe_lipsync_failure(shot)
+            and "ltx" in self._template_label(ls_tpl)
+        ):
+            rescue_tpl = self._templates.get("lipsync_rescue")
+            if rescue_tpl is not None and self._template_supports_lipsync_audio(rescue_tpl):
+                return rescue_tpl
+        return ls_tpl
+
     def _video_template(self, shot: Shot) -> WorkflowTemplate:
         is_lipsync = shot.type is ShotType.LIPSYNC
+        is_duet_lipsync = is_lipsync and len(self._manifest.singing_characters(shot)) >= 2
+        if is_duet_lipsync:
+            duet_tpl = self._templates.get("lipsync_duet")
+            if duet_tpl is not None and self._template_supports_lipsync_audio(duet_tpl):
+                return duet_tpl
         if self._draft and "draft_video" in self._templates:
             draft_tpl = self._templates["draft_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(draft_tpl):
                 return draft_tpl
-            return self._templates["lipsync"]
+            return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
         is_hero = shot.workflow_class == "hero" or (
             not shot.workflow_class
             and shot.is_opening_at(self._project.config.planning.opening_seconds)
@@ -2893,7 +3073,7 @@ class ShotRunner:
             hero_tpl = self._templates["hero_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(hero_tpl):
                 return hero_tpl
-            return self._templates["lipsync"]
+            return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
         is_broll = shot.workflow_class == "broll" or (
             not shot.workflow_class and shot.type is ShotType.BROLL
         )
@@ -2901,8 +3081,30 @@ class ShotRunner:
             broll_tpl = self._templates["broll_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(broll_tpl):
                 return broll_tpl
-            return self._templates["lipsync"]
-        return self._templates["lipsync"] if is_lipsync else self._templates["i2v"]
+            return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
+        if is_lipsync:
+            return self._select_lipsync_template(shot, is_duet_lipsync=is_duet_lipsync)
+        return self._templates["i2v"]
+
+    def _has_severe_lipsync_failure(self, shot: Shot) -> bool:
+        """True when a prior video attempt failed lip-sync severely under SyncNet or vitality QC."""
+        severe_floor = self._project.config.qc.video.lipsync_severe_hard_min
+        for prev in shot.video.pass_attempts(after_fallback=shot.fallback_from is not None):
+            if prev.qc is None or prev.qc.passed:
+                continue
+            for chk in prev.qc.failed_checks:
+                if chk.name == "silence_mouth_closure" and chk.hard:
+                    return True
+                if chk.name == "lipsync":
+                    corr = chk.metrics.get("correlation")
+                    if (
+                        self._project.config.qc.lipsync_backend == "stable_syncnet"
+                        and severe_floor > 0.0
+                        and corr is not None
+                        and corr < severe_floor
+                    ):
+                        return True
+        return False
 
     @staticmethod
     def _video_uses_audio_video(shot: Shot, template: WorkflowTemplate) -> bool:
@@ -2934,24 +3136,50 @@ class ShotRunner:
         clip_duration = round(shot.audio_slice.end - shot.audio_slice.start, 3)
         template = self._video_template(shot)
         gen_fps, gen_frames = self._effective_video_grid(shot, video)
+        # When audio_mirror_pad extends the vocal slice to cover the quantized (e.g. 8n+1) frame
+        # grid, pass the padded grid duration so workflow audio trimmers (e.g. LTX
+        # TrimAudioDuration) do not chop the mirror-padded tail back down to clip_duration.
+        workflow_duration = (
+            round(max(clip_duration, gen_frames / max(gen_fps, 1)), 3)
+            if video.audio_mirror_pad and template.accepts("num_frames")
+            else clip_duration
+        )
         neg_prompt = prompts.merge_negative_prompt(
             self._manifest.visual_bible.negative_prompt,
             self._manifest.visual_bible.exclusions,
         )
+        wf_label = self._template_label(template)
+        if (
+            not self._draft
+            and "ltx" in wf_label
+            and video.size_multiple == 1
+            and (width % 64 != 0 or height % 64 != 0)
+        ):
+            width, height = _snap_size(width, height, 64)
+        # LTX2_NAG on LTX lip-sync collapses mouth aperture and triples visual artifacts;
+        # keep NAG disabled on LTX lip-sync workflows even when comfy.nag_enabled is set.
+        allow_nag = not (shot.type is ShotType.LIPSYNC and "ltx" in wf_label)
+        retry_params = self._sanitize_retry_params(template, attempt)
         params: dict[str, Any] = {
             "positive_prompt": attempt.prompt,
             "negative_prompt": neg_prompt,
-            "nag_enabled": bool(self._project.config.comfy.nag_enabled and neg_prompt.strip()),
+            "nag_enabled": bool(
+                allow_nag and self._project.config.comfy.nag_enabled and neg_prompt.strip()
+            ),
             "lyrics": shot.lyrics,
             "seed": attempt.seed,
             "image": self._upload(still_path, client=client),
             "width": width,
             "height": height,
             "num_frames": gen_frames,
-            "duration": clip_duration,
+            "duration": workflow_duration,
             "fps": gen_fps,
-            **attempt.params,
+            **retry_params,
         }
+        if template.accepts("latent_width") and template.accepts("latent_height"):
+            lat_w, lat_h = self._compute_infinitetalk_latent_size(width, height)
+            params.setdefault("latent_width", lat_w)
+            params.setdefault("latent_height", lat_h)
         if shot.motion_speed is not None and template.accepts("motion_speed"):
             params.setdefault("motion_speed", float(shot.motion_speed))
         for param, _, ref_path in video_refs or ():
@@ -2962,7 +3190,29 @@ class ShotRunner:
                 if shot.type is ShotType.LIPSYNC
                 else self._ensure_audio_slice(shot)
             )
-            params["audio"] = self._upload(audio_path, client=client)
+            uploaded_audio = self._upload(audio_path, client=client)
+            params["audio"] = uploaded_audio
+            is_duet_lipsync = (
+                shot.type is ShotType.LIPSYNC and len(self._manifest.singing_characters(shot)) >= 2
+            )
+            if template.accepts("audio_2") and (
+                is_duet_lipsync or "audio_2" in template.bindings.required
+            ):
+                params["audio_2"] = uploaded_audio
+            if (
+                template.accepts("mask_1")
+                and template.accepts("mask_2")
+                and (
+                    is_duet_lipsync
+                    or "mask_1" in template.bindings.required
+                    or "mask_2" in template.bindings.required
+                )
+            ):
+                mask_1_path, mask_2_path = self._generate_duet_speaker_masks(shot, still_path)
+                params["mask_1"] = self._upload(mask_1_path, client=client)
+                params["mask_2"] = self._upload(mask_2_path, client=client)
+                if template.accepts("speaker_mode"):
+                    params["speaker_mode"] = "two_speakers"
         if self._video_uses_audio_video(shot, template):
             params["audio_video"] = self._upload(
                 self._ensure_audio_video_slice(shot), client=client
@@ -3320,7 +3570,8 @@ class ShotRunner:
         state = ctx.video_state
         with self._manifest_lock:
             ctx.restored = True  # committed; must not roll back
-            state.reset(self._project.config.attempt_budget(shot.start))
+            # The lip-sync clips animate the replaced singer still, not the new cutaway.
+            state.reset(self._project.config.attempt_budget(shot.start), supersede=True)
             state.prompt_override = None
             state.param_overrides = {}
             shot.review = Review()
@@ -3374,6 +3625,17 @@ class ShotRunner:
             take = state.best_lipsync_only_failure()
             if take is None:
                 return False
+            # Do not silently keep a severely out-of-sync SyncNet take (corr < severe_hard_min).
+            severe_floor = self._project.config.qc.video.lipsync_severe_hard_min
+            if (
+                self._project.config.qc.lipsync_backend == "stable_syncnet"
+                and severe_floor > 0.0
+                and take.qc is not None
+            ):
+                ls_chk = next((c for c in take.qc.checks if c.name == "lipsync"), None)
+                corr = ls_chk.metrics.get("correlation") if ls_chk is not None else None
+                if corr is not None and corr < severe_floor:
+                    return False
             state.status = AssetStatus.EXHAUSTED
             state.selected_attempt = take.number
             state.clear_pending_overrides()
@@ -3433,7 +3695,10 @@ class ShotRunner:
             shot.fallback_from, shot.type = shot.type, ShotType.PERFORMANCE
             shot.singers = []
             shot.motion_prompt = prompts.PERFORMANCE_MOTION
-            state.reset(self._project.config.attempt_budget(shot.start))
+            # Retire the lip-sync takes: they are not candidates for the performance shot, and
+            # an INITIAL take opened after an earlier still replacement would otherwise be read
+            # as the fallback boundary, pulling a lip-sync clip into the performance pass.
+            state.reset(self._project.config.attempt_budget(shot.start), supersede=True)
             state.prompt_override = None
             state.param_overrides = {}
             shot.review = Review()
@@ -3444,6 +3709,67 @@ class ShotRunner:
             shot.id,
         )
         self._emit(RunEvent("shot_converted", shot_id=shot.id, asset=AssetKind.VIDEO.value))
+        return True
+
+    def _maybe_restart_still_on_character_fail(
+        self, shot: Shot, state: AssetState, attempt: Attempt
+    ) -> bool:
+        """Restart from a regenerated still when video attempt 1 fails ``vision_character``."""
+        retry = self._project.config.retry
+        still_template_key = "still" if shot.type.shows_singer else "t2i"
+        if (
+            not retry.restart_still_on_character_fail
+            or still_template_key not in self._templates
+            or attempt.error is not None
+            or attempt.qc is None
+            or attempt.qc.passed
+            or shot.continuity is ContinuityMode.CONTINUE
+        ):
+            return False
+        after_fallback = shot.fallback_from is not None
+        if len(state.pass_attempts(after_fallback=after_fallback)) != 1:
+            return False
+        char_fail = next(
+            (c for c in attempt.qc.failed_checks if c.name == "vision_character" and c.hard),
+            None,
+        )
+        if char_fail is None:
+            return False
+        with self._manifest_lock:
+            if shot.still_restarts >= retry.max_still_restarts:
+                return False
+            shot.still_restarts += 1
+            budget = self._project.config.attempt_budget(shot.start)
+            shot.still.reset(budget)
+            note_parts = [
+                part.strip()
+                for part in (char_fail.detail, char_fail.fix_hint or "")
+                if part and part.strip()
+            ]
+            if note_parts:
+                shot.still.director_note = (
+                    "Video attempt 1 failed character likeness; fix in still: "
+                    + " ".join(note_parts)
+                )
+            state.reset(budget, supersede=True)
+            self._project.save_manifest(self._manifest)
+        self._emit(
+            RunEvent(
+                "asset_restarted",
+                asset=AssetKind.VIDEO.value,
+                shot_id=shot.id,
+                attempt=attempt.number,
+                generations_used=self._budget.used,
+            )
+        )
+        log.warning(
+            "%s video attempt 1 failed vision_character (%s); restarting from a new still "
+            "(restart %d/%d)",
+            shot.id,
+            char_fail.detail or "character mismatch",
+            shot.still_restarts,
+            retry.max_still_restarts,
+        )
         return True
 
     def _mark_exhausted(self, shot: Shot, kind: AssetKind, state: AssetState) -> None:
@@ -3463,7 +3789,7 @@ class ShotRunner:
                 shot.still_restarts += 1
                 budget = self._project.config.attempt_budget(shot.start)
                 shot.still.reset(budget)
-                state.reset(budget)
+                state.reset(budget, supersede=True)
             self._project.save_manifest(self._manifest)
         # A restart is not an exhaustion: the shot is pending again, not queued for review.
         self._emit(
@@ -3569,7 +3895,8 @@ class ShotRunner:
         source_stat = source_path.stat()
         mute_spans = self._effective_mute_spans(shot)
         video_cfg = self._project.config.video
-        target_dur = round(shot.num_frames / max(video_cfg.fps, 1), 6)
+        gen_fps, gen_frames = self._effective_video_grid(shot, video_cfg)
+        target_dur = round(gen_frames / max(gen_fps, 1), 6)
         stamp: dict[str, Any] = {
             "source": source_path.name,
             "source_size": source_stat.st_size,

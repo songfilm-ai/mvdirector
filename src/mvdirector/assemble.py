@@ -454,15 +454,20 @@ def _intercut_window(
     if len(frame_edges) <= 2:
         return originals
 
-    cursors = [max(0.0, p.head_handle + p.sync_delay) for p in originals]
+    # Track per-source playback cursors in exact integer frames so repeated sub-cuts never
+    # accumulate floating-point drift on 24 fps timelines.
+    cursor_frames = [
+        source_frame_index(max(0.0, p.head_handle + p.sync_delay), False, 0, fps, float(fps))
+        for p in originals
+    ]
     # Use the actual generated clip frame budget (shot.num_frames minus in-point and a small
     # tail-drift margin) while subtracting positive sync_delay from tail_handle so we never
     # allocate frames past the end of the source clip.
     remaining_frames: list[int] = []
-    for (s, p), c in zip(run, cursors):
+    for (s, p), c_frame in zip(run, cursor_frames):
         eff_tail = max(0.0, p.tail_handle - max(0.0, p.sync_delay))
         tail_bonus = max(0, round((eff_tail - min(0.10, eff_tail)) * fps))
-        remaining_frames.append(max(p.frames + tail_bonus, s.num_frames - round(c * fps) - 2))
+        remaining_frames.append(max(p.frames + tail_bonus, s.num_frames - c_frame - 2))
     if any(r < min_sub_frames for r in remaining_frames):
         return originals
 
@@ -508,7 +513,7 @@ def _intercut_window(
                 frames=frames,
                 source=src_plan.source,
                 is_video=True,
-                head_handle=round(cursors[src_idx], 4),
+                head_handle=_truncate_seek_seconds(cursor_frames[src_idx] / fps),
                 sync_delay=0.0,
                 drop_first_frame=False,
                 continuity=ContinuityMode.CUT,
@@ -516,7 +521,7 @@ def _intercut_window(
             )
         )
         sub_sources.append(src_idx)
-        cursors[src_idx] += frames / fps
+        cursor_frames[src_idx] += frames
         remaining_frames[src_idx] -= frames
         rem_total -= frames
         prev_src = src_idx
@@ -535,7 +540,7 @@ def _intercut_window(
             continuity=prev_plan.continuity,
             tail_handle=0.0,
         )
-        cursors[prev_src] += extra / fps
+        cursor_frames[prev_src] += extra
         remaining_frames[prev_src] -= extra
         rem_total -= extra
 
@@ -818,6 +823,22 @@ def intercut_plans(
     return result
 
 
+def _truncate_seek_seconds(seconds: float) -> float:
+    """Truncate a non-negative seek timestamp down to 0.1 ms precision.
+
+    Standard 4-decimal rounding (``:.4f``) rounds ``1/24 = 0.041666...`` up to ``0.0417``,
+    which pushes ``-ss`` past frame 1's PTS on a 24 fps clip and causes FFmpeg to skip a frame.
+    """
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        return 0.0
+    return math.floor(seconds * 10000.0 + 1e-9) / 10000.0
+
+
+def _format_seek_seconds(seconds: float) -> str:
+    """Format a seek timestamp truncated down to 4 decimal places for FFmpeg ``-ss``."""
+    return f"{_truncate_seek_seconds(seconds):.4f}"
+
+
 def clip_command(
     plan: ClipPlan,
     output: Path,
@@ -850,7 +871,7 @@ def clip_command(
             "-protocol_whitelist",
             "file",
             "-ss",
-            f"{effective_ss:.4f}",
+            _format_seek_seconds(effective_ss),
             "-i",
             str(plan.source.resolve()),
         ]
@@ -981,7 +1002,8 @@ def _transition_pieces(
                         "-i",
                         str(clip_path.resolve()),
                         "-vf",
-                        f"trim=start_frame={head_skip}:end_frame={plan.frames},setpts=PTS-STARTPTS",
+                        f"trim=start_frame={head_skip}:end_frame={plan.frames},"
+                        f"setpts=PTS-STARTPTS,settb={tb}",
                         "-frames:v",
                         str(plan.frames - head_skip),
                         *codec_flags,

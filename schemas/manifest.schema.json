@@ -144,6 +144,13 @@
           "default": null,
           "description": "Attempt number whose rendered image serves as the source for in-place repair.",
           "title": "Repair Source Attempt"
+        },
+        "superseded_through": {
+          "default": 0,
+          "description": "Attempts numbered at or below this were made from an input that has since been replaced (a video's clips once its still is regenerated). They stay in 'attempts' as history but never count toward the current pass and are never selected.",
+          "minimum": 0,
+          "title": "Superseded Through",
+          "type": "integer"
         }
       },
       "title": "AssetState",
