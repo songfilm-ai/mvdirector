@@ -168,15 +168,41 @@ def load_mono(path: Path, sr: int = ANALYSIS_SR) -> np.ndarray:
     return samples
 
 
+def _pick_halved_beats(
+    beats: list[float],
+    *,
+    onset_env: np.ndarray | None,
+    sr: int,
+    hop_length: int,
+) -> list[float]:
+    """Choose the stronger-onset parity (``beats[::2]`` vs ``beats[1::2]``) when halving tempo."""
+    even = beats[::2]
+    odd = beats[1::2]
+    if onset_env is None or onset_env.size < 3 or len(odd) < 2 or sr <= 0 or hop_length <= 0:
+        return even
+    scale = sr / float(hop_length)
+    even_frames = np.rint(np.asarray(even, dtype=np.float64) * scale).astype(np.int64)
+    odd_frames = np.rint(np.asarray(odd, dtype=np.float64) * scale).astype(np.int64)
+    if _onset_hit_score(onset_env, odd_frames) > _onset_hit_score(onset_env, even_frames):
+        return odd
+    return even
+
+
 def fold_tempo(
     tempo: float,
     beats: list[float],
     low: float = TEMPO_RANGE_BPM[0],
     high: float = TEMPO_RANGE_BPM[1],
+    *,
+    onset_env: np.ndarray | None = None,
+    sr: int = ANALYSIS_SR,
+    hop_length: int = HOP_LENGTH,
 ) -> tuple[float, list[float]]:
     """Halve or double ``tempo`` until it is within [low, high], adjusting ``beats`` to match.
 
-    Halving keeps every other beat (starting with the first); doubling adds a beat midway
+    When halving with ``onset_env`` provided, keeps whichever parity (even vs odd beats) lands on
+    stronger onsets so a pickup beat before Beat 1 does not invert the entire beat grid; without
+    ``onset_env``, keeps every other beat starting with the first. Doubling adds a beat midway
     between each pair. Both directions are capped at 4 octaves to bound work on degenerate inputs.
     """
     if (
@@ -191,7 +217,8 @@ def fold_tempo(
     for _ in range(4):
         if tempo <= high or len(beats) <= 1:
             break
-        tempo, beats = tempo / 2, beats[::2]
+        tempo = tempo / 2
+        beats = _pick_halved_beats(beats, onset_env=onset_env, sr=sr, hop_length=hop_length)
     # Cap octave doublings so a near-zero degenerate tempo cannot blow up memory.
     for _ in range(4):
         if tempo >= low or len(beats) <= 1:
@@ -205,6 +232,10 @@ def fold_tempo_to_hint(
     tempo: float,
     hint_bpm: float,
     beats: list[float],
+    *,
+    onset_env: np.ndarray | None = None,
+    sr: int = ANALYSIS_SR,
+    hop_length: int = HOP_LENGTH,
 ) -> tuple[float, list[float]]:
     """Fold ``tempo`` (and ``beats``) to the power-of-two octave nearest ``hint_bpm``.
 
@@ -213,8 +244,16 @@ def fold_tempo_to_hint(
         ``sherwinlu/weaveshift`` (``weaveshift/audio.py:fold_tempo_to_hint``).
     """
     if not math.isfinite(hint_bpm) or hint_bpm <= 0.0:
-        return fold_tempo(tempo, beats)
-    return fold_tempo(tempo, beats, low=hint_bpm * (2.0 / 3.0), high=hint_bpm * (4.0 / 3.0))
+        return fold_tempo(tempo, beats, onset_env=onset_env, sr=sr, hop_length=hop_length)
+    return fold_tempo(
+        tempo,
+        beats,
+        low=hint_bpm * (2.0 / 3.0),
+        high=hint_bpm * (4.0 / 3.0),
+        onset_env=onset_env,
+        sr=sr,
+        hop_length=hop_length,
+    )
 
 
 def _onset_hit_score(oenv: np.ndarray, frames: np.ndarray) -> float:
@@ -401,10 +440,18 @@ def detect_beats(
         if drift is not None:
             raw_tempo, beat_list, (slow, fast) = drift
             log.info("Tempo drifts %.1f-%.1f BPM; the beat grid follows it", slow, fast)
+    upper_fold = hint_bpm * (4.0 / 3.0) if has_hint and hint_bpm is not None else TEMPO_RANGE_BPM[1]
+    fold_oenv = (
+        librosa.onset.onset_strength(y=samples, sr=sr, hop_length=HOP_LENGTH)
+        if math.isfinite(raw_tempo) and raw_tempo > upper_fold and len(beat_list) >= 3
+        else None
+    )
     if has_hint:
         assert hint_bpm is not None
-        return fold_tempo_to_hint(raw_tempo, hint_bpm, beat_list)
-    return fold_tempo(raw_tempo, beat_list)
+        return fold_tempo_to_hint(
+            raw_tempo, hint_bpm, beat_list, onset_env=fold_oenv, sr=sr, hop_length=HOP_LENGTH
+        )
+    return fold_tempo(raw_tempo, beat_list, onset_env=fold_oenv, sr=sr, hop_length=HOP_LENGTH)
 
 
 def fill_beat_gaps(beats: list[float], duration: float) -> list[float]:
@@ -480,20 +527,34 @@ def detect_vocal_windows(
     min_duration: float = 0.3,
     merge_gap: float = 0.6,
     min_peak_rms: float = 1e-3,
+    local_window_seconds: float = 10.0,
 ) -> list[TimeSpan]:
-    """Spans where the vocal stem is louder than ``threshold_db`` relative to its peak.
+    """Spans where the vocal stem is louder than ``threshold_db`` relative to local vocal peak.
 
-    Gaps shorter than ``merge_gap`` (breaths) are bridged; blips shorter than
-    ``min_duration`` (stem bleed) are dropped. Stems whose peak RMS is below
-    ``min_peak_rms`` (-60 dBFS by default) are treated as silent so near-zero stem bleed
-    does not register as singing.
+    Uses a windowed local peak (default 10 s) bounded below by the stem's noise floor so quiet
+    whispered verses (-35 dB) before a belted chorus (-1 dB) are still detected without
+    triggering on near-silent stem bleed. Gaps shorter than ``merge_gap`` (breaths) are bridged;
+    blips shorter than ``min_duration`` (stem bleed) are dropped. Stems whose peak RMS is below
+    ``min_peak_rms`` (-60 dBFS by default) are treated as silent so near-zero stem bleed does not
+    register as singing.
     """
-    peak = float(rms.max()) if rms.size else 0.0
+    safe_rms = np.where(np.isfinite(rms), np.maximum(rms, 0.0), 0.0)
+    peak = float(safe_rms.max()) if safe_rms.size else 0.0
     if not math.isfinite(peak) or peak < min_peak_rms or peak <= 0.0:
         return []
-    safe_rms = np.where(np.isfinite(rms), rms, 0.0)
-    active = 20.0 * np.log10(np.maximum(safe_rms, 1e-10) / peak) > threshold_db
     hop = float(times[1] - times[0]) if len(times) > 1 else 0.0
+    if hop > 0.0 and local_window_seconds > 0.0 and safe_rms.size >= 4:
+        from scipy.ndimage import maximum_filter1d
+
+        win_frames = max(3, int(round(local_window_seconds / hop)))
+        local_peak = maximum_filter1d(safe_rms, size=win_frames, mode="nearest")
+        floor_rms = max(min_peak_rms, peak * (10.0 ** ((threshold_db - 12.0) / 20.0)))
+        ref = np.maximum(local_peak, floor_rms)
+        active = (safe_rms >= floor_rms) & (
+            20.0 * np.log10(np.maximum(safe_rms, 1e-10) / ref) > threshold_db
+        )
+    else:
+        active = 20.0 * np.log10(np.maximum(safe_rms, 1e-10) / peak) > threshold_db
 
     spans: list[list[float]] = []
     start: float | None = None

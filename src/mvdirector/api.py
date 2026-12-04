@@ -1547,7 +1547,13 @@ def generate(
         ):
             names.append("skin_fix")
         if AssetKind.VIDEO in effective_kinds:
-            for opt_video_wf in ("hero_video", "broll_video", "draft_video"):
+            for opt_video_wf in (
+                "hero_video",
+                "broll_video",
+                "draft_video",
+                "lipsync_duet",
+                "lipsync_rescue",
+            ):
                 if opt_video_wf not in names and _workflow_bindings_exist(project, opt_video_wf):
                     names.append(opt_video_wf)
         templates = load_templates(project, names)

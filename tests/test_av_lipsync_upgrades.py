@@ -1813,3 +1813,114 @@ def test_ducking_ramps_are_click_free(tmp_path: Path):
     natural_step = 0.3 * 2 * np.pi * 220 / sr
     assert float(np.max(np.abs(np.diff(mixed)))) < 1.5 * natural_step
     assert broadcast_qa.analyze_broadcast_audio(out).splice_clicks == []
+
+
+def test_lipsync_duration_matches_padded_frame_grid_when_num_frames_bound(
+    project: Project, analysis: Analysis, sample_png: bytes
+):
+    from mvdirector.planning.planner import build_manifest
+
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    still_bindings_path = project.path("workflows/still.bindings.json")
+    still_bindings = json.loads(still_bindings_path.read_text())
+    still_bindings["inputs"].pop("reference_image", None)
+    still_bindings_path.write_text(json.dumps(still_bindings))
+
+    lipsync_bindings_path = project.path("workflows/lipsync.bindings.json")
+    lipsync_bindings = json.loads(lipsync_bindings_path.read_text())
+    # Mirror LTX-2.5 lipsync: both num_frames and duration (TrimAudioDuration) are bound.
+    lipsync_bindings["inputs"]["duration"] = [{"node": "2", "field": "duration"}]
+    lipsync_bindings_path.write_text(json.dumps(lipsync_bindings))
+
+    # Add a "duration" field to node 2 in the shared toy workflow graph so validation passes.
+    wf_path = project.path("workflows/graph.api.json")
+    wf_graph = json.loads(wf_path.read_text())
+    wf_graph["2"]["inputs"]["duration"] = 1.0
+    wf_path.write_text(json.dumps(wf_graph))
+
+    project.config.video.audio_mirror_pad = True
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    target = next(s for s in manifest.shots if s.type is ShotType.LIPSYNC)
+    # Give the shot a duration shorter than its 8n+1 frame grid (2.1s -> 57f = 2.375s).
+    target.audio_slice.start = 0.0
+    target.audio_slice.end = 2.1
+    target.num_frames = 57
+
+    class _PassGate:
+        def evaluate(self, *_args, **_kwargs):
+            return QCReport(passed=True, score=0.95)
+
+    fake = FakeComfy(png=sample_png, mp4=b"video")
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=_PassGate(), video=_PassGate(), face_analyzer=None),  # type: ignore[arg-type]
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(10),
+    )
+    runner.run([AssetKind.STILL, AssetKind.VIDEO], shot_ids=[target.id])
+    queued_duration = fake.queued[-1]["2"]["inputs"]["duration"]
+    assert queued_duration == pytest.approx(round(57 / project.config.video.fps, 3))
+
+
+def test_intercut_seek_truncation_avoids_24fps_frame_skip(tmp_path: Path):
+    fps = 24
+    for k in range(72):
+        ss = assemble._truncate_seek_seconds(k / fps)
+        assert assemble.source_frame_index(ss, False, 0, fps, float(fps)) == k
+
+    clip = tmp_path / "src.mp4"
+    clip.write_bytes(b"mp4")
+    cmd = assemble.clip_command(
+        assemble.ClipPlan("s001_ic01", 24, clip, True, head_handle=1.0 / 24.0),
+        tmp_path / "out.mp4",
+        320,
+        180,
+        fps,
+    )
+    ss_val = float(cmd[cmd.index("-ss") + 1])
+    assert ss_val <= 1.0 / 24.0
+    assert assemble.source_frame_index(ss_val, False, 0, fps, float(fps)) == 1
+
+
+def test_transition_pieces_body_and_xfade_share_settb(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    captured: list[list[str]] = []
+    monkeypatch.setattr(media, "run", lambda cmd: captured.append(list(cmd)))
+
+    p1 = tmp_path / "c1.mp4"
+    p2 = tmp_path / "c2.mp4"
+    p1.write_bytes(b"1")
+    p2.write_bytes(b"2")
+    clips = [
+        (assemble.ClipPlan("s001", 48, p1, True, 0.0), p1, 6),
+        (assemble.ClipPlan("s002", 48, p2, True, 0.0), p2, 0),
+    ]
+    assemble._transition_pieces(clips, tmp_path, fps=24, transition="fade")
+    body_cmds = [cmd for cmd in captured if "-vf" in cmd]
+    assert len(body_cmds) == 2
+    for cmd in body_cmds:
+        vf = cmd[cmd.index("-vf") + 1]
+        assert "settb=1/24" in vf
+
+
+def test_fold_tempo_preserves_stronger_onset_phase_on_pickup_beat():
+    from mvdirector.audio import analysis as audio_mod
+
+    sr = audio_mod.ANALYSIS_SR
+    hop = audio_mod.HOP_LENGTH
+    # 180 BPM double-time grid (every 0.333s); odd beats (index 1, 3, 5, ...) are true on-beats
+    # with strong transients, while index 0 is a weak pickup beat.
+    beats = [i / 3.0 for i in range(12)]
+    n_frames = int(round(beats[-1] * sr / hop)) + 16
+    oenv = np.full(n_frames, 0.1, dtype=np.float64)
+    for idx, t in enumerate(beats):
+        frame = int(round(t * sr / hop))
+        oenv[frame] = 10.0 if idx % 2 == 1 else 0.5
+
+    tempo, folded = audio_mod.fold_tempo(180.0, beats, onset_env=oenv, sr=sr, hop_length=hop)
+    assert tempo == pytest.approx(90.0)
+    assert folded == beats[1::2]

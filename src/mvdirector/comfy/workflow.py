@@ -53,6 +53,9 @@ OPTIONAL_FILE_PARAMS = frozenset(
         "grade_ref_image",
         "mask_image",
         "markup_image",
+        "audio_2",
+        "mask_1",
+        "mask_2",
     }
 )
 
@@ -291,6 +294,7 @@ class WorkflowTemplate:
                 for target in self.bindings.inputs[param]:
                     if target.node not in bound_nodes:
                         _drop_loader(graph, target.node)
+        _compact_autogrow_image_inputs(graph)
         return prune_switch_branches(graph, output_node=self.bindings.output.node)
 
 
@@ -497,6 +501,39 @@ def convert_ui_workflow(ui_graph: dict[str, Any], object_info: dict[str, Any]) -
 
         api_graph[node_id] = {"class_type": class_type, "inputs": inputs}
     return api_graph
+
+
+_AUTOGROW_IMAGE_KEY_RE = re.compile(r"^images\.image_([1-9][0-9]*)\Z")
+
+
+def _compact_autogrow_image_inputs(graph: dict[str, Any]) -> None:
+    """Renumber ``images.image_<N>`` slots contiguously from 1 after pruning optional loaders.
+
+    ComfyUI autogrow nodes such as ``TextEncodeQwenImage21`` expect contiguous 1-based slots
+    (``images.image_1``, ``images.image_2``, ...). Compacting after ``_drop_loader`` ensures
+    dropping an unused middle slot (e.g. ``reference_image_2`` on a solo shot with ``set_image``)
+    leaves no gaps and keeps indices aligned with ``<image1>`` / ``@image2`` prompt references.
+    """
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        numbered: list[tuple[int, str, Any]] = []
+        for key, val in list(inputs.items()):
+            match = _AUTOGROW_IMAGE_KEY_RE.match(key)
+            if match is not None:
+                numbered.append((int(match.group(1)), key, val))
+        if not numbered:
+            continue
+        numbered.sort(key=lambda item: item[0])
+        if [item[0] for item in numbered] == list(range(1, len(numbered) + 1)):
+            continue
+        for _, key, _ in numbered:
+            del inputs[key]
+        for new_idx, (_, _, val) in enumerate(numbered, start=1):
+            inputs[f"images.image_{new_idx}"] = val
 
 
 def _drop_loader(graph: dict[str, Any], node_id: str) -> None:

@@ -528,9 +528,12 @@ as id='sakura' with name='さくら').
     and natural drape — omitting trousers/footwear causes cropped legs on reference sheets). Never
     contradict the character's 'invariants' (for example, do not write 'no jewelry' if 'invariants'
     includes a necklace or earrings). When a later state removes an outer layer, still describe the
-    full remaining outfit head to toe alongside what was removed. Only add a new state when
-    clothing actually changes—never for poses, props, or rooms. Use one state if their costume
-    never changes.
+    full remaining outfit head to toe alongside what was removed. Whenever headwear or a hood
+    changes during the video (such as hat on vs. hat off, or hood up vs. hood down), model each
+    headwear state as its own distinct wardrobe state (e.g. 'hat_on' and 'hat_off', or
+    'hood_up' and 'hood_down') and NEVER place removable hats, caps, or hoods inside permanent
+    'appearance' or 'invariants'. Only add a new state when clothing or headwear actually
+    changes—never for poses, props, or rooms. Use one state if their costume never changes.
   - invariants: optional short phrase listing signature accessories or visual details that must
     survive across every costume change (e.g. symmetric earrings or a distinctive pendant). Prefer
     symmetric accessories over tiny single-sided jewelry pinned to anatomical left or right unless
@@ -674,7 +677,11 @@ Rules:
 - Serve the SONG INTERPRETATION (meaning, tone, music feel, visual motifs) and the current
   section's SECTION ARCS beat (emotion, visual beat, camera energy) in every shot. Express the
   emotional subtext and musical style through performance, staging, light, and recurring motifs
-  rather than literally illustrating isolated lyric words.
+  rather than literally illustrating isolated lyric words ("see-say" literalism is forbidden on
+  BOTH b-roll and singer shots: e.g. never draw literal paper castles for "paper castles", literal
+  clocks/hourglasses for "time", literal hearts for "heartbreak", or literal neon signs spelling
+  lyric words). Unless the visual bible explicitly centers on a mirror, never place mirrors or
+  mirror reflections of performers in still_prompt or motion_prompt.
 - Use the position in the song and the section to shape energy: build tension toward
   choruses, release in them, hold still where the song is stripped back. Match energy to
   intensity (0 calm to 1 peak). In the last shots before a chorus or drop, tighten the framing and
@@ -1106,7 +1113,9 @@ SHEET_STUDIO = (
 # The first sheet is built from a written description.
 SHEET_TEMPLATE = (
     "Character reference sheet of a single person. {layout} {panels} The person looks identical in "
-    "every panel. {studio} {description}"
+    "every panel. Render headwear and hoods strictly as stated in the outfit across every panel "
+    "(if bareheaded, hat off, or hood down, keep the hair fully uncovered; if wearing a hat or "
+    "raised hood, show it worn identically in every panel). {studio} {description}"
 )
 DERIVED_CHARACTER_SHEET_TEMPLATE = (
     "The reference image is an existing character reference sheet of a person. Edit it to "
@@ -1120,7 +1129,10 @@ STATE_SHEET_TEMPLATE = (
     "The reference image is an existing character reference sheet of a person. Create a NEW "
     "character reference sheet of the same person in different clothing. The face must be "
     "identical to the reference: same person, same bone structure, same hairline, same hair and "
-    "makeup, instantly recognizable. Only the wardrobe changes.{invariants_note} {layout} "
+    "makeup, instantly recognizable. Only the wardrobe changes.{invariants_note} Apply any "
+    "headwear or hood change strictly across every panel (if the new wardrobe removes a hat or "
+    "lowers a hood, show the hair completely uncovered with no hat or raised hood in any panel; "
+    "if it adds a hat or raises a hood, show it worn consistently in every panel). {layout} "
     "{panels} Wardrobe, identical in all panels: {wardrobe} {studio}"
 )
 SEED_SHEET_TEMPLATE = (

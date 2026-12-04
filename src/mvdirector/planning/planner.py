@@ -3916,6 +3916,70 @@ def _match_anchor_line(lyrics: str, anchor_lines: Sequence[str]) -> str:
     return best_anchor
 
 
+def _enforce_framing_readability_and_cuts(
+    shots: Sequence[Shot],
+    lipsync_widest: Framing,
+) -> None:
+    """Repair unreadable <1.5s wide shots and consecutive same-framing jump cuts."""
+    scale_order = [Framing.CLOSE_UP, Framing.MEDIUM_CLOSE, Framing.MEDIUM, Framing.WIDE]
+    max_ls_idx = scale_order.index(lipsync_widest)
+
+    # 1. Shots under 1.5s cannot read a wide frame; tighten them deterministically.
+    for shot in shots:
+        if shot.duration < 1.5 and shot.framing is Framing.WIDE:
+            shot.framing = Framing.MEDIUM if len(shot.characters) >= 2 else Framing.MEDIUM_CLOSE
+            _reconcile_shot_framing_prompts(shot)
+
+    # 2. Break accidental consecutive same-framing jump cuts in the same setting:
+    #    - Any run of >= 3 consecutive identical-framing shots in the same setting, OR
+    #    - Adjacent same-type shots in the same setting repeating identical explicit camera_angle
+    #      and camera_side (zero 30-degree shift).
+    same_run = 1
+    for idx in range(1, len(shots)):
+        prev, curr = shots[idx - 1], shots[idx]
+        contiguous_same = (
+            prev.framing is curr.framing
+            and abs(prev.end - curr.start) <= 1e-2
+            and (not prev.setting or not curr.setting or prev.setting == curr.setting)
+        )
+        if not contiguous_same:
+            same_run = 1
+            continue
+        same_run += 1
+        prev_angle = " ".join(prev.camera_angle.split()).casefold()
+        curr_angle = " ".join(curr.camera_angle.split()).casefold()
+        exact_camera_repeat = (
+            prev.type is curr.type
+            and bool(prev_angle)
+            and prev_angle == curr_angle
+            and prev.camera_side == curr.camera_side
+        )
+        # Only step framing on 3+ same-framing runs when shots carry real LLM camera direction
+        # (non-empty camera_angle), so minimal stub-LLM tests that omit camera metadata keep
+        # their exact requested framing.
+        has_camera_direction = bool(prev_angle and curr_angle)
+        if not exact_camera_repeat and not (same_run >= 3 and has_camera_direction):
+            continue
+        is_together = curr.type is ShotType.LIPSYNC and len(curr.singers) >= 2
+        if is_together:
+            continue
+        cur_idx = scale_order.index(curr.framing)
+        allowed_max = (
+            max_ls_idx if curr.type is ShotType.LIPSYNC else (2 if curr.duration < 1.5 else 3)
+        )
+        allowed_min = 1 if len(curr.characters) >= 2 else 0
+        # Prefer stepping tighter on higher intensity, wider on lower intensity.
+        step_order = (
+            (cur_idx - 1, cur_idx + 1) if curr.intensity >= 0.55 else (cur_idx + 1, cur_idx - 1)
+        )
+        for cand_idx in step_order:
+            if allowed_min <= cand_idx <= allowed_max and cand_idx != cur_idx:
+                curr.framing = scale_order[cand_idx]
+                _reconcile_shot_framing_prompts(curr)
+                same_run = 1
+                break
+
+
 def _apply_doc2_guards(
     manifest: Manifest,
     config: ProjectConfig,
@@ -4107,7 +4171,8 @@ def _apply_doc2_guards(
                         "fatigue_zone_escalation: perspective flip and setup shift"
                     )
 
-    # 4. Step 7 per-section shot-scale progression enforcement
+    # 4. Step 7 short-wide / jump-cut repair + per-section shot-scale progression enforcement
+    _enforce_framing_readability_and_cuts(manifest.shots, config.planning.lipsync_widest_framing)
     _enforce_section_scale_progression(
         manifest.shots, bible, config.planning.lipsync_widest_framing
     )

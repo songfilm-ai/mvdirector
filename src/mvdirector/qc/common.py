@@ -419,13 +419,19 @@ def vision_checks(
         return [skipped(name, "vision check disabled") for name in names]
     if judge.disabled_reason:
         return [skipped(name, judge.disabled_reason) for name in names]
+    effective_spec_min = spec_hard_min if spec_hard_min is not None else hard_min
+    active_thresholds = {
+        "spec_match": effective_spec_min,
+        "artifact_free": hard_min,
+        "character_match": character_hard_min,
+    }
     try:
+        judge_kwargs: dict[str, Any] = {}
         if extra_references:
-            verdict = judge.judge(
-                images, shot, manifest, kind, reference_image, extra_references=extra_references
-            )
-        else:
-            verdict = judge.judge(images, shot, manifest, kind, reference_image)
+            judge_kwargs["extra_references"] = extra_references
+        if isinstance(judge, VisionJudge):
+            judge_kwargs["thresholds"] = active_thresholds
+        verdict = judge.judge(images, shot, manifest, kind, reference_image, **judge_kwargs)
     except ImagesNotSupportedError as exc:
         reason = _disable_for_unsupported_images(judge, exc)
         return [skipped(name, reason) for name in names]
@@ -436,7 +442,6 @@ def vision_checks(
         return [skipped(name, f"vision check errored: {exc}") for name in names]
 
     issues = "; ".join(verdict.issues)
-    effective_spec_min = spec_hard_min if spec_hard_min is not None else hard_min
     scored = [
         ("vision_spec", verdict.spec_match, True, effective_spec_min),
         ("vision_artifacts", verdict.artifact_free, True, hard_min),
@@ -448,13 +453,14 @@ def vision_checks(
             results.append(skipped(name, "no singer expected in this shot"))
             continue
         failed = value < minimum
+        fallback_detail = f"{name} score {value:.2f} below threshold {minimum:.2f}"
         results.append(
             CheckResult(
                 name=name,
                 status=CheckStatus.FAILED if failed else CheckStatus.PASSED,
                 hard=is_hard,
                 score=value,
-                detail=issues if failed else "",
+                detail=(issues or fallback_detail) if failed else "",
                 fix_hint=(verdict.fix or None) if failed else None,
                 metrics={name: round(value, 4)},
             )

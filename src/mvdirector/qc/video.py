@@ -484,7 +484,13 @@ class VideoQC:
             metrics={"face_presence": round(result.face_presence, 3)},
         )
         in_sync = result.correlation >= self._cfg.lipsync_min
-        blocking = self._cfg.lipsync_blocking
+        severe_syncnet_fail = (
+            not in_sync
+            and self._qc.lipsync_backend == "stable_syncnet"
+            and self._cfg.lipsync_severe_hard_min > 0.0
+            and result.correlation < self._cfg.lipsync_severe_hard_min
+        )
+        blocking = self._cfg.lipsync_blocking or severe_syncnet_fail
         lag_fps = result.eval_fps or fps
         lag_seconds = round(result.lag_frames / lag_fps, 3)
         sync_metrics: dict[str, float] = {
