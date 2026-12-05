@@ -28,6 +28,7 @@ from pydantic import ValidationError
 
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.workflow import WorkflowTemplate
+from mvdirector.compat import legacy as _legacy_compat
 from mvdirector.config import (
     CONFIG_FILENAME,
     DEFAULT_LLM_MODEL,
@@ -136,7 +137,7 @@ _EXTRAS_SPEC: tuple[tuple[str, tuple[str, ...], str], ...] = (
 
 @dataclass(frozen=True)
 class VideoPreset:
-    """Model-family video timing & grid defaults matching docs/workflows.md."""
+    """Video frame-grid, size-grid, and clip-length defaults (see docs/workflows.md)."""
 
     key: str
     label: str
@@ -144,55 +145,116 @@ class VideoPreset:
     frame_offset: int | None = None
     size_multiple: int | None = None
     max_clip_seconds: float | None = None
-    prompt_profile: str | None = None
+    still_prompt_cue: str | None = None
+    motion_prompt_cue: str | None = None
     lipsync_widest_framing: str | None = None
     workflow_note: str | None = None
+    deprecated: bool = False
+    # Deprecated legacy presets write the 1.2 ``comfy.prompt_profile`` key verbatim so the
+    # project.yaml stays loadable by earlier 1.x releases (removed in 2.0).
+    legacy_prompt_profile: str | None = None
+
+    @property
+    def prompt_profile(self) -> str | None:
+        """Deprecated view of the removed field (removed in 2.0)."""
+        if self.legacy_prompt_profile is not None:
+            return self.legacy_prompt_profile
+        if self.still_prompt_cue is None and self.motion_prompt_cue is None:
+            return None
+        return _legacy_compat.prompt_profile_for_cues(self.still_prompt_cue, self.motion_prompt_cue)
 
 
-VIDEO_PRESETS: dict[str, VideoPreset] = {
-    "ltx": VideoPreset(
-        key="ltx",
-        label="LTX-2 / LTX-2.3 / LTX-2.5 (8n+1 frames, 64px grid)",
-        frame_multiple=8,
-        frame_offset=1,
-        size_multiple=64,
-        max_clip_seconds=8.0,
-        prompt_profile="ltx",
-        lipsync_widest_framing="close_up",
-    ),
-    "wan": VideoPreset(
-        key="wan",
-        label="Wan 2.1 + InfiniteTalk (4n+1 frames, 64px grid)",
-        frame_multiple=4,
-        frame_offset=1,
-        size_multiple=64,
-        max_clip_seconds=8.0,
-        workflow_note=(
-            "Set `comfy.workflows.lipsync: infinitetalk_lipsync.bindings.json` in project.yaml "
-            "and export its matching `.api.json` workflow from ComfyUI."
+class _PresetMap(dict[str, VideoPreset]):
+    """Lists only the grid presets but still resolves deprecated legacy keys on lookup."""
+
+    def __missing__(self, key: str) -> VideoPreset:
+        preset = resolve_video_preset(key) if isinstance(key, str) else None
+        if preset is None:
+            raise KeyError(key)
+        return preset
+
+    def __contains__(self, key: object) -> bool:
+        if dict.__contains__(self, key):
+            return True
+        return isinstance(key, str) and key in _legacy_compat.LEGACY_VIDEO_PRESETS
+
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+VIDEO_PRESETS: dict[str, VideoPreset] = _PresetMap(
+    {
+        "8n+1": VideoPreset(
+            key="8n+1",
+            label="8n+1 frame grid, 64px size grid, clips up to 8s",
+            frame_multiple=8,
+            frame_offset=1,
+            size_multiple=64,
+            max_clip_seconds=8.0,
         ),
-    ),
-    "wan-i2v": VideoPreset(
-        key="wan-i2v",
-        label="Wan 2.1 / 2.2 / HunyuanVideo I2V (4n+1 frames, 5s clips)",
-        frame_multiple=4,
-        frame_offset=1,
-        size_multiple=1,
-        max_clip_seconds=5.0,
-    ),
-    "exact": VideoPreset(
-        key="exact",
-        label="Exact-duration / cloud API or any other model (1n+0 frames, any resolution)",
-        frame_multiple=1,
-        frame_offset=0,
-        size_multiple=1,
-        max_clip_seconds=10.0,
-    ),
-    "custom": VideoPreset(
-        key="custom",
-        label="Keep current video settings in project.yaml",
-    ),
-}
+        "4n+1": VideoPreset(
+            key="4n+1",
+            label="4n+1 frame grid, 64px size grid, clips up to 8s",
+            frame_multiple=4,
+            frame_offset=1,
+            size_multiple=64,
+            max_clip_seconds=8.0,
+        ),
+        "exact": VideoPreset(
+            key="exact",
+            label="Exact frame counts (1n+0 frames, any resolution, clips up to 10s)",
+            frame_multiple=1,
+            frame_offset=0,
+            size_multiple=1,
+            max_clip_seconds=10.0,
+        ),
+        "custom": VideoPreset(
+            key="custom",
+            label="Keep current video settings in project.yaml",
+        ),
+    }
+)
+
+
+def resolve_video_preset(key: str) -> VideoPreset | None:
+    """Return the preset for ``key``, including deprecated legacy keys (removed in 2.0)."""
+    cleaned = key.strip().lower()
+    # Plain dict lookups: the mapping's own ``in`` / ``[]`` fall back to this function.
+    grid_preset = dict.get(VIDEO_PRESETS, cleaned)
+    if grid_preset is not None:
+        return grid_preset
+    legacy = _legacy_compat.LEGACY_VIDEO_PRESETS.get(cleaned)
+    if legacy is None:
+        return None
+    profile_name = legacy.get("prompt_profile")
+    return VideoPreset(
+        key=cleaned,
+        label=str(legacy["label"]),
+        frame_multiple=legacy["frame_multiple"],  # type: ignore[arg-type]
+        frame_offset=legacy["frame_offset"],  # type: ignore[arg-type]
+        size_multiple=legacy["size_multiple"],  # type: ignore[arg-type]
+        max_clip_seconds=legacy["max_clip_seconds"],  # type: ignore[arg-type]
+        lipsync_widest_framing=legacy.get("lipsync_widest_framing"),  # type: ignore[arg-type]
+        workflow_note=legacy.get("workflow_note"),  # type: ignore[arg-type]
+        deprecated=True,
+        legacy_prompt_profile=profile_name if isinstance(profile_name, str) else None,
+    )
+
+
+def warn_deprecated_video_preset(key: str) -> None:
+    legacy = _legacy_compat.LEGACY_VIDEO_PRESETS.get(key, {})
+    replacement = legacy.get("replacement", "8n+1")
+    _legacy_compat.warn_once(
+        f"video-preset:{key}",
+        f"--video-preset {key!r}; use the grid preset {replacement!r} and set prompt cues or "
+        "planning.lipsync_widest_framing explicitly if you need them.",
+    )
+
+
+DEFAULT_NEW_PROJECT_VIDEO_PRESET = _legacy_compat.LEGACY_DEFAULT_NEW_PROJECT_PRESET
 
 
 @dataclass(frozen=True)
@@ -279,6 +341,8 @@ class SetupOptions:
     qc_vision_blind_observer: bool | None = None
     retry_in_place_repair: bool | None = None
     video_preset: str | None = None
+    # True when ``video_preset`` was filled in as a default rather than chosen by the user.
+    video_preset_is_default: bool = False
 
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
@@ -932,7 +996,7 @@ def validate_setup_options(options: SetupOptions) -> None:
             f"Invalid configuration: unknown qc.on_missing_dependency "
             f"{options.qc_on_missing_dependency!r}. Choose from: fail, skip"
         )
-    if options.video_preset is not None and options.video_preset not in VIDEO_PRESETS:
+    if options.video_preset is not None and resolve_video_preset(options.video_preset) is None:
         valid = ", ".join(VIDEO_PRESETS)
         raise ConfigError(f"Unknown video preset {options.video_preset!r}. Choose from: {valid}")
 
@@ -1113,7 +1177,10 @@ def apply_setup_config(project_dir: Path, options: SetupOptions) -> Path:
         )
 
     if options.video_preset is not None:
-        preset = VIDEO_PRESETS[options.video_preset]
+        preset = resolve_video_preset(options.video_preset)
+        assert preset is not None  # validated above
+        if preset.deprecated and not options.video_preset_is_default:
+            warn_deprecated_video_preset(preset.key)
         if preset.frame_multiple is not None:
             formatted_updates.append(
                 ("video", "frame_multiple", format_yaml_scalar(preset.frame_multiple), False)
@@ -1130,10 +1197,21 @@ def apply_setup_config(project_dir: Path, options: SetupOptions) -> Path:
             formatted_updates.append(
                 ("video", "max_clip_seconds", format_yaml_scalar(preset.max_clip_seconds), False)
             )
-        if preset.prompt_profile is not None:
+        if preset.legacy_prompt_profile is not None:
             formatted_updates.append(
-                ("comfy", "prompt_profile", format_yaml_scalar(preset.prompt_profile), False)
+                (
+                    "comfy",
+                    "prompt_profile",
+                    format_yaml_scalar(preset.legacy_prompt_profile),
+                    False,
+                )
             )
+        for field_name, value in (
+            ("still_prompt_cue", preset.still_prompt_cue),
+            ("motion_prompt_cue", preset.motion_prompt_cue),
+        ):
+            if value is not None:
+                formatted_updates.append(("comfy", field_name, format_yaml_scalar(value), False))
         if preset.lipsync_widest_framing is not None:
             formatted_updates.append(
                 (
@@ -1267,7 +1345,9 @@ __all__ = [
     "DEFAULT_OLLAMA_URL",
     "PROVIDER_ALIASES",
     "PROVIDER_MODEL_EXAMPLES",
+    "DEFAULT_NEW_PROJECT_VIDEO_PRESET",
     "VIDEO_PRESETS",
+    "resolve_video_preset",
     "ComfyProbe",
     "ComfyWiringReport",
     "EnvironmentReport",

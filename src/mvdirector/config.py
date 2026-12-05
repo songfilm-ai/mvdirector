@@ -41,6 +41,8 @@ from mvdirector.comfy.profiles import (
 from mvdirector.comfy.profiles import (
     snap_size as _snap_size,
 )
+from mvdirector.compat import legacy as _legacy_compat
+from mvdirector.compat.legacy import PromptProfile as PromptProfile  # deprecated re-export
 from mvdirector.dotenv import (
     ALLOWED_ENV_PREFIXES as _ALLOWED_ENV_PREFIXES,
 )
@@ -65,13 +67,12 @@ from mvdirector.models import (
     VideoStyle,
     _reject_bool_number,
     accept_do_not_show_alias,
+    apply_legacy_prompt_profile,
     normalize_exclusions,
     sanitize_rule_list,
+    validate_prompt_cue,
     validate_relative_asset_path,
     validate_safe_id,
-)
-from mvdirector.models import (
-    PromptProfile as PromptProfile,
 )
 
 CONFIG_FILENAME = "project.yaml"
@@ -373,7 +374,7 @@ class VideoConfig(_Section):
         default=1,
         ge=1,
         description=(
-            "Grid your workflow renders on (for example 64 for LTX, which halves the size, "
+            "Grid your workflow renders on (for example 64 for a workflow that halves the size, "
             "snaps it to 32 and upscales 2x). Above 1, generation sizes move to the nearest "
             "width and height on that grid that keep the aspect ratio within 3%, so the "
             "clip comes back at the size the quality check expects. Sizes set in "
@@ -413,15 +414,16 @@ class VideoConfig(_Section):
         allow_inf_nan=False,
         description="Extra audio/video on each side of a shot, trimmed at assembly.",
     )
-    # Frame count rule: multiple * n + offset (LTX: 8n+1, Wan/Hunyuan: 4n+1, MiniMax/exact: 1n+0).
+    # Frame count rule: multiple * n + offset (e.g. 8n+1, 4n+1, or 1n+0 for exact frame counts).
     frame_multiple: int = Field(default=8, ge=1)
     frame_offset: int = Field(default=1, ge=0)
     beats_per_bar: int = Field(default=4, ge=1)
     cut_mode: Literal["bars", "phrases", "scored"] = Field(
         default="bars",
         description=(
-            "'bars' cuts on musical bar lines (best for 2-8s LTX/Wan clips); 'phrases' cuts on "
-            "vocal phrase and section boundaries (best for 5-15s MiniMax H3 clips); 'scored' "
+            "'bars' cuts on musical bar lines (best for workflows tuned to 2-8s clips); 'phrases' "
+            "cuts on vocal phrase and section boundaries (best for workflows that handle 5-15s "
+            "clips); 'scored' "
             "scores every beat as a candidate cut (downbeats, snares, fills, energy spikes, "
             "breaths), locks section boundaries as hard anchors, and picks clip lengths per "
             "section by dynamic programming against an energy/slope pacing table."
@@ -526,7 +528,7 @@ class VideoConfig(_Section):
         default=False,
         description=(
             "Embed the shot's lyrics in composed motion prompts on lip-sync shots (useful for "
-            "video models like Seedance that read lyrics from the prompt rather than an input)."
+            "video workflows that read lyrics from the prompt rather than an input)."
         ),
     )
     # Audio-grid alignment, lip-sync offset repair, phrase slicing & finishing options.
@@ -536,8 +538,8 @@ class VideoConfig(_Section):
         le=0.25,
         allow_inf_nan=False,
         description=(
-            "Optional VAE front-crop audio shift compensation in seconds (e.g. 0.046 for "
-            "LTX-2.3/2.5 or 0.0125 for MiniMax H3; clean-room concept inspired by "
+            "Optional VAE front-crop audio shift compensation in seconds, matching the audio "
+            "front-crop of your video workflow (clean-room concept inspired by "
             "ComfyUI-Sonder-Editor)."
         ),
     )
@@ -821,6 +823,23 @@ class ComfyConfig(_Section):
         ),
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_prompt_profile(cls, data: Any) -> Any:
+        return apply_legacy_prompt_profile(
+            data, "comfy", still_key="still_prompt_cue", motion_key="motion_prompt_cue"
+        )
+
+    @property
+    def prompt_profile(self) -> str:
+        """Deprecated read-only view of the removed field (removed in 2.0)."""
+        return _legacy_compat.prompt_profile_for_cues(self.still_prompt_cue, self.motion_prompt_cue)
+
+    @field_validator("still_prompt_cue", "motion_prompt_cue")
+    @classmethod
+    def _check_prompt_cue(cls, value: str | None) -> str | None:
+        return validate_prompt_cue(value)
+
     @field_validator("base_url", "headers", "api_key_comfy_org", "output_dir", mode="before")
     @classmethod
     def _expand_connection_env(cls, value: Any, info: ValidationInfo) -> Any:
@@ -882,11 +901,19 @@ class ComfyConfig(_Section):
             "('first/second reference image') or 'tags' ('@image1', '@image2', '@video1')."
         ),
     )
-    prompt_profile: PromptProfile = Field(
-        default="generic",
+    still_prompt_cue: str | None = Field(
+        default=None,
         description=(
-            "Model-family prompt adapter applied when composing still and motion prompts "
-            "('generic', 'ltx', 'h3', 'seedance', 'magi2', or 'kling')."
+            "Optional sentence appended to every composed still prompt (for example the "
+            "phrasing your image workflow responds to best). A workflow profile's "
+            "prompt_dialect.still_cue overrides it."
+        ),
+    )
+    motion_prompt_cue: str | None = Field(
+        default=None,
+        description=(
+            "Optional sentence appended to every composed motion prompt. A workflow profile's "
+            "prompt_dialect.motion_cue overrides it."
         ),
     )
     cache_enabled: bool = Field(
@@ -931,7 +958,7 @@ class ComfyConfig(_Section):
     nag_enabled: bool = Field(
         default=False,
         description=(
-            "Enable ComfySwitchNode-gated NAG nodes (e.g. LTX2_NAG / WanVideoNAG) on distilled "
+            "Enable ComfySwitchNode-gated NAG nodes on distilled "
             "cfg=1 video workflows whenever negative_prompt is non-empty."
         ),
     )
@@ -957,10 +984,7 @@ class ComfyConfig(_Section):
     # Logical workflow name -> bindings file inside workflows_dir.
     workflows: dict[str, str] = Field(
         default_factory=lambda: {
-            "t2i": "qwen_t2i.bindings.json",
-            "still": "qwen_edit_still.bindings.json",
-            "lipsync": "ltx_lipsync.bindings.json",
-            "i2v": "ltx_i2v.bindings.json",
+            **_legacy_compat.LEGACY_DEFAULT_WORKFLOWS,
         }
     )
 

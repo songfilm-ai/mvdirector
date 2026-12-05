@@ -552,7 +552,7 @@ def test_provenance_and_declarative_execution_zero_model_spaghetti(
             inputs_caps={"single_still"},
             resolution=ResolutionSpec(size_multiple=64),
             prompt_dialect=PromptDialectSpec(
-                prompt_profile="qwen",
+                still_cue="Crisp photographic detail.",
                 reference_notation="tags",
                 negative_style="sentences",
             ),
@@ -566,7 +566,7 @@ def test_provenance_and_declarative_execution_zero_model_spaghetti(
             temporal=TemporalSpec(native_fps=25, quantizer="8n+1"),
             resolution=ResolutionSpec(size_multiple=64),
             prompt_dialect=PromptDialectSpec(
-                prompt_profile="qwen",
+                still_cue="Crisp photographic detail.",
                 reference_notation="tags",
                 negative_style="sentences",
                 disable_negative_when_distilled=True,

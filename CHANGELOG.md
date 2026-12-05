@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+Model-agnostic core, fully backwards compatible. The pipeline's own logic no longer names, detects,
+or special-cases any image or video model: everything it needs comes from each workflow's bindings
+`profile` block and `project.yaml`. Every model-specific behavior from 1.2 still works unchanged
+through a deprecated compatibility layer (`mvdirector.compat.legacy`) that logs a warning naming
+the model-agnostic replacement; that layer and the legacy templates are removed in 2.0.
+
+### Added
+
+- **Free-text prompt cues:** `comfy.still_prompt_cue` / `comfy.motion_prompt_cue` and per-workflow
+  `prompt_dialect.still_cue` / `motion_cue` append exactly the wording you choose to composed still
+  and motion prompts. Workflow cues override project cues.
+- **Neutral starter bindings:** `mvd init` also scaffolds model-neutral `t2i`, `still`, `lipsync`,
+  and `i2v` bindings whose grids come from `project.yaml`.
+- **Grid presets:** `mvd setup --video-preset` accepts `8n+1`, `4n+1`, `exact`, and `custom`.
+- **`mvd profiles --dir <folder>`** lists and policy-checks every bindings file in any folder.
+- **Model-agnostic guard:** a test fails if a generation-model name appears in core code outside the
+  deprecated compat layer.
+
+### Deprecated (removed in 2.0)
+
+- `comfy.prompt_profile` and `prompt_dialect.prompt_profile`: still accepted and translated into
+  the identical cue text; reading `.prompt_profile` and the composers' `prompt_profile=` keyword
+  still work. Set the explicit cue fields instead.
+- Capability guesses from workflow file names (64px grid, NAG support, latent sizing): still applied
+  below explicit metadata, with a warning when they change the result. Declare
+  `resolution.size_multiple`, `capabilities.supports_nag`, and `capabilities.requires_latent_size`
+  in the bindings `profile` block instead.
+- The model-named `mvd setup --video-preset` keys and quantizer aliases: still accepted with the
+  same settings. New projects keep the 1.2 default preset until 2.0.
+- The model-specific bindings in `templates/workflows/` and the model-named default
+  `comfy.workflows` entries: still shipped byte-identical and scaffolded by `mvd init`. 2.0 switches
+  the defaults to the neutral starters; model-specific examples are maintained downstream.
+
+### Changed
+
+- Docs, the MCP bootstrap guide, and the ComfyUI Dockerfile no longer recommend specific models.
+
 ## [1.2.0] - 2026-12-03
 
 Performance, color grading, and whitebox QA hardening release introducing pipelined GPU/QC concurrency over a dynamic DAG ready-queue (`comfy.max_concurrency` default `2`), five RGB-space Cinema LUT presets, a C-accelerated recursion-safe YAML loader, duet/rescue lip-sync routing (`lipsync_duet`, `lipsync_rescue`), automatic still restarts on `vision_character` failures, severe StableSyncNet hard-failure gating, superseded-clip protection (`AssetState.superseded_through`), project locking on `mvd analyze`, and assembly/audio/MCP/planning reliability fixes. Manifests from `1.0.0` and `1.1.0` load unchanged (`schema_version` `1`); `manifest.json` gains the optional `AssetState.superseded_through` field (with default `0`), so builds older than `1.2.0` cannot read manifests carrying it.

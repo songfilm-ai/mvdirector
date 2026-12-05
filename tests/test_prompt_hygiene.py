@@ -129,7 +129,7 @@ def _make_manifest(
 
 def test_config_defaults_and_validators() -> None:
     cfg = ProjectConfig()
-    assert cfg.comfy.prompt_profile == "generic"
+    assert cfg.comfy.still_prompt_cue is None and cfg.comfy.motion_prompt_cue is None
     assert cfg.qc.skip_vision_on_hard_fail is False
     assert cfg.reference.layout == "row"
     assert cfg.reference.background == "white"  # backwards-compatible default
@@ -143,14 +143,18 @@ def test_config_defaults_and_validators() -> None:
 
     assert ReferenceConfig(background="grey").background == "grey"
     assert ReferenceConfig(layout="headless_3panel").size() == (1536, 1024)
-    assert ComfyConfig(prompt_profile="ltx").prompt_profile == "ltx"
+    assert ComfyConfig(still_prompt_cue="  Crisp detail.  ").still_prompt_cue == "Crisp detail."
+    assert ComfyConfig(motion_prompt_cue="   ").motion_prompt_cue is None
+    # Unknown prompt_profile values are still rejected.
+    with pytest.raises(ValidationError):
+        ComfyConfig.model_validate({"prompt_profile": "custom_family"})
     vid_cfg = VideoConfig(letterbox_aspect="2.39:1", continue_context_seconds=2.5)
     assert vid_cfg.letterbox_aspect == "2.39:1"
     assert vid_cfg.continue_context_seconds == 2.5
     assert UpscaleConfig(max_chunk_seconds=6.0).max_chunk_seconds == 6.0
 
     with pytest.raises(ValidationError):
-        ComfyConfig(prompt_profile="unknown")  # type: ignore[arg-type]
+        ComfyConfig(unknown_field="x")  # type: ignore[call-arg]
     with pytest.raises(ValidationError):
         VideoConfig(continue_context_seconds=True)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
@@ -300,7 +304,7 @@ def test_chirality_aware_pinned_motion_clauses() -> None:
     assert "Preserve exact left/right placement:" not in sym_motion
 
 
-def test_montage_synopsis_header_lock_mouth_and_prompt_profiles() -> None:
+def test_montage_synopsis_header_lock_mouth_and_prompt_cues() -> None:
     shot = _make_shot(
         shot_type=ShotType.PERFORMANCE,
         allow_cuts=True,
@@ -317,13 +321,18 @@ def test_montage_synopsis_header_lock_mouth_and_prompt_profiles() -> None:
     assert grid_motion.startswith(expected_prefix)
     assert "[Shot 1] At 00:00.000" in grid_motion
 
-    # Prompt profiles: generic is clean no-op; non-generic appends profile-specific shaping
-    still_generic = prompts.compose_still_prompt(manifest, shot, prompt_profile="generic")
-    still_ltx = prompts.compose_still_prompt(manifest, shot, prompt_profile="ltx")
-    motion_h3 = prompts.compose_motion_prompt(manifest, shot, prompt_profile="h3")
-    assert still_ltx != still_generic
-    assert "present-tense" in still_ltx.lower()
-    assert "camera trajectory" in motion_h3.lower()
+    # Prompt cues: no cue is a clean no-op; a configured cue is appended once.
+    still_plain = prompts.compose_still_prompt(manifest, shot)
+    still_cued = prompts.compose_still_prompt(
+        manifest, shot, prompt_cue="Natural optical depth throughout."
+    )
+    motion_cued = prompts.compose_motion_prompt(
+        manifest, shot, prompt_cue="Single continuous camera trajectory."
+    )
+    assert still_cued != still_plain
+    assert still_cued.endswith("Natural optical depth throughout.")
+    assert still_cued.count("Natural optical depth throughout.") == 1
+    assert motion_cued.endswith("Single continuous camera trajectory.")
 
     # LIPSYNC shots do NOT get lock_mouth override
     lipsync_shot = _make_shot(shot_type=ShotType.LIPSYNC, lock_mouth=True)
@@ -535,7 +544,7 @@ def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
 # --------------------------------------------------------------------------- setup & template
 
 
-def test_ltx_preset_and_project_yaml_template_defaults(tmp_path: Path, monkeypatch) -> None:
+def test_grid_preset_and_project_yaml_template_defaults(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("COMFY_URL", raising=False)
     monkeypatch.delenv("MVD_LLM_URL", raising=False)
     template_res = resources.files("mvdirector") / "templates" / "project.yaml"
@@ -545,18 +554,19 @@ def test_ltx_preset_and_project_yaml_template_defaults(tmp_path: Path, monkeypat
     assert "background: white" in template_text
     assert "18% mid-gray" in template_text
 
-    # Applying the ltx preset configures prompt_profile=ltx and lipsync_widest_framing=close_up
-    assert VIDEO_PRESETS["ltx"].prompt_profile == "ltx"
-    assert VIDEO_PRESETS["ltx"].lipsync_widest_framing == "close_up"
+    # Grid presets only set the frame/size grid and clip length.
+    assert set(VIDEO_PRESETS) == {"8n+1", "4n+1", "exact", "custom"}
 
     proj_dir = tmp_path / "proj"
     proj_dir.mkdir()
     yaml_path = proj_dir / "project.yaml"
     yaml_path.write_text(template_text, encoding="utf-8")
-    apply_setup_config(proj_dir, SetupOptions(video_preset="ltx"))
+    apply_setup_config(proj_dir, SetupOptions(video_preset="8n+1"))
     loaded = load_config(yaml_path)
-    assert loaded.comfy.prompt_profile == "ltx"
-    assert loaded.planning.lipsync_widest_framing is Framing.CLOSE_UP
+    assert (loaded.video.frame_multiple, loaded.video.frame_offset) == (8, 1)
+    assert loaded.video.size_multiple == 64
+    assert loaded.comfy.still_prompt_cue is None
+    assert loaded.planning.lipsync_widest_framing is Framing.MEDIUM_CLOSE
     assert loaded.reference.background == "white"
 
 

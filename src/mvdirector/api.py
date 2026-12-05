@@ -2541,6 +2541,10 @@ def list_bundled_profiles(
     policy: PolicyConfig | None = None,
     *,
     modality: Literal["image", "video"] | None = None,
+    directory: Path | None = None,
 ) -> list[BundledProfileInfo]:
-    """List bundled workflow profiles with policy status (commercial safety, territory, VRAM)."""
-    return _list_bundled_profiles(policy, modality=modality)
+    """List workflow profiles with policy status (commercial safety, territory, VRAM).
+
+    Uses the packaged starter bindings, or every ``*.bindings.json`` in ``directory``.
+    """
+    return _list_bundled_profiles(policy, modality=modality, directory=directory)

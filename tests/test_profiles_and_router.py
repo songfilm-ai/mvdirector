@@ -171,19 +171,6 @@ def test_quantize_frames_all_modes(
     assert quantize_frames(duration, fps, spec) == expected
 
 
-@pytest.mark.parametrize(
-    ("alias", "canonical"),
-    [
-        ("wan_4n_plus_1", "4n+1"),
-        ("ltx_8n_plus_1", "8n+1"),
-        ("minimax_17k_plus_5", "17k+5"),
-    ],
-)
-def test_quantizer_aliases_normalize_cleanly(alias: str, canonical: str) -> None:
-    spec = TemporalSpec(quantizer=alias)  # type: ignore[arg-type]
-    assert spec.quantizer == canonical
-
-
 def test_quantize_frames_clamps_min_max_duration_and_negative_zero() -> None:
     spec = TemporalSpec(quantizer="exact", min_duration_sec=1.5, max_duration_sec=5.0)
     assert quantize_frames(0.0, 24, spec) == 36
@@ -218,7 +205,7 @@ def test_resolved_profile_effective_fps_and_quantize_frames() -> None:
     video_cfg = VideoConfig(fps=24, i2v_fps=12, frame_multiple=8, frame_offset=1)
 
     native_25 = _make_resolved(
-        "latentsync", temporal=TemporalSpec(native_fps=25, quantizer="exact")
+        "lipsync_25fps", temporal=TemporalSpec(native_fps=25, quantizer="exact")
     )
     assert native_25.effective_fps(video_cfg, is_lipsync=False) == 25
     assert native_25.quantize_frames(2.0, video_cfg, is_lipsync=True) == 50
@@ -234,7 +221,7 @@ def test_resolved_profile_effective_fps_and_quantize_frames() -> None:
 
 def test_resolve_size_draft_overrides_and_edge_bounds() -> None:
     profile = _make_resolved(
-        "ltx_i2v",
+        "i2v",
         resolution=ResolutionSpec(size_multiple=64, min_dim=512, max_long_edge=1920),
     )
 
@@ -435,7 +422,7 @@ def test_routing_rule_unknown_target_profile_rejected() -> None:
 
 def test_profile_metadata_merge_override_preserves_unset_fields() -> None:
     base = ProfileMetadata(
-        id="base_ltx",
+        id="base_video",
         capabilities=ProfileCapabilities(
             modality="video",
             inputs={"single_still", "audio_stem"},
@@ -445,25 +432,25 @@ def test_profile_metadata_merge_override_preserves_unset_fields() -> None:
         temporal=TemporalSpec(native_fps=24, quantizer="8n+1", min_duration_sec=1.0),
         resolution=ResolutionSpec(size_multiple=64, min_dim=256, max_long_edge=1920),
         prompt_dialect=PromptDialectSpec(
-            prompt_profile="ltx", disable_negative_when_distilled=True
+            motion_cue="Continuous physical motion.", disable_negative_when_distilled=True
         ),
         resources=ResourceSpec(vram_class="48gb", cost_tier="standard"),
-        license=LicenseSpec(name="LTX-2 Community", tier="community", commercial_safe=True),
+        license=LicenseSpec(name="Example Community", tier="community", commercial_safe=True),
     )
     override = ProfileMetadata(
         temporal=TemporalSpec(max_duration_sec=12.0),
         resources=ResourceSpec(vram_class="80gb"),
     )
     merged = base.merge_override(override)
-    assert merged.id == "base_ltx"
+    assert merged.id == "base_video"
     assert merged.temporal.native_fps == 24
     assert merged.temporal.quantizer == "8n+1"
     assert merged.temporal.max_duration_sec == 12.0
     assert merged.resolution.size_multiple == 64
-    assert merged.prompt_dialect.prompt_profile == "ltx"
+    assert merged.prompt_dialect.motion_cue == "Continuous physical motion."
     assert merged.resources.vram_class == "80gb"
     assert merged.resources.cost_tier == "standard"
-    assert merged.license.name == "LTX-2 Community"
+    assert merged.license.name == "Example Community"
 
 
 # ------------------------------------------------------------------ effective_profile
@@ -495,67 +482,98 @@ def test_effective_profile_infers_legacy_capabilities_and_model_hints() -> None:
     }
     assert still_meta.capabilities.outputs_audio is False
 
-    ltx_i2v = _make_template(
+    hero_tpl = _make_template(
         "hero_video",
-        workflow="ltx2_i2v.api.json",
+        workflow="hero_video.api.json",
         inputs={"image": b, "end_image": b, "num_frames": b, "fps": b},
         extensions=[".mp4"],
     )
-    ltx_i2v_meta = ltx_i2v.effective_profile()
-    assert ltx_i2v_meta.capabilities is not None
-    assert ltx_i2v_meta.capabilities.modality == "video"
-    assert ltx_i2v_meta.capabilities.inputs == {"single_still", "first_last_frame"}
-    assert ltx_i2v_meta.capabilities.supports_nag is True
-    assert ltx_i2v_meta.resolution.size_multiple == 64
+    hero_meta = hero_tpl.effective_profile()
+    assert hero_meta.capabilities is not None
+    assert hero_meta.capabilities.modality == "video"
+    assert hero_meta.capabilities.inputs == {"single_still", "first_last_frame"}
+    assert hero_meta.capabilities.supports_nag is True
+    assert hero_meta.resolution.size_multiple is None
 
-    ltx_lipsync = _make_template(
+    lipsync_tpl = _make_template(
         "lipsync",
-        workflow="ltx_audio.api.json",
+        workflow="audio_driven.api.json",
         inputs={"image": b, "audio": b, "num_frames": b},
         extensions=[".mp4"],
     )
-    ltx_ls_meta = ltx_lipsync.effective_profile()
-    assert ltx_ls_meta.capabilities is not None
-    assert ltx_ls_meta.capabilities.supports_nag is False
-    assert ltx_ls_meta.capabilities.outputs_audio is True
-    assert ltx_ls_meta.resolution.size_multiple == 64
+    ls_meta = lipsync_tpl.effective_profile()
+    assert ls_meta.capabilities is not None
+    assert ls_meta.capabilities.outputs_audio is True
+    # Grid, NAG support and latent sizing are never guessed from workflow names.
+    assert ls_meta.capabilities.supports_nag is True
+    assert ls_meta.capabilities.requires_latent_size is False
+    assert ls_meta.resolution.size_multiple is None
 
-    inf_tpl = _make_template(
+    duet_tpl = _make_template(
         "lipsync_duet",
-        workflow="infinitetalk_duet.api.json",
+        workflow="duet.api.json",
         inputs={"image": b, "audio": b, "audio_2": b, "mask_1": b, "mask_2": b, "driving_video": b},
         extensions=[".mp4"],
     )
-    inf_meta = inf_tpl.effective_profile()
-    assert inf_meta.capabilities is not None
-    assert inf_meta.capabilities.requires_latent_size is True
+    duet_meta = duet_tpl.effective_profile()
+    assert duet_meta.capabilities is not None
+    assert duet_meta.capabilities.requires_latent_size is False
     assert {"single_still", "audio_stem", "duet_audio_masks", "driving_video"}.issubset(
-        inf_meta.capabilities.inputs
+        duet_meta.capabilities.inputs
     )
 
 
+def test_effective_profile_ignores_workflow_names_and_honors_explicit_profile() -> None:
+    b = [Binding(node="1", field="f")]
+    inputs = {"image": b, "audio": b, "num_frames": b}
+    plain = _make_template("lipsync", workflow="any_vendor_lipsync.api.json", inputs=inputs)
+    renamed = _make_template("other", workflow="something_else.api.json", inputs=inputs)
+    assert plain.effective_profile().model_dump(
+        exclude={"id"}
+    ) == renamed.effective_profile().model_dump(exclude={"id"})
+
+    explicit = WorkflowTemplate(
+        "lipsync",
+        WorkflowBindings.model_validate(
+            {
+                "workflow": "lipsync.api.json",
+                "inputs": {
+                    "image": [{"node": "1", "field": "f"}],
+                    "audio": [{"node": "1", "field": "f"}],
+                },
+                "output": {"node": "9", "extensions": [".mp4"]},
+                "profile": {
+                    "capabilities": {
+                        "modality": "video",
+                        "inputs": ["single_still", "audio_stem"],
+                        "supports_nag": False,
+                        "requires_latent_size": True,
+                    },
+                    "resolution": {"size_multiple": 64},
+                },
+            }
+        ),
+        graph={},
+    )
+    meta = explicit.effective_profile()
+    assert meta.capabilities is not None
+    assert meta.capabilities.supports_nag is False
+    assert meta.capabilities.requires_latent_size is True
+    assert meta.resolution.size_multiple == 64
+    # An explicit capability block declares its inputs exactly.
+    assert meta.capabilities.inputs == {"single_still", "audio_stem"}
+
+
 @pytest.mark.parametrize(
-    ("filename", "modality", "quantizer", "prompt_profile", "vram_class", "cost_tier"),
+    ("filename", "modality", "inputs"),
     [
-        ("qwen_t2i.bindings.json", "image", "exact", "qwen", "24gb", "standard"),
-        ("qwen_edit_still.bindings.json", "image", "exact", "qwen", "24gb", "standard"),
-        ("ltx_i2v.bindings.json", "video", "8n+1", "ltx", "48gb", "standard"),
-        ("ltx_lipsync.bindings.json", "video", "8n+1", "ltx", "48gb", "standard"),
-        ("infinitetalk_lipsync.bindings.json", "video", "4n+1", "wan", "48gb", "hero"),
-        ("latentsync_lipsync.bindings.json", "video", "exact", "generic", "24gb", "standard"),
-        ("r2v_audiolock_lipsync.bindings.json", "video", "4n+1", "wan", "80gb", "hero"),
-        ("seedance_lipsync.bindings.json", "video", "exact", "seedance", "24gb", "burst"),
-        ("latent_refine_upscale.bindings.json", "video", "exact", "generic", "24gb", "standard"),
+        ("t2i.bindings.json", "image", set()),
+        ("still.bindings.json", "image", {"single_still", "multi_image_ref", "edit_source"}),
+        ("lipsync.bindings.json", "video", {"single_still", "audio_stem"}),
+        ("i2v.bindings.json", "video", {"single_still"}),
     ],
 )
-def test_all_nine_bundled_bindings_expose_explicit_profiles(
-    filename: str,
-    modality: str,
-    quantizer: str,
-    prompt_profile: str,
-    vram_class: str,
-    cost_tier: str,
-) -> None:
+def test_starter_bindings_are_model_neutral(filename: str, modality: str, inputs: set[str]) -> None:
     raw = (BUNDLED_WORKFLOWS_DIR / filename).read_text(encoding="utf-8")
     bindings = WorkflowBindings.model_validate_json(raw)
     assert bindings.profile is not None
@@ -564,10 +582,25 @@ def test_all_nine_bundled_bindings_expose_explicit_profiles(
     assert meta.id == stem
     assert meta.capabilities is not None
     assert meta.capabilities.modality == modality
-    assert meta.temporal.quantizer == quantizer
-    assert meta.prompt_dialect.prompt_profile == prompt_profile
-    assert meta.resources.vram_class == vram_class
-    assert meta.resources.cost_tier == cost_tier
+    assert meta.capabilities.inputs == inputs
+    # Starters defer grids and prompt wording to project.yaml and declare no vendor license.
+    assert meta.resolution.size_multiple is None
+    assert meta.prompt_dialect.still_cue is None and meta.prompt_dialect.motion_cue is None
+    assert meta.license.name == "unspecified"
+
+
+def test_bundled_workflow_folder_ships_starters_plus_listed_legacy_files() -> None:
+    from mvdirector.compat.legacy import LEGACY_TEMPLATE_FILES
+
+    shipped = {p.name for p in BUNDLED_WORKFLOWS_DIR.glob("*.bindings.json")}
+    starters = {
+        "i2v.bindings.json",
+        "lipsync.bindings.json",
+        "still.bindings.json",
+        "t2i.bindings.json",
+    }
+    # Every non-starter template must be a deprecated legacy file tracked for 2.0 removal.
+    assert shipped == starters | set(LEGACY_TEMPLATE_FILES)
 
 
 # ------------------------------------------------------------------ PolicyFilter & ProfileRouter
@@ -914,7 +947,8 @@ def test_prompt_dialects_palette_cues_and_negative_formatting() -> None:
     )
     shot = _make_shot(palette_mode=PaletteMode.MEMORY)
     dialect = PromptDialectSpec(
-        prompt_profile="seedance",
+        still_cue="Lock subject identity cleanly.",
+        motion_cue="Follow rhythmic motion beats smoothly.",
         reference_notation="tags",
         negative_style="sentences",
         disable_negative_when_distilled=True,
@@ -930,6 +964,8 @@ def test_prompt_dialects_palette_cues_and_negative_formatting() -> None:
     assert "@image1" in still_prompt
     assert "nostalgic" in still_prompt.lower()
     assert "#" not in still_prompt
+    assert still_prompt.endswith("Lock subject identity cleanly.")
+    assert "rhythmic motion beats" not in still_prompt
 
     motion_prompt = prompts.compose_motion_prompt(
         manifest,
@@ -940,6 +976,7 @@ def test_prompt_dialects_palette_cues_and_negative_formatting() -> None:
     assert "@image1" in motion_prompt
     assert "@video1" in motion_prompt
     assert "nostalgic" in motion_prompt.lower()
+    assert motion_prompt.endswith("Follow rhythmic motion beats smoothly.")
 
     # Negative prompt formatting modes & empty-input guards.
     assert prompts.format_negative_prompt("blurry, watermark") == "blurry, watermark"

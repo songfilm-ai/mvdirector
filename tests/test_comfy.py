@@ -152,17 +152,17 @@ def test_free_memory_posts_to_free_endpoint():
 
 
 def test_bindings_defaults_expand_allowed_env_vars(tmp_path, monkeypatch):
-    monkeypatch.setenv("COMFY_SEEDANCE_API_KEY", "sk-seedance-123")
+    monkeypatch.setenv("COMFY_PARTNER_API_KEY", "sk-partner-123")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-123")
     write_workflows(tmp_path, {"still": ".png"})
     path = tmp_path / "still.bindings.json"
     bindings = json.loads(path.read_text())
     bindings["inputs"]["api_key"] = [{"node": "1", "field": "negative"}]
-    bindings["defaults"] = {"api_key": "${COMFY_SEEDANCE_API_KEY}"}
+    bindings["defaults"] = {"api_key": "${COMFY_PARTNER_API_KEY}"}
     path.write_text(json.dumps(bindings))
     loaded = WorkflowTemplate.load("still", path, root=tmp_path)
     graph = loaded.render({"positive_prompt": "hi", "seed": 1})
-    assert graph["1"]["inputs"]["negative"] == "sk-seedance-123"
+    assert graph["1"]["inputs"]["negative"] == "sk-partner-123"
 
     bindings["defaults"] = {"api_key": "${ANTHROPIC_API_KEY}"}
     path.write_text(json.dumps(bindings))
@@ -243,7 +243,7 @@ def _multi_image_template(**binding_overrides):
         "11": {"class_type": "LoadImage", "inputs": {"image": "plate.png"}},
         "12": {"class_type": "LoadImage", "inputs": {"image": "prop.png"}},
         "20": {
-            "class_type": "TextEncodeQwenImage21",
+            "class_type": "TextEncodeMultiImage",
             "inputs": {
                 "prompt": "",
                 "images.image_1": ["10", 0],
@@ -306,7 +306,7 @@ def test_render_never_cuts_out_the_required_reference_or_a_defaulted_image():
 def test_render_compacts_zero_based_reference_multi_latent_slots():
     bindings = WorkflowBindings.model_validate(
         {
-            "workflow": "flux3.api.json",
+            "workflow": "multiref_edit.api.json",
             "inputs": {
                 "positive_prompt": [{"node": "4", "field": "text"}],
                 "reference_image": [{"node": "470", "field": "image"}],
@@ -332,7 +332,7 @@ def test_render_compacts_zero_based_reference_multi_latent_slots():
         },
         "14": {"class_type": "SaveImage", "inputs": {"images": ["10", 0]}},
     }
-    tpl = WorkflowTemplate("flux3_edit", bindings, graph_raw)
+    tpl = WorkflowTemplate("multiref_edit", bindings, graph_raw)
     rendered = tpl.render(
         {"positive_prompt": "x", "reference_image": "a.png", "set_image": "set.png"}
     )

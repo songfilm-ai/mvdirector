@@ -38,16 +38,16 @@ video:
   height: 720
   draft_width: null              # optional width for --draft runs (defaults to half-res)
   draft_height: null             # optional height for --draft runs
-  size_multiple: 1               # grid your workflow renders on (LTX: 64); sizes snap to it, keeping the aspect
+  size_multiple: 1               # grid your workflow renders on (e.g. 16 or 64); sizes snap to it, keeping the aspect
   fps: 24
   max_clip_seconds: 8.0          # longest clip your video workflow handles well
   min_clip_seconds: 2.5          # bars/phrases only; scored uses the genre's readability floor
   broll_min_clip_seconds: null   # optional shorter min clip for high-intensity non-vocal B-roll drops
   handle_seconds: 0.25           # extra on each side of a shot, trimmed at assembly
-  frame_multiple: 8              # frame rule multiple*n+offset (LTX: 8/1, Wan: 4/1, MiniMax: 1/0)
+  frame_multiple: 8              # frame rule multiple*n+offset (e.g. 8/1, 4/1, or 1/0 for exact counts)
   frame_offset: 1
   beats_per_bar: 4
-  cut_mode: bars                 # bars (musical grid) | phrases (vocal/section phrases, e.g. MiniMax H3) | scored (beat-salience DP per section)
+  cut_mode: bars                 # bars (musical grid) | phrases (vocal/section phrases, for long-clip workflows) | scored (beat-salience DP per section)
   pacing_scale: 1.0              # scored only: <1 faster hyper-cut, >1 longer dreamy holds
   anti_monotony_weight: 1.0      # scored only: penalty for 3+ equal-length clips in a row
   cut_anticipation_frames: 2     # scored only: cut this many frames ahead of the beat (0-3)
@@ -61,7 +61,7 @@ video:
   motion_single_take: true       # enforce single-take and framing continuity in motion prompts
   motion_no_subtitles: true      # prevent video models from rendering karaoke subtitles (not used in mix mode)
   motion_no_music: true          # tell audio-video models not to hallucinate background music
-  motion_include_lyrics: false   # set true for prompt-driven lip-sync models (e.g. Seedance)
+  motion_include_lyrics: false   # set true for lip-sync workflows that read lyrics from the prompt
   assembly_intercut: false       # true = beat-lock intercut high-intensity non-lipsync runs at assembly
   assembly_intercut_min_intensity: 0.7  # minimum section intensity (0-1) to trigger assembly_intercut
   assembly_intercut_anticipation_frames: 1  # frames before beat for assembly_intercut cuts (0-3)
@@ -94,8 +94,8 @@ comfy:
   output_dir: null               # ComfyUI's output folder (e.g. ${COMFY_OUTPUT_DIR}) to also delete downloaded files
   workflows_dir: workflows
   reference_notation: prose      # prose ('first/second reference image') | tags ('@image1', '@video1')
-  prompt_profile: generic        # generic | ltx | h3 | seedance | magi2 | kling
-  workflows:                     # starter examples; point these at bindings for any model you prefer
+  prompt_profile: generic        # deprecated; set still_prompt_cue / motion_prompt_cue for custom prompt wording
+  workflows:                     # point these at bindings for any model (t2i/still/lipsync/i2v.bindings.json are neutral starters)
     t2i: qwen_t2i.bindings.json            # reference portrait and b-roll stills
     still: qwen_edit_still.bindings.json   # singer stills from the reference portrait
     lipsync: ltx_lipsync.bindings.json     # image + audio -> video

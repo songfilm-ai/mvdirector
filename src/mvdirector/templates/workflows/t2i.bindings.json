@@ -1,0 +1,24 @@
+{
+  "description": "Text-to-image starter. Used for reference portrait candidates, set plates and b-roll stills. Works with any image model you run in ComfyUI: export your graph as t2i.api.json and replace the example node ids below with the ids from your exported workflow.",
+  "workflow": "t2i.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "seed": [{"node": "3", "field": "seed"}],
+    "width": [{"node": "58", "field": "width"}],
+    "height": [{"node": "58", "field": "height"}],
+    "steps": [{"node": "3", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "seed"],
+  "defaults": {},
+  "output": {"node": "60", "extensions": [".png"]},
+  "profile": {
+    "capabilities": {
+      "modality": "image",
+      "inputs": []
+    },
+    "temporal": {
+      "quantizer": "exact"
+    }
+  }
+}
