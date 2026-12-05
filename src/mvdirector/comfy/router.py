@@ -770,8 +770,12 @@ _SYMLINK_ERRNOS = frozenset(
 )
 
 
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
 def _single_line_reason(exc: BaseException) -> str:
-    return " ".join(str(exc).splitlines())
+    collapsed = " ".join(str(exc).splitlines())
+    return _CTRL_CHARS_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", collapsed)
 
 
 def _is_symlink_safe(path: Path) -> bool:
@@ -863,9 +867,9 @@ def _read_bindings_entry(entry: Any) -> str | None:
         if raw is None:
             return None
     else:
-        if not entry.is_file():
-            return None
         try:
+            if not entry.is_file():
+                return None
             with entry.open("rb") as handle:
                 raw = handle.read(_MAX_BINDINGS_FILE_BYTES + 1)
         except OSError as exc:
@@ -941,6 +945,12 @@ def list_bundled_profiles(
             )
             continue
         pid = meta.id or stem
+        if not pid:
+            log.warning(
+                "Skipping invalid bindings file %r: empty profile id.",
+                entry.name,
+            )
+            continue
         if modality is not None and (
             meta.capabilities is None or meta.capabilities.modality != modality
         ):

@@ -548,6 +548,8 @@ def test_list_profiles_skips_bad_files_and_continues(
     (catalog / "03_huge.bindings.json").write_text(" " * (1024 * 1024 + 1), encoding="utf-8")
     unreadable = catalog / "04_unreadable.bindings.json"
     unreadable.write_text("{}", encoding="utf-8")
+    valid_t2i = (STARTERS / "t2i.bindings.json").read_text(encoding="utf-8")
+    (catalog / ".bindings.json").write_text(valid_t2i, encoding="utf-8")
     (catalog / "folder.bindings.json").mkdir()
     if hasattr(os, "mkfifo"):
         os.mkfifo(catalog / "pipe.bindings.json")
@@ -556,7 +558,7 @@ def test_list_profiles_skips_bad_files_and_continues(
 
     def _deny_unreadable(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
         if Path(path) == unreadable:
-            raise PermissionError("permission denied")
+            raise PermissionError("permission\ndenied\x1b[31m")
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", _deny_unreadable)
@@ -565,8 +567,12 @@ def test_list_profiles_skips_bad_files_and_continues(
         ids = {e.profile_id for e in list_bundled_profiles(directory=catalog)}
 
     assert ids == {"open_image", "noncommercial_image", "big_video", "gated_video"}
+    for rec in caplog.records:
+        assert "\n" not in rec.message
+        assert "\x1b" not in rec.message
     warnings = "\n".join(rec.message for rec in caplog.records)
     for bad_name in (
+        ".bindings.json",
         "00_broken_json.bindings.json",
         "01_bad_schema.bindings.json",
         "02_bad_utf8.bindings.json",
@@ -575,6 +581,7 @@ def test_list_profiles_skips_bad_files_and_continues(
     ):
         assert bad_name in warnings
     assert "larger than" in warnings
+    assert "\\x1b[31m" in warnings
 
 
 def test_list_profiles_never_follows_symlinks(
@@ -641,3 +648,38 @@ def test_list_profiles_never_follows_symlinks(
         raced_ids = {e.profile_id for e in list_bundled_profiles(directory=catalog)}
     assert raced_ids == {"noncommercial_image", "big_video", "gated_video"}
     assert any("open_image.bindings.json" in rec.message for rec in caplog.records)
+
+
+def test_list_profiles_boundary_size_and_zipped_traversable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exact 1 MiB files succeed while 1 MiB + 1 byte and zipped bad entries are skipped."""
+    import zipfile
+
+    from mvdirector.comfy import router as router_mod
+
+    valid_text = (STARTERS / "t2i.bindings.json").read_text(encoding="utf-8")
+    pad = router_mod._MAX_BINDINGS_FILE_BYTES - len(valid_text.encode("utf-8"))
+    bound_dir = tmp_path / "bound"
+    bound_dir.mkdir()
+    (bound_dir / "exact.bindings.json").write_text(valid_text + (" " * pad), encoding="utf-8")
+    (bound_dir / "too_big.bindings.json").write_text(
+        valid_text + (" " * (pad + 1)), encoding="utf-8"
+    )
+    assert [e.profile_id for e in list_bundled_profiles(directory=bound_dir)] == ["exact"]
+
+    zpath = tmp_path / "pkg.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("workflows/00_bad.bindings.json", "{not json")
+        zf.writestr("workflows/01_huge.bindings.json", " " * (1024 * 1024 + 1))
+        zf.writestr("workflows/02_dir.bindings.json/", "")
+        zf.writestr("workflows/03_good.bindings.json", valid_text)
+    with zipfile.ZipFile(zpath, "r") as zf:
+        z_root = zipfile.Path(zf, "workflows/")
+
+        class _FakePkgRoot:
+            def __truediv__(self, other: str) -> Any:
+                return z_root if other == "workflows" else self
+
+        monkeypatch.setattr(router_mod.resources, "files", lambda _pkg: _FakePkgRoot())
+        assert [e.profile_id for e in list_bundled_profiles()] == ["03_good"]
