@@ -372,7 +372,7 @@ def setup(
     video_preset: str | None = typer.Option(
         None,
         "--video-preset",
-        help="Video model family preset: ltx, wan, wan-i2v, exact, or custom.",
+        help="Video frame/size grid preset: 8n+1, 4n+1, exact, or custom.",
     ),
     non_interactive: bool = typer.Option(
         False,
@@ -453,8 +453,13 @@ def setup(
             MVDError(f"Unsupported --llm-provider {chosen_provider!r}. Choose from: {valid}")
         )
 
-    chosen_preset = (video_preset or ("custom" if not is_new else "ltx")).strip().lower()
-    if chosen_preset not in setup_mod.VIDEO_PRESETS:
+    preset_is_default = video_preset is None
+    chosen_preset = (
+        (video_preset or ("custom" if not is_new else setup_mod.DEFAULT_NEW_PROJECT_VIDEO_PRESET))
+        .strip()
+        .lower()
+    )
+    if setup_mod.resolve_video_preset(chosen_preset) is None:
         valid = ", ".join(setup_mod.VIDEO_PRESETS)
         raise _fail(MVDError(f"Unsupported --video-preset {chosen_preset!r}. Choose from: {valid}"))
 
@@ -736,15 +741,20 @@ def setup(
                 continue
             force_key_prompt = bad_key_error
 
-        typer.echo("Video model family presets:")
+        typer.echo("Video grid presets (match your video workflow's frame and size rules):")
         for key, preset in setup_mod.VIDEO_PRESETS.items():
             typer.echo(f"  {key:<8} {preset.label}")
+        default_preset = setup_mod.resolve_video_preset(chosen_preset)
+        if default_preset is not None and default_preset.deprecated:
+            typer.echo(f"  {chosen_preset:<8} {default_preset.label}")
         preset_keys = "/".join(setup_mod.VIDEO_PRESETS)
         while True:
             raw_preset = (
                 typer.prompt(f"Video preset ({preset_keys})", default=chosen_preset).strip().lower()
             )
-            if raw_preset in setup_mod.VIDEO_PRESETS:
+            if setup_mod.resolve_video_preset(raw_preset) is not None:
+                if raw_preset != chosen_preset:
+                    preset_is_default = False
                 chosen_preset = raw_preset
                 break
             _yellow(f"Choose one of: {', '.join(setup_mod.VIDEO_PRESETS)}")
@@ -809,6 +819,7 @@ def setup(
             qc_on_missing_dependency=qc_missing_policy,
             qc_vision_enabled=chosen_vision,
             video_preset=chosen_preset,
+            video_preset_is_default=preset_is_default,
         ),
         comfy_probe=active_comfy_probe,
         project_mode=existing_mode,
@@ -887,8 +898,8 @@ def setup(
             f"Note: export {chosen_comfy_token_env}=<your-token> before running `mvd validate`."
         )
 
-    preset_obj = setup_mod.VIDEO_PRESETS[chosen_preset]
-    if preset_obj.workflow_note:
+    preset_obj = setup_mod.resolve_video_preset(chosen_preset)
+    if preset_obj is not None and preset_obj.workflow_note:
         _yellow(f"Note ({chosen_preset}): {preset_obj.workflow_note}")
 
     if chosen_llm_enabled and chosen_provider in _CLOUD_KEY_HINTS:
@@ -2613,10 +2624,15 @@ def profiles(
     json_output: bool = typer.Option(
         False,
         "--json",
-        help="Emit bundled profile catalog and policy status as JSON.",
+        help="Emit the profile catalog and policy status as JSON.",
+    ),
+    directory: Path | None = typer.Option(
+        None,
+        "--dir",
+        help="Folder of *.bindings.json files to list (default: the packaged starter bindings).",
     ),
 ) -> None:
-    """List bundled workflow profiles, technical specs, licenses, and policy status."""
+    """List workflow profiles, technical specs, licenses, and policy status."""
     import json
 
     from pydantic import ValidationError
@@ -2646,7 +2662,10 @@ def profiles(
     except ValidationError as exc:
         raise _fail(ConfigError(f"Invalid policy option:\n{exc}")) from exc
 
-    entries = api.list_bundled_profiles(policy, modality=mod_filter)
+    try:
+        entries = api.list_bundled_profiles(policy, modality=mod_filter, directory=directory)
+    except ConfigError as exc:
+        raise _fail(exc) from exc
     if json_output:
         typer.echo(json.dumps([entry.to_dict() for entry in entries], indent=2))
         return

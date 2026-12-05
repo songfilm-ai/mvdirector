@@ -463,8 +463,8 @@ def prepare_audio_slice(
 ) -> Path:
     """Slice ``[start, end]`` with optional rational VAE front-crop offset & mirror tail padding.
 
-    When ``vae_offset_seconds`` is non-zero (e.g. ``0.046`` for LTX-2.3/2.5 or ``0.0125`` for
-    MiniMax H3), shifts the cut window using exact ``Fraction`` sample arithmetic so ComfyUI's
+    When ``vae_offset_seconds`` is non-zero (the audio front-crop of the active video
+    workflow), shifts the cut window using exact ``Fraction`` sample arithmetic so ComfyUI's
     VAE front-crop lands in phase with the video frames. When ``mirror_pad`` is true and
     ``target_duration`` exceeds available audio, extends the tail smoothly via
     ``mirror_pad_audio`` instead of leaving silence cliffs.

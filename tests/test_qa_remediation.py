@@ -17,6 +17,7 @@ from PIL import Image
 from mvdirector import media
 from mvdirector.audio import analysis as audio_mod
 from mvdirector.comfy.client import ComfyClient
+from mvdirector.comfy.profiles import ProfileCapabilities, ProfileMetadata
 from mvdirector.comfy.workflow import Binding, OutputSpec, WorkflowBindings, WorkflowTemplate
 from mvdirector.config import ProjectConfig
 from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
@@ -171,7 +172,7 @@ def test_wb05_autogrow_compaction_drops_middle_loader_contiguously() -> None:
         "471": {"class_type": "LoadImage", "inputs": {"image": "b.png"}},
         "473": {"class_type": "LoadImage", "inputs": {"image": "c.png"}},
         "459:474": {
-            "class_type": "TextEncodeQwenImage21",
+            "class_type": "TextEncodeMultiImage",
             "inputs": {
                 "prompt": "p",
                 "images.image_1": ["470", 0],
@@ -182,7 +183,7 @@ def test_wb05_autogrow_compaction_drops_middle_loader_contiguously() -> None:
         "461": {"class_type": "SaveImage", "inputs": {"images": ["459:474", 0]}},
     }
     bindings = WorkflowBindings(
-        workflow="qwen_edit_still.api.json",
+        workflow="still.api.json",
         inputs={
             "reference_image": [Binding(node="470", field="image")],
             "reference_image_2": [Binding(node="471", field="image")],
@@ -284,12 +285,12 @@ def test_wb05_video_attempt1_character_fail_restarts_still_with_director_note(
     assert len(shot.video.attempts) == 2
 
 
-def test_wb06_infinitetalk_latent_sizing_duet_routing_and_masks(
+def test_wb06_native_latent_sizing_duet_routing_and_masks(
     project: Project, sample_png: bytes
 ) -> None:
-    assert ShotRunner._compute_infinitetalk_latent_size(1280, 720) == (848, 480)
-    assert ShotRunner._compute_infinitetalk_latent_size(720, 1280) == (480, 848)
-    lat_w, lat_h = ShotRunner._compute_infinitetalk_latent_size(1024, 1024)
+    assert ShotRunner._compute_native_latent_size(1280, 720) == (848, 480)
+    assert ShotRunner._compute_native_latent_size(720, 1280) == (480, 848)
+    lat_w, lat_h = ShotRunner._compute_native_latent_size(1024, 1024)
     assert lat_w == lat_h and lat_w % 16 == 0 and lat_w * lat_h <= 832 * 480 + 16 * 1024
 
     manifest = _make_manifest()
@@ -308,7 +309,7 @@ def test_wb06_infinitetalk_latent_sizing_duet_routing_and_masks(
     solo_tpl = WorkflowTemplate(
         "lipsync",
         WorkflowBindings(
-            workflow="infinitetalk_lipsync.api.json",
+            workflow="rescue_lipsync.api.json",
             inputs={"audio": [Binding(node="1", field="audio")]},
             output=OutputSpec(node="1", extensions=[".mp4"]),
         ),
@@ -317,7 +318,7 @@ def test_wb06_infinitetalk_latent_sizing_duet_routing_and_masks(
     duet_tpl = WorkflowTemplate(
         "lipsync_duet",
         WorkflowBindings(
-            workflow="infinitetalk_duet_lipsync.api.json",
+            workflow="duet_lipsync.api.json",
             inputs={
                 "audio": [Binding(node="1", field="audio")],
                 "audio_2": [Binding(node="1", field="audio_2")],
@@ -420,7 +421,7 @@ def test_wb08_sanitize_retry_params_clamps_distilled_steps() -> None:
     it_tpl = WorkflowTemplate(
         "lipsync",
         WorkflowBindings(
-            workflow="infinitetalk_lipsync.api.json",
+            workflow="rescue_lipsync.api.json",
             inputs={
                 "steps": [Binding(node="1", field="steps")],
                 "audio_scale": [Binding(node="1", field="audio_scale")],
@@ -438,7 +439,7 @@ def test_wb08_sanitize_retry_params_clamps_distilled_steps() -> None:
         params={"steps": 40},
     )
     sanitized = ShotRunner._sanitize_retry_params(it_tpl, attempt)
-    assert sanitized["steps"] == 9  # capped from 40 for 6-step distilled LightX2V
+    assert sanitized["steps"] == 9  # capped from 40 for a 6-step distilled workflow
     assert sanitized["audio_scale"] == 1.15
 
 
@@ -621,19 +622,25 @@ def test_wb15_opening_lipsync_shot_still_routes_to_rescue_when_hero_video_has_no
         )
     ]
 
-    ltx_tpl = WorkflowTemplate(
+    primary_tpl = WorkflowTemplate(
         "lipsync",
         WorkflowBindings(
-            workflow="ltx2_lipsync.api.json",
+            workflow="lipsync.api.json",
             inputs={"audio": [Binding(node="1", field="audio")]},
             output=OutputSpec(node="1", extensions=[".mp4"]),
+            # A distilled primary that cannot use NAG is what makes the rescue slot eligible.
+            profile=ProfileMetadata(
+                capabilities=ProfileCapabilities(
+                    modality="video", inputs={"audio_stem"}, supports_nag=False
+                )
+            ),
         ),
         {"1": {"class_type": "N", "inputs": {"audio": "a.wav"}}},
     )
     rescue_tpl = WorkflowTemplate(
         "lipsync_rescue",
         WorkflowBindings(
-            workflow="infinitetalk_lipsync.api.json",
+            workflow="rescue_lipsync.api.json",
             inputs={"audio": [Binding(node="1", field="audio")]},
             output=OutputSpec(node="1", extensions=[".mp4"]),
         ),
@@ -655,7 +662,7 @@ def test_wb15_opening_lipsync_shot_still_routes_to_rescue_when_hero_video_has_no
         QualityGates(image=None, video=None, face_analyzer=None),  # type: ignore[arg-type]
         RetryPolicy(project.config.retry, project.config.seed, llm=None),
         {
-            "lipsync": ltx_tpl,
+            "lipsync": primary_tpl,
             "lipsync_rescue": rescue_tpl,
             "hero_video": hero_i2v_tpl,
             "i2v": hero_i2v_tpl,
@@ -692,7 +699,7 @@ def test_wb06_solo_shot_on_unified_duet_template_does_not_force_two_speakers(
     unified_tpl = WorkflowTemplate(
         "lipsync",
         WorkflowBindings(
-            workflow="infinitetalk_unified.api.json",
+            workflow="unified_lipsync.api.json",
             inputs={
                 "image": [Binding(node="1", field="image")],
                 "num_frames": [Binding(node="2", field="length")],

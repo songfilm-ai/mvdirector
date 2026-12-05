@@ -227,7 +227,7 @@ def test_apply_setup_config_preserves_comments_and_validates(tmp_path: Path) -> 
             llm_provider="ollama",
             llm_model="qwen2.5vl:7b",
             qc_on_missing_dependency="skip",
-            video_preset="wan",
+            video_preset="4n+1",
         ),
     )
 
@@ -323,12 +323,11 @@ def test_cli_setup_non_interactive_creates_and_configures(
             "--comfy-url",
             "http://127.0.0.1:8188",
             "--video-preset",
-            "wan",
+            "4n+1",
         ],
     )
     assert res.exit_code == 0, res.output
     assert "Created and configured" in res.stdout
-    assert "infinitetalk_lipsync.bindings.json" in res.stdout
 
     cfg = load_config(target / CONFIG_FILENAME)
     assert cfg.title == "Neon Drive"
@@ -362,7 +361,7 @@ def test_cli_setup_interactive_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     target = tmp_path / "starlight"
 
     # Prompts: confirm create, title, comfy url, llm provider, ollama model, video preset
-    answers = "y\nStarlight Echo\nhttp://127.0.0.1:8188\nollama\ngemma3:12b\nltx\n"
+    answers = "y\nStarlight Echo\nhttp://127.0.0.1:8188\nollama\ngemma3:12b\n8n+1\n"
     res = runner.invoke(app, ["setup", str(target)], input=answers)
     assert res.exit_code == 0, res.output
     assert "LLM JSON check passed" in res.stdout
@@ -509,7 +508,7 @@ def test_cli_setup_remote_comfy_interactive_and_non_interactive(
     # Interactive: enter remote ComfyUI URL + COMFY_TOKEN (leave token secret blank) -> note shown.
     target = tmp_path / "remote-interactive"
     answers = (
-        "y\nRemote Track\nhttps://gpu.example.com:8188\nCOMFY_TOKEN\n\nollama\ngemma3:12b\nltx\n"
+        "y\nRemote Track\nhttps://gpu.example.com:8188\nCOMFY_TOKEN\n\nollama\ngemma3:12b\n8n+1\n"
     )
     res = runner.invoke(app, ["setup", str(target)], input=answers)
     assert res.exit_code == 0, res.output
@@ -737,7 +736,7 @@ def test_cli_setup_bad_key_retry_and_quota_switch_to_ollama(
     target1 = tmp_path / "retry-key"
     answers1 = (
         "y\nRetry Key\nhttp://127.0.0.1:8188\nopenai\ngpt-4o\nsk-wrong\n"
-        "retry\ngpt-4o\nsk-good\nltx\ny\n"
+        "retry\ngpt-4o\nsk-good\n8n+1\ny\n"
     )
     res1 = runner.invoke(app, ["setup", str(target1)], input=answers1)
     assert res1.exit_code == 0, res1.output
@@ -759,7 +758,7 @@ def test_cli_setup_bad_key_retry_and_quota_switch_to_ollama(
     target2 = tmp_path / "quota-switch"
     answers2 = (
         "y\nQuota Switch\nhttp://127.0.0.1:8188\nopenai\ngpt-4o\nsk-empty-quota\n"
-        "switch\nollama\ngemma3:12b\nltx\n"
+        "switch\nollama\ngemma3:12b\n8n+1\n"
     )
     res2 = runner.invoke(app, ["setup", str(target2)], input=answers2)
     assert res2.exit_code == 0, res2.output
@@ -808,7 +807,7 @@ def test_cli_setup_bad_key_retry_and_quota_switch_to_ollama(
     )
     target3 = tmp_path / "auto-ollama"
     # confirm, title, comfy url, provider=ollama, install=y, model, pull=y, preset
-    answers3 = "y\nAuto Ollama\nhttp://127.0.0.1:8188\nollama\ny\ngemma3:12b\ny\nltx\n"
+    answers3 = "y\nAuto Ollama\nhttp://127.0.0.1:8188\nollama\ny\ngemma3:12b\ny\n8n+1\n"
     res3 = runner.invoke(app, ["setup", str(target3)], input=answers3)
     assert res3.exit_code == 0, res3.output
     assert events == ["install", "start", "pull:gemma3:12b"]
@@ -1026,7 +1025,7 @@ def test_cli_setup_drops_abandoned_provider_secret_on_switch_and_respects_existi
             "switch",  # switch provider after vision quota failure
             "ollama",  # new provider
             "gemma3:12b",  # model
-            "ltx",  # video preset
+            "8n+1",  # video preset
             "",
         ]
     )

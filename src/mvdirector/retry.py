@@ -95,7 +95,7 @@ class _RewriteReply(BaseModel):
 _PROMPT_FAILURE_CHECKS = frozenset({"vision_spec", "no_people", "face_framing"})
 _REPAIRABLE_STILL_CHECKS = frozenset({"vision_spec", "vision_artifacts", "no_people"})
 # Knuth's 32-bit multiplicative hashing stride keeps sequential retry seeds well-dispersed inside
-# 32-bit unsigned/signed bounds (video models such as MiniMax H3 truncate 64-bit seeds mod 2**32;
+# 32-bit unsigned/signed bounds (some video workflows truncate 64-bit seeds mod 2**32;
 # inspired by JavaDerek/music-video-pipeline workflow_graph.py).
 _KNUTH_SEED_STRIDE = 2654435761
 _SEED_MODULUS = 2**31 - 1

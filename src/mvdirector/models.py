@@ -12,10 +12,11 @@ be moved between machines.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import unicodedata
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
@@ -31,7 +32,10 @@ from pydantic import (
     model_validator,
 )
 
+from mvdirector.compat.legacy import PromptProfile as PromptProfile  # deprecated re-export
 from mvdirector.errors import UnknownIdError
+
+_log = logging.getLogger(__name__)
 
 ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
@@ -46,20 +50,7 @@ _ANCHOR_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 _MAX_RULE_CHARS = 240
 _MAX_RULE_ITEMS = 64
 
-PromptProfile = Literal[
-    "generic",
-    "ltx",
-    "h3",
-    "wan",
-    "qwen",
-    "anima",
-    "moss",
-    "krea",
-    "zimage",
-    "seedance",
-    "magi2",
-    "kling",
-]
+PROMPT_CUE_MAX_CHARS = 240
 
 
 def sanitize_prompt_text(value: str, *, max_chars: int = _MAX_RULE_CHARS) -> str:
@@ -76,6 +67,37 @@ def sanitize_prompt_text(value: str, *, max_chars: int = _MAX_RULE_CHARS) -> str
     cleaned = " ".join("".join(chars).split())
     if max_chars > 0 and len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars].rstrip()
+    return cleaned
+
+
+def validate_prompt_cue(value: str | None) -> str | None:
+    """Sanitize an optional free-text prompt cue; blank cues become ``None``."""
+    if value is None:
+        return None
+    cleaned = sanitize_prompt_text(value, max_chars=PROMPT_CUE_MAX_CHARS)
+    return cleaned or None
+
+
+def apply_legacy_prompt_profile(data: Any, where: str, *, still_key: str, motion_key: str) -> Any:
+    """Translate a deprecated ``prompt_profile`` key into explicit prompt cues.
+
+    Explicit cue keys always win. Unknown names are rejected, as before.
+    """
+    if not isinstance(data, Mapping) or "prompt_profile" not in data:
+        return data
+    from mvdirector.compat import legacy
+
+    cleaned = dict(data)
+    raw = cleaned.pop("prompt_profile")
+    if raw is None:
+        return cleaned
+    if not isinstance(raw, str):
+        raise ValueError(f"{where}.prompt_profile must be a string.")
+    still_cue, motion_cue = legacy.prompt_profile_cues(raw.strip(), where=where)
+    if still_cue is not None and cleaned.get(still_key) is None:
+        cleaned[still_key] = still_cue
+    if motion_cue is not None and cleaned.get(motion_key) is None:
+        cleaned[motion_key] = motion_cue
     return cleaned
 
 

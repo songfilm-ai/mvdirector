@@ -15,7 +15,7 @@ This guide walks you from a clean laptop to your first rendered draft music vide
 | **Cloudless: No-LLM (Rule-Based)** | Disabled (`llm.enabled: false`) | Local ComfyUI | None | Deterministic planning & fast ComfyUI pipeline testing |
 | **Cloudless: Dev / Mock Harness** | `FakeLLMServer` (`pytest`) | `FakeComfy` + real `ffmpeg` (`pytest`) | None | Developing or verifying the full pipeline with **no GPU and no LLM** |
 | **Cloud: Cloud LLM + Cloud GPU** | Anthropic / Gemini / OpenAI (or Split-LLM) | Remote GPU ComfyUI (HTTPS + Bearer or SSH tunnel) | Yes (LLM + optional `COMFY_TOKEN`) | Production quality & fast renders from a thin laptop |
-| **Cloud: Cloud LLM + Paid API Nodes** | Anthropic / Gemini / OpenAI | Local CPU-only ComfyUI calling Partner/API nodes (Seedance, Nano Banana, Kling, MiniMax H3) | Yes (LLM + `COMFY_ORG_API_KEY` / vendor key) | Zero GPU management; pay-per-generation from any laptop |
+| **Cloud: Cloud LLM + Paid API Nodes** | Anthropic / Gemini / OpenAI | Local CPU-only ComfyUI calling Partner/API image and video nodes | Yes (LLM + `COMFY_ORG_API_KEY` / vendor key) | Zero GPU management; pay-per-generation from any laptop |
 
 *(Hybrid setups work identically — for example, Cloud LLM + Local GPU, or Local Ollama + Remote Cloud GPU.)*
 
@@ -91,9 +91,9 @@ Follow this track if you want everything running locally with zero cloud API cal
 
 - **Native install (recommended for macOS Apple Silicon; works on Linux/Windows too):**
   1. Install [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (or ComfyUI Desktop) and place checkpoints/custom nodes for your chosen open-weight models — see the [Local & Cloudless Workflow Recipes](workflows.md#local--cloudless-workflow-recipes) for VRAM-matched stacks:
-     - **8 GB VRAM:** **MOSS-Image Turbo** (Apache-2.0, 8-step CFG-1) for stills & set plates.
-     - **16 GB VRAM:** **Audio-Lock 16 GB 1080p** (draft -> 2× 3D latent upscale -> 1-step tiled DMD refiner) or **LTX-2** / **Wan 2.1 + InfiniteTalk** + **Relay VSR 2×** (`upscale.max_chunk_seconds: 10`).
-     - **24 GB+ VRAM:** Full Qwen-Image + Qwen-Image-Edit, Wan 2.1/2.2, LTX-2.3/2.5, **Viggle Remake 24fps** (`driving_video`) character swap.
+     - **8 GB VRAM:** a distilled or quantized image model for stills & set plates.
+     - **16 GB VRAM:** an audio-conditioned video model at draft resolution, then a 2× latent or tiled upscale pass (`upscale.max_chunk_seconds: 10`).
+     - **24 GB+ VRAM:** full-precision image and image-edit models, dedicated lip-sync and image-to-video models, and optional `driving_video` character swap.
      - *(Coding agents driving `mvdirector` via MCP can read resource `mvdirector://bootstrap` to probe `/system_stats` and `/object_info` and auto-select the right stack.)*
   2. Start ComfyUI on loopback:
      ```bash
@@ -199,7 +199,7 @@ Then leave `COMFY_URL=http://127.0.0.1:8188` on your laptop — `mvd` talks to t
 
 #### Option 3: Local CPU-Only ComfyUI + Paid Cloud API Nodes (No GPU VM Needed)
 
-If you want to call paid cloud image/video models (Seedance, Nano Banana, Kling, Grok, MiniMax H3, FAL.ai, etc.) directly through ComfyUI Partner/API nodes without renting a GPU VM:
+If you want to call paid cloud image/video models directly through ComfyUI Partner/API nodes without renting a GPU VM:
 
 1. Run a lightweight CPU-only ComfyUI on your laptop:
    ```bash
@@ -248,7 +248,7 @@ mvd setup projects/my-song
 Or run non-interactively:
 ```bash
 # Cloudless (local Ollama + local ComfyUI):
-mvd setup projects/my-song --non-interactive --title "My Song" --video-preset ltx
+mvd setup projects/my-song --non-interactive --title "My Song" --video-preset 8n+1
 
 # Home LAN / Tailscale ComfyUI:
 mvd setup projects/my-song --non-interactive --title "My Song" \
@@ -348,5 +348,5 @@ mvd assemble
 - **Cloud proxy returns HTTP 403 on ComfyUI requests (Cloud):** `ComfyClient` already sends `User-Agent: mvdirector/<version>` instead of `python-httpx/...`. If your proxy expects a specific header or token, set it under `comfy.headers`.
 - **Fresh cloud GPU container fails `mvd validate` (Cloud):** Ephemeral cloud containers often boot without your checkpoints or custom nodes; always run `mvd validate` after restarting a cloud instance.
 - **`MediaPipe` / `qc` dependency error on startup:** Install the `qc` extra (`pip install -c constraints.txt -e ".[qc]"`), or temporarily set `qc.on_missing_dependency: skip` in `project.yaml`.
-- **Dimension or frame-count errors from ComfyUI:** Check `video.size_multiple`, `video.frame_multiple`, and `video.frame_offset` against [ComfyUI Workflows & Model Bindings](workflows.md#model-family-settings-reference), or re-run `mvd setup --video-preset <ltx|wan|wan-i2v|exact|custom>`.
+- **Dimension or frame-count errors from ComfyUI:** Check `video.size_multiple`, `video.frame_multiple`, and `video.frame_offset` against [ComfyUI Workflows & Model Bindings](workflows.md#frame-and-size-grids), or re-run `mvd setup --video-preset <8n+1|4n+1|exact|custom>`.
 - **Apple Silicon Docker container cannot see the GPU (Cloudless):** Run Ollama and ComfyUI natively on macOS and point Dockerized `mvd` at `COMFY_URL=http://host.docker.internal:8188` and `MVD_LLM_URL=http://host.docker.internal:11434`.

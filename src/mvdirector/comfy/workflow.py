@@ -29,6 +29,7 @@ from mvdirector.comfy.profiles import (
     ResolutionSpec,
     TemporalSpec,
 )
+from mvdirector.compat import legacy as _legacy_compat
 from mvdirector.config import expand_env
 from mvdirector.errors import ConfigError, WorkflowBindingError
 
@@ -284,55 +285,64 @@ class WorkflowTemplate:
 
         outputs_audio = "audio_stem" in inferred_inputs or "audio_video" in inferred_inputs
 
-        label = f"{self.name} {self.bindings.workflow}".lower()
-        supports_nag = True
-        requires_latent_size = False
-        size_multiple: int | None = None
-        if "ltx" in label:
-            size_multiple = 64
-            supports_nag = not ("lipsync" in label or "audio" in inputs)
-        if "infinitetalk" in label:
-            requires_latent_size = True
+        def _baseline(hints: dict[str, Any]) -> ProfileMetadata:
+            return ProfileMetadata(
+                capabilities=ProfileCapabilities(
+                    modality=modality,
+                    inputs=inferred_inputs,
+                    outputs_audio=outputs_audio,
+                    supports_nag=bool(hints.get("supports_nag", True)),
+                    requires_latent_size=bool(hints.get("requires_latent_size", False)),
+                ),
+                temporal=TemporalSpec(),
+                resolution=ResolutionSpec(size_multiple=hints.get("size_multiple")),
+            )
 
-        baseline = ProfileMetadata(
-            capabilities=ProfileCapabilities(
-                modality=modality,
-                inputs=inferred_inputs,
-                outputs_audio=outputs_audio,
-                supports_nag=supports_nag,
-                requires_latent_size=requires_latent_size,
-            ),
-            temporal=TemporalSpec(),
-            resolution=ResolutionSpec(size_multiple=size_multiple),
+        result = self._apply_profile_override(_baseline({}))
+        # Deprecated: pre-1.3 engines guessed some capabilities from workflow names. Keep that
+        # fallback below explicit metadata so existing bindings behave the same, and warn
+        # whenever it still changes the outcome.
+        hints = _legacy_compat.workflow_name_hints(
+            self.name, self.bindings.workflow, self.bindings.inputs
         )
-
-        override = self.bindings.profile
-        if override is not None:
-            if override.capabilities is None and "capabilities" in override.model_fields_set:
-                cleaned_fields = {
-                    k: getattr(override, k)
-                    for k in override.model_fields_set
-                    if k != "capabilities"
-                }
-                result = baseline.merge_override(ProfileMetadata(**cleaned_fields))
-            else:
-                result = baseline.merge_override(override)
-            if override.capabilities is not None and result.capabilities is not None:
-                result = result.model_copy(
-                    update={
-                        "capabilities": result.capabilities.model_copy(
-                            update={
-                                "modality": override.capabilities.modality,
-                                "inputs": set(override.capabilities.inputs),
-                            }
-                        )
-                    }
+        if hints:
+            hinted = self._apply_profile_override(_baseline(hints))
+            if hinted != result:
+                _legacy_compat.warn_once(
+                    f"workflow-name-hints:{self.name}:{self.bindings.workflow}",
+                    f"workflow {self.name!r} ({self.bindings.workflow}) relies on capabilities "
+                    "inferred from its file name; declare resolution.size_multiple, "
+                    "capabilities.supports_nag and capabilities.requires_latent_size in its "
+                    "bindings 'profile' block instead.",
                 )
-        else:
-            result = baseline
+                result = hinted
 
         resolved_id = profile_id or result.id or self.name
         return result.model_copy(update={"id": resolved_id})
+
+    def _apply_profile_override(self, baseline: ProfileMetadata) -> ProfileMetadata:
+        override = self.bindings.profile
+        if override is None:
+            return baseline
+        if override.capabilities is None and "capabilities" in override.model_fields_set:
+            cleaned_fields = {
+                k: getattr(override, k) for k in override.model_fields_set if k != "capabilities"
+            }
+            result = baseline.merge_override(ProfileMetadata(**cleaned_fields))
+        else:
+            result = baseline.merge_override(override)
+        if override.capabilities is not None and result.capabilities is not None:
+            result = result.model_copy(
+                update={
+                    "capabilities": result.capabilities.model_copy(
+                        update={
+                            "modality": override.capabilities.modality,
+                            "inputs": set(override.capabilities.inputs),
+                        }
+                    )
+                }
+            )
+        return result
 
     def problems(self) -> list[str]:
         """Human-readable mismatches between bindings and graph; empty when consistent."""
@@ -631,9 +641,9 @@ _AUTOGROW_IMAGE_KEY_SPECS: tuple[tuple[re.Pattern[str], str, int], ...] = (
 def _compact_autogrow_image_inputs(graph: dict[str, Any]) -> None:
     """Renumber autogrow image slots contiguously after pruning optional loaders.
 
-    Supports both 1-based underscored slots (``images.image_1``, ``images.image_2``, ... used by
-    ``TextEncodeQwenImage21``) and 0-based slots (``images.image0``, ``images.image1``, ... used
-    by ``ReferenceMultiLatent`` in FLUX 3 Klein). Compacting after ``_drop_loader`` ensures
+    Supports both 1-based underscored slots (``images.image_1``, ``images.image_2``, ...) and
+    0-based slots (``images.image0``, ``images.image1``, ...) used by autogrow multi-image
+    text-encoder and reference-latent nodes. Compacting after ``_drop_loader`` ensures
     dropping an unused middle slot (e.g. ``reference_image_2`` on a solo shot with ``set_image``)
     leaves no gaps and keeps indices aligned with prompt references.
     """

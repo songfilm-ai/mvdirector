@@ -2474,7 +2474,7 @@ class ShotRunner:
                     sketch_attached=sketch_binding is not None,
                     sketch_guidance=shot.sketch_guidance.strip() or None,
                     pin_character_details=self._project.config.planning.pin_character_details,
-                    prompt_profile=self._project.config.comfy.prompt_profile,
+                    prompt_cue=self._project.config.comfy.still_prompt_cue,
                     extra_learned_rules=self._project.config.planning.learned_rules,
                     dialect=profile.prompt_dialect if profile is not None else None,
                 )
@@ -2559,7 +2559,7 @@ class ShotRunner:
                 bound_references=video_ref_roles,
                 bound_prop_names=bound_prop_names or None,
                 pin_character_details=self._project.config.planning.pin_character_details,
-                prompt_profile=self._project.config.comfy.prompt_profile,
+                prompt_cue=self._project.config.comfy.motion_prompt_cue,
                 extra_learned_rules=self._project.config.planning.learned_rules,
                 dialect=profile.prompt_dialect if profile is not None else None,
             )
@@ -3357,8 +3357,8 @@ class ShotRunner:
     def _sanitize_retry_params(template: WorkflowTemplate, attempt: Attempt) -> dict[str, Any]:
         """Adapt ``ADJUST_PARAMS`` overrides to the active workflow's safe parameter range.
 
-        Distilled workflows (such as 6-step LightX2V InfiniteTalk or manual-sigma LTX-2.5)
-        either degrade at ``steps=40`` or use schedule/audio parameters instead of step count.
+        Distilled workflows (few-step or manual-sigma schedules) either degrade at ``steps=40``
+        or use schedule/audio parameters instead of step count.
         """
         raw = dict(attempt.params)
         if attempt.strategy is not RetryStrategy.ADJUST_PARAMS:
@@ -3703,13 +3703,13 @@ class ShotRunner:
         return template.accepts("audio") or template.accepts("audio_video")
 
     @staticmethod
-    def _compute_infinitetalk_latent_size(
+    def _compute_native_latent_size(
         width: int, height: int, *, max_area: int = 832 * 480, multiple: int = 16
     ) -> tuple[int, int]:
         """Compute aspect-preserving mod-16 native latent dimensions capped at 480p area.
 
         Prevents 9:16 portrait or 1:1 square projects from rendering inside a hardcoded
-        832x480 landscape WanInfiniteTalkToVideo latent and stretching during post-decode upscale.
+        832x480 landscape latent and stretching during post-decode upscale.
         """
         safe_w = max(multiple, int(width))
         safe_h = max(multiple, int(height))
@@ -3959,7 +3959,7 @@ class ShotRunner:
             active_profile is not None and active_profile.capabilities.requires_latent_size
         ) or (template.accepts("latent_width") and template.accepts("latent_height"))
         if needs_latent and template.accepts("latent_width") and template.accepts("latent_height"):
-            lat_w, lat_h = self._compute_infinitetalk_latent_size(width, height)
+            lat_w, lat_h = self._compute_native_latent_size(width, height)
             params.setdefault("latent_width", lat_w)
             params.setdefault("latent_height", lat_h)
         if shot.motion_speed is not None and template.accepts("motion_speed"):
