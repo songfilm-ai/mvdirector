@@ -528,6 +528,11 @@ def _json_dict(response: httpx.Response, label: str) -> dict[str, Any]:
     return data
 
 
+def _default_sleep(seconds: float) -> None:
+    """Sleep via ``time.sleep`` looked up at call time, so tests can monkeypatch it."""
+    time.sleep(seconds)
+
+
 class ComfyClient:
     def __init__(
         self,
@@ -538,9 +543,7 @@ class ComfyClient:
         on_progress: Callable[[ComfyProgress], None] | None = None,
     ) -> None:
         self._config = config
-        self._sleep: Callable[[float], None] = (
-            sleep if sleep is not None else (lambda seconds: time.sleep(seconds))
-        )
+        self._sleep: Callable[[float], None] = sleep if sleep is not None else _default_sleep
         self._upload_subfolder = upload_subfolder
         self._client_id = uuid.uuid4().hex
         self._on_progress = on_progress
