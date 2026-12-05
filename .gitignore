@@ -17,3 +17,5 @@ htmlcov/
 projects/
 # Benchmark outputs hold API run artifacts and are not source code.
 benchmarks/
+# Local agent tooling (rules, scratch state) is per-developer, not source code.
+.agents/
