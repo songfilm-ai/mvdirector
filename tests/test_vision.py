@@ -360,3 +360,58 @@ def test_broll_vision_rules_allow_requested_silhouettes_and_figurines_not_faces(
     )
     assert "anonymous backlit silhouettes" in blind.systems[1]
     assert "recognizable human face" in blind.systems[1]
+
+
+def test_vision_rubric_checks_structural_completeness_and_mirror_consistency(manifest, png):
+    from mvdirector.qc.vision import _BlindObservation
+
+    config = ProjectConfig()
+    broll = _shot(ShotType.BROLL, None)
+    verdict = VisionVerdict(
+        spec_match=0.85,
+        artifact_free=0.35,
+        character_match=None,
+        issues=["blue sedan is missing its passenger door and gutted inside the front cabin"],
+        fix="Render a complete, intact vintage blue sedan with all doors, wheels, and cabin.",
+    )
+    llm = FakeLLM(verdict)
+    gate = ImageQC(config.qc, config.video, FakeFaces([]), VisionJudge(llm))
+    report = gate.evaluate(png, broll, manifest, reference=None)
+
+    assert "Structural completeness & physical containment" in llm.system
+    assert "missing doors, wheels, front" in llm.system
+    assert "normal camera-edge framing crops" in llm.system
+    assert "Mirror & reflection consistency" in llm.system
+    assert "optical left-right mirror reversal" in llm.system
+
+    artifacts = next(c for c in report.checks if c.name == "vision_artifacts")
+    assert artifacts.status is CheckStatus.FAILED and artifacts.hard
+    assert not report.passed and report.has_hard_failure
+
+    # Video and blind-observer prompts carry the same structural & mirror tells.
+    video_llm = FakeLLM(_verdict())
+    frames = [np.zeros((16, 16, 3), dtype=np.uint8) for _ in range(2)]
+    VisionJudge(video_llm).judge(frames, _shot(), manifest, AssetKind.VIDEO)
+    assert "Structural completeness & physical containment" in video_llm.system
+    assert "Mirror & reflection consistency" in video_llm.system
+
+    class _BlindFakeLLM:
+        def __init__(self) -> None:
+            self.systems: list[str] = []
+
+        def complete_json(self, *, system, content, schema):
+            self.systems.append(system)
+            if schema is _BlindObservation:
+                return _BlindObservation(people_count=1, framing="medium")
+            return _verdict()
+
+    blind = _BlindFakeLLM()
+    VisionJudge(blind, blind_observer=True).judge(  # type: ignore[arg-type]
+        [png], _shot(), manifest, AssetKind.STILL
+    )
+    obs_sys = " ".join(blind.systems[0].split())
+    aud_sys = " ".join(blind.systems[1].split())
+    assert "missing doors, wheels" in obs_sys
+    assert "mirror-reflection pose/identity mismatches" in obs_sys
+    assert "incomplete/gutted vehicles" in aud_sys
+    assert "mirror-reflection pose/identity mismatches" in aud_sys
