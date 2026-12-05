@@ -452,8 +452,9 @@ def test_h3_vision_qc_cache_invalidation_preservation_error_retry_and_budget(tmp
 
 
 def test_m1_llm_check_reports_qc_llm_when_primary_disabled_and_open_qc_llm_respects_vision_flag(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ):
+    monkeypatch.setattr("time.sleep", lambda _: None)
     proj = _setup_project(
         tmp_path / "qc_only",
         extra_yaml={
@@ -905,6 +906,7 @@ def test_r2_duplicate_projects_deduped_and_corrupt_manifest_skipped(tmp_path: Pa
 def test_r2_validate_project_skips_disabled_features_and_planning_arm_isolates_audio_listen(
     tmp_path: Path, monkeypatch
 ):
+    monkeypatch.setattr("time.sleep", lambda _: None)
     pv = _setup_project(
         tmp_path / "val",
         extra_yaml={

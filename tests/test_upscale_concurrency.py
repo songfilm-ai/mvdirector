@@ -209,7 +209,8 @@ def test_pooled_provider_gets_one_lease_per_extra_worker_and_releases_them(
     project, analysis, sample_png, sample_mp4
 ) -> None:
     manifest, tpl = _ready_shots(project, analysis, sample_png, sample_mp4)
-    probe = _Probe()
+    # Hold each job until three overlap so the peak does not depend on thread start-up timing.
+    probe = _Probe(target=3)
     provider = _PooledProvider(probe, sample_mp4)
 
     upscale.upscale_videos(

@@ -174,7 +174,21 @@ def _scale_clip(path: Path, factor_w: float, factor_h: float) -> None:
     w, h = int(info.width * factor_w) // 2 * 2, int(info.height * factor_h) // 2 * 2
     tmp = path.with_name(f"{path.stem}.scaled.mp4")
     subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vf", f"scale={w}:{h}", str(tmp)],
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-vf",
+            f"scale={w}:{h}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            str(tmp),
+        ],
         check=True,
     )
     tmp.replace(path)

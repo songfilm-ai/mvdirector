@@ -8,45 +8,163 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
 jobs:
-  check:
+  lint-and-audit:
+    name: lint, typecheck & audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+
+      - name: Cache virtualenv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
+
+      - name: Install dependencies
+        run: |
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" = "true" ] && [ -x .venv/bin/python ] && .venv/bin/python -c "import sys" 2>/dev/null; then
+            uv pip install --python .venv/bin/python --no-deps -e .
+          else
+            rm -rf .venv
+            uv venv --python "${{ steps.setup-python.outputs.python-version }}" .venv
+            uv pip install --python .venv/bin/python -c constraints.txt -e ".[qc,dev]" pip-audit
+          fi
+
+      - name: Lint and check formatting
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+
+      - name: Cache mypy
+        uses: actions/cache@v4
+        with:
+          path: .mypy_cache
+          key: mypy-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt', 'src/**/*.py') }}
+          restore-keys: |
+            mypy-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-
+
+      - name: Type check
+        run: .venv/bin/mypy
+
+      - name: Audit dependencies
+        run: .venv/bin/pip-audit
+
+  test:
+    name: test (py${{ matrix.python-version }}, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
+        shard: [1, 2, 3]
 
     steps:
       - uses: actions/checkout@v7
 
+      - name: Detect OS image key
+        id: os-info
+        run: |
+          . /etc/os-release
+          echo "id=${ID}-${VERSION_ID}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ffmpeg apt packages
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/apt-ffmpeg
+          key: ffmpeg-apt-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.os-info.outputs.id }}
+
       - name: Install ffmpeg
         run: |
+          if command -v ffmpeg >/dev/null 2>&1; then
+            exit 0
+          fi
+          if [ "${{ steps.cache-ffmpeg.outputs.cache-hit }}" = "true" ] && compgen -G "$HOME/.cache/apt-ffmpeg/*.deb" >/dev/null; then
+            if sudo dpkg -i "$HOME/.cache/apt-ffmpeg"/*.deb; then
+              exit 0
+            fi
+            echo "Cached dpkg install failed; clearing stale cache and repairing via apt-get"
+            rm -f "$HOME/.cache/apt-ffmpeg"/*.deb
+          fi
+          mkdir -p "$HOME/.cache/apt-ffmpeg/partial"
           for attempt in 1 2 3; do
-            sudo apt-get update && sudo apt-get install -y ffmpeg && exit 0
+            if sudo apt-get update && sudo apt-get install -y -f --no-install-recommends \
+              -o APT::Keep-Downloaded-Packages=true \
+              -o Dir::Cache::archives="$HOME/.cache/apt-ffmpeg" \
+              ffmpeg; then
+              sudo rm -rf "$HOME/.cache/apt-ffmpeg/partial" "$HOME/.cache/apt-ffmpeg/lock"
+              sudo chown -R "$(id -u):$(id -g)" "$HOME/.cache/apt-ffmpeg"
+              exit 0
+            fi
             echo "apt failed (attempt $attempt); retrying"
             sleep 15
           done
           exit 1
 
       - name: Set up Python ${{ matrix.python-version }}
+        id: setup-python
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+
+      - name: Cache virtualenv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
 
       - name: Install dependencies
         run: |
-          # The runner's bundled setuptools carries advisories pip-audit flags; refresh it first.
-          python -m pip install --upgrade pip setuptools
-          pip install -c constraints.txt -e ".[qc,dev]"
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" = "true" ] && [ -x .venv/bin/python ] && .venv/bin/python -c "import sys" 2>/dev/null; then
+            uv pip install --python .venv/bin/python --no-deps -e .
+          else
+            rm -rf .venv
+            uv venv --python "${{ steps.setup-python.outputs.python-version }}" .venv
+            uv pip install --python .venv/bin/python -c constraints.txt -e ".[qc,dev]" pip-audit
+          fi
 
-      - name: Lint and check formatting
+      - name: Cache Numba JIT
+        id: cache-numba
+        uses: actions/cache@v4
+        with:
+          path: .numba_cache
+          key: numba-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
+
+      - name: Warm Numba JIT cache
+        if: steps.cache-numba.outputs.cache-hit != 'true'
+        env:
+          NUMBA_CACHE_DIR: ${{ github.workspace }}/.numba_cache
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMBA_NUM_THREADS: "1"
         run: |
-          ruff check .
-          ruff format --check .
-
-      - name: Type check
-        run: mypy
+          mkdir -p "$NUMBA_CACHE_DIR"
+          .venv/bin/python -c "import librosa, numpy as np; librosa.beat.beat_track(y=np.zeros(22050, dtype=np.float32), sr=22050)"
 
       - name: Run tests
         env:
@@ -54,9 +172,6 @@ jobs:
           OPENBLAS_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
           NUMBA_NUM_THREADS: "1"
-        run: pytest -n 4 --dist worksteal
-
-      - name: Audit dependencies
-        run: |
-          pip install pip-audit
-          pip-audit
+          MVD_NUMBA_SEED_CACHE: ${{ github.workspace }}/.numba_cache
+          MVD_TEST_SHARD: "${{ matrix.shard }}/3"
+        run: .venv/bin/pytest -n 4 --dist worksteal

@@ -13,7 +13,6 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from mvdirector.audio.analysis import analyze_project
 from mvdirector.cli import app
 from mvdirector.config import LLMConfig
 from mvdirector.llm import build_llm, image_block
@@ -114,13 +113,13 @@ def test_an_unreachable_server_fails_the_check_with_a_clear_message(project):
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
-def test_planning_runs_end_to_end_over_http(project, server, provider):
+def test_planning_runs_end_to_end_over_http(project, analysis, server, provider):
     project.config.video.max_clip_seconds = 4.0
     path = project.root / "project.yaml"
     data = yaml.safe_load(path.read_text())
     data["video"]["max_clip_seconds"] = 4.0
     path.write_text(yaml.safe_dump(data))
-    project.save_analysis(analyze_project(project))
+    project.save_analysis(analysis)
     use_llm(project, provider_settings(provider, server.url))
 
     result = CliRunner().invoke(app, ["plan", "-p", str(project.root)])
@@ -139,9 +138,9 @@ def test_planning_runs_end_to_end_over_http(project, server, provider):
     assert len(server.of_kind("bible")) == 1 and len(server.of_kind("shots")) == 1
 
 
-def test_a_reply_that_is_not_json_is_corrected_over_http(project, server):
+def test_a_reply_that_is_not_json_is_corrected_over_http(project, analysis, server):
     server.invalid_first = True
-    project.save_analysis(analyze_project(project))
+    project.save_analysis(analysis)
     use_llm(project, provider_settings("ollama", server.url))
     result = CliRunner().invoke(app, ["plan", "-p", str(project.root)])
     assert result.exit_code == 0, result.output
@@ -149,8 +148,8 @@ def test_a_reply_that_is_not_json_is_corrected_over_http(project, server):
     assert project.load_manifest().visual_bible.concept
 
 
-def test_planning_fails_cleanly_when_the_key_is_missing(project, server, monkeypatch):
-    project.save_analysis(analyze_project(project))
+def test_planning_fails_cleanly_when_the_key_is_missing(project, analysis, server, monkeypatch):
+    project.save_analysis(analysis)
     use_llm(project, {"provider": "openai", "model": "m", "base_url": f"{server.url}/v1"})
     monkeypatch.delenv("OPENAI_API_KEY")
     result = CliRunner().invoke(app, ["plan", "-p", str(project.root)])
