@@ -53,7 +53,7 @@ from mvdirector.models import (
 )
 from mvdirector.planning.planner import infer_shot_roles
 from mvdirector.project import Project
-from mvdirector.qc.factory import build_quality_gates
+from mvdirector.qc.factory import QualityGates
 from mvdirector.retry import RetryPolicy, select_escalation_profile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -597,7 +597,9 @@ def test_wan_dancer_choreo_uses_mix_audio_30fps_and_80gb_vram_affinity(tmp_path:
         project=project,
         manifest=manifest,
         comfy=_FakeClient(),  # type: ignore[arg-type]
-        gates=build_quality_gates(cfg, None),
+        # Hermetic gates: this test never scores QC, and the real MediaPipe face backend needs
+        # a model download plus libEGL, which headless CI runners do not ship.
+        gates=QualityGates(image=None, video=None, face_analyzer=None),  # type: ignore[arg-type]
         policy=RetryPolicy(cfg.retry, cfg.seed, None),
         templates=router.templates,
         budget=RunBudget(10),
