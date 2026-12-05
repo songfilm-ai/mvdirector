@@ -2411,39 +2411,6 @@ def _ask_for_batch(
         lines.append(f"MUSIC STYLE: {compact_style[:500]}")
     if bible.concept:
         lines.append(f"CONCEPT: {bible.concept}")
-    if interp is not None and interp.section_beats:
-        seen_beats: set[str] = set()
-        beat_lines: list[str] = []
-        for s in batch:
-            beat = bible.find_section_beat(s.section)
-            if beat is None:
-                continue
-            key = beat.section.casefold()
-            if key in seen_beats:
-                continue
-            seen_beats.add(key)
-            details = [
-                f"{label}: {val}"
-                for label, val in (
-                    ("emotion", beat.emotion),
-                    ("visual beat", beat.visual_beat),
-                    ("camera/energy", beat.camera_energy),
-                    ("visual setup", beat.visual_setup),
-                    (
-                        "target ASL",
-                        f"{beat.target_asl_sec:.1f}s" if beat.target_asl_sec is not None else "",
-                    ),
-                    (
-                        "shot_scale_progression",
-                        " -> ".join(f.value for f in beat.shot_scale_progression),
-                    ),
-                )
-                if val
-            ]
-            if details:
-                beat_lines.append(f"- {beat.section} | " + " | ".join(details))
-        if beat_lines:
-            lines.append("SECTION ARCS FOR THIS BATCH:\n" + "\n".join(beat_lines))
     if bible.rules:
         lines.append("PRODUCTION RULES:\n" + "\n".join(f"- {rule}" for rule in bible.rules))
     learned_rules = prompts.merged_learned_rules(manifest, extra_learned_rules)
@@ -2512,6 +2479,41 @@ def _ask_for_batch(
                 for p in bible.props
             )
         )
+    # Place per-batch sections after all project-static context so repeated batches share a
+    # byte-identical leading prefix for KV-cache / prompt-cache reuse across providers.
+    if interp is not None and interp.section_beats:
+        seen_beats: set[str] = set()
+        beat_lines: list[str] = []
+        for s in batch:
+            beat = bible.find_section_beat(s.section)
+            if beat is None:
+                continue
+            key = beat.section.casefold()
+            if key in seen_beats:
+                continue
+            seen_beats.add(key)
+            details = [
+                f"{label}: {val}"
+                for label, val in (
+                    ("emotion", beat.emotion),
+                    ("visual beat", beat.visual_beat),
+                    ("camera/energy", beat.camera_energy),
+                    ("visual setup", beat.visual_setup),
+                    (
+                        "target ASL",
+                        f"{beat.target_asl_sec:.1f}s" if beat.target_asl_sec is not None else "",
+                    ),
+                    (
+                        "shot_scale_progression",
+                        " -> ".join(f.value for f in beat.shot_scale_progression),
+                    ),
+                )
+                if val
+            ]
+            if details:
+                beat_lines.append(f"- {beat.section} | " + " | ".join(details))
+        if beat_lines:
+            lines.append("SECTION ARCS FOR THIS BATCH:\n" + "\n".join(beat_lines))
     previous = manifest.shots[max(0, offset - _CONTEXT_SHOTS) : offset]
     if previous:
         prev_lines = []
