@@ -514,7 +514,7 @@ def test_report_summarize_and_render_by_profile() -> None:
             attempts=[
                 _make_attempt(
                     1,
-                    profile_id="qwen_edit",
+                    profile_id="still_edit",
                     render_seconds=4.0,
                     checks=[CheckResult(name="sharpness", status=CheckStatus.PASSED)],
                 )
@@ -527,7 +527,7 @@ def test_report_summarize_and_render_by_profile() -> None:
                 # Attempt 1: render_seconds=None, lipsync score=None -> excluded from means.
                 _make_attempt(
                     1,
-                    profile_id="ltx_ls",
+                    profile_id="lipsync_a",
                     render_seconds=None,
                     passed=False,
                     checks=[
@@ -538,7 +538,7 @@ def test_report_summarize_and_render_by_profile() -> None:
                 _make_attempt(
                     2,
                     strategy=RetryStrategy.NEW_SEED,
-                    profile_id="ltx_ls",
+                    profile_id="lipsync_a",
                     render_seconds=10.0,
                     passed=True,
                     checks=[CheckResult(name="lipsync", status=CheckStatus.PASSED, score=0.80)],
@@ -565,7 +565,7 @@ def test_report_summarize_and_render_by_profile() -> None:
             attempts=[
                 _make_attempt(
                     1,
-                    profile_id="ltx_ls",
+                    profile_id="lipsync_a",
                     render_seconds=6.0,
                     passed=True,
                     checks=[CheckResult(name="lipsync", status=CheckStatus.PASSED, score=0.40)],
@@ -576,7 +576,7 @@ def test_report_summarize_and_render_by_profile() -> None:
     manifest = Manifest(title="ReportTest", duration=4.0, fps=24, shots=[s1, s2])
     by_prof = summarize_by_profile(manifest)
 
-    assert set(by_prof) == {"(legacy)", "ltx_ls", "qwen_edit"}
+    assert set(by_prof) == {"(legacy)", "lipsync_a", "still_edit"}
 
     legacy = by_prof["(legacy)"]
     assert legacy.kind == "video"
@@ -585,22 +585,22 @@ def test_report_summarize_and_render_by_profile() -> None:
     assert legacy.mean_render_seconds == pytest.approx(2.0)
     assert legacy.mean_lipsync_score is None
 
-    qwen = by_prof["qwen_edit"]
-    assert qwen.kind == "still"
-    assert qwen.selected_count == 1
-    assert qwen.mean_lipsync_score is None
+    still_stats = by_prof["still_edit"]
+    assert still_stats.kind == "still"
+    assert still_stats.selected_count == 1
+    assert still_stats.mean_lipsync_score is None
 
-    ltx = by_prof["ltx_ls"]
-    assert ltx.kind == "video"
-    assert ltx.attempts == 3
-    assert ltx.passed_attempts == 2
-    assert ltx.selected_count == 2
+    lipsync_a_stats = by_prof["lipsync_a"]
+    assert lipsync_a_stats.kind == "video"
+    assert lipsync_a_stats.attempts == 3
+    assert lipsync_a_stats.passed_attempts == 2
+    assert lipsync_a_stats.selected_count == 2
     # 2 attempts have render_seconds (10.0, 6.0); 1 has None -> mean = 8.0, not 16/3.
-    assert ltx.total_render_seconds == pytest.approx(16.0)
-    assert ltx.mean_render_seconds == pytest.approx(8.0)
+    assert lipsync_a_stats.total_render_seconds == pytest.approx(16.0)
+    assert lipsync_a_stats.mean_render_seconds == pytest.approx(8.0)
     # 2 lipsync checks have score (0.80, 0.40); 1 has None -> mean = 0.60.
-    assert ltx.mean_lipsync_score == pytest.approx(0.60)
-    assert ltx.to_dict()["mean_render_seconds"] == pytest.approx(8.0)
+    assert lipsync_a_stats.mean_lipsync_score == pytest.approx(0.60)
+    assert lipsync_a_stats.to_dict()["mean_render_seconds"] == pytest.approx(8.0)
 
     # Markdown cell escaping & report.render integration.
     tricky = {"bad|pid`<x>\nline": ProfileTally(profile_id="bad|pid`<x>\nline", kind="mixed")}
@@ -611,7 +611,7 @@ def test_report_summarize_and_render_by_profile() -> None:
 
     full_md = render_report(summarize(manifest), markdown=True, by_profile=by_prof)
     assert "## By Profile" in full_md
-    assert "`ltx_ls`" in full_md and "`(legacy)`" in full_md
+    assert "`lipsync_a`" in full_md and "`(legacy)`" in full_md
 
 
 def test_empty_by_profile_still_renders_section_in_report_and_cli(project: Project) -> None:
@@ -645,7 +645,7 @@ def test_calibrate_collect_samples_and_suggest_by_profile() -> None:
             attempts=[
                 _make_attempt(
                     1,
-                    profile_id="ltx_ls",
+                    profile_id="lipsync_a",
                     checks=[
                         CheckResult(
                             name="lipsync",
@@ -656,7 +656,7 @@ def test_calibrate_collect_samples_and_suggest_by_profile() -> None:
                 ),
                 _make_attempt(
                     2,
-                    profile_id="ltx_ls",
+                    profile_id="lipsync_a",
                     checks=[
                         CheckResult(
                             name="lipsync",
@@ -667,7 +667,7 @@ def test_calibrate_collect_samples_and_suggest_by_profile() -> None:
                 ),
                 _make_attempt(
                     3,
-                    profile_id="inf_ls",
+                    profile_id="lipsync_b",
                     checks=[
                         CheckResult(
                             name="lipsync",
@@ -678,7 +678,7 @@ def test_calibrate_collect_samples_and_suggest_by_profile() -> None:
                 ),
                 _make_attempt(
                     4,
-                    profile_id="inf_ls",
+                    profile_id="lipsync_b",
                     checks=[
                         CheckResult(
                             name="lipsync",
@@ -712,20 +712,20 @@ def test_calibrate_collect_samples_and_suggest_by_profile() -> None:
 
     all_samples = collect_samples(manifest, labels)
     assert len(all_samples["correlation"]) == 5
-    ltx_samples = collect_samples(manifest, labels, profile_id="ltx_ls")
-    assert ltx_samples["correlation"] == [(0.72, True), (0.18, False)]
+    lipsync_a_samples = collect_samples(manifest, labels, profile_id="lipsync_a")
+    assert lipsync_a_samples["correlation"] == [(0.72, True), (0.18, False)]
     legacy_samples = collect_samples(manifest, labels, profile_id="(legacy)")
     assert legacy_samples["correlation"] == [(0.61, True)]
 
     by_prof = suggest_by_profile(manifest, labels)
-    assert set(by_prof) == {"(legacy)", "inf_ls", "ltx_ls"}
-    assert by_prof["ltx_ls"][0].threshold == pytest.approx(0.45)
-    assert by_prof["inf_ls"][0].threshold == pytest.approx(0.70)
+    assert set(by_prof) == {"(legacy)", "lipsync_b", "lipsync_a"}
+    assert by_prof["lipsync_a"][0].threshold == pytest.approx(0.45)
+    assert by_prof["lipsync_b"][0].threshold == pytest.approx(0.70)
     assert by_prof["(legacy)"] == []
 
     rendered = render_by_profile(by_prof, len(labels))
-    assert "Profile: ltx_ls" in rendered
-    assert "Profile: inf_ls" in rendered
+    assert "Profile: lipsync_a" in rendered
+    assert "Profile: lipsync_b" in rendered
     assert "No metric had both good and bad examples for this profile." in rendered
 
 
@@ -735,15 +735,15 @@ def test_calibrate_collect_samples_and_suggest_by_profile() -> None:
 def test_select_escalation_profile_and_retry_policy_prepare() -> None:
     rules = [
         ProfileEscalationRule(
-            from_profile="ltx_ls",
+            from_profile="lipsync_a",
             on_failed_checks=["lipsync"],
-            to_profiles=["inf_ls", "r2v_ls"],
+            to_profiles=["lipsync_b", "lipsync_c"],
             min_failures=2,
         ),
         ProfileEscalationRule(
             from_profile="*",
             on_failed_checks=["vision_character"],
-            to_profiles=["r2v_ls"],
+            to_profiles=["lipsync_c"],
             min_failures=1,
         ),
     ]
@@ -753,23 +753,33 @@ def test_select_escalation_profile_and_retry_policy_prepare() -> None:
         attempts=[
             _make_attempt(
                 1,
-                profile_id="ltx_ls",
+                profile_id="lipsync_a",
                 passed=False,
                 checks=[CheckResult(name="lipsync", status=CheckStatus.FAILED)],
             )
         ]
     )
-    assert select_escalation_profile(state, rules, "ltx_ls", ["ltx_ls", "inf_ls", "r2v_ls"]) is None
+    assert (
+        select_escalation_profile(
+            state, rules, "lipsync_a", ["lipsync_a", "lipsync_b", "lipsync_c"]
+        )
+        is None
+    )
 
     # Add an errored attempt (must NOT count toward min_failures), still only 1 QC failure.
-    state.attempts.append(_make_attempt(2, profile_id="ltx_ls", error="timeout"))
-    assert select_escalation_profile(state, rules, "ltx_ls", ["ltx_ls", "inf_ls", "r2v_ls"]) is None
+    state.attempts.append(_make_attempt(2, profile_id="lipsync_a", error="timeout"))
+    assert (
+        select_escalation_profile(
+            state, rules, "lipsync_a", ["lipsync_a", "lipsync_b", "lipsync_c"]
+        )
+        is None
+    )
 
-    # Second QC failure -> min_failures=2 reached; policy blocks inf_ls so r2v_ls is chosen.
+    # Second QC failure -> min_failures=2 reached; policy blocks lipsync_b so lipsync_c is chosen.
     state.attempts.append(
         _make_attempt(
             3,
-            profile_id="ltx_ls",
+            profile_id="lipsync_a",
             passed=False,
             checks=[CheckResult(name="lipsync", status=CheckStatus.FAILED)],
         )
@@ -777,19 +787,19 @@ def test_select_escalation_profile_and_retry_policy_prepare() -> None:
     picked = select_escalation_profile(
         state,
         rules,
-        "ltx_ls",
-        ["ltx_ls", "inf_ls", "r2v_ls"],
-        policy_allows=lambda pid: pid != "inf_ls",
-        capability_check=lambda pid: pid == "r2v_ls",
+        "lipsync_a",
+        ["lipsync_a", "lipsync_b", "lipsync_c"],
+        policy_allows=lambda pid: pid != "lipsync_b",
+        capability_check=lambda pid: pid == "lipsync_c",
     )
-    assert picked == "r2v_ls"
+    assert picked == "lipsync_c"
 
-    # Once r2v_ls has been visited without error, it is skipped.
+    # Once lipsync_c has been visited without error, it is skipped.
     state.attempts.append(
         _make_attempt(
             4,
             strategy=RetryStrategy.ESCALATE_PROFILE,
-            profile_id="r2v_ls",
+            profile_id="lipsync_c",
             passed=False,
             checks=[CheckResult(name="lipsync", status=CheckStatus.FAILED)],
         )
@@ -798,9 +808,9 @@ def test_select_escalation_profile_and_retry_policy_prepare() -> None:
         select_escalation_profile(
             state,
             rules,
-            "r2v_ls",
-            ["ltx_ls", "inf_ls", "r2v_ls"],
-            policy_allows=lambda pid: pid != "inf_ls",
+            "lipsync_c",
+            ["lipsync_a", "lipsync_b", "lipsync_c"],
+            policy_allows=lambda pid: pid != "lipsync_b",
         )
         is None
     )
@@ -809,19 +819,19 @@ def test_select_escalation_profile_and_retry_policy_prepare() -> None:
     # or pending_strategy takes precedence.
     policy = RetryPolicy(RetryConfig(), project_seed=7, llm=None)
     shot = _make_shot("s001", 0, 0.0, 2.0, video=state.model_copy(deep=True))
-    plan_esc = policy.prepare(shot, AssetKind.VIDEO, available_escalation="r2v_ls")
+    plan_esc = policy.prepare(shot, AssetKind.VIDEO, available_escalation="lipsync_c")
     assert plan_esc.strategy is RetryStrategy.ESCALATE_PROFILE
-    assert plan_esc.target_profile_id == "r2v_ls"
+    assert plan_esc.target_profile_id == "lipsync_c"
 
     shot.video.director_note = "Keep mouth clearly lit."
-    plan_note = policy.prepare(shot, AssetKind.VIDEO, available_escalation="r2v_ls")
+    plan_note = policy.prepare(shot, AssetKind.VIDEO, available_escalation="lipsync_c")
     assert plan_note.strategy is RetryStrategy.REWRITE_PROMPT
     assert plan_note.target_profile_id is None
 
     shot.video.pending_strategy = RetryStrategy.ESCALATE_PROFILE
-    plan_pending = policy.prepare(shot, AssetKind.VIDEO, available_escalation="inf_ls")
+    plan_pending = policy.prepare(shot, AssetKind.VIDEO, available_escalation="lipsync_b")
     assert plan_pending.strategy is RetryStrategy.ESCALATE_PROFILE
-    assert plan_pending.target_profile_id == "inf_ls"
+    assert plan_pending.target_profile_id == "lipsync_b"
 
 
 # ------------------------------------------------------------------ CLI & API --by-profile
@@ -881,7 +891,7 @@ def test_api_and_cli_qc_report_by_profile_and_json(project: Project) -> None:
             attempts=[
                 _make_attempt(
                     1,
-                    profile_id="ltx_ls",
+                    profile_id="lipsync_a",
                     render_seconds=9.5,
                     checks=[CheckResult(name="lipsync", status=CheckStatus.PASSED, score=0.82)],
                 )
@@ -893,13 +903,13 @@ def test_api_and_cli_qc_report_by_profile_and_json(project: Project) -> None:
 
     assert "By Profile" not in api.qc_report(project.root, by_profile=False)
     api_text = api.qc_report(project.root, by_profile=True)
-    assert "By Profile" in api_text and "ltx_ls" in api_text
+    assert "By Profile" in api_text and "lipsync_a" in api_text
 
     res_cli_text = runner.invoke(
         cli_mod.app, ["qc-report", "-p", str(project.root), "--by-profile"]
     )
     assert res_cli_text.exit_code == 0, res_cli_text.stdout
-    assert "By Profile" in res_cli_text.stdout and "ltx_ls" in res_cli_text.stdout
+    assert "By Profile" in res_cli_text.stdout and "lipsync_a" in res_cli_text.stdout
 
     res_prof_json = runner.invoke(cli_mod.app, ["qc-report", "-p", str(project.root), "--json"])
     assert res_prof_json.exit_code == 0, res_prof_json.stdout
@@ -907,7 +917,7 @@ def test_api_and_cli_qc_report_by_profile_and_json(project: Project) -> None:
     assert set(prof_payload) == {"summary", "attempt_stats", "by_profile"}
     assert prof_payload["summary"] == summarize(profile_manifest).to_dict()
     assert prof_payload["attempt_stats"] == attempt_stats(profile_manifest).to_dict()
-    assert prof_payload["by_profile"]["ltx_ls"]["mean_render_seconds"] == pytest.approx(9.5)
+    assert prof_payload["by_profile"]["lipsync_a"]["mean_render_seconds"] == pytest.approx(9.5)
 
 
 def test_api_and_cli_calibrate_by_profile(project: Project) -> None:
@@ -923,7 +933,7 @@ def test_api_and_cli_calibrate_by_profile(project: Project) -> None:
             attempts=[
                 _make_attempt(
                     1,
-                    profile_id="ltx_ls",
+                    profile_id="lipsync_a",
                     checks=[
                         CheckResult(
                             name="lipsync",
@@ -947,7 +957,7 @@ def test_api_and_cli_calibrate_by_profile(project: Project) -> None:
             attempts=[
                 _make_attempt(
                     1,
-                    profile_id="ltx_ls",
+                    profile_id="lipsync_a",
                     passed=False,
                     checks=[
                         CheckResult(
@@ -964,7 +974,7 @@ def test_api_and_cli_calibrate_by_profile(project: Project) -> None:
 
     api_out = api.calibrate(project.root, by_profile=True)
     assert "Thresholds suggested by profile" in api_out
-    assert "Profile: ltx_ls" in api_out
+    assert "Profile: lipsync_a" in api_out
     assert ">=0.5000" in api_out
 
     res_cli = CliRunner().invoke(
@@ -972,5 +982,5 @@ def test_api_and_cli_calibrate_by_profile(project: Project) -> None:
     )
     assert res_cli.exit_code == 0, res_cli.stdout
     assert "Thresholds suggested by profile" in res_cli.stdout
-    assert "Profile: ltx_ls" in res_cli.stdout
+    assert "Profile: lipsync_a" in res_cli.stdout
     assert ">=0.5000" in res_cli.stdout

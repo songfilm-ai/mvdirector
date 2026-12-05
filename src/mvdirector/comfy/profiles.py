@@ -22,11 +22,13 @@ from pydantic import (
     model_validator,
 )
 
+from mvdirector.compat import legacy as _legacy_compat
 from mvdirector.errors import ConfigError
 from mvdirector.models import (
-    PromptProfile,
     StrictModel,
     _reject_bool_number,
+    apply_legacy_prompt_profile,
+    validate_prompt_cue,
     validate_safe_id,
 )
 
@@ -38,12 +40,6 @@ _SNAP_ASPECT_TOLERANCE = 0.03
 _TERRITORY_RE = re.compile(r"^[A-Z]{2}\Z")
 
 QuantizerName = Literal["exact", "4n+1", "8n+1", "17k+5", "fixed", "linear"]
-
-_QUANTIZER_ALIASES: dict[str, QuantizerName] = {
-    "wan_4n_plus_1": "4n+1",
-    "ltx_8n_plus_1": "8n+1",
-    "minimax_17k_plus_5": "17k+5",
-}
 
 ProfileCapabilityInput = Literal[
     "single_still",
@@ -129,8 +125,7 @@ class TemporalSpec(StrictModel):
     @classmethod
     def _normalize_quantizer(cls, value: Any) -> Any:
         if isinstance(value, str):
-            cleaned = value.strip()
-            return _QUANTIZER_ALIASES.get(cleaned, cleaned)
+            return _legacy_compat.normalize_quantizer_alias(value.strip())
         return value
 
     @field_validator(
@@ -222,13 +217,35 @@ class ResolutionSpec(StrictModel):
 
 
 class PromptDialectSpec(StrictModel):
-    """Prompt formatting preferences for a model family."""
+    """Prompt formatting preferences declared by a workflow profile.
 
-    prompt_profile: PromptProfile = "generic"
+    ``still_cue`` / ``motion_cue`` are free-text sentences appended to composed still and motion
+    prompts for this workflow; they override the project-wide ``comfy`` cues.
+    """
+
+    still_cue: str | None = None
+    motion_cue: str | None = None
     reference_notation: Literal["prose", "tags"] | None = None
     negative_style: Literal["keywords", "sentences", "none"] = "keywords"
     disable_negative_when_distilled: bool = False
     max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_prompt_profile(cls, data: Any) -> Any:
+        return apply_legacy_prompt_profile(
+            data, "prompt_dialect", still_key="still_cue", motion_key="motion_cue"
+        )
+
+    @property
+    def prompt_profile(self) -> str:
+        """Deprecated read-only view of the removed field (removed in 2.0)."""
+        return _legacy_compat.prompt_profile_for_cues(self.still_cue, self.motion_cue)
+
+    @field_validator("still_cue", "motion_cue")
+    @classmethod
+    def _check_cue(cls, value: str | None) -> str | None:
+        return validate_prompt_cue(value)
 
     @field_validator("max_prompt_chars", mode="before")
     @classmethod

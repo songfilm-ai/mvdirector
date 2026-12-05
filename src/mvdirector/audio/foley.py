@@ -4,7 +4,7 @@
 
 """Diegetic SFX / foley leveling, onset hit re-timing, and per-scene song ducking.
 
-Supports blending non-musical sound effects or generated diegetic audio (for example from LTX-2.5
+Supports blending non-musical sound effects or generated diegetic audio (for example from
 audio-video clips or standalone foley renders) cleanly over the master song mix without clipping or
 clashing with vocals.
 

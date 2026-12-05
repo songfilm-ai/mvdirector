@@ -250,12 +250,12 @@ def test_resolve_still_size_enforces_1536x864_for_6_to_7_person_wide_shots(
     shot.framing = Framing.WIDE
 
     flux_profile = ResolvedProfile(
-        profile_id="flux3_klein_edit",
+        profile_id="multiref_edit",
         template=_make_still_template(
             ["reference_image", *(f"reference_image_{n}" for n in range(2, 8))]
         ),
         metadata=ProfileMetadata(
-            id="flux3_klein_edit",
+            id="multiref_edit",
             capabilities=ProfileCapabilities(modality="image", inputs={"multi_image_ref"}),
             resolution=ResolutionSpec(size_multiple=16, min_dim=512, max_long_edge=2048),
         ),

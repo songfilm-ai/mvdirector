@@ -50,11 +50,11 @@ def test_video_config_draft_size_validation_and_defaults() -> None:
 
 
 def test_size_multiple_moves_sizes_onto_the_workflow_grid_keeping_aspect() -> None:
-    # LTX halves the size and snaps it to 32, so 640x360 comes back as 640x320.
-    ltx = VideoConfig(width=1280, height=720, size_multiple=64)
-    assert ltx.generation_size(draft=True) == (576, 320)
-    assert ltx.generation_size(draft=False) == (1280, 704)
-    for width, height in (ltx.generation_size(draft=True), ltx.generation_size(draft=False)):
+    # A 64px grid halves the draft size and snaps it to 32, so 640x360 comes back as 640x320.
+    grid64 = VideoConfig(width=1280, height=720, size_multiple=64)
+    assert grid64.generation_size(draft=True) == (576, 320)
+    assert grid64.generation_size(draft=False) == (1280, 704)
+    for width, height in (grid64.generation_size(draft=True), grid64.generation_size(draft=False)):
         assert width % 64 == 0 and height % 64 == 0
         assert abs(width / height / (1280 / 720) - 1) <= 0.03
 

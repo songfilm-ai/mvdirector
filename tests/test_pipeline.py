@@ -315,8 +315,8 @@ def test_t2i_only_still_workflow_and_duration_bound_video_workflow(project, anal
     from mvdirector.generation.preflight import check_assets
 
     manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
-    # Remove reference_image from 'still' bindings (e.g. Z-Image T2I-only workflow)
-    # and bind 'duration' on 'lipsync' (e.g. MiniMax H3 workflow).
+    # Remove reference_image from 'still' bindings (e.g. a text-to-image-only workflow)
+    # and bind 'duration' on 'lipsync' (e.g. a workflow that takes seconds).
     still_bindings_path = project.path("workflows/still.bindings.json")
     still_bindings = json.loads(still_bindings_path.read_text())
     still_bindings["inputs"].pop("reference_image", None)

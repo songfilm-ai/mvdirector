@@ -1041,7 +1041,7 @@ def test_nag_enabled_wiring_and_switch_pruning(
     graph = {
         "1": {"class_type": "LoadImage", "inputs": {"image": "placeholder.png"}},
         "2": {"class_type": "BaseModel", "inputs": {}},
-        "3": {"class_type": "LTX2_NAG", "inputs": {"model": ["2", 0], "neg": ""}},
+        "3": {"class_type": "NAGGuider", "inputs": {"model": ["2", 0], "neg": ""}},
         "4": {
             "class_type": "ComfySwitchNode",
             "inputs": {"switch": False, "on_false": ["2", 0], "on_true": ["3", 0]},

@@ -1828,7 +1828,7 @@ def test_lipsync_duration_matches_padded_frame_grid_when_num_frames_bound(
 
     lipsync_bindings_path = project.path("workflows/lipsync.bindings.json")
     lipsync_bindings = json.loads(lipsync_bindings_path.read_text())
-    # Mirror LTX-2.5 lipsync: both num_frames and duration (TrimAudioDuration) are bound.
+    # Mirror a lip-sync workflow where both num_frames and duration (TrimAudioDuration) are bound.
     lipsync_bindings["inputs"]["duration"] = [{"node": "2", "field": "duration"}]
     lipsync_bindings_path.write_text(json.dumps(lipsync_bindings))
 

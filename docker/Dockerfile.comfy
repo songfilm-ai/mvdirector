@@ -1,7 +1,7 @@
 # Multi-target ComfyUI Dockerfile:
 #   - target `cpu`: lightweight CPU-only ComfyUI for laptops/MacBooks using paid cloud API nodes
-#                   (Nano Banana, Seedance, Kling, Grok, MiniMax P-H3) or workflow validation.
-#   - target `gpu`: NVIDIA CUDA ComfyUI for local open-weight generation (Qwen-Image, LTX-2, Wan),
+#                   or workflow validation.
+#   - target `gpu`: NVIDIA CUDA ComfyUI for local open-weight generation,
 #                   with configurable `--reserve-vram` so a local LLM can share the GPU.
 
 ARG COMFYUI_REF=v0.45.4
@@ -39,7 +39,7 @@ EXPOSE 8188
 CMD ["sh", "-c", "python3 main.py --cpu --listen 0.0.0.0 --port ${COMFY_PORT} ${COMFY_EXTRA_ARGS}"]
 
 # ==============================================================================
-# Target 2: NVIDIA GPU ComfyUI (for open-weight Qwen, LTX, Wan, Flux workflows)
+# Target 2: NVIDIA GPU ComfyUI (for open-weight image and video workflows)
 # ==============================================================================
 FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04 AS gpu
 

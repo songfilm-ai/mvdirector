@@ -212,7 +212,7 @@ def test_partial_profile_fields_serialize_only_non_default_values() -> None:
         requires_audio_input=True,
         video=AssetState(
             attempts=[
-                _make_attempt(profile_id="ltx_lipsync", has_audio=False),
+                _make_attempt(profile_id="lipsync_a", has_audio=False),
             ]
         ),
     )
@@ -223,7 +223,7 @@ def test_partial_profile_fields_serialize_only_non_default_values() -> None:
         assert omitted not in dumped
 
     attempt_dump = dumped["video"]["attempts"][0]
-    assert attempt_dump["profile_id"] == "ltx_lipsync"
+    assert attempt_dump["profile_id"] == "lipsync_a"
     # False is an explicit non-None observation and must survive serialization.
     assert attempt_dump["has_audio"] is False
     for omitted in set(_ATTEMPT_PROFILE_KEYS) - {"profile_id", "has_audio"}:
@@ -270,7 +270,7 @@ def test_populated_shot_and_attempt_fields_round_trip(project: Project) -> None:
     still_attempt = _make_attempt(
         number=1,
         strategy=RetryStrategy.INITIAL,
-        profile_id="qwen_edit_still",
+        profile_id="still_edit",
         render_seconds=0.0,
     )
     video_attempt = _make_attempt(
@@ -297,9 +297,9 @@ def test_populated_shot_and_attempt_fields_round_trip(project: Project) -> None:
         requires_multi_image_ref=True,
         requires_first_last_frame=True,
         requires_layout_sketch=True,
-        image_profile_override="qwen_edit_still",
+        image_profile_override="still_edit",
         video_profile_override="r2v_audiolock_lipsync",
-        image_profile="qwen_edit_still",
+        image_profile="still_edit",
         video_profile="r2v_audiolock_lipsync",
         post_recolor_mask="assets/masks/coat.png",
         post_recolor_hex=" #1a2B3c ",
@@ -326,15 +326,15 @@ def test_populated_shot_and_attempt_fields_round_trip(project: Project) -> None:
     assert reloaded_shot.requires_multi_image_ref is True
     assert reloaded_shot.requires_first_last_frame is True
     assert reloaded_shot.requires_layout_sketch is True
-    assert reloaded_shot.image_profile_override == "qwen_edit_still"
+    assert reloaded_shot.image_profile_override == "still_edit"
     assert reloaded_shot.video_profile_override == "r2v_audiolock_lipsync"
-    assert reloaded_shot.image_profile == "qwen_edit_still"
+    assert reloaded_shot.image_profile == "still_edit"
     assert reloaded_shot.video_profile == "r2v_audiolock_lipsync"
     assert reloaded_shot.post_recolor_mask == "assets/masks/coat.png"
     assert reloaded_shot.post_recolor_hex == "#1a2B3c"
 
     reloaded_still = reloaded_shot.asset(AssetKind.STILL).attempts[0]
-    assert reloaded_still.profile_id == "qwen_edit_still"
+    assert reloaded_still.profile_id == "still_edit"
     assert reloaded_still.render_seconds == 0.0
     assert reloaded_still.actual_fps is None
 

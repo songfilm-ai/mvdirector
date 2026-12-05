@@ -13,7 +13,7 @@ import pytest
 
 from mvdirector import media
 from mvdirector.comfy.client import ComfyClient
-from mvdirector.config import ProjectConfig, VideoConfig
+from mvdirector.config import VideoConfig
 from mvdirector.errors import ConfigError, MediaToolError
 from mvdirector.generation import reference
 from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
@@ -226,42 +226,6 @@ def test_runner_uploads_audio_video_and_uses_tag_prompts(
     assert "@image1" in prompt and "@video1" in prompt
     assert 'The song lyrics are: "first line".' in prompt
     assert "No subtitles, no text." in prompt and "No music." in prompt
-
-
-def test_seedance_bindings_template_validates() -> None:
-    from importlib import resources
-
-    from mvdirector.comfy.workflow import WorkflowBindings
-
-    text = (
-        resources.files("mvdirector") / "templates" / "workflows" / "seedance_lipsync.bindings.json"
-    ).read_text(encoding="utf-8")
-    parsed = WorkflowBindings.model_validate_json(text)
-    assert "audio_video" in parsed.inputs and "audio_video" in parsed.required
-    # Check against ProjectConfig defaults check as well
-    assert ProjectConfig().comfy.reference_notation == "prose"
-
-
-def test_r2v_audiolock_and_latent_refine_templates_validate() -> None:
-    from importlib import resources
-
-    from mvdirector.comfy.workflow import WorkflowBindings
-
-    wf_dir = resources.files("mvdirector") / "templates" / "workflows"
-    r2v = WorkflowBindings.model_validate_json(
-        (wf_dir / "r2v_audiolock_lipsync.bindings.json").read_text(encoding="utf-8")
-    )
-    assert {"image", "audio", "reference_image", "reference_image_2", "set_image"} <= set(
-        r2v.inputs
-    )
-    assert "reference_image" not in r2v.required and "set_image" not in r2v.required
-
-    upscale = WorkflowBindings.model_validate_json(
-        (wf_dir / "latent_refine_upscale.bindings.json").read_text(encoding="utf-8")
-    )
-    assert {"video", "width", "height", "positive_prompt", "negative_prompt", "seed"} <= set(
-        upscale.inputs
-    )
 
 
 def test_motion_prompt_includes_r2v_bound_references_in_tags_and_prose() -> None:

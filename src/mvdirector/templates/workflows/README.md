@@ -2,9 +2,9 @@
 
 All image and video generation in `mvdirector` runs through **ComfyUI** — locally, on another
 computer in your home LAN/Tailscale, or on a remote cloud server. This folder connects the
-pipeline to **your** ComfyUI workflows—whether they run open-weight GPU models (Qwen, Z-Image,
-Krea, Flux, LTX, Wan, HunyuanVideo, MOSS, etc.) or **paid cloud models** via ComfyUI Partner/API
-nodes (Nano Banana, Seedance, Grok, P-H3 / MiniMax, Kling, FAL.ai, Replicate). Because graphs
+pipeline to **your** ComfyUI workflows—whether they run open-weight GPU models or paid cloud
+models via ComfyUI Partner/API nodes. The pipeline is model-agnostic: everything it knows about a
+workflow comes from the bindings file you write for it. Because graphs
 are exported directly from your own ComfyUI server and `mvdirector` relies only on ComfyUI's
 core HTTP API (`/system_stats`, `/upload/image`, `/prompt`, `/history`, `/view`) with graceful
 fallbacks for optional endpoints, workflows stay portable across ComfyUI versions.
@@ -35,35 +35,61 @@ Each workflow needs two files:
 | Name | Used for | Parameters the pipeline sends |
 |---|---|---|
 | `t2i` | Base reference sheet, set plate candidates, b-roll stills | `positive_prompt`, `negative_prompt`, `seed`, `width`, `height` |
-| `still` | Singer stills, and reference sheets for later costumes | the above plus `reference_image` (omit `reference_image` for T2I-only / LoRA models such as Z-Image or Krea T2I) |
+| `still` | Singer stills, and reference sheets for later costumes | the above plus `reference_image` (omit `reference_image` for text-to-image-only workflows) |
 | `lipsync` | Lip-sync clips | `positive_prompt`, `negative_prompt`, `lyrics`, `seed`, `image`, `audio`, `audio_video`, `reference_video`, `previz_video`, optional R2V refs (`reference_image`, `reference_face`, `reference_profile`, `reference_three_quarter`, `reference_image_2`, …, `set_image`, `prop_image`), optional `draft_grid_image`, `width`, `height`, `num_frames`, `duration`, `fps` |
 | `lipsync_duet` (optional) | Simultaneous two-singer lip-sync clips; falls back to `lipsync` | as `lipsync`, plus `audio_2`, face-guided `mask_1`/`mask_2`, `speaker_mode`, and mod-16 `latent_width`/`latent_height` |
-| `lipsync_rescue` (optional) | Retry fallback after a severe lip-sync failure on LTX; falls back to `lipsync` | as `lipsync` |
+| `lipsync_rescue` (optional) | Retry fallback after a severe lip-sync failure; falls back to `lipsync` | as `lipsync` |
 | `i2v` | All other clips | as `lipsync`, without `audio` / `audio_video` (unless listed in `required`) |
 | `r2v` (optional) | One montage clip per section storyboard (`mvd draft-grid --mode r2v`); falls back to `lipsync`, then `i2v` | as `lipsync`, plus `draft_grid_image` (the section's contact sheet) |
 | `upscale` (optional) | Selective post-review clip upscaling (`mvd upscale`) | `video`, `width`, `height`, `fps`, `seed`, `positive_prompt`, `negative_prompt`, optional `audio`, optional `image` |
 
-**Dedicated singing lip-sync & latent-refine templates shipped here:** LTX audio-conditioned A2V can drift on fast/sung syllables. Starter bindings for tighter mouth sync and 1080p tiled latent refinement are included alongside the defaults:
-- `infinitetalk_lipsync.bindings.json` (Wan 2.1 + InfiniteTalk Single, Apache-2.0): starter placeholder bindings (replace example node ids with ids from your exported workflow); set `comfy.workflows.lipsync` to this file and `video.frame_multiple: 4`, `video.frame_offset: 1` in `project.yaml`.
-- `latentsync_lipsync.bindings.json` (I2V + LatentSync mouth-dub pass): starter placeholder bindings (replace example node ids with ids from your exported workflow); keep your I2V motion (LTX or Wan) and pass the video + vocal slice through LatentSync (weights are OpenRAIL++ — review use restrictions before commercial use).
-- `seedance_lipsync.bindings.json` (Seedance Reference-to-Video via `audio_video`): starter placeholder bindings using `audio_video` (an auto-generated black-screen MP4 containing the vocal slice, which improves lip-sync on video-reference nodes) and `comfy.reference_notation: tags` (`@image1`, `@video1`) with `video.motion_include_lyrics: true`.
-- `r2v_audiolock_lipsync.bindings.json` (Multi-Reference R2V + Audio-Lock lip-sync): starter placeholder bindings wiring `image`, isolated vocal `audio`, and optional `reference_image` / `reference_image_2` / `set_image` slots for R2V models (Wan VACE/Phantom, LTX-2.x AV Audio-Lock, or commercially licensed MiniMax H3).
-- `latent_refine_upscale.bindings.json` (Two-Stage Latent Upscale + 1-Step Tiled Refine): starter placeholder bindings for `mvd upscale` using a 3D latent upscaler + tiled low-denoise refine pass to promote approved draft clips to 1080p on 16–24 GB GPUs with natural skin texture.
+## Neutral starters and deprecated examples
 
-**Multi-model capability profile bundles (Phase 3):** Run `mvd profiles` (or `mvd profiles --commercial-only --territory US`) to inspect all bundled profiles, technical constraints, and license policy status:
-- **Video:** `ltx25_first_last_hero.bindings.json` (LTX-2.5/2.3 first+last-frame hero, `8n+1`, 48 GB), `wan22_cutaway.bindings.json` (Wan 2.2 A14B silent cutaway/B-roll, `4n+1`, Apache-2.0), `wan_dancer_choreo.bindings.json` (Wan-Dancer-14B music-driven choreography from full mix, 30 fps, `4n+1`, 80 GB, Apache-2.0), `wan21_infinitetalk_lipsync.bindings.json` (Wan 2.1 + InfiniteTalk dedicated lip-sync, `4n+1`, Apache-2.0), `longcat_avatar_lipsync.bindings.json` (LongCat-Video-Avatar 1.5/1.6 8-step lip-sync challenger, MIT), and `minimax_h3_ref2va.bindings.json` (MiniMax H3 REF2VA/FL2VA, `17k+5`, 768x1344 max, **blocked by default** — excludes US/EU/UK/KR under MiniMax H3 Community License until explicitly authorized).
-- **Image:** `zimage_draft.bindings.json` (Z-Image Turbo `--draft` previews, Apache-2.0), `anima_illustrated.bindings.json` (Anima Base illustrated/storybook keyframes, CircleStone Non-Commercial License — `mvdirector` personal/non-commercial use only unless licensed), `moss_image_edit.bindings.json` (MOSS-Image + GPLv3 community Edit LoRA — not commercial-safe by default), and `krea2_look.bindings.json` (Krea 2 Turbo/Raw key art — Krea 2 Community License, free under $1M revenue & 50 seats, not commercial-safe for hosted products by default).
+`t2i.bindings.json`, `still.bindings.json`, `lipsync.bindings.json` and `i2v.bindings.json` are
+model-neutral starters: copy one, export your own graph under the matching `.api.json` name, and
+describe the workflow's limits in its `profile` block. The other `*.bindings.json` files in this
+folder are model-specific examples kept only for compatibility with projects created by
+mvdirector 1.2 and earlier; they are deprecated and will no longer be scaffolded in 2.0.
+
+## Describing a workflow's limits (`profile`)
+
+Each bindings file may carry an optional `profile` block that tells the pipeline what the
+workflow can do. Nothing is inferred from file or model names; anything you leave out falls back
+to the `video:` settings in `project.yaml`.
+
+```json
+"profile": {
+  "capabilities": {"modality": "video", "inputs": ["single_still", "audio_stem"],
+                   "outputs_audio": true, "supports_nag": false, "requires_latent_size": false},
+  "temporal": {"native_fps": 24, "quantizer": "8n+1", "max_duration_sec": 10.0},
+  "resolution": {"size_multiple": 64, "max_long_edge": 1920},
+  "prompt_dialect": {"still_cue": "...", "motion_cue": "...", "reference_notation": "tags"},
+  "resources": {"vram_class": "48gb", "cost_tier": "standard"},
+  "license": {"name": "...", "tier": "permissive", "commercial_safe": true}
+}
+```
+
+- `temporal.quantizer` is the frame-count rule: `exact`, `4n+1`, `8n+1`, `17k+5`, `fixed`
+  (with `fixed_frames`), or `linear` (`frame_multiple * n + frame_offset`).
+- `prompt_dialect.still_cue` / `motion_cue` are sentences appended to composed prompts for this
+  workflow; `comfy.still_prompt_cue` / `comfy.motion_prompt_cue` set project-wide defaults.
+- `license` and `resources` feed the `policy:` filter (`commercial_only`, `territory`,
+  `max_vram_class`, `allowed_profiles`, `blocked_profiles`); `blocked_by_default: true` keeps a
+  profile out until it is listed in `policy.allowed_profiles`.
+
+Run `mvd profiles --dir workflows` to see every bindings file in a folder with its declared
+limits and its policy status.
 
 Rules:
 
 - A parameter with no binding is ignored, so leave out anything your workflow does not take
-  (for example, bind `duration` instead of `num_frames` for P-H3 / Seedance, or omit
-  `negative_prompt` for Flux / Krea / Nano Banana).
+  (for example, bind `duration` instead of `num_frames` for workflows that take seconds, or
+  omit `negative_prompt` for models without one).
 - A parameter listed in `required` must have a binding.
-- One parameter can drive several node inputs (see `fps` in the LTX examples).
+- One parameter can drive several node inputs (see `fps` in the video starters).
 - `defaults` sets values for any bound parameter, for example `{"steps": 30}`. Strings in
   `defaults` support `${ENV_VAR}` expansion for `COMFY_*` and `MVD_*`
-  (for example `{"api_key": "${COMFY_SEEDANCE_API_KEY}"}`), so you never have to hard-code paid
+  (for example `{"api_key": "${COMFY_PARTNER_API_KEY}"}`), so you never have to hard-code paid
   API keys in `.api.json` or `.bindings.json`.
 - An optional reference image a shot does not have (`set_image`, `prop_image`, and the others
   in the table below) is left out of that job: the `Load...` node
@@ -73,15 +99,15 @@ Rules:
 - `image`, `reference_image` and `audio` receive the name of a file the pipeline has
   uploaded to ComfyUI's input folder, in the form `LoadImage` / `LoadAudio` nodes expect.
 
-## Using paid cloud models in ComfyUI (Nano Banana, Seedance, Grok, P-H3)
+## Using paid cloud models in ComfyUI
 
 Paid models still run through ComfyUI using ComfyUI Official Partner Nodes or community API
 nodes:
 
-- **Image generation & editing (e.g. Nano Banana / Grok):** Wire a `LoadImage` node (bound to
+- **Image generation & editing:** Wire a `LoadImage` node (bound to
   `reference_image`) into the paid image-edit node and connect its output to `SaveImage`
   (bound to `output.node`).
-- **Video generation (e.g. Seedance / P-H3 / Kling):** Wire a `LoadImage` node (bound to
+- **Video generation:** Wire a `LoadImage` node (bound to
   `image`) and optional `LoadAudio` node (bound to `audio`) into the paid video node, bind
   `duration` (or `num_frames`), and connect its output to `SaveVideo` / `VHS_VideoCombine`.
 - **Controlling paid API spend:** Lower `retry.max_attempts` and `retry.max_generations_per_run`
@@ -129,7 +155,7 @@ describing sets in text only. Binding `prop_image` similarly requires locked pro
 
 When a plate is supplied, the still prompt says "the first reference image shows the singer, the
 second shows the location" (or `@image1` / `@image2` when `comfy.reference_notation: tags` is set
-in `project.yaml` for Seedream/Seedance/OpenArt workflows). If your edit model refers to input
+in `project.yaml` for workflows that address inputs by tag). If your edit model refers to input
 images differently, change `PLATE_NOTE` in `planning/prompts.py`.
 
 ## 3D Blocking Previz (`previz_video`)

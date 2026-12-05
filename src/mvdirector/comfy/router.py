@@ -752,22 +752,47 @@ class BundledProfileInfo:
         }
 
 
+_MAX_BINDINGS_FILE_BYTES = 1024 * 1024
+
+
 def list_bundled_profiles(
     policy: PolicyConfig | None = None,
     *,
     modality: Literal["image", "video"] | None = None,
+    directory: Path | None = None,
 ) -> list[BundledProfileInfo]:
-    """Load all bundled ``*.bindings.json`` profile templates and evaluate policy status."""
+    """Load ``*.bindings.json`` profiles and evaluate their policy status.
+
+    Reads the starter bindings shipped with the package, or every bindings file in
+    ``directory`` when one is given (for example a project's ``workflows`` folder).
+    """
     policy_filter = PolicyFilter(policy)
-    wf_dir = resources.files("mvdirector") / "templates" / "workflows"
+    wf_dir: Any
+    if directory is None:
+        wf_dir = resources.files("mvdirector") / "templates" / "workflows"
+    else:
+        if not directory.is_dir():
+            raise ConfigError(f"Profile directory {directory} does not exist or is not a folder.")
+        wf_dir = directory
     entries = sorted(
         (entry for entry in wf_dir.iterdir() if entry.name.endswith(".bindings.json")),
         key=lambda entry: entry.name,
     )
     results: list[BundledProfileInfo] = []
     for entry in entries:
+        # Skip directories, FIFOs and devices that merely carry the suffix (reading a FIFO
+        # would block forever); cap size so a stray large file cannot exhaust memory.
+        if not entry.is_file():
+            continue
         stem = entry.name.removesuffix(".bindings.json")
-        bindings = WorkflowBindings.model_validate_json(entry.read_text(encoding="utf-8"))
+        try:
+            if isinstance(entry, Path) and entry.stat().st_size > _MAX_BINDINGS_FILE_BYTES:
+                raise ConfigError(
+                    f"Bindings file {entry.name} is larger than {_MAX_BINDINGS_FILE_BYTES} bytes."
+                )
+            bindings = WorkflowBindings.model_validate_json(entry.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise ConfigError(f"Invalid bindings file {entry.name}: {exc}") from exc
         template = WorkflowTemplate(stem, bindings, graph={})
         meta = template.effective_profile(profile_id=stem)
         pid = meta.id or stem

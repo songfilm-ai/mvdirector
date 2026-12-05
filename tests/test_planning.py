@@ -19,7 +19,7 @@ from mvdirector.planning.segmenter import cut_points, frames_for, segment
 @pytest.mark.parametrize(
     ("duration", "expected"), [(1.0, 25), (8.5, 209), (0.1, 9), (8.0, 193), (8.05, 201)]
 )
-def test_frames_for_uses_ltx_frame_rule(duration, expected):
+def test_frames_for_uses_8n_plus_1_frame_rule(duration, expected):
     frames = frames_for(duration, fps=24, multiple=8, offset=1)
     assert frames == expected
     assert (frames - 1) % 8 == 0 and frames >= duration * 24 - 1e-6
@@ -233,7 +233,7 @@ def test_phrase_cut_mode_and_exact_frame_rules_for_other_video_models(analysis):
     points = cut_points(analysis, config)
     # Vocal window is 4.0s to 16.0s; phrase mode cuts at 4.0s and 16.0s.
     assert points == [0.0, 4.0, 16.0, 24.0]
-    # Wan (4n+1) and MiniMax/exact (1n+0) frame rules.
+    # 4n+1 and exact (1n+0) frame rules.
     assert frames_for(4.0, fps=24, multiple=4, offset=1) == 97
     assert frames_for(4.0, fps=24, multiple=1, offset=0) == 96
 

@@ -1,0 +1,24 @@
+{
+  "description": "Image to video starter, for shots where the singer is not singing and for b-roll. Works with any image-to-video model you run in ComfyUI: export your graph as i2v.api.json and replace the example node ids below with the ids from your exported workflow. Frame counts follow video.frame_multiple / video.frame_offset in project.yaml unless you declare a 'temporal' grid here.",
+  "workflow": "i2v.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "image": [{"node": "20", "field": "image"}],
+    "seed": [{"node": "30", "field": "noise_seed"}],
+    "width": [{"node": "40", "field": "width"}],
+    "height": [{"node": "40", "field": "height"}],
+    "num_frames": [{"node": "40", "field": "length"}],
+    "fps": [{"node": "41", "field": "frame_rate"}, {"node": "50", "field": "fps"}],
+    "steps": [{"node": "31", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "image", "seed", "num_frames"],
+  "defaults": {},
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still"]
+    }
+  }
+}

@@ -686,7 +686,7 @@ def generate_section_sheet(
                 reference_notation=notation,
                 has_audio_video=uses_audio_video,
                 bound_references=[role for _, role, _ in video_refs] or None,
-                prompt_profile=project.config.comfy.prompt_profile,
+                prompt_cue=project.config.comfy.motion_prompt_cue,
                 extra_learned_rules=project.config.planning.learned_rules,
             )
             if max_chars is not None:

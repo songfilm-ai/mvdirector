@@ -38,7 +38,7 @@ from tests.conftest import write_workflows
         "GOOGLE_API_KEY",
         "COMFY_TOKEN",
         "COMFY_URL",
-        "COMFY_SEEDANCE_API_KEY",
+        "COMFY_PARTNER_API_KEY",
         "MVD_LLM_URL",
         "MVD_LLM_KEY",
     ],

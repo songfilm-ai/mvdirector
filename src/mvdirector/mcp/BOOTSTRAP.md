@@ -20,19 +20,24 @@ Before choosing models or generating workflow files, inspect the target ComfyUI 
    ```bash
    curl -sS "${COMFY_URL:-http://127.0.0.1:8188}/object_info" > /tmp/comfy_object_info.json
    ```
-   Check which loaders, samplers, and video/audio nodes are present (for example `UNETLoader`, `CLIPLoader`, `LoadAudio`, `VHS_VideoCombine`, `LTXV*`, `WanVideo*`, `InfiniteTalk*`, `LatentSync*`, `Seedance*`, or Partner API nodes) and read their exact `input.required` / `input.optional` combo options for checkpoints, VAEs, and LoRAs.
+   Check which loaders, samplers, and video/audio nodes are present (for example `UNETLoader`, `CLIPLoader`, `LoadAudio`, `VHS_VideoCombine`, audio-driven video nodes, or Partner API nodes) and read their exact `input.required` / `input.optional` combo options for checkpoints, VAEs, and LoRAs.
 3. **Or run `mvd setup --check-only`:**
    `mvd setup --check-only --comfy-url <url>` reports `ffmpeg`/`ffprobe`, Python extras, Ollama models, and ComfyUI device/node counts in one command.
 
 ## 2. Choose the Right Workflow Stack
 
-Pick the stack matching available GPU VRAM (or use CPU-only ComfyUI for cloud API nodes):
+Pick models that are already installed on the server (from `/object_info`) and fit the available
+VRAM, or use CPU-only ComfyUI with cloud Partner/API nodes. `mvdirector` is model-agnostic: describe
+each workflow's limits in its bindings `profile` block instead of relying on the model's name.
 
-| Tier | VRAM / Host | Recommended Stills (`t2i` / `still` / `plates_image`) | Recommended Video (`lipsync` / `i2v` / `upscale`) | Guardrails |
+| Tier | VRAM / Host | Stills (`t2i` / `still` / `plates_image`) | Video (`lipsync` / `i2v` / `upscale`) | Guardrails |
 | :--- | :--- | :--- | :--- | :--- |
-| **Cloudless 8–16 GB** | Local RTX 4060/4070/4080, 16–24 GB Apple Silicon | **MOSS-Image Turbo** (8 GB, Apache-2.0, 8-step CFG-1) or quantized Qwen-Image GGUF | **Audio-Lock 16 GB 1080p** (Stage 1 `--draft` -> 2× 3D latent upscale -> 1-step tiled DMD refiner) or **LTX-2** / **Wan 2.1 + InfiniteTalk** at draft resolution + **Relay VSR 2×** | Keep `comfy.max_concurrency: 1`, `video.size_multiple: 64`, `upscale.max_chunk_seconds: 10`. Review regional licensing before self-hosting MiniMax H3 weights. |
-| **Cloudless 24 GB+** | RTX 3090/4090/5090, A100/H100, 48 GB+ Mac | **Qwen-Image** (`t2i`) + **Qwen-Image-Edit** (`still`) + optional dedicated `plates_image` & `skin_fix` | **Wan 2.1/2.2** + **InfiniteTalk** (`lipsync`) or **LTX-2.3/2.5**, **Relay VSR 2×** (`upscale`), **Viggle Remake 24fps** (`driving_video`) | Set `comfy.dedup_uploads: true`, `comfy.cache_enabled: true`. Set `comfy.min_free_vram_gb` when sharing a GPU with Ollama. |
-| **Cloud Partner / API** | Local CPU-only ComfyUI (`--cpu`) | Nano Banana / Seedream / Flux Kontext API nodes | Seedance (`audio_video`, `reference_notation: tags`), Kling, Runway, or hosted MiniMax H3 (`cut_mode: phrases`) | Set `comfy.api_key_comfy_org: ${COMFY_ORG_API_KEY}`, lower `retry.max_attempts: 2`, cap `retry.max_generations_per_run`, and always run `--canary` first. |
+| **Cloudless 8–16 GB** | Consumer GPU or 16–24 GB unified memory | A distilled or quantized text-to-image model plus an edit model with a reference-image input | An audio-conditioned video model at draft resolution, then a 2× latent or tiled upscale pass | Keep `comfy.max_concurrency: 1`, set `video.size_multiple` to the workflow's grid, `upscale.max_chunk_seconds: 10`, and declare `resources.vram_class: "24gb"`. |
+| **Cloudless 24 GB+** | Workstation or datacenter GPU, 48 GB+ unified memory | Full-precision text-to-image (`t2i`) + reference edit (`still`) + optional `plates_image` & `skin_fix` | Dedicated lip-sync (`lipsync`), image-to-video (`i2v`), and super-resolution (`upscale`) workflows | Set `comfy.dedup_uploads: true`, `comfy.cache_enabled: true`, and `comfy.min_free_vram_gb` when sharing a GPU with Ollama. |
+| **Cloud Partner / API** | CPU-only ComfyUI (`--cpu`) | Partner/API image-edit nodes | Partner/API video nodes (bind `audio_video` and set `comfy.reference_notation: tags` when the node addresses inputs as `@image1`; `video.cut_mode: phrases` for long clips) | Set `comfy.api_key_comfy_org: ${COMFY_ORG_API_KEY}`, lower `retry.max_attempts: 2`, cap `retry.max_generations_per_run`, and always run `--canary` first. |
+
+Check each model's license before self-hosting or commercial use, and record it in the bindings
+`profile.license` block so `policy:` can enforce it.
 
 ## 3. Author Valid `<name>.api.json` + `<name>.bindings.json` Files
 
