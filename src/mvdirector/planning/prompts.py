@@ -127,25 +127,42 @@ _ASYMMETRIC_INVARIANT_RE = re.compile(
 _NON_REALISTIC_STYLE_RE = re.compile(
     r"\b(?:stylized|anime|manga|cartoon|cel[\s-]?shad\w*|2d\s+animat\w*|"
     r"3d(?:\s+render\w*|\s+animat\w*|\s+cgi)?|cgi|pixar|disney|claymation|stop[\s-]?motion|"
-    r"puppet\w*|muppet\w*|marionette\w*|plush\w*|felt\s+(?:puppet|doll|character|figurine|figure)|"
+    r"puppet\w*|muppet\w*|marionette\w*|plushie\w*|"
+    r"plush\s+(?:puppet|toy|doll|character|creature|animal|figure|aesthetic|style)|"
+    r"felt\s+(?:puppet|doll|character|figurine|figure|aesthetic|style)|"
     r"figurine|chibi|mascot|watercolor|oil\s+painting|painterly|comic(?:\s+book)?|illustrat\w+|"
     r"vector\s+art|pixel\s+art|low[\s-]?poly|neon|synthwave|vaporwave|cyberpunk|pop\s+art|"
     r"ukiyo[\s-]?e|glossy)\b",
     re.IGNORECASE,
 )
 
-_STYLIZED_PROPORTIONS_RE = re.compile(
-    r"\b(?:puppet\w*|muppet\w*|marionette\w*|plush\w*|felt\s+(?:puppet|doll|character|figurine|"
-    r"creature|figure|face|head)|claymation|stop[\s-]?motion|chibi|cartoon|mascot|figurine|"
-    r"rag[\s-]?doll|button\s+eyes|miniature\s+(?:doll|figure)|stylized\s+(?:doll|character|figure))\b",
+_STYLIZED_STYLE_PROPORTIONS_RE = re.compile(
+    r"\b(?:puppet\w*|muppet\w*|marionette\w*|plushie\w*|"
+    r"plush\s+(?:puppet|toy|doll|character|creature|animal|figure|aesthetic|style)|"
+    r"felt\s+(?:puppet|doll|character|figurine|creature|figure|aesthetic|style)|"
+    r"claymation|stop[\s-]?motion|chibi|cartoon|mascot|rag[\s-]?doll|"
+    r"miniature\s+(?:doll|figure|puppet))\b",
+    re.IGNORECASE,
+)
+
+_STYLIZED_CHARACTER_PROPORTIONS_RE = re.compile(
+    r"\b(?:puppet\w*|muppet\w*|marionette\w*|plushie\w*|"
+    r"plush\s+(?:puppet|toy|doll|character|creature|animal|figure|bear|mascot|head|face)|"
+    r"felt\s+(?:puppet|doll|character|figurine|creature|figure|face|head)|"
+    r"claymation|stop[\s-]?motion|chibi|rag[\s-]?doll|button\s+eyes|"
+    r"cartoon\s+(?:character|figure|head|face|animal|protagonist|singer)|"
+    r"mascot\s+(?:costume|character|head|suit|figure)|"
+    r"miniature\s+(?:doll|figure|puppet)|stylized\s+(?:doll|character|figure))\b",
     re.IGNORECASE,
 )
 
 
 def has_stylized_proportions(style: str, character_text: str = "") -> bool:
     """True when the style or character uses intentionally non-human/oversized-head proportions."""
-    combined = f"{style} {character_text}".strip()
-    return bool(combined and _STYLIZED_PROPORTIONS_RE.search(combined))
+    return bool(
+        (style and _STYLIZED_STYLE_PROPORTIONS_RE.search(style))
+        or (character_text and _STYLIZED_CHARACTER_PROPORTIONS_RE.search(character_text))
+    )
 
 
 _PLASTIC_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (

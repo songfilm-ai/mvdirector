@@ -321,7 +321,7 @@ def test_review_policy_reject_supports_bounded_interactive_attempts() -> None:
     assert shot.still.attempts_allowed == 3  # 1 existing + 2 interactive attempts (not 1 + 6)
     assert shot.video.attempts_allowed == cfg.attempt_budget(shot.start)
 
-    with pytest.raises(ValueError, match="at least 1"):
+    with pytest.raises(ValueError, match="positive integer"):
         review_policy.reject(manifest, shot.id, "Fix mask", AssetKind.STILL, cfg, attempts=0)
 
 
@@ -388,3 +388,154 @@ def test_shot_runner_bails_out_on_plateau_before_burning_opening_bonus_attempts(
     # Stopped at 4 attempts once all strategies were tried and QC plateaued (did not burn 5 & 6).
     assert shot.still.status is AssetStatus.EXHAUSTED
     assert len(shot.still.attempts) == 4
+
+
+def test_qa_audit_regressions_false_positives_duets_cache_bounds_and_edge_cases(
+    tmp_path: Path,
+) -> None:
+    import concurrent.futures
+
+    # 1. Live-action human in a "plush velvet coat" or "cartoon t-shirt" must NOT trigger
+    # stylized proportion relaxation or skip face_present.
+    human_appearance = "Woman in her 20s wearing a plush velvet coat and cartoon graphic t-shirt."
+    assert not prompts.has_stylized_proportions("35mm live-action cinema", human_appearance)
+
+    img_path = _save_still(tmp_path / "shot.png")
+    human_shot = _make_shot(shot_type=ShotType.LIPSYNC, framing=Framing.MEDIUM_CLOSE)
+    human_manifest = _make_manifest(
+        human_shot,
+        style="35mm live-action cinema",
+        name="Maya",
+        appearance=human_appearance,
+    )
+    qc_empty = ImageQC(QCConfig(), VideoConfig(), _CountingFaces({}), None)
+    rep_human = qc_empty.evaluate(
+        img_path, human_shot, human_manifest, None, expected_size=(640, 360)
+    )
+    fp_human = next(c for c in rep_human.checks if c.name == "face_present")
+    assert fp_human.status is CheckStatus.FAILED and fp_human.hard
+
+    # 2. Hybrid duet (human + felt puppet co-singer): detecting only 1 face defers cleanly to
+    # Vision QC instead of hard-failing "only 1 face detected".
+    duet_shot = Shot(
+        id="s002",
+        index=1,
+        start=4.0,
+        end=8.0,
+        num_frames=97,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        characters=["human_lead", "puppet_co"],
+        singers=["human_lead", "puppet_co"],
+        audio_slice=AudioSlice(path="assets/audio/s002.wav", start=4.0, end=8.0, head_handle=0.0),
+        still_prompt="Both singers perform together.",
+    )
+    duet_manifest = Manifest(
+        title="Hybrid Duet",
+        duration=30.0,
+        fps=24,
+        characters={
+            "human_lead": Character(name="Alex", appearance="Man in a black suit."),
+            "puppet_co": Character(
+                name="Buttons", appearance="Felt puppet with button eyes and domino mask."
+            ),
+        },
+        visual_bible=VisualBible(style="Live-action hybrid", palette="Warm", lighting="Stage"),
+        shots=[duet_shot],
+    )
+    qc_one = ImageQC(
+        QCConfig(),
+        VideoConfig(),
+        _CountingFaces({(640, 360): [Face(0.25, confidence=0.95)]}),
+        None,
+    )
+    rep_duet = qc_one.evaluate(img_path, duet_shot, duet_manifest, None, expected_size=(640, 360))
+    assert (
+        next(c for c in rep_duet.checks if c.name == "face_present").status is CheckStatus.SKIPPED
+    )
+
+    # 3. Reference face cache stays bounded under concurrent access and ignores broken symlinks
+    # and corrupt image files.
+    refs = [_save_still(tmp_path / f"ref_{i}.png", (32, 32)) for i in range(270)]
+    qc_stress = ImageQC(QCConfig(), VideoConfig(), _CountingFaces({}), None)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(
+            pool.map(
+                lambda p: qc_stress.evaluate(
+                    img_path,
+                    human_shot,
+                    human_manifest,
+                    None,
+                    reference_image=p,
+                    expected_size=(640, 360),
+                ),
+                refs,
+            )
+        )
+    assert len(qc_stress._ref_face_cache) <= 256
+
+    broken_link = tmp_path / "broken.png"
+    broken_link.symlink_to(tmp_path / "missing.png")
+    corrupt_ref = tmp_path / "corrupt.png"
+    corrupt_ref.write_bytes(b"not-a-valid-png")
+    for bad_ref in (broken_link, corrupt_ref):
+        rep_bad = qc_stress.evaluate(
+            img_path,
+            human_shot,
+            human_manifest,
+            None,
+            reference_image=bad_ref,
+            expected_size=(640, 360),
+        )
+        assert (
+            next(c for c in rep_bad.checks if c.name == "face_present").status is CheckStatus.FAILED
+        )
+
+    # 4. Single-strategy RetryConfig waits at least 3 attempts before plateauing, and bool
+    # attempts is rejected by review_policy.reject.
+    policy_one = RetryPolicy(
+        RetryConfig(strategies=[RetryStrategy.NEW_SEED]), project_seed=1, llm=None
+    )
+    two_fails = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="a1.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.45,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec", status=CheckStatus.FAILED, hard=True, score=0.45
+                        )
+                    ],
+                ),
+            ),
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.NEW_SEED,
+                seed=2,
+                prompt="p",
+                path="a2.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.45,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec", status=CheckStatus.FAILED, hard=True, score=0.45
+                        )
+                    ],
+                ),
+            ),
+        ]
+    )
+    assert policy_one.is_plateaued(two_fails) is False
+
+    cfg = ProjectConfig()
+    with pytest.raises(ValueError, match="positive integer"):
+        review_policy.reject(
+            human_manifest, human_shot.id, "Fix", AssetKind.STILL, cfg, attempts=True
+        )  # type: ignore[arg-type]

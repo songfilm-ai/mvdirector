@@ -65,11 +65,14 @@ def sharpness(image: np.ndarray) -> float:
 
 
 _BROLL_MIN_FACE_CONFIDENCE = 0.80
+_MAX_REF_FACE_CACHE_ENTRIES = 256
 _NONHUMAN_FACE_RE = re.compile(
     r"\b(?:skeleton|skeletal|skull|cranium|full[- ]face\s+mask|domino\s+mask|masquerade\s+mask|"
     r"eye\s+mask|helmeted|faceless|robotic\s+head|automaton|puppet\w*|muppet\w*|marionette\w*|"
-    r"plush\w*|felt\s+(?:puppet|doll|character|figurine|face|head)|button\s+eyes|claymation|"
-    r"figurine|rag[\s-]?doll|mascot)\b",
+    r"plushie\w*|plush\s+(?:puppet|toy|doll|character|creature|animal|figure|head|face)|"
+    r"felt\s+(?:puppet|doll|character|figurine|face|head)|button\s+eyes|claymation|"
+    r"(?:clay|ceramic|porcelain|wooden|painted|miniature|stop[\s-]?motion)\s+figurine|"
+    r"rag[\s-]?doll|mascot\s+(?:costume|character|head|suit|figure))\b",
     re.IGNORECASE,
 )
 
@@ -83,18 +86,20 @@ _STYLIZED_MAX_FACE_SCALE: dict[Framing, float] = {
 _STYLIZED_HARD_TOO_LARGE_MULTIPLIER = 1.35
 
 
-def _primary_character_text(manifest: Manifest, shot: Shot) -> str:
-    visible = manifest.visible_characters(shot)
-    if not visible:
+def _characters_text(manifest: Manifest, shot: Shot, *, singing_only: bool = False) -> str:
+    entries = (
+        manifest.singing_characters(shot) if singing_only else manifest.visible_characters(shot)
+    )
+    if not entries:
         return ""
-    _, character, _ = visible[0]
-    pinned = character.pinned()
-    return f"{character.name} {character.appearance} {pinned}".strip()
+    return " ".join(
+        f"{char.name} {char.appearance} {char.pinned()}".strip() for _, char, _ in entries
+    ).strip()
 
 
-def _has_nonhuman_face(manifest: Manifest, shot: Shot) -> bool:
-    """True when the primary visible character has a non-human, masked, or puppet head."""
-    char_text = _primary_character_text(manifest, shot)
+def _has_nonhuman_face(manifest: Manifest, shot: Shot, *, singing_only: bool = False) -> bool:
+    """True when a visible/singing character (or style) has a non-human, masked, or puppet head."""
+    char_text = _characters_text(manifest, shot, singing_only=singing_only)
     if not char_text:
         return False
     combined = f"{char_text} {manifest.visual_bible.style}"
@@ -102,10 +107,10 @@ def _has_nonhuman_face(manifest: Manifest, shot: Shot) -> bool:
 
 
 def _uses_stylized_proportions(manifest: Manifest, shot: Shot) -> bool:
-    """True when the project style or primary character intentionally uses stylized proportions."""
+    """True when the project style or visible characters intentionally use stylized proportions."""
     return has_stylized_proportions(
         manifest.visual_bible.style,
-        _primary_character_text(manifest, shot),
+        _characters_text(manifest, shot),
     )
 
 
@@ -159,6 +164,8 @@ class ImageQC:
         ):
             return None
         with self._ref_face_lock:
+            if len(self._ref_face_cache) >= _MAX_REF_FACE_CACHE_ENTRIES:
+                self._ref_face_cache.pop(next(iter(self._ref_face_cache)))
             self._ref_face_cache[cache_key] = detected
         return detected
 
@@ -330,6 +337,15 @@ class ImageQC:
             ]
         singing_count = len(manifest.singing_characters(shot))
         if singing_count >= 2 and len(faces) < 2:
+            if _has_nonhuman_face(manifest, shot, singing_only=True):
+                return [
+                    skipped(
+                        name,
+                        "non-human/masked/stylized co-singer; multi-face detector count deferred "
+                        "to vision QC",
+                    )
+                    for name in ("face_present", "face_framing", "identity")
+                ]
             return [
                 CheckResult(
                     name="face_present",

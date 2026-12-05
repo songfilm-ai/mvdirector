@@ -12,6 +12,7 @@ triggers a rewrite on the next attempt.
 from __future__ import annotations
 
 import logging
+import math
 import random
 import threading
 from collections.abc import Callable, Collection, Iterable
@@ -236,7 +237,8 @@ class RetryPolicy:
         """
         prior = state.pass_attempts(after_fallback=after_fallback)
         evaluated = [a for a in prior if a.error is None and a.qc is not None]
-        if len(evaluated) < 2:
+        min_attempts = max(3, len(set(self._config.strategies)) + 1)
+        if len(evaluated) < min_attempts:
             return False
         used_strategies = {a.strategy for a in evaluated}
         if not set(self._config.strategies).issubset(used_strategies):
@@ -244,6 +246,8 @@ class RetryPolicy:
         prev, last = evaluated[-2], evaluated[-1]
         assert prev.qc is not None and last.qc is not None
         if prev.qc.passed or last.qc.passed:
+            return False
+        if not (math.isfinite(prev.qc.score) and math.isfinite(last.qc.score)):
             return False
         prev_hard = {c.name for c in prev.qc.failed_checks if c.hard}
         last_hard = {c.name for c in last.qc.failed_checks if c.hard}

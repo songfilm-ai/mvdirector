@@ -225,8 +225,8 @@ def reject(
     ``manifest.visual_bible.learned_rules`` (case-insensitive dedup, capped at 20 rules).
     """
     note = _checked_note(note)
-    if attempts is not None and attempts < 1:
-        raise ValueError("attempts must be at least 1")
+    if attempts is not None and (isinstance(attempts, bool) or attempts < 1):
+        raise ValueError("attempts must be a positive integer")
     shot = manifest.shot(shot_id)
     default_extra = config.attempt_budget(shot.start)
     extra = attempts if attempts is not None else default_extra
