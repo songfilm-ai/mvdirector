@@ -6,42 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Model-agnostic core, fully backwards compatible. The pipeline's own logic no longer names, detects,
-or special-cases any image or video model: everything it needs comes from each workflow's bindings
-`profile` block and `project.yaml`. Every model-specific behavior from 1.2 still works unchanged
-through a deprecated compatibility layer (`mvdirector.compat.legacy`) that logs a warning naming
-the model-agnostic replacement; that layer and the legacy templates are removed in 2.0.
+## [1.3.0] - 2026-12-04
+
+Capability-based multi-model routing and model-agnostic core release, fully backwards compatible with `1.x`. The pipeline's core logic no longer names, detects, or special-cases any image or video model: all model behavior comes declaratively from workflow bindings `profile` metadata and `project.yaml`. Every model-specific behavior from `1.2.0` continues to work unchanged through a deprecated compatibility layer (`mvdirector.compat.legacy`) that logs a warning naming the model-agnostic replacement; that layer and the legacy templates are removed in `2.0`. Manifests from `1.0.0`, `1.1.0`, and `1.2.0` load unchanged (`schema_version` `1`), and unset/default profile provenance fields are omitted on save for forward compatibility.
 
 ### Added
 
-- **Free-text prompt cues:** `comfy.still_prompt_cue` / `comfy.motion_prompt_cue` and per-workflow
-  `prompt_dialect.still_cue` / `motion_cue` append exactly the wording you choose to composed still
-  and motion prompts. Workflow cues override project cues.
-- **Neutral starter bindings:** `mvd init` also scaffolds model-neutral `t2i`, `still`, `lipsync`,
-  and `i2v` bindings whose grids come from `project.yaml`.
-- **Grid presets:** `mvd setup --video-preset` accepts `8n+1`, `4n+1`, `exact`, and `custom`.
-- **`mvd profiles --dir <folder>`** lists and policy-checks every bindings file in any folder.
-- **Model-agnostic guard:** a test fails if a generation-model name appears in core code outside the
-  deprecated compat layer.
+- **Declarative workflow profiles & capability-based multi-model routing (`profiles`, `routing`, `policy`):** Workflow bindings accept an optional `profile` metadata block (`capabilities`, `temporal` with named frame-count quantizers `exact`, `4n+1`, `8n+1`, `17k+5`, `fixed`, `linear`, `resolution`, `prompt_dialect`, `resources`, `license`). `ProfileRouter` selects per-shot image and video profiles via per-shot overrides, ordered `routing.rules`, deterministic semantic role inference (`ImageRole`, `VideoRole` including `DANCE_SEQUENCE`), the Lip-Sync Skip Rule, and commercial/territory/VRAM/cost policy gating, falling back cleanly to legacy workflow slots.
+- **Profile-grouped scheduling, worker affinity & cross-profile retry escalation:** `ShotRunner` batches shots by profile (`_sort_for_cache`), runs clean memory transitions on profile switches, tracks per-shot and per-attempt provenance (`image_profile`, `video_profile`, `Attempt.profile_id`, `render_seconds`, `actual_fps`, `actual_duration_sec`, `has_audio`), grounds shots against approved anchors (`enforce_approved_anchors`, `anchor_asset_ids`), and escalates failing shots across profiles via `RetryStrategy.ESCALATE_PROFILE` (`retry.profile_escalations`). The additive `ProfileAwareComfyProvider` protocol (`lease_for_profile`) enables profile- and VRAM-aware worker leasing with automatic fallback to `lease()`.
+- **Mixed-FPS assembly & post-pass normalization:** Assembly unconditionally probes mixed-FPS takes (`actual_fps` → `media.probe`) and supports opt-in `video.step_down_fps`, `video.paper_grain_strength`, and validated `post_recolor_mask` + `post_recolor_hex` FFmpeg `maskedmerge` recoloring.
+- **Per-profile QC telemetry & calibration:** `mvd qc-report --by-profile` and `mvd calibrate --by-profile` report pass rates and threshold suggestions broken down by workflow profile, with non-breaking `"by_profile"` JSON output.
+- **`mvd profiles` CLI, `api.list_bundled_profiles()` & profile-driven audio slicing:** Inspect and policy-check bundled workflow profiles or any bindings folder (`--dir`, `--commercial-only`, `--territory`, `--modality`, `--max-vram`, `--json`). Added 10 additional bundled profile templates and profile-driven `audio_source` (`mix` vs `vocals`) audio slicing for dance/performance workflows.
+- **Free-text prompt cues & neutral starter bindings:** `comfy.still_prompt_cue` / `comfy.motion_prompt_cue` and per-workflow `prompt_dialect.still_cue` / `motion_cue` append custom wording to composed still and motion prompts (workflow cues override project cues). `mvd init` scaffolds model-neutral `t2i`, `still`, `lipsync`, and `i2v` starter bindings whose grids come from `project.yaml`. `mvd setup --video-preset` accepts `8n+1`, `4n+1`, `exact`, and `custom`. A model-agnostic guard test fails if a generation-model name appears in core code outside the deprecated compat layer.
+- **Ensemble simultaneous member caps, wide still sizing & 0-based autogrow compaction:** Enforces a default of 5 and hard ceiling of 7 simultaneous members per frame, auto-promotes 6–7 person non-lipsync shots to wide framing at a minimum `1536x864` still resolution (`resolve_still_size()`), and extends autogrow image slot compaction to 0-based `images.image0`..`images.imageN` bindings.
+- **Expanded Vision QC rubric:** Flags incomplete/gutted vehicles, impossible physical containment (e.g., floating seats outside a cabin), and mirror-reflection pose/identity mismatches.
 
 ### Deprecated (removed in 2.0)
 
-- `comfy.prompt_profile` and `prompt_dialect.prompt_profile`: still accepted and translated into
-  the identical cue text; reading `.prompt_profile` and the composers' `prompt_profile=` keyword
-  still work. Set the explicit cue fields instead.
-- Capability guesses from workflow file names (64px grid, NAG support, latent sizing): still applied
-  below explicit metadata, with a warning when they change the result. Declare
-  `resolution.size_multiple`, `capabilities.supports_nag`, and `capabilities.requires_latent_size`
-  in the bindings `profile` block instead.
-- The model-named `mvd setup --video-preset` keys and quantizer aliases: still accepted with the
-  same settings. New projects keep the 1.2 default preset until 2.0.
-- The model-specific bindings in `templates/workflows/` and the model-named default
-  `comfy.workflows` entries: still shipped byte-identical and scaffolded by `mvd init`. 2.0 switches
-  the defaults to the neutral starters; model-specific examples are maintained downstream.
+- `comfy.prompt_profile` and `prompt_dialect.prompt_profile`: still accepted and translated into the identical cue text; reading `.prompt_profile` and the composers' `prompt_profile=` keyword still work. Set the explicit cue fields instead.
+- Capability guesses from workflow file names (64px grid, NAG support, latent sizing): still applied below explicit metadata, with a warning when they change the result. Declare `resolution.size_multiple`, `capabilities.supports_nag`, and `capabilities.requires_latent_size` in the bindings `profile` block instead.
+- The model-named `mvd setup --video-preset` keys and quantizer aliases: still accepted with the same settings. New projects keep the 1.2 default preset until 2.0.
+- The model-specific bindings in `templates/workflows/` and the model-named default `comfy.workflows` entries: still shipped byte-identical and scaffolded by `mvd init`. 2.0 switches the defaults to the neutral starters; model-specific examples are maintained downstream.
 
 ### Changed
 
-- Docs, the MCP bootstrap guide, and the ComfyUI Dockerfile no longer recommend specific models.
+- **Model-agnostic docs & templates:** Docs, the MCP bootstrap guide, and the ComfyUI Dockerfile no longer recommend specific image or video models.
+- **Faster CI & test harness:** Cached dependency installs and Numba JIT artifacts, sharded `pytest` runs across workers, pinned third-party Actions by commit SHA, and documented local test sharding and ML opt-outs in `CONTRIBUTING.md`.
+
+### Fixed
+
+- **1.x compatibility & CLI hardening:** Legacy `mvd setup` presets continue writing `comfy.prompt_profile` verbatim for 1.2 rollback compatibility; `mvd profiles --dir` skips non-regular files/FIFOs, caps bindings files at 1 MiB, and escapes log values in deprecation warnings.
+- **Test determinism & code quality:** Eliminated an xdist wall-clock timing flake in the splice-click dedup complexity test, made the pooled-provider concurrency peak test deterministic, and resolved GitHub Code Quality findings in `runner.py`, `models.py`, `calibrate.py`, and `comfy/client.py`.
 
 ## [1.2.0] - 2026-12-03
 
