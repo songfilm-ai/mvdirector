@@ -315,13 +315,17 @@ def render(suggestions: list[Suggestion], label_count: int) -> str:
             "Label some clips of each kind, or check that the checks ran (mvd qc-report).\n"
         )
     lines = [
-        f"Thresholds suggested from {label_count} labeled attempt(s). Treat fewer than 20 "
-        "labels per metric as a hint, not a setting.",
+        (
+            f"Thresholds suggested from {label_count} labeled attempt(s). Treat fewer than 20 "
+            "labels per metric as a hint, not a setting."
+        ),
         "",
         *_render_suggestion_table(suggestions),
         "",
-        "A balanced accuracy near 0.5 means the metric does not separate your labels; do not "
-        "tighten that threshold.",
+        (
+            "A balanced accuracy near 0.5 means the metric does not separate your labels; do not "
+            "tighten that threshold."
+        ),
     ]
     return "\n".join(lines) + "\n"
 

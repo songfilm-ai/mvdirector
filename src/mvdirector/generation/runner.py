@@ -596,7 +596,6 @@ class ShotRunner:
 
             if previous_kind is not None and previous_kind is not AssetKind.STILL:
                 self._free_phase_memory()
-            previous_kind = AssetKind.STILL
             self._emit(RunEvent("phase_started", asset=AssetKind.STILL.value))
             self._run_dag(still_targets, AssetKind.STILL, sort_ready=False)
 

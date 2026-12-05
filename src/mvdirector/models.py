@@ -12,7 +12,6 @@ be moved between machines.
 
 from __future__ import annotations
 
-import logging
 import math
 import re
 import unicodedata
@@ -34,8 +33,6 @@ from pydantic import (
 
 from mvdirector.compat.legacy import PromptProfile as PromptProfile  # deprecated re-export
 from mvdirector.errors import UnknownIdError
-
-_log = logging.getLogger(__name__)
 
 ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
