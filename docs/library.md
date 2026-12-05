@@ -31,7 +31,7 @@ Semver applies (`v1.0.0+`). Breaking changes to these public names require a maj
 
 | Name | Purpose |
 | --- | --- |
-| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `lint_assets`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject`, `assemble`, `clean`, etc. — see `api.__all__`). |
+| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject`, `assemble`, `clean`, etc. — see `api.__all__`). |
 | `Project` | A workspace folder plus its config, state store and asset storage. |
 | `StateStore` | Where `analysis` and `manifest` live, plus the single-writer lock. |
 | `AssetStorage` | Hook for synchronizing the local workspace with external storage. |
@@ -74,8 +74,10 @@ must be safe to call repeatedly. `LocalAssetStorage` is a no-op.
 
 `lease(project)` returns a context manager that yields a `ComfyClient`. The default
 `StaticComfyProvider` uses `comfy.base_url` from the project config. Stages that generate acquire
-the writer lock before calling `lease(project)`. Pass a custom provider as `comfy_provider=` to
-any `api` function that talks to ComfyUI.
+the writer lock before calling `lease(project)`. Providers that manage heterogeneous worker pools
+can also implement `ProfileAwareComfyProvider` (`lease_for_profile(project, *, profile_id, vram_class)`),
+which `ShotRunner` uses automatically with fallback to `lease(project)`. Pass a custom provider as
+`comfy_provider=` to any `api` function that talks to ComfyUI.
 
 ### Wiring it together
 
