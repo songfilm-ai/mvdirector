@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import sys
 import types
 from types import SimpleNamespace
@@ -58,6 +59,10 @@ def test_shard_collection_rejects_malformed_env(
         test_conftest.pytest_collection_modifyitems(_fake_config(), ["a", "b"])  # type: ignore[arg-type]
 
 
+@pytest.mark.skipif(
+    os.environ.get("MVD_TEST_ALLOW_ML") == "1",
+    reason="the optional-ML blocker is disabled by MVD_TEST_ALLOW_ML=1",
+)
 def test_optional_ml_blocker_blocks_real_imports_but_allows_sys_modules_stubs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
