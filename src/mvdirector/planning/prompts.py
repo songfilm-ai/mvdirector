@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from mvdirector.models import (
+    MAX_SIMULTANEOUS_MEMBERS,
     Character,
     Framing,
     Manifest,
@@ -503,7 +504,9 @@ as id='sakura' with name='さくら').
   rhythmic punctuation.
 - characters: every distinct singer, vocalist, or on-camera band/group member indicated by the
   style brief, section headers, or lyrics (one entry for a solo track; two for a duet; one per
-  member or named character for a band, group, or theatrical piece). Match every character's gender
+  member or named character for a band, group, or theatrical piece — larger collectives of 6+
+  members may still include every performer in the cast roster and cut between solos, duets, and
+  3-5 person subgroups across shots). Match every character's gender
   presentation and total cast size strictly to the vocal cues in the style brief and lyrics (for
   example, a solo female vocal track must have exactly one female lead; never invent unmentioned
   co-characters or reuse example names). Every singer or recurring performer MUST have their own
@@ -611,7 +614,12 @@ Rules:
 - characters: list of all character ids visible in the frame (primary 'character' first). On solo
   close_up shots, include only [character]. On medium_close, medium, or wide shots that show a
   simultaneous duet, reaction two-shot, or band/group performance, list every character visible in
-  the frame — and ONLY list characters who actually appear in still_prompt. Never write raw
+  the frame — and ONLY list characters who actually appear in still_prompt. Default to at most 5
+  simultaneous band/cast members in any single frame (fast, rock-solid identity, single-row
+  framing, full room for set plate and hero props); NEVER put more than 7 simultaneous members in
+  one frame (hard ceiling), and always use framing 'wide' for 6-7 person shots. For larger
+  collectives (6+ members), cut between solos, duets, and 3-5 person subgroups rather than
+  crowding everyone into one frame. Never write raw
   snake_case character ids (such as 'lead_vocal' or 'vocalist_1') inside still_prompt or
   motion_prompt; always use the character's display name.
 - setting: use the exact name of one set from the visual bible, chosen for the shot's song
@@ -2229,7 +2237,11 @@ def compose_still_prompt(
             for prop in resolved_props:
                 if prop.description:
                     parts.append(f"Hero prop ({prop.name}): {prop.description}")
-    visible = manifest.visible_characters(shot) if shot.type.shows_singer else []
+    visible = (
+        manifest.visible_characters(shot)[:MAX_SIMULTANEOUS_MEMBERS]
+        if shot.type.shows_singer
+        else []
+    )
     singing = manifest.singing_characters(shot)
     singing_ids = {cid for cid, _, _ in singing if cid is not None}
     if shot.type is ShotType.LIPSYNC:

@@ -303,6 +303,45 @@ def test_render_never_cuts_out_the_required_reference_or_a_defaulted_image():
     assert "12" not in graph
 
 
+def test_render_compacts_zero_based_reference_multi_latent_slots():
+    bindings = WorkflowBindings.model_validate(
+        {
+            "workflow": "flux3.api.json",
+            "inputs": {
+                "positive_prompt": [{"node": "4", "field": "text"}],
+                "reference_image": [{"node": "470", "field": "image"}],
+                "reference_image_2": [{"node": "471", "field": "image"}],
+                "set_image": [{"node": "473", "field": "image"}],
+            },
+            "required": ["positive_prompt", "reference_image"],
+            "output": {"node": "14", "extensions": [".png"]},
+        }
+    )
+    graph_raw = {
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}},
+        "470": {"class_type": "LoadImage", "inputs": {"image": "p1.png"}},
+        "471": {"class_type": "LoadImage", "inputs": {"image": "p2.png"}},
+        "473": {"class_type": "LoadImage", "inputs": {"image": "p3.png"}},
+        "10": {
+            "class_type": "ReferenceMultiLatent",
+            "inputs": {
+                "images.image0": ["470", 0],
+                "images.image1": ["471", 0],
+                "images.image2": ["473", 0],
+            },
+        },
+        "14": {"class_type": "SaveImage", "inputs": {"images": ["10", 0]}},
+    }
+    tpl = WorkflowTemplate("flux3_edit", bindings, graph_raw)
+    rendered = tpl.render(
+        {"positive_prompt": "x", "reference_image": "a.png", "set_image": "set.png"}
+    )
+    assert "471" not in rendered
+    assert rendered["10"]["inputs"]["images.image0"] == ["470", 0]
+    assert rendered["10"]["inputs"]["images.image1"] == ["473", 0]
+    assert "images.image2" not in rendered["10"]["inputs"]
+
+
 def test_client_sets_default_user_agent_and_respects_override():
     seen: list[str | None] = []
 

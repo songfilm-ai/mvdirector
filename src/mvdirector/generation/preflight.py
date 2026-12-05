@@ -18,7 +18,13 @@ from typing import Any, Literal
 
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.errors import ConfigError
-from mvdirector.models import Manifest, ShotType, ascii_fold
+from mvdirector.models import (
+    DEFAULT_MAX_SIMULTANEOUS_MEMBERS,
+    MAX_SIMULTANEOUS_MEMBERS,
+    Manifest,
+    ShotType,
+    ascii_fold,
+)
 from mvdirector.project import Project
 
 
@@ -81,7 +87,16 @@ def check_assets(
     if len(manifest.characters) > 1:
         used_by_char: dict[str, set[str]] = {}
         for s in singer:
-            for cid, _char, state_id in manifest.visible_characters(s):
+            visible_chars = manifest.visible_characters(s)
+            if len(visible_chars) > MAX_SIMULTANEOUS_MEMBERS:
+                result.problems.append(
+                    f"Shot '{s.id}' lists {len(visible_chars)} simultaneous characters, "
+                    f"exceeding the hard ceiling of {MAX_SIMULTANEOUS_MEMBERS} members per frame "
+                    f"(up to {DEFAULT_MAX_SIMULTANEOUS_MEMBERS} recommended for fast, rock-solid "
+                    "identity and room for set plate + props). For larger collectives, cut "
+                    "between solos, duets, and 3-5 person subgroups."
+                )
+            for cid, _char, state_id in visible_chars:
                 if cid:
                     used_by_char.setdefault(cid, set())
                     if state_id:

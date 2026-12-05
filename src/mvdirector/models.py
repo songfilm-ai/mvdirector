@@ -36,6 +36,10 @@ from mvdirector.errors import UnknownIdError
 ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
 DEFAULT_OPENING_SECONDS = 8.0
+DEFAULT_MAX_SIMULTANEOUS_MEMBERS = 5
+MAX_SIMULTANEOUS_MEMBERS = 7
+WIDE_ENSEMBLE_MIN_MEMBERS = 6
+WIDE_ENSEMBLE_STILL_SIZE: tuple[int, int] = (1536, 864)
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 _ANCHOR_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
