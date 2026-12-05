@@ -1,0 +1,52 @@
+{
+  "description": "Wan 2.2 A14B MoE Cutaway & B-Roll (Apache-2.0, 4n+1 frames): silent cinematic B-roll, atmospheric cutaways, and set plates from an approved still. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "wan22_cutaway.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "image": [{"node": "20", "field": "image"}],
+    "seed": [{"node": "30", "field": "seed"}],
+    "width": [{"node": "40", "field": "width"}],
+    "height": [{"node": "40", "field": "height"}],
+    "num_frames": [{"node": "40", "field": "length"}],
+    "fps": [{"node": "50", "field": "fps"}],
+    "steps": [{"node": "30", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "image", "seed", "num_frames"],
+  "defaults": {},
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "id": "wan22_cutaway",
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still"],
+      "outputs_audio": false,
+      "supports_nag": true
+    },
+    "temporal": {
+      "native_fps": 24,
+      "quantizer": "4n+1",
+      "frame_multiple": 4,
+      "frame_offset": 1,
+      "min_duration_sec": 1.0,
+      "max_duration_sec": 10.0
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 256,
+      "max_long_edge": 1280
+    },
+    "prompt_dialect": {
+      "prompt_profile": "wan"
+    },
+    "resources": {
+      "vram_class": "48gb",
+      "cost_tier": "standard"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "tier": "permissive",
+      "commercial_safe": true
+    }
+  }
+}

@@ -1958,6 +1958,12 @@ def _populate_slice_mutes(
         ]
 
 
+_DANCE_CUE_RE = re.compile(
+    r"\b(?:dance|dancing|dancer|dancers|choreograph(?:y|ed|ic)?|dance\s*break)\b",
+    re.IGNORECASE,
+)
+
+
 def infer_shot_roles(
     shot: Shot,
     *,
@@ -1996,12 +2002,17 @@ def infer_shot_roles(
             or prompts.is_rear_view_prompt(prompt_text)
             or prompts.is_silhouette_prompt(prompt_text)
         )
+        dance_context = " ".join(
+            part.strip() for part in (shot.section or "", prompt_text) if part and part.strip()
+        )
         if shot.driving_video or shot.previz_video:
             shot.video_role = VideoRole.POSE_CONTROLLED_ACTION
         elif shot.end_frame_path or shot.requires_first_last_frame:
             shot.video_role = VideoRole.FIRST_LAST_HERO
         elif shot.type is ShotType.LIPSYNC and effective_vocals and not hidden_mouth:
             shot.video_role = VideoRole.VOCAL_LIPSYNC_CLOSEUP
+        elif shot.type is ShotType.PERFORMANCE and bool(_DANCE_CUE_RE.search(dance_context)):
+            shot.video_role = VideoRole.DANCE_SEQUENCE
         elif shot.type is ShotType.BROLL:
             shot.video_role = (
                 VideoRole.HIGH_ENERGY_CUT

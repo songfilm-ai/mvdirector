@@ -104,6 +104,7 @@ class ProfileCapabilities(StrictModel):
     outputs_audio: bool = False
     supports_nag: bool = True
     requires_latent_size: bool = False
+    audio_source: Literal["default", "vocals", "mix"] = "default"
 
     @field_serializer("inputs")
     def _serialize_inputs(self, value: set[ProfileCapabilityInput]) -> list[str]:
@@ -249,6 +250,7 @@ class LicenseSpec(StrictModel):
     name: str = "unspecified"
     tier: Literal["permissive", "community", "non_commercial", "research", "gpl"] = "permissive"
     commercial_safe: bool = True
+    blocked_by_default: bool = False
     blocked_territories: list[str] = Field(default_factory=list)
     requires_attribution: bool = False
     max_annual_revenue_usd: int | None = Field(default=None, ge=0)

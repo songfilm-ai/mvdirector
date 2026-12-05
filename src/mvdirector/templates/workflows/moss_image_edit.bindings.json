@@ -1,0 +1,54 @@
+{
+  "description": "MOSS-Image + Community Edit LoRA (Apache-2.0 base + GPLv3 community Edit LoRA; NOT commercial-safe by default for SongFilm): stylized key art, text rendering, and structured layout edits from approved sheets or plates. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "moss_image_edit.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "reference_image": [{"node": "10", "field": "image"}],
+    "set_image": [{"node": "11", "field": "image"}],
+    "prop_image": [{"node": "12", "field": "image"}],
+    "seed": [{"node": "3", "field": "seed"}],
+    "width": [{"node": "5", "field": "width"}],
+    "height": [{"node": "5", "field": "height"}],
+    "steps": [{"node": "3", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "reference_image", "seed"],
+  "defaults": {
+    "steps": 50
+  },
+  "output": {"node": "9", "extensions": [".png"]},
+  "profile": {
+    "id": "moss_image_edit",
+    "capabilities": {
+      "modality": "image",
+      "inputs": ["single_still", "multi_image_ref", "edit_source"],
+      "outputs_audio": false,
+      "supports_nag": true
+    },
+    "temporal": {
+      "quantizer": "exact"
+    },
+    "resolution": {
+      "size_multiple": 32,
+      "min_dim": 512,
+      "max_long_edge": 1664,
+      "aspect_presets": {
+        "3:4": [1104, 1472],
+        "16:9": [1664, 928]
+      }
+    },
+    "prompt_dialect": {
+      "prompt_profile": "moss",
+      "negative_style": "sentences"
+    },
+    "resources": {
+      "vram_class": "24gb",
+      "cost_tier": "standard"
+    },
+    "license": {
+      "name": "Apache-2.0 (base) + GPLv3 (community Edit LoRA)",
+      "tier": "gpl",
+      "commercial_safe": false
+    }
+  }
+}

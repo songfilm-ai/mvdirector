@@ -1,0 +1,58 @@
+{
+  "description": "LongCat-Video-Avatar 1.5/1.6 Lip-Sync (MIT, 4n+1 frames, 8-step distilled): Whisper-Large audio-driven singing lip-sync challenger to InfiniteTalk for close-up and medium shots (recommended audio_cfg 3-5). Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "longcat_avatar_lipsync.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "image": [{"node": "20", "field": "image"}],
+    "audio": [{"node": "21", "field": "audio"}],
+    "seed": [{"node": "30", "field": "seed"}],
+    "width": [{"node": "40", "field": "width"}],
+    "height": [{"node": "40", "field": "height"}],
+    "num_frames": [{"node": "40", "field": "num_frames"}],
+    "fps": [{"node": "50", "field": "fps"}],
+    "steps": [{"node": "30", "field": "steps"}],
+    "audio_cfg": [{"node": "30", "field": "audio_cfg"}]
+  },
+  "required": ["positive_prompt", "image", "audio", "seed", "num_frames"],
+  "defaults": {
+    "steps": 8,
+    "audio_cfg": 4.0
+  },
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "id": "longcat_avatar_lipsync",
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still", "audio_stem"],
+      "outputs_audio": true,
+      "supports_nag": false
+    },
+    "temporal": {
+      "native_fps": 24,
+      "quantizer": "4n+1",
+      "frame_multiple": 4,
+      "frame_offset": 1,
+      "min_duration_sec": 1.0,
+      "max_duration_sec": 15.0
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 256,
+      "max_long_edge": 1280
+    },
+    "prompt_dialect": {
+      "prompt_profile": "generic",
+      "disable_negative_when_distilled": true
+    },
+    "resources": {
+      "vram_class": "48gb",
+      "cost_tier": "hero"
+    },
+    "license": {
+      "name": "MIT",
+      "tier": "permissive",
+      "commercial_safe": true
+    }
+  }
+}

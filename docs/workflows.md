@@ -215,3 +215,69 @@ The four recipes below run natively through ComfyUI without modifying Python cod
   - `partial_execution_targets` is never sent in `POST /prompt` unless explicitly requested, keeping payloads compatible with older ComfyUI servers.
 - **Flexible output and UI-format handling:** `_pick_output` scans all output lists on the bound node (`images`, `gifs`, `videos`, `audio`, etc.) by file extension rather than hardcoding a single output key, and `convert_ui_workflow` handles both classic LiteGraph list links/widgets and newer dict-shaped links/widgets and `control_after_generate` metadata.
 - **Docker builds:** The `COMFYUI_REF` build arg in `docker/Dockerfile.comfy` and `docker/Dockerfile.allinone` only pins a tested tag for reproducible container builds — override it with `--build-arg COMFYUI_REF=<tag>` or connect to any existing ComfyUI installation directly via `comfy.base_url`.
+
+---
+
+## Capability-Based Multi-Model Routing Profiles (Phase 3)
+
+Instead of editing Python code or cramming every shot through one video model, you can declare named `profiles`, ordered `routing.rules`, `policy` constraints, and cross-profile `retry.profile_escalations` in `project.yaml`. Run `mvd profiles` (or `mvd profiles --commercial-only --territory US`) to inspect all bundled starter profiles, frame quantizers, VRAM tiers, and licensing status.
+
+| Profile ID | Modality | Temporal / Resolution | VRAM | License & Policy Notes |
+| --- | --- | --- | --- | --- |
+| `ltx25_first_last_hero` | Video | `8n+1` @ 24 fps, mod-64 | 48 GB | LTX-2 Community (commercial-safe under \$10M ARR) |
+| `wan22_cutaway` | Video | `4n+1` @ 24 fps, silent | 48 GB | Apache-2.0 |
+| `wan_dancer_choreo` | Video | `4n+1` @ 30 fps, full-mix driven, silent | 80 GB | Apache-2.0 (routed to 80 GB workers; conformed in assembly) |
+| `wan21_infinitetalk_lipsync` | Video | `4n+1` @ 24 fps, vocal stem | 48 GB | Apache-2.0 |
+| `longcat_avatar_lipsync` | Video | `4n+1` @ 24 fps, 8-step, `audio_cfg: 4.0` | 48 GB | MIT (A/B lip-sync challenger to InfiniteTalk) |
+| `minimax_h3_ref2va` | Video | `17k+5` @ 24 fps, 768×1344 max, mod-32 | 48 GB | MiniMax H3 Community (**blocked by default**; excludes US/EU/GB/KR) |
+| `zimage_draft` | Image | `exact`, 8-step | 24 GB | Apache-2.0 (`--draft` previews) |
+| `anima_illustrated` | Image | `exact`, mod-32 (`3:4` & `16:9` presets) | 24 GB | CircleStone Non-Commercial (`mvdirector` personal/NC only) |
+| `moss_image_edit` | Image | `exact`, mod-32, multi-ref edit | 24 GB | Apache-2.0 base + GPLv3 community Edit LoRA (not commercial-safe by default) |
+| `krea2_look` | Image | `exact`, 8-step Turbo, mod-32 | 24 GB | Krea 2 Community (free under \$1M rev & 50 seats; not commercial-safe by default) |
+
+### Example Multi-Model `project.yaml` Snippet
+
+```yaml
+profiles:
+  zimage_draft:
+    workflow: zimage_draft.bindings.json
+  ltx25_first_last_hero:
+    workflow: ltx25_first_last_hero.bindings.json
+  wan22_cutaway:
+    workflow: wan22_cutaway.bindings.json
+  wan_dancer_choreo:
+    workflow: wan_dancer_choreo.bindings.json
+  wan21_infinitetalk_lipsync:
+    workflow: wan21_infinitetalk_lipsync.bindings.json
+  longcat_avatar_lipsync:
+    workflow: longcat_avatar_lipsync.bindings.json
+
+policy:
+  commercial_only: true
+  territory: US
+
+routing:
+  skip_lipsync_when_mouth_hidden: true
+  rules:
+    - modality: image
+      draft: true
+      profile: zimage_draft
+    - modality: video
+      roles: [first_last_hero]
+      profile: ltx25_first_last_hero
+    - modality: video
+      roles: [dance_sequence]
+      profile: wan_dancer_choreo
+    - modality: video
+      roles: [vocal_lipsync_closeup]
+      profile: longcat_avatar_lipsync
+    - modality: video
+      roles: [atmospheric_cutaway, high_energy_cut]
+      profile: wan22_cutaway
+
+retry:
+  profile_escalations:
+    - from_profile: longcat_avatar_lipsync
+      on_failed_checks: [lipsync, silence_mouth_closure]
+      to_profiles: [wan21_infinitetalk_lipsync]
+```

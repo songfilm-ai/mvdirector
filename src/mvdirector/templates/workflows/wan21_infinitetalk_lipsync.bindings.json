@@ -1,0 +1,53 @@
+{
+  "description": "Wan 2.1 + InfiniteTalk Lip-Sync (Apache-2.0, 4n+1 frames): dedicated singing/dialogue mouth-sync profile for tight close-ups with isolated vocal stems. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "wan21_infinitetalk_lipsync.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "332", "field": "positive_prompt"}],
+    "negative_prompt": [{"node": "332", "field": "negative_prompt"}],
+    "image": [{"node": "284", "field": "image"}],
+    "audio": [{"node": "125", "field": "audio"}],
+    "seed": [{"node": "333", "field": "seed"}],
+    "width": [{"node": "339", "field": "width"}, {"node": "340", "field": "width"}],
+    "height": [{"node": "339", "field": "height"}, {"node": "340", "field": "height"}],
+    "num_frames": [{"node": "337", "field": "max_frames"}, {"node": "339", "field": "num_frames"}],
+    "fps": [{"node": "337", "field": "fps"}, {"node": "334", "field": "fps"}]
+  },
+  "required": ["positive_prompt", "image", "audio", "seed", "num_frames"],
+  "defaults": {},
+  "output": {"node": "325", "extensions": [".mp4"]},
+  "profile": {
+    "id": "wan21_infinitetalk_lipsync",
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still", "audio_stem"],
+      "outputs_audio": true,
+      "supports_nag": true,
+      "requires_latent_size": true
+    },
+    "temporal": {
+      "native_fps": 24,
+      "quantizer": "4n+1",
+      "frame_multiple": 4,
+      "frame_offset": 1,
+      "min_duration_sec": 1.0,
+      "max_duration_sec": 15.0
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 256,
+      "max_long_edge": 1280
+    },
+    "prompt_dialect": {
+      "prompt_profile": "wan"
+    },
+    "resources": {
+      "vram_class": "48gb",
+      "cost_tier": "hero"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "tier": "permissive",
+      "commercial_safe": true
+    }
+  }
+}
