@@ -488,7 +488,9 @@ def test_list_profiles_from_directory_evaluates_policy(tmp_path: Path) -> None:
     assert {"t2i", "still", "lipsync", "i2v"} <= packaged
 
 
-def test_cli_profiles_dir_table_json_and_validation(tmp_path: Path) -> None:
+def test_cli_profiles_dir_table_json_and_validation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     catalog = tmp_path / "catalog"
     _write_catalog(catalog)
     runner = CliRunner()
@@ -512,12 +514,15 @@ def test_cli_profiles_dir_table_json_and_validation(tmp_path: Path) -> None:
     missing = runner.invoke(cli_app, ["profiles", "--dir", str(tmp_path / "nope")])
     assert missing.exit_code != 0
 
-    bad_dir = tmp_path / "bad"
-    bad_dir.mkdir()
-    (bad_dir / "broken.bindings.json").write_text("{not json", encoding="utf-8")
-    broken = runner.invoke(cli_app, ["profiles", "--dir", str(bad_dir)])
-    assert broken.exit_code != 0
-    assert "broken.bindings.json" in broken.output
+    mixed_dir = tmp_path / "mixed"
+    _write_catalog(mixed_dir)
+    (mixed_dir / "00_broken.bindings.json").write_text("{not json", encoding="utf-8")
+    with caplog.at_level("WARNING", logger="mvdirector.comfy.router"):
+        mixed = runner.invoke(cli_app, ["profiles", "--dir", str(mixed_dir), "--json"])
+    assert mixed.exit_code == 0, mixed.output
+    mixed_ids = {item["profile_id"] for item in json.loads(mixed.output)}
+    assert mixed_ids == {"open_image", "noncommercial_image", "big_video", "gated_video"}
+    assert any("00_broken.bindings.json" in rec.message for rec in caplog.records)
 
 
 @pytest.mark.parametrize("name", ["t2i", "still", "lipsync", "i2v"])
@@ -526,20 +531,113 @@ def test_init_project_scaffolds_neutral_starters(tmp_path: Path, name: str) -> N
     assert (proj_dir / "workflows" / f"{name}.bindings.json").is_file()
 
 
-def test_list_profiles_skips_non_regular_entries_and_caps_size(tmp_path: Path) -> None:
-    """QA #95: a directory or FIFO named *.bindings.json must not crash or hang the listing."""
+def test_list_profiles_skips_bad_files_and_continues(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bad, oversized, non-UTF-8, or unreadable files warn and never stop listing valid ones."""
+    import os
+
+    with pytest.raises(ConfigError, match="does not exist"):
+        list_bundled_profiles(directory=tmp_path / "missing")
+
+    catalog = tmp_path / "catalog"
+    _write_catalog(catalog)
+    (catalog / "00_broken_json.bindings.json").write_text("{not json", encoding="utf-8")
+    (catalog / "01_bad_schema.bindings.json").write_text('{"inputs": "wrong"}', encoding="utf-8")
+    (catalog / "02_bad_utf8.bindings.json").write_bytes(b"\xff\xfe\xfd")
+    (catalog / "03_huge.bindings.json").write_text(" " * (1024 * 1024 + 1), encoding="utf-8")
+    unreadable = catalog / "04_unreadable.bindings.json"
+    unreadable.write_text("{}", encoding="utf-8")
+    (catalog / "folder.bindings.json").mkdir()
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(catalog / "pipe.bindings.json")
+
+    real_open = os.open
+
+    def _deny_unreadable(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path) == unreadable:
+            raise PermissionError("permission denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _deny_unreadable)
+
+    with caplog.at_level("WARNING", logger="mvdirector.comfy.router"):
+        ids = {e.profile_id for e in list_bundled_profiles(directory=catalog)}
+
+    assert ids == {"open_image", "noncommercial_image", "big_video", "gated_video"}
+    warnings = "\n".join(rec.message for rec in caplog.records)
+    for bad_name in (
+        "00_broken_json.bindings.json",
+        "01_bad_schema.bindings.json",
+        "02_bad_utf8.bindings.json",
+        "03_huge.bindings.json",
+        "04_unreadable.bindings.json",
+    ):
+        assert bad_name in warnings
+    assert "larger than" in warnings
+
+
+def test_list_profiles_never_follows_symlinks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symlinked *.bindings.json entries must be skipped and never followed."""
+    import errno
     import os
 
     catalog = tmp_path / "catalog"
     _write_catalog(catalog)
-    (catalog / "folder.bindings.json").mkdir()
-    if hasattr(os, "mkfifo"):
-        os.mkfifo(catalog / "pipe.bindings.json")
-    ids = {e.profile_id for e in list_bundled_profiles(directory=catalog)}
-    assert ids == {"open_image", "noncommercial_image", "big_video", "gated_video"}
 
-    big = tmp_path / "big"
-    big.mkdir()
-    (big / "huge.bindings.json").write_text(" " * (1024 * 1024 + 1), encoding="utf-8")
-    with pytest.raises(ConfigError, match="larger than"):
-        list_bundled_profiles(directory=big)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_raw = json.loads((STARTERS / "t2i.bindings.json").read_text(encoding="utf-8"))
+    outside_raw["profile"] = {"id": "escaped_secret", "capabilities": {"modality": "image"}}
+    outside_file = outside_dir / "escaped_secret.bindings.json"
+    outside_file.write_text(json.dumps(outside_raw), encoding="utf-8")
+
+    # External symlink, internal symlink, dangling symlink, and symlink to a directory/FIFO.
+    (catalog / "00_external.bindings.json").symlink_to(outside_file)
+    (catalog / "01_internal.bindings.json").symlink_to(catalog / "open_image.bindings.json")
+    (catalog / "02_dangling.bindings.json").symlink_to(outside_dir / "does_not_exist.json")
+    (catalog / "03_dir_link.bindings.json").symlink_to(outside_dir)
+    if hasattr(os, "mkfifo"):
+        fifo_target = outside_dir / "target.fifo"
+        os.mkfifo(fifo_target)
+        (catalog / "04_fifo_link.bindings.json").symlink_to(fifo_target)
+
+    with caplog.at_level("WARNING", logger="mvdirector.comfy.router"):
+        entries = list_bundled_profiles(directory=catalog)
+
+    assert {e.profile_id for e in entries} == {
+        "open_image",
+        "noncommercial_image",
+        "big_video",
+        "gated_video",
+    }
+    assert "escaped_secret" not in {e.profile_id for e in entries}
+    assert len(entries) == 4
+    warnings = "\n".join(rec.message for rec in caplog.records)
+    for link_name in (
+        "00_external.bindings.json",
+        "01_internal.bindings.json",
+        "02_dangling.bindings.json",
+        "03_dir_link.bindings.json",
+    ):
+        assert link_name in warnings
+
+    # Verify O_NOFOLLOW TOCTOU guard: a file swapped to a symlink after lstat is still skipped.
+    race_target = catalog / "open_image.bindings.json"
+    real_open = os.open
+
+    def _simulate_eloop(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path) == race_target:
+            if hasattr(os, "O_NOFOLLOW"):
+                assert flags & os.O_NOFOLLOW
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _simulate_eloop)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="mvdirector.comfy.router"):
+        raced_ids = {e.profile_id for e in list_bundled_profiles(directory=catalog)}
+    assert raced_ids == {"noncommercial_image", "big_video", "gated_video"}
+    assert any("open_image.bindings.json" in rec.message for rec in caplog.records)

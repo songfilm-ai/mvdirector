@@ -2545,6 +2545,7 @@ def list_bundled_profiles(
 ) -> list[BundledProfileInfo]:
     """List workflow profiles with policy status (commercial safety, territory, VRAM).
 
-    Uses the packaged starter bindings, or every ``*.bindings.json`` in ``directory``.
+    Uses the packaged starter bindings, or every regular, non-symlinked ``*.bindings.json``
+    in ``directory``, skipping invalid or oversized files with a warning.
     """
     return _list_bundled_profiles(policy, modality=modality, directory=directory)

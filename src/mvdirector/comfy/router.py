@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+import errno
+import logging
+import os
 import re
+import stat
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from importlib import resources
@@ -35,6 +39,8 @@ from mvdirector.models import (
 )
 from mvdirector.planning import prompts
 from mvdirector.project import Project
+
+log = logging.getLogger(__name__)
 
 _MOUTH_HIDDEN_VIDEO_ROLES = frozenset(
     {
@@ -753,6 +759,135 @@ class BundledProfileInfo:
 
 
 _MAX_BINDINGS_FILE_BYTES = 1024 * 1024
+_SYMLINK_ERRNOS = frozenset(
+    err
+    for err in (
+        errno.ELOOP,
+        getattr(errno, "EMLINK", -1),
+        getattr(errno, "EFTYPE", -1),
+    )
+    if err >= 0
+)
+
+
+def _single_line_reason(exc: BaseException) -> str:
+    return " ".join(str(exc).splitlines())
+
+
+def _is_symlink_safe(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
+def _read_regular_bytes(path: Path) -> bytes | None:
+    """Read bytes from a regular, non-symlinked, size-bounded ``Path`` using ``O_NOFOLLOW``."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        log.warning(
+            "Skipping unreadable bindings file %r: %s",
+            path.name,
+            _single_line_reason(exc),
+        )
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        log.warning("Skipping symlinked bindings file %r.", path.name)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_size > _MAX_BINDINGS_FILE_BYTES:
+        log.warning(
+            "Skipping oversized bindings file %r (larger than %d bytes).",
+            path.name,
+            _MAX_BINDINGS_FILE_BYTES,
+        )
+        return None
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in _SYMLINK_ERRNOS or _is_symlink_safe(path):
+            log.warning("Skipping symlinked bindings file %r.", path.name)
+        elif exc.errno != errno.ENOENT:
+            log.warning(
+                "Skipping unreadable bindings file %r: %s",
+                path.name,
+                _single_line_reason(exc),
+            )
+        return None
+
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
+            return None
+        if fd_st.st_size > _MAX_BINDINGS_FILE_BYTES:
+            log.warning(
+                "Skipping oversized bindings file %r (larger than %d bytes).",
+                path.name,
+                _MAX_BINDINGS_FILE_BYTES,
+            )
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read(_MAX_BINDINGS_FILE_BYTES + 1)
+    except OSError as exc:
+        log.warning(
+            "Skipping unreadable bindings file %r: %s",
+            path.name,
+            _single_line_reason(exc),
+        )
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_bindings_entry(entry: Any) -> str | None:
+    """Read a regular, non-symlinked, size-bounded ``*.bindings.json`` entry.
+
+    Returns ``None`` when ``entry`` should be skipped (symlink, non-regular file such as a
+    directory or FIFO, oversized file, unreadable file, or non-UTF-8 content).
+    """
+    if isinstance(entry, Path):
+        raw = _read_regular_bytes(entry)
+        if raw is None:
+            return None
+    else:
+        if not entry.is_file():
+            return None
+        try:
+            with entry.open("rb") as handle:
+                raw = handle.read(_MAX_BINDINGS_FILE_BYTES + 1)
+        except OSError as exc:
+            log.warning(
+                "Skipping unreadable bindings file %r: %s",
+                entry.name,
+                _single_line_reason(exc),
+            )
+            return None
+
+    if len(raw) > _MAX_BINDINGS_FILE_BYTES:
+        log.warning(
+            "Skipping oversized bindings file %r (larger than %d bytes).",
+            entry.name,
+            _MAX_BINDINGS_FILE_BYTES,
+        )
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        log.warning("Skipping invalid bindings file %r: %s", entry.name, _single_line_reason(exc))
+        return None
 
 
 def list_bundled_profiles(
@@ -765,36 +900,46 @@ def list_bundled_profiles(
 
     Reads the starter bindings shipped with the package, or every bindings file in
     ``directory`` when one is given (for example a project's ``workflows`` folder).
+    Symlinks and non-regular files are skipped without following links; unreadable,
+    oversized, or invalid bindings files are logged as warnings and skipped so remaining
+    valid profiles are still returned.
     """
     policy_filter = PolicyFilter(policy)
     wf_dir: Any
     if directory is None:
         wf_dir = resources.files("mvdirector") / "templates" / "workflows"
     else:
-        if not directory.is_dir():
+        try:
+            is_dir = directory.is_dir()
+        except OSError as exc:
+            raise ConfigError(f"Could not inspect profile directory {directory}: {exc}") from exc
+        if not is_dir:
             raise ConfigError(f"Profile directory {directory} does not exist or is not a folder.")
         wf_dir = directory
-    entries = sorted(
-        (entry for entry in wf_dir.iterdir() if entry.name.endswith(".bindings.json")),
-        key=lambda entry: entry.name,
-    )
+    try:
+        entries = sorted(
+            (entry for entry in wf_dir.iterdir() if entry.name.endswith(".bindings.json")),
+            key=lambda entry: entry.name,
+        )
+    except OSError as exc:
+        raise ConfigError(f"Could not read profile directory {wf_dir}: {exc}") from exc
     results: list[BundledProfileInfo] = []
     for entry in entries:
-        # Skip directories, FIFOs and devices that merely carry the suffix (reading a FIFO
-        # would block forever); cap size so a stray large file cannot exhaust memory.
-        if not entry.is_file():
+        text = _read_bindings_entry(entry)
+        if text is None:
             continue
         stem = entry.name.removesuffix(".bindings.json")
         try:
-            if isinstance(entry, Path) and entry.stat().st_size > _MAX_BINDINGS_FILE_BYTES:
-                raise ConfigError(
-                    f"Bindings file {entry.name} is larger than {_MAX_BINDINGS_FILE_BYTES} bytes."
-                )
-            bindings = WorkflowBindings.model_validate_json(entry.read_text(encoding="utf-8"))
-        except (ValueError, OSError) as exc:
-            raise ConfigError(f"Invalid bindings file {entry.name}: {exc}") from exc
-        template = WorkflowTemplate(stem, bindings, graph={})
-        meta = template.effective_profile(profile_id=stem)
+            bindings = WorkflowBindings.model_validate_json(text)
+            template = WorkflowTemplate(stem, bindings, graph={})
+            meta = template.effective_profile(profile_id=stem)
+        except (ConfigError, ValueError) as exc:
+            log.warning(
+                "Skipping invalid bindings file %r: %s",
+                entry.name,
+                _single_line_reason(exc),
+            )
+            continue
         pid = meta.id or stem
         if modality is not None and (
             meta.capabilities is None or meta.capabilities.modality != modality
