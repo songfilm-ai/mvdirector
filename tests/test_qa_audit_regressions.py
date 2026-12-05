@@ -1785,6 +1785,31 @@ def test_pr_review_splice_click_dedup_is_not_quadratic() -> None:
     """
     import time
 
+    # Deterministic O(log n) probe check: bisect touches ~2*log2(n) entries, not all n.
+    class _CountingClicks:
+        def __init__(self, values: list[float]) -> None:
+            self._values = values
+            self.reads = 0
+
+        def __len__(self) -> int:
+            return len(self._values)
+
+        def __getitem__(self, index: int) -> float:
+            self.reads += 1
+            return self._values[index]
+
+        def __iter__(self):
+            for value in self._values:
+                self.reads += 1
+                yield value
+
+    dense_accepted = _CountingClicks([i * 0.1 for i in range(10_000)])
+    assert bqa_mod._accept_click(dense_accepted, 500.02) is False  # type: ignore[arg-type]
+    assert bqa_mod._accept_click(dense_accepted, 10_000.0) is True  # type: ignore[arg-type]
+    assert dense_accepted.reads < 100, (
+        f"_accept_click appears linear instead of O(log n): {dense_accepted.reads} reads"
+    )
+
     sample_rate = 22050
 
     def dense_clicks(seconds: float) -> np.ndarray:
@@ -1795,13 +1820,21 @@ def test_pr_review_splice_click_dedup_is_not_quadratic() -> None:
             samples[index] = 0.95
         return samples
 
+    # Warm up NumPy/Python paths before timing, and measure process CPU time (not wall-clock
+    # perf_counter) so sibling pytest-xdist workers on loaded CI runners do not skew the ratio.
+    bqa_mod.scan_splice_clicks(dense_clicks(10), sample_rate)
+
     timings: dict[int, float] = {}
     counts: dict[int, int] = {}
+    clicks: list[float] = []
     for seconds in (80, 160, 320):
         wav = dense_clicks(seconds)
-        started = time.perf_counter()
-        clicks = bqa_mod.scan_splice_clicks(wav, sample_rate)
-        timings[seconds] = time.perf_counter() - started
+        best_cpu = float("inf")
+        for _ in range(2):
+            started = time.process_time()
+            clicks = bqa_mod.scan_splice_clicks(wav, sample_rate)
+            best_cpu = min(best_cpu, time.process_time() - started)
+        timings[seconds] = best_cpu
         counts[seconds] = len(clicks)
         # Output stays sorted, which is what the bisect window relies on.
         assert clicks == sorted(clicks)
