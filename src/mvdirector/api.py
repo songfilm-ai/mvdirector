@@ -2282,12 +2282,19 @@ def reject(
     target: AssetKind = AssetKind.VIDEO,
     *,
     remember: bool = False,
+    attempts: int | None = None,
 ) -> None:
     """Reject a shot and send it back for regeneration with the reviewer's note."""
     _decide(
         project_dir,
         lambda manifest, project: review_policy.reject(
-            manifest, shot_id, note, target, project.config, remember=remember
+            manifest,
+            shot_id,
+            note,
+            target,
+            project.config,
+            remember=remember,
+            attempts=attempts,
         ),
     )
 

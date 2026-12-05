@@ -768,6 +768,8 @@ class ShotRunner:
             ):
                 done = True
 
+        run_attempts: dict[tuple[str, AssetKind], int] = {}
+
         def _handle_exhausted_shot(
             shot: Shot,
             item_kind: AssetKind,
@@ -1062,7 +1064,16 @@ class ShotRunner:
                     return _finish_cutaway_rescue_still(qc_job.cutaway_rescue)
                 return None, shot.id
 
-            if len(state.attempts) >= state.attempts_allowed:
+            with self._manifest_lock:
+                key = (shot.id, item_kind)
+                run_attempts[key] = run_attempts.get(key, 0) + 1
+                attempts_in_run = run_attempts[key]
+
+            if len(state.attempts) >= state.attempts_allowed or self._should_bail_out_plateau(
+                shot, item_kind, state, attempts_in_run=attempts_in_run
+            ):
+                with self._manifest_lock:
+                    run_attempts.pop((shot.id, item_kind), None)
                 return _handle_exhausted_shot(shot, item_kind, state, qc_job.cutaway_rescue)
 
             if self._abort_event.is_set():
@@ -2147,11 +2158,14 @@ class ShotRunner:
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
         leased_profile_id: str | None = None
         exc_info: tuple[Any, Any, Any] = (None, None, None)
+        attempts_this_call = 0
         try:
             while state.status is AssetStatus.PENDING:
                 if self._abort_event.is_set():
                     break
-                if len(state.attempts) >= state.attempts_allowed:
+                if len(state.attempts) >= state.attempts_allowed or self._should_bail_out_plateau(
+                    shot, kind, state, attempts_in_run=attempts_this_call
+                ):
                     if kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(
                         shot, state
                     ):
@@ -2169,6 +2183,7 @@ class ShotRunner:
                         if self._fall_back_from_lipsync(
                             shot, state, client=None if is_profile_aware else active_client
                         ):
+                            attempts_this_call = 0
                             continue
                     self._mark_exhausted(shot, kind, state)
                     break
@@ -2279,6 +2294,7 @@ class ShotRunner:
                                 shot, prepared.destination
                             )
                 self._apply_anti_regression_and_record(prepared)
+                attempts_this_call += 1
                 if attempt.qc is not None and attempt.qc.passed:
                     # Smart Cutaway Rescue: if lip-sync correlation is critically low on an
                     # advisory pass and smart_cutaway_rescue is enabled, convert to a b-roll
@@ -2297,6 +2313,7 @@ class ShotRunner:
                         if self._convert_lipsync_to_broll(
                             shot, state, client=None if is_profile_aware else active_client
                         ):
+                            attempts_this_call = 0
                             continue
                     self._complete_passed_attempt(shot, kind, state, attempt)
                 else:
@@ -4679,6 +4696,42 @@ class ShotRunner:
             char_fail.detail or "character mismatch",
             shot.still_restarts,
             retry.max_still_restarts,
+        )
+        return True
+
+    def _should_bail_out_plateau(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        *,
+        attempts_in_run: int,
+    ) -> bool:
+        """Stop retrying early when all strategies have been tried and QC is stuck in a plateau."""
+        if attempts_in_run < 2:
+            return False
+        if state.pending_strategy is not None or (
+            state.director_note and state.director_note.strip()
+        ):
+            return False
+        after_fallback = shot.fallback_from is not None and (
+            kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
+        )
+        can_repair = kind is AssetKind.STILL and self._still_repair_template(shot) is not None
+        if can_repair and self._policy.can_repair_still(state, after_fallback=after_fallback):
+            return False
+        with suppress(ConfigError):
+            current_profile = self._resolve_profile(shot, kind, apply_legacy_lipsync_rescue=False)
+            if self._available_escalation(shot, kind, current_profile) is not None:
+                return False
+        if not self._policy.is_plateaued(state, after_fallback=after_fallback):
+            return False
+        log.warning(
+            "%s %s: QC plateau detected after %d attempts (same hard failures with no score "
+            "gain); stopping retries early and selecting best attempt",
+            shot.id,
+            kind.value,
+            len(state.attempts),
         )
         return True
 

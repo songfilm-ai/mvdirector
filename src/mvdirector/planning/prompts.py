@@ -57,6 +57,11 @@ _FRONTAL_FACIAL_CLAUSE_RE = re.compile(
     r"eyeliner|lipstick|makeup|pupil|gaze)\b",
     re.IGNORECASE,
 )
+_FACIAL_ACCESSORY_INVARIANT_RE = re.compile(
+    r"\b(?:domino\s+mask|eye\s+mask|masquerade\s+mask|mask|glasses|spectacles|goggles|"
+    r"visor|eyepatch|blindfold)\b",
+    re.IGNORECASE,
+)
 _LOWER_BODY_STRICT_RE = re.compile(
     r"\b(?:trousers?|pants?|jeans|skirts?|shorts|boots?|shoes?|sandals?|sneakers?|heels?|"
     r"slippers?|socks?|footwear|barefoot|bare\s+feet|feet|anklets?|soles?|leggings?|tights|"
@@ -122,11 +127,26 @@ _ASYMMETRIC_INVARIANT_RE = re.compile(
 _NON_REALISTIC_STYLE_RE = re.compile(
     r"\b(?:stylized|anime|manga|cartoon|cel[\s-]?shad\w*|2d\s+animat\w*|"
     r"3d(?:\s+render\w*|\s+animat\w*|\s+cgi)?|cgi|pixar|disney|claymation|stop[\s-]?motion|"
-    r"watercolor|oil\s+painting|painterly|comic(?:\s+book)?|illustrat\w+|vector\s+art|"
-    r"pixel\s+art|low[\s-]?poly|neon|synthwave|vaporwave|cyberpunk|pop\s+art|ukiyo[\s-]?e|"
-    r"glossy)\b",
+    r"puppet\w*|muppet\w*|marionette\w*|plush\w*|felt\s+(?:puppet|doll|character|figurine|figure)|"
+    r"figurine|chibi|mascot|watercolor|oil\s+painting|painterly|comic(?:\s+book)?|illustrat\w+|"
+    r"vector\s+art|pixel\s+art|low[\s-]?poly|neon|synthwave|vaporwave|cyberpunk|pop\s+art|"
+    r"ukiyo[\s-]?e|glossy)\b",
     re.IGNORECASE,
 )
+
+_STYLIZED_PROPORTIONS_RE = re.compile(
+    r"\b(?:puppet\w*|muppet\w*|marionette\w*|plush\w*|felt\s+(?:puppet|doll|character|figurine|"
+    r"creature|figure|face|head)|claymation|stop[\s-]?motion|chibi|cartoon|mascot|figurine|"
+    r"rag[\s-]?doll|button\s+eyes|miniature\s+(?:doll|figure)|stylized\s+(?:doll|character|figure))\b",
+    re.IGNORECASE,
+)
+
+
+def has_stylized_proportions(style: str, character_text: str = "") -> bool:
+    """True when the style or character uses intentionally non-human/oversized-head proportions."""
+    combined = f"{style} {character_text}".strip()
+    return bool(combined and _STYLIZED_PROPORTIONS_RE.search(combined))
+
 
 _PLASTIC_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bglass[\s-]+skin\b", re.IGNORECASE), "matte natural skin"),
@@ -269,8 +289,12 @@ def is_hands_detail_prompt(text: str) -> bool:
     )
 
 
-def scrub_frontal_facial_details(description: str) -> str:
+def scrub_frontal_facial_details(description: str, *, preserve_accessories: bool = False) -> str:
     """Remove frontal facial-feature clauses for rear-view/OTS or wide-shot prompt hygiene.
+
+    When ``preserve_accessories=True`` (used for forward-facing wide shots), clauses carrying
+    distinctive facial accessories such as masks or glasses are kept so signature wardrobe
+    elements are not dropped from wide-shot prompts.
 
     Credits & Attribution:
         - Rear-view/OTS facial scrubbing inspired by ``afj176/open-cinema-studio``
@@ -287,7 +311,9 @@ def scrub_frontal_facial_details(description: str) -> str:
         i += 2
         if not part.strip():
             continue
-        if _FRONTAL_FACIAL_CLAUSE_RE.search(part):
+        if _FRONTAL_FACIAL_CLAUSE_RE.search(part) and not (
+            preserve_accessories and _FACIAL_ACCESSORY_INVARIANT_RE.search(part)
+        ):
             continue
         kept.append(part.strip() + sep)
     cleaned = " ".join(kept).strip().rstrip(",;").strip()
@@ -934,11 +960,17 @@ the shot's intent, framing and setting.
 - Replace negative 'no <part>' phrasing that backfired: image models attend to named nouns and
   draw them anyway. Remove the forbidden noun and describe the visible state affirmatively (for
   example, rewrite 'grandfather clock, no minute hand' as 'close-up of the tarnished brass
-  clock dial displaying only one single short hour hand on an empty center pin').
-- Fix body proportions and environmental scale explicitly: if a person looked vertically squashed,
-  stubby-legged, stiffly pasted, or giant against buildings, specify natural full-length human
-  proportions (~7.5 heads tall, normal leg-to-torso ratio), an organic in-scene pose, and concrete
-  scale against doors, windows, or architecture.
+  clock dial displaying only one single short hour hand on an empty center pin', or rewrite
+  'clean upper third, no bookshelves' as 'plain dark shadowed plaster wall filling the upper third
+  of the frame with low furniture below waist height').
+- For non-focal written props (ledgers, books, letters, signs) that showed garbled text, describe
+  them as 'faint handwritten ink lines and ruled columns with no legible words' unless readable
+  text is explicitly required.
+- Fix body proportions and environmental scale explicitly: for realistic human subjects that looked
+  vertically squashed, stubby-legged, stiffly pasted, or giant against buildings, specify natural
+  full-length human proportions (~7.5 heads tall, normal leg-to-torso ratio), an organic in-scene
+  pose, and concrete scale against doors, windows, or architecture. For stylized, puppet, doll, or
+  animated characters, preserve the exact head-to-body proportions of the locked reference sheet.
 - When rewriting a video motion_prompt, keep it strictly about movement, acting, and camera
   motion; strip any re-described locked wardrobe, facial features, or static room details.
 Return the new prompt only, in the 'prompt' field."""
@@ -950,8 +982,9 @@ problems found. Do NOT patch or stack negative clauses onto a previous failed pr
   intent, framing, and setting.
 - Zero negative stacking: never pile up 'no X', 'without Y', 'do not Z', or 'avoid W' lists.
   State positively what IS visibly in frame or physically happening instead (for example, 'hands
-  resting out of frame below the collar', 'dry matte natural skin with visible pores', 'calm
-  steady eye-level framing in open space').
+  resting out of frame below the collar', 'dry matte natural skin with visible pores', 'plain
+  shadowed plaster wall filling the upper third of the frame', 'ruled paper pages with faint
+  abstract ink lines', 'calm steady eye-level framing in open space').
 - Top-load one clear visual beat or physical micro-action per clause and simplify busy staging so
   the model renders cleanly on the first pass.
 - When rewriting a video motion_prompt, describe ONLY movement, acting micro-actions, and camera
@@ -1278,6 +1311,19 @@ _FRAMING_SCALE_NOTE = {
         "height, never towering over buildings), with natural elongated full-body proportions "
         "(~7.5 heads tall, normal leg-to-torso ratio, never vertically squashed) and a natural "
         "in-scene pose rather than the stiff frontal pose of the reference portrait."
+    ),
+}
+_STYLIZED_FRAMING_SCALE_NOTE = {
+    Framing.MEDIUM: (
+        "Camera positioned in open floor space at subject eye height; waist-up or knee-up medium "
+        "framing preserving the locked character reference proportions, relaxed natural posture "
+        "(do not copy the stiff studio pose of the reference portrait), and no solid furniture "
+        "intersecting or occluding the subject."
+    ),
+    Framing.WIDE: (
+        "True wide environmental framing showing generous surrounding set architecture around the "
+        "full figure while preserving the exact stylized head-to-body proportions of the locked "
+        "character reference sheet and a natural in-scene pose rather than a stiff frontal cutout."
     ),
 }
 _ABSTRACT_NEGATION_HEADS = frozenset(
@@ -2227,10 +2273,15 @@ def compose_still_prompt(
         else:
             parts.append("Face clearly visible, mouth unobstructed.")
     if shot.type.shows_singer:
+        char_summary = " ".join(f"{char.name} {char.appearance}" for _, char, _ in visible)
+        stylized = has_stylized_proportions(bible.style, char_summary)
+        scale_note = (
+            _STYLIZED_FRAMING_SCALE_NOTE.get(shot.framing) if stylized else None
+        ) or _FRAMING_SCALE_NOTE.get(shot.framing, CAMERA_PLACEMENT_NOTE)
         parts.append(
             CAMERA_PLACEMENT_NOTE
             if (non_portrait_performance and shot.framing is not Framing.WIDE)
-            else _FRAMING_SCALE_NOTE.get(shot.framing, CAMERA_PLACEMENT_NOTE)
+            else scale_note
         )
         rear_view = shot.type is not ShotType.LIPSYNC and is_rear_view_prompt(raw_still)
         if rear_view:
@@ -2239,6 +2290,7 @@ def compose_still_prompt(
                 "the outfit, turned completely away from the camera with face out of view."
             )
         hide_facial = rear_view or shot.framing is Framing.WIDE
+        preserve_facial_accessories = not rear_view
         has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
         lead_noun = "The singer" if has_lipsync else "The character"
         if (
@@ -2299,7 +2351,9 @@ def compose_still_prompt(
                 pin_details=pin_character_details,
             ):
                 if hide_facial:
-                    look = scrub_frontal_facial_details(look)
+                    look = scrub_frontal_facial_details(
+                        look, preserve_accessories=preserve_facial_accessories
+                    )
                 if len(manifest.characters) <= 1 or char_id is None:
                     parts.append(f"{lead_noun}: {look}")
                 else:
@@ -2314,7 +2368,9 @@ def compose_still_prompt(
                 pin_details=pin_character_details,
             ):
                 if hide_facial:
-                    look = scrub_frontal_facial_details(look)
+                    look = scrub_frontal_facial_details(
+                        look, preserve_accessories=preserve_facial_accessories
+                    )
                 label = primary_char.name or primary_id or "lead"
                 parts.append(f"{lead_noun} ({label}, matches reference portrait): {look}")
             for sec_id, sec_char, sec_state in visible[1:]:
@@ -2325,7 +2381,9 @@ def compose_still_prompt(
                     pin_details=pin_character_details,
                 ):
                     if hide_facial:
-                        look = scrub_frontal_facial_details(look)
+                        look = scrub_frontal_facial_details(
+                            look, preserve_accessories=preserve_facial_accessories
+                        )
                     sec_label = sec_char.name or sec_id or "performer"
                     role_prefix = (
                         f"Co-singer in frame ({sec_label})"
@@ -2410,7 +2468,7 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
                 pinned, include_waist=(shot.framing is Framing.CLOSE_UP), allow_empty=True
             )
         if pinned and hide_facial:
-            pinned = scrub_frontal_facial_details(pinned)
+            pinned = scrub_frontal_facial_details(pinned, preserve_accessories=not rear_view)
         pinned = pinned.strip()
         if not pinned:
             continue

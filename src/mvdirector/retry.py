@@ -93,7 +93,11 @@ class _RewriteReply(BaseModel):
 
 
 _PROMPT_FAILURE_CHECKS = frozenset({"vision_spec", "no_people", "face_framing"})
-_REPAIRABLE_STILL_CHECKS = frozenset({"vision_spec", "vision_artifacts", "no_people"})
+_REPAIRABLE_STILL_CHECKS = frozenset(
+    {"vision_spec", "vision_artifacts", "no_people", "vision_character"}
+)
+_REPAIRABLE_CHARACTER_MIN_SCORE = 0.25
+_PLATEAU_MIN_SCORE_GAIN = 0.03
 # Knuth's 32-bit multiplicative hashing stride keeps sequential retry seeds well-dispersed inside
 # 32-bit unsigned/signed bounds (some video workflows truncate 64-bit seeds mod 2**32;
 # inspired by JavaDerek/music-video-pipeline workflow_graph.py).
@@ -212,8 +216,40 @@ class RetryPolicy:
         failed_names = {c.name for c in last.qc.failed_checks}
         if not failed_names or not failed_names.issubset(_REPAIRABLE_STILL_CHECKS):
             return False
+        if "vision_character" in failed_names:
+            char_check = next(
+                (c for c in last.qc.failed_checks if c.name == "vision_character"), None
+            )
+            if (
+                char_check is not None
+                and char_check.score is not None
+                and char_check.score < _REPAIRABLE_CHARACTER_MIN_SCORE
+            ):
+                # Severe identity collapse (wrong character entirely) needs full regeneration.
+                return False
         # Do not repair twice in a row; fall back to full regeneration if repair failed.
         return last.strategy is not RetryStrategy.REPAIR_STILL
+
+    def is_plateaued(self, state: AssetState, *, after_fallback: bool = False) -> bool:
+        """True when all retry strategies are exhausted and the last two attempts stalled on the
+        exact same hard check(s) without meaningful score improvement.
+        """
+        prior = state.pass_attempts(after_fallback=after_fallback)
+        evaluated = [a for a in prior if a.error is None and a.qc is not None]
+        if len(evaluated) < 2:
+            return False
+        used_strategies = {a.strategy for a in evaluated}
+        if not set(self._config.strategies).issubset(used_strategies):
+            return False
+        prev, last = evaluated[-2], evaluated[-1]
+        assert prev.qc is not None and last.qc is not None
+        if prev.qc.passed or last.qc.passed:
+            return False
+        prev_hard = {c.name for c in prev.qc.failed_checks if c.hard}
+        last_hard = {c.name for c in last.qc.failed_checks if c.hard}
+        if not prev_hard or prev_hard != last_hard:
+            return False
+        return (last.qc.score - prev.qc.score) < _PLATEAU_MIN_SCORE_GAIN
 
     def _strategy_for(self, state: AssetState, *, after_fallback: bool = False) -> RetryStrategy:
         if state.director_note and state.director_note.strip():
