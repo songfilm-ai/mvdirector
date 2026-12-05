@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -20,11 +22,14 @@ from typing import Any
 
 # Isolate Numba's on-disk JIT cache per xdist worker (avoids cross-process cache races/segfaults)
 # and cap BLAS/Numba thread pools so parallel workers do not oversubscribe CI runner cores.
+# If MVD_NUMBA_SEED_CACHE points to a pre-warmed cache directory (e.g. restored in CI), seed each
+# worker's isolated cache directory from it so workers skip cold JIT compilation safely.
 if os.environ.get("PYTEST_XDIST_WORKER"):
-    os.environ.setdefault(
-        "NUMBA_CACHE_DIR",
-        os.path.join(tempfile.gettempdir(), f"mvd-numba-cache-{os.getpid()}"),
-    )
+    _worker_numba_dir = os.path.join(tempfile.gettempdir(), f"mvd-numba-cache-{os.getpid()}")
+    _seed_cache = os.environ.get("MVD_NUMBA_SEED_CACHE")
+    if _seed_cache and os.path.isdir(_seed_cache) and not os.path.exists(_worker_numba_dir):
+        shutil.copytree(_seed_cache, _worker_numba_dir)
+    os.environ.setdefault("NUMBA_CACHE_DIR", _worker_numba_dir)
     for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
         os.environ.setdefault(_var, "1")
 
@@ -42,6 +47,71 @@ from mvdirector.project import Project
 from mvdirector.qc.factory import QualityGates
 from mvdirector.qc.image import ImageQC
 from mvdirector.qc.video import VideoQC
+
+# Block heavy optional ML/DSP extras during unit/offline tests so local dev environments with
+# optional extras installed match CI's fast deterministic CPU fallbacks (e.g. faster-whisper,
+# blind_rt60, mosqito, torchcrepe, silero_vad, beat_this, transformers). Tests that inject fake
+# modules via ``monkeypatch.setitem(sys.modules, ...)`` still take precedence over ``meta_path``.
+# Set ``MVD_TEST_ALLOW_ML=1`` to opt out.
+_OPTIONAL_ML_PACKAGES = frozenset(
+    {
+        "beat_this",
+        "blind_rt60",
+        "faster_whisper",
+        "mosqito",
+        "silero_vad",
+        "torchcrepe",
+        "transformers",
+    }
+)
+
+
+class _OptionalMLBlocker:
+    """Block imports of heavy optional ML/DSP packages unless explicitly stubbed in sys.modules."""
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if fullname.split(".", 1)[0] in _OPTIONAL_ML_PACKAGES:
+            raise ModuleNotFoundError(f"Blocked optional ML package in tests: {fullname}")
+        return None
+
+
+if os.environ.get("MVD_TEST_ALLOW_ML") != "1":
+    sys.meta_path.insert(0, _OptionalMLBlocker())
+    _orig_find_spec = importlib.util.find_spec
+
+    def _filtered_find_spec(name: str, package: str | None = None) -> Any:
+        top = name.split(".", 1)[0]
+        if top in _OPTIONAL_ML_PACKAGES and name not in sys.modules and top not in sys.modules:
+            return None
+        return _orig_find_spec(name, package)
+
+    importlib.util.find_spec = _filtered_find_spec  # type: ignore[assignment]
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Optionally run a deterministic round-robin shard when ``MVD_TEST_SHARD=i/n`` is set."""
+    raw = os.environ.get("MVD_TEST_SHARD", "").strip()
+    if not raw:
+        return
+    parts = raw.split("/")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise pytest.UsageError(f"MVD_TEST_SHARD must be 'index/total' (e.g. '1/3'), got {raw!r}")
+    index, total = int(parts[0]), int(parts[1])
+    if total < 1 or not (1 <= index <= total):
+        raise pytest.UsageError(
+            f"MVD_TEST_SHARD index must be between 1 and total (got {index}/{total})"
+        )
+    selected: list[pytest.Item] = []
+    deselected: list[pytest.Item] = []
+    for pos, item in enumerate(items):
+        if pos % total == (index - 1):
+            selected.append(item)
+        else:
+            deselected.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
+
 
 SR = 22050
 BPM = 120.0

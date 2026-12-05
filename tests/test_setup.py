@@ -145,7 +145,9 @@ def test_probe_comfy_extracts_device_and_vram() -> None:
     assert probe.vram_free_gb == pytest.approx(20.0)
 
 
-def test_probe_comfy_handles_unreachable_and_invalid_url() -> None:
+def test_probe_comfy_handles_unreachable_and_invalid_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
     def raise_conn(_req: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
 

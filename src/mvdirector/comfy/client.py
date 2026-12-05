@@ -533,12 +533,14 @@ class ComfyClient:
         self,
         config: ComfyConfig,
         transport: httpx.BaseTransport | None = None,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,
         upload_subfolder: str = "mvdirector",
         on_progress: Callable[[ComfyProgress], None] | None = None,
     ) -> None:
         self._config = config
-        self._sleep = sleep
+        self._sleep: Callable[[float], None] = (
+            sleep if sleep is not None else (lambda seconds: time.sleep(seconds))
+        )
         self._upload_subfolder = upload_subfolder
         self._client_id = uuid.uuid4().hex
         self._on_progress = on_progress

@@ -785,9 +785,10 @@ def test_bool_rejection_on_new_fields_and_factory_plugin_summary() -> None:
 
 
 def test_api_validate_project_fallback_audio_llm_and_check_llm_disabled_qc_llm(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """validate_project checks qc.llm fallback audio_listen; check_llm respects qc.llm.enabled."""
+    monkeypatch.setattr("time.sleep", lambda _: None)
     (tmp_path / "inputs").mkdir(parents=True)
     (tmp_path / "inputs" / "mix.wav").write_bytes(b"RIFF")
     (tmp_path / "inputs" / "style.md").write_text("Style.", encoding="utf-8")
