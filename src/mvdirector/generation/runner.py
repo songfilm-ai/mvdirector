@@ -47,6 +47,9 @@ from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
 from mvdirector.models import (
     BASE_STATE,
+    MAX_SIMULTANEOUS_MEMBERS,
+    WIDE_ENSEMBLE_MIN_MEMBERS,
+    WIDE_ENSEMBLE_STILL_SIZE,
     AssetKind,
     AssetState,
     AssetStatus,
@@ -73,6 +76,49 @@ from mvdirector.retry import AttemptPlan, RetryPolicy, select_escalation_profile
 from mvdirector.store import atomic_write
 
 log = logging.getLogger(__name__)
+
+_WIDE_ASPECT_TOLERANCE = 0.03
+
+
+def resolve_still_size(
+    shot: Shot,
+    manifest: Manifest,
+    video: VideoConfig,
+    *,
+    profile: ResolvedProfile | None = None,
+    draft: bool = False,
+) -> tuple[int, int]:
+    """Resolve still ``(width, height)``, enforcing 1536x864 on 6-7 person wide shots."""
+    if profile is not None:
+        width, height = profile.resolve_size(
+            video.width, video.height, draft=draft, fallback_video_cfg=video
+        )
+    else:
+        width, height = video.generation_size(draft=draft)
+
+    if not shot.type.shows_singer or shot.framing is not Framing.WIDE:
+        return (width, height)
+    if len(manifest.visible_characters(shot)) < WIDE_ENSEMBLE_MIN_MEMBERS:
+        return (width, height)
+
+    min_long, min_short = WIDE_ENSEMBLE_STILL_SIZE
+    is_landscape = video.width >= video.height
+    req_w, req_h = (min_long, min_short) if is_landscape else (min_short, min_long)
+    if width >= req_w and height >= req_h:
+        return (width, height)
+
+    project_aspect = video.width / max(1, video.height)
+    target_aspect = req_w / req_h
+    if abs(project_aspect - target_aspect) / target_aspect <= _WIDE_ASPECT_TOLERANCE:
+        target_w, target_h = req_w, req_h
+    else:
+        scale = max(req_w / max(1, video.width), req_h / max(1, video.height))
+        target_w = max(2, ((math.ceil(video.width * scale - 1e-9) + 1) // 2) * 2)
+        target_h = max(2, ((math.ceil(video.height * scale - 1e-9) + 1) // 2) * 2)
+
+    if profile is not None:
+        return profile.resolve_size(target_w, target_h, draft=False, fallback_video_cfg=None)
+    return (target_w, target_h)
 
 
 @dataclass(frozen=True)
@@ -2946,6 +2992,15 @@ class ShotRunner:
                             if name == "face":
                                 has_face_ref = True
             visible = self._manifest.visible_characters(shot)
+            if len(visible) > MAX_SIMULTANEOUS_MEMBERS:
+                log.warning(
+                    "%s: shot lists %d visible characters; capping simultaneous bound "
+                    "references at hard ceiling %d",
+                    shot.id,
+                    len(visible),
+                    MAX_SIMULTANEOUS_MEMBERS,
+                )
+                visible = visible[:MAX_SIMULTANEOUS_MEMBERS]
             if (
                 len(visible) == 1
                 and not has_face_ref
@@ -3342,7 +3397,6 @@ class ShotRunner:
         client: ComfyClient | None = None,
         profile: ResolvedProfile | None = None,
     ) -> None:
-        video = self._project.config.video
         active_profile = profile
         if active_profile is None:
             if repair_source is not None:
@@ -3351,12 +3405,7 @@ class ShotRunner:
                 active_profile = self._resolve_profile(
                     shot, AssetKind.STILL, target_profile_override=attempt.profile_id
                 )
-        if active_profile is not None:
-            width, height = active_profile.resolve_size(
-                video.width, video.height, draft=self._draft, fallback_video_cfg=video
-            )
-        else:
-            width, height = video.generation_size(draft=self._draft)
+        width, height = self._still_target_size(shot, active_profile)
         params: dict[str, Any] = {
             "positive_prompt": attempt.prompt,
             "negative_prompt": self._still_negative_prompt(shot, profile=active_profile),
@@ -3481,6 +3530,19 @@ class ShotRunner:
             return False
         return True
 
+    def _still_target_size(
+        self,
+        shot: Shot,
+        profile: ResolvedProfile | None,
+    ) -> tuple[int, int]:
+        return resolve_still_size(
+            shot,
+            self._manifest,
+            self._project.config.video,
+            profile=profile,
+            draft=self._draft,
+        )
+
     def _render_skin_fix(
         self,
         job: _SkinFixJob,
@@ -3499,13 +3561,7 @@ class ShotRunner:
         skin_template = (
             skin_profile.template if skin_profile is not None else self._templates["skin_fix"]
         )
-        video = self._project.config.video
-        if skin_profile is not None:
-            width, height = skin_profile.resolve_size(
-                video.width, video.height, draft=self._draft, fallback_video_cfg=video
-            )
-        else:
-            width, height = video.generation_size(draft=self._draft)
+        width, height = self._still_target_size(shot, skin_profile)
         strength = float(skin_cfg.strength_by_framing.get(shot.framing.value, 0.3))
         job.strength = strength
         params: dict[str, Any] = {
@@ -4136,8 +4192,16 @@ class ShotRunner:
         )
         extra_references = self._extra_reference_images(shot)
         identity = self._identity_for(shot)
-        if self._draft:
-            video = self._project.config.video
+        video = self._project.config.video
+        if kind is AssetKind.STILL:
+            still_size = self._still_target_size(shot, profile)
+            wide_ensemble_override = (
+                shot.type.shows_singer
+                and shot.framing is Framing.WIDE
+                and len(self._manifest.visible_characters(shot)) >= WIDE_ENSEMBLE_MIN_MEMBERS
+            )
+            expected_size = still_size if (self._draft or wide_ensemble_override) else None
+        elif self._draft:
             expected_size = (
                 profile.resolve_size(
                     video.width, video.height, draft=True, fallback_video_cfg=video

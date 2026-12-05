@@ -42,6 +42,8 @@ from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, complete_json_with_optional_audio, text_block
 from mvdirector.models import (
     BOTH_VOICES,
+    MAX_SIMULTANEOUS_MEMBERS,
+    WIDE_ENSEMBLE_MIN_MEMBERS,
     Analysis,
     AssetState,
     AudioSlice,
@@ -2188,7 +2190,7 @@ def _direct_shots(
                     shot.singers = [
                         primary_id,
                         *(cid for cid in enforced_singers if cid != primary_id),
-                    ]
+                    ][:MAX_SIMULTANEOUS_MEMBERS]
                     if shot.framing is Framing.CLOSE_UP:
                         shot.framing = Framing.MEDIUM_CLOSE
                         if item is not None:
@@ -2228,6 +2230,33 @@ def _direct_shots(
                         visible_ids = [primary_id]
             else:
                 shot.singers = []
+
+            if len(visible_ids) > MAX_SIMULTANEOUS_MEMBERS:
+                dropped_ids = visible_ids[MAX_SIMULTANEOUS_MEMBERS:]
+                log.warning(
+                    "%s: capping simultaneous characters from %d to hard ceiling %d "
+                    "(dropped %s); split larger collectives across solos, duets, and 3-5 "
+                    "person subgroups",
+                    shot.id,
+                    len(visible_ids),
+                    MAX_SIMULTANEOUS_MEMBERS,
+                    ", ".join(dropped_ids),
+                )
+                visible_ids = visible_ids[:MAX_SIMULTANEOUS_MEMBERS]
+
+            if (
+                len(visible_ids) >= WIDE_ENSEMBLE_MIN_MEMBERS
+                and shot.type is not ShotType.LIPSYNC
+                and shot.framing is not Framing.WIDE
+            ):
+                log.info(
+                    "%s: promoting %d-person shot framing from %s to wide (1536x864 wide still)",
+                    shot.id,
+                    len(visible_ids),
+                    shot.framing.value,
+                )
+                shot.framing = Framing.WIDE
+                _reconcile_shot_framing_prompts(shot)
 
             shot.character = primary_id
             shot.characters = visible_ids

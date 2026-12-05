@@ -8,10 +8,30 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from mvdirector.comfy.profiles import (
+    ProfileCapabilities,
+    ProfileMetadata,
+    ResolutionSpec,
+    ResolvedProfile,
+)
 from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
-from mvdirector.generation.runner import RunBudget, ShotRunner
-from mvdirector.models import Character, ReferenceSet, ShotType
-from mvdirector.planning.planner import build_manifest
+from mvdirector.config import VideoConfig
+from mvdirector.generation.preflight import check_assets
+from mvdirector.generation.runner import RunBudget, ShotRunner, resolve_still_size
+from mvdirector.models import (
+    DEFAULT_MAX_SIMULTANEOUS_MEMBERS,
+    MAX_SIMULTANEOUS_MEMBERS,
+    WIDE_ENSEMBLE_MIN_MEMBERS,
+    WIDE_ENSEMBLE_STILL_SIZE,
+    AssetKind,
+    Attempt,
+    Character,
+    Framing,
+    ReferenceSet,
+    RetryStrategy,
+    ShotType,
+)
+from mvdirector.planning.planner import _direct_shots, build_manifest
 
 
 def _make_still_template(ref_params: list[str]) -> WorkflowTemplate:
@@ -194,3 +214,258 @@ def test_extra_reference_param_rejects_trailing_newline_and_unicode_digits() -> 
         assert _extra_reference_index(invalid) is None
     assert is_optional_file_param("reference_image_2") is True
     assert _extra_reference_index("reference_image_2") == 1
+
+
+def _populate_band(project, manifest, count: int) -> list[str]:
+    ref_dir = project.reference_dir
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    chars: dict[str, Character] = {}
+    ids: list[str] = []
+    for idx in range(1, count + 1):
+        cid = f"member_{idx}"
+        ids.append(cid)
+        sheet = ref_dir / f"{cid}_base_sheet.png"
+        sheet.write_bytes(b"png")
+        chars[cid] = Character(
+            name=f"Member {idx}",
+            appearance=f"Member {idx} look.",
+            references={"base": ReferenceSet(sheet=project.rel(sheet), panels={})},
+        )
+    manifest.characters = chars
+    manifest.character = chars[ids[0]]
+    return ids
+
+
+def test_resolve_still_size_enforces_1536x864_for_6_to_7_person_wide_shots(
+    project, analysis
+) -> None:
+    assert DEFAULT_MAX_SIMULTANEOUS_MEMBERS == 5
+    assert MAX_SIMULTANEOUS_MEMBERS == 7
+    assert WIDE_ENSEMBLE_MIN_MEMBERS == 6
+    assert WIDE_ENSEMBLE_STILL_SIZE == (1536, 864)
+
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    ids = _populate_band(project, manifest, 7)
+    shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    shot.framing = Framing.WIDE
+
+    flux_profile = ResolvedProfile(
+        profile_id="flux3_klein_edit",
+        template=_make_still_template(
+            ["reference_image", *(f"reference_image_{n}" for n in range(2, 8))]
+        ),
+        metadata=ProfileMetadata(
+            id="flux3_klein_edit",
+            capabilities=ProfileCapabilities(modality="image", inputs={"multi_image_ref"}),
+            resolution=ResolutionSpec(size_multiple=16, min_dim=512, max_long_edge=2048),
+        ),
+    )
+
+    video_720 = VideoConfig(width=1280, height=720, draft_width=896, draft_height=512)
+
+    # Up to 5 members stays at standard/draft resolution.
+    shot.characters = ids[:5]
+    assert resolve_still_size(shot, manifest, video_720, profile=flux_profile, draft=False) == (
+        1280,
+        720,
+    )
+    assert resolve_still_size(shot, manifest, video_720, profile=flux_profile, draft=True) == (
+        896,
+        512,
+    )
+
+    # 6 and 7 members in a wide shot enforce 1536x864 (including in draft mode).
+    for n in (6, 7):
+        shot.characters = ids[:n]
+        assert resolve_still_size(shot, manifest, video_720, profile=flux_profile, draft=False) == (
+            1536,
+            864,
+        )
+        assert resolve_still_size(shot, manifest, video_720, profile=flux_profile, draft=True) == (
+            1536,
+            864,
+        )
+
+    # Non-wide framing does not trigger wide-shot override.
+    shot.framing = Framing.MEDIUM
+    assert resolve_still_size(shot, manifest, video_720, profile=flux_profile, draft=False) == (
+        1280,
+        720,
+    )
+
+    # Higher-than-1536x864 native resolution (1080p, snapped to profile mod-16) is preserved.
+    shot.framing = Framing.WIDE
+    video_1080 = VideoConfig(width=1920, height=1080)
+    assert resolve_still_size(shot, manifest, video_1080, profile=flux_profile, draft=False) == (
+        1920,
+        1072,
+    )
+
+    # Portrait 9:16 enforces 864x1536.
+    video_portrait = VideoConfig(width=720, height=1280, draft_width=512, draft_height=896)
+    assert resolve_still_size(shot, manifest, video_portrait, profile=flux_profile, draft=True) == (
+        864,
+        1536,
+    )
+
+    # Square 1:1 scales proportionally without distorting aspect ratio.
+    video_square = VideoConfig(width=1024, height=1024)
+    assert resolve_still_size(shot, manifest, video_square, profile=flux_profile, draft=False) == (
+        1536,
+        1536,
+    )
+
+    # B-roll wide shots are unaffected even with a 7-member cast.
+    shot.type = ShotType.BROLL
+    assert resolve_still_size(shot, manifest, video_720, profile=flux_profile, draft=False) == (
+        1280,
+        720,
+    )
+
+
+def test_runner_caps_simultaneous_refs_at_7_and_passes_1536x864_to_comfy_and_qc(
+    project, analysis, tmp_path: Path
+) -> None:
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    ids = _populate_band(project, manifest, 9)
+    shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    shot.framing = Framing.WIDE
+    shot.characters = ids  # 9 members exceeds hard ceiling of 7
+
+    ref_slots = ["reference_image", *(f"reference_image_{n}" for n in range(2, 10))]
+    tpl = _make_still_template(ref_slots)
+    tpl._graph["3"] = {"class_type": "EmptyLatentImage", "inputs": {"width": 1280, "height": 720}}
+    tpl.bindings.inputs["width"] = [type(tpl.bindings.inputs["seed"][0])(node="3", field="width")]
+    tpl.bindings.inputs["height"] = [type(tpl.bindings.inputs["seed"][0])(node="3", field="height")]
+
+    submitted_graphs: list[dict] = []
+    qc_expected_sizes: list[tuple[int, int] | None] = []
+
+    class _FakeComfy:
+        def upload(self, path: Path) -> str:
+            return path.name
+
+    class _FakeImageQC:
+        def evaluate(self, path, shot, manifest, identity, **kwargs):
+            qc_expected_sizes.append(kwargs.get("expected_size"))
+            return None
+
+    class _FakeGates:
+        image = _FakeImageQC()
+        face_analyzer = None
+
+    runner = ShotRunner(
+        project=project,
+        manifest=manifest,
+        comfy=_FakeComfy(),  # type: ignore[arg-type]
+        gates=_FakeGates(),  # type: ignore[arg-type]
+        policy=None,  # type: ignore[arg-type]
+        templates={"still": tpl},
+        budget=RunBudget(limit=10),
+    )
+
+    # Binding caps at 7 simultaneous references even if template exposes 9 slots.
+    refs = runner._still_reference_paths(shot, plate=None)
+    assert len(refs) == MAX_SIMULTANEOUS_MEMBERS
+    assert [name for name, _, _ in refs] == [
+        "reference_image",
+        "reference_image_2",
+        "reference_image_3",
+        "reference_image_4",
+        "reference_image_5",
+        "reference_image_6",
+        "reference_image_7",
+    ]
+
+    # _generate_still passes width=1536, height=864 into the rendered graph.
+    runner._run_comfy = lambda graph, output, dest, **kw: submitted_graphs.append(graph)  # type: ignore[method-assign]
+    attempt = Attempt(number=1, strategy=RetryStrategy.INITIAL, seed=42, prompt="wide band shot")
+    runner._generate_still(shot, attempt, tmp_path / "out.png", refs, [])
+    assert submitted_graphs[-1]["3"]["inputs"]["width"] == 1536
+    assert submitted_graphs[-1]["3"]["inputs"]["height"] == 864
+
+    # _check passes expected_size=(1536, 864) to ImageQC even when not in draft mode.
+    runner._check(shot, AssetKind.STILL, tmp_path / "out.png")
+    assert qc_expected_sizes == [(1536, 864)]
+
+
+def test_preflight_blocks_over_7_simultaneous_but_allows_larger_collective_subgroups(
+    project, analysis
+) -> None:
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    ids = _populate_band(project, manifest, 9)
+    singer_shots = [s for s in manifest.shots if s.type.shows_singer]
+    assert len(singer_shots) >= 2
+
+    # 9-member collective cut into subgroups of <=5 members per shot passes preflight.
+    for idx, s in enumerate(singer_shots):
+        subgroup = ids[:5] if idx % 2 == 0 else ids[4:9]
+        s.character = subgroup[0]
+        s.characters = subgroup
+    tpl = _make_still_template(["reference_image", *(f"reference_image_{n}" for n in range(2, 8))])
+    ok_res = check_assets(project, manifest, {"still": tpl})
+    assert not any("simultaneous characters" in p for p in ok_res.problems)
+
+    # Putting 8 members into a single shot fails preflight.
+    singer_shots[0].characters = ids[:8]
+    bad_res = check_assets(project, manifest, {"still": tpl})
+    assert any("exceeding the hard ceiling of 7" in p for p in bad_res.problems)
+
+
+def test_planner_caps_simultaneous_members_at_7_and_promotes_6_to_7_to_wide(
+    project, analysis
+) -> None:
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    ids = _populate_band(project, manifest, 9)
+    perf_shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    perf_shot.setting = (
+        manifest.visual_bible.settings[0].name if manifest.visual_bible.settings else ""
+    )
+
+    class _FakeLLM:
+        supports_audio = False
+
+        def complete_json(self, *, system, content, schema):
+            items = []
+            for s in manifest.shots:
+                if s.id == perf_shot.id:
+                    items.append(
+                        {
+                            "id": s.id,
+                            "type": "performance",
+                            "framing": "medium",
+                            "setting": perf_shot.setting,
+                            "character": ids[0],
+                            "characters": ids,  # 9 members
+                            "still_prompt": "All nine band members performing together on stage.",
+                            "motion_prompt": "Slow dolly across the band.",
+                        }
+                    )
+                else:
+                    items.append(
+                        {
+                            "id": s.id,
+                            "type": s.type.value,
+                            "framing": s.framing.value,
+                            "setting": perf_shot.setting,
+                            "character": ids[0] if s.type.shows_singer else None,
+                            "characters": [ids[0]] if s.type.shows_singer else [],
+                            "still_prompt": "Lead performer on stage."
+                            if s.type.shows_singer
+                            else "Empty stage lights.",
+                            "motion_prompt": "Subtle camera hold.",
+                        }
+                    )
+            return schema.model_validate({"shots": items})
+
+    _direct_shots(
+        manifest,
+        project.config,
+        _FakeLLM(),  # type: ignore[arg-type]
+        analysis=analysis,
+        style_text="style",
+    )
+    assert len(perf_shot.characters) == MAX_SIMULTANEOUS_MEMBERS
+    assert perf_shot.framing is Framing.WIDE
+    # Collective roster stays intact (all 9 members preserved).
+    assert len(manifest.characters) == 9
