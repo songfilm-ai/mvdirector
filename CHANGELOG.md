@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-05
+
+Patch release hardening `list_bundled_profiles()` and `mvd profiles --dir` against symlinks and corrupt bindings files.
+
+### Fixed
+
+- **Resilient, symlink-safe profile listing (`list_bundled_profiles`, `mvd profiles --dir`):** Refuses to follow symlinked `*.bindings.json` entries via `os.lstat` (`S_ISLNK`/`S_ISREG`) and `os.open(..., O_NOFOLLOW | O_NONBLOCK)` with bounded `1 MiB` reads, and warns-and-skips unreadable, oversized, non-UTF-8, malformed JSON, schema-invalid, or empty-stem bindings files instead of stopping at the first bad file. Warning log reasons are sanitized to single lines with control characters escaped.
+
 ## [1.3.0] - 2026-12-04
 
 Capability-based multi-model routing and model-agnostic core release, fully backwards compatible with `1.x`. The pipeline's core logic no longer names, detects, or special-cases any image or video model: all model behavior comes declaratively from workflow bindings `profile` metadata and `project.yaml`. Every model-specific behavior from `1.2.0` continues to work unchanged through a deprecated compatibility layer (`mvdirector.compat.legacy`) that logs a warning naming the model-agnostic replacement; that layer and the legacy templates are removed in `2.0`. Manifests from `1.0.0`, `1.1.0`, and `1.2.0` load unchanged (`schema_version` `1`), and unset/default profile provenance fields are omitted on save for forward compatibility.
