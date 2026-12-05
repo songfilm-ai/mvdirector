@@ -25,11 +25,15 @@ from typing import Any
 # If MVD_NUMBA_SEED_CACHE points to a pre-warmed cache directory (e.g. restored in CI), seed each
 # worker's isolated cache directory from it so workers skip cold JIT compilation safely.
 if os.environ.get("PYTEST_XDIST_WORKER"):
-    _worker_numba_dir = os.path.join(tempfile.gettempdir(), f"mvd-numba-cache-{os.getpid()}")
-    _seed_cache = os.environ.get("MVD_NUMBA_SEED_CACHE")
-    if _seed_cache and os.path.isdir(_seed_cache) and not os.path.exists(_worker_numba_dir):
-        shutil.copytree(_seed_cache, _worker_numba_dir)
-    os.environ.setdefault("NUMBA_CACHE_DIR", _worker_numba_dir)
+    if "NUMBA_CACHE_DIR" not in os.environ:
+        _worker_numba_dir = os.path.join(tempfile.gettempdir(), f"mvd-numba-cache-{os.getpid()}")
+        _seed_cache = os.environ.get("MVD_NUMBA_SEED_CACHE")
+        if _seed_cache and os.path.isdir(_seed_cache) and not os.path.exists(_worker_numba_dir):
+            try:
+                shutil.copytree(_seed_cache, _worker_numba_dir)
+            except OSError:
+                shutil.rmtree(_worker_numba_dir, ignore_errors=True)
+        os.environ["NUMBA_CACHE_DIR"] = _worker_numba_dir
     for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
         os.environ.setdefault(_var, "1")
 
@@ -76,16 +80,19 @@ class _OptionalMLBlocker:
 
 
 if os.environ.get("MVD_TEST_ALLOW_ML") != "1":
-    sys.meta_path.insert(0, _OptionalMLBlocker())
-    _orig_find_spec = importlib.util.find_spec
+    if not any(type(f).__name__ == "_OptionalMLBlocker" for f in sys.meta_path):
+        sys.meta_path.insert(0, _OptionalMLBlocker())
+    if not getattr(importlib.util.find_spec, "_mvd_ml_filtered", False):
+        _orig_find_spec = importlib.util.find_spec
 
-    def _filtered_find_spec(name: str, package: str | None = None) -> Any:
-        top = name.split(".", 1)[0]
-        if top in _OPTIONAL_ML_PACKAGES and name not in sys.modules and top not in sys.modules:
-            return None
-        return _orig_find_spec(name, package)
+        def _filtered_find_spec(name: str, package: str | None = None) -> Any:
+            top = name.split(".", 1)[0]
+            if top in _OPTIONAL_ML_PACKAGES and name not in sys.modules and top not in sys.modules:
+                return None
+            return _orig_find_spec(name, package)
 
-    importlib.util.find_spec = _filtered_find_spec  # type: ignore[assignment]
+        _filtered_find_spec._mvd_ml_filtered = True  # type: ignore[attr-defined]
+        importlib.util.find_spec = _filtered_find_spec  # type: ignore[assignment]
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -94,7 +101,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if not raw:
         return
     parts = raw.split("/")
-    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+    if len(parts) != 2 or not all(p.isascii() and p.isdigit() for p in parts):
         raise pytest.UsageError(f"MVD_TEST_SHARD must be 'index/total' (e.g. '1/3'), got {raw!r}")
     index, total = int(parts[0]), int(parts[1])
     if total < 1 or not (1 <= index <= total):
