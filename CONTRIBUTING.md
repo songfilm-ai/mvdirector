@@ -40,6 +40,19 @@ ruff format --check .
 mypy
 ```
 
+### Test-run options
+
+- `pytest -n 4 --dist worksteal` runs the suite in parallel (as CI does); each worker gets its own
+  Numba JIT cache directory.
+- Optional heavy ML/DSP extras (`faster_whisper`, `blind_rt60`, `mosqito`, `torchcrepe`,
+  `silero_vad`, `beat_this`, `transformers`) are blocked during tests so local runs match CI's
+  deterministic CPU fallbacks, even when they are installed. Set `MVD_TEST_ALLOW_ML=1` to test
+  against the real packages.
+- `MVD_TEST_SHARD=i/n` (for example `2/3`) runs a deterministic 1/n slice of the suite; CI runs
+  three shards per Python version.
+- `MVD_NUMBA_SEED_CACHE=<dir>` seeds each worker's Numba cache from a pre-warmed directory to skip
+  cold JIT compilation.
+
 ## Changing `models.py` (Schemas & Examples)
 
 `schemas/manifest.schema.json`, `schemas/analysis.schema.json`, and `examples/*.example.json` are tested against the Pydantic models in `src/mvdirector/models.py` (`tests/test_schemas.py`).
