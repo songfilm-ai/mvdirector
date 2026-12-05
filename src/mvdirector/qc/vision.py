@@ -84,10 +84,20 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        or fusing into hands/fingers mid-shot.
     8. Chirality flips: asymmetric scars, moles, tattoos, jewelry, hair partings, or handedness
        flipping left-to-right against the reference image or between frames.
+    9. Structural completeness & physical containment: vehicles, furniture, or major props that
+       are visibly incomplete, sliced, or gutted within the scene (missing doors, wheels, front
+       or rear halves, or missing cabin/chassis sections unless the specification explicitly asks
+       for a wrecked or stripped object), or impossible physical containment (e.g. a car seat or
+       person seated outside a vehicle cabin, or furniture detached/floating in mid-air). Do not
+       penalize normal camera-edge framing crops.
+   10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
+       reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
+       facing, clothing, or identity (ignore normal optical left-right mirror reversal).
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
-    hovering, shadow pop, extra handheld prop, or chirality flip) or a cluster of 2+ simultaneous
-    tells MUST be named in 'issues' and penalized clearly in artifact_free (<= 0.45) or
-    character_match."""
+    hovering, shadow pop, extra handheld prop, chirality flip, incomplete/gutted vehicle or
+    impossible physical containment, or mirror-reflection pose/identity mismatch) or a cluster of
+    2+ simultaneous tells MUST be named in 'issues' and penalized clearly in artifact_free
+    (<= 0.45) or character_match."""
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
@@ -201,10 +211,16 @@ Describe concretely:
 - setting: visible location, architecture, lighting sources, shadow consistency (any shadow pops
   or lighting jumps across frames), and mood.
 - props_and_objects: notable foreground/midground objects and their physical state (e.g. lit vs
-  unlit, intact vs broken, hands on a clock, any extra/spontaneous/vanishing handheld props).
+  unlit, intact vs broken, hands on a clock, any extra/spontaneous/vanishing handheld props),
+  structural completeness of vehicles or major props within the scene (any missing doors, wheels,
+  front/rear halves, gutted interiors, or detached/floating seats outside a cabin), and any visible
+  mirrors/reflections (whether the reflection's pose, arm/hand positions, clothing, and identity
+  match the foreground subject).
 - artifacts_or_text: any visible garbled text, warped faces/hands, unnatural body compression,
   morphing across frames, teeth collapse, dead eyelines/broken blinks, contact hovering/clipping,
-  lockstep crowds, shadow pops, waxy plastic skin, extra handheld props, or chirality flips, plus
+  lockstep crowds, shadow pops, waxy plastic skin, extra handheld props, chirality flips,
+  incomplete/gutted vehicles or impossible physical containment (missing doors/wheels/halves or
+  floating seats outside a vehicle), or mirror-reflection pose/identity mismatches, plus
   any typography overlaid on the picture (title cards, opening credits, subtitles, captions, logos,
   watermarks) even when it is clean and legible. Say for each piece of text whether it is overlaid
   on the picture or physically part of the scene (a sign, a book cover, a clothing print). Empty
@@ -230,11 +246,13 @@ Score from 0 to 1:
   text/watermarks/morphing are clean. Apply the Cluster-of-Tells Forensic Rubric: penalize clearly
   (<= 0.45) when the observer reports any severe tell or cluster of 2+ tells among teeth collapse,
   broken eyelines/blinks, hovering/clipping contact physics, lockstep crowds, shadow pops, waxy or
-  plastic skin (in realistic styles), extra/morphing handheld props, or chirality flips. Any
-  observed overlaid typography (title cards, opening credits, subtitles, captions, logos,
-  watermarks), even clean and legible, MUST score artifact_free <= 0.2 unless the specification
-  explicitly asks for text; text that physically belongs to the scene is penalized only when it is
-  garbled.
+  plastic skin (in realistic styles), extra/morphing handheld props, chirality flips,
+  incomplete/gutted vehicles or impossible physical containment (missing doors, wheels, or halves
+  unless explicitly requested; detached/floating seats outside a cabin), or mirror-reflection
+  pose/identity mismatches. Any observed overlaid typography (title cards, opening credits,
+  subtitles, captions, logos, watermarks), even clean and legible, MUST score artifact_free <= 0.2
+  unless the specification explicitly asks for text; text that physically belongs to the scene is
+  penalized only when it is garbled.
 - character_match: whether observed appearance, hair, pinned details, chirality, and wardrobe match
   the character specification and reference portrait/sheet (use null when the spec says no singer
   should be visible). If the observer reports a garment-layer or neckline-coverage mismatch
