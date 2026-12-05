@@ -1,0 +1,49 @@
+{
+  "description": "Anima Base (anima-base-v1.0) Illustrated & Storybook Keyframes (CircleStone Labs Non-Commercial License; mvdirector personal/non-commercial use only unless separately licensed): 2B open T2I model for anime, manga, gothic storybook, and non-photorealistic art direction. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "anima_illustrated.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "seed": [{"node": "3", "field": "seed"}],
+    "width": [{"node": "5", "field": "width"}],
+    "height": [{"node": "5", "field": "height"}],
+    "steps": [{"node": "3", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "seed"],
+  "defaults": {},
+  "output": {"node": "9", "extensions": [".png"]},
+  "profile": {
+    "id": "anima_illustrated",
+    "capabilities": {
+      "modality": "image",
+      "inputs": [],
+      "outputs_audio": false,
+      "supports_nag": true
+    },
+    "temporal": {
+      "quantizer": "exact"
+    },
+    "resolution": {
+      "size_multiple": 32,
+      "min_dim": 512,
+      "max_long_edge": 1664,
+      "aspect_presets": {
+        "3:4": [1104, 1472],
+        "16:9": [1664, 928]
+      }
+    },
+    "prompt_dialect": {
+      "prompt_profile": "anima",
+      "negative_style": "keywords"
+    },
+    "resources": {
+      "vram_class": "24gb",
+      "cost_tier": "standard"
+    },
+    "license": {
+      "name": "CircleStone Labs Non-Commercial License (NVIDIA Open Model License derivative)",
+      "tier": "non_commercial",
+      "commercial_safe": false
+    }
+  }
+}

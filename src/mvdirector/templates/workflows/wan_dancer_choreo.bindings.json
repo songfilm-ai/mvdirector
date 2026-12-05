@@ -1,0 +1,55 @@
+{
+  "description": "Wan-Dancer-14B Music-Driven Choreography (Apache-2.0, 30 fps, 80GB VRAM): generates silent dance video timed to the full song mix from a reference still and style prompt, conformed to the timeline in assembly. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "wan_dancer_choreo.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "image": [{"node": "20", "field": "image"}],
+    "audio": [{"node": "21", "field": "audio"}],
+    "seed": [{"node": "30", "field": "seed"}],
+    "width": [{"node": "40", "field": "width"}],
+    "height": [{"node": "40", "field": "height"}],
+    "num_frames": [{"node": "40", "field": "length"}],
+    "fps": [{"node": "50", "field": "fps"}],
+    "steps": [{"node": "30", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "image", "audio", "seed", "num_frames"],
+  "defaults": {},
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "id": "wan_dancer_choreo",
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still", "audio_stem"],
+      "outputs_audio": false,
+      "supports_nag": true,
+      "audio_source": "mix"
+    },
+    "temporal": {
+      "native_fps": 30,
+      "quantizer": "4n+1",
+      "frame_multiple": 4,
+      "frame_offset": 1,
+      "min_duration_sec": 2.0,
+      "max_duration_sec": 20.0
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 256,
+      "max_short_edge": 720,
+      "max_long_edge": 1280
+    },
+    "prompt_dialect": {
+      "prompt_profile": "wan"
+    },
+    "resources": {
+      "vram_class": "80gb",
+      "cost_tier": "burst"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "tier": "permissive",
+      "commercial_safe": true
+    }
+  }
+}

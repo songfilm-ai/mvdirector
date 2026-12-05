@@ -1,0 +1,58 @@
+{
+  "description": "LTX-2.5 / LTX-2.3 First+Last-Frame Hero Video (8n+1 frames, 64px two-stage grid, optional audio stem): hero motion between approved first and last stills, fast cuts, and optional vocal-stem A2V. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "ltx25_first_last_hero.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "image": [{"node": "20", "field": "image"}],
+    "end_image": [{"node": "21", "field": "image"}],
+    "audio": [{"node": "22", "field": "audio"}],
+    "seed": [{"node": "30", "field": "noise_seed"}],
+    "width": [{"node": "40", "field": "width"}],
+    "height": [{"node": "40", "field": "height"}],
+    "num_frames": [{"node": "40", "field": "length"}],
+    "fps": [{"node": "41", "field": "frame_rate"}, {"node": "50", "field": "fps"}],
+    "steps": [{"node": "31", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "image", "seed", "num_frames"],
+  "defaults": {},
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "id": "ltx25_first_last_hero",
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still", "first_last_frame", "audio_stem"],
+      "outputs_audio": true,
+      "supports_nag": true
+    },
+    "temporal": {
+      "native_fps": 24,
+      "quantizer": "8n+1",
+      "frame_multiple": 8,
+      "frame_offset": 1,
+      "min_duration_sec": 1.0,
+      "max_duration_sec": 20.0,
+      "audio_vae_offset_seconds": 0.046
+    },
+    "resolution": {
+      "size_multiple": 64,
+      "min_dim": 256,
+      "max_long_edge": 1920
+    },
+    "prompt_dialect": {
+      "prompt_profile": "ltx",
+      "disable_negative_when_distilled": true
+    },
+    "resources": {
+      "vram_class": "48gb",
+      "gpu_families": ["ada", "ampere", "hopper", "blackwell"],
+      "cost_tier": "hero"
+    },
+    "license": {
+      "name": "LTX-2 Community License",
+      "tier": "community",
+      "commercial_safe": true,
+      "max_annual_revenue_usd": 10000000
+    }
+  }
+}

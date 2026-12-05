@@ -2588,5 +2588,92 @@ def mcp(
         raise _fail(exc) from exc
 
 
+@app.command("profiles")
+def profiles(
+    commercial_only: bool = typer.Option(
+        False,
+        "--commercial-only",
+        help="Evaluate profiles under commercial-only license policy.",
+    ),
+    territory: str | None = typer.Option(
+        None,
+        "--territory",
+        help="Evaluate profiles for an ISO-2 territory code (e.g. US, EU, GB, KR).",
+    ),
+    modality: str | None = typer.Option(
+        None,
+        "--modality",
+        help="Filter by modality ('image' or 'video').",
+    ),
+    max_vram: str | None = typer.Option(
+        None,
+        "--max-vram",
+        help="Filter/evaluate against maximum VRAM class ('24gb', '48gb', or '80gb').",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit bundled profile catalog and policy status as JSON.",
+    ),
+) -> None:
+    """List bundled workflow profiles, technical specs, licenses, and policy status."""
+    import json
+
+    from pydantic import ValidationError
+
+    from mvdirector.config import PolicyConfig
+
+    mod_filter: Literal["image", "video"] | None = None
+    if modality is not None:
+        cleaned_mod = modality.strip().lower()
+        if cleaned_mod == "image":
+            mod_filter = "image"
+        elif cleaned_mod == "video":
+            mod_filter = "video"
+        else:
+            raise _fail(
+                ConfigError(f"Invalid --modality {modality!r}: expected 'image' or 'video'.")
+            )
+
+    policy_kwargs: dict[str, Any] = {"commercial_only": commercial_only}
+    if territory is not None:
+        policy_kwargs["territory"] = territory.strip().upper()
+    if max_vram is not None:
+        policy_kwargs["max_vram_class"] = max_vram.strip().lower()
+
+    try:
+        policy = PolicyConfig.model_validate(policy_kwargs)
+    except ValidationError as exc:
+        raise _fail(ConfigError(f"Invalid policy option:\n{exc}")) from exc
+
+    entries = api.list_bundled_profiles(policy, modality=mod_filter)
+    if json_output:
+        typer.echo(json.dumps([entry.to_dict() for entry in entries], indent=2))
+        return
+
+    header = (
+        f"{'PROFILE':<28} {'MODALITY':<7} {'GRID/FPS':<14} {'VRAM/COST':<13} {'LICENSE':<14} STATUS"
+    )
+    typer.echo(header)
+    typer.echo("-" * len(header))
+    for entry in entries:
+        caps = entry.metadata.capabilities
+        mod = caps.modality if caps is not None else "?"
+        temp = entry.metadata.temporal
+        grid = (
+            f"{temp.quantizer}@{temp.native_fps}fps"
+            if mod == "video" and temp.native_fps
+            else temp.quantizer
+        )
+        res = entry.metadata.resources
+        vram_cost = f"{res.vram_class}/{res.cost_tier}"
+        lic = entry.metadata.license
+        lic_label = f"{lic.tier}{'' if lic.commercial_safe else '*'}"
+        status = "allowed" if entry.allowed else f"blocked ({entry.rejection_reason})"
+        typer.echo(
+            f"{entry.profile_id:<28} {mod:<7} {grid:<14} {vram_cost:<13} {lic_label:<14} {status}"
+        )
+
+
 if __name__ == "__main__":
     app()

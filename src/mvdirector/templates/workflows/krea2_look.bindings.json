@@ -1,0 +1,48 @@
+{
+  "description": "Krea 2 Turbo / Raw Stylized Key Art (Krea 2 Community License: free commercial use only under $1M annual revenue and under 50 seats with mandatory content filtering; NOT commercial-safe by default for SongFilm): filmic portraits, art direction, and world-building. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "krea2_look.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "seed": [{"node": "3", "field": "seed"}],
+    "width": [{"node": "5", "field": "width"}],
+    "height": [{"node": "5", "field": "height"}],
+    "steps": [{"node": "3", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "seed"],
+  "defaults": {
+    "steps": 8
+  },
+  "output": {"node": "9", "extensions": [".png"]},
+  "profile": {
+    "id": "krea2_look",
+    "capabilities": {
+      "modality": "image",
+      "inputs": [],
+      "outputs_audio": false,
+      "supports_nag": false
+    },
+    "temporal": {
+      "quantizer": "exact"
+    },
+    "resolution": {
+      "size_multiple": 32,
+      "min_dim": 512,
+      "max_long_edge": 2048
+    },
+    "prompt_dialect": {
+      "prompt_profile": "krea",
+      "negative_style": "none",
+      "disable_negative_when_distilled": true
+    },
+    "resources": {
+      "vram_class": "24gb",
+      "cost_tier": "hero"
+    },
+    "license": {
+      "name": "Krea 2 Community License",
+      "tier": "community",
+      "commercial_safe": false,
+      "max_annual_revenue_usd": 1000000
+    }
+  }
+}

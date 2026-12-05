@@ -1,0 +1,68 @@
+{
+  "description": "MiniMax H3 REF2VA / FL2VA (17k+5 frames at 24 fps, 768x1344 max, INT8 ConvRot on 48GB Ada): joint native stereo audio+video singing and multi-reference scenes. BLOCKED BY DEFAULT under the MiniMax H3 Community License (excludes US, EU, UK, and South Korea; requires attribution and authorization above $20M annual revenue). Enable only after written authorization from MiniMax.",
+  "workflow": "minimax_h3_ref2va.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "image": [{"node": "20", "field": "image"}],
+    "end_image": [{"node": "21", "field": "image"}],
+    "reference_image": [{"node": "22", "field": "image"}],
+    "set_image": [{"node": "23", "field": "image"}],
+    "prop_image": [{"node": "24", "field": "image"}],
+    "audio": [{"node": "25", "field": "audio"}],
+    "seed": [{"node": "30", "field": "seed"}],
+    "width": [{"node": "40", "field": "width"}],
+    "height": [{"node": "40", "field": "height"}],
+    "num_frames": [{"node": "40", "field": "num_frames"}],
+    "fps": [{"node": "50", "field": "fps"}],
+    "steps": [{"node": "30", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "image", "audio", "seed", "num_frames"],
+  "defaults": {
+    "steps": 8
+  },
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "id": "minimax_h3_ref2va",
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still", "first_last_frame", "multi_image_ref", "audio_stem"],
+      "outputs_audio": true,
+      "supports_nag": false
+    },
+    "temporal": {
+      "native_fps": 24,
+      "quantizer": "17k+5",
+      "frame_multiple": 17,
+      "frame_offset": 5,
+      "min_duration_sec": 4.0,
+      "max_duration_sec": 15.0,
+      "audio_vae_offset_seconds": 0.0125
+    },
+    "resolution": {
+      "size_multiple": 32,
+      "min_dim": 256,
+      "max_short_edge": 768,
+      "max_long_edge": 1344
+    },
+    "prompt_dialect": {
+      "prompt_profile": "h3",
+      "negative_style": "sentences",
+      "disable_negative_when_distilled": true
+    },
+    "resources": {
+      "vram_class": "48gb",
+      "gpu_families": ["ada", "ampere", "hopper", "blackwell"],
+      "cost_tier": "hero"
+    },
+    "license": {
+      "name": "MiniMax H3 Community License",
+      "tier": "community",
+      "commercial_safe": false,
+      "blocked_by_default": true,
+      "blocked_territories": ["US", "EU", "GB", "KR"],
+      "requires_attribution": true,
+      "max_annual_revenue_usd": 20000000
+    }
+  }
+}

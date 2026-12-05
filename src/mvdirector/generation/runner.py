@@ -4791,11 +4791,25 @@ class ShotRunner:
             self._project.config.inputs,
             self._project.config.video.lipsync_audio_source,
         )
-        use_vocals = source == "vocals" and (
-            shot.type is ShotType.LIPSYNC
-            or shot.requires_audio_input
-            or bool(inputs.vocals and self._project.path(inputs.vocals).is_file())
+        video_cfg = self._project.config.video
+        active_profile = profile
+        router = self._get_router()
+        if active_profile is None and router is not None:
+            with suppress(ConfigError):
+                active_profile = self._resolve_profile(shot, AssetKind.VIDEO)
+        profile_audio_source = (
+            active_profile.capabilities.audio_source if active_profile is not None else "default"
         )
+        if profile_audio_source == "mix":
+            use_vocals = False
+        elif profile_audio_source == "vocals":
+            use_vocals = True
+        else:
+            use_vocals = source == "vocals" and (
+                shot.type is ShotType.LIPSYNC
+                or shot.requires_audio_input
+                or bool(inputs.vocals and self._project.path(inputs.vocals).is_file())
+            )
         chosen_rel = inputs.vocals if use_vocals else inputs.mix
         chosen_label = "vocals" if use_vocals else "mix"
         try:
@@ -4805,13 +4819,7 @@ class ShotRunner:
                 return path  # the source audio is gone; keep the slice that was already cut
             raise
         source_stat = source_path.stat()
-        mute_spans = self._effective_mute_spans(shot)
-        video_cfg = self._project.config.video
-        active_profile = profile
-        router = self._get_router()
-        if active_profile is None and router is not None:
-            with suppress(ConfigError):
-                active_profile = self._resolve_profile(shot, AssetKind.VIDEO)
+        mute_spans = [] if profile_audio_source == "mix" else self._effective_mute_spans(shot)
         if active_profile is not None:
             is_lipsync = (
                 router.effective_requires_audio(shot, AssetKind.VIDEO)

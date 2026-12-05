@@ -42,11 +42,19 @@ from mvdirector.cleanup import CleanupPlan, apply_cleanup, plan_cleanup
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.profiles import ProfileMetadata, ResolvedProfile
 from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
-from mvdirector.comfy.router import ProfileRouter, load_profile_registry
+from mvdirector.comfy.router import (
+    BundledProfileInfo,
+    ProfileRouter,
+    load_profile_registry,
+)
+from mvdirector.comfy.router import (
+    list_bundled_profiles as _list_bundled_profiles,
+)
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import (
     CONFIG_FILENAME,
     LLMConfig,
+    PolicyConfig,
     ProjectConfig,
     ReviewMode,
     validate_max_concurrency,
@@ -117,6 +125,7 @@ __all__ = [
     "ProjectRef",
     "SeedReferenceResult",
     "SetupOptions",
+    "BundledProfileInfo",
     "TuneResult",
     "ValidationCheck",
     # stages
@@ -144,6 +153,7 @@ __all__ = [
     "init_project",
     "inspect_environment",
     "lint_assets",
+    "list_bundled_profiles",
     "load_status",
     "lock_dual_plates",
     "lock_plate",
@@ -2525,3 +2535,12 @@ def status_counts(manifest: Manifest) -> dict[str, Counter[str]]:
                 for check in attempt.qc.checks:
                     check_counts.setdefault(check.name, Counter())[check.status.value] += 1
     return check_counts
+
+
+def list_bundled_profiles(
+    policy: PolicyConfig | None = None,
+    *,
+    modality: Literal["image", "video"] | None = None,
+) -> list[BundledProfileInfo]:
+    """List bundled workflow profiles with policy status (commercial safety, territory, VRAM)."""
+    return _list_bundled_profiles(policy, modality=modality)

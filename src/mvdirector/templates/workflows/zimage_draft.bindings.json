@@ -1,0 +1,47 @@
+{
+  "description": "Z-Image / Z-Image-Turbo Draft Stills (Apache-2.0, 24GB VRAM): fast storyboard, contact sheet, and --draft preview image generation. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "workflow": "zimage_draft.api.json",
+  "inputs": {
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "seed": [{"node": "3", "field": "seed"}],
+    "width": [{"node": "5", "field": "width"}],
+    "height": [{"node": "5", "field": "height"}],
+    "steps": [{"node": "3", "field": "steps"}]
+  },
+  "required": ["positive_prompt", "seed"],
+  "defaults": {
+    "steps": 8
+  },
+  "output": {"node": "9", "extensions": [".png"]},
+  "profile": {
+    "id": "zimage_draft",
+    "capabilities": {
+      "modality": "image",
+      "inputs": [],
+      "outputs_audio": false,
+      "supports_nag": false
+    },
+    "temporal": {
+      "quantizer": "exact"
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 256,
+      "max_long_edge": 1536
+    },
+    "prompt_dialect": {
+      "prompt_profile": "zimage",
+      "disable_negative_when_distilled": true
+    },
+    "resources": {
+      "vram_class": "24gb",
+      "cost_tier": "draft"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "tier": "permissive",
+      "commercial_safe": true
+    }
+  }
+}

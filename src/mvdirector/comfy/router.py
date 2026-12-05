@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Any, Literal
 
 from mvdirector.comfy.profiles import ProfileMetadata, ResolvedProfile
-from mvdirector.comfy.workflow import WorkflowTemplate
+from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
 from mvdirector.config import (
     PolicyConfig,
     ProfileEntryConfig,
@@ -67,6 +69,11 @@ class PolicyFilter:
             return f"profile {pid!r} is blocked by policy.blocked_profiles"
 
         lic = profile.license
+        if lic.blocked_by_default and pid not in self._policy.allowed_profiles:
+            return (
+                f"profile {pid!r} is blocked by default ({lic.name}); authorize it via "
+                "policy.allowed_profiles or override license.blocked_by_default=False"
+            )
         if self._policy.commercial_only and (
             not lic.commercial_safe or lic.tier in {"non_commercial", "research", "gpl"}
         ):
@@ -721,3 +728,63 @@ class ProfileRouter:
             f"No permitted {kind.value} profile matches shot {shot.id!r} "
             f"(requires_audio={req_audio}): {reasons}"
         )
+
+
+@dataclass(frozen=True)
+class BundledProfileInfo:
+    """Summary of one bundled workflow profile template evaluated against a policy."""
+
+    profile_id: str
+    bindings_file: str
+    description: str
+    metadata: ProfileMetadata
+    allowed: bool
+    rejection_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profile_id": self.profile_id,
+            "bindings_file": self.bindings_file,
+            "description": self.description,
+            "allowed": self.allowed,
+            "rejection_reason": self.rejection_reason,
+            "profile": self.metadata.model_dump(mode="json"),
+        }
+
+
+def list_bundled_profiles(
+    policy: PolicyConfig | None = None,
+    *,
+    modality: Literal["image", "video"] | None = None,
+) -> list[BundledProfileInfo]:
+    """Load all bundled ``*.bindings.json`` profile templates and evaluate policy status."""
+    policy_filter = PolicyFilter(policy)
+    wf_dir = resources.files("mvdirector") / "templates" / "workflows"
+    entries = sorted(
+        (entry for entry in wf_dir.iterdir() if entry.name.endswith(".bindings.json")),
+        key=lambda entry: entry.name,
+    )
+    results: list[BundledProfileInfo] = []
+    for entry in entries:
+        stem = entry.name.removesuffix(".bindings.json")
+        bindings = WorkflowBindings.model_validate_json(entry.read_text(encoding="utf-8"))
+        template = WorkflowTemplate(stem, bindings, graph={})
+        meta = template.effective_profile(profile_id=stem)
+        pid = meta.id or stem
+        if modality is not None and (
+            meta.capabilities is None or meta.capabilities.modality != modality
+        ):
+            continue
+        resolved = ResolvedProfile(profile_id=pid, template=template, metadata=meta)
+        reason = policy_filter.rejection_reason(resolved)
+        results.append(
+            BundledProfileInfo(
+                profile_id=pid,
+                bindings_file=entry.name,
+                description=bindings.description,
+                metadata=meta,
+                allowed=reason is None,
+                rejection_reason=reason,
+            )
+        )
+    return results
