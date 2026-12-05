@@ -1766,6 +1766,15 @@ class RetryConfig(_Section):
             "Extra generation attempts granted to shots starting within planning.opening_seconds."
         ),
     )
+    interactive_redo_attempts: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description=(
+            "Maximum attempts granted per interactive user-initiated redo so a single redo "
+            "click does not trigger a full autonomous 4-6 attempt retry loop."
+        ),
+    )
     keep_still_on_video_fail: bool = Field(
         default=True,
         description=(

@@ -20,6 +20,7 @@ from mvdirector.models import AssetKind, Character, Framing, Manifest, Shot, Sho
 from mvdirector.planning.prompts import (
     exclusion_core,
     extract_negative_exclusions,
+    has_stylized_proportions,
     join_names,
     merged_learned_rules,
 )
@@ -124,10 +125,19 @@ Score from 0 to 1:
     or hands-only inserts are acceptable on b-roll ONLY when the shot description explicitly asks
     for them, never recognizable faces or named cast)—score spec_match <= 0.2 and name the
     offending element in 'issues'.
-  * Environmental scale: people and props must sit at realistic physical scale relative to doors,
-    windows, furniture and buildings (a person near a house or manor must never appear giant or
-    nearly as tall as the architecture; score spec_match <= 0.2 if scale is implausible, or if a
-    wide shot is filled top-to-bottom by a foreground figure).
+  * Environmental scale: for realistic human styles, people and props must sit at realistic
+    physical scale relative to doors, windows, furniture and buildings (a person near a house or
+    manor must never appear giant or nearly as tall as the architecture; score spec_match <= 0.2
+    if scale is implausible, or if a wide shot is filled top-to-bottom by a foreground figure).
+    For stylized, animated, puppet, or miniature styles, judge scale against the locked reference
+    sheet and set rather than photorealistic human ratios.
+  * Severity tiers & framing detail scale: reserve scores below the active spec_match hard cutoff
+    for concrete story or continuity breaks (wrong location, missing protagonist, forbidden extra
+    person, violated explicit exclusion, or missing bold signature costume item such as a mask,
+    hat, or primary garment). Do not hard-fail spec_match for minor polish imperfections (slight
+    background/decor intrusion near frame edges or the upper third, tiny secondary details like
+    small buttons or subtle prop edge wear that do not resolve cleanly at medium/wide framing);
+    reflect minor polish misses with a modest score reduction (0.65-0.78) instead of a hard fail.
   * Vocal delivery & cast staging: verify 'Vocal delivery' when present—on simultaneous duet
     shots, BOTH named vocalists must appear in frame with unobstructed mouths singing together; on
     solo two-shots with a listener, ONLY the named solo vocalist sings while the listener's mouth
@@ -145,11 +155,16 @@ Score from 0 to 1:
     centered or in a corner—MUST score artifact_free <= 0.2 and be named in 'issues' unless
     the specification explicitly asks for text. Lettering that physically belongs to the scene
     (a shop sign, a book cover, a print on clothing) is not an overlay; penalize it only when
-    it is garbled.
-  * Body proportions & height-to-width ratios: check human head-to-body, torso-to-leg and
-    height-to-width proportions carefully. Vertically squashed or compressed bodies, dwarf or
-    stubby legs beneath a wide coat or torso, oversized heads, or stiff front-facing reference
-    cutout poses pasted onto a scene MUST score artifact_free <= 0.3.
+    it is garbled. Small, distant, or non-focal handwritten pages, ledgers, books, or signs that
+    naturally appear as soft illegible ink strokes are NOT garbled-text failures unless the shot
+    is a tight insert explicitly featuring readable text.
+  * Body proportions & height-to-width ratios: when targeting realistic human styles, check human
+    head-to-body, torso-to-leg and height-to-width proportions carefully—vertically squashed or
+    compressed bodies, dwarf or stubby legs beneath a wide coat or torso, oversized heads, or stiff
+    front-facing reference cutout poses pasted onto a scene MUST score artifact_free <= 0.3. For
+    stylized, animated, puppet, doll, claymation, or non-human characters, treat the locked
+    reference sheet's head-to-body proportions as intentional ground truth rather than penalizing
+    oversized heads.
 """
     + _FORENSIC_TELLS_RUBRIC
     + """
@@ -186,10 +201,12 @@ DETAIL_BY_FRAMING = {
     Framing.CLOSE_UP: "Fine details (identifying marks, jewelry, cuffs, hair texture) are visible "
     "and must be correct.",
     Framing.MEDIUM_CLOSE: "Check face, hair, makeup and costume. The finest details may be soft.",
-    Framing.MEDIUM: "Check face shape, hair, costume and build. Fine marks and small jewelry may "
-    "not resolve, so do not penalize their absence.",
-    Framing.WIDE: "Check silhouette, hair, costume, build and colors only. The face is small, so "
-    "do not penalize missing or unresolved facial detail.",
+    Framing.MEDIUM: "Check face shape, hair, costume and build. Fine marks, small jewelry, and "
+    "tiny fasteners such as small coat buttons may not resolve, so do not penalize their absence.",
+    Framing.WIDE: "Check silhouette, setting, hair, costume colors, build, and bold signature "
+    "accessories (such as a hat, cape, or distinctive mask). Small facial detail, tiny buttons, "
+    "and fine prop markings do not resolve at wide distance, so do not penalize them in "
+    "spec_match or character_match.",
 }
 
 
@@ -241,9 +258,14 @@ Score from 0 to 1:
   hands-only inserts when the first-frame description explicitly requests them. Do not
   penalize spec_match for minor text-vs-reference discrepancies (such as anatomical left/right
   accessory side or skin details covered by the reference garment) when the observation matches
-  the reference portrait/sheet.
+  the reference portrait/sheet. Reserve hard-failing spec_match scores for concrete continuity or
+  story breaks; treat minor edge/upper-third background overlap or unresolved small secondary
+  details (such as tiny buttons at medium/wide framing) as minor polish deductions (0.65-0.78)
+  rather than hard failures.
 - artifact_free: whether observed anatomy, proportions, faces, hands, and absence of garbled
-  text/watermarks/morphing are clean. Apply the Cluster-of-Tells Forensic Rubric: penalize clearly
+  text/watermarks/morphing are clean. For stylized, animated, puppet, doll, or non-human styles,
+  treat the locked reference sheet's head-to-body proportions as intentional ground truth rather
+  than penalizing oversized heads. Apply the Cluster-of-Tells Forensic Rubric: penalize clearly
   (<= 0.45) when the observer reports any severe tell or cluster of 2+ tells among teeth collapse,
   broken eyelines/blinks, hovering/clipping contact physics, lockstep crowds, shadow pops, waxy or
   plastic skin (in realistic styles), extra/morphing handheld props, chirality flips,
@@ -252,7 +274,8 @@ Score from 0 to 1:
   pose/identity mismatches. Any observed overlaid typography (title cards, opening credits,
   subtitles, captions, logos, watermarks), even clean and legible, MUST score artifact_free <= 0.2
   unless the specification explicitly asks for text; text that physically belongs to the scene is
-  penalized only when it is garbled.
+  penalized only when it is garbled, and small/non-focal handwritten pages or ledgers that render
+  as soft illegible strokes should not hard-fail unless readable text was explicitly requested.
 - character_match: whether observed appearance, hair, pinned details, chirality, and wardrobe match
   the character specification and reference portrait/sheet (use null when the spec says no singer
   should be visible). If the observer reports a garment-layer or neckline-coverage mismatch
@@ -442,6 +465,11 @@ def _build_specification(
         lines.append(
             f"Detail level for a {shot.framing.value} shot: {DETAIL_BY_FRAMING[shot.framing]}"
         )
+        if has_stylized_proportions(bible.style, f"{character.name} {character.appearance}"):
+            lines.append(
+                "Style proportions: Stylized/non-human character — treat the locked reference "
+                "sheet's head-to-body proportions as intentional ground truth."
+            )
         if character.appearance:
             lines.append(f"Singer (must match exactly): {character.appearance}")
         if pinned := character.pinned():

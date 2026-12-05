@@ -213,26 +213,32 @@ def reject(
     config: ProjectConfig,
     *,
     remember: bool = False,
+    attempts: int | None = None,
 ) -> None:
     """Send a shot back for regeneration with the reviewer's note as direction.
 
     Rejecting the still also resets the video, since the video is built from it.
     The shot's type is escalated so similar shots are all spot-checked from now on.
+    When ``attempts`` is provided, it caps the extra attempts granted to the rejected target
+    asset (useful for interactive user-initiated redos).
     When ``remember=True`` and ``note`` is non-empty, appends a sanitized rule to
     ``manifest.visual_bible.learned_rules`` (case-insensitive dedup, capped at 20 rules).
     """
     note = _checked_note(note)
+    if attempts is not None and (isinstance(attempts, bool) or attempts < 1):
+        raise ValueError("attempts must be a positive integer")
     shot = manifest.shot(shot_id)
-    extra = config.attempt_budget(shot.start)
+    default_extra = config.attempt_budget(shot.start)
+    extra = attempts if attempts is not None else default_extra
     if target is AssetKind.STILL:
         shot.still.reset(extra, note)
         # The old clips animate the rejected still; they must not come back for the new one.
-        shot.video.reset(extra, supersede=True)
+        shot.video.reset(default_extra, supersede=True)
     else:
         replace_still = not config.retry.keep_still_on_video_fail
         shot.video.reset(extra, note, supersede=replace_still)
         if replace_still:
-            shot.still.reset(extra)
+            shot.still.reset(default_extra)
     # The decision is recorded on the old review; the runner clears it on regeneration, so the
     # durable count is what reports read.
     shot.rejection_count += 1

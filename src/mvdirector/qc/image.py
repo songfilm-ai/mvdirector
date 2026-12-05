@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from mvdirector.config import QCConfig, VideoConfig
 from mvdirector.models import (
@@ -26,6 +27,7 @@ from mvdirector.models import (
     ShotType,
 )
 from mvdirector.planning.prompts import (
+    has_stylized_proportions,
     is_hands_detail_prompt,
     is_rear_view_prompt,
     is_silhouette_prompt,
@@ -63,21 +65,53 @@ def sharpness(image: np.ndarray) -> float:
 
 
 _BROLL_MIN_FACE_CONFIDENCE = 0.80
+_MAX_REF_FACE_CACHE_ENTRIES = 256
 _NONHUMAN_FACE_RE = re.compile(
-    r"\b(?:skeleton|skeletal|skull|cranium|full[- ]face\s+mask|helmeted|faceless|"
-    r"robotic\s+head|automaton)\b",
+    r"\b(?:skeleton|skeletal|skull|cranium|full[- ]face\s+mask|domino\s+mask|masquerade\s+mask|"
+    r"eye\s+mask|helmeted|faceless|robotic\s+head|automaton|puppet\w*|muppet\w*|marionette\w*|"
+    r"plushie\w*|plush\s+(?:puppet|toy|doll|character|creature|animal|figure|head|face)|"
+    r"felt\s+(?:puppet|doll|character|figurine|face|head)|button\s+eyes|claymation|"
+    r"(?:clay|ceramic|porcelain|wooden|painted|miniature|stop[\s-]?motion)\s+figurine|"
+    r"rag[\s-]?doll|mascot\s+(?:costume|character|head|suit|figure))\b",
     re.IGNORECASE,
 )
 
+# Stylized/puppet characters intentionally have oversized heads compared to human proportions.
+_STYLIZED_MAX_FACE_SCALE: dict[Framing, float] = {
+    Framing.WIDE: 2.0,
+    Framing.MEDIUM: 1.6,
+    Framing.MEDIUM_CLOSE: 1.45,
+    Framing.CLOSE_UP: 1.0,
+}
+_STYLIZED_HARD_TOO_LARGE_MULTIPLIER = 1.35
 
-def _has_nonhuman_face(manifest: Manifest, shot: Shot) -> bool:
-    """True when the primary visible character has a non-human/masked head (e.g. skeleton)."""
-    visible = manifest.visible_characters(shot)
-    if not visible:
+
+def _characters_text(manifest: Manifest, shot: Shot, *, singing_only: bool = False) -> str:
+    entries = (
+        manifest.singing_characters(shot) if singing_only else manifest.visible_characters(shot)
+    )
+    if not entries:
+        return ""
+    return " ".join(
+        f"{char.name} {char.appearance} {char.pinned()}".strip() for _, char, _ in entries
+    ).strip()
+
+
+def _has_nonhuman_face(manifest: Manifest, shot: Shot, *, singing_only: bool = False) -> bool:
+    """True when a visible/singing character (or style) has a non-human, masked, or puppet head."""
+    char_text = _characters_text(manifest, shot, singing_only=singing_only)
+    if not char_text:
         return False
-    _, character, _ = visible[0]
-    text = f"{character.name} {character.appearance}"
-    return bool(_NONHUMAN_FACE_RE.search(text))
+    combined = f"{char_text} {manifest.visual_bible.style}"
+    return bool(_NONHUMAN_FACE_RE.search(combined))
+
+
+def _uses_stylized_proportions(manifest: Manifest, shot: Shot) -> bool:
+    """True when the project style or visible characters intentionally use stylized proportions."""
+    return has_stylized_proportions(
+        manifest.visual_bible.style,
+        _characters_text(manifest, shot),
+    )
 
 
 class ImageQC:
@@ -96,6 +130,44 @@ class ImageQC:
         self._faces = face_analyzer
         self._vision = vision
         self._opening_seconds = opening_seconds
+        self._ref_face_cache: dict[tuple[str, int, int], bool] = {}
+        self._ref_face_lock = threading.Lock()
+
+    def _reference_has_detectable_face(self, reference_image: Path | None) -> bool | None:
+        """Probe whether the active face detector recognizes a face on the locked reference image.
+
+        Returns ``None`` if no readable reference image is available, ``True`` if at least one face
+        is detected, and ``False`` if the detector finds zero faces on the reference itself.
+        """
+        if self._faces is None or reference_image is None:
+            return None
+        try:
+            stat = reference_image.stat()
+            if not reference_image.is_file() or stat.st_size <= 0:
+                return None
+        except OSError:
+            return None
+        cache_key = (str(reference_image), stat.st_mtime_ns, stat.st_size)
+        with self._ref_face_lock:
+            cached = self._ref_face_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            ref_rgb = load_rgb(reference_image)
+            detected = bool(self._faces.faces(ref_rgb))
+        except (
+            OSError,
+            UnidentifiedImageError,
+            ValueError,
+            RuntimeError,
+            Image.DecompressionBombError,
+        ):
+            return None
+        with self._ref_face_lock:
+            if len(self._ref_face_cache) >= _MAX_REF_FACE_CACHE_ENTRIES:
+                self._ref_face_cache.pop(next(iter(self._ref_face_cache)))
+            self._ref_face_cache[cache_key] = detected
+        return detected
 
     def _opening_margin(self, shot: Shot) -> float:
         margin = self._qc.opening_threshold_margin
@@ -136,6 +208,7 @@ class ImageQC:
                 shot,
                 manifest,
                 reference,
+                reference_image=reference_image,
                 margin=margin,
                 pass_score=effective_pass,
             )
@@ -206,6 +279,7 @@ class ImageQC:
         manifest: Manifest,
         reference: IdentityReference | None,
         *,
+        reference_image: Path | None = None,
         margin: float = 0.0,
         pass_score: float | None = None,
     ) -> list[CheckResult]:
@@ -236,9 +310,20 @@ class ImageQC:
             ]
         faces = self._faces.faces(image)
         if not faces:
-            if shot.type is ShotType.PERFORMANCE and _has_nonhuman_face(manifest, shot):
+            if _has_nonhuman_face(manifest, shot):
                 return [
-                    skipped(name, "non-human/masked character; human face detector skipped")
+                    skipped(
+                        name, "non-human/masked/stylized character; human face detector skipped"
+                    )
+                    for name in ("face_present", "face_framing", "identity")
+                ]
+            if self._reference_has_detectable_face(reference_image) is False:
+                return [
+                    skipped(
+                        name,
+                        "face detector did not recognize a face on the locked character "
+                        "reference; deferring to vision QC",
+                    )
                     for name in ("face_present", "face_framing", "identity")
                 ]
             return [
@@ -252,6 +337,15 @@ class ImageQC:
             ]
         singing_count = len(manifest.singing_characters(shot))
         if singing_count >= 2 and len(faces) < 2:
+            if _has_nonhuman_face(manifest, shot, singing_only=True):
+                return [
+                    skipped(
+                        name,
+                        "non-human/masked/stylized co-singer; multi-face detector count deferred "
+                        "to vision QC",
+                    )
+                    for name in ("face_present", "face_framing", "identity")
+                ]
             return [
                 CheckResult(
                     name="face_present",
@@ -273,8 +367,14 @@ class ImageQC:
         singer, similarity = (
             max(scored_faces, key=lambda pair: pair[1]) if scored_faces else (faces[0], None)
         )
+        stylized_proportions = _uses_stylized_proportions(manifest, shot)
         minimum = self._cfg.min_face_fraction.get(shot.framing, 0.0)
-        maximum = self._cfg.max_face_fraction.get(shot.framing, 1.0)
+        base_maximum = self._cfg.max_face_fraction.get(shot.framing, 1.0)
+        maximum = (
+            min(1.0, base_maximum * _STYLIZED_MAX_FACE_SCALE.get(shot.framing, 1.0))
+            if stylized_proportions
+            else base_maximum
+        )
         # Allow a 1-pixel bounding-box quantization tolerance so draft frames (e.g. 320px tall,
         # where 95px = 29.69%) do not hard-fail with "face is 30%; needs at least 30%".
         pixel_slack = 1.0 / max(int(image.shape[0]), 1)
@@ -293,21 +393,32 @@ class ImageQC:
         too_small = singer.height_fraction < effective_min if singing_count < 2 else co_singer_small
         too_large = largest_fraction > maximum
         if too_large:
+            too_large_hard = (
+                largest_fraction > maximum * _STYLIZED_HARD_TOO_LARGE_MULTIPLIER
+                if stylized_proportions
+                else True
+            )
+            too_large_hint = (
+                f"Pull back to a true {shot.framing.value.replace('_', ' ')} shot showing more of "
+                "the surrounding set while keeping the locked character proportions."
+                if stylized_proportions
+                else (
+                    f"Pull back to a true {shot.framing.value.replace('_', ' ')} shot with "
+                    "realistic human scale against architecture and natural full-length body "
+                    "proportions."
+                )
+            )
             framing = CheckResult(
                 name="face_framing",
                 status=CheckStatus.FAILED,
-                hard=True,
+                hard=too_large_hard,
                 score=linear_score(largest_fraction, maximum * 1.5, maximum),
                 detail=(
                     f"face is {largest_fraction:.0%} of frame height; "
                     f"{shot.framing.value} allows at most {maximum:.0%} "
                     "(subject is too large in frame or vertically squashed)"
                 ),
-                fix_hint=(
-                    f"Pull back to a true {shot.framing.value.replace('_', ' ')} shot with "
-                    "realistic human scale against architecture and natural full-length body "
-                    "proportions."
-                ),
+                fix_hint=too_large_hint,
                 metrics={"face_height_fraction": round(largest_fraction, 4)},
             )
         elif co_singer_small:
