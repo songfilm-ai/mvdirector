@@ -28,6 +28,7 @@ from mvdirector.audio import broadcast_qa as broadcast_qa_mod
 from mvdirector.audio import foley as foley_mod
 from mvdirector.errors import ConfigError, MediaToolError, MVDError
 from mvdirector.models import (
+    _HEX_COLOR_RE,
     Analysis,
     Attempt,
     ContinuityMode,
@@ -40,6 +41,7 @@ from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.color_drift import fit_color_drift_affine
 from mvdirector.review.policy import is_ready, refresh_reviews
+from mvdirector.store import path_is_file
 
 log = logging.getLogger(__name__)
 
@@ -155,6 +157,14 @@ def color_grade_filter(grade: str, film_grain: float = 0.0) -> str | None:
     return ",".join(stages) if stages else None
 
 
+def paper_grain_filter(strength: float) -> str | None:
+    """Build an FFmpeg grain filter applied post-concat when ``strength > 0.0``."""
+    if isinstance(strength, bool) or not math.isfinite(strength) or strength <= 0.0:
+        return None
+    clamped = max(0.0, min(25.0, float(strength)))
+    return f"noise=alls={clamped:.2f}:allf=t+u"
+
+
 class NotReadyError(MVDError):
     """Some shots are unfinished or awaiting review."""
 
@@ -171,6 +181,10 @@ class ClipPlan:
     continuity: ContinuityMode = ContinuityMode.CUT
     tail_handle: float = 0.0
     transition_in: str | None = None  # 'cut' | 'blend' | 'whip' | 'flash'; None = video.transition
+    actual_fps: float | None = None
+    step_down_fps: int | None = None
+    post_recolor_mask: Path | None = None
+    post_recolor_hex: str | None = None
 
 
 def frame_counts(shots: list[Shot], fps: int) -> list[int]:
@@ -298,9 +312,33 @@ def plan_clips(
             f"{' ...' if len(blocked) > 12 else ''}. Finish them, or pass --force for a draft."
         )
     use_sync_delay = project.config.video.sync_delay_compensation
+    step_down_fps = project.config.video.step_down_fps
     plans = []
     for shot, frames in zip(manifest.shots, frame_counts(manifest.shots, manifest.fps)):
         shot_id = require_safe_id(shot.id, "shot id")
+        if (shot.post_recolor_mask is None) != (shot.post_recolor_hex is None):
+            raise ConfigError(
+                f"{shot.id}: post_recolor_mask and post_recolor_hex must both be set or both "
+                "be null."
+            )
+        recolor_mask: Path | None = None
+        recolor_hex: str | None = None
+        if shot.post_recolor_mask is not None and shot.post_recolor_hex is not None:
+            candidate_mask = project.path(shot.post_recolor_mask)
+            if not path_is_file(candidate_mask):
+                raise ConfigError(
+                    f"{shot.id}: post_recolor_mask not found or not a regular file: "
+                    f"{shot.post_recolor_mask}"
+                )
+            if not isinstance(shot.post_recolor_hex, str) or not _HEX_COLOR_RE.match(
+                shot.post_recolor_hex
+            ):
+                raise ConfigError(
+                    f"{shot.id}: invalid post_recolor_hex {shot.post_recolor_hex!r}; "
+                    "expected '#RRGGBB'."
+                )
+            recolor_mask = candidate_mask
+            recolor_hex = shot.post_recolor_hex
         video = shot.video.selected or shot.video.best_attempt()
         still = shot.still.selected or shot.still.best_attempt()
         tail_handle = max(0.0, shot.audio_slice.end - shot.end)
@@ -314,6 +352,16 @@ def plan_clips(
             ):
                 source_rel = shot.video.upscaled_path
             timing = clip_timing(shot, video, still, sync_delay_compensation=use_sync_delay)
+            actual_fps = (
+                float(video.actual_fps)
+                if (
+                    video.actual_fps is not None
+                    and not isinstance(video.actual_fps, bool)
+                    and math.isfinite(video.actual_fps)
+                    and video.actual_fps > 0.0
+                )
+                else None
+            )
             plans.append(
                 ClipPlan(
                     shot_id,
@@ -326,6 +374,10 @@ def plan_clips(
                     continuity=timing.continuity,
                     tail_handle=tail_handle,
                     transition_in=shot.transition_in,
+                    actual_fps=actual_fps,
+                    step_down_fps=step_down_fps,
+                    post_recolor_mask=recolor_mask,
+                    post_recolor_hex=recolor_hex,
                 )
             )
         elif still is not None and still.path:  # draft: hold the still
@@ -337,6 +389,8 @@ def plan_clips(
                     False,
                     0.0,
                     transition_in=shot.transition_in,
+                    post_recolor_mask=recolor_mask,
+                    post_recolor_hex=recolor_hex,
                 )
             )
         else:  # draft: black placeholder
@@ -518,6 +572,10 @@ def _intercut_window(
                 drop_first_frame=False,
                 continuity=ContinuityMode.CUT,
                 tail_handle=0.0,
+                actual_fps=src_plan.actual_fps,
+                step_down_fps=src_plan.step_down_fps,
+                post_recolor_mask=src_plan.post_recolor_mask,
+                post_recolor_hex=src_plan.post_recolor_hex,
             )
         )
         sub_sources.append(src_idx)
@@ -529,17 +587,7 @@ def _intercut_window(
     def _extend_prev(extra: int) -> None:
         nonlocal rem_total
         prev_plan = sub_plans[-1]
-        sub_plans[-1] = ClipPlan(
-            shot_id=prev_plan.shot_id,
-            frames=prev_plan.frames + extra,
-            source=prev_plan.source,
-            is_video=prev_plan.is_video,
-            head_handle=prev_plan.head_handle,
-            sync_delay=prev_plan.sync_delay,
-            drop_first_frame=prev_plan.drop_first_frame,
-            continuity=prev_plan.continuity,
-            tail_handle=0.0,
-        )
+        sub_plans[-1] = replace(prev_plan, frames=prev_plan.frames + extra, tail_handle=0.0)
         cursor_frames[prev_src] += extra
         remaining_frames[prev_src] -= extra
         rem_total -= extra
@@ -705,20 +753,7 @@ def _intercut_window(
     ]
     for pos, (plan, src_idx) in enumerate(zip(sub_plans, sub_sources)):
         if pos == last_pos[src_idx] and remaining_frames[src_idx] > 0:
-            final_plans.append(
-                ClipPlan(
-                    shot_id=plan.shot_id,
-                    frames=plan.frames,
-                    source=plan.source,
-                    is_video=plan.is_video,
-                    head_handle=plan.head_handle,
-                    sync_delay=plan.sync_delay,
-                    drop_first_frame=plan.drop_first_frame,
-                    continuity=plan.continuity,
-                    tail_handle=round(remaining_frames[src_idx] / fps, 4),
-                    transition_in=plan.transition_in,
-                )
-            )
+            final_plans.append(replace(plan, tail_handle=round(remaining_frames[src_idx] / fps, 4)))
         else:
             final_plans.append(plan)
     return final_plans
@@ -850,6 +885,7 @@ def clip_command(
     extra_vf: str | None = None,
     letterbox_aspect: str = "none",
     encode_args: list[str] | None = None,
+    step_down_fps: int | None = None,
 ) -> list[str]:
     """ffmpeg command that conforms one source to ``plan.frames + extra_frames`` frames.
 
@@ -857,6 +893,11 @@ def clip_command(
     ``VisualFrisson/ComfyUI-OneShotMV``) and ``trim=start_frame=1`` seam-frame drop on
     ``CONTINUE`` one-take shots (inspired by ``afj176/open-cinema-studio``).
     """
+    if (plan.post_recolor_mask is None) != (plan.post_recolor_hex is None):
+        raise ConfigError(
+            f"{plan.shot_id}: post_recolor_mask and post_recolor_hex must both be set or both "
+            "be null."
+        )
     fit = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
@@ -879,6 +920,14 @@ def clip_command(
         chain = [f"fps={fps}"]
         if plan.drop_first_frame and target_frames > 1:
             chain.append("trim=start_frame=1,setpts=PTS-STARTPTS")
+        eff_step_down = step_down_fps if step_down_fps is not None else plan.step_down_fps
+        if eff_step_down is not None:
+            if isinstance(eff_step_down, bool) or eff_step_down < 1:
+                raise ConfigError(
+                    f"{plan.shot_id}: step_down_fps must be a positive integer, got "
+                    f"{eff_step_down!r}."
+                )
+            chain.append(f"fps={eff_step_down},fps={fps}")
         chain.append("tpad=stop_mode=clone:stop_duration=2")
         chain.append(fit)
         filters = ",".join(chain)
@@ -894,9 +943,45 @@ def clip_command(
             str(plan.source.resolve()),
         ]
         filters = fit
+    lb_vf = letterbox_filter(width, height, letterbox_aspect)
+    if (
+        plan.source is not None
+        and plan.post_recolor_mask is not None
+        and plan.post_recolor_hex is not None
+    ):
+        post_parts = [part for part in (extra_vf, lb_vf) if part]
+        graph = media.recolor_filter_complex(
+            filters,
+            fit,
+            plan.post_recolor_hex,
+            post_filters=",".join(post_parts),
+        )
+        return [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            *source,
+            "-protocol_whitelist",
+            "file",
+            "-loop",
+            "1",
+            "-framerate",
+            str(fps),
+            "-i",
+            str(plan.post_recolor_mask.resolve()),
+            "-filter_complex",
+            graph,
+            "-map",
+            "[out]",
+            "-frames:v",
+            str(target_frames),
+            *(encode_args if encode_args is not None else _ENCODE),
+            str(output.resolve()),
+        ]
     if extra_vf:
         filters = f"{filters},{extra_vf}"
-    if lb_vf := letterbox_filter(width, height, letterbox_aspect):
+    if lb_vf:
         filters = f"{filters},{lb_vf}"
     return [
         "ffmpeg",
@@ -1195,17 +1280,28 @@ def assemble(
                     curr_png = work / f"{c_idx:04d}_{safe_id}_curr_ref.png"
                     # First frame this clip actually plays (after any dropped handoff seam frame).
                     source_fps = float(manifest.fps)
-                    if video_cfg.i2v_fps is not None:
-                        # Same rule as ShotRunner's handoff frame: use the probed native rate
-                        # only when it really differs from the timeline (ignores probe jitter).
-                        with suppress(MediaToolError):
+                    probed_fps: float | None = None
+                    if (
+                        plan.actual_fps is not None
+                        and not isinstance(plan.actual_fps, bool)
+                        and math.isfinite(plan.actual_fps)
+                        and plan.actual_fps > 0
+                    ):
+                        probed_fps = plan.actual_fps
+                    else:
+                        with suppress(MediaToolError, OSError):
                             probed = media.probe(plan.source)
                             if (
                                 probed.fps is not None
+                                and not isinstance(probed.fps, bool)
+                                and math.isfinite(probed.fps)
                                 and probed.fps > 0
-                                and abs(probed.fps - manifest.fps) > 0.5
                             ):
-                                source_fps = probed.fps
+                                probed_fps = probed.fps
+                    # Use the native rate only when it really differs from the timeline
+                    # (ignores container rounding jitter such as 23.98 vs 24).
+                    if probed_fps is not None and abs(probed_fps - manifest.fps) > 0.5:
+                        source_fps = probed_fps
                     start_idx = source_frame_index(
                         max(0.0, plan.head_handle + plan.sync_delay),
                         plan.drop_first_frame,
@@ -1250,8 +1346,15 @@ def assemble(
 
         silent = work / "picture.mp4"
         post_grade_vf = grade_vf if video_cfg.color_drift_correction else None
+        paper_grain_vf = paper_grain_filter(video_cfg.paper_grain_strength)
         post_vf_parts = [
-            part for part in (post_grade_vf, letterbox_vf if defer_letterbox else None) if part
+            part
+            for part in (
+                post_grade_vf,
+                paper_grain_vf,
+                letterbox_vf if defer_letterbox else None,
+            )
+            if part
         ]
         post_vf = ",".join(post_vf_parts) if post_vf_parts else None
         pieces = (

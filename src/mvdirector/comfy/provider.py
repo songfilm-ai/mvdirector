@@ -26,6 +26,18 @@ class ComfyEndpointProvider(Protocol):
         """Return a context manager yielding a ready client; exiting it releases the endpoint."""
 
 
+@runtime_checkable
+class ProfileAwareComfyProvider(ComfyEndpointProvider, Protocol):
+    def lease_for_profile(
+        self,
+        project: Project,
+        *,
+        profile_id: str,
+        vram_class: str,
+    ) -> AbstractContextManager[ComfyClient]:
+        """Lease a ComfyClient compatible with ``profile_id`` and ``vram_class``."""
+
+
 class StaticComfyProvider:
     """Use the endpoint named in the project's `comfy` config. This is the CLI behavior."""
 

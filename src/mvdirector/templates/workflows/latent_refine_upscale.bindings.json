@@ -12,5 +12,33 @@
   },
   "required": ["video", "width", "height", "seed"],
   "defaults": {},
-  "output": {"node": "50", "extensions": [".mp4"]}
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["reference_video"],
+      "outputs_audio": false,
+      "supports_nag": true
+    },
+    "temporal": {
+      "quantizer": "exact"
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 256,
+      "max_long_edge": 2048
+    },
+    "prompt_dialect": {
+      "prompt_profile": "generic"
+    },
+    "resources": {
+      "vram_class": "24gb",
+      "cost_tier": "standard"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "tier": "permissive",
+      "commercial_safe": true
+    }
+  }
 }

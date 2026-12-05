@@ -13,5 +13,38 @@
   "defaults": {
     "api_key": "${COMFY_SEEDANCE_API_KEY}"
   },
-  "output": {"node": "50", "extensions": [".mp4"]}
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still", "audio_video"],
+      "outputs_audio": true,
+      "supports_nag": false
+    },
+    "temporal": {
+      "native_fps": 24,
+      "quantizer": "exact",
+      "min_duration_sec": 2.0,
+      "max_duration_sec": 12.0
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 480,
+      "max_long_edge": 1920
+    },
+    "prompt_dialect": {
+      "prompt_profile": "seedance",
+      "reference_notation": "tags",
+      "negative_style": "none"
+    },
+    "resources": {
+      "vram_class": "24gb",
+      "cost_tier": "burst"
+    },
+    "license": {
+      "name": "Commercial API",
+      "tier": "community",
+      "commercial_safe": true
+    }
+  }
 }

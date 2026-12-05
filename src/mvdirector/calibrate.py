@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from mvdirector.errors import ConfigError
-from mvdirector.models import AssetKind, Manifest, ReviewDecision
+from mvdirector.models import AssetKind, Attempt, Manifest, ReviewDecision
 from mvdirector.store import path_is_file
 
 # Metric name -> (config key, True when a higher value is better).
@@ -189,35 +189,63 @@ def labels_from_reviews(manifest: Manifest) -> list[Label]:
     return labels
 
 
-def collect_samples(manifest: Manifest, labels: list[Label]) -> dict[str, list[tuple[float, bool]]]:
+def _resolve_labeled_attempt(manifest: Manifest, label: Label) -> Attempt:
+    try:
+        shot = manifest.shot(label.shot_id)
+    except KeyError as exc:
+        raise ConfigError(f"Label names unknown shot {label.shot_id!r}") from exc
+    state = shot.asset(label.kind)
+    number = label.attempt if label.attempt is not None else state.selected_attempt
+    if number is None:
+        raise ConfigError(
+            f"{label.shot_id} {label.kind.value} has no selected attempt (no QC report to "
+            "learn from)"
+        )
+    attempt = next((a for a in state.attempts if a.number == number), None)
+    if attempt is None or attempt.qc is None:
+        raise ConfigError(
+            f"{label.shot_id} {label.kind.value} attempt {number} has no QC report to learn from"
+        )
+    return attempt
+
+
+def _record_attempt_samples(
+    attempt: Attempt,
+    good: bool,
+    samples: dict[str, list[tuple[float, bool]]],
+) -> None:
+    assert attempt.qc is not None
+    for check in attempt.qc.checks:
+        for metric, value in check.metrics.items():
+            if metric in _IGNORED_METRICS:
+                continue
+            val = float(value)
+            if math.isfinite(val):
+                samples.setdefault(metric, []).append((val, good))
+
+
+def collect_samples(
+    manifest: Manifest, labels: list[Label], *, profile_id: str | None = None
+) -> dict[str, list[tuple[float, bool]]]:
     """Metric name -> (value, is_good) for every labeled attempt that recorded it."""
     samples: dict[str, list[tuple[float, bool]]] = {}
     for label in labels:
-        try:
-            shot = manifest.shot(label.shot_id)
-        except KeyError as exc:
-            raise ConfigError(f"Label names unknown shot {label.shot_id!r}") from exc
-        state = shot.asset(label.kind)
-        number = label.attempt if label.attempt is not None else state.selected_attempt
-        if number is None:
-            raise ConfigError(
-                f"{label.shot_id} {label.kind.value} has no selected attempt (no QC report to "
-                "learn from)"
-            )
-        attempt = next((a for a in state.attempts if a.number == number), None)
-        if attempt is None or attempt.qc is None:
-            raise ConfigError(
-                f"{label.shot_id} {label.kind.value} attempt {number} has no QC report to learn "
-                "from"
-            )
-        for check in attempt.qc.checks:
-            for metric, value in check.metrics.items():
-                if metric in _IGNORED_METRICS:
-                    continue
-                val = float(value)
-                if math.isfinite(val):
-                    samples.setdefault(metric, []).append((val, label.good))
+        attempt = _resolve_labeled_attempt(manifest, label)
+        effective_pid = attempt.profile_id if attempt.profile_id is not None else "(legacy)"
+        if profile_id is not None and effective_pid != profile_id:
+            continue
+        _record_attempt_samples(attempt, label.good, samples)
     return samples
+
+
+def suggest_by_profile(manifest: Manifest, labels: list[Label]) -> dict[str, list[Suggestion]]:
+    """Compute threshold suggestions partitioned by attempt ``profile_id``."""
+    by_pid_samples: dict[str, dict[str, list[tuple[float, bool]]]] = {}
+    for label in labels:
+        attempt = _resolve_labeled_attempt(manifest, label)
+        pid = attempt.profile_id if attempt.profile_id is not None else "(legacy)"
+        _record_attempt_samples(attempt, label.good, by_pid_samples.setdefault(pid, {}))
+    return {pid: suggest(by_pid_samples[pid]) for pid in sorted(by_pid_samples)}
 
 
 def suggest(samples: dict[str, list[tuple[float, bool]]]) -> list[Suggestion]:
@@ -265,16 +293,8 @@ def _best_cut(good: np.ndarray, bad: np.ndarray, higher_is_better: bool) -> tupl
     return round(best_cut, 4), round(best_score, 3)
 
 
-def render(suggestions: list[Suggestion], label_count: int) -> str:
-    if not suggestions:
-        return (
-            f"{label_count} label(s) read, but no metric had both good and bad examples. "
-            "Label some clips of each kind, or check that the checks ran (mvd qc-report).\n"
-        )
+def _render_suggestion_table(suggestions: list[Suggestion]) -> list[str]:
     lines = [
-        f"Thresholds suggested from {label_count} labeled attempt(s). Treat fewer than 20 "
-        "labels per metric as a hint, not a setting.",
-        "",
         f"  {'metric':<22}{'good':>5}{'bad':>5}{'good med':>10}{'bad med':>9}{'cut':>9}"
         f"{'bal.acc':>9}  config key",
     ]
@@ -285,7 +305,46 @@ def render(suggestions: list[Suggestion], label_count: int) -> str:
             f"{s.bad_median:>9.4f}{direction + format(s.threshold, '.4f'):>9}"
             f"{s.balanced_accuracy:>9.3f}  {s.config_key}"
         )
-    lines.append("")
+    return lines
+
+
+def render(suggestions: list[Suggestion], label_count: int) -> str:
+    if not suggestions:
+        return (
+            f"{label_count} label(s) read, but no metric had both good and bad examples. "
+            "Label some clips of each kind, or check that the checks ran (mvd qc-report).\n"
+        )
+    lines = [
+        f"Thresholds suggested from {label_count} labeled attempt(s). Treat fewer than 20 "
+        "labels per metric as a hint, not a setting.",
+        "",
+        *_render_suggestion_table(suggestions),
+        "",
+        "A balanced accuracy near 0.5 means the metric does not separate your labels; do not "
+        "tighten that threshold.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_by_profile(by_profile: dict[str, list[Suggestion]], label_count: int) -> str:
+    """Format per-profile calibration threshold suggestions."""
+    if not by_profile or all(not sugs for sugs in by_profile.values()):
+        return (
+            f"{label_count} label(s) read, but no metric had both good and bad examples. "
+            "Label some clips of each kind, or check that the checks ran (mvd qc-report).\n"
+        )
+    lines = [
+        f"Thresholds suggested by profile from {label_count} labeled attempt(s). Treat fewer "
+        "than 20 labels per metric as a hint, not a setting.",
+        "",
+    ]
+    for pid, suggestions in by_profile.items():
+        lines.append(f"Profile: {pid}")
+        if not suggestions:
+            lines.append("  No metric had both good and bad examples for this profile.")
+        else:
+            lines.extend(_render_suggestion_table(suggestions))
+        lines.append("")
     lines.append(
         "A balanced accuracy near 0.5 means the metric does not separate your labels; do not "
         "tighten that threshold."

@@ -1,0 +1,649 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Declarative workflow profile envelopes, temporal/spatial quantizers, and capabilities."""
+
+from __future__ import annotations
+
+import copy
+import math
+import re
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
+
+from pydantic import (
+    BaseModel,
+    Field,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from mvdirector.errors import ConfigError
+from mvdirector.models import (
+    PromptProfile,
+    StrictModel,
+    _reject_bool_number,
+    validate_safe_id,
+)
+
+if TYPE_CHECKING:
+    from mvdirector.comfy.workflow import WorkflowTemplate
+    from mvdirector.config import VideoConfig
+
+_SNAP_ASPECT_TOLERANCE = 0.03
+_TERRITORY_RE = re.compile(r"^[A-Z]{2}\Z")
+
+QuantizerName = Literal["exact", "4n+1", "8n+1", "17k+5", "fixed", "linear"]
+
+_QUANTIZER_ALIASES: dict[str, QuantizerName] = {
+    "wan_4n_plus_1": "4n+1",
+    "ltx_8n_plus_1": "8n+1",
+    "minimax_17k_plus_5": "17k+5",
+}
+
+ProfileCapabilityInput = Literal[
+    "single_still",
+    "first_last_frame",
+    "multi_image_ref",
+    "audio_stem",
+    "audio_video",
+    "duet_audio_masks",
+    "layout_sketch",
+    "reference_video",
+    "driving_video",
+    "inpaint_mask",
+    "edit_source",
+]
+
+
+def frames_for(duration: float, fps: int, multiple: int, offset: int) -> int:
+    """Smallest frame count of the form ``multiple * n + offset`` covering ``duration``."""
+    needed = math.ceil(duration * fps - 1e-6)
+    steps = max(1, math.ceil((needed - offset) / multiple))
+    return multiple * steps + offset
+
+
+def snap_size(
+    width: int, height: int, multiple: int, tolerance: float = _SNAP_ASPECT_TOLERANCE
+) -> tuple[int, int]:
+    """The (width, height) on the ``multiple`` grid closest to the request.
+
+    Candidates must keep the aspect ratio within ``tolerance``; when none does, each side is
+    rounded to the grid on its own.
+    """
+    if multiple <= 1:
+        return (width, height)
+    ratio = width / height
+    best: tuple[int, tuple[int, int]] | None = None
+    first = max(multiple, (width // multiple - 4) * multiple)
+    for w in range(first, width + 4 * multiple + 1, multiple):
+        center = round(w / ratio / multiple)
+        for h in (max(multiple, (center + k) * multiple) for k in (-1, 0, 1)):
+            if abs(w / h / ratio - 1) > tolerance:
+                continue
+            distance = abs(w - width) + abs(h - height)
+            if best is None or distance < best[0]:
+                best = (distance, (w, h))
+    if best is not None:
+        return best[1]
+    return (
+        max(multiple, round(width / multiple) * multiple),
+        max(multiple, round(height / multiple) * multiple),
+    )
+
+
+class ProfileCapabilities(StrictModel):
+    """Declared modality, supported inputs, and execution capabilities of a workflow profile."""
+
+    modality: Literal["image", "video"]
+    inputs: set[ProfileCapabilityInput] = Field(default_factory=set)
+    outputs_audio: bool = False
+    supports_nag: bool = True
+    requires_latent_size: bool = False
+
+    @field_serializer("inputs")
+    def _serialize_inputs(self, value: set[ProfileCapabilityInput]) -> list[str]:
+        return sorted(self.inputs)
+
+
+class TemporalSpec(StrictModel):
+    """Frame-rate, frame-count quantization, and clip-duration bounds for a video profile."""
+
+    native_fps: int | None = Field(default=None, ge=1)
+    quantizer: QuantizerName = "linear"
+    frame_multiple: int | None = Field(default=None, ge=1)
+    frame_offset: int | None = Field(default=None, ge=0)
+    fixed_frames: int | None = Field(default=None, ge=1)
+    min_duration_sec: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    max_duration_sec: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    audio_vae_offset_seconds: float | None = Field(
+        default=None, ge=-0.25, le=0.25, allow_inf_nan=False
+    )
+
+    @field_validator("quantizer", mode="before")
+    @classmethod
+    def _normalize_quantizer(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return _QUANTIZER_ALIASES.get(cleaned, cleaned)
+        return value
+
+    @field_validator(
+        "native_fps",
+        "frame_multiple",
+        "frame_offset",
+        "fixed_frames",
+        "min_duration_sec",
+        "max_duration_sec",
+        "audio_vae_offset_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @model_validator(mode="after")
+    def _check_duration_bounds(self) -> TemporalSpec:
+        if (
+            self.min_duration_sec is not None
+            and self.max_duration_sec is not None
+            and self.max_duration_sec < self.min_duration_sec
+        ):
+            raise ValueError(
+                f"temporal.max_duration_sec ({self.max_duration_sec}) must be >= "
+                f"temporal.min_duration_sec ({self.min_duration_sec})."
+            )
+        return self
+
+
+class ResolutionSpec(StrictModel):
+    """Spatial grid, edge bounds, and aspect presets supported by a workflow profile."""
+
+    size_multiple: int | None = Field(default=None, ge=1)
+    min_dim: int | None = Field(default=None, ge=2)
+    max_short_edge: int | None = Field(default=None, ge=2)
+    max_long_edge: int | None = Field(default=None, ge=2)
+    aspect_presets: dict[str, tuple[int, int]] = Field(default_factory=dict)
+
+    @field_validator("size_multiple", "min_dim", "max_short_edge", "max_long_edge", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("aspect_presets", mode="before")
+    @classmethod
+    def _check_aspect_presets_before(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            raise ValueError("resolution.aspect_presets must be a mapping.")
+        cleaned: dict[str, Any] = {}
+        for key, dims in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("resolution.aspect_presets keys must be non-empty strings.")
+            if not isinstance(dims, (list, tuple)) or len(dims) != 2:
+                raise ValueError(
+                    f"resolution.aspect_presets[{key!r}] must be a (width, height) tuple."
+                )
+            if any(isinstance(dim, bool) for dim in dims):
+                raise ValueError(
+                    f"resolution.aspect_presets[{key!r}] dimensions must be integers, not booleans."
+                )
+            cleaned[key.strip()] = dims
+        return cleaned
+
+    @field_validator("aspect_presets")
+    @classmethod
+    def _check_aspect_presets_bounds(
+        cls, value: dict[str, tuple[int, int]]
+    ) -> dict[str, tuple[int, int]]:
+        for key, (w, h) in value.items():
+            if w < 2 or h < 2:
+                raise ValueError(
+                    f"resolution.aspect_presets[{key!r}] dimensions must be >= 2, got {(w, h)}."
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _check_edge_bounds(self) -> ResolutionSpec:
+        if (
+            self.max_short_edge is not None
+            and self.max_long_edge is not None
+            and self.max_long_edge < self.max_short_edge
+        ):
+            raise ValueError(
+                f"resolution.max_long_edge ({self.max_long_edge}) must be >= "
+                f"resolution.max_short_edge ({self.max_short_edge})."
+            )
+        return self
+
+
+class PromptDialectSpec(StrictModel):
+    """Prompt formatting preferences for a model family."""
+
+    prompt_profile: PromptProfile = "generic"
+    reference_notation: Literal["prose", "tags"] | None = None
+    negative_style: Literal["keywords", "sentences", "none"] = "keywords"
+    disable_negative_when_distilled: bool = False
+    max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
+
+    @field_validator("max_prompt_chars", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+
+class ResourceSpec(StrictModel):
+    """Hardware and cost tier metadata for endpoint affinity and policy filtering."""
+
+    vram_class: Literal["24gb", "48gb", "80gb"] = "48gb"
+    gpu_families: list[str] = Field(default_factory=list)
+    cost_tier: Literal["draft", "standard", "hero", "burst"] = "standard"
+
+
+class LicenseSpec(StrictModel):
+    """Model/workflow licensing metadata enforced by PolicyFilter."""
+
+    name: str = "unspecified"
+    tier: Literal["permissive", "community", "non_commercial", "research", "gpl"] = "permissive"
+    commercial_safe: bool = True
+    blocked_territories: list[str] = Field(default_factory=list)
+    requires_attribution: bool = False
+    max_annual_revenue_usd: int | None = Field(default=None, ge=0)
+
+    @field_validator("max_annual_revenue_usd", mode="before")
+    @classmethod
+    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("blocked_territories")
+    @classmethod
+    def _check_blocked_territories(cls, value: list[str]) -> list[str]:
+        for code in value:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in code) or not _TERRITORY_RE.match(code):
+                raise ValueError(
+                    f"Invalid blocked territory code {code!r}: "
+                    "expected two uppercase ASCII letters (e.g. 'US')."
+                )
+        return value
+
+
+_SubModelT = TypeVar("_SubModelT", bound=BaseModel)
+
+
+def _merge_submodel(base: _SubModelT, override: _SubModelT) -> _SubModelT:
+    if not override.model_fields_set:
+        return base.model_copy(deep=True)
+    data = {name: copy.deepcopy(getattr(base, name)) for name in type(base).model_fields}
+    for name in override.model_fields_set:
+        data[name] = copy.deepcopy(getattr(override, name))
+    return type(base).model_validate(data)
+
+
+class ProfileMetadata(StrictModel):
+    """Declarative metadata envelope attached to workflow bindings or profile overrides."""
+
+    id: str | None = None
+    capabilities: ProfileCapabilities | None = None
+    temporal: TemporalSpec = Field(default_factory=TemporalSpec)
+    resolution: ResolutionSpec = Field(default_factory=ResolutionSpec)
+    prompt_dialect: PromptDialectSpec = Field(default_factory=PromptDialectSpec)
+    resources: ResourceSpec = Field(default_factory=ResourceSpec)
+    license: LicenseSpec = Field(default_factory=LicenseSpec)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str | None) -> str | None:
+        return validate_safe_id(value, "profile id") if value is not None else None
+
+    def merge_override(self, override: ProfileMetadata) -> ProfileMetadata:
+        """Overlay explicitly set fields from ``override`` onto a copy of ``self``."""
+        updates: dict[str, Any] = {}
+        for field_name in override.model_fields_set:
+            if field_name == "id":
+                updates["id"] = override.id
+            elif field_name == "capabilities":
+                if override.capabilities is None:
+                    updates["capabilities"] = None
+                elif self.capabilities is None:
+                    updates["capabilities"] = override.capabilities.model_copy(deep=True)
+                else:
+                    updates["capabilities"] = _merge_submodel(
+                        self.capabilities, override.capabilities
+                    )
+            elif field_name in (
+                "temporal",
+                "resolution",
+                "prompt_dialect",
+                "resources",
+                "license",
+            ):
+                updates[field_name] = _merge_submodel(
+                    getattr(self, field_name), getattr(override, field_name)
+                )
+        return self.model_copy(update=updates, deep=True)
+
+
+def _quantize_exact(
+    duration: float,
+    fps: int,
+    spec: TemporalSpec,
+    *,
+    fallback_multiple: int = 8,
+    fallback_offset: int = 1,
+) -> int:
+    return max(1, math.ceil(duration * fps - 1e-6))
+
+
+def _quantize_4n_plus_1(
+    duration: float,
+    fps: int,
+    spec: TemporalSpec,
+    *,
+    fallback_multiple: int = 8,
+    fallback_offset: int = 1,
+) -> int:
+    return frames_for(duration, fps, 4, 1)
+
+
+def _quantize_8n_plus_1(
+    duration: float,
+    fps: int,
+    spec: TemporalSpec,
+    *,
+    fallback_multiple: int = 8,
+    fallback_offset: int = 1,
+) -> int:
+    return frames_for(duration, fps, 8, 1)
+
+
+def _quantize_17k_plus_5(
+    duration: float,
+    fps: int,
+    spec: TemporalSpec,
+    *,
+    fallback_multiple: int = 8,
+    fallback_offset: int = 1,
+) -> int:
+    return frames_for(duration, fps, 17, 5)
+
+
+def _quantize_fixed(
+    duration: float,
+    fps: int,
+    spec: TemporalSpec,
+    *,
+    fallback_multiple: int = 8,
+    fallback_offset: int = 1,
+) -> int:
+    if spec.fixed_frames is None or spec.fixed_frames < 1:
+        raise ConfigError("TemporalSpec with quantizer='fixed' requires fixed_frames >= 1.")
+    return spec.fixed_frames
+
+
+def _quantize_linear(
+    duration: float,
+    fps: int,
+    spec: TemporalSpec,
+    *,
+    fallback_multiple: int = 8,
+    fallback_offset: int = 1,
+) -> int:
+    multiple = spec.frame_multiple if spec.frame_multiple is not None else fallback_multiple
+    offset = spec.frame_offset if spec.frame_offset is not None else fallback_offset
+    if multiple < 1 or offset < 0:
+        raise ConfigError(
+            f"Invalid linear frame grid: frame_multiple={multiple}, frame_offset={offset}."
+        )
+    return frames_for(duration, fps, multiple, offset)
+
+
+QUANTIZERS: dict[QuantizerName, Callable[..., int]] = {
+    "exact": _quantize_exact,
+    "4n+1": _quantize_4n_plus_1,
+    "8n+1": _quantize_8n_plus_1,
+    "17k+5": _quantize_17k_plus_5,
+    "fixed": _quantize_fixed,
+    "linear": _quantize_linear,
+}
+
+
+def quantize_frames(
+    duration: float,
+    fps: int,
+    spec: TemporalSpec,
+    *,
+    fallback_multiple: int = 8,
+    fallback_offset: int = 1,
+) -> int:
+    """Quantize ``duration`` seconds at ``fps`` onto the frame grid declared by ``spec``."""
+    if isinstance(duration, bool) or not math.isfinite(duration):
+        raise ConfigError(f"Invalid clip duration {duration!r}: expected a finite number.")
+    if isinstance(fps, bool) or fps < 1:
+        raise ConfigError(f"Invalid frame rate {fps!r}: expected an integer >= 1.")
+    clamped = max(0.0, float(duration))
+    if spec.min_duration_sec is not None:
+        clamped = max(clamped, spec.min_duration_sec)
+    if spec.max_duration_sec is not None:
+        clamped = min(clamped, spec.max_duration_sec)
+    quantizer_fn = QUANTIZERS[spec.quantizer]
+    return quantizer_fn(
+        clamped,
+        fps,
+        spec,
+        fallback_multiple=fallback_multiple,
+        fallback_offset=fallback_offset,
+    )
+
+
+def _clamp_to_grid(
+    sw: int,
+    sh: int,
+    target_w: int,
+    target_h: int,
+    multiple: int,
+    max_long: int | None,
+    max_short: int | None,
+) -> tuple[int, int]:
+    def _fits(cw: int, ch: int) -> bool:
+        if max_long is not None and max(cw, ch) > max_long:
+            return False
+        return not (max_short is not None and min(cw, ch) > max_short)
+
+    if _fits(sw, sh):
+        return (sw, sh)
+
+    ratio = target_w / target_h
+    cap_w = max_long if target_w >= target_h else max_short
+    cap_h = max_short if target_w >= target_h else max_long
+    if max_long is not None:
+        cap_w = min(cap_w, max_long) if cap_w is not None else max_long
+        cap_h = min(cap_h, max_long) if cap_h is not None else max_long
+
+    max_grid_w = (cap_w // multiple) * multiple if cap_w is not None else sw
+    max_grid_h = (cap_h // multiple) * multiple if cap_h is not None else sh
+    if max_grid_w < multiple or max_grid_h < multiple:
+        ew = max(2, (min(sw, cap_w) // 2) * 2) if cap_w is not None else max(2, (sw // 2) * 2)
+        eh = max(2, (min(sh, cap_h) // 2) * 2) if cap_h is not None else max(2, (sh // 2) * 2)
+        return (ew, eh)
+
+    best_tol: tuple[int, tuple[int, int]] | None = None
+    best_any: tuple[float, int, tuple[int, int]] | None = None
+    start_w = max(multiple, (min(target_w, max_grid_w) // multiple - 4) * multiple)
+    for cw in range(start_w, max_grid_w + 1, multiple):
+        center = round(cw / ratio / multiple)
+        for ch in (max(multiple, min(max_grid_h, (center + k) * multiple)) for k in (-1, 0, 1)):
+            if not _fits(cw, ch):
+                continue
+            dist = abs(cw - target_w) + abs(ch - target_h)
+            err = abs(cw / ch / ratio - 1)
+            if err <= _SNAP_ASPECT_TOLERANCE and (best_tol is None or dist < best_tol[0]):
+                best_tol = (dist, (cw, ch))
+            if best_any is None or (err, dist) < (best_any[0], best_any[1]):
+                best_any = (err, dist, (cw, ch))
+    if best_tol is not None:
+        return best_tol[1]
+    if best_any is not None:
+        return best_any[2]
+    return (max_grid_w, max_grid_h)
+
+
+@dataclass(frozen=True)
+class ResolvedProfile:
+    """Resolved workflow template paired with its validated capability metadata."""
+
+    profile_id: str
+    template: WorkflowTemplate
+    metadata: ProfileMetadata
+
+    def __post_init__(self) -> None:
+        if self.metadata.capabilities is None:
+            raise ConfigError(f"Profile {self.profile_id!r} is missing capabilities metadata.")
+
+    @property
+    def capabilities(self) -> ProfileCapabilities:
+        assert self.metadata.capabilities is not None
+        return self.metadata.capabilities
+
+    @property
+    def temporal(self) -> TemporalSpec:
+        return self.metadata.temporal
+
+    @property
+    def resolution(self) -> ResolutionSpec:
+        return self.metadata.resolution
+
+    @property
+    def prompt_dialect(self) -> PromptDialectSpec:
+        return self.metadata.prompt_dialect
+
+    @property
+    def resources(self) -> ResourceSpec:
+        return self.metadata.resources
+
+    @property
+    def license(self) -> LicenseSpec:
+        return self.metadata.license
+
+    def effective_fps(
+        self, fallback_video_cfg: VideoConfig | None = None, *, is_lipsync: bool = False
+    ) -> int:
+        if self.temporal.native_fps is not None:
+            return self.temporal.native_fps
+        if fallback_video_cfg is not None:
+            if (
+                not is_lipsync
+                and fallback_video_cfg.i2v_fps is not None
+                and fallback_video_cfg.i2v_fps < fallback_video_cfg.fps
+            ):
+                return fallback_video_cfg.i2v_fps
+            return fallback_video_cfg.fps
+        return 24
+
+    def quantize_frames(
+        self,
+        duration_sec: float,
+        fallback_video_cfg: VideoConfig | None = None,
+        *,
+        is_lipsync: bool = False,
+    ) -> int:
+        fps = self.effective_fps(fallback_video_cfg, is_lipsync=is_lipsync)
+        fallback_multiple = (
+            fallback_video_cfg.frame_multiple if fallback_video_cfg is not None else 8
+        )
+        fallback_offset = fallback_video_cfg.frame_offset if fallback_video_cfg is not None else 1
+        return quantize_frames(
+            duration_sec,
+            fps,
+            self.temporal,
+            fallback_multiple=fallback_multiple,
+            fallback_offset=fallback_offset,
+        )
+
+    def resolve_size(
+        self,
+        width: int,
+        height: int,
+        *,
+        draft: bool = False,
+        fallback_video_cfg: VideoConfig | None = None,
+    ) -> tuple[int, int]:
+        if (
+            fallback_video_cfg is not None
+            and draft
+            and fallback_video_cfg.draft_width is not None
+            and fallback_video_cfg.draft_height is not None
+        ):
+            return (fallback_video_cfg.draft_width, fallback_video_cfg.draft_height)
+
+        if fallback_video_cfg is not None:
+            w, h = fallback_video_cfg.generation_size(draft=draft)
+        else:
+            w, h = (width, height)
+
+        max_long = self.resolution.max_long_edge
+        max_short = self.resolution.max_short_edge
+        downscale = 1.0
+        long_edge = max(w, h)
+        short_edge = min(w, h)
+        if max_long is not None and long_edge > max_long:
+            downscale = min(downscale, max_long / long_edge)
+        if max_short is not None and short_edge > max_short:
+            downscale = min(downscale, max_short / short_edge)
+        if downscale < 1.0:
+            w = max(2, (math.floor(w * downscale) // 2) * 2)
+            h = max(2, (math.floor(h * downscale) // 2) * 2)
+
+        if (
+            not draft
+            and self.resolution.min_dim is not None
+            and min(w, h) < self.resolution.min_dim
+        ):
+            upscale = self.resolution.min_dim / min(w, h)
+            if max_long is not None:
+                upscale = min(upscale, max_long / max(w, h))
+            if max_short is not None:
+                upscale = min(upscale, max_short / min(w, h))
+            if upscale > 1.0:
+                w = max(2, ((math.ceil(w * upscale - 1e-9) + 1) // 2) * 2)
+                h = max(2, ((math.ceil(h * upscale - 1e-9) + 1) // 2) * 2)
+                if max_long is not None and max(w, h) > max_long:
+                    cap = max(2, (max_long // 2) * 2)
+                    if w >= h:
+                        w = min(w, cap)
+                    else:
+                        h = min(h, cap)
+                if max_short is not None and min(w, h) > max_short:
+                    cap = max(2, (max_short // 2) * 2)
+                    if w <= h:
+                        w = min(w, cap)
+                    else:
+                        h = min(h, cap)
+
+        if fallback_video_cfg is not None and draft and fallback_video_cfg.size_multiple == 1:
+            snap_mult = 1
+        else:
+            snap_mult = self.resolution.size_multiple or (
+                fallback_video_cfg.size_multiple if fallback_video_cfg is not None else 1
+            )
+
+        if snap_mult > 1 and (w % snap_mult != 0 or h % snap_mult != 0):
+            sw, sh = snap_size(w, h, snap_mult)
+            return _clamp_to_grid(sw, sh, w, h, snap_mult, max_long, max_short)
+
+        return (w, h)
+
+    def satisfies(
+        self,
+        *,
+        modality: Literal["image", "video"] | None = None,
+        requires_audio: bool = False,
+        required_inputs: Collection[str] = (),
+    ) -> bool:
+        if modality is not None and self.capabilities.modality != modality:
+            return False
+        if requires_audio and not ({"audio_stem", "audio_video"} & self.capabilities.inputs):
+            return False
+        return set(required_inputs).issubset(self.capabilities.inputs)

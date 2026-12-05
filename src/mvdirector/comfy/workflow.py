@@ -22,6 +22,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
+from mvdirector.comfy.profiles import (
+    ProfileCapabilities,
+    ProfileCapabilityInput,
+    ProfileMetadata,
+    ResolutionSpec,
+    TemporalSpec,
+)
 from mvdirector.config import expand_env
 from mvdirector.errors import ConfigError, WorkflowBindingError
 
@@ -133,6 +140,13 @@ class WorkflowBindings(BaseModel):
             "skip_inline_upscale=True if declared in bindings.inputs."
         ),
     )
+    profile: ProfileMetadata | None = Field(
+        default=None,
+        description=(
+            "Optional declarative capability, temporal, resolution, dialect, resource, and "
+            "license metadata."
+        ),
+    )
 
     @field_validator("job_timeout", "min_chain_steps", mode="before")
     @classmethod
@@ -214,6 +228,111 @@ class WorkflowTemplate:
     def accepts(self, param: str) -> bool:
         """True if the workflow has a binding for ``param``."""
         return param in self.bindings.inputs
+
+    def effective_profile(self, *, profile_id: str | None = None) -> ProfileMetadata:
+        """Return effective ``ProfileMetadata`` combining inferred and explicit metadata."""
+        inputs = self.bindings.inputs
+        video_exts = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
+        image_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
+        lower_exts = {ext.lower() for ext in self.bindings.output.extensions}
+        has_video_ext = bool(lower_exts & video_exts)
+        has_image_ext = bool(lower_exts & image_exts)
+        has_video_input = any(k in inputs for k in ("num_frames", "fps", "audio", "audio_video"))
+        if has_video_ext:
+            modality: Literal["image", "video"] = "video"
+        elif has_image_ext:
+            modality = "image"
+        else:
+            modality = "video" if has_video_input else "image"
+
+        inferred_inputs: set[ProfileCapabilityInput] = set()
+        if modality == "video" and "image" in inputs:
+            inferred_inputs.add("single_still")
+        if modality == "image" and ("reference_image" in inputs or "image" in inputs):
+            inferred_inputs.update(("single_still", "edit_source"))
+        if "end_image" in inputs:
+            inferred_inputs.add("first_last_frame")
+        if any(
+            k in inputs
+            for k in (
+                "reference_image_2",
+                "set_image",
+                "prop_image",
+                "prop_image_2",
+                "draft_grid_image",
+            )
+        ):
+            inferred_inputs.add("multi_image_ref")
+        if "audio" in inputs:
+            inferred_inputs.add("audio_stem")
+        if "audio_video" in inputs:
+            inferred_inputs.add("audio_video")
+        if all(k in inputs for k in ("audio_2", "mask_1", "mask_2")):
+            inferred_inputs.add("duet_audio_masks")
+        if "sketch_image" in inputs:
+            inferred_inputs.add("layout_sketch")
+        if (
+            "reference_video" in inputs
+            or "video" in inputs
+            or any(_EXTRA_REF_VIDEO_RE.match(k) for k in inputs)
+        ):
+            inferred_inputs.add("reference_video")
+        if "driving_video" in inputs:
+            inferred_inputs.add("driving_video")
+        if "mask_image" in inputs:
+            inferred_inputs.add("inpaint_mask")
+
+        outputs_audio = "audio_stem" in inferred_inputs or "audio_video" in inferred_inputs
+
+        label = f"{self.name} {self.bindings.workflow}".lower()
+        supports_nag = True
+        requires_latent_size = False
+        size_multiple: int | None = None
+        if "ltx" in label:
+            size_multiple = 64
+            supports_nag = not ("lipsync" in label or "audio" in inputs)
+        if "infinitetalk" in label:
+            requires_latent_size = True
+
+        baseline = ProfileMetadata(
+            capabilities=ProfileCapabilities(
+                modality=modality,
+                inputs=inferred_inputs,
+                outputs_audio=outputs_audio,
+                supports_nag=supports_nag,
+                requires_latent_size=requires_latent_size,
+            ),
+            temporal=TemporalSpec(),
+            resolution=ResolutionSpec(size_multiple=size_multiple),
+        )
+
+        override = self.bindings.profile
+        if override is not None:
+            if override.capabilities is None and "capabilities" in override.model_fields_set:
+                cleaned_fields = {
+                    k: getattr(override, k)
+                    for k in override.model_fields_set
+                    if k != "capabilities"
+                }
+                result = baseline.merge_override(ProfileMetadata(**cleaned_fields))
+            else:
+                result = baseline.merge_override(override)
+            if override.capabilities is not None and result.capabilities is not None:
+                result = result.model_copy(
+                    update={
+                        "capabilities": result.capabilities.model_copy(
+                            update={
+                                "modality": override.capabilities.modality,
+                                "inputs": set(override.capabilities.inputs),
+                            }
+                        )
+                    }
+                )
+        else:
+            result = baseline
+
+        resolved_id = profile_id or result.id or self.name
+        return result.model_copy(update={"id": resolved_id})
 
     def problems(self) -> list[str]:
         """Human-readable mismatches between bindings and graph; empty when consistent."""

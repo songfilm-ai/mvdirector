@@ -11,6 +11,7 @@ exercised a check shows up as such.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -101,6 +102,119 @@ class QCReportSummary:
         return {"stills": self.stills.to_dict(), "videos": self.videos.to_dict()}
 
 
+@dataclass
+class ProfileTally:
+    profile_id: str
+    kind: str = "mixed"  # "still", "video", or "mixed"
+    attempts: int = 0
+    errored_attempts: int = 0
+    passed_attempts: int = 0
+    selected_count: int = 0
+    mean_render_seconds: float = 0.0
+    total_render_seconds: float = 0.0
+    mean_lipsync_score: float | None = None
+    checks: dict[str, CheckTally] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "profile_id": self.profile_id,
+            "kind": self.kind,
+            "attempts": self.attempts,
+            "errored_attempts": self.errored_attempts,
+            "passed_attempts": self.passed_attempts,
+            "selected_count": self.selected_count,
+            "mean_render_seconds": self.mean_render_seconds,
+            "total_render_seconds": self.total_render_seconds,
+            "mean_lipsync_score": self.mean_lipsync_score,
+            "checks": {name: entry.to_dict() for name, entry in self.checks.items()},
+        }
+
+
+@dataclass
+class _ProfileAcc:
+    profile_id: str
+    kinds: set[AssetKind] = field(default_factory=set)
+    attempts: int = 0
+    errored_attempts: int = 0
+    passed_attempts: int = 0
+    selected_count: int = 0
+    render_count: int = 0
+    total_render_seconds: float = 0.0
+    lipsync_scores: list[float] = field(default_factory=list)
+    checks: dict[str, CheckTally] = field(default_factory=dict)
+
+    def finalize(self) -> ProfileTally:
+        if self.kinds == {AssetKind.STILL}:
+            kind = "still"
+        elif self.kinds == {AssetKind.VIDEO}:
+            kind = "video"
+        else:
+            kind = "mixed"
+        mean_render = (
+            self.total_render_seconds / self.render_count if self.render_count > 0 else 0.0
+        )
+        mean_lipsync = (
+            sum(self.lipsync_scores) / len(self.lipsync_scores) if self.lipsync_scores else None
+        )
+        return ProfileTally(
+            profile_id=self.profile_id,
+            kind=kind,
+            attempts=self.attempts,
+            errored_attempts=self.errored_attempts,
+            passed_attempts=self.passed_attempts,
+            selected_count=self.selected_count,
+            mean_render_seconds=mean_render,
+            total_render_seconds=self.total_render_seconds,
+            mean_lipsync_score=mean_lipsync,
+            checks=self.checks,
+        )
+
+
+def summarize_by_profile(manifest: Manifest) -> dict[str, ProfileTally]:
+    """Summarize attempts, latency, lip-sync scores, and QC checks grouped by ``profile_id``."""
+    acc_map: dict[str, _ProfileAcc] = {}
+    for shot in manifest.shots:
+        for kind in (AssetKind.STILL, AssetKind.VIDEO):
+            state = shot.asset(kind)
+            for attempt in state.attempts:
+                pid = attempt.profile_id if attempt.profile_id is not None else "(legacy)"
+                acc = acc_map.setdefault(pid, _ProfileAcc(profile_id=pid))
+                acc.kinds.add(kind)
+                acc.attempts += 1
+                if attempt.error:
+                    acc.errored_attempts += 1
+                elif attempt.qc is not None and attempt.qc.passed:
+                    acc.passed_attempts += 1
+                if state.selected_attempt is not None and attempt.number == state.selected_attempt:
+                    acc.selected_count += 1
+                if (
+                    attempt.render_seconds is not None
+                    and not isinstance(attempt.render_seconds, bool)
+                    and math.isfinite(attempt.render_seconds)
+                ):
+                    acc.total_render_seconds += float(attempt.render_seconds)
+                    acc.render_count += 1
+                if attempt.qc is None:
+                    continue
+                for check in attempt.qc.checks:
+                    entry = acc.checks.setdefault(check.name, CheckTally())
+                    if check.status is CheckStatus.PASSED:
+                        entry.passed += 1
+                    elif check.status is CheckStatus.FAILED:
+                        entry.failed += 1
+                    else:
+                        entry.skipped += 1
+                        entry.skip_reasons[check.detail or "no reason recorded"] += 1
+                    if (
+                        check.name == "lipsync"
+                        and check.score is not None
+                        and not isinstance(check.score, bool)
+                        and math.isfinite(check.score)
+                    ):
+                        acc.lipsync_scores.append(float(check.score))
+    return {pid: acc_map[pid].finalize() for pid in sorted(acc_map)}
+
+
 def summarize(manifest: Manifest) -> QCReportSummary:
     summary = QCReportSummary(stills=AssetTally(), videos=AssetTally())
     for shot in manifest.shots:
@@ -148,7 +262,52 @@ def _escape_md_cell(value: str) -> str:
     return cleaned.replace("|", "\\|").replace("`", "\\`").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def render(summary: QCReportSummary, markdown: bool = False) -> str:
+def render_by_profile(tallies: dict[str, ProfileTally], markdown: bool = False) -> str:
+    """Format per-profile telemetry and QC summary as plain text or Markdown."""
+    lines: list[str] = [f"{'## ' if markdown else ''}By Profile"]
+    if not tallies:
+        lines.append("No profile telemetry recorded.")
+        return "\n".join(lines).rstrip() + "\n"
+    if markdown:
+        lines.append("")
+        lines.append(
+            "| Profile | Kind | Attempts | Passed | Errored | Selected | "
+            "Mean render | Mean lipsync |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for pid, entry in tallies.items():
+            lipsync_str = (
+                f"{entry.mean_lipsync_score:.3f}" if entry.mean_lipsync_score is not None else "-"
+            )
+            lines.append(
+                f"| `{_escape_md_cell(pid)}` | {_escape_md_cell(entry.kind)} | "
+                f"{entry.attempts} | {entry.passed_attempts} | {entry.errored_attempts} | "
+                f"{entry.selected_count} | {entry.mean_render_seconds:.2f}s | {lipsync_str} |"
+            )
+    else:
+        lines.append(
+            f"  {'profile':<22}{'kind':<8}{'att':>6}{'pass':>6}{'err':>6}"
+            f"{'sel':>6}{'render':>10}{'lipsync':>10}"
+        )
+        for pid, entry in tallies.items():
+            lipsync_str = (
+                f"{entry.mean_lipsync_score:.3f}" if entry.mean_lipsync_score is not None else "-"
+            )
+            lines.append(
+                f"  {pid:<22}{entry.kind:<8}{entry.attempts:>6}"
+                f"{entry.passed_attempts:>6}{entry.errored_attempts:>6}"
+                f"{entry.selected_count:>6}{entry.mean_render_seconds:>9.2f}s"
+                f"{lipsync_str:>10}"
+            )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render(
+    summary: QCReportSummary,
+    markdown: bool = False,
+    *,
+    by_profile: dict[str, ProfileTally] | None = None,
+) -> str:
     """A text or Markdown report. Markdown is meant to be pasted into a README or an issue."""
     lines: list[str] = []
     for label, tally in (("Stills", summary.stills), ("Videos", summary.videos)):
@@ -187,7 +346,10 @@ def render(summary: QCReportSummary, markdown: bool = False) -> str:
                     f"{entry.skipped:>6}  {reasons}"
                 )
         lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+    base = "\n".join(lines).rstrip() + "\n"
+    if by_profile is not None:
+        return base + "\n" + render_by_profile(by_profile, markdown=markdown)
+    return base
 
 
 # --------------------------------------------------------------------------- attempt & reject stats

@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -23,9 +24,11 @@ import numpy as np
 import soundfile as sf
 from PIL import Image
 
-from mvdirector.errors import MediaToolError
+from mvdirector.errors import ConfigError, MediaToolError
 
 log = logging.getLogger(__name__)
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 
 _HW_ENCODERS = ("h264_nvenc", "h264_videotoolbox")
 # Highest frame rate ``probe`` reports; above it the container's avg_frame_rate is bogus.
@@ -765,3 +768,38 @@ def with_audio_track(video_path: Path, cache_dir: Path) -> Path:
         return dst
     _write_with_silent_audio(video_path, dst)
     return dst
+
+
+def recolor_filter_complex(
+    base_filters: str,
+    mask_fit: str,
+    hex_color: str,
+    *,
+    post_filters: str = "",
+    opacity: float = 0.65,
+) -> str:
+    """Build an argv-safe FFmpeg filtergraph applying a masked hex tint in RGB ``gbrp`` space."""
+    if not isinstance(hex_color, str) or not _HEX_COLOR_RE.match(hex_color):
+        raise ConfigError(f"Invalid hex_color {hex_color!r}: expected '#RRGGBB' (6 hex digits).")
+    if (
+        isinstance(opacity, bool)
+        or not isinstance(opacity, (int, float))
+        or not math.isfinite(opacity)
+        or opacity <= 0.0
+        or opacity > 1.0
+    ):
+        raise ConfigError(f"opacity must be in (0.0, 1.0], got {opacity!r}.")
+
+    base_clean = base_filters.strip(" \t\r\n,")
+    mask_clean = mask_fit.strip(" \t\r\n,")
+    post_clean = post_filters.strip(" \t\r\n,")
+    base_part = f"{base_clean}," if base_clean else ""
+    mask_part = f"{mask_clean}," if mask_clean else ""
+    post_part = f",{post_clean}" if post_clean else ""
+    hex_digits = hex_color[1:]
+    return (
+        f"[0:v]{base_part}format=gbrp,split[base][tint_src];"
+        f"[tint_src]drawbox=x=0:y=0:w=iw:h=ih:color=0x{hex_digits}@{opacity:.2f}:t=fill[tinted];"
+        f"[1:v]{mask_part}format=gray[mask];"
+        f"[base][tinted][mask]maskedmerge,format=yuv420p{post_part}[out]"
+    )

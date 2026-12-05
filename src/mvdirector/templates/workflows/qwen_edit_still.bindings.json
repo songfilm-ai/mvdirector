@@ -14,5 +14,33 @@
   },
   "required": ["positive_prompt", "reference_image", "seed"],
   "defaults": {},
-  "output": {"node": "60", "extensions": [".png"]}
+  "output": {"node": "60", "extensions": [".png"]},
+  "profile": {
+    "capabilities": {
+      "modality": "image",
+      "inputs": ["single_still", "multi_image_ref", "edit_source"],
+      "outputs_audio": false,
+      "supports_nag": true
+    },
+    "temporal": {
+      "quantizer": "exact"
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 512,
+      "max_long_edge": 2048
+    },
+    "prompt_dialect": {
+      "prompt_profile": "qwen"
+    },
+    "resources": {
+      "vram_class": "24gb",
+      "cost_tier": "standard"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "tier": "permissive",
+      "commercial_safe": true
+    }
+  }
 }

@@ -18,5 +18,38 @@
   },
   "required": ["positive_prompt", "image", "audio", "seed"],
   "defaults": {},
-  "output": {"node": "50", "extensions": [".mp4"]}
+  "output": {"node": "50", "extensions": [".mp4"]},
+  "profile": {
+    "capabilities": {
+      "modality": "video",
+      "inputs": ["single_still", "multi_image_ref", "audio_stem"],
+      "outputs_audio": true,
+      "supports_nag": true
+    },
+    "temporal": {
+      "native_fps": 24,
+      "quantizer": "4n+1",
+      "frame_multiple": 4,
+      "frame_offset": 1,
+      "min_duration_sec": 1.0,
+      "max_duration_sec": 15.0
+    },
+    "resolution": {
+      "size_multiple": 16,
+      "min_dim": 256,
+      "max_long_edge": 1920
+    },
+    "prompt_dialect": {
+      "prompt_profile": "wan"
+    },
+    "resources": {
+      "vram_class": "80gb",
+      "cost_tier": "hero"
+    },
+    "license": {
+      "name": "Apache-2.0",
+      "tier": "permissive",
+      "commercial_safe": true
+    }
+  }
 }

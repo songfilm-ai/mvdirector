@@ -20,9 +20,10 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field
@@ -32,9 +33,15 @@ from typing import Any
 from mvdirector import assemble, media, plugins
 from mvdirector.comfy.cache import ComfyRenderCache, canonical_graph_key, file_sha256
 from mvdirector.comfy.client import ComfyClient
-from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
+from mvdirector.comfy.profiles import ResolvedProfile
+from mvdirector.comfy.provider import (
+    ComfyEndpointProvider,
+    ProfileAwareComfyProvider,
+    StaticComfyProvider,
+)
+from mvdirector.comfy.router import ProfileRouter
 from mvdirector.comfy.workflow import OutputSpec, WorkflowTemplate
-from mvdirector.config import VideoConfig, _snap_size, validate_max_concurrency
+from mvdirector.config import ProfileEscalationRule, VideoConfig, validate_max_concurrency
 from mvdirector.errors import BudgetExceeded, ComfyJobError, ConfigError, MediaToolError
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
@@ -47,6 +54,7 @@ from mvdirector.models import (
     Character,
     ContinuityMode,
     Framing,
+    ImageRole,
     Manifest,
     QCReport,
     ReferenceSet,
@@ -54,13 +62,14 @@ from mvdirector.models import (
     Review,
     Shot,
     ShotType,
+    VideoRole,
 )
 from mvdirector.planning import prompts
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.faces import IdentityReference
 from mvdirector.qc.factory import QualityGates
-from mvdirector.retry import AttemptPlan, RetryPolicy
+from mvdirector.retry import AttemptPlan, RetryPolicy, select_escalation_profile
 from mvdirector.store import atomic_write
 
 log = logging.getLogger(__name__)
@@ -164,6 +173,7 @@ class _PreparedAttempt:
     video_char_ref_videos: list[tuple[str, str, Path, bool]] = field(default_factory=list)
     video_driving: Path | None = None
     video_context_source: tuple[Shot, Path, int] | None = None
+    profile: ResolvedProfile | None = None
 
 
 @dataclass
@@ -248,6 +258,7 @@ class ShotRunner:
         *,
         max_concurrency: int | None = None,
         comfy_provider: ComfyEndpointProvider | None = None,
+        router: ProfileRouter | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -263,6 +274,13 @@ class ShotRunner:
         self._budget = budget
         self._observer = observer
         self._draft = draft
+        self._router = (
+            router
+            if router is not None
+            else self._build_router_from_templates(templates, project.config)
+        )
+        self._known_template_slots: set[str] = set(templates)
+        self._last_rendered_profile_id: str | None = None
 
         primary_table = _UploadTable()
         self._primary_upload_table = primary_table
@@ -302,9 +320,137 @@ class ShotRunner:
 
     # ---------------------------------------------------------------- public
 
+    @staticmethod
+    def _normalize_legacy_profile(
+        pid: str, tpl: Any, profile: ResolvedProfile, config: Any
+    ) -> ResolvedProfile:
+        """Ensure legacy image slots with image-only outputs keep ``modality='image'``."""
+        if pid not in ("still", "t2i", "skin_fix") or pid in config.profiles:
+            return profile
+        bindings = getattr(tpl, "bindings", None)
+        if bindings is None:
+            return profile
+        prof_override = getattr(bindings, "profile", None)
+        if prof_override is not None and getattr(prof_override, "capabilities", None) is not None:
+            return profile
+        video_exts = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
+        exts = getattr(getattr(bindings, "output", None), "extensions", ()) or ()
+        if any(str(ext).lower() in video_exts for ext in exts):
+            return profile
+        caps = profile.capabilities
+        if caps.modality == "image":
+            return profile
+        req = set(getattr(bindings, "required", ()))
+        cleaned_inputs = set(caps.inputs)
+        outputs_audio = caps.outputs_audio
+        if "audio" not in req and "audio_video" not in req:
+            cleaned_inputs.discard("audio_stem")
+            outputs_audio = False
+        new_caps = caps.model_copy(
+            update={
+                "modality": "image",
+                "inputs": cleaned_inputs,
+                "outputs_audio": outputs_audio,
+            }
+        )
+        return ResolvedProfile(
+            profile_id=profile.profile_id,
+            template=profile.template,
+            metadata=profile.metadata.model_copy(update={"capabilities": new_caps}),
+        )
+
+    @staticmethod
+    def _build_router_from_templates(templates: Mapping[str, Any], config: Any) -> ProfileRouter:
+        profiles: dict[str, ResolvedProfile] = {}
+        for pid, tpl in templates.items():
+            if isinstance(tpl, WorkflowTemplate):
+                synced = ProfileRouter.from_templates({pid: tpl}, config)
+                prof = synced._profiles[pid]
+            else:
+                synthetic = WorkflowTemplate(getattr(tpl, "name", pid), tpl.bindings, {})
+                meta = synthetic.effective_profile(profile_id=pid)
+                if (
+                    pid in ("lipsync", "lipsync_duet", "lipsync_rescue")
+                    and meta.capabilities is not None
+                ):
+                    meta = meta.model_copy(
+                        update={
+                            "capabilities": meta.capabilities.model_copy(
+                                update={"inputs": set(meta.capabilities.inputs) | {"audio_stem"}}
+                            )
+                        }
+                    )
+                prof = ResolvedProfile(profile_id=pid, template=tpl, metadata=meta)
+            profiles[pid] = ShotRunner._normalize_legacy_profile(pid, tpl, prof, config)
+        return ProfileRouter(
+            profiles,
+            routing=config.routing,
+            policy=config.policy,
+            video_config=config.video,
+            opening_seconds=config.planning.opening_seconds,
+            has_explicit_profiles=bool(config.profiles),
+        )
+
+    def _get_router(self) -> ProfileRouter | None:
+        router = getattr(self, "_router", None)
+        if router is None:
+            return None
+        templates = getattr(self, "_templates", None)
+        if not isinstance(templates, dict):
+            return router
+        lock = getattr(self, "_state_lock", nullcontext())
+        with lock:
+            known = getattr(self, "_known_template_slots", None)
+            if known is not None:
+                removed = known - set(templates)
+                for slot in removed:
+                    if slot not in self._project.config.profiles:
+                        router._profiles.pop(slot, None)
+                    known.discard(slot)
+            to_sync: dict[str, Any] = {}
+            for slot, tpl in templates.items():
+                existing = router._profiles.get(slot)
+                if existing is None or existing.template is not tpl:
+                    to_sync[slot] = tpl
+            if to_sync:
+                synced = self._build_router_from_templates(to_sync, self._project.config)
+                router._profiles.update(synced._profiles)
+                if known is not None:
+                    known.update(to_sync)
+        return router
+
+    def _style_tags_context(self) -> str:
+        bible = self._manifest.visual_bible
+        return " ".join(
+            part for part in (bible.style, bible.palette, bible.lighting, *bible.rules) if part
+        )
+
+    def _free_phase_memory(self) -> None:
+        """Unload ComfyUI models at a phase boundary and reset sequential profile tracking."""
+        self._comfy.free_memory()
+        self._last_rendered_profile_id = None
+
+    def _maybe_free_for_profile(
+        self,
+        profile_id: str | None,
+        *,
+        client: ComfyClient | None = None,
+        sequential: bool = False,
+    ) -> None:
+        """Unload ComfyUI models when a sequential render switches to a different profile."""
+        if not sequential or profile_id is None:
+            return
+        if client is not None and client is not self._comfy:
+            return
+        last = getattr(self, "_last_rendered_profile_id", None)
+        if last is not None and last != profile_id:
+            self._comfy.free_memory()
+        self._last_rendered_profile_id = profile_id
+
     def run(self, kinds: list[AssetKind], shot_ids: list[str] | None = None) -> None:
         """Process the given asset kinds for the selected shots (all shots by default)."""
         self._abort_event.clear()
+        self._last_rendered_profile_id = None
         shots = [s for s in self._manifest.shots if shot_ids is None or s.id in shot_ids]
         previous_kind: AssetKind | None = None
         try:
@@ -314,11 +460,19 @@ class ShotRunner:
                 for wave_idx, wave_shots in enumerate(waves):
                     for kind in kinds:  # stills first: failures are cheapest there
                         if previous_kind is not None and kind is not previous_kind:
-                            self._comfy.free_memory()  # unload the previous phase's model
+                            self._free_phase_memory()  # unload the previous phase's model
                         previous_kind = kind
                         self._emit(RunEvent("phase_started", asset=kind.value))
                         ordered = (
-                            self._sort_for_cache(wave_shots, kind, video=self._project.config.video)
+                            self._sort_for_cache(
+                                wave_shots,
+                                kind,
+                                video=self._project.config.video,
+                                router=self._get_router(),
+                                draft=self._draft,
+                                style_tags_context=self._style_tags_context(),
+                                manifest=self._manifest,
+                            )
                             if (self._project.config.comfy.sort_batch_for_cache and wave_idx == 0)
                             else wave_shots
                         )
@@ -339,7 +493,7 @@ class ShotRunner:
                 for wave_idx, wave_shots in enumerate(waves):
                     for kind in kinds:  # stills first: failures are cheapest there
                         if previous_kind is not None and kind is not previous_kind:
-                            self._comfy.free_memory()  # unload the previous phase's model
+                            self._free_phase_memory()  # unload the previous phase's model
                         previous_kind = kind
                         self._emit(RunEvent("phase_started", asset=kind.value))
                         fallback_roots: list[Shot] = []
@@ -395,12 +549,12 @@ class ShotRunner:
             video_targets = [s for s in wave_shots if s.id in chain_ids]
 
             if previous_kind is not None and previous_kind is not AssetKind.STILL:
-                self._comfy.free_memory()
+                self._free_phase_memory()
             previous_kind = AssetKind.STILL
             self._emit(RunEvent("phase_started", asset=AssetKind.STILL.value))
             self._run_dag(still_targets, AssetKind.STILL, sort_ready=False)
 
-            self._comfy.free_memory()
+            self._free_phase_memory()
             previous_kind = AssetKind.VIDEO
             self._emit(RunEvent("phase_started", asset=AssetKind.VIDEO.value))
             next_roots: list[Shot] = []
@@ -460,9 +614,16 @@ class ShotRunner:
         """Execute one phase via a dynamic DAG ready-queue and pipelined GPU + QC pools."""
         in_degree, dependents = self._build_dag(shots, kind)
         initial_ready = [s for s in shots if in_degree[s.id] == 0]
+        router = self._get_router()
         if sort_ready:
             initial_ready = self._sort_for_cache(
-                initial_ready, kind, video=self._project.config.video
+                initial_ready,
+                kind,
+                video=self._project.config.video,
+                router=router,
+                draft=self._draft,
+                style_tags_context=self._style_tags_context(),
+                manifest=self._manifest,
             )
         work_count = sum(1 for shot in shots if self._shot_needs_work(shot, kind))
         worker_count = min(self._max_concurrency, work_count)
@@ -497,6 +658,20 @@ class ShotRunner:
         first_error: BaseException | None = None
         error_lock = threading.Lock()
         fallback_lock = threading.Lock()
+        worker_last_profile: dict[int, str] = {}
+
+        def _item_profile_id(work: _WorkItem) -> str | None:
+            if work.skin_fix is not None:
+                return (
+                    "skin_fix" if (router is not None and "skin_fix" in router.profiles) else None
+                )
+            if router is None:
+                return None
+            with suppress(ConfigError):
+                prof = self._resolve_profile(work.shot, work.kind)
+                if prof is not None:
+                    return prof.profile_id
+            return None
 
         def _record_error(exc: BaseException) -> None:
             nonlocal first_error
@@ -564,7 +739,7 @@ class ShotRunner:
                 item_kind is AssetKind.VIDEO
                 and self._project.config.retry.lipsync_fallback
                 and shot.type is ShotType.LIPSYNC
-                and "i2v" in self._templates
+                and self._can_fall_back_from_lipsync(shot)
             ):
                 if self._project.config.retry.lipsync_fallback_mode == "broll":
                     rescue = self._begin_cutaway_rescue(
@@ -619,7 +794,8 @@ class ShotRunner:
                         None,
                         None,
                     )
-                client, lease_handle = self._acquire_shot_client()
+                skin_profile = router.profiles.get("skin_fix") if router is not None else None
+                client, lease_handle = self._acquire_shot_client(profile=skin_profile)
                 exc_info: tuple[Any, Any, Any] = (None, None, None)
                 try:
                     self._render_skin_fix(job, client=client)
@@ -681,12 +857,29 @@ class ShotRunner:
                 item_kind is AssetKind.STILL and self._still_repair_template(shot) is not None
             )
             try:
-                plan = self._policy.prepare(shot, item_kind, can_repair=can_repair)
+                current_profile = self._resolve_profile(
+                    shot, item_kind, apply_legacy_lipsync_rescue=False
+                )
+                available_escalation = self._available_escalation(shot, item_kind, current_profile)
+                plan = self._prepare_plan(
+                    shot,
+                    item_kind,
+                    can_repair=can_repair,
+                    available_escalation=available_escalation,
+                )
+                if plan.strategy is RetryStrategy.REPAIR_STILL:
+                    attempt_profile = self._still_repair_profile(shot) or current_profile
+                elif plan.target_profile_id is not None:
+                    attempt_profile = self._resolve_profile(
+                        shot, item_kind, target_profile_override=plan.target_profile_id
+                    )
+                else:
+                    attempt_profile = current_profile
             except BaseException:
                 self._budget.refund()
                 raise
             try:
-                active_client, lease_handle = self._acquire_shot_client()
+                active_client, lease_handle = self._acquire_shot_client(profile=attempt_profile)
             except BaseException:
                 self._budget.refund()
                 raise
@@ -881,7 +1074,22 @@ class ShotRunner:
                         cond.notify_all()
                         item = None
                     else:
-                        item = ready_queue.popleft()
+                        tid = threading.get_ident()
+                        last_pid = worker_last_profile.get(tid)
+                        picked_idx = 0
+                        if last_pid is not None and len(ready_queue) > 1:
+                            for idx, cand in enumerate(ready_queue):
+                                if _item_profile_id(cand) == last_pid:
+                                    picked_idx = idx
+                                    break
+                        if picked_idx == 0:
+                            item = ready_queue.popleft()
+                        else:
+                            item = ready_queue[picked_idx]
+                            del ready_queue[picked_idx]
+                        picked_pid = _item_profile_id(item)
+                        if picked_pid is not None:
+                            worker_last_profile[tid] = picked_pid
                         active_gpu += 1
                 if item is None:
                     for dropped in dropped_items:
@@ -947,8 +1155,18 @@ class ShotRunner:
 
     def _acquire_shot_client(
         self,
+        *,
+        profile: ResolvedProfile | None = None,
     ) -> tuple[ComfyClient, AbstractContextManager[ComfyClient] | str | None]:
         """Claim the primary client if idle, else lease an extra client from ``comfy_provider``."""
+        if isinstance(self._comfy_provider, ProfileAwareComfyProvider) and profile is not None:
+            cm = self._comfy_provider.lease_for_profile(
+                self._project,
+                profile_id=profile.profile_id,
+                vram_class=profile.metadata.resources.vram_class,
+            )
+            client = cm.__enter__()
+            return client, cm
         if self._comfy_provider is None or isinstance(self._comfy_provider, StaticComfyProvider):
             # A static lease only re-opens the primary's own server, so share the primary
             # (httpx.Client is thread-safe; its VRAM floor check runs once per phase under a
@@ -1035,39 +1253,86 @@ class ShotRunner:
 
     @staticmethod
     def _sort_for_cache(
-        shots: list[Shot], kind: AssetKind, *, video: VideoConfig | None = None
+        shots: list[Shot],
+        kind: AssetKind,
+        *,
+        video: VideoConfig | None = None,
+        router: ProfileRouter | None = None,
+        draft: bool = False,
+        style_tags_context: str = "",
+        manifest: Manifest | None = None,
     ) -> list[Shot]:
-        """Group independent shots by workflow/shape-bucket/setting to keep ComfyUI caches warm.
+        """Group independent shots by profile/shape-bucket/setting to keep ComfyUI caches warm.
 
         Inspired by ``tysonfarrington-cmyk/xenoform`` (``final_tier.py``) and
         ``tsondo/musicvision`` (``assets/consistency.py``).
         """
+
+        def _resolved(s: Shot) -> ResolvedProfile | None:
+            if router is None:
+                return None
+            with suppress(ConfigError):
+                return router.resolve(
+                    s,
+                    kind,
+                    draft=draft,
+                    style_tags_context=style_tags_context,
+                    manifest=manifest,
+                )
+            return None
+
         if kind is AssetKind.STILL:
-            return sorted(
-                shots,
-                key=lambda s: (
+
+            def _still_key(s: Shot) -> tuple[Any, ...]:
+                prof = _resolved(s)
+                pid = (
+                    prof.profile_id
+                    if prof is not None
+                    else ("still" if s.type.shows_singer else "t2i")
+                )
+                return (
+                    pid,
                     0 if s.type.shows_singer else 1,
                     s.character or "",
                     s.wardrobe or "",
                     s.setting,
                     s.still_prompt[:48],
                     s.index,
-                ),
-            )
-        return sorted(
-            shots,
-            key=lambda s: (
-                0 if s.type is ShotType.LIPSYNC else 1,
-                ShotRunner._video_frame_bucket(
+                )
+
+            return sorted(shots, key=_still_key)
+
+        def _video_key(s: Shot) -> tuple[Any, ...]:
+            prof = _resolved(s)
+            if prof is not None:
+                pid = prof.profile_id
+                is_lip = (
+                    router.effective_requires_audio(s, AssetKind.VIDEO)
+                    if router is not None
+                    else s.type is ShotType.LIPSYNC
+                )
+                clip_duration = max(0.0, s.audio_slice.end - s.audio_slice.start)
+                frames = prof.quantize_frames(
+                    clip_duration, fallback_video_cfg=video, is_lipsync=is_lip
+                )
+                bucket = ShotRunner._video_frame_bucket(frames)
+            else:
+                pid = "lipsync" if s.type is ShotType.LIPSYNC else "i2v"
+                bucket = ShotRunner._video_frame_bucket(
                     ShotRunner._effective_video_grid(s, video)[1]
                     if video is not None
                     else s.num_frames
-                ),
+                )
+            return (
+                pid,
+                0 if s.type is ShotType.LIPSYNC else 1,
+                bucket,
                 s.setting,
                 s.motion_prompt[:48],
                 s.index,
-            ),
-        )
+            )
+
+        return sorted(shots, key=_video_key)
 
     def _emit(self, event: RunEvent) -> None:
         if self._observer is not None:
@@ -1113,7 +1378,20 @@ class ShotRunner:
 
     def _plate_for(self, shot: Shot, template: WorkflowTemplate | None = None) -> Path | None:
         """The shot's set plate when the target workflow accepts ``set_image`` and one exists."""
-        active_template = template if template is not None else self._templates.get("still")
+        active_template = template
+        if active_template is None:
+            router = self._get_router()
+            if router is not None:
+                with suppress(ConfigError):
+                    active_template = router.resolve(
+                        shot,
+                        AssetKind.STILL,
+                        draft=getattr(self, "_draft", False),
+                        style_tags_context=self._style_tags_context(),
+                        manifest=self._manifest,
+                    ).template
+            if active_template is None:
+                active_template = self._templates.get("still")
         if active_template is None or not active_template.accepts("set_image"):
             return None
         if template is None and not shot.type.shows_singer:
@@ -1401,7 +1679,11 @@ class ShotRunner:
         return None, False
 
     def _collect_character_ref_videos(
-        self, shot: Shot, template: WorkflowTemplate
+        self,
+        shot: Shot,
+        template: WorkflowTemplate,
+        *,
+        effective_requires_audio: bool | None = None,
     ) -> list[tuple[str, str, Path, bool]]:
         """Ordered ``(slot_param, label, video_path, reused_base_for_state)`` for visible cast."""
         if not shot.type.shows_singer:
@@ -1410,7 +1692,9 @@ class ShotRunner:
         if not slots:
             return []
         used_targets: set[tuple[str, str]] = set()
-        if self._video_uses_audio_video(shot, template):
+        if self._video_uses_audio_video(
+            shot, template, effective_requires_audio=effective_requires_audio
+        ):
             used_targets.update(self._targets_for_params(template, ("audio_video",)))
         available_slots: list[str] = []
         for slot in slots:
@@ -1574,11 +1858,26 @@ class ShotRunner:
         fps = self._manifest.fps
         frames = assemble.frame_counts([prev], fps)[0]
         source_fps: float = float(fps)
-        if self._project.config.video.i2v_fps is not None:
-            with suppress(MediaToolError):
+        candidate_fps: float | None = None
+        if (
+            prev_video.actual_fps is not None
+            and not isinstance(prev_video.actual_fps, bool)
+            and math.isfinite(prev_video.actual_fps)
+            and prev_video.actual_fps > 0.0
+        ):
+            candidate_fps = float(prev_video.actual_fps)
+        else:
+            with suppress(MediaToolError, OSError):
                 probed = media.probe(video_path)
-                if probed.fps is not None and probed.fps > 0 and abs(probed.fps - fps) > 0.5:
-                    source_fps = probed.fps
+                if (
+                    probed.fps is not None
+                    and not isinstance(probed.fps, bool)
+                    and math.isfinite(probed.fps)
+                    and probed.fps > 0.0
+                ):
+                    candidate_fps = float(probed.fps)
+        if candidate_fps is not None and abs(candidate_fps - fps) > 0.5:
+            source_fps = candidate_fps
         last_idx = timing.last_played_frame(frames, fps, source_fps)
         return video_path, last_idx, prev_video
 
@@ -1798,8 +2097,10 @@ class ShotRunner:
             # Never spend video time on a still that has not passed QC or been accepted.
             log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
             return False
-        active_client: ComfyClient | None = client
+        is_profile_aware = isinstance(self._comfy_provider, ProfileAwareComfyProvider)
+        active_client: ComfyClient | None = None if is_profile_aware else client
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
+        leased_profile_id: str | None = None
         exc_info: tuple[Any, Any, Any] = (None, None, None)
         try:
             while state.status is AssetStatus.PENDING:
@@ -1810,10 +2111,20 @@ class ShotRunner:
                         shot, state
                     ):
                         break
-                    if kind is AssetKind.VIDEO and self._fall_back_from_lipsync(
-                        shot, state, client=active_client
-                    ):
-                        continue
+                    if kind is AssetKind.VIDEO:
+                        if (
+                            is_profile_aware
+                            and lease_handle is not None
+                            and active_client is not None
+                        ):
+                            self._release_shot_client(active_client, lease_handle)
+                            active_client = None
+                            lease_handle = None
+                            leased_profile_id = None
+                        if self._fall_back_from_lipsync(
+                            shot, state, client=None if is_profile_aware else active_client
+                        ):
+                            continue
                     self._mark_exhausted(shot, kind, state)
                     break
                 generations_used = self._budget.consume()
@@ -1821,13 +2132,43 @@ class ShotRunner:
                     kind is AssetKind.STILL and self._still_repair_template(shot) is not None
                 )
                 try:
-                    plan = self._policy.prepare(shot, kind, can_repair=can_repair)
+                    current_profile = self._resolve_profile(
+                        shot, kind, apply_legacy_lipsync_rescue=False
+                    )
+                    available_escalation = self._available_escalation(shot, kind, current_profile)
+                    plan = self._prepare_plan(
+                        shot,
+                        kind,
+                        can_repair=can_repair,
+                        available_escalation=available_escalation,
+                    )
+                    if plan.strategy is RetryStrategy.REPAIR_STILL:
+                        attempt_profile = self._still_repair_profile(shot) or current_profile
+                    elif plan.target_profile_id is not None:
+                        attempt_profile = self._resolve_profile(
+                            shot, kind, target_profile_override=plan.target_profile_id
+                        )
+                    else:
+                        attempt_profile = current_profile
                 except BaseException:
                     self._budget.refund()
                     raise
-                if active_client is None:
+                desired_pid = attempt_profile.profile_id if attempt_profile is not None else None
+                if active_client is None or (
+                    is_profile_aware
+                    and desired_pid is not None
+                    and leased_profile_id != desired_pid
+                ):
+                    if lease_handle is not None and active_client is not None:
+                        self._release_shot_client(active_client, lease_handle)
+                        active_client = None
+                        lease_handle = None
+                        leased_profile_id = None
                     try:
-                        active_client, lease_handle = self._acquire_shot_client()
+                        active_client, lease_handle = self._acquire_shot_client(
+                            profile=attempt_profile
+                        )
+                        leased_profile_id = desired_pid
                     except BaseException:
                         self._budget.refund()
                         raise
@@ -1861,13 +2202,26 @@ class ShotRunner:
                     repair_instruction=repair_instruction,
                     has_explicit_instruction=has_explicit_instruction,
                 )
-                self._render_prepared_attempt(prepared, client=active_client)
+                self._render_prepared_attempt(prepared, client=active_client, sequential=True)
                 self._evaluate_prepared_attempt(prepared)
                 attempt = prepared.attempt
                 if attempt.error is None:
                     if self._needs_skin_fix(prepared):
+                        if (
+                            is_profile_aware
+                            and lease_handle is not None
+                            and active_client is not None
+                        ):
+                            self._release_shot_client(active_client, lease_handle)
+                            active_client = None
+                            lease_handle = None
+                            leased_profile_id = None
                         self._maybe_apply_skin_fix(
-                            shot, attempt, prepared.destination, client=active_client
+                            shot,
+                            attempt,
+                            prepared.destination,
+                            client=None if is_profile_aware else active_client,
+                            sequential=True,
                         )
                     if kind is AssetKind.VIDEO and attempt.qc is not None:
                         attempt.sync_delay_seconds = self._extract_sync_delay(shot, attempt.qc)
@@ -1885,12 +2239,20 @@ class ShotRunner:
                     # advisory pass and smart_cutaway_rescue is enabled, convert to a b-roll
                     # cutaway instead of keeping a poor mouth-sync clip
                     # (inspired by VisualFrisson/ComfyUI-OneShotMV).
-                    if (
-                        kind is AssetKind.VIDEO
-                        and self._should_rescue_weak_lipsync(shot, attempt)
-                        and self._convert_lipsync_to_broll(shot, state, client=active_client)
-                    ):
-                        continue
+                    if kind is AssetKind.VIDEO and self._should_rescue_weak_lipsync(shot, attempt):
+                        if (
+                            is_profile_aware
+                            and lease_handle is not None
+                            and active_client is not None
+                        ):
+                            self._release_shot_client(active_client, lease_handle)
+                            active_client = None
+                            lease_handle = None
+                            leased_profile_id = None
+                        if self._convert_lipsync_to_broll(
+                            shot, state, client=None if is_profile_aware else active_client
+                        ):
+                            continue
                     self._complete_passed_attempt(shot, kind, state, attempt)
                 else:
                     with self._manifest_lock:
@@ -1900,7 +2262,20 @@ class ShotRunner:
                         and not self._abort_event.is_set()
                         and self._maybe_restart_still_on_character_fail(shot, state, attempt)
                     ):
-                        self._run_asset(shot, AssetKind.STILL, client=active_client)
+                        if (
+                            is_profile_aware
+                            and lease_handle is not None
+                            and active_client is not None
+                        ):
+                            self._release_shot_client(active_client, lease_handle)
+                            active_client = None
+                            lease_handle = None
+                            leased_profile_id = None
+                        self._run_asset(
+                            shot,
+                            AssetKind.STILL,
+                            client=None if is_profile_aware else active_client,
+                        )
                         if shot.still.status is not AssetStatus.PASSED:
                             break
                         continue
@@ -1936,9 +2311,22 @@ class ShotRunner:
         has_explicit_instruction: bool = False,
     ) -> _PreparedAttempt:
         state = shot.asset(kind)
-        plate = self._plate_for(shot) if kind is AssetKind.STILL else None
-        notation = self._project.config.comfy.reference_notation
-        max_chars = self._project.config.comfy.max_prompt_chars
+        router = self._get_router()
+        profile = self._resolve_profile(shot, kind, target_profile_override=plan.target_profile_id)
+        if kind is AssetKind.STILL and plan.strategy is RetryStrategy.REPAIR_STILL:
+            repair_profile = self._still_repair_profile(shot)
+            if repair_profile is not None:
+                profile = repair_profile
+        notation = (
+            profile.prompt_dialect.reference_notation
+            if (profile is not None and profile.prompt_dialect.reference_notation is not None)
+            else self._project.config.comfy.reference_notation
+        )
+        max_chars = (
+            profile.prompt_dialect.max_prompt_chars
+            if (profile is not None and profile.prompt_dialect.max_prompt_chars is not None)
+            else self._project.config.comfy.max_prompt_chars
+        )
         still_refs: list[tuple[str, str, Path]] = []
         still_targets: set[tuple[str, str]] = set()
         video_refs: list[tuple[str, str, Path]] = []
@@ -1952,7 +2340,7 @@ class ShotRunner:
         repair_source: Path | None = None
         if kind is AssetKind.STILL:
             repair_tpl = (
-                self._still_repair_template(shot)
+                (profile.template if profile is not None else self._still_repair_template(shot))
                 if plan.strategy is RetryStrategy.REPAIR_STILL
                 else None
             )
@@ -1991,8 +2379,13 @@ class ShotRunner:
                         "visual artifacts."
                     )
             else:
-                still_refs = self._still_reference_paths(shot, plate)
-                still_tpl = self._templates["still" if shot.type.shows_singer else "t2i"]
+                still_tpl = (
+                    profile.template
+                    if profile is not None
+                    else self._templates["still" if shot.type.shows_singer else "t2i"]
+                )
+                plate = self._plate_for(shot, template=still_tpl)
+                still_refs = self._still_reference_paths(shot, plate, template=still_tpl)
                 still_targets = self._targets_for_params(
                     still_tpl, (param for param, _, _ in still_refs)
                 )
@@ -2037,6 +2430,7 @@ class ShotRunner:
                     pin_character_details=self._project.config.planning.pin_character_details,
                     prompt_profile=self._project.config.comfy.prompt_profile,
                     extra_learned_rules=self._project.config.planning.learned_rules,
+                    dialect=profile.prompt_dialect if profile is not None else None,
                 )
                 if still_spot_plate is not None:
                     spot_idx = recognized_still_refs + 1
@@ -2051,7 +2445,12 @@ class ShotRunner:
                             "lighting and placement."
                         )
         else:
-            video_template = self._video_template(shot)
+            video_template = profile.template if profile is not None else self._video_template(shot)
+            effective_requires_audio = (
+                router.effective_requires_audio(shot, AssetKind.VIDEO)
+                if router is not None
+                else (shot.type is ShotType.LIPSYNC or shot.requires_audio_input)
+            )
             video_context_source = self._context_video_source(shot, video_template)
             video_refs = self._video_reference_paths(
                 shot,
@@ -2095,11 +2494,15 @@ class ShotRunner:
                 grade_targets = self._targets_for_params(video_template, ("grade_ref_image",))
                 video_targets.update(grade_targets)
                 video_all_targets.update(grade_targets)
-            video_char_ref_videos = self._collect_character_ref_videos(shot, video_template)
+            video_char_ref_videos = self._collect_character_ref_videos(
+                shot, video_template, effective_requires_audio=effective_requires_audio
+            )
             video_ref_roles = [role for _, role, _ in video_refs] if video_refs else None
             previz = self._previz_for(shot, video_template)
             video_driving = self._driving_video_for(shot, video_template)
-            uses_audio_video = self._video_uses_audio_video(shot, video_template)
+            uses_audio_video = self._video_uses_audio_video(
+                shot, video_template, effective_requires_audio=effective_requires_audio
+            )
             prompt = prompts.compose_motion_prompt(
                 self._manifest,
                 shot,
@@ -2112,6 +2515,7 @@ class ShotRunner:
                 pin_character_details=self._project.config.planning.pin_character_details,
                 prompt_profile=self._project.config.comfy.prompt_profile,
                 extra_learned_rules=self._project.config.planning.learned_rules,
+                dialect=profile.prompt_dialect if profile is not None else None,
             )
             extra_cues: list[str] = []
             recognized_vid_img_refs = sum(
@@ -2202,12 +2606,20 @@ class ShotRunner:
                 prompt = f"{prompt} {' '.join(extra_cues)}".strip()
         if max_chars is not None:
             prompt = prompts.fit_prompt_budget(prompt, max_chars)
+        profile_id = profile.profile_id if profile is not None else None
+        if profile_id is not None:
+            with getattr(self, "_manifest_lock", nullcontext()):
+                if kind is AssetKind.STILL:
+                    shot.image_profile = profile_id
+                else:
+                    shot.video_profile = profile_id
         attempt = Attempt(
             number=plan.number,
             strategy=plan.strategy,
             seed=plan.seed,
             prompt=prompt,
             params=dict(state.param_overrides),
+            profile_id=profile_id,
         )
         destination = self._project.asset_path(shot, kind, plan.number)
         return _PreparedAttempt(
@@ -2229,10 +2641,15 @@ class ShotRunner:
             video_char_ref_videos=video_char_ref_videos,
             video_driving=video_driving,
             video_context_source=video_context_source,
+            profile=profile,
         )
 
     def _render_prepared_attempt(
-        self, prepared: _PreparedAttempt, *, client: ComfyClient | None = None
+        self,
+        prepared: _PreparedAttempt,
+        *,
+        client: ComfyClient | None = None,
+        sequential: bool = False,
     ) -> None:
         shot = prepared.shot
         kind = prepared.kind
@@ -2240,6 +2657,13 @@ class ShotRunner:
         attempt = prepared.attempt
         state = shot.asset(kind)
         log.info("%s %s attempt %d (%s)", shot.id, kind.value, plan.number, plan.strategy.value)
+        profile = prepared.profile
+        self._maybe_free_for_profile(
+            profile.profile_id if profile is not None else None,
+            client=client,
+            sequential=sequential,
+        )
+        t0 = time.monotonic()
         try:
             if kind is AssetKind.STILL:
                 self._generate_still(
@@ -2251,6 +2675,7 @@ class ShotRunner:
                     repair_source=prepared.repair_source,
                     used_targets=prepared.still_targets,
                     client=client,
+                    profile=profile,
                 )
             else:
                 self._generate_video(
@@ -2266,6 +2691,7 @@ class ShotRunner:
                     driving_video=prepared.video_driving,
                     context_source=prepared.video_context_source,
                     client=client,
+                    profile=profile,
                 )
         except ConfigError:
             if plan.strategy is RetryStrategy.REPAIR_STILL:
@@ -2277,6 +2703,8 @@ class ShotRunner:
             # The job itself failed. Record it and let the retry loop try again.
             log.warning("%s %s attempt %d errored: %s", shot.id, kind.value, plan.number, exc)
             attempt.error = str(exc)
+        finally:
+            attempt.render_seconds = round(max(0.0, time.monotonic() - t0), 3)
 
     def _evaluate_prepared_attempt(self, prepared: _PreparedAttempt) -> None:
         attempt = prepared.attempt
@@ -2287,11 +2715,33 @@ class ShotRunner:
         plan = prepared.plan
         try:
             attempt.path = self._project.rel(prepared.destination)
-            attempt.qc = self._check(shot, kind, prepared.destination)
+            attempt.qc = self._check(shot, kind, prepared.destination, profile=prepared.profile)
         except (ComfyJobError, MediaToolError) as exc:
             log.warning("%s %s attempt %d errored: %s", shot.id, kind.value, plan.number, exc)
             attempt.error = str(exc)
             return
+        if kind is AssetKind.VIDEO and attempt.error is None:
+            try:
+                info = media.probe(prepared.destination)
+            except (MediaToolError, OSError):
+                info = None
+            if info is not None:
+                if (
+                    info.fps is not None
+                    and not isinstance(info.fps, bool)
+                    and math.isfinite(info.fps)
+                    and info.fps > 0.0
+                ):
+                    attempt.actual_fps = float(info.fps)
+                if (
+                    info.duration is not None
+                    and not isinstance(info.duration, bool)
+                    and math.isfinite(info.duration)
+                    and info.duration >= 0.0
+                ):
+                    attempt.actual_duration_sec = float(info.duration)
+                if isinstance(info.has_audio, bool):
+                    attempt.has_audio = info.has_audio
         outcome = "passed" if attempt.qc.passed else "failed: " + "; ".join(attempt.qc.issues)
         log.info(
             "%s %s attempt %d QC %.2f %s",
@@ -2569,13 +3019,23 @@ class ShotRunner:
                 _append_set_plate()
         return refs
 
-    def _still_reference_paths(self, shot: Shot, plate: Path | None) -> list[tuple[str, str, Path]]:
-        """Ordered ``(binding_param, prompt_role, path)`` triples uploaded to ``still``."""
+    def _still_reference_paths(
+        self,
+        shot: Shot,
+        plate: Path | None,
+        *,
+        template: WorkflowTemplate | None = None,
+    ) -> list[tuple[str, str, Path]]:
+        """Ordered ``(binding_param, prompt_role, path)`` triples uploaded to the still template."""
         if not shot.type.shows_singer:
             return []
+        active_template = template
+        if active_template is None:
+            prof = self._resolve_profile(shot, AssetKind.STILL)
+            active_template = prof.template if prof is not None else self._templates["still"]
         return self._collect_reference_paths(
             shot,
-            self._templates["still"],
+            active_template,
             plate,
             require_primary_reference=True,
         )
@@ -2622,8 +3082,161 @@ class ShotRunner:
                             break
         return refs
 
+    def _resolve_profile(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        *,
+        target_profile_override: str | None = None,
+        apply_legacy_lipsync_rescue: bool = True,
+    ) -> ResolvedProfile | None:
+        router = self._get_router()
+        if router is None:
+            return None
+        after_fallback = shot.fallback_from is not None and (
+            kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
+        )
+        effective_override = target_profile_override
+        if effective_override is None:
+            prior = shot.asset(kind).pass_attempts(after_fallback=after_fallback)
+            for prev in reversed(prior):
+                if (
+                    prev.strategy is RetryStrategy.ESCALATE_PROFILE
+                    and prev.profile_id
+                    and prev.error is None
+                ):
+                    effective_override = prev.profile_id
+                    break
+        draft = getattr(self, "_draft", False)
+        style_ctx = self._style_tags_context()
+        primary = router.resolve(
+            shot,
+            kind,
+            draft=draft,
+            style_tags_context=style_ctx,
+            target_profile_override=effective_override,
+            manifest=self._manifest,
+        )
+        if (
+            apply_legacy_lipsync_rescue
+            and kind is AssetKind.VIDEO
+            and effective_override is None
+            and not self._project.config.retry.profile_escalations
+            and "lipsync_rescue" in router.profiles
+            and router.effective_requires_audio(shot, kind)
+        ):
+            is_duet_lipsync = len(self._manifest.singing_characters(shot)) >= 2
+            if (
+                not is_duet_lipsync
+                and self._has_severe_lipsync_failure(shot)
+                and not primary.capabilities.supports_nag
+                and router.allows("lipsync_rescue")
+            ):
+                rescue = router.profiles["lipsync_rescue"]
+                if router.satisfies_shot(rescue, shot, kind):
+                    return rescue
+        return primary
+
+    def _prepare_plan(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        *,
+        can_repair: bool,
+        available_escalation: str | None,
+    ) -> Any:
+        if available_escalation is not None:
+            return self._policy.prepare(
+                shot,
+                kind,
+                can_repair=can_repair,
+                available_escalation=available_escalation,
+            )
+        return self._policy.prepare(shot, kind, can_repair=can_repair)
+
+    def _available_escalation(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        current_profile: ResolvedProfile | None,
+    ) -> str | None:
+        router = self._get_router()
+        if router is None or current_profile is None:
+            return None
+        after_fallback = shot.fallback_from is not None and (
+            kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
+        )
+        rules = list(self._project.config.retry.profile_escalations)
+        if (
+            not rules
+            and kind is AssetKind.VIDEO
+            and "lipsync_rescue" in router.profiles
+            and router.effective_requires_audio(shot, kind)
+        ):
+            is_duet_lipsync = len(self._manifest.singing_characters(shot)) >= 2
+            if (
+                not is_duet_lipsync
+                and self._has_severe_lipsync_failure(shot)
+                and not current_profile.capabilities.supports_nag
+            ):
+                rules = [
+                    ProfileEscalationRule(
+                        from_profile=current_profile.profile_id,
+                        on_failed_checks=["lipsync", "silence_mouth_closure"],
+                        to_profiles=["lipsync_rescue"],
+                        min_failures=1,
+                    )
+                ]
+        if not rules:
+            return None
+        return select_escalation_profile(
+            shot.asset(kind),
+            rules,
+            current_profile.profile_id,
+            router.profiles.keys(),
+            after_fallback=after_fallback,
+            policy_allows=router.allows,
+            capability_check=lambda pid: (
+                (prof := router.profiles.get(pid)) is not None
+                and router.satisfies_shot(prof, shot, kind)
+            ),
+        )
+
+    def _still_repair_profile(self, shot: Shot) -> ResolvedProfile | None:
+        router = self._get_router()
+        if router is None:
+            return None
+        draft = getattr(self, "_draft", False)
+        style_ctx = self._style_tags_context()
+        with suppress(ConfigError):
+            primary = router.resolve(
+                shot,
+                AssetKind.STILL,
+                draft=draft,
+                style_tags_context=style_ctx,
+                manifest=self._manifest,
+            )
+            if primary.template.accepts("reference_image") or primary.template.accepts("image"):
+                return primary
+        fallback_order = ("still", "t2i") if shot.type.shows_singer else ("t2i", "still")
+        for pid in (*fallback_order, *router.profiles):
+            prof = router.profiles.get(pid)
+            if (
+                prof is not None
+                and prof.capabilities.modality == "image"
+                and router.allows(pid)
+                and (prof.template.accepts("reference_image") or prof.template.accepts("image"))
+            ):
+                return prof
+        return None
+
     def _still_repair_template(self, shot: Shot) -> WorkflowTemplate | None:
         """Workflow template capable of in-place still editing (``reference_image`` / ``image``)."""
+        prof = self._still_repair_profile(shot)
+        if prof is not None:
+            return prof.template
+        if self._get_router() is not None:
+            return None
         if shot.type.shows_singer:
             tpl = self._templates.get("still")
             return (
@@ -2650,7 +3263,7 @@ class ShotRunner:
         re.IGNORECASE,
     )
 
-    def _still_negative_prompt(self, shot: Shot) -> str:
+    def _still_negative_prompt(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> str:
         parts = [self._manifest.visual_bible.negative_prompt]
         raw_still = shot.still.prompt_override or shot.still_prompt
         parts.extend(prompts.extract_negative_exclusions(raw_still))
@@ -2672,7 +3285,18 @@ class ShotRunner:
             if self._HOOD_DOWN_RE.search(combined_wardrobe):
                 parts.append("raised hood, hood up, hooded head")
         combined = ", ".join(p.strip(", ") for p in parts if p and p.strip(", "))
-        return prompts.merge_negative_prompt(combined, self._manifest.visual_bible.exclusions)
+        merged = prompts.merge_negative_prompt(combined, self._manifest.visual_bible.exclusions)
+        active_profile = profile
+        if active_profile is None and self._get_router() is not None:
+            with suppress(ConfigError):
+                active_profile = self._resolve_profile(shot, AssetKind.STILL)
+        if active_profile is not None:
+            return prompts.format_negative_prompt(
+                merged,
+                dialect=active_profile.prompt_dialect,
+                supports_nag=active_profile.capabilities.supports_nag,
+            )
+        return merged
 
     @staticmethod
     def _sanitize_retry_params(template: WorkflowTemplate, attempt: Attempt) -> dict[str, Any]:
@@ -2716,20 +3340,41 @@ class ShotRunner:
         repair_source: Path | None = None,
         used_targets: set[tuple[str, str]] | None = None,
         client: ComfyClient | None = None,
+        profile: ResolvedProfile | None = None,
     ) -> None:
         video = self._project.config.video
-        width, height = video.generation_size(draft=self._draft)
+        active_profile = profile
+        if active_profile is None:
+            if repair_source is not None:
+                active_profile = self._still_repair_profile(shot)
+            else:
+                active_profile = self._resolve_profile(
+                    shot, AssetKind.STILL, target_profile_override=attempt.profile_id
+                )
+        if active_profile is not None:
+            width, height = active_profile.resolve_size(
+                video.width, video.height, draft=self._draft, fallback_video_cfg=video
+            )
+        else:
+            width, height = video.generation_size(draft=self._draft)
         params: dict[str, Any] = {
             "positive_prompt": attempt.prompt,
-            "negative_prompt": self._still_negative_prompt(shot),
+            "negative_prompt": self._still_negative_prompt(shot, profile=active_profile),
             "seed": attempt.seed,
             "width": width,
             "height": height,
             **attempt.params,
         }
         if repair_source is not None:
-            template = self._still_repair_template(shot)
+            template = (
+                active_profile.template
+                if active_profile is not None
+                else self._still_repair_template(shot)
+            )
             assert template is not None  # guarded in _attempt
+            params.update(self._sanitize_retry_params(template, attempt))
+        elif active_profile is not None:
+            template = active_profile.template
             params.update(self._sanitize_retry_params(template, attempt))
         elif shot.type.shows_singer:
             template = self._templates["still"]
@@ -2778,8 +3423,16 @@ class ShotRunner:
         else:
             for param, _, ref_path in still_refs:
                 params[param] = self._upload(ref_path, client=client)
+        anchors_enforced = self._project.config.routing.enforce_approved_anchors or bool(
+            shot.anchor_asset_ids
+        )
+        if anchors_enforced and shot.anchor_asset_ids:
+            for anchor_id in shot.anchor_asset_ids:
+                if "/" in anchor_id:
+                    self._project.path(anchor_id)
         if (
             repair_source is None
+            and not anchors_enforced
             and shot.continuity is ContinuityMode.REFRAME
             and template.accepts("previous_frame")
         ):
@@ -2828,22 +3481,37 @@ class ShotRunner:
             return False
         return True
 
-    def _render_skin_fix(self, job: _SkinFixJob, *, client: ComfyClient | None = None) -> None:
+    def _render_skin_fix(
+        self,
+        job: _SkinFixJob,
+        *,
+        client: ComfyClient | None = None,
+        sequential: bool = False,
+    ) -> None:
         """Run the GPU render portion of skin_fix into a temp file on disk."""
         prepared = job.prepared
         shot = prepared.shot
         attempt = prepared.attempt
         destination = prepared.destination
         skin_cfg = self._project.config.skin_fix
-        skin_template = self._templates["skin_fix"]
+        router = self._get_router()
+        skin_profile = router.profiles.get("skin_fix") if router is not None else None
+        skin_template = (
+            skin_profile.template if skin_profile is not None else self._templates["skin_fix"]
+        )
         video = self._project.config.video
-        width, height = video.generation_size(draft=self._draft)
+        if skin_profile is not None:
+            width, height = skin_profile.resolve_size(
+                video.width, video.height, draft=self._draft, fallback_video_cfg=video
+            )
+        else:
+            width, height = video.generation_size(draft=self._draft)
         strength = float(skin_cfg.strength_by_framing.get(shot.framing.value, 0.3))
         job.strength = strength
         params: dict[str, Any] = {
             "image": self._upload(destination, client=client),
             "positive_prompt": attempt.prompt,
-            "negative_prompt": self._still_negative_prompt(shot),
+            "negative_prompt": self._still_negative_prompt(shot, profile=skin_profile),
             "seed": attempt.seed,
             "width": width,
             "height": height,
@@ -2858,6 +3526,11 @@ class ShotRunner:
         os.close(fd)
         skin_dst = Path(tmp_name)
         job.skin_dst = skin_dst
+        self._maybe_free_for_profile(
+            skin_profile.profile_id if skin_profile is not None else "skin_fix",
+            client=client,
+            sequential=sequential,
+        )
         try:
             self._run_comfy(
                 skin_template.render(params),
@@ -2887,10 +3560,14 @@ class ShotRunner:
         shot = prepared.shot
         attempt = prepared.attempt
         destination = prepared.destination
-        skin_template = self._templates["skin_fix"]
+        router = self._get_router()
+        skin_profile = router.profiles.get("skin_fix") if router is not None else None
+        skin_template = (
+            skin_profile.template if skin_profile is not None else self._templates["skin_fix"]
+        )
         assert attempt.qc is not None
         try:
-            skin_qc = self._check(shot, AssetKind.STILL, skin_dst)
+            skin_qc = self._check(shot, AssetKind.STILL, skin_dst, profile=skin_profile)
             orig_qc = attempt.qc
             if skin_qc.passed and (orig_qc.score - skin_qc.score) <= 0.05 + 1e-9:
                 os.replace(skin_dst, destination)
@@ -2934,6 +3611,7 @@ class ShotRunner:
         destination: Path,
         *,
         client: ComfyClient | None = None,
+        sequential: bool = False,
     ) -> None:
         """Run optional 1-pass skin_fix refinement on an approved singer still with QC guard."""
         prepared = _PreparedAttempt(
@@ -2948,7 +3626,20 @@ class ShotRunner:
         if not self._needs_skin_fix(prepared):
             return
         job = _SkinFixJob(prepared=prepared, cutaway_rescue=None)
-        self._render_skin_fix(job, client=client)
+        if isinstance(getattr(self, "_comfy_provider", None), ProfileAwareComfyProvider):
+            router = self._get_router()
+            skin_profile = router.profiles.get("skin_fix") if router is not None else None
+            skin_client, skin_lease = self._acquire_shot_client(profile=skin_profile)
+            exc_info: tuple[Any, Any, Any] = (None, None, None)
+            try:
+                self._render_skin_fix(job, client=skin_client, sequential=False)
+            except BaseException:
+                exc_info = sys.exc_info()
+                raise
+            finally:
+                self._release_shot_client(skin_client, skin_lease, exc_info)
+        else:
+            self._render_skin_fix(job, client=client, sequential=sequential)
         self._evaluate_skin_fix(job)
 
     @staticmethod
@@ -3018,16 +3709,8 @@ class ShotRunner:
         return mask_1_path, mask_2_path
 
     @staticmethod
-    def _template_label(template: Any) -> str:
-        name = getattr(template, "name", "") or ""
-        bindings = getattr(template, "bindings", None)
-        wf = getattr(bindings, "workflow", "") or ""
-        return f"{name} {wf}".lower()
-
-    @staticmethod
-    def _is_single_speaker_infinitetalk(template: WorkflowTemplate) -> bool:
-        wf_name = ShotRunner._template_label(template)
-        return "infinitetalk" in wf_name and not (
+    def _has_duet_masks(template: WorkflowTemplate) -> bool:
+        return (
             template.accepts("audio_2")
             and template.accepts("mask_1")
             and template.accepts("mask_2")
@@ -3035,18 +3718,21 @@ class ShotRunner:
 
     def _select_lipsync_template(self, shot: Shot, *, is_duet_lipsync: bool) -> WorkflowTemplate:
         ls_tpl = self._templates["lipsync"]
-        if is_duet_lipsync and self._is_single_speaker_infinitetalk(ls_tpl):
+        ls_meta = ls_tpl.effective_profile(profile_id="lipsync")
+        ls_caps = ls_meta.capabilities
+        if is_duet_lipsync and ls_caps is not None and "duet_audio_masks" not in ls_caps.inputs:
             rescue_tpl = self._templates.get("lipsync_rescue")
             if (
                 rescue_tpl is not None
                 and self._template_supports_lipsync_audio(rescue_tpl)
-                and not self._is_single_speaker_infinitetalk(rescue_tpl)
+                and self._has_duet_masks(rescue_tpl)
             ):
                 return rescue_tpl
         if (
             not is_duet_lipsync
             and self._has_severe_lipsync_failure(shot)
-            and "ltx" in self._template_label(ls_tpl)
+            and ls_caps is not None
+            and not ls_caps.supports_nag
         ):
             rescue_tpl = self._templates.get("lipsync_rescue")
             if rescue_tpl is not None and self._template_supports_lipsync_audio(rescue_tpl):
@@ -3054,13 +3740,16 @@ class ShotRunner:
         return ls_tpl
 
     def _video_template(self, shot: Shot) -> WorkflowTemplate:
-        is_lipsync = shot.type is ShotType.LIPSYNC
+        prof = self._resolve_profile(shot, AssetKind.VIDEO)
+        if prof is not None:
+            return prof.template
+        is_lipsync = shot.type is ShotType.LIPSYNC or shot.requires_audio_input
         is_duet_lipsync = is_lipsync and len(self._manifest.singing_characters(shot)) >= 2
         if is_duet_lipsync:
             duet_tpl = self._templates.get("lipsync_duet")
             if duet_tpl is not None and self._template_supports_lipsync_audio(duet_tpl):
                 return duet_tpl
-        if self._draft and "draft_video" in self._templates:
+        if getattr(self, "_draft", False) and "draft_video" in self._templates:
             draft_tpl = self._templates["draft_video"]
             if not is_lipsync or self._template_supports_lipsync_audio(draft_tpl):
                 return draft_tpl
@@ -3107,9 +3796,19 @@ class ShotRunner:
         return False
 
     @staticmethod
-    def _video_uses_audio_video(shot: Shot, template: WorkflowTemplate) -> bool:
+    def _video_uses_audio_video(
+        shot: Shot,
+        template: WorkflowTemplate,
+        *,
+        effective_requires_audio: bool | None = None,
+    ) -> bool:
+        req_audio = (
+            effective_requires_audio
+            if effective_requires_audio is not None
+            else (shot.type is ShotType.LIPSYNC or shot.requires_audio_input)
+        )
         return (
-            shot.type is ShotType.LIPSYNC and template.accepts("audio_video")
+            req_audio and template.accepts("audio_video")
         ) or "audio_video" in template.bindings.required
 
     def _generate_video(
@@ -3127,38 +3826,62 @@ class ShotRunner:
         driving_video: Path | None = None,
         context_source: tuple[Shot, Path, int] | None = None,
         client: ComfyClient | None = None,
+        profile: ResolvedProfile | None = None,
     ) -> None:
         video = self._project.config.video
-        width, height = video.generation_size(draft=self._draft)
         still = shot.still.selected
         assert still is not None and still.path is not None  # guarded in _run_asset
         still_path = self._project.path(still.path)
         clip_duration = round(shot.audio_slice.end - shot.audio_slice.start, 3)
-        template = self._video_template(shot)
-        gen_fps, gen_frames = self._effective_video_grid(shot, video)
+        router = self._get_router()
+        active_profile = profile
+        if active_profile is None:
+            active_profile = self._resolve_profile(
+                shot, AssetKind.VIDEO, target_profile_override=attempt.profile_id
+            )
+        template = (
+            active_profile.template if active_profile is not None else self._video_template(shot)
+        )
+        effective_requires_audio = (
+            router.effective_requires_audio(shot, AssetKind.VIDEO)
+            if router is not None
+            else (shot.type is ShotType.LIPSYNC or shot.requires_audio_input)
+        )
+        if active_profile is not None:
+            width, height = active_profile.resolve_size(
+                video.width, video.height, draft=self._draft, fallback_video_cfg=video
+            )
+            gen_fps = active_profile.effective_fps(video, is_lipsync=effective_requires_audio)
+            gen_frames = active_profile.quantize_frames(
+                clip_duration,
+                fallback_video_cfg=video,
+                is_lipsync=effective_requires_audio,
+            )
+        else:
+            width, height = video.generation_size(draft=self._draft)
+            gen_fps, gen_frames = self._effective_video_grid(shot, video)
         # When audio_mirror_pad extends the vocal slice to cover the quantized (e.g. 8n+1) frame
-        # grid, pass the padded grid duration so workflow audio trimmers (e.g. LTX
-        # TrimAudioDuration) do not chop the mirror-padded tail back down to clip_duration.
+        # grid, pass the padded grid duration so workflow audio trimmers do not chop the
+        # mirror-padded tail back down to clip_duration.
         workflow_duration = (
             round(max(clip_duration, gen_frames / max(gen_fps, 1)), 3)
             if video.audio_mirror_pad and template.accepts("num_frames")
             else clip_duration
         )
-        neg_prompt = prompts.merge_negative_prompt(
+        raw_neg_prompt = prompts.merge_negative_prompt(
             self._manifest.visual_bible.negative_prompt,
             self._manifest.visual_bible.exclusions,
         )
-        wf_label = self._template_label(template)
-        if (
-            not self._draft
-            and "ltx" in wf_label
-            and video.size_multiple == 1
-            and (width % 64 != 0 or height % 64 != 0)
-        ):
-            width, height = _snap_size(width, height, 64)
-        # LTX2_NAG on LTX lip-sync collapses mouth aperture and triples visual artifacts;
-        # keep NAG disabled on LTX lip-sync workflows even when comfy.nag_enabled is set.
-        allow_nag = not (shot.type is ShotType.LIPSYNC and "ltx" in wf_label)
+        if active_profile is not None:
+            allow_nag = active_profile.capabilities.supports_nag
+            neg_prompt = prompts.format_negative_prompt(
+                raw_neg_prompt,
+                dialect=active_profile.prompt_dialect,
+                supports_nag=allow_nag,
+            )
+        else:
+            allow_nag = True
+            neg_prompt = raw_neg_prompt
         retry_params = self._sanitize_retry_params(template, attempt)
         params: dict[str, Any] = {
             "positive_prompt": attempt.prompt,
@@ -3176,7 +3899,10 @@ class ShotRunner:
             "fps": gen_fps,
             **retry_params,
         }
-        if template.accepts("latent_width") and template.accepts("latent_height"):
+        needs_latent = (
+            active_profile is not None and active_profile.capabilities.requires_latent_size
+        ) or (template.accepts("latent_width") and template.accepts("latent_height"))
+        if needs_latent and template.accepts("latent_width") and template.accepts("latent_height"):
             lat_w, lat_h = self._compute_infinitetalk_latent_size(width, height)
             params.setdefault("latent_width", lat_w)
             params.setdefault("latent_height", lat_h)
@@ -3184,16 +3910,19 @@ class ShotRunner:
             params.setdefault("motion_speed", float(shot.motion_speed))
         for param, _, ref_path in video_refs or ():
             params[param] = self._upload(ref_path, client=client)
-        if shot.type is ShotType.LIPSYNC or "audio" in template.bindings.required:
+        if (effective_requires_audio or "audio" in template.bindings.required) and (
+            template.accepts("audio") or template.accepts("audio_2")
+        ):
             audio_path = (
-                self._ensure_conditioning_audio(shot)
-                if shot.type is ShotType.LIPSYNC
-                else self._ensure_audio_slice(shot)
+                self._ensure_conditioning_audio(shot, profile=active_profile)
+                if effective_requires_audio
+                else self._ensure_audio_slice(shot, profile=active_profile)
             )
             uploaded_audio = self._upload(audio_path, client=client)
-            params["audio"] = uploaded_audio
+            if template.accepts("audio"):
+                params["audio"] = uploaded_audio
             is_duet_lipsync = (
-                shot.type is ShotType.LIPSYNC and len(self._manifest.singing_characters(shot)) >= 2
+                effective_requires_audio and len(self._manifest.singing_characters(shot)) >= 2
             )
             if template.accepts("audio_2") and (
                 is_duet_lipsync or "audio_2" in template.bindings.required
@@ -3213,14 +3942,18 @@ class ShotRunner:
                 params["mask_2"] = self._upload(mask_2_path, client=client)
                 if template.accepts("speaker_mode"):
                     params["speaker_mode"] = "two_speakers"
-        if self._video_uses_audio_video(shot, template):
+        if self._video_uses_audio_video(
+            shot, template, effective_requires_audio=effective_requires_audio
+        ):
             params["audio_video"] = self._upload(
-                self._ensure_audio_video_slice(shot), client=client
+                self._ensure_audio_video_slice(shot, profile=active_profile), client=client
             )
         resolved_char_videos = (
             char_ref_videos
             if char_ref_videos is not None
-            else self._collect_character_ref_videos(shot, template)
+            else self._collect_character_ref_videos(
+                shot, template, effective_requires_audio=effective_requires_audio
+            )
         )
         for ref_slot, _label, ref_video_path, _reused in resolved_char_videos:
             params[ref_slot] = self._upload(self._with_audio(ref_video_path), client=client)
@@ -3385,7 +4118,14 @@ class ShotRunner:
             extras.append((f"Prop: {prop_name}", prop_path))
         return extras
 
-    def _check(self, shot: Shot, kind: AssetKind, path: Path) -> QCReport:
+    def _check(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        path: Path,
+        *,
+        profile: ResolvedProfile | None = None,
+    ) -> QCReport:
         # The vision judge sees the whole reference sheet (every angle). It gets the image as a
         # path, so it works even when face analysis is unavailable.
         reference = self._reference_set(shot) if shot.type.shows_singer else None
@@ -3396,9 +4136,17 @@ class ShotRunner:
         )
         extra_references = self._extra_reference_images(shot)
         identity = self._identity_for(shot)
-        expected_size = (
-            self._project.config.video.generation_size(draft=True) if self._draft else None
-        )
+        if self._draft:
+            video = self._project.config.video
+            expected_size = (
+                profile.resolve_size(
+                    video.width, video.height, draft=True, fallback_video_cfg=video
+                )
+                if profile is not None
+                else video.generation_size(draft=True)
+            )
+        else:
+            expected_size = None
         if kind is AssetKind.STILL:
             return self._gates.image.evaluate(
                 path,
@@ -3413,7 +4161,7 @@ class ShotRunner:
             path,
             shot,
             self._manifest,
-            self._ensure_audio_slice(shot),
+            self._ensure_audio_slice(shot, profile=profile),
             identity,
             reference_image=reference_image,
             extra_references=extra_references or None,
@@ -3485,6 +4233,93 @@ class ShotRunner:
             return False
         return sync_check.metrics["correlation"] < retry_cfg.smart_cutaway_max_correlation
 
+    def _can_fall_back_to_performance(self, shot: Shot) -> bool:
+        router = self._get_router()
+        if router is None:
+            return "i2v" in self._templates
+        probe_shot = shot.model_copy(
+            update={
+                "type": ShotType.PERFORMANCE,
+                "singers": [],
+                "requires_audio_input": False,
+                "video_role": VideoRole.MULTI_REF_PERFORMANCE,
+            }
+        )
+        try:
+            router.resolve(
+                probe_shot,
+                AssetKind.VIDEO,
+                draft=getattr(self, "_draft", False),
+                style_tags_context=self._style_tags_context(),
+                manifest=self._manifest,
+            )
+            return True
+        except ConfigError:
+            return False
+
+    def _can_fall_back_to_broll(self, shot: Shot) -> bool:
+        router = self._get_router()
+        if router is None:
+            return "t2i" in self._templates and "i2v" in self._templates
+        probe_shot = shot.model_copy(
+            update={
+                "type": ShotType.BROLL,
+                "character": None,
+                "characters": [],
+                "singers": [],
+                "wardrobe": None,
+                "character_wardrobes": {},
+                "requires_audio_input": False,
+                "image_role": ImageRole.SCENE_STILL,
+                "video_role": VideoRole.ATMOSPHERIC_CUTAWAY,
+            }
+        )
+        draft = getattr(self, "_draft", False)
+        style_ctx = self._style_tags_context()
+        try:
+            router.resolve(
+                probe_shot,
+                AssetKind.STILL,
+                draft=draft,
+                style_tags_context=style_ctx,
+                manifest=self._manifest,
+            )
+            router.resolve(
+                probe_shot,
+                AssetKind.VIDEO,
+                draft=draft,
+                style_tags_context=style_ctx,
+                manifest=self._manifest,
+            )
+            return True
+        except ConfigError:
+            return False
+
+    def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:
+        if (
+            self._project.config.retry.lipsync_fallback_mode == "broll"
+            and self._can_fall_back_to_broll(shot)
+        ):
+            return True
+        return self._can_fall_back_to_performance(shot)
+
+    def _can_restart_still(self, shot: Shot) -> bool:
+        router = self._get_router()
+        if router is None:
+            still_template_key = "still" if shot.type.shows_singer else "t2i"
+            return still_template_key in self._templates
+        try:
+            router.resolve(
+                shot,
+                AssetKind.STILL,
+                draft=getattr(self, "_draft", False),
+                style_tags_context=self._style_tags_context(),
+                manifest=self._manifest,
+            )
+            return True
+        except ConfigError:
+            return False
+
     def _begin_cutaway_rescue(
         self,
         shot: Shot,
@@ -3495,11 +4330,7 @@ class ShotRunner:
     ) -> _CutawayRescueContext | None:
         """Reserve a cutaway slot under ``_manifest_lock`` and snapshot ``shot`` for rollback."""
         with self._manifest_lock:
-            if (
-                not self._can_become_cutaway(shot)
-                or "t2i" not in self._templates
-                or "i2v" not in self._templates
-            ):
+            if not self._can_become_cutaway(shot) or not self._can_fall_back_to_broll(shot):
                 return None
             # Snapshot mutable shot fields so a failed cutaway still or exception rolls back
             # cleanly. Mutating shot.type to BROLL under _manifest_lock also reserves this
@@ -3516,6 +4347,11 @@ class ShotRunner:
                 shot.still_prompt,
                 shot.motion_prompt,
                 shot.still.model_copy(deep=True),
+                shot.image_role,
+                shot.video_role,
+                shot.requires_audio_input,
+                shot.image_profile,
+                shot.video_profile,
             )
             shot.fallback_from, shot.type = shot.type, ShotType.BROLL
             shot.continuity = ContinuityMode.CUT
@@ -3524,6 +4360,11 @@ class ShotRunner:
             shot.singers = []
             shot.wardrobe = None
             shot.character_wardrobes = {}
+            shot.image_role = ImageRole.SCENE_STILL
+            shot.video_role = VideoRole.ATMOSPHERIC_CUTAWAY
+            shot.requires_audio_input = False
+            shot.image_profile = None
+            shot.video_profile = None
             shot.still_prompt = (
                 f"Empty atmospheric cutaway in {shot.setting or 'the scene'}, "
                 "evoking the mood of the song with dramatic light and texture. No people."
@@ -3562,6 +4403,11 @@ class ShotRunner:
                 shot.still_prompt,
                 shot.motion_prompt,
                 shot.still,
+                shot.image_role,
+                shot.video_role,
+                shot.requires_audio_input,
+                shot.image_profile,
+                shot.video_profile,
             ) = ctx.snapshot
 
     def _commit_cutaway_rescue(self, ctx: _CutawayRescueContext) -> None:
@@ -3668,7 +4514,7 @@ class ShotRunner:
         if (
             not self._project.config.retry.lipsync_fallback
             or shot.type is not ShotType.LIPSYNC
-            or "i2v" not in self._templates
+            or not self._can_fall_back_from_lipsync(shot)
         ):
             return False
         if (
@@ -3688,12 +4534,14 @@ class ShotRunner:
         if (
             not self._project.config.retry.lipsync_fallback
             or shot.type is not ShotType.LIPSYNC
-            or "i2v" not in self._templates
+            or not self._can_fall_back_to_performance(shot)
         ):
             return False
         with self._manifest_lock:
             shot.fallback_from, shot.type = shot.type, ShotType.PERFORMANCE
             shot.singers = []
+            shot.requires_audio_input = False
+            shot.video_role = VideoRole.MULTI_REF_PERFORMANCE
             shot.motion_prompt = prompts.PERFORMANCE_MOTION
             # Retire the lip-sync takes: they are not candidates for the performance shot, and
             # an INITIAL take opened after an earlier still replacement would otherwise be read
@@ -3716,10 +4564,9 @@ class ShotRunner:
     ) -> bool:
         """Restart from a regenerated still when video attempt 1 fails ``vision_character``."""
         retry = self._project.config.retry
-        still_template_key = "still" if shot.type.shows_singer else "t2i"
         if (
             not retry.restart_still_on_character_fail
-            or still_template_key not in self._templates
+            or not self._can_restart_still(shot)
             or attempt.error is not None
             or attempt.qc is None
             or attempt.qc.passed
@@ -3868,7 +4715,7 @@ class ShotRunner:
                 merged.append([a, b])
         return [(round(a, 4), round(b, 4)) for a, b in merged if b - a >= 0.01]
 
-    def _ensure_audio_slice(self, shot: Shot) -> Path:
+    def _ensure_audio_slice(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> Path:
         """The shot's audio slice, cut again whenever its timing or its source audio changed.
 
         A sidecar next to the slice records what it was cut from. A slice left over from an
@@ -3882,6 +4729,7 @@ class ShotRunner:
         )
         use_vocals = source == "vocals" and (
             shot.type is ShotType.LIPSYNC
+            or shot.requires_audio_input
             or bool(inputs.vocals and self._project.path(inputs.vocals).is_file())
         )
         chosen_rel = inputs.vocals if use_vocals else inputs.mix
@@ -3895,7 +4743,30 @@ class ShotRunner:
         source_stat = source_path.stat()
         mute_spans = self._effective_mute_spans(shot)
         video_cfg = self._project.config.video
-        gen_fps, gen_frames = self._effective_video_grid(shot, video_cfg)
+        active_profile = profile
+        router = self._get_router()
+        if active_profile is None and router is not None:
+            with suppress(ConfigError):
+                active_profile = self._resolve_profile(shot, AssetKind.VIDEO)
+        if active_profile is not None:
+            is_lipsync = (
+                router.effective_requires_audio(shot, AssetKind.VIDEO)
+                if router is not None
+                else (shot.type is ShotType.LIPSYNC or shot.requires_audio_input)
+            )
+            clip_duration = max(0.0, shot.audio_slice.end - shot.audio_slice.start)
+            gen_fps = active_profile.effective_fps(video_cfg, is_lipsync=is_lipsync)
+            gen_frames = active_profile.quantize_frames(
+                clip_duration, fallback_video_cfg=video_cfg, is_lipsync=is_lipsync
+            )
+            vae_offset = (
+                active_profile.temporal.audio_vae_offset_seconds
+                if active_profile.temporal.audio_vae_offset_seconds is not None
+                else video_cfg.audio_vae_offset_seconds
+            )
+        else:
+            gen_fps, gen_frames = self._effective_video_grid(shot, video_cfg)
+            vae_offset = video_cfg.audio_vae_offset_seconds
         target_dur = round(gen_frames / max(gen_fps, 1), 6)
         stamp: dict[str, Any] = {
             "source": source_path.name,
@@ -3903,7 +4774,7 @@ class ShotRunner:
             "source_mtime_ns": source_stat.st_mtime_ns,
             "start": round(shot.audio_slice.start, 4),
             "end": round(shot.audio_slice.end, 4),
-            "vae_offset": round(video_cfg.audio_vae_offset_seconds, 6),
+            "vae_offset": round(vae_offset, 6),
             "mirror_pad": video_cfg.audio_mirror_pad,
             "target_duration": target_dur,
         }
@@ -3918,14 +4789,12 @@ class ShotRunner:
                     shot.audio_slice.start,
                     shot.audio_slice.end,
                     target_duration=target_dur if video_cfg.audio_mirror_pad else None,
-                    vae_offset_seconds=video_cfg.audio_vae_offset_seconds,
+                    vae_offset_seconds=vae_offset,
                     mirror_pad=video_cfg.audio_mirror_pad,
                 )
                 if mute_spans:
                     # Align relative mute offsets with prepare_audio_slice's VAE-shifted start.
-                    effective_slice_start = (
-                        shot.audio_slice.start + video_cfg.audio_vae_offset_seconds
-                    )
+                    effective_slice_start = shot.audio_slice.start + vae_offset
                     rel_mutes = [
                         (a - effective_slice_start, b - effective_slice_start)
                         for a, b in mute_spans
@@ -3943,11 +4812,17 @@ class ShotRunner:
                 atomic_write(marker, json.dumps(stamp))
         return path
 
-    def _ensure_conditioning_audio(self, shot: Shot) -> Path:
+    def _ensure_conditioning_audio(
+        self, shot: Shot, *, profile: ResolvedProfile | None = None
+    ) -> Path:
         """Conditioned vocal slice for lip-sync generation; QC still scores the original slice."""
-        raw_path = self._ensure_audio_slice(shot)
+        raw_path = (
+            self._ensure_audio_slice(shot)
+            if profile is None
+            else self._ensure_audio_slice(shot, profile=profile)
+        )
         plugin_name = self._project.config.plugins.audio_conditioner
-        if not plugin_name or shot.type is not ShotType.LIPSYNC:
+        if not plugin_name or not (shot.type is ShotType.LIPSYNC or shot.requires_audio_input):
             return raw_path
         try:
             fn = plugins.load_plugin(plugins.AUDIO_CONDITIONERS_GROUP, plugin_name)
@@ -4013,11 +4888,17 @@ class ShotRunner:
             )
             return raw_path
 
-    def _ensure_audio_video_slice(self, shot: Shot) -> Path:
+    def _ensure_audio_video_slice(
+        self, shot: Shot, *, profile: ResolvedProfile | None = None
+    ) -> Path:
         wav_path = (
-            self._ensure_conditioning_audio(shot)
-            if shot.type is ShotType.LIPSYNC
-            else self._ensure_audio_slice(shot)
+            self._ensure_conditioning_audio(shot, profile=profile)
+            if (shot.type is ShotType.LIPSYNC or shot.requires_audio_input)
+            else (
+                self._ensure_audio_slice(shot)
+                if profile is None
+                else self._ensure_audio_slice(shot, profile=profile)
+            )
         )
         mp4_path = self._project.audio_video_slice_path(shot.id)
         wav_stat = wav_path.stat()
@@ -4028,7 +4909,11 @@ class ShotRunner:
             if wav_resolved.is_relative_to(project_root)
             else str(wav_resolved)
         )
-        fps = self._project.config.video.fps
+        fps = (
+            profile.effective_fps(self._project.config.video, is_lipsync=True)
+            if profile is not None
+            else self._project.config.video.fps
+        )
         stamp: dict[str, Any] = {
             "wav_path": wav_key,
             "wav_size": wav_stat.st_size,
