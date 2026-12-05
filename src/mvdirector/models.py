@@ -89,11 +89,11 @@ def apply_legacy_prompt_profile(data: Any, where: str, *, still_key: str, motion
 
     cleaned = dict(data)
     raw = cleaned.pop("prompt_profile")
-    if raw is None:
-        return cleaned
+    # Accept exactly what 1.2 accepted (no null, no surrounding whitespace) so a project.yaml
+    # that loads here also loads on earlier 1.x releases.
     if not isinstance(raw, str):
         raise ValueError(f"{where}.prompt_profile must be a string.")
-    still_cue, motion_cue = legacy.prompt_profile_cues(raw.strip(), where=where)
+    still_cue, motion_cue = legacy.prompt_profile_cues(raw, where=where)
     if still_cue is not None and cleaned.get(still_key) is None:
         cleaned[still_key] = still_cue
     if motion_cue is not None and cleaned.get(motion_key) is None:

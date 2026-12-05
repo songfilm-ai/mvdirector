@@ -41,6 +41,7 @@ from mvdirector.config import (
     RoutingConfig,
     RoutingRuleConfig,
 )
+from mvdirector.errors import ConfigError
 from mvdirector.generation.runner import RunBudget, ShotRunner
 from mvdirector.models import (
     AssetKind,
@@ -523,3 +524,22 @@ def test_cli_profiles_dir_table_json_and_validation(tmp_path: Path) -> None:
 def test_init_project_scaffolds_neutral_starters(tmp_path: Path, name: str) -> None:
     proj_dir = api.init_project(tmp_path / f"song_{name}")
     assert (proj_dir / "workflows" / f"{name}.bindings.json").is_file()
+
+
+def test_list_profiles_skips_non_regular_entries_and_caps_size(tmp_path: Path) -> None:
+    """QA #95: a directory or FIFO named *.bindings.json must not crash or hang the listing."""
+    import os
+
+    catalog = tmp_path / "catalog"
+    _write_catalog(catalog)
+    (catalog / "folder.bindings.json").mkdir()
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(catalog / "pipe.bindings.json")
+    ids = {e.profile_id for e in list_bundled_profiles(directory=catalog)}
+    assert ids == {"open_image", "noncommercial_image", "big_video", "gated_video"}
+
+    big = tmp_path / "big"
+    big.mkdir()
+    (big / "huge.bindings.json").write_text(" " * (1024 * 1024 + 1), encoding="utf-8")
+    with pytest.raises(ConfigError, match="larger than"):
+        list_bundled_profiles(directory=big)

@@ -150,10 +150,15 @@ class VideoPreset:
     lipsync_widest_framing: str | None = None
     workflow_note: str | None = None
     deprecated: bool = False
+    # Deprecated legacy presets write the 1.2 ``comfy.prompt_profile`` key verbatim so the
+    # project.yaml stays loadable by earlier 1.x releases (removed in 2.0).
+    legacy_prompt_profile: str | None = None
 
     @property
     def prompt_profile(self) -> str | None:
         """Deprecated view of the removed field (removed in 2.0)."""
+        if self.legacy_prompt_profile is not None:
+            return self.legacy_prompt_profile
         if self.still_prompt_cue is None and self.motion_prompt_cue is None:
             return None
         return _legacy_compat.prompt_profile_for_cues(self.still_prompt_cue, self.motion_prompt_cue)
@@ -167,6 +172,17 @@ class _PresetMap(dict[str, VideoPreset]):
         if preset is None:
             raise KeyError(key)
         return preset
+
+    def __contains__(self, key: object) -> bool:
+        if dict.__contains__(self, key):
+            return True
+        return isinstance(key, str) and key in _legacy_compat.LEGACY_VIDEO_PRESETS
+
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        try:
+            return self[key]
+        except KeyError:
+            return default
 
 
 VIDEO_PRESETS: dict[str, VideoPreset] = _PresetMap(
@@ -206,15 +222,14 @@ VIDEO_PRESETS: dict[str, VideoPreset] = _PresetMap(
 def resolve_video_preset(key: str) -> VideoPreset | None:
     """Return the preset for ``key``, including deprecated legacy keys (removed in 2.0)."""
     cleaned = key.strip().lower()
-    if cleaned in VIDEO_PRESETS:
-        return VIDEO_PRESETS[cleaned]
+    # Plain dict lookups: the mapping's own ``in`` / ``[]`` fall back to this function.
+    grid_preset = dict.get(VIDEO_PRESETS, cleaned)
+    if grid_preset is not None:
+        return grid_preset
     legacy = _legacy_compat.LEGACY_VIDEO_PRESETS.get(cleaned)
     if legacy is None:
         return None
-    still_cue, motion_cue = (None, None)
     profile_name = legacy.get("prompt_profile")
-    if isinstance(profile_name, str):
-        still_cue, motion_cue = _legacy_compat.LEGACY_PROMPT_CUES[profile_name]
     return VideoPreset(
         key=cleaned,
         label=str(legacy["label"]),
@@ -222,11 +237,10 @@ def resolve_video_preset(key: str) -> VideoPreset | None:
         frame_offset=legacy["frame_offset"],  # type: ignore[arg-type]
         size_multiple=legacy["size_multiple"],  # type: ignore[arg-type]
         max_clip_seconds=legacy["max_clip_seconds"],  # type: ignore[arg-type]
-        still_prompt_cue=still_cue,
-        motion_prompt_cue=motion_cue,
         lipsync_widest_framing=legacy.get("lipsync_widest_framing"),  # type: ignore[arg-type]
         workflow_note=legacy.get("workflow_note"),  # type: ignore[arg-type]
         deprecated=True,
+        legacy_prompt_profile=profile_name if isinstance(profile_name, str) else None,
     )
 
 
@@ -1182,6 +1196,15 @@ def apply_setup_config(project_dir: Path, options: SetupOptions) -> Path:
         if preset.max_clip_seconds is not None:
             formatted_updates.append(
                 ("video", "max_clip_seconds", format_yaml_scalar(preset.max_clip_seconds), False)
+            )
+        if preset.legacy_prompt_profile is not None:
+            formatted_updates.append(
+                (
+                    "comfy",
+                    "prompt_profile",
+                    format_yaml_scalar(preset.legacy_prompt_profile),
+                    False,
+                )
             )
         for field_name, value in (
             ("still_prompt_cue", preset.still_prompt_cue),

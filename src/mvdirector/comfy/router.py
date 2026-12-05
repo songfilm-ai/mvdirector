@@ -752,6 +752,9 @@ class BundledProfileInfo:
         }
 
 
+_MAX_BINDINGS_FILE_BYTES = 1024 * 1024
+
+
 def list_bundled_profiles(
     policy: PolicyConfig | None = None,
     *,
@@ -777,10 +780,18 @@ def list_bundled_profiles(
     )
     results: list[BundledProfileInfo] = []
     for entry in entries:
+        # Skip directories, FIFOs and devices that merely carry the suffix (reading a FIFO
+        # would block forever); cap size so a stray large file cannot exhaust memory.
+        if not entry.is_file():
+            continue
         stem = entry.name.removesuffix(".bindings.json")
         try:
+            if isinstance(entry, Path) and entry.stat().st_size > _MAX_BINDINGS_FILE_BYTES:
+                raise ConfigError(
+                    f"Bindings file {entry.name} is larger than {_MAX_BINDINGS_FILE_BYTES} bytes."
+                )
             bindings = WorkflowBindings.model_validate_json(entry.read_text(encoding="utf-8"))
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             raise ConfigError(f"Invalid bindings file {entry.name}: {exc}") from exc
         template = WorkflowTemplate(stem, bindings, graph={})
         meta = template.effective_profile(profile_id=stem)

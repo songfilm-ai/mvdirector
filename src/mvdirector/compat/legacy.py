@@ -131,6 +131,9 @@ def composer_prompt_cue(
     """Resolve the deprecated ``prompt_profile=`` keyword on the prompt composers."""
     if prompt_profile is None or prompt_cue is not None:
         return prompt_cue
+    # 1.2 composers ignored names they did not know, so only known names map to a cue here.
+    if prompt_profile not in LEGACY_PROMPT_PROFILE_NAMES:
+        return None
     still_cue, motion_cue = prompt_profile_cues(prompt_profile, where="compose")
     return motion_cue if is_motion else still_cue
 

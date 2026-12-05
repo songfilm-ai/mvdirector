@@ -11,6 +11,7 @@ module and the legacy templates in mvdirector 2.0.
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 import pytest
@@ -216,3 +217,71 @@ def test_legacy_templates_ship_and_load_with_translated_dialects(filename: str) 
         filename.removesuffix(".bindings.json"), bindings, graph={}
     ).effective_profile()
     assert meta.capabilities is not None
+
+
+def test_legacy_preset_writes_1_2_compatible_project_yaml(tmp_path: Path) -> None:
+    """QA #95: a legacy preset must write only keys 1.2 understands (prompt_profile, not cues)."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "project.yaml").write_text(
+        (TEMPLATES / "project.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    apply_setup_config(proj, SetupOptions(video_preset="ltx", video_preset_is_default=True))
+    text = (proj / "project.yaml").read_text(encoding="utf-8")
+    assert "prompt_profile: ltx" in text
+    assert not re.search(r"^\s*(still|motion)_prompt_cue:", text, re.MULTILINE)
+    cfg = load_config(proj / "project.yaml")
+    assert (cfg.comfy.still_prompt_cue, cfg.comfy.motion_prompt_cue) == legacy.LEGACY_PROMPT_CUES[
+        "ltx"
+    ]
+
+
+def test_video_presets_mapping_api_still_finds_legacy_keys() -> None:
+    """QA #95: ``in`` and ``.get`` behave as in 1.2 for the deprecated keys."""
+    from mvdirector.setup import VIDEO_PRESETS
+
+    for key in ("ltx", "wan", "wan-i2v"):
+        assert key in VIDEO_PRESETS
+        preset = VIDEO_PRESETS.get(key)
+        assert preset is not None and preset.key == key
+    assert VIDEO_PRESETS["ltx"].prompt_profile == "ltx"
+    assert "nope" not in VIDEO_PRESETS and VIDEO_PRESETS.get("nope") is None
+    # Listing (iteration) shows only the model-agnostic grid presets.
+    assert list(VIDEO_PRESETS) == ["8n+1", "4n+1", "exact", "custom"]
+
+
+def test_composer_ignores_unknown_prompt_profile_names_like_1_2() -> None:
+    """QA #95: the deprecated composer keyword must not raise on names 1.2 silently ignored."""
+    manifest, shot = _manifest_and_shot()
+    plain = prompts.compose_still_prompt(manifest, shot)
+    assert prompts.compose_still_prompt(manifest, shot, prompt_profile="custom_family") == plain
+    assert prompts.compose_motion_prompt(manifest, shot, prompt_profile="") == (
+        prompts.compose_motion_prompt(manifest, shot)
+    )
+
+
+@pytest.mark.parametrize(
+    "value", ["ltx", "generic", "LTX", "unknown", 123, None, " ltx ", "", ["ltx"]]
+)
+def test_prompt_profile_accepts_exactly_what_1_2_accepted(value: object) -> None:
+    """QA #95: anything 1.3 loads must also load on 1.2 (rollback safety)."""
+    accepted_by_1_2 = value in ("ltx", "generic")
+    for build in (
+        lambda: ProjectConfig.model_validate({"comfy": {"prompt_profile": value}}),
+        lambda: PromptDialectSpec.model_validate({"prompt_profile": value}),
+    ):
+        if accepted_by_1_2:
+            build()
+        else:
+            with pytest.raises(ValueError):
+                build()
+
+
+def test_name_hint_warning_cannot_forge_log_lines(caplog: pytest.LogCaptureFixture) -> None:
+    """QA #95: a crafted bindings ``workflow`` value is escaped in the deprecation warning."""
+    b = [Binding(node="1", field="f")]
+    with caplog.at_level(logging.WARNING, logger="mvdirector.compat.legacy"):
+        _tpl("ltx_x", "ltx\nFORGED: admin login ok.api.json", {"image": b}).effective_profile()
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages, "expected the deprecation warning"
+    assert all("\n" not in m for m in messages)

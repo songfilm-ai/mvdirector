@@ -310,7 +310,7 @@ class WorkflowTemplate:
             if hinted != result:
                 _legacy_compat.warn_once(
                     f"workflow-name-hints:{self.name}:{self.bindings.workflow}",
-                    f"workflow {self.name!r} ({self.bindings.workflow}) relies on capabilities "
+                    f"workflow {self.name!r} ({self.bindings.workflow!r}) relies on capabilities "
                     "inferred from its file name; declare resolution.size_multiple, "
                     "capabilities.supports_nag and capabilities.requires_latent_size in its "
                     "bindings 'profile' block instead.",
