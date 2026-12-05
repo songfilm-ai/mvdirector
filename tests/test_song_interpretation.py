@@ -387,6 +387,13 @@ def test_planner_passes_interpretation_and_batch_section_arcs(tmp_path: Path) ->
     assert "Cathartic release" not in batch_texts[0]
     assert "Cathartic release" in batch_texts[1]
     assert "Isolated restraint" not in batch_texts[1]
+    # Static project context (interpretation, bible, sets) precedes per-batch section arcs
+    # so consecutive shot batches share a byte-identical leading prefix.
+    prefix_0 = batch_texts[0].split("SECTION ARCS FOR THIS BATCH:", 1)[0]
+    prefix_1 = batch_texts[1].split("SECTION ARCS FOR THIS BATCH:", 1)[0]
+    assert prefix_0 == prefix_1
+    assert "VISUAL BIBLE" in prefix_0
+    assert "SETS (use these exact names):" in prefix_0
 
 
 def test_planner_falls_back_cleanly_when_interpretation_omitted(analysis: Analysis) -> None:
