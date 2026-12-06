@@ -169,6 +169,40 @@ def is_base_state(
     return state_id is None or not wardrobe or state_id == wardrobe[0]
 
 
+def missing_used_wardrobe_states(manifest: Manifest) -> list[tuple[str | None, str]]:
+    """Return ``(character_id, state_id)`` for declared non-base wardrobe states used in shots.
+
+    Only returns states whose character already has a locked base reference sheet (since later
+    wardrobe sheets are generated as edits of the locked base sheet) and that do not yet have
+    their own locked reference sheet. Preserves first-seen order in ``manifest.shots``.
+    """
+    seen: set[tuple[str | None, str]] = set()
+    missing: list[tuple[str | None, str]] = []
+
+    def _maybe_add(char_id: str | None, char: Character, state_id: str | None) -> None:
+        if not state_id:
+            return
+        wardrobe_ids = char.wardrobe_ids
+        if not wardrobe_ids or state_id == wardrobe_ids[0] or state_id not in wardrobe_ids:
+            return
+        if char.default_reference is None or state_id in char.references:
+            return
+        key = (char_id, state_id)
+        if key not in seen:
+            seen.add(key)
+            missing.append(key)
+
+    for shot in manifest.shots:
+        if not shot.type.shows_singer:
+            continue
+        if manifest.characters:
+            for char_id, char, state_id in manifest.visible_characters(shot):
+                _maybe_add(char_id, char, state_id)
+        else:
+            _maybe_add(None, manifest.character, shot.wardrobe)
+    return missing
+
+
 def _check_state(manifest: Manifest, state_id: str | None, character_id: str | None = None) -> None:
     if state_id is not None:
         require_safe_id(state_id, "wardrobe state")
