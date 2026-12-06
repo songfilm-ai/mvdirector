@@ -169,13 +169,18 @@ def is_base_state(
     return state_id is None or not wardrobe or state_id == wardrobe[0]
 
 
-def missing_used_wardrobe_states(manifest: Manifest) -> list[tuple[str | None, str]]:
+def missing_used_wardrobe_states(
+    manifest: Manifest,
+    *,
+    shot_ids: Sequence[str] | None = None,
+) -> list[tuple[str | None, str]]:
     """Return ``(character_id, state_id)`` for declared non-base wardrobe states used in shots.
 
     Only returns states whose character already has a locked base reference sheet (since later
     wardrobe sheets are generated as edits of the locked base sheet) and that do not yet have
     their own locked reference sheet. Preserves first-seen order in ``manifest.shots``.
     """
+    target_ids = set(shot_ids) if shot_ids else None
     seen: set[tuple[str | None, str]] = set()
     missing: list[tuple[str | None, str]] = []
 
@@ -193,6 +198,8 @@ def missing_used_wardrobe_states(manifest: Manifest) -> list[tuple[str | None, s
             missing.append(key)
 
     for shot in manifest.shots:
+        if target_ids is not None and shot.id not in target_ids:
+            continue
         if not shot.type.shows_singer:
             continue
         if manifest.characters:

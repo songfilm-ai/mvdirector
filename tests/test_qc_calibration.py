@@ -1157,6 +1157,10 @@ def test_third_stopword_vehicle_anatomy_tells_and_missing_wardrobe_states() -> N
         (None, "jacket_off"),
         (None, "shawl_final"),
     ]
+    assert reference.missing_used_wardrobe_states(manifest, shot_ids=["s001"]) == []
+    assert reference.missing_used_wardrobe_states(manifest, shot_ids=["s004"]) == [
+        (None, "shawl_final")
+    ]
 
     # Locking one secondary state removes it from the missing list.
     manifest.character.references["jacket_off"] = ReferenceSet(
