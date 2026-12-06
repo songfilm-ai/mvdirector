@@ -225,7 +225,7 @@ def test_broll_exclusion_violation_like_minute_hand_is_a_hard_qc_failure(manifes
     gate = ImageQC(config.qc, config.video, FakeFaces([]), VisionJudge(llm))
     report = gate.evaluate(png, clock_shot, manifest, reference=None)
     assert "Must NOT appear in frame (hard fail if visible): minute hand" in llm.content[-1]["text"]
-    assert "height-to-width" in llm.system and "no minute hand" in llm.system
+    assert "height-to-width" in llm.system and "missing part" in llm.system
     spec = next(c for c in report.checks if c.name == "vision_spec")
     assert spec.status is CheckStatus.FAILED and spec.hard
     assert not report.passed and report.has_hard_failure

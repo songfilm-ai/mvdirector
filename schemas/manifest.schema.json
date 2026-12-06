@@ -151,6 +151,13 @@
           "minimum": 0,
           "title": "Superseded Through",
           "type": "integer"
+        },
+        "strategy_reset_through": {
+          "default": 0,
+          "description": "Attempts numbered at or below this preceded an explicit reset/rejection cycle. They remain eligible for fallback selection unless superseded, but the retry strategy ladder and plateau detector start fresh for newer attempts.",
+          "minimum": 0,
+          "title": "Strategy Reset Through",
+          "type": "integer"
         }
       },
       "title": "AssetState",

@@ -1139,8 +1139,8 @@ def test_third_stopword_vehicle_anatomy_tells_and_missing_wardrobe_states() -> N
 
     # Vehicle & anatomical semantic-sanity tells appear in single-pass and blind-observer prompts.
     for prompt_text in (_FORENSIC_TELLS_RUBRIC.lower(), _BLIND_OBSERVER_SYSTEM.lower()):
-        assert "red tail lights" in prompt_text
-        assert "steering wheel" in prompt_text
+        assert "mismatched front/rear vehicle lights" in prompt_text
+        assert "wrong-side controls" in prompt_text
         assert "twisted backward" in prompt_text
 
     # missing_used_wardrobe_states returns declared non-base states referenced by singer shots
@@ -1529,3 +1529,147 @@ def test_run4_video_vision_scope_exempts_frame1_and_catches_temporal_defects() -
     # Stage 3 minor z-depth prop placement variance is a minor polish deduction, not hard-fail.
     assert "z-depth placement variance" in vision._SYSTEM
     assert "z-depth placement variance" in vision._BLIND_AUDITOR_SYSTEM
+
+
+def test_reset_clears_param_overrides_restarts_retry_ladder_and_macro_prop_and_silhouette_refs(
+    tmp_path: Path, sample_png: bytes
+) -> None:
+    from mvdirector.models import PropDesign, ReferenceSet
+    from tests.test_dual_panel_consistency import (
+        _make_project_and_manifest,
+        _make_runner,
+        _make_template,
+    )
+
+    # 1. AssetState.reset clears stale param_overrides (e.g. steps=40) and restarts the retry
+    # strategy cycle so interactive prompt edits run at default steps and can REWRITE on attempt 2.
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    policy = RetryPolicy(RetryConfig(), project_seed=7, llm=None)
+    for num, strat in (
+        (1, RetryStrategy.INITIAL),
+        (2, RetryStrategy.REWRITE_PROMPT),
+        (3, RetryStrategy.NEW_SEED),
+        (4, RetryStrategy.ADJUST_PARAMS),
+    ):
+        shot.still.attempts.append(
+            Attempt(
+                number=num,
+                strategy=strat,
+                seed=num,
+                prompt="old",
+                path=f"a{num}.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.55,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.55,
+                            detail="framing mismatch",
+                        )
+                    ],
+                ),
+            )
+        )
+    shot.still.param_overrides = {"steps": 40}
+    assert policy.is_plateaued(shot.still) is True
+
+    shot.still.reset(extra_attempts=2, note=None)
+    assert shot.still.param_overrides == {}
+    assert shot.still.strategy_reset_through == 4
+    assert policy.is_plateaued(shot.still) is False
+
+    plan5 = policy.prepare(shot, AssetKind.STILL)
+    assert plan5.strategy is RetryStrategy.NEW_SEED
+    assert shot.still.param_overrides == {}
+
+    shot.still.attempts.append(
+        Attempt(
+            number=5,
+            strategy=plan5.strategy,
+            seed=plan5.seed,
+            prompt="edited",
+            path="a5.png",
+            qc=QCReport(
+                passed=False,
+                score=0.60,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        hard=True,
+                        score=0.60,
+                        detail="framing mismatch",
+                        fix_hint="Pull camera wider.",
+                    )
+                ],
+            ),
+        )
+    )
+    plan6 = policy.prepare(shot, AssetKind.STILL)
+    assert plan6.strategy is RetryStrategy.REWRITE_PROMPT
+    assert shot.still.param_overrides == {}
+
+    # 2. Extreme macro CLOSE_UP BROLL suppresses full-object exterior dimensions for >=100cm props
+    # while keeping full descriptions for small handheld props (<100cm).
+    large_prop = PropDesign(
+        id="grand_piano",
+        name="Concert piano",
+        description="A glossy ebony concert grand piano about 270 cm long with curved lid.",
+    )
+    small_prop = PropDesign(
+        id="compass",
+        name="Brass compass",
+        description="A tarnished pocket brass compass about 6 cm wide with cracked glass.",
+    )
+    macro_shot = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Extreme macro close-up of raindrops resting on polished black lacquer.",
+    )
+    macro_shot.props = ["grand_piano", "compass"]
+    manifest = _make_manifest(macro_shot)
+    manifest.visual_bible.props = [large_prop, small_prop]
+    macro_composed = prompts.compose_still_prompt(manifest, macro_shot)
+    assert "270 cm" not in macro_composed
+    assert "Hero prop detail (Concert piano):" in macro_composed
+    assert "6 cm wide" in macro_composed
+
+    # 3. Silhouette and wide-with-plate shots skip extra studio turnaround panels on multi-ref.
+    proj, r_manifest, r_shot = _make_project_and_manifest(tmp_path)
+    ref_dir = proj.root / "assets" / "ref"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("front.png", "three_quarter.png", "profile.png", "face.png", "plate.png"):
+        (ref_dir / name).write_bytes(sample_png)
+    r_manifest.character.references[r_shot.wardrobe] = ReferenceSet(
+        sheet="assets/ref/front.png",
+        panels={
+            "front": "assets/ref/front.png",
+            "three_quarter": "assets/ref/three_quarter.png",
+            "profile": "assets/ref/profile.png",
+            "face": "assets/ref/face.png",
+        },
+    )
+    multi_tpl = _make_template(
+        tmp_path,
+        "multi_sil_wide",
+        {
+            "reference_image": [{"node": "10", "field": "image"}],
+            "reference_profile": [{"node": "11", "field": "image"}],
+            "reference_three_quarter": [{"node": "12", "field": "image"}],
+            "set_image": [{"node": "13", "field": "image"}],
+        },
+    )
+    runner = _make_runner(proj, r_manifest, multi_tpl)
+    r_shot.type = ShotType.PERFORMANCE
+    r_shot.framing = Framing.MEDIUM
+    r_shot.still_prompt = "Medium shot: performer stands as a dark backlit silhouette."
+    sil_refs = runner._still_reference_paths(r_shot, plate=ref_dir / "plate.png")
+    assert [role for _, role, _ in sil_refs] == ["reference_image", "set_image"]
+
+    r_shot.framing = Framing.WIDE
+    r_shot.still_prompt = "Wide architectural shot across the courtyard."
+    wide_refs = runner._still_reference_paths(r_shot, plate=ref_dir / "plate.png")
+    assert [role for _, role, _ in wide_refs] == ["reference_image", "set_image"]

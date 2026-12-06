@@ -105,9 +105,9 @@ _STRUCTURAL_REPAIR_BLOCK_RE = re.compile(
     r"(?:eye[\s-]level|low|high|rear|front[\s-]facing|frontal|straight[\s-]on)\b[^.;\n]{0,40}"
     r"\b(?:instead\s+of|rather\s+than)\b[^.;\n]{0,50}"
     r"\b(?:angle|view|perspective|overhead|top[\s-]down|oblique|three[\s-]quarter|3/4|side|"
-    r"standing\s+height|driver|passenger)|"
+    r"elevation|height|behind)|"
     r"wrong\s+camera\s+angle|"
-    r"rather\s+than\s+(?:the\s+)?(?:specified|requested)\s+(?:side|three-quarter|3/4|high|low)\s+(?:angle|view)|"
+    r"rather\s+than\s+(?:the\s+)?(?:specified|requested)\s+(?:side|three[\s-]quarter|3/4|high|low)\s+(?:angle|view)|"
     r"(?:front[\s-]lit|fully\s+(?:lit|illuminated)\s+from\s+the\s+front|directly\s+illuminated)"
     r"\s+(?:instead\s+of|rather\s+than)\b[^.;\n]{0,60}\bsilhouette|"
     r"framing\s+is\s+(?:a\s+)?(?:wider|tighter|closer|medium|wide|extreme\s+wide|full[\s-]body)"
@@ -119,8 +119,8 @@ _STRUCTURAL_REPAIR_BLOCK_RE = re.compile(
     r"framed\s+directly\s+from\s+behind|"
     r"facing\s+forward\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)\s+(?:the\s+)?(?:back|turning)|"
     r"wardrobe(?:\s+state)?\s+(?:mismatch|discrepancy)|"
-    r"hero\s+prop\b[^.;\n]{0,40}\b(?:is\s+)?missing|"
-    r"missing\s+from\s+the\s+(?:conveyor|desk|table|scene|frame)"
+    r"(?:hero|focal)\s+prop\b[^.;\n]{0,40}\b(?:is\s+)?missing|"
+    r"missing\s+from\s+the\s+(?:[a-z]+(?:\s+[a-z]+)?)"
     r")\b",
     re.IGNORECASE,
 )
@@ -296,7 +296,8 @@ class RetryPolicy:
         exact same hard check(s) without meaningful score improvement.
         """
         prior = state.pass_attempts(after_fallback=after_fallback)
-        evaluated = [a for a in prior if a.error is None and a.qc is not None]
+        cycle_prior = [a for a in prior if a.number > state.strategy_reset_through]
+        evaluated = [a for a in cycle_prior if a.error is None and a.qc is not None]
         min_attempts = max(3, len(set(self._config.strategies)) + 1)
         if len(evaluated) < min_attempts:
             return False
@@ -321,12 +322,17 @@ class RetryPolicy:
         prior = state.pass_attempts(after_fallback=after_fallback)
         if not prior:
             return RetryStrategy.INITIAL
-        ladder = self._config.strategies
-        if all(a.error is not None for a in prior):
-            # Every earlier attempt was an infrastructure error; nothing to learn from yet.
+        cycle_prior = [a for a in prior if a.number > state.strategy_reset_through]
+        if not cycle_prior:
+            # First attempt of a new reviewer-reset cycle (e.g. edited prompt): run at default
+            # params with a fresh seed rather than jumping straight to slow ADJUST_PARAMS.
             return RetryStrategy.NEW_SEED
-        used = {a.strategy for a in prior if a.error is None}
-        last_qc = next((a.qc for a in reversed(prior) if a.qc is not None), None)
+        ladder = self._config.strategies
+        if all(a.error is not None for a in cycle_prior):
+            # Every earlier attempt in this cycle was an infrastructure error; nothing to learn yet.
+            return RetryStrategy.NEW_SEED
+        used = {a.strategy for a in cycle_prior if a.error is None}
+        last_qc = next((a.qc for a in reversed(cycle_prior) if a.qc is not None), None)
         if (
             last_qc is not None
             and RetryStrategy.REWRITE_PROMPT in ladder
@@ -338,7 +344,7 @@ class RetryPolicy:
             for candidate in ladder:
                 if candidate not in used:
                     return candidate
-        return ladder[min(len(prior) - 1, len(ladder) - 1)]
+        return ladder[min(len(cycle_prior) - 1, len(ladder) - 1)]
 
     def _rewrite(
         self,
