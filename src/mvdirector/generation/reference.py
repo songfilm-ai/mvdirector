@@ -180,7 +180,7 @@ def missing_used_wardrobe_states(
     wardrobe sheets are generated as edits of the locked base sheet) and that do not yet have
     their own locked reference sheet. Preserves first-seen order in ``manifest.shots``.
     """
-    target_ids = set(shot_ids) if shot_ids else None
+    target_ids = set(shot_ids) if shot_ids is not None else None
     seen: set[tuple[str | None, str]] = set()
     missing: list[tuple[str | None, str]] = []
 

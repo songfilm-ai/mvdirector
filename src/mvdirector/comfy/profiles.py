@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import math
 import re
+import unicodedata
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
 
 _SNAP_ASPECT_TOLERANCE = 0.03
 _TERRITORY_RE = re.compile(r"^[A-Z]{2}\Z")
+_MAX_LICENSE_NAME_CHARS = 240
 
 QuantizerName = Literal["exact", "4n+1", "8n+1", "17k+5", "fixed", "linear"]
 
@@ -276,6 +278,22 @@ class LicenseSpec(StrictModel):
     @classmethod
     def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_number(value, info)
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        # The name is echoed into policy rejection reasons and the `mvd profiles` table; a
+        # bindings file from an untrusted folder must not smuggle terminal escape sequences,
+        # bidi/format overrides, Unicode line breaks, or huge table-flooding payloads.
+        if any(unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} for ch in value):
+            raise ValueError(
+                "license.name must not contain control, format, or line-separator characters."
+            )
+        if not value.strip():
+            raise ValueError("license.name must not be empty.")
+        if len(value) > _MAX_LICENSE_NAME_CHARS:
+            raise ValueError(f"license.name must be at most {_MAX_LICENSE_NAME_CHARS} characters.")
+        return value
 
     @field_validator("blocked_territories")
     @classmethod

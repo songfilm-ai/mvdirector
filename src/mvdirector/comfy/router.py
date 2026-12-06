@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from importlib import resources
@@ -36,6 +37,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     VideoRole,
+    validate_safe_id,
 )
 from mvdirector.planning import prompts
 from mvdirector.project import Project
@@ -770,12 +772,21 @@ _SYMLINK_ERRNOS = frozenset(
 )
 
 
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+def _escape_unsafe_char(ch: str) -> str:
+    code = ord(ch)
+    if code <= 0xFF:
+        return f"\\x{code:02x}"
+    if code <= 0xFFFF:
+        return f"\\u{code:04x}"
+    return f"\\U{code:08x}"
 
 
 def _single_line_reason(exc: BaseException) -> str:
     collapsed = " ".join(str(exc).splitlines())
-    return _CTRL_CHARS_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", collapsed)
+    return "".join(
+        _escape_unsafe_char(ch) if unicodedata.category(ch) in {"Cc", "Cf"} else ch
+        for ch in collapsed
+    )
 
 
 def _is_symlink_safe(path: Path) -> bool:
@@ -949,6 +960,18 @@ def list_bundled_profiles(
             log.warning(
                 "Skipping invalid bindings file %r: empty profile id.",
                 entry.name,
+            )
+            continue
+        try:
+            # A filename-derived id is printed verbatim by `mvd profiles`; hold it to the same
+            # safe-id rule as an explicit `profile.id` so a crafted filename in an untrusted
+            # folder cannot inject terminal escape sequences.
+            validate_safe_id(pid, "profile id")
+        except ValueError as exc:
+            log.warning(
+                "Skipping invalid bindings file %r: %s",
+                entry.name,
+                _single_line_reason(exc),
             )
             continue
         if modality is not None and (

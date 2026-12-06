@@ -29,7 +29,7 @@ from mvdirector.planning.prompts import (
 )
 
 _SCORING_CALIBRATION_TEMPLATE = """Scoring calibration:
-- Score >= 0.85 on a dimension when there are no concrete defects to report in 'issues'.
+- Score >= {clean:.2f} on a dimension when there are no concrete defects to report in 'issues'.
 - Use a modest passing score ({polish_lo:.2f}-{polish_hi:.2f}) for minor polish misses that do not
   warrant a hard fail.
 - Reserve scores below {cutoff:.2f} strictly for concrete, named defects listed in 'issues'.
@@ -79,10 +79,15 @@ def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) ->
             cutoff = max(0.70, max(valid))
     lo = max(0.0, cutoff - 0.10)
     hi = max(lo, cutoff - 0.01)
-    polish_lo = min(0.84, cutoff + 0.02)
-    polish_hi = min(0.84, max(polish_lo, cutoff + 0.12))
+    # The clean floor and the passing polish band must both sit at or above the active cutoff
+    # even after 2-decimal formatting; a fixed 0.85/0.84 ceiling told the judge to "pass" minor
+    # misses with failing scores once a project raised a hard minimum above ~0.83.
+    min_pass = min(1.0, math.ceil(cutoff * 100 - 1e-9) / 100)
+    clean = min(1.0, max(0.85, min_pass + 0.05))
+    polish_lo = max(min_pass, min(min_pass + 0.02, clean - 0.01))
+    polish_hi = max(polish_lo, min(min_pass + 0.12, clean - 0.01))
     text = _SCORING_CALIBRATION_TEMPLATE.format(
-        cutoff=cutoff, lo=lo, hi=hi, polish_lo=polish_lo, polish_hi=polish_hi
+        cutoff=cutoff, lo=lo, hi=hi, polish_lo=polish_lo, polish_hi=polish_hi, clean=clean
     )
     if thresholds and cutoff > 0.70:
         parts = [

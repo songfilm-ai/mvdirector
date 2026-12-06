@@ -51,7 +51,19 @@ _STILL_WORDS_RE = re.compile(
 _REAR_VIEW_RE = re.compile(
     r"\b(?:over[\s-]+(?:(?:the|his|her|their)[\s-]+)?(?:[a-z]+'s[\s-]+)?(?:(?:left|right)[\s-]+)?shoulder|"
     r"(?:seen|viewed|filmed|framed|shot|captured|photographed|shown)\s+from\s+behind|"
-    r"(?:close[\s-]?up|shot|view|angle|frame|camera)\s+(?:from\s+)?behind|"
+    # "view"/"frame" only with an explicit "from behind": a bare "city view behind her" or
+    # "window frame behind him" describes the background of a frontal shot, not the camera.
+    r"(?:close[\s-]?up|shot|view|angle|frame|camera)\s+from\s+behind|"
+    # Exclude background geometry/prop nouns ("sharp angle behind her", "film camera behind her")
+    # and foreground-obstruction framing ("shot behind a rain-streaked window", "close-up behind
+    # frosted glass") where the camera is shooting past an object toward a frontal subject.
+    r"(?<!\bright )(?<!\bsharp )(?<!\bsteep )(?<!\bacute )(?<!\bobtuse )"
+    r"(?<!\bvintage )(?<!\bold )(?<!\bantique )(?<!\bfilm )(?<!\bprop )(?<!\btoy )(?<!\bframed )"
+    r"(?:close[\s-]?up|shot|angle|camera)\s+behind"
+    r"(?!\s+(?:(?:a|an|the)\s+)?(?:(?!her\b|him\b|them\b|his\b|their\b)[a-z]+(?:-[a-z]+)*\s+){0,2}"
+    r"(?:windows?|glass|panes?|curtains?|veils?|bars|fences?|grates?|mesh|screens?|"
+    r"mic(?:rophone)?s?|stands?|counter|desk|tables?|wheels?|windshields?|"
+    r"foliage|leaves|branches|smoke|steam|rain|flames?|candles?)\b)|"
     r"rear[\s-]+(?:view|angle|shot|three[\s-]quarter|3/4)|"
     r"backs?\s+of\s+(?:their|his|her)\s+heads?|"
     r"facing\s+away|"
@@ -128,7 +140,25 @@ _THREE_QUARTER_VIEW_RE = re.compile(
 )
 _EXPLICIT_WIDE_FRAMING_RE = re.compile(
     r"^\s*(?:(?:extreme|monumental|symmetrical|static|elevated|distant)\s+){0,2}"
-    r"(?:wide(?:-angle)?(?=\s|[,:;.]|$)|establishing\s+(?:shot|frame|view)\b)",
+    r"(?:"
+    # "Wide-angle" names a focal length, not framing, when paired with a tight/portrait cue
+    # (even across a lens qualifier or comma, e.g. "Wide-angle 24mm lens, tight portrait").
+    r"wide-angle(?=\s|[,:;.]|$)"
+    r"(?!(?:\s+(?:[0-9]+mm\s+)?lens\b)?(?:,\s*)?[^,:;.]*\b"
+    r"(?:close[\s_-]*ups?|tight\s+portrait|portrait|head[\s-]+and[\s-]+shoulders|"
+    r"chest[\s-]+up|medium[\s_-]*close|bust\s+shot|macro)\b)"
+    r"|"
+    # A leading "Wide [adj] smile/eyes/grin ..." describes the face or wardrobe, not framing.
+    # Bare "Wide open <landscape>" stays wide while "Wide open mouth/eyes" is excluded via the
+    # optional adjective slot; "Wide eye-level" / "Wide eye level" stays wide.
+    r"wide(?=\s|[,:;.]|$)"
+    r"(?!,?\s+(?:(?:(?!shot\b|frame\b|view\b|angle\b|establishing\b)[a-z]+\s+)?"
+    r"(?:smiles?|smiling|grins?|grinning|eyes?\b(?![\s-]+level\b)|eyed|mouth|stare|gaze|"
+    r"lips|jaw|nostrils|pupils|cheekbones?|forehead|shoulders|stance|"
+    r"brim(?:med)?|lapels?|sleeves?|collar)\b))"
+    r"(?![^,:;.]*\b(?:close[\s_-]*ups?|tight\s+portrait|head[\s-]+and[\s-]+shoulders|"
+    r"chest[\s-]+up|medium[\s_-]*close|bust\s+shot|macro)\b)"
+    r"|establishing\s+(?:shot|frame|view)\b)",
     re.IGNORECASE,
 )
 _HANDS_DETAIL_RE = re.compile(
