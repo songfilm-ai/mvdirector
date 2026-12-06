@@ -32,6 +32,11 @@ from tests.test_qc_calibration import _make_manifest, _make_shot
         "Close-up of Mara, a window frame behind her, warm key light on her face.",
         "Frontal portrait with the harbor view behind him at dusk.",
         "She faces the lens; an ornate picture frame behind her on the wall.",
+        "Medium shot behind a rain-streaked window, Mara singing directly to camera.",
+        "Close-up behind frosted glass, her eyes locked on the lens.",
+        "Low angle behind the microphone stand, Mara facing the camera.",
+        "Close-up of Mara, the corridor turns at a sharp angle behind her.",
+        "Frontal portrait with a vintage film camera behind her on the shelf.",
     ],
 )
 def test_background_view_or_frame_behind_subject_is_not_rear_view(text: str) -> None:
@@ -44,6 +49,7 @@ def test_background_view_or_frame_behind_subject_is_not_rear_view(text: str) -> 
         "View from behind as she walks toward the window.",
         "Frame from behind the drummer looking out at the crowd.",
         "Camera behind subject as they face the glowing doorway.",
+        "Camera behind her by the window as she looks out at the street.",
         "Close-up behind her head as she looks at the skyline.",
     ],
 )
@@ -55,9 +61,18 @@ def test_explicit_rear_camera_cues_still_match(text: str) -> None:
     "text",
     [
         "Wide smile as Mara sings, close-up on her face.",
+        "Wide, bright smile on Mara's face, close-up.",
         "Wide grin, tight portrait under neon.",
         "Wide eyes glistening, close-up portrait.",
+        "Wide dark eyes staring straight into the lens.",
+        "Wide, glistening eyes gazing into the lens.",
+        "Wide open mouth singing in close-up.",
+        "Wide pupils dilating as she stares at the lens.",
         "Wide-angle lens close-up of Mara's face.",
+        "Wide-angle, close-up portrait of Mara's face.",
+        "Wide-angle 24mm lens, tight portrait of Mara.",
+        "Wide-angle head-and-shoulders shot of Mara singing.",
+        "Wide-angle portrait of Mara singing directly to camera.",
         "Wide shoulders filling the frame in a tight portrait.",
     ],
 )
@@ -70,7 +85,9 @@ def test_wide_facial_or_lens_descriptors_are_not_wide_framing(text: str) -> None
     [
         "Wide shot of the stage.",
         "Wide, empty street at dawn.",
+        "Wide open desert highway stretching to the horizon.",
         "Wide eye-level architectural frame, character standing tiny on the rug.",
+        "Wide eye level architectural frame, character standing tiny on the rug.",
         "Extreme wide of the desert highway.",
         "Wide-angle architectural frame.",
         "Establishing shot of the city.",
@@ -95,7 +112,7 @@ def test_wide_smile_close_up_keeps_close_up_framing() -> None:
     assert shot.framing is Framing.CLOSE_UP
 
 
-@pytest.mark.parametrize("cutoff", [0.70, 0.80, 0.85, 0.90, 0.95, 1.0])
+@pytest.mark.parametrize("cutoff", [0.70, 0.80, 0.85, 0.90, 0.95, 0.994, 1.0])
 def test_calibration_passing_bands_never_fall_below_active_cutoff(cutoff: float) -> None:
     import re
 
@@ -150,17 +167,34 @@ def test_list_profiles_skips_filenames_that_are_not_safe_ids(
     assert "\x1b" not in caplog.text
 
 
-def test_license_name_rejects_control_characters(tmp_path: Path) -> None:
-    with pytest.raises(ValueError):
-        LicenseSpec(name="evil\x1b]0;pwned\x07")
-    with pytest.raises(ValueError):
-        LicenseSpec(name="evil\x9b31m")
-    assert LicenseSpec(name="Apache-2.0 (Lightricks) — OpenRAIL").name.startswith("Apache")
+def test_license_name_rejects_control_characters(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    for bad in (
+        "evil\x1b]0;pwned\x07",
+        "evil\x9b31m",
+        "evil\u2028spoof",
+        "evil\u2029spoof",
+        "evil\u202edewnp",
+        "",
+        "   ",
+        "A" * 241,
+    ):
+        with pytest.raises(ValueError):
+            LicenseSpec(name=bad)
+    assert LicenseSpec(name="Apache-2.0 (Example Vendor) — OpenRAIL").name.startswith("Apache")
 
     data = _starter_bindings()
     data["profile"] = {"license": {"name": "x\x1b[2J", "blocked_by_default": True}}
     (tmp_path / "lic.bindings.json").write_text(json.dumps(data), encoding="utf-8")
-    assert list_bundled_profiles(directory=tmp_path) == []
+    bidi = _starter_bindings()
+    bidi["profile"] = {"license": {"name": "Safe\u202edewnp\u2028row", "blocked_by_default": True}}
+    (tmp_path / "bidi.bindings.json").write_text(json.dumps(bidi), encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="mvdirector.comfy.router"):
+        assert list_bundled_profiles(directory=tmp_path) == []
+    assert "\x1b" not in caplog.text
+    assert "\u202e" not in caplog.text
+    assert "\u2028" not in caplog.text
 
 
 def test_bundled_profiles_all_still_load() -> None:
