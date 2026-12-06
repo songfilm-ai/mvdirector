@@ -966,6 +966,7 @@ _COVERAGE_STOPWORDS = frozenset(
         "tall",
         "teal",
         "thin",
+        "third",
         "tightly",
         "touch",
         "touches",

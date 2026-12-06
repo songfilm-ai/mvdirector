@@ -132,8 +132,11 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        are visibly incomplete, sliced, or gutted within the scene (missing doors, wheels, front
        or rear halves, or missing cabin/chassis sections unless the specification explicitly asks
        for a wrecked or stripped object), impossible physical containment (e.g. a car seat or
-       person seated outside a vehicle cabin, or furniture detached/floating in mid-air), grossly
-       implausible prop-to-subject scale (e.g. a small handheld book scaled as tall as a
+       person seated outside a vehicle cabin, or furniture detached/floating in mid-air),
+       impossible vehicle or anatomical orientation (e.g. red tail lights mounted in front
+       headlight housings, a steering wheel duplicated or positioned opposite the driver's seated
+       side, or a head/neck twisted backward past natural anatomical limits over the shoulders),
+       grossly implausible prop-to-subject scale (e.g. a small handheld book scaled as tall as a
        character's shoulder), or extra deformed/unrequested humanoid or figure shapes appearing in
        a b-roll cutaway. Do not penalize normal camera-edge framing crops.
    10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
@@ -143,9 +146,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     hovering, shadow pop, extra handheld prop, prop-to-prop fusion, unrequested duplication of a
     singular focal prop, wrong/severely malformed focal prop geometry, implausible prop scale,
     extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or impossible
-    physical containment, or mirror-reflection pose/identity mismatch) or a cluster of 2+
-    simultaneous tells MUST be named in 'issues' and penalized clearly in artifact_free (<= 0.40)
-    or character_match."""
+    physical containment, impossible vehicle light/steering or backward neck/joint orientation,
+    or mirror-reflection pose/identity mismatch) or a cluster of 2+ simultaneous tells MUST be
+    named in 'issues' and penalized clearly in artifact_free (<= 0.40) or character_match."""
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
@@ -295,8 +298,9 @@ Describe concretely:
   teeth clarity, eyelines and blink naturalness, skin texture (natural pores vs waxy/plastic
   sheen), hair, clothing layers and neckline coverage (e.g. high-neck turtleneck/undershirt vs.
   open neckline/bare skin, coat, sleeves, accessories), exact left/right placement (chirality) of
-  any asymmetric marks/accessories, anatomical proportions (hands, limbs, face, body scale),
-  contact physics (feet/hands/props resting firmly vs hovering or clipping), background crowd
+  any asymmetric marks/accessories, anatomical proportions and joint/neck orientation (hands,
+  limbs, face, body scale, or any head/neck twisted backward past natural limits), contact
+  physics (feet/hands/props resting firmly vs hovering or clipping), background crowd
   behavior (natural vs lockstep clones), and any visible identity or garment-coverage differences
   from the reference image when one is provided.
 - setting: visible location, architecture, lighting sources, shadow consistency (any shadow pops
@@ -305,10 +309,11 @@ Describe concretely:
   unlit, intact vs broken, hands on a clock, any extra/spontaneous/vanishing handheld props, any
   physically fused hybrid props such as one object growing out of another, any duplicated singular
   props such as two stacked bells or mismatched latches, or grossly implausible prop-to-subject
-  scale), structural completeness of vehicles or major props within the scene (any missing doors,
-  wheels, front/rear halves, gutted interiors, or detached/floating seats outside a cabin), and any
-  visible mirrors/reflections (whether the reflection's pose, arm/hand positions, clothing, and
-  identity match the foreground subject).
+  scale), structural completeness and semantic orientation of vehicles or major props within the
+  scene (any missing doors, wheels, front/rear halves, gutted interiors, detached/floating seats
+  outside a cabin, red tail lights in front headlights, or steering wheel on the wrong/duplicated
+  side relative to the driver), and any visible mirrors/reflections (whether the reflection's
+  pose, arm/hand positions, clothing, and identity match the foreground subject).
 - artifacts_or_text: any visible garbled text, simulated cursive handwriting, faux Latin/word-like
   rows or stamped logo/seal emblems on focal books/pages/papers/props, warped faces/hands,
   unnatural body compression, morphing across frames, teeth collapse, dead eyelines/broken blinks,

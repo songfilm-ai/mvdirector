@@ -1102,3 +1102,68 @@ def test_preflight_stopwords_ignore_rim_and_pulse_and_wide_skips_reference_face(
             ]
         )
         assert policy.can_repair_still(st) is False
+
+
+def test_third_stopword_vehicle_anatomy_tells_and_missing_wardrobe_states() -> None:
+    from mvdirector.generation import preflight, reference
+    from mvdirector.models import ReferenceSet, WardrobeState
+    from mvdirector.qc.vision import _BLIND_OBSERVER_SYSTEM, _FORENSIC_TELLS_RUBRIC
+
+    # "third" (rule of thirds / upper third / right third) must not be flagged as a prop noun.
+    assert "third" in preflight._COVERAGE_STOPWORDS
+    cands, _, loose = preflight._extract_noun_candidates(
+        "Singer stands in the right third with empty space in the upper third."
+    )
+    assert "third" not in cands
+    assert "third" not in loose
+
+    # Vehicle & anatomical semantic-sanity tells appear in single-pass and blind-observer prompts.
+    for prompt_text in (_FORENSIC_TELLS_RUBRIC.lower(), _BLIND_OBSERVER_SYSTEM.lower()):
+        assert "red tail lights" in prompt_text
+        assert "steering wheel" in prompt_text
+        assert "twisted backward" in prompt_text
+
+    # missing_used_wardrobe_states returns declared non-base states referenced by singer shots
+    # once the character has a locked base reference, preserving first-seen order.
+    s1 = _make_shot(shot_type=ShotType.LIPSYNC, framing=Framing.MEDIUM)
+    s1.id = "s001"
+    s1.wardrobe = "base_jacket"
+    s2 = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    s2.id = "s002"
+    s2.wardrobe = "jacket_off"
+    s3 = _make_shot(shot_type=ShotType.BROLL, framing=Framing.WIDE)
+    s3.id = "s003"
+    s3.wardrobe = "unused_on_broll"
+    s4 = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.CLOSE_UP)
+    s4.id = "s004"
+    s4.wardrobe = "shawl_final"
+
+    manifest = _make_manifest(s1)
+    manifest.shots = [s1, s2, s3, s4]
+    manifest.character.wardrobe = [
+        WardrobeState(id="base_jacket", description="Cropped black jacket"),
+        WardrobeState(id="jacket_off", description="Sleeveless black top"),
+        WardrobeState(id="unused_on_broll", description="Unused coat"),
+        WardrobeState(id="shawl_final", description="Charcoal wool shawl"),
+    ]
+    # Without a locked base sheet, secondary states cannot be edited yet.
+    assert reference.missing_used_wardrobe_states(manifest) == []
+
+    # Once base sheet is locked, both used secondary states are reported (excluding b-roll-only).
+    manifest.character.references["base_jacket"] = ReferenceSet(
+        sheet="assets/ref/base.png", panels={"front": "assets/ref/base_front.png"}
+    )
+    assert reference.missing_used_wardrobe_states(manifest) == [
+        (None, "jacket_off"),
+        (None, "shawl_final"),
+    ]
+    assert reference.missing_used_wardrobe_states(manifest, shot_ids=["s001"]) == []
+    assert reference.missing_used_wardrobe_states(manifest, shot_ids=["s004"]) == [
+        (None, "shawl_final")
+    ]
+
+    # Locking one secondary state removes it from the missing list.
+    manifest.character.references["jacket_off"] = ReferenceSet(
+        sheet="assets/ref/joff.png", panels={"front": "assets/ref/joff_front.png"}
+    )
+    assert reference.missing_used_wardrobe_states(manifest) == [(None, "shawl_final")]
