@@ -28,12 +28,12 @@ _DECIMAL_PRESET_MAP: dict[str, str] = {
 _NTSC_RATIONAL_NUMERATORS: frozenset[int] = frozenset({24000, 30000, 60000})
 
 
-def normalize_fps_rational(raw: str | None) -> str | None:
-    """Validate and canonicalize an optional rational frame-rate string.
+def parse_fps_rational(raw: str | None) -> Fraction | None:
+    """Validate and parse an optional rational frame-rate string into a positive ``Fraction``.
 
     Accepts canonical ratios such as ``"24000/1001"`` and common decimal aliases
     (``"23.976"``, ``"29.97"``, ``"59.94"``). Returns ``None`` for ``None``/blank strings
-    or exact integer ratios (where integer ``fps`` already represents the exact rate).
+    or ``"integer"``/``"none"``.
     """
     if raw is None:
         return None
@@ -45,7 +45,8 @@ def normalize_fps_rational(raw: str | None) -> str | None:
     if not cleaned or cleaned.lower() in {"integer", "none"}:
         return None
     if cleaned in _DECIMAL_PRESET_MAP:
-        return _DECIMAL_PRESET_MAP[cleaned]
+        num_s, den_s = _DECIMAL_PRESET_MAP[cleaned].split("/", 1)
+        return Fraction(int(num_s), int(den_s))
 
     match = _RATIONAL_RE.match(cleaned)
     if match is None:
@@ -58,7 +59,18 @@ def normalize_fps_rational(raw: str | None) -> str | None:
     frac = Fraction(num, den)
     if frac < Fraction(1, 1) or frac > Fraction(1000, 1):
         raise ValueError(f"fps_rational {raw!r} must resolve to between 1 and 1000 fps.")
-    if frac.denominator == 1:
+    return frac
+
+
+def normalize_fps_rational(raw: str | None) -> str | None:
+    """Validate and canonicalize an optional rational frame-rate string.
+
+    Accepts canonical ratios such as ``"24000/1001"`` and common decimal aliases
+    (``"23.976"``, ``"29.97"``, ``"59.94"``). Returns ``None`` for ``None``/blank strings
+    or exact integer ratios (where integer ``fps`` already represents the exact rate).
+    """
+    frac = parse_fps_rational(raw)
+    if frac is None or frac.denominator == 1:
         return None
     return f"{frac.numerator}/{frac.denominator}"
 

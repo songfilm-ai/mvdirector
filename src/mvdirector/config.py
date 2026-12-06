@@ -77,6 +77,7 @@ from mvdirector.models import (
 from mvdirector.timebase import (
     nominal_fps,
     normalize_fps_rational,
+    parse_fps_rational,
     resolve_frame_rate,
 )
 
@@ -724,6 +725,33 @@ class VideoConfig(_Section):
             "untouched)."
         ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reconcile_integer_fps_rational(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "fps_rational" not in data:
+            return data
+        raw_rat = data.get("fps_rational")
+        parsed = parse_fps_rational(raw_rat)
+        if parsed is None or parsed.denominator != 1:
+            return data
+        expected_nominal = nominal_fps(parsed)
+        if "fps" not in data:
+            updated = dict(data)
+            updated["fps"] = expected_nominal
+            return updated
+        raw_fps = data["fps"]
+        if raw_fps is not None and not isinstance(raw_fps, bool):
+            try:
+                parsed_fps = int(raw_fps)
+            except (TypeError, ValueError):
+                return data
+            if parsed_fps != expected_nominal:
+                raise ValueError(
+                    f"video.fps ({parsed_fps}) conflicts with video.fps_rational "
+                    f"({raw_rat!r}, nominal {expected_nominal} fps)."
+                )
+        return data
 
     @field_validator("fps_rational", mode="before")
     @classmethod

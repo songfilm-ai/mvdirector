@@ -456,3 +456,22 @@ def test_draft_assemble_preserves_native_clip_resolution(project, analysis, tmp_
     assert _resolve_output_size(
         project, draft=True, width=None, height=None, plans=plans
     ) == project.config.video.generation_size(draft=True)
+
+    # A mismatched-aspect clip (e.g. 1:1 square inside a 16:9 project) must not flip draft canvas
+    # aspect ratio away from the project target.
+    square_clip = tmp_path / "square_720x720.mp4"
+    media.audio_to_black_video(
+        project.input_path(project.config.inputs.mix, "mix"),
+        square_clip,
+        width=720,
+        height=720,
+        fps=24,
+    )
+    project.config.video.width = 1280
+    project.config.video.height = 720
+    square_plans = [
+        ClipPlan(shot_id="s_sq", frames=24, source=square_clip, is_video=True, head_handle=0.0)
+    ]
+    assert _resolve_output_size(
+        project, draft=True, width=None, height=None, plans=square_plans
+    ) == project.config.video.generation_size(draft=True)

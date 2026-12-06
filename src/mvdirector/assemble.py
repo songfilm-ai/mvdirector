@@ -14,7 +14,7 @@ import logging
 import math
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -44,6 +44,7 @@ from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.color_drift import (
     fit_color_drift_affine,
     fit_live_action_color_and_grain_match,
+    match_sensor_grain_strength,
 )
 from mvdirector.review.policy import is_ready, refresh_reviews
 from mvdirector.store import path_is_file
@@ -232,12 +233,18 @@ def is_live_action_attempt(attempt: Attempt | None) -> bool:
     return False
 
 
-def _nearest_live_action_index(plans: Sequence[ClipPlan], target_idx: int) -> int | None:
+def _nearest_live_action_index(
+    plans: Sequence[ClipPlan],
+    target_idx: int,
+    available_indices: Collection[int] | None = None,
+) -> int | None:
     """Find the closest live-action clip index to ``target_idx`` (ties prefer preceding clip)."""
     best_idx: int | None = None
     best_dist: int | None = None
     for idx, plan in enumerate(plans):
         if idx == target_idx or not plan.is_live_action or plan.source is None or not plan.is_video:
+            continue
+        if available_indices is not None and idx not in available_indices:
             continue
         dist = abs(idx - target_idx)
         if best_dist is None or dist < best_dist or (dist == best_dist and idx < target_idx):
@@ -279,7 +286,7 @@ def _sample_plan_frames(
     tag: str,
 ) -> list[np.ndarray]:
     """Extract up to 3 representative RGB frames from a clip or still for color/grain matching."""
-    if plan.source is None or not plan.source.is_file():
+    if plan.source is None or not path_is_file(plan.source):
         return []
     if not plan.is_video:
         with suppress(OSError, ValueError), Image.open(plan.source) as img:
@@ -308,8 +315,7 @@ def frame_counts(shots: list[Shot], fps: int | Fraction) -> list[int]:
     """Frames per shot such that every cut lands on the nearest frame of the timeline."""
     rate = as_frame_rate(fps)
     return [
-        seconds_to_frames(shot.end, rate) - seconds_to_frames(shot.start, rate)
-        for shot in shots
+        seconds_to_frames(shot.end, rate) - seconds_to_frames(shot.start, rate) for shot in shots
     ]
 
 
@@ -1049,9 +1055,7 @@ def clip_command(
     tb_expr = ffmpeg_timebase_expr(rate)
     timescale = mp4_video_track_timescale(rate)
     rational_out_args = (
-        ["-r", fps_expr, "-video_track_timescale", str(timescale)]
-        if timescale is not None
-        else []
+        ["-r", fps_expr, "-video_track_timescale", str(timescale)] if timescale is not None else []
     )
     fit = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
@@ -1181,6 +1185,7 @@ def validate_override_size(width: int, height: int, label: str) -> None:
 
 
 _DRAFT_SIZE_PROBE_LIMIT = 5
+_DRAFT_ASPECT_TOLERANCE = 0.15
 
 
 def _native_draft_clip_size(
@@ -1193,6 +1198,7 @@ def _native_draft_clip_size(
     """Preserve native draft clip resolution when larger than the default half-res draft size."""
     best = min_size
     best_area = min_size[0] * min_size[1]
+    target_aspect = max_width / max_height
     seen: set[Path] = set()
     probed = 0
     for plan in plans:
@@ -1221,6 +1227,9 @@ def _native_draft_clip_size(
             or w > MAX_OUTPUT_DIMENSION
             or h > MAX_OUTPUT_DIMENSION
         ):
+            continue
+        clip_aspect = w / h
+        if abs(clip_aspect / target_aspect - 1.0) > _DRAFT_ASPECT_TOLERANCE:
             continue
         area = w * h
         if area >= max_width * max_height:
@@ -1555,27 +1564,46 @@ def assemble(
                     media.extract_frame_at_index(plan.source, start_idx, curr_png)
                     with Image.open(prev_png) as p_img, Image.open(curr_png) as c_img:
                         prev_arr, curr_arr = _fit_active_pair(p_img, c_img, out_w, out_h)
-                    affine = fit_color_drift_affine([curr_arr], [prev_arr])
+                    # When live-action color matching is active, the preceding conformed clip may
+                    # already carry a larger live-action exposure/white-balance shift than normal
+                    # VAE drift; widen the boundary affine bounds so CONTINUE seams stay seamless.
+                    if live_action_frames_by_idx:
+                        affine = fit_color_drift_affine(
+                            [curr_arr],
+                            [prev_arr],
+                            max_matrix_deviation=0.25,
+                            max_bias=0.15,
+                        )
+                    else:
+                        affine = fit_color_drift_affine([curr_arr], [prev_arr])
                     if mixer := affine.to_ffmpeg_colorchannelmixer():
                         vf_parts.append(mixer)
                         applied_continue_drift = True
                 if (
                     live_action_frames_by_idx
                     and not plan.is_live_action
-                    and not applied_continue_drift
                     and plan.source is not None
                 ):
-                    nearest_la_idx = _nearest_live_action_index(active_plans, c_idx)
-                    if nearest_la_idx is not None and nearest_la_idx in live_action_frames_by_idx:
+                    nearest_la_idx = _nearest_live_action_index(
+                        active_plans, c_idx, live_action_frames_by_idx
+                    )
+                    if nearest_la_idx is not None:
                         ai_samples = _sample_plan_frames(
                             plan, timeline_rate, work, f"ai_{c_idx:04d}_{safe_id}"
                         )
                         if ai_samples:
-                            la_match = fit_live_action_color_and_grain_match(
-                                ai_samples, live_action_frames_by_idx[nearest_la_idx]
-                            )
-                            if la_vf := la_match.to_ffmpeg_filter():
-                                vf_parts.append(la_vf)
+                            if applied_continue_drift:
+                                grain = match_sensor_grain_strength(
+                                    ai_samples, live_action_frames_by_idx[nearest_la_idx]
+                                )
+                                if grain > 0.0:
+                                    vf_parts.append(f"noise=alls={grain:.2f}:allf=t+u")
+                            else:
+                                la_match = fit_live_action_color_and_grain_match(
+                                    ai_samples, live_action_frames_by_idx[nearest_la_idx]
+                                )
+                                if la_vf := la_match.to_ffmpeg_filter():
+                                    vf_parts.append(la_vf)
                 # When color_drift_correction is enabled, apply grade_vf once after concat/xfade so
                 # chained CONTINUE clips are never double-graded against already-graded neighbors.
                 if grade_vf and not video_cfg.color_drift_correction:
@@ -1637,8 +1665,13 @@ def assemble(
             if timescale is not None
             else []
         )
+        copy_timescale_args = (
+            ["-video_track_timescale", str(timescale)] if timescale is not None else []
+        )
         concat_codec = (
-            ["-vf", post_vf, *encode_args, *rational_post_args] if post_vf else ["-c", "copy"]
+            ["-vf", post_vf, *encode_args, *rational_post_args]
+            if post_vf
+            else ["-c", "copy", *copy_timescale_args]
         )
         media.run(
             [

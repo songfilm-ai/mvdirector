@@ -2113,6 +2113,19 @@
       "title": "Fps",
       "type": "integer"
     },
+    "fps_rational": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional exact rational timebase string (e.g. '24000/1001' for 23.976fps cinema). Null uses exact integer fps.",
+      "title": "Fps Rational"
+    },
     "created_at": {
       "title": "Created At",
       "type": "string"

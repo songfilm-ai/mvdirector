@@ -34,6 +34,7 @@ from mvdirector.models import (
     AssetStatus,
     Attempt,
     AudioSlice,
+    ContinuityMode,
     Manifest,
     RetryStrategy,
     Shot,
@@ -41,6 +42,8 @@ from mvdirector.models import (
 )
 from mvdirector.project import Project
 from mvdirector.qc.color_drift import (
+    ColorAffine,
+    LiveActionColorMatch,
     estimate_sensor_grain_sigma,
     fit_live_action_color_and_grain_match,
 )
@@ -97,12 +100,25 @@ class TestRationalTimebase:
         with pytest.raises(ValidationError, match="conflicts with video.fps_rational"):
             VideoConfig(fps=30, fps_rational="24000/1001")
 
+        # Integer-valued rational strings must also reconcile or reject conflicts instead of
+        # silently normalizing away to None.
+        cfg_int_auto = VideoConfig(fps_rational="30/1")
+        assert cfg_int_auto.fps == 30
+        assert cfg_int_auto.fps_rational is None
+        cfg_int_same = VideoConfig(fps=24, fps_rational="24/1")
+        assert cfg_int_same.fps == 24
+        assert cfg_int_same.fps_rational is None
+        with pytest.raises(ValidationError, match="conflicts with video.fps_rational"):
+            VideoConfig(fps=24, fps_rational="30/1")
+
         manifest = Manifest(title="Demo", duration=240.0, fps=24, fps_rational="23.976")
         assert manifest.fps_rational == "24000/1001"
         assert effective_frame_rate(manifest) == Fraction(24000, 1001)
 
         with pytest.raises(ValidationError, match="conflicts with manifest.fps_rational"):
             Manifest(title="Demo", duration=10.0, fps=30, fps_rational="24000/1001")
+        with pytest.raises(ValidationError, match="conflicts with manifest.fps_rational"):
+            Manifest(title="Demo", duration=10.0, fps=24, fps_rational="30/1")
 
     def test_effective_frame_rate_falls_back_to_video_config(self) -> None:
         manifest = Manifest(title="Demo", duration=10.0, fps=24)
@@ -171,10 +187,30 @@ class TestNonDestructiveLiveActionColorMatch:
         edge[:, 64:] = 220
         assert estimate_sensor_grain_sigma([edge]) < 0.05
 
-        # Synthetic Gaussian sensor noise (sigma = 5.0) should recover ~5.0.
+        # Synthetic Gaussian sensor noise (sigma = 5.0) should recover ~5.0 at both small and
+        # 1080p resolutions (center-cropping avoids bilinear low-pass attenuation of fine grain).
         noisy = np.clip(120.0 + rng.normal(0.0, 5.0, size=(256, 256, 3)), 0, 255).astype(np.uint8)
         est = estimate_sensor_grain_sigma([noisy])
         assert 3.5 <= est <= 6.5
+
+        noisy_1080 = np.clip(120.0 + rng.normal(0.0, 5.0, size=(1080, 1920, 3)), 0, 255).astype(
+            np.uint8
+        )
+        est_1080 = estimate_sensor_grain_sigma([noisy_1080])
+        assert 3.5 <= est_1080 <= 6.5
+
+        assert estimate_sensor_grain_sigma([np.empty((0, 0, 3), dtype=np.uint8)]) == 0.0
+        with pytest.raises(ValueError, match="max_side"):
+            estimate_sensor_grain_sigma([clean], max_side=2)
+
+    def test_live_action_color_match_identity_consistency(self) -> None:
+        tiny = LiveActionColorMatch(affine=ColorAffine.identity(), grain_strength=0.001)
+        assert tiny.is_identity()
+        assert tiny.to_ffmpeg_filter() is None
+
+        nan_grain = LiveActionColorMatch(affine=ColorAffine.identity(), grain_strength=float("nan"))
+        assert nan_grain.is_identity()
+        assert nan_grain.to_ffmpeg_filter() is None
 
     def test_fit_live_action_match_identity_and_adaptation(self) -> None:
         rng = np.random.default_rng(7)
@@ -262,6 +298,15 @@ class TestNonDestructiveLiveActionColorMatch:
         ]
         # Tie between index 0 and index 2 prefers preceding live-action clip (0).
         assert _nearest_live_action_index(plans, 1) == 0
+        # When an unsampled live-action clip is closer, available_indices falls back to the nearest
+        # sampled live-action clip.
+        plans_with_gap = [
+            ClipPlan("s0", 24, p, True, 0.0, is_live_action=True),
+            ClipPlan("s1", 24, p, True, 0.0, is_live_action=False),
+            ClipPlan("s2", 24, p, True, 0.0, is_live_action=True),
+            ClipPlan("s3", 24, p, True, 0.0, is_live_action=False),
+        ]
+        assert _nearest_live_action_index(plans_with_gap, 3, available_indices={0}) == 0
 
 
 @pytest.mark.skipif(
@@ -442,3 +487,179 @@ class TestAssembleRationalAndLiveActionEndToEnd:
         assert stream["r_frame_rate"] == "24000/1001"
         assert stream["avg_frame_rate"] == "24000/1001"
         assert stream["time_base"] == "1/24000"
+
+    def test_assemble_rational_xfade_post_vf_and_continue_grain_continuity(
+        self, tmp_path: Path
+    ) -> None:
+        inputs_dir = tmp_path / "inputs"
+        clips_dir = tmp_path / "clips"
+        inputs_dir.mkdir(parents=True)
+        clips_dir.mkdir(parents=True)
+
+        mix_path = inputs_dir / "mix.wav"
+        self._make_wav(mix_path, duration=4.0)
+        cam_clip = clips_dir / "cam_live.mp4"
+        ai_clip_1 = clips_dir / "ai_1.mp4"
+        ai_clip_2 = clips_dir / "ai_2.mp4"
+        self._make_test_video(cam_clip, (165, 130, 105), noise=18.0, fps=24)
+        self._make_test_video(ai_clip_1, (70, 95, 145), noise=0.0, fps=24)
+        self._make_test_video(ai_clip_2, (70, 95, 145), noise=0.0, fps=24)
+
+        cfg = ProjectConfig(
+            title="HybridContinueXfade",
+            video=VideoConfig(
+                width=160,
+                height=90,
+                fps=24,
+                fps_rational="24000/1001",
+                live_action_color_match=True,
+                color_drift_correction=True,
+                transition="blend",
+                transition_seconds=0.25,
+                paper_grain_strength=1.5,
+            ),
+        )
+        project = Project(root=tmp_path, config=cfg)
+
+        manifest = Manifest(
+            title="HybridContinueXfade",
+            duration=3.0,
+            fps=24,
+            fps_rational="24000/1001",
+            shots=[
+                Shot(
+                    index=0,
+                    id="shot_live",
+                    type=ShotType.BROLL,
+                    start=0.0,
+                    end=1.0,
+                    audio_slice=AudioSlice(
+                        path="inputs/mix.wav", start=0.0, end=1.4, head_handle=0.0
+                    ),
+                    num_frames=36,
+                    video=AssetState(
+                        status=AssetStatus.PASSED,
+                        attempts=[
+                            Attempt(
+                                number=1,
+                                strategy=RetryStrategy.INITIAL,
+                                seed=1,
+                                prompt="camera clip",
+                                path="clips/cam_live.mp4",
+                                profile_id="live_action",
+                            )
+                        ],
+                        selected_attempt=1,
+                    ),
+                ),
+                Shot(
+                    index=1,
+                    id="shot_ai_1",
+                    type=ShotType.BROLL,
+                    start=1.0,
+                    end=2.0,
+                    audio_slice=AudioSlice(
+                        path="inputs/mix.wav", start=1.0, end=2.4, head_handle=0.0
+                    ),
+                    num_frames=36,
+                    video=AssetState(
+                        status=AssetStatus.PASSED,
+                        attempts=[
+                            Attempt(
+                                number=1,
+                                strategy=RetryStrategy.INITIAL,
+                                seed=2,
+                                prompt="ai cutaway 1",
+                                path="clips/ai_1.mp4",
+                            )
+                        ],
+                        selected_attempt=1,
+                    ),
+                ),
+                Shot(
+                    index=2,
+                    id="shot_ai_2",
+                    type=ShotType.BROLL,
+                    start=2.0,
+                    end=3.0,
+                    continuity=ContinuityMode.CONTINUE,
+                    audio_slice=AudioSlice(
+                        path="inputs/mix.wav", start=2.0, end=3.4, head_handle=0.0
+                    ),
+                    num_frames=36,
+                    still=AssetState(
+                        status=AssetStatus.PASSED,
+                        attempts=[
+                            Attempt(
+                                number=1,
+                                strategy=RetryStrategy.INITIAL,
+                                seed=3,
+                                prompt="handoff",
+                                path="clips/handoff.png",
+                                params={"handoff": True},
+                            )
+                        ],
+                        selected_attempt=1,
+                    ),
+                    video=AssetState(
+                        status=AssetStatus.PASSED,
+                        attempts=[
+                            Attempt(
+                                number=1,
+                                strategy=RetryStrategy.INITIAL,
+                                seed=3,
+                                prompt="ai continue",
+                                path="clips/ai_2.mp4",
+                            )
+                        ],
+                        selected_attempt=1,
+                    ),
+                ),
+            ],
+        )
+
+        recorded_extra_vf: dict[str, str | None] = {}
+        orig_clip_command = clip_command
+
+        def _spy_clip_command(plan: ClipPlan, *args: object, **kwargs: object) -> list[str]:
+            recorded_extra_vf[plan.shot_id] = kwargs.get("extra_vf")  # type: ignore[assignment]
+            return orig_clip_command(plan, *args, **kwargs)  # type: ignore[arg-type]
+
+        out_mp4 = tmp_path / "final_continue_xfade.mp4"
+        with patch("mvdirector.assemble.clip_command", side_effect=_spy_clip_command):
+            assemble(project, manifest, out_mp4, force=True)
+
+        assert recorded_extra_vf["shot_live"] is None
+        ai_1_vf = recorded_extra_vf["shot_ai_1"]
+        assert ai_1_vf is not None
+        assert "noise=alls=" in ai_1_vf
+        ai_2_vf = recorded_extra_vf["shot_ai_2"]
+        assert ai_2_vf is not None
+        assert "noise=alls=" in ai_2_vf
+        assert "lutrgb=" in ai_2_vf
+
+        probe_proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+                "-show_entries",
+                "stream=r_frame_rate,avg_frame_rate,time_base,nb_read_frames",
+                "-of",
+                "json",
+                str(out_mp4),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        stream = json.loads(probe_proc.stdout)["streams"][0]
+        assert stream["r_frame_rate"] == "24000/1001"
+        assert stream["avg_frame_rate"] == "24000/1001"
+        assert stream["time_base"] == "1/24000"
+        assert int(stream["nb_read_frames"]) == sum(
+            frame_counts(manifest.shots, Fraction(24000, 1001))
+        )

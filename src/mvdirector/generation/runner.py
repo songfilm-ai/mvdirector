@@ -1800,7 +1800,9 @@ class ShotRunner:
     def _extract_context_video(self, prev: Shot, video_path: Path, last_idx: int) -> Path:
         """Extract trailing ``continue_context_seconds`` from ``prev``'s clip via FFmpeg."""
         ctx_seconds = float(self._project.config.video.continue_context_seconds)
-        source_fps = float(self._manifest.fps)
+        source_fps = float(
+            assemble.effective_frame_rate(self._manifest, self._project.config.video)
+        )
         try:
             info = media.probe(video_path)
         except MediaToolError:
@@ -1919,9 +1921,9 @@ class ShotRunner:
             prev.still.selected or prev.still.best_attempt(),
             sync_delay_compensation=self._project.config.video.sync_delay_compensation,
         )
-        fps = self._manifest.fps
-        frames = assemble.frame_counts([prev], fps)[0]
-        source_fps: float = float(fps)
+        rate = assemble.effective_frame_rate(self._manifest, self._project.config.video)
+        frames = assemble.frame_counts([prev], rate)[0]
+        source_fps: float = float(rate)
         candidate_fps: float | None = None
         if (
             prev_video.actual_fps is not None
@@ -1940,9 +1942,9 @@ class ShotRunner:
                     and probed.fps > 0.0
                 ):
                     candidate_fps = float(probed.fps)
-        if candidate_fps is not None and abs(candidate_fps - fps) > 0.5:
+        if candidate_fps is not None and abs(candidate_fps - float(rate)) > 0.5:
             source_fps = candidate_fps
-        last_idx = timing.last_played_frame(frames, fps, source_fps)
+        last_idx = timing.last_played_frame(frames, rate, source_fps)
         return video_path, last_idx, prev_video
 
     def _previous_handoff_frame(self, shot: Shot) -> Path | None:

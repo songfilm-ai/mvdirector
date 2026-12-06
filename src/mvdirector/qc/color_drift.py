@@ -244,7 +244,11 @@ class LiveActionColorMatch:
         return cls(affine=ColorAffine.identity(), grain_strength=0.0)
 
     def is_identity(self, tol: float = 1e-4) -> bool:
-        return self.affine.is_identity(tol=tol) and self.grain_strength <= 0.0
+        has_grain = (
+            math.isfinite(self.grain_strength)
+            and round(max(0.0, min(25.0, float(self.grain_strength))), 2) > 0.0
+        )
+        return self.affine.is_identity(tol=tol) and not has_grain
 
     def to_ffmpeg_filter(self) -> str | None:
         """Build the CPU-only FFmpeg filter chain (``colorchannelmixer``/``lutrgb``/``noise``)."""
@@ -252,8 +256,9 @@ class LiveActionColorMatch:
         if mixer := self.affine.to_ffmpeg_colorchannelmixer():
             parts.append(mixer)
         if math.isfinite(self.grain_strength) and self.grain_strength > 0.0:
-            clamped = max(0.0, min(25.0, float(self.grain_strength)))
-            parts.append(f"noise=alls={clamped:.2f}:allf=t+u")
+            clamped = round(max(0.0, min(25.0, float(self.grain_strength))), 2)
+            if clamped > 0.0:
+                parts.append(f"noise=alls={clamped:.2f}:allf=t+u")
         return ",".join(parts) if parts else None
 
 
@@ -265,18 +270,27 @@ def estimate_sensor_grain_sigma(
     """Estimate high-frequency luma sensor grain standard deviation (in 0..255 units).
 
     Uses the 3x3 Immerkaer Laplacian filter with median absolute deviation (MAD) so high-contrast
-    edges do not inflate the grain estimate on flat midtone regions.
+    edges do not inflate the grain estimate on flat midtone regions. Large frames are center-cropped
+    at native 1:1 pixel scale rather than downscaled so interpolation never attenuates fine sensor
+    grain.
     """
+    if isinstance(max_side, bool) or not isinstance(max_side, int) or max_side < 3:
+        raise ValueError(f"max_side must be an integer >= 3, got {max_side!r}.")
     sigmas: list[float] = []
     for frame in frames:
-        img = Image.fromarray(frame).convert("RGB")
+        arr_in = np.asarray(frame)
+        if arr_in.size == 0 or arr_in.ndim < 2:
+            continue
+        img = Image.fromarray(arr_in).convert("RGB")
         w, h = img.size
-        if max(w, h) > max_side:
-            scale = max_side / max(w, h)
-            img = img.resize(
-                (max(3, int(round(w * scale))), max(3, int(round(h * scale)))),
-                Image.Resampling.BILINEAR,
-            )
+        if w < 3 or h < 3:
+            continue
+        if w > max_side or h > max_side:
+            cw = min(w, max_side)
+            ch = min(h, max_side)
+            left = (w - cw) // 2
+            top = (h - ch) // 2
+            img = img.crop((left, top, left + cw, top + ch))
         arr = np.asarray(img, dtype=np.float64)
         if arr.shape[0] < 3 or arr.shape[1] < 3:
             continue
@@ -299,6 +313,30 @@ def estimate_sensor_grain_sigma(
     if not sigmas:
         return 0.0
     return max(0.0, float(np.median(sigmas)))
+
+
+def match_sensor_grain_strength(
+    ai_frames: Sequence[np.ndarray],
+    live_action_frames: Sequence[np.ndarray],
+    *,
+    max_grain_strength: float = _DEFAULT_MAX_GRAIN_STRENGTH,
+) -> float:
+    """Compute FFmpeg ``noise=alls=...`` strength needed to match live-action sensor grain."""
+    if isinstance(max_grain_strength, bool):
+        raise ValueError("max_grain_strength must be a number, not a boolean.")
+    max_g = float(max_grain_strength)
+    if not math.isfinite(max_g) or max_g < 0.0:
+        raise ValueError(
+            f"max_grain_strength must be finite and non-negative, got {max_grain_strength!r}."
+        )
+    if max_g <= 0.0 or not ai_frames or not live_action_frames:
+        return 0.0
+    ai_sigma = estimate_sensor_grain_sigma(ai_frames)
+    live_sigma = estimate_sensor_grain_sigma(live_action_frames)
+    grain_delta = live_sigma - ai_sigma
+    if grain_delta >= _MIN_GRAIN_DELTA:
+        return round(min(max_g, grain_delta), 2)
+    return 0.0
 
 
 def fit_live_action_color_and_grain_match(
@@ -369,12 +407,10 @@ def fit_live_action_color_and_grain_match(
         if np.all(np.isfinite(clamped_matrix)) and np.all(np.isfinite(clamped_bias)):
             final_affine = ColorAffine(matrix=clamped_matrix, bias=clamped_bias)
 
-    grain_strength = 0.0
-    if max_grain_strength > 0.0:
-        ai_sigma = estimate_sensor_grain_sigma(ai_frames)
-        live_sigma = estimate_sensor_grain_sigma(live_action_frames)
-        grain_delta = live_sigma - ai_sigma
-        if grain_delta >= _MIN_GRAIN_DELTA:
-            grain_strength = round(min(float(max_grain_strength), grain_delta), 2)
+    grain_strength = match_sensor_grain_strength(
+        ai_frames,
+        live_action_frames,
+        max_grain_strength=max_grain_strength,
+    )
 
     return LiveActionColorMatch(affine=final_affine, grain_strength=grain_strength)
