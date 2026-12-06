@@ -82,8 +82,9 @@ _REPAIR_EXCLUSION_PRIMER_RE = re.compile(
     r"\b(?:cursive|handwriting|latin|alphanumeric|lettering|letters|typography|"
     r"faux\s+text|forbidden\s+text|readable\s+text|logo|emblem|watermark|"
     r"smoke|fog|steam|mist|haze|"
-    r"duplicate\w*|clock\s+hands?|dial\s+markings?|printed\s+numbers?|"
-    r"two\s+[a-z]+\s+(?:are\s+present|hanging|instead))\b",
+    r"duplicate\w*|extra\s+(?:copy|copies|instance|object|prop|element)|"
+    r"(?:dial|gauge|scale)\s+markings?|printed\s+numbers?|forbidden\s+(?:part|detail|object)|"
+    r"two\s+[a-z]+\s+(?:are\s+present|present|visible|instead))\b",
     re.IGNORECASE,
 )
 
@@ -3039,11 +3040,15 @@ class ShotRunner:
             # Extra angles go only to workflows that bind them, so nothing is uploaded for nothing.
             has_face_ref = False
             if reference is not None:
-                extra_panels = (
-                    ("profile", "three_quarter")
-                    if (avoid_frontal_face or shot.framing is Framing.WIDE or stylized_headroom_cu)
-                    else ("profile", "three_quarter", "face")
-                )
+                # On silhouettes and wide shots with a locked set plate, keep only the single
+                # primary outline reference so extra bright studio turnaround panels do not
+                # overwhelm dark silhouette lighting or wide environmental scale.
+                if is_silhouette or (shot.framing is Framing.WIDE and plate is not None):
+                    extra_panels: tuple[str, ...] = ()
+                elif avoid_frontal_face or shot.framing is Framing.WIDE or stylized_headroom_cu:
+                    extra_panels = ("profile", "three_quarter")
+                else:
+                    extra_panels = ("profile", "three_quarter", "face")
                 for name in extra_panels:
                     path = reference.panel(name)
                     param = f"reference_{name}"

@@ -1482,6 +1482,15 @@ class AssetState(StrictModel):
             "as history but never count toward the current pass and are never selected."
         ),
     )
+    strategy_reset_through: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Attempts numbered at or below this preceded an explicit reset/rejection cycle. "
+            "They remain eligible for fallback selection unless superseded, but the retry "
+            "strategy ladder and plateau detector start fresh for newer attempts."
+        ),
+    )
 
     @property
     def selected(self) -> Attempt | None:
@@ -1572,10 +1581,11 @@ class AssetState(StrictModel):
         exhaustion ``best_attempt`` used to fall back to them, pairing the new still with a clip
         of the old, often rejected, image).
         """
-        if supersede and self.attempts:
-            self.superseded_through = max(
-                self.superseded_through, max(a.number for a in self.attempts)
-            )
+        if self.attempts:
+            latest_num = max(a.number for a in self.attempts)
+            self.strategy_reset_through = max(self.strategy_reset_through, latest_num)
+            if supersede:
+                self.superseded_through = max(self.superseded_through, latest_num)
         self.status = AssetStatus.PENDING
         self.selected_attempt = None
         self.accepted_by_reviewer = False
@@ -1584,6 +1594,7 @@ class AssetState(StrictModel):
         self.upscaled_key = None
         self.attempts_allowed = len(self.attempts) + extra_attempts
         self.director_note = note
+        self.param_overrides = {}
         self.clear_pending_overrides()
 
 

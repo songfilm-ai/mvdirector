@@ -125,24 +125,23 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     7. Extra, duplicated, or fused handheld props & scene objects: objects spontaneously appearing,
        duplicating, vanishing, or fusing into hands/fingers mid-shot; in stills or video,
        physically impossible prop-to-prop fusion (one object growing out of, impaled on, or merged
-       into an unrelated object), unrequested duplication of a singular focal prop (e.g. two
-       stacked bells, two whistles, or two mismatched latches when the spec asks for one; never
-       penalize natural multiples like books on a shelf), or wrong/severely malformed focal prop
-       geometry (object rendered as a different category such as a bell instead of a whistle,
-       missing a defining structural feature like a hat brim or tool head, or warped/overlapping
-       mechanical geometry).
+       into an unrelated object), unrequested duplication of a singular focal prop (two copies of
+       an object the spec calls singular; never penalize natural multiples like books on a shelf),
+       or wrong/severely malformed focal prop geometry (object rendered as an unrelated object
+       category, missing a defining structural component, or warped/overlapping mechanical
+       geometry).
     8. Chirality flips: asymmetric scars, moles, tattoos, jewelry, hair partings, or handedness
        flipping left-to-right against the reference image or between frames.
     9. Structural completeness & physical containment: vehicles, furniture, or major props that
        are visibly incomplete, sliced, or gutted within the scene (missing doors, wheels, front
-       or rear halves, or missing cabin/chassis sections unless the specification explicitly asks
-       for a wrecked or stripped object), impossible physical containment (e.g. a car seat or
-       person seated outside a vehicle cabin, or furniture detached/floating in mid-air),
-       impossible vehicle or anatomical orientation (e.g. red tail lights mounted in front
-       headlight housings, a steering wheel duplicated or positioned opposite the driver's seated
-       side, or a head/neck twisted backward past natural anatomical limits over the shoulders),
-       grossly implausible prop-to-subject scale (e.g. a small handheld book scaled as tall as a
-       character's shoulder), or extra deformed/unrequested humanoid or figure shapes appearing in
+       or rear halves, or missing structural sections unless the specification explicitly asks
+       for a wrecked or stripped object), impossible physical containment (e.g. a seat or person
+       placed outside a closed cabin, or furniture detached/floating in mid-air),
+       impossible vehicle or anatomical orientation (e.g. mismatched front/rear vehicle lights,
+       duplicated or wrong-side controls relative to the operator, or a head/neck twisted backward
+       past natural anatomical limits over the shoulders),
+       grossly implausible prop-to-subject scale (e.g. a small handheld object scaled as tall as a
+       character's torso), or extra deformed/unrequested humanoid or figure shapes appearing in
        a b-roll cutaway. Do not penalize normal camera-edge framing crops.
    10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
@@ -157,13 +156,29 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
-  generation cannot change static framing distance, set layout, or minor left/right accessory
-  placement inherited from frame 1. Judge spec_match and artifact_free on motion, action
-  continuity, lip-sync/expression, and temporal stability (no flicker, morphing, melting,
-  identity drift, unintended scene cuts, teeth collapse, broken eyelines/blinks, hovering/clipping
-  contact physics, lockstep crowds, shadow pops, waxy plastic skin drift, extra/vanishing handheld
-  props, or mid-clip chirality flips) rather than re-penalizing static framing or small
-  left/right mark/jewelry placement already present in frame 1."""
+  generation cannot change static framing distance, baseline lighting polarity (such as front-lit
+  vs. backlit silhouette), baseline costume exposure/colors, set layout, or minor left/right
+  accessory placement inherited from frame 1. NEVER hard-fail spec_match, artifact_free, or
+  character_match for static framing, lighting polarity, or costume exposure already present in
+  frame 1. Instead, judge spec_match and artifact_free strictly on temporal execution across
+  frames 1 -> N: motion adherence, lip-sync/expression, unintended camera-path dolly/zoom
+  overshoot that crops the subject's head, face, limbs, or footwear intact in frame 1 (score
+  spec_match <= 0.40), spontaneous mid-clip visual or physics glitches not present in frame 1
+  (stray light/energy streaks or geometric lines cutting across the face/body, detached floating
+  or flying garments/objects defying gravity or airflow; score artifact_free <= 0.40), completely
+  frozen statue-like background crowds when active crowd motion is requested (score
+  spec_match <= 0.55), and temporal stability (no flicker, morphing, melting, identity drift,
+  unintended scene cuts, teeth collapse, broken eyelines/blinks, hovering/clipping contact
+  physics, lockstep crowds, shadow pops, waxy plastic skin drift, extra/vanishing handheld props,
+  or mid-clip chirality flips)."""
+
+_VIDEO_OBSERVER_NOTE = """
+- temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
+  (initial framing/crop, baseline front-lit vs. silhouette lighting polarity, baseline costume
+  colors) from changes introduced across frames 2 -> N: note any unintended camera zoom/dolly
+  overshoot cropping the subject's head, face, limbs, or footwear intact in frame 1, any
+  spontaneous mid-clip light/geometric streaks or detached flying garments/objects defying
+  physics, and whether background crowds move naturally or remain frozen like statues."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
@@ -176,8 +191,9 @@ Score from 0 to 1:
 - spec_match: framing, camera distance, setting, lighting and action match the specification, and
   the production rules that can be judged from {frames_word} are followed.
   * Explicit exclusions & absences: verify every 'no ...', 'without ...', 'missing ...' or
-    'Must NOT appear' constraint in the specification (for example 'no minute hand', 'no cape',
-    'no people'). If a forbidden object, clock hand, garment or person is visible anyway—or if
+    'Must NOT appear' constraint in the specification (such as a forbidden object, missing part,
+    removed outer garment, or 'no people'). If a forbidden object, part, garment, or person is
+    visible anyway—or if
     any recognizable human face, named cast member, or unrequested person appears when no singer
     should be visible (anonymous backlit silhouettes, distant blurred crowds, inanimate figurines,
     or hands-only inserts are acceptable on b-roll ONLY when the shot description explicitly asks
@@ -201,8 +217,10 @@ Score from 0 to 1:
     NOT hard-fail a still merely because the lips are closed instead of parted). Do not hard-fail
     spec_match for minor polish imperfections (subject slightly closer to center than left/right
     third, subtle camera-angle or eyeline variance when scale and facing are right, slight
-    background/decor intrusion near frame edges or the upper third, or tiny secondary details like
-    small buttons or subtle prop edge wear that do not resolve cleanly at medium/wide framing);
+    background/decor intrusion near frame edges or the upper third, minor foreground/midground
+    z-depth placement variance of an intact clearly legible hero prop on the same surface, or
+    tiny secondary details like small buttons or subtle prop edge wear that do not resolve
+    cleanly at medium/wide framing);
     reflect minor polish misses with a modest passing deduction just above the active hard cutoff.
   * Vocal delivery & cast staging: verify 'Vocal delivery' when present—on simultaneous duet
     shots, BOTH named vocalists must appear in frame with unobstructed mouths singing together; on
@@ -216,21 +234,20 @@ Score from 0 to 1:
     faithfully matches the reference image.
 - artifact_free: no malformed hands or fingers, extra or missing limbs, warped faces,
   melted objects, garbled text, watermarks{video_artifacts}.
-  * Overlaid text, diegetic text & stamp emblems: any overlaid typography, opening credits,
+  * Overlaid text, diegetic text & emblems: any overlaid typography, opening credits,
     title cards, subtitles, captions, logos, or watermarks—even clean, legible, or stylized serif
     text centered or in a corner—MUST score artifact_free <= 0.2 and be named in 'issues' unless
     the specification explicitly asks for text. Lettering that physically belongs to the scene
     (a shop sign, a book cover, a print on clothing) is exempt from the overlay rule ONLY when
     text/letters/writing/logos are NOT forbidden by 'Must NOT appear' or Production rules; in
     that default case, penalize it only when garbled, and small, distant, or non-focal
-    handwritten pages, ledgers, books, or signs that naturally appear as soft illegible ink strokes
+    handwritten pages, documents, or signs that naturally appear as soft illegible ink strokes
     are NOT garbled-text failures unless the shot is a tight insert explicitly featuring readable
     text. HOWEVER, whenever 'Must NOT appear' or Production rules forbid text, letters, writing,
-    or logos (and the shot does not explicitly quote literal signage), ANY visibly rendered faux
-    Latin/alphanumeric letters, simulated cursive lines, word-like columns, or stamped seal/logo
-    emblems on focal foreground/midground props, books, pages, or papers MUST score both
-    spec_match <= 0.25 and artifact_free <= 0.25 and be named in 'issues' (pure non-linguistic
-    marks such as blank surfaces or simple vertical tally strokes, plus tiny unreadable
+    rendered faux Latin/alphanumeric letters, simulated cursive lines, word-like columns, or
+    emblem/logo marks on focal foreground/midground props, books, pages, or surfaces MUST score
+    both spec_match <= 0.25 and artifact_free <= 0.25 and be named in 'issues' (pure
+    non-linguistic marks such as blank surfaces or simple abstract strokes, plus tiny unreadable
     far-background bokeh or tiny distant environmental markings such as far-off storefronts or
     wide-shot vehicle plates/badges, are acceptable).
   * Body proportions & height-to-width ratios: when targeting realistic human styles, check human
@@ -311,16 +328,16 @@ Describe concretely:
 - setting: visible location, architecture, lighting sources, shadow consistency (any shadow pops
   or lighting jumps across frames), and mood.
 - props_and_objects: notable foreground/midground objects and their physical state (e.g. lit vs
-  unlit, intact vs broken, hands on a clock, any extra/spontaneous/vanishing handheld props, any
-  physically fused hybrid props such as one object growing out of another, any duplicated singular
-  props such as two stacked bells or mismatched latches, or grossly implausible prop-to-subject
-  scale), structural completeness and semantic orientation of vehicles or major props within the
-  scene (any missing doors, wheels, front/rear halves, gutted interiors, detached/floating seats
-  outside a cabin, red tail lights in front headlights, or steering wheel on the wrong/duplicated
-  side relative to the driver), and any visible mirrors/reflections (whether the reflection's
-  pose, arm/hand positions, clothing, and identity match the foreground subject).
+  unlit, intact vs broken, missing/extra mechanical parts, any extra/spontaneous/vanishing
+  handheld props, any physically fused hybrid props such as one object growing out of another,
+  any duplicated singular focal props, or grossly implausible prop-to-subject scale), structural
+  completeness and semantic orientation of vehicles or major props within the scene (any missing
+  doors, wheels, front/rear halves, gutted interiors, detached/floating seats outside a cabin,
+  mismatched front/rear vehicle lights, or duplicated/wrong-side controls relative to the
+  operator), and any visible mirrors/reflections (whether the reflection's pose, arm/hand
+  positions, clothing, and identity match the foreground subject).
 - artifacts_or_text: any visible garbled text, simulated cursive handwriting, faux Latin/word-like
-  rows or stamped logo/seal emblems on focal books/pages/papers/props, warped faces/hands,
+  rows or logo/emblem marks on focal books/pages/papers/props, warped faces/hands,
   unnatural body compression, morphing across frames, teeth collapse, dead eyelines/broken blinks,
   contact hovering/clipping, lockstep crowds, shadow pops, waxy plastic skin, extra handheld props,
   prop-to-prop fusion, unrequested prop duplication, implausible prop scale, chirality flips,
@@ -328,9 +345,9 @@ Describe concretely:
   floating seats outside a vehicle), or mirror-reflection pose/identity mismatches, plus
   any typography overlaid on the picture (title cards, opening credits, subtitles, captions, logos,
   watermarks) even when it is clean and legible. Say for each piece of text whether it is overlaid
-  on the picture or physically part of the scene (a sign, a book cover, a page, a stamp emblem, a
+  on the picture or physically part of the scene (a sign, a book cover, a page, an emblem, a
   clothing print) and whether it is focal foreground/midground or tiny distant background. Empty
-  list if none."""
+  list if none.{video_observer_note}"""
 
 _BLIND_AUDITOR_SYSTEM = (
     """You are a strict continuity auditor comparing neutral visual
@@ -351,9 +368,10 @@ Score from 0 to 1:
   story breaks (secondary objects listed only in 'Setting' are ambient backdrop dressing and not
   mandatory unless named in 'First frame' or 'Hero prop'; on still first-frames of 'lipsync'
   shots, a relaxed closed mouth is valid); treat minor rule-of-thirds centering variance, subtle
-  angle/eyeline polish, minor edge/upper-third background overlap, or unresolved small secondary
-  details (such as tiny buttons at medium/wide framing) as minor passing polish deductions just
-  above the active hard cutoff rather than hard failures.
+  angle/eyeline polish, minor edge/upper-third background overlap, minor foreground/midground
+  z-depth placement variance of an intact hero prop on the same surface, or unresolved small
+  secondary details (such as tiny buttons at medium/wide framing) as minor passing polish
+  deductions just above the active hard cutoff rather than hard failures.
 - artifact_free: whether observed anatomy, proportions, faces, hands, and absence of garbled
   text/watermarks/morphing are clean. For stylized, animated, puppet, doll, or non-human styles,
   treat the locked reference sheet's head-to-body proportions as intentional ground truth rather
@@ -369,12 +387,13 @@ Score from 0 to 1:
   subtitles, captions, logos, watermarks), even clean and legible, MUST score artifact_free <= 0.2
   unless the specification explicitly asks for text; text that physically belongs to the scene is
   exempt ONLY when text/letters/writing/logos are NOT forbidden by 'Must NOT appear' or Production
-  rules (in which case penalize only when garbled, and small/non-focal handwritten pages or ledgers
-  that render as soft illegible strokes should not hard-fail unless readable text was explicitly
-  requested). Whenever 'Must NOT appear' or Production rules forbid text, letters, writing, or
-  logos (and the shot does not quote literal signage), any visibly rendered faux letters, simulated
-  cursive rows, word-like columns, or stamped seal/logo emblems on focal foreground/midground
-  props, books, pages, or papers MUST score both spec_match <= 0.25 and artifact_free <= 0.25.
+  rules (in which case penalize only when garbled, and small/non-focal handwritten pages or
+  documents that render as soft illegible strokes should not hard-fail unless readable text was
+  explicitly requested). Whenever 'Must NOT appear' or Production rules forbid text, letters,
+  writing, or logos (and the shot does not quote literal signage), any visibly rendered faux
+  letters, simulated cursive rows, word-like columns, or logo/emblem marks on focal
+  foreground/midground props, books, pages, or surfaces MUST score both spec_match <= 0.25 and
+  artifact_free <= 0.25.
 - character_match: whether observed appearance, hair, pinned details, chirality, and wardrobe match
   the character specification and reference portrait/sheet (use null when the spec says no singer
   should be visible). If the observer reports a garment-layer or neckline-coverage mismatch
@@ -424,6 +443,7 @@ class _BlindObservation(BaseModel):
     setting: str = ""
     props_and_objects: str = ""
     artifacts_or_text: list[str] = Field(default_factory=list)
+    temporal_changes: str = ""
 
 
 class VisionVerdict(BaseModel):
@@ -658,12 +678,12 @@ def _build_specification(
     ):
         lines.append(
             "Strict no-text / no-logo audit: inspect every focal foreground/midground book, page, "
-            "paper, label, stamp, and surface. Any visibly rendered faux Latin/alphanumeric "
-            "characters, simulated cursive handwriting, pseudo-word rows, or stamped seal/logo "
-            "emblems MUST hard-fail both spec_match (<= 0.25) and artifact_free (<= 0.25). Pure "
-            "non-linguistic marks (blank surfaces, simple vertical tally strokes, abstract "
-            "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
-            "vehicle plates/badges, far-background bokeh) are acceptable."
+            "paper, label, emblem, and surface. Any visibly rendered faux Latin/alphanumeric "
+            "characters, simulated cursive handwriting, pseudo-word rows, or logo/seal emblems "
+            "MUST hard-fail both spec_match (<= 0.25) and artifact_free (<= 0.25). Pure "
+            "non-linguistic marks (blank surfaces, simple abstract strokes, smudges) and tiny "
+            "distant environmental markings (far-off storefronts, wide-shot vehicle plates/badges, "
+            "far-background bokeh) are acceptable."
         )
     if bible.camera_bans:
         lines.append(
@@ -848,7 +868,11 @@ class VisionJudge:
             else "one still image"
         )
         frames_word = "the frames" if is_video else "the image"
-        obs_system = _BLIND_OBSERVER_SYSTEM.format(subject=subject, frames_word=frames_word)
+        obs_system = _BLIND_OBSERVER_SYSTEM.format(
+            subject=subject,
+            frames_word=frames_word,
+            video_observer_note=_VIDEO_OBSERVER_NOTE if is_video else "",
+        )
         obs_content = []
         if reference_image is not None and shot.type.shows_singer:
             obs_content += [
@@ -886,6 +910,10 @@ class VisionJudge:
             f"Props & objects: {observation.props_and_objects}\n"
             f"Artifacts/text: {', '.join(observation.artifacts_or_text) or 'none'}"
         )
+        if is_video and observation.temporal_changes.strip():
+            obs_summary += (
+                f"\nTemporal changes (frame 1 -> N): {observation.temporal_changes.strip()}"
+            )
         auditor_system = _BLIND_AUDITOR_SYSTEM.format(
             video_scope=_VIDEO_SCOPE_NOTE if is_video else ""
         )

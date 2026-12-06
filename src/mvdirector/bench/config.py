@@ -271,7 +271,7 @@ def default_arms() -> list[ModelArm]:
             provider="gemini",
             model="gemini-3.8-flash",
             attach_audio=True,
-            notes="Current baseline (Sugar and Ash setup)",
+            notes="Current default multimodal baseline",
         ),
         ModelArm(
             id="B",

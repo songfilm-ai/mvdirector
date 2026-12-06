@@ -992,7 +992,7 @@ def test_face_framing_display_rounding_tolerance_and_fallback_wardrobe_sheet(
         def faces(self, _img: object) -> list[Face]:
             return [Face(self._frac, confidence=0.95)]
 
-    # 10.2% (rounds to "10%" against 10% cap) passes; 11.72% still hard-fails.
+    # 10.2% (rounds to "10%" against 10% cap) passes; without Vision QC, 11.72% still hard-fails.
     qc_edge = ImageQC(QCConfig(), VideoConfig(), _FixedFace(0.102), None)
     rep_edge = qc_edge.evaluate(img_path, shot, manifest, None, expected_size=(1280, 704))
     assert next(c for c in rep_edge.checks if c.name == "face_framing").status is CheckStatus.PASSED
@@ -1001,6 +1001,26 @@ def test_face_framing_display_rounding_tolerance_and_fallback_wardrobe_sheet(
     rep_big = qc_big.evaluate(img_path, shot, manifest, None, expected_size=(1280, 704))
     f_big = next(c for c in rep_big.checks if c.name == "face_framing")
     assert f_big.status is CheckStatus.FAILED and f_big.hard is True
+
+    # When Vision QC passes both spec & artifacts on a WIDE shot, marginal 11.72% softens to
+    # hard=False, while severe >14% scale collapse (15%) remains hard=True.
+    from mvdirector.qc.vision import VisionVerdict
+
+    class _PassVision:
+        disabled_reason = None
+
+        def judge(self, *_args: object, **_kwargs: object) -> VisionVerdict:
+            return VisionVerdict(spec_match=0.82, artifact_free=0.85, character_match=0.84)
+
+    qc_vis_soft = ImageQC(QCConfig(), VideoConfig(), _FixedFace(0.1172), _PassVision())  # type: ignore[arg-type]
+    rep_vis_soft = qc_vis_soft.evaluate(img_path, shot, manifest, None, expected_size=(1280, 704))
+    f_vis_soft = next(c for c in rep_vis_soft.checks if c.name == "face_framing")
+    assert f_vis_soft.status is CheckStatus.FAILED and f_vis_soft.hard is False
+
+    qc_vis_big = ImageQC(QCConfig(), VideoConfig(), _FixedFace(0.15), _PassVision())  # type: ignore[arg-type]
+    rep_vis_big = qc_vis_big.evaluate(img_path, shot, manifest, None, expected_size=(1280, 704))
+    f_vis_big = next(c for c in rep_vis_big.checks if c.name == "face_framing")
+    assert f_vis_big.status is CheckStatus.FAILED and f_vis_big.hard is True
 
     # Secondary wardrobe state without its own locked sheet triggers face/hair-only ref guidance.
     char = manifest.shot_character(shot)
@@ -1119,8 +1139,8 @@ def test_third_stopword_vehicle_anatomy_tells_and_missing_wardrobe_states() -> N
 
     # Vehicle & anatomical semantic-sanity tells appear in single-pass and blind-observer prompts.
     for prompt_text in (_FORENSIC_TELLS_RUBRIC.lower(), _BLIND_OBSERVER_SYSTEM.lower()):
-        assert "red tail lights" in prompt_text
-        assert "steering wheel" in prompt_text
+        assert "mismatched front/rear vehicle lights" in prompt_text
+        assert "wrong-side controls" in prompt_text
         assert "twisted backward" in prompt_text
 
     # missing_used_wardrobe_states returns declared non-base states referenced by singer shots
@@ -1397,3 +1417,259 @@ def test_framing_reconciliation_empty_repair_block_and_fraction_stopwords() -> N
     for tok in ("two-third", "two-thirds", "one-third", "third"):
         assert tok not in cands
         assert tok not in loose
+
+
+def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path: Path) -> None:
+    # 1. Compound silhouette phrases match (including arbitrary adjectives) while plural/crowd or
+    # architectural silhouettes never false-match.
+    for sil in (
+        "Through the side window, she is a dark profile silhouette at the wheel.",
+        "She stands as a flat inky-black silhouette in strict side profile.",
+        "The small distant woman stands as a solid matte pitch-black silhouette.",
+        "Subject stays a crushed black silhouette edged by thin cyan rim light.",
+        "He walks into frame as a tall hooded silhouette against the mist.",
+        "She pauses in sharp crimson-rimmed silhouette.",
+    ):
+        assert prompts.is_silhouette_prompt(sil), sil
+    for non_sil in (
+        "She dances mid-bounce surrounded by backlit crowd silhouettes.",
+        "Backlit crowd silhouettes surround her on the dance floor.",
+        "Distant backlit silhouettes beyond neon mist.",
+        "She stands in front of a dark doorway silhouette.",
+        "A backlit skyline silhouette glows behind her face.",
+    ):
+        assert not prompts.is_silhouette_prompt(non_sil), non_sil
+
+    # 2. Rear-seat & angled behind-camera cues match _REAR_VIEW_RE without catching backlights.
+    for rear in (
+        "Rear-seat view from slightly above and behind center.",
+        "Back-seat angle looking forward through the windshield.",
+        "Camera positioned just behind and slightly right of the headrest.",
+    ):
+        assert prompts.is_rear_view_prompt(rear), rear
+    assert not prompts.is_rear_view_prompt("Warm rim light from slightly above and behind left.")
+
+    # 3. Silhouette compose_still_prompt omits front-lit _look colors and overrides Picture 1 note.
+    sil_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt="Wide symmetrical shot, character stands as a dim backlit silhouette.",
+    )
+    manifest = _make_manifest(
+        sil_shot,
+        style="Handmade stop-motion felt puppet miniature",
+        appearance="Small felt puppet in a bright crimson wool coat with brass buttons.",
+    )
+    sil_composed = prompts.compose_still_prompt(
+        manifest,
+        sil_shot,
+        plate_attached=True,
+        bound_references=["reference_image", "set_image"],
+    )
+    assert "ignore its bright front studio lighting" in sil_composed
+    assert "bright crimson wool coat" not in sil_composed
+    assert "one-fifth to one-third of frame height" in sil_composed
+
+    # 4. Non-silhouette wide shot keeps appearance but decouples scale/angle from reference.
+    wide_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt="High-angle 35-degree wide shot across the rooftop.",
+    )
+    wide_composed = prompts.compose_still_prompt(
+        manifest,
+        wide_shot,
+        plate_attached=True,
+        bound_references=["reference_image", "set_image"],
+    )
+    assert "match the wide shot's small subject scale and camera angle" in wide_composed
+    assert "obey the shot's exact camera elevation angle" in wide_composed
+
+    # 5. Overhead camera wide performance shot skips frontal face_present check when no face is
+    # detected, while eye-level shots mentioning "overhead lights" or "directly above" do NOT skip.
+    assert not prompts.is_overhead_wide_prompt(
+        "Wide eye-level shot: overhead fluorescent lights hum directly above her."
+    )
+    assert prompts.is_overhead_wide_prompt("Bird's-eye view across the courtyard.")
+    assert prompts.is_overhead_wide_prompt("Camera positioned directly above the stage.")
+    img_path = tmp_path / "overhead.png"
+    Image.new("RGB", (1280, 704), (25, 25, 30)).save(img_path)
+    overhead_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt="Overhead wide shot from the pedestrian bridge looking down on the crosswalk.",
+    )
+    real_manifest = _make_manifest(
+        overhead_shot,
+        style="35mm nocturnal realism",
+        appearance="Woman in her late twenties with dark hair.",
+    )
+
+    class _NoFace:
+        def faces(self, _img: object) -> list[object]:
+            return []
+
+    rep_oh = ImageQC(QCConfig(), VideoConfig(), _NoFace(), None).evaluate(
+        img_path, overhead_shot, real_manifest, None, expected_size=(1280, 704)
+    )
+    assert next(c for c in rep_oh.checks if c.name == "face_present").status is CheckStatus.SKIPPED
+
+
+def test_run4_video_vision_scope_exempts_frame1_and_catches_temporal_defects() -> None:
+    from mvdirector.qc import vision
+
+    # Frame-1 inherited lighting polarity & costume exposure must not be re-litigated in Stage 4.
+    assert "baseline lighting polarity" in vision._VIDEO_SCOPE_NOTE
+    assert "NEVER hard-fail" in vision._VIDEO_SCOPE_NOTE
+    # Temporal defects surfaced in Run 4 Stage 4 must be explicitly named.
+    assert "dolly/zoom" in vision._VIDEO_SCOPE_NOTE
+    assert "light/energy streaks" in vision._VIDEO_SCOPE_NOTE
+    assert "frozen" in vision._VIDEO_SCOPE_NOTE
+    assert "temporal_changes" in vision._VIDEO_OBSERVER_NOTE
+    # Stage 3 minor z-depth prop placement variance is a minor polish deduction, not hard-fail.
+    assert "z-depth placement variance" in vision._SYSTEM
+    assert "z-depth placement variance" in vision._BLIND_AUDITOR_SYSTEM
+
+
+def test_reset_clears_param_overrides_restarts_retry_ladder_and_macro_prop_and_silhouette_refs(
+    tmp_path: Path, sample_png: bytes
+) -> None:
+    from mvdirector.models import PropDesign, ReferenceSet
+    from tests.test_dual_panel_consistency import (
+        _make_project_and_manifest,
+        _make_runner,
+        _make_template,
+    )
+
+    # 1. AssetState.reset clears stale param_overrides (e.g. steps=40) and restarts the retry
+    # strategy cycle so interactive prompt edits run at default steps and can REWRITE on attempt 2.
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    policy = RetryPolicy(RetryConfig(), project_seed=7, llm=None)
+    for num, strat in (
+        (1, RetryStrategy.INITIAL),
+        (2, RetryStrategy.REWRITE_PROMPT),
+        (3, RetryStrategy.NEW_SEED),
+        (4, RetryStrategy.ADJUST_PARAMS),
+    ):
+        shot.still.attempts.append(
+            Attempt(
+                number=num,
+                strategy=strat,
+                seed=num,
+                prompt="old",
+                path=f"a{num}.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.55,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.55,
+                            detail="framing mismatch",
+                        )
+                    ],
+                ),
+            )
+        )
+    shot.still.param_overrides = {"steps": 40}
+    assert policy.is_plateaued(shot.still) is True
+
+    shot.still.reset(extra_attempts=2, note=None)
+    assert shot.still.param_overrides == {}
+    assert shot.still.strategy_reset_through == 4
+    assert policy.is_plateaued(shot.still) is False
+
+    plan5 = policy.prepare(shot, AssetKind.STILL)
+    assert plan5.strategy is RetryStrategy.NEW_SEED
+    assert shot.still.param_overrides == {}
+
+    shot.still.attempts.append(
+        Attempt(
+            number=5,
+            strategy=plan5.strategy,
+            seed=plan5.seed,
+            prompt="edited",
+            path="a5.png",
+            qc=QCReport(
+                passed=False,
+                score=0.60,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        hard=True,
+                        score=0.60,
+                        detail="framing mismatch",
+                        fix_hint="Pull camera wider.",
+                    )
+                ],
+            ),
+        )
+    )
+    plan6 = policy.prepare(shot, AssetKind.STILL)
+    assert plan6.strategy is RetryStrategy.REWRITE_PROMPT
+    assert shot.still.param_overrides == {}
+
+    # 2. Extreme macro CLOSE_UP BROLL suppresses full-object exterior dimensions for >=100cm props
+    # while keeping full descriptions for small handheld props (<100cm).
+    large_prop = PropDesign(
+        id="grand_piano",
+        name="Concert piano",
+        description="A glossy ebony concert grand piano about 270 cm long with curved lid.",
+    )
+    small_prop = PropDesign(
+        id="compass",
+        name="Brass compass",
+        description="A tarnished pocket brass compass about 6 cm wide with cracked glass.",
+    )
+    macro_shot = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Extreme macro close-up of raindrops resting on polished black lacquer.",
+    )
+    macro_shot.props = ["grand_piano", "compass"]
+    manifest = _make_manifest(macro_shot)
+    manifest.visual_bible.props = [large_prop, small_prop]
+    macro_composed = prompts.compose_still_prompt(manifest, macro_shot)
+    assert "270 cm" not in macro_composed
+    assert "Hero prop detail (Concert piano):" in macro_composed
+    assert "6 cm wide" in macro_composed
+
+    # 3. Silhouette and wide-with-plate shots skip extra studio turnaround panels on multi-ref.
+    proj, r_manifest, r_shot = _make_project_and_manifest(tmp_path)
+    ref_dir = proj.root / "assets" / "ref"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("front.png", "three_quarter.png", "profile.png", "face.png", "plate.png"):
+        (ref_dir / name).write_bytes(sample_png)
+    r_manifest.character.references[r_shot.wardrobe] = ReferenceSet(
+        sheet="assets/ref/front.png",
+        panels={
+            "front": "assets/ref/front.png",
+            "three_quarter": "assets/ref/three_quarter.png",
+            "profile": "assets/ref/profile.png",
+            "face": "assets/ref/face.png",
+        },
+    )
+    multi_tpl = _make_template(
+        tmp_path,
+        "multi_sil_wide",
+        {
+            "reference_image": [{"node": "10", "field": "image"}],
+            "reference_profile": [{"node": "11", "field": "image"}],
+            "reference_three_quarter": [{"node": "12", "field": "image"}],
+            "set_image": [{"node": "13", "field": "image"}],
+        },
+    )
+    runner = _make_runner(proj, r_manifest, multi_tpl)
+    r_shot.type = ShotType.PERFORMANCE
+    r_shot.framing = Framing.MEDIUM
+    r_shot.still_prompt = "Medium shot: performer stands as a dark backlit silhouette."
+    sil_refs = runner._still_reference_paths(r_shot, plate=ref_dir / "plate.png")
+    assert [role for _, role, _ in sil_refs] == ["reference_image", "set_image"]
+
+    r_shot.framing = Framing.WIDE
+    r_shot.still_prompt = "Wide architectural shot across the courtyard."
+    wide_refs = runner._still_reference_paths(r_shot, plate=ref_dir / "plate.png")
+    assert [role for _, role, _ in wide_refs] == ["reference_image", "set_image"]
