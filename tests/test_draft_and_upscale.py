@@ -353,3 +353,125 @@ def test_cli_exposes_draft_and_size_flags_on_assemble_and_upscale():
     upscale_text = _ANSI_ESCAPE.sub("", upscale_help.output)
     for flag in ("--width", "--height"):
         assert flag in upscale_text
+
+
+@needs_ffmpeg
+def test_draft_assemble_preserves_native_clip_resolution(project, analysis, tmp_path, sample_png):
+    from mvdirector import api as mvd_api
+    from mvdirector import media
+    from mvdirector.assemble import ClipPlan, _resolve_output_size
+
+    project.config.video.width = 1280
+    project.config.video.height = 720
+    project.config.video.size_multiple = 64
+    project.config.video.max_clip_seconds = 4.0
+    project.config.review.mode = "strict"
+    assert project.config.video.generation_size(draft=True) == (576, 320)
+
+    # Create a real 896x512 draft video clip (matching a higher-res workflow draft clip).
+    native_clip = tmp_path / "native_896x512.mp4"
+    media.audio_to_black_video(
+        project.input_path(project.config.inputs.mix, "mix"),
+        native_clip,
+        width=896,
+        height=512,
+        fps=24,
+    )
+
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    for idx, shot in enumerate(manifest.shots, start=1):
+        still_p = project.asset_path(shot, AssetKind.STILL, 1)
+        still_p.parent.mkdir(parents=True, exist_ok=True)
+        still_p.write_bytes(sample_png)
+        vid_p = project.asset_path(shot, AssetKind.VIDEO, 1)
+        vid_p.parent.mkdir(parents=True, exist_ok=True)
+        vid_p.write_bytes(native_clip.read_bytes())
+        shot.still = AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            attempts_allowed=4,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=idx,
+                    prompt="still",
+                    path=project.rel(still_p),
+                    qc=QCReport(passed=True, score=0.9),
+                )
+            ],
+        )
+        shot.video = AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            attempts_allowed=4,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=idx,
+                    prompt="motion",
+                    path=project.rel(vid_p),
+                    qc=QCReport(passed=True, score=0.9),
+                )
+            ],
+        )
+        shot.review.decision = ReviewDecision.APPROVED
+    project.save_manifest(manifest)
+
+    # Draft assembly preserves native 896x512 clips instead of downscaling to 576x320.
+    draft_out = mvd_api.assemble(project, draft=True)
+    draft_info = media.probe(draft_out)
+    assert (draft_info.width, draft_info.height) == (896, 512)
+
+    # Explicit width/height override still wins over native clip resolution.
+    pinned_out = mvd_api.assemble(
+        project, output=project.output_dir / "pinned_draft.mp4", draft=True, width=640, height=360
+    )
+    pinned_info = media.probe(pinned_out)
+    assert (pinned_info.width, pinned_info.height) == (640, 360)
+
+    # Explicit video.draft_width/draft_height in project config wins over native probing.
+    plans = [
+        ClipPlan(
+            shot_id="s001",
+            frames=24,
+            source=native_clip,
+            is_video=True,
+            head_handle=0.0,
+        )
+    ]
+    project.config.video.draft_width = 512
+    project.config.video.draft_height = 288
+    assert _resolve_output_size(project, draft=True, width=None, height=None, plans=plans) == (
+        512,
+        288,
+    )
+
+    # Clips larger than target (video.width x video.height) do not exceed target dimensions.
+    project.config.video.draft_width = None
+    project.config.video.draft_height = None
+    project.config.video.width = 768
+    project.config.video.height = 448
+    assert _resolve_output_size(
+        project, draft=True, width=None, height=None, plans=plans
+    ) == project.config.video.generation_size(draft=True)
+
+    # A mismatched-aspect clip (e.g. 1:1 square inside a 16:9 project) must not flip draft canvas
+    # aspect ratio away from the project target.
+    square_clip = tmp_path / "square_720x720.mp4"
+    media.audio_to_black_video(
+        project.input_path(project.config.inputs.mix, "mix"),
+        square_clip,
+        width=720,
+        height=720,
+        fps=24,
+    )
+    project.config.video.width = 1280
+    project.config.video.height = 720
+    square_plans = [
+        ClipPlan(shot_id="s_sq", frames=24, source=square_clip, is_video=True, head_handle=0.0)
+    ]
+    assert _resolve_output_size(
+        project, draft=True, width=None, height=None, plans=square_plans
+    ) == project.config.video.generation_size(draft=True)

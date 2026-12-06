@@ -40,6 +40,7 @@ video:
   draft_height: null             # optional height for --draft runs
   size_multiple: 1               # grid your workflow renders on (e.g. 16 or 64); sizes snap to it, keeping the aspect
   fps: 24
+  fps_rational: null             # optional exact rational timebase (e.g. '24000/1001' or '23.976')
   max_clip_seconds: 8.0          # longest clip your video workflow handles well
   min_clip_seconds: 2.5          # bars/phrases only; scored uses the genre's readability floor
   broll_min_clip_seconds: null   # optional shorter min clip for high-intensity non-vocal B-roll drops
@@ -66,6 +67,7 @@ video:
   assembly_intercut_min_intensity: 0.7  # minimum section intensity (0-1) to trigger assembly_intercut
   assembly_intercut_anticipation_frames: 1  # frames before beat for assembly_intercut cuts (0-3)
   color_grade: none              # none | kodak_2383 | teal_amber | neon_noir | warm_35mm | bleach_bypass | portra_dusk | cinestill_night | faded_pastel | neutral_film
+  live_action_color_match: true  # non-destructively match AI cutaways to adjacent live-action clips
 
 mix:                             # used when mode: mix (30-90+ minute continuous mixes)
   default_segment_seconds: 240.0 # fallback 4-min chapters when inputs.tracklist is null

@@ -14,10 +14,11 @@ import logging
 import math
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,7 @@ from PIL import Image
 from mvdirector import media
 from mvdirector.audio import broadcast_qa as broadcast_qa_mod
 from mvdirector.audio import foley as foley_mod
+from mvdirector.config import VideoConfig
 from mvdirector.errors import ConfigError, MediaToolError, MVDError
 from mvdirector.models import (
     _HEX_COLOR_RE,
@@ -39,9 +41,22 @@ from mvdirector.models import (
 )
 from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
-from mvdirector.qc.color_drift import fit_color_drift_affine
+from mvdirector.qc.color_drift import (
+    fit_color_drift_affine,
+    fit_live_action_color_and_grain_match,
+    match_sensor_grain_strength,
+)
 from mvdirector.review.policy import is_ready, refresh_reviews
 from mvdirector.store import path_is_file
+from mvdirector.timebase import (
+    as_frame_rate,
+    ffmpeg_fps_expr,
+    ffmpeg_timebase_expr,
+    mp4_video_track_timescale,
+    nominal_fps,
+    resolve_frame_rate,
+    seconds_to_frames,
+)
 
 log = logging.getLogger(__name__)
 
@@ -185,11 +200,123 @@ class ClipPlan:
     step_down_fps: int | None = None
     post_recolor_mask: Path | None = None
     post_recolor_hex: str | None = None
+    is_live_action: bool = False
 
 
-def frame_counts(shots: list[Shot], fps: int) -> list[int]:
+def effective_frame_rate(manifest: Manifest, video_cfg: VideoConfig | None = None) -> Fraction:
+    """Resolve exact rational timeline frame rate from manifest and optional video config."""
+    if manifest.fps_rational is not None:
+        return resolve_frame_rate(manifest.fps, manifest.fps_rational)
+    if video_cfg is not None and video_cfg.fps_rational is not None:
+        cfg_rate = resolve_frame_rate(video_cfg.fps, video_cfg.fps_rational)
+        if nominal_fps(cfg_rate) == manifest.fps:
+            return cfg_rate
+    return Fraction(manifest.fps, 1)
+
+
+def is_live_action_attempt(attempt: Attempt | None) -> bool:
+    """Return True when a selected video attempt represents ingested real camera footage."""
+    if attempt is None:
+        return False
+    if str(attempt.profile_id or "").strip().lower() == "live_action":
+        return True
+    if str(attempt.strategy or "").strip().lower() == "live_action":
+        return True
+    params = attempt.params
+    if isinstance(params, dict):
+        if params.get("live_action") is True:
+            return True
+        if str(params.get("source") or "").strip().lower() == "live_action":
+            return True
+        if str(params.get("strategy") or "").strip().lower() == "live_action":
+            return True
+    return False
+
+
+def _nearest_live_action_index(
+    plans: Sequence[ClipPlan],
+    target_idx: int,
+    available_indices: Collection[int] | None = None,
+) -> int | None:
+    """Find the closest live-action clip index to ``target_idx`` (ties prefer preceding clip)."""
+    best_idx: int | None = None
+    best_dist: int | None = None
+    for idx, plan in enumerate(plans):
+        if idx == target_idx or not plan.is_live_action or plan.source is None or not plan.is_video:
+            continue
+        if available_indices is not None and idx not in available_indices:
+            continue
+        dist = abs(idx - target_idx)
+        if best_dist is None or dist < best_dist or (dist == best_dist and idx < target_idx):
+            best_dist = dist
+            best_idx = idx
+    return best_idx
+
+
+def _resolve_plan_source_fps(plan: ClipPlan, timeline_rate: Fraction) -> float:
+    """Return native source clip fps, ignoring minor container jitter around timeline rate."""
+    timeline_f = float(timeline_rate)
+    probed_fps: float | None = None
+    if (
+        plan.actual_fps is not None
+        and not isinstance(plan.actual_fps, bool)
+        and math.isfinite(plan.actual_fps)
+        and plan.actual_fps > 0.0
+    ):
+        probed_fps = plan.actual_fps
+    elif plan.source is not None and plan.is_video:
+        with suppress(MediaToolError, OSError):
+            probed = media.probe(plan.source)
+            if (
+                probed.fps is not None
+                and not isinstance(probed.fps, bool)
+                and math.isfinite(probed.fps)
+                and probed.fps > 0.0
+            ):
+                probed_fps = probed.fps
+    if probed_fps is not None and abs(probed_fps - timeline_f) > 0.5:
+        return probed_fps
+    return timeline_f
+
+
+def _sample_plan_frames(
+    plan: ClipPlan,
+    timeline_rate: Fraction,
+    work: Path,
+    tag: str,
+) -> list[np.ndarray]:
+    """Extract up to 3 representative RGB frames from a clip or still for color/grain matching."""
+    if plan.source is None or not path_is_file(plan.source):
+        return []
+    if not plan.is_video:
+        with suppress(OSError, ValueError), Image.open(plan.source) as img:
+            return [np.asarray(img.convert("RGB"))]
+        return []
+
+    source_fps = _resolve_plan_source_fps(plan, timeline_rate)
+    in_pt = max(0.0, plan.head_handle + plan.sync_delay)
+    total = max(1, plan.frames)
+    played_positions = sorted({int(total * frac) for frac in (0.2, 0.5, 0.8)})
+    frames: list[np.ndarray] = []
+    for pos in played_positions:
+        clamped_pos = max(0, min(total - 1, pos))
+        src_idx = source_frame_index(
+            in_pt, plan.drop_first_frame, clamped_pos, timeline_rate, source_fps
+        )
+        dst_png = work / f"{tag}_sample_{clamped_pos:04d}.png"
+        with suppress(MediaToolError, OSError, ValueError):
+            media.extract_frame_at_index(plan.source, src_idx, dst_png)
+            with Image.open(dst_png) as img:
+                frames.append(np.asarray(img.convert("RGB")))
+    return frames
+
+
+def frame_counts(shots: list[Shot], fps: int | Fraction) -> list[int]:
     """Frames per shot such that every cut lands on the nearest frame of the timeline."""
-    return [round(shot.end * fps) - round(shot.start * fps) for shot in shots]
+    rate = as_frame_rate(fps)
+    return [
+        seconds_to_frames(shot.end, rate) - seconds_to_frames(shot.start, rate) for shot in shots
+    ]
 
 
 @dataclass(frozen=True)
@@ -205,15 +332,19 @@ class ClipTiming:
     drop_first_frame: bool  # a CONTINUE clip's frame 0 repeats the previous clip's last frame
     continuity: ContinuityMode  # CONTINUE only when the still really was a handoff frame
 
-    def first_played_frame(self, fps: int, source_fps: float | None = None) -> int:
+    def first_played_frame(self, fps: int | Fraction, source_fps: float | None = None) -> int:
         """Source-clip index of the first frame played (``source_fps`` defaults to ``fps``)."""
         return self.source_frame(0, fps, source_fps)
 
-    def last_played_frame(self, frames: int, fps: int, source_fps: float | None = None) -> int:
+    def last_played_frame(
+        self, frames: int, fps: int | Fraction, source_fps: float | None = None
+    ) -> int:
         """Source-clip index of the last of ``frames`` played frames."""
         return self.source_frame(max(1, frames) - 1, fps, source_fps)
 
-    def source_frame(self, played: int, fps: int, source_fps: float | None = None) -> int:
+    def source_frame(
+        self, played: int, fps: int | Fraction, source_fps: float | None = None
+    ) -> int:
         """Native index in the source clip of played frame ``played`` (0-based)."""
         native = float(fps) if source_fps is None else source_fps
         return source_frame_index(self.in_point, self.drop_first_frame, played, fps, native)
@@ -226,7 +357,11 @@ _SOURCE_FRAME_SETTLE_STEPS = 64
 
 
 def source_frame_index(
-    in_point: float, drop_first_frame: bool, played: int, fps: int, source_fps: float
+    in_point: float,
+    drop_first_frame: bool,
+    played: int,
+    fps: int | Fraction,
+    source_fps: float,
 ) -> int:
     """Native source-clip frame shown as timeline frame ``played`` of a conformed clip.
 
@@ -241,7 +376,13 @@ def source_frame_index(
     plays the *next* source frame first, which ``round(in_point * fps)`` got wrong whenever the
     fractional frame was below one half.
     """
-    if fps <= 0 or not math.isfinite(source_fps) or source_fps <= 0:
+    fps_val = float(fps)
+    if (
+        fps_val <= 0
+        or not math.isfinite(fps_val)
+        or not math.isfinite(source_fps)
+        or source_fps <= 0
+    ):
         return 0
     start = max(0.0, in_point) if math.isfinite(in_point) else 0.0
     # Past 2**52 source frames a float can no longer tell idx from idx + 1, so the settle loops
@@ -250,14 +391,14 @@ def source_frame_index(
         return 0
 
     def tick(idx: int) -> int:
-        return math.floor((idx / source_fps - start) * fps + 0.5)
+        return math.floor((idx / source_fps - start) * fps_val + 0.5)
 
     first = max(0, math.ceil(start * source_fps - 1e-9))
     target = tick(first) + max(0, played) + (1 if drop_first_frame else 0)
     # Closed form for the last source frame whose tick is <= target, then settle float error with
     # the exact predicate (O(1): a probed rate such as 90000 fps must not make this a long scan).
     # The settle steps are bounded so no float corner case can turn them into an endless loop.
-    idx = max(first, math.ceil((start + (target + 0.5) / fps) * source_fps) - 1)
+    idx = max(first, math.ceil((start + (target + 0.5) / fps_val) * source_fps) - 1)
     for _ in range(_SOURCE_FRAME_SETTLE_STEPS):
         if tick(idx + 1) > target:
             break
@@ -313,8 +454,9 @@ def plan_clips(
         )
     use_sync_delay = project.config.video.sync_delay_compensation
     step_down_fps = project.config.video.step_down_fps
+    rate = effective_frame_rate(manifest, project.config.video)
     plans = []
-    for shot, frames in zip(manifest.shots, frame_counts(manifest.shots, manifest.fps)):
+    for shot, frames in zip(manifest.shots, frame_counts(manifest.shots, rate)):
         shot_id = require_safe_id(shot.id, "shot id")
         if (shot.post_recolor_mask is None) != (shot.post_recolor_hex is None):
             raise ConfigError(
@@ -378,6 +520,7 @@ def plan_clips(
                     step_down_fps=step_down_fps,
                     post_recolor_mask=recolor_mask,
                     post_recolor_hex=recolor_hex,
+                    is_live_action=is_live_action_attempt(video),
                 )
             )
         elif still is not None and still.path:  # draft: hold the still
@@ -427,7 +570,7 @@ def _partition_intercut_windows(
 def _intercut_window(
     run: list[tuple[Shot, ClipPlan]],
     beats: list[float],
-    fps: int,
+    fps: int | Fraction,
     *,
     tempo_bpm: float | None = None,
     min_intensity: float,
@@ -439,6 +582,8 @@ def _intercut_window(
     originals = [p for _, p in run]
     if len(run) < 2 or fps <= 0:
         return originals
+    rate = as_frame_rate(fps)
+    fps_f = float(rate)
 
     total_frames = sum(p.frames for p in originals)
     if total_frames <= 0:
@@ -449,9 +594,9 @@ def _intercut_window(
         return originals
 
     run_start = run[0][0].start
-    run_start_frame = round(run_start * fps)
+    run_start_frame = seconds_to_frames(run_start, rate)
     run_end_frame = run_start_frame + total_frames
-    run_end = run_end_frame / fps
+    run_end = run_end_frame / fps_f
     if run_end - run_start > _MAX_INTERCUT_WINDOW_SECONDS:
         return originals
 
@@ -477,8 +622,8 @@ def _intercut_window(
     beat_step_s = float(np.median(np.diff(run_beats)))
     # Keep every intercut comfortably readable (>= 0.75s) so edits never feel stroby/jumpy,
     # while breaking up 3-4s B-roll holds that drag like slow motion.
-    min_sub_frames = max(18, round(0.75 * fps))
-    relaxed_min = max(12, round(0.50 * fps))
+    min_sub_frames = max(18, round(0.75 * fps_f))
+    relaxed_min = max(12, round(0.50 * fps_f))
     step_pattern: tuple[int, ...]
     if beat_step_s >= 0.70:
         # Mid-tempo / ballad (<= 85 BPM): 2-beat hold alternating with 1-beat punch (~1.6s / ~0.8s)
@@ -494,7 +639,7 @@ def _intercut_window(
     pat_idx = 0
     beat_idx = step_pattern[0] - 1
     while beat_idx < len(run_beats):
-        cut_frame = round(run_beats[beat_idx] * fps) - anticipation_frames
+        cut_frame = seconds_to_frames(run_beats[beat_idx], rate) - anticipation_frames
         if (
             cut_frame - frame_edges[-1] >= min_sub_frames
             and run_end_frame - cut_frame >= min_sub_frames
@@ -511,7 +656,7 @@ def _intercut_window(
     # Track per-source playback cursors in exact integer frames so repeated sub-cuts never
     # accumulate floating-point drift on 24 fps timelines.
     cursor_frames = [
-        source_frame_index(max(0.0, p.head_handle + p.sync_delay), False, 0, fps, float(fps))
+        source_frame_index(max(0.0, p.head_handle + p.sync_delay), False, 0, rate, fps_f)
         for p in originals
     ]
     # Use the actual generated clip frame budget (shot.num_frames minus in-point and a small
@@ -520,7 +665,7 @@ def _intercut_window(
     remaining_frames: list[int] = []
     for (s, p), c_frame in zip(run, cursor_frames):
         eff_tail = max(0.0, p.tail_handle - max(0.0, p.sync_delay))
-        tail_bonus = max(0, round((eff_tail - min(0.10, eff_tail)) * fps))
+        tail_bonus = max(0, round((eff_tail - min(0.10, eff_tail)) * fps_f))
         remaining_frames.append(max(p.frames + tail_bonus, s.num_frames - c_frame - 2))
     if any(r < min_sub_frames for r in remaining_frames):
         return originals
@@ -567,7 +712,7 @@ def _intercut_window(
                 frames=frames,
                 source=src_plan.source,
                 is_video=True,
-                head_handle=_truncate_seek_seconds(cursor_frames[src_idx] / fps),
+                head_handle=_truncate_seek_seconds(cursor_frames[src_idx] / fps_f),
                 sync_delay=0.0,
                 drop_first_frame=False,
                 continuity=ContinuityMode.CUT,
@@ -576,6 +721,7 @@ def _intercut_window(
                 step_down_fps=src_plan.step_down_fps,
                 post_recolor_mask=src_plan.post_recolor_mask,
                 post_recolor_hex=src_plan.post_recolor_hex,
+                is_live_action=src_plan.is_live_action,
             )
         )
         sub_sources.append(src_idx)
@@ -753,7 +899,9 @@ def _intercut_window(
     ]
     for pos, (plan, src_idx) in enumerate(zip(sub_plans, sub_sources)):
         if pos == last_pos[src_idx] and remaining_frames[src_idx] > 0:
-            final_plans.append(replace(plan, tail_handle=round(remaining_frames[src_idx] / fps, 4)))
+            final_plans.append(
+                replace(plan, tail_handle=round(remaining_frames[src_idx] / fps_f, 4))
+            )
         else:
             final_plans.append(plan)
     return final_plans
@@ -762,7 +910,7 @@ def _intercut_window(
 def _intercut_run(
     run: list[tuple[Shot, ClipPlan]],
     beats: list[float],
-    fps: int,
+    fps: int | Fraction,
     *,
     tempo_bpm: float | None = None,
     min_intensity: float,
@@ -799,6 +947,7 @@ def intercut_plans(
     *,
     min_intensity: float = 0.70,
     anticipation_frames: int = 1,
+    fps_rate: int | Fraction | None = None,
 ) -> list[ClipPlan]:
     """Beat-lock intercut high-intensity contiguous non-lipsync video runs at assembly time.
 
@@ -816,6 +965,9 @@ def intercut_plans(
     safe_anticipation = (
         max(0, int(anticipation_frames)) if not isinstance(anticipation_frames, bool) else 0
     )
+    active_rate = (
+        as_frame_rate(fps_rate) if fps_rate is not None else effective_frame_rate(manifest)
+    )
 
     used_ids: set[str] = {p.shot_id for p in plans}
     result: list[ClipPlan] = []
@@ -828,7 +980,7 @@ def intercut_plans(
             _intercut_run(
                 run,
                 analysis.beats,
-                manifest.fps,
+                active_rate,
                 tempo_bpm=analysis.tempo_bpm,
                 min_intensity=min_intensity,
                 anticipation_frames=safe_anticipation,
@@ -879,7 +1031,7 @@ def clip_command(
     output: Path,
     width: int,
     height: int,
-    fps: int,
+    fps: int | Fraction,
     *,
     extra_frames: int = 0,
     extra_vf: str | None = None,
@@ -898,13 +1050,20 @@ def clip_command(
             f"{plan.shot_id}: post_recolor_mask and post_recolor_hex must both be set or both "
             "be null."
         )
+    rate = as_frame_rate(fps)
+    fps_expr = ffmpeg_fps_expr(rate)
+    tb_expr = ffmpeg_timebase_expr(rate)
+    timescale = mp4_video_track_timescale(rate)
+    rational_out_args = (
+        ["-r", fps_expr, "-video_track_timescale", str(timescale)] if timescale is not None else []
+    )
     fit = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
     target_frames = plan.frames + max(0, extra_frames)
     if plan.source is None:
-        source = ["-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={fps}"]
+        source = ["-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={fps_expr}"]
         filters = "setsar=1"
     elif plan.is_video:
         effective_ss = max(0.0, plan.head_handle + plan.sync_delay)
@@ -917,7 +1076,7 @@ def clip_command(
             str(plan.source.resolve()),
         ]
         # Drop duplicated handoff frame 0 on CONTINUE one-take chains; tpad covers slight shorts.
-        chain = [f"fps={fps}"]
+        chain = [f"fps={fps_expr}"]
         if plan.drop_first_frame and target_frames > 1:
             chain.append("trim=start_frame=1,setpts=PTS-STARTPTS")
         eff_step_down = step_down_fps if step_down_fps is not None else plan.step_down_fps
@@ -927,7 +1086,7 @@ def clip_command(
                     f"{plan.shot_id}: step_down_fps must be a positive integer, got "
                     f"{eff_step_down!r}."
                 )
-            chain.append(f"fps={eff_step_down},fps={fps}")
+            chain.append(f"fps={eff_step_down},fps={fps_expr}")
         chain.append("tpad=stop_mode=clone:stop_duration=2")
         chain.append(fit)
         filters = ",".join(chain)
@@ -938,18 +1097,19 @@ def clip_command(
             "-loop",
             "1",
             "-framerate",
-            str(fps),
+            fps_expr,
             "-i",
             str(plan.source.resolve()),
         ]
         filters = fit
     lb_vf = letterbox_filter(width, height, letterbox_aspect)
+    settb_vf = f"settb={tb_expr}" if timescale is not None else None
     if (
         plan.source is not None
         and plan.post_recolor_mask is not None
         and plan.post_recolor_hex is not None
     ):
-        post_parts = [part for part in (extra_vf, lb_vf) if part]
+        post_parts = [part for part in (extra_vf, lb_vf, settb_vf) if part]
         graph = media.recolor_filter_complex(
             filters,
             fit,
@@ -967,7 +1127,7 @@ def clip_command(
             "-loop",
             "1",
             "-framerate",
-            str(fps),
+            fps_expr,
             "-i",
             str(plan.post_recolor_mask.resolve()),
             "-filter_complex",
@@ -977,12 +1137,15 @@ def clip_command(
             "-frames:v",
             str(target_frames),
             *(encode_args if encode_args is not None else _ENCODE),
+            *rational_out_args,
             str(output.resolve()),
         ]
     if extra_vf:
         filters = f"{filters},{extra_vf}"
     if lb_vf:
         filters = f"{filters},{lb_vf}"
+    if settb_vf:
+        filters = f"{filters},{settb_vf}"
     return [
         "ffmpeg",
         "-y",
@@ -994,6 +1157,7 @@ def clip_command(
         "-frames:v",
         str(target_frames),
         *(encode_args if encode_args is not None else _ENCODE),
+        *rational_out_args,
         str(output.resolve()),
     ]
 
@@ -1020,8 +1184,69 @@ def validate_override_size(width: int, height: int, label: str) -> None:
         )
 
 
+_DRAFT_SIZE_PROBE_LIMIT = 5
+_DRAFT_ASPECT_TOLERANCE = 0.15
+
+
+def _native_draft_clip_size(
+    plans: Sequence[ClipPlan],
+    *,
+    max_width: int,
+    max_height: int,
+    min_size: tuple[int, int],
+) -> tuple[int, int]:
+    """Preserve native draft clip resolution when larger than the default half-res draft size."""
+    best = min_size
+    best_area = min_size[0] * min_size[1]
+    target_aspect = max_width / max_height
+    seen: set[Path] = set()
+    probed = 0
+    for plan in plans:
+        if probed >= _DRAFT_SIZE_PROBE_LIMIT:
+            break
+        if not plan.is_video or plan.source is None or plan.source in seen:
+            continue
+        seen.add(plan.source)
+        if not path_is_file(plan.source):
+            continue
+        probed += 1
+        try:
+            info = media.probe(plan.source)
+        except (MVDError, OSError):
+            continue
+        w, h = info.width, info.height
+        if (
+            w is None
+            or h is None
+            or w < 64
+            or h < 64
+            or w % 2
+            or h % 2
+            or w > max_width
+            or h > max_height
+            or w > MAX_OUTPUT_DIMENSION
+            or h > MAX_OUTPUT_DIMENSION
+        ):
+            continue
+        clip_aspect = w / h
+        if abs(clip_aspect / target_aspect - 1.0) > _DRAFT_ASPECT_TOLERANCE:
+            continue
+        area = w * h
+        if area >= max_width * max_height:
+            continue
+        if area > best_area:
+            best = (w, h)
+            best_area = area
+    return best
+
+
 def _resolve_output_size(
-    project: Project, *, draft: bool, width: int | None, height: int | None
+    project: Project,
+    *,
+    draft: bool,
+    width: int | None,
+    height: int | None,
+    plans: Sequence[ClipPlan] | None = None,
 ) -> tuple[int, int]:
     if (width is None) != (height is None):
         raise ConfigError("Set both width and height together when overriding assembly size.")
@@ -1029,7 +1254,19 @@ def _resolve_output_size(
         validate_override_size(width, height, "Assembly")
         return (width, height)
     video = project.config.video
-    return video.generation_size(draft=True) if draft else (video.width, video.height)
+    if not draft:
+        return (video.width, video.height)
+    base_size = video.generation_size(draft=True)
+    if video.draft_width is not None and video.draft_height is not None:
+        return base_size
+    if plans:
+        return _native_draft_clip_size(
+            plans,
+            max_width=video.width,
+            max_height=video.height,
+            min_size=base_size,
+        )
+    return base_size
 
 
 def _fit_active_pair(
@@ -1053,7 +1290,7 @@ def _fit_active_pair(
 def _transition_pieces(
     clips: list[tuple[ClipPlan, Path, int]],
     work: Path,
-    fps: int,
+    fps: int | Fraction,
     transition: str | Sequence[str],
     *,
     encode_args: list[str] | None = None,
@@ -1068,7 +1305,14 @@ def _transition_pieces(
     gigabytes of memory for a full-length video at 1080p.
     """
     codec_flags = encode_args if encode_args is not None else _ENCODE
-    tb = f"1/{fps}"
+    rate = as_frame_rate(fps)
+    tb = ffmpeg_timebase_expr(rate)
+    timescale = mp4_video_track_timescale(rate)
+    rational_out_args = (
+        ["-r", ffmpeg_fps_expr(rate), "-video_track_timescale", str(timescale)]
+        if timescale is not None
+        else []
+    )
     tasks: list[tuple[Path, list[str]]] = []
     head_skip = 0  # frames of this clip already shown inside the previous crossfade
     for idx, (plan, clip_path, overlap) in enumerate(clips):
@@ -1092,6 +1336,7 @@ def _transition_pieces(
                         "-frames:v",
                         str(plan.frames - head_skip),
                         *codec_flags,
+                        *rational_out_args,
                         str(body.resolve()),
                     ],
                 )
@@ -1101,11 +1346,12 @@ def _transition_pieces(
             name = transition if isinstance(transition, str) else transition[idx]
             blend = work / f"{clip_path.stem}_xfade.mp4"
             tail_end = plan.frames + overlap
+            xfade_dur = float(Fraction(overlap, 1) / rate)
             graph = (
                 f"[0:v]trim=start_frame={plan.frames}:end_frame={tail_end},"
                 f"setpts=PTS-STARTPTS,settb={tb}[a];"
                 f"[1:v]trim=start_frame=0:end_frame={overlap},setpts=PTS-STARTPTS,settb={tb}[b];"
-                f"[a][b]xfade=transition={name}:duration={overlap / fps:.6f}:offset=0[v]"
+                f"[a][b]xfade=transition={name}:duration={xfade_dur:.6f}:offset=0[v]"
             )
             tasks.append(
                 (
@@ -1130,6 +1376,7 @@ def _transition_pieces(
                         "-frames:v",
                         str(overlap),
                         *codec_flags,
+                        *rational_out_args,
                         str(blend.resolve()),
                     ],
                 )
@@ -1155,10 +1402,19 @@ def assemble(
     height: int | None = None,
 ) -> Path:
     """Build the final video. Raises NotReadyError unless every shot is ready or ``force``."""
-    out_w, out_h = _resolve_output_size(project, draft=draft, width=width, height=height)
+    if (width is None) != (height is None):
+        raise ConfigError("Set both width and height together when overriding assembly size.")
+    if width is not None and height is not None:
+        validate_override_size(width, height, "Assembly")
     refresh_reviews(manifest, project.config)
     plans = plan_clips(project, manifest, force, draft=draft)
+    out_w, out_h = _resolve_output_size(
+        project, draft=draft, width=width, height=height, plans=plans
+    )
     video_cfg = project.config.video
+    timeline_rate = effective_frame_rate(manifest, video_cfg)
+    timeline_fps_f = float(timeline_rate)
+    timescale = mp4_video_track_timescale(timeline_rate)
     if video_cfg.assembly_intercut:
         try:
             analysis = project.load_analysis()
@@ -1172,6 +1428,7 @@ def assemble(
                 analysis,
                 min_intensity=video_cfg.assembly_intercut_min_intensity,
                 anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
+                fps_rate=timeline_rate,
             )
             if len(plans) != before_count:
                 log.info(
@@ -1227,11 +1484,11 @@ def assemble(
                 and plan.frames >= 3
                 and next_frames >= 3
             ):
-                xfade_frames = max(1, round(pair_seconds * manifest.fps))
+                xfade_frames = max(1, round(pair_seconds * timeline_fps_f))
                 overlap = min(xfade_frames, plan.frames // 3, next_frames // 3)
                 if plan.is_video:
                     avail_tail = max(
-                        0, round((plan.tail_handle - max(0.0, plan.sync_delay)) * manifest.fps)
+                        0, round((plan.tail_handle - max(0.0, plan.sync_delay)) * timeline_fps_f)
                     )
                     overlap = min(overlap, avail_tail)
                 if overlap < _MIN_XFADE_FRAMES:
@@ -1244,12 +1501,27 @@ def assemble(
         has_any_xfade = len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
         defer_letterbox = bool(letterbox_vf) and (video_cfg.color_drift_correction or has_any_xfade)
 
+        # Pre-sample live-action camera clips once so AI cutaways can non-destructively match
+        # their exposure, white balance, black floor, and sensor grain while leaving camera
+        # footage 100% untouched.
+        live_action_frames_by_idx: dict[int, list[np.ndarray]] = {}
+        if video_cfg.live_action_color_match:
+            for la_idx, (la_plan, _, _) in enumerate(clips):
+                if la_plan.is_live_action and la_plan.is_video and la_plan.source is not None:
+                    safe_la_id = require_safe_id(la_plan.shot_id, "shot id")
+                    sampled = _sample_plan_frames(
+                        la_plan, timeline_rate, work, f"la_{la_idx:04d}_{safe_la_id}"
+                    )
+                    if sampled:
+                        live_action_frames_by_idx[la_idx] = sampled
+
         # Partition clips into independent chains so CONTINUE color-drift joins run sequentially
         # while all independent CUT clips conform in parallel.
         chains: list[list[int]] = []
         for idx, (plan, _, _) in enumerate(clips):
             needs_prev = (
                 video_cfg.color_drift_correction
+                and not plan.is_live_action
                 and plan.continuity is ContinuityMode.CONTINUE
                 and plan.is_video
                 and plan.source is not None
@@ -1266,8 +1538,10 @@ def assemble(
                 plan, clip, overlap = clips[c_idx]
                 safe_id = require_safe_id(plan.shot_id, "shot id")
                 vf_parts: list[str] = []
+                applied_continue_drift = False
                 if (
                     video_cfg.color_drift_correction
+                    and not plan.is_live_action
                     and plan.continuity is ContinuityMode.CONTINUE
                     and prev_clip_info is not None
                     and plan.is_video
@@ -1278,44 +1552,58 @@ def assemble(
                     prev_path, prev_last_idx = prev_clip_info
                     prev_png = work / f"{c_idx:04d}_{safe_id}_prev_ref.png"
                     curr_png = work / f"{c_idx:04d}_{safe_id}_curr_ref.png"
-                    # First frame this clip actually plays (after any dropped handoff seam frame).
-                    source_fps = float(manifest.fps)
-                    probed_fps: float | None = None
-                    if (
-                        plan.actual_fps is not None
-                        and not isinstance(plan.actual_fps, bool)
-                        and math.isfinite(plan.actual_fps)
-                        and plan.actual_fps > 0
-                    ):
-                        probed_fps = plan.actual_fps
-                    else:
-                        with suppress(MediaToolError, OSError):
-                            probed = media.probe(plan.source)
-                            if (
-                                probed.fps is not None
-                                and not isinstance(probed.fps, bool)
-                                and math.isfinite(probed.fps)
-                                and probed.fps > 0
-                            ):
-                                probed_fps = probed.fps
-                    # Use the native rate only when it really differs from the timeline
-                    # (ignores container rounding jitter such as 23.98 vs 24).
-                    if probed_fps is not None and abs(probed_fps - manifest.fps) > 0.5:
-                        source_fps = probed_fps
+                    source_fps = _resolve_plan_source_fps(plan, timeline_rate)
                     start_idx = source_frame_index(
                         max(0.0, plan.head_handle + plan.sync_delay),
                         plan.drop_first_frame,
                         0,
-                        manifest.fps,
+                        timeline_rate,
                         source_fps,
                     )
                     media.extract_frame_at_index(prev_path, max(0, prev_last_idx), prev_png)
                     media.extract_frame_at_index(plan.source, start_idx, curr_png)
                     with Image.open(prev_png) as p_img, Image.open(curr_png) as c_img:
                         prev_arr, curr_arr = _fit_active_pair(p_img, c_img, out_w, out_h)
-                    affine = fit_color_drift_affine([curr_arr], [prev_arr])
+                    # When live-action color matching is active, the preceding conformed clip may
+                    # already carry a larger live-action exposure/white-balance shift than normal
+                    # VAE drift; widen the boundary affine bounds so CONTINUE seams stay seamless.
+                    if live_action_frames_by_idx:
+                        affine = fit_color_drift_affine(
+                            [curr_arr],
+                            [prev_arr],
+                            max_matrix_deviation=0.25,
+                            max_bias=0.15,
+                        )
+                    else:
+                        affine = fit_color_drift_affine([curr_arr], [prev_arr])
                     if mixer := affine.to_ffmpeg_colorchannelmixer():
                         vf_parts.append(mixer)
+                        applied_continue_drift = True
+                if (
+                    live_action_frames_by_idx
+                    and not plan.is_live_action
+                    and plan.source is not None
+                ):
+                    nearest_la_idx = _nearest_live_action_index(
+                        active_plans, c_idx, live_action_frames_by_idx
+                    )
+                    if nearest_la_idx is not None:
+                        ai_samples = _sample_plan_frames(
+                            plan, timeline_rate, work, f"ai_{c_idx:04d}_{safe_id}"
+                        )
+                        if ai_samples:
+                            if applied_continue_drift:
+                                grain = match_sensor_grain_strength(
+                                    ai_samples, live_action_frames_by_idx[nearest_la_idx]
+                                )
+                                if grain > 0.0:
+                                    vf_parts.append(f"noise=alls={grain:.2f}:allf=t+u")
+                            else:
+                                la_match = fit_live_action_color_and_grain_match(
+                                    ai_samples, live_action_frames_by_idx[nearest_la_idx]
+                                )
+                                if la_vf := la_match.to_ffmpeg_filter():
+                                    vf_parts.append(la_vf)
                 # When color_drift_correction is enabled, apply grade_vf once after concat/xfade so
                 # chained CONTINUE clips are never double-graded against already-graded neighbors.
                 if grade_vf and not video_cfg.color_drift_correction:
@@ -1326,7 +1614,7 @@ def assemble(
                         clip,
                         out_w,
                         out_h,
-                        manifest.fps,
+                        timeline_rate,
                         extra_frames=overlap,
                         extra_vf=",".join(vf_parts) if vf_parts else None,
                         letterbox_aspect="none" if defer_letterbox else video_cfg.letterbox_aspect,
@@ -1361,7 +1649,7 @@ def assemble(
             _transition_pieces(
                 clips,
                 work,
-                manifest.fps,
+                timeline_rate,
                 [name or "fade" for name in pair_names],
                 encode_args=encode_args,
                 workers=workers,
@@ -1372,7 +1660,19 @@ def assemble(
         entries = [f"file '{piece.name}'" for piece in pieces]
         concat_list = work / "clips.txt"
         concat_list.write_text("\n".join(entries) + "\n", encoding="utf-8")
-        concat_codec = ["-vf", post_vf, *encode_args] if post_vf else ["-c", "copy"]
+        rational_post_args = (
+            ["-r", ffmpeg_fps_expr(timeline_rate), "-video_track_timescale", str(timescale)]
+            if timescale is not None
+            else []
+        )
+        copy_timescale_args = (
+            ["-video_track_timescale", str(timescale)] if timescale is not None else []
+        )
+        concat_codec = (
+            ["-vf", post_vf, *encode_args, *rational_post_args]
+            if post_vf
+            else ["-c", "copy", *copy_timescale_args]
+        )
         media.run(
             [
                 "ffmpeg",
@@ -1456,6 +1756,8 @@ def assemble(
                 "320k",
                 "-shortest",
             ]
+            if timescale is not None:
+                mux_cmd.extend(["-video_track_timescale", str(timescale)])
             if video_cfg.strip_metadata:
                 mux_cmd.extend(["-map_metadata", "-1"])
             mux_cmd.extend(["-movflags", "+faststart", str(out_part.resolve())])

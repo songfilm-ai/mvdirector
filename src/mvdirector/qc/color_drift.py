@@ -224,3 +224,193 @@ def fit_optimal_transport_color_match(
     if not (np.all(np.isfinite(clamped_matrix)) and np.all(np.isfinite(clamped_bias))):
         return ColorAffine.identity()
     return ColorAffine(matrix=clamped_matrix, bias=clamped_bias)
+
+
+_GRAIN_MAX_SIDE = 720
+_MIN_GRAIN_DELTA = 0.75
+_DEFAULT_MAX_GRAIN_STRENGTH = 10.0
+_IMMERKAER_MAD_SCALE = 0.67448975 * 6.0
+
+
+@dataclass(frozen=True)
+class LiveActionColorMatch:
+    """Non-destructive CPU color, black-floor, and grain match from AI cutaways to live footage."""
+
+    affine: ColorAffine
+    grain_strength: float = 0.0
+
+    @classmethod
+    def identity(cls) -> LiveActionColorMatch:
+        return cls(affine=ColorAffine.identity(), grain_strength=0.0)
+
+    def is_identity(self, tol: float = 1e-4) -> bool:
+        has_grain = (
+            math.isfinite(self.grain_strength)
+            and round(max(0.0, min(25.0, float(self.grain_strength))), 2) > 0.0
+        )
+        return self.affine.is_identity(tol=tol) and not has_grain
+
+    def to_ffmpeg_filter(self) -> str | None:
+        """Build the CPU-only FFmpeg filter chain (``colorchannelmixer``/``lutrgb``/``noise``)."""
+        parts: list[str] = []
+        if mixer := self.affine.to_ffmpeg_colorchannelmixer():
+            parts.append(mixer)
+        if math.isfinite(self.grain_strength) and self.grain_strength > 0.0:
+            clamped = round(max(0.0, min(25.0, float(self.grain_strength))), 2)
+            if clamped > 0.0:
+                parts.append(f"noise=alls={clamped:.2f}:allf=t+u")
+        return ",".join(parts) if parts else None
+
+
+def estimate_sensor_grain_sigma(
+    frames: Sequence[np.ndarray],
+    *,
+    max_side: int = _GRAIN_MAX_SIDE,
+) -> float:
+    """Estimate high-frequency luma sensor grain standard deviation (in 0..255 units).
+
+    Uses the 3x3 Immerkaer Laplacian filter with median absolute deviation (MAD) so high-contrast
+    edges do not inflate the grain estimate on flat midtone regions. Large frames are center-cropped
+    at native 1:1 pixel scale rather than downscaled so interpolation never attenuates fine sensor
+    grain.
+    """
+    if isinstance(max_side, bool) or not isinstance(max_side, int) or max_side < 3:
+        raise ValueError(f"max_side must be an integer >= 3, got {max_side!r}.")
+    sigmas: list[float] = []
+    for frame in frames:
+        arr_in = np.asarray(frame)
+        if arr_in.size == 0 or arr_in.ndim < 2:
+            continue
+        img = Image.fromarray(arr_in).convert("RGB")
+        w, h = img.size
+        if w < 3 or h < 3:
+            continue
+        if w > max_side or h > max_side:
+            cw = min(w, max_side)
+            ch = min(h, max_side)
+            left = (w - cw) // 2
+            top = (h - ch) // 2
+            img = img.crop((left, top, left + cw, top + ch))
+        arr = np.asarray(img, dtype=np.float64)
+        if arr.shape[0] < 3 or arr.shape[1] < 3:
+            continue
+        luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+        # 3x3 Immerkaer kernel [[1, -2, 1], [-2, 4, -2], [1, -2, 1]] (L2 norm = 6).
+        resp = (
+            luma[:-2, :-2]
+            - 2.0 * luma[:-2, 1:-1]
+            + luma[:-2, 2:]
+            - 2.0 * luma[1:-1, :-2]
+            + 4.0 * luma[1:-1, 1:-1]
+            - 2.0 * luma[1:-1, 2:]
+            + luma[2:, :-2]
+            - 2.0 * luma[2:, 1:-1]
+            + luma[2:, 2:]
+        )
+        mad = float(np.median(np.abs(resp)))
+        if math.isfinite(mad):
+            sigmas.append(mad / _IMMERKAER_MAD_SCALE)
+    if not sigmas:
+        return 0.0
+    return max(0.0, float(np.median(sigmas)))
+
+
+def match_sensor_grain_strength(
+    ai_frames: Sequence[np.ndarray],
+    live_action_frames: Sequence[np.ndarray],
+    *,
+    max_grain_strength: float = _DEFAULT_MAX_GRAIN_STRENGTH,
+) -> float:
+    """Compute FFmpeg ``noise=alls=...`` strength needed to match live-action sensor grain."""
+    if isinstance(max_grain_strength, bool):
+        raise ValueError("max_grain_strength must be a number, not a boolean.")
+    max_g = float(max_grain_strength)
+    if not math.isfinite(max_g) or max_g < 0.0:
+        raise ValueError(
+            f"max_grain_strength must be finite and non-negative, got {max_grain_strength!r}."
+        )
+    if max_g <= 0.0 or not ai_frames or not live_action_frames:
+        return 0.0
+    ai_sigma = estimate_sensor_grain_sigma(ai_frames)
+    live_sigma = estimate_sensor_grain_sigma(live_action_frames)
+    grain_delta = live_sigma - ai_sigma
+    if grain_delta >= _MIN_GRAIN_DELTA:
+        return round(min(max_g, grain_delta), 2)
+    return 0.0
+
+
+def fit_live_action_color_and_grain_match(
+    ai_frames: Sequence[np.ndarray],
+    live_action_frames: Sequence[np.ndarray],
+    *,
+    regularization: float = _DEFAULT_RIDGE_LAMBDA,
+    max_matrix_deviation: float = 0.25,
+    max_bias: float = 0.15,
+    black_floor_weight: float = 0.65,
+    max_black_floor_shift: float = 0.08,
+    max_grain_strength: float = _DEFAULT_MAX_GRAIN_STRENGTH,
+) -> LiveActionColorMatch:
+    """Fit a non-destructive color, black-floor, and grain transform from AI clips to camera clips.
+
+    Leaves the live-action camera footage untouched and adapts adjacent AI cutaways to match the
+    camera clip's exposure, white balance, shadow black floor, and subtle sensor grain.
+    """
+    for param_name, param_val in (
+        ("black_floor_weight", black_floor_weight),
+        ("max_black_floor_shift", max_black_floor_shift),
+        ("max_grain_strength", max_grain_strength),
+    ):
+        if isinstance(param_val, bool):
+            raise ValueError(f"{param_name} must be a number, not a boolean.")
+        val = float(param_val)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"{param_name} must be finite and non-negative, got {param_val!r}.")
+
+    if not ai_frames or not live_action_frames:
+        return LiveActionColorMatch.identity()
+
+    base_affine = fit_optimal_transport_color_match(
+        ai_frames,
+        live_action_frames,
+        regularization=regularization,
+        max_matrix_deviation=max_matrix_deviation,
+        max_bias=max_bias,
+    )
+
+    # Align the 2nd-percentile shadow black floor while anchoring highlights at the 98th percentile.
+    src_pixels = np.concatenate([_downscale_rgb(f).reshape(-1, 3) for f in ai_frames], axis=0)
+    tgt_pixels = np.concatenate(
+        [_downscale_rgb(f).reshape(-1, 3) for f in live_action_frames], axis=0
+    )
+    final_affine = base_affine
+    if src_pixels.shape[0] >= 16 and tgt_pixels.shape[0] >= 16 and black_floor_weight > 0.0:
+        mapped_src = np.clip(
+            src_pixels @ base_affine.matrix.T + base_affine.bias[None, :], 0.0, 1.0
+        )
+        lo_src = np.percentile(mapped_src, 2.0, axis=0)
+        lo_tgt = np.percentile(tgt_pixels, 2.0, axis=0)
+        hi_tgt = np.maximum(0.5, np.percentile(tgt_pixels, 98.0, axis=0))
+        weight = min(1.0, float(black_floor_weight))
+        delta_lo = np.clip(
+            (lo_tgt - lo_src) * weight,
+            -float(max_black_floor_shift),
+            float(max_black_floor_shift),
+        )
+        scale = np.clip(1.0 - (delta_lo / hi_tgt), 0.75, 1.25)
+        combined_matrix = np.diag(scale) @ base_affine.matrix
+        combined_bias = scale * base_affine.bias + delta_lo
+        identity = np.eye(3, dtype=np.float64)
+        clamped_matrix = identity + np.clip(
+            combined_matrix - identity, -max_matrix_deviation, max_matrix_deviation
+        )
+        clamped_bias = np.clip(combined_bias, -max_bias, max_bias)
+        if np.all(np.isfinite(clamped_matrix)) and np.all(np.isfinite(clamped_bias)):
+            final_affine = ColorAffine(matrix=clamped_matrix, bias=clamped_bias)
+
+    grain_strength = match_sensor_grain_strength(
+        ai_frames,
+        live_action_frames,
+        max_grain_strength=max_grain_strength,
+    )
+
+    return LiveActionColorMatch(affine=final_affine, grain_strength=grain_strength)

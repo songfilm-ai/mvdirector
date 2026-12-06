@@ -583,6 +583,7 @@ def build_manifest(
         title=config.title,
         duration=analysis.duration,
         fps=config.video.fps,
+        fps_rational=config.video.fps_rational,
     )
     # Derive multi-singer section snapping deterministically from lyric section tags and
     # acoustic voice turns BEFORE calling the LLM, so cut points never vary with model output.
