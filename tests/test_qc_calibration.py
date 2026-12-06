@@ -1175,6 +1175,8 @@ def test_rear_view_regex_excludes_backlighting_and_keeps_genuine_rear_views() ->
         "Wide, eye-level rear view, perfectly symmetrical: singer stands facing the wall.",
         "Low-angle wide shot from behind and slightly to the left.",
         "Over her shoulder looking down the dimly lit hall.",
+        "Over the witch's shoulder toward the glowing ledger.",
+        "Over her left shoulder toward the frosted window.",
         "Subject seen from behind walking down the alley.",
         "Camera behind subject as they face the glowing doorway.",
         "Rear three-quarter angle across the rooftop.",
@@ -1208,6 +1210,9 @@ def test_three_quarter_panel_routing_and_stylized_headroom_face_panel_skip(
 
     assert prompts.is_three_quarter_view_prompt("Medium, low left three-quarter angle.")
     assert prompts.is_three_quarter_view_prompt("Side 3/4 portrait looking toward the doorway.")
+    assert prompts.is_three_quarter_view_prompt(
+        "Medium three-quarter front portrait by the window."
+    )
     assert not prompts.is_three_quarter_view_prompt(
         "Centered frontal view in the lower two-thirds."
     )
@@ -1300,14 +1305,21 @@ def test_framing_reconciliation_empty_repair_block_and_fraction_stopwords() -> N
         _reconcile_tight_framing_prompt,
     )
 
-    # 1. Adjectival bob-to-collarbone crop phrase reconciles on WIDE shots.
-    wide_txt = "Wide shot: character centered from just above her yarn bob to her felt collarbone."
-    fixed_wide = _reconcile_tight_framing_prompt(wide_txt, Framing.WIDE, shows_singer=True)
-    assert "collarbone" not in fixed_wide.lower()
-    assert "full-body" in fixed_wide.lower()
+    # 1. Adjectival (including hyphenated) bob-to-collarbone crop phrases reconcile on WIDE shots.
+    for wide_txt in (
+        "Wide shot: character centered from just above her yarn bob to her felt collarbone.",
+        "Wide shot: character from just above her shoulder-length bob to her wool-felt collarbone.",
+    ):
+        fixed_wide = _reconcile_tight_framing_prompt(wide_txt, Framing.WIDE, shows_singer=True)
+        assert "collarbone" not in fixed_wide.lower()
+        assert "full-body" in fixed_wide.lower()
 
     # 2. Explicit leading "Wide ..." on non-lipsync CLOSE_UP aligns framing to WIDE
-    # and compose_still_prompt never prepends CLOSE_UP_HEADROOM_ANCHOR onto an explicit wide prompt.
+    # and compose_still_prompt never prepends CLOSE_UP_HEADROOM_ANCHOR onto an explicit wide prompt,
+    # while "Wide-eyed ..." / "Wide-open ..." MUST NOT be treated as a wide shot!
+    assert prompts.is_explicit_wide_prompt("Wide-angle architectural frame.")
+    assert not prompts.is_explicit_wide_prompt("Wide-eyed close-up of her face.")
+    assert not prompts.is_explicit_wide_prompt("Wide-open mouth singing in close-up.")
     shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.CLOSE_UP)
     manifest = _make_manifest(shot)
     creative_wide = ShotCreative(

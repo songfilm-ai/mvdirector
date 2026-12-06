@@ -49,7 +49,7 @@ _STILL_WORDS_RE = re.compile(
 # frontal/3/4 shots with backlight never lose facial features or swap off frontal references.
 # Credit: afj176/open-cinema-studio (app/staging.py).
 _REAR_VIEW_RE = re.compile(
-    r"\b(?:over[\s-]+(?:(?:the|his|her|their|[a-z]+'s)[\s-]+)?shoulder|"
+    r"\b(?:over[\s-]+(?:(?:the|his|her|their)[\s-]+)?(?:[a-z]+'s[\s-]+)?(?:(?:left|right)[\s-]+)?shoulder|"
     r"(?:seen|viewed|filmed|framed|shot|captured|photographed|shown)\s+from\s+behind|"
     r"(?:close[\s-]?up|shot|view|angle|frame|camera)\s+(?:from\s+)?behind|"
     r"rear[\s-]+(?:view|angle|shot|three[\s-]quarter|3/4)|"
@@ -121,13 +121,14 @@ _PROFILE_VIEW_RE = re.compile(
     re.IGNORECASE,
 )
 _THREE_QUARTER_VIEW_RE = re.compile(
-    r"\b(?:(?:three[\s-]quarters?|3/4)\s+(?:angle|view|profile|shot|turn|pose|portrait|facing)|"
+    r"\b(?:(?:three[\s-]quarters?|3/4)\s+(?:(?:front|side|left|right)\s+)?"
+    r"(?:angle|view|profile|shot|turn|pose|portrait|facing)|"
     r"(?:side|low|high|left|right)\s+(?:three[\s-]quarters?|3/4))\b",
     re.IGNORECASE,
 )
 _EXPLICIT_WIDE_FRAMING_RE = re.compile(
     r"^\s*(?:(?:extreme|monumental|symmetrical|static|elevated|distant)\s+){0,2}"
-    r"(?:wide\b|establishing\s+(?:shot|frame|view)\b)",
+    r"(?:wide(?:-angle)?(?=\s|[,:;.]|$)|establishing\s+(?:shot|frame|view)\b)",
     re.IGNORECASE,
 )
 _HANDS_DETAIL_RE = re.compile(
@@ -330,6 +331,11 @@ def is_profile_view_prompt(text: str) -> bool:
 def is_three_quarter_view_prompt(text: str) -> bool:
     """True when ``text`` explicitly stages the subject at a three-quarter angle."""
     return bool(_THREE_QUARTER_VIEW_RE.search(text))
+
+
+def is_explicit_wide_prompt(text: str) -> bool:
+    """True when ``text`` opens with an explicit wide or establishing framing cue."""
+    return bool(_EXPLICIT_WIDE_FRAMING_RE.search(text))
 
 
 def is_hands_detail_prompt(text: str) -> bool:
@@ -2324,7 +2330,7 @@ def compose_still_prompt(
         shot.type.shows_singer
         and shot.framing is Framing.CLOSE_UP
         and not non_portrait_performance
-        and not _EXPLICIT_WIDE_FRAMING_RE.search(raw_still)
+        and not is_explicit_wide_prompt(raw_still)
     ):
         # Always, even when the planner's prompt already says "close-up": image models read a
         # bare "close-up" (often "from the upper chest up") as chest-up, and the face lands at

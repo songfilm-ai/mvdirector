@@ -2670,14 +2670,10 @@ _TIGHT_CROP_PHRASE_RE = re.compile(
 )
 _CLOSEUP_CROP_PHRASE_RE = re.compile(
     r"\b(?:from\s+(?:just\s+)?above\s+(?:the|his|her|their)\s+"
-    r"(?:[a-z]+\s+){0,2}(?:head|crown|hair|bob|hat|cap)\s+to\s+"
-    r"(?:the|his|her|their)\s+(?:[a-z]+\s+){0,2}(?:collarbone|shoulders?|chest|chin|collar)|"
+    r"(?:[a-z]+(?:-[a-z]+)?\s+){0,2}(?:head|crown|hair|bob|hat|cap)\s+to\s+"
+    r"(?:the|his|her|their)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?:collarbone|shoulders?|chest|chin|collar)|"
     r"head[\s-]+to[\s-]+collarbone)\b",
-    re.IGNORECASE,
-)
-_LEADING_WIDE_PROMPT_RE = re.compile(
-    r"^\s*(?:(?:extreme|monumental|symmetrical|static|elevated|distant)\s+){0,2}"
-    r"(?:wide\b|establishing\s+(?:shot|frame|view)\b)",
     re.IGNORECASE,
 )
 _LEADING_MACRO_PROMPT_RE = re.compile(
@@ -2882,7 +2878,7 @@ def _apply_creative(
     else:
         shot.motion_prompt = creative.motion_prompt
     if shot.type is not ShotType.LIPSYNC:
-        if shot.framing is Framing.CLOSE_UP and _LEADING_WIDE_PROMPT_RE.search(shot.still_prompt):
+        if shot.framing is Framing.CLOSE_UP and prompts.is_explicit_wide_prompt(shot.still_prompt):
             shot.framing = Framing.WIDE
         elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
             macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)
