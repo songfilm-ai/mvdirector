@@ -156,6 +156,39 @@ _HEADROOM_PREFERENCE_RE = re.compile(
     r"(?:clean\s+)?empty\s+(?:dark\s+|negative\s+)?(?:wall|space)\s+(?:above|in\s+the\s+upper))\b",
     re.IGNORECASE,
 )
+_STATIC_CAMERA_MOTION_RE = re.compile(
+    r"\b(?:"
+    r"(?:static|locked[\s-]?off|locked|fixed|stationary|immobile|unmoving)\s+"
+    r"(?:(?:wide|medium(?:[\s-]?close)?|close[\s-]?up|full|establishing|two|tight|overhead|low|high)\s+)?"
+    r"(?:camera|tripod|shot|frame|framing|lens|view|angle)|"
+    r"tripod[\s-]?locked|"
+    r"on\s+a\s+(?:locked|static|fixed|stationary)\s+tripod|"
+    r"camera\s+(?:stays?|remains?|holds?)\s+(?:still|static|locked|fixed|steady|stationary|motionless)|"
+    r"camera\s+(?:does\s+not|doesn't|never)\s+move|"
+    r"(?:no|zero)\s+camera\s+(?:movement|motion)"
+    r")\b",
+    re.IGNORECASE,
+)
+_ACTIVE_CAMERA_MOVE_RE = re.compile(
+    r"\b(?:"
+    r"(?:slow|gentle|subtle|smooth|gradual|steady|rapid|fast|tight|slight|creeping|"
+    r"dramatic|sweeping|continuous)\s+"
+    r"(?:push[\s-]?in|pull[\s-]?(?:back|out)|zoom(?:[\s-]?(?:in|out))?|"
+    r"dolly(?:[\s-]?(?:in|out|back|forward))?|pan|tilt|orbit|arc|crane|tracking|trucking|"
+    r"gimbal|handheld)|"
+    r"camera\s+(?:(?:slowly|gently|smoothly|gradually|steadily|slightly)\s+)?"
+    r"(?:zooms?|pushes?\s+in|pulls?\s+(?:back|out)|dollies|dolly|pans?|tilts?|orbits?|"
+    r"arcs?|tracks?|glides?|creeps?|drifts?|moves?|rises?|descends?|swoops?|sweeps?|"
+    r"follows?|circles?)|"
+    r"push[\s-]?in|pull[\s-]?(?:back|out)|zoom[\s-]?(?:in|out)|"
+    r"dolly[\s-]?(?:in|out|back|forward|shot|move)|"
+    r"tracking\s+shot|panning\s+shot|tilting\s+shot|orbiting\s+(?:camera|shot)|"
+    r"crane\s+(?:shot|up|down)|whip[\s-]?pan|rack[\s-]?zoom|crash[\s-]?zoom|"
+    r"handheld\s+(?:camera|shot|sway|drift)"
+    r")\b",
+    re.IGNORECASE,
+)
+_MOTION_NEGATION_WORDS = frozenset({"no", "not", "without", "zero", "never", "avoid", "avoiding"})
 _LEADING_PHOTOREALISTIC_RE = re.compile(r"^photorealistic\s+", re.IGNORECASE)
 _PROFILE_VIEW_RE = re.compile(
     r"(?<!three[- ]quarter\s)(?<!3/4\s)(?<!low\s)(?<!-)\b(?:"
@@ -251,6 +284,21 @@ def has_stylized_proportions(style: str, character_text: str = "") -> bool:
         (style and _STYLIZED_STYLE_PROPORTIONS_RE.search(style))
         or (character_text and _STYLIZED_CHARACTER_PROPORTIONS_RE.search(character_text))
     )
+
+
+def is_static_camera_motion_prompt(text: str) -> bool:
+    """True when a motion prompt explicitly requests a static/locked camera with no active move."""
+    if not text or not _STATIC_CAMERA_MOTION_RE.search(text):
+        return False
+    for match in _ACTIVE_CAMERA_MOVE_RE.finditer(text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        # Stop negation lookback at clause boundaries so an earlier "no ..." doesn't negate
+        # a later active camera move ("no cuts. Slow push-in").
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        preceding_words = re.findall(r"[a-z]+", clause.lower())[-3:]
+        if not any(w in _MOTION_NEGATION_WORDS for w in preceding_words):
+            return False
+    return True
 
 
 _PLASTIC_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -2825,7 +2873,8 @@ def compose_motion_prompt(
             parts.append(f"Stand-in mapping: {shot.previz_mapping.strip()}")
     if shot.allow_cuts:
         parts.append(_montage_synopsis(manifest, [shot]))
-    parts.append(strip_still_words(shot.video.prompt_override or shot.motion_prompt))
+    raw_motion = strip_still_words(shot.video.prompt_override or shot.motion_prompt)
+    parts.append(raw_motion)
     if reference_notation == "tags":
         parts.append("Animate starting from @image1.")
     video_ref_note = _video_reference_note(
@@ -2875,6 +2924,15 @@ def compose_motion_prompt(
     if single_take and not shot.allow_cuts:
         framing = _FRAMING_LABEL[shot.framing]
         parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")
+    if (
+        not shot.allow_cuts
+        and is_static_camera_motion_prompt(raw_motion)
+        and "locked identically to the opening frame" not in raw_motion.lower()
+    ):
+        parts.append(
+            "Keep focal length, camera distance, and subject framing locked identically to "
+            "the opening frame throughout (zero unintended zoom-in or push-in)."
+        )
     if no_subtitles and manifest.mode is not ProjectMode.MIX:
         parts.append("No subtitles, no text.")
     if no_music:

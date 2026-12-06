@@ -112,28 +112,39 @@ def _kinds(content):
 def test_judge_sees_reference_portrait_then_the_frame_then_the_spec(manifest, png):
     llm = FakeLLM(_verdict())
     VisionJudge(llm).judge([png], _shot(), manifest, AssetKind.STILL, reference_image=png)
-    assert _kinds(llm.content) == ["text", "image", "text", "image", "text"]
-    assert llm.content[0]["text"].startswith("REFERENCE of the singer")
+    assert _kinds(llm.content) == ["text", "text", "image", "text", "image", "text"]
+    assert llm.content[0]["text"].startswith("PROJECT BIBLE & RULES")
+    assert "never chrome" in llm.content[0]["text"]
+    assert llm.content[1]["text"].startswith("REFERENCE of the singer")
     spec = llm.content[-1]["text"]
     assert "LEFT eye" in spec and "Wardrobe state 'bare'" in spec and "No cape." in spec
     assert "Setting: Quiet Chamber - a small charcoal room" in spec
-    assert "Section of the song: Bridge" in spec and "never chrome" in spec
+    assert "Section of the song: Bridge" in spec
 
 
 def test_judge_sends_sampled_video_frames_in_order(manifest, png):
     llm = FakeLLM(_verdict())
     frames = [np.zeros((16, 16, 3), dtype=np.uint8)] * 3
     VisionJudge(llm).judge(frames, _shot(), manifest, AssetKind.VIDEO, reference_image=png)
-    assert _kinds(llm.content) == ["text", "image", "text", "image", "image", "image", "text"]
+    assert _kinds(llm.content) == [
+        "text",
+        "text",
+        "image",
+        "text",
+        "image",
+        "image",
+        "image",
+        "text",
+    ]
     assert "3 frames sampled in order" in llm.system and "morphing" in llm.system
 
 
 def test_judge_skips_reference_when_there_is_none_or_no_singer(manifest, png):
     llm = FakeLLM(_verdict(character_match=None))
     VisionJudge(llm).judge([png], _shot(), manifest, AssetKind.STILL)
-    assert _kinds(llm.content) == ["text", "image", "text"]
+    assert _kinds(llm.content) == ["text", "text", "image", "text"]
     VisionJudge(llm).judge([png], _shot(ShotType.BROLL, None), manifest, AssetKind.STILL, png)
-    assert _kinds(llm.content) == ["text", "image", "text"]
+    assert _kinds(llm.content) == ["text", "text", "image", "text"]
     assert "No singer should be visible" in llm.content[-1]["text"]
 
 

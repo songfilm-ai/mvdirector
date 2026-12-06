@@ -1673,3 +1673,157 @@ def test_reset_clears_param_overrides_restarts_retry_ladder_and_macro_prop_and_s
     r_shot.still_prompt = "Wide architectural shot across the courtyard."
     wide_refs = runner._still_reference_paths(r_shot, plate=ref_dir / "plate.png")
     assert [role for _, role, _ in wide_refs] == ["reference_image", "set_image"]
+
+
+def test_static_camera_motion_lock_and_redos_safety():
+    import time
+
+    from mvdirector.planning import prompts
+
+    # Positive static-camera prompts across diverse genres and styles
+    for text in (
+        "Static tripod wide shot. The dancer glides across the floor while petals drift down.",
+        "Locked-off medium camera. Vocalist tilts her head and arcs her arm in time.",
+        "Fixed camera, no zoom-in, no dolly. The puppet waves both felt hands.",
+        "On a locked tripod, no camera movement. Rain streams down the glass behind the band.",
+        "Camera stays still as the vinyl record spins under warm tungsten light.",
+    ):
+        assert prompts.is_static_camera_motion_prompt(text) is True, text
+
+    # Negative cases: intentional active camera moves or unspecified camera behavior
+    for text in (
+        "",
+        "Medium shot of the violinist playing passionately under amber stage light.",
+        "Static start, then slow push-in toward the face as the chorus hits.",
+        "Locked-off camera begins still, then camera slowly dollies in.",
+        "Static tripod framing, no cuts. Slow push-in across the desk.",
+        "Handheld tracking shot following the runner down the wet alley.",
+        "Slow zoom-in from a wide view toward the glowing doorway.",
+    ):
+        assert prompts.is_static_camera_motion_prompt(text) is False, text
+
+    # ReDoS guard on long adversarial input
+    pathological = ("static " + "wide " * 30 + "no " * 10 + "camera " + "a" * 80 + " ") * 25
+    t0 = time.perf_counter()
+    prompts.is_static_camera_motion_prompt(pathological)
+    assert time.perf_counter() - t0 < 0.05
+
+    # compose_motion_prompt appends framing lock on static single-take shots only
+    static_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_prompt="Medium shot of the singer standing on a theater stage.",
+    )
+    static_shot.motion_prompt = "Locked-off tripod camera. The singer nods gently on the beat."
+    manifest = _make_manifest(static_shot)
+    composed = prompts.compose_motion_prompt(manifest, static_shot)
+    assert "locked identically to the opening frame" in composed
+    assert "zero unintended zoom-in" in composed
+
+    # No duplication if already present
+    static_shot.video.prompt_override = (
+        "Locked-off tripod camera. Keep focal length locked identically to the opening frame."
+    )
+    composed_once = prompts.compose_motion_prompt(manifest, static_shot)
+    assert composed_once.lower().count("locked identically to the opening frame") == 1
+    static_shot.video.prompt_override = ""
+
+    # Skipped when allow_cuts=True or active camera move requested
+    static_shot.allow_cuts = True
+    assert "locked identically to the opening frame" not in prompts.compose_motion_prompt(
+        manifest, static_shot
+    )
+    static_shot.allow_cuts = False
+    static_shot.motion_prompt = "Slow push-in toward the singer as spotlights rise."
+    assert "locked identically to the opening frame" not in prompts.compose_motion_prompt(
+        manifest, static_shot
+    )
+
+
+def test_video_qc_prompt_covers_zoom_drift_and_spontaneous_surface_glow():
+    from mvdirector.qc import vision
+
+    scope = " ".join(vision._VIDEO_SCOPE_NOTE.lower().split())
+    observer = " ".join(vision._VIDEO_OBSERVER_NOTE.lower().split())
+    assert "scale drift" in scope and ">~25%" in scope
+    assert "emissive" in scope and "non-luminous surfaces" in scope
+    assert "not self-luminous in frame 1" in scope
+    assert "materialized 3d geometric" in scope
+    assert "scale drift" in observer and "not glowing in frame 1" in observer
+    assert "baseline practical light sources" in observer
+
+
+def test_vision_qc_project_static_prefix_is_identical_across_shots_single_and_blind():
+    import numpy as np
+
+    from mvdirector.models import AssetKind
+    from mvdirector.qc.vision import VisionJudge, VisionVerdict, _BlindObservation
+
+    s1 = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Close-up of the vocalist singing under warm lantern light.",
+    )
+    s1.id = "s001"
+    s2 = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.WIDE,
+        still_prompt="Wide empty coastal pier at dusk, no people.",
+    )
+    s2.id = "s002"
+    manifest = _make_manifest(s1)
+    manifest.shots.append(s2)
+    manifest.visual_bible.style = "35mm celluloid, warm tungsten contrast"
+    manifest.visual_bible.camera_bans = ["dutch angle"]
+    manifest.visual_bible.lighting_bans = ["neon strobe"]
+    manifest.visual_bible.rules = ["Keep props grounded in practical textures."]
+    manifest.visual_bible.learned_rules = ["Never add floating sparks."]
+
+    frame = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    class _CaptureLLM:
+        def __init__(self) -> None:
+            self.calls: list[list[dict]] = []
+
+        def complete_json(self, *, system, content, schema):
+            self.calls.append(content)
+            if schema is _BlindObservation:
+                return _BlindObservation(people_count=1, framing="close_up")
+            return VisionVerdict(spec_match=0.95, artifact_free=0.95, character_match=0.95)
+
+    # 1. Single-pass: content[0] is byte-identical PROJECT BIBLE & RULES across LIPSYNC & BROLL
+    single_llm = _CaptureLLM()
+    single_judge = VisionJudge(single_llm, extra_learned_rules=["Keep collars intact."])  # type: ignore[arg-type]
+    single_judge.judge([frame], s1, manifest, AssetKind.STILL)
+    single_judge.judge([frame], s2, manifest, AssetKind.STILL)
+    assert single_llm.calls[0][0]["text"].startswith("PROJECT BIBLE & RULES\n")
+    assert single_llm.calls[0][0]["text"] == single_llm.calls[1][0]["text"]
+    assert "Never add floating sparks." in single_llm.calls[0][0]["text"]
+    assert "Keep collars intact." in single_llm.calls[0][0]["text"]
+    assert single_llm.calls[0][-1]["text"].startswith("SHOT SPECIFICATION\n")
+    assert single_llm.calls[1][-1]["text"].startswith("SHOT SPECIFICATION\n")
+    assert "PROJECT BIBLE & RULES" not in single_llm.calls[0][-1]["text"]
+
+    # 2. Blind Pass 2: byte-identical PROJECT BIBLE & RULES precedes BLIND OBSERVER REPORT
+    blind_llm = _CaptureLLM()
+    blind_judge = VisionJudge(
+        blind_llm,  # type: ignore[arg-type]
+        blind_observer=True,
+        extra_learned_rules=["Keep collars intact."],
+    )
+    blind_judge.judge([frame], s1, manifest, AssetKind.STILL)
+    blind_judge.judge([frame], s2, manifest, AssetKind.STILL)
+    pass2_s1 = blind_llm.calls[1]
+    pass2_s2 = blind_llm.calls[3]
+    assert pass2_s1[0]["text"].startswith("PROJECT BIBLE & RULES\n")
+    assert pass2_s1[0]["text"] == pass2_s2[0]["text"]
+    assert pass2_s1[1]["text"].startswith("BLIND OBSERVER REPORT\n")
+    assert pass2_s1[2]["text"].startswith("SHOT SPECIFICATION\n")
+    # Pass 1 (Blind Observer) must remain blind to PROJECT BIBLE & RULES
+    pass1_text = " ".join(b.get("text", "") for b in blind_llm.calls[0] if b.get("type") == "text")
+    assert "PROJECT BIBLE & RULES" not in pass1_text
+
+    # 3. VisionJudge.specification() remains backwards-compatible (contains both sections)
+    combined = VisionJudge.specification(s1, manifest)
+    assert "PROJECT BIBLE & RULES" in combined and "SHOT SPECIFICATION" in combined
+    assert "Never add floating sparks." in combined
