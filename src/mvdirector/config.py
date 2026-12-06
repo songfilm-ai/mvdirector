@@ -74,6 +74,11 @@ from mvdirector.models import (
     validate_relative_asset_path,
     validate_safe_id,
 )
+from mvdirector.timebase import (
+    nominal_fps,
+    normalize_fps_rational,
+    resolve_frame_rate,
+)
 
 CONFIG_FILENAME = "project.yaml"
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -382,6 +387,13 @@ class VideoConfig(_Section):
         ),
     )
     fps: int = Field(default=24, ge=1)
+    fps_rational: str | None = Field(
+        default=None,
+        description=(
+            "Optional exact rational cinema/broadcast timebase (e.g. '24000/1001' or '23.976', "
+            "'30000/1001' or '29.97', '60000/1001' or '59.94'). Null uses exact integer video.fps."
+        ),
+    )
     i2v_fps: int | None = Field(
         default=None,
         ge=1,
@@ -704,6 +716,19 @@ class VideoConfig(_Section):
             "Optional post-concat paper-grain strength applied during assembly (0 disables)."
         ),
     )
+    live_action_color_match: bool = Field(
+        default=True,
+        description=(
+            "Non-destructively match AI cutaway clips' exposure, white balance, black floor, and "
+            "sensor grain to adjacent live-action clips during assembly (live-action clips stay "
+            "untouched)."
+        ),
+    )
+
+    @field_validator("fps_rational", mode="before")
+    @classmethod
+    def _normalize_fps_rational(cls, value: Any) -> str | None:
+        return normalize_fps_rational(value)
 
     @field_validator(
         "width",
@@ -753,6 +778,17 @@ class VideoConfig(_Section):
     def _check_draft_dimensions(self) -> VideoConfig:
         if (self.draft_width is None) != (self.draft_height is None):
             raise ValueError("Set both video.draft_width and video.draft_height together.")
+        if self.fps_rational is not None:
+            rate = resolve_frame_rate(self.fps, self.fps_rational)
+            expected_nominal = nominal_fps(rate)
+            if self.fps != expected_nominal:
+                if "fps" not in self.model_fields_set:
+                    self.fps = expected_nominal
+                else:
+                    raise ValueError(
+                        f"video.fps ({self.fps}) conflicts with video.fps_rational "
+                        f"({self.fps_rational!r}, nominal {expected_nominal} fps)."
+                    )
         if self.i2v_fps is not None and self.i2v_fps >= self.fps:
             raise ValueError(
                 f"video.i2v_fps ({self.i2v_fps}) must be less than video.fps ({self.fps})."

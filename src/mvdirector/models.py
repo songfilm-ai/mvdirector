@@ -33,6 +33,11 @@ from pydantic import (
 
 from mvdirector.compat.legacy import PromptProfile as PromptProfile  # deprecated re-export
 from mvdirector.errors import UnknownIdError
+from mvdirector.timebase import (
+    nominal_fps,
+    normalize_fps_rational,
+    resolve_frame_rate,
+)
 
 ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
@@ -2689,6 +2694,13 @@ class Manifest(StrictModel):
     # fps divides into frame durations and crossfade lengths; 0 or a negative value yields an
     # empty timeline or a ZeroDivisionError deep inside assembly.
     fps: int = Field(ge=1, le=1000)
+    fps_rational: str | None = Field(
+        default=None,
+        description=(
+            "Optional exact rational timebase string (e.g. '24000/1001' for 23.976fps cinema). "
+            "Null uses exact integer fps."
+        ),
+    )
     created_at: str = Field(default_factory=utc_now)
     updated_at: str = Field(default_factory=utc_now)
     character: Character = Field(default_factory=Character)
@@ -2722,6 +2734,11 @@ class Manifest(StrictModel):
             )
         return version
 
+    @field_validator("fps_rational", mode="before")
+    @classmethod
+    def _normalize_fps_rational(cls, value: Any) -> str | None:
+        return normalize_fps_rational(value)
+
     @field_validator("characters")
     @classmethod
     def _check_character_keys(cls, value: dict[str, Character]) -> dict[str, Character]:
@@ -2731,6 +2748,14 @@ class Manifest(StrictModel):
 
     @model_validator(mode="after")
     def _sync_primary_character(self) -> Manifest:
+        if self.fps_rational is not None:
+            rate = resolve_frame_rate(self.fps, self.fps_rational)
+            expected_nominal = nominal_fps(rate)
+            if self.fps != expected_nominal:
+                raise ValueError(
+                    f"manifest.fps ({self.fps}) conflicts with manifest.fps_rational "
+                    f"({self.fps_rational!r}, nominal {expected_nominal} fps)."
+                )
         if self.characters:
             # Keep `character` an in-memory alias to the canonical primary entry in `characters`
             # so legacy callers always see updates without maintaining two diverging copies.

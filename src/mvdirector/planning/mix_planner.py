@@ -592,6 +592,7 @@ def build_mix_manifest(
         title=config.title,
         duration=analysis.duration,
         fps=config.video.fps,
+        fps_rational=config.video.fps_rational,
         visual_bible=bible,
         chapters=mix_chapters,
         shots=shots,
