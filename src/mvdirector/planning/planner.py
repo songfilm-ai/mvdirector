@@ -2669,9 +2669,15 @@ _TIGHT_CROP_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _CLOSEUP_CROP_PHRASE_RE = re.compile(
-    r"\b(?:from\s+(?:just\s+)?above\s+(?:the|his|her|their)\s+head\s+to\s+"
-    r"(?:the|his|her|their)\s+(?:collarbone|shoulders?|chest|chin)|"
+    r"\b(?:from\s+(?:just\s+)?above\s+(?:the|his|her|their)\s+"
+    r"(?:[a-z]+(?:-[a-z]+)?\s+){0,2}(?:head|crown|hair|bob|hat|cap)\s+to\s+"
+    r"(?:the|his|her|their)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?:collarbone|shoulders?|chest|chin|collar)|"
     r"head[\s-]+to[\s-]+collarbone)\b",
+    re.IGNORECASE,
+)
+_LEADING_MACRO_PROMPT_RE = re.compile(
+    r"^\s*(?:(?:tight|extreme|tactile)\s+)?(?:(medium[\s-]close)|close(?:[\s-]up)?)\s+macro\b",
     re.IGNORECASE,
 )
 _WIDE_CROP_PHRASE_RE = re.compile(r"\bfull[\s-]+body\b", re.IGNORECASE)
@@ -2871,6 +2877,13 @@ def _apply_creative(
         shot.motion_prompt = _BROLL_PACE_MOTION[pace_label(shot.intensity)]
     else:
         shot.motion_prompt = creative.motion_prompt
+    if shot.type is not ShotType.LIPSYNC:
+        if shot.framing is Framing.CLOSE_UP and prompts.is_explicit_wide_prompt(shot.still_prompt):
+            shot.framing = Framing.WIDE
+        elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
+            macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)
+            if macro_match:
+                shot.framing = Framing.MEDIUM_CLOSE if macro_match.group(1) else Framing.CLOSE_UP
     _reconcile_shot_framing_prompts(shot)
 
 

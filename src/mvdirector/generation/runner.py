@@ -2949,6 +2949,26 @@ class ShotRunner:
             is_silhouette = shot.type is ShotType.PERFORMANCE and prompts.is_silhouette_prompt(
                 raw_still
             )
+            is_three_quarter = (
+                not is_rear_view
+                and not is_profile_view
+                and not is_hands_detail
+                and not is_silhouette
+                and prompts.is_three_quarter_view_prompt(raw_still)
+            )
+            visible_chars = self._manifest.visible_characters(shot)
+            char_summary = " ".join(f"{c.name} {c.appearance}" for _, c, _ in visible_chars)
+            stylized_headroom_cu = (
+                shot.framing is Framing.CLOSE_UP
+                and prompts.has_stylized_proportions(
+                    self._manifest.visual_bible.style, char_summary
+                )
+                and prompts.requests_headroom(
+                    self._manifest.visual_bible.style,
+                    self._manifest.visual_bible.rules,
+                    raw_still,
+                )
+            )
             avoid_frontal_face = is_rear_view or is_profile_view or is_hands_detail or is_silhouette
             front_path: Path | None = None
 
@@ -2975,11 +2995,13 @@ class ShotRunner:
                 else:
                     # Single-reference workflows lose facial detail and pull framing too wide on
                     # close-ups when given the full-body front panel; prefer the macro face panel
-                    # when available. On rear-view/profile shots, prefer back/profile panels so the
-                    # model is not anchored to a frontal stare; on hands-only inserts, avoid face.
+                    # when available (except stylized headroom close-ups where a tight y=0 face
+                    # crop clips the crown/cap). On rear/profile/three-quarter shots, match the
+                    # matching angle panel so the model is not anchored to a straight-on stare.
                     face_rel = reference.panel("face")
                     use_face = (
                         not avoid_frontal_face
+                        and not stylized_headroom_cu
                         and self._project.config.reference.closeup_face_panel
                         and shot.framing is Framing.CLOSE_UP
                         and not self._has_distinct_ref_target(
@@ -3002,6 +3024,10 @@ class ShotRunner:
                         )
                     elif use_face and face_rel is not None:
                         primary_panel = face_rel
+                    elif is_three_quarter:
+                        primary_panel = (
+                            _first_existing_panel(reference, ("three_quarter", "front")) or front
+                        )
                     else:
                         primary_panel = front
                     candidate_front = self._project.path(primary_panel)
@@ -3013,7 +3039,7 @@ class ShotRunner:
             if reference is not None:
                 extra_panels = (
                     ("profile", "three_quarter")
-                    if (avoid_frontal_face or shot.framing is Framing.WIDE)
+                    if (avoid_frontal_face or shot.framing is Framing.WIDE or stylized_headroom_cu)
                     else ("profile", "three_quarter", "face")
                 )
                 for name in extra_panels:
@@ -3023,7 +3049,10 @@ class ShotRunner:
                         template, param, exclude_param=exclude_param, used_targets=used_targets
                     ):
                         panel_path = self._project.path(path)
-                        if panel_path.is_file():
+                        same_as_primary = (
+                            front_path is not None and panel_path.resolve() == front_path.resolve()
+                        )
+                        if panel_path.is_file() and not same_as_primary:
                             _append_ref(param, param, panel_path)
                             if name == "face":
                                 has_face_ref = True
@@ -3048,6 +3077,7 @@ class ShotRunner:
                     used_targets=used_targets,
                 )
                 and not avoid_frontal_face
+                and not stylized_headroom_cu
                 and shot.framing is not Framing.WIDE
             ):
                 face = reference.panel("face")
