@@ -36,6 +36,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     VideoRole,
+    validate_safe_id,
 )
 from mvdirector.planning import prompts
 from mvdirector.project import Project
@@ -949,6 +950,18 @@ def list_bundled_profiles(
             log.warning(
                 "Skipping invalid bindings file %r: empty profile id.",
                 entry.name,
+            )
+            continue
+        try:
+            # A filename-derived id is printed verbatim by `mvd profiles`; hold it to the same
+            # safe-id rule as an explicit `profile.id` so a crafted filename in an untrusted
+            # folder cannot inject terminal escape sequences.
+            validate_safe_id(pid, "profile id")
+        except ValueError as exc:
+            log.warning(
+                "Skipping invalid bindings file %r: %s",
+                entry.name,
+                _single_line_reason(exc),
             )
             continue
         if modality is not None and (

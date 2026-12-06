@@ -277,6 +277,15 @@ class LicenseSpec(StrictModel):
     def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_number(value, info)
 
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        # The name is echoed into policy rejection reasons and the `mvd profiles` table; a
+        # bindings file from an untrusted folder must not smuggle terminal escape sequences.
+        if any(ord(ch) < 32 or 127 <= ord(ch) < 160 for ch in value):
+            raise ValueError("license.name must not contain control characters.")
+        return value
+
     @field_validator("blocked_territories")
     @classmethod
     def _check_blocked_territories(cls, value: list[str]) -> list[str]:

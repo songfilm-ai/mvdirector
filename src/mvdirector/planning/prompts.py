@@ -51,7 +51,10 @@ _STILL_WORDS_RE = re.compile(
 _REAR_VIEW_RE = re.compile(
     r"\b(?:over[\s-]+(?:(?:the|his|her|their)[\s-]+)?(?:[a-z]+'s[\s-]+)?(?:(?:left|right)[\s-]+)?shoulder|"
     r"(?:seen|viewed|filmed|framed|shot|captured|photographed|shown)\s+from\s+behind|"
-    r"(?:close[\s-]?up|shot|view|angle|frame|camera)\s+(?:from\s+)?behind|"
+    # "view"/"frame" only with an explicit "from behind": a bare "city view behind her" or
+    # "window frame behind him" describes the background of a frontal shot, not the camera.
+    r"(?:close[\s-]?up|shot|view|angle|frame|camera)\s+from\s+behind|"
+    r"(?:close[\s-]?up|shot|angle|camera)\s+behind|"
     r"rear[\s-]+(?:view|angle|shot|three[\s-]quarter|3/4)|"
     r"backs?\s+of\s+(?:their|his|her)\s+heads?|"
     r"facing\s+away|"
@@ -128,7 +131,13 @@ _THREE_QUARTER_VIEW_RE = re.compile(
 )
 _EXPLICIT_WIDE_FRAMING_RE = re.compile(
     r"^\s*(?:(?:extreme|monumental|symmetrical|static|elevated|distant)\s+){0,2}"
-    r"(?:wide(?:-angle)?(?=\s|[,:;.]|$)|establishing\s+(?:shot|frame|view)\b)",
+    r"(?:wide(?:-angle)?(?=\s|[,:;.]|$)"
+    # A leading "Wide smile/eyes/grin ..." describes the face, and "Wide-angle lens close-up"
+    # names a lens on a close-up; neither is a wide framing cue.
+    r"(?!\s+(?:smiles?|smiling|grins?|grinning|eyes?\b(?!-level)|eyed|open|mouth|stare|gaze|"
+    r"lips|jaw|nostrils|shoulders|stance|brim(?:med)?|lapels?|sleeves?|collar)\b)"
+    r"(?![^,:;.]*\bclose[\s-]?ups?\b)"
+    r"|establishing\s+(?:shot|frame|view)\b)",
     re.IGNORECASE,
 )
 _HANDS_DETAIL_RE = re.compile(
