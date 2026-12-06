@@ -539,3 +539,566 @@ def test_qa_audit_regressions_false_positives_duets_cache_bounds_and_edge_cases(
         review_policy.reject(
             human_manifest, human_shot.id, "Fix", AssetKind.STILL, cfg, attempts=True
         )  # type: ignore[arg-type]
+
+
+def test_strict_no_text_audit_respects_exclusions_and_quoted_signage() -> None:
+    from mvdirector.qc.vision import format_scoring_calibration
+
+    shot = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Close-up of an open worn notebook on a wooden desk.",
+    )
+    manifest_ban = _make_manifest(shot)
+    manifest_ban.visual_bible.exclusions = ["text", "logo"]
+    spec_ban = VisionJudge.specification(shot, manifest_ban)
+    assert "Strict no-text / no-logo audit" in spec_ban
+
+    # Without text/logo exclusions (including watermark-only), the strict audit block is not added.
+    manifest_default = _make_manifest(shot)
+    manifest_default.visual_bible.exclusions = ["smoke", "watermark"]
+    manifest_default.visual_bible.rules = []
+    assert "Strict no-text / no-logo audit" not in VisionJudge.specification(shot, manifest_default)
+
+    # Explicit quoted diegetic signage in the shot prompt suppresses the strict no-text block.
+    sign_shot = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        still_prompt='Medium view of a weathered cafe sign reading "OPEN" in warm rain.',
+    )
+    assert "Strict no-text / no-logo audit" not in VisionJudge.specification(
+        sign_shot, manifest_ban
+    )
+
+    # Dynamic polish band sits strictly above active cutoffs (no straddling 0.70).
+    cal_70 = format_scoring_calibration({"spec_match": 0.70})
+    assert "0.72-0.82" in cal_70
+    cal_80 = format_scoring_calibration({"spec_match": 0.80})
+    assert "0.82-0.84" in cal_80
+
+
+def test_silhouette_staging_hygiene_and_character_match_without_rim_lit_false_positive() -> None:
+    assert prompts.is_silhouette_prompt("stands as a still rim-lit silhouette beside the hearth")
+    # Bare "rim-lit pose" must NOT be treated as a dark silhouette.
+    assert not prompts.is_silhouette_prompt("stands in a poised rim-lit pose facing the lens")
+
+    sil_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt="Wide shot: protagonist stands as a rim-lit silhouette beside the desk.",
+    )
+    manifest = _make_manifest(sil_shot)
+    sil_spec = VisionJudge.specification(sil_shot, manifest)
+    assert "Silhouette staging:" in sil_spec
+    assert "NEVER penalize shadowed or darkened facial tone" in sil_spec
+
+    composed_sil = prompts.compose_still_prompt(manifest, sil_shot)
+    assert "Silhouette lighting:" in composed_sil
+    assert "button eyes" not in composed_sil.lower()
+
+    rim_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Close-up in a poised rim-lit pose looking toward the camera.",
+    )
+    manifest_rim = _make_manifest(rim_shot)
+    assert "Silhouette staging:" not in VisionJudge.specification(rim_shot, manifest_rim)
+    assert "Silhouette lighting:" not in prompts.compose_still_prompt(manifest_rim, rim_shot)
+
+
+def test_headroom_anchors_broll_setting_trim_and_style_neutral_prompt_cue() -> None:
+    # Realistic close-up without headroom request keeps CLOSE_UP_SIZE_ANCHOR verbatim.
+    real_shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Close-up of the singer under warm streetlamp light.",
+    )
+    real_manifest = _make_manifest(
+        real_shot,
+        style="35mm live-action cinema",
+        appearance="Woman in her late twenties with dark wavy hair.",
+    )
+    real_composed = prompts.compose_still_prompt(
+        real_manifest,
+        real_shot,
+        prompt_cue="Photorealistic cinematic composition with explicit lighting.",
+    )
+    assert real_composed.startswith(prompts.CLOSE_UP_SIZE_ANCHOR)
+    assert "Photorealistic cinematic composition" in real_composed
+
+    # Realistic close-up WITH upper-third rule switches to headroom-preserving anchor.
+    real_manifest.visual_bible.rules = ["Keep clean empty negative space in the upper third."]
+    headroom_composed = prompts.compose_still_prompt(real_manifest, real_shot)
+    assert headroom_composed.startswith(prompts.CLOSE_UP_HEADROOM_ANCHOR)
+    assert prompts.CLOSE_UP_SIZE_ANCHOR not in headroom_composed
+
+    # Stylized puppet close-up uses headroom anchor and strips leading "Photorealistic".
+    puppet_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Close-up portrait looking toward the lens.",
+    )
+    puppet_manifest = _make_manifest(puppet_shot)
+    puppet_composed = prompts.compose_still_prompt(
+        puppet_manifest,
+        puppet_shot,
+        prompt_cue="Photorealistic cinematic composition with explicit lighting.",
+    )
+    assert puppet_composed.startswith(prompts.CLOSE_UP_HEADROOM_ANCHOR)
+    assert "Photorealistic cinematic composition" not in puppet_composed
+    assert "Cinematic composition with explicit lighting." in puppet_composed
+
+    # MEDIUM_CLOSE b-roll trims verbose setting description to first sentence; MEDIUM preserves it.
+    from mvdirector.models import SetDesign
+
+    mc_broll = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="Medium-close of a small brass bell.",
+    )
+    med_broll = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        still_prompt="Medium tabletop view of a glowing candle.",
+    )
+    puppet_manifest.visual_bible.settings = [
+        SetDesign(
+            name=mc_broll.setting,
+            description="Dark walnut desktop in candlelight. Five extra props sit across the desk.",
+            movement="Static.",
+        )
+    ]
+    mc_composed = prompts.compose_still_prompt(puppet_manifest, mc_broll)
+    assert "Dark walnut desktop in candlelight" in mc_composed
+    assert "Five extra props" not in mc_composed
+    assert "Five extra props" in prompts.compose_still_prompt(puppet_manifest, med_broll)
+
+
+def test_planner_reconciles_closeup_head_to_collarbone_on_wide_shots() -> None:
+    from mvdirector.planning.planner import _reconcile_tight_framing_prompt
+
+    wide_text = (
+        "Wide shot at eye level, centered and framed from just above the head to the collarbone."
+    )
+    fixed_wide = _reconcile_tight_framing_prompt(wide_text, Framing.WIDE, shows_singer=True)
+    assert "collarbone" not in fixed_wide.lower()
+    assert "full-body" in fixed_wide.lower()
+
+    # CLOSE_UP keeps the close-up phrase untouched.
+    cu_text = "Close-up framed from just above the head to the collarbone."
+    assert _reconcile_tight_framing_prompt(cu_text, Framing.CLOSE_UP, shows_singer=True) == cu_text
+
+
+def test_structural_defect_skips_in_place_repair_and_rewrite_preserves_prop_scale() -> None:
+    from mvdirector.qc.common import vision_checks
+    from mvdirector.qc.vision import VisionVerdict
+
+    # Defect scope normalization & float-only metrics check.
+    v_struct = VisionVerdict(
+        spec_match=0.45,
+        artifact_free=0.80,
+        character_match=None,
+        issues=["Framing is straight-on rather than the requested side three-quarter angle."],
+        fix="Frame from a side three-quarter angle.",
+        defect_scope="STRUCTURAL",  # type: ignore[arg-type]
+    )
+    assert v_struct.defect_scope == "structural"
+    assert (
+        VisionVerdict(
+            spec_match=0.9,
+            artifact_free=0.9,
+            defect_scope="unknown",  # type: ignore[arg-type]
+        ).defect_scope
+        is None
+    )
+
+    class _StubJudge:
+        disabled_reason = None
+
+        def judge(self, *args, **kwargs):
+            return v_struct
+
+    broll = _make_shot(shot_type=ShotType.BROLL, framing=Framing.MEDIUM)
+    manifest = _make_manifest(broll)
+    checks = vision_checks(_StubJudge(), [], broll, manifest, AssetKind.STILL, 0.5, 0.4)  # type: ignore[arg-type]
+    spec_check = next(c for c in checks if c.name == "vision_spec")
+    assert spec_check.metrics.get("structural_defect") == 1.0
+
+    # Structural failures skip REPAIR_STILL; localized failures still allow REPAIR_STILL.
+    policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=7, llm=None)
+    structural_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="a1.png",
+                qc=QCReport(passed=False, score=0.5, checks=[spec_check]),
+            )
+        ]
+    )
+    assert policy.can_repair_still(structural_state) is False
+
+    localized_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="a1.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.5,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.5,
+                            detail="Page shows faux Latin words instead of blank paper.",
+                        )
+                    ],
+                ),
+            )
+        ]
+    )
+    assert policy.can_repair_still(localized_state) is True
+
+    # Fallback structural keyword guard also blocks repair when defect_scope wasn't emitted.
+    angle_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="a1.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.6,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.6,
+                            detail=(
+                                "Framing is a direct front-facing view rather than the specified "
+                                "side three-quarter angle."
+                            ),
+                        )
+                    ],
+                ),
+            )
+        ]
+    )
+    assert policy.can_repair_still(angle_state) is False
+
+    # Rewrite passes prop scale context and silhouette invariant to the LLM.
+    captured_requests: list[str] = []
+
+    class _CaptureLLM:
+        def complete_json(self, *, system, content, schema):
+            captured_requests.append(content[0]["text"])
+            return schema(prompt="Rewritten affirmative wide silhouette prompt.")
+
+    sil_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt="Wide shot: protagonist stands as a dark silhouette holding a small ledger.",
+    )
+    sil_shot.still.attempts.append(
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path="a1.png",
+            qc=QCReport(
+                passed=False,
+                score=0.5,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        hard=True,
+                        score=0.5,
+                        detail="Character is front-lit instead of dark silhouette.",
+                        metrics={"structural_defect": 1.0},
+                    )
+                ],
+            ),
+        )
+    )
+    rewrite_policy = RetryPolicy(
+        RetryConfig(in_place_repair=True),
+        project_seed=7,
+        llm=_CaptureLLM(),  # type: ignore[arg-type]
+    )
+    plan = rewrite_policy.prepare(
+        sil_shot,
+        AssetKind.STILL,
+        can_repair=True,
+        prop_context=("Partly Burnt Ledger: small handheld 6 cm by 8 cm bound ledger",),
+    )
+    assert plan.strategy is RetryStrategy.REWRITE_PROMPT
+    assert captured_requests
+    assert "6 cm by 8 cm" in captured_requests[0]
+    assert "dark/rim-lit silhouette" in captured_requests[0]
+
+
+def test_repair_still_uses_affirmative_fix_for_exclusion_text_issues(
+    project, analysis, tmp_path: Path, sample_png: bytes
+) -> None:
+    from mvdirector.comfy.client import ComfyClient
+    from mvdirector.generation import reference
+    from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
+    from mvdirector.planning.planner import build_manifest
+    from mvdirector.qc.factory import QualityGates
+    from tests.conftest import FakeComfy
+
+    project.config.llm.enabled = False
+    project.config.retry.in_place_repair = True
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    portrait = tmp_path / "portrait.png"
+    portrait.write_bytes(sample_png)
+    reference.lock_reference(project, manifest, portrait)
+    shot = manifest.shots[0]
+    still_path = project.root / "assets" / "stills" / f"{shot.id}_a01.png"
+    still_path.parent.mkdir(parents=True, exist_ok=True)
+    still_path.write_bytes(sample_png)
+    shot.still.attempts.append(
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path=str(still_path.relative_to(project.root)),
+            qc=QCReport(
+                passed=False,
+                score=0.5,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        hard=True,
+                        score=0.5,
+                        detail="Ledger shows simulated cursive handwriting and faux Latin words.",
+                        fix_hint=(
+                            "Replace the page markings with plain blank cream paper and sparse "
+                            "vertical red tally strokes."
+                        ),
+                    )
+                ],
+            ),
+        )
+    )
+    shot.still.status = AssetStatus.PENDING
+    project.save_manifest(manifest)
+
+    class _PassGate:
+        def evaluate(self, *args, **kwargs) -> QCReport:
+            return QCReport(passed=True, score=0.9, checks=[])
+
+    fake = FakeComfy(png=sample_png, mp4=b"video")
+    comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+    gates = QualityGates(image=_PassGate(), video=_PassGate(), face_analyzer=None)
+    policy = RetryPolicy(project.config.retry, project.config.seed, llm=None)
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    runner = ShotRunner(project, manifest, comfy, gates, policy, templates, RunBudget(10))
+    runner.run([AssetKind.STILL], shot_ids=[shot.id])
+
+    repaired = shot.still.attempts[-1]
+    assert repaired.strategy is RetryStrategy.REPAIR_STILL
+    assert "Apply ONLY this edit: Replace the page markings" in repaired.prompt
+    assert "simulated cursive handwriting" not in repaired.prompt
+
+
+def test_observe_first_verdict_and_lipsync_severity_tiers() -> None:
+    from mvdirector.qc.common import vision_checks
+    from mvdirector.qc.vision import VisionVerdict
+
+    # observed_summary must be the first field so VLM writes factual inventory before scoring.
+    assert next(iter(VisionVerdict.model_fields)) == "observed_summary"
+    assert "observed_summary" in _SYSTEM
+    assert "relaxed closed" in _SYSTEM.lower()
+    assert "wrong/severely malformed focal prop geometry" in _SYSTEM.lower()
+    assert "extra deformed/unrequested humanoid" in _SYSTEM.lower()
+
+    broll = _make_shot(shot_type=ShotType.BROLL, framing=Framing.WIDE)
+    manifest = _make_manifest(broll)
+
+    class _JudgeWith:
+        disabled_reason = None
+
+        def __init__(self, verdict: VisionVerdict) -> None:
+            self._v = verdict
+
+        def judge(self, *args, **kwargs) -> VisionVerdict:
+            return self._v
+
+    # Strictly below threshold still hard-fails (WB-14 invariant) with fallback detail;
+    # null observed_summary from flaky LLMs coerces cleanly to "".
+    assert (
+        VisionVerdict(
+            observed_summary=None,  # type: ignore[arg-type]
+            spec_match=0.9,
+            artifact_free=0.9,
+        ).observed_summary
+        == ""
+    )
+    verdict = VisionVerdict(
+        observed_summary="One coupe on wet asphalt, minor artifact.",
+        spec_match=0.80,
+        artifact_free=0.68,
+        issues=[],
+    )
+    checks = vision_checks(
+        _JudgeWith(verdict),  # type: ignore[arg-type]
+        [],
+        broll,
+        manifest,
+        AssetKind.STILL,
+        0.70,
+        0.70,
+        spec_hard_min=0.70,
+    )
+    art = next(c for c in checks if c.name == "vision_artifacts")
+    assert art.status is CheckStatus.FAILED
+    assert "below threshold 0.70" in art.detail
+
+
+def test_face_framing_display_rounding_tolerance_and_fallback_wardrobe_sheet(
+    tmp_path: Path,
+) -> None:
+    from mvdirector.models import ReferenceSet, WardrobeState
+    from mvdirector.qc.faces import Face
+
+    img_path = tmp_path / "frame.png"
+    Image.new("RGB", (1280, 704), (30, 30, 30)).save(img_path)
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.WIDE)
+    manifest = _make_manifest(
+        shot,
+        style="35mm nocturnal realism",
+        appearance="Woman in her mid-twenties with short dark hair.",
+    )
+
+    class _FixedFace:
+        def __init__(self, frac: float) -> None:
+            self._frac = frac
+
+        def faces(self, _img: object) -> list[Face]:
+            return [Face(self._frac, confidence=0.95)]
+
+    # 10.2% (rounds to "10%" against 10% cap) passes; 11.72% still hard-fails.
+    qc_edge = ImageQC(QCConfig(), VideoConfig(), _FixedFace(0.102), None)
+    rep_edge = qc_edge.evaluate(img_path, shot, manifest, None, expected_size=(1280, 704))
+    assert next(c for c in rep_edge.checks if c.name == "face_framing").status is CheckStatus.PASSED
+
+    qc_big = ImageQC(QCConfig(), VideoConfig(), _FixedFace(0.1172), None)
+    rep_big = qc_big.evaluate(img_path, shot, manifest, None, expected_size=(1280, 704))
+    f_big = next(c for c in rep_big.checks if c.name == "face_framing")
+    assert f_big.status is CheckStatus.FAILED and f_big.hard is True
+
+    # Secondary wardrobe state without its own locked sheet triggers face/hair-only ref guidance.
+    char = manifest.shot_character(shot)
+    char.wardrobe = [
+        WardrobeState(id="jacket_on", description="Black bomber jacket over tank top."),
+        WardrobeState(id="tank_only", description="Charcoal ribbed tank top and dark jeans."),
+    ]
+    char.references = {"jacket_on": ReferenceSet(sheet="assets/ref.png", panels={"front": "f.png"})}
+    shot_w2 = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="Overhead high oblique view kneeling on wet asphalt.",
+    )
+    shot_w2.wardrobe = "tank_only"
+    composed_w2 = prompts.compose_still_prompt(manifest, shot_w2)
+    assert "Chest-up medium close-up shot" not in composed_w2
+    assert "keep ONLY the character's face and hair" in composed_w2
+    spec_w2 = VisionJudge.specification(shot_w2, manifest)
+    assert "Reference wardrobe note:" in spec_w2
+
+
+def test_preflight_stopwords_ignore_rim_and_pulse_and_wide_skips_reference_face(
+    tmp_path: Path,
+) -> None:
+    from mvdirector.generation.preflight import lint_reference_coverage
+    from tests.test_dual_panel_consistency import (
+        _make_project_and_manifest,
+        _make_runner,
+        _make_template,
+    )
+
+    shots = [
+        {
+            "id": f"s00{i}",
+            "section": f"Section {i}",
+            "setting": "Hall",
+            "still_prompt": "A sharp cyan rim catches the wall as a magenta pulse sweeps across.",
+            "motion_prompt": "A faint sliver and wedge of light shift slowly.",
+        }
+        for i in range(1, 5)
+    ]
+    findings = lint_reference_coverage({"visual_bible": {}, "shots": shots})
+    flagged_nouns = {f.noun for f in findings}
+    assert "rim" not in flagged_nouns
+    assert "pulse" not in flagged_nouns
+    assert "sliver" not in flagged_nouns
+    assert "wedge" not in flagged_nouns
+
+    # Wide and silhouette shots skip attaching macro reference_face into reference_image_2.
+    proj, manifest, shot = _make_project_and_manifest(tmp_path)
+    tpl = _make_template(
+        tmp_path,
+        "dual_generic",
+        {
+            "reference_image": [{"node": "10", "field": "image"}],
+            "reference_image_2": [{"node": "11", "field": "image"}],
+        },
+    )
+    runner = _make_runner(proj, manifest, tpl)
+    shot.framing = Framing.WIDE
+    wide_refs = runner._still_reference_paths(shot, plate=None)
+    assert [role for _, role, _ in wide_refs] == ["reference_image"]
+
+    shot.framing = Framing.MEDIUM
+    shot.type = ShotType.PERFORMANCE
+    shot.still_prompt = "Medium shot: character stands as a dark silhouette against neon glow."
+    sil_refs = runner._still_reference_paths(shot, plate=None)
+    assert [role for _, role, _ in sil_refs] == ["reference_image"]
+
+    # Expanded structural repair checks block reversed facing and wardrobe state mismatches.
+    policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=1, llm=None)
+    for detail in (
+        "Character is framed directly from behind instead of front-facing.",
+        "Wardrobe state mismatch: bomber jacket worn instead of tank top.",
+        "The hero prop wind-up toy soldier is missing from the conveyor belt.",
+    ):
+        st = AssetState(
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="p",
+                    path="a1.png",
+                    qc=QCReport(
+                        passed=False,
+                        score=0.55,
+                        checks=[
+                            CheckResult(
+                                name="vision_spec",
+                                status=CheckStatus.FAILED,
+                                hard=True,
+                                score=0.55,
+                                detail=detail,
+                            )
+                        ],
+                    ),
+                )
+            ]
+        )
+        assert policy.can_repair_still(st) is False

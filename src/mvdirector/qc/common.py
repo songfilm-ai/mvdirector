@@ -448,12 +448,16 @@ def vision_checks(
         ("vision_character", verdict.character_match, True, character_hard_min),
     ]
     results = []
+    structural_defect = getattr(verdict, "defect_scope", None) == "structural"
     for name, value, is_hard, minimum in scored:
         if value is None:
             results.append(skipped(name, "no singer expected in this shot"))
             continue
         failed = value < minimum
         fallback_detail = f"{name} score {value:.2f} below threshold {minimum:.2f}"
+        check_metrics: dict[str, float] = {name: round(value, 4)}
+        if failed and structural_defect:
+            check_metrics["structural_defect"] = 1.0
         results.append(
             CheckResult(
                 name=name,
@@ -462,7 +466,7 @@ def vision_checks(
                 score=value,
                 detail=(issues or fallback_detail) if failed else "",
                 fix_hint=(verdict.fix or None) if failed else None,
-                metrics={name: round(value, 4)},
+                metrics=check_metrics,
             )
         )
     return results

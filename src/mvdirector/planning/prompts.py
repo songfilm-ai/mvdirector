@@ -90,14 +90,22 @@ _HEAD_FACIAL_INVARIANT_RE = re.compile(
 )
 _EXPLICIT_TIGHT_FRAMING_RE = re.compile(
     r"\b(?:close[\s_-]*up|head[\s-]+and[\s-]+shoulders|chest[\s-]+up|medium[\s_-]*close|"
-    r"tight\s+portrait|bust\s+shot)\b",
+    r"tight\s+portrait|bust\s+shot|"
+    r"head\s+to\s+(?:the|his|her|their)\s+(?:collarbone|shoulders?|chest|chin)|"
+    r"head[\s-]+to[\s-]+collarbone|overhead|top[\s-]down|kneeling|crouching)\b",
     re.IGNORECASE,
 )
 _SILHOUETTE_RE = re.compile(
-    r"\b(?:(?:in|as\s+a|backlit|dark|stark|shadowy|full[- ]body)\s+silhouette|"
+    r"\b(?:(?:in|as\s+a|backlit|dark|stark|shadowy|rim[\s-]lit|full[- ]body)\s+silhouette|"
     r"silhouetted\s+(?:against|in|by))\b",
     re.IGNORECASE,
 )
+_HEADROOM_PREFERENCE_RE = re.compile(
+    r"\b(?:upper\s+third|headroom|negative\s+space\s+(?:above|in\s+the\s+upper)|"
+    r"(?:clean\s+)?empty\s+(?:dark\s+|negative\s+)?(?:wall|space)\s+(?:above|in\s+the\s+upper))\b",
+    re.IGNORECASE,
+)
+_LEADING_PHOTOREALISTIC_RE = re.compile(r"^photorealistic\s+", re.IGNORECASE)
 _PROFILE_VIEW_RE = re.compile(
     r"(?<!three[- ]quarter\s)(?<!3/4\s)(?<!low\s)(?<!-)\b(?:"
     r"in\s+(?:strict\s+|full\s+|sharp\s+)?side\s+profile|"
@@ -286,6 +294,15 @@ def is_rear_view_prompt(text: str) -> bool:
 def is_silhouette_prompt(text: str) -> bool:
     """True when ``text`` explicitly stages the subject as a backlit/dark silhouette."""
     return bool(_SILHOUETTE_RE.search(text))
+
+
+def requests_headroom(style: str, rules: Sequence[str], shot_prompt: str = "") -> bool:
+    """True when the project style, production rules, or shot prose asks for upper headroom."""
+    return bool(
+        (style and _HEADROOM_PREFERENCE_RE.search(style))
+        or (shot_prompt and _HEADROOM_PREFERENCE_RE.search(shot_prompt))
+        or any(rule and _HEADROOM_PREFERENCE_RE.search(rule) for rule in rules)
+    )
 
 
 def is_profile_view_prompt(text: str) -> bool:
@@ -563,7 +580,9 @@ as id='sakura' with name='さくら').
     presentation, face shape, skin tone, matte natural skin texture (dry matte finish with visible
     pores, subtle natural unevenness, and real facial asymmetry), eyes, brows, nose, lips, hair
     (cut, length, parting, individual strands and flyaways), makeup, build, and any identifying
-    marks. Give the side of any mark as the person's anatomical left or right. Forbid idealized,
+    marks explicitly requested in the style brief (give the side as anatomical left or right, but
+    avoid inventing tiny single-sided facial scars or moles unless explicitly requested, because
+    image-edit models routinely mirror or drop them). Forbid idealized,
     airbrushed, dewy, highlighter, or glass-skin rendering so the person reads as a real
     unretouched photograph. Unless the style brief explicitly calls for surreal, fantasy, or
     stylized fashion figures, ground characters as ordinary, relatable real-world people (everyday
@@ -576,8 +595,10 @@ as id='sakura' with name='さくら').
     everything worn in that state (outerwear/top, trousers/skirt, footwear, fabric texture, weave,
     and natural drape — omitting trousers/footwear causes cropped legs on reference sheets). Never
     contradict the character's 'invariants' (for example, do not write 'no jewelry' if 'invariants'
-    includes a necklace or earrings). When a later state removes an outer layer, still describe the
-    full remaining outfit head to toe alongside what was removed. Whenever headwear or a hood
+    includes a necklace or earrings). When a later state removes an outer layer (e.g. jacket off,
+    coat off, hat off), describe ONLY what is actively worn on the body now head to toe—NEVER
+    name the removed garment (writing 'jacket removed' or 'without coat' causes image models to
+    draw the removed garment back onto the subject). Whenever headwear or a hood
     changes during the video (such as hat on vs. hat off, or hood up vs. hood down), model each
     headwear state as its own distinct wardrobe state (e.g. 'hat_on' and 'hat_off', or
     'hood_up' and 'hood_down') and NEVER place removable hats, caps, or hoods inside permanent
@@ -593,11 +614,14 @@ as id='sakura' with name='さくら').
 - invariants: copy the primary/lead singer's invariants here as well.
 - wardrobe: copy the primary/lead singer's wardrobe states here as well.
 - style, palette, lighting: short phrases an image model can act on. Keep a consistent film stock
-  and color grade across all sets while letting practical light sources vary per location. Describe
-  optical behavior (shallow depth of field, soft highlight rolloff, warm tungsten key, natural 35mm
-  grain) rather than camera, lens, or lighting hardware brand names (never name ARRI, Alexa,
-  Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure, Profoto, or Zeiss Supreme). Use natural
-  color words in 'palette', never hex codes like '#RRGGBB'.
+  and color grade across all sets while letting practical light sources vary per location. Keep
+  global 'lighting' about optical lighting quality, contrast, and color rolloff rather than naming
+  set-specific fixtures (put location-specific light sources like fireplaces, ovens, or candles
+  inside each set's 'description' so interior fixtures never bleed into exterior or macro shots).
+  Describe optical behavior (shallow depth of field, soft highlight rolloff, warm tungsten key,
+  natural 35mm grain) rather than camera, lens, or lighting hardware brand names (never name ARRI,
+  Alexa, Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure, Profoto, or Zeiss Supreme). Use
+  natural color words in 'palette', never hex codes like '#RRGGBB'.
 - dominant_hues: Mute Test color restraint — list strictly 2 to 3 dominant color hues that govern
   the entire film's palette (avoid rainbow clutter).
 - camera_physics: Step 3 genre-to-camera-physics rule (e.g. raw rock/punk/grime/boom-bap ->
@@ -614,8 +638,10 @@ as id='sakura' with name='さくら').
 - negative_prompt: comma-separated things to avoid.
 - settings: 3 to 6 distinct sets. Each has a name, the sections of the song it serves
   (sections), a description of how it looks (for an image model, describing the room/environment
-  layout and one mid-depth landmark without camera-framing directives like 'focus on a close-up';
-  for wet/winter weather, describe wet surfaces, puddles, reflections, or mist—never frozen
+  layout, surfaces, lighting, and one mid-depth architectural landmark without camera-framing
+  directives like 'focus on a close-up' and without listing movable cutaway props that belong only
+  in specific shots—put recurring objects in 'props' instead so unrelated shots never hallucinate
+  them; for wet/winter weather, describe wet surfaces, puddles, reflections, or mist—never frozen
   mid-air rain or snow streaks in static set descriptions), how the performers move and the camera
   works there (movement), and an optional parent_set naming an earlier set when this location is a
   stripped, altered, or nested variant of it. Unless the style brief explicitly calls for fantasy,
@@ -627,11 +653,15 @@ as id='sakura' with name='さくら').
 - props: 0 to 3 recurring hero objects grounded specifically in this song's lyrics or concept (use
   an empty list if none are needed; never invent generic sci-fi discs or unrelated props). Each
   has id (short lowercase identifier), name, sections, and a purely visual description with
-  approximate scale in centimeters, finish, and affirmative descriptions of its visible structure
-  (no sound/audio descriptions, and in shot prompts refer to props by natural prose, never by
-  snake_case ids). Unless the style brief asks for sleek, pristine, or futuristic surfaces, include
-  subtle realistic patina and lived-in wear (faint scuffs, tarnished edges, natural handling wear)
-  rather than factory-fresh CGI sheen.
+  approximate scale in centimeters, finish, and affirmative descriptions of its physical form and
+  materials ONLY (never embed room-placement clauses like 'hanging on a wall hook' or 'sits beside
+  a pen'—placement belongs in each shot's still_prompt so it is never repeated twice and never
+  spawns duplicate copies; no sound/audio descriptions, and in shot prompts refer to props by
+  natural prose, never by snake_case ids; when text or logos are excluded, describe paper, book, or
+  stamp surfaces affirmatively as blank surfaces or sparse geometric marks rather than writing
+  'handwritten', 'scribbles', 'ruled lines', or 'never readable letters'). Unless the style brief
+  asks for sleek, pristine, or futuristic surfaces, include subtle realistic patina and lived-in
+  wear (faint scuffs, tarnished edges, natural handling wear) rather than factory-fresh CGI sheen.
 - rules: 4 to 10 short rules that every shot follows (camera language, physical camera placement,
   continuity, effects, how much of the video shows the performers). For duets or groups, write
   rules that apply across the cast rather than locking every shot to a single character. Only
@@ -683,8 +713,10 @@ Rules:
   lighting depth across consecutive lipsync shots—never repeat the same dead-center symmetrical
   passport mugshot.
 - Character close_up framing: frame from just above the head to the collarbone so the face fills
-  at least a third of the frame height, with both eyes and mouth clearly inside the frame. Never
-  write "from the chest up" or "upper chest up" for close_up; that is medium_close. Never ask for
+  at least a third of the frame height, with both eyes and mouth clearly inside the frame (leave a
+  clear empty margin above the top of the head whenever the style or production rules ask for upper
+  negative space or headroom, rather than cropping tightly at the crown). Never write "from the
+  chest up" or "upper chest up" for close_up; that is medium_close. Never ask for
   extreme mouth-only or eye-only macros on character shots, which crop off the head and break
   face framing checks. On close_up and medium_close shots, describe ONLY face, neck, shoulders,
   upper torso, and raised hands—never mention boots, shoes, feet, legs, lower skirt hems, or
@@ -803,7 +835,12 @@ Rules:
   turn, fingers already touching a rail) rather than a static posed standby so video animation
   begins organically. Whenever diegetic signage or printed text is intentionally requested in a
   shot, wrap the exact literal string in double quotes (for example, a weathered cafe sign reading
-  "OPEN"). Never write raw schema enum names (such as 'medium_close' or 'close_up') or
+  "OPEN"). When text or logos are excluded, describe paper, book, or stamp surfaces affirmatively
+  as plain blank surfaces or sparse geometric marks (never write 'handwritten', 'scribbles',
+  'ruled lines', or 'no readable words'). When two small or same-material props appear together in
+  one shot, assign them to clearly separated screen zones (such as far-left foreground vs.
+  upper-right background) rather than placing both vaguely 'beside' the subject so they never
+  visually fuse. Never write raw schema enum names (such as 'medium_close' or 'close_up') or
   post-production/VFX compositing jargon (such as 'isolated light plate', 'alpha matte', or
   'CGI pass') inside still_prompt or motion_prompt. Whenever motion_prompt reveals an emerging
   detail (such as a glowing ember under ash, a tear, or light flaring through a seam), plant a
@@ -980,9 +1017,15 @@ the shot's intent, framing and setting.
   clock dial displaying only one single short hour hand on an empty center pin', or rewrite
   'clean upper third, no bookshelves' as 'plain dark shadowed plaster wall filling the upper third
   of the frame with low furniture below waist height').
-- For non-focal written props (ledgers, books, letters, signs) that showed garbled text, describe
-  them as 'faint handwritten ink lines and ruled columns with no legible words' unless readable
-  text is explicitly required.
+- For non-focal books, pages, letters, stamps, or signs that showed faux text, simulated cursive,
+  or logos, describe their surfaces affirmatively as 'plain blank paper surfaces with sparse
+  abstract geometric strokes and smudges' (or 'solid unmarked surface')—never write 'handwritten',
+  'ruled columns', 'scribbles', 'letters', or 'no legible words' unless readable text is
+  explicitly required.
+- Preserve the original shot's lighting mode and hero prop scale: never turn an intentional dark
+  or rim-lit silhouette into a bright front-lit portrait, and never rescale a small handheld prop
+  into an oversized floor object. When two small props fused or duplicated, assign each prop to a
+  clearly separated side or depth plane of the frame.
 - Fix body proportions and environmental scale explicitly: for realistic human subjects that looked
   vertically squashed, stubby-legged, stiffly pasted, or giant against buildings, specify natural
   full-length human proportions (~7.5 heads tall, normal leg-to-torso ratio), an organic in-scene
@@ -1000,8 +1043,10 @@ problems found. Do NOT patch or stack negative clauses onto a previous failed pr
 - Zero negative stacking: never pile up 'no X', 'without Y', 'do not Z', or 'avoid W' lists.
   State positively what IS visibly in frame or physically happening instead (for example, 'hands
   resting out of frame below the collar', 'dry matte natural skin with visible pores', 'plain
-  shadowed plaster wall filling the upper third of the frame', 'ruled paper pages with faint
-  abstract ink lines', 'calm steady eye-level framing in open space').
+  shadowed plaster wall filling the upper third of the frame', 'plain blank cream paper pages with
+  sparse abstract vertical tally strokes', 'calm steady eye-level framing in open space').
+- Preserve the original shot's lighting mode (keep intentional silhouettes backlit and dark on the
+  front) and exact hero prop scale; separate co-occurring small props into distinct screen zones.
 - Top-load one clear visual beat or physical micro-action per clause and simplify busy staging so
   the model renders cleanly on the first pass.
 - When rewriting a video motion_prompt, describe ONLY movement, acting micro-actions, and camera
@@ -1299,6 +1344,13 @@ CLOSE_UP_SIZE_ANCHOR = (
     "Tight close-up portrait: the face fills at least a third of the frame height, framed from "
     "just above the head to the collarbone (not chest-up)."
 )
+#: Headroom-preserving variant used when the visual bible asks for upper-frame negative space or
+#: when stylized/oversized-head characters would otherwise clip their crown at the top edge.
+CLOSE_UP_HEADROOM_ANCHOR = (
+    "Close-up portrait with comfortable headroom above the top of the head (clear empty margin "
+    "between the hair/crown and the top frame edge); the face fills roughly a third of the frame "
+    "height."
+)
 CAMERA_PLACEMENT_NOTE = (
     "Camera positioned in open floor space at human eye height; no solid furniture intersecting "
     "or occluding the subject."
@@ -1486,7 +1538,28 @@ def _prop_ref_index(name: str) -> int | None:
     return slot - 1 if slot >= 2 else None
 
 
-def _still_ref_role(name: str, *, prop_name: str | None = None) -> str | None:
+def uses_fallback_wardrobe_sheet(character: Character, wardrobe_id: str | None) -> bool:
+    """True when ``wardrobe_id`` is a secondary state lacking its own locked reference sheet."""
+    if not wardrobe_id or not character.references:
+        return False
+    if wardrobe_id in character.references:
+        return False
+    if character.wardrobe and wardrobe_id == character.wardrobe[0].id:
+        return False
+    return character.state(wardrobe_id) is not None
+
+
+def _still_ref_role(
+    name: str,
+    *,
+    prop_name: str | None = None,
+    fallback_wardrobe: bool = False,
+) -> str | None:
+    if name == "reference_image" and fallback_wardrobe:
+        return (
+            "the character: match ONLY their face and hair, and replace their outfit with the "
+            "wardrobe described below"
+        )
     role = _STILL_REF_ROLES.get(name)
     if role is not None:
         return role
@@ -1520,10 +1593,25 @@ def _still_reference_note(
     bound_references: list[str] | None,
     *,
     prop_names: Mapping[str, str] | None = None,
+    fallback_wardrobe: bool = False,
 ) -> str | None:
     if bound_references is None:
         if not plate_attached:
             return None
+        if fallback_wardrobe:
+            if reference_notation == "tags":
+                return (
+                    "References: @image1 shows the character (match ONLY their face and hair; "
+                    "replace their outfit with the wardrobe described below). @image2 shows the "
+                    "location (place the character in that location and match its layout, "
+                    "lighting and color grade exactly)."
+                )
+            return (
+                "The first reference image shows the character: match ONLY their face and hair "
+                "and replace their outfit with the wardrobe described below. The second reference "
+                "image shows the location: place the character in that location and match its "
+                "layout, lighting and color grade exactly."
+            )
         if reference_notation == "tags":
             return (
                 "References: @image1 shows the singer (keep the same face, hair and costume). "
@@ -1533,13 +1621,19 @@ def _still_reference_note(
         return PLATE_NOTE
     active: list[tuple[str, str]] = []
     for name in bound_references:
-        role = _still_ref_role(name, prop_name=(prop_names or {}).get(name))
+        role = _still_ref_role(
+            name, prop_name=(prop_names or {}).get(name), fallback_wardrobe=fallback_wardrobe
+        )
         if role is not None:
             active.append((name, role))
     if not active:
         return None
     if reference_notation == "prose":
-        if plate_attached and [name for name, _ in active] == ["reference_image", "set_image"]:
+        if (
+            plate_attached
+            and not fallback_wardrobe
+            and [name for name, _ in active] == ["reference_image", "set_image"]
+        ):
             return PLATE_NOTE
         if len(active) == 1 and active[0][0] == "sketch_image":
             return (
@@ -2091,15 +2185,20 @@ def _montage_synopsis(manifest: Manifest, shots: Sequence[Shot]) -> str:
     )
 
 
-def _apply_prompt_cue(prompt: str, *, cue: str | None) -> str:
+def _apply_prompt_cue(prompt: str, *, cue: str | None, style: str = "") -> str:
     """Append the configured free-text prompt ``cue`` once (no cue leaves the prompt as is)."""
     cleaned = prompt.strip()
     if not cleaned or not cue:
         return cleaned
+    effective_cue = cue.strip()
+    if style and not is_realistic_style(style) and _LEADING_PHOTOREALISTIC_RE.match(effective_cue):
+        stripped = _LEADING_PHOTOREALISTIC_RE.sub("", effective_cue).strip()
+        if stripped:
+            effective_cue = stripped[0].upper() + stripped[1:]
     normalized = " ".join(cleaned.split())
-    if cue in normalized:
+    if effective_cue in normalized:
         return normalized
-    return f"{_sentence(normalized)} {cue}"
+    return f"{_sentence(normalized)} {effective_cue}"
 
 
 def _finalize_prompt(
@@ -2111,7 +2210,7 @@ def _finalize_prompt(
     joined = " ".join(part.strip() for part in parts if part and part.strip())
     joined = strip_camera_brand_jargon(joined)
     joined = sanitize_plastic_skin_words(joined, style=style)
-    return _apply_prompt_cue(joined, cue=prompt_cue)
+    return _apply_prompt_cue(joined, cue=prompt_cue, style=style)
 
 
 def _resolve_dialect(
@@ -2186,10 +2285,17 @@ def compose_still_prompt(
     )
     bible = manifest.visual_bible
     raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
+    visible = (
+        manifest.visible_characters(shot)[:MAX_SIMULTANEOUS_MEMBERS]
+        if shot.type.shows_singer
+        else []
+    )
+    char_summary = " ".join(f"{char.name} {char.appearance}" for _, char, _ in visible)
+    stylized = has_stylized_proportions(bible.style, char_summary)
+    wants_headroom = stylized or requests_headroom(bible.style, bible.rules, raw_still)
+    silhouette = shot.type is ShotType.PERFORMANCE and is_silhouette_prompt(raw_still)
     non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
-        is_rear_view_prompt(raw_still)
-        or is_silhouette_prompt(raw_still)
-        or is_hands_detail_prompt(raw_still)
+        is_rear_view_prompt(raw_still) or silhouette or is_hands_detail_prompt(raw_still)
     )
     parts: list[str] = []
     if shot.type.shows_singer and shot.framing is Framing.CLOSE_UP and not non_portrait_performance:
@@ -2197,21 +2303,42 @@ def compose_still_prompt(
         # bare "close-up" (often "from the upper chest up") as chest-up, and the face lands at
         # ~26% of frame height against face_framing's 30% minimum. A concrete size cue fixed
         # every such failure when the retry rewrite added it, so put it in the first take.
-        parts.append(CLOSE_UP_SIZE_ANCHOR)
+        # Use the headroom-preserving variant when upper-frame negative space is requested or
+        # stylized oversized heads would otherwise clip at the top frame edge.
+        parts.append(CLOSE_UP_HEADROOM_ANCHOR if wants_headroom else CLOSE_UP_SIZE_ANCHOR)
     elif (
         shot.type.shows_singer
         and shot.framing is Framing.MEDIUM_CLOSE
         and not non_portrait_performance
         and not _EXPLICIT_TIGHT_FRAMING_RE.search(raw_still)
     ):
-        parts.append("Chest-up medium close-up shot (head and upper chest fill frame).")
+        parts.append(
+            "Chest-up medium close-up shot with comfortable headroom above the top of the head."
+            if wants_headroom
+            else "Chest-up medium close-up shot (head and upper chest fill frame)."
+        )
     parts.append(raw_still)
+    if silhouette:
+        parts.append(
+            "Silhouette lighting: keep the subject unlit and deeply shadowed on the front, "
+            "defined strictly by rim light or backlight rather than front key lighting."
+        )
+    fallback_wardrobe = bool(visible and uses_fallback_wardrobe_sheet(visible[0][1], visible[0][2]))
     scene = bible.find_set(shot.setting)
     ref_note = _still_reference_note(
-        plate_attached, reference_notation, bound_references, prop_names=bound_prop_names
+        plate_attached,
+        reference_notation,
+        bound_references,
+        prop_names=bound_prop_names,
+        fallback_wardrobe=fallback_wardrobe,
     )
     if ref_note is not None:
         parts.append(ref_note)
+    elif fallback_wardrobe:
+        parts.append(
+            "Wardrobe change: keep ONLY the character's face and hair from the reference image "
+            "and replace their outfit completely with the wardrobe described below."
+        )
     effective_sketch_guidance = (
         sketch_guidance if sketch_guidance is not None else shot.sketch_guidance
     ).strip()
@@ -2232,6 +2359,10 @@ def compose_still_prompt(
                     f"Setting: {shot.setting} "
                     "(tight close-up; keep distant room elements out of frame)."
                 )
+        elif shot.framing is Framing.MEDIUM_CLOSE and shot.type is ShotType.BROLL:
+            first_sent = re.split(r"(?<=[.!?])\s+", scene.description.strip(), maxsplit=1)[0]
+            first_sent = first_sent.rstrip(".!?").strip()
+            parts.append(f"Setting: {first_sent} (medium close-up; soft-focus background only).")
         elif shot.framing is Framing.CLOSE_UP:
             first_sent = re.split(r"(?<=[.!?])\s+", scene.description.strip(), maxsplit=1)[0]
             first_sent = first_sent.rstrip(".!?").strip()
@@ -2253,16 +2384,17 @@ def compose_still_prompt(
             attached_set = {name.casefold() for name in attached_names}
             for prop in resolved_props:
                 if prop.name.casefold() not in attached_set and prop.description:
-                    parts.append(f"Hero prop ({prop.name}): {prop.description}")
+                    parts.append(
+                        f"Hero prop ({prop.name}): {_sentence(prop.description)} "
+                        "Render a single instance of this prop."
+                    )
         else:
             for prop in resolved_props:
                 if prop.description:
-                    parts.append(f"Hero prop ({prop.name}): {prop.description}")
-    visible = (
-        manifest.visible_characters(shot)[:MAX_SIMULTANEOUS_MEMBERS]
-        if shot.type.shows_singer
-        else []
-    )
+                    parts.append(
+                        f"Hero prop ({prop.name}): {_sentence(prop.description)} "
+                        "Render a single instance of this prop."
+                    )
     singing = manifest.singing_characters(shot)
     singing_ids = {cid for cid, _, _ in singing if cid is not None}
     if shot.type is ShotType.LIPSYNC:
@@ -2290,8 +2422,6 @@ def compose_still_prompt(
         else:
             parts.append("Face clearly visible, mouth unobstructed.")
     if shot.type.shows_singer:
-        char_summary = " ".join(f"{char.name} {char.appearance}" for _, char, _ in visible)
-        stylized = has_stylized_proportions(bible.style, char_summary)
         scale_note = (
             _STYLIZED_FRAMING_SCALE_NOTE.get(shot.framing) if stylized else None
         ) or _FRAMING_SCALE_NOTE.get(shot.framing, CAMERA_PLACEMENT_NOTE)
@@ -2306,8 +2436,8 @@ def compose_still_prompt(
                 "Camera behind subject (rear view): show only the back of the head and back of "
                 "the outfit, turned completely away from the camera with face out of view."
             )
-        hide_facial = rear_view or shot.framing is Framing.WIDE
-        preserve_facial_accessories = not rear_view
+        hide_facial = rear_view or silhouette or shot.framing is Framing.WIDE
+        preserve_facial_accessories = not (rear_view or silhouette)
         has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
         lead_noun = "The singer" if has_lipsync else "The character"
         if (

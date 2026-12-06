@@ -14,8 +14,9 @@ from __future__ import annotations
 import logging
 import math
 import random
+import re
 import threading
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict
@@ -23,7 +24,7 @@ from pydantic import BaseModel, ConfigDict
 from mvdirector.config import ProfileEscalationRule, RetryConfig
 from mvdirector.errors import ConfigError, LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
-from mvdirector.models import AssetKind, AssetState, RetryStrategy, Shot, ShotType
+from mvdirector.models import AssetKind, AssetState, CheckResult, RetryStrategy, Shot, ShotType
 from mvdirector.planning import prompts
 
 log = logging.getLogger(__name__)
@@ -99,6 +100,42 @@ _REPAIRABLE_STILL_CHECKS = frozenset(
 )
 _REPAIRABLE_CHARACTER_MIN_SCORE = 0.25
 _PLATEAU_MIN_SCORE_GAIN = 0.03
+_STRUCTURAL_REPAIR_BLOCK_RE = re.compile(
+    r"\b(?:"
+    r"(?:eye[\s-]level|low|high|rear|front[\s-]facing|frontal|straight[\s-]on)\b[^.;\n]{0,40}"
+    r"\b(?:instead\s+of|rather\s+than)\b[^.;\n]{0,50}"
+    r"\b(?:angle|view|perspective|overhead|top[\s-]down|oblique|three[\s-]quarter|3/4|side|"
+    r"standing\s+height|driver|passenger)|"
+    r"wrong\s+camera\s+angle|"
+    r"rather\s+than\s+(?:the\s+)?(?:specified|requested)\s+(?:side|three-quarter|3/4|high|low)\s+(?:angle|view)|"
+    r"(?:front[\s-]lit|fully\s+(?:lit|illuminated)\s+from\s+the\s+front|directly\s+illuminated)"
+    r"\s+(?:instead\s+of|rather\s+than)\b[^.;\n]{0,60}\bsilhouette|"
+    r"framing\s+is\s+(?:a\s+)?(?:wider|tighter|closer|medium|wide|extreme\s+wide|full[\s-]body)"
+    r"\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)|"
+    r"(?:framed|closer)\s+and\s+larger\b[^.;\n]{0,40}\brather\s+than|"
+    r"shows?\s+full\s+body\s+rather\s+than|"
+    r"tight\s+framing\s+reduces|"
+    r"too\s+(?:tight|close|large)\s+for\s+(?:a\s+)?(?:wide|medium)|"
+    r"framed\s+directly\s+from\s+behind|"
+    r"facing\s+forward\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)\s+(?:the\s+)?(?:back|turning)|"
+    r"wardrobe(?:\s+state)?\s+(?:mismatch|discrepancy)|"
+    r"hero\s+prop\b[^.;\n]{0,40}\b(?:is\s+)?missing|"
+    r"missing\s+from\s+the\s+(?:conveyor|desk|table|scene|frame)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _has_structural_still_failure(failed_checks: Sequence[CheckResult]) -> bool:
+    """True when a failed still needs fresh framing/angle/lighting/pose rather than an edit."""
+    for check in failed_checks:
+        if check.metrics.get("structural_defect", 0.0) >= 0.5:
+            return True
+    return any(
+        check.detail and _STRUCTURAL_REPAIR_BLOCK_RE.search(check.detail) for check in failed_checks
+    )
+
+
 # Knuth's 32-bit multiplicative hashing stride keeps sequential retry seeds well-dispersed inside
 # 32-bit unsigned/signed bounds (some video workflows truncate 64-bit seeds mod 2**32;
 # inspired by JavaDerek/music-video-pipeline workflow_graph.py).
@@ -125,6 +162,7 @@ class RetryPolicy:
         *,
         can_repair: bool = True,
         available_escalation: str | None = None,
+        prop_context: Sequence[str] = (),
     ) -> AttemptPlan:
         """Choose the next attempt's strategy and apply it to the asset's overrides."""
         state = shot.asset(kind)
@@ -151,7 +189,7 @@ class RetryPolicy:
         if pending is not None:
             if pending is RetryStrategy.REWRITE_PROMPT:
                 state.prompt_override = self._rewrite(
-                    shot, kind, state, after_fallback=after_fallback
+                    shot, kind, state, after_fallback=after_fallback, prop_context=prop_context
                 )
                 state.director_note = None
             elif pending is RetryStrategy.ADJUST_PARAMS:
@@ -188,7 +226,9 @@ class RetryPolicy:
             )
         strategy = self._strategy_for(state, after_fallback=after_fallback)
         if strategy is RetryStrategy.REWRITE_PROMPT:
-            state.prompt_override = self._rewrite(shot, kind, state, after_fallback=after_fallback)
+            state.prompt_override = self._rewrite(
+                shot, kind, state, after_fallback=after_fallback, prop_context=prop_context
+            )
             state.director_note = None
         elif strategy is RetryStrategy.ADJUST_PARAMS:
             state.param_overrides = {
@@ -216,6 +256,8 @@ class RetryPolicy:
             return False
         failed_names = {c.name for c in last.qc.failed_checks}
         if not failed_names or not failed_names.issubset(_REPAIRABLE_STILL_CHECKS):
+            return False
+        if _has_structural_still_failure(last.qc.failed_checks):
             return False
         if "vision_character" in failed_names:
             char_check = next(
@@ -281,7 +323,13 @@ class RetryPolicy:
         return ladder[min(len(prior) - 1, len(ladder) - 1)]
 
     def _rewrite(
-        self, shot: Shot, kind: AssetKind, state: AssetState, *, after_fallback: bool = False
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        *,
+        after_fallback: bool = False,
+        prop_context: Sequence[str] = (),
     ) -> str:
         base = shot.still_prompt if kind is AssetKind.STILL else shot.motion_prompt
         prior = state.pass_attempts(after_fallback=after_fallback)
@@ -303,9 +351,26 @@ class RetryPolicy:
             system_prompt = (
                 prompts.REWRITE_CLEAN_SLATE_SYSTEM if clean_slate else prompts.REWRITE_SYSTEM
             )
+            extra_sections: list[str] = []
+            if kind is AssetKind.STILL and prop_context:
+                extra_sections.append(
+                    "HERO PROPS (preserve exact physical scale and design):\n"
+                    + "\n".join(f"- {item}" for item in prop_context)
+                )
+            if (
+                kind is AssetKind.STILL
+                and shot.type is ShotType.PERFORMANCE
+                and prompts.is_silhouette_prompt(base)
+            ):
+                extra_sections.append(
+                    "INVARIANTS:\n"
+                    "- Keep the character staged as a dark/rim-lit silhouette (do not brighten "
+                    "the front face)."
+                )
+            extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
             request = (
                 f"ASSET: {kind.value} for a {shot.type.value} shot, framing {shot.framing.value}\n"
-                f"{prompt_label}:\n{source_prompt}\n\nPROBLEMS FOUND:\n"
+                f"{prompt_label}:\n{source_prompt}{extra_block}\n\nPROBLEMS FOUND:\n"
                 + "\n".join(f"- {issue}" for issue in issues or ["(none recorded)"])
                 + "\n\nSUGGESTED FIXES:\n"
                 + "\n".join(f"- {hint}" for hint in hints or ["(none)"])
