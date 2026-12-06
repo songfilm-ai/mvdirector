@@ -1020,8 +1020,64 @@ def validate_override_size(width: int, height: int, label: str) -> None:
         )
 
 
+_DRAFT_SIZE_PROBE_LIMIT = 5
+
+
+def _native_draft_clip_size(
+    plans: Sequence[ClipPlan],
+    *,
+    max_width: int,
+    max_height: int,
+    min_size: tuple[int, int],
+) -> tuple[int, int]:
+    """Preserve native draft clip resolution when larger than the default half-res draft size."""
+    best = min_size
+    best_area = min_size[0] * min_size[1]
+    seen: set[Path] = set()
+    probed = 0
+    for plan in plans:
+        if probed >= _DRAFT_SIZE_PROBE_LIMIT:
+            break
+        if not plan.is_video or plan.source is None or plan.source in seen:
+            continue
+        seen.add(plan.source)
+        if not path_is_file(plan.source):
+            continue
+        probed += 1
+        try:
+            info = media.probe(plan.source)
+        except (MVDError, OSError):
+            continue
+        w, h = info.width, info.height
+        if (
+            w is None
+            or h is None
+            or w < 64
+            or h < 64
+            or w % 2
+            or h % 2
+            or w > max_width
+            or h > max_height
+            or w > MAX_OUTPUT_DIMENSION
+            or h > MAX_OUTPUT_DIMENSION
+        ):
+            continue
+        area = w * h
+        if area >= max_width * max_height:
+            continue
+        if area > best_area:
+            best = (w, h)
+            best_area = area
+    return best
+
+
 def _resolve_output_size(
-    project: Project, *, draft: bool, width: int | None, height: int | None
+    project: Project,
+    *,
+    draft: bool,
+    width: int | None,
+    height: int | None,
+    plans: Sequence[ClipPlan] | None = None,
 ) -> tuple[int, int]:
     if (width is None) != (height is None):
         raise ConfigError("Set both width and height together when overriding assembly size.")
@@ -1029,7 +1085,19 @@ def _resolve_output_size(
         validate_override_size(width, height, "Assembly")
         return (width, height)
     video = project.config.video
-    return video.generation_size(draft=True) if draft else (video.width, video.height)
+    if not draft:
+        return (video.width, video.height)
+    base_size = video.generation_size(draft=True)
+    if video.draft_width is not None and video.draft_height is not None:
+        return base_size
+    if plans:
+        return _native_draft_clip_size(
+            plans,
+            max_width=video.width,
+            max_height=video.height,
+            min_size=base_size,
+        )
+    return base_size
 
 
 def _fit_active_pair(
@@ -1155,9 +1223,15 @@ def assemble(
     height: int | None = None,
 ) -> Path:
     """Build the final video. Raises NotReadyError unless every shot is ready or ``force``."""
-    out_w, out_h = _resolve_output_size(project, draft=draft, width=width, height=height)
+    if (width is None) != (height is None):
+        raise ConfigError("Set both width and height together when overriding assembly size.")
+    if width is not None and height is not None:
+        validate_override_size(width, height, "Assembly")
     refresh_reviews(manifest, project.config)
     plans = plan_clips(project, manifest, force, draft=draft)
+    out_w, out_h = _resolve_output_size(
+        project, draft=draft, width=width, height=height, plans=plans
+    )
     video_cfg = project.config.video
     if video_cfg.assembly_intercut:
         try:
