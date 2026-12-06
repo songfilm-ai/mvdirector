@@ -162,23 +162,30 @@ _VIDEO_SCOPE_NOTE = """
   character_match for static framing, lighting polarity, or costume exposure already present in
   frame 1. Instead, judge spec_match and artifact_free strictly on temporal execution across
   frames 1 -> N: motion adherence, lip-sync/expression, unintended camera-path dolly/zoom
-  overshoot that crops the subject's head, face, limbs, or footwear intact in frame 1 (score
-  spec_match <= 0.40), spontaneous mid-clip visual or physics glitches not present in frame 1
-  (stray light/energy streaks or geometric lines cutting across the face/body, detached floating
-  or flying garments/objects defying gravity or airflow; score artifact_free <= 0.40), completely
-  frozen statue-like background crowds when active crowd motion is requested (score
-  spec_match <= 0.55), and temporal stability (no flicker, morphing, melting, identity drift,
-  unintended scene cuts, teeth collapse, broken eyelines/blinks, hovering/clipping contact
-  physics, lockstep crowds, shadow pops, waxy plastic skin drift, extra/vanishing handheld props,
-  or mid-clip chirality flips)."""
+  overshoot or severe unintended zoom-in/scale drift (>~25% tighter framing or cropping the
+  subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1 when a
+  static/locked camera was requested; score spec_match <= 0.40), spontaneous mid-clip visual,
+  lighting, or physics glitches not present in frame 1 (stray light/energy streaks, spontaneous
+  unrequested internal/emissive/incandescent/neon glows or blinding halos radiating from opaque
+  non-luminous surfaces such as skin, fabric, paper, metal, furniture, or props that were not
+  self-luminous in frame 1, materialized 3D geometric lines or overlays cutting across the
+  face/body/scene, or detached floating/flying garments or objects defying gravity or airflow;
+  score artifact_free <= 0.40), completely frozen statue-like background crowds when active crowd
+  motion is requested (score spec_match <= 0.55), and temporal stability (no flicker, morphing,
+  melting, identity drift, unintended scene cuts, teeth collapse, broken eyelines/blinks,
+  hovering/clipping contact physics, lockstep crowds, shadow pops, waxy plastic skin drift,
+  extra/vanishing handheld props, or mid-clip chirality flips)."""
 
 _VIDEO_OBSERVER_NOTE = """
 - temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
   (initial framing/crop, baseline front-lit vs. silhouette lighting polarity, baseline costume
-  colors) from changes introduced across frames 2 -> N: note any unintended camera zoom/dolly
-  overshoot cropping the subject's head, face, limbs, or footwear intact in frame 1, any
-  spontaneous mid-clip light/geometric streaks or detached flying garments/objects defying
-  physics, and whether background crowds move naturally or remain frozen like statues."""
+  colors, baseline practical light sources) from changes introduced across frames 2 -> N: note any
+  unintended camera zoom-in, scale drift (>~25% tighter framing), or dolly overshoot cropping the
+  subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1; any
+  spontaneous mid-clip light/energy streaks, unrequested internal/emissive/neon glows or blinding
+  halos erupting from opaque non-luminous surfaces (skin, fabric, paper, metal, furniture, props)
+  not glowing in frame 1, materialized 3D geometric overlays, or detached flying garments/objects
+  defying physics; and whether background crowds move naturally or remain frozen like statues."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
@@ -555,12 +562,39 @@ class _SpecificationDescriptor:
         return _bound
 
 
-def _build_specification(
-    shot: Shot,
+def _build_project_static_spec(
     manifest: Manifest,
     *,
     extra_learned_rules: Sequence[str] | None = None,
 ) -> str:
+    """Manifest-level rules identical across every shot for prompt-prefix cache reuse."""
+    bible = manifest.visual_bible
+    lines: list[str] = []
+    if bible.style:
+        lines.append(f"Look: {bible.style}")
+    if bible.camera_bans:
+        lines.append(
+            "Banned camera choices (fail spec_match if violated): " + "; ".join(bible.camera_bans)
+        )
+    if bible.lighting_bans:
+        lines.append(
+            "Banned lighting choices (fail spec_match if violated): "
+            + "; ".join(bible.lighting_bans)
+        )
+    if bible.rules:
+        lines.append("Production rules:\n" + "\n".join(f"- {rule}" for rule in bible.rules))
+    learned_rules = merged_learned_rules(manifest, extra_learned_rules)
+    if learned_rules:
+        lines.append(
+            "Learned production rules:\n" + "\n".join(f"- {rule}" for rule in learned_rules)
+        )
+    if not lines:
+        return ""
+    return "PROJECT BIBLE & RULES\n" + "\n".join(lines)
+
+
+def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
+    """Per-shot specification placed after static project rules and media."""
     bible = manifest.visual_bible
     character = manifest.shot_character(shot)
     scene = bible.find_set(shot.setting)
@@ -572,7 +606,6 @@ def _build_specification(
         f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else ""),
         f"First frame: {shot.still_prompt}",
         f"Action: {shot.motion_prompt}",
-        f"Look: {bible.style}",
     ]
     if shot.type.shows_singer and len(manifest.characters) > 1:
         singing = manifest.singing_characters(shot)
@@ -685,23 +718,18 @@ def _build_specification(
             "distant environmental markings (far-off storefronts, wide-shot vehicle plates/badges, "
             "far-background bokeh) are acceptable."
         )
-    if bible.camera_bans:
-        lines.append(
-            "Banned camera choices (fail spec_match if violated): " + "; ".join(bible.camera_bans)
-        )
-    if bible.lighting_bans:
-        lines.append(
-            "Banned lighting choices (fail spec_match if violated): "
-            + "; ".join(bible.lighting_bans)
-        )
-    if bible.rules:
-        lines.append("Production rules:\n" + "\n".join(f"- {rule}" for rule in bible.rules))
-    learned_rules = merged_learned_rules(manifest, extra_learned_rules)
-    if learned_rules:
-        lines.append(
-            "Learned production rules:\n" + "\n".join(f"- {rule}" for rule in learned_rules)
-        )
     return "\n".join(lines)
+
+
+def _build_specification(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    extra_learned_rules: Sequence[str] | None = None,
+) -> str:
+    static = _build_project_static_spec(manifest, extra_learned_rules=extra_learned_rules)
+    dynamic = _build_shot_dynamic_spec(shot, manifest)
+    return f"{static}\n\n{dynamic}" if static else dynamic
 
 
 class VisionJudge:
@@ -821,7 +849,13 @@ class VisionJudge:
         if thresholds:
             system = system.replace(_SCORING_CALIBRATION, format_scoring_calibration(thresholds), 1)
         show_singer = shot.type.shows_singer
-        content = []
+        static_spec = _build_project_static_spec(
+            manifest, extra_learned_rules=self._extra_learned_rules
+        )
+        dynamic_spec = _build_shot_dynamic_spec(shot, manifest)
+        content: list[dict[str, Any]] = []
+        if static_spec:
+            content.append(text_block(static_spec))
         if show_singer and reference_image is not None:
             content += [
                 text_block(
@@ -844,7 +878,7 @@ class VisionJudge:
         content += [
             text_block("IMAGE TO JUDGE:" if not is_video else "FRAMES TO JUDGE, in order:"),
             *(image_block(image) for image in images),
-            text_block(self.specification(shot, manifest)),
+            text_block(dynamic_spec),
         ]
         verdict = self._llm.complete_json(system=system, content=content, schema=VisionVerdict)
         self.record_success()
@@ -921,9 +955,18 @@ class VisionJudge:
             auditor_system = auditor_system.replace(
                 _SCORING_CALIBRATION, format_scoring_calibration(thresholds), 1
             )
+        static_spec = _build_project_static_spec(
+            manifest, extra_learned_rules=self._extra_learned_rules
+        )
+        dynamic_spec = _build_shot_dynamic_spec(shot, manifest)
+        auditor_content = [
+            *([] if not static_spec else [text_block(static_spec)]),
+            text_block(obs_summary),
+            text_block(dynamic_spec),
+        ]
         verdict = self._llm.complete_json(
             system=auditor_system,
-            content=[text_block(obs_summary), text_block(self.specification(shot, manifest))],
+            content=auditor_content,
             schema=VisionVerdict,
         )
         self.record_success()
