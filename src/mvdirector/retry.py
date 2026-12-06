@@ -126,6 +126,22 @@ _STRUCTURAL_REPAIR_BLOCK_RE = re.compile(
 )
 
 
+_EMPTY_SCORE_ONLY_DETAIL_RE = re.compile(
+    r"^vision_(?:spec|artifacts|character)\s+score\s+[0-9.]+\s+below\s+threshold\s+[0-9.]+$",
+    re.IGNORECASE,
+)
+
+
+def _is_unactionable_score_only_failure(failed_checks: Sequence[CheckResult]) -> bool:
+    """True when every failed check is only a bare threshold-miss string with no defect/hint."""
+    return bool(failed_checks) and all(
+        not (check.fix_hint or "").strip()
+        and bool((check.detail or "").strip())
+        and _EMPTY_SCORE_ONLY_DETAIL_RE.fullmatch(check.detail.strip()) is not None
+        for check in failed_checks
+    )
+
+
 def _has_structural_still_failure(failed_checks: Sequence[CheckResult]) -> bool:
     """True when a failed still needs fresh framing/angle/lighting/pose rather than an edit."""
     for check in failed_checks:
@@ -258,6 +274,8 @@ class RetryPolicy:
         if not failed_names or not failed_names.issubset(_REPAIRABLE_STILL_CHECKS):
             return False
         if _has_structural_still_failure(last.qc.failed_checks):
+            return False
+        if _is_unactionable_score_only_failure(last.qc.failed_checks):
             return False
         if "vision_character" in failed_names:
             char_check = next(

@@ -45,11 +45,18 @@ _STILL_WORDS_RE = re.compile(
 )
 
 # Rear-view / over-the-shoulder cues where frontal facial features cause actors to spin around.
+# Exclude backlighting phrases ("rim light from behind", "candle key from behind left") so
+# frontal/3/4 shots with backlight never lose facial features or swap off frontal references.
 # Credit: afj176/open-cinema-studio (app/staging.py).
 _REAR_VIEW_RE = re.compile(
-    r"\b(?:over[\s-]+(?:the[\s-]+)?(?:[a-z]+'s\s+)?shoulder|from\s+behind|rear\s+view|"
-    r"backs?\s+of\s+(?:their|his|her)\s+heads?|seen\s+from\s+behind|facing\s+away|"
-    r"backs?\s+to\s+(?:the\s+)?(?:camera|lens)|backs?\s+turned)\b",
+    r"\b(?:over[\s-]+(?:(?:the|his|her|their|[a-z]+'s)[\s-]+)?shoulder|"
+    r"(?:seen|viewed|filmed|framed|shot|captured|photographed|shown)\s+from\s+behind|"
+    r"(?:close[\s-]?up|shot|view|angle|frame|camera)\s+(?:from\s+)?behind|"
+    r"rear[\s-]+(?:view|angle|shot|three[\s-]quarter|3/4)|"
+    r"backs?\s+of\s+(?:their|his|her)\s+heads?|"
+    r"facing\s+away|"
+    r"backs?\s+to\s+(?:the\s+)?(?:camera|lens)|"
+    r"backs?\s+turned)\b",
     re.IGNORECASE,
 )
 _FRONTAL_FACIAL_CLAUSE_RE = re.compile(
@@ -111,6 +118,16 @@ _PROFILE_VIEW_RE = re.compile(
     r"in\s+(?:strict\s+|full\s+|sharp\s+)?side\s+profile|"
     r"in\s+(?:strict\s+|full\s+|sharp\s+)?profile|"
     r"side\s+profile|profile\s+(?:view|shot|angle|portrait))\b",
+    re.IGNORECASE,
+)
+_THREE_QUARTER_VIEW_RE = re.compile(
+    r"\b(?:(?:three[\s-]quarters?|3/4)\s+(?:angle|view|profile|shot|turn|pose|portrait|facing)|"
+    r"(?:side|low|high|left|right)\s+(?:three[\s-]quarters?|3/4))\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_WIDE_FRAMING_RE = re.compile(
+    r"^\s*(?:(?:extreme|monumental|symmetrical|static|elevated|distant)\s+){0,2}"
+    r"(?:wide\b|establishing\s+(?:shot|frame|view)\b)",
     re.IGNORECASE,
 )
 _HANDS_DETAIL_RE = re.compile(
@@ -308,6 +325,11 @@ def requests_headroom(style: str, rules: Sequence[str], shot_prompt: str = "") -
 def is_profile_view_prompt(text: str) -> bool:
     """True when ``text`` explicitly stages the subject in side profile."""
     return bool(_PROFILE_VIEW_RE.search(text))
+
+
+def is_three_quarter_view_prompt(text: str) -> bool:
+    """True when ``text`` explicitly stages the subject at a three-quarter angle."""
+    return bool(_THREE_QUARTER_VIEW_RE.search(text))
 
 
 def is_hands_detail_prompt(text: str) -> bool:
@@ -2298,7 +2320,12 @@ def compose_still_prompt(
         is_rear_view_prompt(raw_still) or silhouette or is_hands_detail_prompt(raw_still)
     )
     parts: list[str] = []
-    if shot.type.shows_singer and shot.framing is Framing.CLOSE_UP and not non_portrait_performance:
+    if (
+        shot.type.shows_singer
+        and shot.framing is Framing.CLOSE_UP
+        and not non_portrait_performance
+        and not _EXPLICIT_WIDE_FRAMING_RE.search(raw_still)
+    ):
         # Always, even when the planner's prompt already says "close-up": image models read a
         # bare "close-up" (often "from the upper chest up") as chest-up, and the face lands at
         # ~26% of frame height against face_framing's 30% minimum. A concrete size cue fixed

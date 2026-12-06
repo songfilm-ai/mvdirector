@@ -1167,3 +1167,221 @@ def test_third_stopword_vehicle_anatomy_tells_and_missing_wardrobe_states() -> N
         sheet="assets/ref/joff.png", panels={"front": "assets/ref/joff_front.png"}
     )
     assert reference.missing_used_wardrobe_states(manifest) == [(None, "shawl_final")]
+
+
+def test_rear_view_regex_excludes_backlighting_and_keeps_genuine_rear_views() -> None:
+    # Genuine rear-view / OTS staging must still match.
+    for rear in (
+        "Wide, eye-level rear view, perfectly symmetrical: singer stands facing the wall.",
+        "Low-angle wide shot from behind and slightly to the left.",
+        "Over her shoulder looking down the dimly lit hall.",
+        "Subject seen from behind walking down the alley.",
+        "Camera behind subject as they face the glowing doorway.",
+        "Rear three-quarter angle across the rooftop.",
+        "Character stands with back to the camera.",
+    ):
+        assert prompts.is_rear_view_prompt(rear), rear
+
+    # Backlighting / rim-lighting phrases must NEVER trigger rear-view staging.
+    for backlit in (
+        "Close-up, eye-level frontal: rim light traces her cheek from behind.",
+        "Medium low three-quarter angle: warm candle key from behind left.",
+        "Close-up: warm amber candle key from behind her shoulder.",
+        "A bright red rim light from behind traces a glowing outline.",
+        "Light rims his ears and beard from behind; cool blue snow light fills his face.",
+        "Moonlight rims her hair from behind as she gazes into the lens.",
+        "Her silhouette is rimmed in cold cyan from behind.",
+        "All light comes from behind her as she faces forward.",
+    ):
+        assert not prompts.is_rear_view_prompt(backlit), backlit
+
+
+def test_three_quarter_panel_routing_and_stylized_headroom_face_panel_skip(
+    tmp_path: Path, sample_png: bytes
+) -> None:
+    from mvdirector.models import ReferenceSet
+    from tests.test_dual_panel_consistency import (
+        _make_project_and_manifest,
+        _make_runner,
+        _make_template,
+    )
+
+    assert prompts.is_three_quarter_view_prompt("Medium, low left three-quarter angle.")
+    assert prompts.is_three_quarter_view_prompt("Side 3/4 portrait looking toward the doorway.")
+    assert not prompts.is_three_quarter_view_prompt(
+        "Centered frontal view in the lower two-thirds."
+    )
+
+    proj, manifest, shot = _make_project_and_manifest(tmp_path)
+    ref_dir = proj.root / "assets" / "ref"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("front.png", "three_quarter.png", "face.png", "profile.png"):
+        (ref_dir / name).write_bytes(sample_png)
+
+    shot.type = ShotType.PERFORMANCE
+    shot.framing = Framing.MEDIUM
+    shot.still_prompt = "Medium, low left three-quarter angle across the study desk."
+    manifest.visual_bible.style = "Stop-motion felt puppet miniature with clean empty upper third."
+    manifest.character.appearance = "Hand-stitched felt puppet with button eyes."
+    manifest.character.references[shot.wardrobe] = ReferenceSet(
+        sheet="assets/ref/sheet.png",
+        panels={
+            "front": "assets/ref/front.png",
+            "three_quarter": "assets/ref/three_quarter.png",
+            "profile": "assets/ref/profile.png",
+            "face": "assets/ref/face.png",
+        },
+    )
+
+    single_ref_tpl = _make_template(
+        tmp_path,
+        "single_ref",
+        {"reference_image": [{"node": "10", "field": "image"}]},
+    )
+    dual_ref_tpl = _make_template(
+        tmp_path,
+        "dual_ref",
+        {
+            "reference_image": [{"node": "10", "field": "image"}],
+            "reference_image_2": [{"node": "11", "field": "image"}],
+        },
+    )
+    multi_ref_tpl = _make_template(
+        tmp_path,
+        "multi_ref",
+        {
+            "reference_image": [{"node": "10", "field": "image"}],
+            "reference_three_quarter": [{"node": "11", "field": "image"}],
+            "reference_face": [{"node": "12", "field": "image"}],
+        },
+    )
+    runner_single = _make_runner(proj, manifest, single_ref_tpl)
+
+    # 1. Three-quarter performance shot routes primary reference to three_quarter.png
+    # and does not duplicate three_quarter.png into reference_three_quarter on multi-ref.
+    refs_tq = runner_single._still_reference_paths(shot, plate=None)
+    assert [p.name for _, _, p in refs_tq] == ["three_quarter.png"]
+    runner_multi = _make_runner(proj, manifest, multi_ref_tpl)
+    refs_tq_multi = runner_multi._still_reference_paths(shot, plate=None)
+    assert [p.name for _, _, p in refs_tq_multi].count("three_quarter.png") == 1
+
+    # 2. Stylized headroom close-up skips tight y=0 face.png on single-ref (even when
+    # closeup_face_panel=True), dual-ref, AND multi-ref.
+    proj.config.reference.closeup_face_panel = True
+    shot.framing = Framing.CLOSE_UP
+    shot.still_prompt = "Close-up frontal portrait with clean empty upper third headroom."
+    refs_cu_single = runner_single._still_reference_paths(shot, plate=None)
+    assert [p.name for _, _, p in refs_cu_single] == ["front.png"]
+
+    runner_dual = _make_runner(proj, manifest, dual_ref_tpl)
+    refs_cu_dual = runner_dual._still_reference_paths(shot, plate=None)
+    assert [p.name for _, _, p in refs_cu_dual] == ["front.png"]
+
+    refs_cu_multi = runner_multi._still_reference_paths(shot, plate=None)
+    assert "reference_face" not in [role for _, role, _ in refs_cu_multi]
+
+    # 3. Realistic close-up without stylized proportions still uses face.png on single- & dual-ref.
+    manifest.visual_bible.style = "35mm live-action cinema"
+    manifest.character.appearance = "Woman in her late twenties with dark hair."
+    manifest.visual_bible.rules = []
+    shot.still_prompt = "Close-up frontal portrait under warm streetlamp."
+    refs_real_cu = runner_single._still_reference_paths(shot, plate=None)
+    assert [p.name for _, _, p in refs_real_cu] == ["face.png"]
+    proj.config.reference.closeup_face_panel = False
+    refs_real_cu_dual = runner_dual._still_reference_paths(shot, plate=None)
+    assert [p.name for _, _, p in refs_real_cu_dual] == ["front.png", "face.png"]
+
+
+def test_framing_reconciliation_empty_repair_block_and_fraction_stopwords() -> None:
+    from mvdirector.generation import preflight
+    from mvdirector.planning.planner import (
+        ShotCreative,
+        _apply_creative,
+        _reconcile_tight_framing_prompt,
+    )
+
+    # 1. Adjectival bob-to-collarbone crop phrase reconciles on WIDE shots.
+    wide_txt = "Wide shot: character centered from just above her yarn bob to her felt collarbone."
+    fixed_wide = _reconcile_tight_framing_prompt(wide_txt, Framing.WIDE, shows_singer=True)
+    assert "collarbone" not in fixed_wide.lower()
+    assert "full-body" in fixed_wide.lower()
+
+    # 2. Explicit leading "Wide ..." on non-lipsync CLOSE_UP aligns framing to WIDE
+    # and compose_still_prompt never prepends CLOSE_UP_HEADROOM_ANCHOR onto an explicit wide prompt.
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.CLOSE_UP)
+    manifest = _make_manifest(shot)
+    creative_wide = ShotCreative(
+        id=shot.id,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        setting=shot.setting,
+        still_prompt="Wide eye-level architectural frame, character standing tiny on the rug.",
+        motion_prompt="Slow dolly push.",
+    )
+    _apply_creative(
+        shot,
+        creative_wide,
+        manifest.visual_bible,
+        lipsync_widest=Framing.MEDIUM,
+    )
+    assert shot.framing is Framing.WIDE
+
+    # Even if an existing manifest has framing=CLOSE_UP + "Wide ...", no Close-up anchor prepends.
+    shot.framing = Framing.CLOSE_UP
+    composed = prompts.compose_still_prompt(manifest, shot)
+    assert not composed.startswith(prompts.CLOSE_UP_HEADROOM_ANCHOR)
+    assert not composed.startswith(prompts.CLOSE_UP_SIZE_ANCHOR)
+
+    # 3. B-roll framing=WIDE paired with "Medium-close macro" aligns to MEDIUM_CLOSE.
+    broll = _make_shot(shot_type=ShotType.BROLL, framing=Framing.WIDE)
+    creative_macro = ShotCreative(
+        id=broll.id,
+        type=ShotType.BROLL,
+        framing=Framing.WIDE,
+        setting=broll.setting,
+        still_prompt="Medium-close macro from a low side three-quarter angle on the workbench.",
+        motion_prompt="Subtle focus pull.",
+    )
+    _apply_creative(
+        broll,
+        creative_macro,
+        manifest.visual_bible,
+        lipsync_widest=Framing.MEDIUM,
+    )
+    assert broll.framing is Framing.MEDIUM_CLOSE
+
+    # 4. Empty-issue score-only vision failure must NOT route to no-op repair_still.
+    policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=1, llm=None)
+    empty_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="a1.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.68,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.68,
+                            detail="vision_spec score 0.68 below threshold 0.70",
+                        )
+                    ],
+                ),
+            )
+        ]
+    )
+    assert policy.can_repair_still(empty_state) is False
+
+    # 5. Hyphenated fractional framing words ("two-thirds", "one-third") are ignored by preflight.
+    cands, _, loose = preflight._extract_noun_candidates(
+        "Subject occupies the lower two-thirds with empty sky in the upper one-third."
+    )
+    for tok in ("two-third", "two-thirds", "one-third", "third"):
+        assert tok not in cands
+        assert tok not in loose
