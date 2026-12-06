@@ -29,6 +29,7 @@ from mvdirector.models import (
 from mvdirector.planning.prompts import (
     has_stylized_proportions,
     is_hands_detail_prompt,
+    is_overhead_wide_prompt,
     is_rear_view_prompt,
     is_silhouette_prompt,
 )
@@ -84,6 +85,10 @@ _STYLIZED_MAX_FACE_SCALE: dict[Framing, float] = {
     Framing.CLOSE_UP: 1.0,
 }
 _STYLIZED_HARD_TOO_LARGE_MULTIPLIER = 1.35
+# On realistic 16:9 wide shots, a full-body figure with slight low-angle perspective routinely
+# yields a 11-13% face box; treat 1.0x-1.4x (up to ~14%) as a soft deduction so passing Vision QC
+# is not overridden, while keeping true scale collapse (>14%) a hard failure.
+_WIDE_HARD_TOO_LARGE_MULTIPLIER = 1.4
 
 
 def _characters_text(manifest: Manifest, shot: Shot, *, singing_only: bool = False) -> str:
@@ -226,6 +231,35 @@ class ImageQC:
             extra_references=extra_references,
             spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
         )
+        # On realistic WIDE shots, a full-body figure with slight low-angle perspective routinely
+        # measures 11%-14% face height; when Vision QC ran and confirmed both framing/spec and
+        # proportions/artifacts passed, soften marginal (<=14%) wide face_framing from hard to soft
+        # while keeping severe scale collapse (>14%) or vision-unverified squashing hard-failing.
+        if shot.type.shows_singer and shot.framing is Framing.WIDE:
+            by_name = {c.name: c for c in checks}
+            v_spec = by_name.get("vision_spec")
+            v_art = by_name.get("vision_artifacts")
+            if (
+                v_spec is not None
+                and v_spec.status is CheckStatus.PASSED
+                and v_art is not None
+                and v_art.status is CheckStatus.PASSED
+            ):
+                wide_hard_cap = (
+                    self._cfg.max_face_fraction.get(Framing.WIDE, 1.0)
+                    * _WIDE_HARD_TOO_LARGE_MULTIPLIER
+                )
+                checks = [
+                    c.model_copy(update={"hard": False})
+                    if (
+                        c.name == "face_framing"
+                        and c.status is CheckStatus.FAILED
+                        and c.hard
+                        and c.metrics.get("face_height_fraction", 1.0) <= wide_hard_cap
+                    )
+                    else c
+                    for c in checks
+                ]
         return aggregate(checks, self._qc.weights, effective_pass)
 
     def _broll_face_checks(self, image: np.ndarray) -> list[CheckResult]:
@@ -306,6 +340,15 @@ class ImageQC:
         ):
             return [
                 skipped(name, "hands-only detail shot; face intentionally out of frame")
+                for name in ("face_present", "face_framing", "identity")
+            ]
+        if (
+            shot.type is ShotType.PERFORMANCE
+            and shot.framing is Framing.WIDE
+            and is_overhead_wide_prompt(raw_prompt)
+        ):
+            return [
+                skipped(name, "overhead wide shot; frontal face detector skipped")
                 for name in ("face_present", "face_framing", "identity")
             ]
         faces = self._faces.faces(image)

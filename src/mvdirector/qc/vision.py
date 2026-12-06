@@ -157,13 +157,28 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
-  generation cannot change static framing distance, set layout, or minor left/right accessory
-  placement inherited from frame 1. Judge spec_match and artifact_free on motion, action
-  continuity, lip-sync/expression, and temporal stability (no flicker, morphing, melting,
-  identity drift, unintended scene cuts, teeth collapse, broken eyelines/blinks, hovering/clipping
-  contact physics, lockstep crowds, shadow pops, waxy plastic skin drift, extra/vanishing handheld
-  props, or mid-clip chirality flips) rather than re-penalizing static framing or small
-  left/right mark/jewelry placement already present in frame 1."""
+  generation cannot change static framing distance, baseline lighting polarity (such as front-lit
+  vs. backlit silhouette), baseline costume exposure/colors, set layout, or minor left/right
+  accessory placement inherited from frame 1. NEVER hard-fail spec_match, artifact_free, or
+  character_match for static framing, lighting polarity, or costume exposure already present in
+  frame 1. Instead, judge spec_match and artifact_free strictly on temporal execution across
+  frames 1 -> N: motion adherence, lip-sync/expression, unintended camera-path dolly/zoom
+  overshoot that crops a head, face, or boots/feet intact in frame 1 (score spec_match <= 0.40),
+  spontaneous mid-clip glitches such as stray beam/laser streaks shooting from eyes/body or
+  detached flying cloth/objects defying physics (score artifact_free <= 0.40), completely frozen
+  statue-like background crowds when active crowd motion is requested (score spec_match <= 0.55),
+  and temporal stability (no flicker, morphing, melting, identity drift, unintended scene cuts,
+  teeth collapse, broken eyelines/blinks, hovering/clipping contact physics, lockstep crowds,
+  shadow pops, waxy plastic skin drift, extra/vanishing handheld props, or mid-clip chirality
+  flips)."""
+
+_VIDEO_OBSERVER_NOTE = """
+- temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
+  (initial framing/crop, baseline front-lit vs. silhouette lighting polarity, baseline costume
+  colors) from changes introduced across frames 2 -> N: note any unintended camera zoom/dolly
+  overshoot cropping a head, face, or boots/feet intact in frame 1, any stray mid-clip beam/laser
+  lines or detached flying fabric/objects, and whether background crowds move naturally or remain
+  frozen like statues."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
@@ -201,8 +216,10 @@ Score from 0 to 1:
     NOT hard-fail a still merely because the lips are closed instead of parted). Do not hard-fail
     spec_match for minor polish imperfections (subject slightly closer to center than left/right
     third, subtle camera-angle or eyeline variance when scale and facing are right, slight
-    background/decor intrusion near frame edges or the upper third, or tiny secondary details like
-    small buttons or subtle prop edge wear that do not resolve cleanly at medium/wide framing);
+    background/decor intrusion near frame edges or the upper third, minor foreground/midground
+    z-depth placement variance of an intact clearly legible hero prop on the same surface, or
+    tiny secondary details like small buttons or subtle prop edge wear that do not resolve
+    cleanly at medium/wide framing);
     reflect minor polish misses with a modest passing deduction just above the active hard cutoff.
   * Vocal delivery & cast staging: verify 'Vocal delivery' when present—on simultaneous duet
     shots, BOTH named vocalists must appear in frame with unobstructed mouths singing together; on
@@ -330,7 +347,7 @@ Describe concretely:
   watermarks) even when it is clean and legible. Say for each piece of text whether it is overlaid
   on the picture or physically part of the scene (a sign, a book cover, a page, a stamp emblem, a
   clothing print) and whether it is focal foreground/midground or tiny distant background. Empty
-  list if none."""
+  list if none.{video_observer_note}"""
 
 _BLIND_AUDITOR_SYSTEM = (
     """You are a strict continuity auditor comparing neutral visual
@@ -351,9 +368,10 @@ Score from 0 to 1:
   story breaks (secondary objects listed only in 'Setting' are ambient backdrop dressing and not
   mandatory unless named in 'First frame' or 'Hero prop'; on still first-frames of 'lipsync'
   shots, a relaxed closed mouth is valid); treat minor rule-of-thirds centering variance, subtle
-  angle/eyeline polish, minor edge/upper-third background overlap, or unresolved small secondary
-  details (such as tiny buttons at medium/wide framing) as minor passing polish deductions just
-  above the active hard cutoff rather than hard failures.
+  angle/eyeline polish, minor edge/upper-third background overlap, minor foreground/midground
+  z-depth placement variance of an intact hero prop on the same surface, or unresolved small
+  secondary details (such as tiny buttons at medium/wide framing) as minor passing polish
+  deductions just above the active hard cutoff rather than hard failures.
 - artifact_free: whether observed anatomy, proportions, faces, hands, and absence of garbled
   text/watermarks/morphing are clean. For stylized, animated, puppet, doll, or non-human styles,
   treat the locked reference sheet's head-to-body proportions as intentional ground truth rather
@@ -424,6 +442,7 @@ class _BlindObservation(BaseModel):
     setting: str = ""
     props_and_objects: str = ""
     artifacts_or_text: list[str] = Field(default_factory=list)
+    temporal_changes: str = ""
 
 
 class VisionVerdict(BaseModel):
@@ -848,7 +867,11 @@ class VisionJudge:
             else "one still image"
         )
         frames_word = "the frames" if is_video else "the image"
-        obs_system = _BLIND_OBSERVER_SYSTEM.format(subject=subject, frames_word=frames_word)
+        obs_system = _BLIND_OBSERVER_SYSTEM.format(
+            subject=subject,
+            frames_word=frames_word,
+            video_observer_note=_VIDEO_OBSERVER_NOTE if is_video else "",
+        )
         obs_content = []
         if reference_image is not None and shot.type.shows_singer:
             obs_content += [
@@ -886,6 +909,10 @@ class VisionJudge:
             f"Props & objects: {observation.props_and_objects}\n"
             f"Artifacts/text: {', '.join(observation.artifacts_or_text) or 'none'}"
         )
+        if is_video and observation.temporal_changes.strip():
+            obs_summary += (
+                f"\nTemporal changes (frame 1 -> N): {observation.temporal_changes.strip()}"
+            )
         auditor_system = _BLIND_AUDITOR_SYSTEM.format(
             video_scope=_VIDEO_SCOPE_NOTE if is_video else ""
         )

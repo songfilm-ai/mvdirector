@@ -51,19 +51,22 @@ _STILL_WORDS_RE = re.compile(
 _REAR_VIEW_RE = re.compile(
     r"\b(?:over[\s-]+(?:(?:the|his|her|their)[\s-]+)?(?:[a-z]+'s[\s-]+)?(?:(?:left|right)[\s-]+)?shoulder|"
     r"(?:seen|viewed|filmed|framed|shot|captured|photographed|shown)\s+from\s+behind|"
-    # "view"/"frame" only with an explicit "from behind": a bare "city view behind her" or
+    # "view"/"frame" only with an explicit "from ... behind": a bare "city view behind her" or
     # "window frame behind him" describes the background of a frontal shot, not the camera.
-    r"(?:close[\s-]?up|shot|view|angle|frame|camera)\s+from\s+behind|"
+    r"(?:close[\s-]?up|shot|view|angle|frame|camera)\s+(?:(?:positioned|placed|mounted)\s+)?"
+    r"from\s+(?:(?:slightly|just|directly|high|low)\s+)?(?:(?:above|below|left|right)\s+and\s+)?behind|"
     # Exclude background geometry/prop nouns ("sharp angle behind her", "film camera behind her")
     # and foreground-obstruction framing ("shot behind a rain-streaked window", "close-up behind
     # frosted glass") where the camera is shooting past an object toward a frontal subject.
     r"(?<!\bright )(?<!\bsharp )(?<!\bsteep )(?<!\bacute )(?<!\bobtuse )"
     r"(?<!\bvintage )(?<!\bold )(?<!\bantique )(?<!\bfilm )(?<!\bprop )(?<!\btoy )(?<!\bframed )"
-    r"(?:close[\s-]?up|shot|angle|camera)\s+behind"
+    r"(?:close[\s-]?up|shot|angle|camera)\s+(?:(?:positioned|placed|mounted)\s+)?"
+    r"(?:(?:slightly|just|directly)\s+)?behind"
     r"(?!\s+(?:(?:a|an|the)\s+)?(?:(?!her\b|him\b|them\b|his\b|their\b)[a-z]+(?:-[a-z]+)*\s+){0,2}"
     r"(?:windows?|glass|panes?|curtains?|veils?|bars|fences?|grates?|mesh|screens?|"
     r"mic(?:rophone)?s?|stands?|counter|desk|tables?|wheels?|windshields?|"
     r"foliage|leaves|branches|smoke|steam|rain|flames?|candles?)\b)|"
+    r"(?:rear|back)[\s-]+seat\s+(?:view|angle|shot|camera)|"
     r"rear[\s-]+(?:view|angle|shot|three[\s-]quarter|3/4)|"
     r"backs?\s+of\s+(?:their|his|her)\s+heads?|"
     r"facing\s+away|"
@@ -115,8 +118,16 @@ _EXPLICIT_TIGHT_FRAMING_RE = re.compile(
     re.IGNORECASE,
 )
 _SILHOUETTE_RE = re.compile(
-    r"\b(?:(?:in|as\s+a|backlit|dark|stark|shadowy|rim[\s-]lit|full[- ]body)\s+silhouette|"
+    r"\b(?:(?:in|as\s+a|backlit|dark|stark|shadowy|rim[\s-]lit|full[\s-]body|"
+    r"solid|flat|crushed|dim|pure|matte|inky|pitch)\s+"
+    r"(?:(?:profile|side|black|pitch[\s-]black|inky[\s-]black|matte|solid|dark|"
+    r"rim[\s-]lit|backlit)\s+){0,2}silhouette|"
+    r"profile\s+silhouette|"
     r"silhouetted\s+(?:against|in|by))\b",
+    re.IGNORECASE,
+)
+_OVERHEAD_WIDE_RE = re.compile(
+    r"\b(?:overhead|bird'?s[\s-]+eye|top[\s-]+down|directly\s+above)\b",
     re.IGNORECASE,
 )
 _HEADROOM_PREFERENCE_RE = re.compile(
@@ -342,6 +353,11 @@ def is_rear_view_prompt(text: str) -> bool:
 def is_silhouette_prompt(text: str) -> bool:
     """True when ``text`` explicitly stages the subject as a backlit/dark silhouette."""
     return bool(_SILHOUETTE_RE.search(text))
+
+
+def is_overhead_wide_prompt(text: str) -> bool:
+    """True when ``text`` stages a high overhead / bird's-eye / top-down camera angle."""
+    return bool(_OVERHEAD_WIDE_RE.search(text))
 
 
 def requests_headroom(style: str, rules: Sequence[str], shot_prompt: str = "") -> bool:
@@ -1449,8 +1465,10 @@ _STYLIZED_FRAMING_SCALE_NOTE = {
     ),
     Framing.WIDE: (
         "True wide environmental framing showing generous surrounding set architecture around the "
-        "full figure while preserving the exact stylized head-to-body proportions of the locked "
-        "character reference sheet and a natural in-scene pose rather than a stiff frontal cutout."
+        "full figure: scale the character small within the wide set (roughly one-fifth to "
+        "one-third of frame height, never filling the frame top-to-bottom), obey the shot's exact "
+        "camera elevation angle rather than an eye-level cutout, and preserve the locked character "
+        "reference sheet's stylized head-to-body proportions in a natural in-scene pose."
     ),
 }
 _ABSTRACT_NEGATION_HEADS = frozenset(
@@ -2383,8 +2401,10 @@ def compose_still_prompt(
     parts.append(raw_still)
     if silhouette:
         parts.append(
-            "Silhouette lighting: keep the subject unlit and deeply shadowed on the front, "
-            "defined strictly by rim light or backlight rather than front key lighting."
+            "Silhouette lighting: keep the subject completely unlit and deeply shadowed on the "
+            "front (do NOT copy the bright front studio lighting, lit face, or illuminated fabric "
+            "colors from the reference image); define the figure strictly by outline and rim light "
+            "or backlight."
         )
     fallback_wardrobe = bool(visible and uses_fallback_wardrobe_sheet(visible[0][1], visible[0][2]))
     scene = bible.find_set(shot.setting)
@@ -2515,7 +2535,19 @@ def compose_still_prompt(
             p_label = visible[0][1].name or visible[0][0] or "the primary singer"
             for slot_idx, param in enumerate(bound_references, start=1):
                 if param == "reference_image":
-                    slot_notes.append(f"Picture {slot_idx} defines {p_label}'s appearance")
+                    if silhouette:
+                        slot_notes.append(
+                            f"Picture {slot_idx} defines ONLY {p_label}'s silhouette outline "
+                            "and hair shape (ignore its bright front studio lighting)"
+                        )
+                    elif shot.framing is Framing.WIDE:
+                        slot_notes.append(
+                            f"Picture {slot_idx} defines {p_label}'s appearance "
+                            "(match the wide shot's small subject scale and camera angle, "
+                            "not the reference framing)"
+                        )
+                    else:
+                        slot_notes.append(f"Picture {slot_idx} defines {p_label}'s appearance")
                 elif param == "reference_face":
                     slot_notes.append(
                         f"Picture {slot_idx} defines {p_label}'s close-up facial features"
@@ -2552,7 +2584,7 @@ def compose_still_prompt(
                     )
             if slot_notes:
                 parts.append("; ".join(slot_notes) + ".")
-        if len(visible) == 1:
+        if not silhouette and len(visible) == 1:
             char_id, character, state_id = visible[0]
             if look := _look(
                 character,
@@ -2569,7 +2601,7 @@ def compose_still_prompt(
                 else:
                     label = character.name or char_id
                     parts.append(f"{lead_noun} ({label}): {look}")
-        elif len(visible) > 1:
+        elif not silhouette and len(visible) > 1:
             primary_id, primary_char, primary_state = visible[0]
             if look := _look(
                 primary_char,
