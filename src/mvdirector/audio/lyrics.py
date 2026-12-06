@@ -21,7 +21,7 @@ import re
 import stat
 import threading
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Protocol
@@ -1530,7 +1530,7 @@ def load_or_transcribe_words(project: Project) -> list[Word]:
                 log.warning("Ignoring unreadable lyrics file %s as a hint: %s", lyrics_file, exc)
                 parsed_hint = []
             if parsed_hint:
-                vocab_hint = " ".join(ln.text for ln in parsed_hint)[:800]
+                vocab_hint = build_stratified_vocab_hint(parsed_hint, max_chars=800) or None
     transcriber = WhisperTranscriber(
         model_size=prepare_cfg.whisper_model,
         language=prepare_cfg.whisper_language,
@@ -1555,6 +1555,153 @@ def load_or_transcribe_words(project: Project) -> list[Word]:
         return []
 
 
+def _line_primary_script(text: str) -> str:
+    """Return the dominant Unicode script prefix for a lyric line (for stratified sampling)."""
+    counts: dict[str, int] = {}
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        name = unicodedata.name(ch, "")
+        if not name:
+            continue
+        head = name.split(" ", 1)[0]
+        if head in ("HIRAGANA", "KATAKANA"):
+            head = "KANA"
+        counts[head] = counts.get(head, 0) + 1
+    if not counts:
+        return "OTHER"
+    return max(counts.items(), key=lambda item: item[1])[0]
+
+
+def build_stratified_vocab_hint(lines: Sequence[LyricLine], max_chars: int = 800) -> str:
+    """Build a Whisper ``initial_prompt`` hint representing all scripts/sections across the song.
+
+    For short songs, returns the full joined lyrics. For longer or N-language tracks, ensures
+    every distinct Unicode script and evenly spaced timeline positions are represented within
+    ``max_chars`` instead of truncating strictly to the opening lines.
+    """
+    texts = [" ".join(ln.text.split()) for ln in lines if ln.text and ln.text.strip()]
+    if not texts or max_chars <= 0:
+        return ""
+    joined = " ".join(texts)
+    if len(joined) <= max_chars:
+        return joined
+
+    chosen: set[int] = set()
+    # 1. Guarantee representation for every distinct script present in the song.
+    seen_scripts: set[str] = set()
+    for idx, text in enumerate(texts):
+        script = _line_primary_script(text)
+        if script not in seen_scripts:
+            seen_scripts.add(script)
+            chosen.add(idx)
+
+    # 2. Fill remaining budget by sampling evenly across the song timeline (start -> middle -> end).
+    total = len(texts)
+    used_chars = sum(len(texts[i]) + 1 for i in sorted(chosen))
+    for buckets in (8, 16, 32, total):
+        if used_chars >= max_chars:
+            break
+        step = max(1, total // max(1, buckets))
+        for idx in range(0, total, step):
+            if idx in chosen:
+                continue
+            addition = len(texts[idx]) + (1 if chosen else 0)
+            if used_chars + addition > max_chars:
+                continue
+            chosen.add(idx)
+            used_chars += addition
+            if used_chars >= max_chars:
+                break
+
+    selected = " ".join(texts[i] for i in sorted(chosen))
+    if len(selected) <= max_chars:
+        return selected
+    return selected[:max_chars].rstrip()
+
+
+def _fold_alignment_token(token: str) -> str:
+    """Normalize accents/diacritics and case for fuzzy multilingual alignment fallback."""
+    decomposed = unicodedata.normalize("NFKD", token)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.category(ch).startswith("M"))
+    return stripped.casefold()
+
+
+def _fuzzy_align_unmatched_lines(
+    lines: list[LyricLine],
+    line_token_ranges: list[tuple[int, int]],
+    lyric_tokens: list[str],
+    word_tokens: list[str],
+    token_word: list[int],
+    words: list[Word],
+    matched_word_ranges: dict[int, tuple[int, int]],
+    spans: dict[int, tuple[float, float]],
+) -> None:
+    """Monotonic diacritic-folded fuzzy fallback for lines missed by exact SequenceMatcher."""
+    if not word_tokens or not words:
+        return
+    folded_words = [_fold_alignment_token(tok) for tok in word_tokens]
+    n_words = len(folded_words)
+    n_lines = len(lines)
+
+    for line_idx in range(n_lines):
+        if line_idx in spans:
+            continue
+        tok_start, tok_end = line_token_ranges[line_idx]
+        raw_line_tokens = lyric_tokens[tok_start:tok_end]
+        if len(raw_line_tokens) < 2:
+            continue
+        folded_line = [tok for tok in (_fold_alignment_token(t) for t in raw_line_tokens) if tok]
+        if len(folded_line) < 2:
+            continue
+
+        # Bound search monotonically between nearest preceding and following matched lines.
+        lo = 0
+        for prev_idx in range(line_idx - 1, -1, -1):
+            if prev_idx in matched_word_ranges:
+                lo = matched_word_ranges[prev_idx][1]
+                break
+        hi = n_words
+        for next_idx in range(line_idx + 1, n_lines):
+            if next_idx in matched_word_ranges:
+                hi = matched_word_ranges[next_idx][0]
+                break
+        if hi - lo < 2:
+            continue
+        # Guard quadratic blowup on huge unbounded spans (e.g., long song with 0 exact hits).
+        if hi - lo > 400:
+            est_center = int((line_idx / max(1, n_lines)) * n_words)
+            lo = max(lo, est_center - 160)
+            hi = min(hi, est_center + 160)
+            if hi - lo < 2:
+                continue
+
+        target_len = len(folded_line)
+        target_str = " ".join(folded_line)
+        win_lo = max(2, target_len - 2)
+        win_hi = min(hi - lo, target_len + 2)
+        best_score = 0.0
+        best_range: tuple[int, int] | None = None
+
+        for win_size in range(win_lo, win_hi + 1):
+            for start_w in range(lo, hi - win_size + 1):
+                cand = folded_words[start_w : start_w + win_size]
+                token_ratio = SequenceMatcher(None, folded_line, cand, autojunk=False).ratio()
+                char_ratio = SequenceMatcher(
+                    None, target_str, " ".join(cand), autojunk=False
+                ).ratio()
+                score = max(token_ratio, char_ratio)
+                if score > best_score:
+                    best_score = score
+                    best_range = (start_w, start_w + win_size)
+
+        if best_range is not None and best_score >= 0.72:
+            w_start_idx = token_word[best_range[0]]
+            w_end_idx = token_word[best_range[1] - 1]
+            spans[line_idx] = (words[w_start_idx].start, words[w_end_idx].end)
+            matched_word_ranges[line_idx] = best_range
+
+
 def align_lines_to_words(lines: list[LyricLine], words: list[Word]) -> list[LyricLine]:
     """Give each lyric line the time span of the transcribed words it matches.
 
@@ -1563,12 +1710,15 @@ def align_lines_to_words(lines: list[LyricLine], words: list[Word]) -> list[Lyri
     lyric_tokens: list[str] = []
     token_line: list[int] = []
     line_token_counts: list[int] = []
+    line_token_ranges: list[tuple[int, int]] = []
     for index, line in enumerate(lines):
         tokens = tokenize(line.text)
+        start_tok = len(lyric_tokens)
         line_token_counts.append(len(tokens))
         for token in tokens:
             lyric_tokens.append(token)
             token_line.append(index)
+        line_token_ranges.append((start_tok, len(lyric_tokens)))
 
     word_tokens: list[str] = []
     token_word: list[int] = []
@@ -1577,21 +1727,24 @@ def align_lines_to_words(lines: list[LyricLine], words: list[Word]) -> list[Lyri
             word_tokens.append(token)
             token_word.append(index)
 
-    # Record (start, end, block_size, is_syllabic) per matched token on each line so an isolated
-    # 1-token stopword/particle match cannot stretch across a singer gap or mis-anchor a CJK line.
-    matched_words: dict[int, list[tuple[float, float, int, bool]]] = {}
+    # Record (start, end, block_size, is_syllabic, word_tok_idx) per matched token on each line
+    # so an isolated 1-token stopword/particle match cannot stretch across a singer gap or
+    # mis-anchor a CJK line.
+    matched_words: dict[int, list[tuple[float, float, int, bool, int]]] = {}
     matcher = SequenceMatcher(a=lyric_tokens, b=word_tokens, autojunk=False)
     for block in matcher.get_matching_blocks():
         for offset in range(block.size):
             tok_idx = block.a + offset
+            w_tok_idx = block.b + offset
             line_index = token_line[tok_idx]
-            word = words[token_word[block.b + offset]]
+            word = words[token_word[w_tok_idx]]
             syllabic = is_syllabic_char(lyric_tokens[tok_idx][0])
             matched_words.setdefault(line_index, []).append(
-                (word.start, word.end, block.size, syllabic)
+                (word.start, word.end, block.size, syllabic, w_tok_idx)
             )
 
     spans: dict[int, tuple[float, float]] = {}
+    matched_word_ranges: dict[int, tuple[int, int]] = {}
     for line_index, hits in matched_words.items():
         hits.sort(key=lambda item: item[0])
         while len(hits) >= 2 and hits[0][2] == 1 and hits[1][0] - hits[0][1] > 3.5:
@@ -1601,6 +1754,57 @@ def align_lines_to_words(lines: list[LyricLine], words: list[Word]) -> list[Lyri
         if len(hits) == 1 and hits[0][2] == 1 and hits[0][3] and line_token_counts[line_index] >= 4:
             continue
         spans[line_index] = (min(h[0] for h in hits), max(h[1] for h in hits))
+        matched_word_ranges[line_index] = (min(h[4] for h in hits), max(h[4] for h in hits) + 1)
+
+    # Expand exact-matched line edges across adjacent diacritic-only mismatches (e.g. Corazón vs
+    # Corazon) before running the full-line monotonic fuzzy fallback on remaining unmatched lines.
+    if word_tokens and words:
+        folded_lyric = [_fold_alignment_token(tok) for tok in lyric_tokens]
+        folded_words = [_fold_alignment_token(tok) for tok in word_tokens]
+        for line_index in sorted(matched_word_ranges):
+            tok_start, tok_end = line_token_ranges[line_index]
+            w_lo, w_hi = matched_word_ranges[line_index]
+            # Check leading unmatched token on this line against immediately preceding word token.
+            if (
+                w_lo > 0
+                and tok_start < tok_end
+                and folded_lyric[tok_start]
+                and folded_lyric[tok_start] == folded_words[w_lo - 1]
+                and (
+                    line_index - 1 not in matched_word_ranges
+                    or matched_word_ranges[line_index - 1][1] <= w_lo - 1
+                )
+            ):
+                w_lo -= 1
+            # Check trailing unmatched token on this line against immediately following word token.
+            if (
+                w_hi < len(folded_words)
+                and tok_start < tok_end
+                and folded_lyric[tok_end - 1]
+                and folded_lyric[tok_end - 1] == folded_words[w_hi]
+                and (
+                    line_index + 1 not in matched_word_ranges
+                    or matched_word_ranges[line_index + 1][0] >= w_hi + 1
+                )
+            ):
+                w_hi += 1
+            if (w_lo, w_hi) != matched_word_ranges[line_index]:
+                matched_word_ranges[line_index] = (w_lo, w_hi)
+                spans[line_index] = (
+                    min(spans[line_index][0], words[token_word[w_lo]].start),
+                    max(spans[line_index][1], words[token_word[w_hi - 1]].end),
+                )
+
+    _fuzzy_align_unmatched_lines(
+        lines,
+        line_token_ranges,
+        lyric_tokens,
+        word_tokens,
+        token_word,
+        words,
+        matched_word_ranges,
+        spans,
+    )
 
     aligned = []
     for index, line in enumerate(lines):

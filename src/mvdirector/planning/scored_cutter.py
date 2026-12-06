@@ -77,23 +77,35 @@ _LOOSE_GRID_DISCOUNT = 0.7
 _PHRASE_ENTRY_LEAD = 0.2  # seconds ahead of a sung phrase that still counts as its entry
 
 _CONTRAST_RE = re.compile(
-    r"\b(?:bridge|solo|breakdown|interlude|middle[\s-]+(?:8|eight)|mambo)\b",
+    r"(?:\b(?:bridge|solo|breakdown|interlude|middle[\s-]+(?:8|eight)|mambo|puente|ponte|"
+    r"pont|brücke|bruecke|бридж|проигрыш|интерлюдия)\b|"
+    r"(?:桥段|橋段|间奏|間奏|ブリッジ|間奏|브리지|간주))",
     re.IGNORECASE,
 )
-_INSTRUMENTAL_BREAK_RE = re.compile(r"\b(?:instrumental|break)\b", re.IGNORECASE)
+_INSTRUMENTAL_BREAK_RE = re.compile(
+    r"(?:\b(?:instrumental|break|инструментал)\b|(?:器乐|器樂|インスト|연주))",
+    re.IGNORECASE,
+)
 _RISING_RE = re.compile(
-    r"\b(?:pre[- ]?chorus|pre[- ]?hook|build(?:[- ]?up)?|lift|climb)\b",
+    r"(?:\b(?:pre[- ]?chorus|pre[- ]?hook|pre[- ]?estribillo|pre[- ]?refrain|"
+    r"build(?:[- ]?up)?|lift|climb|пре[- ]?припев)\b|"
+    r"(?:导歌|導歌|预副歌|預副歌|Bメロ|プリコーラス|프리코러스))",
     re.IGNORECASE,
 )
 _HIGH_RE = re.compile(
-    r"\b(?:chorus|hook|drop|refrain|soneo)\b",
+    r"(?:\b(?:chorus|hook|drop|refrain|soneo|estribillo|ritornello|refrão|refrao|"
+    r"припев|хук)\b|(?:副歌|高潮|サビ|후렴|코러스))",
     re.IGNORECASE,
 )
 _LOW_RE = re.compile(
-    r"\b(?:intro|verse|outro|post[- ]?chorus)\b",
+    r"(?:\b(?:intro|verse|outro|post[- ]?chorus|estrofa|couplet|strophe|strofa|"
+    r"куплет|интро|аутро)\b|(?:主歌|前奏|尾奏|Aメロ|イントロ|アウトロ|절|벌스|인트로|아웃트로))",
     re.IGNORECASE,
 )
-_ENDING_RE = re.compile(r"\b(?:fade\s*out|end|coda|tag)\b", re.IGNORECASE)
+_ENDING_RE = re.compile(
+    r"(?:\b(?:fade\s*out|end|coda|tag|finale|финал|кода)\b|(?:尾声|尾聲|エンディング|엔딩))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)

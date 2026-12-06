@@ -97,7 +97,8 @@ _STYLE_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("lo", re.compile(r"\blao\b", re.IGNORECASE)),
 )
 _EXPLICIT_MULTILINGUAL_RE = re.compile(
-    r"\b(?:bilingual|multilingual|trilingual|code[- ]switching|spanglish)\b",
+    r"\b(?:bilingual|multilingual|multi[- ]lingual|trilingual|polyglot|code[- ]switching|"
+    r"mixed[- ]languages?|spanglish)\b",
     re.IGNORECASE,
 )
 
@@ -262,6 +263,119 @@ _LATIN_STOPWORDS: dict[str, frozenset[str]] = {
             "dengan",
         }
     ),
+    "nl": frozenset(
+        {
+            "het",
+            "een",
+            "niet",
+            "maar",
+            "voor",
+            "met",
+            "van",
+            "dat",
+            "jij",
+            "jouw",
+            "mijn",
+            "zijn",
+            "wij",
+            "zonder",
+            "altijd",
+            "nacht",
+        }
+    ),
+    "pl": frozenset(
+        {
+            "nie",
+            "się",
+            "jest",
+            "ale",
+            "dla",
+            "przez",
+            "mnie",
+            "ciebie",
+            "zawsze",
+            "nigdy",
+            "serce",
+            "tylko",
+            "gdzie",
+            "kiedy",
+            "wszystko",
+        }
+    ),
+    "tr": frozenset(
+        {
+            "bir",
+            "ve",
+            "bu",
+            "için",
+            "ama",
+            "gibi",
+            "değil",
+            "benim",
+            "senin",
+            "seni",
+            "beni",
+            "kalbim",
+            "gece",
+            "her",
+            "hiç",
+        }
+    ),
+    "tl": frozenset(
+        {
+            "ang",
+            "mga",
+            "ako",
+            "ikaw",
+            "hindi",
+            "wala",
+            "pero",
+            "dahil",
+            "kung",
+            "lang",
+            "naman",
+            "puso",
+            "gabi",
+            "mahal",
+            "palagi",
+        }
+    ),
+    "ro": frozenset(
+        {
+            "și",
+            "pentru",
+            "dar",
+            "care",
+            "dacă",
+            "când",
+            "unde",
+            "totul",
+            "nimic",
+            "noapte",
+            "inimă",
+            "mereu",
+            "fără",
+            "tine",
+        }
+    ),
+    "sw": frozenset(
+        {
+            "mimi",
+            "wewe",
+            "yeye",
+            "sisi",
+            "lakini",
+            "kwa",
+            "kama",
+            "ndani",
+            "moyo",
+            "usiku",
+            "upendo",
+            "sana",
+            "bila",
+            "tena",
+        }
+    ),
 }
 
 _INSTRUMENTAL_STYLE_RE = re.compile(
@@ -313,7 +427,7 @@ _FREE_TIME_RE = re.compile(r"\b(?:odd meter|rubato|free time|beatless)\b", re.IG
 
 _VOWEL_GROUP_RE = re.compile(r"[aeiouyøœæіїєаеиоуыэюяαεηιουω]+", re.IGNORECASE)
 _INDIC_VIRAMAS = frozenset("\u094d\u09cd\u0a4d\u0acd\u0b4d\u0bcd\u0c4d\u0ccd\u0d4d")
-_LATIN_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ']+")
+_LATIN_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ\u0100-\u024F']+")
 
 # Former built-in defaults still written verbatim in projects created from older templates.
 # Auto-tune treats them like the current default so those projects keep their upgrades.
@@ -415,15 +529,44 @@ def strip_negative_style_tags(style_text: str) -> str:
     return _NEGATIVE_CLAUSE_RE.sub("", style_text)
 
 
+_HAN_RE = re.compile(r"[\u4E00-\u9FFF]")
+_KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
+
+
+def _has_han_only_passage(norm: str) -> bool:
+    """True when at least one line has >=4 Han characters with zero Japanese kana."""
+    for line in norm.splitlines():
+        if not _KANA_RE.search(line) and len(_HAN_RE.findall(line)) >= 4:
+            return True
+    return False
+
+
+def _distinct_script_families(text: str) -> set[str]:
+    """Return the set of distinct Unicode script families present across alphabetic characters."""
+    families: set[str] = set()
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        name = unicodedata.name(ch, "")
+        if not name:
+            continue
+        head = name.split(" ", 1)[0]
+        if head in ("HIRAGANA", "KATAKANA"):
+            families.add("KANA")
+        else:
+            families.add(head)
+    return families
+
+
 def _script_languages(text: str) -> list[str]:
     norm = unicodedata.normalize("NFC", text)
     found: list[str] = []
-    has_kana = bool(re.search(r"[\u3040-\u309F\u30A0-\u30FF]", norm))
+    has_kana = bool(_KANA_RE.search(norm))
     if re.search(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]", norm):
         found.append("ko")
     if has_kana:
         found.append("ja")
-    if re.search(r"[\u4E00-\u9FFF]", norm) and not has_kana:
+    if _HAN_RE.search(norm) and (not has_kana or _has_han_only_passage(norm)):
         found.append("zh")
     for code, pattern in _SCRIPT_LANG_PATTERNS:
         if pattern.search(norm):
@@ -514,8 +657,16 @@ def detect_languages(
     if not langs:
         langs.append("en")
 
+    script_families = _distinct_script_families(sung_text)
+    # Japanese naturally combines KANA + CJK; count them as one script pair unless Han-only
+    # Chinese passages are also present (which already adds both 'ja' and 'zh' to langs).
+    effective_scripts = set(script_families)
+    if "KANA" in effective_scripts and "CJK" in effective_scripts:
+        effective_scripts.discard("CJK")
+
     multilingual = (
         len(langs) > 1
+        or len(effective_scripts) > 1
         or bool(_EXPLICIT_MULTILINGUAL_RE.search(meta_text))
         or transcript_multilingual
         or title_script_hint
@@ -536,6 +687,14 @@ def _line_syllables(text: str) -> int:
             viramas = sum(1 for ch in token if ch in _INDIC_VIRAMAS)
             alpha_syllables += max(1, indic_letters - viramas)
             continue
+        abjad_letters = sum(
+            1
+            for ch in token
+            if (0x0590 <= ord(ch) <= 0x05FF or 0x0600 <= ord(ch) <= 0x06FF) and ch.isalpha()
+        )
+        if abjad_letters:
+            alpha_syllables += max(1, round(abjad_letters / 2.2))
+            continue
         base = "".join(
             ch
             for ch in unicodedata.normalize("NFD", token)
@@ -543,7 +702,13 @@ def _line_syllables(text: str) -> int:
         )
         groups = _VOWEL_GROUP_RE.findall(base)
         count = len(groups)
-        if count > 1 and token.endswith("e") and not token.endswith(("ee", "le", "ie")):
+        is_ascii_latin = token.isascii() and token.isalpha()
+        if (
+            is_ascii_latin
+            and count > 1
+            and token.endswith("e")
+            and not token.endswith(("ee", "le", "ie"))
+        ):
             count -= 1
         alpha_syllables += max(1, count)
     return syllabic + alpha_syllables
@@ -875,6 +1040,14 @@ def recommend_adjustments(
                 f"per-segment language detection for {', '.join(profile.languages)}",
             )
         )
+        if config.prepare.whisper_language is not None:
+            candidates.append(
+                (
+                    "prepare.whisper_language",
+                    None,
+                    "clear single-language lock so multilingual detection covers all languages",
+                )
+            )
     elif non_english and len(profile.languages) == 1:
         candidates.append(
             (
@@ -975,10 +1148,19 @@ def recommend_adjustments(
             and isinstance(current, str)
             and current.lower().endswith(".en")
         )
+        multilingual_lang_conflict = (
+            key == "prepare.whisper_language" and recommended is None and profile.multilingual
+        )
         legacy_default = isinstance(current, str) and current.lower() in _LEGACY_DEFAULTS.get(
             key, ()
         )
-        can_apply = force or current == default_val or en_model_conflict or legacy_default
+        can_apply = (
+            force
+            or current == default_val
+            or en_model_conflict
+            or multilingual_lang_conflict
+            or legacy_default
+        )
         adjustments.append(
             Adjustment(
                 key=key,
