@@ -163,22 +163,23 @@ _VIDEO_SCOPE_NOTE = """
   character_match for static framing, lighting polarity, or costume exposure already present in
   frame 1. Instead, judge spec_match and artifact_free strictly on temporal execution across
   frames 1 -> N: motion adherence, lip-sync/expression, unintended camera-path dolly/zoom
-  overshoot that crops a head, face, or boots/feet intact in frame 1 (score spec_match <= 0.40),
-  spontaneous mid-clip glitches such as stray beam/laser streaks shooting from eyes/body or
-  detached flying cloth/objects defying physics (score artifact_free <= 0.40), completely frozen
-  statue-like background crowds when active crowd motion is requested (score spec_match <= 0.55),
-  and temporal stability (no flicker, morphing, melting, identity drift, unintended scene cuts,
-  teeth collapse, broken eyelines/blinks, hovering/clipping contact physics, lockstep crowds,
-  shadow pops, waxy plastic skin drift, extra/vanishing handheld props, or mid-clip chirality
-  flips)."""
+  overshoot that crops the subject's head, face, limbs, or footwear intact in frame 1 (score
+  spec_match <= 0.40), spontaneous mid-clip visual or physics glitches not present in frame 1
+  (stray light/energy streaks or geometric lines cutting across the face/body, detached floating
+  or flying garments/objects defying gravity or airflow; score artifact_free <= 0.40), completely
+  frozen statue-like background crowds when active crowd motion is requested (score
+  spec_match <= 0.55), and temporal stability (no flicker, morphing, melting, identity drift,
+  unintended scene cuts, teeth collapse, broken eyelines/blinks, hovering/clipping contact
+  physics, lockstep crowds, shadow pops, waxy plastic skin drift, extra/vanishing handheld props,
+  or mid-clip chirality flips)."""
 
 _VIDEO_OBSERVER_NOTE = """
 - temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
   (initial framing/crop, baseline front-lit vs. silhouette lighting polarity, baseline costume
   colors) from changes introduced across frames 2 -> N: note any unintended camera zoom/dolly
-  overshoot cropping a head, face, or boots/feet intact in frame 1, any stray mid-clip beam/laser
-  lines or detached flying fabric/objects, and whether background crowds move naturally or remain
-  frozen like statues."""
+  overshoot cropping the subject's head, face, limbs, or footwear intact in frame 1, any
+  spontaneous mid-clip light/geometric streaks or detached flying garments/objects defying
+  physics, and whether background crowds move naturally or remain frozen like statues."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are

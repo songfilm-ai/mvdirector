@@ -1420,18 +1420,23 @@ def test_framing_reconciliation_empty_repair_block_and_fraction_stopwords() -> N
 
 
 def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path: Path) -> None:
-    # 1. Compound silhouette phrases match while plural/crowd silhouettes never false-match.
+    # 1. Compound silhouette phrases match (including arbitrary adjectives) while plural/crowd or
+    # architectural silhouettes never false-match.
     for sil in (
         "Through the side window, she is a dark profile silhouette at the wheel.",
         "She stands as a flat inky-black silhouette in strict side profile.",
         "The small distant woman stands as a solid matte pitch-black silhouette.",
         "Subject stays a crushed black silhouette edged by thin cyan rim light.",
+        "He walks into frame as a tall hooded silhouette against the mist.",
+        "She pauses in sharp crimson-rimmed silhouette.",
     ):
         assert prompts.is_silhouette_prompt(sil), sil
     for non_sil in (
         "She dances mid-bounce surrounded by backlit crowd silhouettes.",
         "Backlit crowd silhouettes surround her on the dance floor.",
         "Distant backlit silhouettes beyond neon mist.",
+        "She stands in front of a dark doorway silhouette.",
+        "A backlit skyline silhouette glows behind her face.",
     ):
         assert not prompts.is_silhouette_prompt(non_sil), non_sil
 
@@ -1480,7 +1485,13 @@ def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path:
     assert "match the wide shot's small subject scale and camera angle" in wide_composed
     assert "obey the shot's exact camera elevation angle" in wide_composed
 
-    # 5. Overhead wide performance shot skips frontal face_present check when no face is detected.
+    # 5. Overhead camera wide performance shot skips frontal face_present check when no face is
+    # detected, while eye-level shots mentioning "overhead lights" or "directly above" do NOT skip.
+    assert not prompts.is_overhead_wide_prompt(
+        "Wide eye-level shot: overhead fluorescent lights hum directly above her."
+    )
+    assert prompts.is_overhead_wide_prompt("Bird's-eye view across the courtyard.")
+    assert prompts.is_overhead_wide_prompt("Camera positioned directly above the stage.")
     img_path = tmp_path / "overhead.png"
     Image.new("RGB", (1280, 704), (25, 25, 30)).save(img_path)
     overhead_shot = _make_shot(
@@ -1512,7 +1523,7 @@ def test_run4_video_vision_scope_exempts_frame1_and_catches_temporal_defects() -
     assert "NEVER hard-fail" in vision._VIDEO_SCOPE_NOTE
     # Temporal defects surfaced in Run 4 Stage 4 must be explicitly named.
     assert "dolly/zoom" in vision._VIDEO_SCOPE_NOTE
-    assert "beam/laser streaks" in vision._VIDEO_SCOPE_NOTE
+    assert "light/energy streaks" in vision._VIDEO_SCOPE_NOTE
     assert "frozen" in vision._VIDEO_SCOPE_NOTE
     assert "temporal_changes" in vision._VIDEO_OBSERVER_NOTE
     # Stage 3 minor z-depth prop placement variance is a minor polish deduction, not hard-fail.

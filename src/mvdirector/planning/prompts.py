@@ -66,7 +66,7 @@ _REAR_VIEW_RE = re.compile(
     r"(?:windows?|glass|panes?|curtains?|veils?|bars|fences?|grates?|mesh|screens?|"
     r"mic(?:rophone)?s?|stands?|counter|desk|tables?|wheels?|windshields?|"
     r"foliage|leaves|branches|smoke|steam|rain|flames?|candles?)\b)|"
-    r"(?:rear|back)[\s-]+seat\s+(?:view|angle|shot|camera)|"
+    r"(?:rear|back)[\s-]+seat\s+(?:view|angle|shot|camera|pov|perspective)|"
     r"rear[\s-]+(?:view|angle|shot|three[\s-]quarter|3/4)|"
     r"backs?\s+of\s+(?:their|his|her)\s+heads?|"
     r"facing\s+away|"
@@ -118,16 +118,28 @@ _EXPLICIT_TIGHT_FRAMING_RE = re.compile(
     re.IGNORECASE,
 )
 _SILHOUETTE_RE = re.compile(
-    r"\b(?:(?:in|as\s+a|backlit|dark|stark|shadowy|rim[\s-]lit|full[\s-]body|"
-    r"solid|flat|crushed|dim|pure|matte|inky|pitch)\s+"
-    r"(?:(?:profile|side|black|pitch[\s-]black|inky[\s-]black|matte|solid|dark|"
-    r"rim[\s-]lit|backlit)\s+){0,2}silhouette|"
-    r"profile\s+silhouette|"
-    r"silhouetted\s+(?:against|in|by))\b",
+    r"\b(?:"
+    r"(?:in|as\s+(?:a|an))\s+"
+    r"(?:(?!crowd\b|audience\b|background\b|distant\b|trees?\b|buildings?\b|"
+    r"skyline\b|city\b|mountains?\b|rooftops?\b|doorways?\b|windows?\b)"
+    r"[a-z]+(?:-[a-z]+)?\s+){0,3}silhouette|"
+    r"(?:backlit|dark|black|stark|shadowy|rim[\s-]lit|full[\s-]body|profile|side|"
+    r"solid|flat|crushed|dim|pure|matte|deep|inky|pitch)\s+"
+    r"(?:(?!crowd\b|audience\b|background\b|distant\b|trees?\b|buildings?\b|"
+    r"skyline\b|city\b|mountains?\b|rooftops?\b|doorways?\b|windows?\b)"
+    r"[a-z]+(?:-[a-z]+)?\s+){0,2}silhouette|"
+    r"silhouetted\s+(?:against|in|by)"
+    r")\b",
     re.IGNORECASE,
 )
 _OVERHEAD_WIDE_RE = re.compile(
-    r"\b(?:overhead|bird'?s[\s-]+eye|top[\s-]+down|directly\s+above)\b",
+    r"\b(?:"
+    r"bird'?s[\s-]+eye|"
+    r"top[\s-]+down\s+(?:wide|shot|view|angle|camera|frame|framing)|"
+    r"overhead\s+(?:wide|shot|view|angle|camera|frame|framing|establishing)|"
+    r"(?:camera|shot|view|angle|frame)\s+(?:(?:positioned|placed|mounted)\s+)?directly\s+above|"
+    r"looking\s+(?:straight\s+)?down\s+from\s+(?:high\s+)?above"
+    r")\b",
     re.IGNORECASE,
 )
 _HEADROOM_PREFERENCE_RE = re.compile(
