@@ -2664,7 +2664,14 @@ _LOWER_CROP_PHRASE_RE = re.compile(
     r"\bfrom\s+(?:the|his|her|their)\s+(?:waist|hips?|knees?)\s+up\b", re.IGNORECASE
 )
 _TIGHT_CROP_PHRASE_RE = re.compile(
-    r"\b(?:head[\s-]and[\s-]shoulders|from\s+(?:the|his|her|their)\s+(?:chest|shoulders?|neck)\s+up)\b",
+    r"\b(?:head[\s-]and[\s-]shoulders|"
+    r"from\s+(?:the|his|her|their)\s+(?:upper\s+)?(?:chest|shoulders?|neck)\s+up)\b",
+    re.IGNORECASE,
+)
+_CLOSEUP_CROP_PHRASE_RE = re.compile(
+    r"\b(?:from\s+(?:just\s+)?above\s+(?:the|his|her|their)\s+head\s+to\s+"
+    r"(?:the|his|her|their)\s+(?:collarbone|shoulders?|chest|chin)|"
+    r"head[\s-]+to[\s-]+collarbone)\b",
     re.IGNORECASE,
 )
 _WIDE_CROP_PHRASE_RE = re.compile(r"\bfull[\s-]+body\b", re.IGNORECASE)
@@ -2714,6 +2721,7 @@ def _reconcile_tight_framing_prompt(
     if framing in (Framing.MEDIUM, Framing.WIDE):
         crop_label = "from the waist up" if framing is Framing.MEDIUM else "full-body"
         repl = _sub_preserving_case(crop_label)
+        updated = _CLOSEUP_CROP_PHRASE_RE.sub(repl, updated)
         updated = _TIGHT_CROP_PHRASE_RE.sub(repl, updated)
         if framing is Framing.WIDE:
             updated = _LOWER_CROP_PHRASE_RE.sub(repl, updated)
@@ -2728,6 +2736,8 @@ def _reconcile_tight_framing_prompt(
     updated = _WIDE_CROP_PHRASE_RE.sub(repl, updated)
     updated = _LOWER_CROP_PHRASE_RE.sub(repl, updated)
     updated = _TIGHT_CROP_PHRASE_RE.sub(repl, updated)
+    if framing is Framing.MEDIUM_CLOSE:
+        updated = _CLOSEUP_CROP_PHRASE_RE.sub(repl, updated)
     kept_sentences = [
         s
         for s in re.split(r"(?<=[.!?])\s+", updated.strip())

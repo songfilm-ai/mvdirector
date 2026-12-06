@@ -375,10 +375,12 @@ class ImageQC:
             if stylized_proportions
             else base_maximum
         )
-        # Allow a 1-pixel bounding-box quantization tolerance so draft frames (e.g. 320px tall,
-        # where 95px = 29.69%) do not hard-fail with "face is 30%; needs at least 30%".
-        pixel_slack = 1.0 / max(int(image.shape[0]), 1)
+        # Allow 1-pixel quantization or half-percentage-point display rounding slack (0.5%) so
+        # frames do not hard-fail with self-contradictory messages like "face is 10%; wide allows
+        # at most 10%" or "face is 9%; medium needs at least 9%".
+        pixel_slack = max(1.0 / max(int(image.shape[0]), 1), 0.005)
         effective_min = max(0.0, minimum - pixel_slack)
+        effective_max = min(1.0, maximum + pixel_slack)
         largest_fraction = (
             max(singer.height_fraction, faces[0].height_fraction)
             if singing_count >= 2
@@ -391,7 +393,7 @@ class ImageQC:
             and min(singer.height_fraction, faces[1].height_fraction) < effective_co_min
         )
         too_small = singer.height_fraction < effective_min if singing_count < 2 else co_singer_small
-        too_large = largest_fraction > maximum
+        too_large = largest_fraction > effective_max
         if too_large:
             too_large_hard = (
                 largest_fraction > maximum * _STYLIZED_HARD_TOO_LARGE_MULTIPLIER

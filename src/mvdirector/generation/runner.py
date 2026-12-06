@@ -78,6 +78,14 @@ from mvdirector.store import atomic_write
 log = logging.getLogger(__name__)
 
 _WIDE_ASPECT_TOLERANCE = 0.03
+_REPAIR_EXCLUSION_PRIMER_RE = re.compile(
+    r"\b(?:cursive|handwriting|latin|alphanumeric|lettering|letters|typography|"
+    r"faux\s+text|forbidden\s+text|readable\s+text|logo|emblem|watermark|"
+    r"smoke|fog|steam|mist|haze|"
+    r"duplicate\w*|clock\s+hands?|dial\s+markings?|printed\s+numbers?|"
+    r"two\s+[a-z]+\s+(?:are\s+present|hanging|instead))\b",
+    re.IGNORECASE,
+)
 
 
 def resolve_still_size(
@@ -2429,11 +2437,20 @@ class ShotRunner:
                     and (previous_attempt.qc.issues or not previous_attempt.qc.passed)
                 ):
                     issues = "; ".join(previous_attempt.qc.issues) or "defects"
-                    hints = " ".join(previous_attempt.qc.fix_hints)
-                    prompt = (
-                        "Keep the exact composition, framing, lighting, pose, and character "
-                        f"identity from the input image. Fix ONLY these defects: {issues}. {hints}"
-                    ).strip()
+                    hints = " ".join(previous_attempt.qc.fix_hints).strip()
+                    if hints and _REPAIR_EXCLUSION_PRIMER_RE.search(issues):
+                        # Avoid echoing forbidden text/logo/smoke nouns into positive-only edit
+                        # prompts when an affirmative fix instruction is already available.
+                        prompt = (
+                            "Keep the exact composition, framing, lighting, pose, and character "
+                            f"identity from the input image. Apply ONLY this edit: {hints}"
+                        ).strip()
+                    else:
+                        prompt = (
+                            "Keep the exact composition, framing, lighting, pose, and character "
+                            f"identity from the input image. Fix ONLY these defects: {issues}. "
+                            f"{hints}"
+                        ).strip()
                 else:
                     prompt = (
                         "Keep the exact composition, framing, lighting, pose, and character "
@@ -2929,7 +2946,10 @@ class ShotRunner:
                 and shot.framing is Framing.CLOSE_UP
                 and prompts.is_hands_detail_prompt(raw_still)
             )
-            avoid_frontal_face = is_rear_view or is_profile_view or is_hands_detail
+            is_silhouette = shot.type is ShotType.PERFORMANCE and prompts.is_silhouette_prompt(
+                raw_still
+            )
+            avoid_frontal_face = is_rear_view or is_profile_view or is_hands_detail or is_silhouette
             front_path: Path | None = None
 
             def _first_existing_panel(
@@ -2993,7 +3013,7 @@ class ShotRunner:
             if reference is not None:
                 extra_panels = (
                     ("profile", "three_quarter")
-                    if avoid_frontal_face
+                    if (avoid_frontal_face or shot.framing is Framing.WIDE)
                     else ("profile", "three_quarter", "face")
                 )
                 for name in extra_panels:
@@ -3028,6 +3048,7 @@ class ShotRunner:
                     used_targets=used_targets,
                 )
                 and not avoid_frontal_face
+                and shot.framing is not Framing.WIDE
             ):
                 face = reference.panel("face")
                 if face:
@@ -3216,14 +3237,18 @@ class ShotRunner:
         can_repair: bool,
         available_escalation: str | None,
     ) -> Any:
-        if available_escalation is not None:
-            return self._policy.prepare(
-                shot,
-                kind,
-                can_repair=can_repair,
-                available_escalation=available_escalation,
+        prop_context: tuple[str, ...] = ()
+        if kind is AssetKind.STILL and shot.props:
+            prop_context = tuple(
+                f"{p.name}: {p.description}" if p.description else p.name
+                for p in self._manifest.visual_bible.resolve_props(shot.props)
             )
-        return self._policy.prepare(shot, kind, can_repair=can_repair)
+        kwargs: dict[str, Any] = {"can_repair": can_repair}
+        if available_escalation is not None:
+            kwargs["available_escalation"] = available_escalation
+        if prop_context:
+            kwargs["prop_context"] = prop_context
+        return self._policy.prepare(shot, kind, **kwargs)
 
     def _available_escalation(
         self,
