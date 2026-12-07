@@ -31,7 +31,7 @@ Semver applies (`v1.0.0+`). Breaking changes to these public names require a maj
 
 | Name | Purpose |
 | --- | --- |
-| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject`, `assemble`, `clean`, etc. — see `api.__all__`). |
+| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). |
 | `Project` | A workspace folder plus its config, state store and asset storage. |
 | `StateStore` | Where `analysis` and `manifest` live, plus the single-writer lock. |
 | `AssetStorage` | Hook for synchronizing the local workspace with external storage. |

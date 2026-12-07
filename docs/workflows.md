@@ -65,8 +65,9 @@ either project-wide in `project.yaml` or per workflow in the bindings `profile` 
 | Setting | `project.yaml` (`video:`) | Bindings `profile` | Meaning |
 |---|---|---|---|
 | Frame-count rule | `frame_multiple`, `frame_offset` | `temporal.quantizer` (`exact`, `4n+1`, `8n+1`, `17k+5`, `fixed`, `linear`) | Clips render `multiple * n + offset` frames |
-| Native frame rate | `fps`, `i2v_fps` | `temporal.native_fps` | Frame rate the workflow generates at; assembly conforms it |
+| Native frame rate | `fps`, `fps_rational`, `i2v_fps` | `temporal.native_fps` | Frame rate the workflow generates at; `fps_rational` (e.g. `24000/1001` / `23.976`) locks an exact rational cinema/broadcast timebase at assembly |
 | Clip length | `min_clip_seconds`, `max_clip_seconds` | `temporal.min_duration_sec`, `max_duration_sec` | Planner cut lengths and per-clip clamps |
+| Leading I2V pre-roll | `i2v_preroll_seconds` *(default `0.0`)* | Clamped to `temporal.max_duration_sec` & grid headroom | Optional extra leading seconds rendered on non-lipsync, non-audio, non-handoff, non-montage I2V shots, skipped during QC and trimmed at assembly |
 | Size grid | `size_multiple` | `resolution.size_multiple` | Sizes snap to this grid within 3% of the aspect ratio |
 | Size caps | — | `resolution.min_dim`, `max_short_edge`, `max_long_edge` | Requested sizes are scaled into these bounds |
 | Audio front-crop | `audio_vae_offset_seconds` | `temporal.audio_vae_offset_seconds` | Shifts the audio slice to match the workflow's audio VAE |

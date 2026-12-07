@@ -1,6 +1,6 @@
 # Running Locally: Cloudless Mode & Cloud Mode
 
-This guide walks you from a clean laptop to your first rendered draft music video on **`mvdirector` `v1.3.1`** in either **Cloudless Mode** (100% local, zero cloud APIs) or **Cloud Mode** (running `mvd` on your laptop while hitting real cloud LLMs and a real cloud GPU or paid ComfyUI API nodes).
+This guide walks you from a clean laptop to your first rendered draft music video on **`mvdirector` `v1.4.0`** in either **Cloudless Mode** (100% local, zero cloud APIs) or **Cloud Mode** (running `mvd` on your laptop while hitting real cloud LLMs and a real cloud GPU or paid ComfyUI API nodes).
 
 `mvdirector` is **setup-, model-, and ComfyUI-version-agnostic**:
 - **`mvdirector` (`mvd`)** always runs on your laptop (orchestration, audio analysis, quality checks, FFmpeg assembly, and Streamlit review UI).
@@ -90,7 +90,7 @@ Follow this track if you want everything running locally with zero cloud API cal
 ### A2. Start Local ComfyUI
 
 - **Native install (recommended for macOS Apple Silicon; works on Linux/Windows too):**
-  1. Install [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (or ComfyUI Desktop) and place checkpoints/custom nodes for your chosen open-weight models — see the [Local & Cloudless Workflow Recipes](workflows.md#local--cloudless-workflow-recipes) for VRAM-matched stacks:
+  1. Install [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (or ComfyUI Desktop) and place checkpoints/custom nodes for your chosen open-weight models — see [Generic Workflow Techniques](workflows.md#generic-workflow-techniques) for VRAM-matched stacks:
      - **8 GB VRAM:** a distilled or quantized image model for stills & set plates.
      - **16 GB VRAM:** an audio-conditioned video model at draft resolution, then a 2× latent or tiled upscale pass (`upscale.max_chunk_seconds: 10`).
      - **24 GB+ VRAM:** full-precision image and image-edit models, dedicated lip-sync and image-to-video models, and optional `driving_video` character swap.
@@ -252,7 +252,7 @@ mvd setup projects/my-song --non-interactive --title "My Song" --video-preset 8n
 
 # Home LAN / Tailscale ComfyUI:
 mvd setup projects/my-song --non-interactive --title "My Song" \
-  --comfy-url http://192.168.1.50:8188 --video-preset wan
+  --comfy-url http://192.168.1.50:8188 --video-preset 4n+1
 
 # Cloud Mode (HTTPS ComfyUI + Bearer auth + exact-duration model):
 mvd setup projects/my-song --non-interactive --title "My Song" \
