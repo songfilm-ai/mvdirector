@@ -6,6 +6,54 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-06
+
+Cinema timebase, multilingual & music-style generalization, realism prompting, optional I2V pre-roll, and Vision QC / retry calibration release — fully backwards compatible with `1.x`. Manifests from `1.0.0`–`1.3.1` load unchanged (`schema_version` `1`); `manifest.json` gains optional additive fields with safe defaults (`Manifest.fps_rational`, `AssetState.strategy_reset_through`, `Attempt.preroll_seconds`), so builds older than `1.4.0` cannot read manifests carrying non-default values for those fields.
+
+### Added
+
+- **Rational cinema/broadcast timebase lock (`video.fps_rational`, `mvdirector.timebase`):** Supports exact rational frame rates such as `24000/1001` (`23.976`), `30000/1001` (`29.97`), and `60000/1001` (`59.94`) across config validation, manifest metadata (`Manifest.fps_rational`), planners, and FFmpeg assembly (`null` preserves exact integer `video.fps`).
+- **Non-destructive live-action color matching (`video.live_action_color_match`, `qc/color_drift.py`):** Enabled by default (`true`); measures exposure, white balance, black floor, and sensor grain from adjacent live-action clips and matches AI cutaway clips to them during assembly while leaving live-action clips untouched.
+- **Optional leading I2V pre-roll trim (`video.i2v_preroll_seconds`, default `0.0`):** Renders extra leading seconds (`0.0..2.0`) on eligible non-lipsync, non-audio, non-handoff, non-montage I2V shots to bypass start-frame motion stiffness, clamped safely to profile `max_duration_sec` and quantized frame-grid headroom. Pre-roll frames are recorded on `Attempt.preroll_seconds`, skipped during `VideoQC` and `clip_selector` centering, and trimmed cleanly in both standard (`assemble.py`) and long-form mix (`mix_assemble.py`) assembly.
+- **Empirically validated realism prompting & viewer-side character sheets (`planning/prompts.py`, `planning/planner.py`):**
+  - Guides shot planning to budget ~1 clear physical action beat per 2 seconds (unhurried micro-acting rather than stacked sequential actions).
+  - Replaces passive silent-listener cues in multi-character lip-sync shots with active silent reaction cues (eye tracking, subtle head tilt, natural blinking, breathing/posture shifts, mouth gently closed).
+  - Adds `scrub_freeze_words()` to convert mannequin triggers (`standing frozen in place`, `completely motionless`, `without moving a muscle`, `goes limp`, `body locked rigid`) into living-stillness cues while preserving weather/environment nouns and static camera locks.
+  - Adds `rewrite_sheet_asymmetry_for_viewer()` to translate unilateral anatomical left/right traits into pure viewer-side per-panel placement with Front↔Back mirror swaps and `Always:` deduplication.
+  - Extracts explicit non-standard scale and world-physics rules from `visual_bible.rules` into per-shot `World rule:` tail clauses protected through `fit_prompt_budget()`.
+  - Adds `is_static_camera_motion_prompt()` to append an explicit focal-length and framing lock on single-take static-camera shots.
+- **Arbitrary N-language detection, stratified multilingual hints & fuzzy alignment (`tuning.py`, `audio/lyrics.py`, `planning/scored_cutter.py`):**
+  - Dynamic Unicode script-family detection (`_distinct_script_families`), Han-only Chinese passage detection alongside Japanese kana, expanded Latin Extended-A/B word matching with 6 additional Latin stopword lexicons (`nl`, `pl`, `tr`, `tl`, `ro`, `sw`), abjad syllable estimation for Arabic and Hebrew, and automatic clearing of conflicting `prepare.whisper_language` locks when `whisper_multilingual=True`.
+  - Stratified `build_stratified_vocab_hint()` fits every script and timeline section inside Whisper's 800-character `initial_prompt` budget with per-script snippet caps.
+  - Fast trigram/token pre-filtered monotonic fuzzy fallback alignment and unmatched diacritic edge expansion in `align_lines_to_words()`, plus Unicode-aware anchor matching and multilingual section headers in `scored_cutter.py`.
+- **Beatless cutting, DSP vocal regimes & extended instrumental spans (`audio/cut_features.py`, `audio/stem_autopsy.py`, `planning/planner.py`):**
+  - `beat_pulse()` returns `0.0` (off-grid) when real onsets do not align with the beat grid anywhere, activating off-grid phrase-following on beatless/ambient/classical/rubato tracks.
+  - Loudness gating prevents harsh/metal screams from being misclassified as intimate macro cues, and 150 ms tonal-voicing flanks prevent consonant-heavy rap plosives from flooding `editorial_lock=True`.
+  - Extended non-vocal instrumental stretches (`>= 15s`) allow cutaways beyond `_MAX_CUTAWAY_RUN`.
+- **Bounded interactive redo budget & clean redo ladder reset (`retry.interactive_redo_attempts`, `AssetState.strategy_reset_through`):**
+  - `retry.interactive_redo_attempts` (default `2`) and optional `attempts` parameter on `api.reject()` cap extra attempts granted per user-initiated redo.
+  - `AssetState.reset()` clears stale `param_overrides` and advances `strategy_reset_through` so reviewer-initiated redos restart the retry ladder and plateau detector cleanly while keeping prior attempts eligible as fallback unless superseded.
+  - Added `RetryPolicy.is_plateaued()` and `ShotRunner._should_bail_out_plateau()` to stop burning bonus retries when configured strategies are exhausted and consecutive attempts stall on the same hard check(s) with `< 0.03` score gain.
+
+### Changed
+
+- **Native draft resolution preservation (`assemble.py`):** `mvd assemble --draft` now preserves native draft clip resolution rather than scaling draft takes up to full output dimensions.
+- **Provider-agnostic prompt-cache prefix ordering (`planning/planner.py`, `qc/vision.py`):** Places static project context (`VISUAL BIBLE`, characters, sets, props, production rules) ahead of per-batch section arcs in shot planning, and hoists `PROJECT BIBLE & RULES` ahead of per-shot references/frames in both single-pass and Blind Pass 2 `VisionJudge` prompts for byte-identical cross-shot prefixes.
+- **Observe-first Vision QC & severity calibration (`qc/vision.py`, `qc/image.py`, `retry.py`):**
+  - Added observe-first `observed_summary` and `defect_scope` (`localized` vs `structural`, propagated as `structural_defect=1.0`) to `VisionVerdict`, routing structural defects to full regeneration while allowing `repair_still` for localized defects and moderate `vision_character` drift (`score >= 0.25`) and skipping no-op score-only repairs.
+  - Expanded Vision QC to catch unintended mid-clip zoom-in/scale drift (`>~25%` tighter on static cameras), spontaneous unrequested emissive/neon surface glow, static prop fusion, singular prop duplication, wrong/malformed focal prop geometry, implausible prop scale, and extra b-roll figures — while exempting Frame-1 inherited static traits in video QC, requested synchronized dance choreography/backup dancers, and intentional strobe/stage lighting.
+  - Calibrated stylized/non-human QC: preserves distinctive facial accessories on wide shots, avoids human `"~7.5 heads tall"` cues on stylized proportions, caches locked-reference face-detector probes to defer unrecognizable stylized faces to Vision QC, skips frontal face checks on overhead wide shots, and softens marginal `10.5%–14%` `WIDE` `face_framing` when vision-confirmed.
+- **Dependencies (`constraints.txt`):** Bumped `filelock` to `4.3.0` for `pip-audit` compliance.
+
+### Fixed
+
+- **Framing, rear-view, silhouette & macro prop prompt hygiene (`planning/prompts.py`, `planning/planner.py`, `generation/runner.py`, `generation/preflight.py`):**
+  - Tightened rear-view, silhouette, overhead-camera, and explicit-wide regexes to prevent false matches on background details (`city view behind her`), facial expressions (`wide smile`), or wide-angle close-ups; added hyphenated fraction stopwords (`one-third`, `two-third`, `third`, etc.) in preflight coverage linting.
+  - Routed explicit three-quarter performance shots to the `three_quarter` reference panel, skipped tight `y=0` face panels on stylized headroom close-ups, decoupled extra studio turnaround panels on silhouettes and `WIDE` shots with locked set plates, and prevented full-object exterior dimensions from overriding extreme macro B-roll close-ups of large (`>= 100 cm`) props.
+  - Removed remaining track-specific phrasing across planner, prompts, retry, runner, QC, and bench config so heuristics stay song- and genre-agnostic.
+- **Vision QC high-cutoff calibration & wardrobe helper (`qc/vision.py`, `generation/reference.py`):** Tracked active hard cutoffs dynamically in `format_scoring_calibration` (with upward rounding so 2-decimal passing bands never fall below high unrounded cutoffs), and fixed `missing_used_wardrobe_states(shot_ids=[])` to scope to zero shots rather than all shots.
+- **Profile CLI security hardening (`comfy/profiles.py`, `comfy/router.py`):** Enforced safe filename-derived profile IDs in `mvd profiles --dir`, rejected control/bidi/separator characters and oversized names in `LicenseSpec.name`, and escaped Unicode format/bidi characters in warning logs.
+
 ## [1.3.1] - 2026-12-05
 
 Patch release hardening `list_bundled_profiles()` and `mvd profiles --dir` against symlinks and corrupt bindings files.
