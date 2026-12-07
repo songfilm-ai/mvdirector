@@ -568,6 +568,65 @@ def test_rewrite_sheet_asymmetry_for_viewer_handles_adjectives_and_dedups_always
     assert "center full-body front column place it on VIEWER'S RIGHT" in out
 
 
+def test_rewrite_sheet_asymmetry_for_viewer_handles_comma_separated_traits() -> None:
+    desc = "Diagonal scar on her left cheek, crimson glove on her right hand."
+    out = prompts.rewrite_sheet_asymmetry_for_viewer(desc, "columns")
+    assert "left-top frontal headshot place it on VIEWER'S RIGHT" in out
+    assert "center full-body front column place it on VIEWER'S LEFT" in out
+    assert "right full-body back column SWAP it to VIEWER'S RIGHT" in out
+    assert "her left cheek" not in out.lower()
+    assert "her right hand" not in out.lower()
+
+
+def test_mix_assemble_chapter_sources_includes_preroll_seconds(tmp_path: Path) -> None:
+    from mvdirector import mix_assemble
+    from mvdirector.models import AssetState, AssetStatus, MixChapter
+
+    clip_file = tmp_path / "video" / "s001.mp4"
+    clip_file.parent.mkdir(parents=True, exist_ok=True)
+    clip_file.write_bytes(b"fake-mp4")
+    shot = _sample_shot(index=0, shot_type=ShotType.BROLL, start=4.0, end=8.0, head_handle=0.25)
+    shot.video = AssetState(
+        status=AssetStatus.PASSED,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="p",
+                path="video/s001.mp4",
+                preroll_seconds=1.0,
+            )
+        ],
+        selected_attempt=1,
+    )
+    chapter = MixChapter(
+        id="ch01",
+        index=0,
+        title="Track 1",
+        start=0.0,
+        end=60.0,
+        bpm=120.0,
+        shot_ids=[shot.id],
+    )
+    from mvdirector.config import ProjectConfig
+
+    manifest = _sample_manifest()
+    manifest.shots = [shot]
+    fake_project = SimpleNamespace(
+        path=lambda rel: tmp_path / rel,
+        config=ProjectConfig(),
+    )
+    sources = mix_assemble._resolve_chapter_sources(
+        fake_project,  # type: ignore[arg-type]
+        manifest,
+        chapter,
+        draft=False,
+    )
+    assert len(sources) == 1
+    assert sources[0].head_handle == pytest.approx(1.25)
+
+
 def test_effective_video_grid_accounts_for_extra_seconds() -> None:
     video_cfg = VideoConfig(fps=24, frame_multiple=8, frame_offset=1)
     shot = _sample_shot(index=0, shot_type=ShotType.BROLL, start=0.0, end=4.0, tail_handle=0.0)

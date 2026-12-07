@@ -551,27 +551,31 @@ def rewrite_sheet_asymmetry_for_viewer(description: str, layout: str) -> str:
     if not text:
         return text
 
-    clauses = re.split(r"(?<=[.;])\s+|\s*,\s*(?=(?:and|with|wearing|has|a|an|one)\b)", text)
-    rewritten_clauses: list[str] = []
+    tokens = re.split(r"((?<=[.;])\s+|\s*,\s*)", text)
+    rebuilt_tokens: list[str] = []
     mappings: list[str] = []
     seen_targets: set[tuple[bool, str, str]] = set()
 
-    for clause in clauses:
-        stripped = clause.strip()
+    for idx, token in enumerate(tokens):
+        if idx % 2 == 1:
+            rebuilt_tokens.append(token)
+            continue
+        stripped = token.strip()
         if not stripped:
+            rebuilt_tokens.append(token)
             continue
         if _VIEWER_OR_BILATERAL_RE.search(stripped):
-            rewritten_clauses.append(stripped)
+            rebuilt_tokens.append(token)
             continue
         matches = list(_ANAT_LATERAL_RE.finditer(stripped))
         if not matches:
-            rewritten_clauses.append(stripped)
+            rebuilt_tokens.append(token)
             continue
         # Only rewrite clauses with a single unambiguous anatomical side (avoid bilateral clauses
         # that contrast "left hand ... right hand" in the same phrase without splitting cleanly).
         sides_in_clause = {m.group("side").lower() for m in matches}
         if len(sides_in_clause) != 1:
-            rewritten_clauses.append(stripped)
+            rebuilt_tokens.append(token)
             continue
 
         anat_side = next(iter(sides_in_clause))
@@ -583,7 +587,7 @@ def rewrite_sheet_asymmetry_for_viewer(description: str, layout: str) -> str:
         neutral = _ANAT_LATERAL_RE.sub(lambda m: f"one {m.group('part')}", neutral)
         neutral = re.sub(r"\b(?:one\s+){2,}", "one ", neutral, flags=re.IGNORECASE)
         neutral = re.sub(r"\b(?:a|an)\s+one\b", "one", neutral, flags=re.IGNORECASE)
-        rewritten_clauses.append(neutral)
+        rebuilt_tokens.append(neutral)
 
         # Physical viewer-side mapping:
         # Character's anatomical LEFT -> VIEWER'S RIGHT in front views, VIEWER'S LEFT in back views,
@@ -633,7 +637,9 @@ def rewrite_sheet_asymmetry_for_viewer(description: str, layout: str) -> str:
 
     if not mappings:
         return text
-    rebuilt = " ".join(c if c[-1] in ".!?" else f"{c}." for c in rewritten_clauses if c)
+    rebuilt = "".join(rebuilt_tokens).strip()
+    if rebuilt and rebuilt[-1] not in ".!?":
+        rebuilt = f"{rebuilt}."
     return f"{rebuilt} Strict viewer-side asymmetry: {' '.join(mappings)}"
 
 

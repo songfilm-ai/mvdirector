@@ -259,8 +259,24 @@ def _resolve_chapter_sources(
                     rel = shot.video.upscaled_path
                 path = project.path(rel)
                 if path.is_file():
+                    raw_preroll = getattr(video, "preroll_seconds", 0.0)
+                    preroll = (
+                        float(raw_preroll)
+                        if (
+                            isinstance(raw_preroll, (int, float))
+                            and not isinstance(raw_preroll, bool)
+                            and math.isfinite(raw_preroll)
+                            and raw_preroll > 0.0
+                        )
+                        else 0.0
+                    )
                     sources.append(
-                        LoopUnitSource(shot_id, path, True, shot.audio_slice.head_handle)
+                        LoopUnitSource(
+                            shot_id,
+                            path,
+                            True,
+                            round(shot.audio_slice.head_handle + preroll, 4),
+                        )
                     )
                     continue
         still = shot.still.selected or shot.still.best_attempt()
