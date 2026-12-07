@@ -133,17 +133,34 @@ class VideoQC:
         expected_size: tuple[int, int] | None = None,
         prev_tail_frames: list[np.ndarray] | None = None,
         beat_times: list[float] | None = None,
+        preroll_seconds: float = 0.0,
     ) -> QCReport:
         margin = self._opening_margin(shot)
         effective_pass = min(1.0, self._qc.pass_score + margin)
+        preroll_s = (
+            max(0.0, float(preroll_seconds))
+            if (
+                not isinstance(preroll_seconds, bool)
+                and isinstance(preroll_seconds, (int, float))
+                and math.isfinite(preroll_seconds)
+                and shot.type is not ShotType.LIPSYNC
+            )
+            else 0.0
+        )
         info = media.probe(path)
-        technical = self._technical_checks(info, shot, expected_size=expected_size)
+        technical = self._technical_checks(
+            info, shot, expected_size=expected_size, preroll_seconds=preroll_s
+        )
         if any(c.status is CheckStatus.FAILED for c in technical):
             # A broken file makes every later measurement meaningless.
             return aggregate(technical, self._qc.weights, effective_pass)
 
         frames = media.extract_frames(path, self._cfg.analysis_width)
         fps = info.fps or float(self._video.fps)
+        if preroll_s > 0.0 and fps > 0.0:
+            drop_n = int(round(preroll_s * fps))
+            if 0 < drop_n < len(frames) - 1:
+                frames = frames[drop_n:]
         checks = [*technical, *self._temporal_checks(frames, allow_cuts=shot.allow_cuts)]
         if prev_tail_frames:
             checks.append(self._join_continuity_check(prev_tail_frames, frames))
@@ -299,6 +316,8 @@ class VideoQC:
         info: media.MediaInfo,
         shot: Shot,
         expected_size: tuple[int, int] | None = None,
+        *,
+        preroll_seconds: float = 0.0,
     ) -> list[CheckResult]:
         if info.width is None or info.height is None or info.width <= 0 or info.height <= 0:
             return [
@@ -309,7 +328,7 @@ class VideoQC:
                     detail="file has no valid video stream",
                 )
             ]
-        needed = shot.audio_slice.head_handle + shot.duration
+        needed = shot.audio_slice.head_handle + max(0.0, preroll_seconds) + shot.duration
         long_enough = info.duration >= needed - self._cfg.duration_tolerance
         target_w, target_h = expected_size or (self._video.width, self._video.height)
         return [

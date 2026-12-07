@@ -45,6 +45,7 @@ video:
   min_clip_seconds: 2.5          # bars/phrases only; scored uses the genre's readability floor
   broll_min_clip_seconds: null   # optional shorter min clip for high-intensity non-vocal B-roll drops
   handle_seconds: 0.25           # extra on each side of a shot, trimmed at assembly
+  i2v_preroll_seconds: 0.0       # optional extra leading seconds on non-lipsync I2V shots, trimmed at assembly to skip start-frame stiffness
   frame_multiple: 8              # frame rule multiple*n+offset (e.g. 8/1, 4/1, or 1/0 for exact counts)
   frame_offset: 1
   beats_per_bar: 4

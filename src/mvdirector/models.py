@@ -1361,6 +1361,24 @@ class Attempt(StrictModel):
             raise ValueError("optimal_in_offset must be a number, not a boolean.")
         return value
 
+    preroll_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        description=(
+            "Extra leading pre-roll seconds rendered on this non-lipsync I2V attempt and trimmed "
+            "at assembly to bypass start-frame motion stiffness."
+        ),
+    )
+
+    @field_validator("preroll_seconds", mode="before")
+    @classmethod
+    def _reject_bool_preroll_seconds(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("preroll_seconds must be a number, not a boolean.")
+        return value
+
     regressed: bool = Field(
         default=False,
         description=(

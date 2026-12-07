@@ -303,7 +303,11 @@ def test_reference_sheet_uses_appearance_and_first_costume(project, sample_png, 
         reference.generate_candidates(project, manifest, comfy, templates, None, count=1)
     graph = fake.queued[0]
     prompt = graph["1"]["inputs"]["text"]
-    assert "beauty mark under her left eye" in prompt and "floor-length black cape" in prompt
+    assert (
+        "beauty mark under one eye" in prompt
+        and "VIEWER'S RIGHT" in prompt
+        and "floor-length black cape" in prompt
+    )
     assert "Four equal panels in a single horizontal row" in prompt
     assert (graph["2"]["inputs"]["width"], graph["2"]["inputs"]["height"]) == (2048, 896)
 
@@ -983,7 +987,7 @@ def test_solo_vs_listener_two_shot_vs_both_singing_together_end_to_end():
     s2_motion = prompts.compose_motion_prompt(manifest, s2)
     assert "Only Odalie is singing; Elias listens with mouth closed." in s2_still
     assert "Also in frame (Elias):" in s2_still
-    assert "while Elias listens with mouth closed, not singing." in s2_motion
+    assert "while Elias keeps mouth gently closed (not singing) and reacts" in s2_motion
 
     # 3. Both singing together: widened to MEDIUM_CLOSE, both in characters & singers
     assert s3.framing is Framing.MEDIUM_CLOSE

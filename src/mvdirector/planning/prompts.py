@@ -44,6 +44,116 @@ _STILL_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Literal acting-freeze phrases that video models obey by locking performers into mannequins.
+# Guarded to avoid weather/environment nouns ("frozen lake", "frozen window") and camera locks
+# ("static camera", "locked camera").
+_FREEZE_WORD_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:stands?|sits?|stays?|remains?|holds?)\s+"
+            r"(?:(?:completely|utterly|totally|perfectly|eerily|dead)\s+)?"
+            r"(?:frozen\s+in\s+place|frozen\s+still|frozen|motionless|immobile|"
+            r"statue[\s-]?like|rigidly\s+still|dead\s+still)\b",
+            re.IGNORECASE,
+        ),
+        "holds position with subtle natural breathing and gentle micro-movement",
+    ),
+    (
+        re.compile(
+            r"\b(?:standing|sitting|staying|remaining|holding)\s+"
+            r"(?:(?:completely|utterly|totally|perfectly|eerily|dead)\s+)?"
+            r"(?:frozen\s+in\s+place|frozen\s+still|frozen|motionless|immobile|"
+            r"statue[\s-]?like|rigidly\s+still|dead\s+still)\b",
+            re.IGNORECASE,
+        ),
+        "holding position with subtle natural breathing and gentle micro-movement",
+    ),
+    (
+        re.compile(r"\bfrozen\s+in\s+place\b", re.IGNORECASE),
+        "quietly still with subtle natural breathing and micro-movement",
+    ),
+    (
+        re.compile(
+            r"\bbody\s+(?:locked|frozen)\s+(?:motionless|rigid(?:ly)?|still)\b",
+            re.IGNORECASE,
+        ),
+        "body poised with subtle natural breathing and gentle tension",
+    ),
+    (
+        re.compile(
+            r"\b(?:completely|utterly|totally|perfectly|eerily|dead)\s+"
+            r"(?:motionless|immobile|frozen|rigid)\b"
+            r"(?!\s+(?:camera|frame|shot|lens|tripod|lake|river|pond|water|ground|street|"
+            r"window|glass|rain|snow|air|world|landscape|tundra|ice))",
+            re.IGNORECASE,
+        ),
+        "quietly still with subtle natural breathing and micro-movement",
+    ),
+    (
+        re.compile(r"\b(?:without|never)\s+moving\s+a\s+muscle\b", re.IGNORECASE),
+        "with subtle natural breathing and eye micro-movement",
+    ),
+    (
+        re.compile(r"\b(?:goes|going|went|go)\s+limp\b", re.IGNORECASE),
+        "relaxes heavily with slow natural breathing",
+    ),
+)
+
+# Explicit non-standard world/scale/physics rules in visual_bible.rules worth repeating per shot
+# so video models do not snap back to ordinary real-world scale or gravity after cuts.
+_WORLD_PHYSICS_RULE_RE = re.compile(
+    r"\b(?:miniature|tiny\s+(?:\d|human|person|people|character|traveler|singer|figure)|"
+    r"\d+(?:\.\d+)?\s*(?:cm|mm|inch(?:es)?)\s+tall|"
+    r"giant\s+(?:world|scale|objects?|leaves?|grass|furniture|insects?|raindrops?)|"
+    r"oversized\s+(?:world|scale|environment|objects?|surroundings)|"
+    r"zero[\s-]?gravity|weightless(?:ness)?|low[\s-]?gravity|inverted\s+gravity|"
+    r"reverse\s+gravity|underwater\s+physics|floating\s+mid[\s-]?air|"
+    r"world\s+(?:scale|physics)\s+rule|scale\s+rule)\b",
+    re.IGNORECASE,
+)
+_EXCLUSION_RULE_PREFIX_RE = re.compile(
+    r"^\s*(?:never\s+show|do\s+not\s+show|don't\s+show|avoid\s+showing|no\s+)",
+    re.IGNORECASE,
+)
+
+# Unilateral anatomical lateral cues on character sheets (e.g. "scar on her left cheek",
+# "crimson fingerless glove on her right hand", "prosthetic left arm").
+_VIEWER_OR_BILATERAL_RE = re.compile(
+    r"\b(?:viewer'?s?\s+(?:left|right)|frame[\s-]+(?:left|right)|camera[\s-]+(?:left|right)|"
+    r"stage\s+(?:left|right)|left\s+and\s+right|both\s+sides?|left[\s-]+to[\s-]+right)\b",
+    re.IGNORECASE,
+)
+_ANAT_HEAD_PARTS = (
+    r"cheek|eye|eyebrow|brow|ear|temple|jaw|jawline|lip|nostril|"
+    r"side\s+of\s+(?:(?:the|his|her|their)\s+)?(?:face|head|hair)"
+)
+_ANAT_BODY_PARTS = (
+    r"shoulder|arm|forearm|elbow|wrist|hand|palm|fingers?|thumb|sleeve|cuff|"
+    r"lapel|chest|breast\s+pocket|pocket|hip|thigh|leg|knee|ankle|boot|shoe|collar|glove"
+)
+_ANAT_LATERAL_RE = re.compile(
+    rf"\b(?P<side>left|right)\s+(?P<part>{_ANAT_HEAD_PARTS}|{_ANAT_BODY_PARTS})\b",
+    re.IGNORECASE,
+)
+_ANAT_HEAD_CHECK_RE = re.compile(rf"^(?:{_ANAT_HEAD_PARTS})$", re.IGNORECASE)
+_POSSESSIVE_BEFORE_SIDE_RE = re.compile(
+    r"\b(?:his|her|their|the)\s+(?:left|right)\s+(?=(?:"
+    + _ANAT_HEAD_PARTS
+    + r"|"
+    + _ANAT_BODY_PARTS
+    + r")\b)",
+    re.IGNORECASE,
+)
+_ARTICLE_ADJ_BEFORE_SIDE_RE = re.compile(
+    r"\b(a|an)\s+((?:[a-z]+(?:-[a-z]+)*\s+){1,2})(?:left|right)\s+(?=(?:"
+    + _ANAT_HEAD_PARTS
+    + r"|"
+    + _ANAT_BODY_PARTS
+    + r")\b)",
+    re.IGNORECASE,
+)
+_LEADING_SECTION_PREFIX_RE = re.compile(r"^(?:Always|Wearing)\s*:\s*", re.IGNORECASE)
+
 # Rear-view / over-the-shoulder cues where frontal facial features cause actors to spin around.
 # Exclude backlighting phrases ("rim light from behind", "candle key from behind left") so
 # frontal/3/4 shots with backlight never lose facial features or swap off frontal references.
@@ -414,6 +524,119 @@ def strip_still_words(motion_text: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
+def scrub_freeze_words(motion_text: str) -> str:
+    """Replace literal acting-freeze phrasing with living stillness micro-motion cues.
+
+    Video models obey phrases like ``stands frozen in place`` or ``completely motionless``
+    literally, locking performers into wax mannequins while leaving environmental nouns
+    (``frozen lake``) and camera locks (``static camera``) untouched.
+    """
+    cleaned = motion_text
+    for pattern, replacement in _FREEZE_WORD_REPLACEMENTS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def rewrite_sheet_asymmetry_for_viewer(description: str, layout: str) -> str:
+    """Convert unilateral anatomical left/right cues into pure viewer-side panel mappings.
+
+    When a character sheet description places an asymmetric trait anatomically (e.g.,
+    ``scar on her left cheek`` or ``glove on her right hand``), image models frequently fail
+    to mirror-swap the body detail between front and back panels. Naming both the anatomical
+    side and the opposite viewer side in the same prompt also causes models to duplicate the
+    detail onto both sides. This rewrites matched unilateral phrases to side-neutral wording
+    and appends explicit pure viewer-side panel placement rules for ``layout``.
+    """
+    text = description.strip()
+    if not text:
+        return text
+
+    clauses = re.split(r"(?<=[.;])\s+|\s*,\s*(?=(?:and|with|wearing|has|a|an|one)\b)", text)
+    rewritten_clauses: list[str] = []
+    mappings: list[str] = []
+    seen_targets: set[tuple[bool, str, str]] = set()
+
+    for clause in clauses:
+        stripped = clause.strip()
+        if not stripped:
+            continue
+        if _VIEWER_OR_BILATERAL_RE.search(stripped):
+            rewritten_clauses.append(stripped)
+            continue
+        matches = list(_ANAT_LATERAL_RE.finditer(stripped))
+        if not matches:
+            rewritten_clauses.append(stripped)
+            continue
+        # Only rewrite clauses with a single unambiguous anatomical side (avoid bilateral clauses
+        # that contrast "left hand ... right hand" in the same phrase without splitting cleanly).
+        sides_in_clause = {m.group("side").lower() for m in matches}
+        if len(sides_in_clause) != 1:
+            rewritten_clauses.append(stripped)
+            continue
+
+        anat_side = next(iter(sides_in_clause))
+        part = matches[0].group("part").strip()
+        is_head = bool(_ANAT_HEAD_CHECK_RE.match(part))
+        # Strip the conflicting anatomical word so only viewer-side coordinates appear in prompt.
+        neutral = _POSSESSIVE_BEFORE_SIDE_RE.sub("one ", stripped)
+        neutral = _ARTICLE_ADJ_BEFORE_SIDE_RE.sub(r"\1 \2", neutral)
+        neutral = _ANAT_LATERAL_RE.sub(lambda m: f"one {m.group('part')}", neutral)
+        neutral = re.sub(r"\b(?:one\s+){2,}", "one ", neutral, flags=re.IGNORECASE)
+        neutral = re.sub(r"\b(?:a|an)\s+one\b", "one", neutral, flags=re.IGNORECASE)
+        rewritten_clauses.append(neutral)
+
+        # Physical viewer-side mapping:
+        # Character's anatomical LEFT -> VIEWER'S RIGHT in front views, VIEWER'S LEFT in back views,
+        # and visible when profile faces VIEWER'S LEFT.
+        front_side = "VIEWER'S RIGHT" if anat_side == "left" else "VIEWER'S LEFT"
+        back_side = "VIEWER'S LEFT" if anat_side == "left" else "VIEWER'S RIGHT"
+        profile_dir = "VIEWER'S LEFT" if anat_side == "left" else "VIEWER'S RIGHT"
+        trait_label = _LEADING_SECTION_PREFIX_RE.sub("", neutral).rstrip(".,;:")
+
+        if layout == "columns":
+            if is_head:
+                rule = (
+                    f"{trait_label}: in the left-top frontal headshot place it on {front_side} "
+                    f"(other side clean); in the left-bottom profile headshot turn head toward "
+                    f"{profile_dir} so it is clearly visible."
+                )
+            else:
+                rule = (
+                    f"{trait_label}: in the center full-body front column place it on "
+                    f"{front_side} (other side plain); in the right full-body back column "
+                    f"SWAP it to {back_side} (other side plain)."
+                )
+        elif layout == "headless_3panel":
+            if is_head:
+                continue
+            rule = (
+                f"{trait_label}: in the left front column place it on {front_side} "
+                f"(other side plain); in the right back column SWAP it to {back_side} "
+                f"(other side plain)."
+            )
+        else:
+            if is_head:
+                rule = (
+                    f"{trait_label}: in frontal and face close-up panels place it on {front_side} "
+                    f"(other side clean)."
+                )
+            else:
+                rule = (
+                    f"{trait_label}: in frontal panels place it on {front_side} "
+                    f"(other side plain); in any back panel SWAP it to {back_side} "
+                    f"(other side plain)."
+                )
+        target_key = (is_head, anat_side, part.lower())
+        if target_key not in seen_targets:
+            seen_targets.add(target_key)
+            mappings.append(rule)
+
+    if not mappings:
+        return text
+    rebuilt = " ".join(c if c[-1] in ".!?" else f"{c}." for c in rewritten_clauses if c)
+    return f"{rebuilt} Strict viewer-side asymmetry: {' '.join(mappings)}"
+
+
 def is_rear_view_prompt(text: str) -> bool:
     """True when ``text`` specifies over-the-shoulder or back-of-head staging."""
     return bool(_REAR_VIEW_RE.search(text))
@@ -597,6 +820,11 @@ def fit_prompt_budget(prompt: str, max_chars: int, *, keep_tail: int = 2) -> str
     head = sentences[0]
     tail = sentences[-keep_tail:] if keep_tail > 0 else []
     middle = sentences[1 : len(sentences) - len(tail)]
+    # Pin non-standard world/scale rules into the protected tail even if Style/bans follow them.
+    pinned_world = [s for s in middle if s.startswith("World rule:")]
+    if pinned_world:
+        middle = [s for s in middle if not s.startswith("World rule:")]
+        tail = [*pinned_world, *tail]
     reserved = len(head) + sum(len(t) + 1 for t in tail)
     if reserved >= max_chars:
         tail_str = " ".join(tail)
@@ -829,10 +1057,13 @@ as id='sakura' with name='さくら').
   wear (faint scuffs, tarnished edges, natural handling wear) rather than factory-fresh CGI sheen.
 - rules: 4 to 10 short rules that every shot follows (camera language, physical camera placement,
   continuity, effects, how much of the video shows the performers). For duets or groups, write
-  rules that apply across the cast rather than locking every shot to a single character. Only
-  rules a shot-by-shot director can act on. Ignore audio-production negative tags in the music
-  style brief (such as '-acoustic guitar', '-rock drums', or '-rap verses')—never turn music genre
-  exclusions into visual rules, because naming excluded objects in prompts risks drawing them."""
+  rules that apply across the cast rather than locking every shot to a single character. If the
+  concept uses non-standard physical scale or world physics (such as miniature characters, giant
+  environments, or zero gravity), state that scale/physics rule explicitly here so it is reinforced
+  in every shot. Only rules a shot-by-shot director can act on. Ignore audio-production negative
+  tags in the music style brief (such as '-acoustic guitar', '-rock drums', or '-rap verses')—never
+  turn music genre exclusions into visual rules, because naming excluded objects in prompts risks
+  drawing them."""
 
 SHOTS_SYSTEM = """You are the director of a music video. Timing is already fixed. For each shot
 you are given, choose the creative details.
@@ -1020,12 +1251,21 @@ Rules:
   tightening on a coat lapel, chin tilting toward window light, weight shifting onto the back
   heel, exhale misting in cold air—never vague adverbs like 'sadly' or 'passionately') and
   physical camera operation (describe handheld physics such as subtle operator breathing sway,
-  small weight shifts, and soft starts and stops rather than bare labels). Describe movement,
-  acting/expression changes, ambient motion (including falling rain or drifting snow when the
-  scene is rainy/snowy), and camera motion ONLY—never re-describe locked wardrobe items,
-  permanent facial features, hair details, or static room/set decor already fixed in the first
-  frame (re-describing static details causes video models to drift off the starting still). Keep
-  camera moves gentle and stable
+  small weight shifts, and soft starts and stops rather than bare labels). Real-time action
+  budgeting: fit physical actions to real-world seconds—roughly 1 clear beat per 2 seconds (1 beat
+  in a 2-3s shot; at most 1-2 unhurried beats in a 4-5s shot). Never cram 3+ sequential multi-step
+  actions (standing up, crossing a room, grabbing props, exiting) into one short clip; spend prompt
+  detail on micro-acting inside 1-2 beats rather than stacking more actions. Avoid literal freeze
+  words ('stands frozen in place', 'completely motionless', 'without moving a muscle', 'goes
+  limp')—video models obey them like wax mannequins; describe living stillness instead (steady
+  breathing, subtle eye focus shifts, natural blinking). In multi-character shots where one person
+  sings or speaks while co-stars listen, describe active silent physical reactions for the
+  listeners (eyes tracking, slight head tilt, weight shift, natural blinking, mouth closed).
+  Describe movement, acting/expression changes, ambient motion (including falling rain or drifting
+  snow when the scene is rainy/snowy), and camera motion ONLY—never re-describe locked wardrobe
+  items, permanent facial features, hair details, or static room/set decor already fixed in the
+  first frame (re-describing static details causes video models to drift off the starting still).
+  Keep camera moves gentle and stable
   on lipsync shots so the singing mouth stays clearly tracked. On 'broll' and 'performance' clips,
   keep motion physically steady—one continuous camera move plus smooth ambient or body motion—and
   avoid sudden violent impacts, collapses, or multi-stage chaotic events that trigger video-model
@@ -1118,8 +1358,10 @@ letters, digits, and underscores only.
   realistic patina and lived-in wear (faint scuffs, tarnished edges, natural handling wear) rather
   than factory-fresh CGI sheen.
 - rules: 4 to 10 short actionable visual direction rules (camera language, physical camera
-  placement, lighting evolution, motion rhythm, uninhabited staging). Ignore audio-production
-  negative tags in the music style brief—never turn music genre exclusions into visual rules."""
+  placement, lighting evolution, motion rhythm, uninhabited staging). If the concept uses
+  non-standard scale or world physics (such as miniature macro scale or zero gravity), state it
+  explicitly here so it is reinforced in every shot. Ignore audio-production negative tags in the
+  music style brief—never turn music genre exclusions into visual rules."""
 
 NARRATIVE_SHOTS_ADDENDUM = """VIDEO STYLE — NARRATIVE / NON-LIPSYNC PERFORMANCE:
 - This video has NO lip-sync shots. Every 'performance' shot shows the character(s) acting,
@@ -1851,6 +2093,7 @@ def _format_character_sheet(
     )
     if pin_details:
         description = _with_pinned(character, description)
+    description = rewrite_sheet_asymmetry_for_viewer(description, layout)
     return template.format(
         layout=PANEL_LAYOUT[layout],
         panels=_sheet_panels(layout),
@@ -1909,11 +2152,12 @@ def state_sheet_prompt(
     state = character.state(state_id)
     invariants = character.pinned()
     invariants_note = f" Keep {_sentence(invariants)}" if invariants else ""
+    wardrobe_text = rewrite_sheet_asymmetry_for_viewer(state.description, layout) if state else ""
     return STATE_SHEET_TEMPLATE.format(
         invariants_note=invariants_note,
         layout=PANEL_LAYOUT[layout],
         panels=_sheet_panels(layout),
-        wardrobe=state.description if state else "",
+        wardrobe=wardrobe_text,
         studio=_sheet_studio(layout, background),
     )
 
@@ -2301,16 +2545,38 @@ def merged_learned_rules(
     return merged
 
 
+def _world_physics_rules(bible: VisualBible) -> list[str]:
+    """Extract explicit non-standard scale/world-physics rules from ``bible.rules``."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in bible.rules:
+        if not raw or not _WORLD_PHYSICS_RULE_RE.search(raw):
+            continue
+        if _EXCLUSION_RULE_PREFIX_RE.match(raw):
+            continue
+        norm = sanitize_prompt_text(raw)
+        if not norm:
+            continue
+        key = norm.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(norm)
+    return out
+
+
 def _bible_constraint_clauses(
     bible: VisualBible,
     *,
     extra_learned_rules: Sequence[str] | None = None,
 ) -> list[str]:
-    """Build sanitized prompt clauses from learned_rules, camera_bans, and lighting_bans.
+    """Build sanitized clauses from world-physics rules, learned_rules, and camera/lighting bans.
 
     Deliberately excludes ``palette_hex`` so raw ``#RRGGBB`` codes never enter diffusion prompts.
     """
     clauses: list[str] = []
+    world_rules = _world_physics_rules(bible)
+    if world_rules:
+        clauses.append(f"World rule: {'; '.join(world_rules)}.")
     rules = merged_learned_rules(bible, extra_learned_rules)
     if rules:
         clauses.append(f"Production notes: {'; '.join(rules)}.")
@@ -2873,7 +3139,9 @@ def compose_motion_prompt(
             parts.append(f"Stand-in mapping: {shot.previz_mapping.strip()}")
     if shot.allow_cuts:
         parts.append(_montage_synopsis(manifest, [shot]))
-    raw_motion = strip_still_words(shot.video.prompt_override or shot.motion_prompt)
+    raw_motion = scrub_freeze_words(
+        strip_still_words(shot.video.prompt_override or shot.motion_prompt)
+    )
     parts.append(raw_motion)
     if reference_notation == "tags":
         parts.append("Animate starting from @image1.")
@@ -2904,11 +3172,14 @@ def compose_motion_prompt(
             solo_label = solo_char.name or solo_id or "The singer"
             listeners = [c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id]
             listener_text = join_names(listeners)
-            verb = "listen" if len(listeners) > 1 else "listens"
+            keep_verb = "keep" if len(listeners) > 1 else "keeps"
+            react_verb = "react" if len(listeners) > 1 else "reacts"
             mouth_noun = "mouths" if len(listeners) > 1 else "mouth"
             parts.append(
                 f"{solo_label} sings with clear, natural mouth movement {target_audio} while "
-                f"{listener_text} {verb} with {mouth_noun} closed, not singing."
+                f"{listener_text} {keep_verb} {mouth_noun} gently closed (not singing) and "
+                f"{react_verb} with natural silent presence (eyes tracking, subtle head tilt, "
+                f"natural blinking, gentle breathing and posture shifts)."
             )
         elif len(singing) == 1 and len(manifest.characters) > 1 and singing[0][0] is not None:
             solo_id, solo_char, _ = singing[0]
@@ -3064,7 +3335,11 @@ def draft_grid_motion_prompt(
     if shots:
         parts.append(_montage_synopsis(manifest, shots))
     sub_descriptions = [
-        strip_still_words((s.video.prompt_override or s.motion_prompt or s.still_prompt).strip())
+        scrub_freeze_words(
+            strip_still_words(
+                (s.video.prompt_override or s.motion_prompt or s.still_prompt).strip()
+            )
+        )
         or f"{_FRAMING_LABEL.get(s.framing, 'medium')} shot in {s.setting or 'the scene'}"
         for s in shots
     ]
