@@ -352,18 +352,56 @@ class SetupBlueprintReply(_Reply):
 class SectionBeatReply(_Reply):
     section: str = ""
     emotion: str = ""
+    story_function: str = ""
+    entry_state: str = ""
     visual_beat: str = ""
+    blocking: str = ""
+    beat_progression: list[str] = Field(default_factory=list)
+    exit_state: str = ""
     camera_energy: str = ""
     target_asl_sec: float | None = None
     shot_scale_progression: list[Framing] = Field(default_factory=list)
     visual_setup: str = ""
 
     @field_validator(
-        "section", "emotion", "visual_beat", "camera_energy", "visual_setup", mode="before"
+        "section",
+        "emotion",
+        "story_function",
+        "entry_state",
+        "visual_beat",
+        "blocking",
+        "exit_state",
+        "camera_energy",
+        "visual_setup",
+        mode="before",
     )
     @classmethod
     def _coerce_null_str(cls, value: object) -> object:
-        return _none_to_str(value)
+        coerced = _none_to_str(value)
+        if isinstance(coerced, str):
+            return sanitize_prompt_text(coerced, max_chars=400)
+        return coerced
+
+    @field_validator("beat_progression", mode="before")
+    @classmethod
+    def _coerce_beat_progression(cls, value: object) -> list[str]:
+        if value is None:
+            return []
+        raw_items: list[str]
+        if isinstance(value, str):
+            raw_items = value.splitlines()
+        elif isinstance(value, list):
+            raw_items = [item for item in value if isinstance(item, str)]
+        else:
+            return []
+        cleaned: list[str] = []
+        for item in raw_items:
+            text = sanitize_prompt_text(item, max_chars=240)
+            if text:
+                cleaned.append(text)
+            if len(cleaned) >= 8:
+                break
+        return cleaned
 
     @field_validator("target_asl_sec", mode="before")
     @classmethod
@@ -602,6 +640,9 @@ def build_manifest(
             *(exclusions or ()),
         ]
     )
+    solo_vocals = _is_solo_vocal_track(
+        config, analysis, lyrics_text=lyrics_text, style_text=style_text
+    )
     if llm is None:
         log.warning("LLM disabled: using rule-based direction. Edit manifest.json to refine it.")
         manifest.visual_bible = prompts.sync_bible_exclusions(
@@ -647,6 +688,7 @@ def build_manifest(
             video_style=video_style,
             exclusions=merged_exclusions,
             max_props=config.planning.max_props,
+            solo_vocals=solo_vocals,
         )
     explicit_asl_sections = {
         b.section.strip().casefold()
@@ -673,7 +715,6 @@ def build_manifest(
         explicit_sections=explicit_asl_sections,
         from_llm=llm is not None,
     )
-    solo_vocals = config.planning.vocals == "solo"
     voice_map = (
         _map_voices_to_characters(analysis, manifest)
         if video_style is VideoStyle.LIPSYNC and not solo_vocals
@@ -687,6 +728,7 @@ def build_manifest(
             lambda shot: _shot_singer_hint(
                 shot, analysis, manifest.characters, voice_map, solo_vocals=solo_vocals
             ),
+            allow_action_performance=len(manifest.shots) >= 12,
         )
     _direct_shots(
         manifest,
@@ -695,8 +737,9 @@ def build_manifest(
         analysis=analysis,
         voice_map=voice_map,
         style_text=style_text,
+        solo_vocals=solo_vocals,
     )
-    _populate_slice_mutes(manifest, analysis, voice_map)
+    _populate_slice_mutes(manifest, analysis, voice_map, solo_vocals=solo_vocals)
     _report_mix(
         manifest.shots,
         has_bible=llm is not None,
@@ -716,16 +759,25 @@ def _build_interpretation(raw: SongInterpretationReply | None) -> SongInterpreta
     napkin_motif = raw.napkin_motif.strip()
     beats = [
         SectionBeat(
-            section=b.section.strip(),
-            emotion=b.emotion.strip(),
-            visual_beat=b.visual_beat.strip(),
-            camera_energy=b.camera_energy.strip(),
+            section=sanitize_prompt_text(b.section, max_chars=160),
+            emotion=sanitize_prompt_text(b.emotion, max_chars=240),
+            story_function=sanitize_prompt_text(b.story_function, max_chars=240),
+            entry_state=sanitize_prompt_text(b.entry_state, max_chars=320),
+            visual_beat=sanitize_prompt_text(b.visual_beat, max_chars=400),
+            blocking=sanitize_prompt_text(b.blocking, max_chars=320),
+            beat_progression=[
+                cleaned
+                for step in b.beat_progression[:8]
+                if (cleaned := sanitize_prompt_text(step, max_chars=240))
+            ],
+            exit_state=sanitize_prompt_text(b.exit_state, max_chars=320),
+            camera_energy=sanitize_prompt_text(b.camera_energy, max_chars=240),
             target_asl_sec=b.target_asl_sec,
             shot_scale_progression=list(b.shot_scale_progression),
             visual_setup=b.visual_setup.strip().upper(),
         )
         for b in raw.section_beats
-        if b.section.strip()
+        if sanitize_prompt_text(b.section, max_chars=160)
     ]
     meaning = raw.meaning.strip()
     tone = raw.tone.strip()
@@ -802,6 +854,7 @@ def _write_bible(
     video_style: VideoStyle = VideoStyle.LIPSYNC,
     exclusions: Sequence[str] = (),
     max_props: int = 3,
+    solo_vocals: bool = False,
 ) -> None:
     section_list = "\n".join(f"- {name}" for name in _section_order(lyrics_text)) or "(none)"
     parts = [f"MUSIC STYLE AND BRIEF:\n{style_text}"]
@@ -922,6 +975,12 @@ def _write_bible(
                 wardrobe=_dedup_wardrobe(item.wardrobe),
             )
         if len(characters) > 1:
+            characters = _order_characters_primary_first(
+                characters,
+                bible_appearance=bible.appearance,
+                analysis=analysis,
+                solo_vocals=solo_vocals,
+            )
             primary = next(iter(characters.values()))
             if not primary.wardrobe and bible.wardrobe:
                 primary.wardrobe = _dedup_wardrobe(bible.wardrobe)
@@ -1112,18 +1171,22 @@ def _thin_lipsync(
     shots: list[Shot],
     max_share: float,
     singer_of: Callable[[Shot], str | None] | None = None,
+    *,
+    allow_action_performance: bool = False,
 ) -> None:
-    """Turn sung shots into cutaways until singing to camera fits ``max_share`` of the song.
+    """Turn excess sung shots into cutaways or narrative action until singing fits ``max_share``.
 
-    A cutaway keeps the vocal and drops the singer, so there is no face to keep consistent and
-    nothing to lip-sync. The quietest non-hook shots go first. Chorus and hook shots and the last
-    sung shot stay on camera, and the singer is never off screen for more than
-    ``_MAX_CUTAWAY_RUN`` shots.
+    By default, thinned non-hook shots become character-free ``BROLL`` cutaways (capped at
+    ``_MAX_CUTAWAY_RUN`` consecutive cutaways). When ``allow_action_performance=True`` (used on
+    full-length ``lipsync`` plans), higher-energy thinned vocal shots and long 4+ shot chorus
+    runs also yield ``PERFORMANCE`` action shots (``lock_mouth=True``) so characters can move,
+    interact, or react in wide/medium framing during sung sections instead of relying solely
+    on empty-scene object inserts.
     """
     total = sum(s.duration for s in shots)
     indexed_sung = [(i, s) for i, s in enumerate(shots) if s.type is ShotType.LIPSYNC]
     excess = sum(s.duration for _, s in indexed_sung) - max_share * total
-    if not indexed_sung or excess <= _SHARE_EPS:
+    if not indexed_sung:
         return
 
     last_sung = indexed_sung[-1][1]
@@ -1137,21 +1200,82 @@ def _thin_lipsync(
         if len(on_camera) > 1
         else {}
     )
-    candidates = [
-        (i, s) for i, s in indexed_sung if s is not last_sung and not _is_hook_section(s.section)
-    ]
-    for position, shot in sorted(candidates, key=lambda item: item[1].intensity):
-        if excess <= _SHARE_EPS:
-            break
-        if _cutaway_run(shots, position) > _MAX_CUTAWAY_RUN:
-            continue
-        singer = singers[position]
-        if singer is not None and singer in floor:
-            if on_camera[singer] - 1 < floor[singer]:
+    broll_dur = sum(s.duration for s in shots if s.type is ShotType.BROLL)
+    broll_cap = 0.25 * total
+    converted_broll = 0
+    converted_perf = 0
+
+    if excess > _SHARE_EPS:
+        candidates = [
+            (i, s)
+            for i, s in indexed_sung
+            if s is not last_sung and not _is_hook_section(s.section)
+        ]
+        for position, shot in sorted(candidates, key=lambda item: item[1].intensity):
+            if excess <= _SHARE_EPS:
+                break
+            can_broll = _cutaway_run(shots, position) <= _MAX_CUTAWAY_RUN
+            if not can_broll and not allow_action_performance:
                 continue
-            on_camera[singer] -= 1
-        shot.type = ShotType.BROLL
-        excess -= shot.duration
+            singer = singers[position]
+            if singer is not None and singer in floor:
+                if on_camera[singer] - 1 < floor[singer]:
+                    continue
+                on_camera[singer] -= 1
+            use_performance = allow_action_performance and (
+                not can_broll
+                or (broll_dur + shot.duration > broll_cap)
+                or (shot.intensity >= 0.55 and converted_broll > converted_perf)
+            )
+            if use_performance:
+                shot.type = ShotType.PERFORMANCE
+                shot.lock_mouth = True
+                converted_perf += 1
+            else:
+                shot.type = ShotType.BROLL
+                broll_dur += shot.duration
+                converted_broll += 1
+            excess -= shot.duration
+
+    # Break monotonous 4+ shot consecutive lip-sync runs (e.g. long choruses) with one interior
+    # wide/medium physical action beat while keeping the hook landing and final sung shot intact.
+    if allow_action_performance and max_share < 1.0:
+        idx = 0
+        while idx < len(shots):
+            if shots[idx].type is not ShotType.LIPSYNC:
+                idx += 1
+                continue
+            run_end = idx + 1
+            while run_end < len(shots) and shots[run_end].type is ShotType.LIPSYNC:
+                run_end += 1
+            run_len = run_end - idx
+            should_break_run = run_len >= 5 or (
+                run_len >= 4 and (excess > _SHARE_EPS or len(indexed_sung) >= 8)
+            )
+            if should_break_run:
+                pick = idx + 2
+                converted_at: int | None = None
+                while pick < run_end - 1:
+                    cand = shots[pick]
+                    singer = singers.get(pick)
+                    can_drop = cand is not last_sung and not (
+                        singer is not None
+                        and singer in floor
+                        and on_camera[singer] - 1 < floor[singer]
+                    )
+                    if can_drop:
+                        cand.type = ShotType.PERFORMANCE
+                        cand.lock_mouth = True
+                        if singer is not None and singer in floor:
+                            on_camera[singer] -= 1
+                        excess -= cand.duration
+                        converted_at = pick
+                        break
+                    pick += 1
+                if converted_at is not None:
+                    idx = converted_at + 1
+                    continue
+            idx = run_end
 
     if excess > _SHARE_EPS:
         floor_note = ", the half of each singer's shots that stays on camera," if floor else ""
@@ -1582,6 +1706,114 @@ def _is_empty_scene_prompt(
     return not bool(_PERFORMER_CUE_RE.search(cleaned))
 
 
+_LEAD_VOCALIST_ROLE_RE = re.compile(
+    r"\b(?:lead\s+(?:vocal(?:ist)?|singer)|primary\s+(?:vocal(?:ist)?|singer|performer)"
+    r"|main\s+(?:vocal(?:ist)?|singer)|solo\s+(?:vocal(?:ist)?|singer)|vocalist|singer)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _appearance_token_overlap(a: str, b: str) -> float:
+    tokens_a = set(re.findall(r"[a-z0-9]+", a.casefold()))
+    tokens_b = set(re.findall(r"[a-z0-9]+", b.casefold()))
+    if not tokens_a or not tokens_b:
+        return 0.0
+    return len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+
+
+def _order_characters_primary_first(
+    characters: dict[str, Character],
+    *,
+    bible_appearance: str = "",
+    analysis: Analysis | None = None,
+    solo_vocals: bool = False,
+) -> dict[str, Character]:
+    """Ensure the primary/lead vocalist is first in ``characters``."""
+    if len(characters) <= 1:
+        return characters
+    keys = list(characters.keys())
+    first_id = keys[0]
+    best_id: str | None = None
+
+    cleaned_bible_app = bible_appearance.strip()
+    if cleaned_bible_app:
+        scores = {
+            cid: _appearance_token_overlap(cleaned_bible_app, char.appearance)
+            for cid, char in characters.items()
+        }
+        ranked = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
+        top_id, top_score = ranked[0]
+        runner_up_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        if (
+            top_id != first_id
+            and top_score >= 0.50
+            and (top_score - scores[first_id]) >= 0.15
+            and (top_score - runner_up_score) >= 0.10
+        ):
+            best_id = top_id
+
+    if best_id is None:
+        first_char = characters[first_id]
+        if not _LEAD_VOCALIST_ROLE_RE.search(f"{first_id.replace('_', ' ')} {first_char.name}"):
+            role_matches = [
+                cid
+                for cid in keys[1:]
+                if _LEAD_VOCALIST_ROLE_RE.search(f"{cid.replace('_', ' ')} {characters[cid].name}")
+            ]
+            if len(role_matches) == 1:
+                best_id = role_matches[0]
+
+    if best_id is None and solo_vocals and analysis is not None:
+        reg_summary = describe_vocal_register(analysis.vocal_turns) or ""
+        want_rank = (
+            -1
+            if reg_summary.startswith("low male vocal register")
+            else (1 if reg_summary.startswith("high female vocal register") else 0)
+        )
+        if want_rank != 0 and _register_rank(characters[first_id]) == -want_rank:
+            reg_matches = [cid for cid in keys[1:] if _register_rank(characters[cid]) == want_rank]
+            if len(reg_matches) == 1:
+                best_id = reg_matches[0]
+
+    if best_id is None or best_id == first_id:
+        return characters
+    reordered: dict[str, Character] = {best_id: characters[best_id]}
+    for cid, char in characters.items():
+        if cid != best_id:
+            reordered[cid] = char
+    return reordered
+
+
+def _is_solo_vocal_track(
+    config: ProjectConfig,
+    analysis: Analysis | None,
+    *,
+    lyrics_text: str = "",
+    style_text: str = "",
+) -> bool:
+    """True when singing shots should stay locked to a single primary vocalist."""
+    if config.planning.vocals == "solo":
+        return True
+    if config.planning.vocals != "auto" or analysis is None:
+        return False
+    if has_multiple_section_singers(analysis, lyrics_text):
+        return False
+    profile = (
+        tuning_mod.profile_track(
+            lyrics_text=lyrics_text,
+            style_text=style_text,
+            title_hint=config.title,
+            analysis=analysis,
+        )
+        if (lyrics_text.strip() or style_text.strip())
+        else analysis.track_profile
+    )
+    if profile is not None:
+        return profile.vocal_mode == "solo"
+    solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    return len(solo_voices) == 1
+
+
 def _register_rank(char: Character) -> int:
     text = f"{char.name} {char.appearance}"
     low = len(_LOW_REGISTER_RE.findall(text))
@@ -1755,6 +1987,25 @@ def _resolve_shot_singers(
     if best_voice is None or seconds < 0.15:
         return sec_singers
     if best_voice == BOTH_VOICES and len(characters) >= 2:
+        solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+        # When diarization found only a single solo voice across the whole track (no voice_2)
+        # and neither section tags nor voice_map indicate a second vocalist, "both" reflects
+        # layered backing harmonies or double-tracking on a solo singer—never draft a
+        # non-singing cast member into shot.singers.
+        has_second_singer = (
+            len(sec_singers) >= 2
+            or len(solo_voices) >= 2
+            or len(solo_voices) == 0
+            or (voice_map is not None and len(set(voice_map.values())) >= 2)
+        )
+        if not has_second_singer:
+            if sec_singers:
+                return sec_singers
+            if voice_map:
+                only_voice = next(iter(solo_voices))
+                if only_voice in voice_map:
+                    return [voice_map[only_voice]]
+            return [next(iter(characters))] if shot.type is ShotType.LIPSYNC else []
         together = (
             sec_singers if len(sec_singers) >= 2 else _duet_character_ids(characters, voice_map)
         )
@@ -1877,10 +2128,12 @@ def _populate_slice_mutes(
     manifest: Manifest,
     analysis: Analysis,
     voice_map: dict[str, str],
+    *,
+    solo_vocals: bool = False,
 ) -> None:
     """Record foreign-singer and non-singing lead-in/tail mute spans on lip-sync slices."""
     shots = manifest.shots
-    multi_char = len(manifest.characters) > 1
+    multi_char = len(manifest.characters) > 1 and not solo_vocals
     vocal_spans = [(w.start, w.end) for w in analysis.vocal_windows if w.end > w.start]
     aligned_lyric_spans = [
         (ln.start, ln.end)
@@ -1932,52 +2185,55 @@ def _populate_slice_mutes(
                 if next_singers and next_singers != active:
                     handle_mutes.append((shot.end, s_end))
 
-        own_voice = dominant_voice(analysis.vocal_turns, shot.start, shot.end)
-        is_together_voice = is_together or own_voice == BOTH_VOICES
-        for turn in analysis.vocal_turns:
-            ov_s = max(s_start, turn.start)
-            ov_e = min(s_end, turn.end)
-            if ov_e - ov_s < 0.01:
-                continue
-            turn_char = voice_map.get(turn.voice)
-            if is_together_voice:
-                # On simultaneous duet shots, both mapped vocalists belong inside the shot body,
-                # while solo turns bleeding into handles from adjacent solo bars are muted (unless
-                # overlapping solo turns make the handle itself simultaneous 'both').
-                foreign_in_body = bool(active and turn_char is not None and turn_char not in active)
-                handle_is_both = turn.voice == BOTH_VOICES or (
-                    (
-                        ov_s < shot.start
-                        and dominant_voice(analysis.vocal_turns, ov_s, min(ov_e, shot.start))
-                        == BOTH_VOICES
+        if not solo_vocals:
+            own_voice = dominant_voice(analysis.vocal_turns, shot.start, shot.end)
+            is_together_voice = is_together or own_voice == BOTH_VOICES
+            for turn in analysis.vocal_turns:
+                ov_s = max(s_start, turn.start)
+                ov_e = min(s_end, turn.end)
+                if ov_e - ov_s < 0.01:
+                    continue
+                turn_char = voice_map.get(turn.voice)
+                if is_together_voice:
+                    # On simultaneous duet shots, both mapped vocalists belong inside the body,
+                    # while solo turns bleeding into handles from adjacent solo bars are muted
+                    # (unless overlapping solo turns make the handle itself simultaneous 'both').
+                    foreign_in_body = bool(
+                        active and turn_char is not None and turn_char not in active
                     )
-                    or (
-                        ov_e > shot.end
-                        and dominant_voice(analysis.vocal_turns, max(ov_s, shot.end), ov_e)
-                        == BOTH_VOICES
+                    handle_is_both = turn.voice == BOTH_VOICES or (
+                        (
+                            ov_s < shot.start
+                            and dominant_voice(analysis.vocal_turns, ov_s, min(ov_e, shot.start))
+                            == BOTH_VOICES
+                        )
+                        or (
+                            ov_e > shot.end
+                            and dominant_voice(analysis.vocal_turns, max(ov_s, shot.end), ov_e)
+                            == BOTH_VOICES
+                        )
                     )
-                )
-                foreign_in_handle = foreign_in_body or not handle_is_both
-            elif turn.voice == BOTH_VOICES:
-                # A solo singer is part of 'both' inside their own shot body, so only mute handles.
-                foreign_in_body = False
-                foreign_in_handle = bool(active or own_voice is not None)
-            else:
-                foreign_solo = (
-                    turn_char is not None and bool(active) and turn_char not in active
-                ) or (not voice_map and own_voice is not None and turn.voice != own_voice)
-                foreign_in_body = foreign_solo
-                foreign_in_handle = foreign_solo
+                    foreign_in_handle = foreign_in_body or not handle_is_both
+                elif turn.voice == BOTH_VOICES:
+                    # A solo singer belongs to 'both' inside their shot body; only mute handles.
+                    foreign_in_body = False
+                    foreign_in_handle = bool(active or own_voice is not None)
+                else:
+                    foreign_solo = (
+                        turn_char is not None and bool(active) and turn_char not in active
+                    ) or (not voice_map and own_voice is not None and turn.voice != own_voice)
+                    foreign_in_body = foreign_solo
+                    foreign_in_handle = foreign_solo
 
-            if foreign_in_handle:
-                if ov_s < shot.start:
-                    handle_mutes.append((ov_s, min(ov_e, shot.start)))
-                if ov_e > shot.end:
-                    handle_mutes.append((max(ov_s, shot.end), ov_e))
-            if foreign_in_body:
-                in_s, in_e = max(ov_s, shot.start), min(ov_e, shot.end)
-                if in_e - in_s >= 0.01:
-                    body_mutes.append((in_s, in_e))
+                if foreign_in_handle:
+                    if ov_s < shot.start:
+                        handle_mutes.append((ov_s, min(ov_e, shot.start)))
+                    if ov_e > shot.end:
+                        handle_mutes.append((max(ov_s, shot.end), ov_e))
+                if foreign_in_body:
+                    in_s, in_e = max(ov_s, shot.start), min(ov_e, shot.end)
+                    if in_e - in_s >= 0.01:
+                        body_mutes.append((in_s, in_e))
 
         merged_body = _merge_spans(body_mutes)
         muted_body_dur = sum(b - a for a, b in merged_body)
@@ -2072,7 +2328,13 @@ def _direct_shots(
     analysis: Analysis | None = None,
     voice_map: dict[str, str] | None = None,
     style_text: str = "",
+    solo_vocals: bool | None = None,
 ) -> None:
+    effective_solo_vocals = (
+        solo_vocals
+        if solo_vocals is not None
+        else _is_solo_vocal_track(config, analysis, style_text=style_text)
+    )
     monotonic = config.planning.wardrobe_monotonic
     wardrobe = _Wardrobe(manifest.character.wardrobe_ids, monotonic)
     cast_wardrobes = {
@@ -2097,7 +2359,7 @@ def _direct_shots(
                     voice_map=voice_map,
                     style_text=style_text,
                     video_style=config.planning.video_style,
-                    solo_vocals=config.planning.vocals == "solo",
+                    solo_vocals=effective_solo_vocals,
                     opening_seconds=config.planning.opening_seconds,
                     extra_learned_rules=config.planning.learned_rules,
                 )
@@ -2156,7 +2418,7 @@ def _direct_shots(
                 analysis,
                 manifest.characters,
                 voice_map,
-                solo_vocals=config.planning.vocals == "solo",
+                solo_vocals=effective_solo_vocals,
             )
             section_chars = _characters_in_text(shot.section, manifest.characters)
             requested_char: str | None = None
@@ -2398,6 +2660,204 @@ def _clock(seconds: float) -> str:
     return f"{int(seconds // 60)}:{int(seconds % 60):02d}"
 
 
+def _resolve_beat_index_for_occurrence(
+    bible: VisualBible,
+    section: str,
+    occurrence: int,
+) -> int | None:
+    """Resolve the ``occurrence``-th (0-based) matching ``SectionBeat`` index for ``section``."""
+    interp = bible.interpretation
+    if interp is None or not interp.section_beats or not section.strip():
+        return None
+    beats = interp.section_beats
+    norm = " ".join(section.split()).casefold()
+    exact = [i for i, b in enumerate(beats) if " ".join(b.section.split()).casefold() == norm]
+    if exact:
+        return exact[min(occurrence, len(exact) - 1)]
+    fallback = bible.find_section_beat(section)
+    if fallback is None:
+        return None
+    for i, b in enumerate(beats):
+        if b is fallback:
+            return i
+    return None
+
+
+def _shot_beat_indices(shots: Sequence[Shot], bible: VisualBible) -> dict[str, int]:
+    """Map each shot id to its resolved ``SectionBeat`` index, respecting repeated sections."""
+    mapping: dict[str, int] = {}
+    occ_counts: dict[str, int] = {}
+    idx = 0
+    total = len(shots)
+    while idx < total:
+        raw_sec = shots[idx].section or ""
+        norm_sec = " ".join(raw_sec.split()).casefold()
+        if not norm_sec:
+            idx += 1
+            continue
+        run_end = idx + 1
+        while (
+            run_end < total
+            and " ".join((shots[run_end].section or "").split()).casefold() == norm_sec
+        ):
+            run_end += 1
+        occ = occ_counts.get(norm_sec, 0)
+        occ_counts[norm_sec] = occ + 1
+        beat_idx = _resolve_beat_index_for_occurrence(bible, raw_sec, occ)
+        if beat_idx is not None:
+            for s in shots[idx:run_end]:
+                mapping[s.id] = beat_idx
+        idx = run_end
+    return mapping
+
+
+def _format_scene_arcs_for_batch(
+    bible: VisualBible,
+    batch: Sequence[Shot],
+    *,
+    all_shots: Sequence[Shot] | None = None,
+) -> str:
+    """Format Layer 2 scene context (previous exit -> active scenes -> next entry) for a batch."""
+    interp = bible.interpretation
+    if interp is None or not interp.section_beats:
+        return ""
+    beats = interp.section_beats
+    shot_to_beat = _shot_beat_indices(all_shots if all_shots is not None else batch, bible)
+    active_indices: list[int] = []
+    seen: set[int] = set()
+    for shot in batch:
+        idx = shot_to_beat.get(shot.id)
+        if idx is None:
+            idx = _resolve_beat_index_for_occurrence(bible, shot.section or "", 0)
+        if idx is not None and idx not in seen:
+            seen.add(idx)
+            active_indices.append(idx)
+    if not active_indices:
+        return ""
+
+    def _clean(val: str, limit: int = 320) -> str:
+        return sanitize_prompt_text(val, max_chars=limit) if val else ""
+
+    beat_lines: list[str] = []
+    first_idx = min(active_indices)
+    if first_idx > 0:
+        prev_beat = beats[first_idx - 1]
+        prev_parts = [
+            f"{label}: {val}"
+            for label, val in (
+                ("story_function", _clean(prev_beat.story_function, 240)),
+                ("exit_state", _clean(prev_beat.exit_state or prev_beat.visual_beat, 320)),
+            )
+            if val
+        ]
+        if prev_parts:
+            beat_lines.append(
+                f"- [PREV SCENE] {_clean(prev_beat.section, 160)} | " + " | ".join(prev_parts)
+            )
+
+    for idx in active_indices:
+        beat = beats[idx]
+        clean_prog = [_clean(step, 240) for step in beat.beat_progression[:8] if _clean(step, 240)]
+        prog_text = (
+            " -> ".join(f"({i + 1}) {step}" for i, step in enumerate(clean_prog))
+            if clean_prog
+            else ""
+        )
+        details = [
+            f"{label}: {val}"
+            for label, val in (
+                ("story_function", _clean(beat.story_function, 240)),
+                ("entry_state", _clean(beat.entry_state, 320)),
+                ("emotion", _clean(beat.emotion, 240)),
+                ("visual beat", _clean(beat.visual_beat, 400)),
+                ("blocking", _clean(beat.blocking, 320)),
+                ("beat_progression", prog_text),
+                ("exit_state", _clean(beat.exit_state, 320)),
+                ("camera/energy", _clean(beat.camera_energy, 240)),
+                ("visual setup", _clean(beat.visual_setup, 32)),
+                (
+                    "target ASL",
+                    f"{beat.target_asl_sec:.1f}s" if beat.target_asl_sec is not None else "",
+                ),
+                (
+                    "shot_scale_progression",
+                    " -> ".join(f.value for f in beat.shot_scale_progression),
+                ),
+            )
+            if val
+        ]
+        if details:
+            beat_lines.append(
+                f"- [ACTIVE SCENE] {_clean(beat.section, 160)} | " + " | ".join(details)
+            )
+
+    last_idx = max(active_indices)
+    if last_idx + 1 < len(beats):
+        next_beat = beats[last_idx + 1]
+        next_parts = [
+            f"{label}: {val}"
+            for label, val in (
+                ("story_function", _clean(next_beat.story_function, 240)),
+                ("entry_state", _clean(next_beat.entry_state or next_beat.visual_beat, 320)),
+            )
+            if val
+        ]
+        if next_parts:
+            beat_lines.append(
+                f"- [NEXT SCENE] {_clean(next_beat.section, 160)} | " + " | ".join(next_parts)
+            )
+
+    if not beat_lines:
+        return ""
+    return "SECTION ARCS FOR THIS BATCH:\n" + "\n".join(beat_lines)
+
+
+def _scene_beat_map(shots: Sequence[Shot], bible: VisualBible) -> dict[str, tuple[int, int, str]]:
+    """Map each shot id to ``(pos_in_scene, total_in_scene, assigned_beat)`` per contiguous run."""
+    result: dict[str, tuple[int, int, str]] = {}
+    interp = bible.interpretation
+    beats = interp.section_beats if interp is not None else []
+    occ_counts: dict[str, int] = {}
+    idx = 0
+    total = len(shots)
+    while idx < total:
+        raw_sec = shots[idx].section or ""
+        norm_sec = " ".join(raw_sec.split()).casefold()
+        if not norm_sec:
+            idx += 1
+            continue
+        run_end = idx + 1
+        while (
+            run_end < total
+            and " ".join((shots[run_end].section or "").split()).casefold() == norm_sec
+        ):
+            run_end += 1
+        run_len = run_end - idx
+        occ = occ_counts.get(norm_sec, 0)
+        occ_counts[norm_sec] = occ + 1
+        beat_idx = _resolve_beat_index_for_occurrence(bible, raw_sec, occ)
+        beat = beats[beat_idx] if beat_idx is not None else None
+        prog = (
+            [
+                cleaned
+                for step in beat.beat_progression[:8]
+                if (cleaned := sanitize_prompt_text(step, max_chars=240))
+            ]
+            if beat is not None
+            else []
+        )
+        for offset_in_run, shot in enumerate(shots[idx:run_end]):
+            pos = offset_in_run + 1
+            if prog:
+                p_idx = min(len(prog) - 1, offset_in_run * len(prog) // run_len)
+                assigned = f"({p_idx + 1}/{len(prog)}) {prog[p_idx]}"
+            else:
+                assigned = ""
+            result[shot.id] = (pos, run_len, assigned)
+        idx = run_end
+    return result
+
+
 def _ask_for_batch(
     manifest: Manifest,
     batch: list[Shot],
@@ -2515,39 +2975,9 @@ def _ask_for_batch(
         )
     # Place per-batch sections after all project-static context so repeated batches share a
     # byte-identical leading prefix for KV-cache / prompt-cache reuse across providers.
-    if interp is not None and interp.section_beats:
-        seen_beats: set[str] = set()
-        beat_lines: list[str] = []
-        for s in batch:
-            beat = bible.find_section_beat(s.section)
-            if beat is None:
-                continue
-            key = beat.section.casefold()
-            if key in seen_beats:
-                continue
-            seen_beats.add(key)
-            details = [
-                f"{label}: {val}"
-                for label, val in (
-                    ("emotion", beat.emotion),
-                    ("visual beat", beat.visual_beat),
-                    ("camera/energy", beat.camera_energy),
-                    ("visual setup", beat.visual_setup),
-                    (
-                        "target ASL",
-                        f"{beat.target_asl_sec:.1f}s" if beat.target_asl_sec is not None else "",
-                    ),
-                    (
-                        "shot_scale_progression",
-                        " -> ".join(f.value for f in beat.shot_scale_progression),
-                    ),
-                )
-                if val
-            ]
-            if details:
-                beat_lines.append(f"- {beat.section} | " + " | ".join(details))
-        if beat_lines:
-            lines.append("SECTION ARCS FOR THIS BATCH:\n" + "\n".join(beat_lines))
+    scene_arcs_block = _format_scene_arcs_for_batch(bible, batch, all_shots=manifest.shots)
+    if scene_arcs_block:
+        lines.append(scene_arcs_block)
     previous = manifest.shots[max(0, offset - _CONTEXT_SHOTS) : offset]
     if previous:
         prev_lines = []
@@ -2565,12 +2995,15 @@ def _ask_for_batch(
                 bits.append(f"camera_angle={s.camera_angle!r}")
             if s.camera_side:
                 bits.append(f"camera_side={s.camera_side}")
+            if s.still_prompt:
+                bits.append(f"visual={_motion_summary(s.still_prompt)!r}")
             if s.motion_prompt:
                 bits.append(f"motion={_motion_summary(s.motion_prompt)!r}")
             prev_lines.append("- " + " ".join(bits))
         lines.append(
-            "ALREADY DIRECTED (for continuity — vary framing, camera_angle by >= 30°, and "
-            "camera_side on the next cut):\n" + "\n".join(prev_lines)
+            "ALREADY DIRECTED (for continuity — advance the visual action from the previous shot, "
+            "and vary framing, camera_angle by >= 30°, and camera_side on the next cut):\n"
+            + "\n".join(prev_lines)
         )
     if current_wardrobe:
         lines.append(f"CURRENT WARDROBE STATE: {current_wardrobe}")
@@ -2581,6 +3014,7 @@ def _ask_for_batch(
         if active_states:
             lines.append(f"CURRENT WARDROBE BY CHARACTER: {active_states}")
     total = manifest.duration or 1.0
+    scene_positions = _scene_beat_map(manifest.shots, bible)
     shot_lines = []
     last_pace = pace_label(previous[-1].intensity) if previous else None
     for s in batch:
@@ -2613,6 +3047,13 @@ def _ask_for_batch(
             if active_stems:
                 stem_hint = f" stems=[{', '.join(active_stems)}]"
         opening_flag = "opening=true " if s.is_opening_at(opening_seconds) else ""
+        scene_hint = ""
+        if s.id in scene_positions:
+            pos_in_scene, total_in_scene, assigned_beat = scene_positions[s.id]
+            if total_in_scene >= 2:
+                scene_hint = f"scene_shot={pos_in_scene}/{total_in_scene} "
+            if assigned_beat:
+                scene_hint += f"scene_beat={assigned_beat!r} "
         cue_bundle = _collect_shot_musical_cues(s, analysis)
         extra_tail = ""
         if cue_bundle.cues:
@@ -2621,7 +3062,8 @@ def _ask_for_batch(
             extra_tail += " editorial_lock=true"
         shot_lines.append(
             f"- id={s.id} {opening_flag}section={s.section or '(instrumental lead-in)'!r} "
-            f"{singer_hint}at={_clock(s.start)} ({s.start / total:.0%} through the song) "
+            f"{scene_hint}{singer_hint}at={_clock(s.start)} "
+            f"({s.start / total:.0%} through the song) "
             f"type={s.type.value} duration={s.duration:.1f}s intensity={s.intensity:.2f} "
             f"{pace_note}{stem_hint} lyrics={s.lyrics or '(instrumental)'!r}{extra_tail}"
         )
@@ -2889,6 +3331,8 @@ def _apply_creative(
             _apply_rule_based_with_set(shot, bible, creative.setting)
             return
         shot.type = effective_type
+    if shot.type is ShotType.PERFORMANCE and (shot.lyrics or "").strip():
+        shot.lock_mouth = True
     shot.framing = creative.framing or _default_framing(shot)
     if shot.type is ShotType.LIPSYNC and _TIGHT_TO_WIDE.index(shot.framing) > _TIGHT_TO_WIDE.index(
         lipsync_widest
@@ -4145,16 +4589,61 @@ def _enforce_framing_readability_and_cuts(
         max_for_dur = 2 if curr.duration < 1.5 else 3
         allowed_max = min(max_ls_idx, max_for_dur) if curr.type is ShotType.LIPSYNC else max_for_dur
         allowed_min = 1 if len(curr.characters) >= 2 else 0
-        # Prefer stepping tighter on higher intensity, wider on lower intensity.
-        step_order = (
-            (cur_idx - 1, cur_idx + 1) if curr.intensity >= 0.55 else (cur_idx + 1, cur_idx - 1)
-        )
+        # Prefer stepping wider on tight PERFORMANCE shots so they breathe out into medium/wide;
+        # otherwise step tighter on higher intensity and wider on lower intensity.
+        if curr.type is ShotType.PERFORMANCE and cur_idx <= 1:
+            step_order = (cur_idx + 1, cur_idx - 1)
+        else:
+            step_order = (
+                (cur_idx - 1, cur_idx + 1) if curr.intensity >= 0.55 else (cur_idx + 1, cur_idx - 1)
+            )
         for cand_idx in step_order:
             if allowed_min <= cand_idx <= allowed_max and cand_idx != cur_idx:
                 curr.framing = scale_order[cand_idx]
                 _reconcile_shot_framing_prompts(curr)
                 same_run = 1
                 break
+
+    # 3. Contrast PERFORMANCE framing against tight LIPSYNC portraits: when a video mixes both
+    #    shot types and >=2.0s LLM-directed PERFORMANCE shots are boxed between tight shots (or
+    #    >60% of >=2.0s PERFORMANCE shots stay stuck in close_up/medium_close), open eligible
+    #    PERFORMANCE shots out to medium/wide so physical staging and scale carry the narrative.
+    has_lipsync = any(s.type is ShotType.LIPSYNC for s in shots)
+    eligible_perf = [
+        i
+        for i, s in enumerate(shots)
+        if s.type is ShotType.PERFORMANCE and s.duration >= 2.0 and bool(s.camera_angle.strip())
+    ]
+    if has_lipsync and eligible_perf:
+        tight_framings = (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        tight_perf_count = sum(1 for i in eligible_perf if shots[i].framing in tight_framings)
+        too_tight_overall = (tight_perf_count / len(eligible_perf)) > 0.60
+        for idx in eligible_perf:
+            curr = shots[idx]
+            if curr.framing not in tight_framings:
+                continue
+            prev_shot = shots[idx - 1] if idx > 0 else None
+            next_shot = shots[idx + 1] if idx + 1 < len(shots) else None
+            prev_tight = prev_shot is not None and prev_shot.framing in tight_framings
+            next_tight = next_shot is not None and next_shot.framing in tight_framings
+            boxed_tight = prev_tight and next_tight
+            if not boxed_tight and not too_tight_overall:
+                continue
+            neighbor_framings = {s.framing for s in (prev_shot, next_shot) if s is not None}
+            preferred = (
+                (Framing.WIDE, Framing.MEDIUM)
+                if (curr.duration >= 3.0 and curr.intensity >= 0.45)
+                else (Framing.MEDIUM, Framing.WIDE)
+            )
+            chosen = next((f for f in preferred if f not in neighbor_framings), None)
+            if chosen is None:
+                if not boxed_tight:
+                    continue
+                chosen = preferred[0]
+            curr.framing = chosen
+            _reconcile_shot_framing_prompts(curr)
+            tight_perf_count -= 1
+            too_tight_overall = (tight_perf_count / len(eligible_perf)) > 0.60
 
 
 def _apply_doc2_guards(

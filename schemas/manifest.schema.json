@@ -950,10 +950,42 @@
           "title": "Emotion",
           "type": "string"
         },
+        "story_function": {
+          "default": "",
+          "description": "How this scene advances the overall story or emotional arc (e.g. setup, inciting turn, complication, escalation, climax, resolution).",
+          "title": "Story Function",
+          "type": "string"
+        },
+        "entry_state": {
+          "default": "",
+          "description": "Physical or emotional starting state handing off from the previous scene.",
+          "title": "Entry State",
+          "type": "string"
+        },
         "visual_beat": {
           "default": "",
           "description": "What happens visually or narratively here to express the lyrics and music.",
           "title": "Visual Beat",
+          "type": "string"
+        },
+        "blocking": {
+          "default": "",
+          "description": "Character spatial staging and relationship in this section (e.g. solo protagonist, characters separated across distinct spaces, pursuing, or reunited together).",
+          "title": "Blocking",
+          "type": "string"
+        },
+        "beat_progression": {
+          "description": "Ordered 2-5 sequential visual or story beats within this scene so consecutive shots progress chronologically instead of repeating the same static moment.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Beat Progression",
+          "type": "array"
+        },
+        "exit_state": {
+          "default": "",
+          "description": "Physical or emotional ending state handing off into the next scene.",
+          "title": "Exit State",
           "type": "string"
         },
         "camera_energy": {

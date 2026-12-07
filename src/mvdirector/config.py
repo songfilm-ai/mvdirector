@@ -1152,10 +1152,10 @@ class PlanningConfig(_Section):
     vocals: Literal["auto", "solo", "multi"] = Field(
         default="auto",
         description=(
-            "How many vocalists sing on camera: 'auto' (and 'multi', which currently behaves "
-            "the same) maps solo, duet and ensemble singers from lyrics and diarized vocal "
-            "turns; 'solo' locks all singing shots to the primary protagonist so secondary story "
-            "characters never lip-sync."
+            "How many vocalists sing on camera: 'auto' locks single-vocalist tracks (including "
+            "tracks with layered backing harmonies) to the primary vocalist while routing detected "
+            "duets/ensembles across singers; 'solo' always locks singing shots to the primary "
+            "vocalist; 'multi' always enables multi-singer routing from lyrics and vocal turns."
         ),
     )
     wardrobe_monotonic: bool = Field(

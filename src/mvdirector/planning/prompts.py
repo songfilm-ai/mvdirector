@@ -701,20 +701,33 @@ as id='sakura' with name='さくら').
     and vocal delivery translate into visual rhythm, lighting contrast, and movement.
   - visual_motifs: 2 to 5 short recurring visual metaphors or symbols grounded in the song's
     meaning (not merely literal objects named once in a lyric).
-  - literal_traps: 2 to 5 literal-illustration lyric cliches to cross out and avoid depicting
-    directly (for example, never stage literal 'driving through the rain' if the lyric says so;
-    translate the emotion into visual subtext; leave empty [] on instrumental tracks).
+  - literal_traps: 2 to 5 abstract or metaphorical lyric cliches to cross out and avoid depicting
+    as literal symbols (for example, never stage literal 'driving through the rain' or a giant
+    hourglass for 'time'; translate abstract metaphors into visual subtext; never cross out
+    concrete story locations, characters, or physical plot events explicitly requested in the
+    director guidance or literal narrative lyrics; leave empty [] on instrumental tracks).
   - lyric_music_friction: one sentence on any irony, contrast, or tension between the lyrics and
     the musical arrangement.
   - anchor_lines: 3 to 5 key lyric phrases carrying the song's emotional thesis, reserved for
     hero/eye-contact frames (empty [] on instrumental tracks).
   - napkin_motif: one concrete, 5-second-sketchable thumbnail silhouette or frame (The Napkin Test).
   - section_beats: one entry per song section, in order, using the EXACT section names listed
-    under SONG SECTIONS (do not invent or rename sections), each with:
+    under SONG SECTIONS (do not invent or rename sections), serving as the Layer 2 scene-by-scene
+    treatment connecting each scene to the overall story or emotional arc, each with:
     - section: exact section name from SONG SECTIONS.
     - emotion: the emotional state or shift in this section.
+    - story_function: how this scene advances the overall film (e.g. world setup, inciting turn,
+      rising complication, midpoint shift, climax, resolution, or atmospheric release).
+    - entry_state: concrete physical or emotional starting state handing off from the prior scene.
     - visual_beat: what happens visually or narratively here to express the lyrics and music,
       including how light, contrast, and color temperature shift with the section's energy.
+    - blocking: character spatial staging and relationship in this section (e.g. solo protagonist,
+      characters separated across distinct spaces or elevations, pursuing, or reunited together —
+      explicitly state when cast members must stay in separate frames until a later payoff).
+    - beat_progression: ordered list of 2 to 5 sequential visual or story beats within this scene
+      so consecutive shots advance chronologically from entry_state to exit_state instead of
+      repeating the same static pose or image.
+    - exit_state: concrete physical or emotional ending state handing off into the next scene.
     - camera_energy: how shot scale, pacing, and performance intensity should feel here.
     - target_asl_sec: Step 7 target average shot length in seconds for this section (shorter in
       choruses/peaks, longer in verses/breakdowns).
@@ -735,8 +748,12 @@ as id='sakura' with name='さくら').
   3-5 person subgroups across shots). Match every character's gender
   presentation and total cast size strictly to the vocal cues in the style brief and lyrics (for
   example, a solo female vocal track must have exactly one female lead; never invent unmentioned
-  co-characters or reuse example names). Every singer or recurring performer MUST have their own
-  entry in 'characters' with:
+  co-characters or reuse example names). Always list the primary/lead vocalist FIRST in
+  'characters' (non-singing narrative characters, if any, come after the vocalist(s)). Any
+  recurring non-singing story figure, antagonist, or creature appearing in two or more shots (even
+  as a silhouette or distant presence) should also get its own dedicated entry here (after the
+  vocalist(s)) or in 'props' with a locked form so its silhouette never mutates across shots. Every
+  singer or recurring performer MUST have their own entry in 'characters' with:
   - id: short ASCII lowercase identifier (letters, digits and underscores, e.g. 'lead_vocal',
     'vocalist_1', 'vocalist_2', 'guitarist').
   - name: display name or role invented specifically for this song (never copy generic example
@@ -801,7 +818,9 @@ as id='sakura' with name='さくら').
 - escalation_anchor_sec: timestamp in seconds (<= 90.0 on tracks >= 90s) of the non-negotiable
   Second-Act Escalation overcoming the 90-second slump.
 - negative_prompt: comma-separated things to avoid.
-- settings: 3 to 6 distinct sets. Each has a name, the sections of the song it serves
+- settings: 3 to 6 distinct sets. Honor every distinct story location explicitly requested in the
+  director guidance or narrative arc (up to 6 sets)—never silently drop an opening or transition
+  location just to minimize set count. Each has a name, the sections of the song it serves
   (sections), a description of how it looks (for an image model, describing the room/environment
   layout, surfaces, lighting, and one mid-depth architectural landmark without camera-framing
   directives like 'focus on a close-up' and without listing movable cutaway props that belong only
@@ -818,7 +837,9 @@ as id='sakura' with name='さくら').
 - props: 0 to 3 recurring hero objects grounded specifically in this song's lyrics or concept (use
   an empty list if none are needed; never invent generic sci-fi discs or unrelated props). Each
   has id (short lowercase identifier), name, sections, and a purely visual description with
-  approximate scale in centimeters, finish, and affirmative descriptions of its physical form and
+  approximate scale in centimeters, exact silhouette geometry (e.g. cylindrical vs rectangular
+  form and proportions so shape never drifts across shots), finish, and affirmative descriptions of
+  its physical form and
   materials ONLY (never embed room-placement clauses—placement belongs in each shot's still_prompt
   so it is never repeated twice and never spawns duplicate copies; no sound/audio descriptions,
   and in shot prompts refer to props by natural prose, never by snake_case ids; when text or
@@ -863,7 +884,11 @@ Rules:
   motion_prompt; always use the character's display name.
 - setting: use the exact name of one set from the visual bible, chosen for the shot's song
   section. Follow each set's sections and movement notes.
-- props: list of hero prop ids from PROPS visible in this shot (empty list when none appear).
+- props: list of hero prop ids from PROPS visible in this shot (empty list when none appear). On
+  tight close_up or medium_close 'lipsync' shots, only include a prop when the character physically
+  holds or wears it in upper-torso frame; keep large environmental or moving action props in
+  medium or wide 'performance' or 'broll' shots rather than parked statically behind a chest-up
+  portrait.
 - wardrobe: use the id of one wardrobe state for the shot's primary character. It is what that
   character wears in the shot's FIRST frame. A costume change may happen during a shot; the next
   shot then uses the new state. Each character's wardrobe only moves forward through their list.
@@ -886,11 +911,15 @@ Rules:
   face framing checks. On close_up and medium_close shots, describe ONLY face, neck, shoulders,
   upper torso, and raised hands—never mention boots, shoes, feet, legs, lower skirt hems, or
   ground/floor at their feet, and never write 'waist up' or 'medium shot' for a medium_close shot.
-- Shots given as 'performance' have no vocals. Keep them as 'performance' (performer visibly on
-  camera, not singing) or change them to 'broll' (no performer) where a cutaway serves the song,
-  without putting more than two 'broll' shots in a row. Never leave type as 'performance' if
-  still_prompt describes only an empty landscape, building, or object with no performer in frame:
-  any shot with no performer MUST be 'broll'.
+- Shots given as 'performance' are non-singing character shots (either on instrumental spans or
+  narrative action beats playing over vocals—the performer NEVER sings or opens their mouth to
+  sing). Contrast 'performance' clearly against tight camera-facing 'lipsync' portraits: favor
+  medium and wide environmental framing, full-body physical movement, spatial blocking, off-camera
+  eyelines, and active interaction with sets and props rather than static chest-up camera-facing
+  poses. Keep them as 'performance' or change them to 'broll' (no performer) where a cutaway
+  serves the song, without putting more than two 'broll' shots in a row. Never leave type as
+  'performance' if still_prompt describes only an empty landscape, building, or object with no
+  performer in frame: any shot with no performer MUST be 'broll'.
 - Shots given as 'broll' are cutaways: the vocal plays over them and no singer is shown. Keep
   them 'broll', with character and wardrobe null. NEVER place any named cast member, singer, or
   recognizable close-up human face in a 'broll' shot (any shot featuring a named character or
@@ -925,14 +954,21 @@ Rules:
   below, level with, or passing through tables, walls, or solid objects, and never slice or
   occlude a performer's body with foreground furniture edges.
 - Follow the production rules you are given.
-- Serve the SONG INTERPRETATION (meaning, tone, music feel, visual motifs) and the current
-  section's SECTION ARCS beat (emotion, visual beat, camera energy) in every shot. Express the
-  emotional subtext and musical style through performance, staging, light, and recurring motifs
-  rather than literally illustrating isolated lyric words ("see-say" literalism is forbidden on
-  BOTH b-roll and singer shots: e.g. never draw literal paper castles for "paper castles", literal
-  clocks/hourglasses for "time", literal hearts for "heartbreak", or literal neon signs spelling
-  lyric words). Unless the visual bible explicitly centers on a mirror, never place mirrors or
-  mirror reflections of performers in still_prompt or motion_prompt.
+- Serve the SONG INTERPRETATION (Layer 1: overall meaning, tone, music feel, visual motifs) and
+  the current section's SECTION ARCS beat (Layer 2: story_function, entry_state -> beat_progression
+  -> exit_state, emotion, visual beat, blocking, camera energy) in every shot. Follow the scene
+  handoffs ([PREV SCENE] exit_state -> [ACTIVE SCENE] -> [NEXT SCENE] entry_state) and advance
+  chronologically through each shot's scene_shot and scene_beat (plus ALREADY DIRECTED visual
+  context) so consecutive shots progress the scene instead of repeating the prior shot's static
+  pose. Strictly honor each section's 'blocking' cue: when characters are spatially separated,
+  distant, at odds, or estranged in a section, keep them in separate frames or distinct depths—
+  never place them shoulder-to-shoulder together until the section beat that reunites them. Avoid
+  cliche symbol literalism for abstract metaphors (e.g. never draw literal clocks/hourglasses for
+  "time", literal hearts for "heartbreak", or literal neon signs spelling lyric words), while
+  actively staging concrete narrative plot beats, locations, and physical character actions
+  established in the visual bible and section beats. Unless the visual bible explicitly centers on
+  a mirror, never place mirrors or mirror reflections of performers in still_prompt or
+  motion_prompt.
 - Use the position in the song and the section to shape energy: build tension toward
   choruses, release in them, hold still where the song is stripped back. Match energy to
   intensity (0 calm to 1 peak). In the last shots before a chorus or drop, tighten the framing and
@@ -956,11 +992,13 @@ Rules:
 - Shape the video like the song. Open on a striking, specific image in the very first shot and
   opening hook shots marked opening=true (establish character and world quickly: prefer a
   close_up or medium_close of the lead, or the strongest visual motif in dramatic light, and avoid
-  a slow plain establishing pan). First verse: restrained, one look. First chorus: the first
-  escalation, so change the set, the framing or the light from the verse. Second verse: never a
-  repeat of the first; add a complication (a new angle, set, prop or costume beat). Bridge: break
-  the pattern of the shots before it (a different set, light or pace). Final chorus: the payoff,
-  bringing earlier looks back together. Close on an image that lingers.
+  a slow plain establishing pan). First verse: establish the world and characters cleanly (one
+  grounded look for intimate songs, or up to two contrasting locations when the story arc opens
+  across two spaces—never repeat the exact same static pose across consecutive verse shots). First
+  chorus: the first escalation, so change the set, the framing or the light from the verse.
+  Second verse: never a repeat of the first; add a complication (a new angle, set, prop or costume
+  beat). Bridge: break the pattern of the shots before it (a different set, light or pace). Final
+  chorus: the payoff, bringing earlier looks back together. Close on an image that lingers.
 - Pace is built from four levers that stack: cut speed, movement in the frame, shot scale (the
   closer the lens, the faster it feels) and camera movement. Each shot has a pace (calm, moderate
   or high) and a note when it changes from the shot before. Raise the pace by tightening the
@@ -1078,7 +1116,9 @@ letters, digits, and underscores only.
   - napkin_motif: one concrete, 5-second-sketchable thumbnail silhouette or frame (The Napkin Test).
   - section_beats: one entry per song section, in order, using the EXACT section names listed
     under SONG SECTIONS (empty list if SONG SECTIONS is '(none)'), each with section, emotion,
-    visual_beat, camera_energy, target_asl_sec (Step 7 target average shot length in seconds),
+    story_function (how this scene advances the overall visual journey), entry_state, visual_beat,
+    beat_progression (ordered list of 2 to 5 sequential visual moments inside this scene),
+    exit_state, camera_energy, target_asl_sec (Step 7 target average shot length in seconds),
     shot_scale_progression (ordered wide/medium/medium_close/close_up list), and visual_setup
     ('A'-'E').
 - concept: two to four sentences on the overarching visual journey that ties the film together.
@@ -1144,6 +1184,9 @@ Rules:
 - 30-degree camera-angle rule & anti-repetition: shift the camera axis by at least 30 degrees and
   vary 'camera_angle' and 'camera_side' ('left', 'center', or 'right') across consecutive shots in
   the same setting so no two neighboring cuts repeat the same camera setup.
+- Follow the Layer 2 scene progression in SECTION ARCS FOR THIS BATCH ([PREV SCENE] exit_state ->
+  [ACTIVE SCENE] story_function & beat_progression -> [NEXT SCENE] entry_state) and advance each
+  shot through its assigned scene_shot/scene_beat rather than repeating the prior shot's visual.
 - Optical language & precipitation: describe optical behavior rather than camera/lens/lighting
   hardware brand names (never ARRI, Alexa, Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure,
   Profoto, or Zeiss Supreme). In still_prompt, depict wet weather via wet surfaces, puddles, and
