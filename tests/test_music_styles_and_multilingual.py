@@ -157,6 +157,46 @@ class TestNLanguageStratifiedHintAndAlignment:
         assert aligned[1].start == pytest.approx(2.5, abs=0.05)
         assert aligned[1].end == pytest.approx(4.7, abs=0.05)
 
+    def test_edge_expansion_does_not_pull_already_matched_repeated_word(self) -> None:
+        lines = [LyricLine(text="yeah we dance")]
+        words = [
+            lyrics_mod.Word(word="yeah", start=0.5, end=1.0),
+            lyrics_mod.Word(word="yeah", start=2.0, end=2.5),
+            lyrics_mod.Word(word="we", start=2.5, end=2.8),
+            lyrics_mod.Word(word="dance", start=2.8, end=3.3),
+        ]
+        aligned = lyrics_mod.align_lines_to_words(lines, words)
+        assert aligned[0].start == pytest.approx(2.0, abs=0.05)
+        assert aligned[0].end == pytest.approx(3.3, abs=0.05)
+
+    def test_stratified_vocab_hint_giant_opening_line_never_starves_later_scripts(self) -> None:
+        lines = [
+            LyricLine(text="word " * 1000),
+            LyricLine(text="真夜中の光"),
+            LyricLine(text="별빛 아래"),
+        ]
+        hint = lyrics_mod.build_stratified_vocab_hint(lines, max_chars=800)
+        assert len(hint) <= 800
+        assert "真夜中" in hint
+        assert "별빛" in hint
+
+    def test_fuzzy_alignment_stays_fast_on_large_unmatched_rap_track(self) -> None:
+        import time
+
+        rap_lines = [
+            LyricLine(text=f"rapid lyrical cadence pattern number {i} alpha beta gamma delta")
+            for i in range(150)
+        ]
+        rap_words = [
+            lyrics_mod.Word(word=f"misheard{i}", start=i * 0.15, end=(i + 1) * 0.15)
+            for i in range(1200)
+        ]
+        t0 = time.perf_counter()
+        aligned = lyrics_mod.align_lines_to_words(rap_lines, rap_words)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 2.0
+        assert len(aligned) == 150
+
     def test_unicode_anchor_line_matching(self) -> None:
         anchors = ["我们一起奔向黎明的尽头", "밤하늘 별빛 아래 노래해"]
         assert planner._match_anchor_line("我们一起奔向黎明尽头", anchors) == anchors[0]
