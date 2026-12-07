@@ -1570,6 +1570,48 @@
           "description": "Optional project-relative driving motion video path.",
           "title": "Driving Video"
         },
+        "driving_video_bpm": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 20.0,
+              "maximum": 300.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional known native tempo (BPM) of shot.driving_video.",
+          "title": "Driving Video Bpm"
+        },
+        "driving_video_beat_offset": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional beat phase offset in seconds inside shot.driving_video.",
+          "title": "Driving Video Beat Offset"
+        },
+        "driving_video_retime": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override video.driving_video_retime for this shot (null defers to project config).",
+          "title": "Driving Video Retime"
+        },
         "lock_mouth": {
           "default": false,
           "description": "Keep the subject's mouth closed and steady during non-singing shots.",

@@ -45,11 +45,13 @@ from mvdirector.config import ProfileEscalationRule, VideoConfig, validate_max_c
 from mvdirector.errors import BudgetExceeded, ComfyJobError, ConfigError, MediaToolError
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
+from mvdirector.generation.driving_retiming import retime_driving_video_for_shot
 from mvdirector.models import (
     BASE_STATE,
     MAX_SIMULTANEOUS_MEMBERS,
     WIDE_ENSEMBLE_MIN_MEMBERS,
     WIDE_ENSEMBLE_STILL_SIZE,
+    Analysis,
     AssetKind,
     AssetState,
     AssetStatus,
@@ -355,6 +357,8 @@ class ShotRunner:
         self._identities: dict[tuple[str, ...], IdentityReference] = {}
         self._warned: set[str] = set()
         self._analysis_beats: list[float] | None = None
+        self._analysis_cache: Analysis | None = None
+        self._analysis_loaded: bool = False
         self._cache: ComfyRenderCache | None = (
             ComfyRenderCache(project.path(".comfy_cache"))
             if project.config.comfy.cache_enabled
@@ -2849,6 +2853,13 @@ class ShotRunner:
 
     def _select_optimal_in_offset(self, shot: Shot, video_path: Path) -> float:
         """Run optional clip_selector plugin on non-lipsync videos, clamped to handles."""
+        retime_enabled = (
+            shot.driving_video_retime
+            if shot.driving_video_retime is not None
+            else self._project.config.video.driving_video_retime
+        )
+        if bool((shot.driving_video or "").strip()) and retime_enabled:
+            return 0.0
         selector_name = self._project.config.plugins.clip_selector
         if (
             not selector_name
@@ -4192,9 +4203,31 @@ class ShotRunner:
             driving_video if driving_video is not None else self._driving_video_for(shot, template)
         )
         if resolved_driving is not None:
-            params["driving_video"] = self._upload(
-                self._with_audio(resolved_driving), client=client
+            retime_enabled = (
+                shot.driving_video_retime
+                if shot.driving_video_retime is not None
+                else video.driving_video_retime
             )
+            if retime_enabled:
+                try:
+                    driving_upload_path, _retime_plan = retime_driving_video_for_shot(
+                        self._project,
+                        shot,
+                        resolved_driving,
+                        analysis=self._load_analysis_cached(),
+                        gen_fps=gen_fps,
+                        gen_frames=gen_frames,
+                    )
+                except (MediaToolError, OSError, ValueError) as exc:
+                    log.warning(
+                        "Failed to retime driving video for %s (%s); using original with audio.",
+                        shot.id,
+                        exc,
+                    )
+                    driving_upload_path = self._with_audio(resolved_driving)
+            else:
+                driving_upload_path = self._with_audio(resolved_driving)
+            params["driving_video"] = self._upload(driving_upload_path, client=client)
             if template.accepts("lock_mouth"):
                 params["lock_mouth"] = bool(shot.lock_mouth)
             if template.accepts("detect_face"):
@@ -4383,6 +4416,18 @@ class ShotRunner:
             return None
         end_idx = min(len(frames), last_index + 1)
         return frames[max(0, end_idx - 4) : end_idx] or None
+
+    def _load_analysis_cached(self) -> Analysis | None:
+        """Load and cache ``analysis.json`` under ``_state_lock``, returning ``None`` if absent."""
+        lock = getattr(self, "_state_lock", nullcontext())
+        with lock:
+            if not getattr(self, "_analysis_loaded", False):
+                try:
+                    self._analysis_cache = self._project.load_analysis()
+                except Exception:  # noqa: BLE001
+                    self._analysis_cache = None
+                self._analysis_loaded = True
+            return getattr(self, "_analysis_cache", None)
 
     def _beats_for_shot(self, shot: Shot) -> list[float] | None:
         """Beat timestamps relative to ``shot.audio_slice.start`` for beat-motion telemetry."""
