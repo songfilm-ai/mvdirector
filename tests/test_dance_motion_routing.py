@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from mvdirector.comfy.router import ProfileRouter
 from mvdirector.comfy.workflow import WorkflowTemplate
@@ -382,8 +383,8 @@ def test_runner_lock_mouth_forwarding_and_missing_asset_fallback(tmp_path: Path)
         slot: WorkflowTemplate.load(slot, wf_dir / bname, root=wf_dir)
         for slot, bname in project.config.comfy.workflows.items()
     }
-    comfy = _RecordingComfy()
-    gates = QualityGates(image=_StubGate(), video=_StubGate(), face_analyzer=None)  # type: ignore[arg-type]
+    comfy: Any = _RecordingComfy()
+    gates: Any = QualityGates(image=_StubGate(), video=_StubGate(), face_analyzer=None)  # type: ignore[arg-type]
     policy = RetryPolicy(project.config.retry, 0, None)
     manifest = Manifest(title="routing-test", duration=10.0, fps=24, shots=[])
     runner = ShotRunner(project, manifest, comfy, gates, policy, templates, RunBudget(20))
