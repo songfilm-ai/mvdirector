@@ -4148,6 +4148,10 @@ class ShotRunner:
             params["driving_video"] = self._upload(
                 self._with_audio(resolved_driving), client=client
             )
+            if template.accepts("lock_mouth"):
+                params["lock_mouth"] = bool(shot.lock_mouth)
+            if template.accepts("detect_face"):
+                params["detect_face"] = "disable" if shot.lock_mouth else "enable"
         resolved_context = (
             context_source
             if context_source is not None

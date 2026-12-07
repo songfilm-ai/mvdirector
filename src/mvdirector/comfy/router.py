@@ -309,8 +309,11 @@ class ProfileRouter:
         )
         required_inputs: list[str] = []
         if strict_optional_caps:
-            if kind is AssetKind.VIDEO and shot.requires_first_last_frame:
-                required_inputs.append("first_last_frame")
+            if kind is AssetKind.VIDEO:
+                if shot.requires_first_last_frame or bool(shot.end_frame_path):
+                    required_inputs.append("first_last_frame")
+                if bool(shot.driving_video):
+                    required_inputs.append("driving_video")
             if kind is AssetKind.STILL:
                 if shot.requires_layout_sketch:
                     required_inputs.append("layout_sketch")
@@ -450,6 +453,20 @@ class ProfileRouter:
             return None
 
         is_lipsync = effective_requires_audio
+
+        # Explicit per-shot driving video routes to a motion-transfer slot when available.
+        if bool(shot.driving_video):
+            mt_prof = self._usable_slot(
+                "motion_transfer",
+                shot,
+                AssetKind.VIDEO,
+                excluded=excluded,
+                effective_requires_audio=False,
+                strict_optional_caps=False,
+            )
+            if mt_prof is not None and "driving_video" in mt_prof.capabilities.inputs:
+                return mt_prof
+
         if is_lipsync and is_duet:
             duet_prof = self._usable_slot(
                 "lipsync_duet",
@@ -461,6 +478,36 @@ class ProfileRouter:
             )
             if duet_prof is not None:
                 return duet_prof
+
+        # Non-lipsync shots with an explicit end frame (or non-singer zoom path guide)
+        # route to a first+last-frame workflow slot when configured.
+        has_end_guide = bool(shot.end_frame_path) or (
+            shot.camera_path_zoom is not None and not shot.type.shows_singer
+        )
+        if not is_lipsync and has_end_guide:
+            flf_prof = self._usable_slot(
+                "flf2v",
+                shot,
+                AssetKind.VIDEO,
+                excluded=excluded,
+                effective_requires_audio=False,
+                strict_optional_caps=False,
+            )
+            if flf_prof is not None and "first_last_frame" in flf_prof.capabilities.inputs:
+                return flf_prof
+
+        # Non-lipsync dance choreography shots route to a dedicated dance slot when configured.
+        if not is_lipsync and shot.video_role is VideoRole.DANCE_SEQUENCE:
+            dance_prof = self._usable_slot(
+                "dance",
+                shot,
+                AssetKind.VIDEO,
+                excluded=excluded,
+                effective_requires_audio=False,
+                strict_optional_caps=False,
+            )
+            if dance_prof is not None:
+                return dance_prof
 
         if draft:
             draft_prof = self._usable_slot(
