@@ -310,9 +310,9 @@ class ProfileRouter:
         required_inputs: list[str] = []
         if strict_optional_caps:
             if kind is AssetKind.VIDEO:
-                if shot.requires_first_last_frame or bool(shot.end_frame_path):
+                if shot.requires_first_last_frame or bool((shot.end_frame_path or "").strip()):
                     required_inputs.append("first_last_frame")
-                if bool(shot.driving_video):
+                if bool((shot.driving_video or "").strip()):
                     required_inputs.append("driving_video")
             if kind is AssetKind.STILL:
                 if shot.requires_layout_sketch:
@@ -365,7 +365,7 @@ class ProfileRouter:
         if rule.requires_audio is not None and effective_requires_audio != rule.requires_audio:
             return False
         if rule.requires_first_last is not None:
-            has_flf = shot.requires_first_last_frame or bool(shot.end_frame_path)
+            has_flf = shot.requires_first_last_frame or bool((shot.end_frame_path or "").strip())
             if has_flf != rule.requires_first_last:
                 return False
         if rule.is_duet is not None and is_duet != rule.is_duet:
@@ -455,7 +455,7 @@ class ProfileRouter:
         is_lipsync = effective_requires_audio
 
         # Explicit per-shot driving video routes to a motion-transfer slot when available.
-        if bool(shot.driving_video):
+        if bool((shot.driving_video or "").strip()):
             mt_prof = self._usable_slot(
                 "motion_transfer",
                 shot,
@@ -481,7 +481,7 @@ class ProfileRouter:
 
         # Non-lipsync shots with an explicit end frame (or non-singer zoom path guide)
         # route to a first+last-frame workflow slot when configured.
-        has_end_guide = bool(shot.end_frame_path) or (
+        has_end_guide = bool((shot.end_frame_path or "").strip()) or (
             shot.camera_path_zoom is not None and not shot.type.shows_singer
         )
         if not is_lipsync and has_end_guide:

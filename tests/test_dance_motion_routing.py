@@ -168,3 +168,45 @@ def test_dance_sequence_routes_to_dance_slot_or_falls_back_to_i2v(tmp_path: Path
 
     router_i2v_only = _make_router(wf_dir, {"i2v": i2v})
     assert router_i2v_only.resolve(shot_dance, AssetKind.VIDEO).profile_id == "i2v"
+
+
+def test_end_frame_path_rejects_traversal_and_whitespace_never_triggers_flf2v(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    for bad_path in (
+        "../../etc/passwd",
+        "/etc/passwd",
+        "C:\\Windows\\win.ini",
+        "assets/stills/\x00bad.png",
+        "assets/stills/bad\n.png",
+    ):
+        with pytest.raises(ValueError, match="end_frame_path"):
+            _make_shot(end_frame_path=bad_path)
+
+    normalized = _make_shot(end_frame_path="   ")
+    assert normalized.end_frame_path is None
+
+    wf_dir = tmp_path / "workflows"
+    wf_dir.mkdir()
+    i2v = _write_minimal_workflow(wf_dir, "generic_i2v")
+    flf = _write_minimal_workflow(
+        wf_dir,
+        "generic_flf2v",
+        extra_inputs={"end_image": [{"node": "4", "field": "image"}]},
+        required=["positive_prompt", "image", "end_image", "seed", "num_frames"],
+    )
+    mt = _write_minimal_workflow(
+        wf_dir,
+        "generic_mt",
+        extra_inputs={"driving_video": [{"node": "5", "field": "video"}]},
+        required=["positive_prompt", "image", "driving_video", "seed", "num_frames"],
+    )
+    router = _make_router(wf_dir, {"i2v": i2v, "flf2v": flf, "motion_transfer": mt})
+
+    # Even if an in-memory Shot is mutated to whitespace-only paths, router falls back to i2v.
+    shot_mut = _make_shot()
+    object.__setattr__(shot_mut, "end_frame_path", "   ")
+    object.__setattr__(shot_mut, "driving_video", "  \t ")
+    assert router.resolve(shot_mut, AssetKind.VIDEO).profile_id == "i2v"
