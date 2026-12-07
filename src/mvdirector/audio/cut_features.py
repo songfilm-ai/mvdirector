@@ -368,9 +368,14 @@ def beat_pulse(
         chance = min(1.0, 0.1 / max(period, 1e-6))
         lift[i] = float(np.mean(nearest < 0.05)) / chance
     judged = lift[np.isfinite(lift)]
-    typical = float(np.median(judged)) if judged.size else 0.0
-    if typical < _PULSE_MIN_TYPICAL_LIFT:
+    if judged.size == 0:
         return [0.5] * n
+    typical = float(np.median(judged))
+    if typical < _PULSE_MIN_TYPICAL_LIFT:
+        # Real onsets exist across the track but do not align with the beat grid anywhere
+        # (beatless ambient, rubato, classical, free-time): report off-grid 0.0 so scored
+        # cutting activates phrase-following mode instead of staying stuck on a neutral 0.5.
+        return [0.0] * n
     # Share of the song's typical lift above chance: <= LOOSE reads as off-grid, >= TIGHT as on it.
     share = (lift - 1.0) / (typical - 1.0)
     raw = np.where(

@@ -1342,10 +1342,16 @@ def _analyze_vocals(
         )
 
         hnr_whisper_max = 4.5 if in_ov else 4.0
+        whisper_rms_ceiling = -14.0
         belt_rms_floor = -23.0 if in_ov else -20.0
         belt_f0_floor = 270.0 if in_ov else 310.0
 
-        if mean_hnr < hnr_whisper_max and mean_tilt < 0.0:
+        if (
+            mean_hnr < hnr_whisper_max
+            and mean_tilt < 0.0
+            and mean_rms_db < whisper_rms_ceiling
+            and rel_rms_db <= 2.0
+        ):
             events.append(
                 {
                     "stem": "vocals",
@@ -1419,25 +1425,48 @@ def _analyze_vocals(
                             "editorial_lock": True,
                         }
                     )
-        # Unvoiced 20-70 ms micro-break dip inside sustained voiced syllable
+        # Unvoiced 20-70 ms micro-break dip inside a sustained tonal voiced syllable.
+        # Require >=150 ms of voiced context on both sides and tonal HNR so rapid staccato
+        # speech/rap plosives (p/t/k) do not flood the timeline with critical editorial locks.
         dip_mask = ~voiced_mask[s0:s1]
+        min_flank = max(1, int(round(0.15 / hop_sec)))
+        run_len = s1 - s0
         for d0, d1 in _contiguous_runs(dip_mask, max_gap=0):
             dip_ms = (d1 - d0) * hop_sec * 1000.0
-            if 20.0 <= dip_ms <= 75.0:
-                t_d = float(times[s0 + d0])
-                vuln_candidates.append(
-                    {
-                        "stem": "vocals",
-                        "type": "vocal_vulnerability_peak",
-                        "audio_start_sec": max(0.0, t_d - 0.10),
-                        "audio_end_sec": t_d + (dip_ms / 1000.0) + 0.15,
-                        "confidence": 0.87,
-                        "priority": "critical",
-                        "metrics": {"unvoiced_dip_ms": round(dip_ms, 2)},
-                        "director_cue": "lock_unbroken_eyeline",
-                        "editorial_lock": True,
-                    }
+            if not (20.0 <= dip_ms <= 75.0):
+                continue
+            if d0 < min_flank or (run_len - d1) < min_flank:
+                continue
+            pre_v = voiced_mask[s0 + d0 - min_flank : s0 + d0]
+            post_v = voiced_mask[s0 + d1 : s0 + d1 + min_flank]
+            if float(np.mean(pre_v)) < 0.85 or float(np.mean(post_v)) < 0.85:
+                continue
+            flank_hnr = float(
+                np.mean(
+                    np.concatenate(
+                        [
+                            hnr[s0 + d0 - min_flank : s0 + d0],
+                            hnr[s0 + d1 : s0 + d1 + min_flank],
+                        ]
+                    )
                 )
+            )
+            if flank_hnr < 6.0:
+                continue
+            t_d = float(times[s0 + d0])
+            vuln_candidates.append(
+                {
+                    "stem": "vocals",
+                    "type": "vocal_vulnerability_peak",
+                    "audio_start_sec": max(0.0, t_d - 0.10),
+                    "audio_end_sec": t_d + (dip_ms / 1000.0) + 0.15,
+                    "confidence": 0.87,
+                    "priority": "critical",
+                    "metrics": {"unvoiced_dip_ms": round(dip_ms, 2)},
+                    "director_cue": "lock_unbroken_eyeline",
+                    "editorial_lock": True,
+                }
+            )
 
     # (b) Expressive vibrato (4.5-7.5 Hz, extent > 40 cents)
     for s0, s1 in _contiguous_runs(voiced_mask, max_gap=2):

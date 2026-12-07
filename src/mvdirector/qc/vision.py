@@ -116,10 +116,12 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        pupils, or wandering gaze.
     3. Contact physics: feet, hands, or props hovering, sliding, or clipping through floors,
        tables, rails, or fingers without weight transfer.
-    4. Lockstep crowds: background people moving in unnatural synchronized unison or showing
-       cloned/warped faces.
+    4. Lockstep crowds: unrequested background people moving in unnatural robotic unison or showing
+       cloned/warped faces (do NOT penalize deliberate synchronized dance choreography or backup
+       dancers explicitly requested by the shot specification).
     5. Shadow pops & lighting flicker: shadows snapping, disappearing, detaching from subjects,
-       or contradicting light direction across frames.
+       or contradicting light direction across frames (do NOT penalize intentional strobe, laser,
+       or stage-lighting pulses explicitly requested by the shot specification).
     6. Waxy / plastic skin: unnaturally smooth, glossy, porcelain, or plastic skin sheen lacking
        realistic pores and light falloff (when targeting live-action photorealism).
     7. Extra, duplicated, or fused handheld props & scene objects: objects spontaneously appearing,

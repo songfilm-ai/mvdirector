@@ -35,6 +35,7 @@ from mvdirector.audio.lyrics import (
     parse_lyrics,
     section_cue,
     section_singers,
+    tokenize,
 )
 from mvdirector.audio.stem_pack import active_stems_in_span
 from mvdirector.config import ProjectConfig
@@ -1079,6 +1080,34 @@ def _cutaway_run(shots: list[Shot], position: int) -> int:
     return run
 
 
+def _is_extended_instrumental_span(
+    shots: Sequence[Shot],
+    position: int,
+    *,
+    min_seconds: float = 15.0,
+) -> bool:
+    """True when ``shots[position]`` sits inside a contiguous non-vocal stretch."""
+    if not (0 <= position < len(shots)):
+        return False
+    if shots[position].type is ShotType.LIPSYNC or (shots[position].lyrics or "").strip():
+        return False
+    lo = position
+    while (
+        lo > 0
+        and shots[lo - 1].type is not ShotType.LIPSYNC
+        and not (shots[lo - 1].lyrics or "").strip()
+    ):
+        lo -= 1
+    hi = position
+    while (
+        hi + 1 < len(shots)
+        and shots[hi + 1].type is not ShotType.LIPSYNC
+        and not (shots[hi + 1].lyrics or "").strip()
+    ):
+        hi += 1
+    return sum(s.duration for s in shots[lo : hi + 1]) >= min_seconds
+
+
 def _thin_lipsync(
     shots: list[Shot],
     max_share: float,
@@ -2097,7 +2126,10 @@ def _direct_shots(
         )
         for shot_pos, shot in enumerate(batch, start=offset):
             item = creative.get(shot.id)
-            can_cutaway = _cutaway_run(manifest.shots, shot_pos) <= _MAX_CUTAWAY_RUN
+            can_cutaway = (
+                _is_extended_instrumental_span(manifest.shots, shot_pos)
+                or _cutaway_run(manifest.shots, shot_pos) <= _MAX_CUTAWAY_RUN
+            )
             _apply_creative(
                 shot,
                 item,
@@ -4043,13 +4075,13 @@ def _match_anchor_line(lyrics: str, anchor_lines: Sequence[str]) -> str:
         anc_cf = " ".join(anchor.split()).casefold()
         if anc_cf and (anc_cf in lyr_cf or lyr_cf in anc_cf):
             return anchor
-    lyr_words = set(re.findall(r"[a-z0-9']+", lyr_cf))
+    lyr_words = set(tokenize(lyr_cf))
     if not lyr_words:
         return ""
     best_anchor = ""
     best_overlap = 0.0
     for anchor in anchor_lines:
-        anc_words = set(re.findall(r"[a-z0-9']+", anchor.casefold()))
+        anc_words = set(tokenize(anchor))
         if not anc_words:
             continue
         overlap = len(lyr_words & anc_words) / len(anc_words)
