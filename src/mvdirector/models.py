@@ -2377,9 +2377,38 @@ class SectionBeat(StrictModel):
         default="",
         description="Emotional state or tension in this section.",
     )
+    story_function: str = Field(
+        default="",
+        description=(
+            "How this scene advances the overall story or emotional arc "
+            "(e.g. setup, inciting turn, complication, escalation, climax, resolution)."
+        ),
+    )
+    entry_state: str = Field(
+        default="",
+        description="Physical or emotional starting state handing off from the previous scene.",
+    )
     visual_beat: str = Field(
         default="",
         description="What happens visually or narratively here to express the lyrics and music.",
+    )
+    blocking: str = Field(
+        default="",
+        description=(
+            "Character spatial staging and relationship in this section (e.g. solo protagonist, "
+            "characters separated across distinct spaces, pursuing, or reunited together)."
+        ),
+    )
+    beat_progression: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Ordered 2-5 sequential visual or story beats within this scene so consecutive shots "
+            "progress chronologically instead of repeating the same static moment."
+        ),
+    )
+    exit_state: str = Field(
+        default="",
+        description="Physical or emotional ending state handing off into the next scene.",
     )
     camera_energy: str = Field(
         default="",
