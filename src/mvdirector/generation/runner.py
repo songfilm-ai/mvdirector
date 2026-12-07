@@ -3211,6 +3211,26 @@ class ShotRunner:
                             break
         return refs
 
+    def _missing_required_video_asset(self, shot: Shot, template: WorkflowTemplate) -> str | None:
+        """Return the required shot-specific video asset name missing on disk, if any."""
+        required = set(template.bindings.required)
+        if "driving_video" in required and self._driving_video_for(shot, template) is None:
+            return "driving_video"
+        if "end_image" in required:
+            end_frame = (shot.end_frame_path or "").strip()
+            has_end_file = bool(end_frame) and self._project.path(end_frame).is_file()
+            still = shot.still.selected
+            has_zoom_guide = (
+                shot.camera_path_zoom is not None
+                and not shot.type.shows_singer
+                and still is not None
+                and still.path is not None
+                and self._project.path(still.path).is_file()
+            )
+            if not (has_end_file or has_zoom_guide):
+                return "end_image"
+        return None
+
     def _resolve_profile(
         self,
         shot: Shot,
@@ -3246,6 +3266,33 @@ class ShotRunner:
             target_profile_override=effective_override,
             manifest=self._manifest,
         )
+        if (
+            kind is AssetKind.VIDEO
+            and effective_override is None
+            and shot.video_profile_override is None
+        ):
+            excluded: set[str] = set()
+            while (
+                missing := self._missing_required_video_asset(shot, primary.template)
+            ) is not None:
+                log.warning(
+                    "Shot %s: profile %r requires %s but file is missing on disk; falling back.",
+                    shot.id,
+                    primary.profile_id,
+                    missing,
+                )
+                excluded.add(primary.profile_id)
+                try:
+                    primary = router.resolve(
+                        shot,
+                        kind,
+                        draft=draft,
+                        exclude_profiles=excluded,
+                        style_tags_context=style_ctx,
+                        manifest=self._manifest,
+                    )
+                except ConfigError:
+                    break
         if (
             apply_legacy_lipsync_rescue
             and kind is AssetKind.VIDEO

@@ -427,6 +427,25 @@ class ProfileRouter:
                 return rescue_prof
         return lipsync_prof
 
+    @staticmethod
+    def _required_inputs_available(
+        profile: ResolvedProfile,
+        *,
+        has_driving_video: bool,
+        has_end_guide: bool,
+    ) -> bool:
+        """True if shot-supplied optional inputs required by ``profile`` are present."""
+        required = set(profile.template.bindings.required)
+        if "driving_video" in required and not has_driving_video:
+            return False
+        return not ("end_image" in required and not has_end_guide)
+
+    @staticmethod
+    def _shot_has_end_guide(shot: Shot) -> bool:
+        return bool((shot.end_frame_path or "").strip()) or (
+            shot.camera_path_zoom is not None and not shot.type.shows_singer
+        )
+
     def _resolve_legacy(
         self,
         shot: Shot,
@@ -453,9 +472,11 @@ class ProfileRouter:
             return None
 
         is_lipsync = effective_requires_audio
+        has_driving_video = bool((shot.driving_video or "").strip())
+        has_end_guide = self._shot_has_end_guide(shot)
 
         # Explicit per-shot driving video routes to a motion-transfer slot when available.
-        if bool((shot.driving_video or "").strip()):
+        if has_driving_video:
             mt_prof = self._usable_slot(
                 "motion_transfer",
                 shot,
@@ -481,9 +502,6 @@ class ProfileRouter:
 
         # Non-lipsync shots with an explicit end frame (or non-singer zoom path guide)
         # route to a first+last-frame workflow slot when configured.
-        has_end_guide = bool((shot.end_frame_path or "").strip()) or (
-            shot.camera_path_zoom is not None and not shot.type.shows_singer
-        )
         if not is_lipsync and has_end_guide:
             flf_prof = self._usable_slot(
                 "flf2v",
@@ -495,19 +513,6 @@ class ProfileRouter:
             )
             if flf_prof is not None and "first_last_frame" in flf_prof.capabilities.inputs:
                 return flf_prof
-
-        # Non-lipsync dance choreography shots route to a dedicated dance slot when configured.
-        if not is_lipsync and shot.video_role is VideoRole.DANCE_SEQUENCE:
-            dance_prof = self._usable_slot(
-                "dance",
-                shot,
-                AssetKind.VIDEO,
-                excluded=excluded,
-                effective_requires_audio=False,
-                strict_optional_caps=False,
-            )
-            if dance_prof is not None:
-                return dance_prof
 
         if draft:
             draft_prof = self._usable_slot(
@@ -528,6 +533,24 @@ class ProfileRouter:
                 ):
                     return draft_prof
                 return self._select_legacy_lipsync(shot, excluded=excluded, is_duet=is_duet)
+
+        # Non-lipsync dance choreography shots route to a dedicated dance slot when configured
+        # and every required workflow input (e.g. driving_video or end_image) is available.
+        if not is_lipsync and shot.video_role is VideoRole.DANCE_SEQUENCE:
+            dance_prof = self._usable_slot(
+                "dance",
+                shot,
+                AssetKind.VIDEO,
+                excluded=excluded,
+                effective_requires_audio=False,
+                strict_optional_caps=False,
+            )
+            if dance_prof is not None and self._required_inputs_available(
+                dance_prof,
+                has_driving_video=has_driving_video,
+                has_end_guide=has_end_guide,
+            ):
+                return dance_prof
 
         is_hero = shot.workflow_class == "hero" or (
             not shot.workflow_class and shot.is_opening_at(self._opening_seconds)
@@ -595,9 +618,17 @@ class ProfileRouter:
         excluded: set[str],
         effective_requires_audio: bool,
     ) -> ResolvedProfile | None:
+        has_driving_video = bool((shot.driving_video or "").strip())
+        has_end_guide = self._shot_has_end_guide(shot)
         candidates: list[tuple[tuple[int, int, int], ResolvedProfile]] = []
         for idx, (pid, profile) in enumerate(self._profiles.items()):
             if pid in excluded or not self._policy_filter.allows(profile):
+                continue
+            if kind is AssetKind.VIDEO and not self._required_inputs_available(
+                profile,
+                has_driving_video=has_driving_video,
+                has_end_guide=has_end_guide,
+            ):
                 continue
             if not self.satisfies_shot(
                 profile,
