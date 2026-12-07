@@ -414,13 +414,26 @@ def clip_timing(
     shot: Shot, video: Attempt, still: Attempt | None, *, sync_delay_compensation: bool
 ) -> ClipTiming:
     """Timing of ``shot``'s clip ``video`` as assembly will play it."""
-    head = shot.audio_slice.head_handle
+    base_head = shot.audio_slice.head_handle
     tail = max(0.0, shot.audio_slice.end - shot.end)
     used_handoff = (
         shot.index > 0
         and shot.continuity is ContinuityMode.CONTINUE
         and still is not None
         and still.strategy is RetryStrategy.HANDOFF
+    )
+    raw_preroll = getattr(video, "preroll_seconds", 0.0)
+    preroll = (
+        round(float(raw_preroll), 4)
+        if (
+            shot.type is not ShotType.LIPSYNC
+            and not used_handoff
+            and isinstance(raw_preroll, (int, float))
+            and not isinstance(raw_preroll, bool)
+            and math.isfinite(raw_preroll)
+            and raw_preroll > 0.0
+        )
+        else 0.0
     )
     if used_handoff:
         raw_offset = 0.0
@@ -430,15 +443,17 @@ def clip_timing(
         raw_offset = video.optimal_in_offset
     if not math.isfinite(raw_offset):
         raw_offset = 0.0
-    delay = round(max(-head, min(tail, raw_offset)), 4)
+    # Clamp offset to [-base_head, tail] so optimal_in_offset never shifts back into discarded
+    # leading I2V pre-roll.
+    delay = round(max(-base_head, min(tail, raw_offset)), 4)
     continuity = shot.continuity
     if continuity is ContinuityMode.CONTINUE and not used_handoff:
         # A fresh (non-handoff) still makes the join a plain cut: no seam treatment applies.
         continuity = ContinuityMode.CUT
     return ClipTiming(
-        in_point=max(0.0, head + delay),
+        in_point=max(0.0, base_head + preroll + delay),
         sync_delay=delay,
-        drop_first_frame=used_handoff and head == 0.0,
+        drop_first_frame=used_handoff and base_head == 0.0,
         continuity=continuity,
     )
 
@@ -510,7 +525,7 @@ def plan_clips(
                     frames,
                     project.path(source_rel),
                     True,
-                    shot.audio_slice.head_handle,
+                    round(max(0.0, timing.in_point - timing.sync_delay), 4),
                     sync_delay=timing.sync_delay,
                     drop_first_frame=timing.drop_first_frame,
                     continuity=timing.continuity,

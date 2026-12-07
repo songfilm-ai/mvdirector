@@ -230,6 +230,14 @@
           "title": "Optimal In Offset",
           "type": "number"
         },
+        "preroll_seconds": {
+          "default": 0.0,
+          "description": "Extra leading pre-roll seconds rendered on this non-lipsync I2V attempt and trimmed at assembly to bypass start-frame motion stiffness.",
+          "maximum": 2.0,
+          "minimum": 0.0,
+          "title": "Preroll Seconds",
+          "type": "number"
+        },
         "regressed": {
           "default": false,
           "description": "True when an in-place repair did not strictly improve on the previous attempt and should be excluded from best_attempt selection.",

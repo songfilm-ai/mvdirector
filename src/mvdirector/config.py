@@ -427,6 +427,16 @@ class VideoConfig(_Section):
         allow_inf_nan=False,
         description="Extra audio/video on each side of a shot, trimmed at assembly.",
     )
+    i2v_preroll_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional extra leading seconds rendered on non-lipsync, non-handoff I2V shots and "
+            "trimmed at assembly to bypass initial start-frame stiffness (0.0 disables)."
+        ),
+    )
     # Frame count rule: multiple * n + offset (e.g. 8n+1, 4n+1, or 1n+0 for exact frame counts).
     frame_multiple: int = Field(default=8, ge=1)
     frame_offset: int = Field(default=1, ge=0)
@@ -770,6 +780,7 @@ class VideoConfig(_Section):
         "min_clip_seconds",
         "broll_min_clip_seconds",
         "handle_seconds",
+        "i2v_preroll_seconds",
         "frame_multiple",
         "frame_offset",
         "beats_per_bar",

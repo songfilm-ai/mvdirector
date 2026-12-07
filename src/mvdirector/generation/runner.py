@@ -1019,7 +1019,9 @@ class ShotRunner:
                         and shot.continuity is not ContinuityMode.CONTINUE
                     ):
                         attempt.optimal_in_offset = self._select_optimal_in_offset(
-                            shot, prepared.destination
+                            shot,
+                            prepared.destination,
+                            preroll_seconds=attempt.preroll_seconds,
                         )
 
             self._apply_anti_regression_and_record(prepared)
@@ -1296,19 +1298,70 @@ class ShotRunner:
         return [waves[d] for d in sorted(waves)]
 
     @staticmethod
-    def _effective_video_grid(shot: Shot, video: VideoConfig) -> tuple[int, int]:
+    def _effective_video_grid(
+        shot: Shot, video: VideoConfig, *, extra_seconds: float = 0.0
+    ) -> tuple[int, int]:
         """Return ``(fps, num_frames)`` used for ``shot``'s video generation."""
+        extra = (
+            max(0.0, float(extra_seconds))
+            if (not isinstance(extra_seconds, bool) and math.isfinite(extra_seconds))
+            else 0.0
+        )
         if (
             shot.type is not ShotType.LIPSYNC
             and video.i2v_fps is not None
             and video.i2v_fps < video.fps
         ):
-            clip_duration = max(0.0, shot.audio_slice.end - shot.audio_slice.start)
+            clip_duration = max(0.0, shot.audio_slice.end - shot.audio_slice.start) + extra
             return (
                 video.i2v_fps,
                 frames_for(clip_duration, video.i2v_fps, video.frame_multiple, video.frame_offset),
             )
+        if extra > 0.0:
+            clip_duration = max(0.0, shot.audio_slice.end - shot.audio_slice.start) + extra
+            return (
+                video.fps,
+                frames_for(clip_duration, video.fps, video.frame_multiple, video.frame_offset),
+            )
         return (video.fps, shot.num_frames)
+
+    @staticmethod
+    def _effective_i2v_preroll(
+        shot: Shot,
+        *,
+        still: Attempt | None,
+        video: VideoConfig,
+        effective_requires_audio: bool,
+        driving_video: Path | None,
+        context_source: tuple[Shot, Path, int] | None,
+        clip_duration: float,
+        active_profile: ResolvedProfile | None,
+    ) -> float:
+        """Compute safe leading pre-roll seconds for non-lipsync, non-handoff I2V clips."""
+        configured = video.i2v_preroll_seconds
+        if configured <= 0.0:
+            return 0.0
+        if (
+            effective_requires_audio
+            or shot.type is ShotType.LIPSYNC
+            or shot.allow_cuts
+            or driving_video is not None
+            or context_source is not None
+        ):
+            return 0.0
+        used_handoff = (
+            shot.index > 0
+            and shot.continuity is ContinuityMode.CONTINUE
+            and still is not None
+            and still.strategy is RetryStrategy.HANDOFF
+        )
+        if used_handoff:
+            return 0.0
+        preroll = float(configured)
+        if active_profile is not None and active_profile.temporal.max_duration_sec is not None:
+            headroom = max(0.0, float(active_profile.temporal.max_duration_sec) - clip_duration)
+            preroll = min(preroll, headroom)
+        return round(max(0.0, preroll), 4)
 
     @staticmethod
     def _video_frame_bucket(num_frames: int) -> int:
@@ -2797,7 +2850,13 @@ class ShotRunner:
         plan = prepared.plan
         try:
             attempt.path = self._project.rel(prepared.destination)
-            attempt.qc = self._check(shot, kind, prepared.destination, profile=prepared.profile)
+            attempt.qc = self._check(
+                shot,
+                kind,
+                prepared.destination,
+                profile=prepared.profile,
+                preroll_seconds=attempt.preroll_seconds,
+            )
         except (ComfyJobError, MediaToolError) as exc:
             log.warning("%s %s attempt %d errored: %s", shot.id, kind.value, plan.number, exc)
             attempt.error = str(exc)
@@ -2847,7 +2906,9 @@ class ShotRunner:
         tail = max(0.0, shot.audio_slice.end - shot.end)
         return round(max(-head, min(tail, float(raw_delay))), 4)
 
-    def _select_optimal_in_offset(self, shot: Shot, video_path: Path) -> float:
+    def _select_optimal_in_offset(
+        self, shot: Shot, video_path: Path, *, preroll_seconds: float = 0.0
+    ) -> float:
         """Run optional clip_selector plugin on non-lipsync videos, clamped to handles."""
         selector_name = self._project.config.plugins.clip_selector
         if (
@@ -2858,11 +2919,18 @@ class ShotRunner:
             return 0.0
         head = max(0.0, shot.audio_slice.head_handle)
         tail = max(0.0, shot.audio_slice.end - shot.end)
+        preroll = (
+            max(0.0, float(preroll_seconds))
+            if (not isinstance(preroll_seconds, bool) and math.isfinite(preroll_seconds))
+            else 0.0
+        )
         if head <= 0.0 and tail <= 0.0:
             return 0.0
         try:
             fn = plugins.load_plugin(plugins.CLIP_SELECTORS_GROUP, selector_name)
-            raw = fn(video_path, shot, self._project.config.video.fps, head, tail)
+            # Pass effective head (head + preroll) so the selector centers its window after
+            # discarded pre-roll, then clamp to [-head, tail] so it never backs into pre-roll.
+            raw = fn(video_path, shot, self._project.config.video.fps, head + preroll, tail)
             if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                 raise TypeError(f"clip_selector {selector_name!r} returned {type(raw).__name__}")
             val = float(raw)
@@ -3981,26 +4049,41 @@ class ShotRunner:
             if router is not None
             else (shot.type is ShotType.LIPSYNC or shot.requires_audio_input)
         )
+        preroll_s = self._effective_i2v_preroll(
+            shot,
+            still=still,
+            video=video,
+            effective_requires_audio=effective_requires_audio,
+            driving_video=driving_video,
+            context_source=context_source,
+            clip_duration=clip_duration,
+            active_profile=active_profile,
+        )
+        render_duration = round(clip_duration + preroll_s, 3)
         if active_profile is not None:
             width, height = active_profile.resolve_size(
                 video.width, video.height, draft=self._draft, fallback_video_cfg=video
             )
             gen_fps = active_profile.effective_fps(video, is_lipsync=effective_requires_audio)
             gen_frames = active_profile.quantize_frames(
-                clip_duration,
+                render_duration,
                 fallback_video_cfg=video,
                 is_lipsync=effective_requires_audio,
             )
         else:
             width, height = video.generation_size(draft=self._draft)
-            gen_fps, gen_frames = self._effective_video_grid(shot, video)
+            gen_fps, gen_frames = self._effective_video_grid(shot, video, extra_seconds=preroll_s)
+        if preroll_s > 0.0:
+            actual_grid_sec = gen_frames / max(gen_fps, 1)
+            preroll_s = round(max(0.0, min(preroll_s, actual_grid_sec - clip_duration)), 4)
+        attempt.preroll_seconds = preroll_s
         # When audio_mirror_pad extends the vocal slice to cover the quantized (e.g. 8n+1) frame
         # grid, pass the padded grid duration so workflow audio trimmers do not chop the
-        # mirror-padded tail back down to clip_duration.
+        # mirror-padded tail back down to render_duration.
         workflow_duration = (
-            round(max(clip_duration, gen_frames / max(gen_fps, 1)), 3)
+            round(max(render_duration, gen_frames / max(gen_fps, 1)), 3)
             if video.audio_mirror_pad and template.accepts("num_frames")
-            else clip_duration
+            else render_duration
         )
         raw_neg_prompt = prompts.merge_negative_prompt(
             self._manifest.visual_bible.negative_prompt,
@@ -4259,6 +4342,7 @@ class ShotRunner:
         path: Path,
         *,
         profile: ResolvedProfile | None = None,
+        preroll_seconds: float = 0.0,
     ) -> QCReport:
         # The vision judge sees the whole reference sheet (every angle). It gets the image as a
         # path, so it works even when face analysis is unavailable.
@@ -4310,6 +4394,7 @@ class ShotRunner:
             expected_size=expected_size,
             prev_tail_frames=self._previous_tail_frames(shot),
             beat_times=self._beats_for_shot(shot),
+            preroll_seconds=preroll_seconds,
         )
 
     def _previous_tail_frames(self, shot: Shot) -> list[Any] | None:
