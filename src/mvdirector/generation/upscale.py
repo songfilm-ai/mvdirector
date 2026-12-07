@@ -23,14 +23,26 @@ from pathlib import Path
 from typing import Any
 
 from mvdirector import media
-from mvdirector.assemble import validate_override_size
+from mvdirector.assemble import (
+    effective_frame_rate,
+    frame_counts,
+    played_window,
+    validate_override_size,
+)
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import validate_max_concurrency
 from mvdirector.errors import ConfigError, MediaToolError
 from mvdirector.generation.candidates import ensure_upload_audio_track
-from mvdirector.models import AssetStatus, Attempt, Manifest, Shot
+from mvdirector.models import (
+    AssetStatus,
+    Attempt,
+    Manifest,
+    ProjectMode,
+    Shot,
+    UpscaleWindow,
+)
 from mvdirector.project import Project
 from mvdirector.review import policy as review_policy
 
@@ -44,8 +56,12 @@ class _UpscaleJob:
     selected: Attempt
     source_path: Path
     destination: Path
+    #: Probed dimensions of ``source_path``, or ``None`` if unavailable.
+    source_size: tuple[int, int] | None
     #: Scale the source to this size before upload (an oversized outlier), else ``None``.
     fit: tuple[int, int] | None
+    #: Trim the source to this played frame window before upload, else ``None``.
+    window: UpscaleWindow | None
     #: Fingerprint stored with the result; see ``AssetState.upscaled_key``.
     key: str
 
@@ -54,7 +70,10 @@ class _UpscaleJob:
 _OVERSIZE_AREA_RATIO = 1.2
 #: Outliers are only scaled when their aspect ratio is this close to the usual clip's.
 _OVERSIZE_ASPECT_TOLERANCE = 0.05
+#: Granularity for computed spatial scale multipliers passed to workflows that accept them.
+_SCALE_MULTIPLIER_STEP = 0.05
 _FIT_CACHE_DIR = "assets/cache/upscale_inputs"
+_TRIM_CACHE_DIR = "assets/cache/upscale_trimmed"
 
 
 def _reference_size(sizes: Iterable[tuple[int, int]]) -> tuple[int, int] | None:
@@ -70,10 +89,10 @@ def _fit_size(
 ) -> tuple[int, int] | None:
     """``reference`` when ``size`` is a clearly larger clip of the same shape, else ``None``.
 
-    FlashVSR-style upscalers cost roughly with the pixels they produce, so one 720p clip among
-    draft-size clips can take several times as long as its neighbors (or time out). Scaling such
-    an outlier down to the usual size keeps every shot's cost, and look, consistent. A smaller
-    clip, or one of a different shape, is left alone.
+    Video super-resolution upscalers cost roughly with the pixels they produce, so one full-size
+    clip among smaller draft clips can take several times as long as its neighbors (or time out).
+    Scaling such an outlier down to the usual size keeps every shot's cost, and look, consistent.
+    A smaller clip, or one of a different shape, is left alone.
     """
     if size is None or reference is None or size == reference:
         return None
@@ -86,6 +105,29 @@ def _fit_size(
     return reference
 
 
+def _compute_scale_multiplier(
+    source_size: tuple[int, int] | None,
+    target_w: int,
+    target_h: int,
+) -> float | None:
+    """Smallest ``0.05``-step scale factor ``>= 1.0`` that covers ``target_w x target_h``.
+
+    Workflows with a fixed multiplier (such as 4x) massively oversample larger draft clips before
+    downscaling back to target size. Computing the needed multiplier from the actual source and
+    target dimensions avoids rendering and discarding millions of excess pixels per frame.
+    """
+    if source_size is None:
+        return None
+    src_w, src_h = source_size
+    if src_w <= 0 or src_h <= 0 or target_w <= 0 or target_h <= 0:
+        return None
+    raw = max(target_w / src_w, target_h / src_h)
+    if raw <= 1.0:
+        return 1.0
+    steps = math.ceil((raw / _SCALE_MULTIPLIER_STEP) - 1e-9)
+    return round(max(1.0, steps * _SCALE_MULTIPLIER_STEP), 2)
+
+
 def _upscale_key(
     *,
     template_digest: str,
@@ -96,6 +138,7 @@ def _upscale_key(
     seed: int,
     source_size: tuple[int, int] | None,
     max_chunk_seconds: float | None = None,
+    window: UpscaleWindow | None = None,
     inputs: dict[str, Any] | None = None,
 ) -> str:
     """Fingerprint of everything that decides what an upscale of one shot looks like.
@@ -103,17 +146,25 @@ def _upscale_key(
     ``inputs`` holds the other values the workflow binds (negative prompt, guide still, audio
     slice), only for bindings the workflow actually has, so an unused input never forces a redo.
     """
+    payload: dict[str, Any] = {
+        "workflow": template_digest,
+        "attempt": attempt,
+        "target": [width, height],
+        "fps": fps,
+        "seed": seed,
+        "source": list(source_size) if source_size else None,
+        "max_chunk_seconds": max_chunk_seconds,
+        "inputs": inputs or {},
+    }
+    if window is not None:
+        payload["window"] = [
+            window.start_frame,
+            window.frames,
+            window.margin_head,
+            window.margin_tail,
+        ]
     canonical = json.dumps(
-        {
-            "workflow": template_digest,
-            "attempt": attempt,
-            "target": [width, height],
-            "fps": fps,
-            "seed": seed,
-            "source": list(source_size) if source_size else None,
-            "max_chunk_seconds": max_chunk_seconds,
-            "inputs": inputs or {},
-        },
+        payload,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -242,14 +293,27 @@ def _concat_upscaled_chunks(
     return destination
 
 
-def _probe_size(path: Path) -> tuple[int, int] | None:
+def _probe_info(path: Path) -> media.MediaInfo | None:
     try:
-        info = media.probe(path)
+        return media.probe(path)
     except MediaToolError:
         return None
-    if info.width and info.height:
+
+
+def _info_size(info: media.MediaInfo | None) -> tuple[int, int] | None:
+    if info is not None and info.width and info.height:
         return (info.width, info.height)
     return None
+
+
+def _info_frames(info: media.MediaInfo | None) -> int:
+    if info is None:
+        return 0
+    if info.nb_frames is not None and info.nb_frames > 0:
+        return info.nb_frames
+    if info.fps is not None and info.fps > 0 and info.duration > 0:
+        return max(0, round(info.duration * info.fps))
+    return 0
 
 
 class _ClientPool:
@@ -336,12 +400,30 @@ def upscale_videos(
     total = len(target_shots)
     template_digest = template.digest()
 
+    source_infos: dict[str, media.MediaInfo | None] = {}
     source_sizes: dict[str, tuple[int, int] | None] = {}
     for candidate in target_shots:
         chosen = candidate.video.selected or (candidate.video.best_attempt() if force else None)
         if chosen is not None and chosen.path and project.path(chosen.path).is_file():
-            source_sizes[candidate.id] = _probe_size(project.path(chosen.path))
+            info = _probe_info(project.path(chosen.path))
+            source_infos[candidate.id] = info
+            source_sizes[candidate.id] = _info_size(info)
     reference_size = _reference_size(s for s in source_sizes.values() if s is not None)
+    timeline_rate = effective_frame_rate(manifest, video)
+    timeline_frames_by_shot = dict(
+        zip(
+            (s.id for s in manifest.shots),
+            frame_counts(manifest.shots, timeline_rate),
+        )
+    )
+    can_trim_project = (
+        project.config.upscale.trim_handles
+        and project.config.mode is ProjectMode.STANDARD
+        and not video.assembly_intercut
+        and video.transition == "cut"
+        and video.i2v_fps is None
+    )
+    trim_margin_frames = project.config.upscale.trim_margin_frames
 
     state_lock = threading.Lock()  # guards the manifest, its saves, the counter and callbacks
     abort = threading.Event()
@@ -363,6 +445,7 @@ def upscale_videos(
         selected: Attempt,
         video_source: Path,
         *,
+        scale_multiplier: float | None = None,
         audio_override: Path | None = None,
         use_default_audio: bool = True,
         audio_cache_dir: Path | None = None,
@@ -378,6 +461,8 @@ def upscale_videos(
             "positive_prompt": selected.prompt,
             "negative_prompt": manifest.visual_bible.negative_prompt,
         }
+        if template.accepts("scale_multiplier") and scale_multiplier is not None:
+            params["scale_multiplier"] = scale_multiplier
         if template.accepts("audio"):
             audio_path: Path | None
             if audio_override is not None:
@@ -399,6 +484,7 @@ def upscale_videos(
             return
         shot, selected = job.shot, job.selected
         source = job.source_path
+        effective_source_size = job.fit or job.source_size
         if job.fit is not None:
             try:
                 source = media.with_size(source, project.path(_FIT_CACHE_DIR), *job.fit)
@@ -406,6 +492,32 @@ def upscale_videos(
                 log.warning(
                     "%s: could not scale to %dx%d (%s); using the original", shot.id, *job.fit, exc
                 )
+                effective_source_size = job.source_size
+        used_window = job.window
+        if used_window is not None:
+            try:
+                source = media.with_window(
+                    source,
+                    project.path(_TRIM_CACHE_DIR),
+                    used_window.start_frame,
+                    used_window.frames,
+                )
+            except MediaToolError as exc:
+                log.warning(
+                    "%s: could not trim frames [%d..%d) (%s); upscaling the full clip",
+                    shot.id,
+                    used_window.start_frame,
+                    used_window.start_frame + used_window.frames,
+                    exc,
+                )
+                used_window = None
+        scale_multiplier = _compute_scale_multiplier(effective_source_size, target_w, target_h)
+        audio_trim_offset = (
+            used_window.start_frame / used_window.source_fps if used_window is not None else 0.0
+        )
+        audio_trim_dur = (
+            used_window.frames / used_window.source_fps if used_window is not None else None
+        )
         chunk_info: media.MediaInfo | None = None
         if max_chunk_seconds is not None:
             try:
@@ -451,19 +563,24 @@ def upscale_videos(
                         chunk_out = tmp / f"chunk_{chunk_idx:03d}_out.mp4"
                         _split_chunk(source, chunk_in, chunk_start, chunk_dur, src_fps)
                         chunk_audio: Path | None = None
-                        if audio_slice_path is not None and audio_slice_dur > chunk_start + 0.05:
+                        audio_chunk_start = audio_trim_offset + chunk_start
+                        if (
+                            audio_slice_path is not None
+                            and audio_slice_dur > audio_chunk_start + 0.05
+                        ):
                             chunk_audio = tmp / f"chunk_{chunk_idx:03d}_audio.wav"
                             media.slice_audio(
                                 audio_slice_path,
                                 chunk_audio,
-                                chunk_start,
-                                min(audio_slice_dur, chunk_start + chunk_dur),
+                                audio_chunk_start,
+                                min(audio_slice_dur, audio_chunk_start + chunk_dur),
                             )
                         params = _build_params(
                             client,
                             shot,
                             selected,
                             chunk_in,
+                            scale_multiplier=scale_multiplier,
                             audio_override=chunk_audio,
                             use_default_audio=False,
                             audio_cache_dir=tmp / "audio_cache",
@@ -484,18 +601,61 @@ def upscale_videos(
                         has_audio=chunk_info.has_audio,
                     )
             else:
-                params = _build_params(client, shot, selected, source)
-                _run_client(
-                    client,
-                    template.render(params),
-                    template.bindings.output,
-                    job.destination,
-                    template.bindings.job_timeout,
-                )
+                if (
+                    used_window is not None
+                    and audio_trim_dur is not None
+                    and template.accepts("audio")
+                    and shot.audio_slice.path
+                    and project.path(shot.audio_slice.path).is_file()
+                ):
+                    with tempfile.TemporaryDirectory(prefix=f"mvd_upscale_{shot.id}_") as tmp_dir:
+                        tmp = Path(tmp_dir)
+                        audio_slice_path = project.path(shot.audio_slice.path)
+                        trimmed_audio: Path | None = None
+                        try:
+                            audio_slice_dur = media.probe(audio_slice_path).duration
+                            if audio_slice_dur > audio_trim_offset + 0.05:
+                                trimmed_audio = tmp / "trimmed_audio.wav"
+                                media.slice_audio(
+                                    audio_slice_path,
+                                    trimmed_audio,
+                                    audio_trim_offset,
+                                    min(audio_slice_dur, audio_trim_offset + audio_trim_dur),
+                                )
+                        except MediaToolError:
+                            trimmed_audio = None
+                        params = _build_params(
+                            client,
+                            shot,
+                            selected,
+                            source,
+                            scale_multiplier=scale_multiplier,
+                            audio_override=trimmed_audio,
+                            use_default_audio=trimmed_audio is None,
+                        )
+                        _run_client(
+                            client,
+                            template.render(params),
+                            template.bindings.output,
+                            job.destination,
+                            template.bindings.job_timeout,
+                        )
+                else:
+                    params = _build_params(
+                        client, shot, selected, source, scale_multiplier=scale_multiplier
+                    )
+                    _run_client(
+                        client,
+                        template.render(params),
+                        template.bindings.output,
+                        job.destination,
+                        template.bindings.job_timeout,
+                    )
         with state_lock:
             shot.video.upscaled_path = project.rel(job.destination)
             shot.video.upscaled_from_attempt = selected.number
             shot.video.upscaled_key = job.key
+            shot.video.upscaled_window = used_window
             project.save_manifest(manifest)
             results[job.position] = job.destination
         log.info("%s: upscaled attempt %d -> %s", shot.id, selected.number, job.destination)
@@ -509,7 +669,7 @@ def upscale_videos(
             abort.set()
             raise
 
-    def _bound_inputs(shot: Shot) -> dict[str, Any]:
+    def _bound_inputs(shot: Shot, *, scale_multiplier: float | None = None) -> dict[str, Any]:
         """The non-video inputs ``_upscale_one`` sends for ``shot``, for bound params only."""
         found: dict[str, Any] = {}
         if template.accepts("negative_prompt"):
@@ -519,6 +679,8 @@ def upscale_videos(
         if template.accepts("image"):
             still = shot.still.selected
             found["image"] = [still.number, still.path] if still and still.path else None
+        if template.accepts("scale_multiplier") and scale_multiplier is not None:
+            found["scale_multiplier"] = scale_multiplier
         return found
 
     def _plan(idx: int, shot: Shot) -> _UpscaleJob | None:
@@ -537,8 +699,30 @@ def upscale_videos(
         source_path = project.path(selected.path)
         if not source_path.is_file():
             raise ConfigError(f"Selected video file for {shot.id} is missing: {source_path}")
+        source_info = source_infos.get(shot.id)
         source_size = source_sizes.get(shot.id)
         fit = _fit_size(source_size, reference_size)
+        planned_scale = _compute_scale_multiplier(fit or source_size, target_w, target_h)
+        window: UpscaleWindow | None = None
+        if can_trim_project and shot.transition_in in (None, "cut"):
+            clip_frames = _info_frames(source_info)
+            src_fps = (
+                source_info.fps
+                if (source_info is not None and source_info.fps is not None and source_info.fps > 0)
+                else 0.0
+            )
+            still_sel = shot.still.selected or shot.still.best_attempt()
+            window = played_window(
+                shot,
+                selected,
+                still_sel,
+                fps=timeline_rate,
+                source_fps=src_fps,
+                clip_frames=clip_frames,
+                frames=timeline_frames_by_shot.get(shot.id, 0),
+                margin_frames=trim_margin_frames,
+                sync_delay_compensation=video.sync_delay_compensation,
+            )
         key = _upscale_key(
             template_digest=template_digest,
             attempt=selected.number,
@@ -548,7 +732,8 @@ def upscale_videos(
             seed=project.config.seed + shot.index,
             source_size=fit or source_size,
             max_chunk_seconds=max_chunk_seconds,
-            inputs=_bound_inputs(shot),
+            window=window,
+            inputs=_bound_inputs(shot, scale_multiplier=planned_scale),
         )
         if (
             not overwrite
@@ -577,7 +762,9 @@ def upscale_videos(
             selected=selected,
             source_path=source_path,
             destination=project.upscaled_video_path(shot.id, selected.number),
+            source_size=source_size,
             fit=fit,
+            window=window,
             key=key,
         )
 

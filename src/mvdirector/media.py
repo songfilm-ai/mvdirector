@@ -140,6 +140,7 @@ class MediaInfo:
     height: int | None
     fps: float | None
     has_audio: bool
+    nb_frames: int | None = None
 
 
 def require_tool(name: str) -> str:
@@ -211,6 +212,7 @@ def probe(path: Path) -> MediaInfo:
         duration = 0.0
     width: int | None = None
     height: int | None = None
+    nb_frames: int | None = None
     if video is not None:
         try:
             if video.get("width") is not None:
@@ -219,12 +221,21 @@ def probe(path: Path) -> MediaInfo:
                 height = int(video["height"])
         except (TypeError, ValueError):
             width = height = None
+        raw_nb = video.get("nb_frames")
+        if raw_nb not in (None, "", "N/A"):
+            try:
+                parsed_nb = int(raw_nb)
+                if parsed_nb > 0:
+                    nb_frames = parsed_nb
+            except (TypeError, ValueError):
+                nb_frames = None
     return MediaInfo(
         duration=duration,
         width=width,
         height=height,
         fps=fps,
         has_audio=any(isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams),
+        nb_frames=nb_frames,
     )
 
 
@@ -729,6 +740,77 @@ def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Pat
                 str(tmp_path.resolve()),
             ]
         )
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dst
+
+
+def with_window(video_path: Path, cache_dir: Path, start_frame: int, frame_count: int) -> Path:
+    """Cached frame-accurate copy of ``[start_frame, start_frame + frame_count)`` of ``video_path``.
+
+    Used to drop unused handle frames before upscaling without modifying the original source clip.
+    Concurrent workers trimming the same source write to unique temp files before replacing.
+    """
+    if start_frame < 0 or frame_count < 1:
+        raise MediaToolError(
+            f"Invalid trim window start_frame={start_frame}, frame_count={frame_count}."
+        )
+    info = probe(video_path)
+    end_frame = start_frame + frame_count
+    key = hashlib.sha256(
+        f"{video_path.resolve()}|f{start_frame}:{frame_count}".encode()
+    ).hexdigest()[:12]
+    dst = cache_dir / key / f"{video_path.stem}.mp4"
+    if dst.is_file() and dst.stat().st_mtime_ns >= video_path.stat().st_mtime_ns:
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".mvd_trim_", suffix=".mp4", dir=dst.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        cmd: list[str] = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            str(video_path.resolve()),
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"trim=start_frame={start_frame}:end_frame={end_frame},setpts=PTS-STARTPTS",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "12",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        if info.has_audio and info.fps and info.fps > 0:
+            start_sec = start_frame / info.fps
+            end_sec = end_frame / info.fps
+            cmd.extend(
+                [
+                    "-map",
+                    "0:a:0",
+                    "-af",
+                    f"atrim=start={start_sec:.6f}:end={end_sec:.6f},asetpts=PTS-STARTPTS",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                ]
+            )
+        else:
+            cmd.append("-an")
+        cmd.extend(["-movflags", "+faststart", str(tmp_path.resolve())])
+        run(cmd)
         os.replace(tmp_path, dst)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

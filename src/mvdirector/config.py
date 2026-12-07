@@ -2164,12 +2164,35 @@ class UpscaleConfig(_Section):
             "upscaling (null disables chunking)."
         ),
     )
+    trim_handles: bool = Field(
+        default=False,
+        description=(
+            "Trim unused head and tail handle frames before upscaling so only the played "
+            "window plus a safety margin is rendered."
+        ),
+    )
+    trim_margin_frames: int = Field(
+        default=3,
+        ge=0,
+        le=24,
+        description=(
+            "Extra safety frames kept before and after the played range when trim_handles is "
+            "enabled, absorbing upscaler temporal edge artifacts."
+        ),
+    )
 
     @field_validator("max_chunk_seconds", mode="before")
     @classmethod
     def _reject_bool_max_chunk_seconds(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("upscale.max_chunk_seconds must be a number, not a boolean.")
+        return value
+
+    @field_validator("trim_margin_frames", mode="before")
+    @classmethod
+    def _reject_bool_trim_margin_frames(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("upscale.trim_margin_frames must be an integer, not a boolean.")
         return value
 
 

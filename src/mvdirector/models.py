@@ -1447,6 +1447,20 @@ class Attempt(StrictModel):
         return data
 
 
+class UpscaleWindow(StrictModel):
+    """Source-frame window trimmed from a clip before upscaling."""
+
+    start_frame: int = Field(ge=0, description="Zero-based first source frame kept.")
+    frames: int = Field(ge=1, description="Number of consecutive source frames kept.")
+    margin_head: int = Field(
+        default=0, ge=0, description="Safety frames kept before the played in-point."
+    )
+    margin_tail: int = Field(
+        default=0, ge=0, description="Safety frames kept after the played out-point."
+    )
+    source_fps: float = Field(gt=0.0, description="Source clip frame rate when trimmed.")
+
+
 class AssetState(StrictModel):
     status: AssetStatus = AssetStatus.PENDING
     attempts: list[Attempt] = Field(default_factory=list)
@@ -1475,6 +1489,13 @@ class AssetState(StrictModel):
             "seed, source take and source size). A later upscale pass skips the shot only while "
             "this still matches. None on clips upscaled before the field existed, which are "
             "redone once."
+        ),
+    )
+    upscaled_window: UpscaleWindow | None = Field(
+        default=None,
+        description=(
+            "Source-frame window trimmed from the clip before upscaling; None when the full "
+            "clip was upscaled."
         ),
     )
     pending_strategy: RetryStrategy | None = Field(
@@ -1610,6 +1631,7 @@ class AssetState(StrictModel):
         self.upscaled_path = None
         self.upscaled_from_attempt = None
         self.upscaled_key = None
+        self.upscaled_window = None
         self.attempts_allowed = len(self.attempts) + extra_attempts
         self.director_note = note
         self.param_overrides = {}

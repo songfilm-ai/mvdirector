@@ -38,6 +38,7 @@ from mvdirector.models import (
     RetryStrategy,
     Shot,
     ShotType,
+    UpscaleWindow,
 )
 from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
@@ -458,6 +459,60 @@ def clip_timing(
     )
 
 
+_MIN_TRIMMED_UPSCALE_FRAMES = 21
+_MIN_TRIM_SAVED_FRAMES = 4
+
+
+def played_window(
+    shot: Shot,
+    video: Attempt,
+    still: Attempt | None,
+    *,
+    fps: int | Fraction,
+    source_fps: float,
+    clip_frames: int,
+    frames: int,
+    margin_frames: int,
+    sync_delay_compensation: bool,
+) -> UpscaleWindow | None:
+    """Source-frame slice played by assembly plus ``margin_frames`` safety padding per side.
+
+    Returns ``None`` when trimming is unsafe or saves too few frames (rate mismatch, too few
+    frames for temporal upscalers, or fewer than ``_MIN_TRIM_SAVED_FRAMES`` saved).
+    """
+    fps_val = float(fps)
+    if (
+        frames <= 0
+        or clip_frames <= 0
+        or not math.isfinite(source_fps)
+        or source_fps <= 0.0
+        or not math.isfinite(fps_val)
+        or fps_val <= 0.0
+        or abs(source_fps - fps_val) > 0.05
+    ):
+        return None
+    timing = clip_timing(shot, video, still, sync_delay_compensation=sync_delay_compensation)
+    needed_start = source_frame_index(timing.in_point, False, 0, fps, source_fps)
+    needed_end = needed_start + frames + (1 if timing.drop_first_frame else 0)
+    if needed_start >= clip_frames:
+        return None
+    pad = max(0, margin_frames)
+    win_start = max(0, needed_start - pad)
+    win_end = min(clip_frames, needed_end + pad)
+    win_frames = win_end - win_start
+    if win_frames < _MIN_TRIMMED_UPSCALE_FRAMES:
+        return None
+    if clip_frames - win_frames < _MIN_TRIM_SAVED_FRAMES:
+        return None
+    return UpscaleWindow(
+        start_frame=win_start,
+        frames=win_frames,
+        margin_head=needed_start - win_start,
+        margin_tail=max(0, win_end - needed_end),
+        source_fps=source_fps,
+    )
+
+
 def plan_clips(
     project: Project, manifest: Manifest, force: bool, *, draft: bool = False
 ) -> list[ClipPlan]:
@@ -501,6 +556,7 @@ def plan_clips(
         tail_handle = max(0.0, shot.audio_slice.end - shot.end)
         if video is not None and video.path:
             source_rel = video.path
+            used_upscaled = False
             if (
                 not draft
                 and shot.video.upscaled_path
@@ -508,7 +564,16 @@ def plan_clips(
                 and project.path(shot.video.upscaled_path).is_file()
             ):
                 source_rel = shot.video.upscaled_path
+                used_upscaled = True
             timing = clip_timing(shot, video, still, sync_delay_compensation=use_sync_delay)
+            plan_head_handle = round(max(0.0, timing.in_point - timing.sync_delay), 4)
+            plan_sync_delay = timing.sync_delay
+            plan_tail_handle = tail_handle
+            if used_upscaled and shot.video.upscaled_window is not None:
+                win = shot.video.upscaled_window
+                plan_head_handle = _truncate_seek_seconds(win.margin_head / win.source_fps)
+                plan_sync_delay = 0.0
+                plan_tail_handle = round(win.margin_tail / win.source_fps, 4)
             actual_fps = (
                 float(video.actual_fps)
                 if (
@@ -525,11 +590,11 @@ def plan_clips(
                     frames,
                     project.path(source_rel),
                     True,
-                    round(max(0.0, timing.in_point - timing.sync_delay), 4),
-                    sync_delay=timing.sync_delay,
+                    plan_head_handle,
+                    sync_delay=plan_sync_delay,
                     drop_first_frame=timing.drop_first_frame,
                     continuity=timing.continuity,
-                    tail_handle=tail_handle,
+                    tail_handle=plan_tail_handle,
                     transition_in=shot.transition_in,
                     actual_fps=actual_fps,
                     step_down_fps=step_down_fps,
