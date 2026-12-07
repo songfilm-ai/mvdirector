@@ -735,6 +735,34 @@ class VideoConfig(_Section):
             "untouched)."
         ),
     )
+    driving_video_retime: bool = Field(
+        default=True,
+        description=(
+            "Automatically match driving motion video tempo and beat boundaries to the song BPM "
+            "and shot beat grid."
+        ),
+    )
+    driving_video_min_tempo_ratio: float = Field(
+        default=0.5,
+        ge=0.25,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Minimum speed multiplier allowed when retiming driving motion videos.",
+    )
+    driving_video_max_tempo_ratio: float = Field(
+        default=2.0,
+        ge=1.0,
+        le=4.0,
+        allow_inf_nan=False,
+        description="Maximum speed multiplier allowed when retiming driving motion videos.",
+    )
+    driving_video_loop_mode: Literal["auto", "forward", "pingpong"] = Field(
+        default="auto",
+        description=(
+            "Loop strategy when a driving motion video is shorter than the shot: 'auto', "
+            "'forward', or 'pingpong'."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -797,6 +825,8 @@ class VideoConfig(_Section):
         "continue_context_seconds",
         "step_down_fps",
         "paper_grain_strength",
+        "driving_video_min_tempo_ratio",
+        "driving_video_max_tempo_ratio",
         mode="before",
     )
     @classmethod
@@ -847,6 +877,12 @@ class VideoConfig(_Section):
             raise ValueError(
                 f"video.broll_min_clip_seconds ({self.broll_min_clip_seconds}) must not exceed "
                 f"video.min_clip_seconds ({self.min_clip_seconds})."
+            )
+        if self.driving_video_min_tempo_ratio > self.driving_video_max_tempo_ratio:
+            raise ValueError(
+                f"video.driving_video_min_tempo_ratio ({self.driving_video_min_tempo_ratio}) "
+                f"must not exceed video.driving_video_max_tempo_ratio "
+                f"({self.driving_video_max_tempo_ratio})."
             )
         for label, val in (
             ("video.width", self.width),

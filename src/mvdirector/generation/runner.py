@@ -45,11 +45,13 @@ from mvdirector.config import ProfileEscalationRule, VideoConfig, validate_max_c
 from mvdirector.errors import BudgetExceeded, ComfyJobError, ConfigError, MediaToolError
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
+from mvdirector.generation.driving_retiming import retime_driving_video_for_shot
 from mvdirector.models import (
     BASE_STATE,
     MAX_SIMULTANEOUS_MEMBERS,
     WIDE_ENSEMBLE_MIN_MEMBERS,
     WIDE_ENSEMBLE_STILL_SIZE,
+    Analysis,
     AssetKind,
     AssetState,
     AssetStatus,
@@ -355,6 +357,8 @@ class ShotRunner:
         self._identities: dict[tuple[str, ...], IdentityReference] = {}
         self._warned: set[str] = set()
         self._analysis_beats: list[float] | None = None
+        self._analysis_cache: Analysis | None = None
+        self._analysis_loaded: bool = False
         self._cache: ComfyRenderCache | None = (
             ComfyRenderCache(project.path(".comfy_cache"))
             if project.config.comfy.cache_enabled
@@ -2910,6 +2914,13 @@ class ShotRunner:
         self, shot: Shot, video_path: Path, *, preroll_seconds: float = 0.0
     ) -> float:
         """Run optional clip_selector plugin on non-lipsync videos, clamped to handles."""
+        retime_enabled = (
+            shot.driving_video_retime
+            if shot.driving_video_retime is not None
+            else self._project.config.video.driving_video_retime
+        )
+        if bool((shot.driving_video or "").strip()) and retime_enabled:
+            return 0.0
         selector_name = self._project.config.plugins.clip_selector
         if (
             not selector_name
@@ -3279,6 +3290,26 @@ class ShotRunner:
                             break
         return refs
 
+    def _missing_required_video_asset(self, shot: Shot, template: WorkflowTemplate) -> str | None:
+        """Return the required shot-specific video asset name missing on disk, if any."""
+        required = set(template.bindings.required)
+        if "driving_video" in required and self._driving_video_for(shot, template) is None:
+            return "driving_video"
+        if "end_image" in required:
+            end_frame = (shot.end_frame_path or "").strip()
+            has_end_file = bool(end_frame) and self._project.path(end_frame).is_file()
+            still = shot.still.selected
+            has_zoom_guide = (
+                shot.camera_path_zoom is not None
+                and not shot.type.shows_singer
+                and still is not None
+                and still.path is not None
+                and self._project.path(still.path).is_file()
+            )
+            if not (has_end_file or has_zoom_guide):
+                return "end_image"
+        return None
+
     def _resolve_profile(
         self,
         shot: Shot,
@@ -3314,6 +3345,33 @@ class ShotRunner:
             target_profile_override=effective_override,
             manifest=self._manifest,
         )
+        if (
+            kind is AssetKind.VIDEO
+            and effective_override is None
+            and shot.video_profile_override is None
+        ):
+            excluded: set[str] = set()
+            while (
+                missing := self._missing_required_video_asset(shot, primary.template)
+            ) is not None:
+                log.warning(
+                    "Shot %s: profile %r requires %s but file is missing on disk; falling back.",
+                    shot.id,
+                    primary.profile_id,
+                    missing,
+                )
+                excluded.add(primary.profile_id)
+                try:
+                    primary = router.resolve(
+                        shot,
+                        kind,
+                        draft=draft,
+                        exclude_profiles=excluded,
+                        style_tags_context=style_ctx,
+                        manifest=self._manifest,
+                    )
+                except ConfigError:
+                    break
         if (
             apply_legacy_lipsync_rescue
             and kind is AssetKind.VIDEO
@@ -4228,9 +4286,35 @@ class ShotRunner:
             driving_video if driving_video is not None else self._driving_video_for(shot, template)
         )
         if resolved_driving is not None:
-            params["driving_video"] = self._upload(
-                self._with_audio(resolved_driving), client=client
+            retime_enabled = (
+                shot.driving_video_retime
+                if shot.driving_video_retime is not None
+                else video.driving_video_retime
             )
+            if retime_enabled:
+                try:
+                    driving_upload_path, _retime_plan = retime_driving_video_for_shot(
+                        self._project,
+                        shot,
+                        resolved_driving,
+                        analysis=self._load_analysis_cached(),
+                        gen_fps=gen_fps,
+                        gen_frames=gen_frames,
+                    )
+                except (MediaToolError, OSError, ValueError) as exc:
+                    log.warning(
+                        "Failed to retime driving video for %s (%s); using original with audio.",
+                        shot.id,
+                        exc,
+                    )
+                    driving_upload_path = self._with_audio(resolved_driving)
+            else:
+                driving_upload_path = self._with_audio(resolved_driving)
+            params["driving_video"] = self._upload(driving_upload_path, client=client)
+            if template.accepts("lock_mouth"):
+                params["lock_mouth"] = bool(shot.lock_mouth)
+            if template.accepts("detect_face"):
+                params["detect_face"] = "disable" if shot.lock_mouth else "enable"
         resolved_context = (
             context_source
             if context_source is not None
@@ -4417,6 +4501,18 @@ class ShotRunner:
             return None
         end_idx = min(len(frames), last_index + 1)
         return frames[max(0, end_idx - 4) : end_idx] or None
+
+    def _load_analysis_cached(self) -> Analysis | None:
+        """Load and cache ``analysis.json`` under ``_state_lock``, returning ``None`` if absent."""
+        lock = getattr(self, "_state_lock", nullcontext())
+        with lock:
+            if not getattr(self, "_analysis_loaded", False):
+                try:
+                    self._analysis_cache = self._project.load_analysis()
+                except Exception:  # noqa: BLE001
+                    self._analysis_cache = None
+                self._analysis_loaded = True
+            return getattr(self, "_analysis_cache", None)
 
     def _beats_for_shot(self, shot: Shot) -> list[float] | None:
         """Beat timestamps relative to ``shot.audio_slice.start`` for beat-motion telemetry."""

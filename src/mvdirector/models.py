@@ -1872,6 +1872,25 @@ class Shot(StrictModel):
         default=None,
         description="Optional project-relative driving motion video path.",
     )
+    driving_video_bpm: float | None = Field(
+        default=None,
+        gt=20.0,
+        le=300.0,
+        allow_inf_nan=False,
+        description="Optional known native tempo (BPM) of shot.driving_video.",
+    )
+    driving_video_beat_offset: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Optional beat phase offset in seconds inside shot.driving_video.",
+    )
+    driving_video_retime: bool | None = Field(
+        default=None,
+        description=(
+            "Override video.driving_video_retime for this shot (null defers to project config)."
+        ),
+    )
     lock_mouth: bool = Field(
         default=False,
         description="Keep the subject's mouth closed and steady during non-singing shots.",
@@ -1955,17 +1974,36 @@ class Shot(StrictModel):
         ),
     )
 
-    @field_validator("rejection_count", "still_restarts", "motion_speed", mode="before")
+    @field_validator(
+        "rejection_count",
+        "still_restarts",
+        "motion_speed",
+        "driving_video_bpm",
+        "driving_video_beat_offset",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_counts(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, bool):
             raise ValueError(f"{info.field_name} must be a number, not a boolean.")
         return value
 
+    @field_validator("driving_video_retime", mode="before")
+    @classmethod
+    def _reject_non_bool_driving_video_retime(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, info)
+
     @field_validator("camera_angle")
     @classmethod
     def _sanitize_camera_angle(cls, value: str) -> str:
         return sanitize_prompt_text(value, max_chars=120)
+
+    @field_validator("end_frame_path")
+    @classmethod
+    def _check_end_frame_path(cls, value: str | None) -> str | None:
+        return validate_relative_asset_path(value, "end_frame_path")
 
     @field_validator("driving_video")
     @classmethod
@@ -2039,6 +2077,9 @@ class Shot(StrictModel):
             "video_profile",
             "post_recolor_mask",
             "post_recolor_hex",
+            "driving_video_bpm",
+            "driving_video_beat_offset",
+            "driving_video_retime",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
