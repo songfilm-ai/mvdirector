@@ -3669,7 +3669,7 @@ def _apply_creative(
     else:
         shot.motion_prompt = creative.motion_prompt
     if shot.type is not ShotType.LIPSYNC:
-        if shot.framing is Framing.CLOSE_UP and prompts.is_explicit_wide_prompt(shot.still_prompt):
+        if shot.framing is not Framing.WIDE and prompts.is_wide_framing_prompt(shot.still_prompt):
             shot.framing = Framing.WIDE
         elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
             macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)

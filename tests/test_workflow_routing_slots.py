@@ -46,6 +46,7 @@ from mvdirector.models import (
     ShotType,
     WardrobeState,
 )
+from mvdirector.planning import prompts
 from mvdirector.planning.planner import build_manifest
 from mvdirector.qc.factory import QualityGates
 from mvdirector.retry import RetryPolicy
@@ -1770,3 +1771,195 @@ def test_runner_propagates_planning_learned_rules_into_still_and_motion_prompts(
         assert "Keep microphone stand out of close-up foreground" in prompt_text
         assert prompt_text.lower().count("preserve natural matte skin texture") == 1
     assert manifest.visual_bible.learned_rules == ["preserve natural matte skin texture"]
+
+
+def test_effective_wide_prompt_on_closeup_shot_skips_face_panel_and_size_anchor(
+    project, analysis, sample_png
+) -> None:
+    """Case A: an explicit wide prompt on a CLOSE_UP shot must never upload the macro face panel."""
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    front_img = _write_png(project.path("assets/reference/lead_front.png"))
+    face_img = _write_png(project.path("assets/reference/lead_face.png"))
+    manifest.characters = {
+        "lead": Character(
+            name="Aria",
+            appearance="Tall singer",
+            references={
+                "base": ReferenceSet(
+                    panels={"front": project.rel(front_img), "face": project.rel(face_img)}
+                )
+            },
+        )
+    }
+    manifest.character = manifest.characters["lead"]
+    project.config.reference.closeup_face_panel = True
+
+    shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    shot.framing = Framing.CLOSE_UP
+    shot.still_prompt = (
+        "High oblique wide architectural view of a grand stone atrium, "
+        "one solitary tiny full-body figure standing near the mosaic floor."
+    )
+
+    still_tpl = _make_template("still", ["reference_image", "reference_image_2"])
+    fake = FakeComfy(png=sample_png)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=ScriptedGate([True]), video=ScriptedGate([True]), face_analyzer=None),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {"t2i": still_tpl, "still": still_tpl},
+        RunBudget(10),
+    )
+
+    refs = runner._collect_reference_paths(
+        shot, still_tpl, plate=None, require_primary_reference=True
+    )
+    assert [(param, path) for param, _role, path in refs] == [("reference_image", front_img)]
+
+    runner.run([AssetKind.STILL], shot_ids=[shot.id])
+    prompt_text = shot.still.attempts[0].prompt
+    assert prompts.CLOSE_UP_SIZE_ANCHOR not in prompt_text
+    assert "True wide environmental framing" in prompt_text
+
+
+def test_distant_wide_shot_preserves_lead_first_slots_and_reinforces_scale_note(
+    project, analysis, sample_png
+) -> None:
+    """Case B: distant wide shots keep slot wiring coherent and reinforce background placement."""
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    front_img = _write_png(project.path("assets/reference/lead_front.png"))
+    face_img = _write_png(project.path("assets/reference/lead_face.png"))
+    plate_img = _write_png(project.path("assets/plates/hall.png"))
+    manifest.characters = {
+        "lead": Character(
+            name="Aria",
+            appearance="Tall singer",
+            references={
+                "base": ReferenceSet(
+                    panels={"front": project.rel(front_img), "face": project.rel(face_img)}
+                )
+            },
+        )
+    }
+    manifest.character = manifest.characters["lead"]
+    manifest.visual_bible.settings = [
+        SetDesign(name="Hall", description="Empty hall", plate=project.rel(plate_img))
+    ]
+
+    still_tpl = _make_template(
+        "still",
+        ["reference_image", "set_image", "reference_face"],
+        slot_priority="lead_first",
+    )
+    fake = FakeComfy(png=sample_png)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=ScriptedGate([True]), video=ScriptedGate([True]), face_analyzer=None),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {"t2i": still_tpl, "still": still_tpl},
+        RunBudget(10),
+    )
+
+    distant_shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    distant_shot.setting = "Hall"
+    distant_shot.framing = Framing.WIDE
+    distant_shot.still_prompt = (
+        "Wide shot of an empty lecture hall, distant seated figure resting at a far back-row desk."
+    )
+
+    project.config.comfy.reference_notation = "tags"
+    distant_refs = runner._collect_reference_paths(
+        distant_shot, still_tpl, plate=plate_img, require_primary_reference=True
+    )
+    assert [param for param, _role, _path in distant_refs] == ["reference_image", "set_image"]
+
+    runner.run([AssetKind.STILL], shot_ids=[distant_shot.id])
+    tags_prompt = distant_shot.still.attempts[0].prompt
+    assert "@image1 shows the singer" in tags_prompt
+    assert "@image2 shows the location" in tags_prompt
+    assert "render the character small and integrated far in the background scene" in tags_prompt
+    assert "never as a large foreground figure" in tags_prompt
+    assert "keeping the foreground unobstructed" in tags_prompt
+
+    # Prose notation also preserves slot order and includes the reinforced Picture N placement note.
+    distant_shot.still.reset(4)
+    project.config.comfy.reference_notation = "prose"
+    runner.run([AssetKind.STILL], shot_ids=[distant_shot.id])
+    prose_prompt = distant_shot.still.attempts[-1].prompt
+    assert "The first reference image shows the singer" in prose_prompt
+    assert "The second reference image shows the location" in prose_prompt
+    assert "Picture 1 defines Aria's appearance" in prose_prompt
+    assert "never as a large foreground figure" in prose_prompt
+
+
+def test_multichar_effective_wide_skips_secondary_face_and_preserves_lower_wardrobe(
+    project, analysis, sample_png
+) -> None:
+    """Multi-character effective_wide skips reference_image_2_face and passes WIDE to _look."""
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    lead_front = _write_png(project.path("assets/reference/lead_front.png"))
+    lead_face = _write_png(project.path("assets/reference/lead_face.png"))
+    sec_front = _write_png(project.path("assets/reference/sec_front.png"))
+    sec_face = _write_png(project.path("assets/reference/sec_face.png"))
+    manifest.characters = {
+        "lead": Character(
+            name="Aria",
+            appearance="Amber eyes, dark wool coat, black boots.",
+            references={
+                "base": ReferenceSet(
+                    panels={"front": project.rel(lead_front), "face": project.rel(lead_face)}
+                )
+            },
+        ),
+        "duo": Character(
+            name="Kai",
+            appearance="Blue eyes, charcoal jacket, brown boots.",
+            references={
+                "base": ReferenceSet(
+                    panels={"front": project.rel(sec_front), "face": project.rel(sec_face)}
+                )
+            },
+        ),
+    }
+    manifest.character = manifest.characters["lead"]
+
+    shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    shot.framing = Framing.CLOSE_UP
+    shot.characters = ["lead", "duo"]
+    shot.still_prompt = (
+        "High oblique wide architectural view of a stone plaza, "
+        "two tiny distant performers standing near the fountain."
+    )
+
+    still_tpl = _make_template(
+        "still",
+        ["reference_image", "reference_image_2", "reference_image_2_face"],
+    )
+    fake = FakeComfy(png=sample_png)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=ScriptedGate([True]), video=ScriptedGate([True]), face_analyzer=None),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {"t2i": still_tpl, "still": still_tpl},
+        RunBudget(10),
+    )
+
+    refs = runner._collect_reference_paths(
+        shot, still_tpl, plate=None, require_primary_reference=True
+    )
+    assert [(p, path) for p, _r, path in refs] == [
+        ("reference_image", lead_front),
+        ("reference_image_2", sec_front),
+    ]
+
+    composed = prompts.compose_still_prompt(manifest, shot)
+    assert "black boots" in composed
+    assert "brown boots" in composed
+    assert "Amber eyes" not in composed
+    assert "Blue eyes" not in composed

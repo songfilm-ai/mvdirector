@@ -14,7 +14,7 @@ from mvdirector import media
 from mvdirector.assemble import NotReadyError, assemble, clip_command, frame_counts, plan_clips
 from mvdirector.audio.analysis import analyze_project
 from mvdirector.comfy.client import ComfyClient
-from mvdirector.errors import BudgetExceeded, ComfyConnectionError
+from mvdirector.errors import BudgetExceeded, ComfyConnectionError, ComfyJobError, ComfyTimeoutError
 from mvdirector.generation import reference
 from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
 from mvdirector.models import (
@@ -424,6 +424,59 @@ def test_the_same_job_error_twice_stops_the_shot_without_exhausting_it(planned, 
     state = manifest.shot("s002").still
     assert len(state.attempts) == 2 and all("out of memory" in a.error for a in state.attempts)
     assert state.status is AssetStatus.PENDING
+
+
+def test_transient_timeout_errors_retry_up_to_attempts_allowed(planned, sample_png):
+    project, manifest = planned
+    shot_recover = manifest.shot("s001")
+    shot_recover.still.attempts_allowed = 3
+    shot_exhaust = manifest.shot("s002")
+    shot_exhaust.still.attempts_allowed = 3
+
+    class _TimeoutThenRecoverComfy:
+        def __init__(self) -> None:
+            self.calls_by_shot: dict[str, int] = {}
+
+        def ping(self) -> dict[str, object]:
+            return {"system": {}, "devices": []}
+
+        def free_memory(self) -> None:
+            return None
+
+        def upload(self, path) -> str:
+            return f"uploaded_{path.name}"
+
+        def run(self, graph, output, destination):
+            shot_id = destination.name.split("_")[0]
+            self.calls_by_shot[shot_id] = self.calls_by_shot.get(shot_id, 0) + 1
+            count = self.calls_by_shot[shot_id]
+            if shot_id == "s001" and count <= 2:
+                raise ComfyTimeoutError(1800.0, f"p-{count}")
+            if shot_id == "s002":
+                raise ComfyJobError("GET /view returned 503")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(sample_png)
+            return destination
+
+    gates = QualityGates(image=ScriptedGate([True]), video=ScriptedGate([True]), face_analyzer=None)
+    policy = RetryPolicy(project.config.retry, project.config.seed, llm=None)
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    runner = ShotRunner(
+        project,
+        manifest,
+        _TimeoutThenRecoverComfy(),  # type: ignore[arg-type]
+        gates,
+        policy,
+        templates,
+        RunBudget(100),
+        max_concurrency=1,
+    )
+    runner.run([AssetKind.STILL], shot_ids=["s001", "s002"])
+
+    assert shot_recover.still.status is AssetStatus.PASSED
+    assert len(shot_recover.still.attempts) == 3
+    assert shot_exhaust.still.status is AssetStatus.EXHAUSTED
+    assert len(shot_exhaust.still.attempts) == 3
 
 
 def _fallback_run(planned, sample_png, *, fallback):

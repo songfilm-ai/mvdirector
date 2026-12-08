@@ -103,6 +103,13 @@ def test_planner_instructions_define_close_up_by_size():
         "Close-up from behind The Witch's head as she faces the hearth.",
         "Close-up of The Witch's hands gripping a silver key.",
         "Tight close-up backlit silhouette of The Witch in the doorway.",
+        "Close view of weathered fingers pressing piano keys in dim amber stage light.",
+        "Close framing on calloused palms adjusting brass guitar tuning pegs.",
+        "Tight view of gloved knuckles gripping the handlebars under sodium streetlights.",
+        "Tight framing on wrists and fingertips hovering above an analog synthesizer.",
+        "Tight view of weathered hands holding a cassette tape, without face.",
+        "Close view of hands on keys, the singer's face (and neck) stays out of frame.",
+        "Tight framing on fingers fretting strings, face mostly out of frame.",
     ],
 )
 def test_close_up_size_anchor_skipped_for_non_portrait_performance_close_ups(raw_prompt: str):
@@ -111,6 +118,27 @@ def test_close_up_size_anchor_skipped_for_non_portrait_performance_close_ups(raw
     assert prompts.CLOSE_UP_SIZE_ANCHOR not in composed
     assert "tight head-and-shoulders close-up" not in composed
     assert prompts.CAMERA_PLACEMENT_NOTE in composed
+
+
+@pytest.mark.parametrize(
+    "raw_prompt",
+    [
+        "Close view of the singer's face and eyes while one hand adjusts the collar.",
+        "Tight framing on a smiling vocalist gripping a vintage microphone with both hands.",
+        "Tight view portrait of the guitarist's jaw and chin while fingers rest on the neck.",
+        "Close framing head-and-shoulders in neon rain, hands tucked near the lapels.",
+        "Close view in side profile as fingers fret the bass guitar.",
+        "Tight framing on torso and hands adjusting a denim jacket.",
+        "Close view from waist up with hands holding a vintage microphone.",
+        "Close-up of a palm leaf casting shadows behind the performer.",
+        "Tight view of palm leaves swaying beside the outdoor stage.",
+    ],
+)
+def test_close_up_size_anchor_kept_for_face_portraits_mentioning_hands(raw_prompt: str):
+    manifest = _manifest(ShotType.PERFORMANCE, Framing.CLOSE_UP, raw_prompt)
+    assert not prompts.is_hands_detail_prompt(raw_prompt)
+    composed = prompts.compose_still_prompt(manifest, manifest.shots[0])
+    assert composed.startswith(prompts.CLOSE_UP_SIZE_ANCHOR)
 
 
 def test_near_static_lipsync_clip_with_jump_cut_or_strobe_flicker_is_not_waived(

@@ -270,6 +270,87 @@ def test_same_error_twice_normalizes_uuids_hex_and_job_ids() -> None:
     assert not ShotRunner._same_error_twice(AssetState(attempts=[attempt1, distinct]), distinct)
 
 
+@pytest.mark.parametrize(
+    "transient_msg",
+    [
+        str(ComfyTimeoutError(1800.0, "123e4567-e89b-12d3-a456-426614174000")),
+        "ffmpeg timed out after 120s",
+        "Request timeout waiting for backend worker",
+        "ReadTimeoutError: read timed out while polling",
+        "Connection reset by peer",
+        "ConnectionRefusedError: [Errno 111] Connection refused",
+        "Upstream worker host unreachable",
+        "HTTP 429 Too Many Requests",
+        "GET /view returned 502",
+        "POST /prompt returned 503",
+        "Server returned status 504",
+        "504 Gateway Timeout",
+        "RunPod Serverless job abc123 ended with TIMED_OUT: TIMED_OUT",
+        "OSError: [Errno 110] ETIMEDOUT",
+        "Socket error ECONNRESET during upload",
+        "Connect failed: ECONNREFUSED",
+        "Write failed: EPIPE",
+        "Routing failure: EHOSTUNREACH",
+        "Network down: ENETUNREACH",
+        "httpx.RemoteProtocolError: Server disconnected without sending a response.",
+        "Peer closed connection prematurely",
+        "HTTPStatusError: 503 Service Unavailable",
+        "Temporary failure in name resolution",
+    ],
+)
+def test_same_error_twice_never_aborts_on_transient_errors(transient_msg: str) -> None:
+    attempt1 = Attempt(
+        number=1,
+        strategy=RetryStrategy.INITIAL,
+        seed=1,
+        prompt="p",
+        error=transient_msg,
+    )
+    attempt2 = Attempt(
+        number=2,
+        strategy=RetryStrategy.NEW_SEED,
+        seed=2,
+        prompt="p",
+        error=transient_msg,
+    )
+    assert not ShotRunner._same_error_twice(AssetState(attempts=[attempt1, attempt2]), attempt2)
+
+
+@pytest.mark.parametrize(
+    "deterministic_msg",
+    [
+        "HTTP 500 internal error",
+        "ComfyUI job failed: RuntimeError: CUDA out of memory",
+        "ComfyUI job 503 failed: missing checkpoint",
+        "ComfyUI rejected the workflow: invalid node",
+        "ComfyUI rejected the workflow: missing node 'timeout'",
+        "ComfyUI returned an unsafe output path: '/tmp/timeout/out.png'",
+        "Invalid ComfyUI node class_type: 'timeout'",
+        "ComfyUI output 'timeout.png' exceeds the 256 MiB download limit.",
+        "Missing LoRA model v2_timeout.safetensors",
+        "Unknown workflow parameter my_timeout",
+        "Missing key 'timeout' in node inputs",
+        "File /models/timeout/weights.safetensors not found",
+    ],
+)
+def test_same_error_twice_still_aborts_on_deterministic_errors(deterministic_msg: str) -> None:
+    attempt1 = Attempt(
+        number=1,
+        strategy=RetryStrategy.INITIAL,
+        seed=1,
+        prompt="p",
+        error=deterministic_msg,
+    )
+    attempt2 = Attempt(
+        number=2,
+        strategy=RetryStrategy.NEW_SEED,
+        seed=2,
+        prompt="p",
+        error=deterministic_msg,
+    )
+    assert ShotRunner._same_error_twice(AssetState(attempts=[attempt1, attempt2]), attempt2)
+
+
 def test_shot_runner_cancel_event_not_cleared_unwinds_and_supports_legacy_mock_clients(
     project: Project, analysis, sample_png: bytes
 ) -> None:

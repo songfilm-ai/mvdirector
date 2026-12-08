@@ -285,6 +285,50 @@ _PREFIXED_ID_RE = re.compile(
 )
 _HEX_TOKEN_RE = re.compile(r"\b(?:0x)?[0-9a-fA-F]{8,}\b")
 _LONG_NUM_ID_RE = re.compile(r"\b\d{4,}\b")
+_DETERMINISTIC_ERROR_PREFIXES = (
+    "ComfyUI rejected the workflow:",
+    "ComfyUI returned an unsafe output path:",
+    "Invalid ComfyUI ",
+    "exceeds the ",
+)
+_DETERMINISTIC_LIMIT_RE = re.compile(
+    r"\bexceeds\s+the\s+\d+(?:\.\d+)?\s*(?:[KMGT]?i?B|bytes?)\b",
+    re.IGNORECASE,
+)
+_TRANSIENT_ERROR_RE = re.compile(
+    r"(?i)(?:"
+    r"\btimed?[\s_-]+out\b"
+    r"|(?<!['\"/\\])(?:\btimeout(?:error)?|(?-i:(?<=[a-z])Timeout(?:Error)?))\b(?!['\"/\\]|\.\w)"
+    r"|\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|EHOSTUNREACH|ENETUNREACH)\b"
+    r"|\bunreachable\b"
+    r"|\bcould\s+not\s+reach\b"
+    r"|\bconnect(?:ion)?[\s_-]*(?:reset|refused|aborted|closed|dropped|lost|broken|interrupted|timed?[\s_-]+out|timeout|failed|error)(?:error)?\b"
+    r"|\bclosed\s+connection\b"
+    r"|\bserver\s+disconnected\b"
+    r"|\breset\s+by\s+peer\b"
+    r"|\bbroken[\s_-]*pipe(?:error)?\b"
+    r"|\bremote[\s_-]*(?:disconnected|protocol[\s_-]*error)\b"
+    r"|\btemporary\s+failure\s+in\s+name\s+resolution\b"
+    r"|\btemporarily\s+unavailable\b"
+    r"|\bservice\s+unavailable\b"
+    r"|\bbad\s+gateway\b"
+    r"|\bgateway[\s_-]+time[\s_-]*out\b"
+    r"|\btoo\s+many\s+requests\b"
+    r"|\brate[\s-]*limit(?:ed|ing)?\b"
+    r"|(?:HTTP(?:/\d+(?:\.\d+)?)?(?:\s+error)?|HTTPStatusError|status(?:\s+code)?|http_status|status_code|returned)(?:\s*[:=]\s*|\s+)(?:429|502|503|504)\b"
+    r"|\b(?:429|502|503|504)(?:\s*[:,-]\s*|\s+)(?:too\s+many\s+requests|bad\s+gateway|service\s+unavailable|gateway[\s_-]+time[\s_-]*out)\b"
+    r")"
+)
+
+
+def _is_transient_error(msg: str) -> bool:
+    """True when an attempt error represents a transient timeout or network/gateway failure."""
+    stripped = msg.lstrip()
+    if stripped.startswith(_DETERMINISTIC_ERROR_PREFIXES) or _DETERMINISTIC_LIMIT_RE.search(
+        stripped
+    ):
+        return False
+    return bool(_TRANSIENT_ERROR_RE.search(msg))
 
 
 def _normalize_error_for_dedup(msg: str) -> str:
@@ -2348,8 +2392,10 @@ class ShotRunner:
     def _same_error_twice(state: AssetState, attempt: Attempt) -> bool:
         if attempt.error is None or len(state.attempts) <= 1:
             return False
+        if _is_transient_error(attempt.error):
+            return False
         prev_error = state.attempts[-2].error
-        if prev_error is None:
+        if prev_error is None or _is_transient_error(prev_error):
             return False
         return _normalize_error_for_dedup(prev_error) == _normalize_error_for_dedup(attempt.error)
 
@@ -3261,6 +3307,49 @@ class ShotRunner:
             ):
                 _append_ref("set_image", "set_image", plate)
 
+        raw_still = (
+            (shot.still.prompt_override or shot.still_prompt) if shot.type.shows_singer else ""
+        )
+        is_rear_view = (
+            shot.type.shows_singer
+            and shot.type is not ShotType.LIPSYNC
+            and prompts.is_rear_view_prompt(raw_still)
+        )
+        is_profile_view = (
+            shot.type.shows_singer
+            and shot.type is not ShotType.LIPSYNC
+            and not is_rear_view
+            and prompts.is_profile_view_prompt(raw_still)
+        )
+        is_hands_detail = (
+            shot.type is ShotType.PERFORMANCE
+            and shot.framing is Framing.CLOSE_UP
+            and prompts.is_hands_detail_prompt(raw_still)
+        )
+        is_silhouette = shot.type is ShotType.PERFORMANCE and prompts.is_silhouette_prompt(
+            raw_still
+        )
+        is_three_quarter = (
+            shot.type.shows_singer
+            and not is_rear_view
+            and not is_profile_view
+            and not is_hands_detail
+            and not is_silhouette
+            and prompts.is_three_quarter_view_prompt(raw_still)
+        )
+        non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
+            is_rear_view or is_silhouette or is_hands_detail
+        )
+        effective_wide = (
+            prompts.effective_shot_framing(
+                shot,
+                raw_still,
+                non_portrait_performance=non_portrait_performance,
+            )
+            is Framing.WIDE
+            if shot.type.shows_singer
+            else (shot.framing is Framing.WIDE)
+        )
         set_first = template.bindings.slot_priority == "set_first"
         if set_first:
             _append_set_plate()
@@ -3268,30 +3357,6 @@ class ShotRunner:
         if shot.type.shows_singer:
             reference = self._reference_set(shot)
             front = reference.panel("front") if reference else None
-            raw_still = shot.still.prompt_override or shot.still_prompt
-            is_rear_view = shot.type is not ShotType.LIPSYNC and prompts.is_rear_view_prompt(
-                raw_still
-            )
-            is_profile_view = (
-                shot.type is not ShotType.LIPSYNC
-                and not is_rear_view
-                and prompts.is_profile_view_prompt(raw_still)
-            )
-            is_hands_detail = (
-                shot.type is ShotType.PERFORMANCE
-                and shot.framing is Framing.CLOSE_UP
-                and prompts.is_hands_detail_prompt(raw_still)
-            )
-            is_silhouette = shot.type is ShotType.PERFORMANCE and prompts.is_silhouette_prompt(
-                raw_still
-            )
-            is_three_quarter = (
-                not is_rear_view
-                and not is_profile_view
-                and not is_hands_detail
-                and not is_silhouette
-                and prompts.is_three_quarter_view_prompt(raw_still)
-            )
             visible_chars = self._manifest.visible_characters(shot)
             char_summary = " ".join(f"{c.name} {c.appearance}" for _, c, _ in visible_chars)
             stylized_headroom_cu = (
@@ -3338,6 +3403,7 @@ class ShotRunner:
                     use_face = (
                         not avoid_frontal_face
                         and not stylized_headroom_cu
+                        and not effective_wide
                         and self._project.config.reference.closeup_face_panel
                         and shot.framing is Framing.CLOSE_UP
                         and not self._has_distinct_ref_target(
@@ -3376,9 +3442,9 @@ class ShotRunner:
                 # On silhouettes and wide shots with a locked set plate, keep only the single
                 # primary outline reference so extra bright studio turnaround panels do not
                 # overwhelm dark silhouette lighting or wide environmental scale.
-                if is_silhouette or (shot.framing is Framing.WIDE and plate is not None):
+                if is_silhouette or (effective_wide and plate is not None):
                     extra_panels: tuple[str, ...] = ()
-                elif avoid_frontal_face or shot.framing is Framing.WIDE or stylized_headroom_cu:
+                elif avoid_frontal_face or effective_wide or stylized_headroom_cu:
                     extra_panels = ("profile", "three_quarter")
                 else:
                     extra_panels = ("profile", "three_quarter", "face")
@@ -3418,7 +3484,7 @@ class ShotRunner:
                 )
                 and not avoid_frontal_face
                 and not stylized_headroom_cu
-                and shot.framing is not Framing.WIDE
+                and not effective_wide
             ):
                 face = reference.panel("face")
                 if face:
@@ -3459,6 +3525,7 @@ class ShotRunner:
                     face_param = f"reference_image_{idx}_face"
                     if (
                         not avoid_frontal_face
+                        and not effective_wide
                         and sec_ref is not None
                         and self._has_distinct_ref_target(
                             template,
