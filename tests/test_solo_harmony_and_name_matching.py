@@ -334,3 +334,60 @@ def test_fix_mismatched_singer_prompt_replaces_compound_and_epithet_names() -> N
     planner._fix_mismatched_singer_prompt(shot2, "lead", epithet_cast)
     assert shot2.still_prompt == "Close-up of Devon singing on deck."
     assert shot2.motion_prompt == "Devon leans into the mic."
+
+    # Single-pass replacement never double-replaces when target contains wrong_id's token.
+    shot3 = Shot(
+        id="s012",
+        index=2,
+        start=6.0,
+        end=9.0,
+        type=ShotType.LIPSYNC,
+        still_prompt="Close-up of Maya singing under streetlights.",
+        motion_prompt="Maya looks at Young Maya and sings.",
+        audio_slice=AudioSlice(path="assets/audio/s012.wav", start=6.0, end=9.0, head_handle=0.0),
+        num_frames=73,
+    )
+    planner._fix_mismatched_singer_prompt(shot3, "young_maya", cast)
+    assert shot3.still_prompt == "Close-up of Young Maya singing under streetlights."
+    assert shot3.motion_prompt == "Young Maya looks at Young Maya and sings."
+
+    # NFD combining marks trailing a replaced name are consumed cleanly (no stray accent).
+    nfd_cast = {
+        "lead": Character(name="Maria"),
+        "joven_jose": Character(name="Joven Jose"),
+    }
+    shot4 = Shot(
+        id="s013",
+        index=3,
+        start=9.0,
+        end=12.0,
+        type=ShotType.LIPSYNC,
+        still_prompt="Close-up of Joven Jose\u0301 singing softly.",
+        motion_prompt="Joven José sways to the beat.",
+        audio_slice=AudioSlice(path="assets/audio/s013.wav", start=9.0, end=12.0, head_handle=0.0),
+        num_frames=73,
+    )
+    planner._fix_mismatched_singer_prompt(shot4, "lead", nfd_cast)
+    assert shot4.still_prompt == "Close-up of Maria singing softly."
+    assert shot4.motion_prompt == "Maria sways to the beat."
+
+
+def test_characters_in_text_handles_leading_punctuation_and_large_prompt_stress() -> None:
+    cast = {
+        "quoted": Character(name='"Red" Vance'),
+        "maya": Character(name="Maya"),
+        "young_maya": Character(name="Young Maya"),
+    }
+    assert planner._characters_in_text(
+        '"Red" Vance enters the room.', cast, proper_noun_only=True
+    ) == ["quoted"]
+    assert (
+        planner._characters_in_text('"red" vance enters the room.', cast, proper_noun_only=True)
+        == []
+    )
+    # High-volume repeated mentions stay fast and accurate (no quadratic blowup).
+    big_prompt = "Young Maya and Maya walk past the pier. " * 2500
+    assert planner._characters_in_text(big_prompt, cast, proper_noun_only=True) == [
+        "young_maya",
+        "maya",
+    ]

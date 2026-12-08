@@ -16,6 +16,7 @@ import math
 import re
 import statistics
 import unicodedata
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -1407,7 +1408,10 @@ def _is_proper_token_match(match_text: str, kind: str) -> bool:
     if kind == "numeric":
         return False
     if kind == "cased":
-        return match_text[0].isupper()
+        for ch in match_text:
+            if ch.upper() != ch.lower():
+                return ch.isupper()
+        return False
     return True
 
 
@@ -1428,14 +1432,11 @@ def _ascii_fold_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
     return "".join(folded_chars), source_spans
 
 
-def _characters_in_text(
+def _find_character_spans(
     text: str | None, characters: dict[str, Character], *, proper_noun_only: bool = False
-) -> list[str]:
-    """Character ids mentioned by id or name in ``text``, in order of appearance.
+) -> list[tuple[int, int, str]]:
+    """Non-overlapping ``(start, end, cid)`` mentions in ``text``, ordered by ``start``.
 
-    When ``proper_noun_only`` is true, cased scripts require a capital initial so common words
-    matching a character name (such as "grace" or "dawn") are left alone in prose prompts, numeric
-    ids are ignored in prose, and unicameral script names (such as CJK or Hangul) match directly.
     Overlapping mentions resolve longest-match-first so a shorter character name never falsely
     matches inside a longer compound character name (e.g. "Maya" inside "Young Maya").
     """
@@ -1451,7 +1452,10 @@ def _characters_in_text(
             for match in pattern.finditer(text):
                 if proper_noun_only and not _is_proper_token_match(match.group(0), kind):
                     continue
-                candidates.append((match.start(), match.end(), char_order, cid))
+                end = match.end()
+                while end < len(text) and unicodedata.category(text[end]).startswith("M"):
+                    end += 1
+                candidates.append((match.start(), end, char_order, cid))
                 matched_token = True
             if not matched_token and kind == "cased" and token.isascii():
                 if folded_text is None:
@@ -1467,19 +1471,63 @@ def _characters_in_text(
     if not candidates:
         return []
     candidates.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2]))
-    accepted: list[tuple[int, int, str]] = []
+    accepted_starts: list[int] = []
+    accepted_ends: list[int] = []
+    accepted_cids: list[str] = []
     for start, end, _order, cid in candidates:
-        if any(
-            other_cid != cid and start < other_end and other_start < end
-            for other_start, other_end, other_cid in accepted
-        ):
+        pos = bisect_left(accepted_starts, start)
+        if pos > 0 and accepted_ends[pos - 1] > start:
             continue
-        accepted.append((start, end, cid))
-    first_pos: dict[str, int] = {}
-    for start, _end, cid in accepted:
-        if cid not in first_pos or start < first_pos[cid]:
-            first_pos[cid] = start
-    return [cid for cid, _pos in sorted(first_pos.items(), key=lambda item: item[1])]
+        if pos < len(accepted_starts) and accepted_starts[pos] < end:
+            continue
+        accepted_starts.insert(pos, start)
+        accepted_ends.insert(pos, end)
+        accepted_cids.insert(pos, cid)
+    return list(zip(accepted_starts, accepted_ends, accepted_cids))
+
+
+def _characters_in_text(
+    text: str | None, characters: dict[str, Character], *, proper_noun_only: bool = False
+) -> list[str]:
+    """Character ids mentioned by id or name in ``text``, in order of appearance.
+
+    When ``proper_noun_only`` is true, cased scripts require a capital initial so common words
+    matching a character name (such as "grace" or "dawn") are left alone in prose prompts, numeric
+    ids are ignored in prose, and unicameral script names (such as CJK or Hangul) match directly.
+    Overlapping mentions resolve longest-match-first so a shorter character name never falsely
+    matches inside a longer compound character name (e.g. "Maya" inside "Young Maya").
+    """
+    seen: list[str] = []
+    for _start, _end, cid in _find_character_spans(
+        text, characters, proper_noun_only=proper_noun_only
+    ):
+        if cid not in seen:
+            seen.append(cid)
+    return seen
+
+
+def _replace_character_mentions(
+    text: str,
+    wrong_ids: set[str],
+    target: str,
+    characters: dict[str, Character],
+) -> str:
+    """Replace non-overlapping proper-noun mentions of ``wrong_ids`` in a single pass."""
+    if not text or not wrong_ids:
+        return text
+    spans = _find_character_spans(text, characters, proper_noun_only=True)
+    parts: list[str] = []
+    cursor = 0
+    for start, end, cid in spans:
+        if cid not in wrong_ids:
+            continue
+        parts.append(text[cursor:start])
+        parts.append(target)
+        cursor = end
+    if cursor == 0:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _fix_mismatched_singer_prompt(
@@ -1490,19 +1538,13 @@ def _fix_mismatched_singer_prompt(
     if not mentioned or primary_id in mentioned:
         return
     target = characters[primary_id].name or primary_id
-
-    for wrong_id in mentioned:
-        wrong_char = characters[wrong_id]
-        for token in sorted(_character_tokens(wrong_id, wrong_char), key=len, reverse=True):
-            pattern, kind = _character_token_pattern(token)
-
-            def _replace_if_proper(match: re.Match[str], token_kind: str = kind) -> str:
-                return (
-                    target if _is_proper_token_match(match.group(0), token_kind) else match.group(0)
-                )
-
-            shot.still_prompt = pattern.sub(_replace_if_proper, shot.still_prompt)
-            shot.motion_prompt = pattern.sub(_replace_if_proper, shot.motion_prompt)
+    wrong_ids = set(mentioned)
+    shot.still_prompt = _replace_character_mentions(
+        shot.still_prompt, wrong_ids, target, characters
+    )
+    shot.motion_prompt = _replace_character_mentions(
+        shot.motion_prompt, wrong_ids, target, characters
+    )
 
 
 _LOW_REGISTER_RE = re.compile(
