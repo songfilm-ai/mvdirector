@@ -1,6 +1,6 @@
 # Running Locally: Cloudless Mode & Cloud Mode
 
-This guide walks you from a clean laptop to your first rendered draft music video on **`mvdirector` `v1.4.0`** in either **Cloudless Mode** (100% local, zero cloud APIs) or **Cloud Mode** (running `mvd` on your laptop while hitting real cloud LLMs and a real cloud GPU or paid ComfyUI API nodes).
+This guide walks you from a clean laptop to your first rendered draft music video on **`mvdirector` `v1.6.0`** in either **Cloudless Mode** (100% local, zero cloud APIs) or **Cloud Mode** (running `mvd` on your laptop while hitting real cloud LLMs and a real cloud GPU or paid ComfyUI API nodes).
 
 `mvdirector` is **setup-, model-, and ComfyUI-version-agnostic**:
 - **`mvdirector` (`mvd`)** always runs on your laptop (orchestration, audio analysis, quality checks, FFmpeg assembly, and Streamlit review UI).
@@ -219,11 +219,13 @@ If you want to call paid cloud image/video models directly through ComfyUI Partn
 ### B3. Cloud Mode Spend & Performance Guardrails
 
 Before running a full song against paid cloud APIs or billed GPU hours:
-- **Cap retries and total spend** in `project.yaml`:
+- **Cap retries, generations, GPU seconds, and wall-clock time** in `project.yaml`:
   ```yaml
   retry:
     max_attempts: 2
     max_generations_per_run: 40
+    max_gpu_seconds_per_run: 1800    # optional cumulative GPU render time cap
+    max_wall_seconds_per_run: 3600   # optional wall-clock duration cap
   ```
 - **Avoid re-uploading and re-rendering** on iterative runs:
   ```yaml

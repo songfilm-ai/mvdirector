@@ -2,9 +2,9 @@
 
 How the lip-synced music video pipeline works, how its code is organized, and how to change it.
 
-Version 1.4.0 (Stable Release, Manifest Schema v1). Updated December 2026\.
+Version 1.6.0 (Stable Release, Manifest Schema v1). Updated December 2026\.
 
-> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, and [Architecture, System Internals & Development](docs/architecture.md) for the up-to-date `v1.4.0` layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
+> **See also:** [Running Locally: Cloudless Mode & Cloud Mode](docs/local-quickstart.md) for local and cloud setup recipes, and [Architecture, System Internals & Development](docs/architecture.md) for the up-to-date `v1.6.0` layered architecture, Split-LLM routing, MCP server, Mix Mode, and `mvd bench` overview.
 
 # **Summary**
 
