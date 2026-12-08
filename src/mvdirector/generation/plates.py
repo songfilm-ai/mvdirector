@@ -170,8 +170,9 @@ def generate_candidates(
             raise ConfigError("Pass --set when using --from-set so only the target set is edited.")
     templates = template if isinstance(template, dict) else {"t2i": template, "still": template}
     t2i = _select_base_plate_template(templates)
-    if set_name:
-        scenes = [find_set(manifest, set_name)]
+    normalized_set_name = set_name.strip() if isinstance(set_name, str) else ""
+    if normalized_set_name:
+        scenes = [find_set(manifest, normalized_set_name)]
     else:
         # Process base sets before derived sets so multi-set runs generate all ready base plates
         # cleanly even when derived sets still wait on a locked parent plate.
@@ -228,7 +229,7 @@ def generate_candidates(
             if parent is scene:
                 raise ConfigError(f"Set '{scene.name}' cannot derive from itself.")
             if not parent.plate:
-                if set_name is None and from_set is None:
+                if not normalized_set_name and from_set is None:
                     deferred_derived.append((scene.name, parent.name))
                     continue
                 raise ConfigError(

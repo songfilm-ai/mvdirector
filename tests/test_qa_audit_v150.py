@@ -342,7 +342,7 @@ def test_judge_face_identity_batch_scales_max_tokens_with_crop_count(tmp_path: P
     judge = VisionJudge(_StubLLM())  # type: ignore[arg-type]
     verdicts = judge.judge_face_identity_batch(crops, [ref_path])
     assert len(verdicts) == 12
-    assert captured_max_tokens == [12 * 64]
+    assert captured_max_tokens == [12 * 160]
 
 
 def test_anthropic_wire_payload_places_final_breakpoint_on_last_cacheable_block() -> None:

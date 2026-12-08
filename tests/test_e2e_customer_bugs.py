@@ -186,6 +186,17 @@ def test_generate_plates_all_sets_generates_base_sets_and_defers_unlocked_derive
     assert list(first_pass.keys()) == ["Stone Courtyard"]
     assert rendered_prefixes == ["stone_courtyard"]
 
+    # Empty/whitespace set_name is treated identically to None (All-Sets).
+    empty_pass = plates.generate_candidates(
+        project,
+        manifest,
+        _FakeComfy(),  # type: ignore[arg-type]
+        fake_template,
+        set_name="   ",
+        count=1,
+    )
+    assert list(empty_pass.keys()) == ["Stone Courtyard"]
+
     # Requesting the derived set explicitly while parent is unlocked still fails clearly.
     with pytest.raises(ConfigError, match="Lock a plate for 'Stone Courtyard' before deriving"):
         plates.generate_candidates(
