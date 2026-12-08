@@ -14,13 +14,15 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.workflow import WorkflowTemplate
-from mvdirector.errors import ConfigError
+from mvdirector.errors import ComfyCancelledError, ConfigError
 from mvdirector.generation.candidates import (
     atomic_save_png,
     load_rgb_candidate,
@@ -39,6 +41,9 @@ from mvdirector.models import (
 )
 from mvdirector.planning import prompts
 from mvdirector.project import Project
+
+if TYPE_CHECKING:
+    from mvdirector.generation.runner import RunBudget
 
 log = logging.getLogger(__name__)
 
@@ -139,6 +144,8 @@ def generate_candidates(
     style_ref: Path | None = None,
     embed_set: str | None = None,
     from_set: str | None = None,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> dict[str, list[Path]]:
     """Render ``count`` candidate plates for one set, or for every set, keyed by set name.
 
@@ -177,6 +184,8 @@ def generate_candidates(
 
     results: dict[str, list[Path]] = {}
     for scene_index, scene in enumerate(scenes):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ComfyCancelledError("Plate generation cancelled.")
         if embed_set is not None:
             embedded = find_set(manifest, embed_set)
             if embedded is scene:
@@ -248,6 +257,8 @@ def generate_candidates(
             prefix=plate_slug(scene.name),
             label=f"Plate for '{scene.name}'",
             max_concurrency=project.config.comfy.max_concurrency,
+            cancel_event=cancel_event,
+            budget=budget,
         )
     return results
 
@@ -317,6 +328,8 @@ def generate_dual_plate_candidates(
     count: int,
     *,
     lock: bool = False,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> dict[str, DualPlateResult]:
     """Generate paired wide-room + close-up spot plate candidates for one or every set."""
     bible, video = manifest.visual_bible, project.config.video
@@ -339,6 +352,8 @@ def generate_dual_plate_candidates(
 
     results: dict[str, DualPlateResult] = {}
     for scene_index, scene in enumerate(scenes):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ComfyCancelledError("Dual plate generation cancelled.")
         slug = plate_slug(scene.name)
         wide_params = {
             "positive_prompt": (
@@ -359,6 +374,8 @@ def generate_dual_plate_candidates(
             prefix=f"{slug}_wide",
             label=f"Wide plate for '{scene.name}'",
             max_concurrency=project.config.comfy.max_concurrency,
+            cancel_event=cancel_event,
+            budget=budget,
         )
         if spot_edit_tpl is not None and spot_ref_param is not None:
             spot_tpl = spot_edit_tpl
@@ -387,6 +404,8 @@ def generate_dual_plate_candidates(
             prefix=f"{slug}_spot",
             label=f"Spot plate for '{scene.name}'",
             max_concurrency=project.config.comfy.max_concurrency,
+            cancel_event=cancel_event,
+            budget=budget,
         )
         if lock:
             lock_dual_plates(project, manifest, wide_candidates[0], spot_candidates[0], scene.name)
@@ -469,6 +488,8 @@ def generate_turnaround(
     *,
     lock: bool = True,
     inset: float = 0.012,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> PlateTurnaroundResult:
     """Generate a 2x2 multi-angle turnaround sheet from one approved set plate."""
     if isinstance(inset, bool) or not 0.0 <= inset < 0.2:
@@ -505,6 +526,8 @@ def generate_turnaround(
         prefix=f"{plate_slug(scene.name)}_turnaround",
         label=f"Plate turnaround for '{scene.name}'",
         max_concurrency=project.config.comfy.max_concurrency,
+        cancel_event=cancel_event,
+        budget=budget,
     )
     if lock:
         lock_turnaround(project, manifest, candidates[0], scene.name, inset=inset)

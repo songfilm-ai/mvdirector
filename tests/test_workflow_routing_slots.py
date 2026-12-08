@@ -332,7 +332,7 @@ def test_comfy_client_per_workflow_job_timeout_override_and_validation(tmp_path:
     )
     with ComfyClient(cfg, transport=httpx.MockTransport(handler), sleep=lambda _: None) as client:
         # Short override times out before poll 5 and reports the overridden timeout.
-        with pytest.raises(ComfyJobError, match="timed out after 2.0s"):
+        with pytest.raises(ComfyJobError, match="timed out after 2s"):
             client.run(WORKFLOW_GRAPH, OutputSpec(node="9"), tmp_path / "a.png", job_timeout=2.0)
 
         # Longer override allows completion even when config.job_timeout is tiny.

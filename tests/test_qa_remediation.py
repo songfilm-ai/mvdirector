@@ -54,9 +54,11 @@ class _RecordingLLM:
     def __init__(self, verdict: VisionVerdict) -> None:
         self.verdict = verdict
         self.systems: list[str] = []
+        self.user_texts: list[str] = []
 
     def complete_json(self, *, system: str, content: list[Any], schema: Any) -> Any:
         self.systems.append(system)
+        self.user_texts.append("\n".join(b["text"] for b in content if b.get("type") == "text"))
         return self.verdict
 
 
@@ -154,8 +156,10 @@ def test_wb14_vision_scoring_calibration_and_non_empty_hard_fail_detail() -> Non
         spec_hard_min=0.75,
     )
     assert llm.systems
-    assert "0.75" in llm.systems[-1]
-    assert "Active pass/fail cutoffs" in llm.systems[-1]
+    assert "Active pass/fail cutoffs" not in llm.systems[-1]
+    assert llm.user_texts
+    assert "0.75" in llm.user_texts[-1]
+    assert "Active pass/fail cutoffs" in llm.user_texts[-1]
 
     by_name = {c.name: c for c in results}
     assert by_name["vision_spec"].status is CheckStatus.FAILED

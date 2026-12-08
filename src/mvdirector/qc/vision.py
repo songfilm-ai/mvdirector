@@ -16,7 +16,9 @@ from typing import Any, Literal, Protocol
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from mvdirector.errors import LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
+from mvdirector.llm.base import call_complete_json
 from mvdirector.models import AssetKind, Character, Framing, Manifest, Shot, ShotType
 from mvdirector.planning.prompts import (
     exclusion_core,
@@ -510,6 +512,13 @@ class FaceIdentityVerdict(BaseModel):
         return cleaned[: _MAX_IDENTITY_REASON_CHARS - 1].rstrip() + "…"
 
 
+class FaceIdentityBatchVerdict(BaseModel):
+    """Batch face-only identity comparison for multiple crops against the same reference."""
+
+    model_config = ConfigDict(extra="ignore")
+    verdicts: list[FaceIdentityVerdict] = Field(default_factory=list)
+
+
 _FACE_IDENTITY_SYSTEM = """\
 You compare faces for identity only, like a casting director checking continuity.
 
@@ -523,6 +532,23 @@ color grade, expression, mouth shape (the person may be singing), head angle, an
 
 Return same_person from 0 to 1: 1.0 = clearly the same person, 0.5 = cannot tell, 0.0 = clearly a
 different person. Give a one-sentence reason naming the features you compared."""
+
+
+_FACE_IDENTITY_BATCH_SYSTEM = """\
+You compare faces for identity only, like a casting director checking continuity.
+
+You get one or more REFERENCE images of a character's face, followed by N numbered FACE crops
+(FACE 1, FACE 2, ..., FACE N) from a generated still or clip. Decide independently for each
+numbered face whether it is the same person as the reference, returning a 'verdicts' list of
+length N in the exact same order (index 0 = FACE 1, index 1 = FACE 2, etc.).
+
+Judge only stable facial structure: overall face shape, eye shape and spacing, brow line, nose
+shape, lips, jaw and chin, cheekbones, and permanent marks such as freckles or moles. Ignore
+everything that can change between shots: clothing, hair styling, makeup intensity, lighting,
+color grade, expression, mouth shape (the person may be singing), head angle, and image quality.
+
+For each item return same_person from 0 to 1: 1.0 = clearly the same person, 0.5 = cannot tell,
+0.0 = clearly a different person. Give a one-sentence reason naming the features you compared."""
 
 
 MAX_UNAVAILABLE_IN_A_ROW = 3
@@ -797,22 +823,61 @@ class VisionJudge:
             return True
 
     def judge_face_identity(
-        self, face: np.ndarray, reference_faces: list[Path]
+        self, face: np.ndarray, reference_faces: Sequence[Path]
     ) -> FaceIdentityVerdict:
         """Compare a face crop with the character's reference face panels (identity only).
 
         The face-only crop matters: given whole images, the model weighs costume as heavily as
         the face, so a different person in a matching outfit scores as a near-match.
         """
-        content = []
+        content: list[dict[str, Any]] = []
         for path in reference_faces:
-            content += [text_block("REFERENCE face:"), image_block(path)]
+            content += [
+                text_block("REFERENCE face:", cacheable=True),
+                image_block(path, cacheable=True),
+            ]
         content += [text_block("FACE TO CHECK:"), image_block(face)]
-        verdict = self._llm.complete_json(
-            system=_FACE_IDENTITY_SYSTEM, content=content, schema=FaceIdentityVerdict
+        verdict = call_complete_json(
+            self._llm,
+            system=_FACE_IDENTITY_SYSTEM,
+            content=content,
+            schema=FaceIdentityVerdict,
+            cache_system=True,
+            max_tokens=256,
+            reasoning_effort="none",
         )
         self.record_success()
         return verdict
+
+    def judge_face_identity_batch(
+        self, face_crops: Sequence[np.ndarray], reference_faces: Sequence[Path]
+    ) -> list[FaceIdentityVerdict]:
+        """Compare multiple face crops against ``reference_faces`` in a single VLM call."""
+        if not face_crops:
+            return []
+        content: list[dict[str, Any]] = []
+        for path in reference_faces:
+            content += [
+                text_block("REFERENCE face:", cacheable=True),
+                image_block(path, cacheable=True),
+            ]
+        for idx, face in enumerate(face_crops, start=1):
+            content += [text_block(f"FACE {idx}:"), image_block(face)]
+        batch = call_complete_json(
+            self._llm,
+            system=_FACE_IDENTITY_BATCH_SYSTEM,
+            content=content,
+            schema=FaceIdentityBatchVerdict,
+            cache_system=True,
+            max_tokens=256,
+            reasoning_effort="none",
+        )
+        if len(batch.verdicts) != len(face_crops):
+            raise LLMError(
+                f"Expected {len(face_crops)} face identity verdicts, got {len(batch.verdicts)}"
+            )
+        self.record_success()
+        return list(batch.verdicts)
 
     def judge(
         self,
@@ -848,41 +913,53 @@ class VisionJudge:
             else "",
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
         )
-        if thresholds:
-            system = system.replace(_SCORING_CALIBRATION, format_scoring_calibration(thresholds), 1)
         show_singer = shot.type.shows_singer
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
         )
         dynamic_spec = _build_shot_dynamic_spec(shot, manifest)
+        if thresholds:
+            dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
+        frame_detail: Literal["auto", "low"] = "low" if (is_video and len(images) > 1) else "auto"
         content: list[dict[str, Any]] = []
         if static_spec:
-            content.append(text_block(static_spec))
+            content.append(text_block(static_spec, cacheable=True))
         if show_singer and reference_image is not None:
             content += [
                 text_block(
-                    "REFERENCE of the singer (a sheet shows the same person from several angles):"
+                    "REFERENCE of the singer (a sheet shows the same person from several angles):",
+                    cacheable=True,
                 ),
-                image_block(reference_image),
+                image_block(reference_image, cacheable=True),
             ]
         if extra_references:
             for label, ref_path in extra_references:
                 if label.startswith("Prop:"):
                     content += [
-                        text_block(f"REFERENCE for {label}:"),
-                        image_block(ref_path),
+                        text_block(f"REFERENCE for {label}:", cacheable=True),
+                        image_block(ref_path, cacheable=True),
                     ]
                 elif show_singer:
                     content += [
-                        text_block(f"REFERENCE for additional character ({label}):"),
-                        image_block(ref_path),
+                        text_block(
+                            f"REFERENCE for additional character ({label}):", cacheable=True
+                        ),
+                        image_block(ref_path, cacheable=True),
                     ]
         content += [
             text_block("IMAGE TO JUDGE:" if not is_video else "FRAMES TO JUDGE, in order:"),
-            *(image_block(image) for image in images),
+            *(image_block(image, detail=frame_detail) for image in images),
             text_block(dynamic_spec),
         ]
-        verdict = self._llm.complete_json(system=system, content=content, schema=VisionVerdict)
+        verdict = call_complete_json(
+            self._llm,
+            system=system,
+            content=content,
+            schema=VisionVerdict,
+            cache_system=True,
+            max_tokens=512,
+            reasoning_effort="low",
+        )
         self.record_success()
         return verdict
 
@@ -909,33 +986,43 @@ class VisionJudge:
             frames_word=frames_word,
             video_observer_note=_VIDEO_OBSERVER_NOTE if is_video else "",
         )
-        obs_content = []
+        frame_detail: Literal["auto", "low"] = "low" if (is_video and len(images) > 1) else "auto"
+        obs_content: list[dict[str, Any]] = []
         if reference_image is not None and shot.type.shows_singer:
             obs_content += [
                 text_block(
                     "REFERENCE PORTRAIT (compare whether the person in the target image looks "
-                    "like the same individual and report similarities/differences neutrally):"
+                    "like the same individual and report similarities/differences neutrally):",
+                    cacheable=True,
                 ),
-                image_block(reference_image),
+                image_block(reference_image, cacheable=True),
             ]
         if extra_references:
             for label, ref_path in extra_references:
                 if label.startswith("Prop:"):
                     obs_content += [
-                        text_block(f"REFERENCE for {label}:"),
-                        image_block(ref_path),
+                        text_block(f"REFERENCE for {label}:", cacheable=True),
+                        image_block(ref_path, cacheable=True),
                     ]
                 elif shot.type.shows_singer:
                     obs_content += [
-                        text_block(f"REFERENCE for additional character ({label}):"),
-                        image_block(ref_path),
+                        text_block(
+                            f"REFERENCE for additional character ({label}):", cacheable=True
+                        ),
+                        image_block(ref_path, cacheable=True),
                     ]
         obs_content += [
             text_block("IMAGE TO OBSERVE:" if not is_video else "FRAMES TO OBSERVE, in order:"),
-            *(image_block(img) for img in images),
+            *(image_block(img, detail=frame_detail) for img in images),
         ]
-        observation = self._llm.complete_json(
-            system=obs_system, content=obs_content, schema=_BlindObservation
+        observation = call_complete_json(
+            self._llm,
+            system=obs_system,
+            content=obs_content,
+            schema=_BlindObservation,
+            cache_system=True,
+            max_tokens=512,
+            reasoning_effort="low",
         )
         obs_summary = (
             "BLIND OBSERVER REPORT\n"
@@ -953,23 +1040,25 @@ class VisionJudge:
         auditor_system = _BLIND_AUDITOR_SYSTEM.format(
             video_scope=_VIDEO_SCOPE_NOTE if is_video else ""
         )
-        if thresholds:
-            auditor_system = auditor_system.replace(
-                _SCORING_CALIBRATION, format_scoring_calibration(thresholds), 1
-            )
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
         )
         dynamic_spec = _build_shot_dynamic_spec(shot, manifest)
+        if thresholds:
+            dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
         auditor_content = [
-            *([] if not static_spec else [text_block(static_spec)]),
+            *([] if not static_spec else [text_block(static_spec, cacheable=True)]),
             text_block(obs_summary),
             text_block(dynamic_spec),
         ]
-        verdict = self._llm.complete_json(
+        verdict = call_complete_json(
+            self._llm,
             system=auditor_system,
             content=auditor_content,
             schema=VisionVerdict,
+            cache_system=True,
+            max_tokens=512,
+            reasoning_effort="low",
         )
         self.record_success()
         return verdict
@@ -991,8 +1080,8 @@ class VisionJudge:
         content: list[dict[str, Any]] = []
         if reference_image is not None:
             content += [
-                text_block("REFERENCE character turnaround sheet:"),
-                image_block(reference_image),
+                text_block("REFERENCE character turnaround sheet:", cacheable=True),
+                image_block(reference_image, cacheable=True),
             ]
         for angle_name, frame in frames_by_angle.items():
             clean_angle = " ".join(str(angle_name).split()) or "angle"
@@ -1026,10 +1115,14 @@ class VisionJudge:
                 "Learned production rules:\n" + "\n".join(f"- {rule}" for rule in learned_rules)
             )
         content.append(text_block("\n".join(spec_lines)))
-        verdict = self._llm.complete_json(
+        verdict = call_complete_json(
+            self._llm,
             system=_TURNAROUND_VIDEO_SYSTEM,
             content=content,
             schema=VisionVerdict,
+            cache_system=True,
+            max_tokens=512,
+            reasoning_effort="low",
         )
         self.record_success()
         return verdict

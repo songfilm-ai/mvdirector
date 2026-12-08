@@ -14,13 +14,14 @@ import os
 import queue
 import tempfile
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mvdirector import media
 from mvdirector.assemble import (
@@ -29,11 +30,11 @@ from mvdirector.assemble import (
     played_window,
     validate_override_size,
 )
-from mvdirector.comfy.client import ComfyClient
+from mvdirector.comfy.client import ComfyClient, call_comfy_run, linked_cancel_event
 from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import validate_max_concurrency
-from mvdirector.errors import ConfigError, MediaToolError
+from mvdirector.errors import BudgetExceeded, ComfyCancelledError, ConfigError, MediaToolError
 from mvdirector.generation.candidates import ensure_upload_audio_track
 from mvdirector.models import (
     AssetStatus,
@@ -45,6 +46,9 @@ from mvdirector.models import (
 )
 from mvdirector.project import Project
 from mvdirector.review import policy as review_policy
+
+if TYPE_CHECKING:
+    from mvdirector.generation.runner import RunBudget
 
 log = logging.getLogger(__name__)
 
@@ -177,10 +181,28 @@ def _run_client(
     output: Any,
     destination: Path,
     job_timeout: float | None,
+    *,
+    cancel_event: threading.Event | None = None,
+    caller_cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> Path:
-    if job_timeout is not None:
-        return client.run(graph, output, destination, job_timeout=job_timeout)
-    return client.run(graph, output, destination)
+    if caller_cancel_event is not None and caller_cancel_event.is_set():
+        raise ComfyCancelledError("Upscale cancelled.")
+    if budget is not None:
+        budget.consume()
+    t0 = time.monotonic()
+    try:
+        return call_comfy_run(
+            client,
+            graph,
+            output,
+            destination,
+            job_timeout=job_timeout,
+            cancel_event=cancel_event,
+        )
+    finally:
+        if budget is not None:
+            budget.record_gpu_seconds(time.monotonic() - t0)
 
 
 def _split_chunk(source: Path, dst: Path, start: float, duration: float, fps: float) -> Path:
@@ -320,9 +342,14 @@ class _ClientPool:
     """Hand each upscale worker a ComfyUI client, one job at a time per client."""
 
     def __init__(self, clients: list[ComfyClient]) -> None:
+        self._size = len(clients)
         self._available: queue.Queue[ComfyClient] = queue.Queue()
         for client in clients:
             self._available.put(client)
+
+    @property
+    def size(self) -> int:
+        return self._size
 
     @contextmanager
     def borrow(self) -> Iterator[ComfyClient]:
@@ -356,7 +383,7 @@ def _build_client_pool(
 def upscale_videos(
     project: Project,
     manifest: Manifest,
-    comfy: ComfyClient,
+    comfy: ComfyClient | None,
     template: WorkflowTemplate,
     *,
     shot_ids: list[str] | None = None,
@@ -367,6 +394,9 @@ def upscale_videos(
     on_shot_done: Callable[[str, int, int], None] | None = None,
     max_concurrency: int | None = None,
     comfy_provider: ComfyEndpointProvider | None = None,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
+    ping_primary: bool = False,
 ) -> list[Path]:
     """Run the ``upscale`` ComfyUI workflow on selected shots that are ready (or ``force``).
 
@@ -391,6 +421,8 @@ def upscale_videos(
     workers = validate_max_concurrency(
         project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
     )
+    if cancel_event is not None and cancel_event.is_set():
+        raise ComfyCancelledError("Upscale cancelled.")
 
     review_policy.refresh_reviews(manifest, project.config)
     video = project.config.video
@@ -427,8 +459,29 @@ def upscale_videos(
 
     state_lock = threading.Lock()  # guards the manifest, its saves, the counter and callbacks
     abort = threading.Event()
+    first_error: BaseException | None = None
+    error_lock = threading.Lock()
     finished = 0
     results: dict[int, Path] = {}
+
+    def _record_error(exc: BaseException) -> None:
+        nonlocal first_error
+        with error_lock:
+            if (
+                first_error is None
+                or (
+                    isinstance(first_error, BudgetExceeded)
+                    and not isinstance(exc, (BudgetExceeded, ComfyCancelledError))
+                )
+                or (
+                    isinstance(exc, ComfyCancelledError)
+                    and cancel_event is not None
+                    and cancel_event.is_set()
+                    and not isinstance(first_error, ComfyCancelledError)
+                )
+            ):
+                first_error = exc
+        abort.set()
 
     def _report(shot_id: str) -> None:
         nonlocal finished
@@ -438,6 +491,42 @@ def upscale_videos(
                 on_shot_done(shot_id, finished, total)
 
     max_chunk_seconds = project.config.upscale.max_chunk_seconds
+    upload_lock = threading.Lock()
+    upload_cache: dict[tuple[int, Path, int, int], str] = {}
+    upload_in_flight: dict[tuple[int, Path, int, int], threading.Event] = {}
+
+    def _upload_dedup(client: ComfyClient, path: Path) -> str:
+        """Deduplicate repeated uploads of identical files on the same ComfyUI client."""
+        resolved = path.resolve()
+        try:
+            st = resolved.stat()
+        except OSError:
+            return client.upload(path)
+        key = (id(client), resolved, st.st_mtime_ns, st.st_size)
+        while True:
+            with upload_lock:
+                cached = upload_cache.get(key)
+                if cached is not None:
+                    return cached
+                inflight = upload_in_flight.get(key)
+                if inflight is None:
+                    inflight = threading.Event()
+                    upload_in_flight[key] = inflight
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                inflight.wait()
+                continue
+            try:
+                remote_name = client.upload(path)
+                with upload_lock:
+                    upload_cache[key] = remote_name
+                return remote_name
+            finally:
+                with upload_lock:
+                    upload_in_flight.pop(key, None)
+                    inflight.set()
 
     def _build_params(
         client: ComfyClient,
@@ -451,8 +540,9 @@ def upscale_videos(
         audio_cache_dir: Path | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
-            "video": client.upload(
-                ensure_upload_audio_track(project, video_source, cache_dir=audio_cache_dir)
+            "video": _upload_dedup(
+                client,
+                ensure_upload_audio_track(project, video_source, cache_dir=audio_cache_dir),
             ),
             "width": target_w,
             "height": target_h,
@@ -472,14 +562,18 @@ def upscale_videos(
             else:
                 audio_path = None
             if audio_path is not None and audio_path.is_file():
-                params["audio"] = client.upload(audio_path)
+                params["audio"] = _upload_dedup(client, audio_path)
         if template.accepts("image") and shot.still.selected and shot.still.selected.path:
             still_path = project.path(shot.still.selected.path)
             if still_path.is_file():
-                params["image"] = client.upload(still_path)
+                params["image"] = _upload_dedup(client, still_path)
         return params
 
-    def _upscale_one(job: _UpscaleJob, pool: _ClientPool) -> None:
+    def _upscale_one(
+        job: _UpscaleJob, pool: _ClientPool, *, effective_cancel: threading.Event | None = None
+    ) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ComfyCancelledError("Upscale cancelled.")
         if abort.is_set():
             return
         shot, selected = job.shot, job.selected
@@ -530,77 +624,123 @@ def upscale_videos(
                     shot.id,
                     exc,
                 )
-        with pool.borrow() as client:
-            if chunk_info is not None and max_chunk_seconds is not None:
-                n_chunks = math.ceil(chunk_info.duration / max_chunk_seconds)
-                chunk_dur = chunk_info.duration / n_chunks
-                src_fps = (
-                    chunk_info.fps
-                    if (chunk_info.fps is not None and chunk_info.fps > 0)
-                    else float(video.fps)
-                )
-                audio_slice_path = (
-                    project.path(shot.audio_slice.path)
-                    if (template.accepts("audio") and shot.audio_slice.path)
-                    else None
-                )
-                if audio_slice_path is not None and not audio_slice_path.is_file():
-                    audio_slice_path = None
-                audio_slice_dur = 0.0
-                if audio_slice_path is not None:
-                    try:
-                        audio_slice_dur = media.probe(audio_slice_path).duration
-                    except MediaToolError:
-                        audio_slice_dur = 0.0
-                with tempfile.TemporaryDirectory(prefix=f"mvd_upscale_{shot.id}_") as tmp_dir:
-                    tmp = Path(tmp_dir)
-                    upscaled_chunks: list[Path] = []
-                    for chunk_idx in range(n_chunks):
-                        if abort.is_set():
-                            return
-                        chunk_start = chunk_idx * chunk_dur
-                        chunk_in = tmp / f"chunk_{chunk_idx:03d}_in.mp4"
-                        chunk_out = tmp / f"chunk_{chunk_idx:03d}_out.mp4"
-                        _split_chunk(source, chunk_in, chunk_start, chunk_dur, src_fps)
-                        chunk_audio: Path | None = None
-                        audio_chunk_start = audio_trim_offset + chunk_start
-                        if (
-                            audio_slice_path is not None
-                            and audio_slice_dur > audio_chunk_start + 0.05
-                        ):
-                            chunk_audio = tmp / f"chunk_{chunk_idx:03d}_audio.wav"
-                            media.slice_audio(
-                                audio_slice_path,
-                                chunk_audio,
-                                audio_chunk_start,
-                                min(audio_slice_dur, audio_chunk_start + chunk_dur),
-                            )
+        if chunk_info is not None and max_chunk_seconds is not None:
+            n_chunks = math.ceil(chunk_info.duration / max_chunk_seconds)
+            chunk_dur = chunk_info.duration / n_chunks
+            src_fps = (
+                chunk_info.fps
+                if (chunk_info.fps is not None and chunk_info.fps > 0)
+                else float(video.fps)
+            )
+            audio_slice_path = (
+                project.path(shot.audio_slice.path)
+                if (template.accepts("audio") and shot.audio_slice.path)
+                else None
+            )
+            if audio_slice_path is not None and not audio_slice_path.is_file():
+                audio_slice_path = None
+            audio_slice_dur = 0.0
+            if audio_slice_path is not None:
+                try:
+                    audio_slice_dur = media.probe(audio_slice_path).duration
+                except MediaToolError:
+                    audio_slice_dur = 0.0
+            with tempfile.TemporaryDirectory(prefix=f"mvd_upscale_{shot.id}_") as tmp_dir:
+                tmp = Path(tmp_dir)
+                chunk_specs: list[tuple[int, Path, Path, Path | None]] = []
+                for chunk_idx in range(n_chunks):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ComfyCancelledError("Upscale cancelled.")
+                    if abort.is_set():
+                        return
+                    chunk_start = chunk_idx * chunk_dur
+                    chunk_in = tmp / f"chunk_{chunk_idx:03d}_in.mp4"
+                    chunk_out = tmp / f"chunk_{chunk_idx:03d}_out.mp4"
+                    _split_chunk(source, chunk_in, chunk_start, chunk_dur, src_fps)
+                    chunk_audio: Path | None = None
+                    audio_chunk_start = audio_trim_offset + chunk_start
+                    if audio_slice_path is not None and audio_slice_dur > audio_chunk_start + 0.05:
+                        chunk_audio = tmp / f"chunk_{chunk_idx:03d}_audio.wav"
+                        media.slice_audio(
+                            audio_slice_path,
+                            chunk_audio,
+                            audio_chunk_start,
+                            min(audio_slice_dur, audio_chunk_start + chunk_dur),
+                        )
+                    chunk_specs.append((chunk_idx, chunk_in, chunk_out, chunk_audio))
+
+                def _run_chunk(spec: tuple[int, Path, Path, Path | None]) -> Path:
+                    chunk_idx, chunk_in, chunk_out, chunk_audio = spec
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ComfyCancelledError("Upscale cancelled.")
+                    if abort.is_set():
+                        raise ComfyCancelledError("Upscale aborted.")
+                    with pool.borrow() as chunk_client:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise ComfyCancelledError("Upscale cancelled.")
                         params = _build_params(
-                            client,
+                            chunk_client,
                             shot,
                             selected,
                             chunk_in,
                             scale_multiplier=scale_multiplier,
                             audio_override=chunk_audio,
                             use_default_audio=False,
-                            audio_cache_dir=tmp / "audio_cache",
+                            audio_cache_dir=tmp / f"audio_cache_{chunk_idx:03d}",
                         )
                         _run_client(
-                            client,
+                            chunk_client,
                             template.render(params),
                             template.bindings.output,
                             chunk_out,
                             template.bindings.job_timeout,
+                            cancel_event=effective_cancel,
+                            caller_cancel_event=cancel_event,
+                            budget=budget,
                         )
-                        upscaled_chunks.append(chunk_out)
-                    _concat_upscaled_chunks(
-                        upscaled_chunks,
-                        source,
-                        job.destination,
-                        fps=src_fps,
-                        has_audio=chunk_info.has_audio,
-                    )
-            else:
+                    return chunk_out
+
+                if n_chunks > 1 and pool.size > 1:
+                    chunk_workers = min(n_chunks, pool.size)
+                    upscaled_by_idx: dict[int, Path] = {}
+                    with ThreadPoolExecutor(
+                        max_workers=chunk_workers,
+                        thread_name_prefix=f"mvd-chunk-{shot.id}",
+                    ) as chunk_exec:
+                        chunk_futs: list[tuple[int, Future[Path]]] = []
+                        try:
+                            for spec in chunk_specs:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise ComfyCancelledError("Upscale cancelled.")
+                                if abort.is_set():
+                                    return
+                                chunk_futs.append((spec[0], chunk_exec.submit(_run_chunk, spec)))
+                            for chunk_idx, fut in chunk_futs:
+                                upscaled_by_idx[chunk_idx] = fut.result()
+                        except BaseException:
+                            abort.set()
+                            for _, pending in chunk_futs:
+                                pending.cancel()
+                            raise
+                    upscaled_chunks = [upscaled_by_idx[i] for i in range(n_chunks)]
+                else:
+                    upscaled_chunks = []
+                    for spec in chunk_specs:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise ComfyCancelledError("Upscale cancelled.")
+                        if abort.is_set():
+                            return
+                        upscaled_chunks.append(_run_chunk(spec))
+
+                _concat_upscaled_chunks(
+                    upscaled_chunks,
+                    source,
+                    job.destination,
+                    fps=src_fps,
+                    has_audio=chunk_info.has_audio,
+                )
+        else:
+            with pool.borrow() as client:
                 if (
                     used_window is not None
                     and audio_trim_dur is not None
@@ -639,6 +779,9 @@ def upscale_videos(
                             template.bindings.output,
                             job.destination,
                             template.bindings.job_timeout,
+                            cancel_event=effective_cancel,
+                            caller_cancel_event=cancel_event,
+                            budget=budget,
                         )
                 else:
                     params = _build_params(
@@ -650,6 +793,9 @@ def upscale_videos(
                         template.bindings.output,
                         job.destination,
                         template.bindings.job_timeout,
+                        cancel_event=effective_cancel,
+                        caller_cancel_event=cancel_event,
+                        budget=budget,
                     )
         with state_lock:
             shot.video.upscaled_path = project.rel(job.destination)
@@ -661,12 +807,12 @@ def upscale_videos(
         log.info("%s: upscaled attempt %d -> %s", shot.id, selected.number, job.destination)
         _report(shot.id)
 
-    def _guarded(job: _UpscaleJob, pool: _ClientPool) -> None:
+    def _guarded(job: _UpscaleJob, pool: _ClientPool, effective_cancel: threading.Event) -> None:
         """Stop every worker from starting new shots the moment this one fails."""
         try:
-            _upscale_one(job, pool)
-        except BaseException:
-            abort.set()
+            _upscale_one(job, pool, effective_cancel=effective_cancel)
+        except BaseException as exc:
+            _record_error(exc)
             raise
 
     def _bound_inputs(shot: Shot, *, scale_multiplier: float | None = None) -> dict[str, Any]:
@@ -768,23 +914,44 @@ def upscale_videos(
             key=key,
         )
 
+    # Plan every shot before leasing any GPU endpoint: if all shots already have valid upscaled
+    # outputs, skip leasing/cold-starting a GPU worker completely.
+    jobs = [job for idx, shot in enumerate(target_shots, start=1) if (job := _plan(idx, shot))]
+    if not jobs:
+        return []
+
     with ExitStack() as stack:
+        effective_cancel = stack.enter_context(linked_cancel_event(abort, cancel_event))
+        if comfy is None:
+            provider = comfy_provider or StaticComfyProvider()
+            primary = stack.enter_context(provider.lease(project))
+            if ping_primary:
+                primary.ping()
+        else:
+            primary = comfy
+
         if workers <= 1:
-            pool = _build_client_pool(project, comfy, comfy_provider, 1, stack)
-            for idx, shot in enumerate(target_shots, start=1):
-                job = _plan(idx, shot)
-                if job is not None:
-                    _upscale_one(job, pool)
+            pool = _build_client_pool(project, primary, comfy_provider, 1, stack)
+            for job in jobs:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ComfyCancelledError("Upscale cancelled.")
+                _upscale_one(job, pool, effective_cancel=effective_cancel)
             return [results[i] for i in sorted(results)]
 
-        # Plan every shot before leasing anything: a pooled provider may cold-start a GPU per
-        # lease, so lease only as many endpoints as there are shots to upscale.
-        jobs = [job for idx, shot in enumerate(target_shots, start=1) if (job := _plan(idx, shot))]
+        # When chunking is enabled on a small number of long shots, lease up to `workers`
+        # endpoints so individual clips can parallelize their chunks across the pool.
+        desired_clients = (
+            workers
+            if (max_chunk_seconds is not None and len(jobs) < workers)
+            else min(workers, len(jobs))
+        )
+        pool = _build_client_pool(project, primary, comfy_provider, desired_clients, stack)
         active = min(workers, len(jobs))
-        pool = _build_client_pool(project, comfy, comfy_provider, active, stack)
         if active <= 1:
             for job in jobs:
-                _upscale_one(job, pool)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ComfyCancelledError("Upscale cancelled.")
+                _upscale_one(job, pool, effective_cancel=effective_cancel)
         else:
             executor = stack.enter_context(
                 ThreadPoolExecutor(max_workers=active, thread_name_prefix="mvd-upscale")
@@ -792,14 +959,23 @@ def upscale_videos(
             futures: list[Future[None]] = []
             try:
                 for job in jobs:
+                    if cancel_event is not None and cancel_event.is_set():
+                        _record_error(ComfyCancelledError("Upscale cancelled."))
+                        break
                     if abort.is_set():
                         break
-                    futures.append(executor.submit(_guarded, job, pool))
+                    futures.append(executor.submit(_guarded, job, pool, effective_cancel))
                 for fut in futures:
                     fut.result()
-            except BaseException:
-                abort.set()
+            except BaseException as exc:
+                _record_error(exc)
                 for pending in futures:
                     pending.cancel()
+                if first_error is not None and first_error is not exc:
+                    raise first_error from exc
                 raise
+            if first_error is not None:
+                raise first_error
+            if cancel_event is not None and cancel_event.is_set():
+                raise ComfyCancelledError("Upscale cancelled.")
     return [results[i] for i in sorted(results)]

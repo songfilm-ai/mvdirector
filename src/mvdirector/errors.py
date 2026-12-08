@@ -43,6 +43,19 @@ class ComfyJobError(ComfyError):
     """ComfyUI accepted the request but the job failed. Counts as a failed attempt."""
 
 
+class ComfyTimeoutError(ComfyJobError):
+    """ComfyUI job timed out while waiting for completion. Counts as a failed attempt."""
+
+    def __init__(self, timeout_s: float, prompt_id: str) -> None:
+        self.prompt_id = prompt_id
+        self.timeout_seconds = float(timeout_s)
+        super().__init__(f"ComfyUI job timed out after {self.timeout_seconds:g}s")
+
+
+class ComfyCancelledError(ComfyError):
+    """ComfyUI job was cancelled cooperatively. Unwinds without counting as a failed attempt."""
+
+
 class ComfyResourceError(ComfyError):
     """ComfyUI is reachable but lacks the free GPU memory to start work.
 

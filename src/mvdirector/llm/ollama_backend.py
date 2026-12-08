@@ -23,6 +23,7 @@ from mvdirector.llm.base import (
     Reply,
     TokenUsage,
     blocks_of,
+    current_request_hints,
     has_images,
     positive_int,
 )
@@ -99,11 +100,13 @@ class OllamaChat(ChatBackend):
         return wire
 
     def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:
+        hints = current_request_hints()
+        effective_max_tokens = hints.max_tokens or self._max_tokens
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": self._wire_messages(system, messages),
             "stream": False,
-            "options": {"num_ctx": self._num_ctx, "num_predict": self._max_tokens},
+            "options": {"num_ctx": self._num_ctx, "num_predict": effective_max_tokens},
         }
         with self._lock:
             disable_think = self._disable_think

@@ -1060,7 +1060,7 @@ class ComfyConfig(_Section):
         ),
     )
     sort_batch_for_cache: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Sort shot generation order by workflow/setting/prompt prefix to keep ComfyUI text "
             "encoder and reference caches warm (inspired by xenoform and musicvision)."
@@ -1626,7 +1626,7 @@ class QCConfig(_Section):
         ),
     )
     skip_vision_on_hard_fail: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Skip Vision QC calls when an earlier deterministic or plugin check has already "
             "recorded a hard failure, saving VLM latency and tokens on doomed takes."
@@ -1921,6 +1921,18 @@ class RetryConfig(_Section):
         description="Applied in order from attempt 2 on; the last one repeats.",
     )
     max_generations_per_run: int = Field(default=300, ge=1)
+    max_gpu_seconds_per_run: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Optional cumulative GPU render time limit (seconds) per generation run.",
+    )
+    max_wall_seconds_per_run: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Optional wall-clock duration limit (seconds) per generation run.",
+    )
     lipsync_fallback: bool = Field(
         default=True,
         description=(
@@ -1975,7 +1987,13 @@ class RetryConfig(_Section):
     )
     profile_escalations: list[ProfileEscalationRule] = Field(default_factory=list)
 
-    @field_validator("opening_extra_attempts", "max_still_restarts", mode="before")
+    @field_validator(
+        "opening_extra_attempts",
+        "max_still_restarts",
+        "max_gpu_seconds_per_run",
+        "max_wall_seconds_per_run",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_for_retry_number(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, bool):

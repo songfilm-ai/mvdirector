@@ -130,7 +130,7 @@ def _make_manifest(
 def test_config_defaults_and_validators() -> None:
     cfg = ProjectConfig()
     assert cfg.comfy.still_prompt_cue is None and cfg.comfy.motion_prompt_cue is None
-    assert cfg.qc.skip_vision_on_hard_fail is False
+    assert cfg.qc.skip_vision_on_hard_fail is True
     assert cfg.reference.layout == "row"
     assert cfg.reference.background == "white"  # backwards-compatible default
     assert cfg.reference.reuse_base_turnaround_for_states is False

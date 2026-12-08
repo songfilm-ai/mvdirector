@@ -23,16 +23,16 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from mvdirector import assemble, media, plugins
 from mvdirector.comfy.cache import ComfyRenderCache, canonical_graph_key, file_sha256
-from mvdirector.comfy.client import ComfyClient
+from mvdirector.comfy.client import ComfyClient, call_comfy_run
 from mvdirector.comfy.profiles import ResolvedProfile
 from mvdirector.comfy.provider import (
     ComfyEndpointProvider,
@@ -42,7 +42,13 @@ from mvdirector.comfy.provider import (
 from mvdirector.comfy.router import ProfileRouter
 from mvdirector.comfy.workflow import OutputSpec, WorkflowTemplate
 from mvdirector.config import ProfileEscalationRule, VideoConfig, validate_max_concurrency
-from mvdirector.errors import BudgetExceeded, ComfyJobError, ConfigError, MediaToolError
+from mvdirector.errors import (
+    BudgetExceeded,
+    ComfyCancelledError,
+    ComfyJobError,
+    ConfigError,
+    MediaToolError,
+)
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
 from mvdirector.generation.driving_retiming import retime_driving_video_for_shot
@@ -163,12 +169,39 @@ class RunEvent:
 RunObserver = Callable[[RunEvent], None]
 
 
-class RunBudget:
-    """Caps generations per run so a stubborn shot cannot run up the GPU bill."""
+def _validate_optional_positive_seconds(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0.0
+    ):
+        raise ConfigError(f"{name} must be a finite number > 0, got {value!r}.")
+    return float(value)
 
-    def __init__(self, limit: int) -> None:
+
+class RunBudget:
+    """Caps generations, GPU time, and wall-clock time per run so runaway loops stop cleanly."""
+
+    def __init__(
+        self,
+        limit: int,
+        *,
+        max_gpu_seconds: float | None = None,
+        max_wall_seconds: float | None = None,
+    ) -> None:
         self.limit = limit
+        self.max_gpu_seconds = _validate_optional_positive_seconds(
+            max_gpu_seconds, "max_gpu_seconds"
+        )
+        self.max_wall_seconds = _validate_optional_positive_seconds(
+            max_wall_seconds, "max_wall_seconds"
+        )
         self._used = 0
+        self._gpu_seconds_used = 0.0
+        self._start_wall = time.monotonic()
         self._lock = threading.Lock()
 
     @property
@@ -181,12 +214,40 @@ class RunBudget:
         with self._lock:
             self._used = value
 
+    @property
+    def gpu_seconds_used(self) -> float:
+        with self._lock:
+            return self._gpu_seconds_used
+
+    def record_gpu_seconds(self, seconds: float) -> float:
+        """Record elapsed GPU render seconds and return the cumulative total."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            return self.gpu_seconds_used
+        added = max(0.0, float(seconds)) if math.isfinite(seconds) else 0.0
+        with self._lock:
+            self._gpu_seconds_used += added
+            return self._gpu_seconds_used
+
     def consume(self) -> int:
         with self._lock:
             if self._used >= self.limit:
                 raise BudgetExceeded(
                     f"Reached the limit of {self.limit} generations for this run "
                     "(retry.max_generations_per_run). Progress is saved; run again to continue."
+                )
+            if self.max_gpu_seconds is not None and self._gpu_seconds_used >= self.max_gpu_seconds:
+                raise BudgetExceeded(
+                    f"Reached the GPU time limit of {self.max_gpu_seconds:g}s for this run "
+                    f"(used {self._gpu_seconds_used:.1f}s). "
+                    "Progress is saved; run again to continue."
+                )
+            if (
+                self.max_wall_seconds is not None
+                and (time.monotonic() - self._start_wall) >= self.max_wall_seconds
+            ):
+                raise BudgetExceeded(
+                    f"Reached the wall-clock time limit of {self.max_wall_seconds:g}s for this "
+                    "run. Progress is saved; run again to continue."
                 )
             self._used += 1
             return self._used
@@ -196,6 +257,43 @@ class RunBudget:
         with self._lock:
             if self._used > 0:
                 self._used -= 1
+
+
+class _CombinedCancelEvent(threading.Event):
+    """Threading event that reports set when either an internal abort or caller cancel fires."""
+
+    def __init__(self, abort_event: threading.Event, caller_event: threading.Event) -> None:
+        super().__init__()
+        self._abort_event = abort_event
+        self._caller_event = caller_event
+
+    def is_set(self) -> bool:
+        return super().is_set() or self._abort_event.is_set() or self._caller_event.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        super().wait(timeout=timeout)
+        return self.is_set()
+
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_PREFIXED_ID_RE = re.compile(
+    r"(?i)\b(job|prompt|task|request|req|worker|pid)([_:=#\s-]+)(?:[0-9a-fA-F]{4,}|\d+)\b"
+)
+_HEX_TOKEN_RE = re.compile(r"\b(?:0x)?[0-9a-fA-F]{8,}\b")
+_LONG_NUM_ID_RE = re.compile(r"\b\d{4,}\b")
+
+
+def _normalize_error_for_dedup(msg: str) -> str:
+    """Strip transient UUIDs, hex tokens, and numeric job IDs for repeated-error detection."""
+    cleaned = _UUID_RE.sub("<id>", msg)
+    cleaned = _PREFIXED_ID_RE.sub(r"\1\2<id>", cleaned)
+    cleaned = _HEX_TOKEN_RE.sub("<hex>", cleaned)
+    cleaned = _LONG_NUM_ID_RE.sub("<num>", cleaned)
+    return " ".join(cleaned.split())
 
 
 @dataclass
@@ -316,6 +414,7 @@ class ShotRunner:
         max_concurrency: int | None = None,
         comfy_provider: ComfyEndpointProvider | None = None,
         router: ProfileRouter | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -375,7 +474,14 @@ class ShotRunner:
         self._client_pool_lock = threading.Lock()
         self._media_cache_lock = threading.Lock()
         self._primary_busy = False
+        self._caller_cancel_event = cancel_event
         self._abort_event = threading.Event()
+        self._effective_cancel: threading.Event = (
+            _CombinedCancelEvent(self._abort_event, cancel_event)
+            if cancel_event is not None
+            else self._abort_event
+        )
+        self._relay_active = False
 
     # ---------------------------------------------------------------- public
 
@@ -506,6 +612,53 @@ class ShotRunner:
             self._comfy.free_memory()
         self._last_rendered_profile_id = profile_id
 
+    def _set_abort(self) -> None:
+        self._abort_event.set()
+        eff = getattr(self, "_effective_cancel", None)
+        if isinstance(eff, _CombinedCancelEvent):
+            eff.set()
+
+    def _is_caller_cancelled(self) -> bool:
+        caller_event = getattr(self, "_caller_cancel_event", None)
+        return caller_event is not None and caller_event.is_set()
+
+    def _effective_cancel_event(self) -> threading.Event | None:
+        eff = getattr(self, "_effective_cancel", None)
+        if isinstance(eff, threading.Event):
+            return eff
+        return getattr(self, "_abort_event", None)
+
+    @contextmanager
+    def _cancel_relay_context(self) -> Iterator[None]:
+        caller_event = getattr(self, "_caller_cancel_event", None)
+        if caller_event is None or getattr(self, "_relay_active", False):
+            yield
+            return
+        self._effective_cancel = _CombinedCancelEvent(self._abort_event, caller_event)
+        stop_relay = threading.Event()
+
+        def _relay() -> None:
+            while not stop_relay.is_set():
+                if caller_event.is_set():
+                    self._set_abort()
+                    return
+                if self._abort_event.is_set():
+                    eff = getattr(self, "_effective_cancel", None)
+                    if isinstance(eff, _CombinedCancelEvent):
+                        eff.set()
+                    return
+                stop_relay.wait(timeout=0.02)
+
+        thread = threading.Thread(target=_relay, name="mvd-cancel-relay", daemon=True)
+        self._relay_active = True
+        thread.start()
+        try:
+            yield
+        finally:
+            stop_relay.set()
+            thread.join(timeout=1.0)
+            self._relay_active = False
+
     def run(self, kinds: list[AssetKind], shot_ids: list[str] | None = None) -> None:
         """Process the given asset kinds for the selected shots (all shots by default)."""
         self._abort_event.clear()
@@ -513,65 +666,78 @@ class ShotRunner:
         shots = [s for s in self._manifest.shots if shot_ids is None or s.id in shot_ids]
         previous_kind: AssetKind | None = None
         try:
-            if self._max_concurrency <= 1:
-                has_chained = any(s.continuity is not ContinuityMode.CUT for s in shots)
-                waves = self._chain_waves(shots) if has_chained else [shots]
-                for wave_idx, wave_shots in enumerate(waves):
-                    for kind in kinds:  # stills first: failures are cheapest there
-                        if previous_kind is not None and kind is not previous_kind:
-                            self._free_phase_memory()  # unload the previous phase's model
-                        previous_kind = kind
-                        self._emit(RunEvent("phase_started", asset=kind.value))
-                        ordered = (
-                            self._sort_for_cache(
+            with self._cancel_relay_context():
+                if self._is_caller_cancelled():
+                    self._set_abort()
+                    raise ComfyCancelledError("Run cancelled.")
+                if self._max_concurrency <= 1:
+                    has_chained = any(s.continuity is not ContinuityMode.CUT for s in shots)
+                    waves = self._chain_waves(shots) if has_chained else [shots]
+                    for wave_shots in waves:
+                        for kind in kinds:  # stills first: failures are cheapest there
+                            if self._is_caller_cancelled():
+                                self._set_abort()
+                                raise ComfyCancelledError("Run cancelled.")
+                            if previous_kind is not None and kind is not previous_kind:
+                                self._free_phase_memory()  # unload the previous phase's model
+                            previous_kind = kind
+                            self._emit(RunEvent("phase_started", asset=kind.value))
+                            ordered = (
+                                self._sort_for_cache(
+                                    wave_shots,
+                                    kind,
+                                    video=self._project.config.video,
+                                    router=self._get_router(),
+                                    draft=self._draft,
+                                    style_tags_context=self._style_tags_context(),
+                                    manifest=self._manifest,
+                                )
+                                if self._project.config.comfy.sort_batch_for_cache
+                                else wave_shots
+                            )
+                            for shot in ordered:
+                                if self._is_caller_cancelled():
+                                    self._set_abort()
+                                    raise ComfyCancelledError("Run cancelled.")
+                                self._run_asset(shot, kind, client=self._comfy)
+                else:
+                    # For parallel runs, CONTINUE chains run dynamically inside the VIDEO DAG ready
+                    # queue (their handoff still is extracted via FFmpeg without switching GPU
+                    # models). Only REFRAME chains in multi-kind runs need a wave split so the
+                    # predecessor's video finishes before the next wave's GPU still phase begins.
+                    needs_reframe_waves = len(kinds) > 1 and any(
+                        s.continuity is ContinuityMode.REFRAME for s in shots
+                    )
+                    waves = (
+                        self._chain_waves(shots, reframe_only=True)
+                        if needs_reframe_waves
+                        else [shots]
+                    )
+                    allow_still_fallback = AssetKind.STILL in kinds
+                    for wave_shots in waves:
+                        for kind in kinds:  # stills first: failures are cheapest there
+                            if self._is_caller_cancelled():
+                                self._set_abort()
+                                raise ComfyCancelledError("Run cancelled.")
+                            if previous_kind is not None and kind is not previous_kind:
+                                self._free_phase_memory()  # unload the previous phase's model
+                            previous_kind = kind
+                            self._emit(RunEvent("phase_started", asset=kind.value))
+                            fallback_roots: list[Shot] = []
+                            self._run_dag(
                                 wave_shots,
                                 kind,
-                                video=self._project.config.video,
-                                router=self._get_router(),
-                                draft=self._draft,
-                                style_tags_context=self._style_tags_context(),
-                                manifest=self._manifest,
+                                sort_ready=self._project.config.comfy.sort_batch_for_cache,
+                                fallback_still_roots=(
+                                    fallback_roots
+                                    if (kind is AssetKind.VIDEO and allow_still_fallback)
+                                    else None
+                                ),
                             )
-                            if (self._project.config.comfy.sort_batch_for_cache and wave_idx == 0)
-                            else wave_shots
-                        )
-                        for shot in ordered:
-                            self._run_asset(shot, kind, client=self._comfy)
-            else:
-                # For parallel runs, CONTINUE chains run dynamically inside the VIDEO DAG ready
-                # queue (their handoff still is extracted via FFmpeg without switching GPU models).
-                # Only REFRAME chains in multi-kind runs need a wave split so the predecessor's
-                # video finishes before the next wave's GPU still phase begins.
-                needs_reframe_waves = len(kinds) > 1 and any(
-                    s.continuity is ContinuityMode.REFRAME for s in shots
-                )
-                waves = (
-                    self._chain_waves(shots, reframe_only=True) if needs_reframe_waves else [shots]
-                )
-                allow_still_fallback = AssetKind.STILL in kinds
-                for wave_idx, wave_shots in enumerate(waves):
-                    for kind in kinds:  # stills first: failures are cheapest there
-                        if previous_kind is not None and kind is not previous_kind:
-                            self._free_phase_memory()  # unload the previous phase's model
-                        previous_kind = kind
-                        self._emit(RunEvent("phase_started", asset=kind.value))
-                        fallback_roots: list[Shot] = []
-                        self._run_dag(
-                            wave_shots,
-                            kind,
-                            sort_ready=(
-                                self._project.config.comfy.sort_batch_for_cache and wave_idx == 0
-                            ),
-                            fallback_still_roots=(
-                                fallback_roots
-                                if (kind is AssetKind.VIDEO and allow_still_fallback)
-                                else None
-                            ),
-                        )
-                        if kind is AssetKind.VIDEO and allow_still_fallback and fallback_roots:
-                            previous_kind = self._run_continue_fallback_passes(
-                                wave_shots, fallback_roots, previous_kind
-                            )
+                            if kind is AssetKind.VIDEO and allow_still_fallback and fallback_roots:
+                                previous_kind = self._run_continue_fallback_passes(
+                                    wave_shots, fallback_roots, previous_kind
+                                )
         finally:
             with self._upload_lock:
                 self._unweakref_upload_tables.clear()
@@ -590,6 +756,11 @@ class ShotRunner:
         attempted_roots: set[str] = set()
         max_passes = len(wave_shots) + 1
         for _ in range(max_passes):
+            if self._is_caller_cancelled():
+                self._set_abort()
+                raise ComfyCancelledError("Run cancelled.")
+            if self._abort_event.is_set():
+                break
             roots = [s for s in roots if s.id not in attempted_roots]
             if not roots:
                 break
@@ -685,10 +856,16 @@ class ShotRunner:
             )
         work_count = sum(1 for shot in shots if self._shot_needs_work(shot, kind))
         worker_count = min(self._max_concurrency, work_count)
+        if self._is_caller_cancelled():
+            self._set_abort()
+            raise ComfyCancelledError("Run cancelled.")
         if worker_count <= 1:
             # Topological sequential execution: never leases extra provider clients.
             seq_queue: deque[Shot] = deque(initial_ready)
             while seq_queue:
+                if self._is_caller_cancelled():
+                    self._set_abort()
+                    raise ComfyCancelledError("Run cancelled.")
                 shot = seq_queue.popleft()
                 deferred = self._run_asset(
                     shot,
@@ -734,11 +911,20 @@ class ShotRunner:
         def _record_error(exc: BaseException) -> None:
             nonlocal first_error
             with error_lock:
-                if first_error is None or (
-                    isinstance(first_error, BudgetExceeded) and not isinstance(exc, BudgetExceeded)
+                if (
+                    first_error is None
+                    or (
+                        isinstance(first_error, BudgetExceeded)
+                        and not isinstance(exc, (BudgetExceeded, ComfyCancelledError))
+                    )
+                    or (
+                        isinstance(exc, ComfyCancelledError)
+                        and self._is_caller_cancelled()
+                        and not isinstance(first_error, ComfyCancelledError)
+                    )
                 ):
                     first_error = exc
-            self._abort_event.set()
+            self._set_abort()
             with cond:
                 cond.notify_all()
 
@@ -907,6 +1093,11 @@ class ShotRunner:
                     shot, item_kind, state, item.cutaway_rescue
                 )
                 return None, next_item, done_id
+            if self._is_caller_cancelled():
+                self._set_abort()
+                if item.cutaway_rescue is not None:
+                    self._restore_cutaway_rescue(item.cutaway_rescue)
+                raise ComfyCancelledError("Run cancelled.")
             if self._abort_event.is_set():
                 if item.cutaway_rescue is not None:
                     self._restore_cutaway_rescue(item.cutaway_rescue)
@@ -962,18 +1153,22 @@ class ShotRunner:
                 except BaseException:
                     self._budget.refund()
                     raise
-                prev_attempt, repair_instruction, has_explicit_instruction = (
-                    self._resolve_prev_attempt(shot, item_kind, plan)
-                )
-                prepared = self._prepare_attempt_render(
-                    shot,
-                    item_kind,
-                    plan,
-                    previous_attempt=prev_attempt,
-                    repair_instruction=repair_instruction,
-                    has_explicit_instruction=has_explicit_instruction,
-                )
-                self._render_prepared_attempt(prepared, client=active_client)
+                try:
+                    prev_attempt, repair_instruction, has_explicit_instruction = (
+                        self._resolve_prev_attempt(shot, item_kind, plan)
+                    )
+                    prepared = self._prepare_attempt_render(
+                        shot,
+                        item_kind,
+                        plan,
+                        previous_attempt=prev_attempt,
+                        repair_instruction=repair_instruction,
+                        has_explicit_instruction=has_explicit_instruction,
+                    )
+                    self._render_prepared_attempt(prepared, client=active_client)
+                except ComfyCancelledError:
+                    self._budget.refund()
+                    raise
             except BaseException:
                 exc_info = sys.exc_info()
                 raise
@@ -1208,6 +1403,7 @@ class ShotRunner:
                     _cleanup_aborted_item(dropped_next)
 
         with (
+            self._cancel_relay_context(),
             ThreadPoolExecutor(max_workers=qc_worker_count, thread_name_prefix="mvd-qc") as qc_pool,
             ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-gpu") as gpu_pool,
         ):
@@ -1216,13 +1412,15 @@ class ShotRunner:
                 for fut in gpu_futures:
                     fut.result()
             except BaseException:
-                self._abort_event.set()
+                self._set_abort()
                 with cond:
                     cond.notify_all()
                 raise
 
         if first_error is not None:
             raise first_error
+        if self._is_caller_cancelled():
+            raise ComfyCancelledError("Run cancelled.")
 
     def _acquire_shot_client(
         self,
@@ -2113,11 +2311,12 @@ class ShotRunner:
 
     @staticmethod
     def _same_error_twice(state: AssetState, attempt: Attempt) -> bool:
-        return (
-            attempt.error is not None
-            and len(state.attempts) > 1
-            and state.attempts[-2].error == attempt.error
-        )
+        if attempt.error is None or len(state.attempts) <= 1:
+            return False
+        prev_error = state.attempts[-2].error
+        if prev_error is None:
+            return False
+        return _normalize_error_for_dedup(prev_error) == _normalize_error_for_dedup(attempt.error)
 
     def _apply_anti_regression_and_record(self, prepared: _PreparedAttempt) -> None:
         shot = prepared.shot
@@ -2202,6 +2401,9 @@ class ShotRunner:
         defer_continue_fallback: bool = False,
     ) -> bool:
         """Process one shot sequentially. Returns True only if CONTINUE handoff needs fallback."""
+        if self._is_caller_cancelled():
+            self._set_abort()
+            raise ComfyCancelledError("Run cancelled.")
         if self._abort_event.is_set():
             return False
         state = shot.asset(kind)
@@ -2229,6 +2431,9 @@ class ShotRunner:
         attempts_this_call = 0
         try:
             while state.status is AssetStatus.PENDING:
+                if self._is_caller_cancelled():
+                    self._set_abort()
+                    raise ComfyCancelledError("Run cancelled.")
                 if self._abort_event.is_set():
                     break
                 if len(state.attempts) >= state.attempts_allowed or self._should_bail_out_plateau(
@@ -2319,18 +2524,22 @@ class ShotRunner:
                     # reserved slot was never spent.
                     self._budget.refund()
                     raise
-                prev_attempt, repair_instruction, has_explicit_instruction = (
-                    self._resolve_prev_attempt(shot, kind, plan)
-                )
-                prepared = self._prepare_attempt_render(
-                    shot,
-                    kind,
-                    plan,
-                    previous_attempt=prev_attempt,
-                    repair_instruction=repair_instruction,
-                    has_explicit_instruction=has_explicit_instruction,
-                )
-                self._render_prepared_attempt(prepared, client=active_client, sequential=True)
+                try:
+                    prev_attempt, repair_instruction, has_explicit_instruction = (
+                        self._resolve_prev_attempt(shot, kind, plan)
+                    )
+                    prepared = self._prepare_attempt_render(
+                        shot,
+                        kind,
+                        plan,
+                        previous_attempt=prev_attempt,
+                        repair_instruction=repair_instruction,
+                        has_explicit_instruction=has_explicit_instruction,
+                    )
+                    self._render_prepared_attempt(prepared, client=active_client, sequential=True)
+                except ComfyCancelledError:
+                    self._budget.refund()
+                    raise
                 self._evaluate_prepared_attempt(prepared)
                 attempt = prepared.attempt
                 if attempt.error is None:
@@ -2422,6 +2631,10 @@ class ShotRunner:
                         attempt.error,
                     )
                     break
+        except ComfyCancelledError:
+            self._set_abort()
+            exc_info = sys.exc_info()
+            raise
         except BaseException:
             exc_info = sys.exc_info()
             raise
@@ -4391,10 +4604,21 @@ class ShotRunner:
                         return destination
                 except (ValueError, OSError) as exc:
                     log.warning("ComfyUI cache lookup failed; rendering instead: %s", exc)
-        if job_timeout is not None:
-            result = active_client.run(graph, output, destination, job_timeout=job_timeout)
-        else:
-            result = active_client.run(graph, output, destination)
+        render_t0 = time.monotonic()
+        try:
+            result = call_comfy_run(
+                active_client,
+                graph,
+                output,
+                destination,
+                job_timeout=job_timeout,
+                cancel_event=self._effective_cancel_event(),
+            )
+        finally:
+            budget = getattr(self, "_budget", None)
+            record_fn = getattr(budget, "record_gpu_seconds", None)
+            if callable(record_fn):
+                record_fn(time.monotonic() - render_t0)
         if self._cache is not None and key is not None:
             try:
                 with cache_lock:

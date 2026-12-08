@@ -171,34 +171,74 @@ class VideoQC:
                 frames, fps, shot, manifest, audio_slice, pass_score=effective_pass
             )
             checks = _waive_static_for_passing_lipsync(checks)
-        if shot.type.shows_singer:
-            checks.append(
-                self._identity_check(
-                    frames, fps, reference, margin=margin, pass_score=effective_pass
-                )
-            )
         checks += self._plugin_checks(frames, fps, shot, manifest, audio_slice)
+
+        pending_vlm_samples: list[tuple[np.ndarray, list[Face]]] | None = None
+        if shot.type.shows_singer:
+            if (
+                self._faces is not None
+                and reference is not None
+                and self._qc.face_backend != "insightface"
+                and self._qc.vision_identity
+            ):
+                samples = self._vision_identity_samples(frames)
+                has_embeddings = any(f.embedding is not None for _, faces in samples for f in faces)
+                if has_embeddings:
+                    checks.append(
+                        self._embedding_identity_check(frames, fps, reference, margin=margin)
+                    )
+                else:
+                    pending_vlm_samples = samples
+            else:
+                checks.append(
+                    self._identity_check(
+                        frames, fps, reference, margin=margin, pass_score=effective_pass
+                    )
+                )
+
         hard_failures = [c.name for c in checks if c.status is CheckStatus.FAILED and c.hard]
         if self._qc.skip_vision_on_hard_fail and hard_failures:
+            reason = f"skipped vision QC after hard failure in: {', '.join(hard_failures)}"
+            if pending_vlm_samples is not None:
+                checks.append(skipped("identity", reason))
+            checks.append(skipped("vision_fast_failed", reason))
+            return aggregate(checks, self._qc.weights, effective_pass)
+
+        if pending_vlm_samples is not None and reference is not None:
+            eff_vi_min = min(1.0, self._cfg.vision_identity_hard_min + margin)
             checks.append(
-                skipped(
-                    "vision_fast_failed",
-                    f"skipped vision QC after hard failure in: {', '.join(hard_failures)}",
+                vision_identity_check(
+                    self._vision,
+                    pending_vlm_samples,
+                    reference,
+                    min_face_px=self._cfg.vision_identity_min_face_px,
+                    hard_min=eff_vi_min,
+                    good=max(self._cfg.vision_identity_good, eff_vi_min),
+                    pass_score=effective_pass,
                 )
             )
-        else:
-            checks += vision_checks(
-                self._vision,
-                self._sample(frames, self._cfg.vision_frames),
-                shot,
-                manifest,
-                AssetKind.VIDEO,
-                min(1.0, self._cfg.vision_hard_min + margin),
-                min(1.0, self._cfg.vision_character_hard_min + margin),
-                reference_image,
-                extra_references=extra_references,
-                spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
-            )
+            hard_failures = [c.name for c in checks if c.status is CheckStatus.FAILED and c.hard]
+            if self._qc.skip_vision_on_hard_fail and hard_failures:
+                checks.append(
+                    skipped(
+                        "vision_fast_failed",
+                        f"skipped vision QC after hard failure in: {', '.join(hard_failures)}",
+                    )
+                )
+                return aggregate(checks, self._qc.weights, effective_pass)
+
+        checks += vision_checks(
+            self._vision,
+            self._sample(frames, self._cfg.vision_frames),
+            shot,
+            manifest,
+            AssetKind.VIDEO,
+            min(1.0, self._cfg.vision_hard_min + margin),
+            min(1.0, self._cfg.vision_character_hard_min + margin),
+            reference_image,
+            extra_references=extra_references,
+            spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
+        )
         return aggregate(checks, self._qc.weights, effective_pass)
 
     def _plugin_checks(
@@ -703,6 +743,28 @@ class VideoQC:
             best = correlation if best is None else max(best, correlation)
         return best
 
+    def _embedding_identity_check(
+        self,
+        frames: list[np.ndarray],
+        fps: float,
+        reference: IdentityReference,
+        *,
+        margin: float = 0.0,
+    ) -> CheckResult:
+        assert self._faces is not None
+        step = max(1, round(self._cfg.identity_sample_seconds * fps))
+        similarities = []
+        for frame in frames[::step]:
+            faces = self._faces.faces(frame)
+            if faces:
+                sims = [s for f in faces if (s := reference.similarity(f)) is not None]
+                if sims:
+                    similarities.append(max(sims))
+        # The median tolerates a few turned-away frames but catches real identity drift.
+        similarity = float(np.median(similarities)) if similarities else None
+        eff_id_min = min(1.0, self._cfg.identity_hard_min + margin)
+        return identity_check(similarity, eff_id_min, max(self._cfg.identity_good, eff_id_min))
+
     def _identity_check(
         self,
         frames: list[np.ndarray],
@@ -730,18 +792,7 @@ class VideoQC:
                     good=max(self._cfg.vision_identity_good, eff_vi_min),
                     pass_score=effective_pass,
                 )
-        step = max(1, round(self._cfg.identity_sample_seconds * fps))
-        similarities = []
-        for frame in frames[::step]:
-            faces = self._faces.faces(frame)
-            if faces:
-                sims = [s for f in faces if (s := reference.similarity(f)) is not None]
-                if sims:
-                    similarities.append(max(sims))
-        # The median tolerates a few turned-away frames but catches real identity drift.
-        similarity = float(np.median(similarities)) if similarities else None
-        eff_id_min = min(1.0, self._cfg.identity_hard_min + margin)
-        return identity_check(similarity, eff_id_min, max(self._cfg.identity_good, eff_id_min))
+        return self._embedding_identity_check(frames, fps, reference, margin=margin)
 
     def _vision_identity_samples(
         self, frames: list[np.ndarray]

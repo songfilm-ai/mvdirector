@@ -23,6 +23,7 @@ from mvdirector.llm.base import (
     Reply,
     TokenUsage,
     blocks_of,
+    current_request_hints,
     has_images,
     positive_int,
 )
@@ -116,7 +117,11 @@ class OpenAIChat(ChatBackend):
                 if block["type"] == "image":
                     source = block["source"]
                     url = f"data:{source['media_type']};base64,{source['data']}"
-                    parts.append({"type": "image_url", "image_url": {"url": url}})
+                    image_url: dict[str, Any] = {"url": url}
+                    detail = block.get("detail")
+                    if detail in ("low", "high"):
+                        image_url["detail"] = detail
+                    parts.append({"type": "image_url", "image_url": image_url})
                 else:
                     parts.append({"type": "text", "text": block["text"]})
             wire.append({"role": message["role"], "content": parts})
@@ -135,10 +140,12 @@ class OpenAIChat(ChatBackend):
         return None
 
     def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:
+        hints = current_request_hints()
+        effective_max_tokens = hints.max_tokens or self._max_tokens
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": self._wire_messages(system, messages),
-            self._token_param: self._max_tokens,
+            self._token_param: effective_max_tokens,
         }
         response_format = self._response_format(schema)
         if response_format:

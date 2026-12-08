@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -24,8 +25,8 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,14 @@ from mvdirector import __version__
 from mvdirector.comfy.cache import file_sha256
 from mvdirector.comfy.workflow import OutputSpec
 from mvdirector.config import ComfyConfig
-from mvdirector.errors import ComfyConnectionError, ComfyJobError, ComfyResourceError, ConfigError
+from mvdirector.errors import (
+    ComfyCancelledError,
+    ComfyConnectionError,
+    ComfyJobError,
+    ComfyResourceError,
+    ComfyTimeoutError,
+    ConfigError,
+)
 from mvdirector.llm.http import redact_url, retry_delay, validate_http_base_url
 
 log = logging.getLogger(__name__)
@@ -528,6 +536,9 @@ def _json_dict(response: httpx.Response, label: str) -> dict[str, Any]:
     return data
 
 
+_REAL_TIME_SLEEP = time.sleep
+
+
 def _default_sleep(seconds: float) -> None:
     """Sleep via ``time.sleep`` looked up at call time, so tests can monkeypatch it."""
     time.sleep(seconds)
@@ -552,6 +563,8 @@ class ComfyClient:
         # within a phase ComfyUI keeps the phase's model loaded on purpose.
         self._vram_floor_checked = False
         self._vram_lock = threading.RLock()
+        self._active_prompt_ids: set[str] = set()
+        self._active_prompts_lock = threading.Lock()
         headers = dict(config.headers)
         if not any(key.lower() == "user-agent" for key in headers):
             headers["User-Agent"] = f"mvdirector/{__version__}"
@@ -758,6 +771,30 @@ class ComfyClient:
         except httpx.TransportError as exc:
             log.debug("ComfyUI /interrupt request failed (%s); ignoring", exc)
 
+    def active_prompt_ids(self) -> list[str]:
+        """Return currently waited-on prompt IDs for this client."""
+        with self._active_prompts_lock:
+            return sorted(self._active_prompt_ids)
+
+    def delete_queued(self, prompt_id: str) -> None:
+        """Best-effort removal of a pending prompt from ComfyUI's ``/queue``."""
+        validated = _validate_prompt_id(prompt_id, label="Invalid ComfyUI prompt_id")
+        try:
+            response = self._http.post(
+                "/queue",
+                json={"delete": [validated]},
+                timeout=min(self._config.request_timeout, 10.0),
+            )
+            if response.status_code >= 400:
+                log.debug("ComfyUI POST /queue returned HTTP %d; ignoring", response.status_code)
+        except httpx.TransportError as exc:
+            log.debug("ComfyUI POST /queue request failed (%s); ignoring", exc)
+
+    def cancel_prompt(self, prompt_id: str) -> None:
+        """Best-effort cancellation of a queued or running prompt by ID."""
+        self.delete_queued(prompt_id)
+        self.interrupt(prompt_id)
+
     def delete_history(self, prompt_id: str) -> None:
         """Best-effort removal of a finished prompt from ComfyUI's ``/history`` store."""
         validated = _validate_prompt_id(prompt_id, label="Invalid ComfyUI prompt_id")
@@ -841,17 +878,28 @@ class ComfyClient:
         *,
         partial_execution_targets: list[str] | None = None,
         job_timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> Path:
         """Queue ``graph``, wait for it and download its output to ``destination``."""
         effective_timeout = self._resolve_job_timeout(job_timeout)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ComfyCancelledError("ComfyUI job cancelled.")
         with self._vram_lock:
             if not self._vram_floor_checked:
                 self.check_vram_floor()
                 self._vram_floor_checked = True
+        if cancel_event is not None and cancel_event.is_set():
+            raise ComfyCancelledError("ComfyUI job cancelled.")
         started = time.monotonic()
         prompt_id = self.queue(graph, partial_execution_targets=partial_execution_targets)
+        if cancel_event is not None and cancel_event.is_set():
+            self.cancel_prompt(prompt_id)
+            raise ComfyCancelledError("ComfyUI job cancelled.")
         self._emit_progress(ComfyProgress(prompt_id=prompt_id, state="queued", elapsed_seconds=0.0))
-        entry = self.wait(prompt_id, job_timeout=effective_timeout)
+        entry = self.wait(prompt_id, job_timeout=effective_timeout, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            self.cancel_prompt(prompt_id)
+            raise ComfyCancelledError("ComfyUI job cancelled.")
         self._emit_progress(
             ComfyProgress(
                 prompt_id=prompt_id,
@@ -903,7 +951,13 @@ class ComfyClient:
         log.debug("Queued prompt %s", prompt_id)
         return prompt_id
 
-    def wait(self, prompt_id: str, *, job_timeout: float | None = None) -> dict[str, Any]:
+    def wait(
+        self,
+        prompt_id: str,
+        *,
+        job_timeout: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         """Block until the prompt finishes; return its history entry."""
         effective_timeout = self._resolve_job_timeout(job_timeout)
         _validate_prompt_id(prompt_id, label="Invalid ComfyUI prompt_id")
@@ -927,8 +981,13 @@ class ComfyClient:
                 self._on_progress,
             )
             ws_listener.start()
+        with self._active_prompts_lock:
+            self._active_prompt_ids.add(prompt_id)
         try:
             while waited <= effective_timeout:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.cancel_prompt(prompt_id)
+                    raise ComfyCancelledError("ComfyUI job cancelled.")
                 history = _json_dict(self._request("GET", f"/history/{encoded_id}"), "GET /history")
                 entry = history.get(prompt_id)
                 if isinstance(entry, dict):
@@ -962,10 +1021,28 @@ class ComfyClient:
                     )
                     if not ws_recent:
                         self._poll_queue_progress(prompt_id, elapsed=now - started)
-                self._sleep(self._config.poll_interval)
+                if cancel_event is not None and cancel_event.is_set():
+                    self.cancel_prompt(prompt_id)
+                    raise ComfyCancelledError("ComfyUI job cancelled.")
+                if (
+                    cancel_event is not None
+                    and self._sleep is _default_sleep
+                    and time.sleep is _REAL_TIME_SLEEP
+                ):
+                    if cancel_event.wait(timeout=self._config.poll_interval):
+                        self.cancel_prompt(prompt_id)
+                        raise ComfyCancelledError("ComfyUI job cancelled.")
+                else:
+                    self._sleep(self._config.poll_interval)
+                if cancel_event is not None and cancel_event.is_set():
+                    self.cancel_prompt(prompt_id)
+                    raise ComfyCancelledError("ComfyUI job cancelled.")
                 waited = max(waited + min_step, time.monotonic() - started)
-            raise ComfyJobError(f"ComfyUI job {prompt_id} timed out after {effective_timeout}s")
+            self.cancel_prompt(prompt_id)
+            raise ComfyTimeoutError(effective_timeout, prompt_id)
         finally:
+            with self._active_prompts_lock:
+                self._active_prompt_ids.discard(prompt_id)
             if ws_listener is not None:
                 ws_listener.stop()
 
@@ -1159,6 +1236,86 @@ class ComfyClient:
             f"Could not reach ComfyUI at {redact_url(self._config.base_url)} ({last_error}). "
             "Check that ComfyUI is running and COMFY_URL is correct."
         )
+
+
+class _LinkedCancelEvent(threading.Event):
+    """Event that reports set whenever either ``abort_event`` or ``caller_event`` is set."""
+
+    def __init__(self, abort_event: threading.Event, caller_event: threading.Event) -> None:
+        super().__init__()
+        self._abort_event = abort_event
+        self._caller_event = caller_event
+
+    def is_set(self) -> bool:
+        return super().is_set() or self._abort_event.is_set() or self._caller_event.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        super().wait(timeout=timeout)
+        return self.is_set()
+
+
+@contextmanager
+def linked_cancel_event(
+    abort_event: threading.Event,
+    caller_event: threading.Event | None,
+) -> Iterator[threading.Event]:
+    """Yield an Event woken immediately on ``abort_event`` or within ~20ms on ``caller_event``."""
+    if caller_event is None:
+        yield abort_event
+        return
+    combined = _LinkedCancelEvent(abort_event, caller_event)
+    stop_relay = threading.Event()
+
+    def _relay() -> None:
+        while not stop_relay.is_set():
+            if caller_event.is_set():
+                abort_event.set()
+                combined.set()
+                return
+            if abort_event.is_set():
+                combined.set()
+                return
+            stop_relay.wait(timeout=0.02)
+
+    thread = threading.Thread(target=_relay, name="mvd-cancel-link", daemon=True)
+    thread.start()
+    try:
+        yield combined
+    finally:
+        stop_relay.set()
+        thread.join(timeout=1.0)
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
+def call_comfy_run(
+    client: Any,
+    graph: dict[str, Any],
+    output: OutputSpec,
+    destination: Path,
+    *,
+    job_timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Invoke ``client.run(...)`` forwarding ``cancel_event`` when supported by the client/mock."""
+    run_fn = client.run
+    kwargs: dict[str, Any] = {}
+    if job_timeout is not None:
+        kwargs["job_timeout"] = job_timeout
+    if cancel_event is not None and _accepts_kwarg(run_fn, "cancel_event"):
+        kwargs["cancel_event"] = cancel_event
+    return run_fn(graph, output, destination, **kwargs)
 
 
 def _pick_output(outputs: dict[str, Any], spec: OutputSpec) -> dict[str, Any]:

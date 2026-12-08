@@ -308,48 +308,81 @@ def vision_identity_check(
             "identity",
             f"face too small to judge identity ({largest_px}px tall; needs {min_face_px}px)",
         )
+    all_crops: list[tuple[int, np.ndarray]] = [
+        (frame_idx, crop) for frame_idx, crops in enumerate(judgeable) for crop in crops
+    ]
     frame_scores: list[float] = []
     reasons: list[str] = []
     last_error: LLMError | None = None
     last_image_error: Exception | None = None
-    for crops in judgeable:
-        best: tuple[float, str] | None = None
-        for crop in crops:
+    batch_fn = getattr(judge, "judge_face_identity_batch", None)
+    if callable(batch_fn) and len(all_crops) > 1:
+        try:
+            verdicts = batch_fn([crop for _, crop in all_crops], refs)
+        except ImagesNotSupportedError as exc:
+            reason = _disable_for_unsupported_images(judge, exc)
+            return skipped("identity", reason)
+        except (*_IMAGE_ERRORS, TypeError) as exc:
+            log.warning("Vision identity check could not encode image: %s", exc)
+            return _skip_incomplete_identity(None, exc, judge.disabled_reason)
+        except LLMError as exc:
+            log.warning("Vision identity check failed: %s", exc)
+            _record_vision_unavailable(judge, exc)
+            return _skip_incomplete_identity(exc, None, judge.disabled_reason)
+        if len(verdicts) != len(all_crops):
+            return skipped(
+                "identity",
+                f"vision identity check errored: expected {len(all_crops)} verdicts, "
+                f"got {len(verdicts)}",
+            )
+        per_frame: list[list[Any]] = [[] for _ in judgeable]
+        for (frame_idx, _crop), verdict in zip(all_crops, verdicts):
+            per_frame[frame_idx].append(verdict)
+        for frame_verdicts in per_frame:
+            if not frame_verdicts:
+                continue
+            best_verdict = max(frame_verdicts, key=lambda v: v.same_person)
+            frame_scores.append(best_verdict.same_person)
+            reasons.append(best_verdict.reason)
+    else:
+        for crops in judgeable:
+            best: tuple[float, str] | None = None
+            for crop in crops:
+                if judge.disabled_reason:
+                    if best is not None and best[0] < hard_min:
+                        best = None
+                    break
+                try:
+                    verdict = judge.judge_face_identity(crop, refs)
+                except ImagesNotSupportedError as exc:
+                    reason = _disable_for_unsupported_images(judge, exc)
+                    return skipped("identity", reason)
+                except (*_IMAGE_ERRORS, TypeError) as exc:
+                    log.warning("Vision identity check could not encode image: %s", exc)
+                    last_image_error = exc
+                    if best is not None and best[0] < hard_min:
+                        best = None
+                    break
+                except LLMError as exc:
+                    # A flaky judge must not block the pipeline; the other checks still apply.
+                    log.warning("Vision identity check failed: %s", exc)
+                    _record_vision_unavailable(judge, exc)
+                    last_error = exc
+                    # Keep an already-passing match (e.g. face 1 in a duet), but never hard-fail on
+                    # a non-matching face 1 when face 2 could not be checked.
+                    if best is not None and best[0] < hard_min:
+                        best = None
+                    break
+                if best is None or verdict.same_person > best[0]:
+                    best = (verdict.same_person, verdict.reason)
+                if best[0] >= good:
+                    # Already a clear match for this frame; skip remaining duet faces.
+                    break
+            if best is not None:
+                frame_scores.append(best[0])
+                reasons.append(best[1])
             if judge.disabled_reason:
-                if best is not None and best[0] < hard_min:
-                    best = None
                 break
-            try:
-                verdict = judge.judge_face_identity(crop, refs)
-            except ImagesNotSupportedError as exc:
-                reason = _disable_for_unsupported_images(judge, exc)
-                return skipped("identity", reason)
-            except (*_IMAGE_ERRORS, TypeError) as exc:
-                log.warning("Vision identity check could not encode image: %s", exc)
-                last_image_error = exc
-                if best is not None and best[0] < hard_min:
-                    best = None
-                break
-            except LLMError as exc:
-                # A flaky judge must not block the pipeline; the other checks still apply.
-                log.warning("Vision identity check failed: %s", exc)
-                _record_vision_unavailable(judge, exc)
-                last_error = exc
-                # Keep an already-passing match (e.g. face 1 in a duet), but never hard-fail on
-                # a non-matching face 1 when face 2 could not be checked.
-                if best is not None and best[0] < hard_min:
-                    best = None
-                break
-            if best is None or verdict.same_person > best[0]:
-                best = (verdict.same_person, verdict.reason)
-            if best[0] >= good:
-                # Already a clear match for this frame; skip remaining duet faces.
-                break
-        if best is not None:
-            frame_scores.append(best[0])
-            reasons.append(best[1])
-        if judge.disabled_reason:
-            break
     if not frame_scores:
         return _skip_incomplete_identity(last_error, last_image_error, judge.disabled_reason)
     missing = len(judgeable) - len(frame_scores)

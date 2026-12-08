@@ -39,7 +39,7 @@ from mvdirector.qc.common import (
     vision_checks,
     vision_identity_check,
 )
-from mvdirector.qc.faces import FaceAnalyzer, IdentityReference, load_rgb
+from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, load_rgb
 from mvdirector.qc.scoring import aggregate, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge
 
@@ -180,6 +180,20 @@ class ImageQC:
             return margin
         return 0.0
 
+    def _is_softenable_wide_framing(self, check: CheckResult, shot: Shot) -> bool:
+        """True only for borderline oversize ``face_framing`` (<=14%) on realistic WIDE shots."""
+        if not (shot.type.shows_singer and shot.framing is Framing.WIDE):
+            return False
+        if check.name != "face_framing" or check.status is not CheckStatus.FAILED or not check.hard:
+            return False
+        if "second_face_height_fraction" in check.metrics:
+            return False
+        wide_min = self._cfg.min_face_fraction.get(Framing.WIDE, 0.0)
+        wide_max = self._cfg.max_face_fraction.get(Framing.WIDE, 1.0)
+        wide_hard_cap = wide_max * _WIDE_HARD_TOO_LARGE_MULTIPLIER
+        frac = check.metrics.get("face_height_fraction")
+        return frac is not None and wide_min <= frac <= wide_hard_cap
+
     def evaluate(
         self,
         path: Path,
@@ -196,7 +210,7 @@ class ImageQC:
         target_w, target_h = expected_size or (self._video.width, self._video.height)
         margin = self._opening_margin(shot)
         effective_pass = min(1.0, self._qc.pass_score + margin)
-        checks = [
+        checks: list[CheckResult] = [
             dimensions_check(
                 width,
                 height,
@@ -207,18 +221,66 @@ class ImageQC:
             ),
             self._sharpness_check(image),
         ]
+        deferred_faces: list[Face] | None = None
         if shot.type.shows_singer:
-            checks += self._face_checks(
+            face_checks, deferred_faces = self._deterministic_face_checks(
                 image,
                 shot,
                 manifest,
                 reference,
                 reference_image=reference_image,
                 margin=margin,
-                pass_score=effective_pass,
             )
+            checks += face_checks
         else:
             checks += self._broll_face_checks(image)
+
+        non_softenable_hard = [
+            c.name
+            for c in checks
+            if c.status is CheckStatus.FAILED
+            and c.hard
+            and not self._is_softenable_wide_framing(c, shot)
+        ]
+        if self._qc.skip_vision_on_hard_fail and non_softenable_hard:
+            reason = f"skipped vision QC after hard failure in: {', '.join(non_softenable_hard)}"
+            if deferred_faces is not None:
+                checks.append(skipped("identity", reason))
+            checks.append(skipped("vision_fast_failed", reason))
+            return aggregate(checks, self._qc.weights, effective_pass)
+
+        if deferred_faces is not None and reference is not None:
+            eff_vi_min = min(1.0, self._cfg.vision_identity_hard_min + margin)
+            checks.append(
+                vision_identity_check(
+                    self._vision,
+                    [(image, deferred_faces)],
+                    reference,
+                    min_face_px=self._cfg.vision_identity_min_face_px,
+                    hard_min=eff_vi_min,
+                    good=max(self._cfg.vision_identity_good, eff_vi_min),
+                    pass_score=effective_pass,
+                )
+            )
+            non_softenable_hard = [
+                c.name
+                for c in checks
+                if c.status is CheckStatus.FAILED
+                and c.hard
+                and not self._is_softenable_wide_framing(c, shot)
+            ]
+            if self._qc.skip_vision_on_hard_fail and non_softenable_hard:
+                checks.append(
+                    skipped(
+                        "vision_fast_failed",
+                        (
+                            "skipped vision QC after hard failure in: "
+                            f"{', '.join(non_softenable_hard)}"
+                        ),
+                    )
+                )
+                return aggregate(checks, self._qc.weights, effective_pass)
+
         checks += vision_checks(
             self._vision,
             [path],
@@ -245,18 +307,9 @@ class ImageQC:
                 and v_art is not None
                 and v_art.status is CheckStatus.PASSED
             ):
-                wide_hard_cap = (
-                    self._cfg.max_face_fraction.get(Framing.WIDE, 1.0)
-                    * _WIDE_HARD_TOO_LARGE_MULTIPLIER
-                )
                 checks = [
                     c.model_copy(update={"hard": False})
-                    if (
-                        c.name == "face_framing"
-                        and c.status is CheckStatus.FAILED
-                        and c.hard
-                        and c.metrics.get("face_height_fraction", 1.0) <= wide_hard_cap
-                    )
+                    if self._is_softenable_wide_framing(c, shot)
                     else c
                     for c in checks
                 ]
@@ -317,22 +370,56 @@ class ImageQC:
         margin: float = 0.0,
         pass_score: float | None = None,
     ) -> list[CheckResult]:
+        checks, deferred_faces = self._deterministic_face_checks(
+            image,
+            shot,
+            manifest,
+            reference,
+            reference_image=reference_image,
+            margin=margin,
+        )
+        if deferred_faces is not None and reference is not None:
+            effective_pass = self._qc.pass_score if pass_score is None else pass_score
+            eff_vi_min = min(1.0, self._cfg.vision_identity_hard_min + margin)
+            checks.append(
+                vision_identity_check(
+                    self._vision,
+                    [(image, deferred_faces)],
+                    reference,
+                    min_face_px=self._cfg.vision_identity_min_face_px,
+                    hard_min=eff_vi_min,
+                    good=max(self._cfg.vision_identity_good, eff_vi_min),
+                    pass_score=effective_pass,
+                )
+            )
+        return checks
+
+    def _deterministic_face_checks(
+        self,
+        image: np.ndarray,
+        shot: Shot,
+        manifest: Manifest,
+        reference: IdentityReference | None,
+        *,
+        reference_image: Path | None = None,
+        margin: float = 0.0,
+    ) -> tuple[list[CheckResult], list[Face] | None]:
         if self._faces is None:
             return [
                 skipped(name, "face analysis unavailable")
                 for name in ("face_present", "face_framing", "identity")
-            ]
+            ], None
         raw_prompt = shot.still.prompt_override or shot.still_prompt
         if shot.type is ShotType.PERFORMANCE and is_rear_view_prompt(raw_prompt):
             return [
                 skipped(name, "rear-view shot; face not expected to face camera")
                 for name in ("face_present", "face_framing", "identity")
-            ]
+            ], None
         if shot.type is ShotType.PERFORMANCE and is_silhouette_prompt(raw_prompt):
             return [
                 skipped(name, "silhouette shot; facial features intentionally obscured")
                 for name in ("face_present", "face_framing", "identity")
-            ]
+            ], None
         if (
             shot.type is ShotType.PERFORMANCE
             and shot.framing is Framing.CLOSE_UP
@@ -341,7 +428,7 @@ class ImageQC:
             return [
                 skipped(name, "hands-only detail shot; face intentionally out of frame")
                 for name in ("face_present", "face_framing", "identity")
-            ]
+            ], None
         if (
             shot.type is ShotType.PERFORMANCE
             and shot.framing is Framing.WIDE
@@ -350,7 +437,7 @@ class ImageQC:
             return [
                 skipped(name, "overhead wide shot; frontal face detector skipped")
                 for name in ("face_present", "face_framing", "identity")
-            ]
+            ], None
         faces = self._faces.faces(image)
         if not faces:
             if _has_nonhuman_face(manifest, shot):
@@ -359,7 +446,7 @@ class ImageQC:
                         name, "non-human/masked/stylized character; human face detector skipped"
                     )
                     for name in ("face_present", "face_framing", "identity")
-                ]
+                ], None
             if self._reference_has_detectable_face(reference_image) is False:
                 return [
                     skipped(
@@ -368,7 +455,7 @@ class ImageQC:
                         "reference; deferring to vision QC",
                     )
                     for name in ("face_present", "face_framing", "identity")
-                ]
+                ], None
             return [
                 CheckResult(
                     name="face_present",
@@ -377,7 +464,7 @@ class ImageQC:
                     detail="no face detected",
                     fix_hint="Show the singer facing the camera with the face clearly visible.",
                 )
-            ]
+            ], None
         singing_count = len(manifest.singing_characters(shot))
         if singing_count >= 2 and len(faces) < 2:
             if _has_nonhuman_face(manifest, shot, singing_only=True):
@@ -388,7 +475,7 @@ class ImageQC:
                         "to vision QC",
                     )
                     for name in ("face_present", "face_framing", "identity")
-                ]
+                ], None
             return [
                 CheckResult(
                     name="face_present",
@@ -401,7 +488,7 @@ class ImageQC:
                     ),
                     metrics={"detected_faces": float(len(faces))},
                 )
-            ]
+            ], None
         scored_faces = (
             [(f, s) for f in faces if (s := reference.similarity(f)) is not None]
             if reference is not None
@@ -511,27 +598,14 @@ class ImageQC:
             status=CheckStatus.PASSED,
             hard=True,
         )
-        effective_pass = self._qc.pass_score if pass_score is None else pass_score
         if (
             similarity is None
             and reference is not None
             and self._qc.vision_identity
             and self._qc.face_backend != "insightface"
         ):
-            # No embeddings (MediaPipe): let the vision model compare face crops instead.
-            eff_vi_min = min(1.0, self._cfg.vision_identity_hard_min + margin)
-            identity = vision_identity_check(
-                self._vision,
-                [(image, faces)],
-                reference,
-                min_face_px=self._cfg.vision_identity_min_face_px,
-                hard_min=eff_vi_min,
-                good=max(self._cfg.vision_identity_good, eff_vi_min),
-                pass_score=effective_pass,
-            )
-        else:
-            eff_id_min = min(1.0, self._cfg.identity_hard_min + margin)
-            identity = identity_check(
-                similarity, eff_id_min, max(self._cfg.identity_good, eff_id_min)
-            )
-        return [present, framing, identity]
+            # Defer VLM face-crop identity until deterministic checks pass.
+            return [present, framing], faces
+        eff_id_min = min(1.0, self._cfg.identity_hard_min + margin)
+        identity = identity_check(similarity, eff_id_min, max(self._cfg.identity_good, eff_id_min))
+        return [present, framing, identity], None
