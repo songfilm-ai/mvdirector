@@ -22,7 +22,13 @@ from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.provider import StaticComfyProvider
 from mvdirector.comfy.workflow import OutputSpec
 from mvdirector.config import ComfyConfig
-from mvdirector.errors import BudgetExceeded, ComfyConnectionError, ComfyJobError, ConfigError
+from mvdirector.errors import (
+    BudgetExceeded,
+    ComfyConnectionError,
+    ComfyJobError,
+    ComfyTimeoutError,
+    ConfigError,
+)
 from mvdirector.generation import reference
 from mvdirector.generation.runner import RunBudget, RunEvent, ShotRunner, load_templates
 from mvdirector.models import (
@@ -1500,3 +1506,54 @@ def test_continue_fallback_passes_never_retry_same_error_root_twice(
     assert manifest.shot("s002").video.status is AssetStatus.PASSED
     # s004 stopped after 2 identical errors in fallback pass 1 and was never retried in pass 2.
     assert s004_still_attempts == 2
+
+
+def test_parallel_runner_retries_transient_timeouts_and_network_errors(
+    planned_six, sample_png, sample_mp4
+) -> None:
+    """Parallel ShotRunner continues past repeated transient errors up to attempts_allowed."""
+    project, manifest = planned_six
+    manifest.shots[0].continuity = ContinuityMode.CUT
+    manifest.shots[0].still.attempts_allowed = 3
+    manifest.shots[1].continuity = ContinuityMode.CUT
+    manifest.shots[1].still.attempts_allowed = 3
+    manifest.shots[2].continuity = ContinuityMode.CUT
+    manifest.shots[2].still.attempts_allowed = 4
+
+    counts: dict[str, int] = {}
+    lock = threading.Lock()
+
+    class _TransientParallelComfy(_ConcurrentStubComfy):
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            shot_id = destination.name.split("_")[0]
+            with lock:
+                counts[shot_id] = counts.get(shot_id, 0) + 1
+                attempt_num = counts[shot_id]
+            if shot_id == "s001" and attempt_num <= 2:
+                raise ComfyTimeoutError(1800.0, f"timeout-{attempt_num}")
+            if shot_id == "s002":
+                raise ComfyTimeoutError(1800.0, f"timeout-{attempt_num}")
+            if shot_id == "s003":
+                raise ComfyJobError("ComfyUI job failed: CUDA out of memory")
+            return super().run(graph, output, destination)
+
+    comfy = _TransientParallelComfy("serverless", sample_png, sample_mp4, delay=0.005)
+    runner = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(delay=0.005),
+        _TrackingGate(delay=0.005),
+        max_concurrency=2,
+    )
+    runner.run([AssetKind.STILL], shot_ids=["s001", "s002", "s003"])
+
+    # s001 recovered on attempt 3 after 2 timeouts.
+    assert manifest.shot("s001").still.status is AssetStatus.PASSED
+    assert len(manifest.shot("s001").still.attempts) == 3
+    # s002 retried all 3 attempts on repeated timeouts before exhausting.
+    assert manifest.shot("s002").still.status is AssetStatus.EXHAUSTED
+    assert len(manifest.shot("s002").still.attempts) == 3
+    # s003 hit a genuine deterministic error twice and stopped early as PENDING.
+    assert manifest.shot("s003").still.status is AssetStatus.PENDING
+    assert len(manifest.shot("s003").still.attempts) == 2

@@ -772,3 +772,203 @@ def test_headless_3panel_direct_seed_and_profile_side_panel_resolution(
     by_param = {param: path for param, _role, path in refs}
     assert by_param["reference_image"] == res_lead.panels["side"]
     assert by_param["reference_image_2"] == res_co.panels["side"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        (
+            "High oblique wide architectural view of a marble courtyard, "
+            "solitary tiny figure centered."
+        ),
+        "Elevated wide-angle architectural shot of a desert canyon at dusk.",
+        "Sweeping panoramic view across an empty neon train station platform.",
+        "Extreme long shot of a lone drummer on a windswept pier.",
+        "Low-angle wide shot of a glass atrium under storm clouds.",
+    ],
+)
+def test_wide_framing_prompt_matches_oblique_and_panoramic_cues(text: str) -> None:
+    assert prompts.is_wide_framing_prompt(text)
+    assert prompts.is_explicit_wide_prompt(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Wide-eyed close-up of the vocalist staring into the camera.",
+        "Wide smile as the pianist plays a jazz chord, tight portrait.",
+        "Close-up of the guitarist standing before a wide arched doorway.",
+        "Medium shot across a wide wooden stage under warm tungsten lights.",
+        "Wide-angle 24mm lens, medium shot of the drummer behind the kit.",
+    ],
+)
+def test_wide_framing_prompt_rejects_non_wide_primary_specs(text: str) -> None:
+    assert not prompts.is_wide_framing_prompt(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "High oblique wide view of a grand stone plaza, one solitary tiny full-body figure.",
+        (
+            "Wide shot of an empty lecture hall, distant seated student resting "
+            "at a far back-row desk."
+        ),
+        "Wide architectural shot of a cathedral, lone singer small in the far background.",
+        "Extreme wide shot of a rocky ridge, the musician dwarfed by the towering cliffs.",
+        "Wide shot with an empty foreground and a distant kneeling figure near the horizon.",
+    ],
+)
+def test_distant_subject_prompt_matches_distant_and_small_figures(text: str) -> None:
+    assert prompts.is_distant_subject_prompt(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Wide shot of the vocalist standing in the near foreground, distant city lights behind.",
+        "Wide shot of the vocalist playing guitar in the foreground, tiny distant figure behind.",
+        "Wide shot of the band performing in the foreground, tiny sparks in the far distance.",
+        "Wide shot of the guitarist center stage, distant mountain peaks under dusk clouds.",
+        "Close-up of the singer framed in the foreground, blurred figures in the background.",
+    ],
+)
+def test_distant_subject_prompt_rejects_foreground_subjects_and_scenery(text: str) -> None:
+    assert not prompts.is_distant_subject_prompt(text)
+
+
+def test_compose_still_and_planner_reconcile_oblique_wide_prompts() -> None:
+    shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt=(
+            "High oblique wide architectural view of a limestone hall, "
+            "one solitary tiny full-body figure standing at the center."
+        ),
+    )
+    manifest = _make_manifest(shots=[shot])
+    composed = prompts.compose_still_prompt(manifest, shot)
+    assert prompts.CLOSE_UP_SIZE_ANCHOR not in composed
+    assert "tight head-and-shoulders close-up" not in composed
+    assert "True wide environmental framing" in composed
+    assert "(tight close-up; soft-focus background only)" not in composed
+
+    creative = planner.ShotCreative(
+        id=shot.id,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        setting=shot.setting,
+        still_prompt=shot.still_prompt,
+        motion_prompt="Slow crane drift overhead.",
+    )
+    planner._apply_creative(shot, creative, manifest.visual_bible, lipsync_widest=Framing.MEDIUM)
+    assert shot.framing is Framing.WIDE
+
+
+@pytest.mark.parametrize(
+    "performer_rule",
+    [
+        "Support expressive hip-hop delivery with natural rhythmic upper-body posture",
+        "Preserve clear full-body rhythm and synchronized group formations on dance breaks",
+        "Keep the lead performer visually legible in the foreground",
+        "Keep the singer's mouth clearly visible and match lip-sync movement cleanly",
+        "Keep the energized crowd behind the DJ booth with synchronized dancing",
+        "Frame the ballad vocalist with expressive facial emotion and relaxed posture",
+        "Keep the drummer and guitarist balanced in performance framing",
+    ],
+)
+def test_broll_filters_performer_learned_rules_while_keeping_scene_rules(
+    performer_rule: str,
+) -> None:
+    scene_rule = "Hold warm tungsten balance and subtle 35mm film grain"
+    broll = _make_shot(
+        shot_id="s001",
+        shot_type=ShotType.BROLL,
+        framing=Framing.WIDE,
+        still_prompt="Wide shot of an empty subway platform with puddles reflecting neon light.",
+        motion_prompt="Slow glide down the empty subway platform.",
+    )
+    perf = _make_shot(
+        shot_id="s002",
+        index=1,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_prompt="Medium shot of the performer under tungsten stage lights.",
+        motion_prompt="Performer sways gently with the beat.",
+    )
+    manifest = _make_manifest(
+        learned_rules=[performer_rule, scene_rule],
+        shots=[broll, perf],
+    )
+
+    broll_still = prompts.compose_still_prompt(manifest, broll)
+    broll_motion = prompts.compose_motion_prompt(manifest, broll)
+    broll_montage = prompts.draft_grid_motion_prompt(manifest, [broll], 3.0)
+    for text in (broll_still, broll_motion, broll_montage):
+        assert performer_rule not in text
+        assert scene_rule in text
+
+    perf_still = prompts.compose_still_prompt(manifest, perf)
+    perf_motion = prompts.compose_motion_prompt(manifest, perf)
+    mixed_montage = prompts.draft_grid_motion_prompt(manifest, [broll, perf], 6.0)
+    for text in (perf_still, perf_motion, mixed_montage):
+        assert performer_rule in text
+        assert scene_rule in text
+
+
+@pytest.mark.parametrize(
+    ("framing", "still_prompt", "motion_prompt", "expected_label"),
+    [
+        (
+            Framing.MEDIUM_CLOSE,
+            "Empty wet street under amber streetlights.",
+            "High-level wide view drifting down the empty wet street, rain falling.",
+            "wide",
+        ),
+        (
+            Framing.MEDIUM_CLOSE,
+            "High-level wide view down an empty rain-slicked avenue.",
+            "Rain streaks across the asphalt while puddles shimmer.",
+            "wide",
+        ),
+        (
+            Framing.MEDIUM_CLOSE,
+            "Wide shot of an auditorium, distant seated figure at a far back-row desk.",
+            "Subtle ambient camera drift across the quiet room.",
+            "wide",
+        ),
+        (
+            Framing.CLOSE_UP,
+            "Wide shot of an empty workshop.",
+            "Slow push-in to a tight close-up on a brass clockwork gear.",
+            "close-up",
+        ),
+        (
+            Framing.CLOSE_UP,
+            "Wide smile as the pianist plays a jazz chord, tight portrait.",
+            "Camera holds steady as fingers move across the keys.",
+            "close-up",
+        ),
+        (
+            Framing.CLOSE_UP,
+            "Close-up of the guitarist watching a tiny distant figure on the ridge.",
+            "Slow breath and subtle gaze shift.",
+            "close-up",
+        ),
+    ],
+)
+def test_compose_motion_prompt_reconciles_wide_and_preserves_tight_closeups(
+    framing: Framing,
+    still_prompt: str,
+    motion_prompt: str,
+    expected_label: str,
+) -> None:
+    shot = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=framing,
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+    )
+    manifest = _make_manifest(shots=[shot])
+    composed = prompts.compose_motion_prompt(manifest, shot)
+    assert f"Maintain {expected_label} framing throughout." in composed

@@ -1439,7 +1439,19 @@ def test_hands_detail_requires_closeup_cue_so_wider_shots_keep_face_qc(tmp_path)
     assert not prompts.is_hands_detail_prompt(
         "Wide shot: the singer raises both hands to the crowd under strobe lights."
     )
+    assert not prompts.is_hands_detail_prompt(
+        "Close view of the singer's face and eyes while hands grip the microphone stand."
+    )
+    assert not prompts.is_hands_detail_prompt(
+        "Tight framing portrait smiling as fingers pluck acoustic strings."
+    )
     assert prompts.is_hands_detail_prompt("Close-up macro of hands turning a brass key.")
+    assert prompts.is_hands_detail_prompt(
+        "Close view of fingertips pressing vinyl onto a turntable."
+    )
+    assert prompts.is_hands_detail_prompt(
+        "Tight framing on drumstick knuckles under moody tungsten light."
+    )
 
     medium = Shot(
         id="s010",

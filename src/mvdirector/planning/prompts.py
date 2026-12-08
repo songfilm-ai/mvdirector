@@ -314,14 +314,19 @@ _THREE_QUARTER_VIEW_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_WIDE_FRAMING_RE = re.compile(
-    r"^\s*(?:(?:extreme|monumental|symmetrical|static|elevated|distant)\s+){0,2}"
+    r"^\s*(?:an?\s+)?(?:(?:extreme|monumental|symmetrical|static|elevated|distant|"
+    r"high(?:[\s-]+(?:angle|level))?|low(?:[\s-]+(?:angle|level))?|"
+    r"(?:eye|ground|street|waist|chest)[\s-]+level|"
+    r"oblique|aerial|overhead|top[\s-]+down|bird'?s[\s-]+eye|sweeping|panoramic|"
+    r"grand|vast|full|deep|broad|architectural|long)\s+){0,3}"
     r"(?:"
-    # "Wide-angle" names a focal length, not framing, when paired with a tight/portrait cue
+    # "Wide-angle" names a focal length, not framing, when paired with a tight/medium cue
     # (even across a lens qualifier or comma, e.g. "Wide-angle 24mm lens, tight portrait").
     r"wide-angle(?=\s|[,:;.]|$)"
     r"(?!(?:\s+(?:[0-9]+mm\s+)?lens\b)?(?:,\s*)?[^,:;.]*\b"
     r"(?:close[\s_-]*ups?|tight\s+portrait|portrait|head[\s-]+and[\s-]+shoulders|"
-    r"chest[\s-]+up|medium[\s_-]*close|bust\s+shot|macro)\b)"
+    r"chest[\s-]+up|medium[\s_-]*close|medium\s+(?:shot|view|frame|framing)|"
+    r"bust\s+shot|macro)\b)"
     r"|"
     # A leading "Wide [adj] smile/eyes/grin ..." describes the face or wardrobe, not framing.
     # Bare "Wide open <landscape>" stays wide while "Wide open mouth/eyes" is excluded via the
@@ -332,8 +337,58 @@ _EXPLICIT_WIDE_FRAMING_RE = re.compile(
     r"lips|jaw|nostrils|pupils|cheekbones?|forehead|shoulders|stance|"
     r"brim(?:med)?|lapels?|sleeves?|collar)\b))"
     r"(?![^,:;.]*\b(?:close[\s_-]*ups?|tight\s+portrait|head[\s-]+and[\s-]+shoulders|"
-    r"chest[\s-]+up|medium[\s_-]*close|bust\s+shot|macro)\b)"
-    r"|establishing\s+(?:shot|frame|view)\b)",
+    r"chest[\s-]+up|medium[\s_-]*close|medium\s+(?:shot|view|frame|framing)|"
+    r"bust\s+shot|macro)\b)"
+    r"|establishing\s+(?:shot|frame|view|angle)\b"
+    r"|(?:extreme\s+)?long\s+(?:shot|view|frame|angle)\b"
+    r"|panoramic\s+(?:shot|view|frame|vista)\b)",
+    re.IGNORECASE,
+)
+_FOREGROUND_SUBJECT_RE = re.compile(
+    r"\b(?:"
+    r"near\s+foreground"
+    r"|(?:singer|performer|vocalist|musician|player|character|subject|figure|person|band|duo|trio|"
+    r"man|woman|girl|boy|standing|seated|sitting|kneeling|crouching|leaning|walking|singing|"
+    r"framed|positioned|centered)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,3}"
+    r"(?:right\s+|directly\s+|prominently\s+)?in\s+the\s+(?:near\s+)?foreground"
+    r"|close\s+to\s+(?:the\s+)?(?:camera|lens)"
+    r")\b",
+    re.IGNORECASE,
+)
+_DISTANT_SUBJECT_RE = re.compile(
+    r"\b(?:"
+    r"(?:tiny|small|miniature|diminutive|distant|far[\s-]+(?:away|off)|microscopic|"
+    r"speck[\s-]+sized|pinpoint)\s+"
+    r"(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?:figure|silhouette|person|performer|singer|vocalist|musician|player|character|subject|"
+    r"body|form|man|woman|girl|boy|child|kid|student|dancer|rider|walker|walking|standing|"
+    r"stands?|sitting|sits?|seated|slumped|hunched|resting|crouched|kneeling|lying|asleep|"
+    r"sleeping)"
+    r"|(?:solitary|lone)\s+(?:tiny|small|distant)\b"
+    r"|(?:dwarfed|swallowed|engulfed)\s+by\s+the\s+"
+    r"(?:vast|immense|towering|grand|cavernous|massive|giant|colossal|empty|sprawling)"
+    r"|seen\s+from\s+(?:afar|far\s+away|a\s+great\s+distance|high\s+above)"
+    r"|occupying\s+(?:a\s+)?(?:tiny|small|minute|minimal)\s+(?:fraction|portion|corner|part)"
+    r"\s+of\s+the\s+frame"
+    r")\b",
+    re.IGNORECASE,
+)
+_SUBJECT_NOUN_RE = re.compile(
+    r"\b(?:figure|silhouette|person|performer|singer|vocalist|musician|player|pianist|drummer|"
+    r"guitarist|character|subject|man|woman|girl|boy|child|kid|student|dancer|rider|"
+    r"hunched|slumped|seated|kneeling|crouched|asleep|sleeping)\b",
+    re.IGNORECASE,
+)
+_BACKGROUND_DISTANCE_RE = re.compile(
+    r"\b(?:"
+    r"(?:tiny|small|far|deep)\s+in\s+the\s+(?:far\s+)?(?:background|distance)"
+    r"|(?:at|in|near|toward)\s+the\s+far\s+(?:end|edge|back|corner|rear|row|back[\s-]*row)"
+    r")\b",
+    re.IGNORECASE,
+)
+_BOTANICAL_PALM_RE = re.compile(
+    r"\b(?:(?:date|coconut|royal|fan|sago|areca|parlor|ponytail|tropical|potted|swaying)\s+palms?|"
+    r"palms?(?:[\s-]+(?:trees?|fronds?|leaf|leaves|trunks?|branch(?:es)?|groves?|lined|oil)))\b",
     re.IGNORECASE,
 )
 _HANDS_DETAIL_RE = re.compile(
@@ -341,11 +396,45 @@ _HANDS_DETAIL_RE = re.compile(
     re.IGNORECASE,
 )
 _HANDS_DETAIL_CUE_RE = re.compile(
-    r"\b(?:close[\s-]*up|macro|insert(?:\s+shot)?|detail(?:\s+shot)?)\b", re.IGNORECASE
+    r"\b(?:close[\s-]*up|macro|insert(?:\s+shot)?|detail(?:\s+shot)?|"
+    r"(?:close|tight)[\s-]+(?:view|framing|shot|frame|crop)|"
+    r"tightly[\s-]+(?:framed|cropped))\b",
+    re.IGNORECASE,
 )
 _HANDS_DETAIL_EXCLUDE_RE = re.compile(
     r"\b(?:face|facial|eyes?|eyebrows?|brows?|lips?|mouth|jaw|jawline|cheeks?|forehead|chin|"
-    r"nose|gaze|gazing|portrait|head[\s-]+and[\s-]+shoulders|singing|smiles?|smiling)\b",
+    r"nose|gaze|gazing|portrait|head[\s-]+and[\s-]+shoulders|singing|smiles?|smiling|"
+    r"profile|torso|waist)\b",
+    re.IGNORECASE,
+)
+_HANDS_EXCLUDE_NEG_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:no|without|neither|nor|never|avoid(?:ing)?|omit(?:ting)?|exclud(?:e|ing)|"
+    r"not\s+(?:showing|including|a|an|the|any))\s+"
+    r"(?:(?:the|a|an|any|visible|human|showing|including|or|and|nor|"
+    r"face|facial|eyes?|head|mouth|lips?|chin|jaw|nose|portrait|profile|torso|waist|"
+    r"singer'?s|performer'?s|character'?s)\s+){0,4}"
+    r"|\bnon[\s-]+"
+    r")$",
+    re.IGNORECASE,
+)
+_HANDS_EXCLUDE_INLINE_PAREN_RE = re.compile(
+    r"^\s*\(\s*(?:and|or)\s+[^)]{1,30}\)",
+    re.IGNORECASE,
+)
+_HANDS_EXCLUDE_OUT_SUFFIX_RE = re.compile(
+    r"(?:\s*(?:/|\band\b|\bor\b)\s*(?:the\s+|her\s+|his\s+|their\s+)?"
+    r"(?:face|facial(?:\s+features?)?|head|eyes?|eyebrows?|brows?|lips?|mouth|"
+    r"jaw|jawline|cheeks?|forehead|chin|nose|neck|ears?|hair|portrait|profile|torso|waist)){0,2}"
+    r"(?:\s+(?:is|are|was|were|stays?|remains?|kept|held|left))?"
+    r"(?:\s+(?:mostly|largely|mainly|completely|entirely|totally|fully|strictly|"
+    r"intentionally|deliberately))?"
+    r"\s+(?:"
+    r"out\s+of\s+(?:the\s+)?(?:frame|view|shot|camera)"
+    r"|off[\s-]?(?:screen|camera|frame)"
+    r"|not\s+(?:visible|shown|in\s+(?:the\s+)?(?:frame|view|shot))"
+    r"|unseen|hidden|obscured|excluded|absent|cropped\s+out"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -699,22 +788,45 @@ def is_three_quarter_view_prompt(text: str) -> bool:
     return bool(_THREE_QUARTER_VIEW_RE.search(text))
 
 
+def is_wide_framing_prompt(text: str) -> bool:
+    """True when ``text`` opens with an explicit wide, long, or establishing framing cue."""
+    return bool(_EXPLICIT_WIDE_FRAMING_RE.search(text))
+
+
 def is_explicit_wide_prompt(text: str) -> bool:
     """True when ``text`` opens with an explicit wide or establishing framing cue."""
-    return bool(_EXPLICIT_WIDE_FRAMING_RE.search(text))
+    return is_wide_framing_prompt(text)
+
+
+def is_distant_subject_prompt(text: str) -> bool:
+    """True when ``text`` places the performer small/distant in the scene rather than foreground."""
+    if _FOREGROUND_SUBJECT_RE.search(text):
+        return False
+    if _DISTANT_SUBJECT_RE.search(text):
+        return True
+    return bool(_SUBJECT_NOUN_RE.search(text) and _BACKGROUND_DISTANCE_RE.search(text))
 
 
 def is_hands_detail_prompt(text: str) -> bool:
     """True when ``text`` is a hands/fingers-only insert shot with no face/portrait cues.
 
     A close-up/macro/insert cue is required: hands merely mentioned in a wider shot ("hands in her
-    pockets") do not take the face out of frame.
+    pockets") do not take the face out of frame. Botanical "palm" phrases and explicit negated or
+    out-of-frame face clauses ("no face visible", "face out of frame") are ignored.
     """
-    return (
-        bool(_HANDS_DETAIL_RE.search(text))
-        and bool(_HANDS_DETAIL_CUE_RE.search(text))
-        and not bool(_HANDS_DETAIL_EXCLUDE_RE.search(text))
-    )
+    hands_text = _BOTANICAL_PALM_RE.sub(" ", text)
+    if not (_HANDS_DETAIL_RE.search(hands_text) and _HANDS_DETAIL_CUE_RE.search(text)):
+        return False
+    for match in _HANDS_DETAIL_EXCLUDE_RE.finditer(text):
+        clause_prefix = re.split(r"[,.;:!?()]", text[: match.start()])[-1]
+        if _HANDS_EXCLUDE_NEG_PREFIX_RE.search(clause_prefix):
+            continue
+        tail = _HANDS_EXCLUDE_INLINE_PAREN_RE.sub("", text[match.end() :], count=1)
+        clause_suffix = re.split(r"[,.;:!?()]", tail, maxsplit=1)[0]
+        if _HANDS_EXCLUDE_OUT_SUFFIX_RE.match(clause_suffix):
+            continue
+        return False
+    return True
 
 
 def scrub_frontal_facial_details(description: str, *, preserve_accessories: bool = False) -> str:
@@ -2766,20 +2878,78 @@ def _world_physics_rules(bible: VisualBible) -> list[str]:
     return out
 
 
+_PERFORMER_LEARNED_RULE_RE = re.compile(
+    r"\b(?:"
+    r"perform(?:er|ers|ing)|sing(?:er|ers|ing)|"
+    r"vocal(?:ist|ists|\s+(?:delivery|phrases?|performance))|"
+    r"danc(?:er|ers|ing|e\s+breaks?)|choreograph\w*|soloist|musicians?|drummers?|guitarists?|"
+    r"pianists?|bassists?|violinists?|horn\s+players?|rappers?|emcees?|djs?|"
+    r"cast\s+members?|characters?|protagonists?|extras|crowds?|audiences?|"
+    r"group\s+formations?|synchronized\s+(?:formations?|group|movements?|dancing)|"
+    r"lip[\s-]*sync(?:ing)?|mouth(?:s|\s+movement)?|eye\s+contact|facial\s+\w+|"
+    r"(?:upper|full|lower)[\s-]*body\s+(?:posture|rhythm|movement|motion)|"
+    r"posture|gestures?|stage\s+presence|wardrobe|costumes?|"
+    r"(?:expressive|rhythmic|vocal|stage|lyric|energetic|emotional|passionate|dynamic)\s+"
+    r"(?:[a-z]+(?:-[a-z]+)?\s+)?delivery"
+    r")\b",
+    re.IGNORECASE,
+)
+_TIGHT_CLOSEUP_CUE_RE = re.compile(
+    r"\b(?:close[\s_-]*up|macro|tight\s+portrait|tight\s+close[\s_-]*up|"
+    r"head[\s-]+and[\s-]+shoulders|chest[\s-]+up|medium[\s_-]*close|"
+    r"bust\s+shot|tightly[\s-]+(?:framed|cropped)|"
+    r"(?:close|tight)[\s-]+(?:view|framing|shot|frame|crop))\b",
+    re.IGNORECASE,
+)
+
+
+def _has_tight_closeup_cue(text: str) -> bool:
+    """True when ``text`` explicitly calls for close-up, macro, or tight portrait framing."""
+    return bool(_TIGHT_CLOSEUP_CUE_RE.search(text))
+
+
+def effective_shot_framing(
+    shot: Shot,
+    primary_text: str,
+    *,
+    secondary_text: str = "",
+    non_portrait_performance: bool = False,
+) -> Framing:
+    """Reconcile ``shot.framing`` to ``Framing.WIDE`` when prose specifies wide/distant framing."""
+    if shot.framing is Framing.WIDE:
+        return Framing.WIDE
+    if non_portrait_performance or _has_tight_closeup_cue(primary_text):
+        return shot.framing
+    if is_wide_framing_prompt(primary_text) or is_distant_subject_prompt(primary_text):
+        return Framing.WIDE
+    if (
+        secondary_text
+        and not _has_tight_closeup_cue(secondary_text)
+        and (is_wide_framing_prompt(secondary_text) or is_distant_subject_prompt(secondary_text))
+    ):
+        return Framing.WIDE
+    return shot.framing
+
+
 def _bible_constraint_clauses(
     bible: VisualBible,
     *,
     extra_learned_rules: Sequence[str] | None = None,
+    include_performer_notes: bool = True,
 ) -> list[str]:
     """Build sanitized clauses from world-physics rules, learned_rules, and camera/lighting bans.
 
     Deliberately excludes ``palette_hex`` so raw ``#RRGGBB`` codes never enter diffusion prompts.
+    When ``include_performer_notes`` is False (uninhabited b-roll), performer/dance/crowd rules
+    are omitted so empty cutaways do not hallucinate unrequested people.
     """
     clauses: list[str] = []
     world_rules = _world_physics_rules(bible)
     if world_rules:
         clauses.append(f"World rule: {'; '.join(world_rules)}.")
     rules = merged_learned_rules(bible, extra_learned_rules)
+    if not include_performer_notes:
+        rules = [r for r in rules if not _PERFORMER_LEARNED_RULE_RE.search(r)]
     if rules:
         clauses.append(f"Production notes: {'; '.join(rules)}.")
     if bible.camera_bans:
@@ -2931,12 +3101,18 @@ def compose_still_prompt(
     non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
         is_rear_view_prompt(raw_still) or silhouette or is_hands_detail_prompt(raw_still)
     )
+    effective_framing = effective_shot_framing(
+        shot,
+        raw_still,
+        non_portrait_performance=non_portrait_performance,
+    )
+    effective_wide = effective_framing is Framing.WIDE
     parts: list[str] = []
     if (
         shot.type.shows_singer
         and shot.framing is Framing.CLOSE_UP
         and not non_portrait_performance
-        and not is_explicit_wide_prompt(raw_still)
+        and not effective_wide
     ):
         # Always, even when the planner's prompt already says "close-up": image models read a
         # bare "close-up" (often "from the upper chest up") as chest-up, and the face lands at
@@ -2994,17 +3170,17 @@ def compose_still_prompt(
             "rough framing sketch while rendering photorealistic scene details and textures."
         )
     if not plate_attached and scene is not None and scene.description:
-        if shot.framing is Framing.CLOSE_UP and shot.type is ShotType.BROLL:
+        if effective_framing is Framing.CLOSE_UP and shot.type is ShotType.BROLL:
             if shot.setting:
                 parts.append(
                     f"Setting: {shot.setting} "
                     "(tight close-up; keep distant room elements out of frame)."
                 )
-        elif shot.framing is Framing.MEDIUM_CLOSE and shot.type is ShotType.BROLL:
+        elif effective_framing is Framing.MEDIUM_CLOSE and shot.type is ShotType.BROLL:
             first_sent = re.split(r"(?<=[.!?])\s+", scene.description.strip(), maxsplit=1)[0]
             first_sent = first_sent.rstrip(".!?").strip()
             parts.append(f"Setting: {first_sent} (medium close-up; soft-focus background only).")
-        elif shot.framing is Framing.CLOSE_UP:
+        elif effective_framing is Framing.CLOSE_UP:
             first_sent = re.split(r"(?<=[.!?])\s+", scene.description.strip(), maxsplit=1)[0]
             first_sent = first_sent.rstrip(".!?").strip()
             parts.append(f"Setting: {first_sent} (tight close-up; soft-focus background only).")
@@ -3074,21 +3250,28 @@ def compose_still_prompt(
         else:
             parts.append("Face clearly visible, mouth unobstructed.")
     if shot.type.shows_singer:
+        distant_wide = effective_wide and not silhouette and is_distant_subject_prompt(raw_still)
         scale_note = (
-            _STYLIZED_FRAMING_SCALE_NOTE.get(shot.framing) if stylized else None
-        ) or _FRAMING_SCALE_NOTE.get(shot.framing, CAMERA_PLACEMENT_NOTE)
+            _STYLIZED_FRAMING_SCALE_NOTE.get(effective_framing) if stylized else None
+        ) or _FRAMING_SCALE_NOTE.get(effective_framing, CAMERA_PLACEMENT_NOTE)
         parts.append(
             CAMERA_PLACEMENT_NOTE
-            if (non_portrait_performance and shot.framing is not Framing.WIDE)
+            if (non_portrait_performance and not effective_wide)
             else scale_note
         )
+        if distant_wide:
+            parts.append(
+                "Distant background placement: render the character small and integrated far in "
+                "the background scene, never as a large foreground figure, keeping the foreground "
+                "unobstructed."
+            )
         rear_view = shot.type is not ShotType.LIPSYNC and is_rear_view_prompt(raw_still)
         if rear_view:
             parts.append(
                 "Camera behind subject (rear view): show only the back of the head and back of "
                 "the outfit, turned completely away from the camera with face out of view."
             )
-        hide_facial = rear_view or silhouette or shot.framing is Framing.WIDE
+        hide_facial = rear_view or silhouette or effective_wide
         preserve_facial_accessories = not (rear_view or silhouette)
         has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
         lead_noun = "The singer" if has_lipsync else "The character"
@@ -3109,7 +3292,14 @@ def compose_still_prompt(
                             f"Picture {slot_idx} defines ONLY {p_label}'s silhouette outline "
                             "and hair shape (ignore its bright front studio lighting)"
                         )
-                    elif shot.framing is Framing.WIDE:
+                    elif distant_wide:
+                        slot_notes.append(
+                            f"Picture {slot_idx} defines {p_label}'s appearance "
+                            "(render the character small and integrated far in the background "
+                            "scene, never as a large foreground figure, keeping the foreground "
+                            "unobstructed)"
+                        )
+                    elif effective_wide:
                         slot_notes.append(
                             f"Picture {slot_idx} defines {p_label}'s appearance "
                             "(match the wide shot's small subject scale and camera angle, "
@@ -3158,7 +3348,7 @@ def compose_still_prompt(
             if look := _look(
                 character,
                 state_id,
-                framing=shot.framing,
+                framing=effective_framing,
                 pin_details=pin_character_details,
             ):
                 if hide_facial:
@@ -3175,7 +3365,7 @@ def compose_still_prompt(
             if look := _look(
                 primary_char,
                 primary_state,
-                framing=shot.framing,
+                framing=effective_framing,
                 pin_details=pin_character_details,
             ):
                 if hide_facial:
@@ -3188,7 +3378,7 @@ def compose_still_prompt(
                 if look := _look(
                     sec_char,
                     sec_state,
-                    framing=shot.framing,
+                    framing=effective_framing,
                     pin_details=pin_character_details,
                 ):
                     if hide_facial:
@@ -3226,7 +3416,14 @@ def compose_still_prompt(
         parts.append(_style_line(bible.style, palette, lighting))
     if shot.palette_mode is not None:
         parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
-    parts.extend(_bible_constraint_clauses(bible, extra_learned_rules=extra_learned_rules))
+    include_performer_notes = shot.type.shows_singer or bool(shot.characters)
+    parts.extend(
+        _bible_constraint_clauses(
+            bible,
+            extra_learned_rules=extra_learned_rules,
+            include_performer_notes=include_performer_notes,
+        )
+    )
     return _finalize_prompt(
         parts,
         style=bible.style,
@@ -3403,7 +3600,9 @@ def compose_motion_prompt(
         else:
             parts.append("Keep the subject's mouth relaxed and closed throughout.")
     if single_take and not shot.allow_cuts:
-        framing = _FRAMING_LABEL[shot.framing]
+        raw_still_text = (shot.still.prompt_override or shot.still_prompt).strip()
+        effective_framing = effective_shot_framing(shot, raw_motion, secondary_text=raw_still_text)
+        framing = _FRAMING_LABEL[effective_framing]
         parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")
     if (
         not shot.allow_cuts
@@ -3424,8 +3623,13 @@ def compose_motion_prompt(
         parts.append(f"Style: {manifest.visual_bible.style}.")
     if shot.palette_mode is not None:
         parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
+    include_performer_notes = shot.type.shows_singer or bool(shot.characters)
     parts.extend(
-        _bible_constraint_clauses(manifest.visual_bible, extra_learned_rules=extra_learned_rules)
+        _bible_constraint_clauses(
+            manifest.visual_bible,
+            extra_learned_rules=extra_learned_rules,
+            include_performer_notes=include_performer_notes,
+        )
     )
     return _finalize_prompt(
         parts,
@@ -3583,8 +3787,13 @@ def draft_grid_motion_prompt(
         parts.append("No music.")
     if manifest.visual_bible.style:
         parts.append(f"Style: {manifest.visual_bible.style}.")
+    include_performer_notes = any(s.type.shows_singer or bool(s.characters) for s in shots)
     parts.extend(
-        _bible_constraint_clauses(manifest.visual_bible, extra_learned_rules=extra_learned_rules)
+        _bible_constraint_clauses(
+            manifest.visual_bible,
+            extra_learned_rules=extra_learned_rules,
+            include_performer_notes=include_performer_notes,
+        )
     )
     return _finalize_prompt(
         parts,
