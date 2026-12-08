@@ -300,3 +300,370 @@ def test_auto_generate_end_frames_lifecycle_and_fallbacks(tmp_path: Path) -> Non
     assert shot_worker.end_frame_path == "assets/stills/s004_end.png"
     assert comfy_default.calls == []
     assert len(comfy_worker.calls) == 1
+
+
+def test_dance_framing_reconciles_effective_wide_and_sanitizes_end_frame_prompt() -> None:
+    manifest = Manifest(
+        title="choreo-reconcile",
+        duration=20.0,
+        fps=24,
+        visual_bible=VisualBible(style="anamorphic 35mm\x00\nstage lighting"),
+        shots=[],
+    )
+
+    # Wide prose overrides medium_close metadata via effective_shot_framing.
+    reconciled_wide = _make_shot(
+        framing=Framing.MEDIUM_CLOSE,
+        video_role=VideoRole.DANCE_SEQUENCE,
+        still_prompt="Wide full-body shot of dancer leaping across an open studio floor.",
+        motion_prompt="Dancer spins\x07\nand lands in an open stance.",
+    )
+    assert "Full-body dance framing" in prompts.compose_still_prompt(manifest, reconciled_wide)
+    end_prompt = prompts.compose_end_frame_prompt(manifest, reconciled_wide)
+    assert "feet inside frame" in end_prompt
+    assert "\x00" not in end_prompt and "\x07" not in end_prompt and "\n" not in end_prompt
+
+    # Silhouette, rear-view, and hands-detail shots never receive full-body dance framing.
+    for prompt_text in (
+        "Backlit silhouette of dancer against fog lights.",
+        "Seen from behind in rear view across the stage.",
+        "Close-up of dancer's hands snapping in rhythm.",
+    ):
+        non_portrait = _make_shot(
+            framing=Framing.WIDE,
+            video_role=VideoRole.DANCE_SEQUENCE,
+            still_prompt=prompt_text,
+        )
+        assert "Full-body dance framing" not in prompts.compose_still_prompt(manifest, non_portrait)
+        assert "feet inside frame" not in prompts.compose_end_frame_prompt(manifest, non_portrait)
+
+
+def test_auto_end_frame_supports_custom_flf_profile_provider_lease_and_cancel_refund(
+    tmp_path: Path,
+) -> None:
+    from contextlib import contextmanager
+
+    import pytest
+
+    from mvdirector.config import ProfileEntryConfig
+    from mvdirector.errors import ComfyCancelledError
+
+    proj_root = tmp_path / "proj_prof"
+    init_project(proj_root)
+    project = Project.open(proj_root)
+    wf_dir = proj_root / "workflows"
+    slots = _write_minimal_workflows(wf_dir, include_flf2v=False)
+    # Write a declarative custom-named FLF2V profile (not literally named 'flf2v').
+    flf_graph = {
+        "1": {"class_type": "DummyPrompt", "inputs": {"text": ""}},
+        "2": {"class_type": "DummyImage", "inputs": {"image": "start.png"}},
+        "3": {"class_type": "DummySampler", "inputs": {"seed": 1, "length": 49}},
+        "4": {"class_type": "SaveVideo", "inputs": {"video": ["3", 0]}},
+        "5": {"class_type": "DummyEndImage", "inputs": {"image": "end.png"}},
+    }
+    (wf_dir / "hero_flf.api.json").write_text(json.dumps(flf_graph), encoding="utf-8")
+    (wf_dir / "hero_flf.bindings.json").write_text(
+        json.dumps(
+            {
+                "workflow": "hero_flf.api.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "1", "field": "text"}],
+                    "image": [{"node": "2", "field": "image"}],
+                    "end_image": [{"node": "5", "field": "image"}],
+                    "seed": [{"node": "3", "field": "seed"}],
+                    "num_frames": [{"node": "3", "field": "length"}],
+                },
+                "required": ["positive_prompt", "image", "end_image", "seed", "num_frames"],
+                "output": {"node": "4", "extensions": [".mp4"]},
+                "profile": {
+                    "capabilities": {
+                        "modality": "video",
+                        "inputs": ["single_still", "first_last_frame"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    project.config.comfy.workflows_dir = "workflows"
+    project.config.comfy.workflows = slots
+    project.config.profiles["hero_flf"] = ProfileEntryConfig(workflow="hero_flf.bindings.json")
+    project.config.video.auto_generate_end_frames = True
+
+    start_still = proj_root / "assets" / "stills" / "s001_01.png"
+    start_still.parent.mkdir(parents=True, exist_ok=True)
+    start_still.write_bytes(b"\x89PNG\r\n\x1a\nstart")
+
+    class _StubGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=1.0)
+
+    class _LeasedComfy:
+        def __init__(self, *, cancel: bool = False) -> None:
+            self.cancel = cancel
+            self.calls = 0
+
+        def upload(self, path: Path) -> str:
+            return f"up_{path.name}"
+
+        def run(self, _graph: dict[str, Any], _output: Any, destination: Path, **_kw: Any) -> Path:
+            self.calls += 1
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(b"\x89PNG\r\n\x1a\npartial")
+            if self.cancel:
+                raise ComfyCancelledError("cancelled mid end-frame")
+            return destination
+
+        def free_memory(self) -> None:
+            pass
+
+    class _ProfileProvider:
+        def __init__(self, leased: _LeasedComfy) -> None:
+            self.leased = leased
+            self.lease_profiles: list[str] = []
+
+        @contextmanager
+        def lease(self, _proj: Project) -> Any:
+            yield self.leased
+
+        @contextmanager
+        def lease_for_profile(
+            self, _proj: Project, *, profile_id: str, vram_class: str | None = None
+        ) -> Any:
+            del vram_class
+            self.lease_profiles.append(profile_id)
+            yield self.leased
+
+    from mvdirector.api import _load_templates_and_router
+
+    templates, router = _load_templates_and_router(project, ["t2i", "still", "i2v"])
+    gates: Any = QualityGates(image=_StubGate(), video=_StubGate(), face_analyzer=None)  # type: ignore[arg-type]
+    attempt = Attempt(
+        number=1,
+        seed=42,
+        prompt="start",
+        strategy=RetryStrategy.INITIAL,
+        path="assets/stills/s001_01.png",
+        qc=QCReport(passed=True, score=1.0),
+    )
+
+    # 1. Custom-named 'hero_flf' profile enables auto end-frame generation and leases via provider.
+    shot_ok = _make_shot(shot_id="s001")
+    manifest_ok = Manifest(title="dance-prof", duration=20.0, fps=24, shots=[shot_ok])
+    primary = _LeasedComfy()
+    leased = _LeasedComfy()
+    provider = _ProfileProvider(leased)
+    budget_ok = RunBudget(10)
+    runner_ok = ShotRunner(
+        project,
+        manifest_ok,
+        primary,  # type: ignore[arg-type]
+        gates,
+        RetryPolicy(project.config.retry, 0, None),
+        templates,
+        budget_ok,
+        comfy_provider=provider,  # type: ignore[arg-type]
+        router=router,
+    )
+    runner_ok._complete_passed_attempt(shot_ok, AssetKind.STILL, shot_ok.still, attempt)
+    assert shot_ok.end_frame_path == "assets/stills/s001_end.png"
+    assert primary.calls == 0
+    assert leased.calls == 1
+    assert provider.lease_profiles == ["still"]
+    assert budget_ok.used == 1
+
+    # 2. ComfyCancelledError during end-frame refunds budget, cleans partial file, and keeps
+    #    the already-passed starting still persisted in manifest.json.
+    shot_cancel = _make_shot(shot_id="s002")
+    manifest_cancel = Manifest(title="dance-cancel", duration=20.0, fps=24, shots=[shot_cancel])
+    leased_cancel = _LeasedComfy(cancel=True)
+    provider_cancel = _ProfileProvider(leased_cancel)
+    budget_cancel = RunBudget(10)
+    runner_cancel = ShotRunner(
+        project,
+        manifest_cancel,
+        primary,  # type: ignore[arg-type]
+        gates,
+        RetryPolicy(project.config.retry, 0, None),
+        templates,
+        budget_cancel,
+        comfy_provider=provider_cancel,  # type: ignore[arg-type]
+        router=router,
+    )
+    with pytest.raises(ComfyCancelledError):
+        runner_cancel._complete_passed_attempt(
+            shot_cancel, AssetKind.STILL, shot_cancel.still, attempt
+        )
+    assert budget_cancel.used == 0
+    assert not (proj_root / "assets" / "stills" / "s002_end.png").exists()
+    persisted = project.load_manifest()
+    assert persisted.shot("s002").still.status is AssetStatus.PASSED
+    assert persisted.shot("s002").still.selected_attempt == 1
+    assert persisted.shot("s002").end_frame_path is None
+
+
+def test_budget_exceeded_does_not_cancel_inflight_budgeted_comfy_render(
+    project: Project, analysis: Any, sample_png: bytes
+) -> None:
+    """BudgetExceeded must stop new dispatches without cancelling already-budgeted renders."""
+    import threading
+
+    import httpx
+    import pytest
+
+    from mvdirector.comfy.client import ComfyClient
+    from mvdirector.errors import BudgetExceeded
+    from mvdirector.generation.runner import load_templates
+    from mvdirector.planning.planner import build_manifest
+
+    project.config.llm.enabled = False
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    manifest.shots = manifest.shots[:3]
+    for s in manifest.shots:
+        s.type = ShotType.BROLL
+
+    # Deterministically hold shot 2 inside ComfyClient.run() while worker 1 finishes shot 1
+    # and hits BudgetExceeded on shot 3.
+    shot2_in_flight = threading.Event()
+    release_shot2 = threading.Event()
+    prompts_seen = 0
+    lock = threading.Lock()
+    cancelled_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal prompts_seen
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"system": {}, "devices": []})
+        if request.url.path == "/prompt":
+            with lock:
+                prompts_seen += 1
+                pid = f"p{prompts_seen}"
+            if pid == "p2":
+                shot2_in_flight.set()
+            return httpx.Response(200, json={"prompt_id": pid})
+        if request.url.path == "/interrupt":
+            body = json.loads(request.content.decode("utf-8")) if request.content else {}
+            cancelled_prompts.append(str(body.get("prompt_id", "")))
+            return httpx.Response(200, json={})
+        if request.url.path.startswith("/history/"):
+            pid = request.url.path.split("/")[-1]
+            if pid == "p2":
+                # Wait briefly so worker 1 hits BudgetExceeded while p2 is still polling.
+                release_shot2.wait(timeout=0.15)
+            return httpx.Response(
+                200,
+                json={
+                    pid: {
+                        "status": {"completed": True, "status_str": "success"},
+                        "outputs": {
+                            "9": {
+                                "images": [
+                                    {"filename": f"{pid}.png", "subfolder": "", "type": "output"}
+                                ]
+                            }
+                        },
+                    }
+                },
+            )
+        if request.url.path == "/view":
+            return httpx.Response(200, content=sample_png)
+        return httpx.Response(200, json={})
+
+    class _PassGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95)
+
+    cfg = project.config.comfy.model_copy(
+        update={"poll_interval": 0.01, "job_timeout": 10.0, "cleanup_after_download": False}
+    )
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    with ComfyClient(cfg, transport=httpx.MockTransport(handler)) as comfy:
+        runner = ShotRunner(
+            project,
+            manifest,
+            comfy,
+            QualityGates(
+                image=_PassGate(),  # type: ignore[arg-type]
+                video=_PassGate(),  # type: ignore[arg-type]
+                face_analyzer=None,
+            ),
+            RetryPolicy(project.config.retry, project.config.seed, None),
+            templates,
+            RunBudget(2),
+            max_concurrency=2,
+        )
+        with pytest.raises(BudgetExceeded):
+            runner.run([AssetKind.STILL])
+
+    assert cancelled_prompts == []
+    saved = project.load_manifest()
+    assert sum(1 for s in saved.shots if s.still.status is AssetStatus.PASSED) == 2
+    assert saved.total_generations == 2
+
+
+def test_api_generate_stills_loads_flf2v_for_auto_end_frames(
+    tmp_path: Path, sample_png: bytes
+) -> None:
+    """Black-box api.generate([STILL]) loads flf2v when auto_generate_end_frames is enabled."""
+    from contextlib import contextmanager
+
+    from mvdirector import api
+
+    proj_root = tmp_path / "proj_api_flf"
+    init_project(proj_root)
+    project = Project.open(proj_root)
+    wf_dir = proj_root / "workflows"
+    slots = _write_minimal_workflows(wf_dir, include_flf2v=True)
+    project.config.comfy.workflows_dir = "workflows"
+    project.config.comfy.workflows = slots
+    project.config.llm.enabled = False
+    project.config.qc.vision_enabled = False
+    project.config.qc.on_missing_dependency = "skip"
+    project.config.qc.pass_score = 0.0
+    project.config.video.auto_generate_end_frames = True
+
+    shot = _make_shot(shot_id="s001", shot_type=ShotType.BROLL)
+    shot.still.attempts_allowed = 2
+    manifest = Manifest(title="api-flf", duration=20.0, fps=24, shots=[shot])
+    project.save_manifest(manifest)
+
+    class _MockComfy:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def ping(self) -> dict[str, Any]:
+            return {"system": {}, "devices": []}
+
+        def upload(self, path: Path) -> str:
+            return f"up_{path.name}"
+
+        def run(self, graph: dict[str, Any], _output: Any, destination: Path, **_kw: Any) -> Path:
+            self.calls.append(graph)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(sample_png)
+            return destination
+
+        def free_memory(self) -> None:
+            pass
+
+    comfy = _MockComfy()
+
+    class _Provider:
+        @contextmanager
+        def lease(self, _proj: Project) -> Any:
+            yield comfy
+
+    api.generate(
+        project,
+        [AssetKind.STILL],
+        skip_preflight=True,
+        comfy_provider=_Provider(),  # type: ignore[arg-type]
+    )
+
+    saved = project.load_manifest()
+    saved_shot = saved.shot("s001")
+    assert saved_shot.still.status is AssetStatus.PASSED
+    assert saved_shot.end_frame_path == "assets/stills/s001_end.png"
+    assert saved_shot.requires_first_last_frame is True
+    assert (proj_root / "assets" / "stills" / "s001_end.png").is_file()
+    assert len(comfy.calls) == 2

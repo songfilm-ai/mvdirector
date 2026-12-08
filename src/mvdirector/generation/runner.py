@@ -596,10 +596,11 @@ class ShotRunner:
         self._primary_busy = False
         self._caller_cancel_event = cancel_event
         self._abort_event = threading.Event()
+        self._inflight_cancel_event = threading.Event()
         self._effective_cancel: threading.Event = (
-            _CombinedCancelEvent(self._abort_event, cancel_event)
+            _CombinedCancelEvent(self._inflight_cancel_event, cancel_event)
             if cancel_event is not None
-            else self._abort_event
+            else self._inflight_cancel_event
         )
         self._relay_active = False
 
@@ -732,11 +733,22 @@ class ShotRunner:
             self._comfy.free_memory()
         self._last_rendered_profile_id = profile_id
 
-    def _set_abort(self) -> None:
+    def _reset_abort_events(self) -> None:
+        self._abort_event.clear()
+        self._inflight_cancel_event.clear()
+        caller_event = getattr(self, "_caller_cancel_event", None)
+        if caller_event is not None:
+            self._effective_cancel = _CombinedCancelEvent(self._inflight_cancel_event, caller_event)
+        else:
+            self._effective_cancel = self._inflight_cancel_event
+
+    def _set_abort(self, *, cancel_inflight: bool = True) -> None:
         self._abort_event.set()
-        eff = getattr(self, "_effective_cancel", None)
-        if isinstance(eff, _CombinedCancelEvent):
-            eff.set()
+        if cancel_inflight:
+            self._inflight_cancel_event.set()
+            eff = getattr(self, "_effective_cancel", None)
+            if isinstance(eff, _CombinedCancelEvent):
+                eff.set()
 
     def _is_caller_cancelled(self) -> bool:
         caller_event = getattr(self, "_caller_cancel_event", None)
@@ -746,7 +758,7 @@ class ShotRunner:
         eff = getattr(self, "_effective_cancel", None)
         if isinstance(eff, threading.Event):
             return eff
-        return getattr(self, "_abort_event", None)
+        return getattr(self, "_inflight_cancel_event", None)
 
     @contextmanager
     def _cancel_relay_context(self) -> Iterator[None]:
@@ -754,15 +766,15 @@ class ShotRunner:
         if caller_event is None or getattr(self, "_relay_active", False):
             yield
             return
-        self._effective_cancel = _CombinedCancelEvent(self._abort_event, caller_event)
+        self._effective_cancel = _CombinedCancelEvent(self._inflight_cancel_event, caller_event)
         stop_relay = threading.Event()
 
         def _relay() -> None:
             while not stop_relay.is_set():
                 if caller_event.is_set():
-                    self._set_abort()
+                    self._set_abort(cancel_inflight=True)
                     return
-                if self._abort_event.is_set():
+                if self._inflight_cancel_event.is_set():
                     eff = getattr(self, "_effective_cancel", None)
                     if isinstance(eff, _CombinedCancelEvent):
                         eff.set()
@@ -781,7 +793,7 @@ class ShotRunner:
 
     def run(self, kinds: list[AssetKind], shot_ids: list[str] | None = None) -> None:
         """Process the given asset kinds for the selected shots (all shots by default)."""
-        self._abort_event.clear()
+        self._reset_abort_events()
         self._last_rendered_profile_id = None
         shots = [s for s in self._manifest.shots if shot_ids is None or s.id in shot_ids]
         previous_kind: AssetKind | None = None
@@ -1002,7 +1014,7 @@ class ShotRunner:
                         seq_queue.append(dep)
             return
 
-        self._abort_event.clear()
+        self._reset_abort_events()
         qc_worker_count = min(_MAX_QC_WORKERS, max(4, worker_count * 2))
         cond = threading.Condition()
         ready_queue: deque[_WorkItem] = deque(_WorkItem(shot=s, kind=kind) for s in initial_ready)
@@ -1044,7 +1056,9 @@ class ShotRunner:
                     )
                 ):
                     first_error = exc
-            self._set_abort()
+            # BudgetExceeded stops new dispatches without cancelling already-budgeted in-flight
+            # ComfyUI renders, so paid work in flight finishes and persists cleanly.
+            self._set_abort(cancel_inflight=not isinstance(exc, BudgetExceeded))
             with cond:
                 cond.notify_all()
 
@@ -2594,14 +2608,23 @@ class ShotRunner:
         )
 
     def _has_usable_flf2v_workflow(self, shot: Shot) -> bool:
-        """True when an ``flf2v`` workflow supporting ``first_last_frame`` is configured."""
+        """True when a policy-allowed video profile supports ``first_last_frame``."""
+        del shot
         router = self._get_router()
         if router is not None:
             prof = router.profiles.get("flf2v")
-            return (
+            if (
                 prof is not None
                 and router.allows("flf2v")
                 and "first_last_frame" in prof.capabilities.inputs
+            ):
+                return True
+            return any(
+                p.capabilities.modality == "video"
+                and router.allows(pid)
+                and "first_last_frame" in p.capabilities.inputs
+                and "driving_video" not in p.template.bindings.required
+                for pid, p in router.profiles.items()
             )
         tpl = self._templates.get("flf2v")
         return tpl is not None and tpl.accepts("end_image")
@@ -2665,6 +2688,16 @@ class ShotRunner:
             strategy=RetryStrategy.REPAIR_STILL,
             profile_id=repair_profile.profile_id if repair_profile is not None else None,
         )
+        leased_client: ComfyClient | None = None
+        lease_handle: AbstractContextManager[ComfyClient] | str | None = None
+        if client is None:
+            try:
+                leased_client, lease_handle = self._acquire_shot_client(profile=repair_profile)
+            except BaseException:
+                self._budget.refund()
+                raise
+        active_client = client if client is not None else leased_client
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
         try:
             self._generate_still(
                 shot,
@@ -2673,9 +2706,14 @@ class ShotRunner:
                 still_refs=[],
                 prop_refs=[],
                 repair_source=start_path,
-                client=client,
+                client=active_client,
                 profile=repair_profile,
             )
+        except ComfyCancelledError:
+            self._budget.refund()
+            end_dst.unlink(missing_ok=True)
+            exc_info = sys.exc_info()
+            raise
         except (ComfyJobError, MediaToolError, ConfigError, OSError) as exc:
             log.warning(
                 "Shot %s: auto end-frame generation failed (%s); falling back to single-still I2V.",
@@ -2684,6 +2722,13 @@ class ShotRunner:
             )
             end_dst.unlink(missing_ok=True)
             return None
+        except BaseException:
+            end_dst.unlink(missing_ok=True)
+            exc_info = sys.exc_info()
+            raise
+        finally:
+            if leased_client is not None:
+                self._release_shot_client(leased_client, lease_handle, exc_info)
         if not end_dst.is_file():
             return None
         rel_end = self._project.rel(end_dst)
@@ -2705,8 +2750,14 @@ class ShotRunner:
         with self._manifest_lock:
             state.status = AssetStatus.PASSED
             state.selected_attempt = attempt.number
+            self._project.save_manifest(self._manifest)
         if kind is AssetKind.STILL:
-            self._maybe_generate_end_frame(shot, start_still_attempt=attempt, client=client)
+            end_path = self._maybe_generate_end_frame(
+                shot, start_still_attempt=attempt, client=client
+            )
+            if end_path is not None:
+                with self._manifest_lock:
+                    self._project.save_manifest(self._manifest)
         self._emit(
             RunEvent(
                 "asset_passed",
@@ -2715,8 +2766,6 @@ class ShotRunner:
                 attempt=attempt.number,
             )
         )
-        with self._manifest_lock:
-            self._project.save_manifest(self._manifest)
 
     def _run_asset(
         self,
