@@ -663,7 +663,7 @@ def build_tool_registry(
         count = _opt_int(args, "count", minimum=1, maximum=32)
         background = _opt_bool(args, "background", True)
 
-        def _work(_ctx: JobContext | None) -> dict[str, Any]:
+        def _work(ctx: JobContext | None) -> dict[str, Any]:
             paths = api.generate_reference_candidates(
                 project_dir,
                 state=state,
@@ -671,6 +671,7 @@ def build_tool_registry(
                 from_character=from_character,
                 count=count,
                 comfy_provider=comfy_provider,
+                cancel_event=ctx.cancel_event if ctx is not None else None,
             )
             return {"candidates": [str(p) for p in paths]}
 
@@ -694,13 +695,14 @@ def build_tool_registry(
         count = _opt_int(args, "count", minimum=1, maximum=32)
         background = _opt_bool(args, "background", True)
 
-        def _work(_ctx: JobContext | None) -> dict[str, Any]:
+        def _work(ctx: JobContext | None) -> dict[str, Any]:
             paths = api.generate_reference_videos(
                 project_dir,
                 state=state,
                 character=character,
                 count=count,
                 comfy_provider=comfy_provider,
+                cancel_event=ctx.cancel_event if ctx is not None else None,
             )
             return {"candidates": [str(p) for p in paths]}
 
@@ -725,7 +727,7 @@ def build_tool_registry(
         count = _opt_int(args, "count", minimum=1, maximum=32)
         background = _opt_bool(args, "background", True)
 
-        def _work(_ctx: JobContext | None) -> dict[str, Any]:
+        def _work(ctx: JobContext | None) -> dict[str, Any]:
             res = api.generate_plates(
                 project_dir,
                 set_name=set_name,
@@ -734,6 +736,7 @@ def build_tool_registry(
                 from_set=from_set,
                 count=count,
                 comfy_provider=comfy_provider,
+                cancel_event=ctx.cancel_event if ctx is not None else None,
             )
             return {"plates": {name: [str(p) for p in paths] for name, paths in res.items()}}
 
@@ -752,9 +755,13 @@ def build_tool_registry(
         count = _opt_int(args, "count", minimum=1, maximum=32)
         background = _opt_bool(args, "background", True)
 
-        def _work(_ctx: JobContext | None) -> dict[str, Any]:
+        def _work(ctx: JobContext | None) -> dict[str, Any]:
             res = api.generate_props(
-                project_dir, prop=prop, count=count, comfy_provider=comfy_provider
+                project_dir,
+                prop=prop,
+                count=count,
+                comfy_provider=comfy_provider,
+                cancel_event=ctx.cancel_event if ctx is not None else None,
             )
             return {"props": {name: [str(p) for p in paths] for name, paths in res.items()}}
 
@@ -827,6 +834,7 @@ def build_tool_registry(
                 observer=observer,
                 comfy_provider=comfy_provider,
                 chapters=chapters,
+                cancel_event=ctx.cancel_event if ctx is not None else None,
             )
             return _generate_result_summary(res)
 
@@ -856,6 +864,7 @@ def build_tool_registry(
                 width=width,
                 height=height,
                 on_shot_done=_on_done if ctx is not None else None,
+                cancel_event=ctx.cancel_event if ctx is not None else None,
             )
             return {"upscaled": [str(p) for p in written]}
 

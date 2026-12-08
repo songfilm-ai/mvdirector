@@ -1447,6 +1447,31 @@ class Attempt(StrictModel):
         return data
 
 
+class UpscaleWindow(StrictModel):
+    """Source-frame window trimmed from a clip before upscaling."""
+
+    start_frame: int = Field(ge=0, description="Zero-based first source frame kept.")
+    frames: int = Field(ge=1, description="Number of consecutive source frames kept.")
+    margin_head: int = Field(
+        default=0, ge=0, description="Safety frames kept before the played in-point."
+    )
+    margin_tail: int = Field(
+        default=0, ge=0, description="Safety frames kept after the played out-point."
+    )
+    source_fps: float = Field(
+        gt=0.0, allow_inf_nan=False, description="Source clip frame rate when trimmed."
+    )
+
+    @field_validator(
+        "start_frame", "frames", "margin_head", "margin_tail", "source_fps", mode="before"
+    )
+    @classmethod
+    def _reject_bool_window_number(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("UpscaleWindow numeric fields do not accept booleans.")
+        return value
+
+
 class AssetState(StrictModel):
     status: AssetStatus = AssetStatus.PENDING
     attempts: list[Attempt] = Field(default_factory=list)
@@ -1475,6 +1500,13 @@ class AssetState(StrictModel):
             "seed, source take and source size). A later upscale pass skips the shot only while "
             "this still matches. None on clips upscaled before the field existed, which are "
             "redone once."
+        ),
+    )
+    upscaled_window: UpscaleWindow | None = Field(
+        default=None,
+        description=(
+            "Source-frame window trimmed from the clip before upscaling; None when the full "
+            "clip was upscaled."
         ),
     )
     pending_strategy: RetryStrategy | None = Field(
@@ -1581,13 +1613,35 @@ class AssetState(StrictModel):
         ]
         return max(takes, key=lambda a: a.qc.score) if takes else None  # type: ignore[union-attr]
 
-    def best_attempt(self) -> Attempt | None:
-        """Highest-scoring non-regressed attempt with a file; hard failures rank last."""
+    def best_attempt(self, *, beat_motion_bonus: float = 0.0) -> Attempt | None:
+        """Highest-scoring non-regressed attempt with a file; hard failures rank last.
+
+        When ``beat_motion_bonus > 0``, adds a bounded tie-break bonus from positive advisory
+        ``beat_motion`` z-scores (without ever allowing a hard failure to outrank a passing take).
+        """
         candidates = [a for a in self._current_pass() if a.path and a.qc]
         usable = [a for a in candidates if not a.regressed] or candidates
         if not usable:
             return None
-        return max(usable, key=lambda a: (not a.qc.has_hard_failure, a.qc.score))  # type: ignore[union-attr]
+        max_bonus = (
+            max(0.0, float(beat_motion_bonus))
+            if (not isinstance(beat_motion_bonus, bool) and math.isfinite(beat_motion_bonus))
+            else 0.0
+        )
+
+        def _rank(attempt: Attempt) -> tuple[bool, float]:
+            qc = attempt.qc
+            assert qc is not None
+            bonus = 0.0
+            if max_bonus > 0.0:
+                bm = next((c for c in qc.checks if c.name == "beat_motion"), None)
+                if bm is not None:
+                    z_val = bm.metrics.get("z_score", 0.0)
+                    if math.isfinite(z_val) and z_val > 0.0:
+                        bonus = min(max_bonus, z_val * (max_bonus / 3.0))
+            return (not qc.has_hard_failure, qc.score + bonus)
+
+        return max(usable, key=_rank)
 
     def reset(
         self, extra_attempts: int, note: str | None = None, *, supersede: bool = False
@@ -1610,6 +1664,7 @@ class AssetState(StrictModel):
         self.upscaled_path = None
         self.upscaled_from_attempt = None
         self.upscaled_key = None
+        self.upscaled_window = None
         self.attempts_allowed = len(self.attempts) + extra_attempts
         self.director_note = note
         self.param_overrides = {}
@@ -1850,6 +1905,25 @@ class Shot(StrictModel):
         default=None,
         description="Optional project-relative driving motion video path.",
     )
+    driving_video_bpm: float | None = Field(
+        default=None,
+        gt=20.0,
+        le=300.0,
+        allow_inf_nan=False,
+        description="Optional known native tempo (BPM) of shot.driving_video.",
+    )
+    driving_video_beat_offset: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Optional beat phase offset in seconds inside shot.driving_video.",
+    )
+    driving_video_retime: bool | None = Field(
+        default=None,
+        description=(
+            "Override video.driving_video_retime for this shot (null defers to project config)."
+        ),
+    )
     lock_mouth: bool = Field(
         default=False,
         description="Keep the subject's mouth closed and steady during non-singing shots.",
@@ -1933,12 +2007,26 @@ class Shot(StrictModel):
         ),
     )
 
-    @field_validator("rejection_count", "still_restarts", "motion_speed", mode="before")
+    @field_validator(
+        "rejection_count",
+        "still_restarts",
+        "motion_speed",
+        "driving_video_bpm",
+        "driving_video_beat_offset",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_counts(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, bool):
             raise ValueError(f"{info.field_name} must be a number, not a boolean.")
         return value
+
+    @field_validator("driving_video_retime", mode="before")
+    @classmethod
+    def _reject_non_bool_driving_video_retime(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, info)
 
     @field_validator("camera_angle")
     @classmethod
@@ -2022,6 +2110,9 @@ class Shot(StrictModel):
             "video_profile",
             "post_recolor_mask",
             "post_recolor_hex",
+            "driving_video_bpm",
+            "driving_video_beat_offset",
+            "driving_video_retime",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
@@ -2319,9 +2410,38 @@ class SectionBeat(StrictModel):
         default="",
         description="Emotional state or tension in this section.",
     )
+    story_function: str = Field(
+        default="",
+        description=(
+            "How this scene advances the overall story or emotional arc "
+            "(e.g. setup, inciting turn, complication, escalation, climax, resolution)."
+        ),
+    )
+    entry_state: str = Field(
+        default="",
+        description="Physical or emotional starting state handing off from the previous scene.",
+    )
     visual_beat: str = Field(
         default="",
         description="What happens visually or narratively here to express the lyrics and music.",
+    )
+    blocking: str = Field(
+        default="",
+        description=(
+            "Character spatial staging and relationship in this section (e.g. solo protagonist, "
+            "characters separated across distinct spaces, pursuing, or reunited together)."
+        ),
+    )
+    beat_progression: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Ordered 2-5 sequential visual or story beats within this scene so consecutive shots "
+            "progress chronologically instead of repeating the same static moment."
+        ),
+    )
+    exit_state: str = Field(
+        default="",
+        description="Physical or emotional ending state handing off into the next scene.",
     )
     camera_energy: str = Field(
         default="",

@@ -1069,6 +1069,7 @@ def detect_vocal_turns(
     *,
     force_two_voices: bool = False,
     active_windows: Sequence[TimeSpan] | None = None,
+    include_single_voice_polyphony: bool = False,
 ) -> list[VocalTurn]:
     """Diarize singing into ``voice_1`` (solo low), ``voice_2`` (solo high), and ``both``.
 
@@ -1076,7 +1077,10 @@ def detect_vocal_turns(
     counter-melody) with vocal-tract MFCC clustering and non-negative spectral mixture fitting
     (catching octave unison). When ``active_windows`` is given (e.g. word-filtered vocal windows),
     audio outside those spans is masked out so instrumental stem bleed (strings, erhu, synth leads)
-    cannot be clustered as a second vocalist. Returns ``[]`` on single-singer or silent tracks.
+    cannot be clustered as a second vocalist. Returns ``[]`` on single-singer or silent tracks:
+    when only one solo vocalist is found (no ``voice_2`` cluster), mixed solo/polyphonic phrases
+    reflect layered harmonies, vocal doubles, or stem bleed on a solo singer unless
+    ``force_two_voices`` or ``include_single_voice_polyphony`` is set.
     """
     if samples.ndim != 1 or samples.size < 2048 or isinstance(sr, bool) or sr < 4000:
         return []
@@ -1199,7 +1203,11 @@ def detect_vocal_turns(
     elif poly_mask.all():
         if float(np.median([p[5] for p in phrases])) < 0.30:
             return []
-    elif poly_mask.any() and (~poly_mask).any():
+    elif (
+        (force_two_voices or include_single_voice_polyphony)
+        and poly_mask.any()
+        and (~poly_mask).any()
+    ):
         poly_dur = float(durs[poly_mask].sum())
         solo_dur = float(durs[~poly_mask].sum())
         if min(poly_dur, solo_dur) < min(0.8, 0.12 * total_dur):
@@ -1772,8 +1780,36 @@ def analyze_project(project: Project) -> Analysis:
         lines = lyrics_mod.align_lines_to_words(lines, words)
     lines = lyrics_mod.estimate_missing_timings(lines, windows)
 
+    pre_align_syl_rate: float | None = None
+    pre_align_genre: str | None = None
+    if vocals is not None and lines:
+        pre_align_syl_rate, _ = tuning_mod.measure_syllable_rate(
+            Analysis(
+                duration=round(duration, 3),
+                tempo_bpm=round(tempo, 2),
+                beats=[],
+                bars=[],
+                bar_intensity=[],
+                vocal_windows=windows,
+                lyric_lines=lines,
+            )
+        )
+        pre_align_genre = genre_mod.infer_genre(
+            style_text=music_style,
+            lyrics_text=lyrics_for_tuning,
+            tempo_bpm=tempo / 2 if half_time or double_time else tempo,
+            profile=pre_profile,
+            override=music.genre,
+        ).genre
     alignment_warnings = (
-        alignment_qa_mod.audit_lyric_alignment(vocals, ANALYSIS_SR, lines, windows)
+        alignment_qa_mod.audit_lyric_alignment(
+            vocals,
+            ANALYSIS_SR,
+            lines,
+            windows,
+            genre=pre_align_genre,
+            syllables_per_second=pre_align_syl_rate,
+        )
         if vocals is not None and lines
         else []
     )

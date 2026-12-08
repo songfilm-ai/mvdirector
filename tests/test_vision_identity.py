@@ -31,7 +31,12 @@ from mvdirector.qc.common import crop_face, vision_identity_check
 from mvdirector.qc.faces import Face, IdentityReference
 from mvdirector.qc.image import ImageQC
 from mvdirector.qc.video import VideoQC
-from mvdirector.qc.vision import FaceIdentityVerdict, VisionJudge, VisionVerdict
+from mvdirector.qc.vision import (
+    FaceIdentityBatchVerdict,
+    FaceIdentityVerdict,
+    VisionJudge,
+    VisionVerdict,
+)
 
 
 class ScriptedLLM:
@@ -48,7 +53,41 @@ class ScriptedLLM:
             if isinstance(answer, Exception):
                 raise answer
             return FaceIdentityVerdict(same_person=answer, reason=f"scored {answer}")
+        if schema is FaceIdentityBatchVerdict:
+            self.identity_calls.append(content)
+            face_count = sum(
+                1 for b in content if b.get("type") == "text" and b["text"].startswith("FACE ")
+            )
+            verdicts: list[FaceIdentityVerdict] = []
+            for _ in range(face_count):
+                answer = self.identity.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                verdicts.append(FaceIdentityVerdict(same_person=answer, reason=f"scored {answer}"))
+            return FaceIdentityBatchVerdict(verdicts=verdicts)
         return VisionVerdict(spec_match=0.9, artifact_free=0.9, character_match=0.9)
+
+
+class _SequentialJudge:
+    """Custom judge without ``judge_face_identity_batch`` to cover sequential fallback paths."""
+
+    def __init__(self, inner: VisionJudge) -> None:
+        self._inner = inner
+
+    @property
+    def disabled_reason(self) -> str | None:
+        return self._inner.disabled_reason
+
+    def disable(self, reason: str) -> bool:
+        return self._inner.disable(reason)
+
+    def record_unavailable(self, error: str) -> bool:
+        return self._inner.record_unavailable(error)
+
+    def judge_face_identity(
+        self, face_crop: np.ndarray, reference_faces: list[Path]
+    ) -> FaceIdentityVerdict:
+        return self._inner.judge_face_identity(face_crop, reference_faces)
 
 
 class FakeFaces:
@@ -153,12 +192,23 @@ def test_different_person_is_a_hard_identity_failure(manifest, still, ref_faces)
 
 
 def test_small_face_is_skipped_without_asking_the_model(manifest, still, ref_faces):
-    config = ProjectConfig()
-    llm = ScriptedLLM([])
     faces = [_face(60)]
-    report = _gate(config, faces, llm).evaluate(
-        still, _shot(), manifest, IdentityReference(FakeFaces(faces), ref_faces)
-    )
+    ref = IdentityReference(FakeFaces(faces), ref_faces)
+
+    # With skip_vision_on_hard_fail=True (default), face_framing hard-fail skips vision identity.
+    config_fast = ProjectConfig()
+    llm_fast = ScriptedLLM([])
+    report_fast = _gate(config_fast, faces, llm_fast).evaluate(still, _shot(), manifest, ref)
+    identity_fast = _identity(report_fast)
+    assert identity_fast.status is CheckStatus.SKIPPED
+    assert "face_framing" in identity_fast.detail
+    assert llm_fast.identity_calls == []
+
+    # With skip_vision_on_hard_fail=False, vision_identity_check runs and skips for small face.
+    config = ProjectConfig()
+    config.qc.skip_vision_on_hard_fail = False
+    llm = ScriptedLLM([])
+    report = _gate(config, faces, llm).evaluate(still, _shot(), manifest, ref)
     identity = _identity(report)
     assert identity.status is CheckStatus.SKIPPED
     assert "too small" in identity.detail and "60px" in identity.detail
@@ -322,7 +372,7 @@ def test_video_identity_default_min_face_px_judges_512px_frames_and_skips_wide(r
         )
         res = gate._identity_check(frames, 24.0, IdentityReference(FakeFaces([]), ref_faces))
         assert res.status is CheckStatus.FAILED and res.hard
-        assert len(llm.identity_calls) == 2
+        assert len(llm.identity_calls) == 1
 
     # WIDE (8% = 22px) stays skipped without calling the VLM.
     llm_wide = ScriptedLLM([])
@@ -425,9 +475,9 @@ def test_config_validates_vision_identity_thresholds_and_pass_score():
 
 def test_vision_identity_sorts_unsorted_faces_and_avoids_zero_px_message(ref_faces):
     frame = np.zeros((704, 1280, 3), dtype=np.uint8)
-    # Largest face (300px) is listed last; must be selected ahead of smaller faces.
+    # Largest face (300px) is listed last; must be ordered ahead of smaller faces.
     faces = [_face(110, x=100), _face(120, x=400), _face(300, x=700)]
-    llm = ScriptedLLM([0.95])
+    llm = ScriptedLLM([0.95, 0.2])
     res = vision_identity_check(
         VisionJudge(llm),  # type: ignore[arg-type]
         [(frame, faces)],
@@ -437,8 +487,19 @@ def test_vision_identity_sorts_unsorted_faces_and_avoids_zero_px_message(ref_fac
         good=0.8,
     )
     assert res.status is CheckStatus.PASSED
-    # Short-circuited on the first (largest) face because 0.95 >= 0.80.
     assert len(llm.identity_calls) == 1
+    # Verify sequential fallback also short-circuits on the largest (300px) face when >= good.
+    llm_seq = ScriptedLLM([0.95])
+    res_seq = vision_identity_check(
+        _SequentialJudge(VisionJudge(llm_seq)),  # type: ignore[arg-type]
+        [(frame, faces)],
+        IdentityReference(FakeFaces(faces), ref_faces),
+        min_face_px=100,
+        hard_min=0.5,
+        good=0.8,
+    )
+    assert res_seq.status is CheckStatus.PASSED
+    assert len(llm_seq.identity_calls) == 1
 
     # Empty samples or bbox=None must not report "0px tall".
     res_empty = vision_identity_check(
@@ -469,10 +530,10 @@ def test_duet_short_circuits_and_handles_partial_errors_safely(ref_faces):
     faces = [_face(260, x=200), _face(230, x=800)]
     ref = IdentityReference(FakeFaces(faces), ref_faces)
 
-    # 1. Face 1 >= good (0.98 >= 0.80): short-circuits after 1 VLM call.
+    # 1. Face 1 >= good (0.98 >= 0.80): sequential fallback short-circuits after 1 VLM call.
     llm_fast = ScriptedLLM([0.98, 0.1])
     res_fast = vision_identity_check(
-        VisionJudge(llm_fast),  # type: ignore[arg-type]
+        _SequentialJudge(VisionJudge(llm_fast)),  # type: ignore[arg-type]
         [(frame, faces)],
         ref,
         min_face_px=100,
@@ -485,7 +546,7 @@ def test_duet_short_circuits_and_handles_partial_errors_safely(ref_faces):
     # 2. Face 1 passes below good (0.70), face 2 errors: retains face 1's passing verdict.
     llm_partial_pass = ScriptedLLM([0.70, LLMUnavailableError("transient")])
     res_partial_pass = vision_identity_check(
-        VisionJudge(llm_partial_pass),  # type: ignore[arg-type]
+        _SequentialJudge(VisionJudge(llm_partial_pass)),  # type: ignore[arg-type]
         [(frame, faces)],
         ref,
         min_face_px=100,
@@ -498,7 +559,7 @@ def test_duet_short_circuits_and_handles_partial_errors_safely(ref_faces):
     # 3. Face 1 is partner (0.10 < hard_min), face 2 errors: skips instead of falsely hard-failing.
     llm_partner_err = ScriptedLLM([0.10, LLMUnavailableError("transient")])
     res_partner_err = vision_identity_check(
-        VisionJudge(llm_partner_err),  # type: ignore[arg-type]
+        _SequentialJudge(VisionJudge(llm_partner_err)),  # type: ignore[arg-type]
         [(frame, faces)],
         ref,
         min_face_px=100,
@@ -660,7 +721,7 @@ def test_vision_identity_skips_incomplete_multiframe_clip_only_when_missing_coul
 
     # 1. 2-frame clip: frame 1 = 0.20, frame 2 errors -> optimistic median 0.60 >= 0.50 -> skipped.
     res_2f = vision_identity_check(
-        VisionJudge(ScriptedLLM([0.20, LLMUnavailableError("timeout")])),  # type: ignore[arg-type]
+        _SequentialJudge(VisionJudge(ScriptedLLM([0.20, LLMUnavailableError("timeout")]))),  # type: ignore[arg-type]
         [(frame, [face]), (frame, [face])],
         ref,
         min_face_px=100,
@@ -677,13 +738,20 @@ def test_vision_identity_skips_incomplete_multiframe_clip_only_when_missing_coul
 
         def complete_json(self, *, system, content, schema):
             self._judge_ref[0].disable("breaker tripped concurrently")
+            if schema is FaceIdentityBatchVerdict:
+                return FaceIdentityBatchVerdict(
+                    verdicts=[
+                        FaceIdentityVerdict(same_person=0.20, reason="turned away"),
+                        FaceIdentityVerdict(same_person=0.20, reason="turned away"),
+                    ]
+                )
             return FaceIdentityVerdict(same_person=0.20, reason="turned away")
 
     holder: list[VisionJudge] = []
     concurrent_judge = VisionJudge(DisableAfterFirstLLM(holder))  # type: ignore[arg-type]
     holder.append(concurrent_judge)
     res_disabled = vision_identity_check(
-        concurrent_judge,
+        _SequentialJudge(concurrent_judge),  # type: ignore[arg-type]
         [(frame, [face]), (frame, [face])],
         ref,
         min_face_px=100,
@@ -695,7 +763,7 @@ def test_vision_identity_skips_incomplete_multiframe_clip_only_when_missing_coul
 
     # 3. 3-frame clip: 0.10, 0.15, error -> optimistic median [0.10, 0.15, 1.0] = 0.15 -> fails.
     res_3f = vision_identity_check(
-        VisionJudge(ScriptedLLM([0.10, 0.15, LLMUnavailableError("timeout")])),  # type: ignore[arg-type]
+        _SequentialJudge(VisionJudge(ScriptedLLM([0.10, 0.15, LLMUnavailableError("timeout")]))),  # type: ignore[arg-type]
         [(frame, [face]), (frame, [face]), (frame, [face])],
         ref,
         min_face_px=100,

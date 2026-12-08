@@ -118,7 +118,7 @@ def test_suno_production_and_language_section_cues_do_not_false_trigger_duet() -
 def test_audio_syllable_rate_drops_instrumental_and_waltz_tuning(
     project: Project, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Rapid syllable rate triggers rap_or_fast_vocal -> cut_mode='phrases', share=0.35.
+    # 1. Rapid syllable rate -> rap_or_fast_vocal, cut_mode='phrases' (from bars), share=0.60.
     beats = [0.5 * i for i in range(48)]
     bars = beats[::4]
     rap_analysis = Analysis(
@@ -153,7 +153,7 @@ def test_audio_syllable_rate_drops_instrumental_and_waltz_tuning(
     tuned_cfg, applied = tuning.tune_config_for_planning(caller_cfg, rap_analysis)
     assert caller_cfg.video.cut_mode == "bars"  # caller config is never mutated in place
     assert tuned_cfg.video.cut_mode == "phrases"
-    assert tuned_cfg.planning.max_lipsync_share == 0.35
+    assert tuned_cfg.planning.max_lipsync_share == 0.60
     assert applied
 
     # 2. Acoustic instrumental drops (loud non-vocal peak bars on a vocal song) trigger drop tuning.

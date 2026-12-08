@@ -11,8 +11,19 @@ from typing import Any
 from pydantic import BaseModel
 
 from mvdirector.errors import DependencyMissing, LLMError, LLMQuotaError, LLMUnavailableError
-from mvdirector.llm.base import ChatBackend, Message, Reply, TokenUsage, positive_int
+from mvdirector.llm.base import (
+    ChatBackend,
+    Message,
+    Reply,
+    TokenUsage,
+    blocks_of,
+    current_request_hints,
+    positive_int,
+)
 from mvdirector.llm.http import is_quota_error
+
+_MAX_CACHE_BREAKPOINTS = 4
+_NON_WIRE_KEYS = frozenset({"cacheable", "detail"})
 
 
 def _anthropic_usage(response: Any) -> TokenUsage | None:
@@ -22,9 +33,15 @@ def _anthropic_usage(response: Any) -> TokenUsage | None:
     inp = positive_int(getattr(usage, "input_tokens", None))
     out = positive_int(getattr(usage, "output_tokens", None))
     cached = positive_int(getattr(usage, "cache_read_input_tokens", None))
-    if not (inp or out or cached):
+    cache_creation = positive_int(getattr(usage, "cache_creation_input_tokens", None))
+    if not (inp or out or cached or cache_creation):
         return None
-    return TokenUsage(input_tokens=inp, output_tokens=out, cached_tokens=cached)
+    return TokenUsage(
+        input_tokens=inp,
+        output_tokens=out,
+        cached_tokens=cached,
+        cache_creation_tokens=cache_creation,
+    )
 
 
 class AnthropicChat(ChatBackend):
@@ -87,13 +104,74 @@ class AnthropicChat(ChatBackend):
         if callable(closer):
             closer()
 
+    @staticmethod
+    def _wire_payload(
+        system: str,
+        messages: list[Message],
+        *,
+        cache_system: bool,
+    ) -> tuple[str | list[dict[str, Any]], list[dict[str, Any]]]:
+        breakpoints_used = 0
+        if cache_system and system:
+            wire_system: str | list[dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+            breakpoints_used = 1
+        else:
+            wire_system = system
+
+        wire_messages: list[dict[str, Any]] = []
+        eligible_cacheable: list[dict[str, Any]] = []
+        for message in messages:
+            content = message["content"]
+            if isinstance(content, str):
+                wire_messages.append({"role": message["role"], "content": content})
+                continue
+            wire_blocks: list[dict[str, Any]] = []
+            for block in blocks_of(content):
+                clean = {k: v for k, v in block.items() if k not in _NON_WIRE_KEYS}
+                if "cache_control" in clean:
+                    if breakpoints_used < _MAX_CACHE_BREAKPOINTS:
+                        breakpoints_used += 1
+                    else:
+                        clean.pop("cache_control", None)
+                elif block.get("cacheable") and (
+                    clean.get("type") != "text" or bool(clean.get("text"))
+                ):
+                    eligible_cacheable.append(clean)
+                wire_blocks.append(clean)
+            wire_messages.append({"role": message["role"], "content": wire_blocks})
+
+        remaining = _MAX_CACHE_BREAKPOINTS - breakpoints_used
+        if remaining > 0 and eligible_cacheable:
+            if len(eligible_cacheable) <= remaining:
+                chosen = eligible_cacheable
+            elif remaining == 1:
+                chosen = [eligible_cacheable[-1]]
+            else:
+                # Place the final available breakpoint on the last cacheable block so the full
+                # static prefix (including trailing reference images) is covered by Anthropic cache.
+                chosen = [*eligible_cacheable[: remaining - 1], eligible_cacheable[-1]]
+            for target_block in chosen:
+                target_block["cache_control"] = {"type": "ephemeral"}
+        return wire_system, wire_messages
+
     def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:
+        hints = current_request_hints()
+        effective_max_tokens = hints.max_tokens or self._max_tokens
+        wire_system, wire_messages = self._wire_payload(
+            system, messages, cache_system=hints.cache_system
+        )
         try:
             response = self._client.messages.create(
                 model=self._model,
-                max_tokens=self._max_tokens,
-                system=system,
-                messages=messages,
+                max_tokens=effective_max_tokens,
+                system=wire_system,
+                messages=wire_messages,
             )
         except self._unavailable as exc:
             raise LLMUnavailableError(f"Anthropic API call failed: {exc}") from exc

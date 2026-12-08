@@ -10,15 +10,20 @@ in seconds, before a long run.
 
 from __future__ import annotations
 
+import hashlib
+import math
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel
 
 from mvdirector.errors import ImagesNotSupportedError, LLMError, LLMQuotaError, LLMUnavailableError
-from mvdirector.llm.base import LLMClient, image_block, text_block
+from mvdirector.llm.base import LLMClient, call_complete_json, image_block, text_block
 
 VisionStatus = Literal["ok", "unsupported", "wrong", "skipped", "error"]
 ErrorKind = Literal["", "auth", "quota", "rate_limit", "not_found", "unreachable", "error"]
@@ -80,29 +85,119 @@ def make_test_image() -> np.ndarray:
     return image
 
 
-def ping_llm(client: LLMClient) -> None:
+_PING_CACHE_MAX = 256
+_PING_CACHE_LOCK = threading.Lock()
+_PING_CACHE: OrderedDict[tuple[Any, ...], float] = OrderedDict()
+
+
+def clear_ping_cache() -> None:
+    """Clear cached ``ping_llm`` health-check results."""
+    with _PING_CACHE_LOCK:
+        _PING_CACHE.clear()
+
+
+def _unwrap_llm_client(client: object) -> object:
+    seen: set[int] = set()
+    current = client
+    while id(current) not in seen:
+        seen.add(id(current))
+        inner = getattr(current, "_inner", None)
+        if inner is None:
+            break
+        current = inner
+    return current
+
+
+def _client_auth_digest(target: object) -> str:
+    """Return a non-reversible SHA-256 fingerprint of auth credentials/headers on ``target``."""
+    parts: list[str] = []
+    http_wrapper = getattr(target, "_http", None)
+    header_sources = (
+        getattr(http_wrapper, "_headers", None),
+        getattr(getattr(http_wrapper, "_client", None), "headers", None),
+        getattr(getattr(target, "_client", None), "default_headers", None),
+    )
+    for idx, hdrs in enumerate(header_sources):
+        if isinstance(hdrs, Mapping):
+            for k in sorted(hdrs, key=str):
+                kl = str(k).lower()
+                if "auth" in kl or "key" in kl or "token" in kl:
+                    parts.append(f"h{idx}:{kl}={hdrs[k]}")
+    sdk_client = getattr(target, "_client", None)
+    if sdk_client is not None:
+        for attr in ("api_key", "auth_token"):
+            val = getattr(sdk_client, attr, None)
+            if isinstance(val, str) and val:
+                parts.append(f"sdk:{attr}={val}")
+    if not parts:
+        return ""
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _ping_cache_key(client: object) -> tuple[Any, ...]:
+    target = _unwrap_llm_client(client)
+    model = str(getattr(target, "_model", "") or getattr(client, "_model", "") or "")
+    url = str(getattr(target, "_url", "") or getattr(client, "_url", "") or "")
+    if not url:
+        sdk_client = getattr(target, "_client", None)
+        sdk_base = getattr(sdk_client, "base_url", None)
+        if sdk_base is not None:
+            url = str(sdk_base)
+    provider = str(getattr(target, "_provider", "") or getattr(client, "_provider", "") or "")
+    auth_digest = _client_auth_digest(target)
+    instance_scope = id(target) if not (model or url or provider) else None
+    return (type(target).__name__, model, url, provider, auth_digest, instance_scope)
+
+
+def ping_llm(client: LLMClient, *, force: bool = False, ttl_seconds: float = 300.0) -> None:
     """Raise ``LLMError`` unless the model answers one trivial JSON request.
 
     Run before a generation run, so a wrong key or a stopped server is reported before any GPU
-    time is spent, not as a stream of skipped checks afterwards.
+    time is spent, not as a stream of skipped checks afterwards. Results are cached briefly per
+    endpoint/model configuration unless ``force=True``.
     """
-    reply = client.complete_json(
+    ttl = (
+        float(ttl_seconds)
+        if not isinstance(ttl_seconds, bool) and math.isfinite(ttl_seconds) and ttl_seconds > 0
+        else 0.0
+    )
+    key = _ping_cache_key(client)
+    if not force and ttl > 0.0:
+        now = time.monotonic()
+        with _PING_CACHE_LOCK:
+            cached_at = _PING_CACHE.get(key)
+            if cached_at is not None and (now - cached_at) < ttl:
+                _PING_CACHE.move_to_end(key)
+                return
+    reply = call_complete_json(
+        client,
         system="You are a test endpoint. Follow the instruction exactly.",
         content=[text_block("Reply with ok set to true and word set to 'ready'.")],
         schema=_JsonReply,
+        max_tokens=64,
+        reasoning_effort="none",
     )
     if not reply.ok:
         raise LLMError("The model answered, but not as instructed (ok was not true).")
+    if ttl > 0.0:
+        with _PING_CACHE_LOCK:
+            _PING_CACHE[key] = time.monotonic()
+            _PING_CACHE.move_to_end(key)
+            while len(_PING_CACHE) > _PING_CACHE_MAX:
+                _PING_CACHE.popitem(last=False)
 
 
 def run_llm_check(client: LLMClient, check_vision: bool = True) -> LLMCheckResult:
     result = LLMCheckResult()
     started = time.perf_counter()
     try:
-        reply = client.complete_json(
+        reply = call_complete_json(
+            client,
             system="You are a test endpoint. Follow the instruction exactly.",
             content=[text_block("Reply with ok set to true and word set to 'ready'.")],
             schema=_JsonReply,
+            max_tokens=64,
+            reasoning_effort="none",
         )
     except LLMError as exc:
         result.json_detail = str(exc)
@@ -120,7 +215,8 @@ def run_llm_check(client: LLMClient, check_vision: bool = True) -> LLMCheckResul
 
     started = time.perf_counter()
     try:
-        answer = client.complete_json(
+        answer = call_complete_json(
+            client,
             system="You are a test endpoint. Follow the instruction exactly.",
             content=[
                 image_block(make_test_image()),
@@ -130,6 +226,8 @@ def run_llm_check(client: LLMClient, check_vision: bool = True) -> LLMCheckResul
                 ),
             ],
             schema=_ColorReply,
+            max_tokens=64,
+            reasoning_effort="none",
         )
     except ImagesNotSupportedError as exc:
         result.vision, result.vision_detail = "unsupported", str(exc)

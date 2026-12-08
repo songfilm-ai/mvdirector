@@ -714,6 +714,22 @@ def _line_syllables(text: str) -> int:
     return syllabic + alpha_syllables
 
 
+def shot_syllable_rate(lyrics: str, duration: float) -> float:
+    """Approximate sung syllables per second for one shot's lyrics and duration."""
+    if (
+        not lyrics
+        or not lyrics.strip()
+        or isinstance(duration, bool)
+        or not math.isfinite(duration)
+        or duration <= 0.0
+    ):
+        return 0.0
+    syl = _line_syllables(lyrics)
+    if syl <= 0:
+        return 0.0
+    return round(syl / max(float(duration), 0.25), 2)
+
+
 def measure_syllable_rate(analysis: Analysis | None) -> tuple[float | None, bool]:
     """Return ``(overall_syllables_per_sec, has_fast_rap_burst)`` from aligned lyric timings."""
     if analysis is None or not analysis.lyric_lines:
@@ -947,18 +963,27 @@ def profile_track(
 
     combined_cues = f"{pos_style}\n" + " | ".join(section_tags)
     syllable_rate, fast_burst = measure_syllable_rate(analysis)
-    rap_cue = bool(_RAP_CUE_RE.search(combined_cues))
+    analyzed_genre = (
+        analysis.genre.genre.lower()
+        if analysis is not None and analysis.genre is not None
+        else None
+    )
+    rap_cue = bool(_RAP_CUE_RE.search(combined_cues)) or analyzed_genre == "hiphop"
     rap_or_fast = rap_cue or fast_burst
     if rap_cue and syllable_rate is not None:
         reasons.append(f"rap / fast-flow cues ({syllable_rate:.1f} syllables/s)")
     elif rap_cue:
-        reasons.append("rap / fast-flow cues in style or section headers")
+        reasons.append("rap / fast-flow cues in style, genre, or section headers")
     elif fast_burst and syllable_rate is not None:
         reasons.append(f"high measured vocal density ({syllable_rate:.1f} syllables/s)")
 
     contrast, acoustic_drops = _measure_intensity_and_drops(analysis)
-    drop_cue = bool(
-        _DROP_CUE_RE.search(pos_style) or any(_DROP_SECTION_RE.search(tag) for tag in section_tags)
+    drop_cue = (
+        bool(
+            _DROP_CUE_RE.search(pos_style)
+            or any(_DROP_SECTION_RE.search(tag) for tag in section_tags)
+        )
+        or analyzed_genre == "edm"
     )
     drop_or_chop = (drop_cue or acoustic_drops) and vocal_mode != "instrumental"
     if drop_cue:
@@ -1022,6 +1047,7 @@ def recommend_adjustments(
     profile: TrackProfile,
     *,
     force: bool = False,
+    genre: str | None = None,
 ) -> list[Adjustment]:
     """Compute parameter adjustments for ``profile`` relative to ``config``.
 
@@ -1077,7 +1103,14 @@ def recommend_adjustments(
             )
         )
 
-    wants_phrase_cuts = profile.rap_or_fast_vocal or profile.non_4_4_or_free_time
+    # Resolve what cut_mode will be in effect so dynamic_pacing is only enabled on bar grids.
+    # Scored mode already incorporates breath cuts and BPM-scaled word-boundary snapping, so only
+    # switch legacy bar-grid mode (or non-4/4 free-time tracks) to phrases.
+    cut_mode_default = _get_dotted(defaults, "video.cut_mode")
+    cur_cut_mode = _get_dotted(config, "video.cut_mode")
+    wants_phrase_cuts = profile.non_4_4_or_free_time or (
+        profile.rap_or_fast_vocal and cur_cut_mode != "scored"
+    )
     if wants_phrase_cuts:
         why = (
             "avoid slicing dense rap / fast vocal phrases on bar lines"
@@ -1086,9 +1119,6 @@ def recommend_adjustments(
         )
         candidates.append(("video.cut_mode", "phrases", why))
 
-    # Resolve what cut_mode will be in effect so dynamic_pacing is only enabled on bar grids.
-    cut_mode_default = _get_dotted(defaults, "video.cut_mode")
-    cur_cut_mode = _get_dotted(config, "video.cut_mode")
     effective_cut_mode = (
         "phrases"
         if wants_phrase_cuts and (force or cur_cut_mode == cut_mode_default)
@@ -1131,11 +1161,24 @@ def recommend_adjustments(
             share_caps.append(
                 (0.35, "reserve screen time for b-roll/performance on drops and vocal chops")
             )
-        if profile.rap_or_fast_vocal:
-            share_caps.append((0.35, "balance rapid rap phrasing with performance/b-roll cutaways"))
     if share_caps:
         best_share, share_reason = min(share_caps, key=lambda item: item[0])
         candidates.append(("planning.max_lipsync_share", best_share, share_reason))
+    elif (
+        lipsync_enabled
+        and config.planning.max_lipsync_share is not None
+        and (profile.rap_or_fast_vocal or (genre is not None and genre.strip().lower() == "hiphop"))
+    ):
+        from mvdirector.audio import genre as genre_mod
+
+        hiphop_floor = genre_mod.profile_for("hiphop").lipsync_max_share_floor or 0.60
+        candidates.append(
+            (
+                "planning.max_lipsync_share",
+                hiphop_floor,
+                "preserve on-camera verse lip-sync coverage on vocal-dense rap/hip-hop tracks",
+            )
+        )
 
     adjustments: list[Adjustment] = []
     for key, recommended, reason in candidates:
@@ -1221,9 +1264,12 @@ def tune_config_for_planning(
     else:
         profile = analysis.track_profile
 
+    from mvdirector.audio import genre as genre_mod
+
+    resolved_genre = genre_mod.resolve_genre_name(analysis, config.music.genre)
     applied = [
         adj
-        for adj in recommend_adjustments(config, profile)
+        for adj in recommend_adjustments(config, profile, genre=resolved_genre)
         if adj.applied and (adj.key.startswith("video.") or adj.key.startswith("planning."))
     ]
     if not applied:

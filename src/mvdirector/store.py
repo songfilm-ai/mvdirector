@@ -25,12 +25,14 @@ import json
 import os
 import socket
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol, TypeVar, runtime_checkable
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from pydantic import BaseModel, ValidationError
 
@@ -39,6 +41,22 @@ from mvdirector.errors import ConfigError, ProjectLocked
 from mvdirector.models import Analysis, Manifest, utc_now
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+_LOCK_TTL_SECONDS = 7200.0
+_LOCK_HEARTBEAT_TTL_SECONDS = 300.0
+_LOCK_HEARTBEAT_INTERVAL_SECONDS = 60.0
+
+
+def _parse_iso_timestamp(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
 
 
 @runtime_checkable
@@ -160,24 +178,68 @@ class LocalStateStore:
     def _reclaim_path(self) -> Path:
         return self.root / ".run.lock.reclaim"
 
+    @property
+    def _heartbeat_path(self) -> Path:
+        return self.root / ".run.lock.heartbeat"
+
     @staticmethod
-    def _is_stale_lock_info(info: object) -> bool:
+    def _is_stale_lock_info(
+        info: object,
+        *,
+        ttl_seconds: float = _LOCK_TTL_SECONDS,
+        heartbeat_ttl_seconds: float = _LOCK_HEARTBEAT_TTL_SECONDS,
+        now: float | None = None,
+    ) -> bool:
         if not isinstance(info, dict):
             return False
         pid = info.get("pid")
         host = info.get("host")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
             return False
-        # Only probe PID liveness when the lock was written on this machine.
-        if host is not None and host != socket.gethostname():
-            return False
-        return not _pid_is_alive(pid)
+        # Probe PID liveness when the lock was written on this machine. A live non-init PID on
+        # the same host is never stolen on wall-clock heartbeat expiry (e.g. after laptop sleep);
+        # PID 1 in containers and remote-host locks use the heartbeat/started TTL below.
+        if host is None or host == socket.gethostname():
+            if not _pid_is_alive(pid):
+                return True
+            if pid > 1:
+                return False
+        current_time = time.time() if now is None else now
+        heartbeat_ts = _parse_iso_timestamp(info.get("heartbeat"))
+        if heartbeat_ts is not None:
+            return (current_time - heartbeat_ts) > heartbeat_ttl_seconds
+        started_ts = _parse_iso_timestamp(info.get("started"))
+        return bool(started_ts is not None and (current_time - started_ts) > ttl_seconds)
+
+    def _read_lock_info_with_heartbeat(self) -> dict[str, Any] | None:
+        info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+        if not isinstance(info, dict):
+            return None
+        token = info.get("token")
+        if isinstance(token, str) and token:
+            with suppress(OSError, ValueError, RecursionError):
+                hb = json.loads(self._heartbeat_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(hb, dict)
+                    and hb.get("token") == token
+                    and isinstance(hb.get("heartbeat"), str)
+                ):
+                    return {**info, "heartbeat": hb["heartbeat"]}
+        return info
+
+    def _unlink_matching_heartbeat(self, expected_token: object) -> None:
+        if not isinstance(expected_token, str) or not expected_token:
+            return
+        with suppress(OSError, ValueError, RecursionError):
+            hb = json.loads(self._heartbeat_path.read_text(encoding="utf-8"))
+            if isinstance(hb, dict) and hb.get("token") == expected_token:
+                self._heartbeat_path.unlink(missing_ok=True)
 
     def _clear_stale_lock(self) -> bool:
-        """Remove a lock file left behind by a dead local process without racing live holders."""
+        """Remove a lock file left behind by a dead process or expired lease without races."""
         try:
             st_before = self.lock_path.stat()
-            info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+            info = self._read_lock_info_with_heartbeat()
         except (OSError, ValueError, RecursionError):
             return False
         if not self._is_stale_lock_info(info):
@@ -203,11 +265,13 @@ class LocalStateStore:
                 st_now = self.lock_path.stat()
                 if (st_now.st_dev, st_now.st_ino) != (st_before.st_dev, st_before.st_ino):
                     return False
-                now_info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+                now_info = self._read_lock_info_with_heartbeat()
             except (OSError, ValueError, RecursionError):
                 return False
             if not self._is_stale_lock_info(now_info):
                 return False
+            if isinstance(now_info, dict):
+                self._unlink_matching_heartbeat(now_info.get("token"))
             self.lock_path.unlink(missing_ok=True)
             return True
         finally:
@@ -249,12 +313,13 @@ class LocalStateStore:
     @contextmanager
     def lock(self) -> Iterator[None]:
         """Guard long-running writers so two processes never overwrite the manifest."""
+        token = uuid.uuid4().hex[:12]
         payload = json.dumps(
             {
                 "pid": os.getpid(),
                 "host": socket.gethostname(),
                 "started": utc_now(),
-                "token": uuid.uuid4().hex[:12],
+                "token": token,
             }
         )
         owner_id: tuple[int, int] | None = None
@@ -268,16 +333,48 @@ class LocalStateStore:
                 raise ProjectLocked(
                     f"Another run holds {self.lock_path}. If no run is active, delete the file."
                 ) from exc
+
+        def _write_heartbeat() -> None:
+            if owner_id is not None:
+                st = self.lock_path.stat()
+                if (st.st_dev, st.st_ino) != owner_id:
+                    return
+            atomic_write(
+                self._heartbeat_path,
+                json.dumps({"token": token, "heartbeat": utc_now()}),
+            )
+
+        with suppress(OSError):
+            _write_heartbeat()
+
+        stop_heartbeat = threading.Event()
+
+        def _heartbeat_loop() -> None:
+            while not stop_heartbeat.wait(timeout=_LOCK_HEARTBEAT_INTERVAL_SECONDS):
+                with suppress(OSError):
+                    _write_heartbeat()
+
+        hb_thread = threading.Thread(
+            target=_heartbeat_loop,
+            name=f"mvd-lock-hb-{token[:6]}",
+            daemon=True,
+        )
+        hb_thread.start()
         try:
             yield
         finally:
+            stop_heartbeat.set()
+            hb_thread.join(timeout=1.0)
             with suppress(OSError):
-                # Best-effort lock release; ignore if already removed or inaccessible.
+                # Best-effort lock release; unlink matching heartbeat while still holding .run.lock
+                # so a newly arriving lock owner's heartbeat file cannot be unlinked by mistake.
                 if owner_id is None:
+                    self._unlink_matching_heartbeat(token)
                     self.lock_path.unlink(missing_ok=True)
                 else:
                     st = self.lock_path.stat()
                     if (st.st_dev, st.st_ino) == owner_id:
+                        self._unlink_matching_heartbeat(token)
                         self.lock_path.unlink(missing_ok=True)
 
 

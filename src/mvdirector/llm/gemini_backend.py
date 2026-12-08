@@ -18,6 +18,7 @@ from mvdirector.llm.base import (
     Reply,
     TokenUsage,
     blocks_of,
+    current_request_hints,
     has_images,
     positive_int,
 )
@@ -25,6 +26,12 @@ from mvdirector.llm.http import IMAGE_WORDS, HttpJSON, check_response, json_body
 
 _BLOCKED = {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY"}
 _THINKING_RETRY_BUDGET = 1024
+_REASONING_TO_THINKING_BUDGET: dict[str, int] = {
+    "none": 0,
+    "low": 256,
+    "medium": 1024,
+    "high": 4096,
+}
 
 
 def _is_thinking_config_error(text: str) -> bool:
@@ -113,10 +120,19 @@ class GeminiChat(ChatBackend):
             contents.append({"role": role, "parts": parts})
         return contents
 
+    def _enforces_schema_natively(self) -> bool:
+        return False
+
     def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:
-        config: dict[str, Any] = {"maxOutputTokens": self._max_tokens}
+        hints = current_request_hints()
+        effective_max_tokens = hints.max_tokens or self._max_tokens
+        config: dict[str, Any] = {"maxOutputTokens": effective_max_tokens}
         if self._json_mode != "off":
             config["responseMimeType"] = "application/json"
+        if hints.reasoning_effort is not None:
+            config["thinkingConfig"] = {
+                "thinkingBudget": _REASONING_TO_THINKING_BUDGET[hints.reasoning_effort]
+            }
         payload = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": self._wire_contents(messages),
@@ -129,6 +145,26 @@ class GeminiChat(ChatBackend):
             unreachable_hint="Check your network connection.",
             no_retry_words=IMAGE_WORDS if images else (),
         )
+        thinking_rejected = False
+        if (
+            "thinkingConfig" in config
+            and response.status_code == 400
+            and _is_thinking_config_error(response.text)
+        ):
+            thinking_rejected = True
+            config.pop("thinkingConfig", None)
+            # Thinking-only models reject thinkingBudget=0 and count thoughts inside
+            # maxOutputTokens; widen small hint caps so unconstrained thoughts cannot starve JSON.
+            config["maxOutputTokens"] = max(
+                effective_max_tokens,
+                min(self._max_tokens, effective_max_tokens + _THINKING_RETRY_BUDGET),
+            )
+            response = self._http.post(
+                self._url,
+                payload,
+                unreachable_hint="Check your network connection.",
+                no_retry_words=IMAGE_WORDS if images else (),
+            )
         check_response(
             response,
             provider="Gemini",
@@ -138,7 +174,11 @@ class GeminiChat(ChatBackend):
         )
         data = json_body(response, "Gemini")
         reply = self._parse(data)
-        if reply.truncated and _thoughts_token_count(data) > 0:
+        current_budget = config.get("thinkingConfig", {}).get("thinkingBudget")
+        can_cap_thinking = not thinking_rejected and (
+            current_budget is None or current_budget > _THINKING_RETRY_BUDGET
+        )
+        if reply.truncated and can_cap_thinking and _thoughts_token_count(data) > 0:
             retry_config = {**config, "thinkingConfig": {"thinkingBudget": _THINKING_RETRY_BUDGET}}
             retry_payload = {**payload, "generationConfig": retry_config}
             retry_response = self._http.post(

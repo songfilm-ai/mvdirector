@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from mvdirector import plugins
+from mvdirector.audio import genre as genre_mod
 from mvdirector.audio.lyrics import section_singers
 from mvdirector.comfy.profiles import frames_for as frames_for
 from mvdirector.config import VideoConfig
@@ -270,6 +271,84 @@ def shift_to_vocal_onset(
             and next_cut - onset >= video.min_clip_seconds - 1e-6
         ):
             result[idx] = onset
+    return result
+
+
+def shift_cuts_off_words(
+    points: list[float],
+    analysis: Analysis,
+    video: VideoConfig,
+    *,
+    genre_override: str = "auto",
+    locks: Sequence[TimeSpan] = (),
+    protected: set[float] | None = None,
+    word_spans: Sequence[TimeSpan] | None = None,
+) -> list[float]:
+    """Locally nudge interior cuts off split sung words using a BPM- and genre-scaled window.
+
+    Uses ``GenreProfile.word_snap_max_beat_fraction`` scaled by ``60 / tempo_bpm`` (capped at
+    120 ms) so breath/lyric-driven genres (e.g. hip-hop, ballad) avoid mid-word cuts without
+    loosening rigid downbeat quantization on drum-driven genres (e.g. EDM, rock, dance-pop).
+    """
+    if len(points) < 3 or analysis.tempo_bpm <= 0:
+        return list(points)
+    genre_name = genre_mod.resolve_genre_name(analysis, genre_override)
+    gprof = genre_mod.profile_for(genre_name)
+    if gprof.word_snap_max_beat_fraction <= 0.0:
+        return list(points)
+
+    spans = (
+        list(word_spans)
+        if word_spans is not None
+        else [
+            TimeSpan(start=w.start, end=w.end)
+            for w in analysis.alignment_warnings
+            if w.kind == "boundary_word_cut"
+            and math.isfinite(w.start)
+            and math.isfinite(w.end)
+            and w.end > w.start
+        ]
+    )
+    if not spans:
+        return list(points)
+
+    max_shift = min(0.12, (60.0 / analysis.tempo_bpm) * gprof.word_snap_max_beat_fraction)
+    margin = 0.02
+    protected_set = protected or set()
+    result = list(points)
+
+    for idx in range(1, len(result) - 1):
+        cut = result[idx]
+        if round(cut, 3) in protected_set:
+            continue
+        prev_cut = result[idx - 1]
+        next_cut = result[idx + 1]
+        splitting = [w for w in spans if (w.start + margin) < cut < (w.end - margin)]
+        if not splitting:
+            continue
+        word = splitting[0]
+        # Prefer the closer word boundary within the BPM-scaled snap window.
+        edge_candidates = sorted(
+            (round(word.start, 3), round(word.end, 3)),
+            key=lambda edge: abs(edge - cut),
+        )
+        for cand in edge_candidates:
+            if abs(cand - cut) > max_shift + 1e-6:
+                continue
+            if cand <= prev_cut or cand >= next_cut:
+                continue
+            if locks and any(lk.start + 1e-3 < cand < lk.end - 1e-3 for lk in locks):
+                continue
+            if any((other.start + margin) < cand < (other.end - margin) for other in spans):
+                continue
+            if (
+                cand - prev_cut >= video.min_clip_seconds - 1e-6
+                and next_cut - cand >= video.min_clip_seconds - 1e-6
+                and cand - prev_cut <= video.max_clip_seconds + 1e-6
+                and next_cut - cand <= video.max_clip_seconds + 1e-6
+            ):
+                result[idx] = cand
+                break
     return result
 
 
@@ -610,19 +689,21 @@ def _singer_handoff_windows(analysis: Analysis) -> list[tuple[float, float]]:
     """Non-bleeding (gap_start, gap_end) handoff windows whenever the active singer changes."""
     duration = analysis.duration
     windows: list[tuple[float, float]] = []
-    for prev_t, next_t in zip(analysis.vocal_turns[:-1], analysis.vocal_turns[1:]):
-        if prev_t.voice == next_t.voice:
-            continue
-        if next_t.start < prev_t.end - 0.15:
-            if 0.0 < next_t.start < duration:
-                windows.append((next_t.start, next_t.start))
-            if abs(prev_t.end - next_t.end) > 0.15 and 0.0 < prev_t.end < duration:
-                windows.append((prev_t.end, prev_t.end))
-            continue
-        gap_s = min(prev_t.end, next_t.start)
-        gap_e = max(prev_t.end, next_t.start)
-        if 0.0 < 0.5 * (gap_s + gap_e) < duration:
-            windows.append((gap_s, gap_e))
+    solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    if len(solo_voices) >= 2:
+        for prev_t, next_t in zip(analysis.vocal_turns[:-1], analysis.vocal_turns[1:]):
+            if prev_t.voice == next_t.voice:
+                continue
+            if next_t.start < prev_t.end - 0.15:
+                if 0.0 < next_t.start < duration:
+                    windows.append((next_t.start, next_t.start))
+                if abs(prev_t.end - next_t.end) > 0.15 and 0.0 < prev_t.end < duration:
+                    windows.append((prev_t.end, prev_t.end))
+                continue
+            gap_s = min(prev_t.end, next_t.start)
+            gap_e = max(prev_t.end, next_t.start)
+            if 0.0 < 0.5 * (gap_s + gap_e) < duration:
+                windows.append((gap_s, gap_e))
 
     prev_singers: set[str] | None | object = False
     prev_end = 0.0
@@ -1060,6 +1141,14 @@ def cut_points(
         cuts = _absorb_lock_stubs(cuts, analysis, video, locks, protected, merge_lyric_spans)
     if video.prefer_vocal_onset and analysis.vocal_windows and not handoff_cuts:
         cuts = shift_to_vocal_onset(cuts, analysis.vocal_windows, video, locks=locks)
+    cuts = shift_cuts_off_words(
+        cuts,
+        analysis,
+        video,
+        genre_override=genre_override,
+        locks=locks,
+        protected=protected,
+    )
     return _run_pacing_plugin(cuts, analysis, video, pacing_plugin)
 
 

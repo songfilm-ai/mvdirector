@@ -19,7 +19,9 @@ from mvdirector.llm.base import (
     CallTelemetry,
     ContentBlock,
     LLMClient,
+    ReasoningEffort,
     TokenUsage,
+    call_complete_json,
     is_refusal_error,
 )
 
@@ -47,6 +49,7 @@ class CallRecord(BaseModel):
     output_tokens: int
     thoughts_tokens: int
     cached_tokens: int
+    cache_creation_tokens: int = 0
     estimated_usd: float
     error: str | None = None
 
@@ -72,6 +75,7 @@ class TelemetrySummary(BaseModel):
     output_tokens: int = 0
     thoughts_tokens: int = 0
     cached_tokens: int = 0
+    cache_creation_tokens: int = 0
     estimated_usd: float = 0.0
 
 
@@ -102,11 +106,13 @@ def estimate_cost_usd(
     if provider == "anthropic":
         non_cached_input = max(0, usage.input_tokens)
         cached_input = max(0, usage.cached_tokens)
+        cache_creation_input = max(0, usage.cache_creation_tokens)
         billable_output = max(0, usage.output_tokens)
         extra_thoughts = max(0, usage.thoughts_tokens)
     elif provider in ("openai", "openai_compatible"):
         cached_input = min(max(0, usage.cached_tokens), max(0, usage.input_tokens))
         non_cached_input = max(0, usage.input_tokens - cached_input)
+        cache_creation_input = 0
         # OpenAI completion_tokens already includes reasoning_tokens.
         billable_output = max(0, usage.output_tokens)
         extra_thoughts = 0
@@ -115,12 +121,14 @@ def estimate_cost_usd(
         # thoughtsTokenCount is billed alongside candidatesTokenCount.
         cached_input = min(max(0, usage.cached_tokens), max(0, usage.input_tokens))
         non_cached_input = max(0, usage.input_tokens - cached_input)
+        cache_creation_input = 0
         billable_output = max(0, usage.output_tokens)
         extra_thoughts = max(0, usage.thoughts_tokens)
 
     usd = (
         (non_cached_input * pricing.input_per_million)
         + (cached_input * cached_rate)
+        + (cache_creation_input * pricing.input_per_million * 1.25)
         + (billable_output * pricing.output_per_million)
         + (extra_thoughts * thoughts_rate)
     ) / 1_000_000.0
@@ -152,6 +160,7 @@ def summarize_records(records: list[CallRecord]) -> TelemetrySummary:
         output_tokens=sum(r.output_tokens for r in records),
         thoughts_tokens=sum(r.thoughts_tokens for r in records),
         cached_tokens=sum(r.cached_tokens for r in records),
+        cache_creation_tokens=sum(r.cache_creation_tokens for r in records),
         estimated_usd=round(sum(r.estimated_usd for r in records), 6),
     )
 
@@ -219,15 +228,33 @@ class InstrumentedLLM:
             output_tokens=event.usage.output_tokens,
             thoughts_tokens=event.usage.thoughts_tokens,
             cached_tokens=event.usage.cached_tokens,
+            cache_creation_tokens=event.usage.cache_creation_tokens,
             estimated_usd=usd,
             error=event.error,
         )
         with self._lock:
             self._records.append(record)
 
-    def complete_json(self, *, system: str, content: list[ContentBlock], schema: type[T]) -> T:
+    def complete_json(
+        self,
+        *,
+        system: str,
+        content: list[ContentBlock],
+        schema: type[T],
+        cache_system: bool = False,
+        max_tokens: int | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> T:
         if self._hook_installed:
-            return self._inner.complete_json(system=system, content=content, schema=schema)
+            return call_complete_json(
+                self._inner,
+                system=system,
+                content=content,
+                schema=schema,
+                cache_system=cache_system,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
         # Fallback for custom/mock LLMClient implementations that do not subclass ChatBackend.
         started = time.monotonic()
         has_aud = any(b.get("type") == "audio" for b in content)
@@ -237,7 +264,15 @@ class InstrumentedLLM:
         truncated = False
         err_text: str | None = None
         try:
-            result = self._inner.complete_json(system=system, content=content, schema=schema)
+            result = call_complete_json(
+                self._inner,
+                system=system,
+                content=content,
+                schema=schema,
+                cache_system=cache_system,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
             succeeded = True
             return result
         except BaseException as exc:

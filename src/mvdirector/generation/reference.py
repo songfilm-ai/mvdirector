@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import stat
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,7 @@ from mvdirector.audio.stems import atomic_copy
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import ReferenceConfig
-from mvdirector.errors import ConfigError, LLMError, MediaToolError, MVDError
+from mvdirector.errors import ComfyCancelledError, ConfigError, LLMError, MediaToolError, MVDError
 from mvdirector.generation.candidates import (
     atomic_save_png,
     ensure_upload_audio_track,
@@ -53,6 +54,7 @@ from mvdirector.project import Project, require_safe_id
 from mvdirector.store import atomic_write, path_is_file
 
 if TYPE_CHECKING:
+    from mvdirector.generation.runner import RunBudget
     from mvdirector.qc.vision import VisionJudge
 
 log = logging.getLogger(__name__)
@@ -271,6 +273,8 @@ def generate_candidates(
     character_id: str | None = None,
     *,
     from_character: str | None = None,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> list[Path]:
     """Render ``count`` candidate sheets for a person to choose from.
 
@@ -397,6 +401,8 @@ def generate_candidates(
         prefix=prefix,
         label=f"Reference for '{prefix}'",
         max_concurrency=project.config.comfy.max_concurrency,
+        cancel_event=cancel_event,
+        budget=budget,
     )
 
 
@@ -688,6 +694,8 @@ def generate_video_candidates(
     character_id: str | None = None,
     *,
     vision_judge: VisionJudge | None = None,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> list[Path]:
     """Render ``count`` silent character turnaround reference videos from a locked sheet."""
     char_id, character, key, prefix = target_state(manifest, state_id, character_id)
@@ -752,9 +760,13 @@ def generate_video_candidates(
         label=f"Reference video for '{prefix}'",
         extension=".mp4",
         max_concurrency=project.config.comfy.max_concurrency,
+        cancel_event=cancel_event,
+        budget=budget,
     )
     if vision_judge is not None:
         for candidate in candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ComfyCancelledError("Reference video generation cancelled.")
             evaluate_turnaround_candidate(
                 candidate,
                 character,
@@ -1029,6 +1041,8 @@ def seed_from_photos(
     lock: bool = True,
     comfy: ComfyClient | None = None,
     templates: dict[str, WorkflowTemplate] | None = None,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> SeedReferenceResult:
     """Seed a character reference sheet from 1–10 real photos (direct or ComfyUI synthesis)."""
     if mode not in ("direct", "generate"):
@@ -1190,6 +1204,8 @@ def seed_from_photos(
         prefix=f"{prefix}_seed",
         label=f"Seeded reference for '{prefix}'",
         max_concurrency=project.config.comfy.max_concurrency,
+        cancel_event=cancel_event,
+        budget=budget,
     )
 
     if not lock:

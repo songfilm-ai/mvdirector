@@ -20,37 +20,58 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-# Isolate Numba's on-disk JIT cache per xdist worker (avoids cross-process cache races/segfaults)
-# and cap BLAS/Numba thread pools so parallel workers do not oversubscribe CI runner cores.
+# Cap BLAS/Accelerate/OpenMP/Numba/OpenCV/Torch thread pools unconditionally before importing
+# NumPy/SciPy/Numba so parallel pytest workers never oversubscribe local or CI runner cores.
+for _var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+    "OPENCV_NUM_THREADS",
+    "TORCH_NUM_THREADS",
+):
+    os.environ.setdefault(_var, "1")
+os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
+
+# Lower scheduling priority on local developer machines so test runs stay responsive for
+# interactive apps without slowing down CI runners.
+if hasattr(os, "nice") and os.environ.get("CI", "").strip().lower() not in {"1", "true", "yes"}:
+    try:
+        _nice_delta = 10 - os.nice(0)
+        if _nice_delta > 0:
+            os.nice(_nice_delta)
+    except OSError:
+        pass
+
+# Isolate Numba's on-disk JIT cache per xdist worker (avoids cross-process cache races/segfaults).
 # If MVD_NUMBA_SEED_CACHE points to a pre-warmed cache directory (e.g. restored in CI), seed each
 # worker's isolated cache directory from it so workers skip cold JIT compilation safely.
-if os.environ.get("PYTEST_XDIST_WORKER"):
-    if "NUMBA_CACHE_DIR" not in os.environ:
-        _worker_numba_dir = os.path.join(tempfile.gettempdir(), f"mvd-numba-cache-{os.getpid()}")
-        _seed_cache = os.environ.get("MVD_NUMBA_SEED_CACHE")
-        if _seed_cache and os.path.isdir(_seed_cache) and not os.path.exists(_worker_numba_dir):
-            try:
-                shutil.copytree(_seed_cache, _worker_numba_dir)
-            except OSError:
-                shutil.rmtree(_worker_numba_dir, ignore_errors=True)
-        os.environ["NUMBA_CACHE_DIR"] = _worker_numba_dir
-    for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS"):
-        os.environ.setdefault(_var, "1")
+if os.environ.get("PYTEST_XDIST_WORKER") and "NUMBA_CACHE_DIR" not in os.environ:
+    _worker_numba_dir = os.path.join(tempfile.gettempdir(), f"mvd-numba-cache-{os.getpid()}")
+    _seed_cache = os.environ.get("MVD_NUMBA_SEED_CACHE")
+    if _seed_cache and os.path.isdir(_seed_cache) and not os.path.exists(_worker_numba_dir):
+        try:
+            shutil.copytree(_seed_cache, _worker_numba_dir)
+        except OSError:
+            shutil.rmtree(_worker_numba_dir, ignore_errors=True)
+    os.environ["NUMBA_CACHE_DIR"] = _worker_numba_dir
 
-import httpx
-import numpy as np
-import pytest
-import soundfile as sf
-import yaml
-from PIL import Image
+import httpx  # noqa: E402
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+import soundfile as sf  # noqa: E402
+import yaml  # noqa: E402
+from PIL import Image  # noqa: E402
 
-from mvdirector.config import ProjectConfig
-from mvdirector.errors import ConfigError, ProjectLocked
-from mvdirector.models import Analysis, LyricLine, Manifest, TimeSpan
-from mvdirector.project import Project
-from mvdirector.qc.factory import QualityGates
-from mvdirector.qc.image import ImageQC
-from mvdirector.qc.video import VideoQC
+from mvdirector.config import ProjectConfig  # noqa: E402
+from mvdirector.errors import ConfigError, ProjectLocked  # noqa: E402
+from mvdirector.models import Analysis, LyricLine, Manifest, TimeSpan  # noqa: E402
+from mvdirector.project import Project  # noqa: E402
+from mvdirector.qc.factory import QualityGates  # noqa: E402
+from mvdirector.qc.image import ImageQC  # noqa: E402
+from mvdirector.qc.video import VideoQC  # noqa: E402
 
 # Block heavy optional ML/DSP extras during unit/offline tests so local dev environments with
 # optional extras installed match CI's fast deterministic CPU fallbacks (e.g. faster-whisper,
@@ -93,6 +114,22 @@ if os.environ.get("MVD_TEST_ALLOW_ML") != "1":
 
         _filtered_find_spec._mvd_ml_filtered = True  # type: ignore[attr-defined]
         importlib.util.find_spec = _filtered_find_spec  # type: ignore[assignment]
+
+
+def _default_local_xdist_workers() -> int | None:
+    """Cap ``pytest -n auto`` locally so full runs leave cores free for interactive apps."""
+    if os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS", "").strip():
+        return None
+    if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    cpus = os.cpu_count() or 2
+    return max(1, min(4, cpus // 2))
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
+    del config
+    return _default_local_xdist_workers()
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -283,7 +320,14 @@ def sample_png(tmp_path_factory: pytest.TempPathFactory) -> bytes:
 
 @pytest.fixture(scope="session")
 def sample_mp4(tmp_path_factory: pytest.TempPathFactory) -> bytes:
-    path = tmp_path_factory.mktemp("media") / "clip.mp4"
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        shared_path = tmp_path_factory.getbasetemp().parent / "mvd_shared_sample.mp4"
+        if shared_path.is_file() and shared_path.stat().st_size > 0:
+            return shared_path.read_bytes()
+        tmp_out = shared_path.with_name(f"mvd_shared_sample.{os.getpid()}.mp4")
+    else:
+        shared_path = tmp_path_factory.mktemp("media") / "clip.mp4"
+        tmp_out = shared_path
     subprocess.run(
         [
             "ffmpeg",
@@ -294,17 +338,24 @@ def sample_mp4(tmp_path_factory: pytest.TempPathFactory) -> bytes:
             "lavfi",
             "-i",
             "testsrc2=s=1280x720:r=24:d=9",
+            "-threads",
+            "1",
             "-c:v",
             "libx264",
             "-preset",
             "ultrafast",
             "-pix_fmt",
             "yuv420p",
-            str(path),
+            str(tmp_out),
         ],
         check=True,
     )
-    return path.read_bytes()
+    if tmp_out != shared_path:
+        try:
+            os.replace(tmp_out, shared_path)
+        except OSError:
+            tmp_out.unlink(missing_ok=True)
+    return shared_path.read_bytes()
 
 
 def offline_gates(config: ProjectConfig) -> QualityGates:

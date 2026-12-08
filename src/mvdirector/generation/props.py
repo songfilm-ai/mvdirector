@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.workflow import WorkflowTemplate
-from mvdirector.errors import ConfigError
+from mvdirector.errors import ComfyCancelledError, ConfigError
 from mvdirector.generation.candidates import (
     atomic_save_png,
     load_rgb_candidate,
@@ -19,6 +21,9 @@ from mvdirector.generation.candidates import (
 from mvdirector.models import Manifest, PropDesign
 from mvdirector.planning import prompts
 from mvdirector.project import Project, require_safe_id
+
+if TYPE_CHECKING:
+    from mvdirector.generation.runner import RunBudget
 
 
 def _find_prop(manifest: Manifest, query: str) -> PropDesign:
@@ -36,6 +41,9 @@ def generate_candidates(
     template: WorkflowTemplate,
     prop_name: str | None,
     count: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> dict[str, list[Path]]:
     """Render ``count`` two-angle candidate sheets for one prop, or every prop."""
     bible, video = manifest.visual_bible, project.config.video
@@ -48,6 +56,8 @@ def generate_candidates(
     negative = f"{base_negative}, {prompts.PROP_NEGATIVE}".strip(", ")
     results: dict[str, list[Path]] = {}
     for index, prop in enumerate(targets):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ComfyCancelledError("Prop generation cancelled.")
         safe_id = require_safe_id(prop.id, "prop id")
         base_params = {
             "positive_prompt": prompts.prop_prompt(manifest, prop.id),
@@ -65,6 +75,8 @@ def generate_candidates(
             prefix=safe_id,
             label=f"Prop '{prop.name}'",
             max_concurrency=project.config.comfy.max_concurrency,
+            cancel_event=cancel_event,
+            budget=budget,
         )
     return results
 

@@ -735,6 +735,34 @@ class VideoConfig(_Section):
             "untouched)."
         ),
     )
+    driving_video_retime: bool = Field(
+        default=True,
+        description=(
+            "Automatically match driving motion video tempo and beat boundaries to the song BPM "
+            "and shot beat grid."
+        ),
+    )
+    driving_video_min_tempo_ratio: float = Field(
+        default=0.5,
+        ge=0.25,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Minimum speed multiplier allowed when retiming driving motion videos.",
+    )
+    driving_video_max_tempo_ratio: float = Field(
+        default=2.0,
+        ge=1.0,
+        le=4.0,
+        allow_inf_nan=False,
+        description="Maximum speed multiplier allowed when retiming driving motion videos.",
+    )
+    driving_video_loop_mode: Literal["auto", "forward", "pingpong"] = Field(
+        default="auto",
+        description=(
+            "Loop strategy when a driving motion video is shorter than the shot: 'auto', "
+            "'forward', or 'pingpong'."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -797,6 +825,8 @@ class VideoConfig(_Section):
         "continue_context_seconds",
         "step_down_fps",
         "paper_grain_strength",
+        "driving_video_min_tempo_ratio",
+        "driving_video_max_tempo_ratio",
         mode="before",
     )
     @classmethod
@@ -847,6 +877,12 @@ class VideoConfig(_Section):
             raise ValueError(
                 f"video.broll_min_clip_seconds ({self.broll_min_clip_seconds}) must not exceed "
                 f"video.min_clip_seconds ({self.min_clip_seconds})."
+            )
+        if self.driving_video_min_tempo_ratio > self.driving_video_max_tempo_ratio:
+            raise ValueError(
+                f"video.driving_video_min_tempo_ratio ({self.driving_video_min_tempo_ratio}) "
+                f"must not exceed video.driving_video_max_tempo_ratio "
+                f"({self.driving_video_max_tempo_ratio})."
             )
         for label, val in (
             ("video.width", self.width),
@@ -1024,7 +1060,7 @@ class ComfyConfig(_Section):
         ),
     )
     sort_batch_for_cache: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Sort shot generation order by workflow/setting/prompt prefix to keep ComfyUI text "
             "encoder and reference caches warm (inspired by xenoform and musicvision)."
@@ -1163,10 +1199,10 @@ class PlanningConfig(_Section):
     vocals: Literal["auto", "solo", "multi"] = Field(
         default="auto",
         description=(
-            "How many vocalists sing on camera: 'auto' (and 'multi', which currently behaves "
-            "the same) maps solo, duet and ensemble singers from lyrics and diarized vocal "
-            "turns; 'solo' locks all singing shots to the primary protagonist so secondary story "
-            "characters never lip-sync."
+            "How many vocalists sing on camera: 'auto' locks single-vocalist tracks (including "
+            "tracks with layered backing harmonies) to the primary vocalist while routing detected "
+            "duets/ensembles across singers; 'solo' always locks singing shots to the primary "
+            "vocalist; 'multi' always enables multi-singer routing from lyrics and vocal turns."
         ),
     )
     wardrobe_monotonic: bool = Field(
@@ -1590,7 +1626,7 @@ class QCConfig(_Section):
         ),
     )
     skip_vision_on_hard_fail: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Skip Vision QC calls when an earlier deterministic or plugin check has already "
             "recorded a hard failure, saving VLM latency and tokens on doomed takes."
@@ -1885,6 +1921,18 @@ class RetryConfig(_Section):
         description="Applied in order from attempt 2 on; the last one repeats.",
     )
     max_generations_per_run: int = Field(default=300, ge=1)
+    max_gpu_seconds_per_run: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Optional cumulative GPU render time limit (seconds) per generation run.",
+    )
+    max_wall_seconds_per_run: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Optional wall-clock duration limit (seconds) per generation run.",
+    )
     lipsync_fallback: bool = Field(
         default=True,
         description=(
@@ -1939,7 +1987,13 @@ class RetryConfig(_Section):
     )
     profile_escalations: list[ProfileEscalationRule] = Field(default_factory=list)
 
-    @field_validator("opening_extra_attempts", "max_still_restarts", mode="before")
+    @field_validator(
+        "opening_extra_attempts",
+        "max_still_restarts",
+        "max_gpu_seconds_per_run",
+        "max_wall_seconds_per_run",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_for_retry_number(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, bool):
@@ -2164,12 +2218,35 @@ class UpscaleConfig(_Section):
             "upscaling (null disables chunking)."
         ),
     )
+    trim_handles: bool = Field(
+        default=False,
+        description=(
+            "Trim unused head and tail handle frames before upscaling so only the played "
+            "window plus a safety margin is rendered."
+        ),
+    )
+    trim_margin_frames: int = Field(
+        default=3,
+        ge=0,
+        le=24,
+        description=(
+            "Extra safety frames kept before and after the played range when trim_handles is "
+            "enabled, absorbing upscaler temporal edge artifacts."
+        ),
+    )
 
     @field_validator("max_chunk_seconds", mode="before")
     @classmethod
     def _reject_bool_max_chunk_seconds(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("upscale.max_chunk_seconds must be a number, not a boolean.")
+        return value
+
+    @field_validator("trim_margin_frames", mode="before")
+    @classmethod
+    def _reject_bool_trim_margin_frames(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("upscale.trim_margin_frames must be an integer, not a boolean.")
         return value
 
 

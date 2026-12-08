@@ -16,6 +16,7 @@ import logging
 import os
 import shutil
 import sys
+import threading
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -79,6 +80,7 @@ from mvdirector.models import (
     Analysis,
     AssetKind,
     AssetStatus,
+    ContinuityMode,
     Framing,
     Manifest,
     ProjectMode,
@@ -664,7 +666,12 @@ def analyze(
         analysis = analyze_project(project)
         project.save_analysis(analysis)
         if apply_tuning and analysis.track_profile is not None:
-            adjustments = tuning_mod.recommend_adjustments(project.config, analysis.track_profile)
+            from mvdirector.audio import genre as genre_mod
+
+            resolved_genre = genre_mod.resolve_genre_name(analysis, project.config.music.genre)
+            adjustments = tuning_mod.recommend_adjustments(
+                project.config, analysis.track_profile, genre=resolved_genre
+            )
             if tuning_mod.apply_adjustments_to_yaml(project.root / CONFIG_FILENAME, adjustments):
                 project = Project.open(project.root, state=project.state, storage=project.storage)
     return project, analysis
@@ -689,12 +696,23 @@ def tune(
         title_hint=project.config.title,
         analysis=analysis,
     )
-    adjustments = tuning_mod.recommend_adjustments(project.config, profile, force=force)
+    from mvdirector.audio import genre as genre_mod
+
+    resolved_genre = (
+        genre_mod.resolve_genre_name(analysis, project.config.music.genre)
+        if analysis is not None or project.config.music.genre != "auto"
+        else None
+    )
+    adjustments = tuning_mod.recommend_adjustments(
+        project.config, profile, force=force, genre=resolved_genre
+    )
     wrote_yaml = False
     if apply and any(adj.applied for adj in adjustments):
         with project.run_lock():
             project = open_project(project_dir, pull=False)
-            adjustments = tuning_mod.recommend_adjustments(project.config, profile, force=force)
+            adjustments = tuning_mod.recommend_adjustments(
+                project.config, profile, force=force, genre=resolved_genre
+            )
             if any(adj.applied for adj in adjustments):
                 tuning_mod.apply_adjustments_to_yaml(project.root / CONFIG_FILENAME, adjustments)
                 wrote_yaml = True
@@ -856,6 +874,26 @@ def plan(
 # --- references, plates, props, previz --------------------------------------------------------
 
 
+def _build_run_budget(
+    project: Project,
+    *,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
+) -> RunBudget:
+    retry_cfg = project.config.retry
+    effective_gpu = (
+        max_gpu_seconds if max_gpu_seconds is not None else retry_cfg.max_gpu_seconds_per_run
+    )
+    effective_wall = (
+        max_wall_seconds if max_wall_seconds is not None else retry_cfg.max_wall_seconds_per_run
+    )
+    return RunBudget(
+        retry_cfg.max_generations_per_run,
+        max_gpu_seconds=effective_gpu,
+        max_wall_seconds=effective_wall,
+    )
+
+
 def generate_reference_candidates(
     project_dir: ProjectRef,
     state: str | None = None,
@@ -863,6 +901,10 @@ def generate_reference_candidates(
     from_character: str | None = None,
     count: int | None = None,
     comfy_provider: ComfyEndpointProvider | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> list[Path]:
     """Generate candidate reference sheets (front, profile, 3/4 and face panels)."""
     project = open_project(project_dir)
@@ -871,7 +913,11 @@ def generate_reference_candidates(
         manifest, state, character, from_character=from_character
     )
     templates = load_templates(project, ["still"] if needs_still else ["t2i"])
-    with _lease(project, comfy_provider) as comfy:
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
+        manifest = project.load_manifest()
         result = reference_mod.generate_candidates(
             project,
             manifest,
@@ -881,6 +927,8 @@ def generate_reference_candidates(
             project.config.reference.candidates if count is None else count,
             character_id=character,
             from_character=from_character,
+            cancel_event=cancel_event,
+            budget=budget,
         )
     project.storage.push()  # candidates are not in the manifest yet; publish them now
     return result
@@ -914,6 +962,9 @@ def seed_reference_from_photos(
     count: int = 1,
     lock: bool = True,
     comfy_provider: ComfyEndpointProvider | None = None,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> SeedReferenceResult:
     """Seed a character reference sheet from 1–10 angle photos (direct or ComfyUI synthesis)."""
     if mode not in ("direct", "generate"):
@@ -952,27 +1003,11 @@ def seed_reference_from_photos(
         raise ConfigError(
             f"Workflow '{templates['still'].name}' must bind 'reference_image' to seed from photos."
         )
-    if lock:
-        with project.run_lock(), _lease(project, comfy_provider) as comfy:
-            manifest = project.load_manifest()
-            result = reference_mod.seed_from_photos(
-                project,
-                manifest,
-                photos,
-                angles=angles,
-                state_id=state,
-                character_id=character,
-                mode="generate",
-                layout=layout,
-                include_back=include_back,
-                count=count,
-                lock=True,
-                comfy=comfy,
-                templates=templates,
-            )
-            project.save_manifest(manifest)
-            return result
-    with _lease(project, comfy_provider) as comfy:
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
+        manifest = project.load_manifest()
         result = reference_mod.seed_from_photos(
             project,
             manifest,
@@ -984,10 +1019,15 @@ def seed_reference_from_photos(
             layout=layout,
             include_back=include_back,
             count=count,
-            lock=False,
+            lock=lock,
             comfy=comfy,
             templates=templates,
+            cancel_event=cancel_event,
+            budget=budget,
         )
+        if lock:
+            project.save_manifest(manifest)
+            return result
     project.storage.push()
     return result
 
@@ -1011,14 +1051,21 @@ def generate_reference_videos(
     comfy_provider: ComfyEndpointProvider | None = None,
     *,
     vision_judge: VisionJudge | None = None,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> list[Path]:
     """Generate candidate silent turnaround reference videos from a locked sheet."""
     project = open_project(project_dir)
     manifest = project.load_manifest()
     workflow_name = "ref_video" if "ref_video" in project.config.comfy.workflows else "i2v"
     templates = load_templates(project, [workflow_name])
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
     if vision_judge is not None:
-        with _lease(project, comfy_provider) as comfy:
+        with project.run_lock(), _lease(project, comfy_provider) as comfy:
+            manifest = project.load_manifest()
             result = reference_mod.generate_video_candidates(
                 project,
                 manifest,
@@ -1028,13 +1075,11 @@ def generate_reference_videos(
                 project.config.reference.video_candidates if count is None else count,
                 character_id=character,
                 vision_judge=vision_judge,
+                cancel_event=cancel_event,
+                budget=budget,
             )
     else:
-        with (
-            _close_llm(_build_project_llm(project)) as llm,
-            _open_qc_llm(project, llm) as qc_llm,
-            _lease(project, comfy_provider) as comfy,
-        ):
+        with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
             judge = (
                 VisionJudge(
                     qc_llm,
@@ -1044,16 +1089,20 @@ def generate_reference_videos(
                 if qc_llm is not None
                 else None
             )
-            result = reference_mod.generate_video_candidates(
-                project,
-                manifest,
-                comfy,
-                templates,
-                state,
-                project.config.reference.video_candidates if count is None else count,
-                character_id=character,
-                vision_judge=judge,
-            )
+            with project.run_lock(), _lease(project, comfy_provider) as comfy:
+                manifest = project.load_manifest()
+                result = reference_mod.generate_video_candidates(
+                    project,
+                    manifest,
+                    comfy,
+                    templates,
+                    state,
+                    project.config.reference.video_candidates if count is None else count,
+                    character_id=character,
+                    vision_judge=judge,
+                    cancel_event=cancel_event,
+                    budget=budget,
+                )
     project.storage.push()  # candidates are not in the manifest yet; publish them now
     return result
 
@@ -1082,6 +1131,10 @@ def generate_plates(
     from_set: str | None = None,
     count: int | None = None,
     comfy_provider: ComfyEndpointProvider | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> dict[str, list[Path]]:
     """Generate candidate images of the empty sets."""
     project = open_project(project_dir)
@@ -1100,7 +1153,11 @@ def generate_plates(
     base_name = "plates_image" if _workflow_bindings_exist(project, "plates_image") else "t2i"
     wf_names = [base_name, "still"] if needs_still else [base_name]
     templates = load_templates(project, wf_names)
-    with _lease(project, comfy_provider) as comfy:
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
+        manifest = project.load_manifest()
         result = plates_mod.generate_candidates(
             project,
             manifest,
@@ -1111,6 +1168,8 @@ def generate_plates(
             style_ref=style_ref,
             embed_set=embed_set,
             from_set=from_set,
+            cancel_event=cancel_event,
+            budget=budget,
         )
     project.storage.push()  # candidates are not in the manifest yet; publish them now
     return result
@@ -1123,6 +1182,9 @@ def generate_dual_plates(
     *,
     lock: bool = False,
     comfy_provider: ComfyEndpointProvider | None = None,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> dict[str, DualPlateResult]:
     """Generate paired wide-room + close-up spot plate candidates for one or every set."""
     project = open_project(project_dir)
@@ -1133,21 +1195,11 @@ def generate_dual_plates(
         wf_names.append("still")
     templates = load_templates(project, wf_names)
     cand_count = project.config.plates.candidates if count is None else count
-    if lock:
-        with project.run_lock(), _lease(project, comfy_provider) as comfy:
-            manifest = project.load_manifest()
-            result = plates_mod.generate_dual_plate_candidates(
-                project,
-                manifest,
-                comfy,
-                templates,
-                set_name,
-                cand_count,
-                lock=True,
-            )
-            project.save_manifest(manifest)
-            return result
-    with _lease(project, comfy_provider) as comfy:
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
+        manifest = project.load_manifest()
         result = plates_mod.generate_dual_plate_candidates(
             project,
             manifest,
@@ -1155,8 +1207,13 @@ def generate_dual_plates(
             templates,
             set_name,
             cand_count,
-            lock=False,
+            lock=lock,
+            cancel_event=cancel_event,
+            budget=budget,
         )
+        if lock:
+            project.save_manifest(manifest)
+            return result
     project.storage.push()
     return result
 
@@ -1197,6 +1254,9 @@ def generate_plate_turnaround(
     lock: bool = True,
     inset: float = 0.012,
     comfy_provider: ComfyEndpointProvider | None = None,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> PlateTurnaroundResult:
     """Generate a 2x2 multi-angle turnaround sheet from one approved set plate."""
     if isinstance(inset, bool) or not 0.0 <= inset < 0.2:
@@ -1216,23 +1276,12 @@ def generate_plate_turnaround(
         raise ConfigError(f"Plate file for '{scene.name}' is missing: {scene.plate}")
     templates = load_templates(project, ["still"])
     plates_mod.resolve_ref_workflow(templates, f"generate turnaround for '{scene.name}'")
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
 
-    if lock:
-        with project.run_lock(), _lease(project, comfy_provider) as comfy:
-            manifest = project.load_manifest()
-            result = plates_mod.generate_turnaround(
-                project,
-                manifest,
-                comfy,
-                templates,
-                set_name,
-                count=count,
-                lock=True,
-                inset=inset,
-            )
-            project.save_manifest(manifest)
-            return result
-    with _lease(project, comfy_provider) as comfy:
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
+        manifest = project.load_manifest()
         result = plates_mod.generate_turnaround(
             project,
             manifest,
@@ -1240,9 +1289,14 @@ def generate_plate_turnaround(
             templates,
             set_name,
             count=count,
-            lock=False,
+            lock=lock,
             inset=inset,
+            cancel_event=cancel_event,
+            budget=budget,
         )
+        if lock:
+            project.save_manifest(manifest)
+            return result
     project.storage.push()
     return result
 
@@ -1265,12 +1319,20 @@ def generate_props(
     prop: str | None = None,
     count: int | None = None,
     comfy_provider: ComfyEndpointProvider | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> dict[str, list[Path]]:
     """Generate candidate two-angle reference sheets for recurring hero props."""
     project = open_project(project_dir)
     manifest = project.load_manifest()
     template = load_templates(project, ["t2i"])["t2i"]
-    with _lease(project, comfy_provider) as comfy:
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
+        manifest = project.load_manifest()
         result = props_mod.generate_candidates(
             project,
             manifest,
@@ -1278,6 +1340,8 @@ def generate_props(
             template,
             prop,
             project.config.props.candidates if count is None else count,
+            cancel_event=cancel_event,
+            budget=budget,
         )
     project.storage.push()  # candidates are not in the manifest yet; publish them now
     return result
@@ -1562,6 +1626,26 @@ def _resolve_still_repair_template(
     return repair_tpl
 
 
+def _has_pending_generation_work(shots: Sequence[Shot], kinds: Sequence[AssetKind]) -> bool:
+    """Return True when at least one selected shot has pending work for ``kinds``."""
+    has_still = AssetKind.STILL in kinds
+    for shot in shots:
+        for kind in kinds:
+            if kind is AssetKind.STILL:
+                if shot.still.status is AssetStatus.PENDING:
+                    return True
+            elif shot.video.status is AssetStatus.PENDING and (
+                has_still
+                or shot.still.status is AssetStatus.PASSED
+                or (
+                    shot.continuity is ContinuityMode.CONTINUE
+                    and shot.still.status is AssetStatus.PENDING
+                )
+            ):
+                return True
+    return False
+
+
 def generate(
     project_dir: ProjectRef,
     kinds: list[AssetKind],
@@ -1575,6 +1659,9 @@ def generate(
     chapters: list[str] | None = None,
     max_concurrency: int | None = None,
     canary: bool = False,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -1700,23 +1787,25 @@ def generate(
                     emit(RunEvent("warning", message=f"Skipping check: {problem}"))
             else:
                 ready.raise_if_blocked()
-        for label, active_llm, disable_hint in (
-            ("language model", llm, "set llm.enabled: false to run without a model"),
-            (
-                "Vision QC language model",
-                qc_llm if qc_llm is not llm else None,
-                "set qc.vision_enabled: false (or remove qc.llm) to run without Vision QC",
-            ),
-        ):
-            if active_llm is not None:
-                # Fail before any GPU time is spent, not as a stream of skipped checks afterwards.
-                try:
-                    ping_llm(active_llm)
-                except LLMError as exc:
-                    raise LLMError(
-                        f"The {label} is not usable: {exc}\nFix it (`mvd llm-check` tests the "
-                        f"settings), or {disable_hint}."
-                    ) from exc
+        if _has_pending_generation_work(active_shots, effective_kinds):
+            for label, active_llm, disable_hint in (
+                ("language model", llm, "set llm.enabled: false to run without a model"),
+                (
+                    "Vision QC language model",
+                    qc_llm if qc_llm is not llm else None,
+                    "set qc.vision_enabled: false (or remove qc.llm) to run without Vision QC",
+                ),
+            ):
+                if active_llm is not None:
+                    # Fail before any GPU time is spent, not as a stream of skipped checks
+                    # afterwards.
+                    try:
+                        ping_llm(active_llm)
+                    except LLMError as exc:
+                        raise LLMError(
+                            f"The {label} is not usable: {exc}\nFix it (`mvd llm-check` tests the "
+                            f"settings), or {disable_hint}."
+                        ) from exc
         result = GenerateResult(project, manifest)
         gates = build_quality_gates(project.config, qc_llm)
         try:
@@ -1729,7 +1818,9 @@ def generate(
                 )
             )
             policy = RetryPolicy(project.config.retry, project.config.seed, llm)
-            budget = RunBudget(project.config.retry.max_generations_per_run)
+            budget = _build_run_budget(
+                project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+            )
             effective_provider: ComfyEndpointProvider = comfy_provider or StaticComfyProvider()
             with project.run_lock(), effective_provider.lease(project) as comfy:
                 manifest = result.manifest = project.load_manifest()
@@ -1752,6 +1843,7 @@ def generate(
                     max_concurrency=effective_concurrency,
                     comfy_provider=effective_provider,
                     router=router,
+                    cancel_event=cancel_event,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
@@ -1843,6 +1935,9 @@ def regenerate_still(
     max_concurrency: int | None = None,
     mask: Path | None = None,
     markup: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
 
@@ -1970,7 +2065,9 @@ def regenerate_still(
                 )
             )
             policy = RetryPolicy(project.config.retry, project.config.seed, llm)
-            budget = RunBudget(project.config.retry.max_generations_per_run)
+            budget = _build_run_budget(
+                project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+            )
             effective_provider: ComfyEndpointProvider = comfy_provider or StaticComfyProvider()
             with project.run_lock(), effective_provider.lease(project) as comfy:
                 manifest = result.manifest = project.load_manifest()
@@ -2051,6 +2148,7 @@ def regenerate_still(
                     max_concurrency=effective_concurrency,
                     comfy_provider=effective_provider,
                     router=router,
+                    cancel_event=cancel_event,
                 )
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
@@ -2084,6 +2182,9 @@ def repair_still(
     max_concurrency: int | None = None,
     mask: Path | None = None,
     markup: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
     return regenerate_still(
@@ -2101,6 +2202,9 @@ def repair_still(
         max_concurrency=max_concurrency,
         mask=mask,
         markup=markup,
+        cancel_event=cancel_event,
+        max_gpu_seconds=max_gpu_seconds,
+        max_wall_seconds=max_wall_seconds,
     )
 
 
@@ -2201,6 +2305,9 @@ def upscale(
     height: int | None = None,
     on_shot_done: Callable[[str, int, int], None] | None = None,
     max_concurrency: int | None = None,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
 ) -> list[Path]:
     """Upscale winning/approved draft clips through the optional 'upscale' workflow.
 
@@ -2213,18 +2320,17 @@ def upscale(
             "No 'upscale' workflow configured. Add comfy.workflows.upscale in project.yaml."
         )
     template = load_templates(project, ["upscale"])["upscale"]
-    with (
-        project.run_lock(),
-        _lease(project, comfy_provider) as comfy,
-    ):
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
+    with project.run_lock():
         manifest = project.load_manifest()
         if shots is not None:
             _require_known_shots(manifest, shots)
-        comfy.ping()
         return upscale_mod.upscale_videos(
             project,
             manifest,
-            comfy,
+            None,
             template,
             shot_ids=shots,
             force=force,
@@ -2234,6 +2340,9 @@ def upscale(
             on_shot_done=on_shot_done,
             max_concurrency=max_concurrency,
             comfy_provider=comfy_provider,
+            cancel_event=cancel_event,
+            budget=budget,
+            ping_primary=True,
         )
 
 

@@ -196,9 +196,10 @@ def test_skip_vision_on_hard_fail_skips_vlm_after_plugin_hard_failure(
     assert fast_fail.status is CheckStatus.SKIPPED
     assert "custom_hard_gate" in fast_fail.detail
 
-    # With skip_vision_on_hard_fail=False (default) -> Vision QC still runs
+    # Default config has skip_vision_on_hard_fail=True -> Vision QC is skipped
     events.clear()
     cfg_default = ProjectConfig()
+    assert cfg_default.qc.skip_vision_on_hard_fail is True
     spy_default = _SpyVisionJudge(events)
     gate_default = video_qc_mod.VideoQC(
         cfg_default.qc,
@@ -210,9 +211,28 @@ def test_skip_vision_on_hard_fail_skips_vlm_after_plugin_hard_failure(
     )
     report_default = gate_default.evaluate(clip, shot, manifest, wav, reference=None)
     assert not report_default.passed
-    assert spy_default.calls == 1
+    assert spy_default.calls == 0
+    assert events == ["plugin"]
+    assert any(c.name == "vision_fast_failed" for c in report_default.checks)
+
+    # With skip_vision_on_hard_fail=False -> Vision QC still runs
+    events.clear()
+    cfg_no_skip = ProjectConfig()
+    cfg_no_skip.qc.skip_vision_on_hard_fail = False
+    spy_no_skip = _SpyVisionJudge(events)
+    gate_no_skip = video_qc_mod.VideoQC(
+        cfg_no_skip.qc,
+        cfg_no_skip.video,
+        face_analyzer=None,
+        mouth_tracker=None,
+        vision=spy_no_skip,
+        qc_check_plugins=("custom_hard_gate",),
+    )
+    report_no_skip = gate_no_skip.evaluate(clip, shot, manifest, wav, reference=None)
+    assert not report_no_skip.passed
+    assert spy_no_skip.calls == 1
     assert events == ["plugin", "vision"]
-    assert all(c.name != "vision_fast_failed" for c in report_default.checks)
+    assert all(c.name != "vision_fast_failed" for c in report_no_skip.checks)
 
 
 def test_skip_vision_on_hard_fail_still_runs_vision_on_soft_fail_and_skips_on_jump_cut(

@@ -173,24 +173,46 @@ def measure_beat_motion_sync(
     fps: float,
     beat_times: Sequence[float],
     *,
-    sigma_seconds: float = 0.10,
-    max_lag_seconds: float = 0.50,
+    sigma_seconds: float | None = None,
+    max_lag_seconds: float | None = None,
+    tempo_bpm: float | None = None,
     permutations: int = 100,
     seed: int = 0,
 ) -> BeatMotionSyncReport:
     """Measure normalized cross-correlation between frame motion energy and Gaussian beat pulses.
 
     Evaluates a circular-shift permutation baseline so periodic/noisy motion does not masquerade as
-    true beat lock.
+    true beat lock. When ``tempo_bpm`` is supplied and ``sigma_seconds`` / ``max_lag_seconds`` are
+    omitted, both scale with beat duration so fast tempos do not smear pulses or wrap across beats.
     """
     if len(frames) < 4 or not math.isfinite(fps) or fps <= 0.0 or not beat_times:
         return BeatMotionSyncReport(
             correlation=0.0, best_lag_seconds=0.0, chance_baseline=0.0, z_score=0.0
         )
 
-    sigma_safe = sigma_seconds if math.isfinite(sigma_seconds) else 0.10
+    valid_bpm = (
+        float(tempo_bpm)
+        if (
+            tempo_bpm is not None
+            and not isinstance(tempo_bpm, bool)
+            and math.isfinite(tempo_bpm)
+            and tempo_bpm > 0.0
+        )
+        else None
+    )
+    beat_s = 60.0 / valid_bpm if valid_bpm is not None else None
+    default_sigma = max(0.04, min(0.12, 0.16 * beat_s)) if beat_s is not None else 0.10
+    default_lag = min(0.50, max(0.12, 0.45 * beat_s)) if beat_s is not None else 0.50
+
+    sigma_safe = (
+        float(sigma_seconds)
+        if (sigma_seconds is not None and math.isfinite(sigma_seconds))
+        else default_sigma
+    )
     lag_safe = (
-        max_lag_seconds if (math.isfinite(max_lag_seconds) and max_lag_seconds >= 0.0) else 0.0
+        float(max_lag_seconds)
+        if (max_lag_seconds is not None and math.isfinite(max_lag_seconds) and max_lag_seconds >= 0)
+        else (default_lag if max_lag_seconds is None else 0.0)
     )
 
     luma = [_to_luma(f, side=64) for f in frames]

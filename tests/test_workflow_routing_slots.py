@@ -332,7 +332,7 @@ def test_comfy_client_per_workflow_job_timeout_override_and_validation(tmp_path:
     )
     with ComfyClient(cfg, transport=httpx.MockTransport(handler), sleep=lambda _: None) as client:
         # Short override times out before poll 5 and reports the overridden timeout.
-        with pytest.raises(ComfyJobError, match="timed out after 2.0s"):
+        with pytest.raises(ComfyJobError, match="timed out after 2s"):
             client.run(WORKFLOW_GRAPH, OutputSpec(node="9"), tmp_path / "a.png", job_timeout=2.0)
 
         # Longer override allows completion even when config.job_timeout is tiny.
@@ -872,7 +872,11 @@ def test_m6_simultaneous_r2v_bindings_spot_grade_driving_and_tags(
     assert "lead_turn.mp4" in fake.upload_files
     assert "sec_turn.mp4" in fake.upload_files
     assert "s_previz.mp4" in fake.upload_files
-    assert "s_drive.mp4" in fake.upload_files
+    retimed_name = f"{shot.id}_retimed.mp4"
+    assert retimed_name in fake.upload_files
+    retimed_idx = fake.upload_files.index(retimed_name)
+    assert vid_graph["20"]["inputs"]["video"] == f"mvdirector/{fake.uploads[retimed_idx]}"
+    assert driving_vid.exists()
     # Nodes 10..20 correspond to the 11 file_params declared in r2v_tpl; none should be pruned!
     for nid in [str(i) for i in range(10, 21)]:
         assert nid in vid_graph

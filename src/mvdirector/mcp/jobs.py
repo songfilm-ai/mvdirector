@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from mvdirector.errors import MVDError, UnknownIdError
+from mvdirector.errors import ComfyCancelledError, MVDError, UnknownIdError
 from mvdirector.generation.runner import RunEvent
 
 log = logging.getLogger(__name__)
@@ -87,6 +87,7 @@ class JobRecord:
     progress: dict[str, Any] = field(default_factory=dict)
     result: Any = None
     error: str | None = None
+    idempotency_key: str | None = None
 
     def snapshot(self, *, event_limit: int = 20) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of the job's current state."""
@@ -123,6 +124,10 @@ class JobContext:
         self._cancel_event = cancel_event
 
     @property
+    def cancel_event(self) -> threading.Event:
+        return self._cancel_event
+
+    @property
     def cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
@@ -153,6 +158,7 @@ class JobManager:
         self._jobs: dict[str, JobRecord] = {}
         self._order: deque[str] = deque()
         self._threads: dict[str, threading.Thread] = {}
+        self._idempotency: dict[tuple[str, str, str], str] = {}
         self._max_retained = max(1, max_retained)
         self._max_concurrent = max(1, max_concurrent)
 
@@ -161,56 +167,91 @@ class JobManager:
         stage: str,
         project_dir: str,
         work: Callable[[JobContext], Any],
+        *,
+        idempotency_key: str | None = None,
+        deduplicate: bool = True,
     ) -> dict[str, Any]:
         """Start ``work(ctx)`` on a background thread and return the initial job snapshot."""
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
-        record = JobRecord(job_id=job_id, stage=stage, project_dir=project_dir)
-        ctx = JobContext(self, job_id, record.cancel_event)
+        normalized_key = idempotency_key.strip() if isinstance(idempotency_key, str) else None
+        if normalized_key == "":
+            normalized_key = None
 
-        def _runner() -> None:
-            with self._lock:
-                if record.cancel_event.is_set():
-                    record.status = "cancelled"
-                    record.finished_at = _utc_now_iso()
-                    return
-                record.status = "running"
-                record.started_at = _utc_now_iso()
-            try:
-                outcome = work(ctx)
-            except JobCancelled as exc:
-                with self._lock:
-                    record.status = "cancelled"
-                    record.error = str(exc)
-                    record.finished_at = _utc_now_iso()
-            except MVDError as exc:
-                log.warning("Background MCP job %s (%s) failed: %s", job_id, stage, exc)
-                with self._lock:
-                    record.status = "failed"
-                    record.error = str(exc)
-                    record.finished_at = _utc_now_iso()
-            except Exception:
-                log.exception("Background MCP job %s (%s) failed", job_id, stage)
-                with self._lock:
-                    record.status = "failed"
-                    record.error = "Internal server error."
-                    record.finished_at = _utc_now_iso()
-            else:
-                with self._lock:
-                    record.status = "cancelled" if record.cancel_event.is_set() else "succeeded"
-                    record.result = outcome
-                    record.finished_at = _utc_now_iso()
+        scoped_idem_key = (
+            (project_dir, stage, normalized_key) if normalized_key is not None else None
+        )
 
-        thread = threading.Thread(target=_runner, name=f"mvd-mcp-{job_id}", daemon=True)
         with self._lock:
+            if scoped_idem_key is not None:
+                existing_id = self._idempotency.get(scoped_idem_key)
+                if existing_id is not None:
+                    existing_rec = self._jobs.get(existing_id)
+                    if existing_rec is not None:
+                        return existing_rec.snapshot()
+                    self._idempotency.pop(scoped_idem_key, None)
+            if deduplicate:
+                for rec in self._jobs.values():
+                    if (
+                        rec.project_dir == project_dir
+                        and rec.stage == stage
+                        and rec.status not in _TERMINAL_STATES
+                    ):
+                        return rec.snapshot()
+
             active = sum(1 for rec in self._jobs.values() if rec.status not in _TERMINAL_STATES)
             if active >= self._max_concurrent:
                 raise MVDError(
                     f"Too many active background jobs ({active}/{self._max_concurrent}). "
                     "Wait for running jobs to finish or stop one with mvd_task_stop."
                 )
+
+            job_id = f"job_{uuid.uuid4().hex[:12]}"
+            record = JobRecord(
+                job_id=job_id,
+                stage=stage,
+                project_dir=project_dir,
+                idempotency_key=normalized_key,
+            )
+            ctx = JobContext(self, job_id, record.cancel_event)
+
+            def _runner() -> None:
+                with self._lock:
+                    if record.cancel_event.is_set():
+                        record.status = "cancelled"
+                        record.finished_at = _utc_now_iso()
+                        return
+                    record.status = "running"
+                    record.started_at = _utc_now_iso()
+                try:
+                    outcome = work(ctx)
+                except (JobCancelled, ComfyCancelledError) as exc:
+                    with self._lock:
+                        record.status = "cancelled"
+                        record.error = str(exc)
+                        record.finished_at = _utc_now_iso()
+                except MVDError as exc:
+                    log.warning("Background MCP job %s (%s) failed: %s", job_id, stage, exc)
+                    with self._lock:
+                        record.status = "failed"
+                        record.error = str(exc)
+                        record.finished_at = _utc_now_iso()
+                except Exception:
+                    log.exception("Background MCP job %s (%s) failed", job_id, stage)
+                    with self._lock:
+                        record.status = "failed"
+                        record.error = "Internal server error."
+                        record.finished_at = _utc_now_iso()
+                else:
+                    with self._lock:
+                        record.status = "cancelled" if record.cancel_event.is_set() else "succeeded"
+                        record.result = outcome
+                        record.finished_at = _utc_now_iso()
+
+            thread = threading.Thread(target=_runner, name=f"mvd-mcp-{job_id}", daemon=True)
             self._jobs[job_id] = record
             self._order.append(job_id)
             self._threads[job_id] = thread
+            if scoped_idem_key is not None:
+                self._idempotency[scoped_idem_key] = job_id
             self._prune_locked()
             initial = record.snapshot(event_limit=0)
         try:
@@ -219,6 +260,8 @@ class JobManager:
             with self._lock:
                 self._jobs.pop(job_id, None)
                 self._threads.pop(job_id, None)
+                if scoped_idem_key is not None and self._idempotency.get(scoped_idem_key) == job_id:
+                    self._idempotency.pop(scoped_idem_key, None)
                 self._order = deque(jid for jid in self._order if jid != job_id)
             raise
         return initial
@@ -285,8 +328,12 @@ class JobManager:
         for jid in self._order:
             record = self._jobs.get(jid)
             if excess > 0 and (record is None or record.status in _TERMINAL_STATES):
-                self._jobs.pop(jid, None)
+                removed = self._jobs.pop(jid, None)
                 self._threads.pop(jid, None)
+                if removed is not None and removed.idempotency_key is not None:
+                    rem_key = (removed.project_dir, removed.stage, removed.idempotency_key)
+                    if self._idempotency.get(rem_key) == jid:
+                        self._idempotency.pop(rem_key, None)
                 excess -= 1
             else:
                 kept.append(jid)

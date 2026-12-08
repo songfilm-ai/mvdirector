@@ -12,6 +12,7 @@ into its provider's wire format.
 from __future__ import annotations
 
 import base64
+import inspect
 import io
 import json
 import logging
@@ -21,10 +22,12 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 import numpy as np
 from PIL import Image
@@ -38,6 +41,8 @@ log = logging.getLogger("mvdirector.llm")
 T = TypeVar("T", bound=BaseModel)
 ContentBlock = dict[str, Any]
 Message = dict[str, Any]  # {"role": "user" | "assistant", "content": str | list[ContentBlock]}
+ImageDetail = Literal["auto", "low", "high"]
+ReasoningEffort = Literal["none", "low", "medium", "high"]
 
 MAX_IMAGE_SIDE = 1024
 IMAGE_TOKEN_ESTIMATE = 1000  # rough cost of one image, for context warnings only
@@ -45,29 +50,176 @@ AUDIO_TOKEN_ESTIMATE = 4000  # rough cost of one attached song clip, for context
 MAX_AUDIO_SECONDS = 360.0
 MAX_AUDIO_BYTES = 6 * 1024 * 1024
 _MAX_CORRECTION_CHARS = 1500
+_IMAGE_CACHE_MAX = 128
+_HINT_PARAM_NAMES = ("cache_system", "max_tokens", "reasoning_effort")
+_VALID_IMAGE_DETAILS = frozenset({"auto", "low", "high"})
+_VALID_REASONING_EFFORTS = frozenset({"none", "low", "medium", "high"})
+
+_IMAGE_CACHE_LOCK = threading.Lock()
+_IMAGE_CACHE: OrderedDict[tuple[str, int, int, int], str] = OrderedDict()
+
+_SIGNATURE_CACHE_LOCK = threading.Lock()
+_SIGNATURE_CACHE: dict[type[Any], frozenset[str]] = {}
+
+_REQUEST_HINTS_LOCAL = threading.local()
+
+
+@dataclass(frozen=True)
+class _RequestHints:
+    cache_system: bool = False
+    max_tokens: int | None = None
+    reasoning_effort: ReasoningEffort | None = None
+
+
+def current_request_hints() -> _RequestHints:
+    """Return the per-call capability hints active for the current backend ``_send``."""
+    hints = getattr(_REQUEST_HINTS_LOCAL, "hints", None)
+    return hints if isinstance(hints, _RequestHints) else _RequestHints()
+
+
+@contextmanager
+def _push_request_hints(hints: _RequestHints) -> Iterator[None]:
+    prev = getattr(_REQUEST_HINTS_LOCAL, "hints", None)
+    _REQUEST_HINTS_LOCAL.hints = hints
+    try:
+        yield
+    finally:
+        _REQUEST_HINTS_LOCAL.hints = prev
+
+
+def clear_image_block_cache() -> None:
+    """Clear the bounded ``image_block`` encoding cache."""
+    with _IMAGE_CACHE_LOCK:
+        _IMAGE_CACHE.clear()
 
 
 class LLMClient(Protocol):
-    def complete_json(self, *, system: str, content: list[ContentBlock], schema: type[T]) -> T:
+    def complete_json(
+        self,
+        *,
+        system: str,
+        content: list[ContentBlock],
+        schema: type[T],
+        cache_system: bool = False,
+        max_tokens: int | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> T:
         """Send one request and return the reply parsed into ``schema``."""
 
 
-def text_block(text: str) -> ContentBlock:
-    return {"type": "text", "text": text}
-
-
-def image_block(image: Path | np.ndarray) -> ContentBlock:
-    """Encode an image file or RGB array as a JPEG block, downscaled to save tokens."""
-    if isinstance(image, Path):
-        with Image.open(image) as opened:
-            pil = opened.convert("RGB")
+def _supported_hint_params(client: object) -> frozenset[str]:
+    cls = type(client)
+    instance_dict = getattr(client, "__dict__", None)
+    overridden_on_instance = isinstance(instance_dict, dict) and "complete_json" in instance_dict
+    if not overridden_on_instance:
+        with _SIGNATURE_CACHE_LOCK:
+            cached = _SIGNATURE_CACHE.get(cls)
+        if cached is not None:
+            return cached
+    fn = getattr(client, "complete_json", None)
+    if fn is None:
+        return frozenset()
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        supported: frozenset[str] = frozenset()
     else:
-        pil = Image.fromarray(image).convert("RGB")
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            supported = frozenset(_HINT_PARAM_NAMES)
+        else:
+            supported = frozenset(
+                name
+                for name in _HINT_PARAM_NAMES
+                if name in params
+                and params[name].kind
+                in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+    if not overridden_on_instance:
+        with _SIGNATURE_CACHE_LOCK:
+            _SIGNATURE_CACHE[cls] = supported
+    return supported
+
+
+def call_complete_json(
+    client: Any,
+    *,
+    system: str,
+    content: list[ContentBlock],
+    schema: type[T],
+    cache_system: bool = False,
+    max_tokens: int | None = None,
+    reasoning_effort: ReasoningEffort | None = None,
+) -> T:
+    """Call ``client.complete_json``, forwarding only hint kwargs the client accepts."""
+    supported = _supported_hint_params(client)
+    kwargs: dict[str, Any] = {
+        "system": system,
+        "content": content,
+        "schema": schema,
+    }
+    if "cache_system" in supported:
+        kwargs["cache_system"] = cache_system
+    if "max_tokens" in supported:
+        kwargs["max_tokens"] = max_tokens
+    if "reasoning_effort" in supported:
+        kwargs["reasoning_effort"] = reasoning_effort
+    return client.complete_json(**kwargs)
+
+
+def text_block(text: str, *, cacheable: bool = False) -> ContentBlock:
+    block: ContentBlock = {"type": "text", "text": text}
+    if cacheable:
+        block["cacheable"] = True
+    return block
+
+
+def _encode_pil_jpeg(pil: Image.Image) -> str:
     pil.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
     buffer = io.BytesIO()
     pil.save(buffer, format="JPEG", quality=85)
-    data = base64.standard_b64encode(buffer.getvalue()).decode("ascii")
-    return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}}
+    return base64.standard_b64encode(buffer.getvalue()).decode("ascii")
+
+
+def image_block(
+    image: Path | np.ndarray,
+    *,
+    cacheable: bool = False,
+    detail: ImageDetail = "auto",
+) -> ContentBlock:
+    """Encode an image file or RGB array as a JPEG block, downscaled to save tokens."""
+    if detail not in _VALID_IMAGE_DETAILS:
+        raise ValueError(f"Invalid image detail {detail!r}; expected 'auto', 'low', or 'high'.")
+    if isinstance(image, Path):
+        resolved = image.resolve()
+        st = resolved.stat()
+        key = (str(resolved), st.st_mtime_ns, st.st_size, MAX_IMAGE_SIDE)
+        with _IMAGE_CACHE_LOCK:
+            cached = _IMAGE_CACHE.get(key)
+            if cached is not None:
+                _IMAGE_CACHE.move_to_end(key)
+        if cached is None:
+            with Image.open(resolved) as opened:
+                pil = opened.convert("RGB")
+            encoded = _encode_pil_jpeg(pil)
+            with _IMAGE_CACHE_LOCK:
+                _IMAGE_CACHE[key] = encoded
+                _IMAGE_CACHE.move_to_end(key)
+                while len(_IMAGE_CACHE) > _IMAGE_CACHE_MAX:
+                    _IMAGE_CACHE.popitem(last=False)
+            data = encoded
+        else:
+            data = cached
+    else:
+        data = _encode_pil_jpeg(Image.fromarray(image).convert("RGB"))
+    block: ContentBlock = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/jpeg", "data": data},
+    }
+    if cacheable:
+        block["cacheable"] = True
+    if detail != "auto":
+        block["detail"] = detail
+    return block
 
 
 def audio_block(
@@ -141,21 +293,48 @@ def complete_json_with_optional_audio(
     text: str,
     schema: type[T],
     audio_path: Path | None = None,
+    cache_system: bool = False,
+    max_tokens: int | None = None,
+    reasoning_effort: ReasoningEffort | None = None,
 ) -> T:
     """Send a JSON completion with optional audio, falling back to text on rejection."""
     text_only = [text_block(text)]
     attached = maybe_audio_block(llm, audio_path)
     if attached is None:
-        return llm.complete_json(system=system, content=text_only, schema=schema)
+        return call_complete_json(
+            llm,
+            system=system,
+            content=text_only,
+            schema=schema,
+            cache_system=cache_system,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
     try:
-        return llm.complete_json(system=system, content=[*text_only, attached], schema=schema)
+        return call_complete_json(
+            llm,
+            system=system,
+            content=[*text_only, attached],
+            schema=schema,
+            cache_system=cache_system,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
     except LLMUnavailableError:
         raise
     except LLMError as exc:
         log.warning(
             "Model rejected request with attached audio (%s); retrying with text cues only.", exc
         )
-        return llm.complete_json(system=system, content=text_only, schema=schema)
+        return call_complete_json(
+            llm,
+            system=system,
+            content=text_only,
+            schema=schema,
+            cache_system=cache_system,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
 
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -271,8 +450,10 @@ def estimate_tokens(system: str, messages: list[Message]) -> int:
     return chars // 4 + images * IMAGE_TOKEN_ESTIMATE + audios * AUDIO_TOKEN_ESTIMATE
 
 
-def schema_prompt(system: str, schema: type[BaseModel]) -> str:
+def schema_prompt(system: str, schema: type[BaseModel], *, include_schema: bool = True) -> str:
     """The system prompt plus the instruction to reply with JSON matching ``schema``."""
+    if not include_schema:
+        return f"{system}\n\nReply with a single JSON object and nothing else."
     return (
         f"{system}\n\nReply with a single JSON object and nothing else. "
         f"It must match this JSON Schema:\n{json.dumps(schema.model_json_schema())}"
@@ -312,6 +493,7 @@ class TokenUsage:
     output_tokens: int = 0
     thoughts_tokens: int = 0
     cached_tokens: int = 0
+    cache_creation_tokens: int = 0
 
     def __add__(self, other: TokenUsage) -> TokenUsage:
         return TokenUsage(
@@ -319,6 +501,7 @@ class TokenUsage:
             output_tokens=self.output_tokens + other.output_tokens,
             thoughts_tokens=self.thoughts_tokens + other.thoughts_tokens,
             cached_tokens=self.cached_tokens + other.cached_tokens,
+            cache_creation_tokens=self.cache_creation_tokens + other.cache_creation_tokens,
         )
 
 
@@ -388,8 +571,31 @@ class ChatBackend(ABC):
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def complete_json(self, *, system: str, content: list[ContentBlock], schema: type[T]) -> T:
-        system_prompt = schema_prompt(system, schema)
+    def _enforces_schema_natively(self) -> bool:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                return getattr(self, "_json_mode", "off") == "schema"
+        return getattr(self, "_json_mode", "off") == "schema"
+
+    def complete_json(
+        self,
+        *,
+        system: str,
+        content: list[ContentBlock],
+        schema: type[T],
+        cache_system: bool = False,
+        max_tokens: int | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> T:
+        if max_tokens is not None and (
+            isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+        ):
+            raise LLMError(f"max_tokens must be a positive integer, got {max_tokens!r}.")
+        if reasoning_effort is not None and reasoning_effort not in _VALID_REASONING_EFFORTS:
+            raise LLMError(f"Invalid reasoning_effort {reasoning_effort!r}.")
+        include_schema = not self._enforces_schema_natively()
+        system_prompt = schema_prompt(system, schema, include_schema=include_schema)
         messages: list[Message] = [{"role": "user", "content": content}]
         self._warn_if_large(system_prompt, messages)
         with self._telemetry_lock:
@@ -404,13 +610,24 @@ class ChatBackend(ABC):
         error_text: str | None = None
         last_error: Exception | None = None
         reply = Reply("")
+        effective_max_tokens = max_tokens if max_tokens is not None else self._max_tokens
+        hints = _RequestHints(
+            cache_system=bool(cache_system),
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
         try:
             for attempt_idx in range(2):
                 attempts = attempt_idx + 1
                 if attempt_idx > 0:
                     schema_retries += 1
+                    current_include_schema = not self._enforces_schema_natively()
+                    if current_include_schema != include_schema:
+                        include_schema = current_include_schema
+                        system_prompt = schema_prompt(system, schema, include_schema=include_schema)
                 try:
-                    reply = self._send(system_prompt, messages, schema)
+                    with _push_request_hints(hints):
+                        reply = self._send(system_prompt, messages, schema)
                 except LLMError as exc:
                     if is_refusal_error(exc):
                         refused = True
@@ -455,7 +672,7 @@ class ChatBackend(ABC):
                         truncated = True
                         # A correction cannot help: the reply needs more room, not different words.
                         err = LLMError(
-                            f"The model's reply was cut off at max_tokens ({self._max_tokens}) "
+                            f"The model's reply was cut off at max_tokens ({effective_max_tokens}) "
                             "before the JSON was complete. Raise llm.max_tokens in project.yaml, "
                             "or lower llm.shots_per_request."
                         )

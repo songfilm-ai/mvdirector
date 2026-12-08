@@ -25,8 +25,10 @@ import numpy as np
 from PIL import Image
 
 from mvdirector import media
+from mvdirector import tuning as tuning_mod
 from mvdirector.audio import broadcast_qa as broadcast_qa_mod
 from mvdirector.audio import foley as foley_mod
+from mvdirector.audio import genre as genre_mod
 from mvdirector.config import VideoConfig
 from mvdirector.errors import ConfigError, MediaToolError, MVDError
 from mvdirector.models import (
@@ -38,6 +40,7 @@ from mvdirector.models import (
     RetryStrategy,
     Shot,
     ShotType,
+    UpscaleWindow,
 )
 from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
@@ -458,6 +461,60 @@ def clip_timing(
     )
 
 
+_MIN_TRIMMED_UPSCALE_FRAMES = 21
+_MIN_TRIM_SAVED_FRAMES = 4
+
+
+def played_window(
+    shot: Shot,
+    video: Attempt,
+    still: Attempt | None,
+    *,
+    fps: int | Fraction,
+    source_fps: float,
+    clip_frames: int,
+    frames: int,
+    margin_frames: int,
+    sync_delay_compensation: bool,
+) -> UpscaleWindow | None:
+    """Source-frame slice played by assembly plus ``margin_frames`` safety padding per side.
+
+    Returns ``None`` when trimming is unsafe or saves too few frames (rate mismatch, too few
+    frames for temporal upscalers, or fewer than ``_MIN_TRIM_SAVED_FRAMES`` saved).
+    """
+    fps_val = float(fps)
+    if (
+        frames <= 0
+        or clip_frames <= 0
+        or not math.isfinite(source_fps)
+        or source_fps <= 0.0
+        or not math.isfinite(fps_val)
+        or fps_val <= 0.0
+        or abs(source_fps - fps_val) > 0.05
+    ):
+        return None
+    timing = clip_timing(shot, video, still, sync_delay_compensation=sync_delay_compensation)
+    needed_start = source_frame_index(timing.in_point, False, 0, fps, source_fps)
+    needed_end = needed_start + frames + (1 if timing.drop_first_frame else 0)
+    if needed_start >= clip_frames:
+        return None
+    pad = max(0, margin_frames)
+    win_start = max(0, needed_start - pad)
+    win_end = min(clip_frames, needed_end + pad)
+    win_frames = win_end - win_start
+    if win_frames < _MIN_TRIMMED_UPSCALE_FRAMES:
+        return None
+    if clip_frames - win_frames < _MIN_TRIM_SAVED_FRAMES:
+        return None
+    return UpscaleWindow(
+        start_frame=win_start,
+        frames=win_frames,
+        margin_head=needed_start - win_start,
+        margin_tail=max(0, win_end - needed_end),
+        source_fps=source_fps,
+    )
+
+
 def plan_clips(
     project: Project, manifest: Manifest, force: bool, *, draft: bool = False
 ) -> list[ClipPlan]:
@@ -501,6 +558,7 @@ def plan_clips(
         tail_handle = max(0.0, shot.audio_slice.end - shot.end)
         if video is not None and video.path:
             source_rel = video.path
+            used_upscaled = False
             if (
                 not draft
                 and shot.video.upscaled_path
@@ -508,7 +566,16 @@ def plan_clips(
                 and project.path(shot.video.upscaled_path).is_file()
             ):
                 source_rel = shot.video.upscaled_path
+                used_upscaled = True
             timing = clip_timing(shot, video, still, sync_delay_compensation=use_sync_delay)
+            plan_head_handle = round(max(0.0, timing.in_point - timing.sync_delay), 4)
+            plan_sync_delay = timing.sync_delay
+            plan_tail_handle = tail_handle
+            if used_upscaled and shot.video.upscaled_window is not None:
+                win = shot.video.upscaled_window
+                plan_head_handle = _truncate_seek_seconds(win.margin_head / win.source_fps)
+                plan_sync_delay = 0.0
+                plan_tail_handle = round(win.margin_tail / win.source_fps, 4)
             actual_fps = (
                 float(video.actual_fps)
                 if (
@@ -525,11 +592,11 @@ def plan_clips(
                     frames,
                     project.path(source_rel),
                     True,
-                    round(max(0.0, timing.in_point - timing.sync_delay), 4),
-                    sync_delay=timing.sync_delay,
+                    plan_head_handle,
+                    sync_delay=plan_sync_delay,
                     drop_first_frame=timing.drop_first_frame,
                     continuity=timing.continuity,
-                    tail_handle=tail_handle,
+                    tail_handle=plan_tail_handle,
                     transition_in=shot.transition_in,
                     actual_fps=actual_fps,
                     step_down_fps=step_down_fps,
@@ -983,6 +1050,8 @@ def intercut_plans(
     active_rate = (
         as_frame_rate(fps_rate) if fps_rate is not None else effective_frame_rate(manifest)
     )
+    genre_name = analysis.genre.genre.lower() if analysis.genre is not None else None
+    effective_min_intensity = max(min_intensity, 0.90) if genre_name == "ballad" else min_intensity
 
     used_ids: set[str] = {p.shot_id for p in plans}
     result: list[ClipPlan] = []
@@ -997,7 +1066,7 @@ def intercut_plans(
                 analysis.beats,
                 active_rate,
                 tempo_bpm=analysis.tempo_bpm,
-                min_intensity=min_intensity,
+                min_intensity=effective_min_intensity,
                 anticipation_frames=safe_anticipation,
                 used_ids=used_ids,
             )
@@ -1008,8 +1077,13 @@ def intercut_plans(
         next_is_continue = (
             idx + 1 < len(plans) and plans[idx + 1].continuity is ContinuityMode.CONTINUE
         )
+        dense_narrative_lyrics = (
+            genre_name in ("hiphop", "ballad")
+            and tuning_mod.shot_syllable_rate(shot.lyrics, shot.duration) >= 3.5
+        )
         eligible = (
             shot.type is not ShotType.LIPSYNC
+            and not dense_narrative_lyrics
             and plan.is_video
             and plan.source is not None
             and plan.continuity is ContinuityMode.CUT
@@ -1430,27 +1504,38 @@ def assemble(
     timeline_rate = effective_frame_rate(manifest, video_cfg)
     timeline_fps_f = float(timeline_rate)
     timescale = mp4_video_track_timescale(timeline_rate)
-    if video_cfg.assembly_intercut:
-        try:
-            analysis = project.load_analysis()
-        except Exception as exc:  # noqa: BLE001
+    analysis: Analysis | None = None
+    try:
+        analysis = project.load_analysis()
+    except Exception as exc:  # noqa: BLE001
+        if video_cfg.assembly_intercut:
             log.warning("Skipping assembly intercut: could not load analysis (%s)", exc)
-        else:
-            before_count = len(plans)
-            plans = intercut_plans(
-                plans,
-                manifest,
-                analysis,
-                min_intensity=video_cfg.assembly_intercut_min_intensity,
-                anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
-                fps_rate=timeline_rate,
+    assembly_tempo = (
+        analysis.tempo_bpm
+        if analysis is not None and math.isfinite(analysis.tempo_bpm) and analysis.tempo_bpm > 0.0
+        else None
+    )
+    assembly_genre = (
+        genre_mod.resolve_genre_name(analysis, project.config.music.genre)
+        if analysis is not None or project.config.music.genre != "auto"
+        else None
+    )
+    if video_cfg.assembly_intercut and analysis is not None:
+        before_count = len(plans)
+        plans = intercut_plans(
+            plans,
+            manifest,
+            analysis,
+            min_intensity=video_cfg.assembly_intercut_min_intensity,
+            anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
+            fps_rate=timeline_rate,
+        )
+        if len(plans) != before_count:
+            log.info(
+                "Assembly intercut expanded %d shot(s) into %d beat-locked clip(s).",
+                before_count,
+                len(plans),
             )
-            if len(plans) != before_count:
-                log.info(
-                    "Assembly intercut expanded %d shot(s) into %d beat-locked clip(s).",
-                    before_count,
-                    len(plans),
-                )
     mix = project.input_path(project.config.inputs.mix, "mix")
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1463,7 +1548,12 @@ def assemble(
 
     def _pair_seconds(plan: ClipPlan) -> float:
         if plan.transition_in is not None:  # typed per cut by the scored cutter
-            return auto_transition_seconds(video_cfg)
+            return auto_transition_seconds(
+                video_cfg,
+                transition=plan.transition_in,
+                tempo_bpm=assembly_tempo,
+                genre=assembly_genre,
+            )
         return video_cfg.transition_seconds
 
     with tempfile.TemporaryDirectory(prefix="mvd_assemble_") as tmp:
@@ -1720,13 +1810,21 @@ def assemble(
             foley_mod.write_leveled_foley(
                 sfx_src, leveled_sfx, max_seconds=max(0.05, shot.end - shot.start)
             )
+            shot_syl = tuning_mod.shot_syllable_rate(shot.lyrics, shot.duration)
+            fade_s, eff_duck_db, eff_gain_db, _ = foley_mod.beat_scaled_foley_params(
+                tempo_bpm=assembly_tempo,
+                syllables_per_second=shot_syl if shot_syl > 0.0 else None,
+                base_duck_db=shot.sfx_duck_db,
+                base_gain_db=shot.sfx_gain_db,
+            )
             sfx_cues.append(
                 foley_mod.DiegeticCue(
                     audio_path=leveled_sfx,
                     start=shot.start,
                     end=shot.end,
-                    gain_db=shot.sfx_gain_db,
-                    duck_db=shot.sfx_duck_db,
+                    gain_db=eff_gain_db,
+                    duck_db=eff_duck_db,
+                    fade_seconds=fade_s,
                 )
             )
         if sfx_cues:

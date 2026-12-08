@@ -10,19 +10,23 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image, UnidentifiedImageError
 
 from mvdirector import media
-from mvdirector.comfy.client import ComfyClient
+from mvdirector.comfy.client import ComfyClient, call_comfy_run, linked_cancel_event
 from mvdirector.comfy.workflow import WorkflowTemplate
 from mvdirector.config import validate_max_concurrency
-from mvdirector.errors import ConfigError, MediaToolError
+from mvdirector.errors import BudgetExceeded, ComfyCancelledError, ConfigError, MediaToolError
 from mvdirector.project import Project, require_safe_id
 from mvdirector.store import path_is_file
+
+if TYPE_CHECKING:
+    from mvdirector.generation.runner import RunBudget
 
 log = logging.getLogger(__name__)
 
@@ -39,10 +43,14 @@ def render_candidate_batch(
     extension: str = ".png",
     *,
     max_concurrency: int = 1,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
 ) -> list[Path]:
     """Render ``count`` candidate files into ``folder`` with deterministic sequential seeds."""
     if isinstance(count, bool) or count < 1:
         raise ConfigError(f"{label} candidate count must be >= 1, got {count}.")
+    if cancel_event is not None and cancel_event.is_set():
+        raise ComfyCancelledError(f"{label} cancelled.")
     effective_concurrency = validate_max_concurrency(max_concurrency)
     safe_prefix = require_safe_id(prefix, "candidate prefix")
     resolved_folder = folder.resolve()
@@ -60,7 +68,27 @@ def render_candidate_batch(
     if worker_count <= 1:
         paths: list[Path] = []
         for index, destination, graph in tasks:
-            paths.append(comfy.run(graph, template.bindings.output, destination))
+            if cancel_event is not None and cancel_event.is_set():
+                raise ComfyCancelledError(f"{label} cancelled.")
+            if budget is not None:
+                budget.consume()
+            t0 = time.monotonic()
+            try:
+                out = call_comfy_run(
+                    comfy,
+                    graph,
+                    template.bindings.output,
+                    destination,
+                    cancel_event=cancel_event,
+                )
+            except ComfyCancelledError:
+                if budget is not None:
+                    budget.refund()
+                raise
+            finally:
+                if budget is not None:
+                    budget.record_gpu_seconds(time.monotonic() - t0)
+            paths.append(out)
             log.info("%s candidate %d saved to %s", label, index + 1, destination)
         return paths
 
@@ -68,43 +96,85 @@ def render_candidate_batch(
     first_error: BaseException | None = None
     error_lock = threading.Lock()
 
-    def _run_one(item: tuple[int, Path, dict[str, Any]]) -> tuple[int, Path] | None:
+    def _record_err(exc: BaseException) -> None:
         nonlocal first_error
-        if abort_event.is_set():
-            return None
-        idx, dest, gr = item
-        try:
-            out = comfy.run(gr, template.bindings.output, dest)
-        except BaseException as exc:
-            with error_lock:
-                if first_error is None:
-                    first_error = exc
-            abort_event.set()
-            raise
-        log.info("%s candidate %d saved to %s", label, idx + 1, dest)
-        return idx, out
+        with error_lock:
+            if (
+                first_error is None
+                or (
+                    isinstance(first_error, BudgetExceeded)
+                    and not isinstance(exc, (BudgetExceeded, ComfyCancelledError))
+                )
+                or (
+                    isinstance(exc, ComfyCancelledError)
+                    and cancel_event is not None
+                    and cancel_event.is_set()
+                    and not isinstance(first_error, ComfyCancelledError)
+                )
+            ):
+                first_error = exc
+        abort_event.set()
 
-    ordered: list[Path | None] = [None] * len(tasks)
-    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-cand") as pool:
-        futures = [pool.submit(_run_one, item) for item in tasks]
-        try:
-            for fut in as_completed(futures):
-                if abort_event.is_set():
-                    for pending in futures:
-                        pending.cancel()
-                if not fut.cancelled():
-                    res = fut.result()
-                    if res is not None:
-                        idx, out = res
-                        ordered[idx] = out
-        except BaseException:
-            abort_event.set()
-            for pending in futures:
-                pending.cancel()
-            raise
+    with linked_cancel_event(abort_event, cancel_event) as effective_cancel:
+
+        def _run_one(item: tuple[int, Path, dict[str, Any]]) -> tuple[int, Path] | None:
+            if cancel_event is not None and cancel_event.is_set():
+                err = ComfyCancelledError(f"{label} cancelled.")
+                _record_err(err)
+                raise err
+            if abort_event.is_set():
+                return None
+            idx, dest, gr = item
+            try:
+                if budget is not None:
+                    budget.consume()
+                t0 = time.monotonic()
+                try:
+                    out = call_comfy_run(
+                        comfy,
+                        gr,
+                        template.bindings.output,
+                        dest,
+                        cancel_event=effective_cancel,
+                    )
+                except ComfyCancelledError:
+                    if budget is not None:
+                        budget.refund()
+                    raise
+                finally:
+                    if budget is not None:
+                        budget.record_gpu_seconds(time.monotonic() - t0)
+            except BaseException as exc:
+                _record_err(exc)
+                raise
+            log.info("%s candidate %d saved to %s", label, idx + 1, dest)
+            return idx, out
+
+        ordered: list[Path | None] = [None] * len(tasks)
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-cand") as pool:
+            futures = [pool.submit(_run_one, item) for item in tasks]
+            try:
+                for fut in as_completed(futures):
+                    if abort_event.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                    if not fut.cancelled():
+                        res = fut.result()
+                        if res is not None:
+                            idx, out = res
+                            ordered[idx] = out
+            except BaseException as exc:
+                _record_err(exc)
+                for pending in futures:
+                    pending.cancel()
+                if first_error is not None and first_error is not exc:
+                    raise first_error from exc
+                raise
 
     if first_error is not None:
         raise first_error
+    if cancel_event is not None and cancel_event.is_set():
+        raise ComfyCancelledError(f"{label} cancelled.")
     return [p for p in ordered if p is not None]
 
 
