@@ -1911,6 +1911,15 @@ class RetryConfig(_Section):
             "mismatched character still."
         ),
     )
+    restart_still_on_frame1_defect: bool = Field(
+        default=True,
+        description=(
+            "When video attempt 1 fails vision QC due to a defect already present in frame 1 "
+            "(such as an excluded element or duplicated hero prop), restart from a regenerated "
+            "still (up to max_still_restarts) instead of burning remaining video retries on a "
+            "broken starting frame."
+        ),
+    )
     strategies: list[RetryStrategy] = Field(
         default_factory=lambda: [
             RetryStrategy.NEW_SEED,
