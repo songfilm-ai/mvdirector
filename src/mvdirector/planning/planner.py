@@ -16,6 +16,7 @@ import math
 import re
 import statistics
 import unicodedata
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -1519,7 +1520,9 @@ def _character_token_pattern(token: str) -> tuple[re.Pattern[str], str]:
     if not has_alpha:
         return re.compile(rf"\b{re.escape(token)}\b"), "numeric"
     if token.upper() != token.lower():
-        return re.compile(rf"\b{re.escape(token)}\b", flags=re.IGNORECASE), "cased"
+        left = r"\b" if (token[0].isalnum() or token[0] == "_") else r"(?<!\w)"
+        right = r"\b" if (token[-1].isalnum() or token[-1] == "_") else r"(?!\w)"
+        return re.compile(rf"{left}{re.escape(token)}{right}", flags=re.IGNORECASE), "cased"
     if any(is_syllabic_char(ch) for ch in token):
         return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])"), "unicameral"
     return re.compile(rf"\b{re.escape(token)}\b"), "unicameral"
@@ -1529,8 +1532,82 @@ def _is_proper_token_match(match_text: str, kind: str) -> bool:
     if kind == "numeric":
         return False
     if kind == "cased":
-        return match_text[0].isupper()
+        for ch in match_text:
+            if ch.upper() != ch.lower():
+                return ch.isupper()
+        return False
     return True
+
+
+def _ascii_fold_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Fold ``text`` via ``ascii_fold`` and map each folded char back to its source span."""
+    folded_chars: list[str] = []
+    source_spans: list[tuple[int, int]] = []
+    for idx, ch in enumerate(text):
+        piece = ascii_fold(ch)
+        if not piece:
+            if source_spans:
+                prev_s, _ = source_spans[-1]
+                source_spans[-1] = (prev_s, idx + 1)
+            continue
+        for folded_ch in piece:
+            folded_chars.append(folded_ch)
+            source_spans.append((idx, idx + 1))
+    return "".join(folded_chars), source_spans
+
+
+def _find_character_spans(
+    text: str | None, characters: dict[str, Character], *, proper_noun_only: bool = False
+) -> list[tuple[int, int, str]]:
+    """Non-overlapping ``(start, end, cid)`` mentions in ``text``, ordered by ``start``.
+
+    Overlapping mentions resolve longest-match-first so a shorter character name never falsely
+    matches inside a longer compound character name (e.g. "Maya" inside "Young Maya").
+    """
+    if not text or not characters:
+        return []
+    folded_text: str | None = None
+    folded_spans: list[tuple[int, int]] = []
+    candidates: list[tuple[int, int, int, str]] = []
+    for char_order, (cid, char) in enumerate(characters.items()):
+        for token in _character_tokens(cid, char):
+            pattern, kind = _character_token_pattern(token)
+            matched_token = False
+            for match in pattern.finditer(text):
+                if proper_noun_only and not _is_proper_token_match(match.group(0), kind):
+                    continue
+                end = match.end()
+                while end < len(text) and unicodedata.category(text[end]).startswith("M"):
+                    end += 1
+                candidates.append((match.start(), end, char_order, cid))
+                matched_token = True
+            if not matched_token and kind == "cased" and token.isascii():
+                if folded_text is None:
+                    folded_text, folded_spans = _ascii_fold_with_spans(text)
+                if folded_text != text:
+                    for match in pattern.finditer(folded_text):
+                        if proper_noun_only and not _is_proper_token_match(match.group(0), kind):
+                            continue
+                        if match.end() > match.start():
+                            src_start = folded_spans[match.start()][0]
+                            src_end = folded_spans[match.end() - 1][1]
+                            candidates.append((src_start, src_end, char_order, cid))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2]))
+    accepted_starts: list[int] = []
+    accepted_ends: list[int] = []
+    accepted_cids: list[str] = []
+    for start, end, _order, cid in candidates:
+        pos = bisect_left(accepted_starts, start)
+        if pos > 0 and accepted_ends[pos - 1] > start:
+            continue
+        if pos < len(accepted_starts) and accepted_starts[pos] < end:
+            continue
+        accepted_starts.insert(pos, start)
+        accepted_ends.insert(pos, end)
+        accepted_cids.insert(pos, cid)
+    return list(zip(accepted_starts, accepted_ends, accepted_cids))
 
 
 def _characters_in_text(
@@ -1541,33 +1618,40 @@ def _characters_in_text(
     When ``proper_noun_only`` is true, cased scripts require a capital initial so common words
     matching a character name (such as "grace" or "dawn") are left alone in prose prompts, numeric
     ids are ignored in prose, and unicameral script names (such as CJK or Hangul) match directly.
+    Overlapping mentions resolve longest-match-first so a shorter character name never falsely
+    matches inside a longer compound character name (e.g. "Maya" inside "Young Maya").
     """
-    if not text or not characters:
-        return []
-    folded_text: str | None = None
-    found: list[tuple[int, str]] = []
-    for cid, char in characters.items():
-        positions: list[int] = []
-        for token in _character_tokens(cid, char):
-            pattern, kind = _character_token_pattern(token)
-            matched_token = False
-            for match in pattern.finditer(text):
-                if proper_noun_only and not _is_proper_token_match(match.group(0), kind):
-                    continue
-                positions.append(match.start())
-                matched_token = True
-            if not matched_token and kind == "cased" and token.isascii():
-                if folded_text is None:
-                    folded_text = ascii_fold(text)
-                if folded_text != text:
-                    for match in pattern.finditer(folded_text):
-                        if proper_noun_only and not _is_proper_token_match(match.group(0), kind):
-                            continue
-                        positions.append(match.start())
-        if positions:
-            found.append((min(positions), cid))
-    found.sort(key=lambda item: item[0])
-    return [cid for _, cid in found]
+    seen: list[str] = []
+    for _start, _end, cid in _find_character_spans(
+        text, characters, proper_noun_only=proper_noun_only
+    ):
+        if cid not in seen:
+            seen.append(cid)
+    return seen
+
+
+def _replace_character_mentions(
+    text: str,
+    wrong_ids: set[str],
+    target: str,
+    characters: dict[str, Character],
+) -> str:
+    """Replace non-overlapping proper-noun mentions of ``wrong_ids`` in a single pass."""
+    if not text or not wrong_ids:
+        return text
+    spans = _find_character_spans(text, characters, proper_noun_only=True)
+    parts: list[str] = []
+    cursor = 0
+    for start, end, cid in spans:
+        if cid not in wrong_ids:
+            continue
+        parts.append(text[cursor:start])
+        parts.append(target)
+        cursor = end
+    if cursor == 0:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _fix_mismatched_singer_prompt(
@@ -1578,19 +1662,13 @@ def _fix_mismatched_singer_prompt(
     if not mentioned or primary_id in mentioned:
         return
     target = characters[primary_id].name or primary_id
-
-    for wrong_id in mentioned:
-        wrong_char = characters[wrong_id]
-        for token in _character_tokens(wrong_id, wrong_char):
-            pattern, kind = _character_token_pattern(token)
-
-            def _replace_if_proper(match: re.Match[str], token_kind: str = kind) -> str:
-                return (
-                    target if _is_proper_token_match(match.group(0), token_kind) else match.group(0)
-                )
-
-            shot.still_prompt = pattern.sub(_replace_if_proper, shot.still_prompt)
-            shot.motion_prompt = pattern.sub(_replace_if_proper, shot.motion_prompt)
+    wrong_ids = set(mentioned)
+    shot.still_prompt = _replace_character_mentions(
+        shot.still_prompt, wrong_ids, target, characters
+    )
+    shot.motion_prompt = _replace_character_mentions(
+        shot.motion_prompt, wrong_ids, target, characters
+    )
 
 
 _LOW_REGISTER_RE = re.compile(
@@ -2154,6 +2232,8 @@ def _populate_slice_mutes(
     singing_spans: list[tuple[float, float]] = (
         aligned_lyric_spans if aligned_lyric_spans else vocal_spans
     )
+    solo_turn_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    has_multi_voice_turns = len(solo_turn_voices) >= 2 or len(set(voice_map.values())) >= 2
     for idx, shot in enumerate(shots):
         if shot.type is not ShotType.LIPSYNC:
             shot.audio_slice.mute_spans = []
@@ -2185,7 +2265,7 @@ def _populate_slice_mutes(
                 if next_singers and next_singers != active:
                     handle_mutes.append((shot.end, s_end))
 
-        if not solo_vocals:
+        if not solo_vocals and has_multi_voice_turns:
             own_voice = dominant_voice(analysis.vocal_turns, shot.start, shot.end)
             is_together_voice = is_together or own_voice == BOTH_VOICES
             for turn in analysis.vocal_turns:
