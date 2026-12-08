@@ -49,6 +49,9 @@ class GenreProfile:
     anchor_signals: tuple[str, ...] = field(default=())  # signals that anchor on their own
     harmony_weight: float = 0.5  # chord changes and cadences (key-anchored HCDF)
     lj_offset_seconds: float = 0.0  # L/J-cut offset off a vocal breath in calm sections (0 = off)
+    lipsync_verse_min_share: float = 0.0  # min share of lyric-bearing sung shots kept per verse
+    lipsync_max_share_floor: float | None = None  # min default max_lipsync_share for vocal genres
+    word_snap_max_beat_fraction: float = 0.0  # max beat fraction a cut may shift off split words
 
 
 PROFILES: dict[str, GenreProfile] = {
@@ -72,6 +75,8 @@ PROFILES: dict[str, GenreProfile] = {
         drop_transition="cut",
         harmony_weight=0.5,
         lj_offset_seconds=0.0,
+        lipsync_verse_min_share=0.30,
+        word_snap_max_beat_fraction=0.12,
     ),
     "ballad": GenreProfile(
         name="ballad",
@@ -93,6 +98,8 @@ PROFILES: dict[str, GenreProfile] = {
         drop_transition="cut",
         harmony_weight=1.2,
         lj_offset_seconds=0.3,
+        lipsync_verse_min_share=0.25,
+        word_snap_max_beat_fraction=0.20,
     ),
     "rock": GenreProfile(
         name="rock",
@@ -115,6 +122,7 @@ PROFILES: dict[str, GenreProfile] = {
         anchor_signals=("crash",),
         harmony_weight=0.3,
         lj_offset_seconds=0.0,
+        lipsync_verse_min_share=0.25,
     ),
     "dance_pop": GenreProfile(
         name="dance_pop",
@@ -136,6 +144,7 @@ PROFILES: dict[str, GenreProfile] = {
         drop_transition="cut",
         harmony_weight=0.3,
         lj_offset_seconds=0.0,
+        lipsync_verse_min_share=0.25,
     ),
     "edm": GenreProfile(
         name="edm",
@@ -179,6 +188,9 @@ PROFILES: dict[str, GenreProfile] = {
         anchor_signals=("mute",),
         harmony_weight=0.2,
         lj_offset_seconds=0.0,
+        lipsync_verse_min_share=0.45,
+        lipsync_max_share_floor=0.60,
+        word_snap_max_beat_fraction=0.20,
     ),
 }
 
@@ -494,11 +506,25 @@ def blended_profile(genre: str, drive: float) -> GenreProfile:
     values["phrase_beats"] = base.phrase_beats
     values["rising"] = base.rising
     values["drop_transition"] = base.drop_transition
+    values["lipsync_verse_min_share"] = base.lipsync_verse_min_share
+    values["lipsync_max_share_floor"] = base.lipsync_max_share_floor
+    values["word_snap_max_beat_fraction"] = base.word_snap_max_beat_fraction
     return replace(calm, **values)
 
 
 def profile_for(genre: str | None) -> GenreProfile:
     return PROFILES.get(genre or "pop", PROFILES["pop"])
+
+
+def resolve_genre_name(analysis: Any, override: str = "auto") -> str:
+    """Resolve the active cutting genre from explicit override, ``analysis.genre``, or ``'pop'``."""
+    cleaned = (override or "").strip().lower()
+    if cleaned and cleaned != "auto":
+        return cleaned if cleaned in PROFILES else "pop"
+    inferred = getattr(getattr(analysis, "genre", None), "genre", None)
+    if isinstance(inferred, str) and inferred.lower() in PROFILES:
+        return inferred.lower()
+    return "pop"
 
 
 def floor_range(genre: str) -> float:

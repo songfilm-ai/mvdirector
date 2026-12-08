@@ -1780,8 +1780,36 @@ def analyze_project(project: Project) -> Analysis:
         lines = lyrics_mod.align_lines_to_words(lines, words)
     lines = lyrics_mod.estimate_missing_timings(lines, windows)
 
+    pre_align_syl_rate: float | None = None
+    pre_align_genre: str | None = None
+    if vocals is not None and lines:
+        pre_align_syl_rate, _ = tuning_mod.measure_syllable_rate(
+            Analysis(
+                duration=round(duration, 3),
+                tempo_bpm=round(tempo, 2),
+                beats=[],
+                bars=[],
+                bar_intensity=[],
+                vocal_windows=windows,
+                lyric_lines=lines,
+            )
+        )
+        pre_align_genre = genre_mod.infer_genre(
+            style_text=music_style,
+            lyrics_text=lyrics_for_tuning,
+            tempo_bpm=tempo / 2 if half_time or double_time else tempo,
+            profile=pre_profile,
+            override=music.genre,
+        ).genre
     alignment_warnings = (
-        alignment_qa_mod.audit_lyric_alignment(vocals, ANALYSIS_SR, lines, windows)
+        alignment_qa_mod.audit_lyric_alignment(
+            vocals,
+            ANALYSIS_SR,
+            lines,
+            windows,
+            genre=pre_align_genre,
+            syllables_per_second=pre_align_syl_rate,
+        )
         if vocals is not None and lines
         else []
     )

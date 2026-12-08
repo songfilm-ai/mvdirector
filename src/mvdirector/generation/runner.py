@@ -1501,16 +1501,41 @@ class ShotRunner:
 
     @staticmethod
     def _effective_video_grid(
-        shot: Shot, video: VideoConfig, *, extra_seconds: float = 0.0
+        shot: Shot,
+        video: VideoConfig,
+        *,
+        extra_seconds: float = 0.0,
+        tempo_bpm: float | None = None,
+        genre: str | None = None,
     ) -> tuple[int, int]:
-        """Return ``(fps, num_frames)`` used for ``shot``'s video generation."""
+        """Return ``(fps, num_frames)`` used for ``shot``'s video generation.
+
+        Avoids stepping down to a lower ``i2v_fps`` on high-energy fast-tempo action shots where
+        downstream frame interpolation smears rapid motion.
+        """
         extra = (
             max(0.0, float(extra_seconds))
             if (not isinstance(extra_seconds, bool) and math.isfinite(extra_seconds))
             else 0.0
         )
+        valid_bpm = (
+            float(tempo_bpm)
+            if (
+                tempo_bpm is not None
+                and not isinstance(tempo_bpm, bool)
+                and math.isfinite(tempo_bpm)
+                and tempo_bpm > 0.0
+            )
+            else None
+        )
+        genre_key = (genre or "").strip().lower()
+        fast_high_energy = shot.intensity >= 0.75 and (
+            (valid_bpm is not None and valid_bpm >= 130.0)
+            or genre_key in ("edm", "rock", "dance_pop")
+        )
         if (
             shot.type is not ShotType.LIPSYNC
+            and not fast_high_energy
             and video.i2v_fps is not None
             and video.i2v_fps < video.fps
         ):
@@ -4343,7 +4368,10 @@ class ShotRunner:
             )
         else:
             width, height = video.generation_size(draft=self._draft)
-            gen_fps, gen_frames = self._effective_video_grid(shot, video, extra_seconds=preroll_s)
+            tempo_bpm, genre_name = self._analysis_tempo_and_genre()
+            gen_fps, gen_frames = self._effective_video_grid(
+                shot, video, extra_seconds=preroll_s, tempo_bpm=tempo_bpm, genre=genre_name
+            )
         if preroll_s > 0.0:
             actual_grid_sec = gen_frames / max(gen_fps, 1)
             preroll_s = round(max(0.0, min(preroll_s, actual_grid_sec - clip_duration)), 4)
@@ -4691,6 +4719,7 @@ class ShotRunner:
                 extra_references=extra_references or None,
                 expected_size=expected_size,
             )
+        tempo_bpm, genre_name = self._analysis_tempo_and_genre()
         return self._gates.video.evaluate(
             path,
             shot,
@@ -4703,6 +4732,8 @@ class ShotRunner:
             prev_tail_frames=self._previous_tail_frames(shot),
             beat_times=self._beats_for_shot(shot),
             preroll_seconds=preroll_seconds,
+            tempo_bpm=tempo_bpm,
+            genre=genre_name,
         )
 
     def _previous_tail_frames(self, shot: Shot) -> list[Any] | None:
@@ -4725,6 +4756,19 @@ class ShotRunner:
             return None
         end_idx = min(len(frames), last_index + 1)
         return frames[max(0, end_idx - 4) : end_idx] or None
+
+    def _analysis_tempo_and_genre(self) -> tuple[float | None, str | None]:
+        """Return cached ``(tempo_bpm, genre)`` from ``analysis.json`` / ``music.genre``."""
+        analysis = self._load_analysis_cached()
+        tempo: float | None = None
+        if analysis is not None and math.isfinite(analysis.tempo_bpm) and analysis.tempo_bpm > 0.0:
+            tempo = float(analysis.tempo_bpm)
+        override = self._project.config.music.genre
+        if override and override != "auto":
+            return tempo, override
+        if analysis is not None and analysis.genre is not None:
+            return tempo, analysis.genre.genre
+        return tempo, None
 
     def _load_analysis_cached(self) -> Analysis | None:
         """Load and cache ``analysis.json`` under ``_state_lock``, returning ``None`` if absent."""
@@ -5203,8 +5247,18 @@ class ShotRunner:
         return True
 
     def _mark_exhausted(self, shot: Shot, kind: AssetKind, state: AssetState) -> None:
+        _, genre_name = self._analysis_tempo_and_genre()
+        bm_bonus = (
+            0.05
+            if (
+                kind is AssetKind.VIDEO
+                and shot.type is not ShotType.LIPSYNC
+                and genre_name in ("edm", "dance_pop", "hiphop")
+            )
+            else 0.0
+        )
         with self._manifest_lock:
-            best = state.best_attempt()
+            best = state.best_attempt(beat_motion_bonus=bm_bonus)
             state.status = AssetStatus.EXHAUSTED
             state.selected_attempt = best.number if best else None
             state.clear_pending_overrides()
@@ -5356,7 +5410,10 @@ class ShotRunner:
                 else video_cfg.audio_vae_offset_seconds
             )
         else:
-            gen_fps, gen_frames = self._effective_video_grid(shot, video_cfg)
+            tempo_bpm, genre_name = self._analysis_tempo_and_genre()
+            gen_fps, gen_frames = self._effective_video_grid(
+                shot, video_cfg, tempo_bpm=tempo_bpm, genre=genre_name
+            )
             vae_offset = video_cfg.audio_vae_offset_seconds
         target_dur = round(gen_frames / max(gen_fps, 1), 6)
         stamp: dict[str, Any] = {

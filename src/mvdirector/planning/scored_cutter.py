@@ -1193,13 +1193,46 @@ def scored_transitions(
     return out
 
 
-def auto_transition_seconds(video: VideoConfig) -> float:
-    """Dissolve length for automatically typed transitions (bounded by handles at assembly)."""
-    return (
-        video.transition_seconds
-        if video.transition_seconds > 0
-        else (_DEFAULT_AUTO_TRANSITION_SECONDS)
+def auto_transition_seconds(
+    video: VideoConfig,
+    *,
+    transition: str | None = None,
+    tempo_bpm: float | None = None,
+    genre: str | None = None,
+) -> float:
+    """Dissolve/flash length for automatically typed transitions (bounded by handles at assembly).
+
+    When ``video.transition_seconds > 0``, the user's explicit value wins. Otherwise, when
+    ``tempo_bpm`` is known, transition length scales with beat duration and transition type:
+    crisp flashes (~0.3 beats), punchy whips (~0.45 beats), and lyrical dissolves (~0.85 beats,
+    or ~1.25 beats on ballads).
+    """
+    if video.transition_seconds > 0:
+        return video.transition_seconds
+    valid_bpm = (
+        float(tempo_bpm)
+        if (
+            tempo_bpm is not None
+            and not isinstance(tempo_bpm, bool)
+            and math.isfinite(tempo_bpm)
+            and tempo_bpm > 0.0
+        )
+        else None
     )
+    if valid_bpm is None:
+        return _DEFAULT_AUTO_TRANSITION_SECONDS
+    beat_s = 60.0 / valid_bpm
+    kind = (transition or "").strip().lower()
+    genre_key = (genre or "").strip().lower()
+    if kind == "flash":
+        return round(max(0.10, min(0.25, 0.30 * beat_s)), 3)
+    if kind == "whip":
+        return round(max(0.15, min(0.35, 0.45 * beat_s)), 3)
+    if kind == "blend":
+        if genre_key == "ballad":
+            return round(max(0.35, min(1.00, 1.25 * beat_s)), 3)
+        return round(max(0.25, min(0.70, 0.85 * beat_s)), 3)
+    return _DEFAULT_AUTO_TRANSITION_SECONDS
 
 
 def minimum_floor(analysis: Analysis, video: VideoConfig, genre_override: str = "auto") -> float:

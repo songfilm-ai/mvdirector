@@ -39,7 +39,7 @@ from mvdirector.audio.lyrics import (
     tokenize,
 )
 from mvdirector.audio.stem_pack import active_stems_in_span
-from mvdirector.config import ProjectConfig
+from mvdirector.config import PlanningConfig, ProjectConfig
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, complete_json_with_optional_audio, text_block
 from mvdirector.models import (
@@ -723,13 +723,21 @@ def build_manifest(
     )
     if video_style is VideoStyle.LIPSYNC and config.planning.max_lipsync_share is not None:
         # After the bible, so each shot can be matched to its section or acoustic singer.
+        allow_action_perf = len(manifest.shots) >= 12
+        effective_max_share, verse_min_share = _resolve_lipsync_budget(
+            config,
+            analysis,
+            manifest.shots,
+            allow_action_performance=allow_action_perf,
+        )
         _thin_lipsync(
             manifest.shots,
-            config.planning.max_lipsync_share,
+            effective_max_share,
             lambda shot: _shot_singer_hint(
                 shot, analysis, manifest.characters, voice_map, solo_vocals=solo_vocals
             ),
-            allow_action_performance=len(manifest.shots) >= 12,
+            allow_action_performance=allow_action_perf,
+            verse_min_share=verse_min_share,
         )
     _direct_shots(
         manifest,
@@ -867,6 +875,20 @@ def _write_bible(
                 f"MUSICAL ANALYSIS:\n~{analysis.tempo_bpm:.0f} BPM, "
                 f"duration {analysis.duration:.0f}s"
             )
+        genre_bits: list[str] = []
+        if analysis.genre is not None:
+            genre_bits.append(f"genre={analysis.genre.genre}")
+        if analysis.tempo_bpm > 0:
+            genre_bits.append(f"tempo=~{analysis.tempo_bpm:.0f} BPM")
+        if (
+            analysis.track_profile is not None
+            and analysis.track_profile.syllables_per_second is not None
+        ):
+            genre_bits.append(
+                f"vocal_density={analysis.track_profile.syllables_per_second:.1f} syl/s"
+            )
+        if genre_bits:
+            parts.append("RHYTHM & DELIVERY PROFILE:\n" + ", ".join(genre_bits))
         if analysis.stems and analysis.stems.summary:
             parts.append(f"ARRANGEMENT & INSTRUMENTATION:\n{analysis.stems.summary}")
         cue_summary = format_cues_summary(analysis.cues)
@@ -1168,12 +1190,47 @@ def _is_extended_instrumental_span(
     return sum(s.duration for s in shots[lo : hi + 1]) >= min_seconds
 
 
+def _resolve_lipsync_budget(
+    config: ProjectConfig,
+    analysis: Analysis,
+    shots: Sequence[Shot],
+    *,
+    allow_action_performance: bool,
+) -> tuple[float, float]:
+    """Return ``(effective_max_share, verse_min_share)`` informed by genre and vocal density."""
+    raw_cap = config.planning.max_lipsync_share
+    max_share = 1.0 if raw_cap is None else float(raw_cap)
+    if max_share <= 0.0:
+        return max_share, 0.0
+
+    genre_name = genre_mod.resolve_genre_name(analysis, config.music.genre)
+    gprof = genre_mod.profile_for(genre_name)
+
+    default_cap = PlanningConfig.model_fields["max_lipsync_share"].default
+    if (
+        default_cap is not None
+        and abs(max_share - float(default_cap)) <= 1e-9
+        and gprof.lipsync_max_share_floor is not None
+    ):
+        max_share = max(max_share, gprof.lipsync_max_share_floor)
+
+    verse_min_share = gprof.lipsync_verse_min_share if allow_action_performance else 0.0
+    if allow_action_performance and verse_min_share > 0.0:
+        non_hook = [s for s in shots if not _is_hook_section(s.section)]
+        if len(non_hook) >= 4:
+            non_hook_sung = sum(1 for s in non_hook if s.type is ShotType.LIPSYNC)
+            if non_hook_sung / len(non_hook) >= 0.75:
+                verse_min_share = max(verse_min_share, 0.35)
+    return max_share, verse_min_share
+
+
 def _thin_lipsync(
     shots: list[Shot],
     max_share: float,
     singer_of: Callable[[Shot], str | None] | None = None,
     *,
     allow_action_performance: bool = False,
+    verse_min_share: float = 0.0,
 ) -> None:
     """Turn excess sung shots into cutaways or narrative action until singing fits ``max_share``.
 
@@ -1182,7 +1239,9 @@ def _thin_lipsync(
     full-length ``lipsync`` plans), higher-energy thinned vocal shots and long 4+ shot chorus
     runs also yield ``PERFORMANCE`` action shots (``lock_mouth=True``) so characters can move,
     interact, or react in wide/medium framing during sung sections instead of relying solely
-    on empty-scene object inserts.
+    on empty-scene object inserts. When ``verse_min_share > 0`` and ``max_share > 0``, each
+    contiguous non-hook vocal section keeps a proportional lip-sync floor before surplus shots
+    are thinned, and empty-lyric vocal-tail shots are always thinned ahead of lyric-bearing shots.
     """
     total = sum(s.duration for s in shots)
     indexed_sung = [(i, s) for i, s in enumerate(shots) if s.type is ShotType.LIPSYNC]
@@ -1201,53 +1260,52 @@ def _thin_lipsync(
         if len(on_camera) > 1
         else {}
     )
+    has_any_lyrics = any((s.lyrics or "").strip() for _, s in indexed_sung)
+
+    # Group contiguous non-hook sung shots by section instance so dense vocal verses keep a fair
+    # share of lip-sync rather than being wiped out completely while hooks consume the whole cap.
+    block_by_pos: dict[int, int] = {}
+    block_on_camera: Counter[int] = Counter()
+    block_floor: dict[int, int] = {}
+    if verse_min_share > 0.0 and max_share > 0.0:
+        cur_block = -1
+        prev_key: str | None = None
+        for pos, shot in enumerate(shots):
+            sec_key = (shot.section or "").strip().casefold()
+            if not sec_key or _is_hook_section(shot.section):
+                prev_key = None
+                continue
+            if sec_key != prev_key:
+                cur_block += 1
+                prev_key = sec_key
+            if shot.type is not ShotType.LIPSYNC:
+                continue
+            if not has_any_lyrics or (shot.lyrics or "").strip():
+                block_by_pos[pos] = cur_block
+                block_on_camera[cur_block] += 1
+        for bid, count in block_on_camera.items():
+            block_floor[bid] = min(count, max(1, math.ceil(count * verse_min_share)))
+
     broll_dur = sum(s.duration for s in shots if s.type is ShotType.BROLL)
     broll_cap = 0.25 * total
     converted_broll = 0
     converted_perf = 0
 
-    if excess > _SHARE_EPS:
-        candidates = [
-            (i, s)
-            for i, s in indexed_sung
-            if s is not last_sung and not _is_hook_section(s.section)
-        ]
-        for position, shot in sorted(candidates, key=lambda item: item[1].intensity):
-            if excess <= _SHARE_EPS:
-                break
-            can_broll = _cutaway_run(shots, position) <= _MAX_CUTAWAY_RUN
-            if not can_broll and not allow_action_performance:
-                continue
-            singer = singers[position]
-            if singer is not None and singer in floor:
-                if on_camera[singer] - 1 < floor[singer]:
-                    continue
-                on_camera[singer] -= 1
-            use_performance = allow_action_performance and (
-                not can_broll
-                or (broll_dur + shot.duration > broll_cap)
-                or (shot.intensity >= 0.55 and converted_broll > converted_perf)
-            )
-            if use_performance:
-                shot.type = ShotType.PERFORMANCE
-                shot.lock_mouth = True
-                converted_perf += 1
-            else:
-                shot.type = ShotType.BROLL
-                broll_dur += shot.duration
-                converted_broll += 1
-            excess -= shot.duration
-
-    # Break monotonous 4+ shot consecutive lip-sync runs (e.g. long choruses) with one interior
-    # wide/medium physical action beat while keeping the hook landing and final sung shot intact.
-    if allow_action_performance and max_share < 1.0:
+    def _break_long_runs(*, hooks_only: bool) -> None:
+        nonlocal excess, converted_perf
         idx = 0
         while idx < len(shots):
-            if shots[idx].type is not ShotType.LIPSYNC:
+            if shots[idx].type is not ShotType.LIPSYNC or (
+                hooks_only and not _is_hook_section(shots[idx].section)
+            ):
                 idx += 1
                 continue
             run_end = idx + 1
-            while run_end < len(shots) and shots[run_end].type is ShotType.LIPSYNC:
+            while (
+                run_end < len(shots)
+                and shots[run_end].type is ShotType.LIPSYNC
+                and (not hooks_only or _is_hook_section(shots[run_end].section))
+            ):
                 run_end += 1
             run_len = run_end - idx
             should_break_run = run_len >= 5 or (
@@ -1259,17 +1317,26 @@ def _thin_lipsync(
                 while pick < run_end - 1:
                     cand = shots[pick]
                     singer = singers.get(pick)
-                    can_drop = cand is not last_sung and not (
+                    bid = block_by_pos.get(pick)
+                    violates_singer = (
                         singer is not None
                         and singer in floor
                         and on_camera[singer] - 1 < floor[singer]
                     )
-                    if can_drop:
+                    violates_block = (
+                        bid is not None
+                        and bid in block_floor
+                        and block_on_camera[bid] - 1 < block_floor[bid]
+                    )
+                    if cand is not last_sung and not violates_singer and not violates_block:
                         cand.type = ShotType.PERFORMANCE
                         cand.lock_mouth = True
                         if singer is not None and singer in floor:
                             on_camera[singer] -= 1
+                        if bid is not None:
+                            block_on_camera[bid] -= 1
                         excess -= cand.duration
+                        converted_perf += 1
                         converted_at = pick
                         break
                     pick += 1
@@ -1277,6 +1344,92 @@ def _thin_lipsync(
                     idx = converted_at + 1
                     continue
             idx = run_end
+
+    # Step 1: Break long 4+ shot hook/chorus runs first so those interior action beats count
+    # toward the lip-sync budget instead of double-thinning verses below max_share.
+    if allow_action_performance and max_share < 1.0:
+        _break_long_runs(hooks_only=True)
+
+    # Step 2: Thin excess sung shots. Thin empty-lyric vocal-tail shots ahead of lyric-bearing
+    # shots, and respect per-section verse floors before relaxing them under tight caps.
+    if excess > _SHARE_EPS:
+
+        def _is_empty_hook_tail(pos: int, shot: Shot) -> bool:
+            if not allow_action_performance or not has_any_lyrics:
+                return False
+            if (shot.lyrics or "").strip():
+                return False
+            return (
+                pos > 0
+                and _is_hook_section(shots[pos - 1].section)
+                and bool((shots[pos - 1].lyrics or "").strip())
+            )
+
+        candidates = [
+            (i, s)
+            for i, s in indexed_sung
+            if s.type is ShotType.LIPSYNC
+            and s is not last_sung
+            and (not _is_hook_section(s.section) or _is_empty_hook_tail(i, s))
+        ]
+
+        def _candidate_sort_key(item: tuple[int, Shot]) -> tuple[int, int, float, float]:
+            shot = item[1]
+            has_text = not has_any_lyrics or bool((shot.lyrics or "").strip())
+            if not has_text:
+                return (0, 0, shot.intensity, 0.0)
+            syl_rate = tuning_mod.shot_syllable_rate(shot.lyrics, shot.duration)
+            dense_tier = 1 if syl_rate >= 3.0 else 0
+            return (1, dense_tier, shot.intensity, syl_rate)
+
+        ordered_candidates = sorted(candidates, key=_candidate_sort_key)
+        floor_passes: tuple[dict[int, int] | None, ...] = (
+            (block_floor, {bid: 1 for bid in block_floor}, None) if block_floor else (None,)
+        )
+        for active_block_floor in floor_passes:
+            if excess <= _SHARE_EPS:
+                break
+            for position, shot in ordered_candidates:
+                if excess <= _SHARE_EPS:
+                    break
+                if shot.type is not ShotType.LIPSYNC:
+                    continue
+                can_broll = _cutaway_run(shots, position) <= _MAX_CUTAWAY_RUN
+                if not can_broll and not allow_action_performance:
+                    continue
+                singer = singers[position]
+                if singer is not None and singer in floor and on_camera[singer] - 1 < floor[singer]:
+                    continue
+                block_id = block_by_pos.get(position)
+                if (
+                    active_block_floor is not None
+                    and block_id is not None
+                    and block_id in active_block_floor
+                    and block_on_camera[block_id] - 1 < active_block_floor[block_id]
+                ):
+                    continue
+                if singer is not None and singer in floor:
+                    on_camera[singer] -= 1
+                if block_id is not None:
+                    block_on_camera[block_id] -= 1
+                use_performance = allow_action_performance and (
+                    not can_broll
+                    or (broll_dur + shot.duration > broll_cap)
+                    or (shot.intensity >= 0.55 and converted_broll > converted_perf)
+                )
+                if use_performance:
+                    shot.type = ShotType.PERFORMANCE
+                    shot.lock_mouth = True
+                    converted_perf += 1
+                else:
+                    shot.type = ShotType.BROLL
+                    broll_dur += shot.duration
+                    converted_broll += 1
+                excess -= shot.duration
+
+    # Step 3: Break any remaining monotonous 4+ shot consecutive lip-sync runs across sections.
+    if allow_action_performance and max_share < 1.0:
+        _break_long_runs(hooks_only=False)
 
     if excess > _SHARE_EPS:
         floor_note = ", the half of each singer's shots that stays on camera," if floor else ""
@@ -1290,9 +1443,31 @@ def _thin_lipsync(
         )
 
 
-def pace_label(intensity: float) -> str:
-    """How fast a shot should feel, from the song's intensity at that point."""
-    return "high" if intensity >= 0.66 else "calm" if intensity < 0.4 else "moderate"
+def pace_label(
+    intensity: float,
+    *,
+    tempo_bpm: float | None = None,
+    genre: str | None = None,
+) -> str:
+    """How fast a shot should feel, combining musical intensity with optional tempo and genre."""
+    genre_key = (genre or "").strip().lower()
+    valid_bpm = (
+        float(tempo_bpm)
+        if (
+            tempo_bpm is not None
+            and not isinstance(tempo_bpm, bool)
+            and math.isfinite(tempo_bpm)
+            and tempo_bpm > 0.0
+        )
+        else None
+    )
+    if intensity >= 0.66:
+        if genre_key == "ballad" or (valid_bpm is not None and valid_bpm < 82.0):
+            return "sweeping"
+        if genre_key in ("edm", "dance_pop", "rock") and (valid_bpm is None or valid_bpm >= 126.0):
+            return "kinetic"
+        return "high"
+    return "calm" if intensity < 0.4 else "moderate"
 
 
 def singing_share(shots: list[Shot]) -> float:
@@ -2422,6 +2597,8 @@ def _direct_shots(
     }
     size = config.llm.shots_per_request if llm else max(1, len(manifest.shots))
     creative_by_id: dict[str, ShotCreative] = {}
+    unavailable_exc: LLMUnavailableError | None = None
+    unavailable_fallback_shots = 0
     for offset in range(0, len(manifest.shots), size):
         batch = manifest.shots[offset : offset + size]
         creative: dict[str, ShotCreative] = {}
@@ -2451,6 +2628,7 @@ def _direct_shots(
                     batch[-1].id,
                     exc,
                 )
+                unavailable_exc = exc
                 llm = None
             except LLMError as exc:
                 # One bad batch must not lose the whole plan: these shots get simple rule-based
@@ -2462,6 +2640,8 @@ def _direct_shots(
                     batch[-1].id,
                     exc,
                 )
+        if unavailable_exc is not None and not creative:
+            unavailable_fallback_shots += len(batch)
         creative_by_id.update(creative)
         cast_for_guards = manifest.characters or (
             {"_solo": manifest.character} if manifest.character.name else {}
@@ -2658,6 +2838,15 @@ def _direct_shots(
                 if w is not None:
                     char_wardrobes[cid] = w
             shot.character_wardrobes = char_wardrobes
+    if (
+        unavailable_exc is not None
+        and len(manifest.shots) >= 4
+        and unavailable_fallback_shots / len(manifest.shots) > 0.25
+    ):
+        raise LLMUnavailableError(
+            f"Shot direction aborted: the language model became unavailable for "
+            f"{unavailable_fallback_shots}/{len(manifest.shots)} shots ({unavailable_exc})."
+        ) from unavailable_exc
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
@@ -3095,14 +3284,30 @@ def _ask_for_batch(
             lines.append(f"CURRENT WARDROBE BY CHARACTER: {active_states}")
     total = manifest.duration or 1.0
     scene_positions = _scene_beat_map(manifest.shots, bible)
+    shot_tempo = analysis.tempo_bpm if analysis is not None and analysis.tempo_bpm > 0 else None
+    shot_genre = (
+        analysis.genre.genre if analysis is not None and analysis.genre is not None else None
+    )
     shot_lines = []
-    last_pace = pace_label(previous[-1].intensity) if previous else None
+    last_pace = (
+        pace_label(previous[-1].intensity, tempo_bpm=shot_tempo, genre=shot_genre)
+        if previous
+        else None
+    )
+    has_fast_lipsync = False
     for s in batch:
-        pace = pace_label(s.intensity)
+        pace = pace_label(s.intensity, tempo_bpm=shot_tempo, genre=shot_genre)
         pace_note = f"pace={pace}" + (
             f" (was {last_pace})" if last_pace is not None and pace != last_pace else ""
         )
         last_pace = pace
+        density_hint = ""
+        if s.type is ShotType.LIPSYNC and (s.lyrics or "").strip():
+            syl_rate = tuning_mod.shot_syllable_rate(s.lyrics, s.duration)
+            if syl_rate > 0.0:
+                density_hint = f" vocal_density={syl_rate:.1f}syl/s"
+                if syl_rate >= 3.5:
+                    has_fast_lipsync = True
         singer_hint = ""
         if video_style is VideoStyle.LIPSYNC and len(manifest.characters) > 1:
             resolved_singers = _resolve_shot_singers(
@@ -3145,9 +3350,16 @@ def _ask_for_batch(
             f"{scene_hint}{singer_hint}at={_clock(s.start)} "
             f"({s.start / total:.0%} through the song) "
             f"type={s.type.value} duration={s.duration:.1f}s intensity={s.intensity:.2f} "
-            f"{pace_note}{stem_hint} lyrics={s.lyrics or '(instrumental)'!r}{extra_tail}"
+            f"{pace_note}{density_hint}{stem_hint} "
+            f"lyrics={s.lyrics or '(instrumental)'!r}{extra_tail}"
         )
     lines.append("SHOTS\n" + "\n".join(shot_lines))
+    if has_fast_lipsync:
+        lines.append(
+            "RAPID VOCAL DELIVERY GUIDANCE (vocal_density >= 3.5 syl/s): "
+            "Prefer tight frontal close_up or medium_close framing with a steady camera and "
+            "unobstructed mouth so rapid articulation reads clearly."
+        )
     if opening_seconds > 0.0 and any(s.is_opening_at(opening_seconds) for s in batch):
         if video_style is VideoStyle.VISUAL:
             lines.append(
@@ -3689,27 +3901,72 @@ def _section_spans_for_bible(
     return []
 
 
-def _default_asl_for_section(name: str, bpm: float, energy: float) -> float:
+def _default_asl_for_section(
+    name: str,
+    bpm: float,
+    energy: float,
+    *,
+    genre: str | None = None,
+    syllables_per_second: float | None = None,
+) -> float:
     safe_bpm = bpm if bpm > 0.0 else 120.0
-    bpm_scale = max(0.55, min(1.5, 120.0 / safe_bpm))
     low = name.lower()
+    clamped_energy = max(0.0, min(1.0, energy))
+    if genre:
+        gprof = genre_mod.profile_for(genre)
+        beat_s = 60.0 / safe_bpm
+        if any(w in low for w in ("chorus", "drop", "hook", "climax")):
+            lo_b, hi_b = gprof.high
+        elif any(w in low for w in ("bridge", "breakdown")):
+            lo_b, hi_b = gprof.stretch
+        else:
+            lo_b, hi_b = gprof.low
+        # Higher energy pulls toward the faster edge of the genre's beat window.
+        target_beats = hi_b - (hi_b - lo_b) * clamped_energy
+        asl = max(gprof.floor_seconds, target_beats * beat_s)
+        if (
+            syllables_per_second is not None
+            and math.isfinite(syllables_per_second)
+            and syllables_per_second >= 4.0
+        ):
+            asl = max(asl, 2.2)
+        return round(max(1.2, min(7.5, asl)), 2)
+
+    bpm_scale = max(0.55, min(1.5, 120.0 / safe_bpm))
     if any(w in low for w in ("chorus", "drop", "hook", "climax")):
         base = 2.0
     elif any(w in low for w in ("bridge", "breakdown", "intro", "outro")):
         base = 4.0
     else:
-        base = 3.4 - 0.8 * max(0.0, min(1.0, energy))
+        base = 3.4 - 0.8 * clamped_energy
     return round(max(1.2, min(7.5, base * bpm_scale)), 2)
 
 
-def _default_scale_progression(name: str) -> list[Framing]:
+def _default_scale_progression(
+    name: str,
+    *,
+    genre: str | None = None,
+    syllables_per_second: float | None = None,
+) -> list[Framing]:
     low = name.lower()
+    genre_key = (genre or "").strip().lower()
+    fast_vocal = (
+        syllables_per_second is not None
+        and math.isfinite(syllables_per_second)
+        and syllables_per_second >= 4.0
+    )
     if any(w in low for w in ("bridge", "breakdown")):
         return [Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
     if any(w in low for w in ("chorus", "drop", "hook")):
+        if genre_key in ("edm", "dance_pop"):
+            return [Framing.WIDE, Framing.MEDIUM, Framing.WIDE, Framing.MEDIUM_CLOSE]
         return [Framing.WIDE, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
     if "intro" in low or "outro" in low:
         return [Framing.WIDE, Framing.MEDIUM]
+    if genre_key == "hiphop" or fast_vocal:
+        return [Framing.MEDIUM, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
+    if genre_key == "ballad":
+        return [Framing.WIDE, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
     return [Framing.WIDE, Framing.MEDIUM, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP]
 
 
@@ -3831,10 +4088,20 @@ def _sync_section_beats_to_blueprint(
 
 def _build_default_section_beats(analysis: Analysis, lyrics_text: str) -> list[SectionBeat]:
     spans = _section_spans_for_bible(analysis, lyrics_text)
+    genre_name = analysis.genre.genre if analysis.genre is not None else None
+    syl_rate = (
+        analysis.track_profile.syllables_per_second if analysis.track_profile is not None else None
+    )
     beats: list[SectionBeat] = []
     for name, start_t, _end_t, energy in spans:
-        asl = _default_asl_for_section(name, analysis.tempo_bpm, energy)
-        prog = _default_scale_progression(name)
+        asl = _default_asl_for_section(
+            name,
+            analysis.tempo_bpm,
+            energy,
+            genre=genre_name,
+            syllables_per_second=syl_rate,
+        )
+        prog = _default_scale_progression(name, genre=genre_name, syllables_per_second=syl_rate)
         setup = _default_setup_for_section(name, start_t, analysis.duration)
         beats.append(
             SectionBeat(
@@ -4086,13 +4353,31 @@ def _finalize_visual_bible(
             interp.section_beats = _build_default_section_beats(analysis, lyrics_text)
             sync_all_beats = True
         else:
+            genre_name = (
+                genre_mod.resolve_genre_name(analysis, config.music.genre)
+                if (analysis.genre is not None or config.music.genre != "auto")
+                else None
+            )
+            syl_rate = (
+                analysis.track_profile.syllables_per_second
+                if analysis.track_profile is not None
+                else None
+            )
             for beat in interp.section_beats:
                 if beat.target_asl_sec is None:
                     beat.target_asl_sec = _default_asl_for_section(
-                        beat.section, analysis.tempo_bpm, 0.5
+                        beat.section,
+                        analysis.tempo_bpm,
+                        0.5,
+                        genre=genre_name,
+                        syllables_per_second=syl_rate,
                     )
                 if not beat.shot_scale_progression:
-                    beat.shot_scale_progression = _default_scale_progression(beat.section)
+                    beat.shot_scale_progression = _default_scale_progression(
+                        beat.section,
+                        genre=genre_name,
+                        syllables_per_second=syl_rate,
+                    )
                 if not beat.visual_setup:
                     beats_missing_setup.add(id(beat))
 

@@ -11,6 +11,8 @@ is pure numpy; face tracking is supplied by a MouthTracker.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -78,12 +80,23 @@ def _pearson(a: np.ndarray, b: np.ndarray) -> float:
     return corr if np.isfinite(corr) else 0.0
 
 
-def measure_sync(mouth: np.ndarray, envelope: np.ndarray, max_lag_frames: int) -> SyncMeasurement:
+def measure_sync(
+    mouth: np.ndarray,
+    envelope: np.ndarray,
+    max_lag_frames: int,
+    *,
+    smooth_width: int = 3,
+) -> SyncMeasurement:
     """Best correlation between mouth opening and loudness within ``±max_lag_frames``."""
     length = min(len(mouth), len(envelope))
     mouth, envelope = mouth[:length], envelope[:length]
     presence = float(np.mean(~np.isnan(mouth))) if length else 0.0
-    mouth_series, envelope_series = smooth(fill_gaps(mouth)), smooth(envelope)
+    filled_mouth = fill_gaps(mouth)
+    width = max(1, int(smooth_width))
+    if width > 1:
+        mouth_series, envelope_series = smooth(filled_mouth, width), smooth(envelope, width)
+    else:
+        mouth_series, envelope_series = filled_mouth, envelope
 
     effective_lag = min(max(0, max_lag_frames), max(0, length - 3))
     best_correlation, best_lag = -1.0, 0
@@ -98,6 +111,79 @@ def measure_sync(mouth: np.ndarray, envelope: np.ndarray, max_lag_frames: int) -
     return SyncMeasurement(
         correlation=max(0.0, best_correlation), lag_frames=best_lag, face_presence=presence
     )
+
+
+def adaptive_lipsync_params(
+    base_max_lag_seconds: float,
+    *,
+    tempo_bpm: float | None = None,
+    syllables_per_second: float | None = None,
+    base_decoy_shifts: Sequence[float] = (1.0, 1.5, 2.0),
+) -> tuple[float, int, tuple[float, ...]]:
+    """Adapt lip-sync QC lag window, smoothing width, and decoy shifts to BPM and vocal density.
+
+    - Rapid vocal delivery (>= 3.0 syl/s) narrows the MediaPipe boxcar filter so fast plosives are
+      not smeared together and caps ``max_lag_seconds`` below half a syllable period to prevent
+      cycle-slipping onto neighboring syllables.
+    - When ``tempo_bpm`` is known, circular decoy shifts that land on an integer beat multiple are
+      nudged onto the nearest half-beat so rhythmic phrasing does not spuriously match decoy audio.
+    """
+    max_lag = max(0.0, float(base_max_lag_seconds)) if math.isfinite(base_max_lag_seconds) else 0.0
+    syl = (
+        float(syllables_per_second)
+        if (
+            syllables_per_second is not None
+            and not isinstance(syllables_per_second, bool)
+            and math.isfinite(syllables_per_second)
+            and syllables_per_second > 0.0
+        )
+        else 0.0
+    )
+    if syl >= 4.5:
+        smooth_width = 1
+    elif syl >= 3.0:
+        smooth_width = 2
+    else:
+        smooth_width = 3
+
+    if syl >= 3.0 and max_lag > 0.0:
+        max_lag = min(max_lag, max(0.08, round(0.5 / syl, 3)))
+
+    bpm = (
+        float(tempo_bpm)
+        if (
+            tempo_bpm is not None
+            and not isinstance(tempo_bpm, bool)
+            and math.isfinite(tempo_bpm)
+            and tempo_bpm > 0.0
+        )
+        else 0.0
+    )
+    if bpm <= 0.0:
+        return max_lag, smooth_width, tuple(float(s) for s in base_decoy_shifts)
+
+    beat_s = 60.0 / bpm
+    adjusted: list[float] = []
+    seen: set[float] = set()
+    for raw in base_decoy_shifts:
+        shift = float(raw)
+        if not math.isfinite(shift) or shift <= 0.0:
+            continue
+        beats_away = shift / beat_s
+        nearest_int = round(beats_away)
+        if abs(beats_away - nearest_int) < 0.18:
+            # Move to an adjacent half-beat (prefer moving slightly smaller if clear & unused).
+            candidate_hi = (nearest_int + 0.5) * beat_s
+            candidate_lo = (nearest_int - 0.5) * beat_s
+            if candidate_lo > max_lag + 0.1 and round(candidate_lo, 3) not in seen:
+                shift = candidate_lo
+            else:
+                shift = candidate_hi
+        rounded = round(shift, 3)
+        if rounded > 0.0 and rounded not in seen:
+            seen.add(rounded)
+            adjusted.append(rounded)
+    return max_lag, smooth_width, tuple(adjusted)
 
 
 def is_silent(envelope: np.ndarray, floor: float = 1e-4) -> bool:
