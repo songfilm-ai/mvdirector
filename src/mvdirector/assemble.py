@@ -25,8 +25,10 @@ import numpy as np
 from PIL import Image
 
 from mvdirector import media
+from mvdirector import tuning as tuning_mod
 from mvdirector.audio import broadcast_qa as broadcast_qa_mod
 from mvdirector.audio import foley as foley_mod
+from mvdirector.audio import genre as genre_mod
 from mvdirector.config import VideoConfig
 from mvdirector.errors import ConfigError, MediaToolError, MVDError
 from mvdirector.models import (
@@ -1048,6 +1050,8 @@ def intercut_plans(
     active_rate = (
         as_frame_rate(fps_rate) if fps_rate is not None else effective_frame_rate(manifest)
     )
+    genre_name = analysis.genre.genre.lower() if analysis.genre is not None else None
+    effective_min_intensity = max(min_intensity, 0.90) if genre_name == "ballad" else min_intensity
 
     used_ids: set[str] = {p.shot_id for p in plans}
     result: list[ClipPlan] = []
@@ -1062,7 +1066,7 @@ def intercut_plans(
                 analysis.beats,
                 active_rate,
                 tempo_bpm=analysis.tempo_bpm,
-                min_intensity=min_intensity,
+                min_intensity=effective_min_intensity,
                 anticipation_frames=safe_anticipation,
                 used_ids=used_ids,
             )
@@ -1073,8 +1077,13 @@ def intercut_plans(
         next_is_continue = (
             idx + 1 < len(plans) and plans[idx + 1].continuity is ContinuityMode.CONTINUE
         )
+        dense_narrative_lyrics = (
+            genre_name in ("hiphop", "ballad")
+            and tuning_mod.shot_syllable_rate(shot.lyrics, shot.duration) >= 3.5
+        )
         eligible = (
             shot.type is not ShotType.LIPSYNC
+            and not dense_narrative_lyrics
             and plan.is_video
             and plan.source is not None
             and plan.continuity is ContinuityMode.CUT
@@ -1495,27 +1504,38 @@ def assemble(
     timeline_rate = effective_frame_rate(manifest, video_cfg)
     timeline_fps_f = float(timeline_rate)
     timescale = mp4_video_track_timescale(timeline_rate)
-    if video_cfg.assembly_intercut:
-        try:
-            analysis = project.load_analysis()
-        except Exception as exc:  # noqa: BLE001
+    analysis: Analysis | None = None
+    try:
+        analysis = project.load_analysis()
+    except Exception as exc:  # noqa: BLE001
+        if video_cfg.assembly_intercut:
             log.warning("Skipping assembly intercut: could not load analysis (%s)", exc)
-        else:
-            before_count = len(plans)
-            plans = intercut_plans(
-                plans,
-                manifest,
-                analysis,
-                min_intensity=video_cfg.assembly_intercut_min_intensity,
-                anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
-                fps_rate=timeline_rate,
+    assembly_tempo = (
+        analysis.tempo_bpm
+        if analysis is not None and math.isfinite(analysis.tempo_bpm) and analysis.tempo_bpm > 0.0
+        else None
+    )
+    assembly_genre = (
+        genre_mod.resolve_genre_name(analysis, project.config.music.genre)
+        if analysis is not None or project.config.music.genre != "auto"
+        else None
+    )
+    if video_cfg.assembly_intercut and analysis is not None:
+        before_count = len(plans)
+        plans = intercut_plans(
+            plans,
+            manifest,
+            analysis,
+            min_intensity=video_cfg.assembly_intercut_min_intensity,
+            anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
+            fps_rate=timeline_rate,
+        )
+        if len(plans) != before_count:
+            log.info(
+                "Assembly intercut expanded %d shot(s) into %d beat-locked clip(s).",
+                before_count,
+                len(plans),
             )
-            if len(plans) != before_count:
-                log.info(
-                    "Assembly intercut expanded %d shot(s) into %d beat-locked clip(s).",
-                    before_count,
-                    len(plans),
-                )
     mix = project.input_path(project.config.inputs.mix, "mix")
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1528,7 +1548,12 @@ def assemble(
 
     def _pair_seconds(plan: ClipPlan) -> float:
         if plan.transition_in is not None:  # typed per cut by the scored cutter
-            return auto_transition_seconds(video_cfg)
+            return auto_transition_seconds(
+                video_cfg,
+                transition=plan.transition_in,
+                tempo_bpm=assembly_tempo,
+                genre=assembly_genre,
+            )
         return video_cfg.transition_seconds
 
     with tempfile.TemporaryDirectory(prefix="mvd_assemble_") as tmp:
@@ -1785,13 +1810,21 @@ def assemble(
             foley_mod.write_leveled_foley(
                 sfx_src, leveled_sfx, max_seconds=max(0.05, shot.end - shot.start)
             )
+            shot_syl = tuning_mod.shot_syllable_rate(shot.lyrics, shot.duration)
+            fade_s, eff_duck_db, eff_gain_db, _ = foley_mod.beat_scaled_foley_params(
+                tempo_bpm=assembly_tempo,
+                syllables_per_second=shot_syl if shot_syl > 0.0 else None,
+                base_duck_db=shot.sfx_duck_db,
+                base_gain_db=shot.sfx_gain_db,
+            )
             sfx_cues.append(
                 foley_mod.DiegeticCue(
                     audio_path=leveled_sfx,
                     start=shot.start,
                     end=shot.end,
-                    gain_db=shot.sfx_gain_db,
-                    duck_db=shot.sfx_duck_db,
+                    gain_db=eff_gain_db,
+                    duck_db=eff_duck_db,
+                    fade_seconds=fade_s,
                 )
             )
         if sfx_cues:

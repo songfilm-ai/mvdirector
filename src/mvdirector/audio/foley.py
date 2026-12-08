@@ -47,6 +47,50 @@ class DiegeticCue:
     fade_seconds: float = 0.15
 
 
+def beat_scaled_foley_params(
+    *,
+    tempo_bpm: float | None = None,
+    syllables_per_second: float | None = None,
+    base_fade_seconds: float = 0.15,
+    base_duck_db: float = -6.0,
+    base_gain_db: float = 0.0,
+    base_min_gap_seconds: float = 0.12,
+) -> tuple[float, float, float, float]:
+    """Scale ``(fade_seconds, duck_db, gain_db, min_gap_seconds)`` to BPM and vocal density.
+
+    - Scales fade and onset-detection gap to beat duration when ``tempo_bpm`` is known.
+    - During dense sung/rapped spans (>= 3.5 syl/s), attenuates SFX gain and softens song ducking
+      so diegetic foley does not step on rapid lyric articulation.
+    """
+    fade = max(0.01, float(base_fade_seconds)) if math.isfinite(base_fade_seconds) else 0.15
+    duck = float(base_duck_db) if math.isfinite(base_duck_db) else -6.0
+    gain = float(base_gain_db) if math.isfinite(base_gain_db) else 0.0
+    min_gap = (
+        max(0.02, float(base_min_gap_seconds)) if math.isfinite(base_min_gap_seconds) else 0.12
+    )
+
+    if (
+        tempo_bpm is not None
+        and not isinstance(tempo_bpm, bool)
+        and math.isfinite(tempo_bpm)
+        and tempo_bpm > 0.0
+    ):
+        beat_s = 60.0 / float(tempo_bpm)
+        fade = round(max(0.06, min(0.25, 0.25 * beat_s)), 4)
+        min_gap = round(max(0.06, min(0.20, 0.20 * beat_s)), 4)
+
+    if (
+        syllables_per_second is not None
+        and not isinstance(syllables_per_second, bool)
+        and math.isfinite(syllables_per_second)
+        and syllables_per_second >= 3.5
+    ):
+        gain = round(gain - 4.0, 2)
+        duck = round(max(duck, -2.5), 2)
+
+    return fade, duck, gain, min_gap
+
+
 def level_active_rms(
     samples: np.ndarray,
     sr: int,

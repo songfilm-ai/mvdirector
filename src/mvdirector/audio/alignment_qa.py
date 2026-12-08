@@ -168,14 +168,42 @@ def consonant_band_ratio(
     return max(0.0, min(1.0, high_energy / total_energy))
 
 
+def alignment_thresholds_for(
+    *,
+    genre: str | None = None,
+    syllables_per_second: float | None = None,
+) -> tuple[float, float]:
+    """Return ``(min_voicing_ratio, max_consonant_ratio)`` calibrated for genre and vocal density.
+
+    Percussive/rapid vocal delivery (hip-hop or >= 4.5 syl/s) naturally exhibits lower harmonic
+    periodicity and more >3.4 kHz consonant energy than sustained melodic singing (ballad).
+    """
+    genre_key = (genre or "").strip().lower()
+    fast_vocal = (
+        syllables_per_second is not None
+        and not isinstance(syllables_per_second, bool)
+        and math.isfinite(syllables_per_second)
+        and syllables_per_second >= 4.5
+    )
+    if genre_key == "hiphop" or fast_vocal:
+        return 0.09, 0.82
+    if genre_key == "ballad":
+        return 0.20, 0.65
+    if genre_key == "rock":
+        return 0.12, 0.78
+    return 0.15, 0.72
+
+
 def audit_lyric_alignment(
     vocal_samples: np.ndarray,
     sr: int,
     lyric_lines: Sequence[LyricLine],
     vocal_windows: Sequence[TimeSpan] = (),
     *,
-    min_voicing_ratio: float = 0.15,
-    max_consonant_ratio: float = 0.72,
+    min_voicing_ratio: float | None = None,
+    max_consonant_ratio: float | None = None,
+    genre: str | None = None,
+    syllables_per_second: float | None = None,
 ) -> list[AlignmentWarning]:
     """Audit aligned/estimated lyric spans against independent vocal acoustics.
 
@@ -188,6 +216,12 @@ def audit_lyric_alignment(
     wav = _mono_finite(vocal_samples)
     if wav.size == 0 or sr <= 0:
         return []
+
+    default_voicing, default_consonant = alignment_thresholds_for(
+        genre=genre, syllables_per_second=syllables_per_second
+    )
+    eff_min_voicing = default_voicing if min_voicing_ratio is None else min_voicing_ratio
+    eff_max_consonant = default_consonant if max_consonant_ratio is None else max_consonant_ratio
 
     duration = wav.size / sr
     warnings: list[AlignmentWarning] = []
@@ -210,7 +244,7 @@ def audit_lyric_alignment(
         seg = wav[s:e]
         vr = voicing_ratio(seg, sr)
         cr = consonant_band_ratio(seg, sr)
-        if vr < min_voicing_ratio:
+        if vr < eff_min_voicing:
             warnings.append(
                 AlignmentWarning(
                     kind="unvoiced_lyric",
@@ -218,11 +252,11 @@ def audit_lyric_alignment(
                     end=round(line_end, 3),
                     detail=(
                         f"Line {idx + 1} ({line.text[:40]!r}) has low vocal periodicity "
-                        f"(voicing={vr:.2f} < {min_voicing_ratio:.2f})."
+                        f"(voicing={vr:.2f} < {eff_min_voicing:.2f})."
                     ),
                 )
             )
-        elif cr > max_consonant_ratio:
+        elif cr > eff_max_consonant:
             warnings.append(
                 AlignmentWarning(
                     kind="high_consonant_bleed",
@@ -230,7 +264,7 @@ def audit_lyric_alignment(
                     end=round(line_end, 3),
                     detail=(
                         f"Line {idx + 1} ({line.text[:40]!r}) is dominated by >3.4 kHz energy "
-                        f"(ratio={cr:.2f} > {max_consonant_ratio:.2f}); possible cymbal/bleed."
+                        f"(ratio={cr:.2f} > {eff_max_consonant:.2f}); possible cymbal/bleed."
                     ),
                 )
             )

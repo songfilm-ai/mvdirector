@@ -1602,13 +1602,35 @@ class AssetState(StrictModel):
         ]
         return max(takes, key=lambda a: a.qc.score) if takes else None  # type: ignore[union-attr]
 
-    def best_attempt(self) -> Attempt | None:
-        """Highest-scoring non-regressed attempt with a file; hard failures rank last."""
+    def best_attempt(self, *, beat_motion_bonus: float = 0.0) -> Attempt | None:
+        """Highest-scoring non-regressed attempt with a file; hard failures rank last.
+
+        When ``beat_motion_bonus > 0``, adds a bounded tie-break bonus from positive advisory
+        ``beat_motion`` z-scores (without ever allowing a hard failure to outrank a passing take).
+        """
         candidates = [a for a in self._current_pass() if a.path and a.qc]
         usable = [a for a in candidates if not a.regressed] or candidates
         if not usable:
             return None
-        return max(usable, key=lambda a: (not a.qc.has_hard_failure, a.qc.score))  # type: ignore[union-attr]
+        max_bonus = (
+            max(0.0, float(beat_motion_bonus))
+            if (not isinstance(beat_motion_bonus, bool) and math.isfinite(beat_motion_bonus))
+            else 0.0
+        )
+
+        def _rank(attempt: Attempt) -> tuple[bool, float]:
+            qc = attempt.qc
+            assert qc is not None
+            bonus = 0.0
+            if max_bonus > 0.0:
+                bm = next((c for c in qc.checks if c.name == "beat_motion"), None)
+                if bm is not None:
+                    z_val = bm.metrics.get("z_score", 0.0)
+                    if math.isfinite(z_val) and z_val > 0.0:
+                        bonus = min(max_bonus, z_val * (max_bonus / 3.0))
+            return (not qc.has_hard_failure, qc.score + bonus)
+
+        return max(usable, key=_rank)
 
     def reset(
         self, extra_attempts: int, note: str | None = None, *, supersede: bool = False

@@ -16,7 +16,8 @@ import soundfile as sf
 from PIL import Image
 
 from mvdirector import media, plugins
-from mvdirector.config import QCConfig, VideoConfig
+from mvdirector import tuning as tuning_mod
+from mvdirector.config import QCConfig, VideoConfig, VideoQCConfig
 from mvdirector.errors import MediaToolError
 from mvdirector.models import (
     DEFAULT_OPENING_SECONDS,
@@ -91,6 +92,43 @@ def frame_differences(frames: list[np.ndarray]) -> np.ndarray:
     return np.array([np.abs(b - a).mean() / 255.0 for a, b in zip(small[:-1], small[1:])])
 
 
+def _temporal_thresholds(
+    cfg: VideoQCConfig,
+    *,
+    genre: str | None = None,
+    tempo_bpm: float | None = None,
+    intensity: float = 0.5,
+) -> tuple[float, float]:
+    """Modulate ``(static_max_motion, flicker_bad)`` modestly for tempo, genre, and energy."""
+    static_min = float(cfg.static_max_motion)
+    flicker_max = float(cfg.flicker_bad)
+    genre_key = (genre or "").strip().lower()
+    valid_bpm = (
+        float(tempo_bpm)
+        if (
+            tempo_bpm is not None
+            and not isinstance(tempo_bpm, bool)
+            and math.isfinite(tempo_bpm)
+            and tempo_bpm > 0.0
+        )
+        else None
+    )
+    is_slow_ballad = genre_key == "ballad" or (
+        valid_bpm is not None and valid_bpm < 82.0 and intensity < 0.55
+    )
+    is_fast_kinetic = (
+        genre_key in ("edm", "rock", "dance_pop")
+        and intensity >= 0.70
+        and (valid_bpm is None or valid_bpm >= 120.0)
+    )
+    if is_slow_ballad:
+        static_min *= 0.70
+        flicker_max *= 0.90
+    elif is_fast_kinetic:
+        flicker_max *= 1.15
+    return static_min, flicker_max
+
+
 class VideoQC:
     def __init__(
         self,
@@ -134,6 +172,8 @@ class VideoQC:
         prev_tail_frames: list[np.ndarray] | None = None,
         beat_times: list[float] | None = None,
         preroll_seconds: float = 0.0,
+        tempo_bpm: float | None = None,
+        genre: str | None = None,
     ) -> QCReport:
         margin = self._opening_margin(shot)
         effective_pass = min(1.0, self._qc.pass_score + margin)
@@ -161,14 +201,31 @@ class VideoQC:
             drop_n = int(round(preroll_s * fps))
             if 0 < drop_n < len(frames) - 1:
                 frames = frames[drop_n:]
-        checks = [*technical, *self._temporal_checks(frames, allow_cuts=shot.allow_cuts)]
+        temporal_checks = (
+            self._temporal_checks(
+                frames,
+                allow_cuts=shot.allow_cuts,
+                genre=genre,
+                tempo_bpm=tempo_bpm,
+                intensity=shot.intensity,
+            )
+            if (genre is not None or tempo_bpm is not None)
+            else self._temporal_checks(frames, allow_cuts=shot.allow_cuts)
+        )
+        checks = [*technical, *temporal_checks]
         if prev_tail_frames:
             checks.append(self._join_continuity_check(prev_tail_frames, frames))
         if beat_times and len(beat_times) >= 2:
-            checks.append(self._beat_motion_check(frames, fps, beat_times))
+            checks.append(self._beat_motion_check(frames, fps, beat_times, tempo_bpm=tempo_bpm))
         if shot.type is ShotType.LIPSYNC:
             checks += self._lipsync_checks(
-                frames, fps, shot, manifest, audio_slice, pass_score=effective_pass
+                frames,
+                fps,
+                shot,
+                manifest,
+                audio_slice,
+                pass_score=effective_pass,
+                tempo_bpm=tempo_bpm,
             )
             checks = _waive_static_for_passing_lipsync(checks)
         checks += self._plugin_checks(frames, fps, shot, manifest, audio_slice)
@@ -331,10 +388,16 @@ class VideoQC:
 
     @staticmethod
     def _beat_motion_check(
-        frames: list[np.ndarray], fps: float, beat_times: list[float]
+        frames: list[np.ndarray],
+        fps: float,
+        beat_times: list[float],
+        *,
+        tempo_bpm: float | None = None,
     ) -> CheckResult:
         """Advisory beat-to-visual-motion cross-correlation telemetry."""
-        report = continuity_mod.measure_beat_motion_sync(frames, fps, beat_times, permutations=40)
+        report = continuity_mod.measure_beat_motion_sync(
+            frames, fps, beat_times, tempo_bpm=tempo_bpm, permutations=40
+        )
         return CheckResult(
             name="beat_motion",
             status=CheckStatus.PASSED,
@@ -392,11 +455,20 @@ class VideoQC:
         ]
 
     def _temporal_checks(
-        self, frames: list[np.ndarray], *, allow_cuts: bool = False
+        self,
+        frames: list[np.ndarray],
+        *,
+        allow_cuts: bool = False,
+        genre: str | None = None,
+        tempo_bpm: float | None = None,
+        intensity: float = 0.5,
     ) -> list[CheckResult]:
         differences = frame_differences(frames)
         if differences.size == 0:
             return [skipped("temporal", "clip has a single frame")]
+        static_max_motion, flicker_bad = _temporal_thresholds(
+            self._cfg, genre=genre, tempo_bpm=tempo_bpm, intensity=intensity
+        )
         median, peak = float(np.median(differences)), float(differences.max())
         cut_mask = differences > self._cfg.jump_cut_threshold
         cut_count = int(np.sum(cut_mask))
@@ -434,7 +506,7 @@ class VideoQC:
                     fix_hint=hint,
                 )
             ]
-        unstable = flicker > self._cfg.flicker_bad
+        unstable = flicker > flicker_bad
         if unstable:
             return [
                 CheckResult(
@@ -446,7 +518,7 @@ class VideoQC:
                     metrics=metrics,
                 )
             ]
-        if median < self._cfg.static_max_motion:
+        if median < static_max_motion:
             return [
                 CheckResult(
                     name="temporal",
@@ -461,7 +533,7 @@ class VideoQC:
         # Measure erratic spikes above steady continuous motion (p95 - median) so smooth camera
         # moves or steady environmental motion (water, embers, snow) are not penalized as flicker,
         # while raw p95 > flicker_bad is already rejected above.
-        score = linear_score(flicker_excess, self._cfg.flicker_bad, self._cfg.flicker_good)
+        score = linear_score(flicker_excess, flicker_bad, self._cfg.flicker_good)
         detail = f"multi-cut montage ({cut_count} cut(s))" if allow_cuts and cut_count else ""
         return [
             CheckResult(
@@ -482,6 +554,7 @@ class VideoQC:
         audio_slice: Path,
         *,
         pass_score: float | None = None,
+        tempo_bpm: float | None = None,
     ) -> list[CheckResult]:
         names = ("face_presence", "lipsync")
         if shot.framing not in self._cfg.lipsync_framings:
@@ -507,13 +580,38 @@ class VideoQC:
         needed_singers = min(singing_count, 2) if singing_count >= 2 else 1
         visible_count = max(len(manifest.visible_characters(shot)), needed_singers)
         max_faces = min(max(visible_count, 1), 4)
+        shot_syl = tuning_mod.shot_syllable_rate(shot.lyrics, shot.duration)
+        eff_max_lag, smooth_width, decoy_shifts = lipsync.adaptive_lipsync_params(
+            self._cfg.lipsync_max_lag_seconds,
+            tempo_bpm=tempo_bpm,
+            syllables_per_second=shot_syl if shot_syl > 0.0 else None,
+            base_decoy_shifts=self._cfg.lipsync_decoy_shifts,
+        )
         mouth_tracks: list[list[np.ndarray]] = []  # MediaPipe tracks, reused for decoy audio
         measurements, multi_capable = self._sync_measurements(
-            frames, fps, mono, sample_rate, visible_count, max_faces, mouth_tracks
+            frames,
+            fps,
+            mono,
+            sample_rate,
+            visible_count,
+            max_faces,
+            mouth_tracks,
+            max_lag_seconds=eff_max_lag,
+            smooth_width=smooth_width,
         )
         result = self._select_sync_result(measurements, needed_singers, multi_capable)
         decoy_best = self._decoy_best_correlation(
-            frames, fps, mono, sample_rate, visible_count, max_faces, mouth_tracks, needed_singers
+            frames,
+            fps,
+            mono,
+            sample_rate,
+            visible_count,
+            max_faces,
+            mouth_tracks,
+            needed_singers,
+            max_lag_seconds=eff_max_lag,
+            smooth_width=smooth_width,
+            decoy_shifts=decoy_shifts,
         )
 
         presence_ok = result.face_presence >= self._cfg.face_presence_min
@@ -651,22 +749,25 @@ class VideoQC:
         visible_count: int,
         max_faces: int,
         mouth_tracks: list[list[np.ndarray]],
+        *,
+        max_lag_seconds: float | None = None,
+        smooth_width: int = 3,
     ) -> tuple[list[lipsync.SyncMeasurement], bool]:
         """Per-face sync of ``frames`` against ``mono``, and whether faces were scored separately.
 
         MediaPipe mouth tracks only depend on the frames, so the first call stores them in
         ``mouth_tracks`` and later calls (decoy audio) reuse them.
         """
-        max_lag_seconds = self._cfg.lipsync_max_lag_seconds
+        eff_max_lag = (
+            self._cfg.lipsync_max_lag_seconds if max_lag_seconds is None else max_lag_seconds
+        )
         if self._lipsync_scorer is not None:
             score_all = getattr(self._lipsync_scorer, "score_all", None)
             if visible_count > 1 and callable(score_all):
-                found = score_all(
-                    frames, fps, mono, sample_rate, max_lag_seconds, max_faces=max_faces
-                )
+                found = score_all(frames, fps, mono, sample_rate, eff_max_lag, max_faces=max_faces)
                 return list(found), True
             single = self._lipsync_scorer.score(
-                frames, fps, mono, sample_rate, max_lag_seconds, max_faces=max_faces
+                frames, fps, mono, sample_rate, eff_max_lag, max_faces=max_faces
             )
             return [single], False
         assert self._mouth is not None
@@ -679,9 +780,10 @@ class VideoQC:
             else:
                 mouth_tracks.append([self._mouth.track(frames)])
         envelope = lipsync.envelope_at_fps(mono, sample_rate, fps, len(frames))
-        max_lag = max(1, round(max_lag_seconds * fps))
+        max_lag = max(1, round(eff_max_lag * fps))
         return [
-            lipsync.measure_sync(series, envelope, max_lag) for series in mouth_tracks[0]
+            lipsync.measure_sync(series, envelope, max_lag, smooth_width=smooth_width)
+            for series in mouth_tracks[0]
         ], multi_capable
 
     def _select_sync_result(
@@ -721,6 +823,10 @@ class VideoQC:
         max_faces: int,
         mouth_tracks: list[list[np.ndarray]],
         needed_singers: int,
+        *,
+        max_lag_seconds: float | None = None,
+        smooth_width: int = 3,
+        decoy_shifts: Sequence[float] | None = None,
     ) -> float | None:
         """Best sync against the vocal circularly shifted by each ``lipsync_decoy_shifts`` value.
 
@@ -730,14 +836,23 @@ class VideoQC:
         shift by s also lines up at duration - s. Returns ``None`` when no shift applies.
         """
         duration = len(mono) / sample_rate
-        window = self._cfg.lipsync_max_lag_seconds
+        window = self._cfg.lipsync_max_lag_seconds if max_lag_seconds is None else max_lag_seconds
+        shifts = self._cfg.lipsync_decoy_shifts if decoy_shifts is None else decoy_shifts
         best: float | None = None
-        for shift in self._cfg.lipsync_decoy_shifts:
+        for shift in shifts:
             if min(shift, duration - shift) <= window:
                 continue
             shifted = np.roll(mono, int(round(shift * sample_rate)))
             found, multi = self._sync_measurements(
-                frames, fps, shifted, sample_rate, visible_count, max_faces, mouth_tracks
+                frames,
+                fps,
+                shifted,
+                sample_rate,
+                visible_count,
+                max_faces,
+                mouth_tracks,
+                max_lag_seconds=window,
+                smooth_width=smooth_width,
             )
             correlation = self._select_sync_result(found, needed_singers, multi).correlation
             best = correlation if best is None else max(best, correlation)

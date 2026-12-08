@@ -666,7 +666,12 @@ def analyze(
         analysis = analyze_project(project)
         project.save_analysis(analysis)
         if apply_tuning and analysis.track_profile is not None:
-            adjustments = tuning_mod.recommend_adjustments(project.config, analysis.track_profile)
+            from mvdirector.audio import genre as genre_mod
+
+            resolved_genre = genre_mod.resolve_genre_name(analysis, project.config.music.genre)
+            adjustments = tuning_mod.recommend_adjustments(
+                project.config, analysis.track_profile, genre=resolved_genre
+            )
             if tuning_mod.apply_adjustments_to_yaml(project.root / CONFIG_FILENAME, adjustments):
                 project = Project.open(project.root, state=project.state, storage=project.storage)
     return project, analysis
@@ -691,12 +696,23 @@ def tune(
         title_hint=project.config.title,
         analysis=analysis,
     )
-    adjustments = tuning_mod.recommend_adjustments(project.config, profile, force=force)
+    from mvdirector.audio import genre as genre_mod
+
+    resolved_genre = (
+        genre_mod.resolve_genre_name(analysis, project.config.music.genre)
+        if analysis is not None or project.config.music.genre != "auto"
+        else None
+    )
+    adjustments = tuning_mod.recommend_adjustments(
+        project.config, profile, force=force, genre=resolved_genre
+    )
     wrote_yaml = False
     if apply and any(adj.applied for adj in adjustments):
         with project.run_lock():
             project = open_project(project_dir, pull=False)
-            adjustments = tuning_mod.recommend_adjustments(project.config, profile, force=force)
+            adjustments = tuning_mod.recommend_adjustments(
+                project.config, profile, force=force, genre=resolved_genre
+            )
             if any(adj.applied for adj in adjustments):
                 tuning_mod.apply_adjustments_to_yaml(project.root / CONFIG_FILENAME, adjustments)
                 wrote_yaml = True
