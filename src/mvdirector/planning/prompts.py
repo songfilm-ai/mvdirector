@@ -808,8 +808,41 @@ def scrub_lower_body_wardrobe(
     return cleaned if (cleaned or allow_empty) else description
 
 
+_LOW_PRIORITY_TAIL_PREFIXES: tuple[str, ...] = (
+    "Style:",
+    "Palette:",
+    "Lighting:",
+    "Production notes:",
+    "Avoid camera choices:",
+    "Avoid lighting choices:",
+)
+
+
+def _trim_sentence_to_budget(sentence: str, max_chars: int) -> str:
+    """Trim a single long sentence cleanly on a word boundary to fit within ``max_chars``."""
+    if len(sentence) <= max_chars:
+        return sentence
+    if max_chars <= 1:
+        return ""
+    # Reserve 1 char for a trailing period when truncating mid-sentence.
+    cutoff = max_chars - 1
+    chunk = sentence[:cutoff]
+    if " " in chunk:
+        chunk = chunk.rsplit(" ", 1)[0]
+    chunk = chunk.rstrip(" ,;:-")
+    if not chunk:
+        return ""
+    if chunk[-1] not in ".!?":
+        chunk = f"{chunk}."
+    return chunk
+
+
 def fit_prompt_budget(prompt: str, max_chars: int, *, keep_tail: int = 2) -> str:
     """Trim ``prompt`` to ``max_chars`` on sentence boundaries, pinning head and continuity tail.
+
+    Verbose trailing bible/metadata clauses (``Style:``, ``Palette:``, ``Lighting:``,
+    ``Production notes:``, ``Avoid camera/lighting choices:``) are demoted to optional fill so
+    they never crowd out the shot's leading subject/action sentences under tight prompt budgets.
 
     Credits & Attribution:
         Head + continuity-tail prompt budgeting inspired by
@@ -820,17 +853,30 @@ def fit_prompt_budget(prompt: str, max_chars: int, *, keep_tail: int = 2) -> str
     if max_chars <= 0 or len(text) <= max_chars:
         return text
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
-    if len(sentences) <= 1 + keep_tail:
+    if len(sentences) <= 1:
         return text[:max_chars].rstrip()
 
     head = sentences[0]
-    tail = sentences[-keep_tail:] if keep_tail > 0 else []
-    middle = sentences[1 : len(sentences) - len(tail)]
+    eff_tail = min(keep_tail, len(sentences) - 1) if keep_tail > 0 else 0
+    raw_tail = sentences[-eff_tail:] if eff_tail > 0 else []
+    raw_middle = sentences[1 : len(sentences) - eff_tail]
+
     # Pin non-standard world/scale rules into the protected tail even if Style/bans follow them.
-    pinned_world = [s for s in middle if s.startswith("World rule:")]
-    if pinned_world:
-        middle = [s for s in middle if not s.startswith("World rule:")]
-        tail = [*pinned_world, *tail]
+    pinned_world = [s for s in (*raw_middle, *raw_tail) if s.startswith("World rule:")]
+    raw_middle = [s for s in raw_middle if not s.startswith("World rule:")]
+
+    # Demote verbose trailing metadata clauses so shot action prose always wins over boilerplate.
+    pinned_tail: list[str] = []
+    optional_tail: list[str] = []
+    for sent in raw_tail:
+        if sent.startswith("World rule:"):
+            continue
+        if sent.startswith(_LOW_PRIORITY_TAIL_PREFIXES):
+            optional_tail.append(sent)
+        else:
+            pinned_tail.append(sent)
+
+    tail = [*pinned_world, *pinned_tail]
     reserved = len(head) + sum(len(t) + 1 for t in tail)
     if reserved >= max_chars:
         tail_str = " ".join(tail)
@@ -844,11 +890,30 @@ def fit_prompt_budget(prompt: str, max_chars: int, *, keep_tail: int = 2) -> str
 
     chosen_mid: list[str] = []
     used = reserved
-    for sent in middle:
+    for sent in raw_middle:
         if used + len(sent) + 1 <= max_chars:
             chosen_mid.append(sent)
             used += len(sent) + 1
-    return " ".join([head, *chosen_mid, *tail])
+            continue
+        # Preserve a word-boundary slice of the first leading content sentence that exceeds the
+        # remaining budget rather than skipping past the shot's core subject/action for later
+        # boilerplate clauses.
+        if not sent.startswith(_LOW_PRIORITY_TAIL_PREFIXES):
+            remaining = max_chars - used - 1
+            if remaining >= 40:
+                snippet = _trim_sentence_to_budget(sent, remaining)
+                if snippet:
+                    chosen_mid.append(snippet)
+                    used += len(snippet) + 1
+            break
+
+    chosen_opt: list[str] = []
+    for sent in optional_tail:
+        if used + len(sent) + 1 <= max_chars:
+            chosen_opt.append(sent)
+            used += len(sent) + 1
+
+    return " ".join([head, *chosen_mid, *chosen_opt, *tail])
 
 
 def inject_multicut_timestamps(
@@ -1100,7 +1165,9 @@ Rules:
 - character: the id of the primary character on camera in this shot (from CHARACTERS, when given).
   On 'lipsync' shots, follow the shot's vocal cue:
   * vocal='solo' singer='<id>': 'character' MUST be that single vocalist, and ONLY that vocalist
-    sings in still_prompt and motion_prompt. If a second character appears in a medium_close
+    sings in still_prompt and motion_prompt. On solo-vocal tracks with non-singing co-stars, keep
+    'lipsync' shots focused on the solo vocalist alone and stage two-shots with co-stars as
+    'performance' shots. On multi-singer tracks, if a second character appears in a medium_close
     reaction two-shot, describe the second character listening or reacting with mouth closed, never
     singing.
   * vocal='together' singers=[...]: BOTH listed vocalists sing simultaneously in unison or harmony.
@@ -1250,9 +1317,11 @@ Rules:
   Hold one primary set across each musical section rather than ping-ponging between sets every
   1-2 shots, unless a deliberate cross-cut is called for in a later verse or bridge.
 - Reliable camera motion: prefer movements that image-to-video models execute cleanly (slow
-  push-in, slow pull-back, gentle handheld drift, subtle pan, subject expression/performance,
-  and ambient motion like fire, snow, embers, or light shifts). Avoid complex 360-degree orbits
-  or long multi-room tracking shots that models tend to render static.
+  push-in, slow pull-back, gentle handheld drift, subtle pan, locked tripod hold with subject
+  movement, and ambient motion like fire, snow, embers, or light shifts). Vary camera motion across
+  neighboring shots (mixing steady holds, subtle lateral pans/glides, slow pull-backs, and
+  push-ins) rather than repeating 'slow push-in' on consecutive clips. Avoid complex 360-degree
+  orbits or long multi-room tracking shots that models tend to render static.
 - Something should visibly change every 2 to 4 seconds without a cut: light shifting, a flame or
   curtain moving, a background element, the performer's posture. Do not use camera moves for this
   on lipsync shots.
@@ -1681,7 +1750,8 @@ SHEET_TEMPLATE = (
 DERIVED_CHARACTER_SHEET_TEMPLATE = (
     "The reference image is an existing character reference sheet of a person. Edit it to "
     "create a variant character sheet, keeping their poses, body proportions, panel layout, "
-    "framing, and background identical unless modified below. {layout} {panels} "
+    "framing, and background identical unless modified below. Render headwear, hoods, neckwear, "
+    "and accessories strictly identically across every panel. {layout} {panels} "
     "Variant appearance and outfit, identical across every panel: {description} {studio}"
 )
 # Later sheets are edits of the first, so the face is deliberately not described again: words about
@@ -1699,14 +1769,16 @@ STATE_SHEET_TEMPLATE = (
 SEED_SHEET_TEMPLATE = (
     "The reference image provides {source_desc} of a single real person. Create a clean "
     "4-panel character turnaround reference sheet of THIS EXACT PERSON. Keep the face, bone "
-    "structure, skin tone, hairline, hair, and outfit faithful to the reference image across "
-    "every panel; {infer_note}. {layout} {panels} {outfit_note}{invariants_note}{studio}"
+    "structure, skin tone, hairline, hair, headwear/hood state, accessories, and outfit faithful "
+    "to the reference image identically across every panel; {infer_note}. {layout} {panels} "
+    "{outfit_note}{invariants_note}{studio}"
 )
 SHEET_NEGATIVE = (
-    "duplicate panels, different people in different panels, cropped feet in full-body panels, "
-    "colored background, text other than the panel labels, flawless poreless skin, glass-skin "
-    "glow, airbrushed or plastic or waxy skin, CGI, 3D render, video-game look, idealized "
-    "symmetrical face, blurry face in Panel 4, distorted hands or fingers"
+    "duplicate panels, different people in different panels, inconsistent headwear or hood across "
+    "panels, hood raised in only some panels, mismatched accessories across panels, cropped feet "
+    "in full-body panels, colored background, text other than the panel labels, flawless poreless "
+    "skin, glass-skin glow, airbrushed or plastic or waxy skin, CGI, 3D render, video-game look, "
+    "idealized symmetrical face, blurry face in Panel 4, distorted hands or fingers"
 )
 PLATE_CAMERA_LIMITATIONS = (
     "Real photograph taken on film with genuine optical lens limitations: only ONE focal plane at "
@@ -2450,13 +2522,94 @@ def _apply_patina_policy(prompt: str, bible: VisualBible) -> str:
     return re.sub(r"\s{2,}", " ", prompt).strip()
 
 
+_EXTERIOR_SET_RE = re.compile(
+    r"\b(?:exterior|outdoor|outdoors|open[- ]air|alley(?:way)?|street|road|avenue|boulevard|"
+    r"sidewalk|cobblestone|pavement|courtyard|plaza|square|garden|orchard|playground|park|"
+    r"forest|woods|meadow|field|beach|shore(?:line)?|coast(?:line)?|pier|dock|harbor|harbour|"
+    r"bridge|rooftop|terrace|balcony|desert|canyon|mountain|hillside|cliff|lake|river(?:bank)?|"
+    r"highway|parking\s+lot|yard|cemetery|graveyard)\b",
+    re.IGNORECASE,
+)
+_INTERIOR_SET_RE = re.compile(
+    r"\b(?:interior|indoor|indoors|inside\s+(?:a|the)|room|lounge|parlor|parlour|hall(?:way)?|"
+    r"corridor|club|speakeasy|barroom|backbar|bandstand|stage|studio|bedroom|kitchen|living\s+room|"
+    r"dining\s+room|bathroom|attic|basement|cellar|library|office|classroom|theater|theatre|"
+    r"auditorium|church|chapel|cathedral|warehouse|factory|subway\s+car|train\s+car|cabin|"
+    r"cafe|café|diner|restaurant|tavern|ballroom|lobby|foyer)\b",
+    re.IGNORECASE,
+)
+_INDOOR_FIXTURE_LIGHTING_RE = re.compile(
+    r"\b(?:table\s+lamps?|floor\s+lamps?|desk\s+lamps?|bedside\s+lamps?|reading\s+lamps?|"
+    r"pendant\s+lamps?|chandeliers?|wall\s+sconces?|ceiling\s+(?:lights?|fixtures?|lamps?)|"
+    r"fluorescent\s+(?:tubes?|overheads?|strip\s+lights?)|fireplaces?|hearths?|ovens?|stoves?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_exterior_set(set_name: str, set_description: str) -> bool:
+    """True when a set is clearly an outdoor/exterior location rather than an interior room."""
+    name = (set_name or "").strip()
+    desc = (set_description or "").strip()
+    if not name and not desc:
+        return False
+    # Explicit exterior cue in the set name beats incidental indoor words in prose (e.g. "outside
+    # a speakeasy door in a cobblestone alley").
+    if _EXTERIOR_SET_RE.search(name) and not _INTERIOR_SET_RE.search(name):
+        return True
+    combined = f"{name} {desc}"
+    if _INTERIOR_SET_RE.search(name):
+        return False
+    return bool(_EXTERIOR_SET_RE.search(combined) and not _INTERIOR_SET_RE.search(combined))
+
+
+def _filter_lighting_for_set(lighting: str, set_name: str, set_description: str) -> str:
+    """Drop indoor-only practical fixture clauses from global lighting on exterior sets.
+
+    Prevents global visual-bible lighting phrases like ``table lamps`` or ``chandeliers`` from
+    spawning indoor furniture outdoors on rain-slicked streets, gardens, or rooftops unless the
+    exterior set's own description explicitly asks for that fixture.
+    """
+    cleaned = (lighting or "").strip()
+    if not cleaned or not _is_exterior_set(set_name, set_description):
+        return cleaned
+    desc_text = f"{set_name} {set_description}"
+    kept_sentences: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", cleaned):
+        sent = sentence.strip()
+        if not sent:
+            continue
+        trailing_punct = sent[-1] if sent[-1] in ".!?" else ""
+        body = sent[:-1] if trailing_punct else sent
+        kept_clauses: list[str] = []
+        for clause in re.split(r"[,;]+", body):
+            part = clause.strip()
+            if not part:
+                continue
+            match = _INDOOR_FIXTURE_LIGHTING_RE.search(part)
+            if match and not re.search(
+                rf"\b{re.escape(match.group(0))}\b", desc_text, re.IGNORECASE
+            ):
+                continue
+            kept_clauses.append(part)
+        if not kept_clauses:
+            continue
+        rebuilt = ", ".join(kept_clauses).strip()
+        rebuilt = re.sub(r"^(?:and|with)\s+", "", rebuilt, flags=re.IGNORECASE).strip()
+        if rebuilt:
+            kept_sentences.append(f"{rebuilt}{trailing_punct}")
+    return " ".join(kept_sentences).strip()
+
+
 def _format_plate_prompt(manifest: Manifest, set_name: str, template: str, **extra: str) -> str:
     bible = manifest.visual_bible
     scene = bible.find_set(set_name)
+    target_name = scene.name if scene else set_name
+    description = scene.description if scene else set_name
+    filtered_lighting = _filter_lighting_for_set(bible.lighting, target_name, description)
     formatted = template.format(
-        target_name=scene.name if scene else set_name,
-        description=scene.description if scene else set_name,
-        style=_style_line(bible.style, bible.palette, bible.lighting),
+        target_name=target_name,
+        description=description,
+        style=_style_line(bible.style, bible.palette, filtered_lighting),
         **extra,
     )
     return _apply_patina_policy(formatted, bible)
@@ -3052,6 +3205,11 @@ def compose_still_prompt(
     chapter = manifest.find_chapter(shot.chapter_id)
     palette = chapter.palette if chapter and chapter.palette else bible.palette
     lighting = chapter.lighting if chapter and chapter.lighting else bible.lighting
+    lighting = _filter_lighting_for_set(
+        lighting,
+        scene.name if scene is not None else shot.setting,
+        scene.description if scene is not None else "",
+    )
     if bible.world_facts:
         ledger = build_ledger_from_facts(
             (f.entity, f.attribute, f.value, f.start_shot, f.irreversible)
@@ -3240,7 +3398,10 @@ def compose_motion_prompt(
         if include_lyrics and lyrics:
             parts.append(f'The song lyrics are: "{lyrics}".')
     elif shot.lock_mouth and shot.type.shows_singer:
-        parts.append("Keep the subject's mouth relaxed and closed throughout.")
+        if len(manifest.visible_characters(shot)) > 1:
+            parts.append("Keep all subjects' mouths relaxed and closed throughout.")
+        else:
+            parts.append("Keep the subject's mouth relaxed and closed throughout.")
     if single_take and not shot.allow_cuts:
         framing = _FRAMING_LABEL[shot.framing]
         parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")

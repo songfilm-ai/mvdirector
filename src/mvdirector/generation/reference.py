@@ -55,7 +55,7 @@ from mvdirector.store import atomic_write, path_is_file
 
 if TYPE_CHECKING:
     from mvdirector.generation.runner import RunBudget
-    from mvdirector.qc.vision import VisionJudge
+    from mvdirector.qc.vision import VisionJudge, VisionVerdict
 
 log = logging.getLogger(__name__)
 
@@ -1024,6 +1024,51 @@ def _available_ref_slots(template: WorkflowTemplate) -> list[str]:
         seen_targets.update(targets)
         slots.append(param)
     return slots
+
+
+def audit_reference_sheet(
+    sheet_path: Path,
+    manifest: Manifest,
+    *,
+    judge: VisionJudge,
+    character_id: str | None = None,
+    state_id: str | None = None,
+    layout: str = "row",
+    min_score: float = 0.70,
+) -> tuple[bool, VisionVerdict]:
+    """Audit a candidate multi-panel character reference sheet for cross-panel continuity.
+
+    Catches headwear/hood contradictions (e.g. hood up on profile panels and off on front/close-up
+    panels), mismatched accessories, garment-layer drift, and panel artifacts before locking.
+    """
+    if (
+        isinstance(min_score, bool)
+        or not isinstance(min_score, (int, float))
+        or not math.isfinite(float(min_score))
+        or not (0.0 <= float(min_score) <= 1.0)
+    ):
+        raise ConfigError(f"min_score must be a finite float in [0.0, 1.0], got {min_score!r}.")
+    if layout not in _ASPECT_RANGE:
+        allowed = ", ".join(sorted(_ASPECT_RANGE))
+        raise ConfigError(f"Unsupported reference sheet layout {layout!r} (expected: {allowed}).")
+    if sheet_path.is_symlink():
+        raise ConfigError(f"Refusing to audit symlinked reference sheet: {sheet_path}")
+    if not path_is_file(sheet_path):
+        raise ConfigError(f"Reference sheet image not found: {sheet_path}")
+    # Verify the candidate is a real, decodable image before sending bytes to an external LLM.
+    load_rgb_candidate(sheet_path, "Reference sheet")
+    _, character = _resolve_character(manifest, character_id)
+    verdict = judge.judge_reference_sheet(
+        sheet_path,
+        character,
+        manifest,
+        state_id=state_id,
+        layout=layout,
+    )
+    threshold = float(min_score)
+    char_ok = verdict.character_match is None or verdict.character_match >= threshold
+    passed = verdict.spec_match >= threshold and verdict.artifact_free >= threshold and char_ok
+    return passed, verdict
 
 
 def seed_from_photos(

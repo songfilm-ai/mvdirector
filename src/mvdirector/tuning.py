@@ -45,6 +45,8 @@ _STARTER_TITLES = frozenset({"", "my song", "untitled"})
 _FAST_SYLLABLE_RATE = 4.2
 _RAP_BURST_SYLLABLE_RATE = 4.5
 _RAP_BURST_MIN_SECONDS = 4.0
+_RAP_BURST_MIN_SHARE = 0.20
+_RAP_BURST_LONG_SECONDS = 12.0
 _DROP_CONTRAST_MIN = 0.35
 _DROP_PEAK_INTENSITY = 0.80
 _DROP_MAX_VOCAL_SHARE = 0.15
@@ -755,7 +757,10 @@ def measure_syllable_rate(analysis: Analysis | None) -> tuple[float | None, bool
     if total_dur < 3.0 or total_syl == 0:
         return None, False
     overall = round(total_syl / total_dur, 2)
-    return overall, (overall >= _FAST_SYLLABLE_RATE or fast_dur >= _RAP_BURST_MIN_SECONDS)
+    has_sustained_burst = fast_dur >= _RAP_BURST_MIN_SECONDS and (
+        fast_dur / total_dur >= _RAP_BURST_MIN_SHARE or fast_dur >= _RAP_BURST_LONG_SECONDS
+    )
+    return overall, (overall >= _FAST_SYLLABLE_RATE or has_sustained_burst)
 
 
 def _measure_intensity_and_drops(analysis: Analysis | None) -> tuple[float | None, bool]:

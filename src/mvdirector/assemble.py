@@ -1051,7 +1051,16 @@ def intercut_plans(
         as_frame_rate(fps_rate) if fps_rate is not None else effective_frame_rate(manifest)
     )
     genre_name = analysis.genre.genre.lower() if analysis.genre is not None else None
-    effective_min_intensity = max(min_intensity, 0.90) if genre_name == "ballad" else min_intensity
+    slow_non_hiphop = (
+        not isinstance(analysis.tempo_bpm, bool)
+        and math.isfinite(analysis.tempo_bpm)
+        and 0.0 < analysis.tempo_bpm < 80.0
+        and genre_name != "hiphop"
+    )
+    effective_min_intensity = (
+        max(min_intensity, 0.90) if (genre_name == "ballad" or slow_non_hiphop) else min_intensity
+    )
+    has_performer_shots = any(s.type.shows_singer for s in manifest.shots)
 
     used_ids: set[str] = {p.shot_id for p in plans}
     result: list[ClipPlan] = []
@@ -1059,6 +1068,12 @@ def intercut_plans(
 
     def _flush() -> None:
         if not run:
+            return
+        # On performer/narrative videos, do not A-B-A-B ping-pong static B-roll-only cutaway pairs;
+        # preserve purely visual/characterless manifests (where every shot is BROLL) unchanged.
+        if has_performer_shots and all(s.type is ShotType.BROLL for s, _ in run):
+            result.extend(p for _, p in run)
+            run.clear()
             return
         result.extend(
             _intercut_run(
