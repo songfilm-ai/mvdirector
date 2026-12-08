@@ -101,7 +101,7 @@ from mvdirector.planning.mix_planner import build_mix_manifest
 from mvdirector.planning.planner import build_manifest
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.factory import build_quality_gates
-from mvdirector.qc.vision import VisionJudge
+from mvdirector.qc.vision import VisionJudge, VisionVerdict
 from mvdirector.report import AttemptBucketStats, AttemptStatsSummary
 from mvdirector.retry import RetryPolicy
 from mvdirector.review import policy as review_policy
@@ -137,6 +137,7 @@ __all__ = [
     "attach_shot_sketch",
     "attempt_stats",
     "audio_qc",
+    "audit_reference_sheet",
     "brief",
     "calibrate",
     "check_comfy_wiring",
@@ -946,6 +947,44 @@ def lock_reference(
     with project.edit_manifest() as manifest:
         return reference_mod.lock_reference(
             project, manifest, image, state, split=not single, character_id=character
+        )
+
+
+def audit_reference_sheet(
+    project_dir: ProjectRef,
+    image: Path,
+    *,
+    state: str | None = None,
+    character: str | None = None,
+    min_score: float = 0.70,
+    llm_client: LLMClient | None = None,
+) -> tuple[bool, VisionVerdict]:
+    """Audit a candidate character reference sheet for cross-panel continuity before locking."""
+    project = open_project(project_dir)
+    manifest = project.load_manifest()
+    if llm_client is not None:
+        judge = VisionJudge(llm_client, extra_learned_rules=project.config.planning.learned_rules)
+        return reference_mod.audit_reference_sheet(
+            image,
+            manifest,
+            judge=judge,
+            character_id=character,
+            state_id=state,
+            layout=project.config.reference.layout,
+            min_score=min_score,
+        )
+    with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
+        if qc_llm is None:
+            raise ConfigError("A vision-capable LLM is required to audit reference sheets.")
+        judge = VisionJudge(qc_llm, extra_learned_rules=project.config.planning.learned_rules)
+        return reference_mod.audit_reference_sheet(
+            image,
+            manifest,
+            judge=judge,
+            character_id=character,
+            state_id=state,
+            layout=project.config.reference.layout,
+            min_score=min_score,
         )
 
 

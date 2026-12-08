@@ -432,10 +432,12 @@ Score from 0 to 1:
   background, flat diffuse lighting, and stable framing (no unintended cuts, text, or props).
 - artifact_free: no anatomical distortions, warped hands/faces, teeth collapse, waxy/plastic skin
   drift, shadow pops, extra handheld props, or panel/divider warping across angles.
-- character_match: the same person, body proportions, hairline, hair cut, wardrobe construction
-  (collar, sleeves, hemlines, footwear), and exact left/right chirality of asymmetric marks or
-  accessories stay locked consistently across EVERY turnaround angle. Score <= 0.4 if identity,
-  wardrobe layers, or left/right chirality drift between angles.
+- character_match: the same person, body proportions, hairline, hair cut, headwear/hood state
+  (bareheaded vs. raised hood or hat MUST match identically across EVERY angle), wardrobe
+  construction (collar, sleeves, outerwear layers, hemlines, footwear), neckwear/jewelry/pendants,
+  and exact left/right chirality of asymmetric marks or accessories stay locked consistently across
+  EVERY turnaround angle. Score <= 0.4 if identity, headwear/hood state, wardrobe layers,
+  accessories, or left/right chirality drift between angles.
 
 """
     + _SCORING_CALIBRATION
@@ -443,6 +445,34 @@ Score from 0 to 1:
 
 List concrete cross-angle defects in 'issues' (empty if none). In 'fix', give one concise
 affirmative instruction to stabilize the turnaround."""
+)
+
+_TURNAROUND_SHEET_SYSTEM = (
+    """You are a character-continuity supervisor auditing a multi-panel character reference
+turnaround sheet BEFORE it is locked as visual ground truth for an entire video. Every panel in
+the sheet (front, profile, three-quarter/back, and close-up face) MUST depict the exact same
+person wearing the exact same outfit and accessories so downstream shots never flicker between
+conflicting wardrobe states.
+
+Score from 0 to 1:
+- spec_match: panel layout and views match the requested turnaround specification on a clean
+  uniform studio background with even lighting, full-body feet intact where requested, and no
+  extra text, captions, labels, or stray props.
+- artifact_free: no duplicate panels, warped faces or hands, cropped feet in full-body panels,
+  waxy/plastic skin (in realistic styles), or broken panel dividers.
+- character_match: facial identity, age, hair cut/parting, headwear/hood state, wardrobe layers,
+  neckwear/pendants/jewelry, and exact left/right chirality are 100% consistent across EVERY panel
+  and faithful to the character specification. Score <= 0.4 and name the exact contradicting panels
+  in 'issues' if ANY panel contradicts another on headwear or hoods (for example, bareheaded in
+  front/close-up panels while wearing a raised hood, hat, or cap in profile or three-quarter
+  panels), outerwear layers, neckwear/pendant shape, hair length, or facial identity.
+
+"""
+    + _SCORING_CALIBRATION
+    + """
+
+List concrete cross-panel contradictions in 'issues' (empty if none). In 'fix', give one concise
+affirmative instruction to make every panel consistent."""
 )
 
 
@@ -1118,6 +1148,56 @@ class VisionJudge:
         verdict = call_complete_json(
             self._llm,
             system=_TURNAROUND_VIDEO_SYSTEM,
+            content=content,
+            schema=VisionVerdict,
+            cache_system=True,
+            max_tokens=512,
+            reasoning_effort="low",
+        )
+        self.record_success()
+        return verdict
+
+    def judge_reference_sheet(
+        self,
+        sheet_path: Path,
+        character: Character,
+        manifest: Manifest,
+        *,
+        state_id: str | None = None,
+        layout: str = "row",
+    ) -> VisionVerdict:
+        """Audit a multi-panel character reference sheet for cross-panel continuity defects."""
+        bible = manifest.visual_bible
+        wardrobe_desc = ""
+        if state_id:
+            for state in character.wardrobe:
+                if state.id == state_id:
+                    wardrobe_desc = state.description
+                    break
+        elif character.wardrobe:
+            wardrobe_desc = character.wardrobe[0].description
+
+        spec_lines = [
+            "CHARACTER REFERENCE SHEET SPECIFICATION",
+            f"Character: {character.name or 'lead'}",
+            f"Layout: {layout}",
+        ]
+        if character.appearance:
+            spec_lines.append(f"Appearance: {character.appearance}")
+        if wardrobe_desc:
+            spec_lines.append(f"Wardrobe (must be identical in EVERY panel): {wardrobe_desc}")
+        if pinned := character.pinned():
+            spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
+        if bible.style:
+            spec_lines.append(f"Look: {bible.style}")
+        content: list[dict[str, Any]] = [
+            text_block("CANDIDATE character reference turnaround sheet:"),
+            image_block(sheet_path),
+            text_block("\n".join(spec_lines)),
+        ]
+        verdict = call_complete_json(
+            self._llm,
+            system=_TURNAROUND_SHEET_SYSTEM,
             content=content,
             schema=VisionVerdict,
             cache_system=True,

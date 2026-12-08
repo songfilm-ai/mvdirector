@@ -18,10 +18,12 @@ from mvdirector.models import (
     Framing,
     LyricLine,
     Manifest,
+    SetDesign,
     Shot,
     ShotType,
     TimeSpan,
     TrackProfile,
+    VisualBible,
     VocalTurn,
 )
 from mvdirector.planning.planner import (
@@ -397,3 +399,253 @@ def test_populate_slice_mutes_does_not_mute_solo_handles_across_harmony_boundari
     )
     _populate_slice_mutes(manifest, analysis, voice_map={}, solo_vocals=True)
     assert shot.audio_slice.mute_spans == []
+
+
+def test_solo_vocal_two_shot_lipsync_converts_to_mouth_locked_performance() -> None:
+    """Solo-vocal two-shot LIPSYNC converts to mouth-locked PERFORMANCE when possible."""
+    from mvdirector.planning import prompts
+    from mvdirector.planning.planner import _direct_shots
+
+    s1 = _make_shot("s001", 0.0, 4.0, ShotType.LIPSYNC, section="Verse 1")
+    s1.lyrics = "Walking under harbor lamps"
+    s2 = _make_shot("s002", 4.0, 8.0, ShotType.LIPSYNC, section="Chorus")
+    s2.lyrics = "Standing side by side tonight"
+    manifest = Manifest(
+        title="Harbor Reunion",
+        duration=8.0,
+        fps=24,
+        characters={
+            "lead": Character(name="Clara", appearance="20s female vocalist in wool coat."),
+            "friend": Character(name="Devon", appearance="20s male traveler with glasses."),
+        },
+        visual_bible=VisualBible(
+            style="35mm indie drama",
+            settings=[SetDesign(name="Pier", description="Weathered wooden pier at dusk.")],
+        ),
+        shots=[s1, s2],
+    )
+
+    class _TwoShotDirector:
+        def complete_json(self, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            del system, content, schema
+            return ShotBatchReply(
+                shots=[
+                    ShotCreative(
+                        id="s001",
+                        type=ShotType.LIPSYNC,
+                        character="lead",
+                        characters=["lead"],
+                        framing=Framing.CLOSE_UP,
+                        setting="Pier",
+                        still_prompt="Close-up of Clara facing camera under warm pier lights.",
+                        motion_prompt="Clara sings with subtle head motion.",
+                    ),
+                    ShotCreative(
+                        id="s002",
+                        type=ShotType.LIPSYNC,
+                        character="lead",
+                        characters=["lead", "friend"],
+                        framing=Framing.MEDIUM_CLOSE,
+                        setting="Pier",
+                        still_prompt=(
+                            "Medium close-up two-shot of Clara and Devon smiling together on the "
+                            "pier."
+                        ),
+                        motion_prompt="Clara and Devon exchange warm glances as sea mist drifts.",
+                    ),
+                ]
+            )
+
+    cfg = ProjectConfig()
+    _direct_shots(manifest, cfg, _TwoShotDirector(), solo_vocals=True)  # type: ignore[arg-type]
+
+    # Single-character shot stays LIPSYNC.
+    assert s1.type is ShotType.LIPSYNC
+    assert s1.characters == ["lead"]
+    assert s1.singers == ["lead"]
+
+    # Two-shot on solo track converts to mouth-locked PERFORMANCE to avoid co-star mouth bleed.
+    assert s2.type is ShotType.PERFORMANCE
+    assert s2.characters == ["lead", "friend"]
+    assert s2.singers == []
+    assert s2.lock_mouth is True
+    assert s2.requires_audio_input is False
+    motion = prompts.compose_motion_prompt(manifest, s2)
+    assert "Keep all subjects' mouths relaxed and closed throughout." in motion
+
+    # Boundary case: if a two-shot is the ONLY LIPSYNC shot in the manifest, keep it LIPSYNC and
+    # clamp characters to the solo vocalist so the video is never stripped of all lip-sync.
+    sole = _make_shot("s001", 0.0, 4.0, ShotType.LIPSYNC, section="Chorus")
+    sole.lyrics = "Standing side by side tonight"
+    sole_manifest = Manifest(
+        title="Single Shot",
+        duration=4.0,
+        fps=24,
+        characters=manifest.characters,
+        visual_bible=manifest.visual_bible,
+        shots=[sole],
+    )
+
+    class _SoleTwoShotDirector:
+        def complete_json(self, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
+            del system, content, schema
+            return ShotBatchReply(
+                shots=[
+                    ShotCreative(
+                        id="s001",
+                        type=ShotType.LIPSYNC,
+                        character="lead",
+                        characters=["lead", "friend"],
+                        framing=Framing.MEDIUM_CLOSE,
+                        setting="Pier",
+                        still_prompt="Medium close-up two-shot of Clara and Devon on the pier.",
+                        motion_prompt="Clara sings softly.",
+                    )
+                ]
+            )
+
+    _direct_shots(
+        sole_manifest,
+        cfg,
+        _SoleTwoShotDirector(),  # type: ignore[arg-type]
+        solo_vocals=True,
+    )
+    assert sole.type is ShotType.LIPSYNC
+    assert sole.characters == ["lead"]
+    assert sole.singers == ["lead"]
+
+
+def test_fit_prompt_budget_preserves_shot_action_under_tight_budget() -> None:
+    """Verbose Lighting/Production notes tails never evict leading action/pose sentences."""
+    from mvdirector.planning import prompts
+
+    # 1. Short camera opener + rich action sentence + verbose Lighting & Production notes tail.
+    still_prompt = (
+        "Dynamic low-angle medium shot tilted upward from the lower right. "
+        "The courier leaps across a rain-slicked rooftop skylight clutching a brass compass "
+        "while storm clouds race behind the skyline. "
+        "The first reference image shows the performer: keep the same face, hair and costume. "
+        "Lighting: High-contrast tungsten streetlamps mixed with cool moonlight casting long "
+        "dramatic rim highlights and subtle volumetric fog through every corridor of the city. "
+        "Production notes: Maintain crisp 35mm grain throughout every scene; preserve natural "
+        "wardrobe textures and dynamic posture; translate all symbolic imagery into grounded "
+        "practical locations without floating overlays or synthetic graphics."
+    )
+    fitted = prompts.fit_prompt_budget(still_prompt, max_chars=450, keep_tail=2)
+    assert len(fitted) <= 450
+    assert "leaps across a rain-slicked rooftop skylight clutching a brass compass" in fitted
+    assert "Production notes:" not in fitted
+
+    # 2. Long framing anchor + long single action sentence gets a clean word-boundary rescue
+    # rather than dropping the action for later boilerplate.
+    closeup_prompt = (
+        f"{prompts.CLOSE_UP_SIZE_ANCHOR} "
+        "Close-up shot, eye-level portrait centered in frame. "
+        "The violinist tilts her chin slightly off-center with lips gently parted, dark curls "
+        "catching warm stage tungsten light against blurred velvet curtains and distant brass "
+        "railings with delicate film highlight rolloff across her cheekbones and collar. "
+        "The first reference image shows the singer: keep the same face, hair and costume. "
+        "Lighting: Warm amber spotlight with deep indigo shadow falloff across the theater."
+    )
+    fitted_cu = prompts.fit_prompt_budget(closeup_prompt, max_chars=450, keep_tail=2)
+    assert len(fitted_cu) <= 450
+    assert "The violinist tilts her chin slightly off-center" in fitted_cu
+
+    # 3. World rule stays pinned even when verbose Lighting/Production notes follow it.
+    world_prompt = (
+        "Wide shot inside a glass greenhouse. "
+        "A botanist tends glowing suspended ferns drifting slowly above stone walkways. "
+        "World rule: All water droplets hover motionless in mid-air. "
+        "Lighting: Soft dawn rays filtering through condensation-covered glass panes and brass "
+        "ribs. "
+        "Production notes: Keep every frame grounded in practical lighting and authentic optical "
+        "depth."
+    )
+    fitted_world = prompts.fit_prompt_budget(world_prompt, max_chars=260, keep_tail=2)
+    assert len(fitted_world) <= 260
+    assert "botanist tends glowing suspended ferns" in fitted_world
+    assert "World rule: All water droplets hover motionless in mid-air." in fitted_world
+
+    # 4. Two-sentence prompt with keep_tail=2 never duplicates head.
+    two_sent = (
+        "Close-up of the drummer striking a copper cymbal in warm spotlight. "
+        "Production notes: Maintain crisp 35mm grain and practical lighting throughout every frame."
+    )
+    fitted_two = prompts.fit_prompt_budget(two_sent, max_chars=90, keep_tail=2)
+    assert len(fitted_two) <= 90
+    assert fitted_two.count("drummer") == 1
+    assert fitted_two.startswith("Close-up of the drummer")
+
+
+def test_measure_syllable_rate_ignores_isolated_fast_lines_on_non_rap_tracks() -> None:
+    """Brief energetic lines on a moderate-pace song do not trigger rap_or_fast_vocal."""
+    from mvdirector import tuning
+
+    # 20 moderate lines (~2.4 syl/s, ~46s) + 3 slightly faster chorus lines (~5.0 syl/s, ~5.4s).
+    lines: list[LyricLine] = []
+    t = 0.0
+    for _ in range(20):
+        lines.append(
+            LyricLine(
+                text="Walking slowly down the quiet road tonight",
+                section="Verse",
+                start=t,
+                end=t + 3.8,
+                timing_source="aligned",
+            )
+        )
+        t += 4.0
+    for _ in range(3):
+        lines.append(
+            LyricLine(
+                text="Running faster through the thunder every single second now",
+                section="Chorus",
+                start=t,
+                end=t + 1.8,
+                timing_source="aligned",
+            )
+        )
+        t += 2.0
+
+    moderate_analysis = Analysis(
+        duration=t + 2.0,
+        tempo_bpm=128.0,
+        beats=[],
+        bars=[],
+        bar_intensity=[],
+        vocal_windows=[TimeSpan(start=0.0, end=t)],
+        lyric_lines=lines,
+    )
+    rate, fast_burst = tuning.measure_syllable_rate(moderate_analysis)
+    assert rate is not None and rate < 3.5
+    assert fast_burst is False
+    profile = tuning.profile_track(
+        style_text="Energetic alt-rock anthem with bright guitars and solo female vocals.",
+        analysis=moderate_analysis,
+    )
+    assert profile.rap_or_fast_vocal is False
+
+    # Contrast: a genuine 14-second sustained rap bridge (>= 12s) inside a longer song DOES trigger.
+    rap_bridge_lines = list(lines)
+    for _ in range(7):
+        rap_bridge_lines.append(
+            LyricLine(
+                text="Accelerating rhythmically across every barricade tonight without pausing",
+                section="Bridge",
+                start=t,
+                end=t + 2.0,
+                timing_source="aligned",
+            )
+        )
+        t += 2.0
+    bridge_analysis = Analysis(
+        duration=t + 2.0,
+        tempo_bpm=120.0,
+        beats=[],
+        bars=[],
+        bar_intensity=[],
+        vocal_windows=[TimeSpan(start=0.0, end=t)],
+        lyric_lines=rap_bridge_lines,
+    )
+    _, has_bridge_burst = tuning.measure_syllable_rate(bridge_analysis)
+    assert has_bridge_burst is True

@@ -1737,7 +1737,7 @@ def _find_character_spans(
     """Non-overlapping ``(start, end, cid)`` mentions in ``text``, ordered by ``start``.
 
     Overlapping mentions resolve longest-match-first so a shorter character name never falsely
-    matches inside a longer compound character name (e.g. "Maya" inside "Young Maya").
+    matches inside a longer compound character name (e.g. "Alex" inside "Young Alex").
     """
     if not text or not characters:
         return []
@@ -1794,7 +1794,7 @@ def _characters_in_text(
     matching a character name (such as "grace" or "dawn") are left alone in prose prompts, numeric
     ids are ignored in prose, and unicameral script names (such as CJK or Hangul) match directly.
     Overlapping mentions resolve longest-match-first so a shorter character name never falsely
-    matches inside a longer compound character name (e.g. "Maya" inside "Young Maya").
+    matches inside a longer compound character name (e.g. "Alex" inside "Young Alex").
     """
     seen: list[str] = []
     for _start, _end, cid in _find_character_spans(
@@ -2795,6 +2795,27 @@ def _direct_shots(
                     shot.singers = [primary_id]
                     if shot.framing is Framing.CLOSE_UP:
                         visible_ids = [primary_id]
+                    elif effective_solo_vocals and len(visible_ids) > 1:
+                        # Single-stream audio-driven lip-sync animates every frontal face in frame.
+                        # On solo-vocal tracks, route multi-character shots with non-singing
+                        # co-stars to mouth-locked PERFORMANCE (preserving the two-shot narrative
+                        # staging without double-mouth bleed) whenever another LIPSYNC shot exists.
+                        other_lipsync = any(
+                            s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                        )
+                        if other_lipsync:
+                            log.info(
+                                "%s: converting solo-vocal multi-character lipsync (%s) to "
+                                "mouth-locked performance to prevent co-star lip-sync bleed",
+                                shot.id,
+                                ", ".join(visible_ids),
+                            )
+                            shot.type = ShotType.PERFORMANCE
+                            shot.singers = []
+                            shot.lock_mouth = True
+                            shot.requires_audio_input = False
+                        else:
+                            visible_ids = [primary_id]
             else:
                 shot.singers = []
 
