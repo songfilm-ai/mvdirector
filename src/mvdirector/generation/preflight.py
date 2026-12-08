@@ -1071,16 +1071,78 @@ _COVERAGE_STOPWORDS = frozenset(
         "rib",
         "rim",
         "rub",
-        # Lighting/optical/motion terms that recur in shot prose without naming a physical prop
+        # Lighting/optical/motion/framing/measurement/color/shape terms that recur in shot prose
+        # without naming a physical prop
+        "axis",
+        "beat",
+        "brighten",
+        "brightens",
+        "burgundy",
+        "centimeter",
+        "cerulean",
+        "charcoal",
+        "circular",
+        "cobalt",
+        "contact",
+        "darken",
+        "darkens",
+        "deepen",
+        "deepens",
+        "degree",
+        "diagonal",
+        "elevation",
         "eyeline",
+        "flickers",
+        "glide",
+        "glides",
+        "gradual",
+        "headroom",
+        "height",
+        "horizontal",
+        "inch",
+        "ivory",
+        "lateral",
+        "magenta",
+        "margin",
+        "maroon",
+        "meter",
+        "millimeter",
+        "ochre",
+        "offset",
+        "operator",
+        "oval",
+        "pastel",
+        "percent",
+        "pivot",
         "pulse",
+        "ratio",
+        "rectangular",
+        "round",
+        "sharpen",
+        "sharpens",
         "shimmer",
+        "slate",
         "sliver",
+        "soften",
+        "softens",
         "spill",
+        "square",
+        "stance",
         "stride",
+        "sweep",
+        "tempo",
+        "tighten",
+        "tightens",
+        "triangular",
+        "vantage",
+        "vermilion",
+        "vertical",
         "vignette",
         "wash",
         "wedge",
+        "widen",
+        "widens",
+        "width",
         "run",
         "sad",
         "sat",
@@ -1315,6 +1377,7 @@ class _NormalizedShot:
     props: list[str]
     characters: list[str]
     text: str
+    still_text: str = ""
 
 
 def _as_dict_list(value: Any) -> list[Mapping[str, Any]]:
@@ -1410,15 +1473,20 @@ def _extract_inputs(
                 )
             )
         for shot in manifest.shots:
-            text_parts = [
+            still_parts = [
                 shot.still.prompt_override or shot.still_prompt,
+                shot.sketch_guidance,
+            ]
+            text_parts = [
+                *still_parts,
                 shot.video.prompt_override or shot.motion_prompt,
                 shot.previz_mapping,
-                shot.sketch_guidance,
             ]
             char_ids = list(shot.characters)
             if shot.character and shot.character not in char_ids:
                 char_ids.insert(0, shot.character)
+            full_text = "\n".join(p for p in text_parts if p)
+            still_text = "\n".join(p for p in still_parts if p) or full_text
             shots_out.append(
                 _NormalizedShot(
                     shot_id=shot.id,
@@ -1426,7 +1494,8 @@ def _extract_inputs(
                     setting=shot.setting.strip(),
                     props=list(shot.props),
                     characters=char_ids,
-                    text="\n".join(p for p in text_parts if p),
+                    text=full_text,
+                    still_text=still_text,
                 )
             )
         return shots_out, entities
@@ -1546,14 +1615,17 @@ def _extract_inputs(
         video_override = (
             str(video_obj.get("prompt_override") or "") if isinstance(video_obj, Mapping) else ""
         )
-        text_parts = [
+        still_parts = [
             still_override or str(sdata.get("still_prompt") or ""),
-            video_override or str(sdata.get("motion_prompt") or ""),
             str(sdata.get("description") or ""),
-            str(sdata.get("continuity_note") or ""),
-            str(sdata.get("previz_mapping") or ""),
             str(sdata.get("sketch_guidance") or ""),
             str(sdata.get("prompt") or ""),
+        ]
+        text_parts = [
+            *still_parts,
+            video_override or str(sdata.get("motion_prompt") or ""),
+            str(sdata.get("continuity_note") or ""),
+            str(sdata.get("previz_mapping") or ""),
         ]
         raw_props = sdata.get("props")
         prop_list = (
@@ -1570,6 +1642,8 @@ def _extract_inputs(
         primary_char = sdata.get("character")
         if isinstance(primary_char, str) and primary_char and primary_char not in char_list:
             char_list.insert(0, primary_char)
+        full_text = "\n".join(p for p in text_parts if p)
+        still_text = "\n".join(p for p in still_parts if p) or full_text
         shots_out.append(
             _NormalizedShot(
                 shot_id=sid,
@@ -1577,7 +1651,8 @@ def _extract_inputs(
                 setting=str(sdata.get("setting") or "").strip(),
                 props=prop_list,
                 characters=char_list,
-                text="\n".join(p for p in text_parts if p),
+                text=full_text,
+                still_text=still_text,
             )
         )
     return shots_out, entities
@@ -1644,7 +1719,10 @@ def lint_reference_coverage(
             if section not in seclist:
                 seclist.append(section)
 
-    extracted = [_extract_noun_candidates(shot.text) for shot in shots]
+    # Extract undeclared physical prop/set nouns from still/scene descriptions rather than
+    # motion/camera-choreography prompts (which are dominated by camera directions and verbs),
+    # while still matching declared entities against the shot's full text.
+    extracted = [_extract_noun_candidates(shot.still_text or shot.text) for shot in shots]
     # A loose word counts as a noun mention only once some shot uses it in a closed noun chunk
     # ("beside a lantern."). Otherwise every verb, adverb and camera direction ("forward",
     # "maintain", "level") recurs across sections and floods the report.

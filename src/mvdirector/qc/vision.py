@@ -873,7 +873,7 @@ class VisionJudge:
             content=content,
             schema=FaceIdentityVerdict,
             cache_system=True,
-            max_tokens=256,
+            max_tokens=512,
             reasoning_effort="none",
         )
         self.record_success()
@@ -899,7 +899,7 @@ class VisionJudge:
             content=content,
             schema=FaceIdentityBatchVerdict,
             cache_system=True,
-            max_tokens=max(256, 64 * len(face_crops)),
+            max_tokens=max(512, 160 * len(face_crops)),
             reasoning_effort="none",
         )
         if len(batch.verdicts) != len(face_crops):
@@ -987,7 +987,7 @@ class VisionJudge:
             content=content,
             schema=VisionVerdict,
             cache_system=True,
-            max_tokens=512,
+            max_tokens=1536,
             reasoning_effort="low",
         )
         self.record_success()
@@ -1051,7 +1051,7 @@ class VisionJudge:
             content=obs_content,
             schema=_BlindObservation,
             cache_system=True,
-            max_tokens=512,
+            max_tokens=1536,
             reasoning_effort="low",
         )
         obs_summary = (
@@ -1087,7 +1087,7 @@ class VisionJudge:
             content=auditor_content,
             schema=VisionVerdict,
             cache_system=True,
-            max_tokens=512,
+            max_tokens=1536,
             reasoning_effort="low",
         )
         self.record_success()
@@ -1151,7 +1151,7 @@ class VisionJudge:
             content=content,
             schema=VisionVerdict,
             cache_system=True,
-            max_tokens=512,
+            max_tokens=1536,
             reasoning_effort="low",
         )
         self.record_success()
@@ -1201,7 +1201,7 @@ class VisionJudge:
             content=content,
             schema=VisionVerdict,
             cache_system=True,
-            max_tokens=512,
+            max_tokens=1536,
             reasoning_effort="low",
         )
         self.record_success()

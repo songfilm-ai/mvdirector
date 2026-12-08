@@ -570,7 +570,7 @@ def test_judge_face_identity_batch_and_vision_identity_consolidation(tmp_path: P
     call = llm.calls[0]
     assert call["schema"] is FaceIdentityBatchVerdict
     assert call["cache_system"] is True
-    assert call["max_tokens"] == 384
+    assert call["max_tokens"] == 960
     assert call["reasoning_effort"] == "none"
 
     texts = [b["text"] for b in call["content"] if b.get("type") == "text"]
@@ -603,7 +603,7 @@ def test_judge_face_identity_batch_and_vision_identity_consolidation(tmp_path: P
     assert len(llm_single.calls) == 1
     assert llm_single.calls[0]["schema"] is FaceIdentityVerdict
     assert llm_single.calls[0]["cache_system"] is True
-    assert llm_single.calls[0]["max_tokens"] == 256
+    assert llm_single.calls[0]["max_tokens"] == 512
     assert llm_single.calls[0]["reasoning_effort"] == "none"
 
     # Custom mock judge without judge_face_identity_batch falls back cleanly to judge_face_identity.
@@ -712,7 +712,7 @@ def test_vision_judge_system_prompts_stay_byte_identical_across_thresholds(
 
     # Cache hints & detail on single still vs multi-frame video.
     assert c_normal["cache_system"] is True
-    assert c_normal["max_tokens"] == 512
+    assert c_normal["max_tokens"] == 1536
     assert c_normal["reasoning_effort"] == "low"
     static_blocks = [b for b in c_normal["content"] if b.get("cacheable")]
     assert len(static_blocks) == 3  # PROJECT BIBLE + REFERENCE text + REFERENCE image
@@ -731,7 +731,7 @@ def test_vision_judge_system_prompts_stay_byte_identical_across_thresholds(
     )
     vid_call = llm.calls[-1]
     assert vid_call["cache_system"] is True
-    assert vid_call["max_tokens"] == 512
+    assert vid_call["max_tokens"] == 1536
     assert vid_call["reasoning_effort"] == "low"
     # Reference image is cacheable without detail="low"; 4 candidate frames have detail="low".
     img_blocks = [b for b in vid_call["content"] if b.get("type") == "image"]
@@ -766,7 +766,7 @@ def test_vision_judge_system_prompts_stay_byte_identical_across_thresholds(
     aud2_user = "\n".join(b["text"] for b in aud2["content"] if b.get("type") == "text")
     assert "Active pass/fail cutoffs" in aud2_user
     assert "spec_match < 0.82" in aud2_user
-    assert all(c["cache_system"] is True and c["max_tokens"] == 512 for c in llm_blind.calls)
+    assert all(c["cache_system"] is True and c["max_tokens"] == 1536 for c in llm_blind.calls)
     assert aud1["reasoning_effort"] == "low" and aud2["reasoning_effort"] == "low"
 
 
