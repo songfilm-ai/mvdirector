@@ -669,6 +669,24 @@ class ChatBackend(ABC):
                         error_text = str(err)
                         raise err from exc
                     if reply.truncated:
+                        if (
+                            attempt_idx == 0
+                            and hints.max_tokens is not None
+                            and hints.max_tokens < self._max_tokens
+                        ):
+                            log.warning(
+                                "Model reply cut off at per-call max_tokens (%d); retrying with "
+                                "backend max_tokens (%d)",
+                                hints.max_tokens,
+                                self._max_tokens,
+                            )
+                            hints = _RequestHints(
+                                cache_system=hints.cache_system,
+                                max_tokens=None,
+                                reasoning_effort=hints.reasoning_effort,
+                            )
+                            effective_max_tokens = self._max_tokens
+                            continue
                         truncated = True
                         # A correction cannot help: the reply needs more room, not different words.
                         err = LLMError(

@@ -158,19 +158,25 @@ def generate_candidates(
         raise ConfigError("The visual bible has no sets. Run `mvd plan` with the LLM enabled.")
     if sum(opt is not None for opt in (style_ref, embed_set, from_set)) > 1:
         raise ConfigError("Pass either --style-ref, --embed-set, or --from-set, not multiple.")
+    normalized_set_name = set_name.strip() if isinstance(set_name, str) else ""
     if embed_set is not None:
         if not embed_set.strip():
             raise ConfigError("Provide a non-empty set name for --embed-set.")
-        if not set_name:
+        if not normalized_set_name:
             raise ConfigError("Pass --set when using --embed-set so only the target set uses it.")
     if from_set is not None:
         if not from_set.strip():
             raise ConfigError("Provide a non-empty set name for --from-set.")
-        if not set_name:
+        if not normalized_set_name:
             raise ConfigError("Pass --set when using --from-set so only the target set is edited.")
     templates = template if isinstance(template, dict) else {"t2i": template, "still": template}
     t2i = _select_base_plate_template(templates)
-    scenes = [find_set(manifest, set_name)] if set_name else bible.settings
+    if normalized_set_name:
+        scenes = [find_set(manifest, normalized_set_name)]
+    else:
+        # Process base sets before derived sets so multi-set runs generate all ready base plates
+        # cleanly even when derived sets still wait on a locked parent plate.
+        scenes = sorted(bible.settings, key=lambda s: bool(s.parent_set))
     base_negative = prompts.merge_negative_prompt(bible.negative_prompt, bible.exclusions)
     negative = f"{base_negative}, {prompts.PLATE_NEGATIVE}".strip(", ")
 
@@ -183,6 +189,7 @@ def generate_candidates(
         uploaded_style_ref = comfy.upload(style_ref)
 
     results: dict[str, list[Path]] = {}
+    deferred_derived: list[tuple[str, str]] = []
     for scene_index, scene in enumerate(scenes):
         if cancel_event is not None and cancel_event.is_set():
             raise ComfyCancelledError("Plate generation cancelled.")
@@ -222,6 +229,9 @@ def generate_candidates(
             if parent is scene:
                 raise ConfigError(f"Set '{scene.name}' cannot derive from itself.")
             if not parent.plate:
+                if not normalized_set_name and from_set is None:
+                    deferred_derived.append((scene.name, parent.name))
+                    continue
                 raise ConfigError(
                     f"Lock a plate for '{parent.name}' before deriving '{scene.name}': "
                     f'`mvd plates lock <image> --set "{parent.name}"`.'
@@ -259,6 +269,12 @@ def generate_candidates(
             max_concurrency=project.config.comfy.max_concurrency,
             cancel_event=cancel_event,
             budget=budget,
+        )
+    if not results and deferred_derived:
+        child_name, parent_name = deferred_derived[0]
+        raise ConfigError(
+            f"Lock a plate for '{parent_name}' before deriving '{child_name}': "
+            f'`mvd plates lock <image> --set "{parent_name}"`.'
         )
     return results
 

@@ -178,8 +178,18 @@ class GeminiChat(ChatBackend):
         can_cap_thinking = not thinking_rejected and (
             current_budget is None or current_budget > _THINKING_RETRY_BUDGET
         )
-        if reply.truncated and can_cap_thinking and _thoughts_token_count(data) > 0:
-            retry_config = {**config, "thinkingConfig": {"thinkingBudget": _THINKING_RETRY_BUDGET}}
+        should_cap_thinking = can_cap_thinking and _thoughts_token_count(data) > 0
+        current_max_tokens = int(config["maxOutputTokens"])
+        can_widen_tokens = current_max_tokens < self._max_tokens
+        if reply.truncated and (should_cap_thinking or can_widen_tokens):
+            retry_config = dict(config)
+            if should_cap_thinking:
+                retry_config["thinkingConfig"] = {"thinkingBudget": _THINKING_RETRY_BUDGET}
+            if can_widen_tokens:
+                retry_config["maxOutputTokens"] = min(
+                    self._max_tokens,
+                    max(current_max_tokens * 2, current_max_tokens + _THINKING_RETRY_BUDGET),
+                )
             retry_payload = {**payload, "generationConfig": retry_config}
             retry_response = self._http.post(
                 self._url,
@@ -187,7 +197,11 @@ class GeminiChat(ChatBackend):
                 unreachable_hint="Check your network connection.",
                 no_retry_words=IMAGE_WORDS if images else (),
             )
-            if retry_response.status_code == 400 and _is_thinking_config_error(retry_response.text):
+            if (
+                should_cap_thinking
+                and retry_response.status_code == 400
+                and _is_thinking_config_error(retry_response.text)
+            ):
                 return reply
             check_response(
                 retry_response,
