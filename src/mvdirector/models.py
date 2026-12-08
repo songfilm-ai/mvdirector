@@ -1945,6 +1945,11 @@ class Shot(StrictModel):
     def _sanitize_camera_angle(cls, value: str) -> str:
         return sanitize_prompt_text(value, max_chars=120)
 
+    @field_validator("end_frame_path")
+    @classmethod
+    def _check_end_frame_path(cls, value: str | None) -> str | None:
+        return validate_relative_asset_path(value, "end_frame_path")
+
     @field_validator("driving_video")
     @classmethod
     def _check_driving_video(cls, value: str | None) -> str | None:
