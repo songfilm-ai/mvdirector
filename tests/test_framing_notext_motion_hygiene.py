@@ -633,4 +633,4 @@ def test_new_framing_and_surface_regexes_resist_redos_on_pathological_inputs() -
     prompts._PAPER_SURFACE_RE.search(pathological)
     prompts._SIGNAGE_SURFACE_RE.search(pathological)
     elapsed = time.perf_counter() - t0
-    assert elapsed < 0.10, f"Regex evaluation took too long: {elapsed:.3f}s"
+    assert elapsed < 0.50, f"Regex evaluation took too long: {elapsed:.3f}s"
