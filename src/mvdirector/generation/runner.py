@@ -2593,12 +2593,114 @@ class ShotRunner:
             )
         )
 
+    def _has_usable_flf2v_workflow(self, shot: Shot) -> bool:
+        """True when an ``flf2v`` workflow supporting ``first_last_frame`` is configured."""
+        router = self._get_router()
+        if router is not None:
+            prof = router.profiles.get("flf2v")
+            return (
+                prof is not None
+                and router.allows("flf2v")
+                and "first_last_frame" in prof.capabilities.inputs
+            )
+        tpl = self._templates.get("flf2v")
+        return tpl is not None and tpl.accepts("end_image")
+
+    def _maybe_generate_end_frame(
+        self,
+        shot: Shot,
+        *,
+        start_still_attempt: Attempt,
+        client: ComfyClient | None = None,
+    ) -> Path | None:
+        """Optionally synthesize a target end-pose still for FLF2V-eligible non-lipsync shots."""
+        if not self._project.config.video.auto_generate_end_frames:
+            return None
+        if self._abort_event.is_set() or self._is_caller_cancelled():
+            return None
+        if (shot.driving_video or "").strip() or (shot.end_frame_path or "").strip():
+            return None
+        if not (
+            shot.requires_first_last_frame
+            or shot.video_role in (VideoRole.FIRST_LAST_HERO, VideoRole.DANCE_SEQUENCE)
+        ):
+            return None
+        router = self._get_router()
+        if router is not None:
+            if router.effective_requires_audio(shot, AssetKind.VIDEO):
+                return None
+        elif shot.type is ShotType.LIPSYNC or shot.requires_audio_input:
+            return None
+        if not self._has_usable_flf2v_workflow(shot):
+            return None
+        if not start_still_attempt.path:
+            return None
+        start_path = self._project.path(start_still_attempt.path)
+        if not start_path.is_file():
+            return None
+        repair_profile = self._still_repair_profile(shot)
+        repair_template = (
+            repair_profile.template
+            if repair_profile is not None
+            else self._still_repair_template(shot)
+        )
+        if repair_template is None:
+            return None
+        try:
+            self._budget.consume()
+        except BudgetExceeded:
+            log.info(
+                "Shot %s: skipping auto end-frame generation (generation budget exhausted).",
+                shot.id,
+            )
+            return None
+
+        safe_shot_id = require_safe_id(shot.id, "shot id")
+        end_dst = self._project.path(f"assets/stills/{safe_shot_id}_end.png")
+        end_prompt = prompts.compose_end_frame_prompt(self._manifest, shot)
+        end_attempt = Attempt(
+            number=start_still_attempt.number,
+            seed=(start_still_attempt.seed + 10_007) % (2**31 - 1) or 1,
+            prompt=end_prompt,
+            strategy=RetryStrategy.REPAIR_STILL,
+            profile_id=repair_profile.profile_id if repair_profile is not None else None,
+        )
+        try:
+            self._generate_still(
+                shot,
+                end_attempt,
+                end_dst,
+                still_refs=[],
+                prop_refs=[],
+                repair_source=start_path,
+                client=client,
+                profile=repair_profile,
+            )
+        except (ComfyJobError, MediaToolError, ConfigError, OSError) as exc:
+            log.warning(
+                "Shot %s: auto end-frame generation failed (%s); falling back to single-still I2V.",
+                shot.id,
+                exc,
+            )
+            end_dst.unlink(missing_ok=True)
+            return None
+        if not end_dst.is_file():
+            return None
+        rel_end = self._project.rel(end_dst)
+        with self._manifest_lock:
+            shot.end_frame_path = rel_end
+            shot.requires_first_last_frame = True
+        log.info("Shot %s: synthesized FLF2V end-frame still at %s", shot.id, rel_end)
+        return end_dst
+
     def _complete_passed_attempt(
         self, shot: Shot, kind: AssetKind, state: AssetState, attempt: Attempt
     ) -> None:
         with self._manifest_lock:
             state.status = AssetStatus.PASSED
             state.selected_attempt = attempt.number
+        if kind is AssetKind.STILL:
+            self._maybe_generate_end_frame(shot, start_still_attempt=attempt)
         self._emit(
             RunEvent(
                 "asset_passed",
