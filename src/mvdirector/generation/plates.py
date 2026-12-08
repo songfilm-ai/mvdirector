@@ -158,19 +158,19 @@ def generate_candidates(
         raise ConfigError("The visual bible has no sets. Run `mvd plan` with the LLM enabled.")
     if sum(opt is not None for opt in (style_ref, embed_set, from_set)) > 1:
         raise ConfigError("Pass either --style-ref, --embed-set, or --from-set, not multiple.")
+    normalized_set_name = set_name.strip() if isinstance(set_name, str) else ""
     if embed_set is not None:
         if not embed_set.strip():
             raise ConfigError("Provide a non-empty set name for --embed-set.")
-        if not set_name:
+        if not normalized_set_name:
             raise ConfigError("Pass --set when using --embed-set so only the target set uses it.")
     if from_set is not None:
         if not from_set.strip():
             raise ConfigError("Provide a non-empty set name for --from-set.")
-        if not set_name:
+        if not normalized_set_name:
             raise ConfigError("Pass --set when using --from-set so only the target set is edited.")
     templates = template if isinstance(template, dict) else {"t2i": template, "still": template}
     t2i = _select_base_plate_template(templates)
-    normalized_set_name = set_name.strip() if isinstance(set_name, str) else ""
     if normalized_set_name:
         scenes = [find_set(manifest, normalized_set_name)]
     else:

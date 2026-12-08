@@ -197,6 +197,18 @@ def test_generate_plates_all_sets_generates_base_sets_and_defers_unlocked_derive
     )
     assert list(empty_pass.keys()) == ["Stone Courtyard"]
 
+    # Blank set_name with from_set / embed_set must still require a target set.
+    with pytest.raises(ConfigError, match="Pass --set when using --from-set"):
+        plates.generate_candidates(
+            project,
+            manifest,
+            _FakeComfy(),  # type: ignore[arg-type]
+            fake_template,
+            set_name="   ",
+            from_set="Stone Courtyard",
+            count=1,
+        )
+
     # Requesting the derived set explicitly while parent is unlocked still fails clearly.
     with pytest.raises(ConfigError, match="Lock a plate for 'Stone Courtyard' before deriving"):
         plates.generate_candidates(
