@@ -2573,20 +2573,31 @@ def _filter_lighting_for_set(lighting: str, set_name: str, set_description: str)
     if not cleaned or not _is_exterior_set(set_name, set_description):
         return cleaned
     desc_text = f"{set_name} {set_description}"
-    kept_clauses: list[str] = []
-    for clause in re.split(r"[,;]+", cleaned):
-        part = clause.strip()
-        if not part:
+    kept_sentences: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", cleaned):
+        sent = sentence.strip()
+        if not sent:
             continue
-        match = _INDOOR_FIXTURE_LIGHTING_RE.search(part)
-        if match and not re.search(rf"\b{re.escape(match.group(0))}\b", desc_text, re.IGNORECASE):
+        trailing_punct = sent[-1] if sent[-1] in ".!?" else ""
+        body = sent[:-1] if trailing_punct else sent
+        kept_clauses: list[str] = []
+        for clause in re.split(r"[,;]+", body):
+            part = clause.strip()
+            if not part:
+                continue
+            match = _INDOOR_FIXTURE_LIGHTING_RE.search(part)
+            if match and not re.search(
+                rf"\b{re.escape(match.group(0))}\b", desc_text, re.IGNORECASE
+            ):
+                continue
+            kept_clauses.append(part)
+        if not kept_clauses:
             continue
-        kept_clauses.append(part)
-    if not kept_clauses:
-        return ""
-    rebuilt = ", ".join(kept_clauses).strip()
-    rebuilt = re.sub(r"^(?:and|with)\s+", "", rebuilt, flags=re.IGNORECASE).strip()
-    return rebuilt
+        rebuilt = ", ".join(kept_clauses).strip()
+        rebuilt = re.sub(r"^(?:and|with)\s+", "", rebuilt, flags=re.IGNORECASE).strip()
+        if rebuilt:
+            kept_sentences.append(f"{rebuilt}{trailing_punct}")
+    return " ".join(kept_sentences).strip()
 
 
 def _format_plate_prompt(manifest: Manifest, set_name: str, template: str, **extra: str) -> str:

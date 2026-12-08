@@ -1048,10 +1048,15 @@ def audit_reference_sheet(
         or not (0.0 <= float(min_score) <= 1.0)
     ):
         raise ConfigError(f"min_score must be a finite float in [0.0, 1.0], got {min_score!r}.")
+    if layout not in _ASPECT_RANGE:
+        allowed = ", ".join(sorted(_ASPECT_RANGE))
+        raise ConfigError(f"Unsupported reference sheet layout {layout!r} (expected: {allowed}).")
     if sheet_path.is_symlink():
         raise ConfigError(f"Refusing to audit symlinked reference sheet: {sheet_path}")
     if not path_is_file(sheet_path):
         raise ConfigError(f"Reference sheet image not found: {sheet_path}")
+    # Verify the candidate is a real, decodable image before sending bytes to an external LLM.
+    load_rgb_candidate(sheet_path, "Reference sheet")
     _, character = _resolve_character(manifest, character_id)
     verdict = judge.judge_reference_sheet(
         sheet_path,

@@ -1052,7 +1052,8 @@ def intercut_plans(
     )
     genre_name = analysis.genre.genre.lower() if analysis.genre is not None else None
     slow_non_hiphop = (
-        math.isfinite(analysis.tempo_bpm)
+        not isinstance(analysis.tempo_bpm, bool)
+        and math.isfinite(analysis.tempo_bpm)
         and 0.0 < analysis.tempo_bpm < 80.0
         and genre_name != "hiphop"
     )
