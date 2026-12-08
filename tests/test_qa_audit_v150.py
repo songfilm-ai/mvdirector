@@ -556,3 +556,22 @@ def _build_test_analysis():
         bar_intensity=[0.5],
         vocal_windows=[],
     )
+
+
+def test_upscale_client_pool_distinct_clients_avoids_single_endpoint_chunk_scramble(
+    project: Any,
+) -> None:
+    """Single-server pools report distinct_clients == 1; pooled providers report N distinct."""
+    c1 = ComfyClient(project.config.comfy, sleep=lambda _: None)
+    c2 = ComfyClient(project.config.comfy, sleep=lambda _: None)
+    try:
+        shared_pool = upscale_mod._ClientPool([c1, c1, c1, c1])
+        assert shared_pool.size == 4
+        assert shared_pool.distinct_clients == 1
+
+        distinct_pool = upscale_mod._ClientPool([c1, c2])
+        assert distinct_pool.size == 2
+        assert distinct_pool.distinct_clients == 2
+    finally:
+        c1.close()
+        c2.close()
