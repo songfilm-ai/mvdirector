@@ -347,6 +347,7 @@ class _ClientPool:
 
     def __init__(self, clients: list[ComfyClient]) -> None:
         self._size = len(clients)
+        self._distinct_clients = len({id(client) for client in clients})
         self._available: queue.Queue[ComfyClient] = queue.Queue()
         for client in clients:
             self._available.put(client)
@@ -354,6 +355,10 @@ class _ClientPool:
     @property
     def size(self) -> int:
         return self._size
+
+    @property
+    def distinct_clients(self) -> int:
+        return self._distinct_clients
 
     @contextmanager
     def borrow(self) -> Iterator[ComfyClient]:
@@ -704,8 +709,8 @@ def upscale_videos(
                         )
                     return chunk_out
 
-                if n_chunks > 1 and pool.size > 1:
-                    chunk_workers = min(n_chunks, pool.size)
+                if n_chunks > 1 and pool.distinct_clients > 1:
+                    chunk_workers = min(n_chunks, pool.distinct_clients)
                     upscaled_by_idx: dict[int, Path] = {}
                     with ThreadPoolExecutor(
                         max_workers=chunk_workers,
