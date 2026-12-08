@@ -153,6 +153,12 @@ class GeminiChat(ChatBackend):
         ):
             thinking_rejected = True
             config.pop("thinkingConfig", None)
+            # Thinking-only models reject thinkingBudget=0 and count thoughts inside
+            # maxOutputTokens; widen small hint caps so unconstrained thoughts cannot starve JSON.
+            config["maxOutputTokens"] = max(
+                effective_max_tokens,
+                min(self._max_tokens, effective_max_tokens + _THINKING_RETRY_BUDGET),
+            )
             response = self._http.post(
                 self._url,
                 payload,

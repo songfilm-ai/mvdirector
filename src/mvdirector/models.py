@@ -1458,7 +1458,18 @@ class UpscaleWindow(StrictModel):
     margin_tail: int = Field(
         default=0, ge=0, description="Safety frames kept after the played out-point."
     )
-    source_fps: float = Field(gt=0.0, description="Source clip frame rate when trimmed.")
+    source_fps: float = Field(
+        gt=0.0, allow_inf_nan=False, description="Source clip frame rate when trimmed."
+    )
+
+    @field_validator(
+        "start_frame", "frames", "margin_head", "margin_tail", "source_fps", mode="before"
+    )
+    @classmethod
+    def _reject_bool_window_number(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("UpscaleWindow numeric fields do not accept booleans.")
+        return value
 
 
 class AssetState(StrictModel):

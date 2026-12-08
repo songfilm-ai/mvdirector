@@ -570,7 +570,7 @@ def test_judge_face_identity_batch_and_vision_identity_consolidation(tmp_path: P
     call = llm.calls[0]
     assert call["schema"] is FaceIdentityBatchVerdict
     assert call["cache_system"] is True
-    assert call["max_tokens"] == 256
+    assert call["max_tokens"] == 384
     assert call["reasoning_effort"] == "none"
 
     texts = [b["text"] for b in call["content"] if b.get("type") == "text"]

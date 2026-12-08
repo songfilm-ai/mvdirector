@@ -158,7 +158,7 @@ class JobManager:
         self._jobs: dict[str, JobRecord] = {}
         self._order: deque[str] = deque()
         self._threads: dict[str, threading.Thread] = {}
-        self._idempotency: dict[str, str] = {}
+        self._idempotency: dict[tuple[str, str, str], str] = {}
         self._max_retained = max(1, max_retained)
         self._max_concurrent = max(1, max_concurrent)
 
@@ -176,14 +176,18 @@ class JobManager:
         if normalized_key == "":
             normalized_key = None
 
+        scoped_idem_key = (
+            (project_dir, stage, normalized_key) if normalized_key is not None else None
+        )
+
         with self._lock:
-            if normalized_key is not None:
-                existing_id = self._idempotency.get(normalized_key)
+            if scoped_idem_key is not None:
+                existing_id = self._idempotency.get(scoped_idem_key)
                 if existing_id is not None:
                     existing_rec = self._jobs.get(existing_id)
                     if existing_rec is not None:
                         return existing_rec.snapshot()
-                    self._idempotency.pop(normalized_key, None)
+                    self._idempotency.pop(scoped_idem_key, None)
             if deduplicate:
                 for rec in self._jobs.values():
                     if (
@@ -246,8 +250,8 @@ class JobManager:
             self._jobs[job_id] = record
             self._order.append(job_id)
             self._threads[job_id] = thread
-            if normalized_key is not None:
-                self._idempotency[normalized_key] = job_id
+            if scoped_idem_key is not None:
+                self._idempotency[scoped_idem_key] = job_id
             self._prune_locked()
             initial = record.snapshot(event_limit=0)
         try:
@@ -256,8 +260,8 @@ class JobManager:
             with self._lock:
                 self._jobs.pop(job_id, None)
                 self._threads.pop(job_id, None)
-                if normalized_key is not None and self._idempotency.get(normalized_key) == job_id:
-                    self._idempotency.pop(normalized_key, None)
+                if scoped_idem_key is not None and self._idempotency.get(scoped_idem_key) == job_id:
+                    self._idempotency.pop(scoped_idem_key, None)
                 self._order = deque(jid for jid in self._order if jid != job_id)
             raise
         return initial
@@ -326,12 +330,10 @@ class JobManager:
             if excess > 0 and (record is None or record.status in _TERMINAL_STATES):
                 removed = self._jobs.pop(jid, None)
                 self._threads.pop(jid, None)
-                if (
-                    removed is not None
-                    and removed.idempotency_key is not None
-                    and self._idempotency.get(removed.idempotency_key) == jid
-                ):
-                    self._idempotency.pop(removed.idempotency_key, None)
+                if removed is not None and removed.idempotency_key is not None:
+                    rem_key = (removed.project_dir, removed.stage, removed.idempotency_key)
+                    if self._idempotency.get(rem_key) == jid:
+                        self._idempotency.pop(rem_key, None)
                 excess -= 1
             else:
                 kept.append(jid)

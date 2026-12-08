@@ -125,6 +125,7 @@ class AnthropicChat(ChatBackend):
             wire_system = system
 
         wire_messages: list[dict[str, Any]] = []
+        eligible_cacheable: list[dict[str, Any]] = []
         for message in messages:
             content = message["content"]
             if isinstance(content, str):
@@ -138,15 +139,25 @@ class AnthropicChat(ChatBackend):
                         breakpoints_used += 1
                     else:
                         clean.pop("cache_control", None)
-                elif (
-                    block.get("cacheable")
-                    and breakpoints_used < _MAX_CACHE_BREAKPOINTS
-                    and (clean.get("type") != "text" or bool(clean.get("text")))
+                elif block.get("cacheable") and (
+                    clean.get("type") != "text" or bool(clean.get("text"))
                 ):
-                    clean["cache_control"] = {"type": "ephemeral"}
-                    breakpoints_used += 1
+                    eligible_cacheable.append(clean)
                 wire_blocks.append(clean)
             wire_messages.append({"role": message["role"], "content": wire_blocks})
+
+        remaining = _MAX_CACHE_BREAKPOINTS - breakpoints_used
+        if remaining > 0 and eligible_cacheable:
+            if len(eligible_cacheable) <= remaining:
+                chosen = eligible_cacheable
+            elif remaining == 1:
+                chosen = [eligible_cacheable[-1]]
+            else:
+                # Place the final available breakpoint on the last cacheable block so the full
+                # static prefix (including trailing reference images) is covered by Anthropic cache.
+                chosen = [*eligible_cacheable[: remaining - 1], eligible_cacheable[-1]]
+            for target_block in chosen:
+                target_block["cache_control"] = {"type": "ephemeral"}
         return wire_system, wire_messages
 
     def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:

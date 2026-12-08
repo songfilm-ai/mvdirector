@@ -753,7 +753,12 @@ def with_window(video_path: Path, cache_dir: Path, start_frame: int, frame_count
     Used to drop unused handle frames before upscaling without modifying the original source clip.
     Concurrent workers trimming the same source write to unique temp files before replacing.
     """
-    if start_frame < 0 or frame_count < 1:
+    if (
+        isinstance(start_frame, bool)
+        or isinstance(frame_count, bool)
+        or start_frame < 0
+        or frame_count < 1
+    ):
         raise MediaToolError(
             f"Invalid trim window start_frame={start_frame}, frame_count={frame_count}."
         )

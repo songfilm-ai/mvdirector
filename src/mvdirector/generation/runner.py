@@ -946,7 +946,9 @@ class ShotRunner:
                                 prepared.shot, prepared.kind, state, prepared.attempt
                             )
                 if item.cutaway_rescue is not None:
-                    self._restore_cutaway_rescue(item.cutaway_rescue)
+                    self._restore_cutaway_rescue(
+                        item.cutaway_rescue, preserve_passed_video_on_abort=True
+                    )
             except BaseException as exc:
                 _record_error(exc)
 
@@ -1012,6 +1014,10 @@ class ShotRunner:
                 return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
             self._restore_cutaway_rescue(ctx)
             if self._abort_event.is_set():
+                if ctx.on_fail == "keep_passed_video" and ctx.passed_attempt is not None:
+                    self._complete_passed_attempt(
+                        shot, AssetKind.VIDEO, ctx.video_state, ctx.passed_attempt
+                    )
                 return None, None
             if ctx.on_fail == "keep_passed_video" and ctx.passed_attempt is not None:
                 self._complete_passed_attempt(
@@ -1096,11 +1102,15 @@ class ShotRunner:
             if self._is_caller_cancelled():
                 self._set_abort()
                 if item.cutaway_rescue is not None:
-                    self._restore_cutaway_rescue(item.cutaway_rescue)
+                    self._restore_cutaway_rescue(
+                        item.cutaway_rescue, preserve_passed_video_on_abort=True
+                    )
                 raise ComfyCancelledError("Run cancelled.")
             if self._abort_event.is_set():
                 if item.cutaway_rescue is not None:
-                    self._restore_cutaway_rescue(item.cutaway_rescue)
+                    self._restore_cutaway_rescue(
+                        item.cutaway_rescue, preserve_passed_video_on_abort=True
+                    )
                 return None, None, None
 
             generations_used = self._budget.consume()
@@ -2578,13 +2588,19 @@ class ShotRunner:
                             active_client = None
                             lease_handle = None
                             leased_profile_id = None
-                        self._maybe_apply_skin_fix(
-                            shot,
-                            attempt,
-                            prepared.destination,
-                            client=None if is_profile_aware else active_client,
-                            sequential=True,
-                        )
+                        try:
+                            self._maybe_apply_skin_fix(
+                                shot,
+                                attempt,
+                                prepared.destination,
+                                client=None if is_profile_aware else active_client,
+                                sequential=True,
+                            )
+                        except ComfyCancelledError:
+                            self._apply_anti_regression_and_record(prepared)
+                            if attempt.qc is not None and attempt.qc.passed:
+                                self._complete_passed_attempt(shot, kind, state, attempt)
+                            raise
                     if kind is AssetKind.VIDEO and attempt.qc is not None:
                         attempt.sync_delay_seconds = self._extract_sync_delay(shot, attempt.qc)
                         if (
@@ -4975,8 +4991,14 @@ class ShotRunner:
                 passed_attempt=passed_attempt,
             )
 
-    def _restore_cutaway_rescue(self, ctx: _CutawayRescueContext) -> None:
+    def _restore_cutaway_rescue(
+        self,
+        ctx: _CutawayRescueContext,
+        *,
+        preserve_passed_video_on_abort: bool = False,
+    ) -> None:
         """Idempotently roll back a cutaway rescue snapshot."""
+        should_complete = False
         with self._manifest_lock:
             if ctx.restored:
                 return
@@ -5000,6 +5022,16 @@ class ShotRunner:
                 shot.image_profile,
                 shot.video_profile,
             ) = ctx.snapshot
+            should_complete = (
+                preserve_passed_video_on_abort
+                and ctx.on_fail == "keep_passed_video"
+                and ctx.passed_attempt is not None
+                and ctx.video_state.status is AssetStatus.PENDING
+            )
+        if should_complete and ctx.passed_attempt is not None:
+            self._complete_passed_attempt(
+                ctx.shot, AssetKind.VIDEO, ctx.video_state, ctx.passed_attempt
+            )
 
     def _commit_cutaway_rescue(self, ctx: _CutawayRescueContext) -> None:
         """Finalize conversion to b-roll after the cutaway still passes QC."""
@@ -5032,13 +5064,20 @@ class ShotRunner:
             Smart Cutaway rescue prioritizing weak-lip-sync singing shots inspired by
             ``VisualFrisson/ComfyUI-OneShotMV`` (``fv/broll.py``).
         """
-        ctx = self._begin_cutaway_rescue(shot, state, on_fail="keep_passed_video")
+        passed_attempt = (
+            state.attempts[-1]
+            if state.attempts and state.attempts[-1].qc and state.attempts[-1].qc.passed
+            else None
+        )
+        ctx = self._begin_cutaway_rescue(
+            shot, state, on_fail="keep_passed_video", passed_attempt=passed_attempt
+        )
         if ctx is None:
             return False
         try:
             self._run_asset(shot, AssetKind.STILL, client=client)
         except BaseException:
-            self._restore_cutaway_rescue(ctx)
+            self._restore_cutaway_rescue(ctx, preserve_passed_video_on_abort=True)
             raise
         if shot.still.status is not AssetStatus.PASSED:
             self._restore_cutaway_rescue(ctx)

@@ -869,7 +869,7 @@ class VisionJudge:
             content=content,
             schema=FaceIdentityBatchVerdict,
             cache_system=True,
-            max_tokens=256,
+            max_tokens=max(256, 64 * len(face_crops)),
             reasoning_effort="none",
         )
         if len(batch.verdicts) != len(face_crops):

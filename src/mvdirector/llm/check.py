@@ -10,10 +10,12 @@ in seconds, before a long run.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -94,12 +96,57 @@ def clear_ping_cache() -> None:
         _PING_CACHE.clear()
 
 
+def _unwrap_llm_client(client: object) -> object:
+    seen: set[int] = set()
+    current = client
+    while id(current) not in seen:
+        seen.add(id(current))
+        inner = getattr(current, "_inner", None)
+        if inner is None:
+            break
+        current = inner
+    return current
+
+
+def _client_auth_digest(target: object) -> str:
+    """Return a non-reversible SHA-256 fingerprint of auth credentials/headers on ``target``."""
+    parts: list[str] = []
+    http_wrapper = getattr(target, "_http", None)
+    header_sources = (
+        getattr(http_wrapper, "_headers", None),
+        getattr(getattr(http_wrapper, "_client", None), "headers", None),
+        getattr(getattr(target, "_client", None), "default_headers", None),
+    )
+    for idx, hdrs in enumerate(header_sources):
+        if isinstance(hdrs, Mapping):
+            for k in sorted(hdrs, key=str):
+                kl = str(k).lower()
+                if "auth" in kl or "key" in kl or "token" in kl:
+                    parts.append(f"h{idx}:{kl}={hdrs[k]}")
+    sdk_client = getattr(target, "_client", None)
+    if sdk_client is not None:
+        for attr in ("api_key", "auth_token"):
+            val = getattr(sdk_client, attr, None)
+            if isinstance(val, str) and val:
+                parts.append(f"sdk:{attr}={val}")
+    if not parts:
+        return ""
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
 def _ping_cache_key(client: object) -> tuple[Any, ...]:
-    model = str(getattr(client, "_model", "") or "")
-    url = str(getattr(client, "_url", "") or "")
-    provider = str(getattr(client, "_provider", "") or "")
-    instance_scope = id(client) if not (model or url or provider) else None
-    return (type(client).__name__, model, url, provider, instance_scope)
+    target = _unwrap_llm_client(client)
+    model = str(getattr(target, "_model", "") or getattr(client, "_model", "") or "")
+    url = str(getattr(target, "_url", "") or getattr(client, "_url", "") or "")
+    if not url:
+        sdk_client = getattr(target, "_client", None)
+        sdk_base = getattr(sdk_client, "base_url", None)
+        if sdk_base is not None:
+            url = str(sdk_base)
+    provider = str(getattr(target, "_provider", "") or getattr(client, "_provider", "") or "")
+    auth_digest = _client_auth_digest(target)
+    instance_scope = id(target) if not (model or url or provider) else None
+    return (type(target).__name__, model, url, provider, auth_digest, instance_scope)
 
 
 def ping_llm(client: LLMClient, *, force: bool = False, ttl_seconds: float = 300.0) -> None:
@@ -109,7 +156,11 @@ def ping_llm(client: LLMClient, *, force: bool = False, ttl_seconds: float = 300
     time is spent, not as a stream of skipped checks afterwards. Results are cached briefly per
     endpoint/model configuration unless ``force=True``.
     """
-    ttl = float(ttl_seconds) if math.isfinite(ttl_seconds) and ttl_seconds > 0 else 0.0
+    ttl = (
+        float(ttl_seconds)
+        if not isinstance(ttl_seconds, bool) and math.isfinite(ttl_seconds) and ttl_seconds > 0
+        else 0.0
+    )
     key = _ping_cache_key(client)
     if not force and ttl > 0.0:
         now = time.monotonic()

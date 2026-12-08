@@ -497,11 +497,13 @@ def test_anthropic_wire_cache_control_breakpoints_max_tokens_and_usage() -> None
     wire_blocks = call["messages"][0]["content"]
     for wb in wire_blocks:
         assert "cacheable" not in wb and "detail" not in wb
-    # System took 1 breakpoint, so only the first 3 cacheable content blocks get cache_control.
+    # System took 1 breakpoint; with 3 remaining breakpoints across 4 cacheable blocks,
+    # the first 2 and the final cacheable block (index 3) receive cache_control so the
+    # entire static prefix is cached.
     assert wire_blocks[0]["cache_control"] == {"type": "ephemeral"}
     assert wire_blocks[1]["cache_control"] == {"type": "ephemeral"}
-    assert wire_blocks[2]["cache_control"] == {"type": "ephemeral"}
-    assert "cache_control" not in wire_blocks[3]
+    assert "cache_control" not in wire_blocks[2]
+    assert wire_blocks[3]["cache_control"] == {"type": "ephemeral"}
     assert "cache_control" not in wire_blocks[4]
     # Caller blocks must not be mutated.
     assert blocks[0]["cacheable"] is True and "cache_control" not in blocks[0]

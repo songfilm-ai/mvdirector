@@ -196,9 +196,14 @@ class LocalStateStore:
         host = info.get("host")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
             return False
-        # Probe PID liveness when the lock was written on this machine.
-        if (host is None or host == socket.gethostname()) and not _pid_is_alive(pid):
-            return True
+        # Probe PID liveness when the lock was written on this machine. A live non-init PID on
+        # the same host is never stolen on wall-clock heartbeat expiry (e.g. after laptop sleep);
+        # PID 1 in containers and remote-host locks use the heartbeat/started TTL below.
+        if host is None or host == socket.gethostname():
+            if not _pid_is_alive(pid):
+                return True
+            if pid > 1:
+                return False
         current_time = time.time() if now is None else now
         heartbeat_ts = _parse_iso_timestamp(info.get("heartbeat"))
         if heartbeat_ts is not None:
@@ -265,9 +270,9 @@ class LocalStateStore:
                 return False
             if not self._is_stale_lock_info(now_info):
                 return False
-            self.lock_path.unlink(missing_ok=True)
             if isinstance(now_info, dict):
                 self._unlink_matching_heartbeat(now_info.get("token"))
+            self.lock_path.unlink(missing_ok=True)
             return True
         finally:
             if reclaim_fd is not None:
@@ -361,15 +366,16 @@ class LocalStateStore:
             stop_heartbeat.set()
             hb_thread.join(timeout=1.0)
             with suppress(OSError):
-                # Best-effort lock release; ignore if already removed or inaccessible.
+                # Best-effort lock release; unlink matching heartbeat while still holding .run.lock
+                # so a newly arriving lock owner's heartbeat file cannot be unlinked by mistake.
                 if owner_id is None:
-                    self.lock_path.unlink(missing_ok=True)
                     self._unlink_matching_heartbeat(token)
+                    self.lock_path.unlink(missing_ok=True)
                 else:
                     st = self.lock_path.stat()
                     if (st.st_dev, st.st_ino) == owner_id:
-                        self.lock_path.unlink(missing_ok=True)
                         self._unlink_matching_heartbeat(token)
+                        self.lock_path.unlink(missing_ok=True)
 
 
 def _pid_is_alive(pid: int) -> bool:

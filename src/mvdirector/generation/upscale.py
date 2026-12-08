@@ -200,6 +200,10 @@ def _run_client(
             job_timeout=job_timeout,
             cancel_event=cancel_event,
         )
+    except ComfyCancelledError:
+        if budget is not None:
+            budget.refund()
+        raise
     finally:
         if budget is not None:
             budget.record_gpu_seconds(time.monotonic() - t0)
@@ -732,11 +736,17 @@ def upscale_videos(
                             return
                         upscaled_chunks.append(_run_chunk(spec))
 
+                out_info = _probe_info(upscaled_chunks[0]) if upscaled_chunks else None
+                concat_fps = (
+                    out_info.fps
+                    if (out_info is not None and out_info.fps is not None and out_info.fps > 0)
+                    else (float(video.fps) if template.accepts("fps") else src_fps)
+                )
                 _concat_upscaled_chunks(
                     upscaled_chunks,
                     source,
                     job.destination,
-                    fps=src_fps,
+                    fps=concat_fps,
                     has_audio=chunk_info.has_audio,
                 )
         else:
@@ -797,10 +807,22 @@ def upscale_videos(
                         caller_cancel_event=cancel_event,
                         budget=budget,
                     )
+        actual_key = _upscale_key(
+            template_digest=template_digest,
+            attempt=selected.number,
+            width=target_w,
+            height=target_h,
+            fps=video.fps,
+            seed=project.config.seed + shot.index,
+            source_size=effective_source_size,
+            max_chunk_seconds=max_chunk_seconds,
+            window=used_window,
+            inputs=_bound_inputs(shot, scale_multiplier=scale_multiplier),
+        )
         with state_lock:
             shot.video.upscaled_path = project.rel(job.destination)
             shot.video.upscaled_from_attempt = selected.number
-            shot.video.upscaled_key = job.key
+            shot.video.upscaled_key = actual_key
             shot.video.upscaled_window = used_window
             project.save_manifest(manifest)
             results[job.position] = job.destination

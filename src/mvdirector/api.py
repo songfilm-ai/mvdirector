@@ -1006,29 +1006,8 @@ def seed_reference_from_photos(
     budget = _build_run_budget(
         project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
     )
-    if lock:
-        with project.run_lock(), _lease(project, comfy_provider) as comfy:
-            manifest = project.load_manifest()
-            result = reference_mod.seed_from_photos(
-                project,
-                manifest,
-                photos,
-                angles=angles,
-                state_id=state,
-                character_id=character,
-                mode="generate",
-                layout=layout,
-                include_back=include_back,
-                count=count,
-                lock=True,
-                comfy=comfy,
-                templates=templates,
-                cancel_event=cancel_event,
-                budget=budget,
-            )
-            project.save_manifest(manifest)
-            return result
-    with _lease(project, comfy_provider) as comfy:
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
+        manifest = project.load_manifest()
         result = reference_mod.seed_from_photos(
             project,
             manifest,
@@ -1040,12 +1019,15 @@ def seed_reference_from_photos(
             layout=layout,
             include_back=include_back,
             count=count,
-            lock=False,
+            lock=lock,
             comfy=comfy,
             templates=templates,
             cancel_event=cancel_event,
             budget=budget,
         )
+        if lock:
+            project.save_manifest(manifest)
+            return result
     project.storage.push()
     return result
 

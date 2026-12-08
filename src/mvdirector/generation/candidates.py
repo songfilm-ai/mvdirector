@@ -81,6 +81,10 @@ def render_candidate_batch(
                     destination,
                     cancel_event=cancel_event,
                 )
+            except ComfyCancelledError:
+                if budget is not None:
+                    budget.refund()
+                raise
             finally:
                 if budget is not None:
                     budget.record_gpu_seconds(time.monotonic() - t0)
@@ -133,6 +137,10 @@ def render_candidate_batch(
                         dest,
                         cancel_event=effective_cancel,
                     )
+                except ComfyCancelledError:
+                    if budget is not None:
+                        budget.refund()
+                    raise
                 finally:
                     if budget is not None:
                         budget.record_gpu_seconds(time.monotonic() - t0)

@@ -139,6 +139,27 @@ class OpenAIChat(ChatBackend):
             }
         return None
 
+    @staticmethod
+    def _inject_schema_fallback_into_payload(
+        payload: dict[str, Any],
+        response_format: dict[str, Any] | None,
+        schema: type[BaseModel],
+    ) -> None:
+        """Append the JSON Schema to the system prompt when downgrading from native json_schema."""
+        if not response_format or response_format.get("type") != "json_schema":
+            return
+        msgs = payload.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            return
+        first = msgs[0]
+        if isinstance(first, dict) and first.get("role") == "system":
+            sys_text = first.get("content")
+            if isinstance(sys_text, str) and "JSON Schema:" not in sys_text:
+                first["content"] = (
+                    f"{sys_text} It must match this JSON Schema:\n"
+                    f"{json.dumps(schema.model_json_schema())}"
+                )
+
     def _send(self, system: str, messages: list[Message], schema: type[BaseModel]) -> Reply:
         hints = current_request_hints()
         effective_max_tokens = hints.max_tokens or self._max_tokens
@@ -155,33 +176,79 @@ class OpenAIChat(ChatBackend):
         images = has_images(messages)
         words = IMAGE_WORDS if images else ()
         if self._stream:
-            return self._send_stream(payload, response_format, hint, words, images)
-        response = self._http.post(self._url, payload, unreachable_hint=hint, no_retry_words=words)
-        if response_format and response.status_code == 400 and _mentions_json_mode(response.text):
-            # Some servers do not support it. Remember that and ask in the prompt alone.
-            with self._lock:
-                first_disable = self._json_mode != "off"
-                self._json_mode = "off"
-            if first_disable:
-                log.warning(
-                    "%s does not accept response_format (%s); continuing with the prompt alone. "
-                    "Set llm.json_mode: off to silence this.",
-                    self._provider,
-                    error_message(response),
-                )
-            payload.pop("response_format")
+            reply = self._send_stream(payload, response_format, schema, hint, words, images)
+        else:
             response = self._http.post(
                 self._url, payload, unreachable_hint=hint, no_retry_words=words
             )
-        check_response(
-            response, provider=self._provider, key_hint=self._key_hint, had_images=images
-        )
-        return self._parse(json_body(response, self._provider))
+            if (
+                response_format
+                and response.status_code == 400
+                and _mentions_json_mode(response.text)
+            ):
+                # Some servers do not support it. Remember that and ask in the prompt alone.
+                with self._lock:
+                    first_disable = self._json_mode != "off"
+                    self._json_mode = "off"
+                if first_disable:
+                    log.warning(
+                        "%s does not accept response_format (%s); continuing with the prompt "
+                        "alone. Set llm.json_mode: off to silence this.",
+                        self._provider,
+                        error_message(response),
+                    )
+                payload.pop("response_format")
+                self._inject_schema_fallback_into_payload(payload, response_format, schema)
+                response = self._http.post(
+                    self._url, payload, unreachable_hint=hint, no_retry_words=words
+                )
+            check_response(
+                response, provider=self._provider, key_hint=self._key_hint, had_images=images
+            )
+            reply = self._parse(json_body(response, self._provider))
+        if (
+            reply.truncated
+            and self._token_param == "max_completion_tokens"
+            and effective_max_tokens < self._max_tokens
+            and reply.usage is not None
+            and reply.usage.thoughts_tokens > 0
+        ):
+            widened = min(self._max_tokens, effective_max_tokens + 1024)
+            retry_payload = {**payload, self._token_param: widened}
+            if self._stream:
+                retry_rf = response_format if "response_format" in retry_payload else None
+                retry_reply = self._send_stream(
+                    retry_payload, retry_rf, schema, hint, words, images
+                )
+            else:
+                retry_resp = self._http.post(
+                    self._url, retry_payload, unreachable_hint=hint, no_retry_words=words
+                )
+                check_response(
+                    retry_resp,
+                    provider=self._provider,
+                    key_hint=self._key_hint,
+                    had_images=images,
+                )
+                retry_reply = self._parse(json_body(retry_resp, self._provider))
+            combined_usage = (
+                (reply.usage or TokenUsage()) + (retry_reply.usage or TokenUsage())
+                if (reply.usage is not None or retry_reply.usage is not None)
+                else None
+            )
+            return Reply(
+                retry_reply.text,
+                truncated=retry_reply.truncated,
+                usage=combined_usage,
+                refused=retry_reply.refused,
+            )
+        return reply
 
     def _send_stream(
         self,
         payload: dict[str, Any],
         response_format: dict[str, Any] | None,
+        schema: type[BaseModel],
         hint: str,
         words: tuple[str, ...],
         images: bool,
@@ -219,6 +286,7 @@ class OpenAIChat(ChatBackend):
                         error_message(response),
                     )
                 payload.pop("response_format", None)
+                self._inject_schema_fallback_into_payload(payload, response_format, schema)
                 retried = True
             if not retried:
                 break
