@@ -23,7 +23,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
@@ -63,6 +63,7 @@ from mvdirector.models import (
     AssetStatus,
     Attempt,
     Character,
+    CheckResult,
     ContinuityMode,
     Framing,
     ImageRole,
@@ -113,7 +114,9 @@ def resolve_still_size(
     else:
         width, height = video.generation_size(draft=draft)
 
-    if not shot.type.shows_singer or shot.framing is not Framing.WIDE:
+    still_text = shot.still.prompt_override or shot.still_prompt
+    effective_framing = prompts.effective_shot_framing(shot, still_text)
+    if not shot.type.shows_singer or effective_framing is not Framing.WIDE:
         return (width, height)
     if len(manifest.visible_characters(shot)) < WIDE_ENSEMBLE_MIN_MEMBERS:
         return (width, height)
@@ -338,6 +341,79 @@ def _normalize_error_for_dedup(msg: str) -> str:
     cleaned = _HEX_TOKEN_RE.sub("<hex>", cleaned)
     cleaned = _LONG_NUM_ID_RE.sub("<num>", cleaned)
     return " ".join(cleaned.split())
+
+
+_PROP_CONFLICT_OR_DUP_RE = re.compile(
+    r"\b(?:"
+    r"(?:unrequested\s+)?duplicat(?:ion|ed)\s+of\s+(?:the\s+)?(?:singular\s+)?"
+    r"(?:hero|focal)\s+prop"
+    r"|duplicat(?:ed|ing)\s+(?:singular\s+)?(?:hero|focal)\s+prop"
+    r"|(?:second|two|extra|duplicate|duplicated|additional)\s+"
+    r"(?:[a-z]+(?:-[a-z]+)?\s+){0,4}"
+    r"(?:appear(?:s|ed)?|visible|present|instead\s+of\s+(?:a\s+|one\s+)?single|"
+    r"violating\s+the\s+(?:explicit\s+)?(?:exclusion|single))"
+    r"|(?:intact|upright|whole|unbroken)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,4}"
+    r"(?:occupies|appears?|is\s+(?:present|visible)|instead\s+of|contradicting|violating)"
+    r"|violating\s+the\s+(?:explicit\s+exclusion|requirement\s+for\s+(?:only|an?\s+empty))"
+    r")\b",
+    re.IGNORECASE,
+)
+_GENERIC_SINGULAR_PROP_FAILURE_RE = re.compile(
+    r"\b(?:singular\s+(?:hero|focal)\s+prop|single[-\s]+(?:prop|instance)\s+requirement)\b",
+    re.IGNORECASE,
+)
+_FRAME1_TEMPORAL_CONTRAST_RE = re.compile(
+    r"\b(?:"
+    r"between\s+frames?\s*1\b"
+    r"|after\s+frames?\s*1\b"
+    r"|from\s+frames?\s*1\s+to\b"
+    r"|(?:not|never|wasn't|was\s+not|absent)\s+"
+    r"(?:present\s+|visible\s+|glowing\s+|there\s+)?in\s+frames?\s*1\b"
+    r"|intact\s+in\s+frames?\s*1\b"
+    r"|contradicting\s+[^.;\n]{0,60}\bin\s+frames?\s*1\b"
+    r"|in\s+frames?\s*1\b[^.;\n]{0,45}\b(?:vanish(?:es|ed|ing)?|disappear(?:s|ed|ing)?|"
+    r"morph(?:s|ed|ing)?|shift(?:s|ed|ing)?|turn(?:s|ed|ing)?|crop(?:s|ped|ping)?|"
+    r"cut(?:s|ting)?|los(?:e|es|ing)|blur(?:s|red|ring)?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_FRAME1_DEFECT_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:already\s+)?(?:visible|present|appears?|shown|baked)\s+(?:at|on|in)\s+"
+    r"(?:[^.;\n]{0,45}\b)?frames?\s*1\b"
+    r"|(?:extra|forbidden|unrequested|duplicate|duplicated|missing|malformed|wrong|spurious)\b"
+    r"[^.;\n]{0,60}\b(?:in|of)\s+frames?\s*1\b"
+    r"|(?:extra|forbidden|unrequested|duplicate|duplicated|visible|present|appears?|malformed)\b"
+    r"[^.;\n]{0,60}\bframes?\s*1\s*(?:and|&|-|to)\s*2\b"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _find_frame1_defect_check(failed_checks: Sequence[CheckResult]) -> CheckResult | None:
+    """Return a hard-failed vision check whose defect is already baked into Frame 1."""
+    for check in failed_checks:
+        if (
+            check.hard
+            and check.name in ("vision_spec", "vision_artifacts", "vision_character")
+            and check.metrics.get("frame1_defect", 0.0) >= 0.5
+        ):
+            return check
+    for check in failed_checks:
+        if not check.hard or check.name not in ("vision_spec", "vision_artifacts"):
+            continue
+        detail = (check.detail or "").strip()
+        if not detail:
+            continue
+        for clause in re.split(r"[.;\n]+", detail):
+            cleaned = clause.strip()
+            if not cleaned:
+                continue
+            if _FRAME1_TEMPORAL_CONTRAST_RE.search(cleaned):
+                continue
+            if _FRAME1_DEFECT_CLAUSE_RE.search(cleaned):
+                return check
+    return None
 
 
 @dataclass
@@ -1851,14 +1927,75 @@ class ShotRunner:
                 return (slot, "sketch_image", sketch)
         return None
 
-    def _prop_paths(self, shot: Shot) -> list[tuple[str, Path]]:
+    def _suppressed_prop_ids_from_prior_failures(self, shot: Shot) -> set[str]:
+        """Auto-unbind prop refs after 2+ still failures citing prop conflict or duplication."""
+        resolved_props = self._manifest.visual_bible.resolve_props(shot.props)
+        if not resolved_props:
+            return set()
+        after_fallback = shot.fallback_from is not None and shot.type is ShotType.BROLL
+        prior = [
+            a
+            for a in shot.still.pass_attempts(after_fallback=after_fallback)
+            if a.number > shot.still.strategy_reset_through
+            and a.error is None
+            and a.qc is not None
+            and not a.qc.passed
+        ]
+        if len(prior) < 2:
+            return set()
+        single_prop = len(resolved_props) == 1
+        suppressed: set[str] = set()
+        for prop in resolved_props:
+            terms, head_noun = prompts._prop_search_terms(prop.name, prop.id)
+            match_terms = list(dict.fromkeys([*terms, *([head_noun] if head_noun else [])]))
+            hits = 0
+            for attempt in prior:
+                assert attempt.qc is not None
+                failed_details = [
+                    c.detail
+                    for c in attempt.qc.failed_checks
+                    if c.name in ("vision_spec", "vision_artifacts") and c.detail
+                ]
+                if not failed_details:
+                    continue
+                joined = "; ".join(failed_details)
+                if not _PROP_CONFLICT_OR_DUP_RE.search(joined):
+                    continue
+                mentions_prop = any(
+                    re.search(rf"\b{re.escape(term)}(?:e?s)?\b", joined, re.IGNORECASE)
+                    for term in match_terms
+                )
+                if mentions_prop or (
+                    single_prop and bool(_GENERIC_SINGULAR_PROP_FAILURE_RE.search(joined))
+                ):
+                    hits += 1
+            if hits >= 2:
+                suppressed.add(prop.id)
+        return suppressed
+
+    def _prop_paths(
+        self, shot: Shot, *, for_qc: bool = False, suppress_retry_conflicts: bool = True
+    ) -> list[tuple[str, Path]]:
         """Locked prop reference images for ``shot.props``, sorted by shot-prompt mention."""
-        haystack = (
-            f"{shot.still.prompt_override or shot.still_prompt}\n"
-            f"{shot.video.prompt_override or shot.motion_prompt}"
-        ).casefold()
+        still_text = shot.still.prompt_override or shot.still_prompt
+        haystack = (f"{still_text}\n{shot.video.prompt_override or shot.motion_prompt}").casefold()
+        suppressed_ids = (
+            set()
+            if (for_qc or not suppress_retry_conflicts)
+            else self._suppressed_prop_ids_from_prior_failures(shot)
+        )
         candidates: list[tuple[tuple[int, int, int], str, Path]] = []
         for orig_idx, prop in enumerate(self._manifest.visual_bible.resolve_props(shot.props)):
+            if prompts.is_prop_excluded_or_destroyed(prop.name, prop.id, still_text):
+                continue
+            if prop.id in suppressed_ids:
+                log.info(
+                    "%s: auto-unbinding prop reference %r for still retry after repeated "
+                    "prop-conflict or duplication QC failures",
+                    shot.id,
+                    prop.id,
+                )
+                continue
             if not prop.plate:
                 continue
             path = self._project.path(prop.plate)
@@ -2766,7 +2903,7 @@ class ShotRunner:
         video_char_ref_videos: list[tuple[str, str, Path, bool]] = []
         video_driving: Path | None = None
         video_context_source: tuple[Shot, Path, int] | None = None
-        prop_refs = self._prop_paths(shot)
+        prop_refs = self._prop_paths(shot, suppress_retry_conflicts=(kind is AssetKind.STILL))
         repair_source: Path | None = None
         if kind is AssetKind.STILL:
             repair_tpl = (
@@ -4087,7 +4224,9 @@ class ShotRunner:
             skin_profile.template if skin_profile is not None else self._templates["skin_fix"]
         )
         width, height = self._still_target_size(shot, skin_profile)
-        strength = float(skin_cfg.strength_by_framing.get(shot.framing.value, 0.3))
+        still_text = shot.still.prompt_override or shot.still_prompt
+        effective_framing = prompts.effective_shot_framing(shot, still_text)
+        strength = float(skin_cfg.strength_by_framing.get(effective_framing.value, 0.3))
         job.strength = strength
         params: dict[str, Any] = {
             "image": self._upload(destination, client=client),
@@ -4750,7 +4889,7 @@ class ShotRunner:
                     if sec_path.is_file():
                         label = sec_char.name or sec_id or "performer"
                         extras.append((label, sec_path))
-        for prop_name, prop_path in self._prop_paths(shot):
+        for prop_name, prop_path in self._prop_paths(shot, for_qc=True):
             extras.append((f"Prop: {prop_name}", prop_path))
         return extras
 
@@ -4776,9 +4915,10 @@ class ShotRunner:
         video = self._project.config.video
         if kind is AssetKind.STILL:
             still_size = self._still_target_size(shot, profile)
+            still_text = shot.still.prompt_override or shot.still_prompt
             wide_ensemble_override = (
                 shot.type.shows_singer
-                and shot.framing is Framing.WIDE
+                and prompts.effective_shot_framing(shot, still_text) is Framing.WIDE
                 and len(self._manifest.visible_characters(shot)) >= WIDE_ENSEMBLE_MIN_MEMBERS
             )
             expected_size = still_size if (self._draft or wide_ensemble_override) else None
@@ -5259,10 +5399,10 @@ class ShotRunner:
     def _maybe_restart_still_on_character_fail(
         self, shot: Shot, state: AssetState, attempt: Attempt
     ) -> bool:
-        """Restart from a regenerated still when video attempt 1 fails ``vision_character``."""
+        """Restart from a regenerated still when video attempt 1 fails character or frame-1 QC."""
         retry = self._project.config.retry
         if (
-            not retry.restart_still_on_character_fail
+            not (retry.restart_still_on_character_fail or retry.restart_still_on_frame1_defect)
             or not self._can_restart_still(shot)
             or attempt.error is not None
             or attempt.qc is None
@@ -5273,13 +5413,30 @@ class ShotRunner:
         after_fallback = shot.fallback_from is not None
         if len(state.pass_attempts(after_fallback=after_fallback)) != 1:
             return False
-        char_fail = next(
-            (c for c in attempt.qc.failed_checks if c.name == "vision_character" and c.hard),
-            None,
+        char_fail = (
+            next(
+                (c for c in attempt.qc.failed_checks if c.name == "vision_character" and c.hard),
+                None,
+            )
+            if retry.restart_still_on_character_fail
+            else None
         )
-        if char_fail is None:
+        frame1_fail = (
+            _find_frame1_defect_check(attempt.qc.failed_checks)
+            if (
+                char_fail is None
+                and retry.restart_still_on_frame1_defect
+                and not shot.still.accepted_by_reviewer
+            )
+            else None
+        )
+        trigger_check = char_fail or frame1_fail
+        if trigger_check is None:
             return False
+        is_char_restart = char_fail is not None
         with self._manifest_lock:
+            if not is_char_restart and shot.still.accepted_by_reviewer:
+                return False
             if shot.still_restarts >= retry.max_still_restarts:
                 return False
             shot.still_restarts += 1
@@ -5287,14 +5444,17 @@ class ShotRunner:
             shot.still.reset(budget)
             note_parts = [
                 part.strip()
-                for part in (char_fail.detail, char_fail.fix_hint or "")
+                for part in (trigger_check.detail, trigger_check.fix_hint or "")
                 if part and part.strip()
             ]
             if note_parts:
-                shot.still.director_note = (
+                prefix = (
                     "Video attempt 1 failed character likeness; fix in still: "
-                    + " ".join(note_parts)
+                    if is_char_restart
+                    else "Video attempt 1 failed due to a defect already present in frame 1; "
+                    "fix in still: "
                 )
+                shot.still.director_note = prefix + " ".join(note_parts)
             state.reset(budget, supersede=True)
             self._project.save_manifest(self._manifest)
         self._emit(
@@ -5307,10 +5467,10 @@ class ShotRunner:
             )
         )
         log.warning(
-            "%s video attempt 1 failed vision_character (%s); restarting from a new still "
-            "(restart %d/%d)",
+            "%s video attempt 1 failed %s (%s); restarting from a new still (restart %d/%d)",
             shot.id,
-            char_fail.detail or "character mismatch",
+            "vision_character" if is_char_restart else f"frame-1 {trigger_check.name}",
+            trigger_check.detail or ("character mismatch" if is_char_restart else "frame-1 defect"),
             shot.still_restarts,
             retry.max_still_restarts,
         )

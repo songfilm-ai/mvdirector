@@ -27,7 +27,10 @@ from mvdirector.models import (
     ShotType,
 )
 from mvdirector.planning.prompts import (
+    effective_shot_framing,
     has_stylized_proportions,
+    is_distant_subject_prompt,
+    is_face_obscured_prompt,
     is_hands_detail_prompt,
     is_overhead_wide_prompt,
     is_rear_view_prompt,
@@ -180,9 +183,20 @@ class ImageQC:
             return margin
         return 0.0
 
+    @staticmethod
+    def _effective_framing_for(shot: Shot) -> Framing:
+        """Reconcile planned ``shot.framing`` against explicit wide/distant still-prompt prose."""
+        raw_prompt = shot.still.prompt_override or shot.still_prompt
+        non_portrait = shot.type is ShotType.PERFORMANCE and (
+            is_rear_view_prompt(raw_prompt)
+            or is_silhouette_prompt(raw_prompt)
+            or is_hands_detail_prompt(raw_prompt)
+        )
+        return effective_shot_framing(shot, raw_prompt, non_portrait_performance=non_portrait)
+
     def _is_softenable_wide_framing(self, check: CheckResult, shot: Shot) -> bool:
         """True only for borderline oversize ``face_framing`` (<=14%) on realistic WIDE shots."""
-        if not (shot.type.shows_singer and shot.framing is Framing.WIDE):
+        if not (shot.type.shows_singer and self._effective_framing_for(shot) is Framing.WIDE):
             return False
         if check.name != "face_framing" or check.status is not CheckStatus.FAILED or not check.hard:
             return False
@@ -297,7 +311,7 @@ class ImageQC:
         # measures 11%-14% face height; when Vision QC ran and confirmed both framing/spec and
         # proportions/artifacts passed, soften marginal (<=14%) wide face_framing from hard to soft
         # while keeping severe scale collapse (>14%) or vision-unverified squashing hard-failing.
-        if shot.type.shows_singer and shot.framing is Framing.WIDE:
+        if shot.type.shows_singer and self._effective_framing_for(shot) is Framing.WIDE:
             by_name = {c.name: c for c in checks}
             v_spec = by_name.get("vision_spec")
             v_art = by_name.get("vision_artifacts")
@@ -410,6 +424,7 @@ class ImageQC:
                 for name in ("face_present", "face_framing", "identity")
             ], None
         raw_prompt = shot.still.prompt_override or shot.still_prompt
+        effective_framing = self._effective_framing_for(shot)
         if shot.type is ShotType.PERFORMANCE and is_rear_view_prompt(raw_prompt):
             return [
                 skipped(name, "rear-view shot; face not expected to face camera")
@@ -422,7 +437,7 @@ class ImageQC:
             ], None
         if (
             shot.type is ShotType.PERFORMANCE
-            and shot.framing is Framing.CLOSE_UP
+            and effective_framing is Framing.CLOSE_UP
             and is_hands_detail_prompt(raw_prompt)
         ):
             return [
@@ -431,7 +446,7 @@ class ImageQC:
             ], None
         if (
             shot.type is ShotType.PERFORMANCE
-            and shot.framing is Framing.WIDE
+            and effective_framing is Framing.WIDE
             and is_overhead_wide_prompt(raw_prompt)
         ):
             return [
@@ -453,6 +468,28 @@ class ImageQC:
                         name,
                         "face detector did not recognize a face on the locked character "
                         "reference; deferring to vision QC",
+                    )
+                    for name in ("face_present", "face_framing", "identity")
+                ], None
+            if (
+                shot.type is ShotType.PERFORMANCE
+                and effective_framing is Framing.WIDE
+                and is_distant_subject_prompt(raw_prompt)
+            ):
+                return [
+                    skipped(
+                        name,
+                        "distant wide performance shot; frontal face detector deferred to "
+                        "vision QC",
+                    )
+                    for name in ("face_present", "face_framing", "identity")
+                ], None
+            if shot.type is ShotType.PERFORMANCE and is_face_obscured_prompt(raw_prompt):
+                return [
+                    skipped(
+                        name,
+                        "face intentionally obscured or head-down in performance shot; deferred "
+                        "to vision QC",
                     )
                     for name in ("face_present", "face_framing", "identity")
                 ], None
@@ -498,10 +535,10 @@ class ImageQC:
             max(scored_faces, key=lambda pair: pair[1]) if scored_faces else (faces[0], None)
         )
         stylized_proportions = _uses_stylized_proportions(manifest, shot)
-        minimum = self._cfg.min_face_fraction.get(shot.framing, 0.0)
-        base_maximum = self._cfg.max_face_fraction.get(shot.framing, 1.0)
+        minimum = self._cfg.min_face_fraction.get(effective_framing, 0.0)
+        base_maximum = self._cfg.max_face_fraction.get(effective_framing, 1.0)
         maximum = (
-            min(1.0, base_maximum * _STYLIZED_MAX_FACE_SCALE.get(shot.framing, 1.0))
+            min(1.0, base_maximum * _STYLIZED_MAX_FACE_SCALE.get(effective_framing, 1.0))
             if stylized_proportions
             else base_maximum
         )
@@ -531,11 +568,11 @@ class ImageQC:
                 else True
             )
             too_large_hint = (
-                f"Pull back to a true {shot.framing.value.replace('_', ' ')} shot showing more of "
-                "the surrounding set while keeping the locked character proportions."
+                f"Pull back to a true {effective_framing.value.replace('_', ' ')} shot showing "
+                "more of the surrounding set while keeping the locked character proportions."
                 if stylized_proportions
                 else (
-                    f"Pull back to a true {shot.framing.value.replace('_', ' ')} shot with "
+                    f"Pull back to a true {effective_framing.value.replace('_', ' ')} shot with "
                     "realistic human scale against architecture and natural full-length body "
                     "proportions."
                 )
@@ -547,7 +584,7 @@ class ImageQC:
                 score=linear_score(largest_fraction, maximum * 1.5, maximum),
                 detail=(
                     f"face is {largest_fraction:.0%} of frame height; "
-                    f"{shot.framing.value} allows at most {maximum:.0%} "
+                    f"{effective_framing.value} allows at most {maximum:.0%} "
                     "(subject is too large in frame or vertically squashed)"
                 ),
                 fix_hint=too_large_hint,
@@ -562,7 +599,7 @@ class ImageQC:
                 score=linear_score(smaller, co_singer_minimum * 0.5, co_singer_minimum),
                 detail=(
                     f"co-singer face is {smaller:.0%} of frame height; "
-                    f"{shot.framing.value} two-shot needs at least {co_singer_minimum:.0%}"
+                    f"{effective_framing.value} two-shot needs at least {co_singer_minimum:.0%}"
                 ),
                 fix_hint=(
                     "Stage both singers side by side at similar distance in a medium close-up "
@@ -582,12 +619,13 @@ class ImageQC:
                 score=linear_score(singer.height_fraction, minimum * 0.5, minimum),
                 detail=(
                     f"face is {singer.height_fraction:.0%} of frame height; "
-                    f"{shot.framing.value} needs at least {minimum:.0%}"
+                    f"{effective_framing.value} needs at least {minimum:.0%}"
                 )
                 if too_small
                 else "",
                 fix_hint=(
-                    f"Frame tighter: a true {shot.framing.value.replace('_', ' ')} on the singer."
+                    f"Frame tighter: a true {effective_framing.value.replace('_', ' ')} on the "
+                    "singer."
                     if too_small
                     else None
                 ),

@@ -120,7 +120,13 @@ _STRUCTURAL_REPAIR_BLOCK_RE = re.compile(
     r"facing\s+forward\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)\s+(?:the\s+)?(?:back|turning)|"
     r"wardrobe(?:\s+state)?\s+(?:mismatch|discrepancy)|"
     r"(?:hero|focal)\s+prop\b[^.;\n]{0,40}\b(?:is\s+)?missing|"
-    r"missing\s+from\s+the\s+(?:[a-z]+(?:\s+[a-z]+)?)"
+    r"missing\s+from\s+the\s+(?:[a-z]+(?:\s+[a-z]+)?)|"
+    r"(?:plain|blank|solid|flat|empty)\s+(?:(?:off[\s-]?white|white|dark\s+gray|dark\s+grey|"
+    r"light\s+gray|light\s+grey|gray|grey|black|neutral|seamless)\s+){0,2}studio\s+"
+    r"(?:background|backdrop)|"
+    r"studio\s+(?:background|backdrop)\s+(?:instead\s+of|rather\s+than)|"
+    r"(?:plain|blank|solid)\s+(?:off[\s-]?white|white|dark\s+gray|dark\s+grey|gray|grey)\s+"
+    r"(?:background|backdrop)\s+(?:instead\s+of|rather\s+than)"
     r")\b",
     re.IGNORECASE,
 )
@@ -392,8 +398,14 @@ class RetryPolicy:
                     "the front face)."
                 )
             extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
+            effective_framing = prompts.effective_shot_framing(
+                shot,
+                source_prompt,
+                secondary_text=shot.still_prompt if kind is AssetKind.VIDEO else base,
+            )
             request = (
-                f"ASSET: {kind.value} for a {shot.type.value} shot, framing {shot.framing.value}\n"
+                f"ASSET: {kind.value} for a {shot.type.value} shot, framing "
+                f"{effective_framing.value}\n"
                 f"{prompt_label}:\n{source_prompt}{extra_block}\n\nPROBLEMS FOUND:\n"
                 + "\n".join(f"- {issue}" for issue in issues or ["(none recorded)"])
                 + "\n\nSUGGESTED FIXES:\n"

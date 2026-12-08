@@ -438,6 +438,87 @@ _HANDS_EXCLUDE_OUT_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FACE_OBSCURED_RE = re.compile(
+    r"\b(?:"
+    r"(?:face|head)\s+(?:is\s+)?(?:buried|hidden|pressed|rest(?:s|ing)?(?:\s+down)?|slumped|tucked|"
+    r"dropped|cradled|bowed\s+down|face[\s-]*down)\s+(?:in|on|against|into)\s+"
+    r"(?:(?:her|his|their|the|both|folded|crossed)\s+){0,2}"
+    r"(?:hands?|palms?|arms?|forearms?|elbows?|knees?|desk|table|pillow|lap)"
+    r"|(?:both\s+)?(?:hands?|palms?|fingers?)\s+(?:are\s+)?"
+    r"(?:cover(?:s|ing)?|press(?:es|ed|ing)?\s+over|rest(?:s|ing)?\s+(?:gently\s+)?over|"
+    r"hid(?:e|es|ing)|shield(?:s|ing)?|cup(?:s|ped|ping)?\s+over|"
+    r"h(?:o|e)ld(?:s|ing)?\s+over)\s+(?:(?:her|his|their|the)\s+)?(?:(?:closed\s+)?eyes?|face)"
+    r"|(?:asleep|sleeping|slumped\s+asleep)\s+(?:with\s+)?(?:(?:her|his|their)\s+)?"
+    r"(?:head|face)\s+(?:down|on|against|buried|resting)"
+    r"|(?:face|head)\s+(?:completely\s+|fully\s+|entirely\s+)?"
+    r"(?:hidden|obscured|concealed|averted\s+away|out\s+of\s+(?:frame|view))"
+    r")\b",
+    re.IGNORECASE,
+)
+_STUDIO_SETTING_RE = re.compile(
+    r"\b(?:photo(?:graphy)?\s+studio|cyclorama|cyc\s+wall|infinity\s+(?:cove|wall)|"
+    r"seamless\s+(?:paper|backdrop|background)|"
+    r"(?:white|gray|grey|black|blank)\s+(?:void|studio|backdrop|cyclorama)|"
+    r"studio\s+(?:backdrop|background)|soundstage\s+backdrop|limbo\s+backdrop)\b",
+    re.IGNORECASE,
+)
+_GENERIC_PROP_HEAD_STOPWORDS = frozenset(
+    {
+        "prop",
+        "object",
+        "item",
+        "piece",
+        "thing",
+        "set",
+        "pair",
+        "part",
+        "unit",
+        "wood",
+        "wooden",
+        "metal",
+        "brass",
+        "iron",
+        "gold",
+        "silver",
+        "steel",
+        "copper",
+        "plastic",
+        "cloth",
+        "fabric",
+        "leather",
+        "stone",
+        "ceramic",
+    }
+)
+_EXTRA_EXCLUSION_PREFIX_RE = re.compile(
+    r"^(?:extra|second|third|duplicate|duplicated|additional|other|spare|more|another|"
+    r"multiple|empty|unused|stray|background)\b",
+    re.IGNORECASE,
+)
+_INTACT_NEGATION_MODIFIERS = (
+    r"a|an|the|any|intact|whole|unbroken|upright|standing|complete|full|single|"
+    r"visible|solid|real|actual|remaining|leftover|unharmed|undamaged|original"
+)
+_DESTROYED_REMAINS_ONLY_RE = re.compile(
+    r"\bonly\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}(?:splinters?|splintered\s+[a-z]+|shards?|"
+    r"broken\s+(?:planks?|timber|boards?|fragments?|pieces?|shards?|wood|staves?)|"
+    r"debris|rubble|wreckage|ashes|cinders|fragments?|remains|remnants)\b",
+    re.IGNORECASE,
+)
+_DESTROYED_STATE_PREFIX = (
+    r"(?:completely|totally|entirely|utterly)?\s*"
+    r"(?:shattered|splintered|smashed|destroyed|demolished|obliterated|pulverized|incinerated|"
+    r"gone|absent|missing)"
+)
+_DESTROYED_STATE_SUFFIX = (
+    r"(?:is|was|are|were|has\s+been|have\s+been|lies?|lying)?\s*"
+    r"(?:completely|totally|entirely|utterly)?\s*"
+    r"(?:shattered\s+(?:into|to)|splintered\s+(?:into|to)|smashed\s+(?:into|to)|"
+    r"destroyed|demolished|obliterated|pulverized|incinerated|"
+    r"reduced\s+to\s+(?:ashes|splinters|shards|rubble|dust|debris|fragments)|"
+    r"burned\s+to\s+ashes|gone|absent|missing)"
+)
+
 _ASYMMETRIC_INVARIANT_RE = re.compile(
     r"\b(?:left|right|scars?|tattoos?|patch(?:es)?|prosthetics?|piercings?|"
     r"watch(?:es)?|rings?|moles?|birthmarks?)\b",
@@ -827,6 +908,119 @@ def is_hands_detail_prompt(text: str) -> bool:
             continue
         return False
     return True
+
+
+def is_face_obscured_prompt(text: str) -> bool:
+    """True when ``text`` stages a face-down, sleeping head-down, or hands-over-face pose."""
+    return bool(text and _FACE_OBSCURED_RE.search(text))
+
+
+def _prop_search_terms(prop_name: str, prop_id: str) -> tuple[list[str], str | None]:
+    """Return normalized full prop terms and an optional concrete trailing head noun."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in (prop_name, prop_id.replace("_", " "), prop_id):
+        cleaned = " ".join(raw.strip().casefold().split())
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            terms.append(cleaned)
+    head_noun: str | None = None
+    for term in terms:
+        tokens = [tok for tok in re.findall(r"[a-z0-9-]+", term) if tok]
+        if len(tokens) >= 2:
+            cand = tokens[-1]
+            if len(cand) >= 3 and cand not in _GENERIC_PROP_HEAD_STOPWORDS:
+                head_noun = cand
+                break
+        elif len(tokens) == 1:
+            cand = tokens[0]
+            if len(cand) >= 3 and cand not in _GENERIC_PROP_HEAD_STOPWORDS:
+                head_noun = cand
+                break
+    return terms, head_noun
+
+
+def is_prop_excluded_or_destroyed(prop_name: str, prop_id: str, prompt_text: str) -> bool:
+    """True when ``prompt_text`` explicitly excludes a prop or describes only destroyed remains.
+
+    Preserves props when only *extra* copies are forbidden (e.g. ``no extra glasses``) or when
+    the prompt describes intact worn/weathered props (e.g. ``chipped mug``, ``cracked mirror``).
+    """
+    text = (prompt_text or "").strip()
+    if not text:
+        return False
+    terms, head_noun = _prop_search_terms(prop_name, prop_id)
+    match_terms = list(dict.fromkeys([*terms, *([head_noun] if head_noun else [])]))
+    if not match_terms:
+        return False
+
+    exclusions = extract_negative_exclusions(text)
+    for excl in exclusions:
+        if _EXTRA_EXCLUSION_PREFIX_RE.match(excl):
+            continue
+        for term in match_terms:
+            if re.search(rf"\b{re.escape(term)}(?:e?s)?\b", excl, re.IGNORECASE):
+                return True
+
+    # Also match longer negated phrases (e.g. "no intact wooden crate visible") while restricting
+    # intervening words to articles, intactness adjectives, or tokens from the prop's own name/id
+    # so unrelated phrases like "no people around the brass lantern" never false-positive.
+    prop_tokens = sorted(
+        {
+            tok
+            for term in terms
+            for tok in re.findall(r"[a-z0-9-]+", term)
+            if tok and not _EXTRA_EXCLUSION_PREFIX_RE.match(tok)
+        }
+    )
+    allowed_mod_parts = [_INTACT_NEGATION_MODIFIERS, *(re.escape(tok) for tok in prop_tokens)]
+    allowed_mod = rf"(?:(?:{'|'.join(allowed_mod_parts)})\s+){{0,3}}"
+    neg_patterns = [
+        re.compile(
+            rf"\b(?:no|without(?:\s+(?:a|an|any))?|free\s+of(?:\s+(?:a|an|any))?)\s+"
+            rf"{allowed_mod}{re.escape(term)}(?:e?s)?\b",
+            re.IGNORECASE,
+        )
+        for term in match_terms
+    ]
+    for clause in re.split(r"[,.;:!?\n]+", text):
+        cleaned_clause = clause.strip()
+        if not cleaned_clause:
+            continue
+        if any(pat.search(cleaned_clause) for pat in neg_patterns):
+            return True
+
+    # Strip negated clauses before checking whether the prop is requested positively or destroyed.
+    positive_text = _EXCLUSION_RE.sub(" ", text)
+    destroyed_patterns = [
+        (
+            re.compile(
+                rf"\b{_DESTROYED_STATE_PREFIX}\s+(?:[a-z]+(?:-[a-z]+)?\s+){{0,2}}"
+                rf"{re.escape(term)}(?:e?s)?\b",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                rf"\b{re.escape(term)}(?:e?s)?\s+{_DESTROYED_STATE_SUFFIX}\b",
+                re.IGNORECASE,
+            ),
+        )
+        for term in match_terms
+    ]
+    for clause in re.split(r"[.!?\n]+", positive_text):
+        cleaned_clause = clause.strip()
+        if not cleaned_clause:
+            continue
+        for prefix_pat, suffix_pat in destroyed_patterns:
+            if prefix_pat.search(cleaned_clause) or suffix_pat.search(cleaned_clause):
+                return True
+
+    if _DESTROYED_REMAINS_ONLY_RE.search(positive_text):
+        term_patterns = [
+            re.compile(rf"\b{re.escape(term)}(?:e?s)?\b", re.IGNORECASE) for term in match_terms
+        ]
+        if not any(pat.search(positive_text) for pat in term_patterns):
+            return True
+    return False
 
 
 def scrub_frontal_facial_details(description: str, *, preserve_accessories: bool = False) -> str:
@@ -3125,6 +3319,7 @@ def compose_still_prompt(
         shot.type.shows_singer
         and shot.framing is Framing.MEDIUM_CLOSE
         and not non_portrait_performance
+        and not effective_wide
         and not _EXPLICIT_TIGHT_FRAMING_RE.search(raw_still)
     ):
         parts.append(
@@ -3156,6 +3351,27 @@ def compose_still_prompt(
             "Wardrobe change: keep ONLY the character's face and hair from the reference image "
             "and replace their outfit completely with the wardrobe described below."
         )
+    has_char_ref = bool(
+        shot.type.shows_singer
+        and (
+            plate_attached
+            or (
+                bound_references is not None
+                and any(
+                    r == "reference_image" or r.startswith("reference_") for r in bound_references
+                )
+            )
+        )
+    )
+    scene_context_text = " ".join(
+        part for part in (raw_still, shot.setting, scene.description if scene else "") if part
+    )
+    if has_char_ref and not silhouette and not _STUDIO_SETTING_RE.search(scene_context_text):
+        parts.append(
+            "Environment integration: discard the plain studio backdrop and flat studio lighting "
+            "from the character reference sheet; composite the subject naturally into the scene "
+            "environment with matching ambient lighting, shadows, and depth."
+        )
     effective_sketch_guidance = (
         sketch_guidance if sketch_guidance is not None else shot.sketch_guidance
     ).strip()
@@ -3186,10 +3402,14 @@ def compose_still_prompt(
             parts.append(f"Setting: {first_sent} (tight close-up; soft-focus background only).")
         else:
             parts.append(f"Setting: {scene.description}")
-    resolved_props = bible.resolve_props(shot.props)
+    resolved_props = [
+        prop
+        for prop in bible.resolve_props(shot.props)
+        if not is_prop_excluded_or_destroyed(prop.name, prop.id, raw_still)
+    ]
     macro_broll_cu = (
         shot.type is ShotType.BROLL
-        and shot.framing is Framing.CLOSE_UP
+        and effective_framing is Framing.CLOSE_UP
         and is_macro_detail_prompt(raw_still)
     )
 
@@ -3213,7 +3433,9 @@ def compose_still_prompt(
             if attached_names:
                 parts.append(
                     "Match the exact design, scale and details of the prop reference "
-                    f"({', '.join(attached_names)})."
+                    f"({', '.join(attached_names)}). Render strictly one single instance of each "
+                    "referenced hero prop in the scene; do not duplicate it elsewhere in the "
+                    "frame or on the character."
                 )
             attached_set = {name.casefold() for name in attached_names}
             for prop in resolved_props:
@@ -3466,8 +3688,10 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
     if not visible:
         return []
     raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
+    raw_motion = (shot.video.prompt_override or shot.motion_prompt).strip()
     rear_view = shot.type is not ShotType.LIPSYNC and is_rear_view_prompt(raw_still)
-    hide_facial = rear_view or shot.framing is Framing.WIDE
+    effective_framing = effective_shot_framing(shot, raw_motion, secondary_text=raw_still)
+    hide_facial = rear_view or effective_framing is Framing.WIDE
     multi = len(visible) > 1 or len(manifest.characters) > 1
     clauses: list[str] = []
     for cid, char, _ in visible:
@@ -3476,9 +3700,9 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
         pinned = char.pinned()
         if not pinned:
             continue
-        if shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        if effective_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
             pinned = scrub_lower_body_wardrobe(
-                pinned, include_waist=(shot.framing is Framing.CLOSE_UP), allow_empty=True
+                pinned, include_waist=(effective_framing is Framing.CLOSE_UP), allow_empty=True
             )
         if pinned and hide_facial:
             pinned = scrub_frontal_facial_details(pinned, preserve_accessories=not rear_view)

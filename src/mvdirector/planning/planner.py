@@ -3657,6 +3657,22 @@ def _apply_creative(
     shot.camera_angle = creative.camera_angle
     shot.camera_side = creative.camera_side
     shot.still_prompt = creative.still_prompt
+    if shot.props:
+        kept_props: list[str] = []
+        for pid in shot.props:
+            prop_obj = bible.find_prop(pid)
+            if prop_obj is not None and prompts.is_prop_excluded_or_destroyed(
+                prop_obj.name, prop_obj.id, shot.still_prompt
+            ):
+                log.info(
+                    "%s: unbinding prop %r because still_prompt excludes it or depicts only "
+                    "destroyed remains",
+                    shot.id,
+                    prop_obj.id,
+                )
+                continue
+            kept_props.append(pid)
+        shot.props = kept_props
     if (
         shot.type is ShotType.BROLL
         and creative.type is ShotType.PERFORMANCE
@@ -3669,7 +3685,10 @@ def _apply_creative(
     else:
         shot.motion_prompt = creative.motion_prompt
     if shot.type is not ShotType.LIPSYNC:
-        if shot.framing is not Framing.WIDE and prompts.is_wide_framing_prompt(shot.still_prompt):
+        if (
+            shot.framing is not Framing.WIDE
+            and prompts.effective_shot_framing(shot, shot.still_prompt) is Framing.WIDE
+        ):
             shot.framing = Framing.WIDE
         elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
             macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)

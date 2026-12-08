@@ -482,6 +482,7 @@ def vision_checks(
     ]
     results = []
     structural_defect = getattr(verdict, "defect_scope", None) == "structural"
+    frame1_defect = kind is AssetKind.VIDEO and bool(getattr(verdict, "frame1_defect", False))
     for name, value, is_hard, minimum in scored:
         if value is None:
             results.append(skipped(name, "no singer expected in this shot"))
@@ -491,6 +492,8 @@ def vision_checks(
         check_metrics: dict[str, float] = {name: round(value, 4)}
         if failed and structural_defect:
             check_metrics["structural_defect"] = 1.0
+        if failed and frame1_defect:
+            check_metrics["frame1_defect"] = 1.0
         results.append(
             CheckResult(
                 name=name,

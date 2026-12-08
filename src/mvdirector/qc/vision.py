@@ -21,9 +21,13 @@ from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import AssetKind, Character, Framing, Manifest, Shot, ShotType
 from mvdirector.planning.prompts import (
+    effective_shot_framing,
     exclusion_core,
     extract_negative_exclusions,
     has_stylized_proportions,
+    is_hands_detail_prompt,
+    is_prop_excluded_or_destroyed,
+    is_rear_view_prompt,
     is_silhouette_prompt,
     join_names,
     merged_learned_rules,
@@ -180,6 +184,13 @@ _VIDEO_SCOPE_NOTE = """
   hovering/clipping contact physics, lockstep crowds, shadow pops, waxy plastic skin drift,
   extra/vanishing handheld props, or mid-clip chirality flips)."""
 
+_VIDEO_FRAME1_DEFECT_NOTE = (
+    " Set 'frame1_defect' to true ONLY when a failing defect (such as a violated explicit "
+    "exclusion, duplicated singular focal prop, unwanted extra person/object, malformed focal "
+    "prop, or wrong character/wardrobe) is ALREADY visibly present in Frame 1 (the starting "
+    "still) rather than introduced in frames 2 -> N; otherwise set 'frame1_defect' to false."
+)
+
 _VIDEO_OBSERVER_NOTE = """
 - temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
   (initial framing/crop, baseline front-lit vs. silhouette lighting polarity, baseline costume
@@ -299,9 +310,10 @@ practical, purely AFFIRMATIVE instruction for the prompt describing what SHOULD 
 lighting, and pose can fix it (e.g. replacing faux text on a page, fixing a small stray object or
 localized prop detail), or 'structural' if fixing it requires changing camera angle/elevation,
 framing or headroom, subject scale/distance, reversed facing (front vs. back), overall
-lighting/silhouette mode, wardrobe state (e.g. jacket worn vs. removed), character pose, or
+lighting/silhouette mode, plain studio backdrop replacing the scene environment, wardrobe state
+(e.g. jacket worn vs. removed), character pose, or
 adding/relocating a missing or grossly misplaced focal object/furniture (null when 'issues' is
-empty)."""
+empty).{frame1_note}"""
 )
 
 
@@ -418,8 +430,9 @@ Score from 0 to 1:
 List concrete contradictions in 'issues' (empty if none). In 'fix', give one affirmative prompt
 instruction describing what SHOULD appear instead without repeating 'no <part>'. Set 'defect_scope'
 to 'localized' for small in-place edits keeping framing/angle/lighting/pose, 'structural' when
-camera angle, framing/headroom, subject scale, overall lighting/silhouette mode, or pose/prop
-placement must change, or null when 'issues' is empty."""
+camera angle, framing/headroom, subject scale, overall lighting/silhouette mode, plain studio
+backdrop replacing the scene environment, or pose/prop
+placement must change, or null when 'issues' is empty.{frame1_note}"""
 )
 
 _TURNAROUND_VIDEO_SYSTEM = (
@@ -496,6 +509,7 @@ class VisionVerdict(BaseModel):
     issues: list[str] = Field(default_factory=list)
     fix: str = ""
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
+    frame1_defect: bool = Field(default=False)
 
     @field_validator("observed_summary", mode="before")
     @classmethod
@@ -514,6 +528,15 @@ class VisionVerdict(BaseModel):
             if norm in ("localized", "structural"):
                 return norm
         return None
+
+    @field_validator("frame1_defect", mode="before")
+    @classmethod
+    def _coerce_frame1_defect(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes")
+        return False
 
 
 _MAX_IDENTITY_REASON_CHARS = 500
@@ -656,10 +679,22 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
     bible = manifest.visual_bible
     character = manifest.shot_character(shot)
     scene = bible.find_set(shot.setting)
+    active_still = shot.still.prompt_override or shot.still_prompt
+    non_portrait = shot.type is ShotType.PERFORMANCE and (
+        is_rear_view_prompt(active_still)
+        or is_silhouette_prompt(active_still)
+        or is_hands_detail_prompt(active_still)
+    )
+    effective_framing = effective_shot_framing(
+        shot,
+        active_still,
+        secondary_text=shot.motion_prompt,
+        non_portrait_performance=non_portrait,
+    )
     lines = [
         "SHOT SPECIFICATION",
         f"Type: {shot.type.value}",
-        f"Framing: {shot.framing.value}",
+        f"Framing: {effective_framing.value}",
         f"Section of the song: {shot.section or 'n/a'}",
         f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else ""),
         f"First frame: {shot.still_prompt}",
@@ -696,14 +731,14 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
             lines.append("Vocal delivery: Non-singing performance — mouths closed, nobody singing.")
     if shot.type.shows_singer:
         lines.append(
-            f"Detail level for a {shot.framing.value} shot: {DETAIL_BY_FRAMING[shot.framing]}"
+            f"Detail level for a {effective_framing.value} shot: "
+            f"{DETAIL_BY_FRAMING[effective_framing]}"
         )
         if has_stylized_proportions(bible.style, f"{character.name} {character.appearance}"):
             lines.append(
                 "Style proportions: Stylized/non-human character — treat the locked reference "
                 "sheet's head-to-body proportions as intentional ground truth."
             )
-        active_still = shot.still.prompt_override or shot.still_prompt
         if shot.type is ShotType.PERFORMANCE and is_silhouette_prompt(active_still):
             lines.append(
                 "Silhouette staging: this shot intentionally stages the character as a dark or "
@@ -750,6 +785,8 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
             "frames are expected; verify character, wardrobe, and set consistency across cuts."
         )
     for prop in bible.resolve_props(shot.props):
+        if is_prop_excluded_or_destroyed(prop.name, prop.id, active_still):
+            continue
         desc = f": {prop.description}" if prop.description else ""
         lines.append(f"Hero prop ({prop.name}){desc}")
     exclusions: list[str] = []
@@ -942,6 +979,7 @@ class VisionJudge:
             if is_video
             else "",
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
+            frame1_note=_VIDEO_FRAME1_DEFECT_NOTE if is_video else "",
         )
         show_singer = shot.type.shows_singer
         static_spec = _build_project_static_spec(
@@ -1068,7 +1106,8 @@ class VisionJudge:
                 f"\nTemporal changes (frame 1 -> N): {observation.temporal_changes.strip()}"
             )
         auditor_system = _BLIND_AUDITOR_SYSTEM.format(
-            video_scope=_VIDEO_SCOPE_NOTE if is_video else ""
+            video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
+            frame1_note=_VIDEO_FRAME1_DEFECT_NOTE if is_video else "",
         )
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
