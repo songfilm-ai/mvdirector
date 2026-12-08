@@ -57,7 +57,7 @@ GPU-heavy tools (`mvd_generate`, `mvd_upscale`, `mvd_assemble`, `mvd_generate_re
 
 1. Call `mvd_generate(project_dir=..., kinds=["still"])` → returns `{"job_id": "job_...", "status": "queued"}`.
 2. Poll `mvd_task_status(job_id="job_...")` to view live `RunEvent` progress, `generations_used`, and the final result.
-3. Call `mvd_task_stop(job_id="job_...")` to cancel cooperatively between shots/attempts (completed attempts are saved to `manifest.json`).
+3. Call `mvd_task_stop(job_id="job_...")` to cancel cooperatively: the server relays `cancel_event` across all background GPU tools (`mvd_generate`, `mvd_upscale`, `mvd_generate_references`, `mvd_generate_reference_videos`, `mvd_generate_plates`, `mvd_generate_props`), interrupting active ComfyUI prompts without burning attempt budgets while preserving all completed attempts in `manifest.json`.
 
 Pass `background: false` on any async tool when you want to run synchronously (for example, a quick 1-shot test).
 

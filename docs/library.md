@@ -31,12 +31,12 @@ Semver applies (`v1.0.0+`). Breaking changes to these public names require a maj
 
 | Name | Purpose |
 | --- | --- |
-| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). |
+| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails. |
 | `Project` | A workspace folder plus its config, state store and asset storage. |
 | `StateStore` | Where `analysis` and `manifest` live, plus the single-writer lock. |
 | `AssetStorage` | Hook for synchronizing the local workspace with external storage. |
-| `ComfyEndpointProvider` | Where each stage gets its `ComfyClient` (including `ComfyClient.interrupt()` for cooperative cancellation). |
-| `Manifest`, `Analysis`, `RunEvent`, `MVDError` | Data and error types. |
+| `ComfyEndpointProvider` | Where each stage gets its `ComfyClient` (including `ComfyClient.interrupt()` and cooperative `cancel_event` cancellation raising `ComfyCancelledError`, plus `ComfyTimeoutError`). |
+| `Manifest`, `Analysis`, `RunEvent`, `MVDError` | Data and error types (`MVDError` subclasses include `BudgetExceeded`, `ComfyTimeoutError`, `ComfyCancelledError`, etc.). |
 
 Everything else, including `mvdirector.generation`, `.qc`, `.planning` and `.comfy.client`, is
 internal and may change in any release. If you need something from there, open an issue so it can
