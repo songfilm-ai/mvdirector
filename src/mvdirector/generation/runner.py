@@ -2511,13 +2511,19 @@ class ShotRunner:
         return end_dst
 
     def _complete_passed_attempt(
-        self, shot: Shot, kind: AssetKind, state: AssetState, attempt: Attempt
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        attempt: Attempt,
+        *,
+        client: ComfyClient | None = None,
     ) -> None:
         with self._manifest_lock:
             state.status = AssetStatus.PASSED
             state.selected_attempt = attempt.number
         if kind is AssetKind.STILL:
-            self._maybe_generate_end_frame(shot, start_still_attempt=attempt)
+            self._maybe_generate_end_frame(shot, start_still_attempt=attempt, client=client)
         self._emit(
             RunEvent(
                 "asset_passed",
@@ -2735,7 +2741,13 @@ class ShotRunner:
                         ):
                             attempts_this_call = 0
                             continue
-                    self._complete_passed_attempt(shot, kind, state, attempt)
+                    self._complete_passed_attempt(
+                        shot,
+                        kind,
+                        state,
+                        attempt,
+                        client=None if is_profile_aware else active_client,
+                    )
                 else:
                     with self._manifest_lock:
                         self._project.save_manifest(self._manifest)

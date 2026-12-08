@@ -284,3 +284,19 @@ def test_auto_generate_end_frames_lifecycle_and_fallbacks(tmp_path: Path) -> Non
     assert shot_fail.still.status is AssetStatus.PASSED
     assert shot_fail.end_frame_path is None
     assert not (proj_root / "assets" / "stills" / "s003_end.png").exists()
+
+    # 5. Explicit worker client passed to _complete_passed_attempt is forwarded cleanly.
+    shot_worker = _make_shot(shot_id="s004")
+    comfy_default = _RecordingComfy()
+    comfy_worker = _RecordingComfy()
+    runner_worker = _build_runner(comfy_default, shot_worker)
+    runner_worker._complete_passed_attempt(
+        shot_worker,
+        AssetKind.STILL,
+        shot_worker.still,
+        attempt,
+        client=comfy_worker,  # type: ignore[arg-type]
+    )
+    assert shot_worker.end_frame_path == "assets/stills/s004_end.png"
+    assert comfy_default.calls == []
+    assert len(comfy_worker.calls) == 1
