@@ -88,10 +88,16 @@ _STYLIZED_MAX_FACE_SCALE: dict[Framing, float] = {
     Framing.CLOSE_UP: 1.0,
 }
 _STYLIZED_HARD_TOO_LARGE_MULTIPLIER = 1.35
-# On realistic 16:9 wide shots, a full-body figure with slight low-angle perspective routinely
-# yields a 11-13% face box; treat 1.0x-1.4x (up to ~14%) as a soft deduction so passing Vision QC
-# is not overridden, while keeping true scale collapse (>14%) a hard failure.
-_WIDE_HARD_TOO_LARGE_MULTIPLIER = 1.4
+# Borderline oversize face-height multipliers eligible for Vision-verified softening.
+# On realistic 16:9 shots, slight perspective or loose lens crops routinely yield face boxes just
+# above nominal ceilings (WIDE: 11-14%, MEDIUM: 26-30%, MEDIUM_CLOSE: 46-50%). When Vision QC
+# runs and confirms both vision_spec and vision_artifacts pass, soften these marginal overages
+# from hard=True to hard=False; severe scale collapse above these caps remains a fast hard fail.
+_OVERSIZE_SOFTENABLE_MULTIPLIERS: dict[Framing, float] = {
+    Framing.WIDE: 1.4,
+    Framing.MEDIUM: 1.2,
+    Framing.MEDIUM_CLOSE: 1.12,
+}
 
 
 def _characters_text(manifest: Manifest, shot: Shot, *, singing_only: bool = False) -> str:
@@ -194,19 +200,23 @@ class ImageQC:
         )
         return effective_shot_framing(shot, raw_prompt, non_portrait_performance=non_portrait)
 
-    def _is_softenable_wide_framing(self, check: CheckResult, shot: Shot) -> bool:
-        """True only for borderline oversize ``face_framing`` (<=14%) on realistic WIDE shots."""
-        if not (shot.type.shows_singer and self._effective_framing_for(shot) is Framing.WIDE):
+    def _is_softenable_oversize_framing(self, check: CheckResult, shot: Shot) -> bool:
+        """True for borderline oversize ``face_framing`` on WIDE/MEDIUM/MEDIUM_CLOSE shots."""
+        if not shot.type.shows_singer:
+            return False
+        effective_framing = self._effective_framing_for(shot)
+        multiplier = _OVERSIZE_SOFTENABLE_MULTIPLIERS.get(effective_framing)
+        if multiplier is None:
             return False
         if check.name != "face_framing" or check.status is not CheckStatus.FAILED or not check.hard:
             return False
         if "second_face_height_fraction" in check.metrics:
             return False
-        wide_min = self._cfg.min_face_fraction.get(Framing.WIDE, 0.0)
-        wide_max = self._cfg.max_face_fraction.get(Framing.WIDE, 1.0)
-        wide_hard_cap = wide_max * _WIDE_HARD_TOO_LARGE_MULTIPLIER
+        lo = self._cfg.min_face_fraction.get(effective_framing, 0.0)
+        hi = self._cfg.max_face_fraction.get(effective_framing, 1.0)
+        hard_cap = hi * multiplier
         frac = check.metrics.get("face_height_fraction")
-        return frac is not None and wide_min <= frac <= wide_hard_cap
+        return frac is not None and lo <= frac <= hard_cap
 
     def evaluate(
         self,
@@ -254,7 +264,7 @@ class ImageQC:
             for c in checks
             if c.status is CheckStatus.FAILED
             and c.hard
-            and not self._is_softenable_wide_framing(c, shot)
+            and not self._is_softenable_oversize_framing(c, shot)
         ]
         if self._qc.skip_vision_on_hard_fail and non_softenable_hard:
             reason = f"skipped vision QC after hard failure in: {', '.join(non_softenable_hard)}"
@@ -281,7 +291,7 @@ class ImageQC:
                 for c in checks
                 if c.status is CheckStatus.FAILED
                 and c.hard
-                and not self._is_softenable_wide_framing(c, shot)
+                and not self._is_softenable_oversize_framing(c, shot)
             ]
             if self._qc.skip_vision_on_hard_fail and non_softenable_hard:
                 checks.append(
@@ -307,11 +317,15 @@ class ImageQC:
             extra_references=extra_references,
             spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
         )
-        # On realistic WIDE shots, a full-body figure with slight low-angle perspective routinely
-        # measures 11%-14% face height; when Vision QC ran and confirmed both framing/spec and
-        # proportions/artifacts passed, soften marginal (<=14%) wide face_framing from hard to soft
-        # while keeping severe scale collapse (>14%) or vision-unverified squashing hard-failing.
-        if shot.type.shows_singer and self._effective_framing_for(shot) is Framing.WIDE:
+        # On realistic WIDE/MEDIUM/MEDIUM_CLOSE shots, slight perspective or loose lens crops
+        # routinely land marginally above the nominal face-height ceiling. When Vision QC ran and
+        # confirmed both framing/spec and proportions/artifacts passed, soften marginal oversize
+        # face_framing from hard to soft while keeping severe scale collapse or vision-unverified
+        # stills hard-failing.
+        if (
+            shot.type.shows_singer
+            and self._effective_framing_for(shot) in _OVERSIZE_SOFTENABLE_MULTIPLIERS
+        ):
             by_name = {c.name: c for c in checks}
             v_spec = by_name.get("vision_spec")
             v_art = by_name.get("vision_artifacts")
@@ -323,7 +337,7 @@ class ImageQC:
             ):
                 checks = [
                     c.model_copy(update={"hard": False})
-                    if self._is_softenable_wide_framing(c, shot)
+                    if self._is_softenable_oversize_framing(c, shot)
                     else c
                     for c in checks
                 ]

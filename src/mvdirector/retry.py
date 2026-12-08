@@ -95,6 +95,17 @@ class _RewriteReply(BaseModel):
 
 
 _PROMPT_FAILURE_CHECKS = frozenset({"vision_spec", "no_people", "face_framing"})
+
+
+def _is_prompt_failure_check(check: CheckResult) -> bool:
+    """True when a failed check is best fixed by rewriting the prompt before new seeds."""
+    if check.name in _PROMPT_FAILURE_CHECKS:
+        return True
+    return (
+        check.name == "temporal" and check.hard and "almost static" in (check.detail or "").lower()
+    )
+
+
 _REPAIRABLE_STILL_CHECKS = frozenset(
     {"vision_spec", "vision_artifacts", "no_people", "vision_character"}
 )
@@ -343,7 +354,7 @@ class RetryPolicy:
             last_qc is not None
             and RetryStrategy.REWRITE_PROMPT in ladder
             and RetryStrategy.REWRITE_PROMPT not in used
-            and any(c.name in _PROMPT_FAILURE_CHECKS for c in last_qc.failed_checks)
+            and any(_is_prompt_failure_check(c) for c in last_qc.failed_checks)
         ):
             return RetryStrategy.REWRITE_PROMPT
         if RetryStrategy.REWRITE_PROMPT in used:
@@ -401,7 +412,11 @@ class RetryPolicy:
             effective_framing = prompts.effective_shot_framing(
                 shot,
                 source_prompt,
-                secondary_text=shot.still_prompt if kind is AssetKind.VIDEO else base,
+                secondary_text=(
+                    (shot.still.prompt_override or shot.still_prompt)
+                    if kind is AssetKind.VIDEO
+                    else base
+                ),
             )
             request = (
                 f"ASSET: {kind.value} for a {shot.type.value} shot, framing "

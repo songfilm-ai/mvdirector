@@ -3096,11 +3096,143 @@ _TIGHT_CLOSEUP_CUE_RE = re.compile(
     r"(?:close|tight)[\s-]+(?:view|framing|shot|frame|crop))\b",
     re.IGNORECASE,
 )
+_FRAMING_NEGATION_WORDS = frozenset({"not", "no", "never", "without", "avoid", "instead", "rather"})
+_PURE_CLOSEUP_CUE_RE = re.compile(
+    r"\b(?:"
+    r"(?:extreme\s+|tight\s+)?close[\s_-]*up|"
+    r"macro|tight\s+portrait|tightly[\s-]+(?:framed|cropped)|"
+    r"(?:close|tight)[\s-]+(?:view|framing|shot|frame|crop)|"
+    r"head[\s-]+and[\s-]+shoulders|"
+    r"head[\s-]+to[\s-]+collarbone|"
+    r"head\s+to\s+(?:the|his|her|their)\s+collarbone"
+    r")\b",
+    re.IGNORECASE,
+)
+_MEDIUM_CLOSE_CUE_RE = re.compile(
+    r"\b(?:"
+    r"medium[\s_-]*close(?:[\s_-]*up)?|"
+    r"chest[\s-]+up|from\s+the\s+(?:mid[\s-]+)?chest\s+up|"
+    r"bust\s+shot"
+    r")\b",
+    re.IGNORECASE,
+)
+_MEDIUM_ONLY_CUE_RE = re.compile(
+    r"\b(?:"
+    r"medium\s+(?:shot|view|framing|frame|portrait|two[\s-]*shot)|"
+    r"mid[\s-]+shot|half[\s-]+body|"
+    r"waist[\s-]+up|from\s+the\s+waist\s+up"
+    r")\b",
+    re.IGNORECASE,
+)
+_TEXT_LOGO_EXCLUSION_RE = re.compile(
+    r"\b(?:text|letters?|lettering|words?|writing|handwriting|cursive|typography|"
+    r"logos?|emblems?)\b",
+    re.IGNORECASE,
+)
+_TEXT_LOGO_RULE_BAN_RE = re.compile(
+    r"\b(?:no|never|without|forbid\w*|avoid)\b[^.;\n]{0,40}"
+    r"\b(?:readable\s+)?(?:text|letters?|lettering|words?|writing|handwriting|cursive|"
+    r"typography|logos?|emblems?)\b",
+    re.IGNORECASE,
+)
+_QUOTED_DIEGETIC_TEXT_RE = re.compile(
+    r"\b(?:reading|reads|saying|says|labeled|labelled|inscribed|marked|titled|"
+    r"spelled|spelling|lettering|text)\s+[\"'][^\"']{1,40}[\"']",
+    re.IGNORECASE,
+)
+_PAPER_SURFACE_RE = re.compile(
+    r"\b(?:"
+    r"open\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?:book|notebook|journal|diary|ledger|sketchbook|notepad|binder|folder|album|"
+    r"sheet\s+music|manuscript|magazine|newspaper)|"
+    r"notebook|journal|diary|ledger|legal\s+pad|notepad|sketchbook|manuscript|"
+    r"parchment|stationery|clipboard|envelope|postcard|receipt|blueprint|"
+    r"menu|flyer|pamphlet|brochure|leaflet|sheet\s+music|loose[\s-]+leaf|"
+    r"(?:folded|sealed|open|handwritten|paper|love|crumpled|stained|aged|torn|unread)\s+letters?|"
+    r"pages?|sheets?\s+of\s+paper|paper\s+sheets?|"
+    r"(?:lined|blank|crumpled|torn|stacked|scattered)\s+papers?"
+    r")\b",
+    re.IGNORECASE,
+)
+_SIGNAGE_SURFACE_RE = re.compile(
+    r"\b(?:"
+    r"neon\s+(?:signs?|tubes?|signage|glow\s+signs?|storefronts?)|"
+    r"(?:storefront|shopfront)\s+(?:signs?|windows?|awnings?|facades?|glass)|"
+    r"(?:shop|street|road|exit|diner|hotel|motel|theater|cinema|bar|cafe)\s+signs?|"
+    r"marquees?|billboards?|signboards?|signage|posters?|banners?|placards?|"
+    r"chalkboards?|blackboards?|whiteboards?|bulletin\s+boards?|notice\s+boards?|"
+    r"arcade\s+(?:cabinets?|machines?|screens?|marquees?)|"
+    r"vending\s+machines?|jukeboxes?|"
+    r"(?:crt|television|tv|computer|display)\s+screens?|"
+    r"(?:computer|video|crt|studio|security|status)\s+monitors?|scoreboards?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def forbids_text_or_logo(exclusions: Sequence[str], rules: Sequence[str]) -> bool:
+    """True when project exclusions or rules explicitly ban text, letters, writing, or logos."""
+    return any(_TEXT_LOGO_EXCLUSION_RE.search(item) for item in exclusions) or any(
+        _TEXT_LOGO_RULE_BAN_RE.search(rule) for rule in rules
+    )
+
+
+def has_quoted_diegetic_text(text: str) -> bool:
+    """True when ``text`` explicitly requests a quoted in-scene inscription or sign."""
+    return bool(text and _QUOTED_DIEGETIC_TEXT_RE.search(text))
+
+
+def _has_unnegated_match(
+    pattern: re.Pattern[str],
+    text: str,
+    *,
+    reject_preceding_word: str | None = None,
+) -> bool:
+    if not text:
+        return False
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        preceding_words = re.findall(r"[a-z]+", clause.lower())
+        if (
+            reject_preceding_word is not None
+            and preceding_words
+            and preceding_words[-1] == reject_preceding_word
+        ):
+            continue
+        if any(word in _FRAMING_NEGATION_WORDS for word in preceding_words[-3:]):
+            continue
+        return True
+    return False
 
 
 def _has_tight_closeup_cue(text: str) -> bool:
     """True when ``text`` explicitly calls for close-up, macro, or tight portrait framing."""
     return bool(_TIGHT_CLOSEUP_CUE_RE.search(text))
+
+
+def _reconcile_non_wide_framing(framing: Framing, text: str) -> Framing | None:
+    """Reconcile ``CLOSE_UP`` / ``MEDIUM`` framing from explicit non-wide cues in ``text``."""
+    if not text:
+        return None
+    has_pure_closeup = _has_unnegated_match(
+        _PURE_CLOSEUP_CUE_RE, text, reject_preceding_word="medium"
+    )
+    has_medium_close = _has_unnegated_match(_MEDIUM_CLOSE_CUE_RE, text)
+    has_medium_only = _has_unnegated_match(_MEDIUM_ONLY_CUE_RE, text)
+    if framing is Framing.CLOSE_UP:
+        if has_pure_closeup:
+            return Framing.CLOSE_UP
+        if has_medium_close:
+            return Framing.MEDIUM_CLOSE
+        if has_medium_only:
+            return Framing.MEDIUM
+    elif framing is Framing.MEDIUM:
+        if has_medium_only:
+            return Framing.MEDIUM
+        if has_pure_closeup or has_medium_close:
+            return Framing.MEDIUM_CLOSE
+    return None
 
 
 def effective_shot_framing(
@@ -3110,19 +3242,29 @@ def effective_shot_framing(
     secondary_text: str = "",
     non_portrait_performance: bool = False,
 ) -> Framing:
-    """Reconcile ``shot.framing`` to ``Framing.WIDE`` when prose specifies wide/distant framing."""
+    """Reconcile ``shot.framing`` when explicit framing prose contradicts planned metadata."""
     if shot.framing is Framing.WIDE:
         return Framing.WIDE
-    if non_portrait_performance or _has_tight_closeup_cue(primary_text):
+    if non_portrait_performance:
         return shot.framing
-    if is_wide_framing_prompt(primary_text) or is_distant_subject_prompt(primary_text):
-        return Framing.WIDE
-    if (
-        secondary_text
-        and not _has_tight_closeup_cue(secondary_text)
-        and (is_wide_framing_prompt(secondary_text) or is_distant_subject_prompt(secondary_text))
-    ):
-        return Framing.WIDE
+    if not _has_tight_closeup_cue(primary_text):
+        if is_wide_framing_prompt(primary_text) or is_distant_subject_prompt(primary_text):
+            return Framing.WIDE
+        if (
+            secondary_text
+            and not _has_tight_closeup_cue(secondary_text)
+            and (
+                is_wide_framing_prompt(secondary_text) or is_distant_subject_prompt(secondary_text)
+            )
+        ):
+            return Framing.WIDE
+    reconciled = _reconcile_non_wide_framing(shot.framing, primary_text)
+    if reconciled is not None:
+        return reconciled
+    if secondary_text:
+        fallback = _reconcile_non_wide_framing(shot.framing, secondary_text)
+        if fallback is not None:
+            return fallback
     return shot.framing
 
 
@@ -3305,9 +3447,8 @@ def compose_still_prompt(
     parts: list[str] = []
     if (
         shot.type.shows_singer
-        and shot.framing is Framing.CLOSE_UP
+        and effective_framing is Framing.CLOSE_UP
         and not non_portrait_performance
-        and not effective_wide
     ):
         # Always, even when the planner's prompt already says "close-up": image models read a
         # bare "close-up" (often "from the upper chest up") as chest-up, and the face lands at
@@ -3318,9 +3459,8 @@ def compose_still_prompt(
         parts.append(CLOSE_UP_HEADROOM_ANCHOR if wants_headroom else CLOSE_UP_SIZE_ANCHOR)
     elif (
         shot.type.shows_singer
-        and shot.framing is Framing.MEDIUM_CLOSE
+        and effective_framing is Framing.MEDIUM_CLOSE
         and not non_portrait_performance
-        and not effective_wide
         and not _EXPLICIT_TIGHT_FRAMING_RE.search(raw_still)
     ):
         parts.append(
@@ -3397,23 +3537,30 @@ def compose_still_prompt(
             "Match the exact composition, camera angle, and subject blocking from the attached "
             "rough framing sketch while rendering photorealistic scene details and textures."
         )
+    injected_setting_text = ""
     if not plate_attached and scene is not None and scene.description:
         if effective_framing is Framing.CLOSE_UP and shot.type is ShotType.BROLL:
             if shot.setting:
-                parts.append(
+                injected_setting_text = (
                     f"Setting: {shot.setting} "
                     "(tight close-up; keep distant room elements out of frame)."
                 )
         elif effective_framing is Framing.MEDIUM_CLOSE and shot.type is ShotType.BROLL:
             first_sent = re.split(r"(?<=[.!?])\s+", scene.description.strip(), maxsplit=1)[0]
             first_sent = first_sent.rstrip(".!?").strip()
-            parts.append(f"Setting: {first_sent} (medium close-up; soft-focus background only).")
+            injected_setting_text = (
+                f"Setting: {first_sent} (medium close-up; soft-focus background only)."
+            )
         elif effective_framing is Framing.CLOSE_UP:
             first_sent = re.split(r"(?<=[.!?])\s+", scene.description.strip(), maxsplit=1)[0]
             first_sent = first_sent.rstrip(".!?").strip()
-            parts.append(f"Setting: {first_sent} (tight close-up; soft-focus background only).")
+            injected_setting_text = (
+                f"Setting: {first_sent} (tight close-up; soft-focus background only)."
+            )
         else:
-            parts.append(f"Setting: {scene.description}")
+            injected_setting_text = f"Setting: {scene.description}"
+        if injected_setting_text:
+            parts.append(injected_setting_text)
     resolved_props = [
         prop
         for prop in bible.resolve_props(shot.props)
@@ -3651,6 +3798,33 @@ def compose_still_prompt(
     if shot.palette_mode is not None:
         parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
     include_performer_notes = shot.type.shows_singer or bool(shot.characters)
+    active_exclusions = [
+        *(exclusion_core(e) for e in bible.exclusions),
+        *extract_negative_exclusions(raw_still),
+    ]
+    if forbids_text_or_logo(active_exclusions, bible.rules) and not has_quoted_diegetic_text(
+        raw_still
+    ):
+        surface_parts = [raw_still]
+        if injected_setting_text:
+            surface_parts.append(injected_setting_text)
+        for prop in resolved_props:
+            if prop.name:
+                surface_parts.append(prop.name)
+            if prop.description:
+                surface_parts.append(prop.description)
+        surface_text = " ".join(surface_parts)
+        if _PAPER_SURFACE_RE.search(surface_text):
+            parts.append(
+                "Surface detail: keep all visible book, notebook, and paper pages completely "
+                "blank, clean, and empty with pure unmarked paper texture."
+            )
+        if _SIGNAGE_SURFACE_RE.search(surface_text):
+            parts.append(
+                "Surface detail: render all signs, neon tubes, storefronts, posters, and screens "
+                "strictly as pure abstract geometric light shapes or clean blank panels with "
+                "completely unmarked surfaces."
+            )
     parts.extend(
         _bible_constraint_clauses(
             bible,
@@ -3876,15 +4050,28 @@ def compose_motion_prompt(
         effective_framing = effective_shot_framing(shot, raw_motion, secondary_text=raw_still_text)
         framing = _FRAMING_LABEL[effective_framing]
         parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")
+    include_performer_notes = shot.type.shows_singer or bool(shot.characters)
     if (
         not shot.allow_cuts
         and is_static_camera_motion_prompt(raw_motion)
         and "locked identically to the opening frame" not in raw_motion.lower()
     ):
-        parts.append(
-            "Keep focal length, camera distance, and subject framing locked identically to "
-            "the opening frame throughout (zero unintended zoom-in or push-in)."
-        )
+        if include_performer_notes:
+            parts.append(
+                "Keep focal length, camera distance, and subject framing locked identically to "
+                "the opening frame throughout (zero unintended zoom-in or push-in), while "
+                "animating clear, continuous in-scene motion (natural subject movement, subtle "
+                "breathing or gaze shifts, drifting atmosphere or light, or swaying fabric) so "
+                "the scene stays visibly alive."
+            )
+        else:
+            parts.append(
+                "Keep focal length, camera distance, and framing locked identically to "
+                "the opening frame throughout (zero unintended zoom-in or push-in), while "
+                "animating clear, continuous ambient motion (drifting haze, shifting light or "
+                "reflections, swaying foliage or fabric, or gentle weather movement) so the scene "
+                "stays visibly alive."
+            )
     if no_subtitles and manifest.mode is not ProjectMode.MIX:
         parts.append("No subtitles, no text.")
     if no_music:
@@ -3895,7 +4082,6 @@ def compose_motion_prompt(
         parts.append(f"Style: {manifest.visual_bible.style}.")
     if shot.palette_mode is not None:
         parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
-    include_performer_notes = shot.type.shows_singer or bool(shot.characters)
     parts.extend(
         _bible_constraint_clauses(
             manifest.visual_bible,
