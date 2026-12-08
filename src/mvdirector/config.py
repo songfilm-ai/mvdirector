@@ -763,6 +763,14 @@ class VideoConfig(_Section):
             "'forward', or 'pingpong'."
         ),
     )
+    auto_generate_end_frames: bool = Field(
+        default=False,
+        description=(
+            "Automatically synthesize a matching target end-pose still after the starting still "
+            "passes on eligible non-lipsync first/last-frame and dance shots when an flf2v "
+            "workflow is configured and no driving video or explicit end_frame_path is set."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod

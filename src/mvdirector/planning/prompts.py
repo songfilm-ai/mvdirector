@@ -24,6 +24,7 @@ from mvdirector.models import (
     ProjectMode,
     Shot,
     ShotType,
+    VideoRole,
     VisualBible,
     normalize_exclusions,
     sanitize_prompt_text,
@@ -2803,6 +2804,16 @@ def compose_still_prompt(
             if wants_headroom
             else "Chest-up medium close-up shot (head and upper chest fill frame)."
         )
+    elif (
+        shot.video_role is VideoRole.DANCE_SEQUENCE
+        and shot.framing in (Framing.WIDE, Framing.MEDIUM)
+        and not non_portrait_performance
+        and not _EXPLICIT_TIGHT_FRAMING_RE.search(raw_still)
+    ):
+        parts.append(
+            "Full-body dance framing: keep comfortable headroom and feet clearly visible inside "
+            "frame with open floor space for unobstructed choreography."
+        )
     parts.append(raw_still)
     if silhouette:
         parts.append(
@@ -3150,6 +3161,31 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
             else:
                 clauses.append(f"Preserve exact left/right placement: {_sentence(asym_text)}")
     return clauses
+
+
+def compose_end_frame_prompt(manifest: Manifest, shot: Shot) -> str:
+    """Compose an edit prompt deriving a shot's target ending keyframe from its starting still."""
+    motion = (shot.video.prompt_override or shot.motion_prompt or "").strip()
+    still_desc = (shot.still.prompt_override or shot.still_prompt or "").strip()
+    action_cue = motion or still_desc or "natural continuation of the subject's movement"
+    parts = [
+        "Ending keyframe of the same continuous shot from the attached starting still.",
+        f"Show the natural finished pose and framing after completing this motion: {action_cue}.",
+        "Preserve the exact same character identity, facial features, wardrobe, lighting, "
+        "color palette, camera lens, and setting from the starting frame while advancing only "
+        "the body pose and camera travel cleanly to the end of the beat.",
+    ]
+    if shot.video_role is VideoRole.DANCE_SEQUENCE and shot.framing in (
+        Framing.WIDE,
+        Framing.MEDIUM,
+    ):
+        parts.append(
+            "Keep full-body choreography readable with comfortable headroom and feet inside frame."
+        )
+    bible_style = (manifest.visual_bible.style or "").strip()
+    if bible_style:
+        parts.append(f"Visual style: {bible_style}")
+    return " ".join(parts)
 
 
 def compose_motion_prompt(
