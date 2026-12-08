@@ -610,19 +610,21 @@ def _singer_handoff_windows(analysis: Analysis) -> list[tuple[float, float]]:
     """Non-bleeding (gap_start, gap_end) handoff windows whenever the active singer changes."""
     duration = analysis.duration
     windows: list[tuple[float, float]] = []
-    for prev_t, next_t in zip(analysis.vocal_turns[:-1], analysis.vocal_turns[1:]):
-        if prev_t.voice == next_t.voice:
-            continue
-        if next_t.start < prev_t.end - 0.15:
-            if 0.0 < next_t.start < duration:
-                windows.append((next_t.start, next_t.start))
-            if abs(prev_t.end - next_t.end) > 0.15 and 0.0 < prev_t.end < duration:
-                windows.append((prev_t.end, prev_t.end))
-            continue
-        gap_s = min(prev_t.end, next_t.start)
-        gap_e = max(prev_t.end, next_t.start)
-        if 0.0 < 0.5 * (gap_s + gap_e) < duration:
-            windows.append((gap_s, gap_e))
+    solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    if len(solo_voices) >= 2:
+        for prev_t, next_t in zip(analysis.vocal_turns[:-1], analysis.vocal_turns[1:]):
+            if prev_t.voice == next_t.voice:
+                continue
+            if next_t.start < prev_t.end - 0.15:
+                if 0.0 < next_t.start < duration:
+                    windows.append((next_t.start, next_t.start))
+                if abs(prev_t.end - next_t.end) > 0.15 and 0.0 < prev_t.end < duration:
+                    windows.append((prev_t.end, prev_t.end))
+                continue
+            gap_s = min(prev_t.end, next_t.start)
+            gap_e = max(prev_t.end, next_t.start)
+            if 0.0 < 0.5 * (gap_s + gap_e) < duration:
+                windows.append((gap_s, gap_e))
 
     prev_singers: set[str] | None | object = False
     prev_end = 0.0

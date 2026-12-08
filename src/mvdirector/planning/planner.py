@@ -1395,7 +1395,9 @@ def _character_token_pattern(token: str) -> tuple[re.Pattern[str], str]:
     if not has_alpha:
         return re.compile(rf"\b{re.escape(token)}\b"), "numeric"
     if token.upper() != token.lower():
-        return re.compile(rf"\b{re.escape(token)}\b", flags=re.IGNORECASE), "cased"
+        left = r"\b" if (token[0].isalnum() or token[0] == "_") else r"(?<!\w)"
+        right = r"\b" if (token[-1].isalnum() or token[-1] == "_") else r"(?!\w)"
+        return re.compile(rf"{left}{re.escape(token)}{right}", flags=re.IGNORECASE), "cased"
     if any(is_syllabic_char(ch) for ch in token):
         return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])"), "unicameral"
     return re.compile(rf"\b{re.escape(token)}\b"), "unicameral"
@@ -1409,6 +1411,23 @@ def _is_proper_token_match(match_text: str, kind: str) -> bool:
     return True
 
 
+def _ascii_fold_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Fold ``text`` via ``ascii_fold`` and map each folded char back to its source span."""
+    folded_chars: list[str] = []
+    source_spans: list[tuple[int, int]] = []
+    for idx, ch in enumerate(text):
+        piece = ascii_fold(ch)
+        if not piece:
+            if source_spans:
+                prev_s, _ = source_spans[-1]
+                source_spans[-1] = (prev_s, idx + 1)
+            continue
+        for folded_ch in piece:
+            folded_chars.append(folded_ch)
+            source_spans.append((idx, idx + 1))
+    return "".join(folded_chars), source_spans
+
+
 def _characters_in_text(
     text: str | None, characters: dict[str, Character], *, proper_noun_only: bool = False
 ) -> list[str]:
@@ -1417,33 +1436,50 @@ def _characters_in_text(
     When ``proper_noun_only`` is true, cased scripts require a capital initial so common words
     matching a character name (such as "grace" or "dawn") are left alone in prose prompts, numeric
     ids are ignored in prose, and unicameral script names (such as CJK or Hangul) match directly.
+    Overlapping mentions resolve longest-match-first so a shorter character name never falsely
+    matches inside a longer compound character name (e.g. "Maya" inside "Young Maya").
     """
     if not text or not characters:
         return []
     folded_text: str | None = None
-    found: list[tuple[int, str]] = []
-    for cid, char in characters.items():
-        positions: list[int] = []
+    folded_spans: list[tuple[int, int]] = []
+    candidates: list[tuple[int, int, int, str]] = []
+    for char_order, (cid, char) in enumerate(characters.items()):
         for token in _character_tokens(cid, char):
             pattern, kind = _character_token_pattern(token)
             matched_token = False
             for match in pattern.finditer(text):
                 if proper_noun_only and not _is_proper_token_match(match.group(0), kind):
                     continue
-                positions.append(match.start())
+                candidates.append((match.start(), match.end(), char_order, cid))
                 matched_token = True
             if not matched_token and kind == "cased" and token.isascii():
                 if folded_text is None:
-                    folded_text = ascii_fold(text)
+                    folded_text, folded_spans = _ascii_fold_with_spans(text)
                 if folded_text != text:
                     for match in pattern.finditer(folded_text):
                         if proper_noun_only and not _is_proper_token_match(match.group(0), kind):
                             continue
-                        positions.append(match.start())
-        if positions:
-            found.append((min(positions), cid))
-    found.sort(key=lambda item: item[0])
-    return [cid for _, cid in found]
+                        if match.end() > match.start():
+                            src_start = folded_spans[match.start()][0]
+                            src_end = folded_spans[match.end() - 1][1]
+                            candidates.append((src_start, src_end, char_order, cid))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2]))
+    accepted: list[tuple[int, int, str]] = []
+    for start, end, _order, cid in candidates:
+        if any(
+            other_cid != cid and start < other_end and other_start < end
+            for other_start, other_end, other_cid in accepted
+        ):
+            continue
+        accepted.append((start, end, cid))
+    first_pos: dict[str, int] = {}
+    for start, _end, cid in accepted:
+        if cid not in first_pos or start < first_pos[cid]:
+            first_pos[cid] = start
+    return [cid for cid, _pos in sorted(first_pos.items(), key=lambda item: item[1])]
 
 
 def _fix_mismatched_singer_prompt(
@@ -1457,7 +1493,7 @@ def _fix_mismatched_singer_prompt(
 
     for wrong_id in mentioned:
         wrong_char = characters[wrong_id]
-        for token in _character_tokens(wrong_id, wrong_char):
+        for token in sorted(_character_tokens(wrong_id, wrong_char), key=len, reverse=True):
             pattern, kind = _character_token_pattern(token)
 
             def _replace_if_proper(match: re.Match[str], token_kind: str = kind) -> str:
@@ -1755,6 +1791,25 @@ def _resolve_shot_singers(
     if best_voice is None or seconds < 0.15:
         return sec_singers
     if best_voice == BOTH_VOICES and len(characters) >= 2:
+        solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+        # When diarization found only a single solo voice across the whole track (no voice_2)
+        # and neither section tags nor voice_map indicate a second vocalist, "both" reflects
+        # layered backing harmonies or double-tracking on a solo singer—never draft a
+        # non-singing cast member into shot.singers.
+        has_second_singer = (
+            len(sec_singers) >= 2
+            or len(solo_voices) >= 2
+            or len(solo_voices) == 0
+            or (voice_map is not None and len(set(voice_map.values())) >= 2)
+        )
+        if not has_second_singer:
+            if sec_singers:
+                return sec_singers
+            if voice_map:
+                only_voice = next(iter(solo_voices))
+                if only_voice in voice_map:
+                    return [voice_map[only_voice]]
+            return [next(iter(characters))] if shot.type is ShotType.LIPSYNC else []
         together = (
             sec_singers if len(sec_singers) >= 2 else _duet_character_ids(characters, voice_map)
         )
@@ -1901,6 +1956,8 @@ def _populate_slice_mutes(
     singing_spans: list[tuple[float, float]] = (
         aligned_lyric_spans if aligned_lyric_spans else vocal_spans
     )
+    solo_turn_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    has_multi_voice_turns = len(solo_turn_voices) >= 2 or len(set(voice_map.values())) >= 2
     for idx, shot in enumerate(shots):
         if shot.type is not ShotType.LIPSYNC:
             shot.audio_slice.mute_spans = []
@@ -1932,52 +1989,55 @@ def _populate_slice_mutes(
                 if next_singers and next_singers != active:
                     handle_mutes.append((shot.end, s_end))
 
-        own_voice = dominant_voice(analysis.vocal_turns, shot.start, shot.end)
-        is_together_voice = is_together or own_voice == BOTH_VOICES
-        for turn in analysis.vocal_turns:
-            ov_s = max(s_start, turn.start)
-            ov_e = min(s_end, turn.end)
-            if ov_e - ov_s < 0.01:
-                continue
-            turn_char = voice_map.get(turn.voice)
-            if is_together_voice:
-                # On simultaneous duet shots, both mapped vocalists belong inside the shot body,
-                # while solo turns bleeding into handles from adjacent solo bars are muted (unless
-                # overlapping solo turns make the handle itself simultaneous 'both').
-                foreign_in_body = bool(active and turn_char is not None and turn_char not in active)
-                handle_is_both = turn.voice == BOTH_VOICES or (
-                    (
-                        ov_s < shot.start
-                        and dominant_voice(analysis.vocal_turns, ov_s, min(ov_e, shot.start))
-                        == BOTH_VOICES
+        if has_multi_voice_turns:
+            own_voice = dominant_voice(analysis.vocal_turns, shot.start, shot.end)
+            is_together_voice = is_together or own_voice == BOTH_VOICES
+            for turn in analysis.vocal_turns:
+                ov_s = max(s_start, turn.start)
+                ov_e = min(s_end, turn.end)
+                if ov_e - ov_s < 0.01:
+                    continue
+                turn_char = voice_map.get(turn.voice)
+                if is_together_voice:
+                    # On simultaneous duet shots, both mapped vocalists belong inside the body,
+                    # while solo turns bleeding into handles from adjacent solo bars are muted
+                    # (unless overlapping solo turns make the handle itself simultaneous 'both').
+                    foreign_in_body = bool(
+                        active and turn_char is not None and turn_char not in active
                     )
-                    or (
-                        ov_e > shot.end
-                        and dominant_voice(analysis.vocal_turns, max(ov_s, shot.end), ov_e)
-                        == BOTH_VOICES
+                    handle_is_both = turn.voice == BOTH_VOICES or (
+                        (
+                            ov_s < shot.start
+                            and dominant_voice(analysis.vocal_turns, ov_s, min(ov_e, shot.start))
+                            == BOTH_VOICES
+                        )
+                        or (
+                            ov_e > shot.end
+                            and dominant_voice(analysis.vocal_turns, max(ov_s, shot.end), ov_e)
+                            == BOTH_VOICES
+                        )
                     )
-                )
-                foreign_in_handle = foreign_in_body or not handle_is_both
-            elif turn.voice == BOTH_VOICES:
-                # A solo singer is part of 'both' inside their own shot body, so only mute handles.
-                foreign_in_body = False
-                foreign_in_handle = bool(active or own_voice is not None)
-            else:
-                foreign_solo = (
-                    turn_char is not None and bool(active) and turn_char not in active
-                ) or (not voice_map and own_voice is not None and turn.voice != own_voice)
-                foreign_in_body = foreign_solo
-                foreign_in_handle = foreign_solo
+                    foreign_in_handle = foreign_in_body or not handle_is_both
+                elif turn.voice == BOTH_VOICES:
+                    # A solo singer belongs to 'both' inside their shot body; only mute handles.
+                    foreign_in_body = False
+                    foreign_in_handle = bool(active or own_voice is not None)
+                else:
+                    foreign_solo = (
+                        turn_char is not None and bool(active) and turn_char not in active
+                    ) or (not voice_map and own_voice is not None and turn.voice != own_voice)
+                    foreign_in_body = foreign_solo
+                    foreign_in_handle = foreign_solo
 
-            if foreign_in_handle:
-                if ov_s < shot.start:
-                    handle_mutes.append((ov_s, min(ov_e, shot.start)))
-                if ov_e > shot.end:
-                    handle_mutes.append((max(ov_s, shot.end), ov_e))
-            if foreign_in_body:
-                in_s, in_e = max(ov_s, shot.start), min(ov_e, shot.end)
-                if in_e - in_s >= 0.01:
-                    body_mutes.append((in_s, in_e))
+                if foreign_in_handle:
+                    if ov_s < shot.start:
+                        handle_mutes.append((ov_s, min(ov_e, shot.start)))
+                    if ov_e > shot.end:
+                        handle_mutes.append((max(ov_s, shot.end), ov_e))
+                if foreign_in_body:
+                    in_s, in_e = max(ov_s, shot.start), min(ov_e, shot.end)
+                    if in_e - in_s >= 0.01:
+                        body_mutes.append((in_s, in_e))
 
         merged_body = _merge_spans(body_mutes)
         muted_body_dur = sum(b - a for a, b in merged_body)

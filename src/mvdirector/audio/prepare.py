@@ -162,7 +162,11 @@ def summarize_audio(
     if words and windows:
         windows = analysis_mod.filter_vocal_windows_by_words(windows, words)
     active_windows = windows if words else None
-    vocal_turns = analysis_mod.detect_vocal_turns(vocals, active_windows=active_windows)
+    vocal_turns = analysis_mod.detect_vocal_turns(
+        vocals,
+        active_windows=active_windows,
+        include_single_voice_polyphony=True,
+    )
     vocal_pitch_hz = (
         analysis_mod.estimate_vocal_pitch_hz(vocals, active_windows=active_windows)
         if windows
