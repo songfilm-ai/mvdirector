@@ -1187,6 +1187,11 @@ class ShotRunner:
                 done = True
 
         run_attempts: dict[tuple[str, AssetKind], int] = {}
+        run_start_attempts: dict[tuple[str, AssetKind], int] = {
+            (s.id, k): max((a.number for a in s.asset(k).attempts), default=0)
+            for s in shots
+            for k in (AssetKind.STILL, AssetKind.VIDEO)
+        }
 
         def _handle_exhausted_shot(
             shot: Shot,
@@ -1311,7 +1316,14 @@ class ShotRunner:
                     next_item, done_id = _finish_cutaway_rescue_still(item.cutaway_rescue)
                     return None, next_item, done_id
                 return None, None, shot.id
-            if self._asset_attempts_exhausted(shot, item_kind, state):
+            with self._manifest_lock:
+                run_start_num = run_start_attempts.setdefault(
+                    (shot.id, item_kind),
+                    max((a.number for a in state.attempts), default=0),
+                )
+            if self._asset_attempts_exhausted(
+                shot, item_kind, state, run_start_attempt=run_start_num
+            ):
                 next_item, done_id = _handle_exhausted_shot(
                     shot, item_kind, state, item.cutaway_rescue
                 )
@@ -1505,9 +1517,12 @@ class ShotRunner:
                 key = (shot.id, item_kind)
                 run_attempts[key] = run_attempts.get(key, 0) + 1
                 attempts_in_run = run_attempts[key]
+                run_start_num = run_start_attempts.setdefault(
+                    key, max((a.number for a in state.attempts), default=0)
+                )
 
             if self._asset_attempts_exhausted(
-                shot, item_kind, state
+                shot, item_kind, state, run_start_attempt=run_start_num
             ) or self._should_bail_out_plateau(
                 shot, item_kind, state, attempts_in_run=attempts_in_run
             ):
@@ -2636,28 +2651,47 @@ class ShotRunner:
 
     @staticmethod
     def _infra_retry_budget_exhausted(
-        shot: Shot, kind: AssetKind, state: AssetState
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        *,
+        run_start_attempt: int = 0,
     ) -> tuple[bool, int]:
-        """Return ``(infra_cap_reached, qc_consumed_count)`` for the active cycle.
+        """Return ``(infra_cap_reached, qc_consumed_count)`` for the active run and cycle.
 
         Transient worker/execution infra errors are tracked under ``_MAX_INFRA_RETRIES_PER_SHOT``
-        (allowing 1 initial + up to 3 infra retries = 4 infra failures in the active cycle) so
+        (allowing 1 initial + up to 3 infra retries = 4 infra failures within the current run) so
         infra failures never consume ``state.attempts_allowed`` visual QC retry attempts while
-        keeping infinite infra loops impossible.
+        keeping infinite infra loops impossible and ensuring user/Co-Director regenerations always
+        receive a fresh infra retry budget.
         """
         after_fallback = shot.fallback_from is not None and (
             kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
         )
+        live = state.pass_attempts(after_fallback=after_fallback)
+        infra_floor = max(state.strategy_reset_through, run_start_attempt)
+        infra_in_run = sum(
+            1 for a in live if a.number > infra_floor and ShotRunner._is_infra_error_attempt(a)
+        )
         cycle_infra = sum(
             1
-            for a in state.pass_attempts(after_fallback=after_fallback)
+            for a in live
             if a.number > state.strategy_reset_through and ShotRunner._is_infra_error_attempt(a)
         )
         qc_consumed = len(state.attempts) - cycle_infra
-        return (cycle_infra > _MAX_INFRA_RETRIES_PER_SHOT), qc_consumed
+        return (infra_in_run > _MAX_INFRA_RETRIES_PER_SHOT), qc_consumed
 
-    def _asset_attempts_exhausted(self, shot: Shot, kind: AssetKind, state: AssetState) -> bool:
-        infra_exhausted, qc_consumed = self._infra_retry_budget_exhausted(shot, kind, state)
+    def _asset_attempts_exhausted(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        *,
+        run_start_attempt: int = 0,
+    ) -> bool:
+        infra_exhausted, qc_consumed = self._infra_retry_budget_exhausted(
+            shot, kind, state, run_start_attempt=run_start_attempt
+        )
         if infra_exhausted:
             log.warning(
                 "%s %s: transient infrastructure error limit reached (%d infra retries); "
@@ -2934,6 +2968,7 @@ class ShotRunner:
         leased_profile_id: str | None = None
         exc_info: tuple[Any, Any, Any] = (None, None, None)
         attempts_this_call = 0
+        run_start_num = max((a.number for a in state.attempts), default=0)
         try:
             while state.status is AssetStatus.PENDING:
                 if self._is_caller_cancelled():
@@ -2942,7 +2977,7 @@ class ShotRunner:
                 if self._abort_event.is_set():
                     break
                 if self._asset_attempts_exhausted(
-                    shot, kind, state
+                    shot, kind, state, run_start_attempt=run_start_num
                 ) or self._should_bail_out_plateau(
                     shot, kind, state, attempts_in_run=attempts_this_call
                 ):
@@ -4201,16 +4236,35 @@ class ShotRunner:
         after_fallback = shot.fallback_from is not None and (
             kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
         )
+        state = shot.asset(kind)
+        shot_override = (
+            shot.image_profile_override if kind is AssetKind.STILL else shot.video_profile_override
+        )
         effective_override = target_profile_override
-        if effective_override is None:
-            prior = shot.asset(kind).pass_attempts(after_fallback=after_fallback)
+        if effective_override is None and shot_override is None:
+            prior = state.pass_attempts(after_fallback=after_fallback)
+            req_audio = router.effective_requires_audio(shot, kind)
             for prev in reversed(prior):
+                if prev.number <= state.strategy_reset_through:
+                    break
                 if (
                     prev.strategy is RetryStrategy.ESCALATE_PROFILE
                     and prev.profile_id
                     and prev.error is None
                 ):
-                    effective_override = prev.profile_id
+                    cand_prof = router.profiles.get(prev.profile_id)
+                    if (
+                        cand_prof is not None
+                        and router.allows(prev.profile_id)
+                        and router.satisfies_shot(
+                            cand_prof,
+                            shot,
+                            kind,
+                            effective_requires_audio=req_audio,
+                            allow_audio_only=req_audio,
+                        )
+                    ):
+                        effective_override = prev.profile_id
                     break
         draft = getattr(self, "_draft", False)
         style_ctx = self._style_tags_context()
@@ -4325,6 +4379,7 @@ class ShotRunner:
                 ]
         if not rules:
             return None
+        req_audio = router.effective_requires_audio(shot, kind)
         return select_escalation_profile(
             shot.asset(kind),
             rules,
@@ -4334,7 +4389,13 @@ class ShotRunner:
             policy_allows=router.allows,
             capability_check=lambda pid: (
                 (prof := router.profiles.get(pid)) is not None
-                and router.satisfies_shot(prof, shot, kind)
+                and router.satisfies_shot(
+                    prof,
+                    shot,
+                    kind,
+                    effective_requires_audio=req_audio,
+                    allow_audio_only=req_audio,
+                )
             ),
         )
 

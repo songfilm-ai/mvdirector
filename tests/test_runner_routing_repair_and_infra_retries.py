@@ -14,9 +14,11 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from mvdirector import media
 from mvdirector.comfy.client import ComfyClient
+from mvdirector.comfy.router import ProfileRouter
 from mvdirector.comfy.workflow import OutputSpec, WorkflowBindings, WorkflowTemplate
-from mvdirector.config import RetryConfig
+from mvdirector.config import ProfileEscalationRule, RetryConfig
 from mvdirector.errors import ComfyJobError, ComfyTimeoutError
 from mvdirector.generation.runner import (
     _MAX_INFRA_RETRIES_PER_SHOT,
@@ -977,3 +979,460 @@ def test_tight_object_insert_uses_word_boundaries_for_short_names_and_props(
         )
         assert runner._is_tight_object_insert(shot_metallic, shot_metallic.still_prompt) is True
         assert runner._is_tight_object_insert(shot_staring, shot_staring.still_prompt) is False
+
+
+def _make_video_profile_template(
+    name: str,
+    *,
+    require_audio: bool = False,
+    accept_audio: bool = False,
+    outputs_audio: bool = False,
+) -> WorkflowTemplate:
+    inputs: dict[str, list[dict[str, str]]] = {
+        "positive_prompt": [{"node": "6", "field": "text"}],
+        "negative_prompt": [{"node": "7", "field": "text"}],
+        "image": [{"node": "1", "field": "image"}],
+        "seed": [{"node": "3", "field": "seed"}],
+        "width": [{"node": "5", "field": "width"}],
+        "height": [{"node": "5", "field": "height"}],
+        "num_frames": [{"node": "2", "field": "length"}],
+    }
+    required = ["positive_prompt", "image", "seed", "num_frames"]
+    cap_inputs = ["single_still"]
+    if accept_audio or require_audio:
+        inputs["audio"] = [{"node": "4", "field": "audio"}]
+        cap_inputs.append("audio_stem")
+    if require_audio:
+        required.append("audio")
+    graph: dict[str, Any] = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "stub.png"}},
+        "2": {"class_type": "Sampler", "inputs": {"length": 17}},
+        "3": {"class_type": "KSampler", "inputs": {"seed": 0}},
+        "4": {"class_type": "LoadAudio", "inputs": {"audio": "stub.wav"}},
+        "5": {"class_type": "EmptyLatent", "inputs": {"width": 512, "height": 512}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"text": ""}},
+        "9": {"class_type": "SaveVideo", "inputs": {"images": ["2", 0]}},
+    }
+    bindings = WorkflowBindings.model_validate(
+        {
+            "workflow": "w.json",
+            "inputs": inputs,
+            "required": required,
+            "output": {"node": "9", "extensions": [".mp4"]},
+            "profile": {
+                "id": name,
+                "capabilities": {
+                    "modality": "video",
+                    "inputs": cap_inputs,
+                    "outputs_audio": outputs_audio,
+                },
+            },
+        }
+    )
+    return WorkflowTemplate(name, bindings, graph)
+
+
+def test_non_audio_shot_never_escalates_or_locks_onto_audio_only_profile(
+    project: Any, sample_png: bytes
+) -> None:
+    manifest, _ = _setup_ref_manifest(project, sample_png=sample_png)
+    perf_shot = manifest.shots[0]
+    perf_shot.type = ShotType.PERFORMANCE
+    perf_shot.framing = Framing.MEDIUM
+    perf_shot.still_prompt = "Medium shot of Elena standing in the jazz club."
+    perf_shot.still.status = AssetStatus.PASSED
+    still_path = project.asset_path(perf_shot, AssetKind.STILL, 1)
+    _write_png(still_path)
+    perf_shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.95),
+        )
+    ]
+    perf_shot.still.selected_attempt = 1
+
+    # Seed historical bad state: a non-audio shot previously escalated to an audio-only profile
+    # (lipsync_rescue) and had strategy_reset_through=0.
+    perf_shot.video = AssetState(
+        status=AssetStatus.PENDING,
+        attempts_allowed=4,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="m1",
+                path="assets/videos/s001_a01.mp4",
+                profile_id="i2v",
+                qc=QCReport(
+                    passed=False,
+                    score=0.4,
+                    checks=[
+                        CheckResult(
+                            name="vision_character",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            detail="Character drift.",
+                        )
+                    ],
+                ),
+            ),
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=2,
+                prompt="m2",
+                path="assets/videos/s001_a02.mp4",
+                profile_id="lipsync_rescue",
+                qc=QCReport(
+                    passed=False,
+                    score=0.45,
+                    checks=[
+                        CheckResult(
+                            name="vision_artifacts",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            detail="Lip deformation on silent shot.",
+                        )
+                    ],
+                ),
+            ),
+        ],
+    )
+
+    templates = {
+        "still": _make_template("still", ["reference_image", "set_image"]),
+        "i2v": _make_video_profile_template("i2v"),
+        "i2v_hero": _make_video_profile_template("i2v_hero"),
+        "lipsync": _make_video_profile_template("lipsync", require_audio=True, outputs_audio=True),
+        "lipsync_rescue": _make_video_profile_template(
+            "lipsync_rescue", require_audio=True, outputs_audio=True
+        ),
+    }
+    project.config.retry.profile_escalations = [
+        ProfileEscalationRule(
+            from_profile="*",
+            on_failed_checks=["lipsync", "vision_character", "vision_artifacts", "vision_spec"],
+            to_profiles=["lipsync_rescue"],
+            min_failures=1,
+        )
+    ]
+    router = ProfileRouter.from_templates(templates, project.config)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(
+            project.config.comfy,
+            transport=FakeComfy(png=sample_png, mp4=b"vid").transport(),
+            sleep=lambda _: None,
+        ),
+        _gates(),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(10),
+        router=router,
+    )
+
+    # 1. Effective audio requirement is False on performance shot.
+    assert router.effective_requires_audio(perf_shot, AssetKind.VIDEO) is False
+    assert router.is_audio_only_profile(router.profiles["lipsync_rescue"]) is True
+    assert router.is_audio_only_profile(router.profiles["i2v"]) is False
+
+    # 2. _resolve_profile MUST NOT stay locked onto historical lipsync_rescue escalation.
+    resolved = runner._resolve_profile(perf_shot, AssetKind.VIDEO)
+    assert resolved is not None and resolved.profile_id == "i2v"
+
+    # 3. _available_escalation MUST skip audio-only lipsync_rescue on non-audio shots.
+    assert runner._available_escalation(perf_shot, AssetKind.VIDEO, resolved) is None
+
+    # 4. If a non-audio fallback profile follows an audio-only one, escalation picks it cleanly.
+    project.config.retry.profile_escalations = [
+        ProfileEscalationRule(
+            from_profile="*",
+            on_failed_checks=["lipsync", "vision_character", "vision_artifacts"],
+            to_profiles=["lipsync_rescue", "i2v_hero"],
+            min_failures=1,
+        )
+    ]
+    assert runner._available_escalation(perf_shot, AssetKind.VIDEO, resolved) == "i2v_hero"
+
+    # 5. A genuine LIPSYNC shot CAN still escalate to lipsync_rescue.
+    ls_shot = perf_shot.model_copy(
+        update={
+            "id": "s002",
+            "type": ShotType.LIPSYNC,
+            "video": AssetState(
+                status=AssetStatus.PENDING,
+                attempts_allowed=4,
+                attempts=[
+                    Attempt(
+                        number=1,
+                        strategy=RetryStrategy.INITIAL,
+                        seed=1,
+                        prompt="m",
+                        path="assets/videos/s002_a01.mp4",
+                        profile_id="lipsync",
+                        qc=QCReport(
+                            passed=False,
+                            score=0.3,
+                            checks=[
+                                CheckResult(
+                                    name="lipsync",
+                                    status=CheckStatus.FAILED,
+                                    hard=True,
+                                    detail="Out of sync.",
+                                )
+                            ],
+                        ),
+                    )
+                ],
+            ),
+        }
+    )
+    ls_resolved = runner._resolve_profile(ls_shot, AssetKind.VIDEO)
+    assert ls_resolved is not None and ls_resolved.profile_id == "lipsync"
+    assert runner._available_escalation(ls_shot, AssetKind.VIDEO, ls_resolved) == "lipsync_rescue"
+
+
+def test_explicit_override_and_strategy_reset_clear_historical_escalation_lock(
+    project: Any, sample_png: bytes
+) -> None:
+    manifest, _ = _setup_ref_manifest(project, sample_png=sample_png)
+    shot = manifest.shots[0]
+    shot.type = ShotType.LIPSYNC
+    shot.video = AssetState(
+        status=AssetStatus.PENDING,
+        attempts_allowed=6,
+        strategy_reset_through=2,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="m1",
+                path="a1.mp4",
+                profile_id="lipsync",
+                qc=QCReport(
+                    passed=False,
+                    score=0.3,
+                    checks=[CheckResult(name="lipsync", status=CheckStatus.FAILED, hard=True)],
+                ),
+            ),
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=2,
+                prompt="m2",
+                path="a2.mp4",
+                profile_id="lipsync_rescue",
+                qc=QCReport(
+                    passed=False,
+                    score=0.4,
+                    checks=[CheckResult(name="lipsync", status=CheckStatus.FAILED, hard=True)],
+                ),
+            ),
+        ],
+    )
+    templates = {
+        "still": _make_template("still", ["reference_image", "set_image"]),
+        "i2v": _make_video_profile_template("i2v"),
+        "lipsync": _make_video_profile_template("lipsync", require_audio=True, outputs_audio=True),
+        "lipsync_rescue": _make_video_profile_template(
+            "lipsync_rescue", require_audio=True, outputs_audio=True
+        ),
+    }
+    project.config.retry.profile_escalations = [
+        ProfileEscalationRule(
+            from_profile="lipsync",
+            on_failed_checks=["lipsync"],
+            to_profiles=["lipsync_rescue"],
+            min_failures=1,
+        )
+    ]
+    router = ProfileRouter.from_templates(templates, project.config)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(
+            project.config.comfy,
+            transport=FakeComfy(png=sample_png, mp4=b"vid").transport(),
+            sleep=lambda _: None,
+        ),
+        _gates(),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(10),
+        router=router,
+    )
+
+    # Pre-reset ESCALATE_PROFILE does not lock post-reset resolution or pre-populate visited.
+    resolved = runner._resolve_profile(shot, AssetKind.VIDEO)
+    assert resolved is not None and resolved.profile_id == "lipsync"
+    assert runner._available_escalation(shot, AssetKind.VIDEO, resolved) is None
+
+    # Explicit per-shot video_profile_override wins even if an active escalation exists.
+    shot.video.strategy_reset_through = 0
+    shot.video_profile_override = "lipsync"
+    resolved_override = runner._resolve_profile(shot, AssetKind.VIDEO)
+    assert resolved_override is not None and resolved_override.profile_id == "lipsync"
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_recreate_motion_after_prior_infra_exhaustion_executes_new_attempt_on_non_audio_profile(
+    project: Any, sample_png: bytes, monkeypatch: pytest.MonkeyPatch, max_concurrency: int
+) -> None:
+    manifest, _ = _setup_ref_manifest(project, sample_png=sample_png)
+    shot = manifest.shots[0]
+    shot.type = ShotType.PERFORMANCE
+    shot.framing = Framing.MEDIUM
+    shot.still_prompt = "Medium shot of Elena standing near the piano."
+    shot.motion_prompt = "Slow camera push in while Elena turns toward the keys."
+    shot.still.status = AssetStatus.PASSED
+    still_path = project.asset_path(shot, AssetKind.STILL, 1)
+    _write_png(still_path)
+    shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.95),
+        )
+    ]
+    shot.still.selected_attempt = 1
+
+    # Simulate shot s001 state after Co-Director "Recreate Motion":
+    # 7 historical attempts (#1-#3 QC failures including a prior lipsync_rescue escalation,
+    # #4-#7 transient infra errors), status reset to "pending", attempts_allowed bumped to 8,
+    # and strategy_reset_through=0.
+    qc_fail = QCReport(
+        passed=False,
+        score=0.4,
+        checks=[
+            CheckResult(
+                name="vision_spec",
+                status=CheckStatus.FAILED,
+                hard=True,
+                detail="Motion mismatch.",
+            )
+        ],
+    )
+    shot.video = AssetState(
+        status=AssetStatus.PENDING,
+        attempts_allowed=8,
+        strategy_reset_through=0,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="m1",
+                path="assets/videos/s001_a01.mp4",
+                profile_id="i2v",
+                qc=qc_fail,
+            ),
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=2,
+                prompt="m2",
+                path="assets/videos/s001_a02.mp4",
+                profile_id="lipsync_rescue",
+                qc=qc_fail,
+            ),
+            Attempt(
+                number=3,
+                strategy=RetryStrategy.REWRITE_PROMPT,
+                seed=3,
+                prompt="m3",
+                path="assets/videos/s001_a03.mp4",
+                profile_id="lipsync_rescue",
+                qc=qc_fail,
+            ),
+            *[
+                Attempt(
+                    number=n,
+                    strategy=RetryStrategy.ADJUST_PARAMS,
+                    seed=n,
+                    prompt="m4",
+                    profile_id="lipsync_rescue",
+                    error="RunPod worker crashed during execution",
+                )
+                for n in range(4, 8)
+            ],
+        ],
+    )
+    project.save_manifest(manifest)
+
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(duration=3.0, width=512, height=512, fps=24.0, has_audio=False),
+    )
+
+    templates = {
+        "still": _make_template("still", ["reference_image", "set_image"]),
+        "i2v": _make_video_profile_template("i2v"),
+        "lipsync": _make_video_profile_template("lipsync", require_audio=True, outputs_audio=True),
+        "lipsync_rescue": _make_video_profile_template(
+            "lipsync_rescue", require_audio=True, outputs_audio=True
+        ),
+    }
+    project.config.retry.profile_escalations = [
+        ProfileEscalationRule(
+            from_profile="*",
+            on_failed_checks=["lipsync", "vision_character", "vision_artifacts", "vision_spec"],
+            to_profiles=["lipsync_rescue"],
+            min_failures=1,
+        )
+    ]
+    router = ProfileRouter.from_templates(templates, project.config)
+
+    # First attempt of the recreated run hits 1 transient infra error, second succeeds!
+    calls = 0
+
+    class _RecreateComfy:
+        def ping(self) -> dict[str, object]:
+            return {"system": {}, "devices": []}
+
+        def free_memory(self) -> None:
+            return None
+
+        def upload(self, path: Path) -> str:
+            return f"uploaded_{path.name}"
+
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ComfyJobError("GET /view returned 503")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(b"mp4bytes")
+            return destination
+
+    runner = ShotRunner(
+        project,
+        manifest,
+        _RecreateComfy(),  # type: ignore[arg-type]
+        _gates(),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(10),
+        max_concurrency=max_concurrency,
+        router=router,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=[shot.id])
+
+    assert shot.video.status is AssetStatus.PASSED
+    assert len(shot.video.attempts) == 9
+    assert shot.video.attempts[7].error is not None
+    assert shot.video.attempts[7].profile_id == "i2v"
+    assert shot.video.attempts[8].error is None
+    assert shot.video.attempts[8].profile_id == "i2v"
+    assert shot.video_profile == "i2v"
