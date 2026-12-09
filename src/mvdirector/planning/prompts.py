@@ -185,6 +185,16 @@ _REAR_VIEW_RE = re.compile(
     r"backs?\s+turned)\b",
     re.IGNORECASE,
 )
+_OVER_SHOULDER_MATCH_RE = re.compile(r"^over[\s-]+", re.IGNORECASE)
+_OVER_SHOULDER_NON_CAMERA_PREFIX_RE = re.compile(
+    r"\b(?:"
+    r"sling|straps?|slung|draped?|draping|tossed|thrown|carried|carrying|"
+    r"hangs?|hanging|hung|resting|rests?|looped|across|wears?|wearing|"
+    r"holds?|holding|glanc(?:e|es|ed|ing)|peeks?|peeking|peers?|peering|"
+    r"looks?\s+back|looking\s+back"
+    r")\s+(?:(?:loosely|casually|diagonally|tightly|back)\s+)*$",
+    re.IGNORECASE,
+)
 _FRONTAL_FACIAL_CLAUSE_RE = re.compile(
     r"\b(?:eyes?|eyebrows?|brows?|nose|lips?|mouth|jawline|cheeks?|freckles?|beauty\s+mark|"
     r"eyeliner|lipstick|makeup|pupil|gaze)\b",
@@ -230,17 +240,32 @@ _EXPLICIT_TIGHT_FRAMING_RE = re.compile(
 )
 _SILHOUETTE_RE = re.compile(
     r"\b(?:"
-    r"(?:in|as\s+(?:a|an))\s+"
+    r"(?:in|as(?:\s+(?:a|an))?)\s+"
     r"(?:(?!crowd\b|audience\b|background\b|distant\b|trees?\b|buildings?\b|"
-    r"skyline\b|city\b|mountains?\b|rooftops?\b|doorways?\b|windows?\b)"
-    r"[a-z]+(?:-[a-z]+)?\s+){0,3}silhouette|"
+    r"skyline\b|city\b|mountains?\b|rooftops?\b|doorways?\b|windows?\b|"
+    r"marchers?\b|onlookers?\b|bystanders?\b|spectators?\b)"
+    r"[a-z]+(?:-[a-z]+)?\s+){0,3}silhouettes?|"
     r"(?:backlit|dark|black|stark|shadowy|rim[\s-]lit|full[\s-]body|profile|side|"
     r"solid|flat|crushed|dim|pure|matte|deep|inky|pitch)\s+"
     r"(?:(?!crowd\b|audience\b|background\b|distant\b|trees?\b|buildings?\b|"
-    r"skyline\b|city\b|mountains?\b|rooftops?\b|doorways?\b|windows?\b)"
-    r"[a-z]+(?:-[a-z]+)?\s+){0,2}silhouette|"
+    r"skyline\b|city\b|mountains?\b|rooftops?\b|doorways?\b|windows?\b|"
+    r"marchers?\b|onlookers?\b|bystanders?\b|spectators?\b)"
+    r"[a-z]+(?:-[a-z]+)?\s+){0,2}silhouettes?|"
     r"silhouetted\s+(?:against|in|by)"
     r")\b",
+    re.IGNORECASE,
+)
+_BACKGROUND_CROWD_SILHOUETTE_PREFIX_RE = re.compile(
+    r"\b(?:"
+    r"(?:rows?|crowd|sea|wall|mass|line|ranks?|swarm|cluster|chorus)\s+of"
+    r"|background\s+(?:crowd|audience|figures?|marchers?|dancers?|onlookers?|"
+    r"bystanders?|spectators?|people|students?)"
+    r"|surrounded\s+by\s+(?:an?\s+)?(?:[a-z]+\s+){0,3}(?:crowd|group|ring|sea)"
+    r")\b",
+    re.IGNORECASE,
+)
+_PLURAL_DISTANT_SILHOUETTE_PREFIX_RE = re.compile(
+    r"\b(?:distant|background|far[\s-]+off|anonymous|blurred)\b",
     re.IGNORECASE,
 )
 _OVERHEAD_WIDE_RE = re.compile(
@@ -371,6 +396,7 @@ _DISTANT_SUBJECT_RE = re.compile(
     r"|seen\s+from\s+(?:afar|far\s+away|a\s+great\s+distance|high\s+above)"
     r"|occupying\s+(?:a\s+)?(?:tiny|small|minute|minimal)\s+(?:fraction|portion|corner|part)"
     r"\s+of\s+the\s+frame"
+    r"|(?:tiny|small|miniature|diminutive|distant)\s+in\s+(?:the\s+)?(?:wide\s+)?frame"
     r")\b",
     re.IGNORECASE,
 )
@@ -818,12 +844,27 @@ def rewrite_sheet_asymmetry_for_viewer(description: str, layout: str) -> str:
 
 def is_rear_view_prompt(text: str) -> bool:
     """True when ``text`` specifies over-the-shoulder or back-of-head staging."""
-    return bool(_REAR_VIEW_RE.search(text))
+    for match in _REAR_VIEW_RE.finditer(text):
+        if _OVER_SHOULDER_MATCH_RE.match(match.group(0)):
+            prefix = text[max(0, match.start() - 48) : match.start()]
+            if _OVER_SHOULDER_NON_CAMERA_PREFIX_RE.search(prefix):
+                continue
+        return True
+    return False
 
 
 def is_silhouette_prompt(text: str) -> bool:
     """True when ``text`` explicitly stages the subject as a backlit/dark silhouette."""
-    return bool(_SILHOUETTE_RE.search(text))
+    for match in _SILHOUETTE_RE.finditer(text):
+        clause_prefix = re.split(r"[,.;:!?()]", text[: match.start()])[-1]
+        if _BACKGROUND_CROWD_SILHOUETTE_PREFIX_RE.search(clause_prefix):
+            continue
+        if match.group(0).lower().endswith("s") and _PLURAL_DISTANT_SILHOUETTE_PREFIX_RE.search(
+            clause_prefix
+        ):
+            continue
+        return True
+    return False
 
 
 def is_overhead_wide_prompt(text: str) -> bool:

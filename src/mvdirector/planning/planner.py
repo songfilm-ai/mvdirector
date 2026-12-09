@@ -2848,6 +2848,12 @@ def _direct_shots(
                 if mentioned_id not in visible_ids:
                     visible_ids.append(mentioned_id)
 
+            if shot.type is ShotType.LIPSYNC:
+                other_lipsync = any(
+                    s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                )
+                reconcile_lipsync_non_face_shot(shot, has_other_lipsync=other_lipsync)
+
             if (
                 shot.type is ShotType.LIPSYNC
                 and not enforced_singers
@@ -3664,17 +3670,266 @@ def _reconcile_tight_framing_prompt(
     return " ".join(kept_sentences) if kept_sentences else updated
 
 
+_NON_FACE_LIPSYNC_ANGLE_RE = re.compile(
+    r"\b(?:"
+    r"aerial|overhead|top[\s-]+down|bird'?s[\s-]+eye|directly\s+above|"
+    r"rear(?:\s+(?:view|angle|shot|three[\s-]?quarter|3/4))?|"
+    r"back[\s-]+(?:view|angle|shot)|from\s+behind|over[\s-]+(?:the[\s-]+)?shoulder|ots|"
+    r"facing\s+away|silhouett(?:es?|ed|ing)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_non_facial_lipsync_staging(camera_angle: str, still_prompt: str) -> bool:
+    """True when camera angle or still prompt stages a view where a singing mouth cannot be seen."""
+    angle = (camera_angle or "").strip()
+    raw = (still_prompt or "").strip()
+    if angle and _NON_FACE_LIPSYNC_ANGLE_RE.search(angle):
+        return True
+    if not raw:
+        return False
+    return bool(
+        prompts.is_rear_view_prompt(raw)
+        or prompts.is_silhouette_prompt(raw)
+        or prompts.is_overhead_wide_prompt(raw)
+        or prompts.is_hands_detail_prompt(raw)
+        or prompts.is_distant_subject_prompt(raw)
+    )
+
+
+def reconcile_lipsync_non_face_shot(shot: Shot, *, has_other_lipsync: bool) -> bool:
+    """Demote an impossible non-facial ``LIPSYNC`` shot to mouth-locked ``PERFORMANCE``.
+
+    Returns True when the shot was demoted. Preserves ``LIPSYNC`` when it is the sole
+    lip-sync shot in the manifest.
+    """
+    if shot.type is not ShotType.LIPSYNC or not has_other_lipsync:
+        return False
+    if not is_non_facial_lipsync_staging(shot.camera_angle, shot.still_prompt):
+        return False
+    log.info(
+        "%s: converting non-facial lipsync shot (angle=%r) to mouth-locked performance",
+        shot.id,
+        shot.camera_angle,
+    )
+    shot.type = ShotType.PERFORMANCE
+    shot.singers = []
+    shot.lock_mouth = True
+    shot.requires_audio_input = False
+    reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
+    return True
+
+
+_WIDE_SCALE_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    r"full[\s-]+body|head[\s-]+to[\s-]+toe|"
+    r"across\s+the\s+(?:room|hall|hallway|street|stage|floor|plaza|courtyard|rooftop|"
+    r"alley|bridge|field|platform|ballroom|arena|corridor|deck)|"
+    r"wide\s+(?:landscape|horizon|skyline|corridor|street|hallway|ballroom|stage|arena|vista)"
+    r")\b",
+    re.IGNORECASE,
+)
+_FACIAL_MICRODETAIL_GROUPS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:eyelashes|pupils?|irises?|"
+        r"eye(?:s|lids?)\s+(?:half[\s-]?(?:closed|lowered|shut)|glistening|watering|wet|"
+        r"narrowed|wide\s+open))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:lips?\s+(?:are\s+)?(?:softly\s+|slightly\s+)?"
+        r"(?:parted|closed|pressed|trembling|open|curved)|"
+        r"mouth\s+(?:is\s+)?(?:softly\s+|half[\s-]?)?(?:parted|open|closed))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:freckles?|pores?|"
+        r"tear(?:s|drops?)?\s+(?:on|down|rolling|tracing)\s+(?:his|her|their|the)\s+cheeks?|"
+        r"strands?\s+(?:of\s+hair\s+)?(?:lie\s+|fall\s+|falling\s+|brushing\s+)?"
+        r"(?:on|across|off|against)\s+(?:his|her|their|the)\s+(?:cheek|face|jaw|brow)|"
+        r"cheek(?:s|bones?)\s+(?:flushed|wet|catching))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:earrings?|studs?|hoops?|nose\s+ring|lip\s+ring|eyebrow\s+piercing)\s+"
+        r"(?:catching|glinting|gleaming|shimmering|sparkling|dangling)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:(?:his|her|their)\s+|'s\s+)face\s+"
+        r"(?:in\s+the\s+(?:left|right|center|foreground)|fills?|centered|framed\s+tightly)\b",
+        re.IGNORECASE,
+    ),
+)
+_SPATIAL_DEPTH_WIDE_RE = re.compile(
+    r"\b(?:"
+    r"far\s+across|"
+    r"small\s+against\s+the|"
+    r"in\s+the\s+far\s+(?:distance|background)"
+    r")\b",
+    re.IGNORECASE,
+)
+_SPATIAL_DEPTH_MEDIUM_RE = re.compile(
+    r"\b(?:"
+    r"across\s+the\s+(?:room|hall|hallway|street|stage|platform|floor|courtyard|rooftop|"
+    r"alley|bridge|plaza|deck|balcony|field|warehouse)|"
+    r"in\s+the\s+(?:distance|background)"
+    r")\b",
+    re.IGNORECASE,
+)
+_FULL_BODY_LOCOMOTION_RE = re.compile(
+    r"\b(?:"
+    r"mid[\s-]?step|mid[\s-]?stride|mid[\s-]?leap|mid[\s-]?kick|"
+    r"(?:striding|walking|running|sprinting|leaping)\s+"
+    r"(?:across|onto|down|through|away|up|toward)"
+    r")\b",
+    re.IGNORECASE,
+)
+_CLOSEUP_FACE_ANCHOR_RE = re.compile(
+    r"\b(?:close[\s-]?up|head[\s-]+and[\s-]+shoulders|portrait|face\s+fills|"
+    r"eyes?|lips?|cheek|chin|eyelashes|jawline)\b",
+    re.IGNORECASE,
+)
+_AERIAL_WIDE_ANGLE_RE = re.compile(
+    r"\b(?:aerial|bird'?s[\s-]+eye|extreme\s+wide|distant\s+wide)\b",
+    re.IGNORECASE,
+)
+_HIGH_ELEVATION_RE = re.compile(
+    r"^\s*overhead\s*$|"
+    r"\b(?:"
+    r"high[\s-]+(?:angle|aerial|elevated|wide|oblique|downward|three[\s-]?quarter|3/4)|"
+    r"overhead\s+(?:view|angle|shot|camera|frame|framing|wide|perspective)|"
+    r"top[\s-]+down|bird'?s[\s-]+eye|"
+    r"looking\s+(?:steeply\s+|straight\s+)?down(?:ward)?|"
+    r"from\s+(?:high\s+)?above"
+    r"(?!\s+(?:just\s+)?(?:the\s+|his\s+|her\s+|their\s+)?(?:head|hair|crown|brow|shoulders?)\b)"
+    r")\b",
+    re.IGNORECASE,
+)
+_LOW_ELEVATION_RE = re.compile(
+    r"\b(?:"
+    r"low[\s-]+(?:angle|oblique|wide|upward|rear|three[\s-]?quarter|3/4|frontal)|"
+    r"worm'?s[\s-]+eye|ground[\s-]+level|floor[\s-]+level|knee[\s-]+height|ankle[\s-]+level|"
+    r"looking\s+(?:slightly\s+)?up(?:ward)?|"
+    r"from\s+(?:slightly\s+)?below"
+    r"(?!\s+(?:the\s+|his\s+|her\s+|their\s+)?(?:chin|jaw|collarbone|chest|waist)\b)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _elevation_polarity(text: str) -> Literal["high", "low"] | None:
+    if not text:
+        return None
+    has_high = bool(_HIGH_ELEVATION_RE.search(text))
+    has_low = bool(_LOW_ELEVATION_RE.search(text))
+    if has_high and not has_low:
+        return "high"
+    if has_low and not has_high:
+        return "low"
+    return None
+
+
+def _has_wide_facial_microdetail_contradiction(shot: Shot, raw_prompt: str) -> bool:
+    if shot.framing is not Framing.WIDE or not shot.type.shows_singer or not raw_prompt:
+        return False
+    if (
+        prompts.is_distant_subject_prompt(raw_prompt)
+        or prompts.is_silhouette_prompt(raw_prompt)
+        or prompts.is_overhead_wide_prompt(raw_prompt)
+        or _WIDE_SCALE_CONTEXT_RE.search(raw_prompt)
+    ):
+        return False
+    hits = sum(1 for pat in _FACIAL_MICRODETAIL_GROUPS if pat.search(raw_prompt))
+    return hits >= 2
+
+
+def _closeup_spatial_target(shot: Shot, raw_prompt: str) -> Framing | None:
+    if (
+        shot.framing is not Framing.CLOSE_UP
+        or shot.type is ShotType.LIPSYNC
+        or not shot.type.shows_singer
+        or not raw_prompt
+    ):
+        return None
+    if prompts.infer_opening_framing(raw_prompt) is not None:
+        return None
+    if prompts.is_hands_detail_prompt(raw_prompt) or prompts.is_macro_detail_prompt(raw_prompt):
+        return None
+    if _SPATIAL_DEPTH_WIDE_RE.search(raw_prompt):
+        return Framing.WIDE
+    if _SPATIAL_DEPTH_MEDIUM_RE.search(raw_prompt) and not _CLOSEUP_FACE_ANCHOR_RE.search(
+        raw_prompt
+    ):
+        return Framing.MEDIUM
+    if _FULL_BODY_LOCOMOTION_RE.search(raw_prompt) and not _CLOSEUP_FACE_ANCHOR_RE.search(
+        raw_prompt
+    ):
+        return Framing.MEDIUM
+    return None
+
+
+def detect_framing_contradictions(shot: Shot) -> list[str]:
+    """Return generalized framing/angle contradiction codes found on ``shot`` (read-only)."""
+    raw = (shot.still_prompt or "").strip()
+    angle = (shot.camera_angle or "").strip()
+    findings: list[str] = []
+
+    if _has_wide_facial_microdetail_contradiction(shot, raw):
+        findings.append("wide_facial_microdetail")
+
+    if _closeup_spatial_target(shot, raw) is not None:
+        findings.append("closeup_spatial_locomotion")
+
+    if (
+        shot.type is not ShotType.LIPSYNC
+        and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and angle
+        and _AERIAL_WIDE_ANGLE_RE.search(angle)
+        and prompts.infer_opening_framing(raw) not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+    ):
+        findings.append("aerial_tight_framing")
+
+    angle_pol = _elevation_polarity(angle)
+    prompt_pol = _elevation_polarity(raw[:160])
+    if angle_pol is not None and prompt_pol is not None and angle_pol != prompt_pol:
+        findings.append("vertical_elevation_conflict")
+
+    return findings
+
+
 def reconcile_shot_framing_from_prompt(
     shot: Shot,
     *,
     lipsync_widest: Framing | None = None,
 ) -> Framing:
-    """Reconcile ``shot.framing`` against the opening framing clause of ``shot.still_prompt``.
+    """Reconcile ``shot.framing`` and ``shot.camera_angle`` against ``shot.still_prompt``.
 
-    Guards against false positives (e.g. ``wide eyes`` in a close-up stays ``CLOSE_UP``). For
-    ``LIPSYNC`` shots, respects ``lipsync_widest`` so the mouth remains legible.
+    Guards against false positives (e.g. ``wide eyes`` in a close-up stays ``CLOSE_UP``),
+    resolves framing/angle contradictions (wide + intimate facial micro-details, close-up +
+    spatial depth/full-body locomotion, aerial angle + tight framing, and opposite vertical
+    elevations), and respects ``lipsync_widest`` on ``LIPSYNC`` shots.
     """
-    opening = prompts.infer_opening_framing(shot.still_prompt)
+    raw = (shot.still_prompt or "").strip()
+    angle = (shot.camera_angle or "").strip()
+
+    # Resolve opposite vertical elevation between camera_angle and still_prompt's opening clause
+    # by letting still_prompt's explicit elevation govern without a conflicting header.
+    angle_pol = _elevation_polarity(angle)
+    prompt_pol = _elevation_polarity(raw[:160])
+    if angle_pol is not None and prompt_pol is not None and angle_pol != prompt_pol:
+        log.info(
+            "%s: clearing contradictory camera_angle %r (%s) in favor of still_prompt (%s)",
+            shot.id,
+            shot.camera_angle,
+            angle_pol,
+            prompt_pol,
+        )
+        shot.camera_angle = ""
+        angle = ""
+
+    opening = prompts.infer_opening_framing(raw)
     if opening is not None:
         target = opening
         if (
@@ -3691,18 +3946,57 @@ def reconcile_shot_framing_from_prompt(
                 target.value,
             )
             shot.framing = target
-        return shot.framing
-
-    if shot.type is not ShotType.LIPSYNC:
+    elif shot.type is not ShotType.LIPSYNC:
         if (
             shot.framing is not Framing.WIDE
-            and prompts.effective_shot_framing(shot, shot.still_prompt) is Framing.WIDE
+            and prompts.effective_shot_framing(shot, raw) is Framing.WIDE
         ):
             shot.framing = Framing.WIDE
         elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
-            macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)
+            macro_match = _LEADING_MACRO_PROMPT_RE.search(raw)
             if macro_match:
                 shot.framing = Framing.MEDIUM_CLOSE if macro_match.group(1) else Framing.CLOSE_UP
+
+    # Contradiction 1: WIDE framing paired with intimate facial micro-details -> tighten to
+    # MEDIUM_CLOSE so framing rules and facial detail cues align. Clear any conflicting aerial
+    # angle so Contradiction 3 cannot re-widen an intimate facial shot back to WIDE.
+    if _has_wide_facial_microdetail_contradiction(shot, raw):
+        log.info(
+            "%s: tightening shot.framing wide -> medium_close due to intimate facial micro-details",
+            shot.id,
+        )
+        shot.framing = Framing.MEDIUM_CLOSE
+        if angle and _AERIAL_WIDE_ANGLE_RE.search(angle):
+            shot.camera_angle = ""
+            angle = ""
+
+    # Contradiction 2: CLOSE_UP with no explicit tight cue but multi-subject spatial depth or
+    # full-body locomotion -> widen to MEDIUM or WIDE.
+    spatial_target = _closeup_spatial_target(shot, raw)
+    if spatial_target is not None:
+        log.info(
+            "%s: widening shot.framing close_up -> %s due to spatial depth / full-body locomotion",
+            shot.id,
+            spatial_target.value,
+        )
+        shot.framing = spatial_target
+
+    # Contradiction 3: aerial/overhead wide camera_angle paired with tight non-lipsync framing.
+    if (
+        shot.type is not ShotType.LIPSYNC
+        and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and angle
+        and _AERIAL_WIDE_ANGLE_RE.search(angle)
+        and opening not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+    ):
+        log.info(
+            "%s: widening shot.framing %s -> wide for aerial/distant camera_angle %r",
+            shot.id,
+            shot.framing.value,
+            angle,
+        )
+        shot.framing = Framing.WIDE
+
     return shot.framing
 
 

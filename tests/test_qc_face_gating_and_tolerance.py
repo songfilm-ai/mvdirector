@@ -475,3 +475,70 @@ def test_insert_out_suffix_regex_avoids_quadratic_backtracking() -> None:
         assert pattern.search(adversarial) is None
         assert pattern.match(adversarial) is None
         assert (time.perf_counter() - t0) < 0.05
+
+
+def test_face_present_skips_plural_silhouettes_and_small_in_frame_wide(tmp_path: Path) -> None:
+    img = _write_sharp_still(tmp_path / "silhouette_group.png", size=(1280, 704))
+    vis = _CountingVisionJudge(
+        VisionVerdict(spec_match=0.92, artifact_free=0.92, character_match=0.90)
+    )
+    qc = ImageQC(
+        QCConfig(),
+        VideoConfig(),
+        _StubFaceAnalyzer([]),  # zero detected faces
+        vis,  # type: ignore[arg-type]
+    )
+
+    # 1. Plural dark backlit silhouettes (even with "frontal" in camera_angle) skip face_present.
+    sil_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt=(
+            "Wide low-angle backlit view from center: the trio are pure dark backlit silhouettes "
+            "against the rising sun."
+        ),
+        camera_angle="low backlit frontal",
+    )
+    rep_sil = qc.evaluate(img, sil_shot, _make_manifest(sil_shot), None, expected_size=(1280, 704))
+    fp_sil = next(c for c in rep_sil.checks if c.name == "face_present")
+    assert fp_sil.status is CheckStatus.SKIPPED
+    assert rep_sil.passed
+
+    # 2. Wide shot with named subject "small in the frame" skips face_present when no face found.
+    dist_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt=(
+            "High wide shot across the grand hall: Maya, small in the frame, strides across the "
+            "empty parquet floor beneath the chandeliers."
+        ),
+        camera_angle="high wide",
+    )
+    rep_dist = qc.evaluate(
+        img, dist_shot, _make_manifest(dist_shot), None, expected_size=(1280, 704)
+    )
+    fp_dist = next(c for c in rep_dist.checks if c.name == "face_present")
+    assert fp_dist.status is CheckStatus.SKIPPED
+    assert rep_dist.passed
+
+    # 3. Negative control: frontal performer with strap over shoulder and silhouetted background
+    # crowd must STILL require face_present!
+    frontal_crowd_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_prompt=(
+            "Medium frontal shot of the singer walking toward camera with a guitar strap over her "
+            "shoulder; rows of deeply backlit featureless black silhouettes stand behind her."
+        ),
+        camera_angle="eye-level",
+    )
+    rep_front = qc.evaluate(
+        img,
+        frontal_crowd_shot,
+        _make_manifest(frontal_crowd_shot),
+        None,
+        expected_size=(1280, 704),
+    )
+    fp_front = next(c for c in rep_front.checks if c.name == "face_present")
+    assert fp_front.status is CheckStatus.FAILED and fp_front.hard is True
+    assert not rep_front.passed

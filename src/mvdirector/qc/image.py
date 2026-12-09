@@ -130,7 +130,7 @@ _PROMPT_REAR_EXTRA_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_ANGLE_SILHOUETTE_RE = re.compile(r"\bsilhouett(?:e|ed|ing)\b", re.IGNORECASE)
+_ANGLE_SILHOUETTE_RE = re.compile(r"\bsilhouett(?:es?|ed|ing)\b", re.IGNORECASE)
 _ANGLE_OVERHEAD_RE = re.compile(
     r"\b(?:overhead|top[\s-]+down|bird'?s[\s-]+eye|directly\s+above)\b",
     re.IGNORECASE,
