@@ -71,6 +71,7 @@ from mvdirector.models import (
     validate_safe_id,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.glitch_guard import guard_manifest_glitches
 from mvdirector.planning.segmenter import (
     dominant_voice,
     editorial_lock_spans,
@@ -2909,6 +2910,12 @@ def _direct_shots(
             f"{unavailable_fallback_shots}/{len(manifest.shots)} shots ({unavailable_exc})."
         ) from unavailable_exc
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
+    glitch_report = guard_manifest_glitches(manifest, llm=llm)
+    if glitch_report.rewritten_shot_ids:
+        rewritten_set = set(glitch_report.rewritten_shot_ids)
+        for shot in manifest.shots:
+            if shot.id in rewritten_set:
+                _reconcile_shot_framing_prompts(shot)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
         shot_has_vocals: bool | None = None

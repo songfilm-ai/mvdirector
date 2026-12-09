@@ -1719,6 +1719,18 @@ Rules:
   with no internal cuts and no subtitles or on-screen text. For shots 4.0 seconds or longer with
   distinct movement beats or camera shifts, you may structure motion_prompt as timestamped
   sub-beats covering the shot duration (e.g. '0-2.0s: ... 2.0-4.0s: ...').
+- AI video glitch prevention (avoid known image-to-video failure modes upfront):
+  * Never write 360-degree camera orbits, whip pans, crash/snap/vertigo zooms, or fly-throughs
+    passing through walls, doorways, or glass; use one smooth push-in, pull-back, lateral glide, or
+    gentle arc (<= 30 degrees) inside one continuous space.
+  * Never include cut, dissolve, split-screen, montage, or time-lapse wording in motion_prompt when
+    allow_cuts is false.
+  * Avoid eating, biting, sipping near the mouth, or pouring liquids in motion (cups fuse with faces
+    and liquids break gravity); hold drinks at chest/table level or use rising steam and expression.
+  * Avoid violent impacts, shattering glass, explosions, or mid-clip wardrobe/identity morphs; stage
+    pre-impact tension or atmospheric aftermath and let cuts carry wardrobe/location changes.
+  * On 'lipsync' shots, never have the singer turn/walk away from camera, spin 180 degrees, or cover
+    their mouth with hands, props, or microphones.
 - Step 4 & Step 7 Doc 2 direction rules:
   * Honor each section's target_asl_sec and shot_scale_progression, stepping framing along the
     section arc rather than flattening consecutive shots to one scale.
