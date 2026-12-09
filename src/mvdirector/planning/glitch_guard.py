@@ -1,0 +1,484 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Two-layer AI video glitch guard: deterministic prompt linting + selective LLM rewrite.
+
+Scans planned ``still_prompt`` and ``motion_prompt`` fields for well-documented image-to-video
+and image-generation failure modes (unreliable 360/whip/crash camera moves, hidden single-take
+cut words, eating/drinking/liquid physics, unrequested mirror reflections, violent shatters,
+mid-clip morphs, lip-sync mouth obstructions, and short-clip multi-step action cramming).
+
+Clean shots incur zero LLM calls. Only flagged shots are batched into a targeted LLM rewrite
+request that explains the exact glitch risk and how to rewrite while preserving the story beat.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from mvdirector.errors import LLMError, LLMUnavailableError
+from mvdirector.llm import LLMClient, text_block
+from mvdirector.models import Manifest, Shot, ShotType, VisualBible
+
+log = logging.getLogger(__name__)
+
+_NEGATION_WORDS = frozenset({"no", "not", "never", "without", "avoid", "avoiding", "zero"})
+_REWRITE_BATCH_SIZE = 8
+_SHORT_CLIP_MAX_SECONDS = 3.5
+
+_MIRROR_MOTIF_RE = re.compile(r"\bmirrors?\b", re.IGNORECASE)
+_SEQUENCE_CHAIN_RE = re.compile(
+    r"\b(?:then|next|after\s+that|finally|"
+    r"before\s+(?:turning|walking|running|standing|sitting|opening|grabbing|leaving))\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class GlitchRule:
+    """One deterministic prompt-lint rule describing a known AI video/image glitch trigger."""
+
+    rule_id: str
+    fields: tuple[Literal["still_prompt", "motion_prompt"], ...]
+    pattern: re.Pattern[str]
+    reason: str
+    rewrite_guidance: str
+    lipsync_only: bool = False
+    single_take_only: bool = False
+    skip_if_mirror_motif: bool = False
+
+
+@dataclass(frozen=True)
+class GlitchFinding:
+    """A concrete glitch trigger detected on a single shot's prompt."""
+
+    shot_id: str
+    field: Literal["still_prompt", "motion_prompt"]
+    rule_id: str
+    matched: str
+    reason: str
+    rewrite_guidance: str
+
+
+@dataclass(frozen=True)
+class GlitchGuardReport:
+    """Summary returned by ``guard_manifest_glitches``."""
+
+    findings: list[GlitchFinding]
+    rewritten_shot_ids: list[str]
+    remaining_findings: list[GlitchFinding]
+
+
+GLITCH_RULES: tuple[GlitchRule, ...] = (
+    GlitchRule(
+        rule_id="unreliable_camera_move",
+        fields=("motion_prompt",),
+        pattern=re.compile(
+            r"\b(?:"
+            r"360[\s-]*(?:degree|deg)?\s*(?:orbit|spin|pan|rotation|circle)|"
+            r"whip[\s-]*(?:pan|tilt|zoom)|"
+            r"(?:crash|snap|hyper)[\s-]*zoom|"
+            r"(?:vertigo|dolly)[\s-]*zoom|"
+            r"(?:flies?|soars?|passes?|tracks?)\s+through\s+(?:a\s+|the\s+)?"
+            r"(?:wall|walls|doorway|window|glass|mirror|ceiling|floor)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "Extreme spins, whip/crash zooms, and pass-through camera moves reliably cause "
+            "background melting, motion freeze, or involuntary cuts in video generation."
+        ),
+        rewrite_guidance=(
+            "Replace with one physically coherent camera move (smooth push-in, pull-back, "
+            "lateral tracking glide, or gentle arc <= 30 degrees) staying inside one continuous "
+            "space."
+        ),
+    ),
+    GlitchRule(
+        rule_id="single_take_cut_cue",
+        fields=("motion_prompt",),
+        pattern=re.compile(
+            r"\b(?:"
+            r"(?:hard|smash|match|jump|flash|quick|rapid)\s+cuts?|"
+            r"cuts?\s+(?:to|between|away\s+to|back\s+to)|"
+            r"dissolves?\s+(?:to|into)|"
+            r"fades?\s+to\s+(?:black|white|another)|"
+            r"split[\s-]*screen|"
+            r"montage|"
+            r"time[\s-]*lapse"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "Cut, dissolve, split-screen, montage, or time-lapse wording inside a single-take "
+            "clip causes video models to insert abrupt mid-clip scene changes."
+        ),
+        rewrite_guidance=(
+            "Rewrite as one continuous unbroken real-time shot with smooth subject and camera "
+            "motion and zero cuts, dissolves, or time jumps."
+        ),
+        single_take_only=True,
+    ),
+    GlitchRule(
+        rule_id="eating_drinking_physics",
+        fields=("still_prompt", "motion_prompt"),
+        pattern=re.compile(
+            r"\b(?:"
+            r"(?:eats?|eating)\s+(?:(?:a|an|the)\s+)?"
+            r"(?:food|meal|bread|cake|fruit|apple|soup|noodles|ramen|dinner|lunch|breakfast|"
+            r"snack|sandwich|pizza|burger|pasta|rice)|"
+            r"eating\s+(?:from\s+(?:a|the)\s+(?:bowl|plate)|with\s+(?:a\s+)?(?:fork|spoon|chopsticks))|"
+            r"(?:bites?|biting)\s+into|"
+            r"chews?|chewing|"
+            r"(?:sips?|sipping|drinks?|drinking)\s+(?:from|coffee|tea|wine|water|"
+            r"a\s+drink|the\s+drink|champagne|whiskey|bourbon)|"
+            r"takes?\s+a\s+(?:bite|sip|drink)|"
+            r"gulps?|gulping|"
+            r"pours?\s+(?:liquid|water|wine|coffee|tea|champagne|whiskey|bourbon|milk|juice)"
+            r"\s+into"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "Eating, sipping near the mouth, and pouring liquids reliably produce fused cups or "
+            "utensils, warped mouths, extra fingers, and broken liquid physics."
+        ),
+        rewrite_guidance=(
+            "Stage the cup, glass, or plate held naturally at chest/table height or resting nearby "
+            "with rising steam and expressive acting instead of mid-bite, sipping, or pouring."
+        ),
+    ),
+    GlitchRule(
+        rule_id="mirror_reflection_drift",
+        fields=("still_prompt", "motion_prompt"),
+        pattern=re.compile(
+            r"\b(?:"
+            r"in\s+the\s+mirror|"
+            r"into\s+(?:a|the)\s+mirror|"
+            r"mirror\s+reflection|"
+            r"reflection\s+in\s+(?:a|the)\s+(?:mirror|glass|window)\s+"
+            r"(?:stares?|looks?|gazes?|smiles?|sings?|turns?)|"
+            r"(?:looking|gazing|staring)\s+(?:at|into)\s+(?:a|the)\s+mirror|"
+            r"facing\s+(?:a|the)\s+mirror"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "Mirror reflections of human faces frequently drift out of sync or render a different "
+            "person's face."
+        ),
+        rewrite_guidance=(
+            "Stage the performer directly in three-quarter view, side profile, or clean window "
+            "light without showing their face reflected in a mirror."
+        ),
+        skip_if_mirror_motif=True,
+    ),
+    GlitchRule(
+        rule_id="violent_impact_shatter",
+        fields=("motion_prompt",),
+        pattern=re.compile(
+            r"\b(?:"
+            r"shatters?\s+into\s+(?:pieces|shards|fragments)|"
+            r"explodes?\s+into|"
+            r"smashes?\s+(?:through|into|to\s+pieces)|"
+            r"crashes?\s+(?:through|into)|"
+            r"violently\s+(?:collapses?|slams?|throws?|hits?)|"
+            r"bursts?\s+into\s+flames"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "Abrupt violent impacts, shattering glass, and explosions trigger severe temporal "
+            "flicker, geometry melting, and morphing artifacts."
+        ),
+        rewrite_guidance=(
+            "Stage the tense instant right before impact or the cinematic aftermath (drifting "
+            "dust or embers, sharp physical recoil, shifting light, or rippling surfaces) with "
+            "physically coherent motion."
+        ),
+    ),
+    GlitchRule(
+        rule_id="midclip_morph_transform",
+        fields=("motion_prompt",),
+        pattern=re.compile(
+            r"\b(?:"
+            r"(?:morphs?|transforms?|shapeshifts?)\s+into|"
+            r"(?:clothes|outfit|wardrobe|jacket|dress|coat)\s+"
+            r"(?:change|changes|morph|morphs|transform|transforms)\s+into|"
+            r"melts?\s+into\s+(?:another|a\s+new)|"
+            r"teleports?\s+(?:to|into)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "Mid-clip identity, wardrobe, or location morphing produces severe anatomical warping "
+            "and frame-to-frame flicker."
+        ),
+        rewrite_guidance=(
+            "Keep the subject's identity, wardrobe, and location physically constant throughout "
+            "this clip; let the cut to the next shot carry costume or location transitions."
+        ),
+    ),
+    GlitchRule(
+        rule_id="lipsync_mouth_obstruction",
+        fields=("still_prompt", "motion_prompt"),
+        pattern=re.compile(
+            r"\b(?:"
+            r"(?:turns?|walks?)\s+(?:completely\s+)?away\s+from\s+(?:the\s+)?(?:camera|lens)|"
+            r"back\s+turned\s+to\s+(?:the\s+)?(?:camera|lens)|"
+            r"spins?\s+180|"
+            r"(?:covers?|hides?)\s+(?:his|her|their)\s+(?:mouth|face)|"
+            r"hand\s+(?:over|across)\s+(?:his|her|their)\s+mouth|"
+            r"microphone\s+(?:pressed\s+against|covering|blocking)\s+"
+            r"(?:his|her|their)\s+(?:mouth|lips)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "Turning away from the lens or blocking the mouth during a lip-sync shot breaks "
+            "audio-driven lip tracking and causes lip-sync QC failure."
+        ),
+        rewrite_guidance=(
+            "Keep the singer facing the camera (frontal or gentle three-quarter angle) with both "
+            "eyes and mouth fully unobstructed; keep hands, props, and microphones below chin "
+            "level."
+        ),
+        lipsync_only=True,
+    ),
+)
+
+_GLITCH_REWRITE_SYSTEM = """You are a senior music-video prompt editor fixing known AI image and
+video generation glitch triggers BEFORE rendering.
+
+For each flagged shot, you receive:
+- The shot's fixed type, framing, duration, current still_prompt, and current motion_prompt.
+- The exact glitch trigger(s) detected and HOW TO REWRITE each one.
+
+Rules:
+1. Preserve the shot's exact framing, character(s), setting, wardrobe, emotional mood, and story
+   beat—change ONLY the glitch-prone visual or motion phrasing.
+2. Never introduce new glitch triggers (no 360-degree orbits, whip pans, crash zooms, eating or
+   sipping near the mouth, mirror face reflections, violent shatters/explosions, mid-clip morphs,
+   cut/montage words on single-take clips, or mouth obstructions/turn-aways on lipsync shots).
+3. Keep still_prompt focused on Frame 1 only (concise, concrete, top-loaded framing first) and
+   motion_prompt focused strictly on physical action, expression, ambient motion, and coherent
+   camera movement (do not re-describe locked wardrobe or static room decor).
+4. Return a JSON object with a 'shots' list containing one entry per input shot with its exact 'id',
+   updated 'still_prompt', and updated 'motion_prompt'."""
+
+
+class _GlitchRewriteItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    still_prompt: str
+    motion_prompt: str
+
+
+class _GlitchRewriteReply(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    shots: list[_GlitchRewriteItem] = Field(default_factory=list)
+
+
+def _bible_centers_on_mirror(bible: VisualBible) -> bool:
+    """True when the visual bible intentionally establishes mirrors as a core story motif."""
+    chunks: list[str] = [bible.concept, bible.style]
+    if bible.interpretation is not None:
+        chunks.append(bible.interpretation.meaning)
+        chunks.append(bible.interpretation.napkin_motif)
+        chunks.extend(bible.interpretation.visual_motifs)
+    for prop in bible.props:
+        chunks.append(prop.name)
+        chunks.append(prop.description)
+    for setting in bible.settings:
+        chunks.append(setting.name)
+        chunks.append(setting.description)
+    return any(
+        _find_unnegated_match(_MIRROR_MOTIF_RE, chunk) is not None for chunk in chunks if chunk
+    )
+
+
+def _find_unnegated_match(pattern: re.Pattern[str], text: str) -> str | None:
+    """Return the first matched snippet not preceded by a negation word in the same clause."""
+    if not text:
+        return None
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        preceding_words = re.findall(r"[a-z]+", clause.lower())[-3:]
+        if any(word in _NEGATION_WORDS for word in preceding_words):
+            continue
+        return match.group(0)
+    return None
+
+
+def lint_shot_glitches(
+    shot: Shot,
+    *,
+    mirror_motif_allowed: bool = False,
+) -> list[GlitchFinding]:
+    """Deterministically detect known AI video/image glitch triggers on a single shot."""
+    findings: list[GlitchFinding] = []
+    for rule in GLITCH_RULES:
+        if rule.lipsync_only and shot.type is not ShotType.LIPSYNC:
+            continue
+        if rule.single_take_only and shot.allow_cuts:
+            continue
+        if rule.skip_if_mirror_motif and mirror_motif_allowed:
+            continue
+        for field_name in rule.fields:
+            text = shot.still_prompt if field_name == "still_prompt" else shot.motion_prompt
+            matched = _find_unnegated_match(rule.pattern, text)
+            if matched is not None:
+                findings.append(
+                    GlitchFinding(
+                        shot_id=shot.id,
+                        field=field_name,
+                        rule_id=rule.rule_id,
+                        matched=matched,
+                        reason=rule.reason,
+                        rewrite_guidance=rule.rewrite_guidance,
+                    )
+                )
+
+    if not shot.allow_cuts and shot.duration <= _SHORT_CLIP_MAX_SECONDS and shot.motion_prompt:
+        seq_hits = _SEQUENCE_CHAIN_RE.findall(shot.motion_prompt)
+        if len(seq_hits) >= 3:
+            findings.append(
+                GlitchFinding(
+                    shot_id=shot.id,
+                    field="motion_prompt",
+                    rule_id="multi_step_action_cramming",
+                    matched=", ".join(seq_hits[:4]),
+                    reason=(
+                        f"Chaining {len(seq_hits)} sequential steps inside a short "
+                        f"{shot.duration:.1f}s clip causes chaotic motion blur and broken "
+                        "limb interpolation."
+                    ),
+                    rewrite_guidance=(
+                        f"Distill motion_prompt to 1-2 fluid continuous physical beats that fit "
+                        f"naturally inside {shot.duration:.1f} seconds."
+                    ),
+                )
+            )
+    return findings
+
+
+def lint_manifest_glitches(manifest: Manifest) -> list[GlitchFinding]:
+    """Scan every shot in ``manifest`` for known AI video/image glitch triggers."""
+    mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
+    findings: list[GlitchFinding] = []
+    for shot in manifest.shots:
+        findings.extend(lint_shot_glitches(shot, mirror_motif_allowed=mirror_allowed))
+    return findings
+
+
+def _format_rewrite_batch_request(
+    flagged_shots: Sequence[tuple[Shot, list[GlitchFinding]]],
+) -> str:
+    blocks: list[str] = []
+    for shot, shot_findings in flagged_shots:
+        issue_lines = "\n".join(
+            f"  - [{f.field}] {f.rule_id} (matched {f.matched!r}): {f.reason} "
+            f"HOW TO REWRITE: {f.rewrite_guidance}"
+            for f in shot_findings
+        )
+        blocks.append(
+            f"SHOT id={shot.id} type={shot.type.value} framing={shot.framing.value} "
+            f"duration={shot.duration:.1f}s allow_cuts={shot.allow_cuts}\n"
+            f"CURRENT still_prompt: {shot.still_prompt}\n"
+            f"CURRENT motion_prompt: {shot.motion_prompt}\n"
+            f"GLITCHES TO FIX:\n{issue_lines}"
+        )
+    return "\n\n".join(blocks)
+
+
+def guard_manifest_glitches(
+    manifest: Manifest,
+    *,
+    llm: LLMClient | None = None,
+) -> GlitchGuardReport:
+    """Lint all shots in ``manifest`` and ask ``llm`` to rewrite only the flagged ones.
+
+    Clean shots trigger zero LLM calls. When ``llm`` is ``None`` or temporarily fails,
+    the findings are logged and returned without aborting planning.
+    """
+    mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
+    findings_by_shot: list[tuple[Shot, list[GlitchFinding]]] = []
+    all_findings: list[GlitchFinding] = []
+    for shot in manifest.shots:
+        shot_findings = lint_shot_glitches(shot, mirror_motif_allowed=mirror_allowed)
+        if shot_findings:
+            findings_by_shot.append((shot, shot_findings))
+            all_findings.extend(shot_findings)
+
+    if not findings_by_shot:
+        return GlitchGuardReport(findings=[], rewritten_shot_ids=[], remaining_findings=[])
+
+    log.info(
+        "AI video glitch guard flagged %d issue(s) across %d shot(s): %s",
+        len(all_findings),
+        len(findings_by_shot),
+        ", ".join(f"{s.id}({','.join(f.rule_id for f in fs)})" for s, fs in findings_by_shot),
+    )
+
+    if llm is None:
+        return GlitchGuardReport(
+            findings=all_findings,
+            rewritten_shot_ids=[],
+            remaining_findings=list(all_findings),
+        )
+
+    rewritten_ids: list[str] = []
+    for start in range(0, len(findings_by_shot), _REWRITE_BATCH_SIZE):
+        chunk = findings_by_shot[start : start + _REWRITE_BATCH_SIZE]
+        by_id = {shot.id: (shot, fs) for shot, fs in chunk}
+        request_text = _format_rewrite_batch_request(chunk)
+        try:
+            reply = llm.complete_json(
+                system=_GLITCH_REWRITE_SYSTEM,
+                content=[text_block(request_text)],
+                schema=_GlitchRewriteReply,
+            )
+        except (LLMUnavailableError, LLMError) as exc:
+            log.warning(
+                "AI video glitch guard rewrite skipped for %d shot(s) (%s); keeping original "
+                "prompts",
+                len(chunk),
+                exc,
+            )
+            continue
+        for item in reply.shots:
+            entry = by_id.get(item.id)
+            if entry is None:
+                continue
+            shot, shot_findings = entry
+            flagged_fields = {f.field for f in shot_findings}
+            updated = False
+            if "still_prompt" in flagged_fields and item.still_prompt.strip():
+                shot.still_prompt = item.still_prompt.strip()
+                updated = True
+            if "motion_prompt" in flagged_fields and item.motion_prompt.strip():
+                shot.motion_prompt = item.motion_prompt.strip()
+                updated = True
+            if updated:
+                rewritten_ids.append(shot.id)
+
+    remaining = lint_manifest_glitches(manifest)
+    if remaining:
+        log.warning(
+            "AI video glitch guard: %d finding(s) remain after rewrite (%s)",
+            len(remaining),
+            ", ".join(f"{f.shot_id}:{f.rule_id}" for f in remaining),
+        )
+    return GlitchGuardReport(
+        findings=all_findings,
+        rewritten_shot_ids=rewritten_ids,
+        remaining_findings=remaining,
+    )
