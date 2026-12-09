@@ -532,8 +532,8 @@ _NON_REALISTIC_STYLE_RE = re.compile(
     r"puppet\w*|muppet\w*|marionette\w*|plushie\w*|"
     r"plush\s+(?:puppet|toy|doll|character|creature|animal|figure|aesthetic|style)|"
     r"felt\s+(?:puppet|doll|character|figurine|figure|aesthetic|style)|"
-    r"(?:plastic|vinyl|porcelain|fashion)\s+(?:doll\w*|toy\w*|world|aesthetic|look|style|pop)|"
-    r"dollhouse|mannequin\w*|hyper[\s-]?glossy|camp\s+pop|"
+    r"(?:plastic|vinyl|porcelain)[\s-]+(?:doll\w*|toy\w*|world|aesthetic|look|style|pop)|"
+    r"fashion[\s-]+doll\w*|dollhouse|mannequin\w*|hyper[\s-]?glossy|camp[\s-]+pop|"
     r"figurine|chibi|mascot|watercolor|oil\s+painting|painterly|comic(?:\s+book)?|illustrat\w+|"
     r"vector\s+art|pixel\s+art|low[\s-]?poly|neon|synthwave|vaporwave|cyberpunk|pop\s+art|"
     r"ukiyo[\s-]?e|glossy)\b",

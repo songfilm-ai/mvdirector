@@ -234,12 +234,13 @@ def test_plastic_skin_sanitization_respects_style_and_preserves_lighting_words()
     "style",
     [
         "1990s plastic dollhouse pop, bright primary colors",
-        "plastic doll aesthetic with pastel sets",
-        "porcelain doll look under studio ring light",
-        "vinyl toy world with saturated color blocking",
+        "plastic-doll aesthetic with pastel sets",
+        "porcelain-doll look under studio ring light",
+        "vinyl-toy world with saturated color blocking",
+        "fashion-doll pop fantasy",
         "mannequin pop fantasy",
         "hyper-glossy eurodance visual",
-        "camp pop fashion aesthetic",
+        "camp-pop visual fantasy",
     ],
 )
 def test_intentional_plastic_doll_and_gloss_styles_bypass_skin_scrubber(style: str) -> None:
@@ -257,6 +258,8 @@ def test_intentional_plastic_doll_and_gloss_styles_bypass_skin_scrubber(style: s
         "35mm live-action cinema with plastic chairs in a diner",
         "gritty 16mm documentary with vinyl records on a wooden shelf",
         "naturalistic drama with a porcelain teacup on an oak table",
+        "35mm editorial street fashion look in natural daylight",
+        "raw indie cinema with vintage fashion style",
     ],
 )
 def test_realistic_styles_with_everyday_props_still_scrub_plastic_skin(style: str) -> None:
@@ -270,6 +273,16 @@ def test_realistic_styles_with_everyday_props_still_scrub_plastic_skin(style: st
 def test_bible_system_exempts_intentional_gloss_and_plastic_doll_aesthetics() -> None:
     bible_norm = " ".join(prompts.BIBLE_SYSTEM.split()).lower()
     assert "unless the style brief intentionally requests a glossy, plastic-doll" in bible_norm
+
+
+def test_non_realistic_style_regex_resists_redos_on_pathological_input() -> None:
+    import time
+
+    pathological = ("plastic-" * 50 + "vinyl " * 50 + "fashion-" * 50 + "x" * 100 + " ") * 40
+    assert len(pathological) > 20_000
+    t0 = time.perf_counter()
+    assert prompts.is_realistic_style(pathological) is True
+    assert time.perf_counter() - t0 < 0.25
 
 
 def test_strip_camera_brand_jargon_removes_hardware_names_cleanly() -> None:
