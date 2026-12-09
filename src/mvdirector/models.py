@@ -1720,6 +1720,42 @@ class AudioSlice(StrictModel):
         return self
 
 
+class SubCutBlock(StrictModel):
+    """One beat-timestamped sub-cut interval inside a multi-cut video shot."""
+
+    start_offset: float = Field(
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Start offset in seconds relative to the beginning of the clip.",
+    )
+    end_offset: float = Field(
+        gt=0.0,
+        allow_inf_nan=False,
+        description="End offset in seconds relative to the beginning of the clip.",
+    )
+    prompt: str = Field(
+        default="",
+        description="Visual action or angle change for this sub-cut interval.",
+    )
+    camera_motion: str = Field(
+        default="",
+        description="Optional camera movement cue for this sub-cut interval.",
+    )
+    beat_aligned: bool = Field(
+        default=True,
+        description="Whether the boundary was snapped to a detected musical beat.",
+    )
+
+    @model_validator(mode="after")
+    def _check_sub_cut_bounds(self) -> SubCutBlock:
+        if self.end_offset <= self.start_offset:
+            raise ValueError(
+                f"SubCutBlock end_offset ({self.end_offset}) must be > "
+                f"start_offset ({self.start_offset})."
+            )
+        return self
+
+
 class Shot(StrictModel):
     id: str
     index: int
@@ -1788,6 +1824,13 @@ class Shot(StrictModel):
     allow_cuts: bool = Field(
         default=False,
         description="Opt-in multi-angle montage mode: allows internal cuts inside this clip.",
+    )
+    internal_cuts: list[SubCutBlock] = Field(
+        default_factory=list,
+        description=(
+            "Optional beat-timestamped internal sub-cuts rendered inside one clip when the "
+            "active video workflow profile declares capabilities.supports_internal_cuts."
+        ),
     )
     props: list[str] = Field(
         default_factory=list,

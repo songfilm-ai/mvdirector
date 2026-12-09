@@ -201,17 +201,38 @@ class VideoQC:
             drop_n = int(round(preroll_s * fps))
             if 0 < drop_n < len(frames) - 1:
                 frames = frames[drop_n:]
-        temporal_checks = (
-            self._temporal_checks(
-                frames,
-                allow_cuts=shot.allow_cuts,
-                genre=genre,
-                tempo_bpm=tempo_bpm,
-                intensity=shot.intensity,
-            )
-            if (genre is not None or tempo_bpm is not None)
-            else self._temporal_checks(frames, allow_cuts=shot.allow_cuts)
+        expected_internal_cuts = (
+            max(0, len(shot.internal_cuts) - 1) if (shot.allow_cuts and shot.internal_cuts) else 0
         )
+        if genre is not None or tempo_bpm is not None:
+            temporal_checks = (
+                self._temporal_checks(
+                    frames,
+                    allow_cuts=shot.allow_cuts,
+                    expected_internal_cuts=expected_internal_cuts,
+                    genre=genre,
+                    tempo_bpm=tempo_bpm,
+                    intensity=shot.intensity,
+                )
+                if expected_internal_cuts > 0
+                else self._temporal_checks(
+                    frames,
+                    allow_cuts=shot.allow_cuts,
+                    genre=genre,
+                    tempo_bpm=tempo_bpm,
+                    intensity=shot.intensity,
+                )
+            )
+        else:
+            temporal_checks = (
+                self._temporal_checks(
+                    frames,
+                    allow_cuts=shot.allow_cuts,
+                    expected_internal_cuts=expected_internal_cuts,
+                )
+                if expected_internal_cuts > 0
+                else self._temporal_checks(frames, allow_cuts=shot.allow_cuts)
+            )
         checks = [*technical, *temporal_checks]
         if prev_tail_frames:
             checks.append(self._join_continuity_check(prev_tail_frames, frames))
@@ -459,6 +480,7 @@ class VideoQC:
         frames: list[np.ndarray],
         *,
         allow_cuts: bool = False,
+        expected_internal_cuts: int = 0,
         genre: str | None = None,
         tempo_bpm: float | None = None,
         intensity: float = 0.5,
@@ -483,7 +505,14 @@ class VideoQC:
         }
         if allow_cuts:
             metrics["cut_count"] = float(cut_count)
-        max_montage_cuts = max(3, differences.size // 4)
+            if expected_internal_cuts > 0:
+                metrics["expected_internal_cuts"] = float(expected_internal_cuts)
+        density_cap = max(3, differences.size // 4)
+        max_montage_cuts = (
+            min(density_cap, max(3, expected_internal_cuts + 2))
+            if expected_internal_cuts > 0
+            else density_cap
+        )
         if cut_count > 0 and (not allow_cuts or cut_count > max_montage_cuts or not non_cut.size):
             detail = (
                 f"too many abrupt scene changes ({cut_count}); looks like flicker or strobe"

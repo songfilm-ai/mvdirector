@@ -3412,6 +3412,12 @@ class ShotRunner:
                 prompt_cue=self._project.config.comfy.motion_prompt_cue,
                 extra_learned_rules=self._project.config.planning.learned_rules,
                 dialect=profile.prompt_dialect if profile is not None else None,
+                supports_internal_cuts=(
+                    profile.capabilities.supports_internal_cuts if profile is not None else False
+                ),
+                max_internal_cuts_per_sec=(
+                    profile.capabilities.max_internal_cuts_per_sec if profile is not None else 0.5
+                ),
             )
             extra_cues: list[str] = []
             recognized_vid_img_refs = sum(

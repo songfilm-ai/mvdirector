@@ -1393,6 +1393,14 @@
           "title": "Allow Cuts",
           "type": "boolean"
         },
+        "internal_cuts": {
+          "description": "Optional beat-timestamped internal sub-cuts rendered inside one clip when the active video workflow profile declares capabilities.supports_internal_cuts.",
+          "items": {
+            "$ref": "#/$defs/SubCutBlock"
+          },
+          "title": "Internal Cuts",
+          "type": "array"
+        },
         "props": {
           "description": "Recurring hero prop ids or names visible in this shot.",
           "items": {
@@ -1937,6 +1945,48 @@
         }
       },
       "title": "SongInterpretation",
+      "type": "object"
+    },
+    "SubCutBlock": {
+      "additionalProperties": false,
+      "description": "One beat-timestamped sub-cut interval inside a multi-cut video shot.",
+      "properties": {
+        "start_offset": {
+          "description": "Start offset in seconds relative to the beginning of the clip.",
+          "minimum": 0.0,
+          "title": "Start Offset",
+          "type": "number"
+        },
+        "end_offset": {
+          "description": "End offset in seconds relative to the beginning of the clip.",
+          "exclusiveMinimum": 0.0,
+          "title": "End Offset",
+          "type": "number"
+        },
+        "prompt": {
+          "default": "",
+          "description": "Visual action or angle change for this sub-cut interval.",
+          "title": "Prompt",
+          "type": "string"
+        },
+        "camera_motion": {
+          "default": "",
+          "description": "Optional camera movement cue for this sub-cut interval.",
+          "title": "Camera Motion",
+          "type": "string"
+        },
+        "beat_aligned": {
+          "default": true,
+          "description": "Whether the boundary was snapped to a detected musical beat.",
+          "title": "Beat Aligned",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "start_offset",
+        "end_offset"
+      ],
+      "title": "SubCutBlock",
       "type": "object"
     },
     "TimeSpan": {

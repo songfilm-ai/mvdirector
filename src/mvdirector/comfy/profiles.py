@@ -103,6 +103,22 @@ class ProfileCapabilities(StrictModel):
     supports_nag: bool = True
     requires_latent_size: bool = False
     audio_source: Literal["default", "vocals", "mix"] = "default"
+    supports_internal_cuts: bool = False
+    max_internal_cuts_per_sec: float = Field(
+        default=0.5,
+        gt=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum beat-timestamped internal sub-cuts per second when "
+            "supports_internal_cuts is enabled (prevents fast-forward strobe pacing)."
+        ),
+    )
+
+    @field_validator("max_internal_cuts_per_sec", mode="before")
+    @classmethod
+    def _no_bool_max_cuts(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
 
     @field_serializer("inputs")
     def _serialize_inputs(self, value: set[ProfileCapabilityInput]) -> list[str]:
