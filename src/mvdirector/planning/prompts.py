@@ -597,8 +597,8 @@ _PLASTIC_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
         "matte natural skin",
     ),
     (re.compile(r"\bwet\s+skin\b", re.IGNORECASE), "dry matte skin"),
-    (re.compile(r"\bporcelain\s+(?:skin|complexion)\b", re.IGNORECASE), "natural textured skin"),
-    (re.compile(r"\bflawless\s+(?:skin|complexion)\b", re.IGNORECASE), "natural textured skin"),
+    (re.compile(r"\bporcelain\s+(?:skin|complexion)\b", re.IGNORECASE), "fresh natural skin"),
+    (re.compile(r"\bflawless\s+(?:skin|complexion)\b", re.IGNORECASE), "fresh natural skin"),
     (
         re.compile(r"\bairbrushed\s+(?:skin|complexion)\b", re.IGNORECASE),
         "unretouched natural skin",
@@ -1364,15 +1364,22 @@ as id='sakura' with name='さくら').
     'vocalist_1', 'vocalist_2', 'guitarist').
   - name: display name or role invented specifically for this song (never copy generic example
     names from instructions).
-  - appearance: one dense paragraph on that person's PERMANENT physical look: age range, gender
-    presentation, face shape, skin tone, matte natural skin texture (dry matte finish with visible
-    pores, subtle natural unevenness, and real facial asymmetry), eyes, brows, nose, lips, hair
+  - appearance: one dense paragraph on that person's PERMANENT physical look: exact age stage
+    calibrated faithfully to the lyrics, setting, and style brief (e.g. a high-school or
+    coming-of-age story MUST depict genuinely youthful late-teen / 18-19-year-old facial
+    structure with softer cheeks/jawline and fresh clear natural skin rather than hedging upward
+    into mid-20s or 30s), gender presentation, face shape, skin tone, age-appropriate natural
+    skin (for teens and early-20s: fresh, clear, natural unretouched skin—NEVER add aging tokens
+    such as 'visible pores', 'dry matte finish', 'under-eye shadows', 'hollowed cheeks', 'fine
+    lines', or 'weathered' onto young characters; for characters explicitly in their 30s+ or
+    weathered/rugged roles: matte natural skin texture with subtle unevenness, light expression
+    lines, and real facial asymmetry), eyes, brows, nose, lips, hair
     (cut, length, parting, individual strands and flyaways), makeup, build, and any identifying
     marks explicitly requested in the style brief (give the side as anatomical left or right, but
     avoid inventing tiny single-sided facial scars or moles unless explicitly requested, because
-    image-edit models routinely mirror or drop them). Forbid idealized,
-    airbrushed, dewy, highlighter, or glass-skin rendering so the person reads as a real
-    unretouched photograph. Unless the style brief explicitly calls for surreal, fantasy, or
+    image-edit models routinely mirror or drop them). Forbid CGI-like airbrushed, dewy,
+    highlighter, or glass-skin gloss so the person reads as a real unretouched photograph at their
+    true age. Unless the style brief explicitly calls for surreal, fantasy, or
     stylized fashion figures, ground characters as ordinary, relatable real-world people (everyday
     faces and believable proportions rather than hyper-idealized supermodels). Do not describe
     clothing here.
@@ -1504,12 +1511,20 @@ Rules:
   character wears in the shot's FIRST frame. A costume change may happen during a shot; the next
   shot then uses the new state. Each character's wardrobe only moves forward through their list.
   Never return to an earlier state. Use null on 'broll'.
-- 'lipsync' shots show the active singer singing the given lyrics. Use framing close_up or
+- 'lipsync' shots show the active singer performing the given lyrics as a musician—NEVER as a
+  news anchor reading a script or speaking into a teleprompter. Use framing close_up or
   medium_close (never medium or wide) so the singer's mouth is clearly visible and unobstructed
   (no hands, microphones, hair or foreground objects across the mouth). In still_prompt for
   'lipsync' shots, keep the singer's mouth relaxed, softly closed, or barely parted (never
   wide-open mid-scream) so audio-driven lip-sync models animate naturally from the vocal track
-  and performance fallbacks stay consistent. Vary framing (alternate close_up and medium_close),
+  and performance fallbacks stay consistent. In motion_prompt for 'lipsync' shots, avoid speech
+  and reading cues ('speaks the line', 'clear articulation', 'eyes lowered' staring down as if
+  reading a page, or rigid motionless stares); instead describe genuine musical vocal physicality
+  matched to the song's genre and intensity—visible breath intake lifting chest and shoulders,
+  expressive open-vowel jaw movement on sustained notes, emotional engagement in brows, cheeks,
+  and eyes (eyes briefly softening or half-closing on heartfelt or belted peaks, chin tilting on
+  high notes), rhythmic head/shoulder sway or snare-synced head nods, and expressive below-chin
+  hand cadence in hip-hop/rock/pop hooks. Vary framing (alternate close_up and medium_close),
   off-center rule-of-thirds placement, head angle (slight three-quarter vs frontal), posture, and
   lighting depth across consecutive lipsync shots—never repeat the same dead-center symmetrical
   passport mugshot.
@@ -1613,33 +1628,41 @@ Rules:
 - Pace is built from four levers that stack: cut speed, movement in the frame, shot scale (the
   closer the lens, the faster it feels) and camera movement. Each shot has a pace (calm, moderate
   or high) and a note when it changes from the shot before. Raise the pace by tightening the
-  framing and adding movement in the frame, and lower it by doing the opposite. A change of pace
-  must follow the song (a section change or a rise or fall in intensity), never come from nowhere,
-  and the bridge should strip back so the next lift is felt. On 'lipsync' shots the camera stays
-  steady, so use scale and movement in the frame, not camera moves, to carry the pace.
-- Eye contact: in verses let the singer look slightly off the lens, in three-quarter view or at
-  something in the room while keeping their face and mouth clearly visible to the lens. Save a
-  look straight into the lens for the pre-chorus build and the chorus hook.
+  framing and adding active movement in the frame and camera, and lower it by doing the opposite.
+  Match kinetic energy authentically to the song's genre and intensity (follow GENRE ACTION &
+  PERFORMANCE DIRECTIVE when provided): ballads and calm bridges use unhurried intimacy, whereas
+  moderate/high-energy hip-hop, rock, pop-punk, dance-pop, pop, and EDM sections MUST feature
+  active physical movement (striding, gesturing on the beat, energetic body motion, kinetic
+  handheld/tracking push-ins) rather than passive standing, sitting, or locked static tripods.
+  A change of pace must follow the song (a section change or a rise or fall in intensity), never
+  come from nowhere, and the bridge should strip back so the next lift is felt. On 'lipsync' shots
+  keep the singer's face stably tracked—steady on calm ballads, and allowing subtle rhythmic
+  handheld sway, musical bounce, or slow motivated push-ins on energetic hooks and rap bars.
+- Eye contact: in verses let the singer perform naturally with expressive musical gaze (slight
+  three-quarter engagement, glancing toward the horizon or light—avoid 'eyes lowered' staring down
+  like reading a script) while keeping their face and mouth clearly visible to the lens. Save bold
+  direct-to-lens command for hooks, choruses, pre-chorus builds, and assertive hip-hop/rock bars.
 - Use at least three distinct looks across the video (different sets or lighting), not one setup.
   Hold one primary set across each musical section rather than ping-ponging between sets every
   1-2 shots, unless a deliberate cross-cut is called for in a later verse or bridge.
-- Reliable camera motion: prefer movements that image-to-video models execute cleanly (slow
-  push-in, slow pull-back, gentle handheld drift, subtle pan, locked tripod hold with subject
-  movement, and ambient motion like fire, snow, embers, or light shifts). Vary camera motion across
-  neighboring shots (mixing steady holds, subtle lateral pans/glides, slow pull-backs, and
-  push-ins) rather than repeating 'slow push-in' on consecutive clips. Avoid complex 360-degree
-  orbits or long multi-room tracking shots that models tend to render static.
-- Something should visibly change every 2 to 4 seconds without a cut: light shifting, a flame or
-  curtain moving, a background element, the performer's posture. Do not use camera moves for this
-  on lipsync shots.
+- Reliable camera motion: match camera energy to the genre and shot pace using movements that
+  image-to-video models execute cleanly—energetic push-ins, lateral tracking glides, kinetic
+  handheld bounce/inertia, low-angle forward approaches, slow pull-backs, pans, and (only for
+  genuinely calm/intimate beats) locked tripod holds with living subject/ambient motion. Vary
+  camera motion across neighboring shots rather than repeating 'locked tripod' or 'slow push-in'
+  on consecutive clips. Avoid complex 360-degree orbits or long multi-room tracking shots that
+  models tend to render static.
+- Something should visibly change every 2 to 4 seconds without a cut: active subject movement,
+  rhythmic musical performance, light shifting, environmental motion, or motivated camera travel.
 - Aim for one striking, printable frame in every 30 seconds: strong symmetry, a silhouette, or a
   single bright light against dark.
 - Grounded natural realism & optical language: when targeting live-action realism, describe
-  ordinary, relatable human behavior and matte natural skin texture (never 'glass skin', 'dewy',
-  'flawless', 'airbrushed', or 'highlighter'). Describe optical behavior (shallow depth of field,
-  soft highlight rolloff, warm practical tungsten spill) rather than camera, lens, or lighting
-  hardware brand names (never write ARRI, Alexa, Panavision, RED V-Raptor, Sony Venice, Cooke,
-  Aputure, Profoto, or Zeiss Supreme).
+  relatable human behavior and age-appropriate matte natural skin (fresh clear skin for youth and
+  early-20s, natural unretouched texture for older adults; never CGI-like 'glass skin', 'dewy',
+  'airbrushed', or 'highlighter'). Describe optical behavior (shallow depth of field, soft highlight
+  warm practical tungsten spill) rather than camera, lens, or lighting hardware brand names (never
+  write ARRI, Alexa, Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure, Profoto, or Zeiss
+  Supreme).
 - No frozen mid-air rain or snow in stills: in still_prompt, depict weather through wet surfaces,
   puddles, damp pavement reflections, mist, or wet hair/shoulders—NEVER describe frozen mid-air
   raindrops or snow streaks in a still. Put falling rain, drifting snow, or moving droplets in
@@ -1667,32 +1690,35 @@ Rules:
   It is sent to an image-edit model together with a reference portrait of the primary singer, and
   the set and character descriptions are added automatically, so do not repeat full physical
   descriptions.
-- motion_prompt: in English, what happens in the clip: concrete physical micro-actions (fingers
-  tightening on a coat lapel, chin tilting toward window light, weight shifting onto the back
-  heel, exhale misting in cold air—never vague adverbs like 'sadly' or 'passionately') and
-  physical camera operation (describe handheld physics such as subtle operator breathing sway,
-  small weight shifts, and soft starts and stops rather than bare labels). Real-time action
-  budgeting: fit physical actions to real-world seconds—roughly 1 clear beat per 2 seconds (1 beat
-  in a 2-3s shot; at most 1-2 unhurried beats in a 4-5s shot). Never cram 3+ sequential multi-step
-  actions (standing up, crossing a room, grabbing props, exiting) into one short clip; spend prompt
-  detail on micro-acting inside 1-2 beats rather than stacking more actions. Avoid literal freeze
-  words ('stands frozen in place', 'completely motionless', 'without moving a muscle', 'goes
-  limp')—video models obey them like wax mannequins; describe living stillness instead (steady
-  breathing, subtle eye focus shifts, natural blinking). In multi-character shots where one person
-  sings or speaks while co-stars listen, describe active silent physical reactions for the
-  listeners (eyes tracking, slight head tilt, weight shift, natural blinking, mouth closed).
-  Describe movement, acting/expression changes, ambient motion (including falling rain or drifting
-  snow when the scene is rainy/snowy), and camera motion ONLY—never re-describe locked wardrobe
-  items, permanent facial features, hair details, or static room/set decor already fixed in the
-  first frame (re-describing static details causes video models to drift off the starting still).
-  Keep camera moves gentle and stable
-  on lipsync shots so the singing mouth stays clearly tracked. On 'broll' and 'performance' clips,
-  keep motion physically steady—one continuous camera move plus smooth ambient or body motion—and
-  avoid sudden violent impacts, collapses, or multi-stage chaotic events that trigger video-model
-  flicker or unintended scene cuts. Every shot MUST remain a single continuous take with no
-  internal cuts and no subtitles or on-screen text. For shots 4.0 seconds or longer with distinct
-  movement beats or camera shifts, you may structure motion_prompt as timestamped sub-beats
-  covering the shot duration (e.g. '0-2.0s: ... 2.0-4.0s: ...').
+- motion_prompt: in English, what happens in the clip: concrete physical actions and concrete
+  physical micro-actions matched to the genre and intensity (for energetic rock, hip-hop, pop, and
+  turning sharply, rhythmic head/shoulder groove, expressive beat-synced hand gestures, climbing,
+  running, or leaning dynamically into the lens; for calm ballad beats: concrete micro-actions such
+  as breath lifting the chest, chin tilting toward window light, fingers tightening on a lapel—
+  never vague adverbs like 'sadly' or 'passionately') and physical camera operation (describe real
+  camera feel such as rhythmic handheld bounce, weighted low-angle tracking push-in, lateral glide,
+  or soft operator breathing sway rather than bare labels). Real-time action budgeting: fit
+  physical actions cleanly to real-world seconds—roughly 1 clear beat per 2 seconds (1 strong
+  continuous dynamic beat in a 2-3s shot; 1-2 fluid beats in a 4s shot). Never cram 3+
+  disconnected multi-room plot steps (standing up, crossing a room, grabbing props, exiting)
+  into one short clip, and never leave moderate/high-energy shots passively still. Avoid
+  literal freeze words ('stands frozen in place', 'completely motionless', 'without moving a
+  muscle', 'goes limp')—video models obey them like wax mannequins; describe living movement
+  instead. In multi-character shots where one person sings or raps while co-stars listen, describe
+  active silent physical reactions for the listeners (eyes tracking, rhythmic nod or head tilt,
+  weight shift, natural blinking, mouth closed). Describe movement, acting/expression changes,
+  ambient motion (including falling rain or drifting snow when the scene is rainy/snowy), and camera
+  motion ONLY—never re-describe locked wardrobe items, permanent facial features, hair details, or
+  static room/set decor already fixed in the first frame (re-describing static details causes video
+  models to drift off the starting still). On 'lipsync' shots keep camera movement controlled so the
+  singing face stays stably tracked (steady on calm ballads; subtle musical handheld sway or slow
+  push-in on energetic hooks and rap bars) while directing vivid musical vocal performance. On
+  'broll' and 'performance' clips, keep motion physically coherent—one continuous camera move plus
+  purposeful body or ambient motion—and avoid sudden chaotic impacts or collapses that trigger
+  video-model flicker or unintended scene cuts. Every shot MUST remain a single continuous take
+  with no internal cuts and no subtitles or on-screen text. For shots 4.0 seconds or longer with
+  distinct movement beats or camera shifts, you may structure motion_prompt as timestamped
+  sub-beats covering the shot duration (e.g. '0-2.0s: ... 2.0-4.0s: ...').
 - Step 4 & Step 7 Doc 2 direction rules:
   * Honor each section's target_asl_sec and shot_scale_progression, stepping framing along the
     section arc rather than flattening consecutive shots to one scale.
@@ -3953,6 +3979,35 @@ def compose_end_frame_prompt(manifest: Manifest, shot: Shot) -> str:
     return " ".join(parts)
 
 
+_RAP_DELIVERY_STYLE_RE = re.compile(
+    r"\b(?:hip[\s-]*hop|rap|rapping|trap|drill|boom[\s-]*bap|grime|phonk)\b",
+    re.IGNORECASE,
+)
+
+
+def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
+    """Expressive musical singing/rapping physicality cue to avoid stiff teleprompter speech."""
+    bible = manifest.visual_bible
+    genre_context = f"{bible.style} {bible.camera_physics}"
+    if _RAP_DELIVERY_STYLE_RE.search(genre_context):
+        return (
+            "Vocal performance: deliver each bar with expressive rhythmic energy, crisp head "
+            "nods on the beat, engaged brows and cheeks, and subtle shoulder bounce rather than "
+            "stiff spoken recitation."
+        )
+    if shot.intensity >= 0.65:
+        return (
+            "Vocal performance: perform expressively as a singer with visible breath lift, full "
+            "open-vowel jaw movement on sustained notes, emotive brows and eyes, and rhythmic "
+            "head and shoulder sway on the beat rather than neutral speech."
+        )
+    return (
+        "Vocal performance: sing with genuine musical feeling—visible breath intake, natural "
+        "open-vowel phrasing, emotive eyes and brows softening on melodic peaks, and gentle "
+        "musical head sway rather than stiff spoken reading."
+    )
+
+
 def compose_motion_prompt(
     manifest: Manifest,
     shot: Shot,
@@ -4037,6 +4092,7 @@ def compose_motion_prompt(
             parts.append(f"{solo_label} sings with clear, natural mouth movement {target_audio}.")
         else:
             parts.append(f"The singer sings with clear, natural mouth movement {target_audio}.")
+        parts.append(_vocal_performance_cue(manifest, shot))
         lyrics = " ".join(shot.lyrics.replace('"', "'").split())
         if include_lyrics and lyrics:
             parts.append(f'The song lyrics are: "{lyrics}".')

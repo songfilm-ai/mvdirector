@@ -62,6 +62,8 @@ _HIGH_ENERGY = 0.70
 _FIT_WEIGHT = 3.0
 _SALIENCE_WEIGHT = 1.0
 _MIN_VOCAL_GAP = 0.25
+_MIN_LINE_GAP = 0.08
+_LINE_EDGE_TOL = 0.12
 _LONE_SIGNAL_BONUS = 0.8
 # Closest two singer handoffs may sit as hard anchors: a lip-sync shot shorter than this
 # is unreadable. Closer handoffs merge into one shot staged from its dominant voice.
@@ -621,6 +623,7 @@ def _candidate_salience(
         for ln in analysis.lyric_lines
         if ln.start is not None and ln.end is not None and ln.end > ln.start
     ]
+    aligned_lines = _aligned_phrase_lines(analysis)
     windows = analysis.vocal_windows
     words = feats.word_spans
     locked_spans = [
@@ -672,25 +675,47 @@ def _candidate_salience(
             if w.start + 0.12 < t < w.end - 0.12:
                 inside_window = w
                 break
+        inside_aligned_line = any(s + 0.10 < t < e - 0.10 for s, e in aligned_lines)
+        at_line_boundary = bool(aligned_lines) and (
+            not inside_aligned_line
+            and (
+                any(
+                    a_e - 0.05 <= t <= b_s + 0.05 and b_s >= a_e - 0.02
+                    for (_, a_e), (b_s, _) in zip(aligned_lines[:-1], aligned_lines[1:])
+                )
+                or any(0.0 <= s - t <= _LINE_EDGE_TOL for s, _ in aligned_lines)
+                or any(0.0 <= t - e <= _LINE_EDGE_TOL for _, e in aligned_lines)
+            )
+        )
         if inside_window is None:
             between = any(
                 a.end <= t <= b.start and b.start - a.end >= _MIN_VOCAL_GAP
                 for a, b in zip(windows[:-1], windows[1:])
             )
-            if between:
-                score += profile.breath_weight * (1.0 + loose)  # breath between phrases
+            if between or at_line_boundary:
+                bonus_scale = 1.2 if at_line_boundary else 1.0
+                score += bonus_scale * profile.breath_weight * (1.0 + loose)
         else:
-            score -= 0.5
-            bar_i = _bar_index(bars, t)
-            if inside_window.duration >= 2.0 and energy and energy[bar_i] >= 0.75:
-                score -= 1.5  # sustained vocal climax: never cut across the singer's mouth
+            if at_line_boundary:
+                # Real line/phrase boundary inside a continuous vocal window: prefer cutting here
+                # instead of slicing mid-sentence.
+                score += 1.2 * profile.breath_weight * (1.0 + loose)
+            else:
+                score -= 0.5
+                bar_i = _bar_index(bars, t)
+                if inside_window.duration >= 2.0 and energy and energy[bar_i] >= 0.75:
+                    score -= 1.5  # sustained vocal climax: never cut across the singer's mouth
         if words:
             if any(w.start + 0.03 < t < w.end - 0.03 for w in words):
                 score -= 2.5  # mid-word: the jarring cut across a sung syllable
+            elif inside_aligned_line:
+                score -= 1.4  # inside an aligned lyric phrase: prefer line boundary/breath
             elif any(s + 0.08 < t < e - 0.08 for s, e in lines):
-                score -= 0.5  # between words inside a line: allowed, but a line break is better
+                score -= 0.5  # between words inside an unaligned line
+        elif inside_aligned_line:
+            score -= 2.0  # aligned lyric line interior without word timestamps: likely mid-phrase
         elif any(s + 0.08 < t < e - 0.08 for s, e in lines):
-            score -= 1.0  # no word timing: a line interior may be mid-word
+            score -= 1.0  # no word timing: an unaligned line interior may be mid-word
         if locked_spans and any(s + 0.05 < t < e - 0.05 for s, e in locked_spans):
             score -= 2.5  # hard editorial lock (e.g. drum dropout or vocal vulnerability peak)
         scores.append(round(score, 4))
@@ -747,8 +772,17 @@ def _solve_section(
             ]
         return _equal_split(a, b, max_clip)  # one uncut hold over the fading tail
     inner = [(t, s) for t, s in zip(times, salience) if a + 1e-6 < t < b - 1e-6]
-    # Only vocal windows reaching into this section can sit inside one of its clips.
-    windows = [w for w in ctx.analysis.vocal_windows if w.end > a - 0.2 and w.start < b + 0.2]
+    # Reward clips that hold complete vocal phrases (aligned lyric lines when available, else
+    # coarse vocal windows) so cuts avoid chopping sung lines in half.
+    aligned_lines = _aligned_phrase_lines(ctx.analysis)
+    if aligned_lines:
+        phrase_spans = [
+            TimeSpan(start=s, end=e) for s, e in aligned_lines if e > a - 0.2 and s < b + 0.2
+        ]
+    else:
+        phrase_spans = [
+            w for w in ctx.analysis.vocal_windows if w.end > a - 0.2 and w.start < b + 0.2
+        ]
     bars = ctx.analysis.bars
     fills = _fill_bars(ctx.analysis, ctx.feats)
     profile = section.profile
@@ -783,9 +817,9 @@ def _solve_section(
                 miss = math.log2(lo_s / dur) if dur < lo_s else max(0.0, math.log2(dur / hi_s))
                 fit = miss + miss * miss
                 continuity = sum(
-                    min(1.0, w.duration)
-                    for w in windows
-                    if pts[i] - 0.12 <= w.start and w.end <= pts[j] + 0.12
+                    min(1.0, sp.duration)
+                    for sp in phrase_spans
+                    if pts[i] - 0.12 <= sp.start and sp.end <= pts[j] + 0.12
                 )
                 clip_cost = (
                     _FIT_WEIGHT * fit
@@ -846,12 +880,9 @@ def _solve_section(
     return chosen if chosen is not None else _equal_split(a, b, max_clip)
 
 
-def _vocal_lines(analysis: Analysis) -> list[tuple[float, float]]:
-    """Sung phrases with real breaths between them: aligned lyric lines, else vocal windows.
-
-    Estimated line timings tile the vocal windows end to end and carry no breath information.
-    """
-    lines = sorted(
+def _aligned_phrase_lines(analysis: Analysis) -> list[tuple[float, float]]:
+    """Aligned sung lyric lines ``(start, end)`` carrying real acoustic phrase boundaries."""
+    return sorted(
         (ln.start, ln.end)
         for ln in analysis.lyric_lines
         if ln.start is not None
@@ -859,6 +890,14 @@ def _vocal_lines(analysis: Analysis) -> list[tuple[float, float]]:
         and ln.end > ln.start
         and ln.timing_source == "aligned"
     )
+
+
+def _vocal_lines(analysis: Analysis) -> list[tuple[float, float]]:
+    """Sung phrases with real breaths between them: aligned lyric lines, else vocal windows.
+
+    Estimated line timings tile the vocal windows end to end and carry no breath information.
+    """
+    lines = _aligned_phrase_lines(analysis)
     if len(lines) >= 2:
         return lines
     return [(w.start, w.end) for w in analysis.vocal_windows]
@@ -992,8 +1031,8 @@ def _apply_anticipation(
         return floor - 1e-6 <= span <= max_clip + 1e-6
 
     def _lands_in_vocal(t: float, original: float) -> bool:
-        if words:
-            return any(w.start < t < w.end and not w.start < original < w.end for w in words)
+        if words and any(w.start < t < w.end and not w.start < original < w.end for w in words):
+            return True
         return any(s < t < e and not s < original < e for s, e in lines)
 
     out = [cuts[0]]
@@ -1087,6 +1126,31 @@ def scored_cut_points(
         entry = w.start - _PHRASE_ENTRY_LEAD / 2
         if entry > 0.0 and _pulse_at(ctx, entry) < _LOOSE_PULSE:
             pool.add(round(entry, 3))  # off the grid, the phrase entry is the cut point
+    aligned_lines = _aligned_phrase_lines(analysis)
+    for idx, (line_s, line_e) in enumerate(aligned_lines):
+        prev_end = aligned_lines[idx - 1][1] if idx > 0 else 0.0
+        next_start = aligned_lines[idx + 1][0] if idx + 1 < len(aligned_lines) else duration
+        if idx > 0 and line_s >= prev_end - 0.02:
+            gap = line_s - prev_end
+            if gap >= 0.25:
+                gap_t = line_s - 0.06
+            elif gap >= _MIN_LINE_GAP:
+                gap_t = 0.5 * (prev_end + line_s)
+            else:
+                gap_t = line_s
+            if beat_arr.size > 0:
+                nearest = float(beat_arr[int(np.argmin(np.abs(beat_arr - gap_t)))])
+                in_gap = prev_end - 0.02 <= nearest <= line_s + 0.02
+                on_grid = in_gap and _pulse_at(ctx, gap_t) >= _LOOSE_PULSE
+                pool.add(round(nearest if on_grid else gap_t, 3))
+            else:
+                pool.add(round(gap_t, 3))
+        elif idx == 0 and line_s >= 0.15:
+            pool.add(round(max(0.0, line_s - 0.06), 3))
+        if (idx == len(aligned_lines) - 1 and duration - line_e >= 0.15) or (
+            next_start - line_e >= 0.35
+        ):
+            pool.add(round(min(duration, line_e + 0.06), 3))
     pool.update(hints)
     times = sorted(t for t in pool if 0.0 < t < duration)
 

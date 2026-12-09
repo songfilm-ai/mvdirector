@@ -533,3 +533,276 @@ def floor_range(genre: str) -> float:
     return min(
         min(PROFILES[name].floor_seconds, PROFILES[name].rising_floor_seconds) for name in pair
     )
+
+
+@dataclass(frozen=True)
+class GenreDirectingSpec:
+    """Genre-authentic directing, camera, performance, and lighting grammar for planning."""
+
+    genre: str
+    visual_ethos: str
+    camera_language: str
+    performance_energy: str
+    lighting_and_texture: str
+    lipsync_delivery: str
+    editing_rhythm: str
+
+
+DIRECTING_SPECS: dict[str, GenreDirectingSpec] = {
+    "hiphop": GenreDirectingSpec(
+        genre="hiphop",
+        visual_ethos=(
+            "Performance-forward presence, charisma, rhythmic command, and authentic cultural "
+            "grounding (neighborhood, street, stage, or bold stylized auteur world) rather than "
+            "passive theater or quiet stage-play staging."
+        ),
+        camera_language=(
+            "Low-angle power framing looking slightly up at the artist, wide-angle proximity, "
+            "kinetic handheld bounce or weighted tracking push-ins on hard bars and punchlines, "
+            "and forward-walking camera retreats; avoid passive locked-off tripods on active "
+            "verses and hooks."
+        ),
+        performance_energy=(
+            "Assertive, physically alive performance: rhythmic head nods on the snare, leaning "
+            "into the lens on emphatic bars, pacing or striding with command, shoulder groove, "
+            "and expressive hand/arm cadence gestures kept below chin height so the mouth stays "
+            "unobstructed. Never stage energetic rap sections as motionless standing or quiet "
+            "exhaling."
+        ),
+        lighting_and_texture=(
+            "High-contrast chiaroscuro with crisp rim highlights and gritty 16mm/35mm grain for "
+            "grounded tracks, or moody haze with saturated practical/neon accents and beat-timed "
+            "flash hits for modern club/trap energy."
+        ),
+        lipsync_delivery=(
+            "Direct-to-lens rap/vocal performance with rhythmic head bounce on the snare, "
+            "assertive brow and jaw engagement, leaning toward the lens on punchlines, and "
+            "expressive hand cadence below the chin rather than stiff spoken recitation."
+        ),
+        editing_rhythm=(
+            "Cut tightly on kick/snare/808 hits, drum mutes, and bar ends; keep performance energy "
+            "dominant across verses and hooks with dynamic scale shifts and motion match-cuts."
+        ),
+    ),
+    "rock": GenreDirectingSpec(
+        genre="rock",
+        visual_ethos=(
+            "Raw live physical energy, urgency, rebellion, and tactile grit (live spaces, "
+            "garages, corridors, urban/suburban motion) driven by kinetic momentum."
+        ),
+        camera_language=(
+            "Kinetic handheld inertia with organic bounce, low-angle hero framing on performers, "
+            "energetic push-ins and lateral tracking on choruses and crashes, and occasional "
+            "angled dynamism on intense peaks; avoid passive static holds during driving sections."
+        ),
+        performance_energy=(
+            "High-energy physical movement: striding, running, leaning forward into instruments "
+            "or the lens, energetic torso/head motion on drum hits, and active narrative action "
+            "beats rather than sitting still or passively glancing around."
+        ),
+        lighting_and_texture=(
+            "High-contrast natural, practical, or raw backlit stage lighting with tactile film "
+            "grain, atmospheric dust/haze, and dramatic shadow separation."
+        ),
+        lipsync_delivery=(
+            "Passionate live-vocal performance with wide open-vowel jaw movement on belted chorus "
+            "notes, visible breath and chest lift, knitted brows, leaning into the lens, and "
+            "energetic head and shoulder motion on drum accents."
+        ),
+        editing_rhythm=(
+            "Snap cuts to snare hits, drum fills, and cymbal crashes; build from gritty verse "
+            "momentum into punchy, fast-cutting choruses."
+        ),
+    ),
+    "pop": GenreDirectingSpec(
+        genre="pop",
+        visual_ethos=(
+            "Star-centric visual storytelling, bold curated concept/era identity, clean visual "
+            "hooks, and clear set/wardrobe escalation from verse to chorus."
+        ),
+        camera_language=(
+            "Polished gimbal/dolly tracking, expressive close-ups and medium-close star framing, "
+            "smooth lateral glides and lifting arcs in choruses, with motivated movement that "
+            "tracks the beat."
+        ),
+        performance_energy=(
+            "Confident, expressive physical presence with purposeful blocking, rhythmic shoulder "
+            "and torso groove in hooks, and clear visual action rather than static posing."
+        ),
+        lighting_and_texture=(
+            "Clean, flattering key light keeping facial expression readable, cohesive 2-3 hue era "
+            "palette, crisp specular depth, and polished cinematic contrast."
+        ),
+        lipsync_delivery=(
+            "Charismatic musical singing with expressive open-vowel phrasing, deep breath intake, "
+            "engaged eyes and brows that warm or intensify with the melody, and fluid head and "
+            "shoulder musicality on the beat."
+        ),
+        editing_rhythm=(
+            "Snappy structural cuts locked to bar phrases and chorus lifts, escalating cut energy "
+            "on hooks while letting narrative payoffs register clearly."
+        ),
+    ),
+    "dance_pop": GenreDirectingSpec(
+        genre="dance_pop",
+        visual_ethos=(
+            "Kinetic glamour, precision choreography, club/stage spectacle, and vibrant shifting "
+            "color worlds synchronized to the groove."
+        ),
+        camera_language=(
+            "Wide and medium framing that showcases full-body choreography, low-angle hero "
+            "framing during dance breaks, and sleek synchronized dolly glides or rhythmic push-ins."
+        ),
+        performance_energy=(
+            "Continuous rhythmic choreography, beat-locked turns, crisp shoulder/hip groove, and "
+            "synchronized group movement; keep full-body motion active throughout hooks."
+        ),
+        lighting_and_texture=(
+            "Vibrant, high-energy practical/club lighting with crisp specular reflections, "
+            "bold color contrast between verses and choruses, and clean optical sparkle."
+        ),
+        lipsync_delivery=(
+            "Upbeat, rhythm-locked vocal performance with bright open-vowel singing, lively eye "
+            "and brow expression, and continuous beat-synced shoulder and head groove."
+        ),
+        editing_rhythm=(
+            "Tightly beat-matched cuts that switch angles cleanly on movement completions without "
+            "chopping mid-choreography phrase."
+        ),
+    ),
+    "edm": GenreDirectingSpec(
+        genre="edm",
+        visual_ethos=(
+            "Immersive tension-and-release spectacle, collective kinetic euphoria, bold geometric "
+            "light architecture, and surreal atmospheric scale."
+        ),
+        camera_language=(
+            "Sweeping wide reveals, accelerating push-ins through risers and build-ups, and "
+            "fluid gliding or soaring camera release when the drop hits."
+        ),
+        performance_energy=(
+            "Hypnotic rhythmic movement, kinetic silhouette/dancer motion, pulsing crowd or "
+            "environmental energy synchronized to bass and risers."
+        ),
+        lighting_and_texture=(
+            "Deep dark voids pierced by sharp practical beams, volumetric haze, pulsing neon "
+            "color shifts, and dramatic high-contrast flash/strobe accents on drops."
+        ),
+        lipsync_delivery=(
+            "Soaring, emotive vocal delivery with open-vowel sustained phrasing, lifted chin on "
+            "climactic notes, eyes briefly closing on soaring hooks, and rhythmic body sway."
+        ),
+        editing_rhythm=(
+            "Mirror build-up tension with accelerating cuts into the drop, releasing into bold "
+            "wide motion or rhythmic pulse on 16-beat macro phrases."
+        ),
+    ),
+    "ballad": GenreDirectingSpec(
+        genre="ballad",
+        visual_ethos=(
+            "Intimate emotional vulnerability, lyrical storytelling, quiet tactile spaces, and "
+            "room for melody and silence to breathe."
+        ),
+        camera_language=(
+            "Measured slow dolly push-ins, gentle steady handheld, expressive close-ups on eyes "
+            "and hands, and deliberate framing holds that let emotion linger."
+        ),
+        performance_energy=(
+            "Grounded, deeply felt acting: visible breath, subtle weight shifts, tactile prop "
+            "interactions, and gradual emotional builds into the chorus swell."
+        ),
+        lighting_and_texture=(
+            "Soft directional window or practical tungsten key light, gentle chiaroscuro rim "
+            "separation, and warm nostalgic or cool melancholic 35mm texture."
+        ),
+        lipsync_delivery=(
+            "Intimate, deeply felt vocal performance: visible chest breath before each line, "
+            "soft open-vowel phrasing, chin lifting gently on sustained notes, eyes fluttering "
+            "or half-closing on heartfelt peaks rather than staring neutrally."
+        ),
+        editing_rhythm=(
+            "Unhurried, breath-aligned phrasing with longer holds on verses and bridges, letting "
+            "sung lines complete naturally before cutting."
+        ),
+    ),
+}
+
+_SUBGENRE_MODIFIERS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "pop-punk",
+        re.compile(r"\b(?:pop[\s-]*punk|skate\s+punk|punk|emo)\b", re.IGNORECASE),
+        "Sub-genre cue (pop-punk/punk): inject rebellious youth energy, fast kinetic physicality "
+        "(running, climbing, jumping, leaning into the lens), lively handheld inertia, and punchy "
+        "energetic staging—never slow melancholy stillness.",
+    ),
+    (
+        "boom-bap",
+        re.compile(
+            r"\b(?:boom[\s-]*bap|conscious\s+(?:rap|hip[\s-]*hop)|old[\s-]*school\s+hip[\s-]*hop)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (boom-bap/conscious rap): ground in gritty archival 16mm/35mm texture and "
+        "authentic street/community presence while keeping assertive low-angle camera movement, "
+        "rhythmic head nods, and commanding hand cadence active throughout.",
+    ),
+    (
+        "trap-drill",
+        re.compile(r"\b(?:trap|drill|phonk|club\s+rap|grime)\b", re.IGNORECASE),
+        "Sub-genre cue (trap/drill): lean into nocturnal dark haze, sharp practical/neon contrast, "
+        "low wide-angle proximity, aggressive punch-ins on 808 hits, and restless handheld energy.",
+    ),
+    (
+        "rnb-soul",
+        re.compile(r"\b(?:r&b|rnb|neo[\s-]*soul|soul|slow\s+jam)\b", re.IGNORECASE),
+        "Sub-genre cue (R&B/soul): pair velvet practical lighting and fluid smooth dolly/gimbal "
+        "glides with deeply expressive vocal phrasing, warm head sway, and soulful eye engagement.",
+    ),
+    (
+        "acoustic-folk",
+        re.compile(r"\b(?:folk|acoustic|singer[\s-]*songwriter|country)\b", re.IGNORECASE),
+        "Sub-genre cue (acoustic/folk/country): favor warm natural/golden-hour practical light, "
+        "grounded organic camera drift, and sincere lived-in storytelling.",
+    ),
+)
+
+
+def directing_for(genre: str | None, style_text: str = "") -> GenreDirectingSpec:
+    """Return the ``GenreDirectingSpec`` for ``genre`` (inferring from ``style_text`` if needed)."""
+    key = (genre or "").strip().lower()
+    if key not in DIRECTING_SPECS:
+        inferred = infer_genre(style_text=style_text).genre if style_text.strip() else "pop"
+        key = inferred if inferred in DIRECTING_SPECS else "pop"
+    return DIRECTING_SPECS[key]
+
+
+def format_directing_brief(
+    genre: str | None,
+    style_text: str = "",
+    *,
+    compact: bool = False,
+) -> str:
+    """Format genre-authentic directing guidance for Visual Bible or shot-batch LLM prompts."""
+    spec = directing_for(genre, style_text)
+    modifiers = [
+        note for _, pat, note in _SUBGENRE_MODIFIERS if style_text and pat.search(style_text)
+    ]
+    if compact:
+        lines = [
+            f"Genre ({spec.genre}) camera: {spec.camera_language}",
+            f"Genre ({spec.genre}) action & performance: {spec.performance_energy}",
+            f"Genre ({spec.genre}) vocal delivery: {spec.lipsync_delivery}",
+        ]
+        lines.extend(modifiers[:1])
+        return "\n".join(lines)
+    lines = [
+        f"Canonical genre: {spec.genre}",
+        f"- Visual ethos: {spec.visual_ethos}",
+        f"- Camera language: {spec.camera_language}",
+        f"- Performance & action energy: {spec.performance_energy}",
+        f"- Lighting & texture: {spec.lighting_and_texture}",
+        f"- Vocal / lip-sync delivery: {spec.lipsync_delivery}",
+        f"- Editing rhythm: {spec.editing_rhythm}",
+    ]
+    for note in modifiers[:2]:
+        lines.append(f"- {note}")
+    return "\n".join(lines)
