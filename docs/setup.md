@@ -4,7 +4,7 @@
 
 ## Supported Topologies (Setup- & Model-Neutral)
 
-`mvdirector` (`v1.4.0`) has been tested end-to-end **both fully locally and with ComfyUI running on a remote host**. Both ComfyUI and the LLM can run wherever works best for your hardware, using whichever models you choose:
+`mvdirector` (`v1.6.0`) has been tested end-to-end **both fully locally and with ComfyUI running on a remote host**. Both ComfyUI and the LLM can run wherever works best for your hardware, using whichever models you choose:
 
 | Topology | Where ComfyUI runs | Where `mvd` & LLM run | Example `COMFY_URL` |
 |---|---|---|---|
@@ -142,6 +142,7 @@ qc:
 
 - When `qc.llm` is omitted, `VisionJudge` uses the top-level `llm`.
 - When `planning.audio_listen` is `auto` (default) and the main planner does not accept audio input (e.g. Anthropic or OpenAI), `mvd plan` runs a single native-MP3 listening call using `planning.audio_llm` (falling back to `qc.llm` if audio-capable) to capture meter, timbre, and vocal delivery before writing the Visual Bible. Set `planning.audio_listen: never` to skip it.
+- Backends automatically receive provider-agnostic prompt-cache hints (`cache_system` and cacheable content blocks for static Visual Bible & rules prefixes), per-call `max_tokens` ceilings (widened for structured Vision QC verdicts), reasoning-effort hints, and cross-shot JPEG image-block caching to reduce latency and token cost without model-specific configuration.
 
 Set `llm.stream: true` when an `openai` or `openai_compatible` server sits behind a reverse proxy that drops idle connections (for example Cloudflare's 100-second HTTP 524 in front of RunPod vLLM): the reply then arrives in chunks that keep the connection alive. The whole reply is still bounded by `llm.timeout_seconds` and capped at 16 MiB, and a server that ignores `stream: true` and answers with plain JSON is handled too. Other providers ignore the setting.
 

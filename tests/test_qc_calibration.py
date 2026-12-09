@@ -220,7 +220,8 @@ def test_wide_shot_preserves_domino_mask_and_stylized_proportions_while_rear_vie
     composed = prompts.compose_still_prompt(manifest, shot)
     assert "domino mask" in composed.lower()
     assert "7.5 heads tall" not in composed.lower()
-    assert "locked character reference sheet" in composed.lower()
+    assert "stylized proportions" in composed.lower()
+    assert "captured mid-action with natural weight shift" in composed.lower()
 
 
 def test_can_repair_still_allows_wardrobe_character_drift_but_blocks_identity_collapse() -> None:
@@ -1466,7 +1467,7 @@ def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path:
         plate_attached=True,
         bound_references=["reference_image", "set_image"],
     )
-    assert "ignore its bright front studio lighting" in sil_composed
+    assert "ignore its bright studio lighting" in sil_composed
     assert "bright crimson wool coat" not in sil_composed
     assert "one-fifth to one-third of frame height" in sil_composed
 
@@ -1483,7 +1484,7 @@ def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path:
         bound_references=["reference_image", "set_image"],
     )
     assert "match the wide shot's small subject scale and camera angle" in wide_composed
-    assert "obey the shot's exact camera elevation angle" in wide_composed
+    assert "obeying the shot's exact camera elevation" in wide_composed
 
     # 5. Overhead camera wide performance shot skips frontal face_present check when no face is
     # detected, while eye-level shots mentioning "overhead lights" or "directly above" do NOT skip.

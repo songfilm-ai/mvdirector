@@ -354,8 +354,8 @@ def test_nslot_binding_priority_order_secondary_faces_and_prompt_tags(
     assert "@image7 shows the hero prop (Brass Lantern)" in still_prompt
     assert "@image8 shows the hero prop (Pocket Watch)" in still_prompt
     assert (
-        "Match the exact design, scale and details of the prop reference "
-        "(Brass Compass, Brass Lantern, Pocket Watch)."
+        "Match prop reference (Brass Compass, Brass Lantern, Pocket Watch). "
+        "Render strictly one single instance of each referenced hero prop."
     ) in still_prompt
     # Verify all 3 prop files were uploaded to ComfyUI in priority order
     assert fake.upload_files[-3:] == ["compass.png", "lantern.png", "watch.png"]
@@ -426,7 +426,8 @@ def test_compose_still_prompt_prose_disambiguates_secondary_face_and_overflow_pr
     assert "Picture 4 defines Kai's close-up facial features" in prose
     assert "Picture 5 defines Brass Compass's design" in prose
     assert (
-        "Match the exact design, scale and details of the prop reference (Brass Compass)."
+        "Match prop reference (Brass Compass). "
+        "Render strictly one single instance of each referenced hero prop."
     ) in prose
     # Unattached overflow prop retains text description
     assert "Hero prop (Brass Lantern): Dented copper lantern" in prose

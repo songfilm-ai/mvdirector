@@ -40,8 +40,11 @@ Each workflow needs two files:
 | `lipsync_duet` (optional) | Simultaneous two-singer lip-sync clips; falls back to `lipsync` | as `lipsync`, plus `audio_2`, face-guided `mask_1`/`mask_2`, `speaker_mode`, and mod-16 `latent_width`/`latent_height` |
 | `lipsync_rescue` (optional) | Retry fallback after a severe lip-sync failure; falls back to `lipsync` | as `lipsync` |
 | `i2v` | All other clips | as `lipsync`, without `audio` / `audio_video` (unless listed in `required`) |
+| `motion_transfer` (optional) | Shots with `driving_video` motion transfer; falls back to `i2v` | as `i2v`, plus `driving_video` (automatically tempo-retimed/beat-aligned), `lock_mouth`, `detect_face` |
+| `flf2v` (optional) | Non-lipsync first/last-frame shots (`end_frame_path`, opt-in `video.auto_generate_end_frames`, or non-singer `camera_path_zoom`); falls back to `i2v` | as `i2v`, plus `end_image` |
+| `dance` (optional) | Non-lipsync `VideoRole.DANCE_SEQUENCE` choreography shots; falls back to `i2v` | as `i2v` (guarded so prompt-only shots never route to workflows requiring `driving_video` or `end_image`) |
 | `r2v` (optional) | One montage clip per section storyboard (`mvd draft-grid --mode r2v`); falls back to `lipsync`, then `i2v` | as `lipsync`, plus `draft_grid_image` (the section's contact sheet) |
-| `upscale` (optional) | Selective post-review clip upscaling (`mvd upscale`) | `video`, `width`, `height`, `fps`, `seed`, `positive_prompt`, `negative_prompt`, optional `audio`, optional `image` |
+| `upscale` (optional) | Selective post-review clip upscaling (`mvd upscale`) | `video`, `width`, `height`, `scale_multiplier`, `fps`, `seed`, `positive_prompt`, `negative_prompt`, optional `audio`, optional `image` |
 
 ## Neutral starters and deprecated examples
 

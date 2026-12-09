@@ -200,7 +200,8 @@ def test_repair_still_empty_instruction_and_qc_failed_prompts(
     assert "Fix ONLY these defects" not in p1
 
     # Consecutive second repair_still also runs REPAIR_STILL (bypasses one-in-a-row guard)
-    # and when prior QC failed without instruction, uses "Fix ONLY these defects:".
+    # and when prior QC failed with affirmative fix_hint, applies ONLY that edit without
+    # echoing negative issues or internal check prefixes.
     shot2 = res1.manifest.shot(shot.id)
     shot2.still.attempts[-1].qc = QCReport(
         passed=False,
@@ -220,7 +221,33 @@ def test_repair_still_empty_instruction_and_qc_failed_prompts(
     res2 = api.repair_still(custom, shot.id, "", skip_preflight=True, comfy_provider=provider)
     a3 = res2.manifest.shot(shot.id).still.attempts[-1]
     assert a3.strategy is RetryStrategy.REPAIR_STILL
-    assert "Fix ONLY these defects: vision_artifacts: warped hand." in a3.prompt
+    assert "Apply ONLY this edit: keep hand relaxed" in a3.prompt
+    assert "warped hand" not in a3.prompt
+    assert "vision_artifacts:" not in a3.prompt
+
+    # When prior QC failed without fix_hint, falls back to "Fix ONLY these defects:" with check
+    # prefixes stripped.
+    shot3 = res2.manifest.shot(shot.id)
+    shot3.still.attempts[-1].qc = QCReport(
+        passed=False,
+        score=0.5,
+        checks=[
+            CheckResult(
+                name="vision_artifacts",
+                status=CheckStatus.FAILED,
+                detail="warped hand",
+                fix_hint=None,
+            )
+        ],
+    )
+    shot3.still.status = AssetStatus.EXHAUSTED
+    custom.save_manifest(res2.manifest)
+    _patch_gates(monkeypatch, [True])
+    res3 = api.repair_still(custom, shot.id, "", skip_preflight=True, comfy_provider=provider)
+    a4 = res3.manifest.shot(shot.id).still.attempts[-1]
+    assert a4.strategy is RetryStrategy.REPAIR_STILL
+    assert "Fix ONLY these defects: warped hand." in a4.prompt
+    assert "vision_artifacts:" not in a4.prompt
 
 
 def test_repair_still_uses_selected_attempt_not_last_regressed_attempt(

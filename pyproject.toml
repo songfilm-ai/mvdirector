@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mvdirector"
-version = "1.5.0"
+version = "1.6.0"
 description = "Manifest-driven pipeline that plans, generates, quality-checks and assembles lip-synced music videos with ComfyUI."
 readme = "README.md"
 license = { file = "LICENSE" }

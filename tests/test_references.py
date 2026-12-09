@@ -302,15 +302,20 @@ def test_plates_are_generated_for_every_set(project, staged, sample_png):
         "the_stage_candidate_01.png",
         "the_stage_candidate_02.png",
     ]
-    prompt = fake.queued[0]["1"]["inputs"]["text"]
-    assert "a narrow black corridor" in prompt and "completely empty of people" in prompt
-    assert "glossy" in prompt
-    assert "people" in fake.queued[0]["1"]["inputs"]["negative"]
+    assert len(fake.queued) == 4
+    prompts_by_text = [g["1"]["inputs"]["text"] for g in fake.queued]
+    assert sum("a narrow black corridor" in p for p in prompts_by_text) == 2
+    assert sum("a large black stage" in p for p in prompts_by_text) == 2
     video = project.config.video
-    assert (fake.queued[0]["2"]["inputs"]["width"], fake.queued[0]["2"]["inputs"]["height"]) == (
-        video.width,
-        video.height,
-    )
+    for queued_graph in fake.queued:
+        prompt = queued_graph["1"]["inputs"]["text"]
+        assert "completely empty of people" in prompt
+        assert "glossy" in prompt
+        assert "people" in queued_graph["1"]["inputs"]["negative"]
+        assert (
+            queued_graph["2"]["inputs"]["width"],
+            queued_graph["2"]["inputs"]["height"],
+        ) == (video.width, video.height)
     assert len({g["2"]["inputs"]["seed"] for g in fake.queued}) == 4
 
 
@@ -471,7 +476,10 @@ def test_a_plate_replaces_the_text_description_in_the_prompt(project, staged, tm
     plates.lock_plate(project, staged, image, "Corridor")
     run_still(project, staged, FakeComfy(png=sample_png), "s002")
     prompt = staged.shot("s002").still.attempts[0].prompt
-    assert "fifth reference image shows the location" in prompt
+    assert (
+        "Picture 5 defines the location (preserve its architectural materials and palette" in prompt
+    )
+    assert "fifth reference image shows" not in prompt
     assert "a narrow black corridor" not in prompt
     # A set without a plate keeps its text description.
     lock(project, staged, tmp_path, "bare")
@@ -540,8 +548,12 @@ def test_lock_commands_update_the_manifest(project, staged, tmp_path):
 
 
 def spec_for(staged, framing):
-    shot = staged.shot("s002")
-    shot.framing = framing
+    shot = staged.shot("s002").model_copy(
+        update={
+            "framing": framing,
+            "still_prompt": "The singer performs directly to camera, restrained mood.",
+        }
+    )
     return vision.VisionJudge.specification(shot, staged)
 
 

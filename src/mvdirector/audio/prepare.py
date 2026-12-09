@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -442,11 +441,8 @@ def _ingest_mix(src: Path, dst: Path, *, overwrite: bool) -> Path:
     )
 
 
-_MIX_STEM_NAMES = frozenset({"mix", "master", "full mix", "full_mix", "song", "track"})
-
-
 def _is_explicit_mix_name(path: Path) -> bool:
-    return stem_pack_mod.clean_stem_label(path.name).lower() in _MIX_STEM_NAMES
+    return stem_pack_mod.is_explicit_mix_stem_name(path.name)
 
 
 def _discover_dropped_stem_sources(project: Project, stems_dir: Path) -> list[Path]:
@@ -472,34 +468,17 @@ def _discover_dropped_stem_sources(project: Project, stems_dir: Path) -> list[Pa
     return found
 
 
-def _norm_title_words(text: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
-    return re.sub(r"\b(?:stems?|tracks?|pack|wav|mp3|audio)\b", "", cleaned).strip()
-
-
 def _extract_dir_master_mix(folder: Path, project_title: str) -> tuple[Path | None, list[Path]]:
     """Detect a master mix file sitting alongside stems inside ``folder``."""
     entries = stem_pack_mod._collect_directory_sources(folder)
-    audio_files = [p for p in entries if p.suffix.lower() in stem_pack_mod.STEM_AUDIO_SUFFIXES]
-    recognized = [p for p in audio_files if stem_pack_mod.classify_stem_name(p.name) != "other"]
-    if len(recognized) < 3:
-        return None, [folder]
-    unrecognized = [p for p in audio_files if stem_pack_mod.classify_stem_name(p.name) == "other"]
-    explicit = [p for p in unrecognized if _is_explicit_mix_name(p)]
-    candidate: Path | None = None
-    if len(explicit) == 1:
-        candidate = explicit[0]
-    elif len(unrecognized) == 1:
-        cand = unrecognized[0]
-        cand_norm = _norm_title_words(cand.stem)
-        folder_norm = _norm_title_words(folder.name)
-        title_norm = _norm_title_words(project_title)
-        matches_title = bool(title_norm) and cand_norm == title_norm
-        if cand_norm and (cand_norm == folder_norm or matches_title):
-            candidate = cand
+    candidate, rest = stem_pack_mod.partition_master_mix_from_stems(
+        entries,
+        project_title=project_title,
+        folder_name=folder.name,
+    )
     if candidate is None:
         return None, [folder]
-    return candidate, [p for p in entries if p != candidate]
+    return candidate, rest
 
 
 def _partition_prepare_inputs(

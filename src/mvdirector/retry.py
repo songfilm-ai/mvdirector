@@ -94,7 +94,20 @@ class _RewriteReply(BaseModel):
     prompt: str
 
 
-_PROMPT_FAILURE_CHECKS = frozenset({"vision_spec", "no_people", "face_framing"})
+_PROMPT_FAILURE_CHECKS = frozenset({"vision_spec", "no_people", "face_framing", "face_present"})
+
+
+def _is_prompt_failure_check(check: CheckResult) -> bool:
+    """True when a failed check is best fixed by rewriting the prompt before new seeds."""
+    if check.name in _PROMPT_FAILURE_CHECKS:
+        return True
+    if _has_structural_still_failure((check,)):
+        return True
+    return (
+        check.name == "temporal" and check.hard and "almost static" in (check.detail or "").lower()
+    )
+
+
 _REPAIRABLE_STILL_CHECKS = frozenset(
     {"vision_spec", "vision_artifacts", "no_people", "vision_character"}
 )
@@ -105,19 +118,40 @@ _STRUCTURAL_REPAIR_BLOCK_RE = re.compile(
     r"(?:eye[\s-]level|low|high|rear|front[\s-]facing|frontal|straight[\s-]on)\b[^.;\n]{0,40}"
     r"\b(?:instead\s+of|rather\s+than)\b[^.;\n]{0,50}"
     r"\b(?:angle|view|perspective|overhead|top[\s-]down|oblique|three[\s-]quarter|3/4|side|"
-    r"elevation|height|behind)|"
-    r"wrong\s+camera\s+angle|"
+    r"elevation|height|behind|turned|turning|profile|walking\s+away)|"
+    r"wrong\s+(?:camera\s+)?(?:angle|elevation|height|distance|framing|perspective|composition)|"
     r"rather\s+than\s+(?:the\s+)?(?:specified|requested)\s+(?:side|three[\s-]quarter|3/4|high|low)\s+(?:angle|view)|"
-    r"(?:front[\s-]lit|fully\s+(?:lit|illuminated)\s+from\s+the\s+front|directly\s+illuminated)"
-    r"\s+(?:instead\s+of|rather\s+than)\b[^.;\n]{0,60}\bsilhouette|"
+    r"(?:cutout|pasted[\s-]*(?:on|onto|in)|sticker[\s-]*like|composited\s+(?:cutout|onto))|"
+    r"(?:stiff|rigid|flat|awkward|frozen|copied|studio)\s+(?:front[\s-]*facing|frontal|reference(?:[\s-]+sheet)?)\s+pose|"
+    r"copied\s+(?:the\s+)?reference\s+(?:sheet\s+)?pose|"
+    r"(?:front[\s-]*lit|brightly\s+lit|fully\s+(?:lit|illuminated)(?:\s+from\s+the\s+front)?|"
+    r"directly\s+illuminated|visible\s+facial\s+features)\b[^.;\n]{0,60}"
+    r"\b(?:instead\s+of|rather\s+than|in\s+(?:a|the))\b[^.;\n]{0,40}\bsilhouette|"
+    r"silhouette\s+(?:is\s+)?(?:front[\s-]*lit|brightly\s+lit|illuminated|inverted|missing|absent|not\s+dark)|"
+    r"not\s+(?:a\s+)?(?:dark\s+|backlit\s+)?silhouette|"
+    r"(?:inverted|wrong)\s+(?:silhouette\s+)?lighting\s+polarity|"
     r"framing\s+is\s+(?:a\s+)?(?:wider|tighter|closer|medium|wide|extreme\s+wide|full[\s-]body)"
     r"\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)|"
+    r"(?:close[\s-]?up|medium(?:\s+close)?|wide|full[\s-]body|establishing)\s+"
+    r"(?:shot|view|framing)?\s*(?:instead\s+of|rather\s+than)\s+"
+    r"(?:a\s+)?(?:close[\s-]?up|medium|wide|extreme\s+wide|full[\s-]body|establishing|overhead|macro)|"
     r"(?:framed|closer)\s+and\s+larger\b[^.;\n]{0,40}\brather\s+than|"
     r"shows?\s+full\s+body\s+rather\s+than|"
     r"tight\s+framing\s+reduces|"
-    r"too\s+(?:tight|close|large)\s+for\s+(?:a\s+)?(?:wide|medium)|"
+    r"too\s+(?:tight|close|large|far|distant)\s+for\s+(?:a\s+)?(?:wide|medium|full[\s-]body|establishing|close[\s-]?up)|"
+    r"(?:head|face|feet|legs|body)\s+(?:is|are)\s+(?:cropped\s+out|cut\s+off)|"
     r"framed\s+directly\s+from\s+behind|"
-    r"facing\s+forward\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)\s+(?:the\s+)?(?:back|turning)|"
+    r"(?:facing\s+forward|facing\s+the\s+camera|looking\s+(?:straight\s+)?(?:at|into)\s+the\s+camera)"
+    r"\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than)|"
+    r"(?:duplicate[sd]?|cloned?|extra|unrequested|spurious)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?:character|person|performer|singer|vocalist|figure|man|woman|subject|people|figures)s?|"
+    r"(?:second|two|multiple|only\s+one)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?:character|person|performer|singer|vocalist|figure|people|figures)s?"
+    r"\b[^.;\n]{0,40}\b(?:instead\s+of|rather\s+than|appear|present|visible)|"
+    r"(?:character|performer|singer|vocalist|subject|person)\s+(?:is\s+)?"
+    r"(?:missing|absent|not\s+(?:visible|present|in\s+frame))|"
+    r"(?:missing|absent)\s+(?:lead\s+|secondary\s+|co[\s-]?)?(?:character|performer|singer|vocalist|subject)|"
+    r"wrong\s+(?:number|count)\s+of\s+(?:characters|people|performers|singers|figures)|"
     r"wardrobe(?:\s+state)?\s+(?:mismatch|discrepancy)|"
     r"(?:hero|focal)\s+prop\b[^.;\n]{0,40}\b(?:is\s+)?missing|"
     r"missing\s+from\s+the\s+(?:[a-z]+(?:\s+[a-z]+)?)|"
@@ -127,6 +161,20 @@ _STRUCTURAL_REPAIR_BLOCK_RE = re.compile(
     r"studio\s+(?:background|backdrop)\s+(?:instead\s+of|rather\s+than)|"
     r"(?:plain|blank|solid)\s+(?:off[\s-]?white|white|dark\s+gray|dark\s+grey|gray|grey)\s+"
     r"(?:background|backdrop)\s+(?:instead\s+of|rather\s+than)"
+    r")\b",
+    re.IGNORECASE,
+)
+_STRUCTURAL_FIX_HINT_RE = re.compile(
+    r"\b(?:"
+    r"pull\s+(?:the\s+)?camera\s+back"
+    r"|step\s+back\s+to\s+a\s+wide"
+    r"|zoom\s+(?:out|in)"
+    r"|reframe\s+(?:as|to|into)\s+(?:a|an)\s+(?:wide|close[\s-]?up|medium|overhead|full[\s-]body)"
+    r"|shoot\s+from\s+(?:a\s+)?(?:high|low|overhead|top[\s-]down|rear|side|behind)"
+    r"|change\s+(?:the\s+)?(?:camera\s+(?:angle|elevation|distance|height)|framing\s+to|pose\s+from)"
+    r"|render\s+(?:as|in)\s+(?:a\s+)?(?:dark|backlit)\s+silhouette"
+    r"|remove\s+(?:the\s+)?(?:duplicate|second|extra)\s+(?:character|person|performer|singer|figure)"
+    r"|add\s+(?:the\s+)?missing\s+(?:character|performer|singer)"
     r")\b",
     re.IGNORECASE,
 )
@@ -153,9 +201,11 @@ def _has_structural_still_failure(failed_checks: Sequence[CheckResult]) -> bool:
     for check in failed_checks:
         if check.metrics.get("structural_defect", 0.0) >= 0.5:
             return True
-    return any(
-        check.detail and _STRUCTURAL_REPAIR_BLOCK_RE.search(check.detail) for check in failed_checks
-    )
+        if check.detail and _STRUCTURAL_REPAIR_BLOCK_RE.search(check.detail):
+            return True
+        if check.fix_hint and _STRUCTURAL_FIX_HINT_RE.search(check.fix_hint):
+            return True
+    return False
 
 
 # Knuth's 32-bit multiplicative hashing stride keeps sequential retry seeds well-dispersed inside
@@ -273,8 +323,8 @@ class RetryPolicy:
         prior = state.pass_attempts(after_fallback=after_fallback)
         if not self._config.in_place_repair or not prior:
             return False
-        last = prior[-1]
-        if last.path is None or last.qc is None or last.qc.passed:
+        last = next((a for a in reversed(prior) if a.error is None), None)
+        if last is None or last.path is None or last.qc is None or last.qc.passed:
             return False
         failed_names = {c.name for c in last.qc.failed_checks}
         if not failed_names or not failed_names.issubset(_REPAIRABLE_STILL_CHECKS):
@@ -343,14 +393,15 @@ class RetryPolicy:
             last_qc is not None
             and RetryStrategy.REWRITE_PROMPT in ladder
             and RetryStrategy.REWRITE_PROMPT not in used
-            and any(c.name in _PROMPT_FAILURE_CHECKS for c in last_qc.failed_checks)
+            and any(_is_prompt_failure_check(c) for c in last_qc.failed_checks)
         ):
             return RetryStrategy.REWRITE_PROMPT
         if RetryStrategy.REWRITE_PROMPT in used:
             for candidate in ladder:
                 if candidate not in used:
                     return candidate
-        return ladder[min(len(cycle_prior) - 1, len(ladder) - 1)]
+        non_error_count = sum(1 for a in cycle_prior if a.error is None)
+        return ladder[min(max(0, non_error_count - 1), len(ladder) - 1)]
 
     def _rewrite(
         self,
@@ -401,7 +452,11 @@ class RetryPolicy:
             effective_framing = prompts.effective_shot_framing(
                 shot,
                 source_prompt,
-                secondary_text=shot.still_prompt if kind is AssetKind.VIDEO else base,
+                secondary_text=(
+                    (shot.still.prompt_override or shot.still_prompt)
+                    if kind is AssetKind.VIDEO
+                    else base
+                ),
             )
             request = (
                 f"ASSET: {kind.value} for a {shot.type.value} shot, framing "

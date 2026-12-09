@@ -1806,6 +1806,13 @@ def generate(
             and _workflow_bindings_exist(project, "skin_fix")
         ):
             names.append("skin_fix")
+        if (
+            AssetKind.STILL in effective_kinds
+            and project.config.video.auto_generate_end_frames
+            and "flf2v" not in names
+            and _workflow_bindings_exist(project, "flf2v")
+        ):
+            names.append("flf2v")
         if AssetKind.VIDEO in effective_kinds:
             for opt_video_wf in (
                 "hero_video",
@@ -1813,6 +1820,9 @@ def generate(
                 "draft_video",
                 "lipsync_duet",
                 "lipsync_rescue",
+                "motion_transfer",
+                "flf2v",
+                "dance",
             ):
                 if opt_video_wf not in names and _workflow_bindings_exist(project, opt_video_wf):
                     names.append(opt_video_wf)

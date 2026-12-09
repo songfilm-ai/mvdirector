@@ -71,6 +71,7 @@ from mvdirector.models import (
     validate_safe_id,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.glitch_guard import guard_manifest_glitches
 from mvdirector.planning.segmenter import (
     dominant_voice,
     editorial_lock_spans,
@@ -812,6 +813,13 @@ def build_manifest(
                 "broll_shots": sum(1 for s in manifest.shots if s.type != ShotType.LIPSYNC),
             },
         )
+    for shot in manifest.shots:
+        if (
+            shot.type is ShotType.PERFORMANCE
+            and not shot.lock_mouth
+            and ((shot.lyrics or "").strip() or _shot_overlaps_vocals(shot, analysis))
+        ):
+            shot.lock_mouth = True
     _populate_slice_mutes(manifest, analysis, voice_map, solo_vocals=solo_vocals)
     _report_mix(
         manifest.shots,
@@ -953,6 +961,15 @@ def _write_bible(
             )
         if genre_bits:
             parts.append("RHYTHM & DELIVERY PROFILE:\n" + ", ".join(genre_bits))
+        active_genre = (
+            analysis.genre.genre
+            if analysis.genre is not None
+            else genre_mod.infer_genre(style_text=style_text, tempo_bpm=analysis.tempo_bpm).genre
+        )
+        parts.append(
+            "GENRE DIRECTING GRAMMAR (follow this genre's authentic visual & kinetic language):\n"
+            + genre_mod.format_directing_brief(active_genre, style_text)
+        )
         if analysis.stems and analysis.stems.summary:
             parts.append(f"ARRANGEMENT & INSTRUMENTATION:\n{analysis.stems.summary}")
         cue_summary = format_cues_summary(analysis.cues)
@@ -1224,6 +1241,30 @@ def _cutaway_run(shots: list[Shot], position: int) -> int:
             run += 1
             at += step
     return run
+
+
+def _shot_overlaps_vocals(
+    shot: Shot,
+    analysis: Analysis | None,
+    *,
+    min_overlap: float = 0.25,
+) -> bool:
+    """True when ``shot`` overlaps an active vocal window or aligned lyric line."""
+    if analysis is None or shot.end <= shot.start:
+        return False
+    for window in analysis.vocal_windows:
+        if min(shot.end, window.end) - max(shot.start, window.start) >= min_overlap:
+            return True
+    for line in analysis.lyric_lines:
+        if (
+            line.start is not None
+            and line.end is not None
+            and line.end > line.start
+            and line.timing_source == "aligned"
+            and min(shot.end, line.end) - max(shot.start, line.start) >= min_overlap
+        ):
+            return True
+    return False
 
 
 def _is_extended_instrumental_span(
@@ -2933,6 +2974,12 @@ def _direct_shots(
             f"{unavailable_fallback_shots}/{len(manifest.shots)} shots ({unavailable_exc})."
         ) from unavailable_exc
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
+    glitch_report = guard_manifest_glitches(manifest, llm=llm)
+    if glitch_report.rewritten_shot_ids:
+        rewritten_set = set(glitch_report.rewritten_shot_ids)
+        for shot in manifest.shots:
+            if shot.id in rewritten_set:
+                _reconcile_shot_framing_prompts(shot)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
         shot_has_vocals: bool | None = None
@@ -3287,6 +3334,16 @@ def _ask_for_batch(
         bible_summary.append(f"Deliberate subversion: {bible.deliberate_subversion}")
     if bible.escalation_anchor_sec is not None:
         bible_summary.append(f"Escalation anchor: {bible.escalation_anchor_sec:.1f}s")
+    batch_genre = (
+        analysis.genre.genre
+        if analysis is not None and analysis.genre is not None
+        else (genre_mod.infer_genre(style_text=style_text).genre if style_text.strip() else None)
+    )
+    if batch_genre is not None:
+        bible_summary.append(
+            "GENRE ACTION & PERFORMANCE DIRECTIVE:\n"
+            + genre_mod.format_directing_brief(batch_genre, style_text, compact=True)
+        )
     lines.append("\n".join(bible_summary))
     if len(manifest.characters) > 1:
         char_lines = ["CHARACTERS (use these exact character ids):"]
@@ -3442,8 +3499,10 @@ def _ask_for_batch(
     if has_fast_lipsync:
         lines.append(
             "RAPID VOCAL DELIVERY GUIDANCE (vocal_density >= 3.5 syl/s): "
-            "Prefer tight frontal close_up or medium_close framing with a steady camera and "
-            "unobstructed mouth so rapid articulation reads clearly."
+            "Keep the performer's face and mouth clearly visible and stably tracked in close_up "
+            "or medium_close framing while directing assertive, beat-locked vocal/rap performance "
+            "(rhythmic head nods, expressive brows, leaning into punchlines, and below-chin hand "
+            "cadence rather than stiff spoken recitation)."
         )
     if opening_seconds > 0.0 and any(s.is_opening_at(opening_seconds) for s in batch):
         if video_style is VideoStyle.VISUAL:
@@ -3510,7 +3569,7 @@ def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> 
 
 _ANY_SHOT_LABEL_RE = re.compile(
     r"\b(?:(?:extreme|tight|medium)\s+)?close[\s-]?ups?(?:\s+shot)?\b"
-    r"|\b(?:wide|full[\s-]body|medium)\s+shot\b",
+    r"|\b(?:(?:extreme\s+)?wide|establishing|full[\s-]body|medium)\s+shot\b",
     re.IGNORECASE,
 )
 _LOWER_CROP_PHRASE_RE = re.compile(
@@ -3603,6 +3662,48 @@ def _reconcile_tight_framing_prompt(
         if s and not (_TIGHT_FEET_SENTENCE_RE.search(s) and not _UPPER_BODY_KEEP_RE.search(s))
     ]
     return " ".join(kept_sentences) if kept_sentences else updated
+
+
+def reconcile_shot_framing_from_prompt(
+    shot: Shot,
+    *,
+    lipsync_widest: Framing | None = None,
+) -> Framing:
+    """Reconcile ``shot.framing`` against the opening framing clause of ``shot.still_prompt``.
+
+    Guards against false positives (e.g. ``wide eyes`` in a close-up stays ``CLOSE_UP``). For
+    ``LIPSYNC`` shots, respects ``lipsync_widest`` so the mouth remains legible.
+    """
+    opening = prompts.infer_opening_framing(shot.still_prompt)
+    if opening is not None:
+        target = opening
+        if (
+            shot.type is ShotType.LIPSYNC
+            and lipsync_widest is not None
+            and _TIGHT_TO_WIDE.index(target) > _TIGHT_TO_WIDE.index(lipsync_widest)
+        ):
+            target = lipsync_widest
+        if target is not shot.framing:
+            log.info(
+                "%s: reconciling shot.framing %s -> %s from opening still_prompt clause",
+                shot.id,
+                shot.framing.value,
+                target.value,
+            )
+            shot.framing = target
+        return shot.framing
+
+    if shot.type is not ShotType.LIPSYNC:
+        if (
+            shot.framing is not Framing.WIDE
+            and prompts.effective_shot_framing(shot, shot.still_prompt) is Framing.WIDE
+        ):
+            shot.framing = Framing.WIDE
+        elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
+            macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)
+            if macro_match:
+                shot.framing = Framing.MEDIUM_CLOSE if macro_match.group(1) else Framing.CLOSE_UP
+    return shot.framing
 
 
 def _reconcile_shot_framing_prompts(shot: Shot) -> None:
@@ -3748,16 +3849,10 @@ def _apply_creative(
         shot.motion_prompt = _BROLL_PACE_MOTION[pace_label(shot.intensity)]
     else:
         shot.motion_prompt = creative.motion_prompt
-    if shot.type is not ShotType.LIPSYNC:
-        if (
-            shot.framing is not Framing.WIDE
-            and prompts.effective_shot_framing(shot, shot.still_prompt) is Framing.WIDE
-        ):
-            shot.framing = Framing.WIDE
-        elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
-            macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)
-            if macro_match:
-                shot.framing = Framing.MEDIUM_CLOSE if macro_match.group(1) else Framing.CLOSE_UP
+    reconcile_shot_framing_from_prompt(
+        shot,
+        lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
+    )
     _reconcile_shot_framing_prompts(shot)
 
 
@@ -3971,7 +4066,10 @@ def _derive_camera_physics(style_text: str, analysis: Analysis, config: ProjectC
     if _BALLAD_ACOUSTIC_PHYSICS_RE.search(combined):
         return "Measured slow dolly push-ins with organic steadiness and shallow depth of field."
     if _HIPHOP_PHYSICS_RE.search(combined):
-        return "Weighted low-angle dolly tracking and deliberate kinetic push-ins."
+        return (
+            "Low-angle power framing with rhythmic handheld bounce, weighted dolly tracking, and "
+            "punchy kinetic push-ins on hard bars."
+        )
     return "Motivated dolly push-ins and steady framing aligned with the song's rhythmic inertia."
 
 

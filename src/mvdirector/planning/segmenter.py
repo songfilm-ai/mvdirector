@@ -283,6 +283,7 @@ def shift_cuts_off_words(
     locks: Sequence[TimeSpan] = (),
     protected: set[float] | None = None,
     word_spans: Sequence[TimeSpan] | None = None,
+    min_clip_override: float | None = None,
 ) -> list[float]:
     """Locally nudge interior cuts off split sung words using a BPM- and genre-scaled window.
 
@@ -317,6 +318,7 @@ def shift_cuts_off_words(
     protected_set = protected or set()
     result = list(points)
 
+    min_clip = video.min_clip_seconds if min_clip_override is None else min_clip_override
     for idx in range(1, len(result) - 1):
         cut = result[idx]
         if round(cut, 3) in protected_set:
@@ -342,8 +344,8 @@ def shift_cuts_off_words(
             if any((other.start + margin) < cand < (other.end - margin) for other in spans):
                 continue
             if (
-                cand - prev_cut >= video.min_clip_seconds - 1e-6
-                and next_cut - cand >= video.min_clip_seconds - 1e-6
+                cand - prev_cut >= min_clip - 1e-6
+                and next_cut - cand >= min_clip - 1e-6
                 and cand - prev_cut <= video.max_clip_seconds + 1e-6
                 and next_cut - cand <= video.max_clip_seconds + 1e-6
             ):
@@ -909,12 +911,28 @@ def cut_points(
             analysis, video, handoff_cuts=handoff_cuts, genre_override=genre_override
         )
         if scored:
+            floor = minimum_floor(analysis, video, genre_override)
+            word_spans = (
+                list(analysis.cut_features.word_spans)
+                if analysis.cut_features is not None and analysis.cut_features.word_spans
+                else None
+            )
+            scored = shift_cuts_off_words(
+                scored,
+                analysis,
+                video,
+                genre_override=genre_override,
+                locks=editorial_lock_spans(analysis, split_at=handoff_cuts),
+                protected={round(h, 3) for h in handoff_cuts},
+                word_spans=word_spans,
+                min_clip_override=floor,
+            )
             return _run_pacing_plugin(
                 scored,
                 analysis,
                 video,
                 pacing_plugin,
-                floor_override=minimum_floor(analysis, video, genre_override),
+                floor_override=floor,
             )
         log.warning("Scored cutter needs a beat grid; falling back to bar cuts.")
     points = [0.0]

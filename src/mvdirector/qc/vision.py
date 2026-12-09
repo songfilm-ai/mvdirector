@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import math
-import re
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -21,9 +20,13 @@ from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import AssetKind, Character, Framing, Manifest, Shot, ShotType
 from mvdirector.planning.prompts import (
+    _QUOTED_DIEGETIC_TEXT_RE as _QUOTED_DIEGETIC_TEXT_RE,
+)
+from mvdirector.planning.prompts import (
     effective_shot_framing,
     exclusion_core,
     extract_negative_exclusions,
+    has_quoted_diegetic_text,
     has_stylized_proportions,
     is_hands_detail_prompt,
     is_prop_excluded_or_destroyed,
@@ -32,6 +35,9 @@ from mvdirector.planning.prompts import (
     join_names,
     merged_learned_rules,
     uses_fallback_wardrobe_sheet,
+)
+from mvdirector.planning.prompts import (
+    forbids_text_or_logo as _forbids_text_or_logo,
 )
 
 _SCORING_CALIBRATION_TEMPLATE = """Scoring calibration:
@@ -43,30 +49,6 @@ _SCORING_CALIBRATION_TEMPLATE = """Scoring calibration:
   wrong-category or warped focal props, duplicated singular props, or extra unrequested figures
   MUST score clearly below {cutoff:.2f} and be named in 'issues'.
 - Never assign a lukewarm {lo:.2f}-{hi:.2f} score to a clean image/clip with empty 'issues'."""
-
-_TEXT_LOGO_EXCLUSION_RE = re.compile(
-    r"\b(?:text|letters?|lettering|words?|writing|handwriting|cursive|typography|"
-    r"logos?|emblems?)\b",
-    re.IGNORECASE,
-)
-_TEXT_LOGO_RULE_BAN_RE = re.compile(
-    r"\b(?:no|never|without|forbid\w*|avoid)\b[^.;\n]{0,40}"
-    r"\b(?:readable\s+)?(?:text|letters?|lettering|words?|writing|handwriting|cursive|"
-    r"typography|logos?|emblems?)\b",
-    re.IGNORECASE,
-)
-_QUOTED_DIEGETIC_TEXT_RE = re.compile(
-    r"\b(?:reading|reads|saying|says|labeled|labelled|inscribed|marked|titled|"
-    r"spelled|spelling|lettering|text)\s+[\"'][^\"']{1,40}[\"']",
-    re.IGNORECASE,
-)
-
-
-def _forbids_text_or_logo(exclusions: Sequence[str], rules: Sequence[str]) -> bool:
-    """True when project exclusions or rules explicitly ban text, letters, writing, or logos."""
-    return any(_TEXT_LOGO_EXCLUSION_RE.search(item) for item in exclusions) or any(
-        _TEXT_LOGO_RULE_BAN_RE.search(rule) for rule in rules
-    )
 
 
 def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) -> str:
@@ -801,7 +783,7 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
             exclusions.append(cleaned)
     if exclusions:
         lines.append("Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions))
-    if _forbids_text_or_logo(exclusions, bible.rules) and not _QUOTED_DIEGETIC_TEXT_RE.search(
+    if _forbids_text_or_logo(exclusions, bible.rules) and not has_quoted_diegetic_text(
         shot.still.prompt_override or shot.still_prompt
     ):
         lines.append(

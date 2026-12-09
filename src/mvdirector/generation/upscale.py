@@ -62,6 +62,8 @@ class _UpscaleJob:
     destination: Path
     #: Probed dimensions of ``source_path``, or ``None`` if unavailable.
     source_size: tuple[int, int] | None
+    #: Probed frame rate of ``source_path`` (or ``video.fps`` fallback) preserved across upscaling.
+    source_fps: int | float
     #: Scale the source to this size before upload (an oversized outlier), else ``None``.
     fit: tuple[int, int] | None
     #: Trim the source to this played frame window before upload, else ``None``.
@@ -76,6 +78,15 @@ _OVERSIZE_AREA_RATIO = 1.2
 _OVERSIZE_ASPECT_TOLERANCE = 0.05
 #: Granularity for computed spatial scale multipliers passed to workflows that accept them.
 _SCALE_MULTIPLIER_STEP = 0.05
+#: Relative FPS difference above which a spatial-only upscale is treated as misstamped.
+_FPS_MISMATCH_TOLERANCE = 0.02
+#: Frame-count match tolerance (fraction of source frames) identifying a spatial-only upscale.
+_FRAME_COUNT_MATCH_RATIO = 0.05
+#: Relative duration match tolerance distinguishing intentional temporal interpolation (e.g. VFI).
+_INTERPOLATION_DURATION_TOLERANCE = 0.12
+#: Sane bounds for probed video FPS so corrupted container headers cannot trigger runaway encoding.
+_MIN_SANE_FPS = 1.0
+_MAX_SANE_FPS = 240.0
 _FIT_CACHE_DIR = "assets/cache/upscale_inputs"
 _TRIM_CACHE_DIR = "assets/cache/upscale_trimmed"
 
@@ -138,7 +149,7 @@ def _upscale_key(
     attempt: int,
     width: int,
     height: int,
-    fps: int,
+    fps: int | float,
     seed: int,
     source_size: tuple[int, int] | None,
     max_chunk_seconds: float | None = None,
@@ -342,6 +353,118 @@ def _info_frames(info: media.MediaInfo | None) -> int:
     return 0
 
 
+def _is_sane_fps(fps: float | None) -> bool:
+    return fps is not None and math.isfinite(fps) and _MIN_SANE_FPS <= fps <= _MAX_SANE_FPS
+
+
+def _effective_upscale_fps(info: media.MediaInfo | None, fallback_fps: int) -> int | float:
+    """Return ``info.fps`` (normalized to ``int`` when integer-valued) or ``fallback_fps``."""
+    if info is not None and _is_sane_fps(info.fps):
+        assert info.fps is not None
+        nearest = round(info.fps)
+        if nearest > 0 and abs(info.fps - nearest) < 1e-3:
+            return int(nearest)
+        return round(info.fps, 6)
+    return int(fallback_fps)
+
+
+def preserve_source_fps(
+    source: Path,
+    output: Path,
+    *,
+    expected_fps: float | None = None,
+) -> bool:
+    """Normalize ``output`` back to ``source``'s frame rate when a spatial upscaler misstamped FPS.
+
+    Spatial video super-resolution workflows emit the same number of frames as ``source``. If a
+    workflow ignores the ``fps`` binding or hardcodes a different container rate (for example
+    stamping a 16 fps clip as 24 fps), the output plays 1.5x fast and ends early, causing assembly
+    to freeze the final frame before every cut. Genuine temporal interpolation workflows (whose
+    frame count scales with the new FPS so duration stays intact) are left untouched.
+
+    Returns ``True`` when ``output`` was normalized in place, ``False`` when already consistent.
+    """
+    in_info = _probe_info(source)
+    out_info = _probe_info(output)
+    if out_info is None or not _is_sane_fps(out_info.fps):
+        return False
+    assert out_info.fps is not None
+    src_fps: float | None = (
+        in_info.fps if (in_info is not None and _is_sane_fps(in_info.fps)) else expected_fps
+    )
+    if not _is_sane_fps(src_fps):
+        return False
+    assert src_fps is not None
+    if abs(out_info.fps - src_fps) / src_fps <= _FPS_MISMATCH_TOLERANCE:
+        return False
+    src_frames = _info_frames(in_info)
+    out_frames = _info_frames(out_info)
+    if src_frames <= 0 or out_frames <= 0:
+        return False
+    src_dur = src_frames / src_fps
+    out_dur = out_frames / out_info.fps
+    if src_dur > 0 and abs(out_dur - src_dur) / src_dur <= _INTERPOLATION_DURATION_TOLERANCE:
+        return False
+    if abs(out_frames - src_frames) > max(2, round(_FRAME_COUNT_MATCH_RATIO * src_frames)):
+        return False
+
+    log.warning(
+        "%s: upscaled clip has %d frames stamped at %.6gf instead of source %.6gf "
+        "(%.2fs vs %.2fs); normalizing timestamps to preserve original duration",
+        output.name,
+        out_frames,
+        out_info.fps,
+        src_fps,
+        out_dur,
+        src_dur,
+    )
+    has_source_audio = bool(in_info is not None and in_info.has_audio)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output.stem}_fps.", suffix=".mp4", dir=output.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        cmd: list[str] = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            str(output.resolve()),
+        ]
+        if has_source_audio:
+            cmd.extend(["-protocol_whitelist", "file", "-i", str(source.resolve())])
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        else:
+            cmd.extend(["-map", "0:v:0", "-an"])
+        cmd.extend(
+            [
+                "-vf",
+                f"setpts=N/({src_fps:.6g}*TB)",
+                "-r",
+                f"{src_fps:.6g}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "12",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        )
+        if has_source_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
+        cmd.extend(["-movflags", "+faststart", str(tmp_path.resolve())])
+        media.run(cmd)
+        os.replace(tmp_path, output)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return True
+
+
 class _ClientPool:
     """Hand each upscale worker a ComfyUI client, one job at a time per client."""
 
@@ -543,6 +666,7 @@ def upscale_videos(
         selected: Attempt,
         video_source: Path,
         *,
+        fps: int | float | None = None,
         scale_multiplier: float | None = None,
         audio_override: Path | None = None,
         use_default_audio: bool = True,
@@ -555,7 +679,7 @@ def upscale_videos(
             ),
             "width": target_w,
             "height": target_h,
-            "fps": video.fps,
+            "fps": video.fps if fps is None else fps,
             "seed": project.config.seed + shot.index,
             "positive_prompt": selected.prompt,
             "negative_prompt": manifest.visual_bible.negative_prompt,
@@ -692,6 +816,7 @@ def upscale_videos(
                             shot,
                             selected,
                             chunk_in,
+                            fps=job.source_fps,
                             scale_multiplier=scale_multiplier,
                             audio_override=chunk_audio,
                             use_default_audio=False,
@@ -707,6 +832,7 @@ def upscale_videos(
                             caller_cancel_event=cancel_event,
                             budget=budget,
                         )
+                    preserve_source_fps(chunk_in, chunk_out, expected_fps=src_fps)
                     return chunk_out
 
                 if n_chunks > 1 and pool.distinct_clients > 1:
@@ -745,7 +871,7 @@ def upscale_videos(
                 concat_fps = (
                     out_info.fps
                     if (out_info is not None and out_info.fps is not None and out_info.fps > 0)
-                    else (float(video.fps) if template.accepts("fps") else src_fps)
+                    else float(job.source_fps)
                 )
                 _concat_upscaled_chunks(
                     upscaled_chunks,
@@ -784,6 +910,7 @@ def upscale_videos(
                             shot,
                             selected,
                             source,
+                            fps=job.source_fps,
                             scale_multiplier=scale_multiplier,
                             audio_override=trimmed_audio,
                             use_default_audio=trimmed_audio is None,
@@ -800,7 +927,12 @@ def upscale_videos(
                         )
                 else:
                     params = _build_params(
-                        client, shot, selected, source, scale_multiplier=scale_multiplier
+                        client,
+                        shot,
+                        selected,
+                        source,
+                        fps=job.source_fps,
+                        scale_multiplier=scale_multiplier,
                     )
                     _run_client(
                         client,
@@ -812,12 +944,13 @@ def upscale_videos(
                         caller_cancel_event=cancel_event,
                         budget=budget,
                     )
+            preserve_source_fps(source, job.destination, expected_fps=float(job.source_fps))
         actual_key = _upscale_key(
             template_digest=template_digest,
             attempt=selected.number,
             width=target_w,
             height=target_h,
-            fps=video.fps,
+            fps=job.source_fps,
             seed=project.config.seed + shot.index,
             source_size=effective_source_size,
             max_chunk_seconds=max_chunk_seconds,
@@ -874,6 +1007,7 @@ def upscale_videos(
             raise ConfigError(f"Selected video file for {shot.id} is missing: {source_path}")
         source_info = source_infos.get(shot.id)
         source_size = source_sizes.get(shot.id)
+        source_fps = _effective_upscale_fps(source_info, video.fps)
         fit = _fit_size(source_size, reference_size)
         planned_scale = _compute_scale_multiplier(fit or source_size, target_w, target_h)
         window: UpscaleWindow | None = None
@@ -901,7 +1035,7 @@ def upscale_videos(
             attempt=selected.number,
             width=target_w,
             height=target_h,
-            fps=video.fps,
+            fps=source_fps,
             seed=project.config.seed + shot.index,
             source_size=fit or source_size,
             max_chunk_seconds=max_chunk_seconds,
@@ -936,6 +1070,7 @@ def upscale_videos(
             source_path=source_path,
             destination=project.upscaled_video_path(shot.id, selected.number),
             source_size=source_size,
+            source_fps=source_fps,
             fit=fit,
             window=window,
             key=key,
