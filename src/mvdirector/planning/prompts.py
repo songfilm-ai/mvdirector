@@ -532,6 +532,8 @@ _NON_REALISTIC_STYLE_RE = re.compile(
     r"puppet\w*|muppet\w*|marionette\w*|plushie\w*|"
     r"plush\s+(?:puppet|toy|doll|character|creature|animal|figure|aesthetic|style)|"
     r"felt\s+(?:puppet|doll|character|figurine|figure|aesthetic|style)|"
+    r"(?:plastic|vinyl|porcelain)[\s-]+(?:doll\w*|toy\w*|world|aesthetic|look|style|pop)|"
+    r"fashion[\s-]+doll\w*|dollhouse|mannequin\w*|hyper[\s-]?glossy|camp[\s-]+pop|"
     r"figurine|chibi|mascot|watercolor|oil\s+painting|painterly|comic(?:\s+book)?|illustrat\w+|"
     r"vector\s+art|pixel\s+art|low[\s-]?poly|neon|synthwave|vaporwave|cyberpunk|pop\s+art|"
     r"ukiyo[\s-]?e|glossy)\b",
@@ -1377,12 +1379,12 @@ as id='sakura' with name='さくら').
     (cut, length, parting, individual strands and flyaways), makeup, build, and any identifying
     marks explicitly requested in the style brief (give the side as anatomical left or right, but
     avoid inventing tiny single-sided facial scars or moles unless explicitly requested, because
-    image-edit models routinely mirror or drop them). Forbid CGI-like airbrushed, dewy,
-    highlighter, or glass-skin gloss so the person reads as a real unretouched photograph at their
-    true age. Unless the style brief explicitly calls for surreal, fantasy, or
-    stylized fashion figures, ground characters as ordinary, relatable real-world people (everyday
-    faces and believable proportions rather than hyper-idealized supermodels). Do not describe
-    clothing here.
+    image-edit models routinely mirror or drop them). Unless the style brief intentionally
+    requests a glossy, plastic-doll, high-fashion, fantasy, or surreal pop-art aesthetic, forbid
+    CGI-like airbrushed, dewy, highlighter, or glass-skin gloss so the person reads as a real
+    unretouched photograph at their true age, and ground characters as ordinary, relatable
+    real-world people (everyday faces and believable proportions rather than hyper-idealized
+    supermodels). Do not describe clothing here.
     It must be precise enough that an image model draws the same person every time. Do not
     describe a real, identifiable person.
   - wardrobe: that person's costume states in the order they appear in the song. Each has a short
