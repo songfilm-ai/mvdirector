@@ -16,6 +16,7 @@ jobs:
   lint-and-audit:
     name: lint, typecheck & audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v7
@@ -27,13 +28,17 @@ jobs:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            constraints.txt
+          ignore-nothing-to-cache: true
 
       - name: Cache virtualenv
         id: cache-venv
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .venv
           key: venv-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
@@ -54,7 +59,7 @@ jobs:
           .venv/bin/ruff format --check .
 
       - name: Cache mypy
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .mypy_cache
           key: mypy-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt', 'src/**/*.py') }}
@@ -70,6 +75,7 @@ jobs:
   test:
     name: test (py${{ matrix.python-version }}, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -87,7 +93,7 @@ jobs:
 
       - name: Cache ffmpeg apt packages
         id: cache-ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/apt-ffmpeg
           key: ffmpeg-apt-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.os-info.outputs.id }}
@@ -126,13 +132,17 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            constraints.txt
+          ignore-nothing-to-cache: true
 
       - name: Cache virtualenv
         id: cache-venv
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .venv
           key: venv-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
@@ -149,7 +159,7 @@ jobs:
 
       - name: Cache Numba JIT
         id: cache-numba
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .numba_cache
           key: numba-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
