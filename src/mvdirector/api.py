@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from importlib import resources
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from mvdirector import assemble as assemble_mod
 from mvdirector import calibrate as calibrate_mod
@@ -789,6 +789,7 @@ def plan(
     video_style: VideoStyle | None = None,
     exclusions: Sequence[str] | None = None,
     do_not_show: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> tuple[Project, Manifest]:
     """Create the shot manifest from the analysis, lyrics/tracklist and style brief."""
     project = _with_mode(open_project(project_dir), mode)
@@ -867,6 +868,7 @@ def plan(
                         mix_path=mix_path,
                         audio_llm=audio_llm,
                         exclusions=merged_exclusions,
+                        on_milestone=on_milestone,
                     )
         project.save_manifest(manifest)
     return project, manifest

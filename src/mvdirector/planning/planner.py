@@ -21,7 +21,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -598,6 +598,57 @@ class ShotBatchReply(_Reply):
     shots: list[ShotCreative]
 
 
+def _emit_milestone(
+    on_milestone: Callable[[str, dict[str, Any]], None] | None,
+    key: str,
+    payload: dict[str, Any],
+) -> None:
+    if on_milestone is None:
+        return
+    try:
+        on_milestone(key, payload)
+    except Exception as exc:
+        log.warning("Planning milestone callback %r failed: %s", key, exc)
+
+
+def _treatment_cast_payload(manifest: Manifest) -> dict[str, Any]:
+    bible = manifest.visual_bible
+    if manifest.characters:
+        characters = [
+            {
+                "id": cid,
+                "name": char.name,
+                "role": getattr(char, "role", None),
+                "appearance": char.appearance,
+                "wardrobe_ids": list(char.wardrobe_ids),
+            }
+            for cid, char in manifest.characters.items()
+        ]
+    elif (
+        manifest.character.name.strip()
+        or manifest.character.appearance.strip()
+        or manifest.character.wardrobe
+    ):
+        solo = manifest.character
+        solo_id = _slug_id(solo.name, "character id", "lead") if solo.name.strip() else "lead"
+        characters = [
+            {
+                "id": solo_id,
+                "name": solo.name,
+                "role": getattr(solo, "role", None),
+                "appearance": solo.appearance,
+                "wardrobe_ids": list(solo.wardrobe_ids),
+            }
+        ]
+    else:
+        characters = []
+    return {
+        "characters": characters,
+        "settings": [{"name": s.name, "description": s.description} for s in bible.settings],
+        "concept": bible.concept,
+    }
+
+
 def build_manifest(
     config: ProjectConfig,
     analysis: Analysis,
@@ -608,6 +659,7 @@ def build_manifest(
     mix_path: Path | None = None,
     audio_llm: LLMClient | None = None,
     exclusions: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> Manifest:
     config, tuned_adjustments = tuning_mod.tune_config_for_planning(
         config, analysis, lyrics_text=lyrics_text, style_text=style_text
@@ -710,6 +762,8 @@ def build_manifest(
         video_style=video_style,
         from_llm=llm is not None,
     )
+    if on_milestone is not None:
+        _emit_milestone(on_milestone, "treatment_cast", _treatment_cast_payload(manifest))
     _retime_shots_for_section_asl(
         manifest,
         config,
@@ -749,6 +803,16 @@ def build_manifest(
         style_text=style_text,
         solo_vocals=solo_vocals,
     )
+    if on_milestone is not None:
+        _emit_milestone(
+            on_milestone,
+            "shot_planning",
+            {
+                "total_shots": len(manifest.shots),
+                "lipsync_shots": sum(1 for s in manifest.shots if s.type == ShotType.LIPSYNC),
+                "broll_shots": sum(1 for s in manifest.shots if s.type != ShotType.LIPSYNC),
+            },
+        )
     for shot in manifest.shots:
         if (
             shot.type is ShotType.PERFORMANCE
