@@ -211,8 +211,8 @@ _STYLE_KEYWORDS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "edm": re.compile(
-        r"\b(?:edm|trance|techno|house|dubstep|drum (?:and|&|n) bass|dnb|hardstyle|big room|"
-        r"rave|electro|future bass|bass music|breakbeat|garage)\b",
+        r"\b(?:edm|trance|techno|house|dubstep|drum (?:and|&|n) bass|dnb|hardstyle|big[- ]?room|"
+        r"rave|electro|future bass|bass music|breakbeat|garage|industrial|brazilian bass)\b",
         re.IGNORECASE,
     ),
     "rock": re.compile(
@@ -222,15 +222,20 @@ _STYLE_KEYWORDS: dict[str, re.Pattern[str]] = {
     ),
     "ballad": re.compile(
         r"\b(?:ballad|lullaby|singer[- ]songwriter|folk|slow jam|torch song|"
-        r"lo[- ]?fi|bossa)\b",
+        r"lo[- ]?fi|bossa|jazz|speakeasy|lounge|blues|opera(?:tic)?|aria|chamber pop)\b",
         re.IGNORECASE,
     ),
     "dance_pop": re.compile(
-        r"\b(?:dance[- ]?pop|synth[- ]?pop|electropop|k[- ]?pop|j[- ]?pop|disco|eurodance|"
-        r"nu[- ]disco|club|four[- ]on[- ]the[- ]floor|dance)\b",
+        r"\b(?:dance[- ]?pop|synth[- ]?pop|electropop|electro[- ]?pop|k[- ]?pop|j[- ]?pop|"
+        r"c[- ]?pop|mandopop dance|disco|eurodance|nu[- ]disco|italo[- ]disco|bubblegum|"
+        r"high[- ]?nrg|reggaeton|dembow|salsa|son montuno|guaracha|bachata|cumbia|"
+        r"afrobeats?|amapiano|dancehall|club|four[- ]on[- ]the[- ]floor|dance)\b",
         re.IGNORECASE,
     ),
-    "pop": re.compile(r"\b(?:pop|indie pop|bedroom pop|power pop)\b", re.IGNORECASE),
+    "pop": re.compile(
+        r"\b(?:pop|indie pop|bedroom pop|power pop|country|americana|western)\b",
+        re.IGNORECASE,
+    ),
 }
 
 # Instrumentation / production descriptors that suggest a genre when no explicit genre is named,
@@ -351,16 +356,48 @@ def is_double_time(tempo_bpm: float, style_text: str = "") -> bool:
     return tempo_bpm >= 120.0 and mentions_double_time(style_text)
 
 
+_LEADING_NEG_DASH_RE = re.compile(r"^[-\u2010-\u2015\u2212]\s*")
+_LEADING_NEG_WORD_RE = re.compile(r"^(?:no|avoid|without|exclude)\s+", re.IGNORECASE)
+
+
+def strip_negated_style_clauses(style_text: str) -> str:
+    """Drop negated/excluded style clauses (e.g. ``-trap``, ``-ballad``, ``avoid metal``)."""
+    if not style_text:
+        return ""
+    clauses = [part.strip() for part in re.split(r"[,;\n]+", style_text) if part.strip()]
+    if not clauses:
+        return ""
+    has_plain_positive = any(
+        not _LEADING_NEG_DASH_RE.match(c) and not _LEADING_NEG_WORD_RE.match(c) for c in clauses
+    )
+    kept: list[str] = []
+    for clause in clauses:
+        if _LEADING_NEG_WORD_RE.match(clause):
+            continue
+        if _LEADING_NEG_DASH_RE.match(clause):
+            if has_plain_positive:
+                continue
+            unbulleted = _LEADING_NEG_DASH_RE.sub("", clause, count=1).strip()
+            if unbulleted and not _LEADING_NEG_WORD_RE.match(unbulleted):
+                kept.append(unbulleted)
+            continue
+        kept.append(clause)
+    return ", ".join(kept)
+
+
 def _style_scores(style_text: str) -> dict[str, float]:
+    positive_style = strip_negated_style_clauses(style_text)
+    if not positive_style:
+        return {}
     scores: dict[str, float] = {}
     primary_genres: set[str] = set()
     for genre, pattern in _STYLE_KEYWORDS.items():
-        hits = len(pattern.findall(style_text))
+        hits = len(pattern.findall(positive_style))
         if hits:
             scores[genre] = scores.get(genre, 0.0) + hits
             primary_genres.add(genre)
     for genre, pattern in _STYLE_TEXTURE_KEYWORDS.items():
-        if pattern.search(style_text):
+        if pattern.search(positive_style):
             scores[genre] = scores.get(genre, 0.0) + _TEXTURE_BONUS
     # A plain "pop" mention is weaker than any specific primary genre named next to it.
     if scores.get("pop") and len(primary_genres) > 1:
@@ -369,7 +406,7 @@ def _style_scores(style_text: str) -> dict[str, float]:
     # in its chorus (handled by per-section blending).
     if re.search(
         r"\b(?:power|rock|pop|piano|soul|folk|country|mandopop|cantopop|orchestral)\s+ballad\b",
-        style_text,
+        positive_style,
         re.IGNORECASE,
     ):
         scores["ballad"] = scores.get("ballad", 0.0) + 2
@@ -752,16 +789,128 @@ _SUBGENRE_MODIFIERS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "low wide-angle proximity, aggressive punch-ins on 808 hits, and restless handheld energy.",
     ),
     (
+        "dark-techno-industrial",
+        re.compile(
+            r"\b(?:dark\s+techno|hard\s+edm|tech[\s-]*house|slap\s+house|industrial|"
+            r"doom\s+minimalism|minimal\s+house|brazilian\s+bass)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (dark techno/industrial/tech-house): stage brutalist concrete or "
+        "underground warehouse grit, stark cold strobe or laser shafts cutting through haze, "
+        "relentless mechanical tracking, and razor-sharp percussive cuts.",
+    ),
+    (
+        "eurodance-bubblegum",
+        re.compile(
+            r"\b(?:eurodance|bubblegum|high[\s-]*nrg|happy\s+hardcore|90s\s+teen\s+pop|"
+            r"boy\s+band)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (eurodance/bubblegum pop): embrace hyper-saturated primary or pastel "
+        "pop-art color blocking, bright high-key glossy lighting, bouncy wide-angle dolly motion, "
+        "and playful, exuberant high-energy performance.",
+    ),
+    (
+        "tropical-house",
+        re.compile(r"\b(?:tropical\s+(?:house|pop))\b", re.IGNORECASE),
+        "Sub-genre cue (tropical house): favor sun-drenched golden-hour open-air light, warm "
+        "optical lens flares, bright turquoise/pastel tones, breezy flowing Steadicam tracking "
+        "glides, and relaxed buoyant movement.",
+    ),
+    (
+        "disco-funk",
+        re.compile(
+            r"\b(?:disco|nu[\s-]*disco|italo[\s-]*disco|french[\s-]*(?:touch\s+)?house|funk)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (disco/nu-disco/funk): use mirror-ball specular flares, warm amber and "
+        "magenta retro-glamour lighting, fluid circular dancefloor tracking glides, and confident "
+        "funk groove and struts.",
+    ),
+    (
+        "latin-reggaeton-salsa",
+        re.compile(
+            r"\b(?:latin|reggaeton|dembow|salsa|son\s+montuno|guaracha|bachata|cumbia|"
+            r"mambo|merengue)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (Latin/reggaeton/salsa): pair vibrant warm golden/amber or high-contrast "
+        "club neon lighting with energetic low-angle gimbal push-ins locked to dembow/clave hits "
+        "(or sweeping circular dancefloor glides for salsa) and rhythmic hip/shoulder groove.",
+    ),
+    (
+        "afrobeats-dancehall",
+        re.compile(r"\b(?:afrobeats?|amapiano|dancehall|reggae)\b", re.IGNORECASE),
+        "Sub-genre cue (Afrobeats/dancehall): celebrate rich golden-hour or vibrant night-party "
+        "color with warm skin rim-lighting, joyful collective energy, fluid dancing camera "
+        "tracking moving with the percussion pocket, and expressive rhythmic body isolation.",
+    ),
+    (
+        "kpop-asian-pop",
+        re.compile(
+            r"\b(?:k[\s-]*pop|mandopop|j[\s-]*pop|c[\s-]*pop|cantopop|asian\s+fusion|"
+            r"girl\s+group)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (K-pop/Mandopop/Asian pop): combine high-fashion color-blocked multi-set "
+        "production with crisp beat-locked choreography framing and snap push-ins on dance hooks "
+        "(or sweeping emotional widescreen drama on lyrical sections).",
+    ),
+    (
+        "jazz-speakeasy-blues",
+        re.compile(r"\b(?:jazz|speakeasy|lounge|swing|blues|big\s+band)\b", re.IGNORECASE),
+        "Sub-genre cue (jazz/speakeasy/blues): stage smoky noir chiaroscuro with warm amber "
+        "tungsten and gleaming brass highlights, silky unhurried tracking glides, intimate "
+        "close-ups on instruments and expressions, and classic lounge atmosphere.",
+    ),
+    (
+        "opera-theatrical",
+        re.compile(
+            r"\b(?:opera|operatic|aria|classical|baroque|chamber\s+pop|"
+            r"theatrical\s+(?:opera|aria|musical|stage))\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (opera/theatrical): stage monumental architectural or proscenium grandeur, "
+        "dramatic directional chiaroscuro lighting, sweeping slow crane/tracking arcs, and "
+        "commanding full-voiced theatrical physicality.",
+    ),
+    (
+        "vocal-trance-prog",
+        re.compile(
+            r"\b(?:trance|progressive\s+house|piano\s+house|big[\s-]*room|supersaw)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (trance/progressive house): contrast sparse atmospheric verses and solitary "
+        "forward momentum against soaring wide-angle/aerial kinetic release, radiant light rays, "
+        "and sweeping gliding camera travel when the drop opens.",
+    ),
+    (
+        "dark-synth-pop",
+        re.compile(
+            r"\b(?:dark\s+(?:pop|electro[\s-]*pop|synth[\s-]*pop)|synth[\s-]*pop|electropop|"
+            r"bedroom\s+pop|dream\s+pop|alt[\s-]*pop)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (dark/synth-pop): use moody nocturnal cobalt/neon shadow play, icy "
+        "specular reflections, intimate atmospheric close-ups alternating with sleek architectural "
+        "wide frames, and hypnotic controlled tension.",
+    ),
+    (
         "rnb-soul",
-        re.compile(r"\b(?:r&b|rnb|neo[\s-]*soul|soul|slow\s+jam)\b", re.IGNORECASE),
+        re.compile(r"\b(?:r&b|rnb|neo[\s-]*soul|soul|slow\s+jam|gospel)\b", re.IGNORECASE),
         "Sub-genre cue (R&B/soul): pair velvet practical lighting and fluid smooth dolly/gimbal "
         "glides with deeply expressive vocal phrasing, warm head sway, and soulful eye engagement.",
     ),
     (
         "acoustic-folk",
-        re.compile(r"\b(?:folk|acoustic|singer[\s-]*songwriter|country)\b", re.IGNORECASE),
-        "Sub-genre cue (acoustic/folk/country): favor warm natural/golden-hour practical light, "
-        "grounded organic camera drift, and sincere lived-in storytelling.",
+        re.compile(
+            r"(?<!horror-)(?<!horror )(?<!dark-)(?<!dark )\bfolk\b|"
+            r"\b(?:acoustic|singer[\s-]*songwriter|country|western|americana|bluegrass)\b",
+            re.IGNORECASE,
+        ),
+        "Sub-genre cue (acoustic/folk/country): favor warm natural or golden-hour practical light, "
+        "open-road or lived-in environmental storytelling, grounded organic camera drift, and "
+        "sincere human physicality.",
     ),
 )
 
@@ -770,7 +919,8 @@ def directing_for(genre: str | None, style_text: str = "") -> GenreDirectingSpec
     """Return the ``GenreDirectingSpec`` for ``genre`` (inferring from ``style_text`` if needed)."""
     key = (genre or "").strip().lower()
     if key not in DIRECTING_SPECS:
-        inferred = infer_genre(style_text=style_text).genre if style_text.strip() else "pop"
+        positive = strip_negated_style_clauses(style_text)
+        inferred = infer_genre(style_text=positive).genre if positive else "pop"
         key = inferred if inferred in DIRECTING_SPECS else "pop"
     return DIRECTING_SPECS[key]
 
@@ -782,9 +932,12 @@ def format_directing_brief(
     compact: bool = False,
 ) -> str:
     """Format genre-authentic directing guidance for Visual Bible or shot-batch LLM prompts."""
-    spec = directing_for(genre, style_text)
+    positive_style = strip_negated_style_clauses(style_text)
+    spec = directing_for(genre, positive_style)
     modifiers = [
-        note for _, pat, note in _SUBGENRE_MODIFIERS if style_text and pat.search(style_text)
+        note
+        for _, pat, note in _SUBGENRE_MODIFIERS
+        if positive_style and pat.search(positive_style)
     ]
     if compact:
         lines = [

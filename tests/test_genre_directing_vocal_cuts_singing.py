@@ -260,6 +260,104 @@ def test_directing_specs_cover_all_canonical_genres_with_distinct_grammar() -> N
     assert genre_mod.directing_for(None, "").genre == "pop"
 
 
+@pytest.mark.parametrize(
+    ("style_text", "expected_genre", "expected_cue"),
+    [
+        (
+            "90s Eurodance, Bubblegum Dance, 135 BPM, -trap, -hip hop, -rock, -metal, -ballad",
+            "dance_pop",
+            "eurodance/bubblegum pop",
+        ),
+        (
+            "Salsa dura, son montuno, brass section, -trap, -ballad, -acoustic",
+            "dance_pop",
+            "latin/reggaeton/salsa",
+        ),
+        (
+            "Modern reggaeton-pop, 96 BPM, dembow rhythm, -rock, -folk",
+            "dance_pop",
+            "latin/reggaeton/salsa",
+        ),
+        (
+            "Afrobeats dance pop, girl group K-pop energy, -acoustic, -ballad",
+            "dance_pop",
+            "afrobeats/dancehall",
+        ),
+        (
+            "Disco-funk dance, slap bass, lush disco strings, -rap, -metal",
+            "dance_pop",
+            "disco/nu-disco/funk",
+        ),
+        (
+            "Italo disco dance, 128 BPM, neon nightlife, -ballad, -country",
+            "dance_pop",
+            "disco/nu-disco/funk",
+        ),
+        (
+            "Dark techno hard EDM, 130 BPM, horror-folk atmosphere, -acoustic, -country",
+            "edm",
+            "dark techno/industrial/tech-house",
+        ),
+        (
+            "Uplifting vocal trance, progressive house, 132 BPM, -rap, -rock",
+            "edm",
+            "trance/progressive house",
+        ),
+        (
+            "Tropical house, 118 BPM, warm sunset groove, -trap, -metal",
+            "edm",
+            "tropical house",
+        ),
+        (
+            "Mandopop dance anthem, 126 BPM, four-on-the-floor kick, -ballad, -folk",
+            "dance_pop",
+            "k-pop/mandopop/asian pop",
+        ),
+        (
+            "Dark synth-pop, moody nocturnal groove, 120 BPM, -country, -acoustic",
+            "dance_pop",
+            "dark/synth-pop",
+        ),
+        (
+            "Smooth vocal jazz, smoky speakeasy lounge, upright bass, -edm, -trap",
+            "ballad",
+            "jazz/speakeasy/blues",
+        ),
+        (
+            "Classical opera aria, 18th-century dramatic soprano, -pop, -hip-hop",
+            "ballad",
+            "opera/theatrical",
+        ),
+    ],
+)
+def test_expanded_style_catalog_classifies_and_strips_negated_exclusions(
+    style_text: str,
+    expected_genre: str,
+    expected_cue: str,
+) -> None:
+    inferred = genre_mod.infer_genre(style_text=style_text)
+    assert inferred.genre == expected_genre
+    brief = genre_mod.format_directing_brief(inferred.genre, style_text, compact=True).lower()
+    assert expected_cue in brief
+    # Negated tags must never bleed into sub-genre modifiers
+    if "-trap" in style_text:
+        assert "trap/drill" not in brief
+    if "horror-folk" in style_text:
+        assert "acoustic/folk" not in brief
+
+
+def test_strip_negated_style_clauses_handles_unicode_hyphens_and_bullet_lists() -> None:
+    unicode_neg = "Dark vocal trance, 128 BPM, \u2011acoustic, \u2011ballad, \u2011trap, no rock"
+    assert genre_mod.strip_negated_style_clauses(unicode_neg) == "Dark vocal trance, 128 BPM"
+
+    # Bullet-only style doc strips bullet dashes while still dropping "avoid ..."
+    bulleted = "- four-on-the-floor kick\n- glossy synth leads\n- avoid trap drums"
+    cleaned = genre_mod.strip_negated_style_clauses(bulleted)
+    assert "four-on-the-floor kick" in cleaned
+    assert "glossy synth leads" in cleaned
+    assert "trap" not in cleaned
+
+
 def test_planner_injects_genre_directing_grammar_into_bible_and_shot_batches() -> None:
     captured_prompts: list[str] = []
 
@@ -369,6 +467,12 @@ def test_shots_system_forbids_teleprompter_reading_and_requires_musical_delivery
             "Kinetic handheld tracking",
             0.85,
             "full open-vowel jaw movement on sustained notes",
+        ),
+        (
+            "Classical opera aria, 18th-century dramatic soprano",
+            "Sweeping slow crane arc",
+            0.90,
+            "commanding operatic breath support",
         ),
         (
             "Intimate acoustic ballad 35mm film",

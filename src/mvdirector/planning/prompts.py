@@ -3983,6 +3983,10 @@ _RAP_DELIVERY_STYLE_RE = re.compile(
     r"\b(?:hip[\s-]*hop|rap|rapping|trap|drill|boom[\s-]*bap|grime|phonk)\b",
     re.IGNORECASE,
 )
+_OPERATIC_DELIVERY_STYLE_RE = re.compile(
+    r"\b(?:opera|operatic|aria|coloratura|lyric\s+soprano|lyric\s+tenor)\b",
+    re.IGNORECASE,
+)
 
 
 def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
@@ -3994,6 +3998,12 @@ def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
             "Vocal performance: deliver each bar with expressive rhythmic energy, crisp head "
             "nods on the beat, engaged brows and cheeks, and subtle shoulder bounce rather than "
             "stiff spoken recitation."
+        )
+    if _OPERATIC_DELIVERY_STYLE_RE.search(genre_context):
+        return (
+            "Vocal performance: sing with commanding operatic breath support, wide open-vowel "
+            "jaw projection on sustained phrases, lifted chest and chin, and dramatic brow and "
+            "eye intensity rather than restrained speech."
         )
     if shot.intensity >= 0.65:
         return (
