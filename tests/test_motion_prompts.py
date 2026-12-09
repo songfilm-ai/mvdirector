@@ -416,3 +416,185 @@ def test_plate_and_prop_prompts_apply_patina_by_default_and_suppress_for_sleek()
     ):
         assert prompts._SUBTLE_PATINA_CUE not in rendered
         assert "  " not in rendered
+
+
+def test_motion_audio_arrangement_emissive_and_lipsync_scrubbers() -> None:
+    # 1. Audio/arrangement terms scrubbed when the instrument is not physically on camera,
+    #    even if metallic "brass" hardware (e.g. brass doorknob) appears in the scene.
+    scrubbed_audio = prompts.scrub_audio_arrangement_cues(
+        "He hums with the swelling brass, pulling the handle on the final drum fill hit "
+        "toward the coming chorus.",
+        visual_context="Close-up of a weathered brass doorknob in a quiet hallway.",
+    )
+    assert "swelling brass" not in scrubbed_audio.lower()
+    assert "drum fill" not in scrubbed_audio.lower()
+    assert "coming chorus" not in scrubbed_audio.lower()
+    assert "with the rising rhythm" in scrubbed_audio
+    assert "on the beat" in scrubbed_audio
+
+    # Physical brass hardware ("reflection on the brass") stays intact while "as the brass
+    # section swells" rewrites cleanly.
+    brass_surface = prompts.scrub_audio_arrangement_cues(
+        "The candle reflection on the brass flickers as the brass section swells.",
+        visual_context="Close-up of a weathered brass clock dial.",
+    )
+    assert "reflection on the brass" in brass_surface
+    assert "as the rhythm rises" in brass_surface
+    assert "brass section" not in brass_surface.lower()
+
+    # Negative control: genuine on-camera brass player or drummer keeps instrument cues.
+    brass_band = prompts.scrub_audio_arrangement_cues(
+        "The soloist sways with the swelling brass.",
+        visual_context="Medium shot of a jazz trumpeter raising a tarnished brass trumpet.",
+    )
+    assert "swelling brass" in brass_band.lower()
+
+    drummer_shot = prompts.scrub_audio_arrangement_cues(
+        "His shoulders dip on each snare hit.",
+        visual_context="Medium shot of a drummer striking a vintage snare drum kit.",
+    )
+    assert "snare hit" in drummer_shot.lower()
+
+    # 2. Emissive eye-glow and ambient light-pulse triggers are rewritten by default.
+    scrubbed_eyes = prompts.scrub_emissive_eye_glitches(
+        "His eyes glisten softly and her eyes glow with warm light while amber light pulses "
+        "faintly.",
+        visual_context="Warm lamplit studio portrait.",
+        style="35mm naturalistic film",
+    )
+    assert "glisten" not in scrubbed_eyes.lower()
+    assert "glow" not in scrubbed_eyes.lower()
+    assert "pulses" not in scrubbed_eyes.lower()
+    assert "natural catchlights" in scrubbed_eyes
+    assert "shifts gently" in scrubbed_eyes
+
+    # Participle grammar ("eyes glistening") and plural-noun "light pulses running" stay natural.
+    participle = prompts.scrub_emissive_eye_glitches(
+        "Eyes glistening and half-closing while light pulses running along the cables pass by.",
+        visual_context="Rainy bridge portrait.",
+        style="35mm naturalistic film",
+    )
+    assert "eyes catching soft ambient light and half-closing" in participle.lower()
+    assert "light pulses running along the cables" in participle
+
+    # Negative control: intentional cybernetic/supernatural glowing eyes & club strobes preserved.
+    cyber = prompts.scrub_emissive_eye_glitches(
+        "Her eyes glow bright cyan while neon light pulses rhythmically.",
+        visual_context="Cyberpunk dancer with cybernetic glowing eyes under club lights.",
+        style="neon cyberpunk",
+    )
+    assert "eyes glow" in cyber.lower()
+    assert "pulses" in cyber.lower()
+
+    # 3. Lip-sync mouth-mechanics and quoted lyric triggers are scrubbed cleanly without
+    #    preposition collisions ("into with", "in with", "on the with").
+    scrubbed_ls = prompts.scrub_lipsync_mouth_conflicts(
+        "She leans in, chest rising on 'Hold on', jaw opening wide on \"Let go\", singing "
+        "into soft open vowels and holding on the open vowels."
+    )
+    assert "'Hold on'" not in scrubbed_ls
+    assert '"Let go"' not in scrubbed_ls
+    assert "jaw opening wide" not in scrubbed_ls.lower()
+    assert "open vowels" not in scrubbed_ls.lower()
+    assert "into with" not in scrubbed_ls.lower()
+    assert "on the with" not in scrubbed_ls.lower()
+    assert "expressive intensity" in scrubbed_ls
+
+
+def test_compose_motion_prompt_short_clip_broll_drift_override_and_redos() -> None:
+    import time
+
+    from mvdirector.models import AudioSlice, Framing, Shot, ShotType, VisualBible
+
+    bible = VisualBible(
+        style="35mm naturalistic cinema",
+        palette="amber and slate",
+        lighting="soft window light",
+        settings=[SetDesign(name="Studio", description="quiet timber studio")],
+    )
+    manifest = Manifest(title="General", duration=10.0, fps=24, visual_bible=bible)
+
+    # Short clip (<= 1.6s) gets single-smooth-movement discipline; 3.0s clip does not.
+    short_shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=1.2,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        setting="Studio",
+        still_prompt="Medium view of the vocalist turning toward the window.",
+        motion_prompt="She turns swiftly on the final drum fill hit toward the coming chorus.",
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s001.wav", start=0.0, end=1.2, head_handle=0.0
+        ),
+        num_frames=33,
+    )
+    long_shot = short_shot.model_copy(
+        update={
+            "id": "s002",
+            "end": 3.0,
+            "audio_slice": AudioSlice(
+                path="assets/audio_slices/s002.wav", start=0.0, end=3.0, head_handle=0.0
+            ),
+            "num_frames": 81,
+        }
+    )
+    short_rendered = prompts.compose_motion_prompt(manifest, short_shot)
+    long_rendered = prompts.compose_motion_prompt(manifest, long_shot)
+    assert "short clip: execute one single smooth" in short_rendered.lower()
+    assert "drum fill" not in short_rendered.lower()
+    assert "short clip: execute one single smooth" not in long_rendered.lower()
+
+    # Atmospheric B-roll with no camera move gets continuous camera drift anchor.
+    broll_drift = Shot(
+        id="s003",
+        index=2,
+        start=3.0,
+        end=5.5,
+        type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        setting="Studio",
+        still_prompt="Raindrops on a dark timber sill.",
+        motion_prompt="Thin mist curls slowly across the glass.",
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s003.wav", start=3.0, end=5.5, head_handle=0.0
+        ),
+        num_frames=65,
+    )
+    broll_rendered = prompts.compose_motion_prompt(manifest, broll_drift)
+    assert "gentle, continuous camera drift from the very first frame" in broll_rendered.lower()
+
+    # B-roll with explicit camera push-in does NOT duplicate the drift cue.
+    broll_move = broll_drift.model_copy(
+        update={"motion_prompt": "Slow dolly push-in across the rain-streaked glass."}
+    )
+    assert (
+        "gentle, continuous camera drift"
+        not in prompts.compose_motion_prompt(manifest, broll_move).lower()
+    )
+
+    # Manual prompt_override is preserved without stripping user-supplied wording.
+    manual_shot = short_shot.model_copy(deep=True)
+    manual_shot.video.prompt_override = "His eyes glisten with the swelling brass."
+    manual_rendered = prompts.compose_motion_prompt(manifest, manual_shot)
+    assert "His eyes glisten with the swelling brass." in manual_rendered
+
+    # System prompt includes the new motion-hygiene rules.
+    shots_norm = " ".join(prompts.SHOTS_SYSTEM.split()).lower()
+    assert "swelling brass" in shots_norm
+    assert "short clips (< 1.8s)" in shots_norm
+
+    # ReDoS stress check (< 50 ms on 20-25 KB adversarial strings including pure whitespace).
+    for adversarial in (
+        " " * 20000,
+        ("swelling " * 2500) + ("on 'hold on' " * 500) + ("eyes glow " * 500),
+    ):
+        for fn in (
+            prompts.scrub_audio_arrangement_cues,
+            prompts.scrub_emissive_eye_glitches,
+            prompts.scrub_lipsync_mouth_conflicts,
+        ):
+            t0 = time.perf_counter()
+            fn(adversarial)
+            assert (time.perf_counter() - t0) < 0.05

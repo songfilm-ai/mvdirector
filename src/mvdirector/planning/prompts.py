@@ -723,6 +723,187 @@ def strip_still_words(motion_text: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
+_ARRANGEMENT_ON_BEAT_RE = re.compile(
+    r"\b(?:on|at)\s+(?:the\s+|each\s+|every\s+)?(?:final\s+|heavy\s+|big\s+|sharp\s+)?"
+    r"(?:drum\s+fill(?:\s+hit)?|bass\s+drop|beat\s+drop|breakdown\s+hit)\b",
+    re.IGNORECASE,
+)
+_ARRANGEMENT_TOWARD_SECTION_RE = re.compile(
+    r"\b(?:toward|into)\s+the\s+(?:coming\s+|next\s+|incoming\s+)?"
+    r"(?:chorus|pre[\s-]?chorus|bridge|verse|drop|outro|hook)\b",
+    re.IGNORECASE,
+)
+_INSTRUMENT_ARRANGEMENT_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\bas\s+the\s+(?:brass|horn)\s+section\s+(?:swells?|rises?|builds?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:brass\s+(?:instrument|horn|trumpet|trombone|tuba|sax|section)|"
+            r"trumpet|trombone|saxophone|tuba|french\s+horn|cornet|bugle|"
+            r"brass\s+player|horn\s+player)\b",
+            re.IGNORECASE,
+        ),
+        "as the rhythm rises",
+    ),
+    (
+        re.compile(
+            r"\b(?:with|to)\s+the\s+(?:"
+            r"(?:swelling|rising|building|soaring|warm|bright|blaring)\s+"
+            r"(?:brass(?:\s+(?:section|swell|chords?|hits?))?|horns?(?:\s+(?:section|swell|hits?))?)"
+            r"|(?:brass|horn)\s+(?:section|swell|chords?|hits?)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:brass\s+(?:instrument|horn|trumpet|trombone|tuba|sax|section)|"
+            r"trumpet|trombone|saxophone|tuba|french\s+horn|cornet|bugle|"
+            r"brass\s+player|horn\s+player)\b",
+            re.IGNORECASE,
+        ),
+        "with the rising rhythm",
+    ),
+    (
+        re.compile(
+            r"\b(?:with|to|on|at)\s+(?:the\s+|each\s+|every\s+)?"
+            r"(?:heavy\s+|sharp\s+|crisp\s+|driving\s+)?"
+            r"(?:snare\s+hits?|kick\s+drum(?:\s+hits?)?|hi[\s-]?hat\s+hits?|"
+            r"cymbal\s+(?:crash|swells?|hits?)|percussion\s+hits?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:drum(?:s|mer|kit|sticks?)?|snare|cymbal|timpani|"
+            r"percussion|tambourine|bongo|conga)\b",
+            re.IGNORECASE,
+        ),
+        "on the beat",
+    ),
+    (
+        re.compile(
+            r"\b(?:with|to)\s+the\s+(?:swelling|rising|soaring|pulsing|shimmering|building)\s+"
+            r"(?:strings?|synths?|synthesizers?|pads?|chords?|piano|guitars?|orchestra)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:violin|cello|viola|harp|string\s+section|orchestra|"
+            r"synth|synthesizer|keyboard|piano|guitar)\b",
+            re.IGNORECASE,
+        ),
+        "with the rising rhythm",
+    ),
+)
+_INTENTIONAL_GLOWING_EYES_RE = re.compile(
+    r"\b(?:glowing\s+eyes?|luminous\s+eyes?|neon\s+eyes?|laser\s+eyes?|"
+    r"emissive\s+eyes?|cybernetic\s+eyes?|supernatural\s+eyes?|demonic\s+eyes?)\b",
+    re.IGNORECASE,
+)
+_EYE_GLOW_MOTION_RE = re.compile(
+    r"\b((?:his|her|their|the\s+singer'?s|the\s+character'?s)\s+)?eyes?\s+"
+    r"(?:glow(?:s|ing)?|radiat(?:e|es|ing)\s+(?:warm\s+|golden\s+|amber\s+|yellow\s+|bright\s+)?light|"
+    r"flash(?:es|ing)?\s+(?:with\s+)?(?:bright\s+|warm\s+|golden\s+|amber\s+)?light)\b",
+    re.IGNORECASE,
+)
+_EYE_GLISTEN_MOTION_RE = re.compile(
+    r"\b((?:his|her|their)\s+)?eyes\s+(glisten(?:s|ing)?)\b",
+    re.IGNORECASE,
+)
+_INTENTIONAL_LIGHT_PULSE_RE = re.compile(
+    r"\b(?:strobe|strobing|club\s+lights?|rave|disco|neon\s+sign|firelight|"
+    r"flickering\s+(?:candle|flame|fire|bulb|fluorescent)|siren|police\s+lights?)\b",
+    re.IGNORECASE,
+)
+_LIGHT_PULSE_MOTION_RE = re.compile(
+    r"\b(light|lighting|lamp(?:light)?|sunlight|moonlight|candlelight|backlight)\s+"
+    r"puls(?:es|ing)\s+(?:faintly|softly|gently|warmly|slowly|rhythmically|in\s+time)\b",
+    re.IGNORECASE,
+)
+_LIPSYNC_QUOTED_TIMING_RE = re.compile(
+    r"(?:^| )on ['\"][^'\"]{1,40}['\"]",
+    re.IGNORECASE,
+)
+_LIPSYNC_JAW_WIDE_RE = re.compile(
+    r"\bjaw\s+(?:opening|drops?|dropping)\s+wide\b",
+    re.IGNORECASE,
+)
+_LIPSYNC_OPEN_VOWEL_RE = re.compile(
+    r"\b(?:(?:with|into|in|on)\s+)?(?:(?:a|an|the)\s+)?"
+    r"(?:(?:soft|wide|big|rueful|tender|gentle|sustained),?\s+){0,2}"
+    r"open\s+vowels?\b",
+    re.IGNORECASE,
+)
+
+
+def _cleanup_scrubbed_text(text: str) -> str:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    cleaned = re.sub(r" ?, ?(?:, ?)+", ", ", cleaned)
+    cleaned = re.sub(r" ([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"(^|[.!?] )[,;:]+ ?", r"\1", cleaned)
+    return " ".join(cleaned.split())
+
+
+def scrub_audio_arrangement_cues(motion_text: str, *, visual_context: str = "") -> str:
+    """Replace non-visual musical arrangement cues that cause video models to hallucinate gear.
+
+    Arrangement phrases mentioning instruments (e.g. ``with the swelling brass`` or ``on each
+    snare hit``) are scrubbed only when that instrument family is absent from ``visual_context``,
+    preserving genuine on-camera band and musician performances.
+    """
+    cleaned = " ".join(motion_text.split())
+    if not cleaned:
+        return ""
+    cleaned = _ARRANGEMENT_ON_BEAT_RE.sub("on the beat", cleaned)
+    cleaned = _ARRANGEMENT_TOWARD_SECTION_RE.sub("", cleaned)
+    for arr_re, vis_re, repl in _INSTRUMENT_ARRANGEMENT_RULES:
+        if visual_context and vis_re.search(visual_context):
+            continue
+        cleaned = arr_re.sub(repl, cleaned)
+    return _cleanup_scrubbed_text(cleaned)
+
+
+def scrub_emissive_eye_glitches(
+    motion_text: str, *, visual_context: str = "", style: str = ""
+) -> str:
+    """Rewrite eye-glow and light-pulse phrasing that triggers emissive I2V color glitches.
+
+    Preserves intentional supernatural/cybernetic glowing eyes and deliberate strobe/club
+    lighting when requested in ``visual_context`` or ``style``.
+    """
+    cleaned = " ".join(motion_text.split())
+    if not cleaned:
+        return ""
+    context = f"{visual_context} {style}"
+    if not _INTENTIONAL_GLOWING_EYES_RE.search(context):
+        cleaned = _EYE_GLOW_MOTION_RE.sub(
+            lambda m: f"{m.group(1) or ''}eyes catch soft ambient light", cleaned
+        )
+
+        def _repl_glisten(m: re.Match[str]) -> str:
+            prefix = m.group(1) or ""
+            verb = m.group(2).lower()
+            if verb.endswith("ing"):
+                return f"{prefix}eyes catching soft ambient light"
+            return f"{prefix}eyes soften with natural catchlights"
+
+        cleaned = _EYE_GLISTEN_MOTION_RE.sub(_repl_glisten, cleaned)
+    if not _INTENTIONAL_LIGHT_PULSE_RE.search(context):
+        cleaned = _LIGHT_PULSE_MOTION_RE.sub(r"\1 shifts gently", cleaned)
+    return _cleanup_scrubbed_text(cleaned)
+
+
+def scrub_lipsync_mouth_conflicts(motion_text: str) -> str:
+    """Remove lyric-quoted timing cues and jaw-shape mechanics that fight audio-driven lip-sync."""
+    cleaned = " ".join(motion_text.split())
+    if not cleaned:
+        return ""
+    cleaned = _LIPSYNC_QUOTED_TIMING_RE.sub("", cleaned)
+    cleaned = _LIPSYNC_JAW_WIDE_RE.sub("singing with expressive intensity", cleaned)
+    cleaned = _LIPSYNC_OPEN_VOWEL_RE.sub("with natural vocal expression", cleaned)
+    return _cleanup_scrubbed_text(cleaned)
+
+
 def scrub_freeze_words(motion_text: str) -> str:
     """Replace literal acting-freeze phrasing with living stillness micro-motion cues.
 
@@ -1873,7 +2054,17 @@ Rules:
   * Avoid violent impacts, shattering glass, explosions, or mid-clip wardrobe/identity morphs; stage
     pre-impact tension or atmospheric aftermath and let cuts carry wardrobe/location changes.
   * On 'lipsync' shots, never have the singer turn/walk away from camera, spin 180 degrees, or cover
-    their mouth with hands, props, or microphones.
+    their mouth with hands, props, or microphones; avoid explicit jaw/vowel mechanics or quoted
+    lyric triggers in motion_prompt so audio-driven lip-sync stays clean.
+  * Never write non-visual musical arrangement terms ('swelling brass', 'drum fill', 'snare hit',
+    'bass drop', 'coming chorus') inside visual motion_prompt unless that instrument is physically
+    visible in the shot—video models interpret stray instrument nouns literally and spawn props.
+  * Never describe eyes or non-emissive props as 'glowing', 'glistening', or 'pulsing' light unless
+    supernatural/strobe lighting is explicitly intended; use soft catchlights and gentle ambient
+    reflections instead.
+  * On short clips (< 1.8s), direct ONE single smooth motion beat rather than stacking multiple
+    rapid actions; on atmospheric 'broll', include one continuous camera move or clear ambient
+    motion from frame 1 so the clip never stalls static.
 - Step 4 & Step 7 Doc 2 direction rules:
   * Honor each section's target_asl_sec and shot_scale_progression, stepping framing along the
     section arc rather than flattening consecutive shots to one scale.
@@ -4589,9 +4780,24 @@ def compose_motion_prompt(
             parts.append(f"Stand-in mapping: {shot.previz_mapping.strip()}")
     if shot.allow_cuts:
         parts.append(_montage_synopsis(manifest, [shot]))
-    raw_motion = scrub_freeze_words(
-        strip_still_words(shot.video.prompt_override or shot.motion_prompt)
-    )
+    raw_still_text = (shot.still.prompt_override or shot.still_prompt).strip()
+    if shot.video.prompt_override:
+        raw_motion = scrub_freeze_words(strip_still_words(shot.video.prompt_override))
+    else:
+        visual_ctx_parts = [raw_still_text]
+        for prop in manifest.visual_bible.resolve_props(shot.props):
+            visual_ctx_parts.append(f"{prop.name} {prop.description}")
+        for _, char, _ in manifest.visible_characters(shot):
+            visual_ctx_parts.append(f"{char.name} {char.appearance}")
+        visual_context = " ".join(part for part in visual_ctx_parts if part)
+        sanitized = scrub_freeze_words(strip_still_words(shot.motion_prompt))
+        sanitized = scrub_audio_arrangement_cues(sanitized, visual_context=visual_context)
+        sanitized = scrub_emissive_eye_glitches(
+            sanitized, visual_context=visual_context, style=manifest.visual_bible.style
+        )
+        if shot.type is ShotType.LIPSYNC:
+            sanitized = scrub_lipsync_mouth_conflicts(sanitized)
+        raw_motion = sanitized
     parts.append(raw_motion)
     if reference_notation == "tags":
         parts.append("Animate starting from @image1.")
@@ -4647,10 +4853,24 @@ def compose_motion_prompt(
         else:
             parts.append("Keep the subject's mouth relaxed and closed throughout.")
     if single_take and not shot.allow_cuts:
-        raw_still_text = (shot.still.prompt_override or shot.still_prompt).strip()
         effective_framing = effective_shot_framing(shot, raw_motion, secondary_text=raw_still_text)
         framing = _FRAMING_LABEL[effective_framing]
         parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")
+    if not shot.allow_cuts and 0.0 < shot.duration <= 1.6:
+        parts.append(
+            "Short clip: execute one single smooth, continuous movement without abrupt cuts or "
+            "sudden impacts."
+        )
+    if (
+        shot.type is ShotType.BROLL
+        and not shot.allow_cuts
+        and not is_static_camera_motion_prompt(raw_motion)
+        and not _ACTIVE_CAMERA_MOVE_RE.search(raw_motion)
+    ):
+        parts.append(
+            "Maintain a gentle, continuous camera drift from the very first frame so the scene "
+            "stays visibly alive."
+        )
     include_performer_notes = shot.type.shows_singer or bool(shot.characters)
     if (
         not shot.allow_cuts
