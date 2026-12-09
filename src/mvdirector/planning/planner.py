@@ -3732,9 +3732,10 @@ _AERIAL_WIDE_ANGLE_RE = re.compile(
     re.IGNORECASE,
 )
 _HIGH_ELEVATION_RE = re.compile(
+    r"^\s*overhead\s*$|"
     r"\b(?:"
     r"high[\s-]+(?:angle|aerial|elevated|wide|oblique|downward|three[\s-]?quarter|3/4)|"
-    r"overhead(?:\s+(?:view|angle|shot|camera|frame|framing|wide|perspective)|$)|"
+    r"overhead\s+(?:view|angle|shot|camera|frame|framing|wide|perspective)|"
     r"top[\s-]+down|bird'?s[\s-]+eye|"
     r"looking\s+(?:steeply\s+|straight\s+)?down(?:ward)?|"
     r"from\s+(?:high\s+)?above"
