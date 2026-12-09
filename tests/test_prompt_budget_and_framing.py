@@ -522,3 +522,238 @@ def test_opening_framing_echo_quotes_and_single_set_plate_broll_edge_cases() -> 
     )
     assert "Setting:" not in composed
     assert "attached reference image defines" in composed.lower()
+
+
+def test_plural_silhouettes_distant_in_frame_and_wearable_over_shoulder() -> None:
+    # Plural group silhouettes match, including "as dark backlit silhouettes".
+    assert prompts.is_silhouette_prompt(
+        "Wide backlit sunset view: the three dancers are dark silhouettes against the horizon."
+    )
+    assert prompts.is_silhouette_prompt(
+        "The band stands mid-leap as pure dark backlit silhouettes against bright stage lights."
+    )
+    # Background/crowd silhouettes behind a lit foreground performer must NOT mark the shot as a
+    # subject silhouette.
+    assert not prompts.is_silhouette_prompt(
+        "Low wide angle of the lead guitarist marching forward; rows of deeply backlit featureless "
+        "black silhouettes stretch far behind in the mist."
+    )
+    assert not prompts.is_silhouette_prompt(
+        "The singer stands lit under a streetlamp, surrounded by an anonymous blurred crowd of "
+        "silhouettes."
+    )
+
+    # Predicative "small/tiny in the frame" marks distant wide shots even for named subjects.
+    assert prompts.is_distant_subject_prompt(
+        "High wide hall shot: Elena, small in the frame, walks across the empty marble floor."
+    )
+    assert prompts.is_distant_subject_prompt(
+        "The violinist, tiny in frame, crosses the suspension bridge at dusk."
+    )
+    # Foreground override still blocks distant-subject classification.
+    assert not prompts.is_distant_subject_prompt(
+        "The violinist stands in the near foreground, holding a small violin in the frame."
+    )
+
+    # Wearable straps/slings/coats or glances "over his/her shoulder" must NOT trigger rear-view.
+    assert not prompts.is_rear_view_prompt(
+        "Medium frontal shot of the drummer walking toward camera with a canvas sling over his "
+        "shoulder."
+    )
+    assert not prompts.is_rear_view_prompt(
+        "The singer holds a leather guitar strap draped loosely over her shoulder, facing camera."
+    )
+    assert not prompts.is_rear_view_prompt(
+        "Medium shot of the pianist glancing over his shoulder toward the lens."
+    )
+    # Genuine over-the-shoulder camera staging remains rear-view.
+    assert prompts.is_rear_view_prompt(
+        "Over-the-shoulder view looking down the rain-wet corridor past the singer."
+    )
+    assert prompts.is_rear_view_prompt(
+        "Camera framed over her left shoulder toward the glowing theater stage."
+    )
+
+
+def test_reconcile_lipsync_non_face_shot_demotes_impossible_angles() -> None:
+    # Aerial/rear/silhouette/distant LIPSYNC shots demote to mouth-locked PERFORMANCE when another
+    # LIPSYNC shot exists, releasing the lipsync_widest clamp.
+    aerial = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM,
+        still_prompt="Wide, elevated aerial-height view down an empty coastal highway.",
+        camera_angle="high aerial rear",
+    )
+    aerial.singers = ["lead"]
+    assert planner.reconcile_lipsync_non_face_shot(aerial, has_other_lipsync=True) is True
+    assert aerial.type is ShotType.PERFORMANCE
+    assert aerial.singers == []
+    assert aerial.lock_mouth is True
+    assert aerial.requires_audio_input is False
+    assert aerial.framing is Framing.WIDE
+
+    # Sole LIPSYNC shot in a manifest is never stripped.
+    sole_aerial = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM,
+        still_prompt="Wide, elevated aerial-height view down an empty coastal highway.",
+        camera_angle="high aerial rear",
+    )
+    assert planner.reconcile_lipsync_non_face_shot(sole_aerial, has_other_lipsync=False) is False
+    assert sole_aerial.type is ShotType.LIPSYNC
+
+    # Normal frontal singing shot (even with a strap over shoulder or crowd silhouettes behind)
+    # stays LIPSYNC.
+    normal = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt=(
+            "Medium close-up of the vocalist singing toward camera with a guitar strap over her "
+            "shoulder, surrounded by a blurred crowd of silhouettes."
+        ),
+        camera_angle="eye-level slight three-quarter",
+    )
+    assert planner.reconcile_lipsync_non_face_shot(normal, has_other_lipsync=True) is False
+    assert normal.type is ShotType.LIPSYNC
+
+
+def test_general_framing_contradictions_detect_and_reconcile() -> None:
+    bible = _make_manifest(
+        _make_shot(
+            shot_type=ShotType.PERFORMANCE,
+            framing=Framing.MEDIUM,
+            still_prompt="Placeholder",
+        )
+    ).visual_bible
+
+    # 1. WIDE framing with intimate facial micro-details -> detects & tightens to MEDIUM_CLOSE,
+    #    and _apply_creative rewrites the opening "Wide shot" label accordingly.
+    wide_face_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt=(
+            "Wide shot from the car rig: her face in the left-center with small hoops catching "
+            "faint light, lips softly closed, eyes half-lowered, and windblown strands off her "
+            "cheek."
+        ),
+        camera_angle="eye-level three-quarter",
+    )
+    assert "wide_facial_microdetail" in planner.detect_framing_contradictions(wide_face_shot)
+    creative_wide_face = planner.ShotCreative(
+        id=wide_face_shot.id,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        setting="Rooftop",
+        still_prompt=wide_face_shot.still_prompt,
+        motion_prompt="Gentle wind and steady hold.",
+        camera_angle="eye-level three-quarter",
+    )
+    planner._apply_creative(wide_face_shot, creative_wide_face, bible)
+    assert wide_face_shot.framing is Framing.MEDIUM_CLOSE
+    assert "medium close-up" in wide_face_shot.still_prompt.lower()
+    assert planner.detect_framing_contradictions(wide_face_shot) == []
+
+    # Negative control: genuine wide full-body performance shot stays WIDE.
+    true_wide = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt=(
+            "Wide shot of the guitarist in a full-body stance across the stage, lips parted in a "
+            "shout under spotlights."
+        ),
+    )
+    assert planner.detect_framing_contradictions(true_wide) == []
+    assert planner.reconcile_shot_framing_from_prompt(true_wide) is Framing.WIDE
+
+    # 2. CLOSE_UP without explicit tight keyword but spatial depth + locomotion -> widens.
+    cu_spatial = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt=(
+            "Low rear three-quarter view: the singer mid-step onto the wet steel platform, small "
+            "against the full moon. Far across the platform, a second figure stands by a column."
+        ),
+        camera_angle="low rear three-quarter",
+    )
+    assert "closeup_spatial_locomotion" in planner.detect_framing_contradictions(cu_spatial)
+    assert planner.reconcile_shot_framing_from_prompt(cu_spatial) is Framing.WIDE
+    assert planner.detect_framing_contradictions(cu_spatial) == []
+
+    # Full-body locomotion alone without face anchor widens CLOSE_UP -> MEDIUM.
+    cu_stride = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Side three-quarter view: the dancer mid-stride leaping across the courtyard.",
+    )
+    assert "closeup_spatial_locomotion" in planner.detect_framing_contradictions(cu_stride)
+    assert planner.reconcile_shot_framing_from_prompt(cu_stride) is Framing.MEDIUM
+
+    # Negative control: explicit opening "Close-up" stays CLOSE_UP even with background depth.
+    explicit_cu = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt=(
+            "Close-up of the vocalist's face with tears on her cheek; far across the hall a "
+            "window glows."
+        ),
+    )
+    assert planner.detect_framing_contradictions(explicit_cu) == []
+    assert planner.reconcile_shot_framing_from_prompt(explicit_cu) is Framing.CLOSE_UP
+
+    # 3a. Aerial camera_angle paired with tight non-lipsync framing -> widens to WIDE.
+    aerial_tight = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="The runner crosses the sunlit viaduct.",
+        camera_angle="high aerial",
+    )
+    assert "aerial_tight_framing" in planner.detect_framing_contradictions(aerial_tight)
+    assert planner.reconcile_shot_framing_from_prompt(aerial_tight) is Framing.WIDE
+
+    # 3b. Opposite vertical elevation between camera_angle and still_prompt -> clears angle.
+    elev_conflict = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_prompt="High-angle view looking down from the catwalk onto the drummer below.",
+        camera_angle="low upward oblique",
+    )
+    assert "vertical_elevation_conflict" in planner.detect_framing_contradictions(elev_conflict)
+    planner.reconcile_shot_framing_from_prompt(elev_conflict)
+    assert elev_conflict.camera_angle == ""
+    assert planner.detect_framing_contradictions(elev_conflict) == []
+
+    # Negative control: matching elevations and headroom/crop phrases produce no conflict.
+    elev_match = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_prompt="Low-angle view looking upward at the brass section on the balcony.",
+        camera_angle="low upward",
+    )
+    assert planner.detect_framing_contradictions(elev_match) == []
+
+    headroom_crop = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt=(
+            "Close view from slightly below, framed from above the head to the collarbone with "
+            "dark space overhead."
+        ),
+        camera_angle="low frontal",
+    )
+    assert planner.detect_framing_contradictions(headroom_crop) == []
+
+    # Combined conflict: WIDE + facial micro-details + aerial camera_angle resolves idempotently
+    # without ping-ponging back to WIDE.
+    combo = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt=(
+            "Wide shot: her face in the center, earrings catching light, lips softly closed, "
+            "eyes half-lowered, strands off her cheek."
+        ),
+        camera_angle="high aerial rear",
+    )
+    assert planner.reconcile_shot_framing_from_prompt(combo) is Framing.MEDIUM_CLOSE
+    assert combo.camera_angle == ""
+    assert planner.detect_framing_contradictions(combo) == []
+    assert planner.reconcile_shot_framing_from_prompt(combo) is Framing.MEDIUM_CLOSE
