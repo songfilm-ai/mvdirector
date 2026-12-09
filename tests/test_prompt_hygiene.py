@@ -230,6 +230,48 @@ def test_plastic_skin_sanitization_respects_style_and_preserves_lighting_words()
     assert anime_out == text
 
 
+@pytest.mark.parametrize(
+    "style",
+    [
+        "1990s plastic dollhouse pop, bright primary colors",
+        "plastic doll aesthetic with pastel sets",
+        "porcelain doll look under studio ring light",
+        "vinyl toy world with saturated color blocking",
+        "mannequin pop fantasy",
+        "hyper-glossy eurodance visual",
+        "camp pop fashion aesthetic",
+    ],
+)
+def test_intentional_plastic_doll_and_gloss_styles_bypass_skin_scrubber(style: str) -> None:
+    assert prompts.is_realistic_style(style) is False
+    raw = (
+        "Close-up portrait with smooth plastic skin, porcelain complexion, glossy finish, "
+        "and bright cheekbone highlighter."
+    )
+    assert prompts.sanitize_plastic_skin_words(raw, style=style) == raw
+
+
+@pytest.mark.parametrize(
+    "style",
+    [
+        "35mm live-action cinema with plastic chairs in a diner",
+        "gritty 16mm documentary with vinyl records on a wooden shelf",
+        "naturalistic drama with a porcelain teacup on an oak table",
+    ],
+)
+def test_realistic_styles_with_everyday_props_still_scrub_plastic_skin(style: str) -> None:
+    assert prompts.is_realistic_style(style) is True
+    raw = "Close-up with plastic skin and glass-skin sheen."
+    cleaned = prompts.sanitize_plastic_skin_words(raw, style=style)
+    assert "plastic skin" not in cleaned.lower()
+    assert "glass-skin" not in cleaned.lower()
+
+
+def test_bible_system_exempts_intentional_gloss_and_plastic_doll_aesthetics() -> None:
+    bible_norm = " ".join(prompts.BIBLE_SYSTEM.split()).lower()
+    assert "unless the style brief intentionally requests a glossy, plastic-doll" in bible_norm
+
+
 def test_strip_camera_brand_jargon_removes_hardware_names_cleanly() -> None:
     raw = (
         "Close-up portrait shot on ARRI Alexa Mini LF with Cooke Anamorphic lenses, "
