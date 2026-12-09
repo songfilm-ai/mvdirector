@@ -489,7 +489,8 @@ def test_duet_planning_assigns_characters_wardrobes_and_two_shots():
     # Still prompt composition includes both characters on two-shots and only
     # the active singer on solos.
     two_shot_prompt = prompts.compose_still_prompt(manifest, s2)
-    assert "The singer (Odalie, matches reference portrait): Odalie" in two_shot_prompt
+    assert "The singer (Odalie): Odalie" in two_shot_prompt
+    assert "matches reference portrait" not in two_shot_prompt
     assert "Also in frame (Elias): Elias" in two_shot_prompt and "Velvet coat." in two_shot_prompt
     solo_odalie_prompt = prompts.compose_still_prompt(manifest, s3)
     assert "The singer (Odalie): Odalie" in solo_odalie_prompt

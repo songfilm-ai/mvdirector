@@ -53,6 +53,10 @@ _COPY_CHUNK_BYTES = 1024 * 1024
 
 _LEADING_INDEX_RE = re.compile(r"^\s*\d+[\s._-]+")
 _TOKEN_SEP_RE = re.compile(r"[^a-z0-9]+")
+_MIX_STEM_NAMES = frozenset({"mix", "master", "full mix", "full_mix", "song", "track"})
+_GENERIC_OTHER_LABELS = frozenset(
+    {"other", "misc", "miscellaneous", "extra", "extras", "unknown", "stem", "stems", "rest"}
+)
 
 # Ordered phrase rules: more specific / negation phrases must precede generic instrument tokens.
 # Each entry is (role, tuple_of_phrases) matched on space-delimited normalized lowercase words.
@@ -422,11 +426,67 @@ def make_stem_id(label: str, existing: set[str]) -> str:
     return candidate
 
 
+def is_explicit_mix_stem_name(filename: str) -> bool:
+    """True when ``filename`` explicitly names a full mix/master rather than a single stem."""
+    return clean_stem_label(filename).lower() in _MIX_STEM_NAMES
+
+
+def _norm_stem_title_words(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", " ", ascii_fold(text).casefold()).strip()
+    stripped = re.sub(r"\b(?:stems?|tracks?|pack|wav|mp3|flac|audio)\b", "", cleaned)
+    return " ".join(stripped.split())
+
+
+def partition_master_mix_from_stems(
+    sources: Sequence[Path],
+    *,
+    project_title: str = "",
+    folder_name: str = "",
+) -> tuple[Path | None, list[Path]]:
+    """Separate a full master mix file sitting alongside individual stem files.
+
+    When at least 3 recognized instrument/vocal stems are present alongside a single
+    unrecognized audio file that is not a generic ``other``/``misc`` stem, treat it as the
+    master mix if its name is an explicit mix alias, matches ``folder_name`` or
+    ``project_title``, or is the sole unnumbered file alongside numbered stems.
+    """
+    audio_files = [p for p in sources if p.suffix.lower() in STEM_AUDIO_SUFFIXES]
+    recognized = [p for p in audio_files if classify_stem_name(p.name) != "other"]
+    if len(recognized) < 3:
+        return None, list(sources)
+    unrecognized = [p for p in audio_files if classify_stem_name(p.name) == "other"]
+    explicit = [p for p in unrecognized if is_explicit_mix_stem_name(p.name)]
+    candidate: Path | None = None
+    if len(explicit) == 1:
+        candidate = explicit[0]
+    elif len(unrecognized) == 1:
+        cand = unrecognized[0]
+        cand_label = clean_stem_label(cand.name).lower()
+        if cand_label not in _GENERIC_OTHER_LABELS:
+            cand_norm = _norm_stem_title_words(cand.stem)
+            folder_norm = _norm_stem_title_words(folder_name) if folder_name else ""
+            title_norm = _norm_stem_title_words(project_title) if project_title else ""
+            matches_folder = bool(folder_norm) and cand_norm == folder_norm
+            matches_title = bool(title_norm) and cand_norm == title_norm
+            indexed_recognized = sum(1 for p in recognized if _LEADING_INDEX_RE.match(p.name))
+            unindexed_cand = _LEADING_INDEX_RE.match(cand.name) is None
+            if matches_folder or matches_title or (indexed_recognized >= 3 and unindexed_cand):
+                candidate = cand
+    if candidate is None:
+        return None, list(sources)
+    return candidate, [p for p in sources if p != candidate]
+
+
 def _is_ignored_entry(name: str) -> bool:
     parts = PurePosixPath(name.replace("\\", "/")).parts
     if not parts:
         return True
-    return any(part == "__MACOSX" or part.startswith("._") or part == ".DS_Store" for part in parts)
+    return any(
+        part == "__MACOSX"
+        or part.startswith("._")
+        or part.casefold() in {".ds_store", "thumbs.db", "desktop.ini"}
+        for part in parts
+    )
 
 
 def _validate_zip_member(info: zipfile.ZipInfo) -> str | None:

@@ -327,7 +327,7 @@ _EXPLICIT_WIDE_FRAMING_RE = re.compile(
     r"(?!(?:\s+(?:[0-9]+mm\s+)?lens\b)?(?:,\s*)?[^,:;.]*\b"
     r"(?:close[\s_-]*ups?|tight\s+portrait|portrait|head[\s-]+and[\s-]+shoulders|"
     r"chest[\s-]+up|medium[\s_-]*close|medium\s+(?:shot|view|frame|framing)|"
-    r"bust\s+shot|macro)\b)"
+    r"bust\s+shot|macro|insert(?:\s+shot)?|detail\s+shot)\b)"
     r"|"
     # A leading "Wide [adj] smile/eyes/grin ..." describes the face or wardrobe, not framing.
     # Bare "Wide open <landscape>" stays wide while "Wide open mouth/eyes" is excluded via the
@@ -339,7 +339,7 @@ _EXPLICIT_WIDE_FRAMING_RE = re.compile(
     r"brim(?:med)?|lapels?|sleeves?|collar)\b))"
     r"(?![^,:;.]*\b(?:close[\s_-]*ups?|tight\s+portrait|head[\s-]+and[\s-]+shoulders|"
     r"chest[\s-]+up|medium[\s_-]*close|medium\s+(?:shot|view|frame|framing)|"
-    r"bust\s+shot|macro)\b)"
+    r"bust\s+shot|macro|insert(?:\s+shot)?|detail\s+shot)\b)"
     r"|establishing\s+(?:shot|frame|view|angle)\b"
     r"|(?:extreme\s+)?long\s+(?:shot|view|frame|angle)\b"
     r"|panoramic\s+(?:shot|view|frame|vista)\b)",
@@ -424,7 +424,7 @@ _HANDS_EXCLUDE_INLINE_PAREN_RE = re.compile(
     re.IGNORECASE,
 )
 _HANDS_EXCLUDE_OUT_SUFFIX_RE = re.compile(
-    r"(?:\s*(?:/|\band\b|\bor\b)\s*(?:the\s+|her\s+|his\s+|their\s+)?"
+    r"^(?:\s*(?:/|\band\b|\bor\b)\s*(?:the\s+|her\s+|his\s+|their\s+)?"
     r"(?:face|facial(?:\s+features?)?|head|eyes?|eyebrows?|brows?|lips?|mouth|"
     r"jaw|jawline|cheeks?|forehead|chin|nose|neck|ears?|hair|portrait|profile|torso|waist)){0,2}"
     r"(?:\s+(?:is|are|was|were|stays?|remains?|kept|held|left))?"
@@ -870,6 +870,106 @@ def is_profile_view_prompt(text: str) -> bool:
 def is_three_quarter_view_prompt(text: str) -> bool:
     """True when ``text`` explicitly stages the subject at a three-quarter angle."""
     return bool(_THREE_QUARTER_VIEW_RE.search(text))
+
+
+_NON_EYE_LEVEL_ANGLE_METADATA_RE = re.compile(
+    r"\b(?:"
+    r"high(?:[\s-]+(?:angle|oblique|shot|view|camera|tilt|three[\s-]?quarter|3/4))?|"
+    r"low(?:[\s-]+(?:angle|oblique|shot|view|camera|tilt|three[\s-]?quarter|3/4))?|"
+    r"overhead|top[\s-]+down|bird'?s[\s-]+eye|worm'?s[\s-]+eye|"
+    r"ground[\s-]+level|floor[\s-]+level|street[\s-]+level|ankle[\s-]+level|"
+    r"knee[\s-]+level|waist[\s-]+level|hip[\s-]+level|"
+    r"upward|downward|dutch|canted|aerial|elevated|steep|looking\s+(?:up|down)|"
+    r"from\s+(?:above|below)"
+    r")\b",
+    re.IGNORECASE,
+)
+_NON_EYE_LEVEL_PROSE_RE = re.compile(
+    r"\b(?:"
+    r"bird'?s[\s-]+eye|worm'?s[\s-]+eye|top[\s-]+down|"
+    r"ground[\s-]+level|floor[\s-]+level|ankle[\s-]+level|knee[\s-]+level|"
+    r"dutch[\s-]+(?:angle|tilt|frame|shot)|canted[\s-]+(?:angle|frame|shot|horizon)|"
+    r"(?:high|low|steep|elevated|aerial|overhead)[\s-]+(?:angle|angles|oblique|"
+    r"three[\s-]+quarter|3/4|shot|view|frame|framing|camera|perspective|tilt|establishing)|"
+    r"(?:camera|lens|angle|shot|view|frame)\s+(?:is\s+)?(?:positioned|placed|mounted|set|angled|tilted)?\s*"
+    r"(?:(?:at|near|close\s+to)\s+(?:the\s+)?)?(?:ground|floor|ceiling|above|below)\b|"
+    r"(?:camera|lens|angle|shot|view|frame)\s+(?:is\s+)?(?:angled|tilted|looking|pointing|aimed)\s+"
+    r"(?:straight\s+)?(?:up|upward|down|downward)\b|"
+    r"(?:angled|tilted)\s+(?:upward|downward)\b|"
+    r"(?:upward|downward)[\s-]+(?:angle|tilt|view|shot|perspective|camera|framing)|"
+    r"looking\s+(?:straight\s+)?down\s+from\s+(?:high\s+)?above\b|"
+    r"(?:shot|filmed|framed|viewed|captured)\s+from\s+(?:(?:high|low)\s+)?(?:above|below)\b"
+    r")\b",
+    re.IGNORECASE,
+)
+_TIGHT_INSERT_CUE_RE = re.compile(
+    r"\b(?:insert(?:\s+shot)?|detail\s+shot|(?:extreme|tight)\s+close[\s_-]*up|"
+    r"(?:extreme|tight)?\s*macro(?:\s+(?:shot|view|detail|insert))?)\b",
+    re.IGNORECASE,
+)
+_DRAMATIC_BACKLIT_CUE_RE = re.compile(
+    r"\b(?:backlit|backlight|rim[\s-]?lit|rim[\s-]?light|chiaroscuro|"
+    r"dramatic\s+(?:backlight|rim\s+light|shadow|contrast|silhouette)|"
+    r"harsh\s+backlight|stark\s+silhouette)\b",
+    re.IGNORECASE,
+)
+_OPENING_FULL_BODY_WIDE_RE = re.compile(
+    r"^\s*(?:an?\s+)?(?:[a-z]+(?:-[a-z]+)?\s+){0,3}"
+    r"full[\s-]+(?:body|length)\s+(?:shot|view|frame|framing|portrait)\b",
+    re.IGNORECASE,
+)
+_OPENING_MEDIUM_CLOSE_RE = re.compile(
+    r"\b(?:medium[\s_-]*close(?:[\s_-]*up)?(?:\s+(?:shot|view|frame|framing|portrait))?|"
+    r"chest[\s-]+up(?:\s+(?:shot|view|frame|framing|portrait))?|bust\s+shot)\b",
+    re.IGNORECASE,
+)
+_OPENING_CLOSE_UP_RE = re.compile(
+    r"(?:\b(?:(?:extreme|tight|macro)?\s*close[\s_-]*ups?(?:\s+shot)?|"
+    r"(?:extreme|tight)?\s*macro\s+(?:shot|view|detail|insert|framing|frame)|"
+    r"detail\s+shot|tight\s+portrait)\b|"
+    r"^\s*(?:an?\s+)?(?:tight\s+|macro\s+)?insert\b|\binsert\s+(?:shot|view|frame|framing)\b)",
+    re.IGNORECASE,
+)
+_OPENING_MEDIUM_RE = re.compile(
+    r"\b(?:medium\s+(?:shot|view|frame|framing|portrait|two[\s-]*shot)|"
+    r"mid[\s-]+shot|half[\s-]+body(?:\s+(?:shot|view|frame|framing))?|"
+    r"waist[\s-]+up(?:\s+(?:shot|view|frame|framing|portrait))?|"
+    r"knee[\s-]+up(?:\s+(?:shot|view|frame|framing|portrait))?)\b",
+    re.IGNORECASE,
+)
+
+
+def has_non_eye_level_angle(camera_angle: str = "", still_prompt: str = "") -> bool:
+    """True when ``camera_angle`` or ``still_prompt`` requests a non-eye-level elevation/tilt."""
+    if camera_angle and _NON_EYE_LEVEL_ANGLE_METADATA_RE.search(camera_angle):
+        return True
+    return bool(still_prompt and _NON_EYE_LEVEL_PROSE_RE.search(still_prompt))
+
+
+def should_adapt_plate_fidelity(
+    *,
+    framing: Framing,
+    camera_angle: str = "",
+    still_prompt: str = "",
+    silhouette: bool = False,
+) -> bool:
+    """True when crop, camera angle, or dramatic backlight forbids literal plate copy."""
+    if framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        return True
+    if silhouette:
+        return True
+    if has_non_eye_level_angle(camera_angle, still_prompt):
+        return True
+    return bool(
+        still_prompt
+        and (
+            _TIGHT_INSERT_CUE_RE.search(still_prompt)
+            or is_macro_detail_prompt(still_prompt)
+            or is_hands_detail_prompt(still_prompt)
+            or _DRAMATIC_BACKLIT_CUE_RE.search(still_prompt)
+            or is_silhouette_prompt(still_prompt)
+        )
+    )
 
 
 def is_wide_framing_prompt(text: str) -> bool:
@@ -2206,11 +2306,16 @@ PROP_NEGATIVE = (
     "people, hands, fingers, readable text, logos, watermarks, CGI, 3D render, video-game look, "
     "glossy plastic sheen, mismatched proportions between panels, extra parts"
 )
+_PLATE_FIDELITY_EXACT = "match its layout, lighting and color grade exactly"
+_PLATE_FIDELITY_ADAPTED = (
+    "preserve its architectural materials and palette while honoring this shot's camera angle, "
+    "crop, and lighting"
+)
 # Added to a still prompt when a set plate is supplied as a second reference image.
 PLATE_NOTE = (
     "The first reference image shows the singer: keep the same face, hair and costume. The second "
-    "reference image shows the location: place the singer in that location and match its layout, "
-    "lighting and color grade exactly."
+    "reference image shows the location: place the singer in that location and "
+    f"{_PLATE_FIDELITY_EXACT}."
 )
 #: Prepended to every close-up still of a singer. Sized to clear qc.image.min_face_fraction
 #: for close_up (0.30) with margin.
@@ -2229,48 +2334,64 @@ CAMERA_PLACEMENT_NOTE = (
     "Camera positioned in open floor space at human eye height; no solid furniture intersecting "
     "or occluding the subject."
 )
+_AFFIRMATIVE_POSE_CUE = (
+    "captured mid-action with natural weight shift and body turned per the shot direction"
+)
 _FRAMING_SCALE_NOTE = {
     Framing.CLOSE_UP: (
         "Camera positioned in open floor space at human eye height; tight head-and-shoulders "
-        "close-up with candid off-center framing, natural head angle, and organic in-scene "
-        "posture (do not copy the stiff centered frontal pose of the reference portrait), "
-        "with no solid furniture intersecting or occluding the subject."
+        f"close-up, candid off-center framing, {_AFFIRMATIVE_POSE_CUE}, "
+        "no solid furniture occluding the subject."
     ),
     Framing.MEDIUM_CLOSE: (
-        "Camera positioned in open floor space at human eye height; chest-up medium close-up "
-        "with natural head-to-shoulder proportions, candid off-center blocking, and relaxed "
-        "in-scene posture (do not copy the stiff centered frontal pose of the reference "
-        "portrait), with no solid furniture intersecting or occluding the subject."
+        "Camera positioned in open floor space at human eye height; chest-up medium close-up, "
+        f"candid off-center blocking, {_AFFIRMATIVE_POSE_CUE}, "
+        "no solid furniture occluding the subject."
     ),
     Framing.MEDIUM: (
         "Camera positioned in open floor space at human eye height; waist-up or knee-up medium "
-        "framing with natural human height-to-width proportions, relaxed natural posture (do not "
-        "copy the stiff studio pose of the reference portrait), and no solid furniture "
-        "intersecting or occluding the subject."
+        f"framing with natural human proportions, {_AFFIRMATIVE_POSE_CUE}, "
+        "no solid furniture occluding the subject."
     ),
     Framing.WIDE: (
-        "True wide environmental framing: scale the performer to realistic human size relative to "
-        "doors, windows, and architecture (occupying roughly one-quarter to one-half of frame "
-        "height, never towering over buildings), with natural elongated full-body proportions "
-        "(~7.5 heads tall, normal leg-to-torso ratio, never vertically squashed) and a natural "
-        "in-scene pose rather than the stiff frontal pose of the reference portrait."
+        "True wide environmental framing: scale performer naturally to doors and architecture "
+        "(roughly one-quarter to one-half of frame height, ~7.5 heads tall full-body), "
+        f"{_AFFIRMATIVE_POSE_CUE}."
     ),
 }
 _STYLIZED_FRAMING_SCALE_NOTE = {
     Framing.MEDIUM: (
         "Camera positioned in open floor space at subject eye height; waist-up or knee-up medium "
-        "framing preserving the locked character reference proportions, relaxed natural posture "
-        "(do not copy the stiff studio pose of the reference portrait), and no solid furniture "
-        "intersecting or occluding the subject."
+        f"framing preserving locked reference proportions, {_AFFIRMATIVE_POSE_CUE}, "
+        "no solid furniture occluding the subject."
     ),
     Framing.WIDE: (
-        "True wide environmental framing showing generous surrounding set architecture around the "
-        "full figure: scale the character small within the wide set (roughly one-fifth to "
-        "one-third of frame height, never filling the frame top-to-bottom), obey the shot's exact "
-        "camera elevation angle rather than an eye-level cutout, and preserve the locked character "
-        "reference sheet's stylized head-to-body proportions in a natural in-scene pose."
+        "True wide environmental framing showing surrounding set architecture around the full "
+        "figure (roughly one-fifth to one-third of frame height), obeying the shot's exact camera "
+        f"elevation and stylized proportions, {_AFFIRMATIVE_POSE_CUE}."
     ),
 }
+_EYE_HEIGHT_PREFIX_RE = re.compile(
+    r"Camera positioned in open floor space at (?:human|subject) eye height;\s*",
+    re.IGNORECASE,
+)
+
+
+def _format_framing_scale_note(note: str, *, non_eye_level: bool) -> str:
+    """Strip eye-height placement claims when the shot uses a non-eye-level elevation."""
+    if not non_eye_level:
+        return note
+    if note == CAMERA_PLACEMENT_NOTE:
+        return (
+            "Camera positioned in open floor space at the shot's angle; "
+            "no solid furniture occluding the subject."
+        )
+    stripped = _EYE_HEIGHT_PREFIX_RE.sub("", note).strip()
+    if not stripped:
+        return note
+    return stripped[0].upper() + stripped[1:]
+
+
 _ABSTRACT_NEGATION_HEADS = frozenset(
     {
         "doubt",
@@ -2430,12 +2551,16 @@ def _still_ref_role(
     *,
     prop_name: str | None = None,
     fallback_wardrobe: bool = False,
+    adapt_plate_fidelity: bool = False,
 ) -> str | None:
     if name == "reference_image" and fallback_wardrobe:
         return (
             "the character: match ONLY their face and hair, and replace their outfit with the "
             "wardrobe described below"
         )
+    if name == "set_image":
+        fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
+        return f"the location: place the performers in that location and {fidelity}"
     role = _STILL_REF_ROLES.get(name)
     if role is not None:
         return role
@@ -2470,7 +2595,9 @@ def _still_reference_note(
     *,
     prop_names: Mapping[str, str] | None = None,
     fallback_wardrobe: bool = False,
+    adapt_plate_fidelity: bool = False,
 ) -> str | None:
+    plate_fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
     if bound_references is None:
         if not plate_attached:
             return None
@@ -2479,38 +2606,40 @@ def _still_reference_note(
                 return (
                     "References: @image1 shows the character (match ONLY their face and hair; "
                     "replace their outfit with the wardrobe described below). @image2 shows the "
-                    "location (place the character in that location and match its layout, "
-                    "lighting and color grade exactly)."
+                    f"location (place the character in that location and {plate_fidelity})."
                 )
             return (
                 "The first reference image shows the character: match ONLY their face and hair "
                 "and replace their outfit with the wardrobe described below. The second reference "
-                "image shows the location: place the character in that location and match its "
-                "layout, lighting and color grade exactly."
+                f"image shows the location: place the character in that location and "
+                f"{plate_fidelity}."
             )
         if reference_notation == "tags":
             return (
                 "References: @image1 shows the singer (keep the same face, hair and costume). "
-                "@image2 shows the location (place the singer in that location and match its "
-                "layout, lighting and color grade exactly)."
+                "@image2 shows the location "
+                f"(place the singer in that location and {plate_fidelity})."
+            )
+        if adapt_plate_fidelity:
+            return (
+                "The first reference image shows the singer: keep the same face, hair and costume. "
+                "The second reference image shows the location: place the singer in that location "
+                f"and {plate_fidelity}."
             )
         return PLATE_NOTE
     active: list[tuple[str, str]] = []
     for name in bound_references:
         role = _still_ref_role(
-            name, prop_name=(prop_names or {}).get(name), fallback_wardrobe=fallback_wardrobe
+            name,
+            prop_name=(prop_names or {}).get(name),
+            fallback_wardrobe=fallback_wardrobe,
+            adapt_plate_fidelity=adapt_plate_fidelity,
         )
         if role is not None:
             active.append((name, role))
     if not active:
         return None
     if reference_notation == "prose":
-        if (
-            plate_attached
-            and not fallback_wardrobe
-            and [name for name, _ in active] == ["reference_image", "set_image"]
-        ):
-            return PLATE_NOTE
         if len(active) == 1 and active[0][0] == "sketch_image":
             return (
                 "The attached image is a rough framing and composition sketch: lock layout, "
@@ -3026,6 +3155,108 @@ def _with_pinned(character: Character, text: str, *, framing: Framing | None = N
     return f"{_sentence(text)} Always: {_sentence(pinned)}".strip()
 
 
+def _first_sentences_summary(
+    text: str,
+    *,
+    max_sentences: int = 1,
+    max_chars: int = 130,
+) -> str:
+    """Condense multi-paragraph prose to 1-2 short sentences on a clean boundary."""
+    cleaned = " ".join(text.split()).strip()
+    if not cleaned:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    picked: list[str] = []
+    used = 0
+    for sent in sentences[:max_sentences]:
+        added = len(sent) + (1 if picked else 0)
+        if picked and used + added > max_chars:
+            break
+        picked.append(sent)
+        used += added
+    joined = " ".join(picked) if picked else cleaned
+    if len(joined) <= max_chars:
+        return _sentence(joined)
+    return _trim_sentence_to_budget(joined, max_chars)
+
+
+def _character_has_still_ref(
+    char_idx: int,
+    *,
+    plate_attached: bool,
+    bound_references: Sequence[str] | None,
+) -> bool:
+    """True when character at ``char_idx`` has a visual reference sheet/panel attached."""
+    if bound_references is None:
+        return plate_attached and char_idx == 0
+    if char_idx == 0:
+        lead_refs = (
+            "reference_image",
+            "reference_face",
+            "reference_profile",
+            "reference_three_quarter",
+        )
+        return any(r in lead_refs for r in bound_references)
+    slot = char_idx + 1
+    return any(
+        r in (f"reference_image_{slot}", f"reference_image_{slot}_face") for r in bound_references
+    )
+
+
+def _compact_identity_anchor(
+    character: Character,
+    state_id: str | None,
+    *,
+    framing: Framing | None = None,
+    pin_details: bool = True,
+    fallback_wardrobe: bool = False,
+    hide_facial: bool = False,
+    preserve_accessories: bool = True,
+) -> str:
+    """Short 1-2 sentence identity anchor + active wardrobe state when visual refs are attached."""
+    if not character.appearance.strip():
+        return ""
+    resolved = state_id
+    if resolved and character.state(resolved) is None and character.wardrobe:
+        resolved = character.wardrobe[0].id
+    appearance = character.appearance.strip()
+    if hide_facial:
+        appearance = scrub_frontal_facial_details(
+            appearance, preserve_accessories=preserve_accessories
+        )
+    short_app = _first_sentences_summary(appearance, max_sentences=1, max_chars=90)
+    parts: list[str] = [short_app] if short_app else []
+    state = character.state(resolved) if resolved else None
+    if state is not None and state.description.strip():
+        wear = state.description.strip()
+        if framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+            wear = scrub_lower_body_wardrobe(wear, include_waist=(framing is Framing.CLOSE_UP))
+        if hide_facial:
+            wear = scrub_frontal_facial_details(wear, preserve_accessories=preserve_accessories)
+        short_wear = (
+            _sentence(wear)
+            if fallback_wardrobe
+            else _first_sentences_summary(wear, max_sentences=1, max_chars=95)
+        )
+        if short_wear:
+            parts.append(f"Wearing: {short_wear}")
+    if pin_details:
+        pinned = character.pinned()
+        if pinned and framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+            pinned = scrub_lower_body_wardrobe(
+                pinned, include_waist=(framing is Framing.CLOSE_UP), allow_empty=True
+            )
+        if pinned and hide_facial:
+            pinned = scrub_frontal_facial_details(pinned, preserve_accessories=preserve_accessories)
+        pinned = pinned.strip()
+        if pinned:
+            short_pin = _first_sentences_summary(pinned, max_sentences=1, max_chars=80)
+            joined_so_far = " ".join(parts).casefold()
+            if short_pin and short_pin.rstrip(".").casefold() not in joined_so_far:
+                parts.append(f"Always: {short_pin}")
+    return " ".join(parts).strip()
+
+
 def _look(
     character: Character,
     state_id: str | None,
@@ -3275,6 +3506,60 @@ def _reconcile_non_wide_framing(framing: Framing, text: str) -> Framing | None:
     return None
 
 
+def infer_opening_framing(text: str) -> Framing | None:
+    """Infer explicit framing from the opening clause of ``text``, guarding against false positives.
+
+    Distinguishes true camera framing cues (``Wide shot``, ``Extreme wide``, ``Establishing shot``,
+    ``Medium shot``, ``Medium close-up``, ``Close-up``, ``Extreme close-up``, ``Insert shot``)
+    from facial/wardrobe phrases like ``wide eyes``, ``wide smile``, ``wide-brimmed``, or verb
+    uses of ``insert``.
+    """
+    if not text or not text.strip():
+        return None
+    first_sent = re.split(r"[.!?\n]", text.strip(), maxsplit=1)[0].strip()
+    if not first_sent:
+        return None
+
+    candidates: list[tuple[int, int, Framing]] = []
+
+    def _record_first(
+        pattern: re.Pattern[str],
+        framing: Framing,
+        priority: int,
+        *,
+        reject_prev: str | None = None,
+    ) -> None:
+        for match in pattern.finditer(first_sent):
+            prefix = first_sent[max(0, match.start() - 32) : match.start()]
+            clause = re.split(r"[.!?;:\n]", prefix)[-1]
+            preceding_words = re.findall(r"[a-z]+", clause.lower())
+            if reject_prev is not None and preceding_words and preceding_words[-1] == reject_prev:
+                continue
+            if any(word in _FRAMING_NEGATION_WORDS for word in preceding_words[-3:]):
+                continue
+            candidates.append((match.start(), priority, framing))
+            break
+
+    # Wide / establishing cues are anchored to the opening framing clause.
+    _record_first(_EXPLICIT_WIDE_FRAMING_RE, Framing.WIDE, 0)
+    _record_first(_OVERHEAD_WIDE_RE, Framing.WIDE, 0)
+    _record_first(_OPENING_FULL_BODY_WIDE_RE, Framing.WIDE, 0)
+
+    _record_first(_OPENING_MEDIUM_CLOSE_RE, Framing.MEDIUM_CLOSE, 0)
+    _record_first(_OPENING_CLOSE_UP_RE, Framing.CLOSE_UP, 1, reject_prev="medium")
+    _record_first(_OPENING_MEDIUM_RE, Framing.MEDIUM, 2)
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    earliest_pos, _, chosen = candidates[0]
+    # Guard against incidental framing words buried late inside background/prop clauses when
+    # the sentence did not open with a framing descriptor.
+    if earliest_pos > 96:
+        return None
+    return chosen
+
+
 def effective_shot_framing(
     shot: Shot,
     primary_text: str,
@@ -3285,6 +3570,7 @@ def effective_shot_framing(
     """Reconcile ``shot.framing`` when explicit framing prose contradicts planned metadata."""
     if shot.framing is Framing.WIDE:
         return Framing.WIDE
+    opening = infer_opening_framing(primary_text)
     if non_portrait_performance:
         return shot.framing
     if not _has_tight_closeup_cue(primary_text):
@@ -3298,6 +3584,8 @@ def effective_shot_framing(
             )
         ):
             return Framing.WIDE
+    if opening is Framing.CLOSE_UP and shot.framing is Framing.MEDIUM_CLOSE:
+        return Framing.CLOSE_UP
     reconciled = _reconcile_non_wide_framing(shot.framing, primary_text)
     if reconciled is not None:
         return reconciled
@@ -3438,6 +3726,192 @@ def format_negative_prompt(
     return cleaned
 
 
+_EYE_LEVEL_ONLY_RE = re.compile(
+    r"^\s*(?:standard\s+)?eye[\s-]+level(?:\s+(?:angle|shot|view|front(?:al)?))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _camera_angle_in_text(camera_angle: str, text: str) -> bool:
+    angle_tokens = re.findall(r"[a-z0-9/]+", camera_angle.lower())
+    if not angle_tokens:
+        return True
+    text_norm = " ".join(re.findall(r"[a-z0-9/]+", text.lower()))
+    return " ".join(angle_tokens) in text_norm
+
+
+def _compose_unified_prose_ref_block(
+    bound_references: Sequence[str],
+    *,
+    visible: Sequence[tuple[str | None, Character, str | None]],
+    prop_names: Mapping[str, str] | None,
+    fallback_wardrobe: bool,
+    silhouette: bool,
+    distant_wide: bool,
+    effective_wide: bool,
+    adapt_plate_fidelity: bool,
+) -> str | None:
+    """Build ONE concise ``Picture N defines ...`` mapping block (no duplicated ordinal prose)."""
+    plate_fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
+    if len(bound_references) == 1:
+        only_ref = bound_references[0]
+        if only_ref == "sketch_image":
+            return (
+                "The attached image is a rough framing and composition sketch: lock layout, "
+                "camera angle, and subject blocking to this guide while rendering photorealistic "
+                "scene details and textures."
+            )
+        if only_ref == "set_image":
+            if adapt_plate_fidelity:
+                return f"The attached reference image defines the location ({plate_fidelity})."
+            return (
+                f"The attached reference image defines only the empty location ({plate_fidelity})."
+            )
+        return None
+    slot_notes: list[str] = []
+    p_label = (
+        (visible[0][1].name or visible[0][0] or "the primary singer") if visible else "the singer"
+    )
+    for slot_idx, param in enumerate(bound_references, start=1):
+        if param == "reference_image":
+            if fallback_wardrobe:
+                slot_notes.append(
+                    f"Picture {slot_idx} defines ONLY {p_label}'s face and hair "
+                    "(replace their outfit with the wardrobe below)"
+                )
+            elif silhouette:
+                slot_notes.append(
+                    f"Picture {slot_idx} defines ONLY {p_label}'s silhouette outline "
+                    "and hair shape (ignore its bright studio lighting)"
+                )
+            elif distant_wide:
+                slot_notes.append(
+                    f"Picture {slot_idx} defines {p_label}'s appearance "
+                    "(render the character small and integrated far in the background scene, "
+                    "never as a large foreground figure, keeping the foreground unobstructed)"
+                )
+            elif effective_wide:
+                slot_notes.append(
+                    f"Picture {slot_idx} defines {p_label}'s appearance "
+                    "(match the wide shot's small subject scale and camera angle, "
+                    "not the reference framing)"
+                )
+            else:
+                slot_notes.append(f"Picture {slot_idx} defines {p_label}'s appearance")
+        elif param == "reference_face":
+            slot_notes.append(f"Picture {slot_idx} defines {p_label}'s close-up facial features")
+        elif param == "reference_profile":
+            slot_notes.append(f"Picture {slot_idx} defines {p_label}'s side profile")
+        elif param == "reference_three_quarter":
+            slot_notes.append(f"Picture {slot_idx} defines {p_label}'s three-quarter view")
+        elif (char_idx := _extra_reference_index(param)) is not None and char_idx < len(visible):
+            default_label = "the second performer" if char_idx == 1 else f"performer {char_idx + 1}"
+            s_label = visible[char_idx][1].name or visible[char_idx][0] or default_label
+            slot_notes.append(f"Picture {slot_idx} defines {s_label}'s appearance")
+        elif (face_idx := _extra_face_index(param)) is not None and face_idx < len(visible):
+            default_label = "the second performer" if face_idx == 1 else f"performer {face_idx + 1}"
+            s_label = visible[face_idx][1].name or visible[face_idx][0] or default_label
+            slot_notes.append(f"Picture {slot_idx} defines {s_label}'s close-up facial features")
+        elif (prop_idx := _prop_ref_index(param)) is not None:
+            prop_label = (prop_names or {}).get(param) or f"hero prop #{prop_idx + 1}"
+            slot_notes.append(f"Picture {slot_idx} defines {prop_label}'s design")
+        elif param == "set_image":
+            if adapt_plate_fidelity:
+                slot_notes.append(f"Picture {slot_idx} defines the location ({plate_fidelity})")
+            else:
+                slot_notes.append(
+                    f"Picture {slot_idx} defines only the empty location ({plate_fidelity})"
+                )
+        elif param == "sketch_image":
+            slot_notes.append(
+                f"Picture {slot_idx} is a rough composition sketch defining framing, "
+                "camera angle, and subject blocking only"
+            )
+        elif param == "draft_grid_image":
+            slot_notes.append(
+                f"Picture {slot_idx} defines the multi-panel storyboard layout and continuity"
+            )
+    if not slot_notes:
+        return None
+    return "; ".join(slot_notes) + "."
+
+
+_TRAILING_DANGLING_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "as",
+        "at",
+        "beside",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "near",
+        "of",
+        "on",
+        "or",
+        "over",
+        "the",
+        "through",
+        "to",
+        "toward",
+        "under",
+        "while",
+        "with",
+    }
+)
+
+
+def _pose_prop_continuity_echo(
+    raw_still: str,
+    camera_angle: str,
+    prop_names: Sequence[str],
+    *,
+    has_subject: bool,
+) -> str | None:
+    """Concise end-of-prompt continuity echo reinforcing pose, camera angle, and active props."""
+    if not has_subject and not prop_names:
+        return None
+    first_sent = re.split(r"(?<=[.!?])\s+", raw_still.strip(), maxsplit=1)[0].strip().rstrip(".!?")
+    snippet = ""
+    if len(first_sent.split()) >= 3:
+        if len(first_sent) <= 68:
+            snippet = first_sent
+        else:
+            chunk = first_sent[:68].rsplit(" ", 1)[0].rstrip(" ,;:-")
+            if chunk.count('"') % 2 == 1:
+                chunk = chunk[: chunk.rfind('"')].rstrip(" ,;:-")
+            if chunk.count("(") > chunk.count(")"):
+                chunk = chunk[: chunk.rfind("(")].rstrip(" ,;:-")
+            words = chunk.split()
+            while len(words) > 3 and words[-1].lower() in _TRAILING_DANGLING_WORDS:
+                words.pop()
+            snippet = " ".join(words).rstrip(" ,;:-")
+    angle_clean = camera_angle.strip()
+    angle_tag = (
+        f" ({angle_clean})"
+        if (
+            angle_clean
+            and not _EYE_LEVEL_ONLY_RE.match(angle_clean)
+            and not _camera_angle_in_text(angle_clean, snippet)
+        )
+        else ""
+    )
+    if snippet and prop_names:
+        return (
+            f"Maintain pose and framing{angle_tag}: {snippet}; "
+            f"keep {join_names(prop_names)} singular."
+        )
+    if snippet:
+        return f"Maintain pose and framing{angle_tag}: {snippet}."
+    if prop_names:
+        return f"Keep {join_names(prop_names)} singular and consistent."
+    return None
+
+
 def compose_still_prompt(
     manifest: Manifest,
     shot: Shot,
@@ -3457,8 +3931,8 @@ def compose_still_prompt(
 ) -> str:
     """The prompt for a shot's still.
 
-    With a set plate attached as a second reference image, the plate carries the location, so its
-    text description is left out and a note explains the two images instead.
+    With a set plate attached as a reference image, the plate carries the location, so its
+    multi-paragraph text description is left out and a concise mapping note explains the refs.
     """
     prompt_cue = _legacy_compat.composer_prompt_cue(prompt_cue, prompt_profile, is_motion=False)
     prompt_cue, reference_notation = _resolve_dialect(
@@ -3484,18 +3958,20 @@ def compose_still_prompt(
         non_portrait_performance=non_portrait_performance,
     )
     effective_wide = effective_framing is Framing.WIDE
+    distant_wide = effective_wide and not silhouette and is_distant_subject_prompt(raw_still)
+    non_eye_level = has_non_eye_level_angle(shot.camera_angle, raw_still)
+    adapt_plate = should_adapt_plate_fidelity(
+        framing=effective_framing,
+        camera_angle=shot.camera_angle,
+        still_prompt=raw_still,
+        silhouette=silhouette,
+    )
     parts: list[str] = []
     if (
         shot.type.shows_singer
         and effective_framing is Framing.CLOSE_UP
         and not non_portrait_performance
     ):
-        # Always, even when the planner's prompt already says "close-up": image models read a
-        # bare "close-up" (often "from the upper chest up") as chest-up, and the face lands at
-        # ~26% of frame height against face_framing's 30% minimum. A concrete size cue fixed
-        # every such failure when the retry rewrite added it, so put it in the first take.
-        # Use the headroom-preserving variant when upper-frame negative space is requested or
-        # stylized oversized heads would otherwise clip at the top frame edge.
         parts.append(CLOSE_UP_HEADROOM_ANCHOR if wants_headroom else CLOSE_UP_SIZE_ANCHOR)
     elif (
         shot.type.shows_singer
@@ -3519,7 +3995,53 @@ def compose_still_prompt(
             "Full-body dance framing: keep comfortable headroom and feet clearly visible inside "
             "frame with open floor space for unobstructed choreography."
         )
+    angle_text = shot.camera_angle.strip()
+    if (
+        angle_text
+        and not _EYE_LEVEL_ONLY_RE.match(angle_text)
+        and not _camera_angle_in_text(angle_text, raw_still)
+    ):
+        parts.append(f"Camera angle: {angle_text}.")
     parts.append(raw_still)
+    resolved_props = [
+        prop
+        for prop in bible.resolve_props(shot.props)
+        if not is_prop_excluded_or_destroyed(prop.name, prop.id, raw_still)
+    ]
+    macro_broll_cu = (
+        shot.type is ShotType.BROLL
+        and effective_framing is Framing.CLOSE_UP
+        and is_macro_detail_prompt(raw_still)
+    )
+
+    def _hero_prop_clause(prop_name: str, prop_desc: str) -> str:
+        if macro_broll_cu and _is_large_scale_prop(prop_desc):
+            return (
+                f"Hero prop detail ({prop_name}): keep the camera tightly cropped on the macro "
+                "surface/detail described above rather than pulling back to show the full object."
+            )
+        short_desc = _first_sentences_summary(prop_desc, max_sentences=1, max_chars=110)
+        return f"Hero prop ({prop_name}): {short_desc} Render a single instance of this prop."
+
+    if resolved_props:
+        if props_attached:
+            if bound_prop_names is not None:
+                attached_names = list(dict.fromkeys(bound_prop_names.values()))
+            else:
+                attached_names = [p.name for p in resolved_props]
+            if attached_names:
+                parts.append(
+                    f"Match prop reference ({', '.join(attached_names)}). "
+                    "Render strictly one single instance of each referenced hero prop."
+                )
+            attached_set = {name.casefold() for name in attached_names}
+            for prop in resolved_props:
+                if prop.name.casefold() not in attached_set and prop.description:
+                    parts.append(_hero_prop_clause(prop.name, prop.description))
+        else:
+            for prop in resolved_props:
+                if prop.description:
+                    parts.append(_hero_prop_clause(prop.name, prop.description))
     if silhouette:
         parts.append(
             "Silhouette lighting: keep the subject completely unlit and deeply shadowed on the "
@@ -3529,13 +4051,26 @@ def compose_still_prompt(
         )
     fallback_wardrobe = bool(visible and uses_fallback_wardrobe_sheet(visible[0][1], visible[0][2]))
     scene = bible.find_set(shot.setting)
-    ref_note = _still_reference_note(
-        plate_attached,
-        reference_notation,
-        bound_references,
-        prop_names=bound_prop_names,
-        fallback_wardrobe=fallback_wardrobe,
-    )
+    if bound_references is not None and reference_notation != "tags":
+        ref_note = _compose_unified_prose_ref_block(
+            bound_references,
+            visible=visible,
+            prop_names=bound_prop_names,
+            fallback_wardrobe=fallback_wardrobe,
+            silhouette=silhouette,
+            distant_wide=distant_wide,
+            effective_wide=effective_wide,
+            adapt_plate_fidelity=adapt_plate,
+        )
+    else:
+        ref_note = _still_reference_note(
+            plate_attached,
+            reference_notation,
+            bound_references,
+            prop_names=bound_prop_names,
+            fallback_wardrobe=fallback_wardrobe,
+            adapt_plate_fidelity=adapt_plate,
+        )
     if ref_note is not None:
         parts.append(ref_note)
     elif fallback_wardrobe:
@@ -3555,14 +4090,16 @@ def compose_still_prompt(
             )
         )
     )
+    has_set_ref = plate_attached or bool(
+        bound_references is not None and "set_image" in bound_references
+    )
     scene_context_text = " ".join(
         part for part in (raw_still, shot.setting, scene.description if scene else "") if part
     )
     if has_char_ref and not silhouette and not _STUDIO_SETTING_RE.search(scene_context_text):
         parts.append(
-            "Environment integration: discard the plain studio backdrop and flat studio lighting "
-            "from the character reference sheet; composite the subject naturally into the scene "
-            "environment with matching ambient lighting, shadows, and depth."
+            "Discard the plain studio backdrop and flat studio lighting from the reference sheet; "
+            "match scene light and shadows."
         )
     effective_sketch_guidance = (
         sketch_guidance if sketch_guidance is not None else shot.sketch_guidance
@@ -3578,7 +4115,7 @@ def compose_still_prompt(
             "rough framing sketch while rendering photorealistic scene details and textures."
         )
     injected_setting_text = ""
-    if not plate_attached and scene is not None and scene.description:
+    if not has_set_ref and scene is not None and scene.description:
         if effective_framing is Framing.CLOSE_UP and shot.type is ShotType.BROLL:
             if shot.setting:
                 injected_setting_text = (
@@ -3598,52 +4135,10 @@ def compose_still_prompt(
                 f"Setting: {first_sent} (tight close-up; soft-focus background only)."
             )
         else:
-            injected_setting_text = f"Setting: {scene.description}"
+            short_set = _first_sentences_summary(scene.description, max_sentences=2, max_chars=220)
+            injected_setting_text = f"Setting: {short_set or scene.description}"
         if injected_setting_text:
             parts.append(injected_setting_text)
-    resolved_props = [
-        prop
-        for prop in bible.resolve_props(shot.props)
-        if not is_prop_excluded_or_destroyed(prop.name, prop.id, raw_still)
-    ]
-    macro_broll_cu = (
-        shot.type is ShotType.BROLL
-        and effective_framing is Framing.CLOSE_UP
-        and is_macro_detail_prompt(raw_still)
-    )
-
-    def _hero_prop_clause(prop_name: str, prop_desc: str) -> str:
-        if macro_broll_cu and _is_large_scale_prop(prop_desc):
-            return (
-                f"Hero prop detail ({prop_name}): keep the camera tightly cropped on the macro "
-                "surface/detail described above rather than pulling back to show the full object."
-            )
-        return (
-            f"Hero prop ({prop_name}): {_sentence(prop_desc)} "
-            "Render a single instance of this prop."
-        )
-
-    if resolved_props:
-        if props_attached:
-            if bound_prop_names is not None:
-                attached_names = list(dict.fromkeys(bound_prop_names.values()))
-            else:
-                attached_names = [p.name for p in resolved_props]
-            if attached_names:
-                parts.append(
-                    "Match the exact design, scale and details of the prop reference "
-                    f"({', '.join(attached_names)}). Render strictly one single instance of each "
-                    "referenced hero prop in the scene; do not duplicate it elsewhere in the "
-                    "frame or on the character."
-                )
-            attached_set = {name.casefold() for name in attached_names}
-            for prop in resolved_props:
-                if prop.name.casefold() not in attached_set and prop.description:
-                    parts.append(_hero_prop_clause(prop.name, prop.description))
-        else:
-            for prop in resolved_props:
-                if prop.description:
-                    parts.append(_hero_prop_clause(prop.name, prop.description))
     singing = manifest.singing_characters(shot)
     singing_ids = {cid for cid, _, _ in singing if cid is not None}
     if shot.type is ShotType.LIPSYNC:
@@ -3671,15 +4166,15 @@ def compose_still_prompt(
         else:
             parts.append("Face clearly visible, mouth unobstructed.")
     if shot.type.shows_singer:
-        distant_wide = effective_wide and not silhouette and is_distant_subject_prompt(raw_still)
         scale_note = (
             _STYLIZED_FRAMING_SCALE_NOTE.get(effective_framing) if stylized else None
         ) or _FRAMING_SCALE_NOTE.get(effective_framing, CAMERA_PLACEMENT_NOTE)
-        parts.append(
+        raw_scale_note = (
             CAMERA_PLACEMENT_NOTE
             if (non_portrait_performance and not effective_wide)
             else scale_note
         )
+        parts.append(_format_framing_scale_note(raw_scale_note, non_eye_level=non_eye_level))
         if distant_wide:
             parts.append(
                 "Distant background placement: render the character small and integrated far in "
@@ -3696,86 +4191,33 @@ def compose_still_prompt(
         preserve_facial_accessories = not (rear_view or silhouette)
         has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
         lead_noun = "The singer" if has_lipsync else "The character"
-        if (
-            bound_references
-            and len(bound_references) > 1
-            and len(visible) >= 1
-            and reference_notation != "tags"
-        ):
-            # Explicit Picture N identity disambiguation (clean-room concept inspired by
-            # heroesjouney/aimoviestudiov2 prompt_builder.py).
-            slot_notes: list[str] = []
-            p_label = visible[0][1].name or visible[0][0] or "the primary singer"
-            for slot_idx, param in enumerate(bound_references, start=1):
-                if param == "reference_image":
-                    if silhouette:
-                        slot_notes.append(
-                            f"Picture {slot_idx} defines ONLY {p_label}'s silhouette outline "
-                            "and hair shape (ignore its bright front studio lighting)"
-                        )
-                    elif distant_wide:
-                        slot_notes.append(
-                            f"Picture {slot_idx} defines {p_label}'s appearance "
-                            "(render the character small and integrated far in the background "
-                            "scene, never as a large foreground figure, keeping the foreground "
-                            "unobstructed)"
-                        )
-                    elif effective_wide:
-                        slot_notes.append(
-                            f"Picture {slot_idx} defines {p_label}'s appearance "
-                            "(match the wide shot's small subject scale and camera angle, "
-                            "not the reference framing)"
-                        )
-                    else:
-                        slot_notes.append(f"Picture {slot_idx} defines {p_label}'s appearance")
-                elif param == "reference_face":
-                    slot_notes.append(
-                        f"Picture {slot_idx} defines {p_label}'s close-up facial features"
-                    )
-                elif param == "reference_profile":
-                    slot_notes.append(f"Picture {slot_idx} defines {p_label}'s side profile")
-                elif param == "reference_three_quarter":
-                    slot_notes.append(f"Picture {slot_idx} defines {p_label}'s three-quarter view")
-                elif (char_idx := _extra_reference_index(param)) is not None and char_idx < len(
-                    visible
-                ):
-                    default_label = (
-                        "the second performer" if char_idx == 1 else f"performer {char_idx + 1}"
-                    )
-                    s_label = visible[char_idx][1].name or visible[char_idx][0] or default_label
-                    slot_notes.append(f"Picture {slot_idx} defines {s_label}'s appearance")
-                elif (face_idx := _extra_face_index(param)) is not None and face_idx < len(visible):
-                    default_label = (
-                        "the second performer" if face_idx == 1 else f"performer {face_idx + 1}"
-                    )
-                    s_label = visible[face_idx][1].name or visible[face_idx][0] or default_label
-                    slot_notes.append(
-                        f"Picture {slot_idx} defines {s_label}'s close-up facial features"
-                    )
-                elif (prop_idx := _prop_ref_index(param)) is not None:
-                    prop_label = (bound_prop_names or {}).get(param) or f"hero prop #{prop_idx + 1}"
-                    slot_notes.append(f"Picture {slot_idx} defines {prop_label}'s design")
-                elif param == "set_image":
-                    slot_notes.append(f"Picture {slot_idx} defines only the empty location")
-                elif param == "sketch_image":
-                    slot_notes.append(
-                        f"Picture {slot_idx} is a rough composition sketch defining framing, "
-                        "camera angle, and subject blocking only"
-                    )
-            if slot_notes:
-                parts.append("; ".join(slot_notes) + ".")
         if not silhouette and len(visible) == 1:
             char_id, character, state_id = visible[0]
-            if look := _look(
-                character,
-                state_id,
-                framing=effective_framing,
-                pin_details=pin_character_details,
-            ):
-                if hide_facial:
+            has_ref = _character_has_still_ref(
+                0, plate_attached=plate_attached, bound_references=bound_references
+            )
+            if has_ref:
+                look = _compact_identity_anchor(
+                    character,
+                    state_id,
+                    framing=effective_framing,
+                    pin_details=pin_character_details,
+                    fallback_wardrobe=fallback_wardrobe,
+                    hide_facial=hide_facial,
+                    preserve_accessories=preserve_facial_accessories,
+                )
+            else:
+                look = _look(
+                    character,
+                    state_id,
+                    framing=effective_framing,
+                    pin_details=pin_character_details,
+                )
+                if look and hide_facial:
                     look = scrub_frontal_facial_details(
                         look, preserve_accessories=preserve_facial_accessories
                     )
+            if look:
                 if len(manifest.characters) <= 1 or char_id is None:
                     parts.append(f"{lead_noun}: {look}")
                 else:
@@ -3783,36 +4225,66 @@ def compose_still_prompt(
                     parts.append(f"{lead_noun} ({label}): {look}")
         elif not silhouette and len(visible) > 1:
             primary_id, primary_char, primary_state = visible[0]
-            if look := _look(
-                primary_char,
-                primary_state,
-                framing=effective_framing,
-                pin_details=pin_character_details,
-            ):
-                if hide_facial:
-                    look = scrub_frontal_facial_details(
-                        look, preserve_accessories=preserve_facial_accessories
-                    )
-                label = primary_char.name or primary_id or "lead"
-                parts.append(f"{lead_noun} ({label}, matches reference portrait): {look}")
-            for sec_id, sec_char, sec_state in visible[1:]:
-                if look := _look(
-                    sec_char,
-                    sec_state,
+            lead_has_ref = _character_has_still_ref(
+                0, plate_attached=plate_attached, bound_references=bound_references
+            )
+            if lead_has_ref:
+                lead_look = _compact_identity_anchor(
+                    primary_char,
+                    primary_state,
                     framing=effective_framing,
                     pin_details=pin_character_details,
-                ):
-                    if hide_facial:
-                        look = scrub_frontal_facial_details(
-                            look, preserve_accessories=preserve_facial_accessories
+                    fallback_wardrobe=fallback_wardrobe,
+                    hide_facial=hide_facial,
+                    preserve_accessories=preserve_facial_accessories,
+                )
+            else:
+                lead_look = _look(
+                    primary_char,
+                    primary_state,
+                    framing=effective_framing,
+                    pin_details=pin_character_details,
+                )
+                if lead_look and hide_facial:
+                    lead_look = scrub_frontal_facial_details(
+                        lead_look, preserve_accessories=preserve_facial_accessories
+                    )
+            if lead_look:
+                label = primary_char.name or primary_id or "lead"
+                parts.append(f"{lead_noun} ({label}): {lead_look}")
+            for sec_idx, (sec_id, sec_char, sec_state) in enumerate(visible[1:], start=1):
+                sec_has_ref = _character_has_still_ref(
+                    sec_idx, plate_attached=plate_attached, bound_references=bound_references
+                )
+                if sec_has_ref:
+                    sec_look = _compact_identity_anchor(
+                        sec_char,
+                        sec_state,
+                        framing=effective_framing,
+                        pin_details=pin_character_details,
+                        fallback_wardrobe=uses_fallback_wardrobe_sheet(sec_char, sec_state),
+                        hide_facial=hide_facial,
+                        preserve_accessories=preserve_facial_accessories,
+                    )
+                else:
+                    sec_look = _look(
+                        sec_char,
+                        sec_state,
+                        framing=effective_framing,
+                        pin_details=pin_character_details,
+                    )
+                    if sec_look and hide_facial:
+                        sec_look = scrub_frontal_facial_details(
+                            sec_look, preserve_accessories=preserve_facial_accessories
                         )
+                if sec_look:
                     sec_label = sec_char.name or sec_id or "performer"
                     role_prefix = (
                         f"Co-singer in frame ({sec_label})"
                         if sec_id in singing_ids
                         else f"Also in frame ({sec_label})"
                     )
-                    parts.append(f"{role_prefix}: {look}")
+                    parts.append(f"{role_prefix}: {sec_look}")
     chapter = manifest.find_chapter(shot.chapter_id)
     palette = chapter.palette if chapter and chapter.palette else bible.palette
     lighting = chapter.lighting if chapter and chapter.lighting else bible.lighting
@@ -3872,6 +4344,14 @@ def compose_still_prompt(
             include_performer_notes=include_performer_notes,
         )
     )
+    echo = _pose_prop_continuity_echo(
+        raw_still,
+        shot.camera_angle,
+        [p.name for p in resolved_props if p.name],
+        has_subject=bool(visible),
+    )
+    if echo:
+        parts.append(echo)
     return _finalize_prompt(
         parts,
         style=bible.style,

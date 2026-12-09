@@ -476,7 +476,8 @@ def test_transient_timeout_errors_retry_up_to_attempts_allowed(planned, sample_p
     assert shot_recover.still.status is AssetStatus.PASSED
     assert len(shot_recover.still.attempts) == 3
     assert shot_exhaust.still.status is AssetStatus.EXHAUSTED
-    assert len(shot_exhaust.still.attempts) == 3
+    # Separate infra retry cap (_MAX_INFRA_RETRIES_PER_SHOT = 3) stops at 1 initial + 3 retries.
+    assert len(shot_exhaust.still.attempts) == 4
 
 
 def _fallback_run(planned, sample_png, *, fallback):

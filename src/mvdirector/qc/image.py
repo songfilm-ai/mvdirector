@@ -32,7 +32,9 @@ from mvdirector.planning.prompts import (
     is_distant_subject_prompt,
     is_face_obscured_prompt,
     is_hands_detail_prompt,
+    is_macro_detail_prompt,
     is_overhead_wide_prompt,
+    is_profile_view_prompt,
     is_rear_view_prompt,
     is_silhouette_prompt,
 )
@@ -98,6 +100,204 @@ _OVERSIZE_SOFTENABLE_MULTIPLIERS: dict[Framing, float] = {
     Framing.MEDIUM: 1.2,
     Framing.MEDIUM_CLOSE: 1.12,
 }
+# Narrow soft-tolerance band on undersize face_framing (up to 2 percentage points below
+# min_face_fraction, capped at 35% of the framing minimum so WIDE's 3% floor doesn't collapse).
+# When Vision QC runs and returns a high overall score without failing spec/artifacts/character,
+# near-miss undersize framing softens from hard=True to hard=False instead of triggering retries.
+_UNDERSIZE_SOFTENABLE_BAND = 0.02
+_UNDERSIZE_SOFTENABLE_MAX_RATIO = 0.35
+_UNDERSIZE_VISION_MIN_SCORE = 0.75
+
+_ANGLE_REAR_RE = re.compile(
+    r"\b(?:"
+    r"rear(?:\s+(?:view|angle|shot|three[\s-]?quarter|3/4))?"
+    r"|back[\s-]+(?:view|angle|shot)"
+    r"|backs?\s+(?:of\s+(?:the\s+|his\s+|her\s+|their\s+)?heads?|to\s+(?:the\s+)?(?:camera|lens)|turned)"
+    r"|from\s+behind"
+    r"|over[\s-]+(?:the[\s-]+)?shoulder"
+    r"|ots"
+    r"|facing\s+away"
+    r")\b"
+    r"|^\s*behind\s*$",
+    re.IGNORECASE,
+)
+_PROMPT_REAR_EXTRA_RE = re.compile(
+    r"\b(?:"
+    r"(?:turned|walking|striding|looking)\s+away\s+from\s+(?:the\s+)?(?:camera|lens)"
+    r"|(?:seen|viewed|filmed|framed|shot|captured|photographed|shown)\s+from\s+(?:the\s+)?(?:back|rear)"
+    r"|(?:back|rear)\s+of\s+(?:the\s+|his\s+|her\s+|their\s+)?(?:head|shoulders|neck)\s+"
+    r"(?:facing|toward)\s+(?:the\s+)?(?:camera|lens)"
+    r")\b",
+    re.IGNORECASE,
+)
+_ANGLE_SILHOUETTE_RE = re.compile(r"\bsilhouett(?:e|ed|ing)\b", re.IGNORECASE)
+_ANGLE_OVERHEAD_RE = re.compile(
+    r"\b(?:overhead|top[\s-]+down|bird'?s[\s-]+eye|directly\s+above)\b",
+    re.IGNORECASE,
+)
+_THREE_QUARTER_ANGLE_RE = re.compile(r"\b(?:three[\s-]?quarters?|3/4)\b", re.IGNORECASE)
+_ANGLE_STRICT_PROFILE_RE = re.compile(
+    r"(?<!low\s)(?<!high\s)(?<!-)\b(?:"
+    r"(?:strict|full|sharp|side|90[\s-]?degree)?\s*profile"
+    r"|strict\s+side(?:\s+view|\s+angle)?"
+    r"|side[\s-]+on"
+    r")\b",
+    re.IGNORECASE,
+)
+_ANGLE_OCCLUDED_RE = re.compile(
+    r"\b(?:"
+    r"occlud(?:ed|ing)|obscur(?:ed|ing)|obstruct(?:ed|ing)|conceal(?:ed|ing)"
+    r"|hidden\s+face|face\s+hidden|head\s+down|looking\s+(?:away|down)|turned\s+away|averted"
+    r")\b",
+    re.IGNORECASE,
+)
+_PROMPT_OCCLUDED_EXTRA_RE = re.compile(
+    r"\b(?:"
+    r"(?:face|head|features?)\s+(?:is\s+|are\s+)?"
+    r"(?:partially\s+|half[\s-]+|largely\s+|mostly\s+|heavily\s+)?"
+    r"(?:occluded|obscured|concealed|hidden|blocked|covered|veiled|shrouded|shadowed|"
+    r"cast\s+in\s+(?:deep\s+)?shadow|lost\s+in\s+(?:deep\s+)?shadow)"
+    r"|(?:deep\s+shadow|heavy\s+shadow|thick\s+steam|dense\s+smoke|heavy\s+mist|"
+    r"frosted\s+glass|sheer\s+curtain|lace\s+veil|hood|hat\s+brim|cap\s+brim|"
+    r"collar|scarf|hair)\s+"
+    r"(?:obscures?|occludes?|conceals?|hides?|covers?|veils?|shrouds?|blocks?|shadows?)\s+"
+    r"(?:(?:the|his|her|their)\s+)?(?:face|eyes|features?|head)"
+    r"|(?:hood|hat\s+brim|cap\s+brim)\s+(?:pulled|drawn|tilted)\s+(?:low|down)\s+over\s+"
+    r"(?:(?:the|his|her|their)\s+)?(?:face|eyes)"
+    r"|head\s+(?:bowed|tilted|hung)\s+(?:low|down)"
+    r"|looking\s+straight\s+down"
+    r"|gaze\s+cast\s+down"
+    r"|turned\s+away\s+from\s+(?:the\s+)?(?:camera|lens)"
+    r"|(?:seen|viewed|filmed|framed|shot|captured)\s+(?:through|behind)\s+"
+    r"(?:frosted|rain[\s-]?streaked|steamed|fogged|rippled|patterned)\s+glass"
+    r")\b",
+    re.IGNORECASE,
+)
+_ANGLE_INSERT_RE = re.compile(
+    r"\b(?:insert(?:\s+shot)?|macro(?:\s+(?:detail|shot|view))?|detail(?:\s+shot)?)\b",
+    re.IGNORECASE,
+)
+_INSERT_CUE_RE = re.compile(
+    r"\b(?:insert(?:\s+shot)?|detail(?:\s+shot)?|"
+    r"macro(?:\s+(?:close[\s-]?up|shot|view|detail|insert))?|extreme\s+close[\s-]?up)\b",
+    re.IGNORECASE,
+)
+_INSERT_FACE_RE = re.compile(
+    r"\b(?:face|facial|eyes?|eyebrows?|brows?|lips?|mouth|jaw|jawline|cheeks?|forehead|chin|"
+    r"nose|gaze|gazing|portrait|head[\s-]+and[\s-]+shoulders|singing|smiles?|smiling|"
+    r"profile|torso|waist)\b",
+    re.IGNORECASE,
+)
+_INSERT_NEG_PREFIX_RE = re.compile(
+    r"\b(?:no|without|neither|nor|never|avoid(?:ing)?|omit(?:ting)?|exclud(?:e|ing)|"
+    r"not\s+(?:showing|including|a|an|the|any))\s+"
+    r"(?:(?:the|a|an|any|visible|human|showing|including|or|and|nor|"
+    r"face|facial|eyes?|head|mouth|lips?|chin|jaw|nose|portrait|profile|torso|waist|"
+    r"singer'?s|performer'?s|character'?s)\s+){0,4}$",
+    re.IGNORECASE,
+)
+_INSERT_OUT_SUFFIX_RE = re.compile(
+    r"^(?:\s*(?:/|\band\b|\bor\b)\s*(?:the\s+|her\s+|his\s+|their\s+)?"
+    r"(?:face|facial(?:\s+features?)?|head|eyes?|mouth|lips?|chin|nose|neck|ears?|hair)){0,2}"
+    r"(?:\s+(?:is|are|was|were|stays?|remains?|kept|held|left))?"
+    r"(?:\s+(?:mostly|largely|mainly|completely|entirely|totally|fully|strictly|"
+    r"intentionally|deliberately))?"
+    r"\s+(?:out\s+of\s+(?:the\s+)?(?:frame|view|shot|camera)|off[\s-]?(?:screen|camera|frame)|"
+    r"not\s+(?:visible|shown|in\s+(?:the\s+)?(?:frame|view|shot))|"
+    r"unseen|hidden|obscured|excluded|absent|cropped\s+out)\b",
+    re.IGNORECASE,
+)
+_ANGLE_DISTANT_RE = re.compile(
+    r"\b(?:distant(?:\s+wide)?|extreme\s+(?:wide|long)|very\s+wide|long\s+shot|aerial)\b",
+    re.IGNORECASE,
+)
+_EXTREME_WIDE_OR_DISTANT_RE = re.compile(
+    r"\b(?:extreme\s+(?:wide|long)|very\s+(?:wide|distant)|far\s+away)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_unnegated_face_cue(text: str) -> bool:
+    for match in _INSERT_FACE_RE.finditer(text):
+        clause_prefix = re.split(r"[,.;:!?()]", text[: match.start()])[-1]
+        if _INSERT_NEG_PREFIX_RE.search(clause_prefix):
+            continue
+        clause_suffix = re.split(r"[,.;:!?()]", text[match.end() :], maxsplit=1)[0]
+        if _INSERT_OUT_SUFFIX_RE.match(clause_suffix):
+            continue
+        return True
+    return False
+
+
+def _is_rear_or_back_view(angle: str, raw_prompt: str) -> bool:
+    return bool(
+        is_rear_view_prompt(raw_prompt)
+        or _PROMPT_REAR_EXTRA_RE.search(raw_prompt)
+        or (angle and (is_rear_view_prompt(angle) or _ANGLE_REAR_RE.search(angle)))
+    )
+
+
+def _is_silhouette_shot(angle: str, raw_prompt: str) -> bool:
+    return bool(
+        is_silhouette_prompt(raw_prompt)
+        or (angle and (is_silhouette_prompt(angle) or _ANGLE_SILHOUETTE_RE.search(angle)))
+    )
+
+
+def _is_overhead_view(angle: str, raw_prompt: str) -> bool:
+    return bool(
+        is_overhead_wide_prompt(raw_prompt)
+        or (angle and (is_overhead_wide_prompt(angle) or _ANGLE_OVERHEAD_RE.search(angle)))
+    )
+
+
+def _is_strict_profile_shot(angle: str, raw_prompt: str) -> bool:
+    if is_profile_view_prompt(raw_prompt):
+        return True
+    if not angle:
+        return False
+    if _THREE_QUARTER_ANGLE_RE.search(angle):
+        return False
+    return bool(is_profile_view_prompt(angle) or _ANGLE_STRICT_PROFILE_RE.search(angle))
+
+
+def _is_occluded_shot(angle: str, raw_prompt: str) -> bool:
+    return bool(
+        is_face_obscured_prompt(raw_prompt)
+        or _PROMPT_OCCLUDED_EXTRA_RE.search(raw_prompt)
+        or (angle and (is_face_obscured_prompt(angle) or _ANGLE_OCCLUDED_RE.search(angle)))
+    )
+
+
+def _is_non_face_insert_shot(angle: str, raw_prompt: str) -> bool:
+    if is_hands_detail_prompt(raw_prompt):
+        return True
+    has_insert_cue = bool(
+        is_macro_detail_prompt(raw_prompt)
+        or _INSERT_CUE_RE.search(raw_prompt)
+        or (angle and _ANGLE_INSERT_RE.search(angle))
+    )
+    return has_insert_cue and not _has_unnegated_face_cue(raw_prompt)
+
+
+def _is_distant_wide_shot(angle: str, raw_prompt: str, effective_framing: Framing) -> bool:
+    if angle and _ANGLE_DISTANT_RE.search(angle):
+        return True
+    if effective_framing is not Framing.WIDE:
+        return False
+    return bool(
+        is_distant_subject_prompt(raw_prompt) or _EXTREME_WIDE_OR_DISTANT_RE.search(raw_prompt)
+    )
+
+
+def _has_empty_cast_in_multichar_manifest(manifest: Manifest, shot: Shot) -> bool:
+    """True when a multi-character manifest shot explicitly assigns no visible or singing cast."""
+    return (
+        bool(manifest.characters)
+        and not shot.characters
+        and shot.character is None
+        and not shot.singers
+    )
 
 
 def _characters_text(manifest: Manifest, shot: Shot, *, singing_only: bool = False) -> str:
@@ -193,10 +393,12 @@ class ImageQC:
     def _effective_framing_for(shot: Shot) -> Framing:
         """Reconcile planned ``shot.framing`` against explicit wide/distant still-prompt prose."""
         raw_prompt = shot.still.prompt_override or shot.still_prompt
+        angle = shot.camera_angle
         non_portrait = shot.type is ShotType.PERFORMANCE and (
-            is_rear_view_prompt(raw_prompt)
-            or is_silhouette_prompt(raw_prompt)
+            _is_rear_or_back_view(angle, raw_prompt)
+            or _is_silhouette_shot(angle, raw_prompt)
             or is_hands_detail_prompt(raw_prompt)
+            or (shot.framing is Framing.CLOSE_UP and _is_non_face_insert_shot(angle, raw_prompt))
         )
         return effective_shot_framing(shot, raw_prompt, non_portrait_performance=non_portrait)
 
@@ -217,6 +419,46 @@ class ImageQC:
         hard_cap = hi * multiplier
         frac = check.metrics.get("face_height_fraction")
         return frac is not None and lo <= frac <= hard_cap
+
+    def _is_softenable_undersize_framing(self, check: CheckResult, shot: Shot) -> bool:
+        """True for narrow near-miss undersize ``face_framing`` just below ``min_face_fraction``."""
+        if not shot.type.shows_singer:
+            return False
+        if check.name != "face_framing" or check.status is not CheckStatus.FAILED or not check.hard:
+            return False
+        if "second_face_height_fraction" in check.metrics:
+            return False
+        effective_framing = self._effective_framing_for(shot)
+        lo = self._cfg.min_face_fraction.get(effective_framing, 0.0)
+        if lo <= 0.0:
+            return False
+        band = min(_UNDERSIZE_SOFTENABLE_BAND, lo * _UNDERSIZE_SOFTENABLE_MAX_RATIO)
+        soft_floor = max(0.0, lo - band)
+        frac = check.metrics.get("face_height_fraction")
+        return frac is not None and soft_floor <= frac < lo
+
+    def _is_softenable_framing(self, check: CheckResult, shot: Shot) -> bool:
+        return self._is_softenable_oversize_framing(
+            check, shot
+        ) or self._is_softenable_undersize_framing(check, shot)
+
+    def _vision_overall_score(self, checks: list[CheckResult]) -> float | None:
+        """Weighted mean across active scored ``vision_*`` checks, or ``None`` if none ran."""
+        total_w = 0.0
+        total_s = 0.0
+        for check in checks:
+            if (
+                check.name in ("vision_spec", "vision_artifacts", "vision_character")
+                and check.status is not CheckStatus.SKIPPED
+                and check.score is not None
+            ):
+                weight = self._qc.weights.get(check.name, check.weight)
+                if weight > 0.0:
+                    total_w += weight
+                    total_s += check.score * weight
+        if total_w <= 0.0:
+            return None
+        return total_s / total_w
 
     def evaluate(
         self,
@@ -264,7 +506,7 @@ class ImageQC:
             for c in checks
             if c.status is CheckStatus.FAILED
             and c.hard
-            and not self._is_softenable_oversize_framing(c, shot)
+            and not self._is_softenable_framing(c, shot)
         ]
         if self._qc.skip_vision_on_hard_fail and non_softenable_hard:
             reason = f"skipped vision QC after hard failure in: {', '.join(non_softenable_hard)}"
@@ -291,7 +533,7 @@ class ImageQC:
                 for c in checks
                 if c.status is CheckStatus.FAILED
                 and c.hard
-                and not self._is_softenable_oversize_framing(c, shot)
+                and not self._is_softenable_framing(c, shot)
             ]
             if self._qc.skip_vision_on_hard_fail and non_softenable_hard:
                 checks.append(
@@ -317,27 +559,36 @@ class ImageQC:
             extra_references=extra_references,
             spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
         )
-        # On realistic WIDE/MEDIUM/MEDIUM_CLOSE shots, slight perspective or loose lens crops
-        # routinely land marginally above the nominal face-height ceiling. When Vision QC ran and
-        # confirmed both framing/spec and proportions/artifacts passed, soften marginal oversize
-        # face_framing from hard to soft while keeping severe scale collapse or vision-unverified
-        # stills hard-failing.
-        if (
-            shot.type.shows_singer
-            and self._effective_framing_for(shot) in _OVERSIZE_SOFTENABLE_MULTIPLIERS
-        ):
+        # Soften borderline oversize face_framing (WIDE/MEDIUM/MEDIUM_CLOSE) when Vision QC
+        # confirms spec and artifacts pass, and soften narrow near-miss undersize face_framing
+        # when overall Vision QC score is high without character/spec/artifact failures.
+        if shot.type.shows_singer:
             by_name = {c.name: c for c in checks}
             v_spec = by_name.get("vision_spec")
             v_art = by_name.get("vision_artifacts")
-            if (
+            v_char = by_name.get("vision_character")
+            vision_spec_art_passed = (
                 v_spec is not None
                 and v_spec.status is CheckStatus.PASSED
                 and v_art is not None
                 and v_art.status is CheckStatus.PASSED
-            ):
+            )
+            vision_score = self._vision_overall_score(checks)
+            undersize_vision_high = (
+                vision_spec_art_passed
+                and (v_char is None or v_char.status is not CheckStatus.FAILED)
+                and vision_score is not None
+                and vision_score >= max(effective_pass, _UNDERSIZE_VISION_MIN_SCORE)
+            )
+            if vision_spec_art_passed or undersize_vision_high:
                 checks = [
                     c.model_copy(update={"hard": False})
-                    if self._is_softenable_oversize_framing(c, shot)
+                    if (
+                        (vision_spec_art_passed and self._is_softenable_oversize_framing(c, shot))
+                        or (
+                            undersize_vision_high and self._is_softenable_undersize_framing(c, shot)
+                        )
+                    )
                     else c
                     for c in checks
                 ]
@@ -438,30 +689,37 @@ class ImageQC:
                 for name in ("face_present", "face_framing", "identity")
             ], None
         raw_prompt = shot.still.prompt_override or shot.still_prompt
+        angle = shot.camera_angle
         effective_framing = self._effective_framing_for(shot)
-        if shot.type is ShotType.PERFORMANCE and is_rear_view_prompt(raw_prompt):
+        is_non_lipsync = shot.type is ShotType.PERFORMANCE
+        if is_non_lipsync and _has_empty_cast_in_multichar_manifest(manifest, shot):
+            return [
+                skipped(name, "non-lip-sync shot with empty cast; face check deferred to vision QC")
+                for name in ("face_present", "face_framing", "identity")
+            ], None
+        if is_non_lipsync and _is_rear_or_back_view(angle, raw_prompt):
             return [
                 skipped(name, "rear-view shot; face not expected to face camera")
                 for name in ("face_present", "face_framing", "identity")
             ], None
-        if shot.type is ShotType.PERFORMANCE and is_silhouette_prompt(raw_prompt):
+        if is_non_lipsync and _is_silhouette_shot(angle, raw_prompt):
             return [
                 skipped(name, "silhouette shot; facial features intentionally obscured")
                 for name in ("face_present", "face_framing", "identity")
             ], None
         if (
-            shot.type is ShotType.PERFORMANCE
+            is_non_lipsync
             and effective_framing is Framing.CLOSE_UP
-            and is_hands_detail_prompt(raw_prompt)
+            and _is_non_face_insert_shot(angle, raw_prompt)
         ):
             return [
-                skipped(name, "hands-only detail shot; face intentionally out of frame")
+                skipped(name, "non-face insert/detail shot; face intentionally out of frame")
                 for name in ("face_present", "face_framing", "identity")
             ], None
         if (
-            shot.type is ShotType.PERFORMANCE
+            is_non_lipsync
             and effective_framing is Framing.WIDE
-            and is_overhead_wide_prompt(raw_prompt)
+            and _is_overhead_view(angle, raw_prompt)
         ):
             return [
                 skipped(name, "overhead wide shot; frontal face detector skipped")
@@ -485,11 +743,7 @@ class ImageQC:
                     )
                     for name in ("face_present", "face_framing", "identity")
                 ], None
-            if (
-                shot.type is ShotType.PERFORMANCE
-                and effective_framing is Framing.WIDE
-                and is_distant_subject_prompt(raw_prompt)
-            ):
+            if is_non_lipsync and _is_distant_wide_shot(angle, raw_prompt, effective_framing):
                 return [
                     skipped(
                         name,
@@ -498,12 +752,29 @@ class ImageQC:
                     )
                     for name in ("face_present", "face_framing", "identity")
                 ], None
-            if shot.type is ShotType.PERFORMANCE and is_face_obscured_prompt(raw_prompt):
+            if is_non_lipsync and _is_occluded_shot(angle, raw_prompt):
                 return [
                     skipped(
                         name,
                         "face intentionally obscured or head-down in performance shot; deferred "
                         "to vision QC",
+                    )
+                    for name in ("face_present", "face_framing", "identity")
+                ], None
+            if is_non_lipsync and _is_strict_profile_shot(angle, raw_prompt):
+                return [
+                    skipped(
+                        name,
+                        "strict profile performance shot; frontal face detector deferred to "
+                        "vision QC",
+                    )
+                    for name in ("face_present", "face_framing", "identity")
+                ], None
+            if is_non_lipsync and _is_overhead_view(angle, raw_prompt):
+                return [
+                    skipped(
+                        name,
+                        "overhead performance shot; frontal face detector deferred to vision QC",
                     )
                     for name in ("face_present", "face_framing", "identity")
                 ], None
@@ -623,6 +894,20 @@ class ImageQC:
                     "face_height_fraction": round(singer.height_fraction, 4),
                     "second_face_height_fraction": round(faces[1].height_fraction, 4),
                 },
+            )
+        elif (
+            too_small
+            and is_non_lipsync
+            and (
+                _is_distant_wide_shot(angle, raw_prompt, effective_framing)
+                or _is_occluded_shot(angle, raw_prompt)
+                or _is_strict_profile_shot(angle, raw_prompt)
+            )
+        ):
+            framing = skipped(
+                "face_framing",
+                "non-frontal/occluded/distant performance shot; undersize face_framing "
+                "deferred to vision QC",
             )
         else:
             framing = CheckResult(

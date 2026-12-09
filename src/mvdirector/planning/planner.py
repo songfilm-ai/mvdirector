@@ -3505,7 +3505,7 @@ def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> 
 
 _ANY_SHOT_LABEL_RE = re.compile(
     r"\b(?:(?:extreme|tight|medium)\s+)?close[\s-]?ups?(?:\s+shot)?\b"
-    r"|\b(?:wide|full[\s-]body|medium)\s+shot\b",
+    r"|\b(?:(?:extreme\s+)?wide|establishing|full[\s-]body|medium)\s+shot\b",
     re.IGNORECASE,
 )
 _LOWER_CROP_PHRASE_RE = re.compile(
@@ -3598,6 +3598,48 @@ def _reconcile_tight_framing_prompt(
         if s and not (_TIGHT_FEET_SENTENCE_RE.search(s) and not _UPPER_BODY_KEEP_RE.search(s))
     ]
     return " ".join(kept_sentences) if kept_sentences else updated
+
+
+def reconcile_shot_framing_from_prompt(
+    shot: Shot,
+    *,
+    lipsync_widest: Framing | None = None,
+) -> Framing:
+    """Reconcile ``shot.framing`` against the opening framing clause of ``shot.still_prompt``.
+
+    Guards against false positives (e.g. ``wide eyes`` in a close-up stays ``CLOSE_UP``). For
+    ``LIPSYNC`` shots, respects ``lipsync_widest`` so the mouth remains legible.
+    """
+    opening = prompts.infer_opening_framing(shot.still_prompt)
+    if opening is not None:
+        target = opening
+        if (
+            shot.type is ShotType.LIPSYNC
+            and lipsync_widest is not None
+            and _TIGHT_TO_WIDE.index(target) > _TIGHT_TO_WIDE.index(lipsync_widest)
+        ):
+            target = lipsync_widest
+        if target is not shot.framing:
+            log.info(
+                "%s: reconciling shot.framing %s -> %s from opening still_prompt clause",
+                shot.id,
+                shot.framing.value,
+                target.value,
+            )
+            shot.framing = target
+        return shot.framing
+
+    if shot.type is not ShotType.LIPSYNC:
+        if (
+            shot.framing is not Framing.WIDE
+            and prompts.effective_shot_framing(shot, shot.still_prompt) is Framing.WIDE
+        ):
+            shot.framing = Framing.WIDE
+        elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
+            macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)
+            if macro_match:
+                shot.framing = Framing.MEDIUM_CLOSE if macro_match.group(1) else Framing.CLOSE_UP
+    return shot.framing
 
 
 def _reconcile_shot_framing_prompts(shot: Shot) -> None:
@@ -3743,16 +3785,10 @@ def _apply_creative(
         shot.motion_prompt = _BROLL_PACE_MOTION[pace_label(shot.intensity)]
     else:
         shot.motion_prompt = creative.motion_prompt
-    if shot.type is not ShotType.LIPSYNC:
-        if (
-            shot.framing is not Framing.WIDE
-            and prompts.effective_shot_framing(shot, shot.still_prompt) is Framing.WIDE
-        ):
-            shot.framing = Framing.WIDE
-        elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
-            macro_match = _LEADING_MACRO_PROMPT_RE.search(shot.still_prompt)
-            if macro_match:
-                shot.framing = Framing.MEDIUM_CLOSE if macro_match.group(1) else Framing.CLOSE_UP
+    reconcile_shot_framing_from_prompt(
+        shot,
+        lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
+    )
     _reconcile_shot_framing_prompts(shot)
 
 

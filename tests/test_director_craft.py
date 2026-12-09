@@ -610,7 +610,9 @@ def test_wide_still_prompt_scales_singer_and_extracts_negative_exclusions():
         shots=[wide_shot],
     )
     composed = prompts.compose_still_prompt(manifest, wide_shot)
-    assert "~7.5 heads tall" in composed and "never towering over buildings" in composed
+    assert "~7.5 heads tall" in composed
+    assert "scale performer naturally to doors and architecture" in composed
+    assert "captured mid-action with natural weight shift" in composed
     assert "human eye height" not in composed
 
     clock_prompt = (

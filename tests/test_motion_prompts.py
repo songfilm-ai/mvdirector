@@ -127,9 +127,11 @@ def test_still_prompt_supports_tag_notation_and_multi_reference_prose() -> None:
         reference_notation="prose",
         bound_references=["reference_image", "reference_image_2", "set_image"],
     )
-    assert "first reference image shows the singer" in prose
-    assert "second reference image shows the secondary performer" in prose
-    assert "third reference image shows the location" in prose
+    assert "first reference image shows" not in prose
+    assert "Picture 1 defines the primary singer's appearance" in prose
+    assert "Picture 2 defines" not in prose
+    assert "Picture 3 defines the location" in prose
+    assert "preserve its architectural materials and palette" in prose
 
 
 def test_audio_to_black_video_validates_inputs(tmp_path) -> None:
