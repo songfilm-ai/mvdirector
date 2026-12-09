@@ -206,9 +206,10 @@ def test_props_preflight_runner_vision_and_cli(project, analysis, tmp_path, samp
     runner.run([AssetKind.STILL], shot_ids=["s002"])
     assert "light_disc.png" in fake_still.upload_files
     assert "visor.png" in fake_still.upload_files
-    assert "Match the exact design, scale and details of the prop reference" in (
-        shot.still.attempts[0].prompt
-    )
+    assert (
+        "Match prop reference (Light Disc, Visor). "
+        "Render strictly one single instance of each referenced hero prop."
+    ) in shot.still.attempts[0].prompt
     assert ("Prop: Light Disc", project.path("assets/props/light_disc.png")) in gate.kwargs[
         "extra_references"
     ]

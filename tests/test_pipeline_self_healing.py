@@ -552,15 +552,17 @@ def test_compose_still_prompt_adds_environment_integration_and_respects_studio_s
     )
     manifest = _make_manifest(shot=shot)
 
-    # With set plate attached: PLATE_NOTE remains verbatim + environment integration added.
+    # With set plate attached: single Picture N block (adapted on CU) + environment integration.
     with_plate = prompts.compose_still_prompt(
         manifest,
         shot,
         plate_attached=True,
         bound_references=["reference_image", "set_image"],
     )
-    assert prompts.PLATE_NOTE in with_plate
-    assert "discard the plain studio backdrop and flat studio lighting" in with_plate
+    assert "The first reference image shows" not in with_plate
+    assert "Picture 1 defines" in with_plate and "Picture 2 defines the location" in with_plate
+    assert "preserve its architectural materials and palette" in with_plate
+    assert "discard the plain studio backdrop and flat studio lighting" in with_plate.lower()
 
     # Without set plate, when character ref is bound: still enforces environment integration.
     char_only = prompts.compose_still_prompt(
@@ -569,7 +571,7 @@ def test_compose_still_prompt_adds_environment_integration_and_respects_studio_s
         plate_attached=False,
         bound_references=["reference_image", "reference_face"],
     )
-    assert "discard the plain studio backdrop and flat studio lighting" in char_only
+    assert "discard the plain studio backdrop and flat studio lighting" in char_only.lower()
 
     # Genuine studio/cyclorama music video setting must NOT get the anti-studio clause.
     studio_shot = _make_shot(

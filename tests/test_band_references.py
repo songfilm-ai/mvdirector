@@ -181,12 +181,13 @@ def test_compose_still_prompt_numbers_three_plus_band_refs_and_plate(project, an
     prose = prompts.compose_still_prompt(
         manifest, shot, plate_attached=True, reference_notation="prose", bound_references=bound
     )
-    assert "third reference image shows performer #3" in prose
-    assert "fourth reference image shows the location" in prose
+    assert "first reference image shows" not in prose
     assert "Picture 1 defines Lead Singer's appearance" in prose
     assert "Picture 2 defines Guitarist's appearance" in prose
     assert "Picture 3 defines Alto's appearance" in prose
-    assert "Picture 4 defines only the empty location" in prose
+    assert (
+        "Picture 4 defines the location (preserve its architectural materials and palette" in prose
+    )
 
     # Sparse binding (member 2 has no ref, member 3 has ref): still labels Alto correctly.
     sparse = prompts.compose_still_prompt(
@@ -196,7 +197,8 @@ def test_compose_still_prompt_numbers_three_plus_band_refs_and_plate(project, an
         reference_notation="prose",
         bound_references=["reference_image", "reference_image_3"],
     )
-    assert "second reference image shows performer #3" in sparse
+    assert "second reference image shows" not in sparse
+    assert "Picture 1 defines Lead Singer's appearance" in sparse
     assert "Picture 2 defines Alto's appearance" in sparse
 
 

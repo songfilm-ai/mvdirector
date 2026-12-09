@@ -1551,9 +1551,9 @@ def test_parallel_runner_retries_transient_timeouts_and_network_errors(
     # s001 recovered on attempt 3 after 2 timeouts.
     assert manifest.shot("s001").still.status is AssetStatus.PASSED
     assert len(manifest.shot("s001").still.attempts) == 3
-    # s002 retried all 3 attempts on repeated timeouts before exhausting.
+    # s002 exhausts at the separate infra retry cap (1 initial + _MAX_INFRA_RETRIES_PER_SHOT = 4).
     assert manifest.shot("s002").still.status is AssetStatus.EXHAUSTED
-    assert len(manifest.shot("s002").still.attempts) == 3
+    assert len(manifest.shot("s002").still.attempts) == 4
     # s003 hit a genuine deterministic error twice and stopped early as PENDING.
     assert manifest.shot("s003").still.status is AssetStatus.PENDING
     assert len(manifest.shot("s003").still.attempts) == 2

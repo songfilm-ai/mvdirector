@@ -610,9 +610,11 @@ def test_slot_priority_set_first_orders_slots_and_prompt_notes(
     project.config.comfy.reference_notation = "prose"
     runner.run([AssetKind.STILL], shot_ids=[shot.id])
     prose_prompt = shot.still.attempts[0].prompt
-    assert "The first reference image shows the location" in prose_prompt
-    assert "The second reference image shows the singer" in prose_prompt
-    assert "Picture 1 defines only the empty location" in prose_prompt
+    assert "The first reference image shows" not in prose_prompt
+    assert (
+        "Picture 1 defines the location (preserve its architectural materials and palette"
+        in prose_prompt
+    )
     assert "Picture 2 defines Aria's appearance" in prose_prompt
     assert "Picture 3 defines Kai's appearance" in prose_prompt
     assert "Picture 4 defines Pocket Watch's design" in prose_prompt
@@ -1890,9 +1892,9 @@ def test_distant_wide_shot_preserves_lead_first_slots_and_reinforces_scale_note(
     project.config.comfy.reference_notation = "prose"
     runner.run([AssetKind.STILL], shot_ids=[distant_shot.id])
     prose_prompt = distant_shot.still.attempts[-1].prompt
-    assert "The first reference image shows the singer" in prose_prompt
-    assert "The second reference image shows the location" in prose_prompt
+    assert "The first reference image shows" not in prose_prompt
     assert "Picture 1 defines Aria's appearance" in prose_prompt
+    assert "Picture 2 defines only the empty location" in prose_prompt
     assert "never as a large foreground figure" in prose_prompt
 
 

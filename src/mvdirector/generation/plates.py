@@ -16,13 +16,16 @@ import logging
 import re
 import threading
 import unicodedata
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from mvdirector.comfy.client import ComfyClient
+from mvdirector.comfy.client import ComfyClient, linked_cancel_event
 from mvdirector.comfy.workflow import WorkflowTemplate
-from mvdirector.errors import ComfyCancelledError, ConfigError
+from mvdirector.config import validate_max_concurrency
+from mvdirector.errors import BudgetExceeded, ComfyCancelledError, ConfigError
 from mvdirector.generation.candidates import (
     atomic_save_png,
     load_rgb_candidate,
@@ -46,6 +49,102 @@ if TYPE_CHECKING:
     from mvdirector.generation.runner import RunBudget
 
 log = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def _run_parallel_scene_wave(
+    items: list[_T],
+    worker_fn: Callable[[_T, int, threading.Event | None], _R],
+    *,
+    max_concurrency: int,
+    cancel_event: threading.Event | None,
+    cancel_message: str,
+    thread_prefix: str = "mvd-plates",
+) -> list[_R]:
+    """Execute independent per-set tasks in parallel bounded by ``max_concurrency``."""
+    if not items:
+        return []
+    effective_concurrency = validate_max_concurrency(max_concurrency)
+    if cancel_event is not None and cancel_event.is_set():
+        raise ComfyCancelledError(cancel_message)
+
+    if effective_concurrency <= 1 or len(items) <= 1:
+        seq_out: list[_R] = []
+        for item in items:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ComfyCancelledError(cancel_message)
+            seq_out.append(worker_fn(item, effective_concurrency, cancel_event))
+        return seq_out
+
+    outer_workers = min(effective_concurrency, len(items))
+    inner_concurrency = max(1, effective_concurrency // outer_workers)
+    abort_event = threading.Event()
+    first_error: BaseException | None = None
+    error_lock = threading.Lock()
+
+    def _record_err(exc: BaseException) -> None:
+        nonlocal first_error
+        with error_lock:
+            if (
+                first_error is None
+                or (
+                    isinstance(first_error, BudgetExceeded)
+                    and not isinstance(exc, (BudgetExceeded, ComfyCancelledError))
+                )
+                or (
+                    isinstance(exc, ComfyCancelledError)
+                    and cancel_event is not None
+                    and cancel_event.is_set()
+                    and not isinstance(first_error, ComfyCancelledError)
+                )
+            ):
+                first_error = exc
+        abort_event.set()
+
+    with linked_cancel_event(abort_event, cancel_event) as effective_cancel:
+
+        def _run_one(pos: int, item: _T) -> tuple[int, _R] | None:
+            if cancel_event is not None and cancel_event.is_set():
+                err = ComfyCancelledError(cancel_message)
+                _record_err(err)
+                raise err
+            if abort_event.is_set():
+                return None
+            try:
+                res = worker_fn(item, inner_concurrency, effective_cancel)
+            except BaseException as exc:
+                _record_err(exc)
+                raise
+            return pos, res
+
+        ordered: list[_R | None] = [None] * len(items)
+        with ThreadPoolExecutor(
+            max_workers=outer_workers, thread_name_prefix=thread_prefix
+        ) as pool:
+            futures = [pool.submit(_run_one, pos, item) for pos, item in enumerate(items)]
+            try:
+                for fut in as_completed(futures):
+                    if abort_event.is_set():
+                        for pending in futures:
+                            pending.cancel()
+                    if not fut.cancelled():
+                        res = fut.result()
+                        if res is not None:
+                            pos, val = res
+                            ordered[pos] = val
+            except BaseException as exc:
+                _record_err(exc)
+                for pending in futures:
+                    pending.cancel()
+
+    if first_error is not None:
+        raise first_error
+    if cancel_event is not None and cancel_event.is_set():
+        raise ComfyCancelledError(cancel_message)
+    return [val for val in ordered if val is not None]
+
 
 _TURNAROUND_ASPECT_RANGE = (0.45, 2.5)
 _REVERSE_ANGLE_RE = re.compile(
@@ -180,6 +279,7 @@ def generate_candidates(
     base_negative = prompts.merge_negative_prompt(bible.negative_prompt, bible.exclusions)
     negative = f"{base_negative}, {prompts.PLATE_NEGATIVE}".strip(", ")
 
+    effective_concurrency = validate_max_concurrency(project.config.comfy.max_concurrency)
     uploaded_style_ref: str | None = None
     style_template: WorkflowTemplate | None = None
     style_param: str | None = None
@@ -188,11 +288,9 @@ def generate_candidates(
         style_template, style_param = resolve_ref_workflow(templates, "use --style-ref")
         uploaded_style_ref = comfy.upload(style_ref)
 
-    results: dict[str, list[Path]] = {}
-    deferred_derived: list[tuple[str, str]] = []
-    for scene_index, scene in enumerate(scenes):
-        if cancel_event is not None and cancel_event.is_set():
-            raise ComfyCancelledError("Plate generation cancelled.")
+    def _prepare_scene_task(
+        scene_index: int, scene: SetDesign
+    ) -> tuple[int, SetDesign, WorkflowTemplate, dict[str, Any]] | None:
         if embed_set is not None:
             embedded = find_set(manifest, embed_set)
             if embedded is scene:
@@ -215,7 +313,8 @@ def generate_candidates(
                 "height": video.height,
                 ref_param: comfy.upload(embedded_path),
             }
-        elif style_template is not None and style_param is not None and uploaded_style_ref:
+            return scene_index, scene, chosen_template, base_params
+        if style_template is not None and style_param is not None and uploaded_style_ref:
             chosen_template = style_template
             base_params = {
                 "positive_prompt": prompts.plate_style_prompt(manifest, scene.name),
@@ -224,14 +323,15 @@ def generate_candidates(
                 "height": video.height,
                 style_param: uploaded_style_ref,
             }
-        elif source_name := (from_set or scene.parent_set):
+            return scene_index, scene, chosen_template, base_params
+        if source_name := (from_set or scene.parent_set):
             parent = find_set(manifest, source_name)
             if parent is scene:
                 raise ConfigError(f"Set '{scene.name}' cannot derive from itself.")
             if not parent.plate:
                 if not normalized_set_name and from_set is None:
                     deferred_derived.append((scene.name, parent.name))
-                    continue
+                    return None
                 raise ConfigError(
                     f"Lock a plate for '{parent.name}' before deriving '{scene.name}': "
                     f'`mvd plates lock <image> --set "{parent.name}"`.'
@@ -249,15 +349,26 @@ def generate_candidates(
                 "height": video.height,
                 ref_param: comfy.upload(parent_plate_path),
             }
-        else:
-            chosen_template = t2i
-            base_params = {
+            return scene_index, scene, chosen_template, base_params
+        return (
+            scene_index,
+            scene,
+            t2i,
+            {
                 "positive_prompt": prompts.plate_prompt(manifest, scene.name),
                 "negative_prompt": negative,
                 "width": video.width,
                 "height": video.height,
-            }
-        results[scene.name] = render_candidate_batch(
+            },
+        )
+
+    def _run_task(
+        task: tuple[int, SetDesign, WorkflowTemplate, dict[str, Any]],
+        task_concurrency: int,
+        task_cancel: threading.Event | None,
+    ) -> tuple[int, list[Path]]:
+        scene_index, scene, chosen_template, base_params = task
+        paths = render_candidate_batch(
             comfy=comfy,
             template=chosen_template,
             base_params=base_params,
@@ -266,10 +377,74 @@ def generate_candidates(
             folder=project.plates_dir,
             prefix=plate_slug(scene.name),
             label=f"Plate for '{scene.name}'",
-            max_concurrency=project.config.comfy.max_concurrency,
-            cancel_event=cancel_event,
+            max_concurrency=task_concurrency,
+            cancel_event=task_cancel,
             budget=budget,
         )
+        return scene_index, paths
+
+    results_by_index: dict[int, list[Path]] = {}
+    deferred_derived: list[tuple[str, str]] = []
+    if style_template is not None or normalized_set_name:
+        wave_tasks: list[tuple[int, SetDesign, WorkflowTemplate, dict[str, Any]]] = []
+        for scene_index, scene in enumerate(scenes):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ComfyCancelledError("Plate generation cancelled.")
+            prepared = _prepare_scene_task(scene_index, scene)
+            if prepared is not None:
+                wave_tasks.append(prepared)
+        for idx, paths in _run_parallel_scene_wave(
+            wave_tasks,
+            _run_task,
+            max_concurrency=effective_concurrency,
+            cancel_event=cancel_event,
+            cancel_message="Plate generation cancelled.",
+        ):
+            results_by_index[idx] = paths
+    else:
+        base_tasks: list[tuple[int, SetDesign, WorkflowTemplate, dict[str, Any]]] = []
+        derived_indices: list[tuple[int, SetDesign]] = []
+        for scene_index, scene in enumerate(scenes):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ComfyCancelledError("Plate generation cancelled.")
+            if scene.parent_set:
+                derived_indices.append((scene_index, scene))
+            else:
+                prepared = _prepare_scene_task(scene_index, scene)
+                if prepared is not None:
+                    base_tasks.append(prepared)
+
+        for idx, paths in _run_parallel_scene_wave(
+            base_tasks,
+            _run_task,
+            max_concurrency=effective_concurrency,
+            cancel_event=cancel_event,
+            cancel_message="Plate generation cancelled.",
+        ):
+            results_by_index[idx] = paths
+
+        derived_tasks: list[tuple[int, SetDesign, WorkflowTemplate, dict[str, Any]]] = []
+        for scene_index, scene in derived_indices:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ComfyCancelledError("Plate generation cancelled.")
+            prepared = _prepare_scene_task(scene_index, scene)
+            if prepared is not None:
+                derived_tasks.append(prepared)
+
+        for idx, paths in _run_parallel_scene_wave(
+            derived_tasks,
+            _run_task,
+            max_concurrency=effective_concurrency,
+            cancel_event=cancel_event,
+            cancel_message="Plate generation cancelled.",
+        ):
+            results_by_index[idx] = paths
+
+    results = {
+        scene.name: results_by_index[idx]
+        for idx, scene in enumerate(scenes)
+        if idx in results_by_index
+    }
     if not results and deferred_derived:
         child_name, parent_name = deferred_derived[0]
         raise ConfigError(
@@ -366,10 +541,15 @@ def generate_dual_plate_candidates(
     base_negative = prompts.merge_negative_prompt(bible.negative_prompt, bible.exclusions)
     negative = f"{base_negative}, {prompts.PLATE_NEGATIVE}".strip(", ")
 
-    results: dict[str, DualPlateResult] = {}
-    for scene_index, scene in enumerate(scenes):
-        if cancel_event is not None and cancel_event.is_set():
-            raise ComfyCancelledError("Dual plate generation cancelled.")
+    effective_concurrency = validate_max_concurrency(project.config.comfy.max_concurrency)
+    lock_guard = threading.Lock()
+
+    def _run_dual_scene(
+        item: tuple[int, SetDesign],
+        task_concurrency: int,
+        task_cancel: threading.Event | None,
+    ) -> tuple[str, DualPlateResult]:
+        scene_index, scene = item
         slug = plate_slug(scene.name)
         wide_params = {
             "positive_prompt": (
@@ -389,10 +569,12 @@ def generate_dual_plate_candidates(
             folder=project.plates_dir,
             prefix=f"{slug}_wide",
             label=f"Wide plate for '{scene.name}'",
-            max_concurrency=project.config.comfy.max_concurrency,
-            cancel_event=cancel_event,
+            max_concurrency=task_concurrency,
+            cancel_event=task_cancel,
             budget=budget,
         )
+        if task_cancel is not None and task_cancel.is_set():
+            raise ComfyCancelledError("Dual plate generation cancelled.")
         if spot_edit_tpl is not None and spot_ref_param is not None:
             spot_tpl = spot_edit_tpl
             spot_params = {
@@ -419,20 +601,39 @@ def generate_dual_plate_candidates(
             folder=project.plates_dir,
             prefix=f"{slug}_spot",
             label=f"Spot plate for '{scene.name}'",
-            max_concurrency=project.config.comfy.max_concurrency,
-            cancel_event=cancel_event,
+            max_concurrency=task_concurrency,
+            cancel_event=task_cancel,
             budget=budget,
         )
+        if task_cancel is not None and task_cancel.is_set():
+            raise ComfyCancelledError("Dual plate generation cancelled.")
         if lock:
-            lock_dual_plates(project, manifest, wide_candidates[0], spot_candidates[0], scene.name)
-        results[scene.name] = DualPlateResult(
+            with lock_guard:
+                lock_dual_plates(
+                    project, manifest, wide_candidates[0], spot_candidates[0], scene.name
+                )
+                locked_plate = scene.plate
+                locked_spot = scene.spot_path
+        else:
+            locked_plate = None
+            locked_spot = None
+        return scene.name, DualPlateResult(
             set_name=scene.name,
             wide_candidates=wide_candidates,
             spot_candidates=spot_candidates,
-            plate=scene.plate if lock else None,
-            spot_path=scene.spot_path if lock else None,
+            plate=locked_plate,
+            spot_path=locked_spot,
         )
-    return results
+
+    wave_out = _run_parallel_scene_wave(
+        list(enumerate(scenes)),
+        _run_dual_scene,
+        max_concurrency=effective_concurrency,
+        cancel_event=cancel_event,
+        cancel_message="Dual plate generation cancelled.",
+        thread_prefix="mvd-dual-plates",
+    )
+    return dict(wave_out)
 
 
 def select_plate_angle(shot: Shot, scene: SetDesign | None = None) -> str | None:

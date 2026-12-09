@@ -657,3 +657,56 @@ def test_extract_zip_gives_duplicate_names_distinct_files(tmp_path: Path) -> Non
     assert len({p.resolve() for p in paths}) == 3
     assert all(p.resolve().parent == out.resolve() for p in paths)
     assert sorted(p.stat().st_size for p in paths) == sorted(len(x) for x in (a, b, c))
+
+
+def test_partition_master_mix_from_stems_generalized(tmp_path: Path) -> None:
+    stems = [
+        tmp_path / "0 Lead Vocals.wav",
+        tmp_path / "1 Backing Vocals.wav",
+        tmp_path / "2 Drums.wav",
+        tmp_path / "3 Bass.wav",
+        tmp_path / "4 Synth.wav",
+    ]
+    master = tmp_path / "Midnight Skyline.wav"
+    for p in [*stems, master]:
+        p.write_bytes(b"RIFF")
+
+    # Matches via unnumbered file alongside numbered stems even when title/folder differ.
+    found_mix, rest = stem_pack.partition_master_mix_from_stems(
+        [*stems, master], project_title="Unrelated Title", folder_name=""
+    )
+    assert found_mix == master
+    assert set(rest) == set(stems)
+
+    # Generic "Other" stem (numbered or unnumbered) is NOT treated as master mix.
+    other_numbered = tmp_path / "5 Other.wav"
+    other_unnumbered = tmp_path / "Other.wav"
+    other_numbered.write_bytes(b"RIFF")
+    other_unnumbered.write_bytes(b"RIFF")
+    assert stem_pack.partition_master_mix_from_stems([*stems, other_numbered])[0] is None
+    assert stem_pack.partition_master_mix_from_stems([*stems, other_unnumbered])[0] is None
+
+    # Explicit mix/master filename is detected even alongside unnumbered stems.
+    unnumbered = [tmp_path / "Vocals.wav", tmp_path / "Drums.wav", tmp_path / "Bass.wav"]
+    explicit_mix = tmp_path / "Full Mix.wav"
+    for p in [*unnumbered, explicit_mix]:
+        p.write_bytes(b"RIFF")
+    found_explicit, rest_explicit = stem_pack.partition_master_mix_from_stems(
+        [*unnumbered, explicit_mix]
+    )
+    assert found_explicit == explicit_mix
+    assert set(rest_explicit) == set(unnumbered)
+
+    # Interior stopword in folder/title still matches after whitespace collapse.
+    titled_mix = tmp_path / "Neon Horizon.wav"
+    titled_mix.write_bytes(b"RIFF")
+    found_titled, _ = stem_pack.partition_master_mix_from_stems(
+        [*unnumbered, titled_mix],
+        folder_name="Neon Audio Horizon Stems",
+    )
+    assert found_titled == titled_mix
+
+    # Case-insensitive OS junk detection.
+    assert stem_pack._is_ignored_entry("folder/THUMBS.DB") is True
+    assert stem_pack._is_ignored_entry("folder/Desktop.ini") is True
+    assert stem_pack._is_ignored_entry("folder/.ds_store") is True

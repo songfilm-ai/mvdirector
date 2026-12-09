@@ -510,7 +510,11 @@ def test_close_and_medium_close_framing_notes_discourage_stiff_mugshot_pose():
             num_frames=97,
         )
         composed = compose_still_prompt(manifest, shot)
-        assert "do not copy the stiff centered frontal pose" in composed
+        assert "do not copy the stiff" not in composed.lower()
+        assert (
+            "captured mid-action with natural weight shift and body turned per the shot direction"
+            in composed
+        )
 
 
 def test_broll_min_clip_seconds_keeps_sung_shots_long_and_lets_drops_cut_faster():
