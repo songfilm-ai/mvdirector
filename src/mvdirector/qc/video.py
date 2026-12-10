@@ -529,7 +529,7 @@ class VideoQC:
         series = self._mouth.track(frames)
         if series.size < 6:
             return None
-        valid = series[~np.isnan(series)]
+        valid = series[np.isfinite(series)]
         presence = float(valid.size) / float(series.size)
         if presence < 0.50 or valid.size < 6:
             return None

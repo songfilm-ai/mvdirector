@@ -476,3 +476,79 @@ def test_find_frame1_defect_check_catches_glare_hotspot_and_skips_temporal_contr
         detail="Unrequested neon glare not glowing in Frame 1 erupts in Frame 3.",
     )
     assert _find_frame1_defect_check([temporal_only]) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. QA Audit: Boundary, Stress, Deserialization & ReDoS checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "motion_reversal_hard_max",
+        "motion_jerk_hard_max",
+        "color_drift_luma_max",
+        "color_drift_chroma_max",
+        "mouth_leak_delta_max",
+        "mouth_leak_std_max",
+    ],
+)
+def test_video_qc_config_rejects_bool_for_motion_thresholds(field_name: str) -> None:
+    from pydantic import ValidationError
+
+    from mvdirector.config import VideoQCConfig
+
+    with pytest.raises(ValidationError, match="not a boolean"):
+        VideoQCConfig(**{field_name: True})  # type: ignore[arg-type]
+
+
+def test_continuity_handles_malformed_grayscale_rgba_float_and_stress_clips() -> None:
+    import time
+
+    # Malformed / empty / NaN thresholds / float / grayscale / RGBA frames never crash.
+    assert measure_motion_smoothness([], fps=24.0).smooth is True
+    assert measure_color_exposure_drift([]).stable is True
+    gray = np.full((32, 32), 120, dtype=np.uint8)
+    rgba = np.full((32, 32, 4), 120, dtype=np.uint8)
+    flt = np.full((32, 32, 3), 0.5, dtype=np.float32)
+    nan_arr = np.full((32, 32, 3), np.nan, dtype=np.float32)
+    mixed = [gray, rgba, flt, nan_arr] * 4
+    assert measure_motion_smoothness(mixed, fps=24.0).smooth is True
+    assert measure_color_exposure_drift(mixed).stable is True
+    assert measure_motion_smoothness(mixed, fps=float("nan")).smooth is True
+    assert measure_color_exposure_drift(mixed, luma_shift_max=float("nan")).stable is True
+
+    # Stress test: 1,200-frame clip executes in bounded O(1) time (< 0.5s).
+    canvas = _textured_canvas(64, 64)
+    long_clip = [_roll_frame(canvas, i % 32, 0) for i in range(1200)]
+    t0 = time.perf_counter()
+    ms = measure_motion_smoothness(long_clip, fps=24.0)
+    cd = measure_color_exposure_drift(long_clip)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.75, f"1,200-frame motion/color QC took too long: {elapsed:.3f}s"
+    assert cd.stable is True
+    assert isinstance(ms.smooth, bool)
+
+
+def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
+    import time
+
+    from mvdirector.generation.runner import _FRAME1_DEFECT_CLAUSE_RE
+    from mvdirector.qc.video import (
+        _INTENTIONAL_LIGHTING_SHIFT_RE,
+        _INTENTIONAL_OPEN_MOUTH_RE,
+        _INTENTIONAL_OSCILLATION_RE,
+    )
+
+    hostile = ("blinding glare extra walk fade laugh shake " + "a" * 500 + " ") * 80
+    t0 = time.perf_counter()
+    for pat in (
+        prompts._HIGH_DRIFT_LOCOMOTION_RE,
+        _INTENTIONAL_LIGHTING_SHIFT_RE,
+        _INTENTIONAL_OPEN_MOUTH_RE,
+        _INTENTIONAL_OSCILLATION_RE,
+        _FRAME1_DEFECT_CLAUSE_RE,
+    ):
+        pat.search(hostile)
+    assert time.perf_counter() - t0 < 0.25

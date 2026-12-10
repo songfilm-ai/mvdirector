@@ -1580,6 +1580,22 @@ class VideoQCConfig(_Section):
     mouth_leak_enabled: bool = True
     mouth_leak_delta_max: float = Field(default=0.06, gt=0.0, le=0.5, allow_inf_nan=False)
     mouth_leak_std_max: float = Field(default=0.018, gt=0.0, le=0.5, allow_inf_nan=False)
+
+    @field_validator(
+        "motion_reversal_hard_max",
+        "motion_jerk_hard_max",
+        "color_drift_luma_max",
+        "color_drift_chroma_max",
+        "mouth_leak_delta_max",
+        "mouth_leak_std_max",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_for_motion_qc_thresholds(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(f"qc.video.{info.field_name} must be a number, not a boolean.")
+        return value
+
     vision_frames: int = Field(default=5, ge=1)
     vision_hard_min: float = Field(default=0.50, ge=0.0, le=1.0)
     vision_spec_hard_min: float = Field(default=0.60, ge=0.0, le=1.0)
