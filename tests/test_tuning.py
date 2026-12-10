@@ -780,3 +780,56 @@ def test_no_vocal_chops_is_stripped_but_no_vocals_is_kept() -> None:
     assert "vocal chops" not in stripped
     assert "female vocals" in stripped
     assert "no vocals at all" in tuning.strip_negative_style_tags("ambient, no vocals at all")
+
+
+# --- Director guidance is visual direction: analysis must not read it -------------------------
+
+_COMPOSED = (
+    "# Music Style\nindie folk ballad\n\n"
+    "# Director Guidance\nrap battle on a 6/8 groove\n\n"
+    "Never show: logos\n"
+)
+
+
+def test_musical_style_portion_stops_at_director_guidance() -> None:
+    portion = tuning._musical_style_portion(_COMPOSED)
+    assert "indie folk ballad" in portion
+    assert "rap battle" not in portion
+    assert "6/8" not in portion
+
+
+def test_musical_style_portion_empty_when_only_guidance_is_written() -> None:
+    assert tuning.musical_style_text("# Director Guidance\nrap battle\n").strip() == ""
+
+
+def test_musical_style_portion_stops_at_style_reference_images() -> None:
+    text = "# Music Style\nlo-fi\n\n# Style Reference Images\nneon rap cyberpunk\n"
+    assert "neon" not in tuning.musical_style_text(text)
+    assert "lo-fi" in tuning.musical_style_text(text)
+
+
+def test_guidance_heading_variants_are_recognised() -> None:
+    for heading in ("## Director Guidance", "#director_guidance", "# DIRECTOR   GUIDANCE"):
+        text = f"# Music Style\nfolk\n\n{heading}\nrap\n"
+        assert "rap" not in tuning.musical_style_text(text), heading
+
+
+def test_profile_ignores_guidance_but_not_music_style() -> None:
+    base = tuning.profile_track(style_text="# Music Style\nindie folk ballad\n")
+    with_guidance = tuning.profile_track(
+        style_text="# Music Style\nindie folk ballad\n\n# Director Guidance\nrap battle, fast flow\n"
+    )
+    assert with_guidance.rap_or_fast_vocal == base.rap_or_fast_vocal
+    assert with_guidance.reasons == base.reasons
+
+    rap_style = tuning.profile_track(style_text="# Music Style\nfast flow rap\n")
+    assert rap_style.rap_or_fast_vocal is True
+
+
+def test_prepare_written_style_without_headings_is_unchanged() -> None:
+    text = "Music style: dream pop, 96 BPM\n\nVisual direction: rain-soaked streets\n"
+    assert tuning.musical_style_text(text) == "Music style: dream pop, 96 BPM"
+
+
+def test_capability_flag_is_exported() -> None:
+    assert tuning.ANALYSIS_IGNORES_DIRECTOR_GUIDANCE is True
