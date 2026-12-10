@@ -11,6 +11,7 @@ run can be interrupted and resumed at any point.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -1619,7 +1620,9 @@ class ShotRunner:
                     return
 
                 try:
-                    qc_job, immediate_next, completed_shot_id = _execute_gpu_item(item)
+                    qc_job, immediate_next, completed_shot_id = caller_ctx.copy().run(
+                        _execute_gpu_item, item
+                    )
                 except BaseException as exc:
                     _record_error(exc)
                     _cleanup_aborted_item(item)
@@ -1634,7 +1637,7 @@ class ShotRunner:
                         active_qc += 1
                         active_gpu -= 1
                     try:
-                        qc_pool.submit(_run_qc_worker, qc_job)
+                        qc_pool.submit(caller_ctx.copy().run, _run_qc_worker, qc_job)
                     except BaseException as exc:
                         _record_error(exc)
                         _cleanup_aborted_item(qc_job)
@@ -1658,12 +1661,16 @@ class ShotRunner:
                 if dropped_next is not None:
                     _cleanup_aborted_item(dropped_next)
 
+        caller_ctx = contextvars.copy_context()
         with (
             self._cancel_relay_context(),
             ThreadPoolExecutor(max_workers=qc_worker_count, thread_name_prefix="mvd-qc") as qc_pool,
             ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-gpu") as gpu_pool,
         ):
-            gpu_futures = [gpu_pool.submit(_gpu_worker_loop, qc_pool) for _ in range(worker_count)]
+            gpu_futures = [
+                gpu_pool.submit(caller_ctx.copy().run, _gpu_worker_loop, qc_pool)
+                for _ in range(worker_count)
+            ]
             try:
                 for fut in gpu_futures:
                     fut.result()
