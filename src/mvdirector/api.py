@@ -80,6 +80,7 @@ from mvdirector.models import (
     Analysis,
     AssetKind,
     AssetStatus,
+    Attempt,
     ContinuityMode,
     Framing,
     Manifest,
@@ -2045,6 +2046,21 @@ def _stage_repair_artifact(
     return validated
 
 
+def _resolve_repair_still_source(project: Project, shot: Shot) -> Attempt:
+    """Return the active still attempt on disk, falling back for deferred rejections."""
+    source = shot.still.active_attempt()
+    if (
+        source is None or not source.path or not project.path(source.path).is_file()
+    ) and shot.review.decision is ReviewDecision.REJECTED:
+        source = next(
+            (a for a in reversed(shot.still.attempts) if a.path and project.path(a.path).is_file()),
+            None,
+        )
+    if source is None or not source.path or not project.path(source.path).is_file():
+        raise ConfigError(f"{shot.id}: no active still image on disk to repair.")
+    return source
+
+
 def regenerate_still(
     project_dir: ProjectRef,
     shot_id: str,
@@ -2104,9 +2120,7 @@ def regenerate_still(
 
     has_profiles_cfg = bool(project.config.profiles)
     if strategy == "repair":
-        source = shot.still.active_attempt()
-        if source is None or not source.path or not project.path(source.path).is_file():
-            raise ConfigError(f"{shot_id}: no active still image on disk to repair.")
+        _resolve_repair_still_source(project, shot)
         if manifest.mode is ProjectMode.MIX:
             names = (
                 ["t2i"]
@@ -2217,13 +2231,7 @@ def regenerate_still(
                 shot_snapshot = target_shot.model_copy(deep=True)
                 attempts_before = len(target_shot.still.attempts)
                 if strategy == "repair":
-                    locked_source = target_shot.still.active_attempt()
-                    if (
-                        locked_source is None
-                        or not locked_source.path
-                        or not project.path(locked_source.path).is_file()
-                    ):
-                        raise ConfigError(f"{shot_id}: no active still image on disk to repair.")
+                    locked_source = _resolve_repair_still_source(project, target_shot)
                     source_number = locked_source.number
                     target_shot.still.reset(attempts if attempts is not None else 1)
                     target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL

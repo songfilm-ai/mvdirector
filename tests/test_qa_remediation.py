@@ -1427,3 +1427,73 @@ def test_recreate_sketch_reject_supersede_and_accept_clears_model_limit(
     assert s3.still.status is AssetStatus.PASSED
     assert s3.still.exhausted_reason is None
     assert s3.still.model_limit is None
+
+
+def test_repair_still_works_after_deferred_still_rejection(
+    project: Project, analysis: Any, sample_png: bytes, monkeypatch: Any
+) -> None:
+    """Deferred reject(STILL) supersedes auto-restore yet allows explicit repair_still."""
+    manifest = planner.build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    shot = manifest.shots[0]
+    shot.type = ShotType.BROLL
+    shot.character = None
+    shot.characters = []
+
+    still_path = project.asset_path(shot, AssetKind.STILL, 1)
+    still_path.parent.mkdir(parents=True, exist_ok=True)
+    still_path.write_bytes(sample_png)
+    shot.still.status = AssetStatus.PASSED
+    shot.still.selected_attempt = 1
+    shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt=shot.still_prompt,
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.9),
+        )
+    ]
+
+    # Deferred rejection supersedes attempt 1 so auto still_restart can never resurrect it.
+    review_policy.reject(manifest, shot.id, "fix background prop", AssetKind.STILL, project.config)
+    assert shot.review.decision is ReviewDecision.REJECTED
+    assert shot.still.superseded_through == 1
+    assert shot.still.active_attempt() is None
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png)
+
+    class _Prov:
+        @contextmanager
+        def lease(self, proj: Any) -> Any:
+            yield ComfyClient(proj.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+
+    class _PassGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95, checks=[])
+
+    monkeypatch.setattr(
+        api,
+        "build_quality_gates",
+        lambda _c, _l: QualityGates(
+            image=_PassGate(),  # type: ignore[arg-type]
+            video=_PassGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+    )
+
+    # Explicit "Apply Frame Edit" (api.repair_still) must locate the superseded on-disk still
+    # instead of raising ConfigError: no active still image on disk to repair.
+    res = api.repair_still(
+        project.root,
+        shot.id,
+        "replace background lamp",
+        skip_preflight=True,
+        comfy_provider=_Prov(),
+    )
+    repaired = res.manifest.shot(shot.id)
+    assert repaired.still.status is AssetStatus.PASSED
+    assert repaired.still.selected_attempt == 2
+    assert repaired.still.attempts[-1].strategy is RetryStrategy.REPAIR_STILL
+    assert fake.upload_files == [still_path.name]
