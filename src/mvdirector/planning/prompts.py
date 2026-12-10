@@ -799,7 +799,7 @@ _INTENTIONAL_GLOWING_EYES_RE = re.compile(
     re.IGNORECASE,
 )
 _EYE_GLOW_MOTION_RE = re.compile(
-    r"\b((?:his|her|their|the\s+singer'?s|the\s+character'?s)\s+)?eyes?\s+"
+    r"\b((?:(?:his|her|their|the\s+singer'?s|the\s+character'?s)\s+)?)eyes?\s+"
     r"(?:glow(?:s|ing)?|radiat(?:e|es|ing)\s+(?:warm\s+|golden\s+|amber\s+|yellow\s+|bright\s+)?light|"
     r"flash(?:es|ing)?\s+(?:with\s+)?(?:bright\s+|warm\s+|golden\s+|amber\s+)?light)\b",
     re.IGNORECASE,
@@ -832,16 +832,36 @@ _LIPSYNC_OPEN_VOWEL_RE = re.compile(
     r"open\s+vowels?\b",
     re.IGNORECASE,
 )
+_SCRUB_MULTI_COMMA_RE = re.compile(r" ?, ?(?:, ?)+")
+_SCRUB_SPACE_PUNCT_RE = re.compile(r" ([,.;:!?])")
+_SCRUB_LEADING_PUNCT_RE = re.compile(r"(^|[.!?] )[,;:]+ ?")
+_ARRANGEMENT_RULE_HINTS: tuple[tuple[str, ...], ...] = (
+    ("brass", "horn"),
+    ("brass", "horn"),
+    ("snare", "kick", "hat", "cymbal", "percussion"),
+    ("string", "synth", "pad", "chord", "piano", "guitar", "orchestra"),
+)
+
+
+def _collapse_spaces_if_needed(text: str) -> str:
+    if not text:
+        return ""
+    if "  " in text or text[0].isspace() or text[-1].isspace():
+        return " ".join(text.split())
+    return text
 
 
 def _cleanup_scrubbed_text(text: str) -> str:
-    cleaned = " ".join(text.split())
+    cleaned = _collapse_spaces_if_needed(text)
     if not cleaned:
         return ""
-    cleaned = re.sub(r" ?, ?(?:, ?)+", ", ", cleaned)
-    cleaned = re.sub(r" ([,.;:!?])", r"\1", cleaned)
-    cleaned = re.sub(r"(^|[.!?] )[,;:]+ ?", r"\1", cleaned)
-    return " ".join(cleaned.split())
+    if "," in cleaned:
+        cleaned = _SCRUB_MULTI_COMMA_RE.sub(", ", cleaned)
+    if any(ch in cleaned for ch in ",.;:!?"):
+        cleaned = _SCRUB_SPACE_PUNCT_RE.sub(r"\1", cleaned)
+    if "," in cleaned or ";" in cleaned or ":" in cleaned:
+        cleaned = _SCRUB_LEADING_PUNCT_RE.sub(r"\1", cleaned)
+    return _collapse_spaces_if_needed(cleaned)
 
 
 def scrub_audio_arrangement_cues(motion_text: str, *, visual_context: str = "") -> str:
@@ -854,9 +874,16 @@ def scrub_audio_arrangement_cues(motion_text: str, *, visual_context: str = "") 
     cleaned = " ".join(motion_text.split())
     if not cleaned:
         return ""
-    cleaned = _ARRANGEMENT_ON_BEAT_RE.sub("on the beat", cleaned)
-    cleaned = _ARRANGEMENT_TOWARD_SECTION_RE.sub("", cleaned)
-    for arr_re, vis_re, repl in _INSTRUMENT_ARRANGEMENT_RULES:
+    low = cleaned.lower()
+    if "fill" in low or "drop" in low or "hit" in low:
+        cleaned = _ARRANGEMENT_ON_BEAT_RE.sub("on the beat", cleaned)
+    if "toward" in low or "into" in low:
+        cleaned = _ARRANGEMENT_TOWARD_SECTION_RE.sub("", cleaned)
+    for (arr_re, vis_re, repl), hints in zip(
+        _INSTRUMENT_ARRANGEMENT_RULES, _ARRANGEMENT_RULE_HINTS
+    ):
+        if not any(h in low for h in hints):
+            continue
         if visual_context and vis_re.search(visual_context):
             continue
         cleaned = arr_re.sub(repl, cleaned)
@@ -874,21 +901,25 @@ def scrub_emissive_eye_glitches(
     cleaned = " ".join(motion_text.split())
     if not cleaned:
         return ""
-    context = f"{visual_context} {style}"
-    if not _INTENTIONAL_GLOWING_EYES_RE.search(context):
-        cleaned = _EYE_GLOW_MOTION_RE.sub(
-            lambda m: f"{m.group(1) or ''}eyes catch soft ambient light", cleaned
-        )
+    low = cleaned.lower()
+    has_eye = "eye" in low
+    has_puls = "puls" in low
+    if not has_eye and not has_puls:
+        return _cleanup_scrubbed_text(cleaned)
+    context = f"{visual_context} {style}" if (visual_context or style) else ""
+    if has_eye and (not context or not _INTENTIONAL_GLOWING_EYES_RE.search(context)):
+        cleaned = _EYE_GLOW_MOTION_RE.sub(r"\1eyes catch soft ambient light", cleaned)
+        if "glisten" in low:
 
-        def _repl_glisten(m: re.Match[str]) -> str:
-            prefix = m.group(1) or ""
-            verb = m.group(2).lower()
-            if verb.endswith("ing"):
-                return f"{prefix}eyes catching soft ambient light"
-            return f"{prefix}eyes soften with natural catchlights"
+            def _repl_glisten(m: re.Match[str]) -> str:
+                prefix = m.group(1) or ""
+                verb = m.group(2).lower()
+                if verb.endswith("ing"):
+                    return f"{prefix}eyes catching soft ambient light"
+                return f"{prefix}eyes soften with natural catchlights"
 
-        cleaned = _EYE_GLISTEN_MOTION_RE.sub(_repl_glisten, cleaned)
-    if not _INTENTIONAL_LIGHT_PULSE_RE.search(context):
+            cleaned = _EYE_GLISTEN_MOTION_RE.sub(_repl_glisten, cleaned)
+    if has_puls and (not context or not _INTENTIONAL_LIGHT_PULSE_RE.search(context)):
         cleaned = _LIGHT_PULSE_MOTION_RE.sub(r"\1 shifts gently", cleaned)
     return _cleanup_scrubbed_text(cleaned)
 
@@ -898,9 +929,13 @@ def scrub_lipsync_mouth_conflicts(motion_text: str) -> str:
     cleaned = " ".join(motion_text.split())
     if not cleaned:
         return ""
-    cleaned = _LIPSYNC_QUOTED_TIMING_RE.sub("", cleaned)
-    cleaned = _LIPSYNC_JAW_WIDE_RE.sub("singing with expressive intensity", cleaned)
-    cleaned = _LIPSYNC_OPEN_VOWEL_RE.sub("with natural vocal expression", cleaned)
+    if "'" in cleaned or '"' in cleaned:
+        cleaned = _LIPSYNC_QUOTED_TIMING_RE.sub("", cleaned)
+    low = cleaned.lower()
+    if "jaw" in low:
+        cleaned = _LIPSYNC_JAW_WIDE_RE.sub("singing with expressive intensity", cleaned)
+    if "vowel" in low:
+        cleaned = _LIPSYNC_OPEN_VOWEL_RE.sub("with natural vocal expression", cleaned)
     return _cleanup_scrubbed_text(cleaned)
 
 
@@ -1722,7 +1757,11 @@ as id='sakura' with name='さくら').
     headwear state as its own distinct wardrobe state (e.g. 'hat_on' and 'hat_off', or
     'hood_up' and 'hood_down') and NEVER place removable hats, caps, or hoods inside permanent
     'appearance' or 'invariants'. Only add a new state when clothing or headwear actually
-    changes—never for poses, props, or rooms. Use one state if their costume never changes.
+    changes—never for poses, props, or rooms. Describe ONLY wearable garments, headwear, footwear,
+    and worn/carried personal accessories on a standing figure—NEVER include beds, furniture,
+    blankets, sheets, quilts, pillows, chairs, desks, vehicles, room staging, or lying/seated
+    posture inside wardrobe descriptions (put furniture, bedding, and posture in shot descriptions
+    instead). Use one state if their costume never changes.
   - invariants: optional short phrase listing signature accessories or visual details that must
     survive across every costume change (e.g. symmetric earrings or a distinctive pendant). Prefer
     symmetric accessories over tiny single-sided jewelry pinned to anatomical left or right unless
@@ -2906,6 +2945,54 @@ def _sheet_studio(layout: str, background: str) -> str:
     )
 
 
+_WARDROBE_STAGING_FURNITURE_RE = re.compile(
+    r"(?:,\s*|\band\s+|\bwith\s+)?"
+    r"(?:"
+    r"\b(?:tucked|wrapped|covered|buried|nestled|lying|sleeping|sitting|seated|lounging|"
+    r"slumped|hunched|perched|leaning|resting)\s+"
+    r"(?:under|beneath|in|on|inside|beside|against|at|across|over)\s+"
+    r"(?:(?:an?|the|his|her|their|heavy|thick|warm|tangled|rumpled|wrinkled|soft|worn|"
+    r"vintage|patchwork|wool|cotton|silk|velvet|fleece|down|flannel|linen|knit|plush|"
+    r"puffy|floral|striped|plaid|feathered|old|wooden|metal|iron|brass|steel)\s+){0,6}"
+    r"(?:beds?|bedframes?|bedding|bedsheets?|sheets|quilts?|duvets?|comforters?|blankets?|pillows?|"
+    r"mattress(?:es)?|couches|couch|sofas?|armchairs?|chairs?|benches?|stools?|desks?|"
+    r"tables?|counters?|countertops?|floors?|carpets?|rugs?|cars?|booths?|bathtubs?|tubs?)"
+    r"[^,.;]{0,80}"
+    r"|\b(?:under|beneath)\s+"
+    r"(?:(?:an?|the|his|her|their|heavy|thick|warm|tangled|rumpled|wrinkled|soft|worn|"
+    r"vintage|patchwork|wool|cotton|silk|velvet|fleece|down|flannel|linen|knit|plush|"
+    r"puffy|floral|striped|plaid|feathered)\s+){0,6}"
+    r"(?:bedding|bedsheets?|sheets|quilts?|duvets?|comforters?|blankets?|covers?)"
+    r"[^,.;]{0,80}"
+    r"|\b(?:in|on)\s+"
+    r"(?:(?:an?|the|his|her|their|unmade|messy|rumpled|hospital|wooden|metal|iron|brass|"
+    r"leather)\s+){0,6}"
+    r"(?:beds?|bedframes?|cots?|bunks?|hammocks?|couches|couch|sofas?|armchairs?|chairs?|"
+    r"bathtubs?)"
+    r"[^,.;]{0,80}"
+    r"|\b(?:at|behind)\s+"
+    r"(?:(?:an?|the|his|her|their|wooden|metal|kitchen|office|study)\s+){0,6}"
+    r"(?:desks?|tables?|counters?|countertops?|workbench(?:es)?|podiums?|steering\s+wheels?)"
+    r"[^,.;]{0,80}"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def sanitize_wardrobe_description(text: str) -> str:
+    """Strip non-wearable furniture, bedding, and scene-staging clauses from wardrobe text."""
+    raw = sanitize_prompt_text(text or "", max_chars=0)
+    if not raw:
+        return ""
+    cleaned = _WARDROBE_STAGING_FURNITURE_RE.sub("", raw)
+    cleaned = re.sub(r"\s*([,;])\s*(?:[,;]\s*)+", r"\1 ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"^[,.;:\s]+|[,;\s]+$", "", cleaned)
+    cleaned = re.sub(r"\b(?:and|with)\s*$", "", cleaned, flags=re.IGNORECASE).strip(" ,;")
+    cleaned = " ".join(cleaned.split())
+    return cleaned if cleaned else raw
+
+
 def _format_character_sheet(
     manifest: Manifest,
     template: str,
@@ -2917,9 +3004,30 @@ def _format_character_sheet(
     pin_details: bool,
 ) -> str:
     character = manifest.character_for(character_id)
-    description = (
-        character.describe(state_id) if state_id is not None else character.portrait_text()
-    )
+    if state_id is not None:
+        state = character.state(state_id)
+        if state is not None:
+            wear = sanitize_wardrobe_description(state.description)
+            appearance = character.appearance.rstrip(". ")
+            description = (
+                f"{appearance}. Wearing {wear}"
+                if (appearance and wear)
+                else (character.appearance or wear)
+            )
+        else:
+            description = character.describe(state_id)
+    else:
+        base_wear = (
+            sanitize_wardrobe_description(character.wardrobe[0].description)
+            if character.wardrobe
+            else ""
+        )
+        appearance = character.appearance.rstrip(". ")
+        description = (
+            f"{appearance}. Wearing {base_wear}"
+            if (appearance and base_wear)
+            else (character.appearance or base_wear)
+        )
     if pin_details:
         description = _with_pinned(character, description)
     description = rewrite_sheet_asymmetry_for_viewer(description, layout)
@@ -2981,7 +3089,11 @@ def state_sheet_prompt(
     state = character.state(state_id)
     invariants = character.pinned()
     invariants_note = f" Keep {_sentence(invariants)}" if invariants else ""
-    wardrobe_text = rewrite_sheet_asymmetry_for_viewer(state.description, layout) if state else ""
+    wardrobe_text = (
+        rewrite_sheet_asymmetry_for_viewer(sanitize_wardrobe_description(state.description), layout)
+        if state
+        else ""
+    )
     return STATE_SHEET_TEMPLATE.format(
         invariants_note=invariants_note,
         layout=PANEL_LAYOUT[layout],
@@ -3009,10 +3121,9 @@ def seed_sheet_prompt(
         if state_id
         else (character.wardrobe[0] if character.wardrobe else None)
     )
+    clean_outfit = sanitize_wardrobe_description(state.description) if state else ""
     outfit_note = (
-        f"Outfit, identical across every panel: {_sentence(state.description)} "
-        if state and state.description.strip()
-        else ""
+        f"Outfit, identical across every panel: {_sentence(clean_outfit)} " if clean_outfit else ""
     )
     invariants = character.pinned()
     invariants_note = f"Keep {_sentence(invariants)} " if invariants else ""
@@ -4180,7 +4291,7 @@ def compose_still_prompt(
     char_summary = " ".join(f"{char.name} {char.appearance}" for _, char, _ in visible)
     stylized = has_stylized_proportions(bible.style, char_summary)
     wants_headroom = stylized or requests_headroom(bible.style, bible.rules, raw_still)
-    silhouette = shot.type is ShotType.PERFORMANCE and is_silhouette_prompt(raw_still)
+    silhouette = shot.type.shows_singer and is_silhouette_prompt(raw_still)
     non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
         is_rear_view_prompt(raw_still) or silhouette or is_hands_detail_prompt(raw_still)
     )

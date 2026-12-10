@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -838,6 +839,7 @@ def upscale_videos(
                 if n_chunks > 1 and pool.distinct_clients > 1:
                     chunk_workers = min(n_chunks, pool.distinct_clients)
                     upscaled_by_idx: dict[int, Path] = {}
+                    chunk_ctx = contextvars.copy_context()
                     with ThreadPoolExecutor(
                         max_workers=chunk_workers,
                         thread_name_prefix=f"mvd-chunk-{shot.id}",
@@ -849,7 +851,12 @@ def upscale_videos(
                                     raise ComfyCancelledError("Upscale cancelled.")
                                 if abort.is_set():
                                     return
-                                chunk_futs.append((spec[0], chunk_exec.submit(_run_chunk, spec)))
+                                chunk_futs.append(
+                                    (
+                                        spec[0],
+                                        chunk_exec.submit(chunk_ctx.copy().run, _run_chunk, spec),
+                                    )
+                                )
                             for chunk_idx, fut in chunk_futs:
                                 upscaled_by_idx[chunk_idx] = fut.result()
                         except BaseException:
@@ -1115,6 +1122,7 @@ def upscale_videos(
                     raise ComfyCancelledError("Upscale cancelled.")
                 _upscale_one(job, pool, effective_cancel=effective_cancel)
         else:
+            caller_ctx = contextvars.copy_context()
             executor = stack.enter_context(
                 ThreadPoolExecutor(max_workers=active, thread_name_prefix="mvd-upscale")
             )
@@ -1126,7 +1134,11 @@ def upscale_videos(
                         break
                     if abort.is_set():
                         break
-                    futures.append(executor.submit(_guarded, job, pool, effective_cancel))
+                    futures.append(
+                        executor.submit(
+                            caller_ctx.copy().run, _guarded, job, pool, effective_cancel
+                        )
+                    )
                 for fut in futures:
                     fut.result()
             except BaseException as exc:

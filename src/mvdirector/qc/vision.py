@@ -54,17 +54,18 @@ _SCORING_CALIBRATION_TEMPLATE = """Scoring calibration:
 def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) -> str:
     """Build scoring calibration aligned to the active Vision QC hard-minimum thresholds."""
     cutoff = 0.70
+    valid_items: list[tuple[str, float]] = []
     if thresholds:
-        valid = [
-            float(v)
-            for v in thresholds.values()
-            if not isinstance(v, bool)
-            and isinstance(v, (int, float))
-            and math.isfinite(float(v))
-            and 0.0 <= float(v) <= 1.0
-        ]
-        if valid:
-            cutoff = max(0.70, max(valid))
+        for dim, raw in thresholds.items():
+            if (
+                not isinstance(raw, bool)
+                and isinstance(raw, (int, float))
+                and math.isfinite(float(raw))
+                and 0.0 <= float(raw) <= 1.0
+            ):
+                valid_items.append((dim, float(raw)))
+        if valid_items:
+            cutoff = max(val for _, val in valid_items)
     lo = max(0.0, cutoff - 0.10)
     hi = max(lo, cutoff - 0.01)
     # The clean floor and the passing polish band must both sit at or above the active cutoff
@@ -77,20 +78,12 @@ def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) ->
     text = _SCORING_CALIBRATION_TEMPLATE.format(
         cutoff=cutoff, lo=lo, hi=hi, polish_lo=polish_lo, polish_hi=polish_hi, clean=clean
     )
-    if thresholds and cutoff > 0.70:
-        parts = [
-            f"{dim} < {float(val):.2f}"
-            for dim, val in thresholds.items()
-            if not isinstance(val, bool)
-            and isinstance(val, (int, float))
-            and math.isfinite(float(val))
-            and 0.0 <= float(val) <= 1.0
-        ]
-        if parts:
-            text += (
-                f"\n- Active pass/fail cutoffs for this check ({', '.join(parts)}): any score "
-                "below its cutoff is a hard failure and MUST include a concrete issue and fix."
-            )
+    if valid_items:
+        parts = [f"{dim} < {val:.2f}" for dim, val in valid_items]
+        text += (
+            f"\n- Active pass/fail cutoffs for this check ({', '.join(parts)}): any score "
+            "below its cutoff is a hard failure and MUST include a concrete issue and fix."
+        )
     return text
 
 
@@ -102,8 +95,10 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        or smiles.
     2. Eyelines & blink physics: dead glassy stare, asymmetric/desynchronized blinks, drifting
        pupils, or wandering gaze.
-    3. Contact physics: feet, hands, or props hovering, sliding, or clipping through floors,
-       tables, rails, or fingers without weight transfer.
+    3. Contact physics & biomechanics: feet, hands, or props hovering, sliding, or clipping
+       through floors, tables, rails, or fingers without weight transfer; or frozen/stiff
+       mid-air levitation instead of active jump biomechanics (bent knees/hips, athletic
+       takeoff/landing momentum, natural cloth/hair motion) when jumping or leaping is specified.
     4. Lockstep crowds: unrequested background people moving in unnatural robotic unison or showing
        cloned/warped faces (do NOT penalize deliberate synchronized dance choreography or backup
        dancers explicitly requested by the shot specification).
@@ -227,13 +222,22 @@ Score from 0 to 1:
     only in 'Setting' describe ambient backdrop dressing and are NOT mandatory unless also named
     in 'First frame' or 'Hero prop'. On still first-frames of 'lipsync' shots, a relaxed closed
     mouth is valid (audio-driven lip-sync animates naturally from closed or barely-parted lips—do
-    NOT hard-fail a still merely because the lips are closed instead of parted). Do not hard-fail
-    spec_match for minor polish imperfections (subject slightly closer to center than left/right
-    third, subtle camera-angle or eyeline variance when scale and facing are right, slight
-    background/decor intrusion near frame edges or the upper third, minor foreground/midground
-    z-depth placement variance of an intact clearly legible hero prop on the same surface, or
-    tiny secondary details like small buttons or subtle prop edge wear that do not resolve
-    cleanly at medium/wide framing);
+    NOT hard-fail a still merely because the lips are closed instead of parted). HARD-FAIL
+    spec_match when: (a) a requested backlit silhouette renders the subject front-lit with clearly
+    lit facial features/wardrobe instead of dark rim-lit polarity, (b) subject facing
+    direction contradicts requested entrance/exit/motion orientation (e.g., facing away from instead
+    of walking toward a doorway/target), (c) unrequested duplicate/background clone figures
+    appear or exact visible cast parity is broken, (d) symmetric or per-character requested
+    accessories (such as matching gloves across both hands or paired cast accessories) are missing
+    on one hand/person, (e) a requested dynamic action/leap renders as a stiff front-facing
+    arms-at-sides cutout lineup, or (f) a hero/focal prop has grossly implausible scale relative to
+    the subject or floats impossibly in the upper third/edges. Do not hard-fail spec_match for
+    minor polish imperfections (subject slightly closer to center than left/right third, subtle
+    camera-angle or eyeline variance when scale and facing are right, slight ambient backdrop/decor
+    frame edges or the upper third when scale is realistic, minor foreground/midground
+    z-depth placement variance of an intact clearly legible hero prop on the same surface, or tiny
+    secondary details like small buttons or subtle prop edge wear that do not resolve cleanly at
+    medium/wide framing);
     reflect minor polish misses with a modest passing deduction just above the active hard cutoff.
   * Vocal delivery & cast staging: verify 'Vocal delivery' when present—on simultaneous duet
     shots, BOTH named vocalists must appear in frame with unobstructed mouths singing together; on
@@ -330,21 +334,26 @@ actually visible in {frames_word}—never guess or assume unseen details.
 Describe concretely:
 - people_count: integer count of visible people or human figures (0 if empty scene).
 - framing: observed shot distance (extreme_close_up, close_up, medium_close, medium, wide).
-- subjects: who is visible, their pose, facing direction, mouth state (open/singing vs closed),
-  teeth clarity, eyelines and blink naturalness, skin texture (natural pores vs waxy/plastic
-  sheen), hair, clothing layers and neckline coverage (e.g. high-neck turtleneck/undershirt vs.
-  open neckline/bare skin, coat, sleeves, accessories), exact left/right placement (chirality) of
+- subjects: who is visible (exact figure count and whether any background clone/duplicate
+  figure appears), their pose (dynamic action/jump biomechanics vs stiff straight-armed cutout
+  stance), facing direction (relative to camera, doorways, exits, and props), lighting polarity on
+  the subject (dark backlit silhouette vs front-lit illuminated face/front wardrobe), mouth state
+  (open/singing vs closed), teeth clarity, eyelines and blink naturalness, skin texture (natural
+  pores vs waxy/plastic sheen), hair, clothing layers and neckline coverage (e.g. high-neck
+  turtleneck/undershirt vs. open neckline/bare skin, coat, sleeves, matching vs mismatched gloves
+  or paired accessories across hands and characters), exact left/right placement (chirality) of
   any asymmetric marks/accessories, anatomical proportions and joint/neck orientation (hands,
   limbs, face, body scale, or any head/neck twisted backward past natural limits), contact
-  physics (feet/hands/props resting firmly vs hovering or clipping), background crowd
-  behavior (natural vs lockstep clones), and any visible identity or garment-coverage differences
-  from the reference image when one is provided.
+  physics (feet/hands/props resting firmly vs hovering, static mid-air levitation, or clipping),
+  background crowd behavior (natural vs lockstep clones), and any visible identity or
+  garment-coverage differences from the reference image when one is provided.
 - setting: visible location, architecture, lighting sources, shadow consistency (any shadow pops
   or lighting jumps across frames), and mood.
 - props_and_objects: notable foreground/midground objects and their physical state (e.g. lit vs
   unlit, intact vs broken, missing/extra mechanical parts, any extra/spontaneous/vanishing
   handheld props, any physically fused hybrid props such as one object growing out of another,
-  any duplicated singular focal props, or grossly implausible prop-to-subject scale), structural
+  any duplicated singular focal props, or grossly implausible prop-to-subject scale including
+  absurdly oversized or floating props near frame edges or upper third), structural
   completeness and semantic orientation of vehicles or major props within the scene (any missing
   doors, wheels, front/rear halves, gutted interiors, detached/floating seats outside a cabin,
   mismatched front/rear vehicle lights, or duplicated/wrong-side controls relative to the
@@ -381,20 +390,28 @@ Score from 0 to 1:
   the reference portrait/sheet. Reserve hard-failing spec_match scores for concrete continuity or
   story breaks (secondary objects listed only in 'Setting' are ambient backdrop dressing and not
   mandatory unless named in 'First frame' or 'Hero prop'; on still first-frames of 'lipsync'
-  shots, a relaxed closed mouth is valid); treat minor rule-of-thirds centering variance, subtle
-  angle/eyeline polish, minor edge/upper-third background overlap, minor foreground/midground
-  z-depth placement variance of an intact hero prop on the same surface, or unresolved small
-  secondary details (such as tiny buttons at medium/wide framing) as minor passing polish
-  deductions just above the active hard cutoff rather than hard failures.
+  shots, a relaxed closed mouth is valid). Fail spec_match clearly below the active cutoff when
+  the observer reports: (a) a front-lit/illuminated subject where backlit silhouette polarity was
+  requested, (b) reversed subject facing relative to requested entrance/exit/motion direction,
+  (c) unrequested extra/clone figures or wrong visible cast parity, (d) missing symmetric or
+  per-character requested accessories (e.g., mismatched bare hand when matching gloves or paired
+  items were specified), (e) a stiff front-facing straight-armed cutout stance when dynamic action
+  or jumping was requested, or (f) grossly implausible prop scale or floating oversized focal props
+  near edges/upper third. Treat minor rule-of-thirds centering variance, subtle angle/eyeline
+  polish, minor realistic ambient backdrop overlap near edges/upper third, minor
+  foreground/midground z-depth placement variance of an intact hero prop on the same surface, or
+  unresolved small secondary details (such as tiny buttons at medium/wide framing) as minor passing
+  polish deductions just above the active hard cutoff rather than hard failures.
 - artifact_free: whether observed anatomy, proportions, faces, hands, and absence of garbled
   text/watermarks/morphing are clean. For stylized, animated, puppet, doll, or non-human styles,
   treat the locked reference sheet's head-to-body proportions as intentional ground truth rather
   than penalizing oversized heads. Apply the Cluster-of-Tells Forensic Rubric: penalize clearly
   (<= 0.40) when the observer reports any severe tell or cluster of 2+ tells among teeth collapse,
-  broken eyelines/blinks, hovering/clipping contact physics, lockstep crowds, shadow pops, waxy or
-  plastic skin (in realistic styles), extra/morphing handheld props, prop-to-prop fusion,
-  unrequested duplication of a singular focal prop, wrong/severely malformed focal prop geometry,
-  grossly implausible prop scale, extra deformed figures in b-roll, chirality flips,
+  broken eyelines/blinks, hovering/clipping contact physics, frozen mid-air levitation lacking
+  active jump biomechanics, lockstep crowds, shadow pops, waxy or plastic skin (in realistic
+  styles), extra/morphing handheld props, prop-to-prop fusion, unrequested duplication of a
+  singular focal prop, wrong/severely malformed focal prop geometry, grossly implausible prop
+  scale, extra deformed figures in b-roll, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors, wheels, or halves
   unless explicitly requested; detached/floating seats outside a cabin), or mirror-reflection
   pose/identity mismatches. Any observed overlaid typography (title cards, opening credits,

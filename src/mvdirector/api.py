@@ -80,6 +80,7 @@ from mvdirector.models import (
     Analysis,
     AssetKind,
     AssetStatus,
+    Attempt,
     ContinuityMode,
     Framing,
     Manifest,
@@ -87,6 +88,7 @@ from mvdirector.models import (
     ReferenceSet,
     RetryStrategy,
     Review,
+    ReviewDecision,
     SetDesign,
     Shot,
     ShotType,
@@ -943,12 +945,22 @@ def lock_reference(
     state: str | None = None,
     character: str | None = None,
     single: bool = False,
+    *,
+    panel_bounds: Mapping[str, tuple[int, int, int, int]] | None = None,
+    inset: float | None = None,
 ) -> ReferenceSet:
     """Lock a reference sheet, cut it into panels, and use it for this wardrobe state."""
     project = open_project(project_dir)
     with project.edit_manifest() as manifest:
         return reference_mod.lock_reference(
-            project, manifest, image, state, split=not single, character_id=character
+            project,
+            manifest,
+            image,
+            state,
+            split=not single,
+            character_id=character,
+            panel_bounds=panel_bounds,
+            inset=inset,
         )
 
 
@@ -1442,7 +1454,8 @@ def attach_shot_sketch(
             shot.sketch_guidance = ""
             if reset_still:
                 budget = project.config.attempt_budget(shot.start)
-                shot.still.reset(budget)
+                shot.still_restarts = 0
+                shot.still.reset(budget, supersede=True)
                 shot.video.reset(budget, supersede=True)
         return None
     if image is None:
@@ -1470,7 +1483,8 @@ def attach_shot_sketch(
             shot.sketch_guidance = ""
         if reset_still:
             budget = project.config.attempt_budget(shot.start)
-            shot.still.reset(budget)
+            shot.still_restarts = 0
+            shot.still.reset(budget, supersede=True)
             shot.video.reset(budget, supersede=True)
     return dst
 
@@ -1580,6 +1594,51 @@ def _append_profile_workflow_names(
         ):
             names.append(candidate)
 
+    def _profile_modality(candidate: str) -> str | None:
+        if candidate in modality_cache:
+            return modality_cache[candidate]
+        mod: str | None = None
+        if candidate in profiles_cfg:
+            caps = profiles_cfg[candidate].capabilities
+            mod = caps.modality if caps is not None else None
+        elif candidate in workflows:
+            try:
+                bindings_path = project.path(
+                    Path(project.config.comfy.workflows_dir) / workflows[candidate]
+                )
+                tpl = WorkflowTemplate.load(
+                    candidate, bindings_path, root=project.root, environ=project.environ()
+                )
+                meta = tpl.effective_profile(profile_id=candidate)
+                prof = ShotRunner._normalize_legacy_profile(
+                    candidate,
+                    tpl,
+                    ResolvedProfile(profile_id=candidate, template=tpl, metadata=meta),
+                    project.config,
+                )
+                mod = prof.capabilities.modality
+            except Exception:  # noqa: BLE001
+                mod = None
+        if mod is None:
+            if candidate in ("still", "t2i", "skin_fix"):
+                mod = "image"
+            elif candidate in (
+                "i2v",
+                "lipsync",
+                "lipsync_duet",
+                "lipsync_rescue",
+                "hero_video",
+                "broll_video",
+                "draft_video",
+                "motion_transfer",
+                "flf2v",
+                "dance",
+            ):
+                mod = "video"
+        modality_cache[candidate] = mod
+        return mod
+
+    modality_cache: dict[str, str | None] = {}
     if AssetKind.VIDEO in kinds and any(s.requires_audio_input for s in active_shots):
         _add_if_workflow("lipsync")
     kind_modalities = {"image" if k is AssetKind.STILL else "video" for k in kinds}
@@ -1588,9 +1647,14 @@ def _append_profile_workflow_names(
             _add_if_workflow(rule.profile)
     for esc in project.config.retry.profile_escalations:
         if esc.from_profile != "*":
+            from_mod = _profile_modality(esc.from_profile)
+            if from_mod is not None and from_mod not in kind_modalities:
+                continue
             _add_if_workflow(esc.from_profile)
         for target in esc.to_profiles:
-            _add_if_workflow(target)
+            target_mod = _profile_modality(target)
+            if target_mod is None or target_mod in kind_modalities:
+                _add_if_workflow(target)
     for shot in active_shots:
         if AssetKind.STILL in kinds:
             _add_if_workflow(shot.image_profile_override)
@@ -1682,6 +1746,14 @@ def _has_pending_generation_work(shots: Sequence[Shot], kinds: Sequence[AssetKin
                     shot.continuity is ContinuityMode.CONTINUE
                     and shot.still.status is AssetStatus.PENDING
                 )
+                or (
+                    shot.still_restarts > 0
+                    and shot.review.decision is not ReviewDecision.REJECTED
+                    and (
+                        shot.still.status is AssetStatus.PENDING
+                        or shot.still.best_passing_attempt() is not None
+                    )
+                )
             ):
                 return True
     return False
@@ -1703,6 +1775,7 @@ def generate(
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
+    force_end_frame: bool = False,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -1830,7 +1903,9 @@ def generate(
         if manifest.mode is not ProjectMode.MIX and (
             AssetKind.STILL in effective_kinds or AssetKind.VIDEO in effective_kinds
         ):
-            ready = check_assets(project, manifest, templates, selected_shots)
+            ready = check_assets(
+                project, manifest, templates, selected_shots, kinds=effective_kinds
+            )
             for warning in ready.warnings:
                 emit(RunEvent("warning", message=f"Warning: {warning}"))
             if skip_preflight:
@@ -1895,6 +1970,7 @@ def generate(
                     comfy_provider=effective_provider,
                     router=router,
                     cancel_event=cancel_event,
+                    force_end_frame=force_end_frame,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
@@ -1970,6 +2046,21 @@ def _stage_repair_artifact(
     return validated
 
 
+def _resolve_repair_still_source(project: Project, shot: Shot) -> Attempt:
+    """Return the active still attempt on disk, falling back for deferred rejections."""
+    source = shot.still.active_attempt()
+    if (
+        source is None or not source.path or not project.path(source.path).is_file()
+    ) and shot.review.decision is ReviewDecision.REJECTED:
+        source = next(
+            (a for a in reversed(shot.still.attempts) if a.path and project.path(a.path).is_file()),
+            None,
+        )
+    if source is None or not source.path or not project.path(source.path).is_file():
+        raise ConfigError(f"{shot.id}: no active still image on disk to repair.")
+    return source
+
+
 def regenerate_still(
     project_dir: ProjectRef,
     shot_id: str,
@@ -1989,6 +2080,7 @@ def regenerate_still(
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
+    force_end_frame: bool = False,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
 
@@ -2028,9 +2120,7 @@ def regenerate_still(
 
     has_profiles_cfg = bool(project.config.profiles)
     if strategy == "repair":
-        source = shot.still.active_attempt()
-        if source is None or not source.path or not project.path(source.path).is_file():
-            raise ConfigError(f"{shot_id}: no active still image on disk to repair.")
+        _resolve_repair_still_source(project, shot)
         if manifest.mode is ProjectMode.MIX:
             names = (
                 ["t2i"]
@@ -2072,6 +2162,12 @@ def regenerate_still(
         and _workflow_bindings_exist(project, "skin_fix")
     ):
         names.append("skin_fix")
+    if (
+        project.config.video.auto_generate_end_frames
+        and "flf2v" not in names
+        and _workflow_bindings_exist(project, "flf2v")
+    ):
+        names.append("flf2v")
 
     with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
         templates, router = _load_templates_and_router(project, names)
@@ -2080,7 +2176,9 @@ def regenerate_still(
         else:
             router.resolve(shot, AssetKind.STILL, draft=draft, manifest=manifest)
             if manifest.mode is not ProjectMode.MIX:
-                ready = check_assets(project, manifest, templates, [shot_id])
+                ready = check_assets(
+                    project, manifest, templates, [shot_id], kinds=[AssetKind.STILL]
+                )
                 for warning in ready.warnings:
                     emit(RunEvent("warning", message=f"Warning: {warning}"))
                 if skip_preflight:
@@ -2133,13 +2231,7 @@ def regenerate_still(
                 shot_snapshot = target_shot.model_copy(deep=True)
                 attempts_before = len(target_shot.still.attempts)
                 if strategy == "repair":
-                    locked_source = target_shot.still.active_attempt()
-                    if (
-                        locked_source is None
-                        or not locked_source.path
-                        or not project.path(locked_source.path).is_file()
-                    ):
-                        raise ConfigError(f"{shot_id}: no active still image on disk to repair.")
+                    locked_source = _resolve_repair_still_source(project, target_shot)
                     source_number = locked_source.number
                     target_shot.still.reset(attempts if attempts is not None else 1)
                     target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
@@ -2171,7 +2263,8 @@ def regenerate_still(
                         if attempts is not None
                         else project.config.attempt_budget(target_shot.start)
                     )
-                    target_shot.still.reset(extra, note=cleaned_instruction or None)
+                    target_shot.still_restarts = 0
+                    target_shot.still.reset(extra, note=cleaned_instruction or None, supersede=True)
                     target_shot.still.prompt_override = None
                     target_shot.still.param_overrides = {}
                     target_shot.still.pending_strategy = (
@@ -2200,6 +2293,7 @@ def regenerate_still(
                     comfy_provider=effective_provider,
                     router=router,
                     cancel_event=cancel_event,
+                    force_end_frame=force_end_frame,
                 )
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
@@ -2236,6 +2330,7 @@ def repair_still(
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
+    force_end_frame: bool = False,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
     return regenerate_still(
@@ -2256,6 +2351,7 @@ def repair_still(
         cancel_event=cancel_event,
         max_gpu_seconds=max_gpu_seconds,
         max_wall_seconds=max_wall_seconds,
+        force_end_frame=force_end_frame,
     )
 
 

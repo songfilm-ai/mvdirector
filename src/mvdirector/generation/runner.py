@@ -11,6 +11,7 @@ run can be interrupted and resumed at any point.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -68,10 +69,12 @@ from mvdirector.models import (
     Framing,
     ImageRole,
     Manifest,
+    ModelLimitInfo,
     QCReport,
     ReferenceSet,
     RetryStrategy,
     Review,
+    ReviewDecision,
     Shot,
     ShotType,
     VideoRole,
@@ -84,6 +87,7 @@ from mvdirector.qc.factory import QualityGates
 from mvdirector.retry import (
     AttemptPlan,
     RetryPolicy,
+    detect_model_limit,
     is_escalation_chain_exhausted,
     select_escalation_profile,
 )
@@ -171,6 +175,16 @@ def _has_unnegated_face_focus(text: str) -> bool:
             continue
         return True
     return False
+
+
+_WIDE_ACTION_POSE_RE = re.compile(
+    r"\b(?:jump(?:s|ing|ed)?|leap(?:s|ing|ed|t)?|bound(?:s|ing|ed)?|spring(?:s|ing)?|sprang|"
+    r"mid[\s-]?air|mid[\s-]?leap|run(?:s|ning)?|ran|sprint(?:s|ing|ed)?|dash(?:es|ing|ed)?|"
+    r"danc(?:e|es|ing|ed)|twirl(?:s|ing|ed)?|spin(?:s|ning)?|lung(?:e|es|ing|ed)|climbs?|"
+    r"climbing|strid(?:e|es|ing)|walk(?:s|ing|ed)\s+(?:toward|away|through|across|into|down|up)|"
+    r"charg(?:e|es|ing)|vault(?:s|ing|ed)?)\b",
+    re.IGNORECASE,
+)
 
 
 def _is_rear_view_text(raw_still: str) -> bool:
@@ -625,6 +639,7 @@ class ShotRunner:
         comfy_provider: ComfyEndpointProvider | None = None,
         router: ProfileRouter | None = None,
         cancel_event: threading.Event | None = None,
+        force_end_frame: bool = False,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -640,6 +655,7 @@ class ShotRunner:
         self._budget = budget
         self._observer = observer
         self._draft = draft
+        self._force_end_frame = bool(force_end_frame)
         self._router = (
             router
             if router is not None
@@ -1027,7 +1043,14 @@ class ShotRunner:
         if state.status is not AssetStatus.PENDING:
             return False
         if kind is AssetKind.VIDEO:
-            return shot.still.status is AssetStatus.PASSED
+            return shot.still.status is AssetStatus.PASSED or (
+                shot.still_restarts > 0
+                and shot.review.decision is not ReviewDecision.REJECTED
+                and (
+                    shot.still.status is AssetStatus.PENDING
+                    or shot.still.best_passing_attempt() is not None
+                )
+            )
         return True
 
     def _build_dag(
@@ -1205,11 +1228,24 @@ class ShotRunner:
             item_kind: AssetKind,
             state: AssetState,
             cutaway_rescue: _CutawayRescueContext | None,
+            *,
+            model_limit: ModelLimitInfo | None = None,
         ) -> tuple[_WorkItem | None, str | None]:
             if cutaway_rescue is not None:
                 # Cutaway rescue still exhausted -> mark still exhausted, then roll back snapshot.
-                self._mark_exhausted(shot, item_kind, state)
+                self._mark_exhausted(shot, item_kind, state, model_limit=model_limit)
                 return _finish_cutaway_rescue_still(cutaway_rescue)
+            if model_limit is not None:
+                # Customer-Choice Model Limit: stop immediately without background workarounds.
+                self._mark_exhausted(shot, item_kind, state, model_limit=model_limit)
+                if (
+                    item_kind is AssetKind.STILL
+                    and kind is AssetKind.VIDEO
+                    and shot.still.status is AssetStatus.PASSED
+                    and not self._abort_event.is_set()
+                ):
+                    return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
+                return None, shot.id
             if item_kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(shot, state):
                 return None, shot.id
             if (
@@ -1230,6 +1266,13 @@ class ShotRunner:
                 if self._fall_back_to_performance(shot, state):
                     return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
             self._mark_exhausted(shot, item_kind, state)
+            if (
+                item_kind is AssetKind.STILL
+                and kind is AssetKind.VIDEO
+                and shot.still.status is AssetStatus.PASSED
+                and not self._abort_event.is_set()
+            ):
+                return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
             return None, shot.id
 
         def _finish_cutaway_rescue_still(
@@ -1316,8 +1359,17 @@ class ShotRunner:
                         fallback_still_roots.append(shot)
                     return None, None, None
             if item_kind is AssetKind.VIDEO and shot.still.status is not AssetStatus.PASSED:
-                log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
-                return None, None, shot.id
+                if (
+                    shot.still.status is AssetStatus.PENDING
+                    and shot.still_restarts > 0
+                    and shot.review.decision is not ReviewDecision.REJECTED
+                    and self._can_restart_still(shot)
+                    and not self._still_restart_blocked(shot)
+                ):
+                    return None, _WorkItem(shot=shot, kind=AssetKind.STILL), None
+                if not self._restore_prior_passing_still(shot):
+                    log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
+                    return None, None, shot.id
             if state.status is not AssetStatus.PENDING:
                 if item.cutaway_rescue is not None:
                     next_item, done_id = _finish_cutaway_rescue_still(item.cutaway_rescue)
@@ -1506,6 +1558,18 @@ class ShotRunner:
             ):
                 return _WorkItem(shot=shot, kind=AssetKind.STILL), None
 
+            model_limit = self._detect_model_limit(shot, item_kind, state)
+            if model_limit is not None:
+                with self._manifest_lock:
+                    run_attempts.pop((shot.id, item_kind), None)
+                return _handle_exhausted_shot(
+                    shot,
+                    item_kind,
+                    state,
+                    qc_job.cutaway_rescue,
+                    model_limit=model_limit,
+                )
+
             if self._escalation_chain_exhausted(shot, item_kind, state):
                 with self._manifest_lock:
                     run_attempts.pop((shot.id, item_kind), None)
@@ -1523,6 +1587,13 @@ class ShotRunner:
                 )
                 if qc_job.cutaway_rescue is not None:
                     return _finish_cutaway_rescue_still(qc_job.cutaway_rescue)
+                if (
+                    item_kind is AssetKind.STILL
+                    and self._restore_prior_passing_still(shot)
+                    and kind is AssetKind.VIDEO
+                    and not self._abort_event.is_set()
+                ):
+                    return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
                 return None, shot.id
 
             with self._manifest_lock:
@@ -1619,7 +1690,9 @@ class ShotRunner:
                     return
 
                 try:
-                    qc_job, immediate_next, completed_shot_id = _execute_gpu_item(item)
+                    qc_job, immediate_next, completed_shot_id = caller_ctx.copy().run(
+                        _execute_gpu_item, item
+                    )
                 except BaseException as exc:
                     _record_error(exc)
                     _cleanup_aborted_item(item)
@@ -1634,7 +1707,7 @@ class ShotRunner:
                         active_qc += 1
                         active_gpu -= 1
                     try:
-                        qc_pool.submit(_run_qc_worker, qc_job)
+                        qc_pool.submit(caller_ctx.copy().run, _run_qc_worker, qc_job)
                     except BaseException as exc:
                         _record_error(exc)
                         _cleanup_aborted_item(qc_job)
@@ -1658,12 +1731,16 @@ class ShotRunner:
                 if dropped_next is not None:
                     _cleanup_aborted_item(dropped_next)
 
+        caller_ctx = contextvars.copy_context()
         with (
             self._cancel_relay_context(),
             ThreadPoolExecutor(max_workers=qc_worker_count, thread_name_prefix="mvd-qc") as qc_pool,
             ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-gpu") as gpu_pool,
         ):
-            gpu_futures = [gpu_pool.submit(_gpu_worker_loop, qc_pool) for _ in range(worker_count)]
+            gpu_futures = [
+                gpu_pool.submit(caller_ctx.copy().run, _gpu_worker_loop, qc_pool)
+                for _ in range(worker_count)
+            ]
             try:
                 for fut in gpu_futures:
                     fut.result()
@@ -2805,19 +2882,42 @@ class ShotRunner:
         tpl = self._templates.get("flf2v")
         return tpl is not None and tpl.accepts("end_image")
 
+    def generate_end_frame(
+        self,
+        shot: Shot,
+        *,
+        start_still_attempt: Attempt | None = None,
+        client: ComfyClient | None = None,
+        force: bool = False,
+    ) -> Path | None:
+        """Synthesize (or force-overwrite) the FLF2V target end-frame still for ``shot``."""
+        attempt = start_still_attempt or shot.still.active_attempt()
+        if attempt is None:
+            return None
+        end_path = self._maybe_generate_end_frame(
+            shot, start_still_attempt=attempt, client=client, force=force
+        )
+        if end_path is not None:
+            with self._manifest_lock:
+                self._project.save_manifest(self._manifest)
+        return end_path
+
     def _maybe_generate_end_frame(
         self,
         shot: Shot,
         *,
         start_still_attempt: Attempt,
         client: ComfyClient | None = None,
+        force: bool = False,
     ) -> Path | None:
         """Optionally synthesize a target end-pose still for FLF2V-eligible non-lipsync shots."""
         if not self._project.config.video.auto_generate_end_frames:
             return None
         if self._abort_event.is_set() or self._is_caller_cancelled():
             return None
-        if (shot.driving_video or "").strip() or (shot.end_frame_path or "").strip():
+        if (shot.driving_video or "").strip():
+            return None
+        if not force and (shot.end_frame_path or "").strip():
             return None
         high_drift_eligible = (
             self._project.config.video.auto_end_frame_high_drift
@@ -2861,6 +2961,11 @@ class ShotRunner:
 
         safe_shot_id = require_safe_id(shot.id, "shot id")
         end_dst = self._project.path(f"assets/stills/{safe_shot_id}_end.png")
+        render_dst = (
+            self._project.path(f"assets/stills/{safe_shot_id}_end.tmp.png")
+            if end_dst.exists()
+            else end_dst
+        )
         end_prompt = prompts.compose_end_frame_prompt(self._manifest, shot)
         end_attempt = Attempt(
             number=start_still_attempt.number,
@@ -2883,7 +2988,7 @@ class ShotRunner:
             self._generate_still(
                 shot,
                 end_attempt,
-                end_dst,
+                render_dst,
                 still_refs=[],
                 prop_refs=[],
                 repair_source=start_path,
@@ -2892,7 +2997,7 @@ class ShotRunner:
             )
         except ComfyCancelledError:
             self._budget.refund()
-            end_dst.unlink(missing_ok=True)
+            render_dst.unlink(missing_ok=True)
             exc_info = sys.exc_info()
             raise
         except (ComfyJobError, MediaToolError, ConfigError, OSError) as exc:
@@ -2901,15 +3006,19 @@ class ShotRunner:
                 shot.id,
                 exc,
             )
-            end_dst.unlink(missing_ok=True)
+            render_dst.unlink(missing_ok=True)
             return None
         except BaseException:
-            end_dst.unlink(missing_ok=True)
+            render_dst.unlink(missing_ok=True)
             exc_info = sys.exc_info()
             raise
         finally:
             if leased_client is not None:
                 self._release_shot_client(leased_client, lease_handle, exc_info)
+        if not render_dst.is_file():
+            return None
+        if render_dst != end_dst:
+            render_dst.replace(end_dst)
         if not end_dst.is_file():
             return None
         rel_end = self._project.rel(end_dst)
@@ -2934,7 +3043,10 @@ class ShotRunner:
             self._project.save_manifest(self._manifest)
         if kind is AssetKind.STILL:
             end_path = self._maybe_generate_end_frame(
-                shot, start_still_attempt=attempt, client=client
+                shot,
+                start_still_attempt=attempt,
+                client=client,
+                force=self._force_end_frame,
             )
             if end_path is not None:
                 with self._manifest_lock:
@@ -2976,9 +3088,27 @@ class ShotRunner:
             if kind is AssetKind.VIDEO and not settled and defer_continue_fallback:
                 return True
         if kind is AssetKind.VIDEO and shot.still.status is not AssetStatus.PASSED:
-            # Never spend video time on a still that has not passed QC or been accepted.
-            log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
-            return False
+            if (
+                shot.still.status is AssetStatus.PENDING
+                and shot.still_restarts > 0
+                and shot.review.decision is not ReviewDecision.REJECTED
+                and self._can_restart_still(shot)
+                and not self._still_restart_blocked(shot)
+            ):
+                is_profile_aware_client = isinstance(
+                    self._comfy_provider, ProfileAwareComfyProvider
+                )
+                self._run_asset(
+                    shot,
+                    AssetKind.STILL,
+                    client=None if is_profile_aware_client else client,
+                )
+            if shot.still.status is not AssetStatus.PASSED:
+                self._restore_prior_passing_still(shot)
+            if shot.still.status is not AssetStatus.PASSED:
+                # Never spend video time on a still that has not passed QC or been accepted.
+                log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
+                return False
         is_profile_aware = isinstance(self._comfy_provider, ProfileAwareComfyProvider)
         active_client: ComfyClient | None = None if is_profile_aware else client
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
@@ -2992,6 +3122,10 @@ class ShotRunner:
                     self._set_abort()
                     raise ComfyCancelledError("Run cancelled.")
                 if self._abort_event.is_set():
+                    break
+                model_limit = self._detect_model_limit(shot, kind, state)
+                if model_limit is not None:
+                    self._mark_exhausted(shot, kind, state, model_limit=model_limit)
                     break
                 if (
                     self._asset_attempts_exhausted(
@@ -3193,6 +3327,10 @@ class ShotRunner:
                         if shot.still.status is not AssetStatus.PASSED:
                             break
                         continue
+                model_limit = self._detect_model_limit(shot, kind, state)
+                if model_limit is not None:
+                    self._mark_exhausted(shot, kind, state, model_limit=model_limit)
+                    break
                 if self._escalation_chain_exhausted(shot, kind, state):
                     self._mark_exhausted(shot, kind, state)
                     break
@@ -3208,6 +3346,8 @@ class ShotRunner:
                         kind.value,
                         attempt.error,
                     )
+                    if kind is AssetKind.STILL:
+                        self._restore_prior_passing_still(shot)
                     break
         except ComfyCancelledError:
             self._set_abort()
@@ -3902,32 +4042,21 @@ class ShotRunner:
                 _append_ref("set_image", "set_image", effective_plate)
 
         singer_text = raw_still if shot.type.shows_singer else ""
-        is_rear_view = (
-            shot.type.shows_singer
-            and shot.type is not ShotType.LIPSYNC
-            and _is_rear_view_text(singer_text)
-        )
+        is_rear_view = shot.type.shows_singer and _is_rear_view_text(singer_text)
         is_profile_view = (
             shot.type.shows_singer
-            and shot.type is not ShotType.LIPSYNC
             and not is_rear_view
             and prompts.is_profile_view_prompt(singer_text)
         )
         is_hands_detail = (
-            shot.type is ShotType.PERFORMANCE
+            shot.type.shows_singer
             and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
             and prompts.is_hands_detail_prompt(singer_text)
         )
-        is_silhouette = shot.type is ShotType.PERFORMANCE and prompts.is_silhouette_prompt(
-            singer_text
-        )
+        is_silhouette = shot.type.shows_singer and prompts.is_silhouette_prompt(singer_text)
         is_tight_insert = self._is_tight_object_insert(shot, raw_still)
-        is_face_obscured = shot.type is ShotType.PERFORMANCE and prompts.is_face_obscured_prompt(
-            singer_text
-        )
-        is_overhead_wide = shot.type is ShotType.PERFORMANCE and prompts.is_overhead_wide_prompt(
-            singer_text
-        )
+        is_face_obscured = shot.type.shows_singer and prompts.is_face_obscured_prompt(singer_text)
+        is_overhead_wide = shot.type.shows_singer and prompts.is_overhead_wide_prompt(singer_text)
         is_three_quarter = (
             shot.type.shows_singer
             and not is_rear_view
@@ -3937,7 +4066,7 @@ class ShotRunner:
             and not is_tight_insert
             and prompts.is_three_quarter_view_prompt(singer_text)
         )
-        non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
+        non_portrait_performance = shot.type.shows_singer and (
             is_rear_view or is_silhouette or is_hands_detail or is_tight_insert
         )
         effective_wide = (
@@ -3949,6 +4078,17 @@ class ShotRunner:
             is Framing.WIDE
             if shot.type.shows_singer
             else (shot.framing is Framing.WIDE)
+        )
+        is_dynamic_action_wide = bool(
+            shot.type.shows_singer
+            and effective_wide
+            and not is_rear_view
+            and not is_profile_view
+            and not is_silhouette
+            and not is_tight_insert
+            and not is_overhead_wide
+            and not is_face_obscured
+            and _WIDE_ACTION_POSE_RE.search(singer_text)
         )
         set_first = template.bindings.slot_priority == "set_first"
         if set_first:
@@ -4032,9 +4172,20 @@ class ShotRunner:
                             )
                             or front
                         )
+                    elif (
+                        (is_face_obscured or is_overhead_wide)
+                        and not is_tight_insert
+                        and not is_hands_detail
+                    ):
+                        primary_panel = (
+                            _first_existing_panel(
+                                reference, ("three_quarter", "profile", "side", "back", "front")
+                            )
+                            or front
+                        )
                     elif use_face and face_rel is not None:
                         primary_panel = face_rel
-                    elif is_three_quarter:
+                    elif is_three_quarter or is_dynamic_action_wide:
                         primary_panel = (
                             _first_existing_panel(reference, ("three_quarter", "front")) or front
                         )
@@ -4047,13 +4198,23 @@ class ShotRunner:
             # Extra angles go only to workflows that bind them, so nothing is uploaded for nothing.
             has_face_ref = False
             if reference is not None:
-                # On silhouettes, tight object/detail inserts, and wide shots with a locked set
-                # plate, keep only the single primary reference so extra turnaround/face panels
-                # do not overwhelm dark silhouette lighting, insert framing, or wide scale.
+                # On silhouettes, tight inserts, overhead/face-obscured compositions, and wide
+                # set/multi-character/action shots, keep clean single-panel conditioning so extra
+                # front-lit turnaround/face panels do not force stiff front-facing cutout poses or
+                # wash out silhouette contrast.
                 if (
                     is_silhouette
                     or is_tight_insert
-                    or (effective_wide and effective_plate is not None)
+                    or is_overhead_wide
+                    or is_face_obscured
+                    or (
+                        effective_wide
+                        and (
+                            effective_plate is not None
+                            or len(visible_chars) > 1
+                            or is_dynamic_action_wide
+                        )
+                    )
                 ):
                     extra_panels: tuple[str, ...] = ()
                 elif avoid_frontal_face or effective_wide or stylized_headroom_cu:
@@ -4126,6 +4287,10 @@ class ShotRunner:
                         elif is_profile_view:
                             sec_panel = _first_existing_panel(
                                 sec_ref, ("profile", "side", "three_quarter", "front")
+                            )
+                        elif is_face_obscured or is_overhead_wide or is_dynamic_action_wide:
+                            sec_panel = _first_existing_panel(
+                                sec_ref, ("three_quarter", "profile", "side", "back", "front")
                             )
                         else:
                             sec_panel = sec_ref.panel("front") if sec_ref else None
@@ -6065,7 +6230,98 @@ class ShotRunner:
         )
         return True
 
-    def _mark_exhausted(self, shot: Shot, kind: AssetKind, state: AssetState) -> None:
+    def _prior_passing_still_for_restart(self, shot: Shot) -> Attempt | None:
+        """Return the highest-scoring live QC-passed still attempt on disk, if any."""
+        if shot.still_restarts <= 0 or shot.review.decision is ReviewDecision.REJECTED:
+            return None
+        passing = [
+            a
+            for a in shot.still._live(shot.still.attempts)
+            if a.error is None
+            and a.qc is not None
+            and a.qc.passed
+            and a.path
+            and self._project.path(a.path).is_file()
+        ]
+        if not passing:
+            return None
+        return max(passing, key=lambda a: (a.qc.score, a.number))  # type: ignore[union-attr]
+
+    def _still_restart_blocked(self, shot: Shot) -> bool:
+        """True when an automatic still restart already hit a stopping condition."""
+        still_state = shot.still
+        if still_state.attempts and self._same_error_twice(still_state, still_state.attempts[-1]):
+            return True
+        if self._detect_model_limit(shot, AssetKind.STILL, still_state) is not None:
+            return True
+        return self._asset_attempts_exhausted(
+            shot,
+            AssetKind.STILL,
+            still_state,
+            run_start_attempt=still_state.strategy_reset_through,
+        )
+
+    def _restore_prior_passing_still(self, shot: Shot) -> bool:
+        """Restore a prior QC-passed still when an automatic still restart fails."""
+        if shot.still_restarts <= 0 or shot.still.status is AssetStatus.PASSED:
+            return False
+        prior = self._prior_passing_still_for_restart(shot)
+        if prior is None:
+            return False
+        with self._manifest_lock:
+            shot.still.status = AssetStatus.PASSED
+            shot.still.selected_attempt = prior.number
+            shot.still.director_note = None
+            shot.still.clear_pending_overrides()
+            shot.still_restarts = max(
+                shot.still_restarts, self._project.config.retry.max_still_restarts
+            )
+            self._project.save_manifest(self._manifest)
+        log.warning(
+            "%s still restart failed; restoring prior QC-passed still attempt %d (%s) "
+            "so video can proceed",
+            shot.id,
+            prior.number,
+            prior.path,
+        )
+        self._emit(
+            RunEvent(
+                "asset_passed",
+                asset=AssetKind.STILL.value,
+                shot_id=shot.id,
+                attempt=prior.number,
+            )
+        )
+        return True
+
+    def _detect_model_limit(
+        self, shot: Shot, kind: AssetKind, state: AssetState
+    ) -> ModelLimitInfo | None:
+        after_fallback = shot.fallback_from is not None and (
+            kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
+        )
+        info = detect_model_limit(state, after_fallback=after_fallback)
+        if info is not None:
+            log.warning(
+                "%s %s: detected persistent %s limit (%s) after 2 consecutive failures; "
+                "stopping retries for customer choice",
+                shot.id,
+                kind.value,
+                info.label,
+                info.category,
+            )
+        return info
+
+    def _mark_exhausted(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        *,
+        model_limit: ModelLimitInfo | None = None,
+    ) -> None:
+        if kind is AssetKind.STILL and self._restore_prior_passing_still(shot):
+            return
         _, genre_name = self._analysis_tempo_and_genre()
         bm_bonus = (
             0.05
@@ -6080,9 +6336,15 @@ class ShotRunner:
             best = state.best_attempt(beat_motion_bonus=bm_bonus)
             state.status = AssetStatus.EXHAUSTED
             state.selected_attempt = best.number if best else None
+            state.exhausted_reason = "model_limit" if model_limit is not None else None
+            state.model_limit = model_limit
             state.clear_pending_overrides()
             retry = self._project.config.retry
-            wants_restart = kind is AssetKind.VIDEO and not retry.keep_still_on_video_fail
+            wants_restart = (
+                model_limit is None
+                and kind is AssetKind.VIDEO
+                and not retry.keep_still_on_video_fail
+            )
             restart_from_still = wants_restart and shot.still_restarts < retry.max_still_restarts
             if restart_from_still:
                 # Re-render the still from scratch. The clips made from the old still no longer

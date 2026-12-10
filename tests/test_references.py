@@ -629,3 +629,148 @@ def test_duet_references_preflight_runner_and_vision_spec(project, staged, tmp_p
     spec = vision.VisionJudge.specification(s4, staged)
     assert "Singer (must match exactly): Odalie" in spec
     assert "Additional character in shot (Elias): Elias" in spec
+
+
+def test_split_sheet_gutter_detection_bleed_trim_and_explicit_bounds(project, staged, tmp_path):
+    from mvdirector import api
+
+    # Build a 3-panel white-background turnaround sheet (1536x896) where the center subject
+    # overflows slightly across the geometric 1/3 seam (x=512), so the clean white vertical
+    # gutter sits shifted at x=492 instead of x=512, and the 2/3 seam sits shifted at x=1042.
+    sheet = Image.new("RGB", (1536, 896), (252, 252, 252))
+    # Panel 1 (front): x in [80, 470] (red jacket figure)
+    for x in range(80, 470):
+        for y in range(120, 820):
+            sheet.putpixel((x, y), (185, 45, 45))
+    # Panel 2 (side / three-quarter): shifted slightly left into x=[504, 1020] (blue coat figure)
+    for x in range(504, 1020):
+        for y in range(100, 820):
+            sheet.putpixel((x, y), (40, 75, 195))
+    # Panel 3 (back): x in [1055, 1430] (green jacket figure)
+    for x in range(1055, 1430):
+        for y in range(120, 820):
+            sheet.putpixel((x, y), (45, 155, 70))
+
+    panels = reference.split_sheet(sheet, "headless_3panel", inset=0.0)
+    front_arr = np.asarray(panels["front"])
+    side_arr = np.asarray(panels["side"])
+    back_arr = np.asarray(panels["back"])
+    # No blue center pixels should leak into front, and no red pixels should bleed into side.
+    assert int(((front_arr[:, :, 2] > 150) & (front_arr[:, :, 0] < 100)).sum()) == 0
+    assert int(((side_arr[:, :, 0] > 150) & (side_arr[:, :, 2] < 100)).sum()) == 0
+    assert int(((side_arr[:, :, 2] > 150) & (side_arr[:, :, 0] < 100)).sum()) > 10_000
+    assert int(((back_arr[:, :, 1] > 120) & (back_arr[:, :, 0] < 100)).sum()) > 10_000
+
+    # Explicit panel_bounds override works through both split_sheet and api.lock_reference.
+    custom_3panel = {
+        "front": (60, 100, 480, 840),
+        "side": (500, 90, 1030, 840),
+        "back": (1045, 100, 1445, 840),
+    }
+    cropped = reference.split_sheet(sheet, "headless_3panel", inset=0.0, panel_bounds=custom_3panel)
+    assert cropped["side"].size == (530, 750)
+
+    row_sheet = Image.new("RGB", (1024, 512), (252, 252, 252))
+    row_path = tmp_path / "row_turnaround.png"
+    row_sheet.save(row_path)
+    staged.character.wardrobe = [WardrobeState(id="cape", description="Red cape.")]
+    project.save_manifest(staged)
+    custom_row_bounds = {
+        "front": (10, 20, 230, 490),
+        "profile": (260, 20, 490, 490),
+        "three_quarter": (520, 30, 760, 490),
+        "face": (790, 40, 1000, 490),
+    }
+    ref_set = api.lock_reference(
+        project.root,
+        row_path,
+        state="cape",
+        panel_bounds=custom_row_bounds,
+        inset=0.0,
+    )
+    locked_tq = Image.open(project.path(ref_set.panels["three_quarter"]))
+    assert locked_tq.size == (240, 460)
+
+
+def test_split_sheet_and_lock_reference_validate_bounds_and_preserve_disk_state(
+    project, staged, tmp_path
+) -> None:
+    import math
+
+    from mvdirector import api
+
+    sheet = Image.new("RGB", (512, 256), (242, 242, 242))
+    # Invalid insets raise ConfigError cleanly without negative-crop padding or ValueError.
+    for bad_inset in (-0.25, -0.01, 0.5, 0.9, math.nan, math.inf, True):
+        with pytest.raises(ConfigError):
+            reference.split_sheet(sheet, "row", bad_inset)  # type: ignore[arg-type]
+
+    # Malformed panel_bounds raise ConfigError (never TypeError/ValueError).
+    for bad_bounds in (
+        {
+            "front": (True, False, 10, 10),
+            "profile": (10, 0, 20, 10),
+            "three_quarter": (20, 0, 30, 10),
+            "face": (30, 0, 40, 10),
+        },
+        {
+            "front": (0, 0, 10),
+            "profile": (10, 0, 20, 10),
+            "three_quarter": (20, 0, 30, 10),
+            "face": (30, 0, 40, 10),
+        },
+        {
+            "front": (0.5, 0.5, 10.5, 10.5),
+            "profile": (10, 0, 20, 10),
+            "three_quarter": (20, 0, 30, 10),
+            "face": (30, 0, 40, 10),
+        },
+    ):
+        with pytest.raises(ConfigError):
+            reference.split_sheet(sheet, "row", 0.0, panel_bounds=bad_bounds)  # type: ignore[arg-type]
+
+    # Narrow 32x32 row sheet with foreground blocks clamps gutter search so cells never collapse.
+    tiny = Image.new("RGB", (32, 32), (245, 245, 245))
+    for y in range(4, 28):
+        for x in (*range(2, 6), *range(8, 12), *range(18, 22), *range(25, 30)):
+            tiny.putpixel((x, y), (30, 30, 30))
+    tiny_panels = reference.split_sheet(tiny, "row", 0.0)
+    assert len(tiny_panels) == 4 and all(p.width >= 2 for p in tiny_panels.values())
+
+    # Diverse image modes and extreme aspect ratios succeed cleanly.
+    for mode in ("RGBA", "L", "P"):
+        mode_panels = reference.split_sheet(Image.new(mode, (400, 100)), "row", 0.012)
+        assert len(mode_panels) == 4 and all(p.width > 0 for p in mode_panels.values())
+
+    # Atomic lock_reference: failed panel_bounds must NOT overwrite existing sheet.png on disk.
+    staged.character.wardrobe = [WardrobeState(id="cape", description="Red cape.")]
+    project.save_manifest(staged)
+    good_path = tmp_path / "good_row.png"
+    Image.new("RGB", (512, 256), (200, 30, 30)).save(good_path)
+    locked = api.lock_reference(project.root, good_path, state="cape")
+    before_bytes = project.path(locked.sheet).read_bytes()
+
+    bad_replacement = tmp_path / "new_row.png"
+    Image.new("RGB", (512, 256), (30, 200, 30)).save(bad_replacement)
+    with pytest.raises(ConfigError):
+        api.lock_reference(
+            project.root,
+            bad_replacement,
+            state="cape",
+            panel_bounds={
+                "front": (0, 0, 9999, 100),
+                "profile": (10, 0, 20, 10),
+                "three_quarter": (20, 0, 30, 10),
+                "face": (30, 0, 40, 10),
+            },
+        )
+    assert project.path(locked.sheet).read_bytes() == before_bytes
+
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"not-a-valid-image")
+    with pytest.raises(ConfigError):
+        api.lock_reference(project.root, corrupt, state="cape")
+    loop = tmp_path / "loop.png"
+    loop.symlink_to("loop.png")
+    with pytest.raises(ConfigError):
+        api.lock_reference(project.root, loop, state="cape")

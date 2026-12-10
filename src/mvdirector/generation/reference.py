@@ -20,7 +20,7 @@ import math
 import os
 import stat
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -87,12 +87,148 @@ class SeedReferenceResult:
     layout: str
 
 
+def _estimate_studio_background(arr: np.ndarray) -> np.ndarray | None:
+    """Return studio background RGB when the sheet perimeter is uniform, else None."""
+    height, width = arr.shape[:2]
+    if height < 32 or width < 32:
+        return None
+    border = np.concatenate(
+        [
+            arr[:2, :, :].reshape(-1, 3),
+            arr[-2:, :, :].reshape(-1, 3),
+            arr[:, :2, :].reshape(-1, 3),
+            arr[:, -2:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg = np.median(border, axis=0)
+    mad = float(np.median(np.abs(border - bg)))
+    p75 = float(np.percentile(np.max(np.abs(border - bg), axis=1), 75))
+    if mad > 10.0 or p75 > 20.0:
+        return None
+    return bg
+
+
+def _find_clean_seam(
+    fg_mask: np.ndarray,
+    *,
+    axis: int,
+    nominal: int,
+    search_radius: int,
+    span_start: int,
+    span_end: int,
+) -> int:
+    """Find the cleanest background gutter near ``nominal`` along ``axis`` (0=x, 1=y)."""
+    limit = fg_mask.shape[1] if axis == 0 else fg_mask.shape[0]
+    lo = max(1, nominal - search_radius)
+    hi = min(limit - 1, nominal + search_radius)
+    if lo >= hi:
+        return nominal
+    if axis == 0:
+        profile = fg_mask[span_start:span_end, lo : hi + 1].mean(axis=0)
+    else:
+        profile = fg_mask[lo : hi + 1, span_start:span_end].mean(axis=1)
+    nom_idx = nominal - lo
+    if float(profile[nom_idx]) <= 0.01:
+        return nominal
+
+    clean_indices = np.flatnonzero(profile <= 0.01)
+    if clean_indices.size > 0:
+        runs: list[tuple[int, int]] = []
+        start = int(clean_indices[0])
+        prev = start
+        for raw_idx in clean_indices[1:]:
+            idx = int(raw_idx)
+            if idx == prev + 1:
+                prev = idx
+            else:
+                runs.append((start, prev))
+                start = prev = idx
+        runs.append((start, prev))
+
+        def _score(run: tuple[int, int]) -> tuple[int, int, int]:
+            r_start, r_end = run
+            r_len = r_end - r_start + 1
+            mid = (r_start + r_end) // 2
+            dist = abs((lo + mid) - nominal)
+            return (1 if r_len >= 3 else 0, -dist, r_len)
+
+        best_start, best_end = max(runs, key=_score)
+        return lo + (best_start + best_end) // 2
+
+    best_idx = int(np.argmin(profile))
+    if float(profile[best_idx]) < float(profile[nom_idx]) * 0.5:
+        return lo + best_idx
+    return nominal
+
+
+def _trim_edge_bleed_bounds(
+    fg_panel: np.ndarray,
+    *,
+    trim_left: bool,
+    trim_right: bool,
+    trim_top: bool,
+    trim_bottom: bool,
+) -> tuple[int, int, int, int]:
+    """Trim narrow disconnected edge-bleed bands near interior panel seams."""
+    ph, pw = fg_panel.shape[:2]
+    x0, y0, x1, y1 = 0, 0, pw, ph
+    if pw < 64 or ph < 64:
+        return (x0, y0, x1, y1)
+
+    def _find_edge_cut(profile: np.ndarray, max_scan: int, gap_len: int) -> int:
+        if max_scan <= gap_len:
+            return 0
+        # Scan inward for a clean background gap separating an outer sliver from the subject.
+        for g_start in range(1, max_scan + 1):
+            g_end = g_start + gap_len
+            if g_end >= len(profile):
+                break
+            if not bool(np.all(profile[g_start:g_end] <= 0.008)):
+                continue
+            outer_bleed = bool(np.any(profile[:g_start] > 0.02))
+            if not outer_bleed:
+                return 0
+            interior_cols = int(np.sum(profile[g_end:] > 0.05))
+            if interior_cols >= max(6, len(profile) // 16):
+                return g_start + gap_len // 2
+            return 0
+        return 0
+
+    col_fg = fg_panel.mean(axis=0)
+    row_fg = fg_panel.mean(axis=1)
+    max_x = max(4, int(pw * 0.10))
+    max_y = max(4, int(ph * 0.10))
+    gap_x = max(3, pw // 80)
+    gap_y = max(3, ph // 80)
+
+    if trim_left:
+        cut = _find_edge_cut(col_fg, max_x, gap_x)
+        if pw - cut >= int(pw * 0.65):
+            x0 += cut
+    if trim_right:
+        cut = _find_edge_cut(col_fg[::-1], max_x, gap_x)
+        if (x1 - cut) - x0 >= int(pw * 0.65):
+            x1 -= cut
+    if trim_top:
+        cut = _find_edge_cut(row_fg, max_y, gap_y)
+        if ph - cut >= int(ph * 0.65):
+            y0 += cut
+    if trim_bottom:
+        cut = _find_edge_cut(row_fg[::-1], max_y, gap_y)
+        if (y1 - cut) - y0 >= int(ph * 0.65):
+            y1 -= cut
+    return (x0, y0, x1, y1)
+
+
 def split_sheet(
     image: Image.Image,
     layout: str,
     inset: float,
     *,
     panel_names: tuple[str, ...] | None = None,
+    panel_bounds: Mapping[str, tuple[int, int, int, int]] | None = None,
+    detect_gutters: bool = True,
 ) -> dict[str, Image.Image]:
     """Cut a multi-panel reference sheet into individual angle panels.
 
@@ -101,48 +237,167 @@ def split_sheet(
     (face, profile) and full-height front and back columns across the center and right.
     ``headless_3panel`` has three equal full-height neck-down columns (front, side, back).
     ``inset`` trims that share of each panel on every side to drop dividers and labels.
+    When ``panel_bounds`` is supplied, crops those explicit ``(left, top, right, bottom)`` boxes.
+    Otherwise, on uniform studio-background sheets with ``detect_gutters=True``, shifts seams
+    onto nearby background gutters and trims narrow disconnected edge-bleed slivers.
     """
     expected_count = 3 if layout == "headless_3panel" else 4
     if panel_names is not None and len(panel_names) != expected_count:
         raise ConfigError(
             f"Expected {expected_count} panel names for '{layout}' sheet, got {len(panel_names)}."
         )
+    if isinstance(inset, bool) or not isinstance(inset, (int, float)):
+        raise ConfigError(f"panel_inset must be a finite number in [0.0, 0.5), got {inset!r}.")
+    inset_val = float(inset)
+    if not math.isfinite(inset_val) or inset_val < 0.0 or inset_val >= 0.5:
+        raise ConfigError(f"panel_inset must be in [0.0, 0.5), got {inset!r}.")
     width, height = image.size
     if layout == "row":
         names: tuple[str, ...] = panel_names or PANEL_NAMES
-        cells = [(i * width // 4, 0, (i + 1) * width // 4, height) for i in range(4)]
     elif layout == "grid":
         names = panel_names or PANEL_NAMES
-        cells = [
-            (x * width // 2, y * height // 2, (x + 1) * width // 2, (y + 1) * height // 2)
-            for y in range(2)
-            for x in range(2)
-        ]
     elif layout == "columns":
         names = panel_names or COLUMNS_PANEL_NAMES
-        c1, c2, mid = width // 3, 2 * width // 3, height // 2
+    elif layout == "headless_3panel":
+        names = panel_names or HEADLESS_3PANEL_NAMES
+    else:
+        raise ConfigError(
+            f"Unknown sheet layout '{layout}'. Use 'row', 'grid', 'columns' or 'headless_3panel'."
+        )
+
+    if panel_bounds is not None:
+        panels: dict[str, Image.Image] = {}
+        for name in names:
+            if name not in panel_bounds:
+                raise ConfigError(f"Missing explicit panel_bounds entry for '{name}'.")
+            raw_box = panel_bounds[name]
+            if not isinstance(raw_box, (tuple, list)) or len(raw_box) != 4:
+                raise ConfigError(
+                    f"Invalid panel_bounds for '{name}': expected 4 integers, got {raw_box!r}."
+                )
+            if any(isinstance(coord, bool) or not isinstance(coord, int) for coord in raw_box):
+                raise ConfigError(
+                    f"Invalid panel_bounds for '{name}': coordinates must be integers, got "
+                    f"{raw_box!r}."
+                )
+            left, top, right, bottom = raw_box
+            if (
+                left < 0
+                or top < 0
+                or right > width
+                or bottom > height
+                or right <= left
+                or bottom <= top
+            ):
+                raise ConfigError(
+                    f"Invalid panel_bounds for '{name}': {(left, top, right, bottom)} "
+                    f"for sheet ({width}x{height})."
+                )
+            dx, dy = int((right - left) * inset_val), int((bottom - top) * inset_val)
+            if right - dx <= left + dx or bottom - dy <= top + dy:
+                raise ConfigError(
+                    f"Reference sheet ({width}x{height}) is too small for layout '{layout}' "
+                    f"with panel_inset={inset_val}."
+                )
+            panels[name] = image.crop((left + dx, top + dy, right - dx, bottom - dy))
+        return panels
+
+    fg_mask: np.ndarray | None = None
+    if detect_gutters and width >= 32 and height >= 32:
+        arr = np.asarray(image.convert("RGB"), dtype=np.float32)
+        bg = _estimate_studio_background(arr)
+        if bg is not None:
+            fg_mask = np.max(np.abs(arr - bg), axis=2) > 22.0
+
+    def _seam_x(nom: int, cell_w: int, y0: int = 0, y1: int = height) -> int:
+        if fg_mask is None:
+            return nom
+        radius = min(max(0, (cell_w - 2) // 2), max(4, int(cell_w * 0.25)))
+        if radius < 1:
+            return nom
+        return _find_clean_seam(
+            fg_mask,
+            axis=0,
+            nominal=nom,
+            search_radius=radius,
+            span_start=y0,
+            span_end=y1,
+        )
+
+    def _seam_y(nom: int, cell_h: int, x0: int = 0, x1: int = width) -> int:
+        if fg_mask is None:
+            return nom
+        radius = min(max(0, (cell_h - 2) // 2), max(4, int(cell_h * 0.25)))
+        if radius < 1:
+            return nom
+        return _find_clean_seam(
+            fg_mask,
+            axis=1,
+            nominal=nom,
+            search_radius=radius,
+            span_start=x0,
+            span_end=x1,
+        )
+
+    if layout == "row":
+        xs = [
+            0,
+            _seam_x(width // 4, width // 4),
+            _seam_x(2 * width // 4, width // 4),
+            _seam_x(3 * width // 4, width // 4),
+            width,
+        ]
+        cells = [(xs[i], 0, xs[i + 1], height) for i in range(4)]
+        seam_flags = [(i > 0, i < 3, False, False) for i in range(4)]
+    elif layout == "grid":
+        mx = _seam_x(width // 2, width // 2)
+        my = _seam_y(height // 2, height // 2)
+        xs_g = [0, mx, width]
+        ys_g = [0, my, height]
+        cells = [(xs_g[x], ys_g[y], xs_g[x + 1], ys_g[y + 1]) for y in range(2) for x in range(2)]
+        seam_flags = [(x > 0, x < 1, y > 0, y < 1) for y in range(2) for x in range(2)]
+    elif layout == "columns":
+        c1 = _seam_x(width // 3, width // 3)
+        c2 = _seam_x(2 * width // 3, width // 3)
+        mid = _seam_y(height // 2, height // 2, x0=0, x1=c1)
         cells = [
             (0, 0, c1, mid),
             (0, mid, c1, height),
             (c1, 0, c2, height),
             (c2, 0, width, height),
         ]
-    elif layout == "headless_3panel":
-        names = panel_names or HEADLESS_3PANEL_NAMES
-        cells = [(i * width // 3, 0, (i + 1) * width // 3, height) for i in range(3)]
-    else:
-        raise ConfigError(
-            f"Unknown sheet layout '{layout}'. Use 'row', 'grid', 'columns' or 'headless_3panel'."
-        )
+        seam_flags = [
+            (False, True, False, True),
+            (False, True, True, False),
+            (True, True, False, False),
+            (True, False, False, False),
+        ]
+    else:  # headless_3panel
+        c1 = _seam_x(width // 3, width // 3)
+        c2 = _seam_x(2 * width // 3, width // 3)
+        xs_3 = [0, c1, c2, width]
+        cells = [(xs_3[i], 0, xs_3[i + 1], height) for i in range(3)]
+        seam_flags = [(i > 0, i < 2, False, False) for i in range(3)]
+
     panels = {}
-    for name, (left, top, right, bottom) in zip(names, cells):
-        dx, dy = int((right - left) * inset), int((bottom - top) * inset)
+    for name, (left, top, right, bottom), (tl, tr, tt, tb) in zip(names, cells, seam_flags):
+        dx, dy = int((right - left) * inset_val), int((bottom - top) * inset_val)
         if right - dx <= left + dx or bottom - dy <= top + dy:
             raise ConfigError(
                 f"Reference sheet ({width}x{height}) is too small for layout '{layout}' "
-                f"with panel_inset={inset}."
+                f"with panel_inset={inset_val}."
             )
-        panels[name] = image.crop((left + dx, top + dy, right - dx, bottom - dy))
+        cl, ct, cr, cb = left + dx, top + dy, right - dx, bottom - dy
+        if fg_mask is not None and inset_val <= 0.05:
+            tx0, ty0, tx1, ty1 = _trim_edge_bleed_bounds(
+                fg_mask[ct:cb, cl:cr],
+                trim_left=tl,
+                trim_right=tr,
+                trim_top=tt,
+                trim_bottom=tb,
+            )
+            cl, ct, cr, cb = cl + tx0, ct + ty0, cl + tx1, ct + ty1
+        panels[name] = image.crop((cl, ct, cr, cb))
     return panels
 
 
@@ -849,11 +1104,15 @@ def lock_reference(
     state_id: str | None = None,
     split: bool = True,
     character_id: str | None = None,
+    *,
+    panel_bounds: Mapping[str, tuple[int, int, int, int]] | None = None,
+    inset: float | None = None,
 ) -> ReferenceSet:
     """Copy the chosen sheet into the project, cut it into panels and record it.
 
     With ``split`` false the image is kept whole and used as the front reference, for a single
-    portrait or photo that is not a four-panel sheet.
+    portrait or photo that is not a four-panel sheet. Optional ``panel_bounds`` and ``inset``
+    allow explicit UI recropping without altering default behavior.
     """
     sheet = load_rgb_candidate(image, "Reference")
     char_id, character, key, prefix = target_state(manifest, state_id, character_id)
@@ -868,6 +1127,16 @@ def lock_reference(
                 "--single if this is one portrait and not a four-panel sheet."
             )
 
+    cropped_panels: dict[str, Image.Image] = {}
+    if split:
+        effective_inset = config.panel_inset if inset is None else inset
+        cropped_panels = split_sheet(
+            sheet,
+            config.layout,
+            effective_inset,
+            panel_bounds=panel_bounds,
+        )
+
     project.reference_dir.mkdir(parents=True, exist_ok=True)
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
     atomic_save_png(sheet, sheet_path)
@@ -875,7 +1144,7 @@ def lock_reference(
     if split:
         panel_dir = project.path(Path("assets") / "reference" / prefix)
         panel_dir.mkdir(parents=True, exist_ok=True)
-        for name, crop in split_sheet(sheet, config.layout, config.panel_inset).items():
+        for name, crop in cropped_panels.items():
             path = project.path(Path("assets") / "reference" / prefix / f"{prefix}_{name}.png")
             atomic_save_png(crop, path)
             panels[name] = project.rel(path)

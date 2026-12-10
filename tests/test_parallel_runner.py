@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import threading
 import time
 from collections.abc import Iterator
@@ -19,7 +20,8 @@ from pydantic import ValidationError
 
 from mvdirector import api
 from mvdirector.comfy.client import ComfyClient
-from mvdirector.comfy.provider import StaticComfyProvider
+from mvdirector.comfy.provider import ProfileAwareComfyProvider, StaticComfyProvider
+from mvdirector.comfy.router import ProfileRouter
 from mvdirector.comfy.workflow import OutputSpec
 from mvdirector.config import ComfyConfig
 from mvdirector.errors import (
@@ -42,8 +44,11 @@ from mvdirector.models import (
 )
 from mvdirector.planning.planner import build_manifest
 from mvdirector.qc.factory import QualityGates
+from mvdirector.qc.image import ImageQC
+from mvdirector.qc.video import VideoQC
+from mvdirector.qc.vision import VisionJudge, VisionVerdict
 from mvdirector.retry import RetryPolicy
-from tests.conftest import FakeComfy, needs_ffmpeg
+from tests.conftest import FakeComfy, needs_ffmpeg, write_workflows
 
 
 class _TrackingGate:
@@ -1557,3 +1562,322 @@ def test_parallel_runner_retries_transient_timeouts_and_network_errors(
     # s003 hit a genuine deterministic error twice and stopped early as PENDING.
     assert manifest.shot("s003").still.status is AssetStatus.PENDING
     assert len(manifest.shot("s003").still.attempts) == 2
+
+
+def test_parallel_runner_propagates_contextvars_to_profile_provider_and_qc_llm(
+    planned_six, sample_png, sample_mp4
+) -> None:
+    """Caller ContextVars propagate cleanly into mvd-gpu (lease_for_profile) and mvd-qc (qc_llm)."""
+    scope_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "test_parallel_runner_scope", default="unset"
+    )
+    project, manifest = planned_six
+    project.config.qc.vision_blind_observer = False
+    write_workflows(project.path("workflows"), {"skin_fix": ".png"})
+    project.config.comfy.workflows["skin_fix"] = "skin_fix.bindings.json"
+    project.config.skin_fix.enabled = True
+    project.config.skin_fix.strength_by_framing = {
+        "wide": 0.3,
+        "medium": 0.3,
+        "medium_close": 0.3,
+        "close_up": 0.3,
+    }
+    for shot in manifest.shots:
+        shot.continuity = ContinuityMode.CUT
+        shot.still.attempts_allowed = 2
+
+    lock = threading.Lock()
+    lease_events: list[tuple[str, str, str, str]] = []
+    qc_llm_events: list[tuple[str, str]] = []
+
+    class _ContextRecordingComfy(_ConcurrentStubComfy):
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            # Simulate a stray mutation inside a GPU worker without resetting it; QC workers and
+            # the caller must stay isolated from per-worker mutations.
+            scope_var.set("mutated-in-gpu")
+            return super().run(graph, output, destination)
+
+    class _ContextTrackingProfileProvider(ProfileAwareComfyProvider):
+        def __init__(self) -> None:
+            self._comfy = _ContextRecordingComfy("profile-pod", sample_png, sample_mp4, delay=0.01)
+
+        @contextmanager
+        def lease(self, proj: Any) -> Iterator[Any]:
+            with lock:
+                lease_events.append(("lease", scope_var.get(), threading.current_thread().name, ""))
+            yield self._comfy
+
+        @contextmanager
+        def lease_for_profile(
+            self, proj: Any, *, profile_id: str, vram_class: str
+        ) -> Iterator[Any]:
+            with lock:
+                lease_events.append(
+                    (
+                        "lease_for_profile:enter",
+                        scope_var.get(),
+                        threading.current_thread().name,
+                        profile_id,
+                    )
+                )
+            try:
+                yield self._comfy
+            finally:
+                with lock:
+                    lease_events.append(
+                        (
+                            "lease_for_profile:exit",
+                            scope_var.get(),
+                            threading.current_thread().name,
+                            profile_id,
+                        )
+                    )
+
+    class _ContextTrackingQCLLM:
+        def complete_json(
+            self,
+            *,
+            system: str,
+            content: list[Any],
+            schema: type[Any],
+        ) -> Any:
+            with lock:
+                qc_llm_events.append((scope_var.get(), threading.current_thread().name))
+            return VisionVerdict(spec_match=0.95, artifact_free=0.95, character_match=0.95)
+
+    provider = _ContextTrackingProfileProvider()
+    qc_llm = _ContextTrackingQCLLM()
+    vision = VisionJudge(qc_llm, blind_observer=False)  # type: ignore[arg-type]
+    gates = QualityGates(
+        image=ImageQC(
+            project.config.qc,
+            project.config.video,
+            None,
+            vision,
+            opening_seconds=project.config.planning.opening_seconds,
+        ),
+        video=VideoQC(
+            project.config.qc,
+            project.config.video,
+            None,
+            None,
+            vision,
+            opening_seconds=project.config.planning.opening_seconds,
+        ),
+        face_analyzer=None,
+        vision_enabled=True,
+    )
+    templates = load_templates(project, ["t2i", "still", "skin_fix", "lipsync", "i2v"])
+    router = ProfileRouter.from_templates(templates, project.config)
+
+    token = scope_var.set("job-scope-alpha")
+    try:
+        runner = ShotRunner(
+            project,
+            manifest,
+            _ConcurrentStubComfy("unused", sample_png, sample_mp4),  # type: ignore[arg-type]
+            gates,
+            RetryPolicy(project.config.retry, project.config.seed, llm=None),
+            templates,
+            RunBudget(30),
+            max_concurrency=3,
+            comfy_provider=provider,
+            router=router,
+        )
+        runner.run([AssetKind.STILL], shot_ids=["s001", "s002", "s003", "s004"])
+    finally:
+        assert scope_var.get() == "job-scope-alpha"
+        scope_var.reset(token)
+
+    assert all(
+        manifest.shot(sid).still.status is AssetStatus.PASSED
+        for sid in ("s001", "s002", "s003", "s004")
+    )
+    enter_events = [e for e in lease_events if e[0] == "lease_for_profile:enter"]
+    assert len(enter_events) >= 4
+    assert any(pid == "skin_fix" for _, _, _, pid in enter_events)
+    assert any(tname.startswith("mvd-gpu") for _, _, tname, _ in enter_events)
+    assert all(val == "job-scope-alpha" for _, val, _, _ in enter_events)
+    # Every GPU item (including skin_fix and subsequent shots on reused GPU workers) and every QC
+    # worker receives a fresh copy of the caller's context, isolated from per-item GPU mutations.
+    assert len(qc_llm_events) >= 4
+    assert any(tname.startswith("mvd-qc") for _, tname in qc_llm_events)
+    assert all(val == "job-scope-alpha" for val, _ in qc_llm_events)
+
+    # Negative boundary: when the ContextVar is unset (default), workers see the default value.
+    lease_events.clear()
+    qc_llm_events.clear()
+    runner.run([AssetKind.STILL], shot_ids=["s005", "s006"])
+    enter_unset = [e for e in lease_events if e[0] == "lease_for_profile:enter"]
+    assert len(enter_unset) >= 2
+    assert all(val == "unset" for _, val, _, _ in enter_unset)
+    assert len(qc_llm_events) >= 2
+    assert all(val == "unset" for val, _ in qc_llm_events)
+
+
+def test_parallel_runner_propagates_contextvars_to_legacy_lease_and_retry(
+    planned_six, sample_png, sample_mp4
+) -> None:
+    """Caller ContextVars propagate into legacy ComfyEndpointProvider.lease and QC/retry paths."""
+    scope_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "test_legacy_runner_scope", default="unset"
+    )
+    project, manifest = planned_six
+    project.config.qc.vision_blind_observer = False
+    for shot in manifest.shots[:4]:
+        shot.continuity = ContinuityMode.CUT
+        shot.still.attempts_allowed = 2
+
+    lock = threading.Lock()
+    lease_observations: list[tuple[str, str]] = []
+    qc_observations: list[tuple[str, str]] = []
+    primary = _ConcurrentStubComfy("pod0", sample_png, sample_mp4, delay=0.02)
+    extra = _ConcurrentStubComfy("pod1", sample_png, sample_mp4, delay=0.02)
+
+    class _LegacyContextProvider:
+        @contextmanager
+        def lease(self, proj: Any) -> Iterator[Any]:
+            with lock:
+                lease_observations.append((scope_var.get(), threading.current_thread().name))
+            yield extra
+
+    class _FailOnceQCLLM:
+        def __init__(self) -> None:
+            self._failed_once = False
+
+        def complete_json(
+            self,
+            *,
+            system: str,
+            content: list[Any],
+            schema: type[Any],
+        ) -> Any:
+            with lock:
+                qc_observations.append((scope_var.get(), threading.current_thread().name))
+                should_fail = not self._failed_once
+                if should_fail:
+                    self._failed_once = True
+            if should_fail:
+                return VisionVerdict(
+                    spec_match=0.4,
+                    artifact_free=0.4,
+                    character_match=0.4,
+                    issues=["lighting needs adjustment"],
+                    fix="brighten subject lighting",
+                )
+            return VisionVerdict(spec_match=0.95, artifact_free=0.95, character_match=0.95)
+
+    vision = VisionJudge(_FailOnceQCLLM(), blind_observer=False)  # type: ignore[arg-type]
+    gates = QualityGates(
+        image=ImageQC(
+            project.config.qc,
+            project.config.video,
+            None,
+            vision,
+            opening_seconds=project.config.planning.opening_seconds,
+        ),
+        video=_TrackingGate(),  # type: ignore[arg-type]
+        face_analyzer=None,
+        vision_enabled=True,
+    )
+    templates = load_templates(project, ["t2i", "still", "lipsync", "i2v"])
+    runner = ShotRunner(
+        project,
+        manifest,
+        primary,  # type: ignore[arg-type]
+        gates,
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=3,
+        comfy_provider=_LegacyContextProvider(),
+    )
+
+    token = scope_var.set("job-scope-legacy")
+    try:
+        runner.run([AssetKind.STILL], shot_ids=["s001", "s002", "s003", "s004"])
+    finally:
+        scope_var.reset(token)
+
+    assert all(
+        manifest.shot(sid).still.status is AssetStatus.PASSED
+        for sid in ("s001", "s002", "s003", "s004")
+    )
+    assert len(lease_observations) >= 1
+    assert any(tname.startswith("mvd-gpu") for _, tname in lease_observations)
+    assert all(val == "job-scope-legacy" for val, _ in lease_observations)
+    # At least 5 QC evaluations (4 shots + 1 retry) all observed the caller ContextVar on mvd-qc.
+    assert len(qc_observations) >= 5
+    assert any(tname.startswith("mvd-qc") for _, tname in qc_observations)
+    assert all(val == "job-scope-legacy" for val, _ in qc_observations)
+
+
+def test_sibling_generation_pools_propagate_contextvars(planned_six) -> None:
+    """candidates and plates worker pools inherit caller ContextVars cleanly."""
+    from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
+    from mvdirector.generation import candidates, plates
+
+    project, _ = planned_six
+    scope_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "test_sibling_pool_scope", default="unset"
+    )
+    cand_obs: list[str] = []
+    plate_obs: list[str] = []
+
+    graph = {
+        "1": {"class_type": "DummyPrompt", "inputs": {"text": ""}},
+        "2": {"class_type": "DummySampler", "inputs": {"seed": 1}},
+        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}},
+    }
+    tpl = WorkflowTemplate(
+        "t2i",
+        WorkflowBindings(
+            workflow="t2i.json",
+            inputs={
+                "positive_prompt": [{"node": "1", "field": "text"}],
+                "seed": [{"node": "2", "field": "seed"}],
+            },
+            required=["positive_prompt"],
+        ),
+        graph,
+    )
+
+    class _CtxClient:
+        def run(self, _graph: dict[str, Any], _output: OutputSpec, dest: Path) -> Path:
+            cand_obs.append(scope_var.get())
+            scope_var.set("mutated-in-cand")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"png")
+            return dest
+
+    token = scope_var.set("req-sibling-ctx")
+    try:
+        candidates.render_candidate_batch(
+            _CtxClient(),  # type: ignore[arg-type]
+            tpl,
+            {"positive_prompt": "x"},
+            base_seed=1,
+            count=2,
+            folder=project.path("assets/reference"),
+            prefix="ctx",
+            label="ctx",
+            max_concurrency=2,
+        )
+        plates._run_parallel_scene_wave(
+            [1, 2],
+            worker_fn=lambda item, _ic, _ce: (
+                plate_obs.append(scope_var.get()),
+                scope_var.set("mutated-in-plate"),
+                item,
+            )[-1],
+            max_concurrency=2,
+            cancel_event=None,
+            cancel_message="cancelled",
+            thread_prefix="mvd-ctx-plate",
+        )
+    finally:
+        assert scope_var.get() == "req-sibling-ctx"
+        scope_var.reset(token)
+
+    assert cand_obs == ["req-sibling-ctx", "req-sibling-ctx"]
+    assert plate_obs == ["req-sibling-ctx", "req-sibling-ctx"]

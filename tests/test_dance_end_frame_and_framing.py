@@ -667,3 +667,167 @@ def test_api_generate_stills_loads_flf2v_for_auto_end_frames(
     assert saved_shot.requires_first_last_frame is True
     assert (proj_root / "assets" / "stills" / "s001_end.png").is_file()
     assert len(comfy.calls) == 2
+
+
+def test_end_frame_regeneration_guard_default_preserves_and_force_overwrites(
+    tmp_path: Path,
+    sample_png: bytes,
+) -> None:
+    from contextlib import contextmanager
+
+    proj_root = tmp_path / "proj_force_end"
+    init_project(proj_root)
+    project = Project.open(proj_root)
+    wf_dir = proj_root / "workflows"
+    slots = _write_minimal_workflows(wf_dir, include_flf2v=True)
+    project.config.comfy.workflows_dir = "workflows"
+    project.config.comfy.workflows = slots
+    project.config.llm.enabled = False
+    project.config.qc.vision_enabled = False
+    project.config.qc.on_missing_dependency = "skip"
+    project.config.qc.pass_score = 0.0
+    project.config.qc.image.sharpness_bad = 0.0
+    project.config.video.width = 64
+    project.config.video.height = 64
+    project.config.video.auto_generate_end_frames = True
+
+    import io
+
+    from PIL import Image
+
+    buf_64 = io.BytesIO()
+    Image.new("RGB", (64, 64), (80, 110, 140)).save(buf_64, format="PNG")
+    png_64 = buf_64.getvalue()
+
+    start_still = proj_root / "assets" / "stills" / "s001_01.png"
+    end_still = proj_root / "assets" / "stills" / "s001_end.png"
+    start_still.parent.mkdir(parents=True, exist_ok=True)
+    start_still.write_bytes(png_64)
+    old_end_bytes = png_64 + b"old_end_marker"
+    new_end_bytes = png_64 + b"new_end_marker"
+    end_still.write_bytes(old_end_bytes)
+
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        section="chorus",
+        setting="Brick Alley",
+        requires_first_last_frame=True,
+        end_frame_path="assets/stills/s001_end.png",
+        still_prompt="Medium shot of the dancer stepping forward.",
+        motion_prompt="Dancer completes a wide spin across the alley.",
+        num_frames=49,
+        audio_slice=AudioSlice(path="inputs/song.wav", start=0.0, end=4.0, head_handle=0.0),
+    )
+    shot.still.status = AssetStatus.PASSED
+    shot.still.selected_attempt = 1
+    shot.still.attempts = [
+        Attempt(
+            number=1,
+            seed=11,
+            prompt="start",
+            strategy=RetryStrategy.INITIAL,
+            path="assets/stills/s001_01.png",
+            qc=QCReport(passed=True, score=0.95),
+        )
+    ]
+    manifest = Manifest(
+        title="Force End Frame",
+        duration=4.0,
+        fps=24,
+        visual_bible=VisualBible(style="Film", palette="Warm", lighting="Tungsten"),
+        shots=[shot],
+    )
+    project.save_manifest(manifest)
+
+    class _MockComfy:
+        def __init__(self, *, fail: bool = False) -> None:
+            self.calls = 0
+            self.fail = fail
+
+        def ping(self) -> dict[str, Any]:
+            return {"system": {}, "devices": []}
+
+        def upload(self, path: Path) -> str:
+            return f"up_{path.name}"
+
+        def run(self, _graph: dict[str, Any], _output: Any, destination: Path, **_kw: Any) -> Path:
+            self.calls += 1
+            if self.fail:
+                raise ComfyJobError("transient end-frame error")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(new_end_bytes)
+            return destination
+
+        def free_memory(self) -> None:
+            pass
+
+    class _StubGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=1.0)
+
+    from mvdirector.api import _load_templates_and_router
+
+    templates, router = _load_templates_and_router(project, list(slots))
+    gates: Any = QualityGates(image=_StubGate(), video=_StubGate(), face_analyzer=None)  # type: ignore[arg-type]
+
+    # 1. Default generate_end_frame (force=False) skips when end_frame_path already exists.
+    comfy_noop = _MockComfy()
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy_noop,  # type: ignore[arg-type]
+        gates,
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(10),
+        router=router,
+    )
+    assert runner.generate_end_frame(shot, client=comfy_noop) is None  # type: ignore[arg-type]
+    assert comfy_noop.calls == 0
+    assert end_still.read_bytes() == old_end_bytes
+
+    # 2. Failed force=True regeneration keeps the existing valid end-frame file intact.
+    comfy_fail = _MockComfy(fail=True)
+    assert (
+        runner.generate_end_frame(shot, client=comfy_fail, force=True) is None  # type: ignore[arg-type]
+    )
+    assert comfy_fail.calls == 1
+    assert end_still.read_bytes() == old_end_bytes
+
+    # 3. Successful force=True overwrites atomically via generate_end_frame and api.
+    comfy_ok = _MockComfy()
+    out = runner.generate_end_frame(shot, client=comfy_ok, force=True)  # type: ignore[arg-type]
+    assert out == end_still
+    assert comfy_ok.calls == 1
+    assert end_still.read_bytes() == new_end_bytes
+
+    # 4. api.regenerate_still(..., force_end_frame=True) refreshes existing end frame on repair.
+    end_still.write_bytes(old_end_bytes)
+    comfy_api = _MockComfy()
+
+    class _Provider:
+        @contextmanager
+        def lease(self, _proj: Project) -> Any:
+            yield comfy_api
+
+    from mvdirector import api
+
+    res = api.regenerate_still(
+        project,
+        "s001",
+        strategy="repair",
+        instruction="Adjust gesture cleanly.",
+        skip_preflight=True,
+        force_end_frame=True,
+        comfy_provider=_Provider(),  # type: ignore[arg-type]
+        observer=None,
+    )
+    assert res.manifest.shot("s001").still.status is AssetStatus.PASSED
+    assert len([p for p in (proj_root / "assets" / "stills").glob("*.tmp.png")]) == 0
+    assert end_still.read_bytes() == new_end_bytes
+    assert comfy_api.calls == 2

@@ -1472,6 +1472,15 @@ class UpscaleWindow(StrictModel):
         return value
 
 
+class ModelLimitInfo(StrictModel):
+    """Structured customer-facing metadata when retries hit a persistent generator model limit."""
+
+    category: str
+    label: str = "Model Limit"
+    explanation: str
+    suggested_fixes: list[str] = Field(default_factory=list)
+
+
 class AssetState(StrictModel):
     status: AssetStatus = AssetStatus.PENDING
     attempts: list[Attempt] = Field(default_factory=list)
@@ -1540,6 +1549,16 @@ class AssetState(StrictModel):
             "They remain eligible for fallback selection unless superseded, but the retry "
             "strategy ladder and plateau detector start fresh for newer attempts."
         ),
+    )
+    exhausted_reason: str | None = Field(
+        default=None,
+        description=(
+            "Optional structured exhaustion reason (e.g. 'model_limit') surfaced for user review."
+        ),
+    )
+    model_limit: ModelLimitInfo | None = Field(
+        default=None,
+        description="Structured customer-facing explanation and fix choices on a model limit.",
     )
 
     @property
@@ -1613,6 +1632,17 @@ class AssetState(StrictModel):
         ]
         return max(takes, key=lambda a: a.qc.score) if takes else None  # type: ignore[union-attr]
 
+    def best_passing_attempt(self) -> Attempt | None:
+        """Highest-scoring live attempt that passed QC and has a file path."""
+        passing = [
+            a
+            for a in self._live(self.attempts)
+            if a.error is None and a.qc is not None and a.qc.passed and a.path
+        ]
+        if not passing:
+            return None
+        return max(passing, key=lambda a: (a.qc.score, a.number))  # type: ignore[union-attr]
+
     def best_attempt(self, *, beat_motion_bonus: float = 0.0) -> Attempt | None:
         """Highest-scoring non-regressed attempt with a file; hard failures rank last.
 
@@ -1668,6 +1698,8 @@ class AssetState(StrictModel):
         self.attempts_allowed = len(self.attempts) + extra_attempts
         self.director_note = note
         self.param_overrides = {}
+        self.exhausted_reason = None
+        self.model_limit = None
         self.clear_pending_overrides()
 
 

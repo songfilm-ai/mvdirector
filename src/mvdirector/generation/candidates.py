@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import tempfile
@@ -150,9 +151,10 @@ def render_candidate_batch(
             log.info("%s candidate %d saved to %s", label, idx + 1, dest)
             return idx, out
 
+        caller_ctx = contextvars.copy_context()
         ordered: list[Path | None] = [None] * len(tasks)
         with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="mvd-cand") as pool:
-            futures = [pool.submit(_run_one, item) for item in tasks]
+            futures = [pool.submit(caller_ctx.copy().run, _run_one, item) for item in tasks]
             try:
                 for fut in as_completed(futures):
                     if abort_event.is_set():

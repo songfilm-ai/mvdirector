@@ -24,7 +24,16 @@ from pydantic import BaseModel, ConfigDict
 from mvdirector.config import ProfileEscalationRule, RetryConfig
 from mvdirector.errors import ConfigError, LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
-from mvdirector.models import AssetKind, AssetState, CheckResult, RetryStrategy, Shot, ShotType
+from mvdirector.models import (
+    AssetKind,
+    AssetState,
+    CheckResult,
+    ModelLimitInfo,
+    QCReport,
+    RetryStrategy,
+    Shot,
+    ShotType,
+)
 from mvdirector.planning import prompts
 
 log = logging.getLogger(__name__)
@@ -39,11 +48,11 @@ class AttemptPlan:
 
 
 _CONTENT_REFUSAL_ERROR_RE = re.compile(
-    r"\b(?:content[\s_-]*refusal|content\s+flagged|potentially\s+sensitive|"
-    r"unsafe\s+content|no_media_generated|"
-    r"safety[\s_-]*(?:filter|policy|check|block|violation|refusal)|"
-    r"policy[\s_-]*(?:violation|block|refusal)|prohibited\s+content|"
-    r"moderation[\s_-]*(?:block|refusal|flag)|nsfw)\b",
+    r"\b(?:content[\s_-]*refusal|content[\s_-]*checker|content\s+flagged|"
+    r"potentially\s+sensitive|unsafe\s+content|no_media_generated|model_moderated|"
+    r"(?:content[\s_-]+)?safety[\s_-]*(?:filter|policy|check|block|violation|refusal)|"
+    r"(?:content[\s_-]+)?policy[\s_-]*(?:violation|block|refusal)|prohibited\s+content|"
+    r"(?:content[\s_-]+)?moderation[\s_-]*(?:block|refusal|flag)|nsfw)\b",
     re.IGNORECASE,
 )
 
@@ -51,6 +60,163 @@ _CONTENT_REFUSAL_ERROR_RE = re.compile(
 def is_content_refusal_error(error: str | None) -> bool:
     """True when a provider error indicates a content/safety refusal rather than infra failure."""
     return bool(error and _CONTENT_REFUSAL_ERROR_RE.search(error))
+
+
+_MODEL_LIMIT_SPECS: tuple[tuple[str, re.Pattern[str], str, tuple[str, ...]], ...] = (
+    (
+        "optical_reflection",
+        re.compile(
+            r"\b(?:mirror|reflection|reflective\s+surface|glass\s+reflection|"
+            r"window\s+reflection|water\s+reflection)\b[^.;\n]{0,80}"
+            r"\b(?:mismatch|wrong|ghost|duplicat|inconsistent|pose|identity|does\s+not\s+match|"
+            r"contradict|incorrect|impossible)\b"
+            r"|\b(?:mismatch(?:ed|ing)?|incorrect|wrong)\s+(?:mirror|reflection)\b",
+            re.IGNORECASE,
+        ),
+        "The generator struggled to keep mirror or reflective surface physics consistent.",
+        ("try_alternate_angle", "simplify_constraint", "try_different_model"),
+    ),
+    (
+        "unwanted_micro_text",
+        re.compile(
+            r"\b(?:unwanted|forbidden|garbled|faux|gibberish|simulated|illegible)\s+"
+            r"(?:text|lettering|letters|words?|writing|cursive|typography|script|"
+            r"watermark|logo|emblem|caption|subtitle)s?\b"
+            r"|\b(?:text|lettering|letters|typography|watermark|logo|emblem|cursive|caption|"
+            r"subtitle)s?\s+(?:appeared|appears|visible|present|rendered|overlaid|on\s+(?:the|a))\b",
+            re.IGNORECASE,
+        ),
+        "The generator repeatedly rendered unwanted text, lettering, or marks in the scene.",
+        ("clean_text_region", "targeted_edit_pass", "try_different_model"),
+    ),
+    (
+        "extreme_camera_angle",
+        re.compile(
+            r"\b(?:overhead|top[\s-]+down|bird'?s[\s-]+eye|worm'?s[\s-]+eye|"
+            r"extreme\s+(?:high|low)[\s-]+angle|camera\s+(?:elevation|angle))\b"
+            r"[^.;\n]{0,80}\b(?:instead\s+of|rather\s+than|missing|wrong|flat|eye[\s-]?level|"
+            r"frontal|failed|contradict|not\s+achieved)\b"
+            r"|\beye[\s-]?level\b[^.;\n]{0,60}\binstead\s+of\b[^.;\n]{0,40}\b"
+            r"(?:overhead|top[\s-]+down|bird'?s[\s-]+eye|high|low)\b",
+            re.IGNORECASE,
+        ),
+        "The generator struggled to hold this camera angle or elevation across multiple attempts.",
+        ("try_alternate_angle", "drop_portrait_ref", "try_different_model"),
+    ),
+    (
+        "spatial_orientation",
+        re.compile(
+            r"\b(?:reversed?\s+(?:facing|orientation|direction|entrance|exit)|"
+            r"wrong\s+(?:facing|orientation|direction|side)|"
+            r"facing\s+the\s+wrong\s+(?:way|direction)|"
+            r"back\s+turned[^.;\n]{0,60}\b(?:instead\s+of|facing\s+away)|"
+            r"facing\s+(?:forward|the\s+camera|camera|away)[^.;\n]{0,60}\binstead\s+of\b|"
+            r"(?:front|forward)[\s-]?facing\s+(?:instead\s+of|rather\s+than)\s+"
+            r"(?:back|rear|turned|away)|"
+            r"(?:chirality|left[\s/-]+right)\s+(?:flip|mirror|mismatch|reversed)|"
+            r"front[\s-]*lit\s+instead\s+of\s+(?:a\s+)?(?:dark\s+)?silhouette|"
+            r"silhouette\s+(?:is\s+)?(?:front[\s-]*lit|brightly\s+lit|inverted))\b",
+            re.IGNORECASE,
+        ),
+        (
+            "The generator repeatedly misoriented subject facing, directional layout, or "
+            "silhouette lighting polarity."
+        ),
+        ("drop_portrait_ref", "try_alternate_angle", "try_different_model"),
+    ),
+    (
+        "fine_prop_geometry_scale",
+        re.compile(
+            r"\b(?:(?:absurd|grossly\s+implausible|implausible|wrong|distorted|warped|melted|"
+            r"malformed|fused|detached|floating|oversized|giant|gigantic)\s+(?:focal\s+|hero\s+)?"
+            r"prop|"
+            r"(?:grossly\s+implausible|implausible|absurd|gigantic|oversized|wrong)\s+"
+            r"(?:prop[\s-]+to[\s-]+subject\s+|prop\s+)scale|"
+            r"prop[\s-]+to[\s-]+(?:subject|prop)\s+(?:scale|fusion)|"
+            r"(?:unrequested\s+)?duplicat(?:ed|ion)\s+(?:of\s+)?(?:the\s+)?(?:singular\s+)?"
+            r"(?:hero\s+|focal\s+)?prop|"
+            r"missing\s+(?:doors?|wheels?|halves|mechanical\s+parts?)|"
+            r"(?:gutted|incomplete)\s+vehicle)\b",
+            re.IGNORECASE,
+        ),
+        "The generator repeatedly missed fine prop geometry, attachment, or relative object scale.",
+        ("targeted_edit_pass", "simplify_constraint", "try_different_model"),
+    ),
+    (
+        "multi_constraint_count",
+        re.compile(
+            r"\b(?:wrong\s+(?:number|count)\s+of\s+(?:characters|people|figures|performers)|"
+            r"(?:shows?|renders?|contains?|depicts?)\s+\d+\s+"
+            r"(?:people|figures|persons|characters|performers)\s+instead\s+of\b|"
+            r"(?:extra|duplicate|cloned|unrequested|missing|absent)\s+"
+            r"(?:background\s+|foreground\s+)?(?:character|figure|person|people|performer|clone)s?|"
+            r"(?:background|foreground)\s+clone|"
+            r"(?:stiff|static)\s+(?:front[\s-]?facing\s+)?(?:cutout|standing)\s+pose|"
+            r"arms[\s-]+at[\s-]+sides\s+instead\s+of|"
+            r"(?:frozen|static)\s+(?:mid[\s-]?air\s+)?(?:hovering|levitation)|"
+            r"mismatched\s+(?:gloves?|accessories?)\s+across)\b",
+            re.IGNORECASE,
+        ),
+        (
+            "The generator struggled to satisfy all simultaneous cast count, pose, or "
+            "multi-constraint details in one pass."
+        ),
+        ("simplify_constraint", "drop_portrait_ref", "try_different_model"),
+    ),
+)
+
+_MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    cat: (explanation, fixes) for cat, _pat, explanation, fixes in _MODEL_LIMIT_SPECS
+}
+
+
+def classify_model_limit_failure(qc: QCReport | None) -> str | None:
+    """Classify hard vision_spec/vision_artifacts failures into a persistent limit category."""
+    if qc is None or qc.passed:
+        return None
+    vision_hard = [
+        c for c in qc.failed_checks if c.hard and c.name in ("vision_spec", "vision_artifacts")
+    ]
+    if not vision_hard:
+        return None
+    text = " ".join(
+        part.strip()
+        for check in vision_hard
+        for part in (check.detail, check.fix_hint or "")
+        if part and part.strip()
+    )
+    if not text:
+        return None
+    for category, pattern, _explanation, _fixes in _MODEL_LIMIT_SPECS:
+        if pattern.search(text):
+            return category
+    return None
+
+
+def detect_model_limit(state: AssetState, *, after_fallback: bool = False) -> ModelLimitInfo | None:
+    """Return ModelLimitInfo when 2 consecutive attempts fail with the same persistent limit."""
+    prior = [
+        a
+        for a in state.pass_attempts(after_fallback=after_fallback)
+        if a.number > state.strategy_reset_through
+    ]
+    if len(prior) < 2:
+        return None
+    prev, last = prior[-2], prior[-1]
+    if prev.error is not None or last.error is not None:
+        return None
+    prev_cat = classify_model_limit_failure(prev.qc)
+    if prev_cat is None:
+        return None
+    if classify_model_limit_failure(last.qc) != prev_cat:
+        return None
+    explanation, fixes = _MODEL_LIMIT_DESCRIPTIONS[prev_cat]
+    return ModelLimitInfo(
+        category=prev_cat,
+        label="Model Limit",
+        explanation=explanation,
+        suggested_fixes=list(fixes),
+    )
 
 
 def select_escalation_profile(
@@ -564,7 +730,7 @@ class RetryPolicy:
                 )
             if (
                 kind is AssetKind.STILL
-                and shot.type is ShotType.PERFORMANCE
+                and shot.type.shows_singer
                 and prompts.is_silhouette_prompt(base)
             ):
                 extra_sections.append(

@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
+import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from mvdirector import api, cli, config, dotenv, setup, tuning
-from mvdirector.comfy.client import _ComfyWsProgressListener, _json_dict
+from mvdirector.comfy.client import ComfyClient, _ComfyWsProgressListener, _json_dict
 from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
+from mvdirector.config import ProfileEscalationRule
 from mvdirector.errors import ComfyJobError, ConfigError, LLMError, MVDError
 from mvdirector.generation import preflight
 from mvdirector.llm.factory import build_llm
@@ -30,10 +34,22 @@ from mvdirector.llm.http import (
     redact_url,
 )
 from mvdirector.llm.openai_backend import OpenAIChat
-from mvdirector.models import Analysis, AssetKind, TimeSpan
+from mvdirector.models import (
+    Analysis,
+    AssetKind,
+    AssetStatus,
+    Attempt,
+    PropDesign,
+    QCReport,
+    RetryStrategy,
+    SetDesign,
+    TimeSpan,
+)
 from mvdirector.planning.planner import build_manifest
+from mvdirector.qc.factory import QualityGates
 from mvdirector.review import policy as review_policy
 from mvdirector.store import LocalStateStore
+from tests.conftest import FakeComfy, needs_ffmpeg, write_workflows
 
 # ------------------------------------------------------------------ SSE DoS & bounded error read
 
@@ -456,6 +472,178 @@ def test_api_generate_video_only_runs_preflight_for_required_r2v_reference(tmp_p
 
     with pytest.raises(ConfigError, match="No reference sheet is locked"):
         api.generate(proj_dir, [AssetKind.VIDEO])
+
+
+def test_check_assets_video_only_skips_still_set_plate_prop_and_ref_locks(tmp_path: Path) -> None:
+    """Video-only preflight skips still-workflow ref/plate/prop locks even when still is loaded."""
+    proj_dir = tmp_path / "proj"
+    api.init_project(proj_dir)
+    proj = api.open_project(proj_dir)
+    proj.config.skin_fix.enabled = True
+    analysis = Analysis(
+        duration=4.0,
+        tempo_bpm=120.0,
+        beats=[0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5],
+        bars=[0.0, 2.0],
+        bar_intensity=[0.5, 0.5],
+        vocal_windows=[TimeSpan(start=0.0, end=4.0)],
+    )
+    manifest = build_manifest(proj.config, analysis, "[Verse]\nHello world", "style", llm=None)
+    manifest.visual_bible.settings = [
+        SetDesign(name="rooftop terrace", description="night skyline")
+    ]
+    manifest.visual_bible.props = [
+        PropDesign(id="lantern", name="brass lantern", description="glow")
+    ]
+    for shot in manifest.shots:
+        shot.setting = "rooftop terrace"
+        shot.props = ["lantern"]
+
+    g = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": "x.png"}},
+        "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
+    }
+    still_tpl = WorkflowTemplate(
+        "still",
+        WorkflowBindings(
+            workflow="a.json",
+            inputs={
+                "reference_image": [{"node": "1", "field": "image"}],
+                "set_image": [{"node": "1", "field": "image"}],
+                "prop_image": [{"node": "1", "field": "image"}],
+            },
+            required=[],
+        ),
+        g,
+    )
+    t2i_tpl = WorkflowTemplate(
+        "t2i",
+        WorkflowBindings(
+            workflow="a.json",
+            inputs={"prop_image": [{"node": "1", "field": "image"}]},
+            required=[],
+        ),
+        g,
+    )
+    lipsync_tpl = WorkflowTemplate(
+        "lipsync",
+        WorkflowBindings(
+            workflow="a.json",
+            inputs={
+                "image": [{"node": "1", "field": "image"}],
+                "reference_image": [{"node": "1", "field": "image"}],
+                "set_image": [{"node": "1", "field": "image"}],
+            },
+            required=["image"],
+        ),
+        g,
+    )
+    i2v_tpl = WorkflowTemplate(
+        "i2v",
+        WorkflowBindings(
+            workflow="a.json",
+            inputs={"image": [{"node": "1", "field": "image"}]},
+            required=["image"],
+        ),
+        g,
+    )
+    templates = {"still": still_tpl, "t2i": t2i_tpl, "lipsync": lipsync_tpl, "i2v": i2v_tpl}
+
+    # Video-only preflight passes with zero problems and no still-specific warnings.
+    video_res = preflight.check_assets(proj, manifest, templates, kinds=[AssetKind.VIDEO])
+    assert video_res.problems == []
+    assert video_res.warnings == []
+
+    # Still-inclusive runs (kinds=None or [AssetKind.STILL]) still enforce all three locks.
+    for still_kinds in (None, [AssetKind.STILL]):
+        still_res = preflight.check_assets(proj, manifest, templates, kinds=still_kinds)
+        joined = "\n".join(still_res.problems)
+        assert "No reference sheet is locked" in joined
+        assert "No plate for set 'rooftop terrace'" in joined
+        assert "No sheet locked for prop 'brass lantern'" in joined
+
+
+@needs_ffmpeg
+def test_api_generate_video_only_succeeds_without_set_plates_even_with_still_escalation(
+    project: Any, analysis: Analysis, sample_png: bytes, sample_mp4: bytes, monkeypatch: Any
+) -> None:
+    """api.generate(..., [VIDEO]) works with skip_preflight stills & image profile_escalations."""
+    write_workflows(
+        project.path("workflows"),
+        {"t2i": ".png", "still": ".png", "lipsync": ".mp4", "i2v": ".mp4"},
+        still_extra={"set_image": "set", "prop_image": "face"},
+    )
+    project.config.retry.profile_escalations = [
+        ProfileEscalationRule(
+            from_profile="still",
+            on_failed_checks=["vision_spec"],
+            to_profiles=["t2i"],
+        )
+    ]
+    project.config.retry.smart_cutaway_rescue = True
+    project.config.skin_fix.enabled = True
+    project.path(config.CONFIG_FILENAME).write_text(
+        yaml.safe_dump(project.config.model_dump(mode="json")),
+        encoding="utf-8",
+    )
+
+    manifest = build_manifest(project.config, analysis, "[Verse]\nHello world", "style", llm=None)
+    manifest.visual_bible.settings = [SetDesign(name="neon alley", description="rainy street")]
+    manifest.visual_bible.props = [
+        PropDesign(id="compass", name="brass compass", description="old")
+    ]
+    for idx, shot in enumerate(manifest.shots):
+        shot.setting = "neon alley"
+        shot.props = ["compass"]
+        still_path = project.asset_path(shot, AssetKind.STILL, 1)
+        still_path.parent.mkdir(parents=True, exist_ok=True)
+        still_path.write_bytes(sample_png)
+        shot.still.status = AssetStatus.PASSED
+        shot.still.selected_attempt = 1
+        shot.still.attempts = [
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=idx + 1,
+                prompt="test still",
+                path=project.rel(still_path),
+                qc=QCReport(passed=True, score=0.95, checks=[]),
+            )
+        ]
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png, mp4=sample_mp4)
+
+    class _Provider:
+        @contextmanager
+        def lease(self, proj: Any) -> Any:
+            yield ComfyClient(proj.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+
+    class _PassGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> Any:
+            return QCReport(passed=True, score=0.95, checks=[])
+
+    monkeypatch.setattr(
+        api,
+        "build_quality_gates",
+        lambda _cfg, _llm: QualityGates(
+            image=_PassGate(),  # type: ignore[arg-type]
+            video=_PassGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+    )
+
+    # Video-only generate must NOT raise 'No plate for set' even though still binds set_image
+    # and profile_escalations references 'still'.
+    res = api.generate(project.root, [AssetKind.VIDEO], comfy_provider=_Provider())
+    assert all(s.video.status is AssetStatus.PASSED for s in res.manifest.shots)
+
+    # Still generation without skip_preflight still enforces set plate locking.
+    manifest = project.load_manifest()
+    manifest.shots[0].still.status = AssetStatus.PENDING
+    project.save_manifest(manifest)
+    with pytest.raises(ConfigError, match="No plate for set 'neon alley'"):
+        api.generate(project.root, [AssetKind.STILL], comfy_provider=_Provider())
 
 
 def test_review_policy_rejects_nul_bytes_in_note(tmp_path: Path) -> None:

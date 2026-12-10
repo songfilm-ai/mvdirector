@@ -1027,3 +1027,106 @@ def test_compose_motion_prompt_reconciles_wide_and_preserves_tight_closeups(
     manifest = _make_manifest(shots=[shot])
     composed = prompts.compose_motion_prompt(manifest, shot)
     assert f"Maintain {expected_label} framing throughout." in composed
+
+
+def test_wardrobe_literalization_guard_strips_bedding_furniture_and_staging() -> None:
+    # 1. Bible planning prompt explicitly forbids furniture/bedding/staging in wardrobe[].
+    assert "wearable garments, headwear, footwear" in prompts.BIBLE_SYSTEM
+    assert "NEVER include beds" in prompts.BIBLE_SYSTEM
+
+    # 2. Bedding, furniture, and lying/sitting staging clauses are stripped cleanly.
+    raw = (
+        "Oversized flannel shirt, wool socks, lying in bed under heavy patchwork quilts beside a "
+        "wooden nightstand."
+    )
+    cleaned = prompts.sanitize_wardrobe_description(raw)
+    assert "Oversized flannel shirt" in cleaned
+    assert "wool socks" in cleaned
+    assert "patchwork quilts" not in cleaned.casefold()
+    assert "nightstand" not in cleaned.casefold()
+    assert "lying in bed" not in cleaned.casefold()
+
+    wrapped = "Charcoal turtleneck and tailored trousers, wrapped in a heavy blanket on a sofa."
+    cleaned_wrapped = prompts.sanitize_wardrobe_description(wrapped)
+    assert "Charcoal turtleneck" in cleaned_wrapped
+    assert "tailored trousers" in cleaned_wrapped
+    assert "blanket" not in cleaned_wrapped.casefold()
+    assert "sofa" not in cleaned_wrapped.casefold()
+
+    # 3. Genuine wearable quilted garments must NOT be mangled!
+    wearable = "Olive quilted vest over a cream knit sweater, denim jeans, and suede boots."
+    assert prompts.sanitize_wardrobe_description(wearable) == wearable
+
+    # 4. Planner _write_bible & turnaround state sheet prompt enforce sanitized wardrobe.
+    class _StubBibleLLM:
+        def complete_json(self, *, system: str, content: Any, schema: type[Any]) -> Any:
+            del system, content
+            return schema.model_validate(
+                {
+                    "characters": [
+                        {
+                            "id": "lead",
+                            "name": "The Vocalist",
+                            "role": "singer",
+                            "appearance": "Woman in her late 20s with wavy auburn hair.",
+                            "wardrobe": [
+                                {
+                                    "id": "sleep",
+                                    "description": (
+                                        "Cotton pajamas under a down duvet on an iron bedframe."
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
+                    "style": "35mm film",
+                    "palette": "Warm amber",
+                    "lighting": "Soft tungsten",
+                    "negative_prompt": "blurry, watermark",
+                    "settings": [{"name": "Bedroom", "sections": ["verse"], "description": "Room"}],
+                }
+            )
+
+    bible_manifest = _make_manifest()
+    planner._write_bible(bible_manifest, "verse 1", "indie folk", _StubBibleLLM())  # type: ignore[arg-type]
+    char = bible_manifest.character
+    assert len(char.wardrobe) == 1
+    assert "Cotton pajamas" in char.wardrobe[0].description
+    assert "duvet" not in char.wardrobe[0].description.casefold()
+    assert "bedframe" not in char.wardrobe[0].description.casefold()
+
+    sheet_prompt = prompts.state_sheet_prompt(bible_manifest, "sleep", "row")
+    assert "Cotton pajamas" in sheet_prompt
+    assert "duvet" not in sheet_prompt.casefold()
+
+
+def test_sanitize_wardrobe_description_hygiene_and_non_regression() -> None:
+    import time
+
+    # Strips NUL/control/bidi format chars and furniture clauses without harming wearables.
+    dirty = (
+        "Charcoal coat\x00\u202e, tucked under a heavy patchwork quilt in an unmade bed, wool scarf"
+    )
+    cleaned = prompts.sanitize_wardrobe_description(dirty)
+    assert "\x00" not in cleaned and "\u202e" not in cleaned
+    assert "Charcoal coat" in cleaned and "wool scarf" in cleaned
+    assert "quilt" not in cleaned.casefold() and "bed" not in cleaned.casefold()
+
+    # Negative boundary: legitimate clothing words containing similar stems are preserved intact.
+    assert prompts.sanitize_wardrobe_description("quilted jacket") == "quilted jacket"
+    assert prompts.sanitize_wardrobe_description("slip-on boots") == "slip-on boots"
+    assert (
+        prompts.sanitize_wardrobe_description("silk blouse layered under a wool trench coat")
+        == "silk blouse layered under a wool trench coat"
+    )
+
+    # Adversarial large input runs in linear time (no ReDoS).
+    t0 = time.perf_counter()
+    huge = "wearing " + ("heavy patchwork wool cotton silk " * 500) + ", sitting on a wooden bench"
+    prompts.sanitize_wardrobe_description(huge)
+    assert time.perf_counter() - t0 < 0.25
+
+    # _format_character_sheet does not produce double periods when appearance ends with '.'.
+    m = _make_manifest()
+    sheet_text = prompts.sheet_prompt(m, "row")
+    assert ".." not in sheet_text

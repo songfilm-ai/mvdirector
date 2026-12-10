@@ -15,6 +15,7 @@ from PIL import Image
 
 from mvdirector.config import QCConfig, VideoConfig
 from mvdirector.models import (
+    AssetKind,
     AssetState,
     AudioSlice,
     Character,
@@ -542,3 +543,109 @@ def test_face_present_skips_plural_silhouettes_and_small_in_frame_wide(tmp_path:
     fp_front = next(c for c in rep_front.checks if c.name == "face_present")
     assert fp_front.status is CheckStatus.FAILED and fp_front.hard is True
     assert not rep_front.passed
+
+
+def test_wide_context_gating_and_soft_warning_diagnostic_retention(tmp_path: Path) -> None:
+    from mvdirector.qc.common import vision_checks
+    from mvdirector.qc.vision import VisionVerdict
+
+    img = _write_sharp_still(tmp_path / "booth_wide.png", size=(1280, 704))
+    vision = _CountingVisionJudge(
+        VisionVerdict(spec_match=0.88, artifact_free=0.90, character_match=0.86)
+    )
+
+    # 1. Medium-wide / two-shot seated booth composition with 15% face height must NOT fast-fail
+    # at deterministic face_framing before Vision QC runs.
+    char_a = Character(name="Vocalist", appearance="Performer in a dark sweater.")
+    char_b = Character(name="Listener", appearance="Companion in a tan jacket.")
+    booth_shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.WIDE,
+        still_prompt="Wide two-shot seated together across a cafe booth under warm pendant light.",
+    ).model_copy(update={"characters": ["a", "b"], "character": "a"})
+    booth_manifest = Manifest(
+        title="Wide Context Test",
+        duration=12.0,
+        fps=24,
+        character=char_a,
+        characters={"a": char_a, "b": char_b},
+        visual_bible=VisualBible(style="Cinema", palette="Warm", lighting="Practical lamps"),
+        shots=[booth_shot],
+    )
+    rep_booth = ImageQC(
+        QCConfig(),
+        VideoConfig(width=1280, height=704),
+        _StubFaceAnalyzer([Face(height_fraction=0.15, confidence=0.95)]),
+        vision,  # type: ignore[arg-type]
+    ).evaluate(img, booth_shot, booth_manifest, None, expected_size=(1280, 704))
+    assert vision.calls == 1
+    assert rep_booth.passed
+
+    # 2. Distant solo wide shot at 18% still hard-fails before Vision QC!
+    distant_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        camera_angle="distant wide",
+        still_prompt="Distant wide establishing shot of a tiny figure on an empty cliff.",
+    )
+    vision_dist = _CountingVisionJudge(
+        VisionVerdict(spec_match=0.95, artifact_free=0.95, character_match=0.95)
+    )
+    rep_dist = ImageQC(
+        QCConfig(),
+        VideoConfig(width=1280, height=704),
+        _StubFaceAnalyzer([Face(height_fraction=0.18, confidence=0.95)]),
+        vision_dist,  # type: ignore[arg-type]
+    ).evaluate(img, distant_shot, _make_manifest(distant_shot), None, expected_size=(1280, 704))
+    assert vision_dist.calls == 0
+    assert not rep_dist.passed
+    assert any(c.name == "face_framing" and c.hard for c in rep_dist.checks)
+
+    # 3. vision_checks keeps issues/fix_hint when passing score < 0.85, leaves >= 0.85 quiet.
+    soft_judge = _CountingVisionJudge(
+        VisionVerdict(
+            spec_match=0.76,
+            artifact_free=0.91,
+            character_match=0.88,
+            issues=["Slight placement drift near edge."],
+            fix="Nudge prop slightly left.",
+        )
+    )
+    vchecks = vision_checks(
+        soft_judge,  # type: ignore[arg-type]
+        [np.zeros((16, 16, 3), dtype=np.uint8)],
+        booth_shot,
+        booth_manifest,
+        AssetKind.STILL,
+        hard_min=0.50,
+        spec_hard_min=0.70,
+        character_hard_min=0.40,
+    )
+    spec_check = next(c for c in vchecks if c.name == "vision_spec")
+    art_check = next(c for c in vchecks if c.name == "vision_artifacts")
+    assert spec_check.status is CheckStatus.PASSED
+    assert "Slight placement drift" in spec_check.detail
+    assert spec_check.fix_hint == "Nudge prop slightly left."
+    assert art_check.detail == ""
+
+    # 4. Rewritten prompt_override switching to distant wide disables context wide relaxation.
+    overridden_shot = booth_shot.model_copy(
+        update={
+            "still": AssetState(
+                attempts_allowed=4,
+                prompt_override="Distant wide establishing view of a tiny lone figure.",
+            )
+        }
+    )
+    vision_override = _CountingVisionJudge(
+        VisionVerdict(spec_match=0.95, artifact_free=0.95, character_match=0.95)
+    )
+    rep_override = ImageQC(
+        QCConfig(),
+        VideoConfig(width=1280, height=704),
+        _StubFaceAnalyzer([Face(height_fraction=0.15, confidence=0.95)]),
+        vision_override,  # type: ignore[arg-type]
+    ).evaluate(img, overridden_shot, booth_manifest, None, expected_size=(1280, 704))
+    assert vision_override.calls == 0
+    assert not rep_override.passed
+    assert any(c.name == "face_framing" and c.hard for c in rep_override.checks)

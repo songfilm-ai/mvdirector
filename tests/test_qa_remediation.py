@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import threading
 import wave
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +16,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from mvdirector import media
+from mvdirector import api, media
 from mvdirector.audio import analysis as audio_mod
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.profiles import ProfileCapabilities, ProfileMetadata
 from mvdirector.comfy.workflow import Binding, OutputSpec, WorkflowBindings, WorkflowTemplate
 from mvdirector.config import ProjectConfig
+from mvdirector.errors import ComfyJobError, ComfyTimeoutError
 from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
 from mvdirector.models import (
     AssetKind,
@@ -33,6 +36,7 @@ from mvdirector.models import (
     Manifest,
     QCReport,
     RetryStrategy,
+    ReviewDecision,
     Shot,
     ShotType,
     VisualBible,
@@ -47,7 +51,8 @@ from mvdirector.qc.lipsync import SyncMeasurement
 from mvdirector.qc.video import VideoQC
 from mvdirector.qc.vision import VisionJudge, VisionVerdict, format_scoring_calibration
 from mvdirector.retry import RetryPolicy
-from tests.conftest import FakeComfy
+from mvdirector.review import policy as review_policy
+from tests.conftest import FakeComfy, needs_ffmpeg
 
 
 class _RecordingLLM:
@@ -824,3 +829,671 @@ def test_tier2_short_lipsync_never_steps_back_to_wide() -> None:
     ]
     planner._enforce_framing_readability_and_cuts(shots, Framing.WIDE)
     assert shots[1].framing is Framing.MEDIUM_CLOSE
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_still_restart_restores_prior_passing_still_on_same_error_and_exhaustion(
+    project: Project,
+    analysis: Any,
+    sample_png: bytes,
+    sample_mp4: bytes,
+    max_concurrency: int,
+) -> None:
+    """Failed/exhausted still restarts restore the prior passing still so video proceeds."""
+    project.config.retry.max_still_restarts = 1
+    project.config.retry.restart_still_on_character_fail = True
+    manifest = planner.build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    shot_a, shot_b = manifest.shots[0], manifest.shots[1]
+    for shot in (shot_a, shot_b):
+        shot.type = ShotType.BROLL
+        shot.character = None
+        shot.characters = []
+        still_path = project.asset_path(shot, AssetKind.STILL, 1)
+        still_path.parent.mkdir(parents=True, exist_ok=True)
+        still_path.write_bytes(sample_png)
+        shot.still.status = AssetStatus.PASSED
+        shot.still.selected_attempt = 1
+        shot.still.attempts = [
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=shot.still_prompt,
+                path=project.rel(still_path),
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ]
+
+    # shot_a's still restart hits a deterministic HTTP 400 twice (_same_error_twice);
+    # shot_b's still restart exhausts its transient infra retries (429 / timeout).
+    class _FailingStillRestartComfy:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.video_calls: dict[str, int] = {}
+
+        def ping(self) -> dict[str, Any]:
+            return {"system": {"comfyui_version": "test"}, "devices": []}
+
+        def free_memory(self) -> None:
+            return None
+
+        def upload(self, path: Path) -> str:
+            return f"up_{path.name}"
+
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            shot_id = destination.name.split("_")[0]
+            if ".mp4" not in output.extensions:
+                if shot_id == shot_a.id:
+                    raise ComfyJobError("HTTP 400 invalid request payload")
+                raise ComfyTimeoutError(60.0, "HTTP 429 rate limited")
+            with self._lock:
+                self.video_calls[shot_id] = self.video_calls.get(shot_id, 0) + 1
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(sample_mp4)
+            return destination
+
+    class _CharFailFirstVideoGate:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._seen: set[str] = set()
+
+        def evaluate(self, path: Path, shot: Shot, *args: Any, **kwargs: Any) -> QCReport:
+            with self._lock:
+                first = shot.id not in self._seen
+                self._seen.add(shot.id)
+            if first:
+                return QCReport(
+                    passed=False,
+                    score=0.35,
+                    checks=[
+                        CheckResult(
+                            name="vision_character",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.35,
+                            detail="Character likeness mismatch",
+                        )
+                    ],
+                )
+            return QCReport(passed=True, score=0.92, checks=[])
+
+    class _PassImageGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95, checks=[])
+
+    runner = ShotRunner(
+        project,
+        manifest,
+        _FailingStillRestartComfy(),  # type: ignore[arg-type]
+        QualityGates(
+            image=_PassImageGate(),  # type: ignore[arg-type]
+            video=_CharFailFirstVideoGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        load_templates(project, ["t2i", "still", "lipsync", "i2v"]),
+        RunBudget(30),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=[shot_a.id, shot_b.id])
+
+    for shot in (shot_a, shot_b):
+        assert shot.still_restarts == 1
+        assert shot.still.status is AssetStatus.PASSED
+        assert shot.still.selected_attempt == 1
+        assert shot.video.status is AssetStatus.PASSED
+        assert len(shot.video.attempts) == 2
+
+
+@needs_ffmpeg
+def test_video_only_generate_recovers_shots_wedged_in_pending_still_restart(
+    project: Project, analysis: Any, sample_png: bytes, sample_mp4: bytes, monkeypatch: Any
+) -> None:
+    """Video-only api.generate recovers interrupted still restarts without restoring rejects."""
+    manifest = planner.build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    s_same_err, s_transient, s_rejected = manifest.shots[0], manifest.shots[1], manifest.shots[2]
+
+    for shot in (s_same_err, s_transient, s_rejected):
+        shot.type = ShotType.BROLL
+        shot.character = None
+        shot.characters = []
+        still_path = project.asset_path(shot, AssetKind.STILL, 1)
+        still_path.parent.mkdir(parents=True, exist_ok=True)
+        still_path.write_bytes(sample_png)
+        shot.still.status = AssetStatus.PASSED
+        shot.still.selected_attempt = 1
+        shot.still.attempts = [
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=shot.still_prompt,
+                path=project.rel(still_path),
+                qc=QCReport(passed=True, score=0.91),
+            )
+        ]
+
+    # s_same_err was wedged after HTTP 400 twice on restart; s_transient after a 429 abort.
+    s_same_err.still_restarts = 1
+    s_same_err.still.reset(4, "Video attempt 1 failed vision_character")
+    s_same_err.still.attempts.extend(
+        [
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.INITIAL,
+                seed=2,
+                prompt="p",
+                error="HTTP 400 invalid input",
+            ),
+            Attempt(
+                number=3,
+                strategy=RetryStrategy.NEW_SEED,
+                seed=3,
+                prompt="p",
+                error="HTTP 400 invalid input",
+            ),
+        ]
+    )
+    s_same_err.video.reset(4, supersede=True)
+
+    s_transient.still_restarts = 1
+    s_transient.still.reset(4, "Video attempt 1 failed vision_character")
+    s_transient.still.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.INITIAL,
+            seed=2,
+            prompt="p",
+            error="HTTP 429 rate limited",
+        )
+    )
+    s_transient.video.reset(4, supersede=True)
+
+    # Reviewer explicitly rejected s_rejected's still -> must NEVER auto-restore attempt 1.
+    review_policy.reject(
+        manifest, s_rejected.id, "wrong composition", AssetKind.STILL, project.config
+    )
+    assert s_rejected.review.decision is ReviewDecision.REJECTED
+    assert s_rejected.still.superseded_through == 1
+
+    project.save_manifest(manifest)
+    fake = FakeComfy(png=sample_png, mp4=sample_mp4)
+
+    class _Provider:
+        @contextmanager
+        def lease(self, proj: Any) -> Any:
+            yield ComfyClient(proj.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+
+    class _PassGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.94, checks=[])
+
+    monkeypatch.setattr(
+        api,
+        "build_quality_gates",
+        lambda _cfg, _llm: QualityGates(
+            image=_PassGate(),  # type: ignore[arg-type]
+            video=_PassGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+    )
+
+    res = api.generate(
+        project.root,
+        [AssetKind.VIDEO],
+        shots=[s_same_err.id, s_transient.id, s_rejected.id],
+        skip_preflight=True,
+        comfy_provider=_Provider(),
+    )
+    for sid in (s_same_err.id, s_transient.id):
+        healed = res.manifest.shot(sid)
+        assert healed.still.status is AssetStatus.PASSED
+        assert healed.still.selected_attempt == 1
+        assert healed.video.status is AssetStatus.PASSED
+
+    untouched = res.manifest.shot(s_rejected.id)
+    assert untouched.still.status is AssetStatus.PENDING
+    assert untouched.still.selected_attempt is None
+    assert untouched.video.status is AssetStatus.PENDING
+
+
+@pytest.mark.parametrize(
+    ("failed_check", "detail", "fix_hint", "expected_category"),
+    [
+        (
+            "vision_spec",
+            "Camera stayed at eye-level instead of the requested bird's-eye top-down angle.",
+            "Lower angle is wrong; render true overhead zenith view.",
+            "extreme_camera_angle",
+        ),
+        (
+            "vision_artifacts",
+            "Random garbled text and smeared watermark letters printed on wall sign.",
+            "Remove unwanted text from background wall.",
+            "unwanted_micro_text",
+        ),
+        (
+            "vision_spec",
+            "Subject has back turned facing away from doorway instead of entering toward camera.",
+            "Flip subject facing direction toward the doorway.",
+            "spatial_orientation",
+        ),
+        (
+            "vision_artifacts",
+            "Oversized pocket timepiece floating at gigantic implausible prop scale near corner.",
+            "Scale focal prop down to natural handheld size.",
+            "fine_prop_geometry_scale",
+        ),
+        (
+            "vision_artifacts",
+            "Mirror reflection pose mismatches foreground arm position.",
+            "Align reflection pose with foreground subject.",
+            "optical_reflection",
+        ),
+        (
+            "vision_spec",
+            "Shows 4 people instead of exact two characters; extra background clone present.",
+            "Keep cast parity strictly to the 2 characters.",
+            "multi_constraint_count",
+        ),
+    ],
+)
+def test_classify_model_limit_failure_covers_all_categories_and_skips_transient(
+    failed_check: str, detail: str, fix_hint: str, expected_category: str
+) -> None:
+    from mvdirector.retry import classify_model_limit_failure
+
+    report = QCReport(
+        passed=False,
+        score=0.45,
+        checks=[
+            CheckResult(
+                name=failed_check,
+                status=CheckStatus.FAILED,
+                score=0.35,
+                hard=True,
+                detail=detail,
+                fix_hint=fix_hint,
+            )
+        ],
+    )
+    assert classify_model_limit_failure(report) == expected_category
+
+    # Non-structural / non-vision failures (e.g. blur, face_framing, transient errors) do NOT
+    # trigger model-limit classification.
+    blur_report = QCReport(
+        passed=False,
+        score=0.40,
+        checks=[
+            CheckResult(
+                name="blur",
+                status=CheckStatus.FAILED,
+                score=0.20,
+                hard=True,
+                detail="Image too blurry.",
+            )
+        ],
+    )
+    assert classify_model_limit_failure(blur_report) is None
+    soft_report = QCReport(
+        passed=True,
+        score=0.78,
+        checks=[
+            CheckResult(
+                name=failed_check,
+                status=CheckStatus.PASSED,
+                score=0.78,
+                hard=False,
+                detail=detail,
+            )
+        ],
+    )
+    assert classify_model_limit_failure(soft_report) is None
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_shot_runner_stops_after_two_model_limit_failures_without_workarounds(
+    project: Project,
+    analysis: Any,
+    sample_png: bytes,
+    max_concurrency: int,
+) -> None:
+    from mvdirector.models import AssetState, ReferenceSet
+    from mvdirector.qc.factory import QualityGates
+    from mvdirector.retry import RetryPolicy
+    from tests.conftest import FakeComfy
+
+    project.config.retry.max_attempts = 4
+    project.config.retry.lipsync_fallback = True
+    templates = load_templates(project, ["still", "i2v"])
+
+    ref_file = project.path("assets/reference/default_front.png")
+    ref_file.parent.mkdir(parents=True, exist_ok=True)
+    ref_file.write_bytes(sample_png)
+    ref_set = ReferenceSet(
+        sheet="assets/reference/default_front.png",
+        panels={"front": "assets/reference/default_front.png"},
+    )
+
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        num_frames=97,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        wardrobe="default",
+        still=AssetState(attempts_allowed=4),
+        still_prompt="Top-down bird's-eye view straight down onto a wet street.",
+        motion_prompt="Camera hovers cleanly overhead.",
+        audio_slice=AudioSlice(path="assets/audio/s001.wav", start=0.0, end=4.0, head_handle=0.0),
+    )
+    manifest = Manifest(
+        title="Model Limit Stop Test",
+        duration=8.0,
+        fps=24,
+        character=Character(
+            name="The Performer",
+            appearance="Performer in dark coat.",
+            wardrobe=[WardrobeState(id="default", description="Dark coat.")],
+            references={"default": ref_set},
+        ),
+        visual_bible=VisualBible(style="Cinema", palette="Cool", lighting="Overcast"),
+        shots=[shot],
+    )
+    project.save_manifest(manifest)
+
+    class _ModelLimitImageGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(
+                passed=False,
+                score=0.45,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        score=0.35,
+                        hard=True,
+                        detail=(
+                            "Camera stayed at eye-level instead of true top-down bird's-eye angle."
+                        ),
+                        fix_hint="Render from overhead zenith camera elevation.",
+                    )
+                ],
+            )
+
+    class _PassVideoGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95, checks=[])
+
+    fake = FakeComfy(png=sample_png)
+    comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+    gates = QualityGates(
+        image=_ModelLimitImageGate(),  # type: ignore[arg-type]
+        video=_PassVideoGate(),  # type: ignore[arg-type]
+        face_analyzer=None,
+    )
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        gates,
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.STILL], shot_ids=["s001"])
+
+    saved = project.load_manifest()
+    state = saved.shot("s001").still
+    # Stops automatically after 2 consecutive failures (does NOT burn attempts 3 or 4).
+    assert len(state.attempts) == 2
+    assert len(fake.queued) == 2
+    assert state.status is AssetStatus.EXHAUSTED
+    assert state.exhausted_reason == "model_limit"
+    assert state.model_limit is not None
+    assert state.model_limit.category == "extreme_camera_angle"
+    assert state.model_limit.label == "Model Limit"
+    assert state.model_limit.explanation
+    assert state.model_limit.suggested_fixes
+
+
+def test_recreate_sketch_reject_supersede_and_accept_clears_model_limit(
+    project: Project, analysis: Any, sample_png: bytes, tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Explicit still recreation/sketch/video-reject discard old still; accept clears limit."""
+    from PIL import Image
+
+    from mvdirector.models import AssetState
+    from mvdirector.retry import detect_model_limit
+
+    manifest = planner.build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    project.config.retry.max_attempts = 2
+    project.config.retry.keep_still_on_video_fail = False
+    shot = manifest.shots[0]
+    shot.type = ShotType.BROLL
+    shot.character = None
+    shot.characters = []
+
+    still_path = project.asset_path(shot, AssetKind.STILL, 1)
+    still_path.parent.mkdir(parents=True, exist_ok=True)
+    still_path.write_bytes(sample_png)
+    shot.still_restarts = 1
+    shot.still.status = AssetStatus.PASSED
+    shot.still.selected_attempt = 1
+    shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="old",
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.9),
+        )
+    ]
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png)
+
+    class _Prov:
+        @contextmanager
+        def lease(self, proj: Any) -> Any:
+            yield ComfyClient(proj.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+
+    class _FailGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(
+                passed=False,
+                score=0.3,
+                checks=[
+                    CheckResult(
+                        name="blur", status=CheckStatus.FAILED, hard=True, detail="too blurry"
+                    )
+                ],
+            )
+
+    monkeypatch.setattr(
+        api,
+        "build_quality_gates",
+        lambda _c, _l: QualityGates(
+            image=_FailGate(),  # type: ignore[arg-type]
+            video=_FailGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+    )
+
+    # 1. Explicit regenerate_still(..., strategy="recreate") must supersede prior still so failing
+    # recreation does NOT restore the discarded attempt 1.
+    res = api.regenerate_still(
+        project.root, shot.id, strategy="recreate", skip_preflight=True, comfy_provider=_Prov()
+    )
+    after = res.manifest.shot(shot.id)
+    assert after.still.status is AssetStatus.EXHAUSTED
+    assert after.still.selected_attempt != 1
+    assert after.still_restarts == 0
+
+    # 2. attach_shot_sketch(..., reset_still=True) also supersedes prior passing still.
+    sketch_file = tmp_path / "sketch.png"
+    Image.new("RGB", (64, 64), (100, 100, 100)).save(sketch_file)
+    m2 = project.load_manifest()
+    s2 = m2.shot(shot.id)
+    s2.still_restarts = 1
+    s2.still.status = AssetStatus.PASSED
+    s2.still.selected_attempt = 2
+    s2.still.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.INITIAL,
+            seed=2,
+            prompt="old2",
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.92),
+        )
+    )
+    project.save_manifest(m2)
+    api.attach_shot_sketch(project.root, shot.id, sketch_file, reset_still=True)
+    m2_after = project.load_manifest()
+    assert m2_after.shot(shot.id).still.superseded_through >= 2
+    assert m2_after.shot(shot.id).still_restarts == 0
+
+    # 3. review_policy.reject(target=VIDEO) with keep_still_on_video_fail=False supersedes still.
+    m3 = project.load_manifest()
+    s3 = m3.shot(shot.id)
+    s3.still_restarts = 1
+    s3.still.status = AssetStatus.PASSED
+    s3.still.attempts.append(
+        Attempt(
+            number=3,
+            strategy=RetryStrategy.INITIAL,
+            seed=3,
+            prompt="old3",
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.93),
+        )
+    )
+    review_policy.reject(m3, shot.id, "replace still too", AssetKind.VIDEO, project.config)
+    assert s3.still.superseded_through >= 3
+    assert s3.still_restarts == 0
+
+    # 4. accept_still clears stale exhausted_reason and model_limit.
+    s3.still.status = AssetStatus.EXHAUSTED
+    s3.still.selected_attempt = 3
+    s3.still.exhausted_reason = "model_limit"
+    s3.still.model_limit = detect_model_limit(
+        AssetState(
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="p",
+                    qc=QCReport(
+                        passed=False,
+                        score=0.4,
+                        checks=[
+                            CheckResult(
+                                name="vision_spec",
+                                status=CheckStatus.FAILED,
+                                hard=True,
+                                detail="Eye-level instead of bird's-eye angle.",
+                            )
+                        ],
+                    ),
+                ),
+                Attempt(
+                    number=2,
+                    strategy=RetryStrategy.NEW_SEED,
+                    seed=2,
+                    prompt="p",
+                    qc=QCReport(
+                        passed=False,
+                        score=0.4,
+                        checks=[
+                            CheckResult(
+                                name="vision_spec",
+                                status=CheckStatus.FAILED,
+                                hard=True,
+                                detail="Eye-level instead of bird's-eye angle.",
+                            )
+                        ],
+                    ),
+                ),
+            ]
+        )
+    )
+    review_policy.accept_still(m3, shot.id)
+    assert s3.still.status is AssetStatus.PASSED
+    assert s3.still.exhausted_reason is None
+    assert s3.still.model_limit is None
+
+
+def test_repair_still_works_after_deferred_still_rejection(
+    project: Project, analysis: Any, sample_png: bytes, monkeypatch: Any
+) -> None:
+    """Deferred reject(STILL) supersedes auto-restore yet allows explicit repair_still."""
+    manifest = planner.build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    shot = manifest.shots[0]
+    shot.type = ShotType.BROLL
+    shot.character = None
+    shot.characters = []
+
+    still_path = project.asset_path(shot, AssetKind.STILL, 1)
+    still_path.parent.mkdir(parents=True, exist_ok=True)
+    still_path.write_bytes(sample_png)
+    shot.still.status = AssetStatus.PASSED
+    shot.still.selected_attempt = 1
+    shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt=shot.still_prompt,
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.9),
+        )
+    ]
+
+    # Deferred rejection supersedes attempt 1 so auto still_restart can never resurrect it.
+    review_policy.reject(manifest, shot.id, "fix background prop", AssetKind.STILL, project.config)
+    assert shot.review.decision is ReviewDecision.REJECTED
+    assert shot.still.superseded_through == 1
+    assert shot.still.active_attempt() is None
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png)
+
+    class _Prov:
+        @contextmanager
+        def lease(self, proj: Any) -> Any:
+            yield ComfyClient(proj.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+
+    class _PassGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95, checks=[])
+
+    monkeypatch.setattr(
+        api,
+        "build_quality_gates",
+        lambda _c, _l: QualityGates(
+            image=_PassGate(),  # type: ignore[arg-type]
+            video=_PassGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+    )
+
+    # Explicit "Apply Frame Edit" (api.repair_still) must locate the superseded on-disk still
+    # instead of raising ConfigError: no active still image on disk to repair.
+    res = api.repair_still(
+        project.root,
+        shot.id,
+        "replace background lamp",
+        skip_preflight=True,
+        comfy_provider=_Prov(),
+    )
+    repaired = res.manifest.shot(shot.id)
+    assert repaired.still.status is AssetStatus.PASSED
+    assert repaired.still.selected_attempt == 2
+    assert repaired.still.attempts[-1].strategy is RetryStrategy.REPAIR_STILL
+    assert fake.upload_files == [still_path.name]
