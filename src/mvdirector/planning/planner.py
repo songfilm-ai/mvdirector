@@ -11,6 +11,7 @@ a rule-based director fills the same fields so the pipeline still runs end to en
 from __future__ import annotations
 
 import hashlib
+import itertools
 import logging
 import math
 import re
@@ -1962,13 +1963,54 @@ _EMPTY_SCENE_EXPLICIT_RE = re.compile(
     r"empty\s+of\s+people|completely\s+empty|uninhabited|devoid\s+of\s+people)\b",
     flags=re.IGNORECASE,
 )
+_EMPTY_ENV_PLACE_NOUN = (
+    r"room|hall|hallway|corridor|aisle|nave|chapel|church|cathedral|sanctuary|temple|"
+    r"stage|theater|theatre|auditorium|balcony|gallery|lobby|foyer|staircase|stairs|"
+    r"street|alley|alleyway|road|avenue|bridge|plaza|courtyard|square|platform|station|"
+    r"rooftop|terrace|deck|dock|pier|floor|interior|space|venue|club|bar|diner|cafe|"
+    r"studio|warehouse|gym|classroom|library|bedroom|kitchen|parlor|saloon"
+)
+_EMPTY_ENV_CUE_RE = re.compile(
+    rf"\b(?:"
+    rf"(?:no|zero|without)\s+(?:(?:visible|living|human)\s+)?(?:people|person|persons|"
+    rf"performers?|singers?|musicians?|instrumentalists?|figures?|humans?|occupants?|"
+    rf"crowd|audience|patrons?|guests?|one)|"
+    rf"nobody|no\s+one|"
+    rf"(?:empty|devoid|void)\s+of\s+(?:people|persons|performers?|singers?|musicians?|"
+    rf"figures?|humans?|life)|"
+    rf"(?:completely|utterly|eerily|still)\s+empty|"
+    rf"uninhabited|unoccupied|vacant|deserted|abandoned|depopulated|"
+    rf"(?:empty|vacant|deserted|unoccupied)\s+(?:[a-z]+(?:-[a-z]+)?\s+){{0,2}}"
+    rf"(?:{_EMPTY_ENV_PLACE_NOUN})"
+    rf")\b",
+    flags=re.IGNORECASE,
+)
+_OCCUPIED_VENUE_CUE_RE = re.compile(
+    r"\b(?:crowded|bustling|packed|jam[\s-]?packed|swarming|teeming|thronging|lively|"
+    r"throng|audience|spectators|onlookers|patrons|guests|diners|clubgoers|attendees|"
+    r"customers|passengers|commuters|pedestrians|passersby|bystanders|"
+    r"filled\s+with\s+(?:people|fans|guests|patrons|listeners|dancers))\b",
+    flags=re.IGNORECASE,
+)
 _PERFORMER_CUE_RE = re.compile(
-    r"\b(?:singer|vocalist|performer|artist|musician|band|duet|couple|pair|"
-    r"man|woman|boy|girl|person|people|figure|figures|crowd|dancer|"
+    r"\b(?:singer|vocalist|performer|artist|musician|instrumentalist|accompanist|"
+    r"soloist|band|duet|trio|quartet|quintet|choir|chorus|orchestra|ensemble|couple|pair|"
+    r"rapper|emcee|dj|conductor|maestro|busker|"
+    r"cellist|violinist|violist|fiddler|bassist|guitarist|pianist|keyboardist|organist|"
+    r"drummer|percussionist|saxophonist|trumpeter|trombonist|flutist|flautist|harpist|"
+    r"accordionist|banjoist|"
+    r"(?:piano|guitar|bass|violin|cello|drum|horn|flute|sax|keyboard|synth)\s+player|"
+    r"man|woman|boy|girl|person|people|figure|figures|crowd|dancer|protagonist|actor|actress|"
     r"he|him|his|she|her|hers|they|them|their|"
-    r"face|eyes|hands|arms|shoulders|"
+    r"face|eyes|mouth|lips|hands|arms|shoulders|"
+    r"sings?|singing|vocal(?:s|izing)?|rap(?:ping|s)?|perform(?:s|ing|ed)?|"
+    r"play(?:s|ing)?\s+(?:the\s+|a\s+|an\s+)?"
+    r"(?:piano|guitar|bass|violin|cello|drums?|percussion|sax(?:ophone)?|trumpet|horn|"
+    r"flute|harp|keys|keyboard|synth(?:esizer)?|organ|accordion|banjo|ukulele|instrument|"
+    r"chords?|melody|music)|"
+    r"strumming|plucking|bowing|fingerpicking|drumming|conducting|mouthing|"
     r"standing|sitting|walking|running|leaning|turning|looking|gazing|watching|"
-    r"holding|wearing|dressed|kneeling|stepping|reaching|dancing|moving)\b",
+    r"holding|wearing|dressed|kneeling|stepping|reaching|dancing|moving|striding|pacing)\b",
     flags=re.IGNORECASE,
 )
 
@@ -1976,7 +2018,8 @@ _PERFORMER_CUE_RE = re.compile(
 _NEGATED_PEOPLE_RE = re.compile(
     r"\b(?:no|zero|without|empty\s+of|free\s+of|devoid\s+of|uninhabited\s+by)\s+"
     r"(?:(?:human|living|visible|other)\s+)?"
-    r"(?:people|persons?|faces?|figures?|performers?|singers?|dancers?|crowds?|humans?|"
+    r"(?:people|persons?|faces?|figures?|performers?|singers?|musicians?|instrumentalists?|"
+    r"dancers?|crowds?|audiences?|patrons?|guests?|diners?|spectators?|onlookers?|humans?|"
     r"silhouettes?|presence)\b",
     re.IGNORECASE,
 )
@@ -2061,7 +2104,39 @@ def _is_empty_scene_prompt(
         return False
     if characters and _characters_in_text(cleaned, characters):
         return False
-    return not bool(_PERFORMER_CUE_RE.search(cleaned))
+    positive_text = _NEGATED_PEOPLE_RE.sub("", cleaned)
+    return not bool(
+        _PERFORMER_CUE_RE.search(positive_text) or _OCCUPIED_VENUE_CUE_RE.search(positive_text)
+    )
+
+
+def is_empty_unoccupied_scene(
+    still_prompt: str,
+    motion_prompt: str = "",
+    characters: dict[str, Character] | None = None,
+) -> bool:
+    """True when prompts explicitly depict an empty/unoccupied space with no human subject."""
+    raw_still = (still_prompt or "").strip()
+    raw_motion = (motion_prompt or "").strip()
+    if not raw_still and not raw_motion:
+        return False
+    if not (_EMPTY_ENV_CUE_RE.search(raw_still) or _EMPTY_ENV_CUE_RE.search(raw_motion)):
+        return False
+    for text in (raw_still, raw_motion):
+        if not text:
+            continue
+        cleaned = _INANIMATE_FIGURE_RE.sub("", _NEGATED_PEOPLE_RE.sub("", text)).strip()
+        if not cleaned:
+            continue
+        if characters and _characters_in_text(cleaned, characters):
+            return False
+        if (
+            _PERFORMER_CUE_RE.search(cleaned)
+            or _OCCUPIED_VENUE_CUE_RE.search(cleaned)
+            or _BROLL_PEOPLE_RE.search(cleaned)
+        ):
+            return False
+    return True
 
 
 _LEAD_VOCALIST_ROLE_RE = re.compile(
@@ -2172,6 +2247,31 @@ def _is_solo_vocal_track(
     return len(solo_voices) == 1
 
 
+_SINGER_ROLE_RE = re.compile(
+    r"\b(?:lead\s+(?:vocal(?:ist)?|singer|performer)|"
+    r"co[\s-]*(?:lead|singer|vocal(?:ist)?)|"
+    r"(?:primary|main|solo|backing|harmony|featured)\s+(?:vocal(?:ist)?|singer)|"
+    r"vocal(?:ist)?|singer|soloist|duet|harmonist|chorister|crooner|"
+    r"rapper|emcee|frontman|frontwoman|soprano|mezzo|alto|tenor|baritone|bass)\b",
+    flags=re.IGNORECASE,
+)
+_EXPLICIT_NON_SINGING_RE = re.compile(
+    r"\b(?:non[\s-]*singing|not\s+singing|does\s+not\s+sing|doesn't\s+sing|"
+    r"silent\s+(?:character|figure|role|witness|observer|companion|partner)|"
+    r"mute\s+(?:character|figure|role)|cameo)\b",
+    flags=re.IGNORECASE,
+)
+_SUPPORTING_ARCHETYPE_RE = re.compile(
+    r"\b(?:supporting(?:\s+(?:character|role|figure|actor))?|story[\s_]+partner|"
+    r"antagonist|bystander|passerby|spectator|witness|onlooker|extra|"
+    r"priest|cleric|pastor|minister|monk|nun|chaplain|deacon|bishop|"
+    r"bartender|waiter|waitress|clerk|attendant|guard|officer|detective|inspector|"
+    r"judge|doctor|nurse|driver|chauffeur|shopkeeper|merchant|villager|"
+    r"creature|monster|ghost)\b",
+    flags=re.IGNORECASE,
+)
+
+
 def _register_rank(char: Character) -> int:
     text = f"{char.name} {char.appearance}"
     low = len(_LOW_REGISTER_RE.findall(text))
@@ -2179,25 +2279,82 @@ def _register_rank(char: Character) -> int:
     return -1 if low > high else (1 if high > low else 0)
 
 
+def _character_singer_tier(
+    cid: str,
+    char: Character,
+    *,
+    lyric_named: set[str] | None = None,
+) -> int:
+    """Rank character singer likelihood: 2=singer, 1=principal, 0=supporting, -1=silent."""
+    role_text = f"{cid.replace('_', ' ')} {char.name} {char.appearance}".strip()
+    if _EXPLICIT_NON_SINGING_RE.search(role_text):
+        return -1
+    if (lyric_named and cid in lyric_named) or _SINGER_ROLE_RE.search(role_text):
+        return 2
+    if _SUPPORTING_ARCHETYPE_RE.search(role_text):
+        return 0
+    return 1
+
+
+def _voice_f0_polarity(
+    f0: float | None,
+    all_positive_f0s: Sequence[float],
+) -> int:
+    """Classify a voice's acoustic F0 into low (-1), mid/unknown (0), or high (+1) polarity."""
+    if f0 is None or f0 <= 0.0:
+        return 0
+    if f0 < 175.0:
+        return -1
+    if f0 >= 235.0:
+        return 1
+    if len(all_positive_f0s) >= 2:
+        lo, hi = min(all_positive_f0s), max(all_positive_f0s)
+        if hi - lo >= 30.0:
+            midpoint = 0.5 * (lo + hi)
+            return -1 if f0 < midpoint else 1
+    return 0
+
+
 def _map_voices_to_characters(analysis: Analysis, manifest: Manifest) -> dict[str, str]:
-    """Map diarized solo voice ids ('voice_1', 'voice_2') to ``manifest.characters`` ids."""
+    """Map diarized solo voice ids ('voice_1', 'voice_2') to ``manifest.characters`` ids.
+
+    1. Honor explicit lyric-section speaker-tag overlaps first.
+    2. For remaining voices and cast, prioritize singing/principal roles over non-singing
+       supporting/cameo characters (unless no singer remains) and match diarized F0 polarity
+       to character vocal register rather than blindly zipping ascending by register.
+    """
     if not analysis.vocal_turns or len(manifest.characters) < 2:
         return {}
     voice_f0: dict[str, list[float]] = {}
     for turn in analysis.vocal_turns:
         if turn.voice == BOTH_VOICES:
             continue
-        voice_f0.setdefault(turn.voice, []).append(turn.median_f0_hz or 0.0)
+        if (
+            turn.median_f0_hz is not None
+            and math.isfinite(turn.median_f0_hz)
+            and turn.median_f0_hz > 0.0
+        ):
+            voice_f0.setdefault(turn.voice, []).append(turn.median_f0_hz)
+        else:
+            voice_f0.setdefault(turn.voice, [])
     if not voice_f0:
         return {}
-    ordered_voices = sorted(voice_f0, key=lambda v: statistics.median(voice_f0[v]))
+    voice_med_f0: dict[str, float | None] = {
+        v: (statistics.median(vals) if vals else None) for v, vals in voice_f0.items()
+    }
+    ordered_voices = sorted(
+        voice_f0,
+        key=lambda v: (voice_med_f0[v] is None, voice_med_f0[v] or 0.0, v),
+    )
 
     overlaps: dict[tuple[str, str], float] = {}
+    lyric_named_chars: set[str] = set()
     for line in analysis.lyric_lines:
-        if line.start is None or line.end is None or not line.section:
+        if not line.section:
             continue
         named = _characters_in_text(line.section, manifest.characters)
-        if len(named) != 1:
+        lyric_named_chars.update(named)
+        if line.start is None or line.end is None or len(named) != 1:
             continue
         cid = named[0]
         for turn in analysis.vocal_turns:
@@ -2218,12 +2375,86 @@ def _map_voices_to_characters(analysis: Analysis, manifest: Manifest) -> dict[st
         return mapping
 
     remaining_voices = [v for v in ordered_voices if v not in mapping]
-    remaining_chars = sorted(
-        (cid for cid in manifest.characters if cid not in used_chars),
-        key=lambda cid: _register_rank(manifest.characters[cid]),
+    remaining_chars = [
+        (idx, cid, char)
+        for idx, (cid, char) in enumerate(manifest.characters.items())
+        if cid not in used_chars
+    ]
+    if not remaining_voices or not remaining_chars:
+        return mapping
+
+    all_positive_f0s = [f0 for f0 in voice_med_f0.values() if f0 is not None and f0 > 0.0]
+    rem_pos_f0s = [f0 for v in remaining_voices if (f0 := voice_med_f0[v]) is not None]
+    distinct_rem_f0 = (
+        len(rem_pos_f0s) == len(remaining_voices)
+        and len(rem_pos_f0s) >= 2
+        and (max(rem_pos_f0s) - min(rem_pos_f0s)) >= 15.0
     )
-    for voice, cid in zip(remaining_voices, remaining_chars):
-        mapping[voice] = cid
+    voice_rel_dir: dict[str, float] = {}
+    if distinct_rem_f0:
+        n_v = len(remaining_voices)
+        for pos, v in enumerate(remaining_voices):
+            voice_rel_dir[v] = -1.0 + (2.0 * pos / (n_v - 1))
+    else:
+        for v in remaining_voices:
+            voice_rel_dir[v] = 0.0
+
+    total_chars = len(manifest.characters)
+    char_meta = {
+        cid: (
+            _character_singer_tier(cid, char, lyric_named=lyric_named_chars),
+            _register_rank(char),
+            idx,
+        )
+        for idx, cid, char in remaining_chars
+    }
+    pool = sorted(
+        remaining_chars,
+        key=lambda item: (-char_meta[item[1]][0], item[2].name == "", item[0]),
+    )[: max(len(remaining_voices) + 3, 7)]
+
+    def _pair_score(voice: str, cid: str) -> float:
+        tier, c_reg, c_idx = char_meta[cid]
+        v_pol = _voice_f0_polarity(voice_med_f0[voice], all_positive_f0s)
+        score = tier * 100.0
+        if v_pol != 0:
+            if c_reg != 0:
+                score += 25.0 if v_pol == c_reg else -25.0
+            else:
+                score += 2.0
+        score += voice_rel_dir[voice] * c_reg * 5.0
+        score += (total_chars - c_idx) * 0.05
+        return score
+
+    k = min(len(remaining_voices), len(pool))
+    if k <= 4 and len(pool) <= 8:
+        best_perm: tuple[int, ...] | None = None
+        best_total = float("-inf")
+        for perm in itertools.permutations(range(len(pool)), k):
+            total = sum(
+                _pair_score(remaining_voices[v_i], pool[p_i][1]) for v_i, p_i in enumerate(perm)
+            )
+            if total > best_total:
+                best_total = total
+                best_perm = perm
+        if best_perm is not None:
+            for v_i, p_i in enumerate(best_perm):
+                mapping[remaining_voices[v_i]] = pool[p_i][1]
+        return mapping
+
+    candidates = sorted(
+        ((_pair_score(v, cid), v, cid) for v in remaining_voices for _, cid, _ in pool),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    assigned_chars: set[str] = set()
+    for _score, v, cid in candidates:
+        if v in mapping or cid in assigned_chars:
+            continue
+        mapping[v] = cid
+        assigned_chars.add(cid)
+        if len(assigned_chars) >= k:
+            break
     return mapping
 
 
@@ -2256,14 +2487,26 @@ def _resolve_designator_cue(
         voice_key = f"voice_{idx}"
         if voice_map and voice_key in voice_map:
             return voice_map[voice_key]
-        ordered = sorted(characters, key=lambda cid: _register_rank(characters[cid]))
+        ordered = sorted(
+            characters,
+            key=lambda cid: (
+                -_character_singer_tier(cid, characters[cid]),
+                _register_rank(characters[cid]),
+            ),
+        )
         if 1 <= idx <= len(ordered):
             return ordered[idx - 1]
     want_rank = (
         -1 if _LOW_REGISTER_RE.search(cue_key) else (1 if _HIGH_REGISTER_RE.search(cue_key) else 0)
     )
     if want_rank != 0:
-        matches = [cid for cid, char in characters.items() if _register_rank(char) == want_rank]
+        matches = [
+            cid
+            for cid, char in characters.items()
+            if _register_rank(char) == want_rank and _character_singer_tier(cid, char) >= 1
+        ]
+        if not matches:
+            matches = [cid for cid, char in characters.items() if _register_rank(char) == want_rank]
         if len(matches) == 1:
             return matches[0]
     return None
@@ -3698,6 +3941,37 @@ def is_non_facial_lipsync_staging(camera_angle: str, still_prompt: str) -> bool:
     )
 
 
+def reconcile_empty_scene_lipsync_shot(
+    shot: Shot,
+    *,
+    characters: dict[str, Character] | None = None,
+) -> bool:
+    """Convert an explicitly empty/unoccupied ``LIPSYNC`` shot to uninhabited ``BROLL``.
+
+    Prevents forcing a singing figure into an empty room, hallway, or aisle shot when the
+    visual prompts explicitly depict an unoccupied environment with no human subject present.
+    """
+    if shot.type is not ShotType.LIPSYNC:
+        return False
+    if not is_empty_unoccupied_scene(shot.still_prompt, shot.motion_prompt, characters):
+        return False
+    log.info(
+        "%s: converting explicitly empty-scene lipsync shot to uninhabited broll",
+        shot.id,
+    )
+    shot.type = ShotType.BROLL
+    shot.character = None
+    shot.characters = []
+    shot.singers = []
+    shot.wardrobe = None
+    shot.character_wardrobes = {}
+    shot.lock_mouth = False
+    shot.requires_audio_input = False
+    reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
+    _reconcile_shot_framing_prompts(shot)
+    return True
+
+
 def reconcile_lipsync_non_face_shot(shot: Shot, *, has_other_lipsync: bool) -> bool:
     """Demote an impossible non-facial ``LIPSYNC`` shot to mouth-locked ``PERFORMANCE``.
 
@@ -4143,11 +4417,12 @@ def _apply_creative(
         shot.motion_prompt = _BROLL_PACE_MOTION[pace_label(shot.intensity)]
     else:
         shot.motion_prompt = creative.motion_prompt
-    reconcile_shot_framing_from_prompt(
-        shot,
-        lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
-    )
-    _reconcile_shot_framing_prompts(shot)
+    if not reconcile_empty_scene_lipsync_shot(shot, characters=characters):
+        reconcile_shot_framing_from_prompt(
+            shot,
+            lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
+        )
+        _reconcile_shot_framing_prompts(shot)
 
 
 def _resolve_props(bible: VisualBible, raw_props: list[str], shot_id: str) -> list[str]:

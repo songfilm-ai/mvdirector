@@ -288,6 +288,33 @@ class ProfileRouter:
             return False
         return base_requires_audio
 
+    @staticmethod
+    def requires_audio_input(profile: ResolvedProfile) -> bool:
+        """True when ``profile`` strictly requires an audio input binding."""
+        if profile.capabilities.modality != "video":
+            return False
+        return bool(set(profile.template.bindings.required) & {"audio", "audio_2", "audio_video"})
+
+    @classmethod
+    def is_audio_only_profile(cls, profile: ResolvedProfile) -> bool:
+        """True when ``profile`` is a lip-sync / vocal-audio-driven video workflow.
+
+        Mix-conditioned silent choreography/motion workflows (``audio_source == 'mix'`` or
+        non-vocal ``outputs_audio == False``) are not lip-sync-only profiles, so non-lip-sync
+        dance shots can still route to them.
+        """
+        if profile.capabilities.modality != "video":
+            return False
+        caps = profile.capabilities
+        if caps.audio_source == "mix":
+            return False
+        if "duet_audio_masks" in caps.inputs:
+            return True
+        has_audio_input = bool({"audio_stem", "audio_video"} & caps.inputs)
+        if not has_audio_input and not cls.requires_audio_input(profile):
+            return False
+        return caps.outputs_audio or caps.audio_source == "vocals"
+
     def satisfies_shot(
         self,
         profile: ResolvedProfile,
@@ -296,6 +323,7 @@ class ProfileRouter:
         *,
         effective_requires_audio: bool | None = None,
         strict_optional_caps: bool = True,
+        allow_audio_only: bool = True,
     ) -> bool:
         """True if ``profile`` meets ``shot``'s modality, audio, and optional input needs."""
         req_audio = (
@@ -307,6 +335,13 @@ class ProfileRouter:
                 else effective_requires_audio
             )
         )
+        if (
+            kind is AssetKind.VIDEO
+            and not req_audio
+            and not allow_audio_only
+            and self.is_audio_only_profile(profile)
+        ):
+            return False
         required_inputs: list[str] = []
         if strict_optional_caps:
             if kind is AssetKind.VIDEO:
@@ -381,6 +416,7 @@ class ProfileRouter:
         excluded: set[str],
         effective_requires_audio: bool,
         strict_optional_caps: bool = False,
+        allow_audio_only: bool = True,
     ) -> ResolvedProfile | None:
         profile = self._profiles.get(slot_name)
         if profile is None or slot_name in excluded:
@@ -393,6 +429,7 @@ class ProfileRouter:
             kind,
             effective_requires_audio=effective_requires_audio,
             strict_optional_caps=strict_optional_caps,
+            allow_audio_only=allow_audio_only,
         ):
             return None
         return profile
@@ -780,6 +817,7 @@ class ProfileRouter:
                 excluded=excluded,
                 effective_requires_audio=req_audio,
                 strict_optional_caps=True,
+                allow_audio_only=(req_audio or rule.requires_audio is False),
             )
             if cand is not None:
                 return cand

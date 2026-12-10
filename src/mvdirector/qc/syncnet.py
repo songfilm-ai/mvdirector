@@ -21,7 +21,8 @@ import os
 import pickle
 import threading
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -330,6 +331,49 @@ def score_embedding_sequences(
 # --------------------------------------------------------------------------- pure-PyTorch model
 
 
+# Metal's MPS runtime shares process-wide command queue and allocator state; serialize all
+# MPS initialization, inference, tensor transfers, and cleanup across concurrent instances.
+_MPS_LOCK = threading.RLock()
+_MODEL_LOAD_LOCK = threading.Lock()
+_MODEL_POOL_LOCK = threading.Lock()
+
+
+@dataclass
+class _SharedModelEntry:
+    model: Any
+    refcount: int = 0
+
+
+_MODEL_POOL: dict[tuple[str, int, int, str, int], _SharedModelEntry] = {}
+
+
+def _is_mps_device(device: str) -> bool:
+    return device.strip().lower().startswith("mps")
+
+
+def _synchronize_mps(torch_mod: Any) -> None:
+    if torch_mod is None:
+        return
+    mps = getattr(torch_mod, "mps", None)
+    sync = getattr(mps, "synchronize", None)
+    if callable(sync):
+        with contextlib.suppress(RuntimeError):
+            sync()
+
+
+@contextlib.contextmanager
+def _mps_guard(torch_mod: Any, device: str) -> Iterator[None]:
+    """Serialize MPS operations process-wide and drain Metal before releasing the lock."""
+    if not _is_mps_device(device):
+        yield
+        return
+    with _MPS_LOCK:
+        try:
+            yield
+        finally:
+            _synchronize_mps(torch_mod)
+
+
 def _import_torch() -> Any:
     try:
         import torch
@@ -556,15 +600,17 @@ def _load_stable_syncnet_checkpoint(torch_mod: Any, model_path: Path | None, dev
 
     def _load(path: Path) -> Any:
         model = build_stable_syncnet(torch_mod)
-        checkpoint = torch_mod.load(str(path), map_location=device, weights_only=True)
+        map_location = "cpu" if _is_mps_device(device) else device
+        checkpoint = torch_mod.load(str(path), map_location=map_location, weights_only=True)
         state_dict = (
             checkpoint["state_dict"]
             if isinstance(checkpoint, dict) and "state_dict" in checkpoint
             else checkpoint
         )
         model.load_state_dict(state_dict, strict=True)
-        model.to(device)
-        model.eval()
+        with _mps_guard(torch_mod, device):
+            model.to(device)
+            model.eval()
         return model
 
     load_errors = (
@@ -606,6 +652,72 @@ def _load_stable_syncnet_checkpoint(torch_mod: Any, model_path: Path | None, dev
 # --------------------------------------------------------------------------- scorer
 
 
+def _model_pool_key(
+    resolved_path: Path, device: str, torch_mod: Any
+) -> tuple[str, int, int, str, int]:
+    stat = resolved_path.stat()
+    return (str(resolved_path), stat.st_mtime_ns, stat.st_size, device, id(torch_mod))
+
+
+def _acquire_shared_model(
+    torch_mod: Any, model_path: Path | None, device: str
+) -> tuple[tuple[str, int, int, str, int], Any]:
+    """Share one read-only eval model per ``(checkpoint, device)`` across concurrent scorers."""
+    with _MODEL_LOAD_LOCK:
+        resolved = ensure_syncnet_model(model_path=model_path)
+        key = _model_pool_key(resolved, device, torch_mod)
+        with _MODEL_POOL_LOCK:
+            entry = _MODEL_POOL.get(key)
+            if entry is not None:
+                entry.refcount += 1
+                return key, entry.model
+        model = _load_stable_syncnet_checkpoint(torch_mod, model_path, device)
+        final_resolved = ensure_syncnet_model(model_path=model_path)
+        final_key = _model_pool_key(final_resolved, device, torch_mod)
+        reused: Any = None
+        with _MODEL_POOL_LOCK:
+            existing = _MODEL_POOL.get(final_key)
+            if existing is not None:
+                existing.refcount += 1
+                reused = existing.model
+            else:
+                _MODEL_POOL[final_key] = _SharedModelEntry(model=model, refcount=1)
+                return final_key, model
+        if _is_mps_device(device):
+            with _mps_guard(torch_mod, device):
+                del model
+        return final_key, reused
+
+
+def _release_shared_model(
+    torch_mod: Any,
+    device: str,
+    key: tuple[str, int, int, str, int] | None,
+    model_to_drop: Any,
+) -> None:
+    drop_ref: Any = None
+    if key is not None:
+        with _MODEL_POOL_LOCK:
+            entry = _MODEL_POOL.get(key)
+            if entry is not None:
+                entry.refcount -= 1
+                if entry.refcount <= 0:
+                    _MODEL_POOL.pop(key, None)
+                    drop_ref = entry.model
+                    entry.model = None
+            del entry
+    else:
+        drop_ref = model_to_drop
+    del model_to_drop
+    if drop_ref is not None and _is_mps_device(device):
+        with _mps_guard(torch_mod, device):
+            del drop_ref
+            empty_cache = getattr(getattr(torch_mod, "mps", None), "empty_cache", None)
+            if callable(empty_cache):
+                with contextlib.suppress(RuntimeError):
+                    empty_cache()
+
+
 class StableSyncNetScorer:
     """LipSyncScorer using ByteDance LatentSync's ``stable_syncnet.pt`` + MediaPipe."""
 
@@ -629,11 +741,14 @@ class StableSyncNetScorer:
         self._torch: Any = None
         self._device = "cpu"
         self._model: Any = None
+        self._model_key: tuple[str, int, int, str, int] | None = None
         if _encoder is None:
             try:
                 self._torch = _import_torch()
                 self._device = _resolve_device(self._torch, device)
-                self._model = _load_stable_syncnet_checkpoint(self._torch, model_path, self._device)
+                self._model_key, self._model = _acquire_shared_model(
+                    self._torch, model_path, self._device
+                )
             except Exception:
                 self.close()
                 raise
@@ -643,7 +758,15 @@ class StableSyncNetScorer:
             if self._closed:
                 return
             self._closed = True
-            self._model = None
+            model_key = self._model_key
+            self._model_key = None
+            if model_key is not None:
+                self._model = None
+                model_to_drop = None
+            else:
+                model_to_drop = self._model
+                self._model = None
+        _release_shared_model(self._torch, self._device, model_key, model_to_drop)
         if self._owns_faces:
             closer = getattr(self._faces, "close", None)
             if callable(closer):
@@ -655,22 +778,31 @@ class StableSyncNetScorer:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _encode_visual(self, visual_windows: np.ndarray) -> np.ndarray:
+    def _run_model_batch(self, chunk: np.ndarray, *, modality: str) -> np.ndarray:
         torch_mod = self._torch
-        parts: list[np.ndarray] = []
-        for start in range(0, len(visual_windows), self._batch_size):
-            chunk = visual_windows[start : start + self._batch_size]
-            with self._lock:
-                if self._closed or self._model is None:
-                    raise RuntimeError("StableSyncNetScorer has been closed")
-                with torch_mod.no_grad():
-                    batch = torch_mod.from_numpy(chunk).to(self._device, dtype=torch_mod.float32)
-                    parts.append(self._model.encode_visual(batch).cpu().numpy())
+        with _mps_guard(torch_mod, self._device), self._lock:
+            if self._closed or self._model is None:
+                raise RuntimeError("StableSyncNetScorer has been closed")
+            with torch_mod.no_grad():
+                batch = torch_mod.from_numpy(chunk).to(self._device, dtype=torch_mod.float32)
+                encoded = (
+                    self._model.encode_visual(batch)
+                    if modality == "visual"
+                    else self._model.encode_audio(batch)
+                )
+                return np.asarray(encoded.cpu().numpy())
+
+    def _encode_visual(self, visual_windows: np.ndarray) -> np.ndarray:
+        parts = [
+            self._run_model_batch(
+                visual_windows[start : start + self._batch_size], modality="visual"
+            )
+            for start in range(0, len(visual_windows), self._batch_size)
+        ]
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
     def _encode_visual_from_crops(self, crops: list[np.ndarray], n_windows: int) -> np.ndarray:
         """Stream visual windows per batch so long clips do not materialize gigabytes in RAM."""
-        torch_mod = self._torch
         parts: list[np.ndarray] = []
         for start in range(0, n_windows, self._batch_size):
             end = min(start + self._batch_size, n_windows)
@@ -681,25 +813,14 @@ class StableSyncNetScorer:
                 ],
                 axis=0,
             ).astype(np.float32)
-            with self._lock:
-                if self._closed or self._model is None:
-                    raise RuntimeError("StableSyncNetScorer has been closed")
-                with torch_mod.no_grad():
-                    batch = torch_mod.from_numpy(batch_np).to(self._device, dtype=torch_mod.float32)
-                    parts.append(self._model.encode_visual(batch).cpu().numpy())
+            parts.append(self._run_model_batch(batch_np, modality="visual"))
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
     def _encode_audio(self, audio_windows: np.ndarray) -> np.ndarray:
-        torch_mod = self._torch
-        parts: list[np.ndarray] = []
-        for start in range(0, len(audio_windows), self._batch_size):
-            chunk = audio_windows[start : start + self._batch_size]
-            with self._lock:
-                if self._closed or self._model is None:
-                    raise RuntimeError("StableSyncNetScorer has been closed")
-                with torch_mod.no_grad():
-                    batch = torch_mod.from_numpy(chunk).to(self._device, dtype=torch_mod.float32)
-                    parts.append(self._model.encode_audio(batch).cpu().numpy())
+        parts = [
+            self._run_model_batch(audio_windows[start : start + self._batch_size], modality="audio")
+            for start in range(0, len(audio_windows), self._batch_size)
+        ]
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
     def _encode_batches(

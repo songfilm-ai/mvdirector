@@ -482,3 +482,270 @@ def test_build_stable_syncnet_forward_and_checkpoint_roundtrip(tmp_path):
         v2, a2 = reloaded(visual, audio)
     assert torch.allclose(v_emb, v2, atol=1e-5)
     assert torch.allclose(a_emb, a2, atol=1e-5)
+
+
+def test_stable_syncnet_mps_serializes_across_concurrent_instances(tmp_path, monkeypatch):
+    import concurrent.futures
+    import contextlib
+    import threading
+    import time
+
+    ckpt = tmp_path / "stable_syncnet.pt"
+    ckpt.write_bytes(b"weights")
+
+    probe_lock = threading.Lock()
+    active_mps = 0
+    max_active_mps = 0
+    sync_calls = 0
+    empty_cache_calls = 0
+    load_calls = 0
+
+    def _enter_mps() -> None:
+        nonlocal active_mps, max_active_mps
+        with probe_lock:
+            active_mps += 1
+            max_active_mps = max(max_active_mps, active_mps)
+
+    def _exit_mps() -> None:
+        nonlocal active_mps
+        with probe_lock:
+            active_mps -= 1
+
+    class FakeTensor:
+        def __init__(self, arr: np.ndarray, device: str = "cpu") -> None:
+            self.arr = arr
+            self.device = device
+
+        def to(self, device: str, dtype: object = None) -> FakeTensor:
+            if device == "mps":
+                _enter_mps()
+                try:
+                    time.sleep(0.01)
+                finally:
+                    _exit_mps()
+            return FakeTensor(self.arr, device=device)
+
+        def cpu(self) -> FakeTensor:
+            return FakeTensor(self.arr, device="cpu")
+
+        def numpy(self) -> np.ndarray:
+            return self.arr
+
+    class FakeMPSModule:
+        @staticmethod
+        def synchronize() -> None:
+            nonlocal sync_calls
+            with probe_lock:
+                sync_calls += 1
+
+        @staticmethod
+        def empty_cache() -> None:
+            nonlocal empty_cache_calls
+            with probe_lock:
+                empty_cache_calls += 1
+
+    class FakeTorch:
+        float32 = np.float32
+        cuda = SimpleNamespace(is_available=lambda: False)
+        backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True))
+        mps = FakeMPSModule()
+
+        @staticmethod
+        def no_grad():
+            return contextlib.nullcontext()
+
+        @staticmethod
+        def from_numpy(arr: np.ndarray) -> FakeTensor:
+            return FakeTensor(arr, device="cpu")
+
+        @staticmethod
+        def load(path: str, map_location: str = "cpu", weights_only: bool = True):
+            nonlocal load_calls
+            assert map_location == "cpu"
+            with probe_lock:
+                load_calls += 1
+            return {"state_dict": {}}
+
+    class FakeModel:
+        def load_state_dict(self, state_dict, strict: bool = True) -> None:
+            pass
+
+        def to(self, device: str) -> FakeModel:
+            if device == "mps":
+                _enter_mps()
+                try:
+                    time.sleep(0.01)
+                finally:
+                    _exit_mps()
+            return self
+
+        def eval(self) -> FakeModel:
+            return self
+
+        def encode_visual(self, batch: FakeTensor) -> FakeTensor:
+            assert batch.device == "mps"
+            _enter_mps()
+            try:
+                time.sleep(0.01)
+                out = np.ones((len(batch.arr), 8), dtype=np.float32)
+                out /= np.linalg.norm(out, axis=1, keepdims=True)
+                return FakeTensor(out, device="mps")
+            finally:
+                _exit_mps()
+
+        def encode_audio(self, batch: FakeTensor) -> FakeTensor:
+            assert batch.device == "mps"
+            _enter_mps()
+            try:
+                time.sleep(0.01)
+                out = np.ones((len(batch.arr), 8), dtype=np.float32)
+                out /= np.linalg.norm(out, axis=1, keepdims=True)
+                return FakeTensor(out, device="mps")
+            finally:
+                _exit_mps()
+
+    class ThreadSafeStubFaces:
+        def faces(self, frame):
+            return [Face(height_fraction=0.5, bbox=(20, 20, 80, 80))]
+
+    monkeypatch.setattr(syncnet, "_import_torch", lambda: FakeTorch)
+    monkeypatch.setattr(syncnet, "build_stable_syncnet", lambda torch_mod: FakeModel())
+
+    frames = [np.full((100, 100, 3), 128, dtype=np.uint8) for _ in range(25)]
+    wav = _sine_wave(seconds=1.5, sample_rate=16000)
+
+    def _run_worker(_idx: int) -> float:
+        with StableSyncNetScorer(
+            model_path=ckpt,
+            device="auto",
+            face_analyzer=ThreadSafeStubFaces(),
+            batch_size=8,
+        ) as scorer:
+            assert scorer._device == "mps"
+            measurement = scorer.score(frames, 25.0, wav, 16000, max_lag_seconds=0.2)
+            return measurement.face_presence
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(_run_worker, range(8)))
+
+    assert results == [1.0] * 8
+    assert max_active_mps == 1
+    assert load_calls == 1
+    assert sync_calls >= 17  # 1 load + 8 * (audio + visual) + 1 final release
+    assert empty_cache_calls == 1
+    assert len(syncnet._MODEL_POOL) == 0
+
+
+def test_stable_syncnet_cpu_allows_concurrent_scoring(tmp_path, monkeypatch):
+    import concurrent.futures
+    import contextlib
+    import threading
+
+    ckpt = tmp_path / "stable_syncnet.pt"
+    ckpt.write_bytes(b"weights")
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = arr
+
+        def to(self, device: str, dtype: object = None) -> FakeTensor:
+            return self
+
+        def cpu(self) -> FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self.arr
+
+    class FakeTorch:
+        float32 = np.float32
+        cuda = SimpleNamespace(is_available=lambda: False)
+        backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False))
+
+        @staticmethod
+        def no_grad():
+            return contextlib.nullcontext()
+
+        @staticmethod
+        def from_numpy(arr: np.ndarray) -> FakeTensor:
+            return FakeTensor(arr)
+
+        @staticmethod
+        def load(path: str, map_location: str = "cpu", weights_only: bool = True):
+            return {"state_dict": {}}
+
+    class ConcurrentModel:
+        def load_state_dict(self, state_dict, strict: bool = True) -> None:
+            pass
+
+        def to(self, device: str) -> ConcurrentModel:
+            return self
+
+        def eval(self) -> ConcurrentModel:
+            return self
+
+        def encode_visual(self, batch: FakeTensor) -> FakeTensor:
+            out = np.ones((len(batch.arr), 8), dtype=np.float32)
+            return FakeTensor(out)
+
+        def encode_audio(self, batch: FakeTensor) -> FakeTensor:
+            # Both threads must enter encode_audio concurrently on CPU (barrier would time out
+            # if CPU inference were serialized behind a global lock).
+            barrier.wait()
+            out = np.ones((len(batch.arr), 8), dtype=np.float32)
+            return FakeTensor(out)
+
+    class StubFaces:
+        def faces(self, frame):
+            return [Face(height_fraction=0.5, bbox=(20, 20, 80, 80))]
+
+    monkeypatch.setattr(syncnet, "_import_torch", lambda: FakeTorch)
+    monkeypatch.setattr(syncnet, "build_stable_syncnet", lambda torch_mod: ConcurrentModel())
+
+    frames = [np.full((100, 100, 3), 128, dtype=np.uint8) for _ in range(20)]
+    wav = _sine_wave(seconds=1.5, sample_rate=16000)
+
+    def _run(_idx: int) -> float:
+        with StableSyncNetScorer(
+            model_path=ckpt,
+            device="cpu",
+            face_analyzer=StubFaces(),
+            batch_size=16,
+        ) as scorer:
+            return scorer.score(frames, 25.0, wav, 16000, max_lag_seconds=0.2).face_presence
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        assert list(ex.map(_run, range(2))) == [1.0, 1.0]
+    assert len(syncnet._MODEL_POOL) == 0
+
+
+def test_stable_syncnet_real_torch_mps_concurrent_smoke(tmp_path):
+    import concurrent.futures
+
+    torch = pytest.importorskip("torch")
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    if mps is None or not mps.is_available():
+        pytest.skip("PyTorch MPS backend unavailable")
+
+    ckpt = tmp_path / "stable_syncnet.pt"
+    torch.save({"state_dict": syncnet.build_stable_syncnet(torch).state_dict()}, ckpt)
+    frames = [np.full((100, 100, 3), 128, dtype=np.uint8) for _ in range(25)]
+    wav = _sine_wave(seconds=1.5, sample_rate=16000)
+
+    class StubFaces:
+        def faces(self, frame):
+            return [Face(height_fraction=0.5, bbox=(20, 20, 80, 80))]
+
+    def _run(_idx: int) -> float:
+        with StableSyncNetScorer(
+            model_path=ckpt,
+            device="mps",
+            face_analyzer=StubFaces(),
+            batch_size=8,
+        ) as scorer:
+            return scorer.score(frames, 25.0, wav, 16000, max_lag_seconds=0.2).face_presence
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        assert list(ex.map(_run, range(4))) == [1.0] * 4
+    assert len(syncnet._MODEL_POOL) == 0

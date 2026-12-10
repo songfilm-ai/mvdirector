@@ -49,7 +49,11 @@ def select_escalation_profile(
     capability_check: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Pick the first eligible escalation profile when prior QC failures match a rule."""
-    prior = state.pass_attempts(after_fallback=after_fallback)
+    prior = [
+        a
+        for a in state.pass_attempts(after_fallback=after_fallback)
+        if a.number > state.strategy_reset_through
+    ]
     if not prior:
         return None
     last_qc_attempt = next((a for a in reversed(prior) if a.qc is not None), None)

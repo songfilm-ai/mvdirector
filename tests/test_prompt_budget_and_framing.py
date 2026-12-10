@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from mvdirector.models import (
+    Analysis,
     AudioSlice,
     Character,
     Framing,
@@ -18,6 +19,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     VisualBible,
+    VocalTurn,
     WardrobeState,
 )
 from mvdirector.planning import planner, prompts
@@ -757,3 +759,412 @@ def test_general_framing_contradictions_detect_and_reconcile() -> None:
     assert combo.camera_angle == ""
     assert planner.detect_framing_contradictions(combo) == []
     assert planner.reconcile_shot_framing_from_prompt(combo) is Framing.MEDIUM_CLOSE
+
+
+# ---------------------------------------------------------------------------
+# Voice-to-character mapping & empty-scene lipsync guard (R3 Shard C fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_map_voices_to_characters_prioritizes_singers_and_matches_f0_polarity() -> None:
+    from mvdirector.models import Analysis, LyricLine, TimeSpan, VocalTurn
+
+    # 1. Duet with a non-singing -1 register supporting character listed BEFORE the +1 co-lead:
+    # voice_1 (low F0) matches male lead via overlap; voice_2 (high F0) MUST map to +1 co-lead,
+    # never to the -1 non-singing supporting character.
+    cast_with_supporting = {
+        "lead_baritone": Character(
+            name="Julian",
+            appearance="28-year-old male baritone lead singer with dark wavy hair.",
+        ),
+        "silent_cleric": Character(
+            name="Brother Tomas",
+            appearance="65-year-old male parish priest, non-singing supporting character.",
+        ),
+        "colead_soprano": Character(
+            name="Nadia",
+            appearance="25-year-old female soprano co-lead vocalist with copper hair.",
+        ),
+    }
+    manifest_1 = Manifest(
+        title="DuetPlusSupporting",
+        duration=20.0,
+        fps=24,
+        character=cast_with_supporting["lead_baritone"],
+        characters=cast_with_supporting,
+        visual_bible=VisualBible(style="35mm", palette="cool", lighting="moonlight"),
+    )
+    analysis_1 = Analysis(
+        duration=20.0,
+        tempo_bpm=110.0,
+        beats=[],
+        bars=[],
+        bar_intensity=[],
+        vocal_windows=[TimeSpan(start=0.0, end=20.0)],
+        vocal_turns=[
+            VocalTurn(start=0.0, end=10.0, voice="voice_1", median_f0_hz=128.0),
+            VocalTurn(start=10.0, end=20.0, voice="voice_2", median_f0_hz=285.0),
+        ],
+        lyric_lines=[
+            LyricLine(
+                text="Cold rain on the slate",
+                section="Verse 1: Julian",
+                start=0.5,
+                end=9.5,
+                timing_source="aligned",
+            ),
+            LyricLine(
+                text="Open the lantern",
+                section="Verse 2",
+                start=10.5,
+                end=19.5,
+                timing_source="aligned",
+            ),
+        ],
+    )
+    map_1 = planner._map_voices_to_characters(analysis_1, manifest_1)
+    assert map_1 == {"voice_1": "lead_baritone", "voice_2": "colead_soprano"}
+
+    # 2. No lyric tags at all + supporting priest without explicit "non-singing" tag:
+    # high voice_2 still pairs with female soprano rather than the male parish priest.
+    cast_untagged_support = {
+        "male_lead": Character(
+            name="Julian",
+            appearance="28-year-old male singer with dark wavy hair.",
+        ),
+        "parish_cleric": Character(
+            name="Father Tomas",
+            appearance="65-year-old male parish priest in black cassock.",
+        ),
+        "female_colead": Character(
+            name="Nadia",
+            appearance="25-year-old female singer with copper hair.",
+        ),
+    }
+    manifest_2 = manifest_1.model_copy(
+        update={
+            "character": cast_untagged_support["male_lead"],
+            "characters": cast_untagged_support,
+        }
+    )
+    analysis_untagged = analysis_1.model_copy(update={"lyric_lines": []})
+    map_2 = planner._map_voices_to_characters(analysis_untagged, manifest_2)
+    assert map_2 == {"voice_1": "male_lead", "voice_2": "female_colead"}
+
+    # 3. Same-gender high-F0 duet + non-singing male bystander: both voices map to the singers.
+    cast_same_gender = {
+        "soprano_a": Character(name="Lin", appearance="24-year-old female vocalist."),
+        "bystander": Character(name="Guard", appearance="40-year-old male security guard."),
+        "soprano_b": Character(name="Maya", appearance="26-year-old female co-lead vocalist."),
+    }
+    manifest_3 = manifest_1.model_copy(
+        update={
+            "character": cast_same_gender["soprano_a"],
+            "characters": cast_same_gender,
+        }
+    )
+    analysis_same_gender = analysis_untagged.model_copy(
+        update={
+            "vocal_turns": [
+                VocalTurn(start=0.0, end=10.0, voice="voice_1", median_f0_hz=240.0),
+                VocalTurn(start=10.0, end=20.0, voice="voice_2", median_f0_hz=310.0),
+            ]
+        }
+    )
+    map_3 = planner._map_voices_to_characters(analysis_same_gender, manifest_3)
+    assert set(map_3.values()) == {"soprano_a", "soprano_b"}
+
+    # 4. Reversed roster order (high female first, low male second) aligns with F0 polarity.
+    cast_reversed = {
+        "soprano": Character(name="Nadia", appearance="25-year-old female soprano."),
+        "baritone": Character(name="Julian", appearance="28-year-old male baritone."),
+    }
+    manifest_4 = manifest_1.model_copy(
+        update={
+            "character": cast_reversed["soprano"],
+            "characters": cast_reversed,
+        }
+    )
+    map_4 = planner._map_voices_to_characters(analysis_untagged, manifest_4)
+    assert map_4 == {"voice_1": "baritone", "voice_2": "soprano"}
+
+    # 5. Fallback when no explicit singer exists in remaining cast: still maps cleanly.
+    cast_fallback = {
+        "lead_singer": Character(name="Aria", appearance="20s female indie vocalist."),
+        "story_partner": Character(name="Theo", appearance="20s male courier."),
+    }
+    manifest_5 = manifest_1.model_copy(
+        update={
+            "character": cast_fallback["lead_singer"],
+            "characters": cast_fallback,
+        }
+    )
+    analysis_5 = analysis_1.model_copy(
+        update={
+            "lyric_lines": [
+                LyricLine(
+                    text="Line one",
+                    section="Verse 1: Aria",
+                    start=10.5,
+                    end=19.5,
+                    timing_source="aligned",
+                )
+            ]
+        }
+    )
+    map_5 = planner._map_voices_to_characters(analysis_5, manifest_5)
+    assert map_5 == {"voice_2": "lead_singer", "voice_1": "story_partner"}
+
+
+@pytest.mark.parametrize(
+    ("still_prompt", "motion_prompt"),
+    [
+        (
+            "Wide shot down an empty candlelit sanctuary aisle with dark oak pews.",
+            "Slow steady push-in along the unoccupied wooden aisle as candle flames flicker.",
+        ),
+        (
+            "Empty dim hallway with rain streaking tall arched windows, no people present.",
+            "Gentle camera drift past deserted wooden benches.",
+        ),
+        (
+            "Vacant neon diner interior with steaming coffee mugs on a worn counter.",
+            "Slow lateral track across the empty diner floor.",
+        ),
+        (
+            "Wide shot of an abandoned stone walkway lined with carved angel statues.",
+            "Slow ambient pan across the uninhabited walkway.",
+        ),
+    ],
+)
+def test_empty_scene_lipsync_guard_demotes_unoccupied_shots_to_broll(
+    still_prompt: str, motion_prompt: str
+) -> None:
+    chars = {"lead": Character(name="Julian", appearance="28-year-old male singer.")}
+    assert planner.is_empty_unoccupied_scene(still_prompt, motion_prompt, chars) is True
+
+    shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+    )
+    shot.character = "lead"
+    shot.characters = ["lead"]
+    shot.singers = ["lead"]
+
+    changed = planner.reconcile_empty_scene_lipsync_shot(shot, characters=chars)
+    assert changed is True
+    assert shot.type is ShotType.BROLL
+    assert shot.character is None
+    assert shot.characters == []
+    assert shot.singers == []
+    assert shot.lock_mouth is False
+    assert shot.requires_audio_input is False
+
+
+@pytest.mark.parametrize(
+    ("still_prompt", "motion_prompt"),
+    [
+        (
+            "Medium close-up of Julian singing alone inside an empty stone hallway.",
+            "Julian sings softly while turning toward the arched window.",
+        ),
+        (
+            "Close-up of the vocalist in a deserted warehouse, lips parting on the chorus.",
+            "Slow push-in as the singer delivers the refrain.",
+        ),
+        (
+            "Close singing shot.",
+            "Sings softly.",
+        ),
+        (
+            "Empty stage bathed in spotlight as a lone figure steps forward to sing.",
+            "Slow dolly toward the figure at the microphone.",
+        ),
+    ],
+)
+def test_empty_scene_lipsync_guard_preserves_occupied_shots_in_empty_settings(
+    still_prompt: str, motion_prompt: str
+) -> None:
+    chars = {"lead": Character(name="Julian", appearance="28-year-old male singer.")}
+    assert planner.is_empty_unoccupied_scene(still_prompt, motion_prompt, chars) is False
+
+    shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+    )
+    shot.character = "lead"
+    shot.characters = ["lead"]
+    shot.singers = ["lead"]
+
+    changed = planner.reconcile_empty_scene_lipsync_shot(shot, characters=chars)
+    assert changed is False
+    assert shot.type is ShotType.LIPSYNC
+    assert shot.characters == ["lead"]
+    assert shot.singers == ["lead"]
+
+
+def test_direct_shots_never_forces_singer_into_empty_room_lipsync_shot() -> None:
+    from mvdirector.config import ProjectConfig
+
+    chars = {"lead": Character(name="Julian", appearance="28-year-old male baritone.")}
+    empty_shot = _make_shot(
+        shot_id="s030",
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="Close singing shot.",
+        motion_prompt="Sings.",
+    )
+    sung_shot = _make_shot(
+        shot_id="s031",
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Close singing shot.",
+        motion_prompt="Sings.",
+    )
+    sung_shot.index = 1
+    sung_shot.start = 3.5
+    sung_shot.end = 7.0
+    manifest = Manifest(
+        title="EmptyRoomGuardTest",
+        duration=7.0,
+        fps=24,
+        character=chars["lead"],
+        characters=chars,
+        visual_bible=VisualBible(
+            style="35mm",
+            palette="amber",
+            lighting="candlelight",
+            settings=[SetDesign(name="Sanctuary", description="Dim stone sanctuary.")],
+        ),
+        shots=[empty_shot, sung_shot],
+    )
+
+    class _MockLLM:
+        def complete_json(self, *, system: str, content: object, schema: object) -> object:
+            return planner.ShotBatchReply(
+                shots=[
+                    planner.ShotCreative(
+                        id="s030",
+                        type=ShotType.LIPSYNC,
+                        framing=Framing.WIDE,
+                        setting="Sanctuary",
+                        character="lead",
+                        still_prompt=(
+                            "Wide shot down an empty candlelit sanctuary aisle, no people present."
+                        ),
+                        motion_prompt="Slow push-in down the empty aisle.",
+                    ),
+                    planner.ShotCreative(
+                        id="s031",
+                        type=ShotType.LIPSYNC,
+                        framing=Framing.CLOSE_UP,
+                        setting="Sanctuary",
+                        character="lead",
+                        still_prompt="Close-up of Julian singing in warm candlelight.",
+                        motion_prompt="Julian sings the lyric with subtle head tilt.",
+                    ),
+                ]
+            )
+
+    cfg = ProjectConfig()
+    planner._direct_shots(manifest, cfg, _MockLLM(), solo_vocals=True)  # type: ignore[arg-type]
+
+    s030 = manifest.shot("s030")
+    s031 = manifest.shot("s031")
+    assert s030.type is ShotType.BROLL
+    assert s030.framing is Framing.WIDE
+    assert s030.character is None
+    assert s030.characters == []
+    assert s030.singers == []
+
+    assert s031.type is ShotType.LIPSYNC
+    assert s031.character == "lead"
+    assert s031.characters == ["lead"]
+    assert s031.singers == ["lead"]
+
+
+@pytest.mark.parametrize(
+    ("still_prompt", "motion_prompt"),
+    [
+        (
+            "Crowded club with empty tables in the foreground",
+            "Slow pan",
+        ),
+        (
+            "Bustling diner with empty chairs in the corner",
+            "Static camera",
+        ),
+        (
+            "A solo cellist performing in a deserted cathedral",
+            "Slow dolly in",
+        ),
+        (
+            "A lone guitarist on an empty stage",
+            "Gentle zoom",
+        ),
+    ],
+)
+def test_empty_scene_lipsync_guard_rejects_crowded_or_instrumentalist_false_positives(
+    still_prompt: str, motion_prompt: str
+) -> None:
+    """Empty foreground furniture or instrumentalists in an empty venue are NOT uninhabited."""
+    chars = {"lead": Character(name="Julian", appearance="28-year-old male singer.")}
+    assert planner.is_empty_unoccupied_scene(still_prompt, motion_prompt, chars) is False
+
+    shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+    )
+    shot.character = "lead"
+    shot.characters = ["lead"]
+    shot.singers = ["lead"]
+
+    assert planner.reconcile_empty_scene_lipsync_shot(shot, characters=chars) is False
+    assert shot.type is ShotType.LIPSYNC
+    assert shot.singers == ["lead"]
+
+
+def test_map_voices_to_characters_ignores_non_finite_f0_values() -> None:
+    """Non-finite F0 readings (inf/-inf/nan) must be ignored rather than corrupting polarity."""
+    cast = {
+        "baritone_lead": Character(
+            name="Marcus", appearance="Deep baritone male singer in dark coat."
+        ),
+        "soprano_lead": Character(
+            name="Elena", appearance="Bright soprano female vocalist in silver dress."
+        ),
+    }
+    analysis = Analysis(
+        duration=20.0,
+        tempo_bpm=120.0,
+        beats=[],
+        bars=[],
+        bar_intensity=[],
+        vocal_windows=[],
+        vocal_turns=[
+            VocalTurn.model_construct(
+                start=0.0, end=5.0, voice="voice_1", median_f0_hz=float("inf")
+            ),
+            VocalTurn(start=5.0, end=10.0, voice="voice_1", median_f0_hz=130.0),
+            VocalTurn.model_construct(
+                start=10.0, end=15.0, voice="voice_2", median_f0_hz=float("nan")
+            ),
+            VocalTurn(start=15.0, end=20.0, voice="voice_2", median_f0_hz=260.0),
+        ],
+    )
+    manifest = Manifest(
+        title="Duet",
+        duration=20.0,
+        fps=24,
+        character=cast["baritone_lead"],
+        characters=cast,
+        visual_bible=VisualBible(style="35mm", palette="cool", lighting="dusk"),
+    )
+    mapping = planner._map_voices_to_characters(analysis, manifest)
+    assert mapping == {"voice_1": "baritone_lead", "voice_2": "soprano_lead"}
