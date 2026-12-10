@@ -231,7 +231,7 @@ def reject(
     default_extra = config.attempt_budget(shot.start)
     extra = attempts if attempts is not None else default_extra
     if target is AssetKind.STILL:
-        shot.still.reset(extra, note)
+        shot.still.reset(extra, note, supersede=True)
         # The old clips animate the rejected still; they must not come back for the new one.
         shot.video.reset(default_extra, supersede=True)
     else:

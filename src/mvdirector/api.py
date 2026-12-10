@@ -87,6 +87,7 @@ from mvdirector.models import (
     ReferenceSet,
     RetryStrategy,
     Review,
+    ReviewDecision,
     SetDesign,
     Shot,
     ShotType,
@@ -1731,6 +1732,14 @@ def _has_pending_generation_work(shots: Sequence[Shot], kinds: Sequence[AssetKin
                 or (
                     shot.continuity is ContinuityMode.CONTINUE
                     and shot.still.status is AssetStatus.PENDING
+                )
+                or (
+                    shot.still_restarts > 0
+                    and shot.review.decision is not ReviewDecision.REJECTED
+                    and (
+                        shot.still.status is AssetStatus.PENDING
+                        or shot.still.best_passing_attempt() is not None
+                    )
                 )
             ):
                 return True

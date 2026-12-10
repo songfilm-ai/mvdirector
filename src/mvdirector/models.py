@@ -1613,6 +1613,17 @@ class AssetState(StrictModel):
         ]
         return max(takes, key=lambda a: a.qc.score) if takes else None  # type: ignore[union-attr]
 
+    def best_passing_attempt(self) -> Attempt | None:
+        """Highest-scoring live attempt that passed QC and has a file path."""
+        passing = [
+            a
+            for a in self._live(self.attempts)
+            if a.error is None and a.qc is not None and a.qc.passed and a.path
+        ]
+        if not passing:
+            return None
+        return max(passing, key=lambda a: (a.qc.score, a.number))  # type: ignore[union-attr]
+
     def best_attempt(self, *, beat_motion_bonus: float = 0.0) -> Attempt | None:
         """Highest-scoring non-regressed attempt with a file; hard failures rank last.
 

@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import threading
 import wave
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +16,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from mvdirector import media
+from mvdirector import api, media
 from mvdirector.audio import analysis as audio_mod
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.profiles import ProfileCapabilities, ProfileMetadata
 from mvdirector.comfy.workflow import Binding, OutputSpec, WorkflowBindings, WorkflowTemplate
 from mvdirector.config import ProjectConfig
+from mvdirector.errors import ComfyJobError, ComfyTimeoutError
 from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
 from mvdirector.models import (
     AssetKind,
@@ -33,6 +36,7 @@ from mvdirector.models import (
     Manifest,
     QCReport,
     RetryStrategy,
+    ReviewDecision,
     Shot,
     ShotType,
     VisualBible,
@@ -47,7 +51,8 @@ from mvdirector.qc.lipsync import SyncMeasurement
 from mvdirector.qc.video import VideoQC
 from mvdirector.qc.vision import VisionJudge, VisionVerdict, format_scoring_calibration
 from mvdirector.retry import RetryPolicy
-from tests.conftest import FakeComfy
+from mvdirector.review import policy as review_policy
+from tests.conftest import FakeComfy, needs_ffmpeg
 
 
 class _RecordingLLM:
@@ -824,3 +829,229 @@ def test_tier2_short_lipsync_never_steps_back_to_wide() -> None:
     ]
     planner._enforce_framing_readability_and_cuts(shots, Framing.WIDE)
     assert shots[1].framing is Framing.MEDIUM_CLOSE
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_still_restart_restores_prior_passing_still_on_same_error_and_exhaustion(
+    project: Project,
+    analysis: Any,
+    sample_png: bytes,
+    sample_mp4: bytes,
+    max_concurrency: int,
+) -> None:
+    """Failed/exhausted still restarts restore the prior passing still so video proceeds."""
+    project.config.retry.max_still_restarts = 1
+    project.config.retry.restart_still_on_character_fail = True
+    manifest = planner.build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    shot_a, shot_b = manifest.shots[0], manifest.shots[1]
+    for shot in (shot_a, shot_b):
+        shot.type = ShotType.BROLL
+        shot.character = None
+        shot.characters = []
+        still_path = project.asset_path(shot, AssetKind.STILL, 1)
+        still_path.parent.mkdir(parents=True, exist_ok=True)
+        still_path.write_bytes(sample_png)
+        shot.still.status = AssetStatus.PASSED
+        shot.still.selected_attempt = 1
+        shot.still.attempts = [
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=shot.still_prompt,
+                path=project.rel(still_path),
+                qc=QCReport(passed=True, score=0.9),
+            )
+        ]
+
+    # shot_a's still restart hits a deterministic HTTP 400 twice (_same_error_twice);
+    # shot_b's still restart exhausts its transient infra retries (429 / timeout).
+    class _FailingStillRestartComfy:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.video_calls: dict[str, int] = {}
+
+        def ping(self) -> dict[str, Any]:
+            return {"system": {"comfyui_version": "test"}, "devices": []}
+
+        def free_memory(self) -> None:
+            return None
+
+        def upload(self, path: Path) -> str:
+            return f"up_{path.name}"
+
+        def run(self, graph: dict[str, Any], output: OutputSpec, destination: Path) -> Path:
+            shot_id = destination.name.split("_")[0]
+            if ".mp4" not in output.extensions:
+                if shot_id == shot_a.id:
+                    raise ComfyJobError("HTTP 400 invalid request payload")
+                raise ComfyTimeoutError(60.0, "HTTP 429 rate limited")
+            with self._lock:
+                self.video_calls[shot_id] = self.video_calls.get(shot_id, 0) + 1
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(sample_mp4)
+            return destination
+
+    class _CharFailFirstVideoGate:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._seen: set[str] = set()
+
+        def evaluate(self, path: Path, shot: Shot, *args: Any, **kwargs: Any) -> QCReport:
+            with self._lock:
+                first = shot.id not in self._seen
+                self._seen.add(shot.id)
+            if first:
+                return QCReport(
+                    passed=False,
+                    score=0.35,
+                    checks=[
+                        CheckResult(
+                            name="vision_character",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            score=0.35,
+                            detail="Character likeness mismatch",
+                        )
+                    ],
+                )
+            return QCReport(passed=True, score=0.92, checks=[])
+
+    class _PassImageGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95, checks=[])
+
+    runner = ShotRunner(
+        project,
+        manifest,
+        _FailingStillRestartComfy(),  # type: ignore[arg-type]
+        QualityGates(
+            image=_PassImageGate(),  # type: ignore[arg-type]
+            video=_CharFailFirstVideoGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        load_templates(project, ["t2i", "still", "lipsync", "i2v"]),
+        RunBudget(30),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=[shot_a.id, shot_b.id])
+
+    for shot in (shot_a, shot_b):
+        assert shot.still_restarts == 1
+        assert shot.still.status is AssetStatus.PASSED
+        assert shot.still.selected_attempt == 1
+        assert shot.video.status is AssetStatus.PASSED
+        assert len(shot.video.attempts) == 2
+
+
+@needs_ffmpeg
+def test_video_only_generate_recovers_shots_wedged_in_pending_still_restart(
+    project: Project, analysis: Any, sample_png: bytes, sample_mp4: bytes, monkeypatch: Any
+) -> None:
+    """Video-only api.generate recovers interrupted still restarts without restoring rejects."""
+    manifest = planner.build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    s_same_err, s_transient, s_rejected = manifest.shots[0], manifest.shots[1], manifest.shots[2]
+
+    for shot in (s_same_err, s_transient, s_rejected):
+        shot.type = ShotType.BROLL
+        shot.character = None
+        shot.characters = []
+        still_path = project.asset_path(shot, AssetKind.STILL, 1)
+        still_path.parent.mkdir(parents=True, exist_ok=True)
+        still_path.write_bytes(sample_png)
+        shot.still.status = AssetStatus.PASSED
+        shot.still.selected_attempt = 1
+        shot.still.attempts = [
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=shot.still_prompt,
+                path=project.rel(still_path),
+                qc=QCReport(passed=True, score=0.91),
+            )
+        ]
+
+    # s_same_err was wedged after HTTP 400 twice on restart; s_transient after a 429 abort.
+    s_same_err.still_restarts = 1
+    s_same_err.still.reset(4, "Video attempt 1 failed vision_character")
+    s_same_err.still.attempts.extend(
+        [
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.INITIAL,
+                seed=2,
+                prompt="p",
+                error="HTTP 400 invalid input",
+            ),
+            Attempt(
+                number=3,
+                strategy=RetryStrategy.NEW_SEED,
+                seed=3,
+                prompt="p",
+                error="HTTP 400 invalid input",
+            ),
+        ]
+    )
+    s_same_err.video.reset(4, supersede=True)
+
+    s_transient.still_restarts = 1
+    s_transient.still.reset(4, "Video attempt 1 failed vision_character")
+    s_transient.still.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.INITIAL,
+            seed=2,
+            prompt="p",
+            error="HTTP 429 rate limited",
+        )
+    )
+    s_transient.video.reset(4, supersede=True)
+
+    # Reviewer explicitly rejected s_rejected's still -> must NEVER auto-restore attempt 1.
+    review_policy.reject(
+        manifest, s_rejected.id, "wrong composition", AssetKind.STILL, project.config
+    )
+    assert s_rejected.review.decision is ReviewDecision.REJECTED
+    assert s_rejected.still.superseded_through == 1
+
+    project.save_manifest(manifest)
+    fake = FakeComfy(png=sample_png, mp4=sample_mp4)
+
+    class _Provider:
+        @contextmanager
+        def lease(self, proj: Any) -> Any:
+            yield ComfyClient(proj.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+
+    class _PassGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.94, checks=[])
+
+    monkeypatch.setattr(
+        api,
+        "build_quality_gates",
+        lambda _cfg, _llm: QualityGates(
+            image=_PassGate(),  # type: ignore[arg-type]
+            video=_PassGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+    )
+
+    res = api.generate(
+        project.root,
+        [AssetKind.VIDEO],
+        shots=[s_same_err.id, s_transient.id, s_rejected.id],
+        skip_preflight=True,
+        comfy_provider=_Provider(),
+    )
+    for sid in (s_same_err.id, s_transient.id):
+        healed = res.manifest.shot(sid)
+        assert healed.still.status is AssetStatus.PASSED
+        assert healed.still.selected_attempt == 1
+        assert healed.video.status is AssetStatus.PASSED
+
+    untouched = res.manifest.shot(s_rejected.id)
+    assert untouched.still.status is AssetStatus.PENDING
+    assert untouched.still.selected_attempt is None
+    assert untouched.video.status is AssetStatus.PENDING

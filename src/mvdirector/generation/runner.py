@@ -73,6 +73,7 @@ from mvdirector.models import (
     ReferenceSet,
     RetryStrategy,
     Review,
+    ReviewDecision,
     Shot,
     ShotType,
     VideoRole,
@@ -1028,7 +1029,14 @@ class ShotRunner:
         if state.status is not AssetStatus.PENDING:
             return False
         if kind is AssetKind.VIDEO:
-            return shot.still.status is AssetStatus.PASSED
+            return shot.still.status is AssetStatus.PASSED or (
+                shot.still_restarts > 0
+                and shot.review.decision is not ReviewDecision.REJECTED
+                and (
+                    shot.still.status is AssetStatus.PENDING
+                    or shot.still.best_passing_attempt() is not None
+                )
+            )
         return True
 
     def _build_dag(
@@ -1231,6 +1239,13 @@ class ShotRunner:
                 if self._fall_back_to_performance(shot, state):
                     return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
             self._mark_exhausted(shot, item_kind, state)
+            if (
+                item_kind is AssetKind.STILL
+                and kind is AssetKind.VIDEO
+                and shot.still.status is AssetStatus.PASSED
+                and not self._abort_event.is_set()
+            ):
+                return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
             return None, shot.id
 
         def _finish_cutaway_rescue_still(
@@ -1317,8 +1332,17 @@ class ShotRunner:
                         fallback_still_roots.append(shot)
                     return None, None, None
             if item_kind is AssetKind.VIDEO and shot.still.status is not AssetStatus.PASSED:
-                log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
-                return None, None, shot.id
+                if (
+                    shot.still.status is AssetStatus.PENDING
+                    and shot.still_restarts > 0
+                    and shot.review.decision is not ReviewDecision.REJECTED
+                    and self._can_restart_still(shot)
+                    and not self._still_restart_blocked(shot)
+                ):
+                    return None, _WorkItem(shot=shot, kind=AssetKind.STILL), None
+                if not self._restore_prior_passing_still(shot):
+                    log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
+                    return None, None, shot.id
             if state.status is not AssetStatus.PENDING:
                 if item.cutaway_rescue is not None:
                     next_item, done_id = _finish_cutaway_rescue_still(item.cutaway_rescue)
@@ -1524,6 +1548,13 @@ class ShotRunner:
                 )
                 if qc_job.cutaway_rescue is not None:
                     return _finish_cutaway_rescue_still(qc_job.cutaway_rescue)
+                if (
+                    item_kind is AssetKind.STILL
+                    and self._restore_prior_passing_still(shot)
+                    and kind is AssetKind.VIDEO
+                    and not self._abort_event.is_set()
+                ):
+                    return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
                 return None, shot.id
 
             with self._manifest_lock:
@@ -2983,9 +3014,27 @@ class ShotRunner:
             if kind is AssetKind.VIDEO and not settled and defer_continue_fallback:
                 return True
         if kind is AssetKind.VIDEO and shot.still.status is not AssetStatus.PASSED:
-            # Never spend video time on a still that has not passed QC or been accepted.
-            log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
-            return False
+            if (
+                shot.still.status is AssetStatus.PENDING
+                and shot.still_restarts > 0
+                and shot.review.decision is not ReviewDecision.REJECTED
+                and self._can_restart_still(shot)
+                and not self._still_restart_blocked(shot)
+            ):
+                is_profile_aware_client = isinstance(
+                    self._comfy_provider, ProfileAwareComfyProvider
+                )
+                self._run_asset(
+                    shot,
+                    AssetKind.STILL,
+                    client=None if is_profile_aware_client else client,
+                )
+            if shot.still.status is not AssetStatus.PASSED:
+                self._restore_prior_passing_still(shot)
+            if shot.still.status is not AssetStatus.PASSED:
+                # Never spend video time on a still that has not passed QC or been accepted.
+                log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
+                return False
         is_profile_aware = isinstance(self._comfy_provider, ProfileAwareComfyProvider)
         active_client: ComfyClient | None = None if is_profile_aware else client
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
@@ -3215,6 +3264,8 @@ class ShotRunner:
                         kind.value,
                         attempt.error,
                     )
+                    if kind is AssetKind.STILL:
+                        self._restore_prior_passing_still(shot)
                     break
         except ComfyCancelledError:
             self._set_abort()
@@ -6072,7 +6123,71 @@ class ShotRunner:
         )
         return True
 
+    def _prior_passing_still_for_restart(self, shot: Shot) -> Attempt | None:
+        """Return the highest-scoring live QC-passed still attempt on disk, if any."""
+        if shot.still_restarts <= 0 or shot.review.decision is ReviewDecision.REJECTED:
+            return None
+        passing = [
+            a
+            for a in shot.still._live(shot.still.attempts)
+            if a.error is None
+            and a.qc is not None
+            and a.qc.passed
+            and a.path
+            and self._project.path(a.path).is_file()
+        ]
+        if not passing:
+            return None
+        return max(passing, key=lambda a: (a.qc.score, a.number))  # type: ignore[union-attr]
+
+    def _still_restart_blocked(self, shot: Shot) -> bool:
+        """True when an automatic still restart already hit a stopping condition."""
+        still_state = shot.still
+        if still_state.attempts and self._same_error_twice(still_state, still_state.attempts[-1]):
+            return True
+        return self._asset_attempts_exhausted(
+            shot,
+            AssetKind.STILL,
+            still_state,
+            run_start_attempt=still_state.strategy_reset_through,
+        )
+
+    def _restore_prior_passing_still(self, shot: Shot) -> bool:
+        """Restore a prior QC-passed still when an automatic still restart fails."""
+        if shot.still_restarts <= 0 or shot.still.status is AssetStatus.PASSED:
+            return False
+        prior = self._prior_passing_still_for_restart(shot)
+        if prior is None:
+            return False
+        with self._manifest_lock:
+            shot.still.status = AssetStatus.PASSED
+            shot.still.selected_attempt = prior.number
+            shot.still.director_note = None
+            shot.still.clear_pending_overrides()
+            shot.still_restarts = max(
+                shot.still_restarts, self._project.config.retry.max_still_restarts
+            )
+            self._project.save_manifest(self._manifest)
+        log.warning(
+            "%s still restart failed; restoring prior QC-passed still attempt %d (%s) "
+            "so video can proceed",
+            shot.id,
+            prior.number,
+            prior.path,
+        )
+        self._emit(
+            RunEvent(
+                "asset_passed",
+                asset=AssetKind.STILL.value,
+                shot_id=shot.id,
+                attempt=prior.number,
+            )
+        )
+        return True
+
     def _mark_exhausted(self, shot: Shot, kind: AssetKind, state: AssetState) -> None:
+        if kind is AssetKind.STILL and self._restore_prior_passing_still(shot):
+            return
         _, genre_name = self._analysis_tempo_and_genre()
         bm_bonus = (
             0.05
