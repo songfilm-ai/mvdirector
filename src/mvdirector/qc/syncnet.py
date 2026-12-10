@@ -674,13 +674,19 @@ def _acquire_shared_model(
         model = _load_stable_syncnet_checkpoint(torch_mod, model_path, device)
         final_resolved = ensure_syncnet_model(model_path=model_path)
         final_key = _model_pool_key(final_resolved, device, torch_mod)
+        reused: Any = None
         with _MODEL_POOL_LOCK:
             existing = _MODEL_POOL.get(final_key)
             if existing is not None:
                 existing.refcount += 1
-                return final_key, existing.model
-            _MODEL_POOL[final_key] = _SharedModelEntry(model=model, refcount=1)
-            return final_key, model
+                reused = existing.model
+            else:
+                _MODEL_POOL[final_key] = _SharedModelEntry(model=model, refcount=1)
+                return final_key, model
+        if _is_mps_device(device):
+            with _mps_guard(torch_mod, device):
+                del model
+        return final_key, reused
 
 
 def _release_shared_model(

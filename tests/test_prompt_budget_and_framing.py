@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from mvdirector.models import (
+    Analysis,
     AudioSlice,
     Character,
     Framing,
@@ -18,6 +19,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     VisualBible,
+    VocalTurn,
     WardrobeState,
 )
 from mvdirector.planning import planner, prompts
@@ -1126,3 +1128,43 @@ def test_empty_scene_lipsync_guard_rejects_crowded_or_instrumentalist_false_posi
     assert planner.reconcile_empty_scene_lipsync_shot(shot, characters=chars) is False
     assert shot.type is ShotType.LIPSYNC
     assert shot.singers == ["lead"]
+
+
+def test_map_voices_to_characters_ignores_non_finite_f0_values() -> None:
+    """Non-finite F0 readings (inf/-inf/nan) must be ignored rather than corrupting polarity."""
+    cast = {
+        "baritone_lead": Character(
+            name="Marcus", appearance="Deep baritone male singer in dark coat."
+        ),
+        "soprano_lead": Character(
+            name="Elena", appearance="Bright soprano female vocalist in silver dress."
+        ),
+    }
+    analysis = Analysis(
+        duration=20.0,
+        tempo_bpm=120.0,
+        beats=[],
+        bars=[],
+        bar_intensity=[],
+        vocal_windows=[],
+        vocal_turns=[
+            VocalTurn.model_construct(
+                start=0.0, end=5.0, voice="voice_1", median_f0_hz=float("inf")
+            ),
+            VocalTurn(start=5.0, end=10.0, voice="voice_1", median_f0_hz=130.0),
+            VocalTurn.model_construct(
+                start=10.0, end=15.0, voice="voice_2", median_f0_hz=float("nan")
+            ),
+            VocalTurn(start=15.0, end=20.0, voice="voice_2", median_f0_hz=260.0),
+        ],
+    )
+    manifest = Manifest(
+        title="Duet",
+        duration=20.0,
+        fps=24,
+        character=cast["baritone_lead"],
+        characters=cast,
+        visual_bible=VisualBible(style="35mm", palette="cool", lighting="dusk"),
+    )
+    mapping = planner._map_voices_to_characters(analysis, manifest)
+    assert mapping == {"voice_1": "baritone_lead", "voice_2": "soprano_lead"}

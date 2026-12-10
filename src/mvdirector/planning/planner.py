@@ -2329,7 +2329,11 @@ def _map_voices_to_characters(analysis: Analysis, manifest: Manifest) -> dict[st
     for turn in analysis.vocal_turns:
         if turn.voice == BOTH_VOICES:
             continue
-        if turn.median_f0_hz is not None and turn.median_f0_hz > 0.0:
+        if (
+            turn.median_f0_hz is not None
+            and math.isfinite(turn.median_f0_hz)
+            and turn.median_f0_hz > 0.0
+        ):
             voice_f0.setdefault(turn.voice, []).append(turn.median_f0_hz)
         else:
             voice_f0.setdefault(turn.voice, [])
@@ -2413,10 +2417,11 @@ def _map_voices_to_characters(analysis: Analysis, manifest: Manifest) -> dict[st
         tier, c_reg, c_idx = char_meta[cid]
         v_pol = _voice_f0_polarity(voice_med_f0[voice], all_positive_f0s)
         score = tier * 100.0
-        if v_pol != 0 and c_reg != 0:
-            score += 25.0 if v_pol == c_reg else -25.0
-        elif v_pol != 0 and c_reg == 0:
-            score += 2.0
+        if v_pol != 0:
+            if c_reg != 0:
+                score += 25.0 if v_pol == c_reg else -25.0
+            else:
+                score += 2.0
         score += voice_rel_dir[voice] * c_reg * 5.0
         score += (total_chars - c_idx) * 0.05
         return score
