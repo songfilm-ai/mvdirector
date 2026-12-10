@@ -202,7 +202,14 @@ class VideoQC:
             if 0 < drop_n < len(frames) - 1:
                 frames = frames[drop_n:]
         expected_internal_cuts = (
-            max(0, len(shot.internal_cuts) - 1) if (shot.allow_cuts and shot.internal_cuts) else 0
+            max(0, len(shot.internal_cuts) - 1)
+            if (
+                shot.allow_cuts
+                and shot.internal_cuts
+                and shot.type is not ShotType.LIPSYNC
+                and not shot.singers
+            )
+            else 0
         )
         if genre is not None or tempo_bpm is not None:
             temporal_checks = (

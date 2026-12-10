@@ -1735,16 +1735,25 @@ class SubCutBlock(StrictModel):
     )
     prompt: str = Field(
         default="",
+        max_length=500,
         description="Visual action or angle change for this sub-cut interval.",
     )
     camera_motion: str = Field(
         default="",
+        max_length=200,
         description="Optional camera movement cue for this sub-cut interval.",
     )
     beat_aligned: bool = Field(
         default=True,
         description="Whether the boundary was snapped to a detected musical beat.",
     )
+
+    @field_validator("start_offset", "end_offset", mode="before")
+    @classmethod
+    def _reject_bool_offsets(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("SubCutBlock offsets must be numeric, not boolean.")
+        return value
 
     @model_validator(mode="after")
     def _check_sub_cut_bounds(self) -> SubCutBlock:
@@ -1827,6 +1836,7 @@ class Shot(StrictModel):
     )
     internal_cuts: list[SubCutBlock] = Field(
         default_factory=list,
+        max_length=16,
         description=(
             "Optional beat-timestamped internal sub-cuts rendered inside one clip when the "
             "active video workflow profile declares capabilities.supports_internal_cuts."

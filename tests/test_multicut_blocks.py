@@ -208,3 +208,39 @@ def test_video_qc_temporal_checks_allows_planned_internal_cuts_but_rejects_strob
     strobe = [np.full((32, 32, 3), 10 if i % 2 == 0 else 245, dtype=np.uint8) for i in range(20)]
     res_strobe = qc._temporal_checks(strobe, allow_cuts=True, expected_internal_cuts=2)
     assert res_strobe[0].status.value == "failed"
+
+
+def test_sub_cut_block_rejects_booleans_and_oversized_fields() -> None:
+    with pytest.raises(ValidationError):
+        SubCutBlock(start_offset=False, end_offset=2.0)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        SubCutBlock(start_offset=0.0, end_offset=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        SubCutBlock(start_offset=0.0, end_offset=2.0, prompt="x" * 501)
+    with pytest.raises(ValidationError):
+        SubCutBlock(start_offset=0.0, end_offset=2.0, camera_motion="x" * 201)
+
+
+def test_sanitize_internal_cuts_handles_sub_centisecond_spans_and_cut_token_injection() -> None:
+    # Sub-centisecond span (1.001..1.004) must be skipped rather than raising on rounding.
+    cuts = [
+        SubCutBlock(start_offset=0.0, end_offset=2.5, prompt="opening [cut] fake\ninjection"),
+        SubCutBlock(start_offset=1.001, end_offset=1.004, prompt="tiny sliver"),
+        SubCutBlock(start_offset=2.5, end_offset=5.2, prompt="closing angle"),
+    ]
+    sanitized = sanitize_internal_cuts(cuts, clip_duration=5.2, max_cuts_per_sec=0.5)
+    assert len(sanitized) == 2
+    formatted = format_multicut_prompt(sanitized)
+    # Exactly one [cut] separator between the 2 legitimate segments; embedded [cut] stripped.
+    assert formatted.count("[cut]") == 1
+    assert "\n" not in formatted
+
+
+def test_plan_beat_timestamped_sub_cuts_stress_large_beat_array_and_duplicates() -> None:
+    # 50,000 beats including duplicates, NaN, inf, and booleans must stay fast and bounded.
+    shot = _make_shot(start=100.0, end=109.0, shot_type=ShotType.BROLL)
+    noisy_beats: list[float] = [float("nan"), float("inf"), -5.0]
+    noisy_beats.extend(100.0 + (i % 40) * 0.22 for i in range(50_000))
+    cuts = plan_beat_timestamped_sub_cuts(shot, noisy_beats, max_cuts_per_sec=0.5, max_segments=4)
+    assert 2 <= len(cuts) <= 4
+    assert (len(cuts) - 1) / shot.duration <= 0.5 + 1e-6

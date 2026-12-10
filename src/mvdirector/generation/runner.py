@@ -3399,6 +3399,19 @@ class ShotRunner:
             uses_audio_video = self._video_uses_audio_video(
                 shot, video_template, effective_requires_audio=effective_requires_audio
             )
+            profile_supports_cuts = (
+                profile.capabilities.supports_internal_cuts if profile is not None else False
+            )
+            profile_max_cuts_rate = (
+                profile.capabilities.max_internal_cuts_per_sec if profile is not None else 0.5
+            )
+            if (
+                profile_supports_cuts
+                and shot.internal_cuts
+                and shot.type is not ShotType.LIPSYNC
+                and not shot.singers
+            ):
+                shot.allow_cuts = True
             prompt = prompts.compose_motion_prompt(
                 self._manifest,
                 shot,
@@ -3412,12 +3425,8 @@ class ShotRunner:
                 prompt_cue=self._project.config.comfy.motion_prompt_cue,
                 extra_learned_rules=self._project.config.planning.learned_rules,
                 dialect=profile.prompt_dialect if profile is not None else None,
-                supports_internal_cuts=(
-                    profile.capabilities.supports_internal_cuts if profile is not None else False
-                ),
-                max_internal_cuts_per_sec=(
-                    profile.capabilities.max_internal_cuts_per_sec if profile is not None else 0.5
-                ),
+                supports_internal_cuts=profile_supports_cuts,
+                max_internal_cuts_per_sec=profile_max_cuts_rate,
             )
             extra_cues: list[str] = []
             recognized_vid_img_refs = sum(

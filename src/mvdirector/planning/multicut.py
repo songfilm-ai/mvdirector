@@ -13,6 +13,7 @@ rhythmic pacing without triggering fast-forward / strobe artifacts.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 
 from mvdirector.models import Manifest, Shot, ShotType, SubCutBlock
@@ -21,6 +22,7 @@ MAX_INTERNAL_SEGMENTS = 4
 MIN_SUB_CUT_DURATION_SEC = 1.4
 DEFAULT_MAX_CUTS_PER_SEC = 0.5
 MIN_MULTICUT_CLIP_DURATION_SEC = 3.2
+_EMBEDDED_CUT_TOKEN_RE = re.compile(r"\[\s*cut\s*\]", re.IGNORECASE)
 
 _DEFAULT_ANGLE_PROGRESSION: tuple[str, ...] = (
     "establishing angle setting the scene and mood",
@@ -91,7 +93,7 @@ def plan_beat_timestamped_sub_cuts(
         offset = round(beat - shot.start, 3)
         if min_dwell - 1e-6 <= offset <= (duration - min_dwell) + 1e-6:
             candidate_offsets.append(offset)
-    candidate_offsets.sort()
+    candidate_offsets = sorted(set(candidate_offsets))
 
     chosen: list[float] = []
     beat_aligned = True
@@ -171,16 +173,16 @@ def sanitize_internal_cuts(
     ordered = sorted(cuts, key=lambda c: (c.start_offset, c.end_offset))
     clamped: list[SubCutBlock] = []
     for item in ordered:
-        start = max(0.0, min(clip_duration, float(item.start_offset)))
-        end = max(0.0, min(clip_duration, float(item.end_offset)))
+        start = round(max(0.0, min(clip_duration, float(item.start_offset))), 2)
+        end = round(max(0.0, min(clip_duration, float(item.end_offset))), 2)
         if end <= start:
             continue
         clamped.append(
             SubCutBlock(
-                start_offset=round(start, 2),
-                end_offset=round(end, 2),
-                prompt=item.prompt.strip(),
-                camera_motion=item.camera_motion.strip(),
+                start_offset=start,
+                end_offset=end,
+                prompt=item.prompt.strip()[:500],
+                camera_motion=item.camera_motion.strip()[:200],
                 beat_aligned=item.beat_aligned,
             )
         )
@@ -191,7 +193,7 @@ def sanitize_internal_cuts(
     merged: list[SubCutBlock] = [clamped[0]]
     for nxt in clamped[1:]:
         prev = merged[-1]
-        seg_start = max(prev.end_offset, nxt.start_offset)
+        seg_start = round(max(prev.end_offset, nxt.start_offset), 2)
         if seg_start >= nxt.end_offset:
             continue
         prev_dur = prev.end_offset - prev.start_offset
@@ -201,18 +203,18 @@ def sanitize_internal_cuts(
         if too_short or at_cap:
             combined_prompt = prev.prompt
             if nxt.prompt and nxt.prompt.casefold() not in prev.prompt.casefold():
-                combined_prompt = f"{prev.prompt}; {nxt.prompt}".strip("; ")
+                combined_prompt = f"{prev.prompt}; {nxt.prompt}".strip("; ")[:500]
             merged[-1] = SubCutBlock(
                 start_offset=prev.start_offset,
                 end_offset=nxt.end_offset,
                 prompt=combined_prompt,
-                camera_motion=prev.camera_motion or nxt.camera_motion,
+                camera_motion=(prev.camera_motion or nxt.camera_motion)[:200],
                 beat_aligned=prev.beat_aligned and nxt.beat_aligned,
             )
         else:
             merged.append(
                 SubCutBlock(
-                    start_offset=round(seg_start, 2),
+                    start_offset=seg_start,
                     end_offset=nxt.end_offset,
                     prompt=nxt.prompt,
                     camera_motion=nxt.camera_motion,
@@ -222,6 +224,11 @@ def sanitize_internal_cuts(
     return merged if len(merged) >= 2 else []
 
 
+def _clean_segment_text(raw: str) -> str:
+    cleaned = _EMBEDDED_CUT_TOKEN_RE.sub(" ", raw or "")
+    return " ".join(cleaned.split()).strip().rstrip(".")
+
+
 def format_multicut_prompt(sub_cuts: Sequence[SubCutBlock], *, base_motion_prompt: str = "") -> str:
     """Format beat-timestamped sub-cuts into a concise ``0.0-2.4s ... [cut] 2.4-5.1s ...`` cue."""
     if len(sub_cuts) < 2:
@@ -229,13 +236,14 @@ def format_multicut_prompt(sub_cuts: Sequence[SubCutBlock], *, base_motion_promp
     segments: list[str] = []
     for idx, cut in enumerate(sub_cuts):
         pieces: list[str] = []
-        body = cut.prompt.strip()
+        body = _clean_segment_text(cut.prompt)
         if not body and idx == 0 and base_motion_prompt.strip():
-            body = base_motion_prompt.strip()
+            body = _clean_segment_text(base_motion_prompt)
         if body:
-            pieces.append(body.rstrip("."))
-        if cut.camera_motion.strip():
-            pieces.append(cut.camera_motion.strip().rstrip("."))
+            pieces.append(body)
+        cam = _clean_segment_text(cut.camera_motion)
+        if cam:
+            pieces.append(cam)
         desc = (
             ", ".join(pieces)
             if pieces
@@ -257,13 +265,15 @@ def apply_multicut_blocks_to_manifest(
         return 0
     updated = 0
     for shot in manifest.shots:
+        if not is_multicut_eligible(shot):
+            continue
         if shot.internal_cuts:
             sanitized = sanitize_internal_cuts(
                 shot.internal_cuts,
                 clip_duration=shot.duration,
                 max_cuts_per_sec=max_cuts_per_sec,
             )
-            if sanitized and is_multicut_eligible(shot):
+            if sanitized:
                 shot.internal_cuts = sanitized
                 shot.allow_cuts = True
                 updated += 1
