@@ -799,7 +799,7 @@ _INTENTIONAL_GLOWING_EYES_RE = re.compile(
     re.IGNORECASE,
 )
 _EYE_GLOW_MOTION_RE = re.compile(
-    r"\b((?:his|her|their|the\s+singer'?s|the\s+character'?s)\s+)?eyes?\s+"
+    r"\b((?:(?:his|her|their|the\s+singer'?s|the\s+character'?s)\s+)?)eyes?\s+"
     r"(?:glow(?:s|ing)?|radiat(?:e|es|ing)\s+(?:warm\s+|golden\s+|amber\s+|yellow\s+|bright\s+)?light|"
     r"flash(?:es|ing)?\s+(?:with\s+)?(?:bright\s+|warm\s+|golden\s+|amber\s+)?light)\b",
     re.IGNORECASE,
@@ -832,16 +832,36 @@ _LIPSYNC_OPEN_VOWEL_RE = re.compile(
     r"open\s+vowels?\b",
     re.IGNORECASE,
 )
+_SCRUB_MULTI_COMMA_RE = re.compile(r" ?, ?(?:, ?)+")
+_SCRUB_SPACE_PUNCT_RE = re.compile(r" ([,.;:!?])")
+_SCRUB_LEADING_PUNCT_RE = re.compile(r"(^|[.!?] )[,;:]+ ?")
+_ARRANGEMENT_RULE_HINTS: tuple[tuple[str, ...], ...] = (
+    ("brass", "horn"),
+    ("brass", "horn"),
+    ("snare", "kick", "hat", "cymbal", "percussion"),
+    ("string", "synth", "pad", "chord", "piano", "guitar", "orchestra"),
+)
+
+
+def _collapse_spaces_if_needed(text: str) -> str:
+    if not text:
+        return ""
+    if "  " in text or text[0].isspace() or text[-1].isspace():
+        return " ".join(text.split())
+    return text
 
 
 def _cleanup_scrubbed_text(text: str) -> str:
-    cleaned = " ".join(text.split())
+    cleaned = _collapse_spaces_if_needed(text)
     if not cleaned:
         return ""
-    cleaned = re.sub(r" ?, ?(?:, ?)+", ", ", cleaned)
-    cleaned = re.sub(r" ([,.;:!?])", r"\1", cleaned)
-    cleaned = re.sub(r"(^|[.!?] )[,;:]+ ?", r"\1", cleaned)
-    return " ".join(cleaned.split())
+    if "," in cleaned:
+        cleaned = _SCRUB_MULTI_COMMA_RE.sub(", ", cleaned)
+    if any(ch in cleaned for ch in ",.;:!?"):
+        cleaned = _SCRUB_SPACE_PUNCT_RE.sub(r"\1", cleaned)
+    if "," in cleaned or ";" in cleaned or ":" in cleaned:
+        cleaned = _SCRUB_LEADING_PUNCT_RE.sub(r"\1", cleaned)
+    return _collapse_spaces_if_needed(cleaned)
 
 
 def scrub_audio_arrangement_cues(motion_text: str, *, visual_context: str = "") -> str:
@@ -854,9 +874,16 @@ def scrub_audio_arrangement_cues(motion_text: str, *, visual_context: str = "") 
     cleaned = " ".join(motion_text.split())
     if not cleaned:
         return ""
-    cleaned = _ARRANGEMENT_ON_BEAT_RE.sub("on the beat", cleaned)
-    cleaned = _ARRANGEMENT_TOWARD_SECTION_RE.sub("", cleaned)
-    for arr_re, vis_re, repl in _INSTRUMENT_ARRANGEMENT_RULES:
+    low = cleaned.lower()
+    if "fill" in low or "drop" in low or "hit" in low:
+        cleaned = _ARRANGEMENT_ON_BEAT_RE.sub("on the beat", cleaned)
+    if "toward" in low or "into" in low:
+        cleaned = _ARRANGEMENT_TOWARD_SECTION_RE.sub("", cleaned)
+    for (arr_re, vis_re, repl), hints in zip(
+        _INSTRUMENT_ARRANGEMENT_RULES, _ARRANGEMENT_RULE_HINTS
+    ):
+        if not any(h in low for h in hints):
+            continue
         if visual_context and vis_re.search(visual_context):
             continue
         cleaned = arr_re.sub(repl, cleaned)
@@ -874,21 +901,25 @@ def scrub_emissive_eye_glitches(
     cleaned = " ".join(motion_text.split())
     if not cleaned:
         return ""
-    context = f"{visual_context} {style}"
-    if not _INTENTIONAL_GLOWING_EYES_RE.search(context):
-        cleaned = _EYE_GLOW_MOTION_RE.sub(
-            lambda m: f"{m.group(1) or ''}eyes catch soft ambient light", cleaned
-        )
+    low = cleaned.lower()
+    has_eye = "eye" in low
+    has_puls = "puls" in low
+    if not has_eye and not has_puls:
+        return _cleanup_scrubbed_text(cleaned)
+    context = f"{visual_context} {style}" if (visual_context or style) else ""
+    if has_eye and (not context or not _INTENTIONAL_GLOWING_EYES_RE.search(context)):
+        cleaned = _EYE_GLOW_MOTION_RE.sub(r"\1eyes catch soft ambient light", cleaned)
+        if "glisten" in low:
 
-        def _repl_glisten(m: re.Match[str]) -> str:
-            prefix = m.group(1) or ""
-            verb = m.group(2).lower()
-            if verb.endswith("ing"):
-                return f"{prefix}eyes catching soft ambient light"
-            return f"{prefix}eyes soften with natural catchlights"
+            def _repl_glisten(m: re.Match[str]) -> str:
+                prefix = m.group(1) or ""
+                verb = m.group(2).lower()
+                if verb.endswith("ing"):
+                    return f"{prefix}eyes catching soft ambient light"
+                return f"{prefix}eyes soften with natural catchlights"
 
-        cleaned = _EYE_GLISTEN_MOTION_RE.sub(_repl_glisten, cleaned)
-    if not _INTENTIONAL_LIGHT_PULSE_RE.search(context):
+            cleaned = _EYE_GLISTEN_MOTION_RE.sub(_repl_glisten, cleaned)
+    if has_puls and (not context or not _INTENTIONAL_LIGHT_PULSE_RE.search(context)):
         cleaned = _LIGHT_PULSE_MOTION_RE.sub(r"\1 shifts gently", cleaned)
     return _cleanup_scrubbed_text(cleaned)
 
@@ -898,9 +929,13 @@ def scrub_lipsync_mouth_conflicts(motion_text: str) -> str:
     cleaned = " ".join(motion_text.split())
     if not cleaned:
         return ""
-    cleaned = _LIPSYNC_QUOTED_TIMING_RE.sub("", cleaned)
-    cleaned = _LIPSYNC_JAW_WIDE_RE.sub("singing with expressive intensity", cleaned)
-    cleaned = _LIPSYNC_OPEN_VOWEL_RE.sub("with natural vocal expression", cleaned)
+    if "'" in cleaned or '"' in cleaned:
+        cleaned = _LIPSYNC_QUOTED_TIMING_RE.sub("", cleaned)
+    low = cleaned.lower()
+    if "jaw" in low:
+        cleaned = _LIPSYNC_JAW_WIDE_RE.sub("singing with expressive intensity", cleaned)
+    if "vowel" in low:
+        cleaned = _LIPSYNC_OPEN_VOWEL_RE.sub("with natural vocal expression", cleaned)
     return _cleanup_scrubbed_text(cleaned)
 
 
