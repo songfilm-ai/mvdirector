@@ -561,7 +561,8 @@ _NON_REALISTIC_STYLE_RE = re.compile(
     r"(?:plastic|vinyl|porcelain)[\s-]+(?:doll\w*|toy\w*|world|aesthetic|look|style|pop)|"
     r"fashion[\s-]+doll\w*|dollhouse|mannequin\w*|hyper[\s-]?glossy|camp[\s-]+pop|"
     r"figurine|chibi|mascot|watercolor|oil\s+painting|painterly|comic(?:\s+book)?|illustrat\w+|"
-    r"vector\s+art|pixel\s+art|low[\s-]?poly|neon|synthwave|vaporwave|cyberpunk|pop\s+art|"
+    r"vector\s+art|flat\s+vector|pixel\s+art|low[\s-]?poly|paper[\s-]?cutout|needle[\s-]?felt|"
+    r"toy[\s-]?brick|webcomic|doodle|neon|synthwave|vaporwave|cyberpunk|pop\s+art|"
     r"ukiyo[\s-]?e|glossy)\b",
     re.IGNORECASE,
 )
@@ -4935,9 +4936,14 @@ def compose_motion_prompt(
 
     parts: list[str] = []
     if previz_attached:
+        previz_surface = (
+            "realistic textures and lighting"
+            if is_realistic_style(manifest.visual_bible.style)
+            else "the target visual style's textures and lighting"
+        )
         parts.append(
             "Use the previz reference video to define the pacing, camera angles, camera "
-            "movement, and framing, mapping realistic textures and lighting onto the scene."
+            f"movement, and framing, mapping {previz_surface} onto the scene."
         )
         if shot.previz_mapping.strip():
             parts.append(f"Stand-in mapping: {shot.previz_mapping.strip()}")

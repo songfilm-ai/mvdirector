@@ -218,6 +218,33 @@ def test_previz_generate_lock_cli_and_runner_upload(
     )
 
 
+@pytest.mark.parametrize(
+    ("style", "expect_realistic"),
+    [
+        ("35mm live-action cinema", True),
+        ("", True),
+        ("90s cel anime with hand-painted backgrounds", False),
+        ("Stop-motion claymation miniature set", False),
+        ("Layered paper cutout collage", False),
+        ("Needle felt wool miniature diorama", False),
+        ("Flat vector explainer illustration", False),
+    ],
+)
+def test_previz_motion_prompt_respects_visual_style(
+    project, analysis, style: str, expect_realistic: bool
+) -> None:
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    manifest.visual_bible.style = style
+    shot = manifest.shot("s001")
+    composed = prompts.compose_motion_prompt(manifest, shot, previz_attached=True)
+    if expect_realistic:
+        assert "mapping realistic textures and lighting onto the scene." in composed
+        assert "target visual style's textures" not in composed
+    else:
+        assert "mapping the target visual style's textures and lighting onto the scene." in composed
+        assert "mapping realistic textures and lighting" not in composed
+
+
 def test_previz_path_rejects_unsafe_shot_id(project) -> None:
     with pytest.raises(ConfigError, match="shot id"):
         project.previz_path("../escape")
