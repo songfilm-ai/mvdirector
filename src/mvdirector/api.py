@@ -1580,6 +1580,51 @@ def _append_profile_workflow_names(
         ):
             names.append(candidate)
 
+    def _profile_modality(candidate: str) -> str | None:
+        if candidate in modality_cache:
+            return modality_cache[candidate]
+        mod: str | None = None
+        if candidate in profiles_cfg:
+            caps = profiles_cfg[candidate].capabilities
+            mod = caps.modality if caps is not None else None
+        elif candidate in workflows:
+            try:
+                bindings_path = project.path(
+                    Path(project.config.comfy.workflows_dir) / workflows[candidate]
+                )
+                tpl = WorkflowTemplate.load(
+                    candidate, bindings_path, root=project.root, environ=project.environ()
+                )
+                meta = tpl.effective_profile(profile_id=candidate)
+                prof = ShotRunner._normalize_legacy_profile(
+                    candidate,
+                    tpl,
+                    ResolvedProfile(profile_id=candidate, template=tpl, metadata=meta),
+                    project.config,
+                )
+                mod = prof.capabilities.modality
+            except Exception:  # noqa: BLE001
+                mod = None
+        if mod is None:
+            if candidate in ("still", "t2i", "skin_fix"):
+                mod = "image"
+            elif candidate in (
+                "i2v",
+                "lipsync",
+                "lipsync_duet",
+                "lipsync_rescue",
+                "hero_video",
+                "broll_video",
+                "draft_video",
+                "motion_transfer",
+                "flf2v",
+                "dance",
+            ):
+                mod = "video"
+        modality_cache[candidate] = mod
+        return mod
+
+    modality_cache: dict[str, str | None] = {}
     if AssetKind.VIDEO in kinds and any(s.requires_audio_input for s in active_shots):
         _add_if_workflow("lipsync")
     kind_modalities = {"image" if k is AssetKind.STILL else "video" for k in kinds}
@@ -1588,9 +1633,14 @@ def _append_profile_workflow_names(
             _add_if_workflow(rule.profile)
     for esc in project.config.retry.profile_escalations:
         if esc.from_profile != "*":
+            from_mod = _profile_modality(esc.from_profile)
+            if from_mod is not None and from_mod not in kind_modalities:
+                continue
             _add_if_workflow(esc.from_profile)
         for target in esc.to_profiles:
-            _add_if_workflow(target)
+            target_mod = _profile_modality(target)
+            if target_mod is None or target_mod in kind_modalities:
+                _add_if_workflow(target)
     for shot in active_shots:
         if AssetKind.STILL in kinds:
             _add_if_workflow(shot.image_profile_override)
@@ -1830,7 +1880,9 @@ def generate(
         if manifest.mode is not ProjectMode.MIX and (
             AssetKind.STILL in effective_kinds or AssetKind.VIDEO in effective_kinds
         ):
-            ready = check_assets(project, manifest, templates, selected_shots)
+            ready = check_assets(
+                project, manifest, templates, selected_shots, kinds=effective_kinds
+            )
             for warning in ready.warnings:
                 emit(RunEvent("warning", message=f"Warning: {warning}"))
             if skip_preflight:
@@ -2080,7 +2132,9 @@ def regenerate_still(
         else:
             router.resolve(shot, AssetKind.STILL, draft=draft, manifest=manifest)
             if manifest.mode is not ProjectMode.MIX:
-                ready = check_assets(project, manifest, templates, [shot_id])
+                ready = check_assets(
+                    project, manifest, templates, [shot_id], kinds=[AssetKind.STILL]
+                )
                 for warning in ready.warnings:
                     emit(RunEvent("warning", message=f"Warning: {warning}"))
                 if skip_preflight:
