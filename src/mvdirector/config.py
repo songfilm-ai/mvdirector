@@ -1882,6 +1882,7 @@ class ProfileEscalationRule(_Section):
     on_failed_checks: list[str] = Field(min_length=1)
     to_profiles: list[str] = Field(min_length=1)
     min_failures: int = Field(default=1, ge=1)
+    exhaust_after_chain: bool = False
 
     @field_validator("min_failures", mode="before")
     @classmethod

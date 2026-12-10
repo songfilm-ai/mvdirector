@@ -556,3 +556,373 @@ def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
     ):
         pat.search(hostile)
     assert time.perf_counter() - t0 < 0.25
+
+
+def test_color_exposure_drift_allows_smooth_warm_pan_and_flags_pop_or_wash() -> None:
+    # Gradual camera glide across warm practical lighting (~0.20 total chroma shift, small steps)
+    # should NOT trigger a false-positive color-cast rejection.
+    smooth_pan = [
+        np.full(
+            (64, 64, 3),
+            [min(255, 120 + i * 2), 120, max(0, 120 - i * 2)],
+            dtype=np.uint8,
+        )
+        for i in range(16)
+    ]
+    smooth_rep = measure_color_exposure_drift(smooth_pan)
+    assert smooth_rep.max_chroma_shift >= 0.14
+    assert smooth_rep.stable is True
+
+    # Sudden mid-clip color-cast pop (~0.18 jump in one step) MUST fail.
+    base = np.full((64, 64, 3), [120, 120, 120], dtype=np.uint8)
+    pop = np.full((64, 64, 3), [120, 140, 185], dtype=np.uint8)
+    pop_frames = [base.copy() for _ in range(6)] + [pop.copy() for _ in range(10)]
+    pop_rep = measure_color_exposure_drift(pop_frames)
+    assert pop_rep.stable is False
+    assert any("color cast" in iss for iss in pop_rep.issues)
+
+    # Extreme gradual global color wash (>= chroma_shift_max + 0.14) MUST still fail.
+    extreme_wash = [
+        np.full(
+            (64, 64, 3),
+            [max(0, 130 - i * 6), min(255, 130 + i * 5), min(255, 130 + i * 4)],
+            dtype=np.uint8,
+        )
+        for i in range(16)
+    ]
+    wash_rep = measure_color_exposure_drift(extreme_wash)
+    assert wash_rep.stable is False
+    assert any("color cast" in iss for iss in wash_rep.issues)
+
+
+def test_video_qc_anomaly_anchored_sampling_catches_mid_gap_transient_artifact() -> None:
+    # 96-frame clip where uniform-5 would sample [0, 24, 48, 72, 95].
+    # Inject a brief localized bright glitch at frame 16 (dead between 0 and 24).
+    base = np.full((72, 128, 3), [60, 65, 70], dtype=np.uint8)
+    frames = [base.copy() for _ in range(96)]
+    frames[16][10:34, 20:52] = [250, 210, 120]  # Localized transient streak/orb (~5% area)
+
+    sampled = VideoQC._sample(frames, 5)
+    assert len(sampled) == 5
+    # Frame 1 and last frame are anchored, and the transient glitch frame 16 is captured!
+    assert np.array_equal(sampled[0], frames[0])
+    assert np.array_equal(sampled[-1], frames[-1])
+    assert any(np.array_equal(s, frames[16]) for s in sampled)
+
+
+def test_video_qc_anomaly_sampling_catches_sustained_half_clip_burst() -> None:
+    # Quiet first 40% followed by sustained alternating localized instability in the latter 60%:
+    # median would get dragged up by the noisy half, whereas the 25th-percentile baseline stays
+    # anchored to the quiet portion and captures a peak instability frame.
+    base = np.full((72, 128, 3), [60, 65, 70], dtype=np.uint8)
+    frames = [base.copy() for _ in range(80)]
+    for i in range(32, 79):
+        if i % 2 == 0:
+            frames[i][16:48, 32:80] = [180, 120, 130]
+        else:
+            frames[i][16:48, 32:80] = [90, 80, 85]
+    # Extra-severe peak ghost at frame 48 (between uniform-5 samples [0, 20, 40, 60, 79]).
+    frames[48][12:56, 24:92] = [245, 220, 210]
+
+    sampled = VideoQC._sample(frames, 5)
+    assert len(sampled) == 5
+    assert np.array_equal(sampled[0], frames[0])
+    assert np.array_equal(sampled[-1], frames[-1])
+    assert any(np.array_equal(s, frames[48]) for s in sampled)
+
+
+def test_video_qc_anomaly_anchored_sampling_stays_uniform_on_smooth_clips_and_edges() -> None:
+    # Smooth clip with zero localized spikes falls back cleanly to uniform spacing.
+    smooth = [
+        np.full((72, 128, 3), [50 + (i // 4), 55 + (i // 4), 60 + (i // 4)], dtype=np.uint8)
+        for i in range(96)
+    ]
+    sampled = VideoQC._sample(smooth, 5)
+    assert len(sampled) == 5
+    expected_indices = [0, 24, 48, 71, 95]
+    for got, idx in zip(sampled, expected_indices):
+        assert np.array_equal(got, smooth[idx])
+
+    # Boundary cases: empty, count <= 0, count >= len(frames), count == 3.
+    assert VideoQC._sample([], 5) == []
+    assert VideoQC._sample(smooth, 0) == []
+    assert len(VideoQC._sample(smooth[:3], 5)) == 3
+    assert len(VideoQC._sample(smooth, 3)) == 3
+
+
+def test_escalation_fails_over_on_content_refusal_and_skips_refused_profile() -> None:
+    from mvdirector.config import ProfileEscalationRule
+    from mvdirector.models import (
+        AssetState,
+        Attempt,
+        CheckResult,
+        CheckStatus,
+        QCReport,
+        RetryStrategy,
+    )
+    from mvdirector.retry import is_content_refusal_error, select_escalation_profile
+
+    assert is_content_refusal_error("Content flagged as potentially sensitive.") is True
+    assert is_content_refusal_error("content_refusal: safety filter blocked") is True
+    assert is_content_refusal_error("HTTP 503 service unavailable") is False
+    assert is_content_refusal_error(None) is False
+
+    rules = [
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=[
+                "vision_spec",
+                "vision_artifacts",
+                "temporal",
+                "motion_smoothness",
+                "content_refusal",
+            ],
+            to_profiles=["cloud_i2v_primary", "cloud_i2v_fallback"],
+            min_failures=2,
+        )
+    ]
+    available = {"i2v", "cloud_i2v_primary", "cloud_i2v_fallback"}
+    qc_fail = QCReport(
+        passed=False,
+        score=0.45,
+        checks=[CheckResult(name="vision_spec", status=CheckStatus.FAILED, hard=True, score=0.3)],
+    )
+
+    # 1 failure on i2v -> wait until min_failures=2.
+    state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="slow dolly forward",
+                profile_id="i2v",
+                qc=qc_fail,
+            )
+        ]
+    )
+    assert select_escalation_profile(state, rules, "i2v", available) is None
+
+    # 2 failures on i2v -> escalate to cloud_i2v_primary.
+    state.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.REWRITE_PROMPT,
+            seed=2,
+            prompt="slow dolly forward",
+            profile_id="i2v",
+            qc=qc_fail,
+        )
+    )
+    assert select_escalation_profile(state, rules, "i2v", available) == "cloud_i2v_primary"
+
+    # cloud_i2v_primary returns a content-safety refusal -> immediately fail over to fallback.
+    state.attempts.append(
+        Attempt(
+            number=3,
+            strategy=RetryStrategy.ESCALATE_PROFILE,
+            seed=3,
+            prompt="slow dolly forward",
+            profile_id="cloud_i2v_primary",
+            error=(
+                "Content flagged as potentially sensitive. Please try different prompts or images."
+            ),
+        )
+    )
+    assert select_escalation_profile(state, rules, "i2v", available) == "cloud_i2v_fallback"
+
+    # Non-refusal infra error on cloud_i2v_primary does NOT trigger content-refusal failover.
+    infra_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="slow dolly forward",
+                profile_id="cloud_i2v_primary",
+                error="Connection reset by peer (502)",
+            )
+        ]
+    )
+    assert select_escalation_profile(infra_state, rules, "cloud_i2v_primary", available) is None
+
+
+def test_escalation_chain_advances_on_qc_fail_and_exhausts_after_final_target() -> None:
+    """Ordered escalation chains advance on both QC failures and refusals, then flag exhausted."""
+    from mvdirector.config import ProfileEscalationRule
+    from mvdirector.models import AssetState, Attempt, QCReport, RetryStrategy
+    from mvdirector.retry import is_escalation_chain_exhausted, select_escalation_profile
+
+    rules = [
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=["vision_spec", "vision_artifacts", "content_refusal"],
+            to_profiles=["cloud_i2v_primary", "cloud_i2v_fallback"],
+            min_failures=1,
+            exhaust_after_chain=True,
+        )
+    ]
+    available = {"i2v", "cloud_i2v_primary", "cloud_i2v_fallback"}
+    qc_fail = QCReport(
+        passed=False,
+        score=0.45,
+        checks=[CheckResult(name="vision_spec", status=CheckStatus.FAILED, hard=True, score=0.3)],
+    )
+
+    # Attempt 1: default profile fails QC -> escalate to primary cloud profile (not exhausted).
+    state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="steady medium pan",
+                profile_id="i2v",
+                qc=qc_fail,
+            )
+        ]
+    )
+    assert select_escalation_profile(state, rules, "i2v", available) == "cloud_i2v_primary"
+    assert not is_escalation_chain_exhausted(state, rules, "i2v", available)
+
+    # Attempt 2: primary cloud profile fails QC -> advance to fallback cloud profile.
+    state.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.ESCALATE_PROFILE,
+            seed=2,
+            prompt="steady medium pan",
+            profile_id="cloud_i2v_primary",
+            qc=qc_fail,
+        )
+    )
+    assert (
+        select_escalation_profile(state, rules, "cloud_i2v_primary", available)
+        == "cloud_i2v_fallback"
+    )
+    assert not is_escalation_chain_exhausted(state, rules, "cloud_i2v_primary", available)
+
+    # Attempt 3: fallback cloud profile fails QC -> no target left, chain is exhausted.
+    state.attempts.append(
+        Attempt(
+            number=3,
+            strategy=RetryStrategy.ESCALATE_PROFILE,
+            seed=3,
+            prompt="steady medium pan",
+            profile_id="cloud_i2v_fallback",
+            qc=qc_fail,
+        )
+    )
+    assert select_escalation_profile(state, rules, "cloud_i2v_fallback", available) is None
+    assert is_escalation_chain_exhausted(state, rules, "cloud_i2v_fallback", available)
+
+    # Content refusal on final fallback also exhausts the chain cleanly.
+    refused_state = AssetState(
+        attempts=[
+            state.attempts[0],
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=2,
+                prompt="steady medium pan",
+                profile_id="cloud_i2v_primary",
+                error="content_refusal: no_media_generated due to unsafe content",
+            ),
+            Attempt(
+                number=3,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=3,
+                prompt="steady medium pan",
+                profile_id="cloud_i2v_fallback",
+                error="content_refusal: policy violation",
+            ),
+        ]
+    )
+    assert is_escalation_chain_exhausted(refused_state, rules, "i2v", available)
+
+    # Transient infra failure on final fallback does NOT prematurely exhaust the chain.
+    infra_state = AssetState(
+        attempts=[
+            state.attempts[0],
+            state.attempts[1],
+            Attempt(
+                number=3,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=3,
+                prompt="steady medium pan",
+                profile_id="cloud_i2v_fallback",
+                error="HTTP 502 Bad Gateway",
+            ),
+        ]
+    )
+    assert not is_escalation_chain_exhausted(infra_state, rules, "cloud_i2v_primary", available)
+
+    # Resetting strategy cycle (e.g., after AI assistant edit) clears exhaustion state.
+    state.strategy_reset_through = 3
+    assert not is_escalation_chain_exhausted(state, rules, "i2v", available)
+
+    # Rules with exhaust_after_chain=False preserve prior retry-until-budget behavior.
+    non_exhaust_rules = [
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=["vision_spec"],
+            to_profiles=["cloud_i2v_primary", "cloud_i2v_fallback"],
+            min_failures=1,
+            exhaust_after_chain=False,
+        )
+    ]
+    state.strategy_reset_through = 0
+    assert not is_escalation_chain_exhausted(
+        state, non_exhaust_rules, "cloud_i2v_fallback", available
+    )
+
+    # Refusal shortcut rule skips same-vendor primary and never steps backwards after final fails.
+    shortcut_rules = [
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=["content_refusal"],
+            to_profiles=["cloud_i2v_fallback"],
+            min_failures=1,
+            exhaust_after_chain=True,
+        ),
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=["vision_spec", "content_refusal"],
+            to_profiles=["cloud_i2v_primary", "cloud_i2v_fallback"],
+            min_failures=1,
+            exhaust_after_chain=True,
+        ),
+    ]
+    shortcut_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="steady medium pan",
+                profile_id="i2v",
+                error="content_refusal: no_media_generated due to unsafe content",
+            )
+        ]
+    )
+    assert (
+        select_escalation_profile(shortcut_state, shortcut_rules, "i2v", available)
+        == "cloud_i2v_fallback"
+    )
+    shortcut_state.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.ESCALATE_PROFILE,
+            seed=2,
+            prompt="steady medium pan",
+            profile_id="cloud_i2v_fallback",
+            qc=qc_fail,
+        )
+    )
+    assert (
+        select_escalation_profile(shortcut_state, shortcut_rules, "cloud_i2v_fallback", available)
+        is None
+    )
+    assert is_escalation_chain_exhausted(
+        shortcut_state, shortcut_rules, "cloud_i2v_fallback", available
+    )

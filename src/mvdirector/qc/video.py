@@ -1143,7 +1143,91 @@ class VideoQC:
 
     @staticmethod
     def _sample(frames: list[np.ndarray], count: int) -> list[Path | np.ndarray]:
+        """Select ``count`` chronological keyframes, anchoring on localized visual-change spikes.
+
+        Purely uniform sampling leaves ~1s blind spots where transient artifacts (brief flashes,
+        stray light streaks, or short double-exposure/ghosting bursts) hide between sampled frames.
+        For ``count >= 4`` on clips longer than ``count``, always anchor Frame 1 and the last
+        frame, reserve up to ``min(2, count - 3)`` interior slots for frames with abnormally high
+        localized (99th-percentile) pixel-change spikes, and place the remaining slots in the
+        largest uncovered chronological gaps. Smooth clips without spikes fall back cleanly to
+        uniform spacing.
+        """
         if count <= 0 or not frames:
             return []
-        indices = np.linspace(0, len(frames) - 1, num=min(count, len(frames))).round().astype(int)
-        return [frames[i] for i in indices]
+        n = len(frames)
+        if count >= n:
+            return list(frames)
+        if count <= 3:
+            indices = np.linspace(0, n - 1, num=count).round().astype(int)
+            return [frames[i] for i in indices]
+
+        # Downsample cheaply in numpy to measure localized frame-to-frame spikes without mutating.
+        small: list[np.ndarray] = []
+        for f in frames:
+            arr = np.asarray(f)
+            if arr.ndim < 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+                indices = np.linspace(0, n - 1, num=count).round().astype(int)
+                return [frames[i] for i in indices]
+            sy = max(1, arr.shape[0] // 54)
+            sx = max(1, arr.shape[1] // 96)
+            sub = arr[::sy, ::sx].astype(np.float32, copy=False)
+            if sub.ndim == 3 and sub.shape[2] > 3:
+                sub = sub[:, :, :3]
+            if not np.all(np.isfinite(sub)):
+                sub = np.nan_to_num(sub, nan=0.0, posinf=255.0, neginf=0.0)
+            small.append(sub)
+
+        if any(s.shape != small[0].shape for s in small[1:]):
+            indices = np.linspace(0, n - 1, num=count).round().astype(int)
+            return [frames[i] for i in indices]
+
+        p99 = np.array(
+            [float(np.percentile(np.abs(b - a), 99)) for a, b in zip(small[:-1], small[1:])],
+            dtype=np.float64,
+        )
+        # Score each interior frame ``1..n-2`` symmetrically against both adjacent transitions so a
+        # brief artifact peaks on the corrupted frame itself rather than the clean frame after it.
+        # Use the 25th percentile as the quiet-motion baseline so sustained half-clip ghosting or
+        # strobing cannot inflate the reference and mask its own spikes.
+        interior_scores = 0.5 * (p99[:-1] + p99[1:])
+        baseline = float(np.percentile(interior_scores, 25)) if interior_scores.size else 0.0
+        spike_floor = max(24.0, baseline * 1.55)
+
+        min_gap = max(2, n // (count * 2))
+        max_anomalies = min(2, count - 3)
+        selected: list[int] = [0, n - 1]
+
+        # Pick strongest interior localized spikes separated by at least ``min_gap`` from anchors.
+        order = np.argsort(interior_scores)[::-1]
+        picked_anomalies = 0
+        for score_idx in order:
+            if picked_anomalies >= max_anomalies:
+                break
+            if float(interior_scores[score_idx]) < spike_floor:
+                break
+            frame_idx = int(score_idx) + 1
+            if all(abs(frame_idx - s) >= min_gap for s in selected):
+                selected.append(frame_idx)
+                picked_anomalies += 1
+
+        if picked_anomalies == 0:
+            indices = np.linspace(0, n - 1, num=count).round().astype(int)
+            return [frames[i] for i in indices]
+
+        # Fill remaining interior slots by bisecting the largest uncovered chronological gaps.
+        selected.sort()
+        while len(selected) < count:
+            best_gap = -1
+            best_mid = -1
+            for a, b in zip(selected[:-1], selected[1:]):
+                gap = b - a
+                if gap > best_gap and gap > 1:
+                    best_gap = gap
+                    best_mid = (a + b) // 2
+            if best_mid < 0 or best_mid in selected:
+                break
+            selected.append(best_mid)
+            selected.sort()
+
+        return [frames[i] for i in selected]
