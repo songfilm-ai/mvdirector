@@ -664,7 +664,12 @@ def test_escalation_fails_over_on_content_refusal_and_skips_refused_profile() ->
 
     assert is_content_refusal_error("Content flagged as potentially sensitive.") is True
     assert is_content_refusal_error("content_refusal: safety filter blocked") is True
+    assert is_content_refusal_error("content_policy_violation: blocked by upstream filter") is True
+    assert is_content_refusal_error("Request rejected by content_checker") is True
+    assert is_content_refusal_error("generation failed: model_moderated") is True
+    assert is_content_refusal_error("content_safety_filter triggered") is True
     assert is_content_refusal_error("HTTP 503 service unavailable") is False
+    assert is_content_refusal_error("retry_policy mismatch") is False
     assert is_content_refusal_error(None) is False
 
     rules = [
@@ -730,6 +735,21 @@ def test_escalation_fails_over_on_content_refusal_and_skips_refused_profile() ->
         )
     )
     assert select_escalation_profile(state, rules, "i2v", available) == "cloud_i2v_fallback"
+
+    # content_policy_violation on primary also triggers immediate escalation to fallback.
+    policy_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="slow dolly forward",
+                profile_id="cloud_i2v_primary",
+                error="Upstream error: content_policy_violation",
+            )
+        ]
+    )
+    assert select_escalation_profile(policy_state, rules, "i2v", available) == "cloud_i2v_fallback"
 
     # Non-refusal infra error on cloud_i2v_primary does NOT trigger content-refusal failover.
     infra_state = AssetState(

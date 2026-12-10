@@ -39,11 +39,11 @@ class AttemptPlan:
 
 
 _CONTENT_REFUSAL_ERROR_RE = re.compile(
-    r"\b(?:content[\s_-]*refusal|content\s+flagged|potentially\s+sensitive|"
-    r"unsafe\s+content|no_media_generated|"
-    r"safety[\s_-]*(?:filter|policy|check|block|violation|refusal)|"
-    r"policy[\s_-]*(?:violation|block|refusal)|prohibited\s+content|"
-    r"moderation[\s_-]*(?:block|refusal|flag)|nsfw)\b",
+    r"\b(?:content[\s_-]*refusal|content[\s_-]*checker|content\s+flagged|"
+    r"potentially\s+sensitive|unsafe\s+content|no_media_generated|model_moderated|"
+    r"(?:content[\s_-]+)?safety[\s_-]*(?:filter|policy|check|block|violation|refusal)|"
+    r"(?:content[\s_-]+)?policy[\s_-]*(?:violation|block|refusal)|prohibited\s+content|"
+    r"(?:content[\s_-]+)?moderation[\s_-]*(?:block|refusal|flag)|nsfw)\b",
     re.IGNORECASE,
 )
 
