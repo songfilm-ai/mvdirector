@@ -1968,15 +1968,16 @@ _EMPTY_ENV_PLACE_NOUN = (
     r"stage|theater|theatre|auditorium|balcony|gallery|lobby|foyer|staircase|stairs|"
     r"street|alley|alleyway|road|avenue|bridge|plaza|courtyard|square|platform|station|"
     r"rooftop|terrace|deck|dock|pier|floor|interior|space|venue|club|bar|diner|cafe|"
-    r"studio|warehouse|gym|classroom|library|bedroom|kitchen|parlor|saloon|pews?|benches?|"
-    r"chairs?|seats?|tables?"
+    r"studio|warehouse|gym|classroom|library|bedroom|kitchen|parlor|saloon"
 )
 _EMPTY_ENV_CUE_RE = re.compile(
     rf"\b(?:"
     rf"(?:no|zero|without)\s+(?:(?:visible|living|human)\s+)?(?:people|person|persons|"
-    rf"performers?|singers?|figures?|humans?|occupants?|crowd|audience|one)|"
+    rf"performers?|singers?|musicians?|instrumentalists?|figures?|humans?|occupants?|"
+    rf"crowd|audience|patrons?|guests?|one)|"
     rf"nobody|no\s+one|"
-    rf"(?:empty|devoid|void)\s+of\s+(?:people|persons|performers?|singers?|figures?|humans?|life)|"
+    rf"(?:empty|devoid|void)\s+of\s+(?:people|persons|performers?|singers?|musicians?|"
+    rf"figures?|humans?|life)|"
     rf"(?:completely|utterly|eerily|still)\s+empty|"
     rf"uninhabited|unoccupied|vacant|deserted|abandoned|depopulated|"
     rf"(?:empty|vacant|deserted|unoccupied)\s+(?:[a-z]+(?:-[a-z]+)?\s+){{0,2}}"
@@ -1984,14 +1985,32 @@ _EMPTY_ENV_CUE_RE = re.compile(
     rf")\b",
     flags=re.IGNORECASE,
 )
+_OCCUPIED_VENUE_CUE_RE = re.compile(
+    r"\b(?:crowded|bustling|packed|jam[\s-]?packed|swarming|teeming|thronging|lively|"
+    r"throng|audience|spectators|onlookers|patrons|guests|diners|clubgoers|attendees|"
+    r"customers|passengers|commuters|pedestrians|passersby|bystanders|"
+    r"filled\s+with\s+(?:people|fans|guests|patrons|listeners|dancers))\b",
+    flags=re.IGNORECASE,
+)
 _PERFORMER_CUE_RE = re.compile(
-    r"\b(?:singer|vocalist|performer|artist|musician|band|duet|couple|pair|rapper|"
-    r"man|woman|boy|girl|person|people|figure|figures|crowd|dancer|"
+    r"\b(?:singer|vocalist|performer|artist|musician|instrumentalist|accompanist|"
+    r"soloist|band|duet|trio|quartet|quintet|choir|chorus|orchestra|ensemble|couple|pair|"
+    r"rapper|emcee|dj|conductor|maestro|busker|"
+    r"cellist|violinist|violist|fiddler|bassist|guitarist|pianist|keyboardist|organist|"
+    r"drummer|percussionist|saxophonist|trumpeter|trombonist|flutist|flautist|harpist|"
+    r"accordionist|banjoist|"
+    r"(?:piano|guitar|bass|violin|cello|drum|horn|flute|sax|keyboard|synth)\s+player|"
+    r"man|woman|boy|girl|person|people|figure|figures|crowd|dancer|protagonist|actor|actress|"
     r"he|him|his|she|her|hers|they|them|their|"
     r"face|eyes|mouth|lips|hands|arms|shoulders|"
-    r"sings?|singing|vocal(?:s|izing)?|rap(?:ping|s)?|"
+    r"sings?|singing|vocal(?:s|izing)?|rap(?:ping|s)?|perform(?:s|ing|ed)?|"
+    r"play(?:s|ing)?\s+(?:the\s+|a\s+|an\s+)?"
+    r"(?:piano|guitar|bass|violin|cello|drums?|percussion|sax(?:ophone)?|trumpet|horn|"
+    r"flute|harp|keys|keyboard|synth(?:esizer)?|organ|accordion|banjo|ukulele|instrument|"
+    r"chords?|melody|music)|"
+    r"strumming|plucking|bowing|fingerpicking|drumming|conducting|mouthing|"
     r"standing|sitting|walking|running|leaning|turning|looking|gazing|watching|"
-    r"holding|wearing|dressed|kneeling|stepping|reaching|dancing|moving)\b",
+    r"holding|wearing|dressed|kneeling|stepping|reaching|dancing|moving|striding|pacing)\b",
     flags=re.IGNORECASE,
 )
 
@@ -1999,7 +2018,8 @@ _PERFORMER_CUE_RE = re.compile(
 _NEGATED_PEOPLE_RE = re.compile(
     r"\b(?:no|zero|without|empty\s+of|free\s+of|devoid\s+of|uninhabited\s+by)\s+"
     r"(?:(?:human|living|visible|other)\s+)?"
-    r"(?:people|persons?|faces?|figures?|performers?|singers?|dancers?|crowds?|humans?|"
+    r"(?:people|persons?|faces?|figures?|performers?|singers?|musicians?|instrumentalists?|"
+    r"dancers?|crowds?|audiences?|patrons?|guests?|diners?|spectators?|onlookers?|humans?|"
     r"silhouettes?|presence)\b",
     re.IGNORECASE,
 )
@@ -2084,7 +2104,10 @@ def _is_empty_scene_prompt(
         return False
     if characters and _characters_in_text(cleaned, characters):
         return False
-    return not bool(_PERFORMER_CUE_RE.search(cleaned))
+    positive_text = _NEGATED_PEOPLE_RE.sub("", cleaned)
+    return not bool(
+        _PERFORMER_CUE_RE.search(positive_text) or _OCCUPIED_VENUE_CUE_RE.search(positive_text)
+    )
 
 
 def is_empty_unoccupied_scene(
@@ -2107,7 +2130,11 @@ def is_empty_unoccupied_scene(
             continue
         if characters and _characters_in_text(cleaned, characters):
             return False
-        if _PERFORMER_CUE_RE.search(cleaned) or _BROLL_PEOPLE_RE.search(cleaned):
+        if (
+            _PERFORMER_CUE_RE.search(cleaned)
+            or _OCCUPIED_VENUE_CUE_RE.search(cleaned)
+            or _BROLL_PEOPLE_RE.search(cleaned)
+        ):
             return False
     return True
 

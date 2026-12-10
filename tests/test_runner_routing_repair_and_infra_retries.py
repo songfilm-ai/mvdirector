@@ -18,7 +18,13 @@ from mvdirector import media
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.router import ProfileRouter
 from mvdirector.comfy.workflow import OutputSpec, WorkflowBindings, WorkflowTemplate
-from mvdirector.config import ProfileEscalationRule, RetryConfig
+from mvdirector.config import (
+    ProfileEscalationRule,
+    ProjectConfig,
+    RetryConfig,
+    RoutingConfig,
+    RoutingRuleConfig,
+)
 from mvdirector.errors import ComfyJobError, ComfyTimeoutError
 from mvdirector.generation.runner import (
     _MAX_INFRA_RETRIES_PER_SHOT,
@@ -46,6 +52,7 @@ from mvdirector.models import (
     SetDesign,
     Shot,
     ShotType,
+    VideoRole,
     VisualBible,
     WardrobeState,
 )
@@ -1436,3 +1443,80 @@ def test_recreate_motion_after_prior_infra_exhaustion_executes_new_attempt_on_no
     assert shot.video.attempts[8].error is None
     assert shot.video.attempts[8].profile_id == "i2v"
     assert shot.video_profile == "i2v"
+
+
+def test_mix_audio_choreography_profile_stays_routable_while_vocal_lipsync_blocked() -> None:
+    def _choreo_template() -> WorkflowTemplate:
+        bindings = WorkflowBindings.model_validate(
+            {
+                "workflow": "w.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "6", "field": "text"}],
+                    "image": [{"node": "1", "field": "image"}],
+                    "audio": [{"node": "4", "field": "audio"}],
+                    "seed": [{"node": "3", "field": "seed"}],
+                    "num_frames": [{"node": "2", "field": "length"}],
+                },
+                "required": ["positive_prompt", "image", "audio", "seed", "num_frames"],
+                "output": {"node": "9", "extensions": [".mp4"]},
+                "profile": {
+                    "id": "dance_choreo",
+                    "capabilities": {
+                        "modality": "video",
+                        "inputs": ["single_still", "audio_stem"],
+                        "outputs_audio": False,
+                        "audio_source": "mix",
+                    },
+                },
+            }
+        )
+        return WorkflowTemplate("dance_choreo", bindings, {})
+
+    templates = {
+        "i2v": _make_video_profile_template("i2v"),
+        "dance_choreo": _choreo_template(),
+        "lipsync_rescue": _make_video_profile_template(
+            "lipsync_rescue", require_audio=True, outputs_audio=True
+        ),
+    }
+    routing = RoutingConfig(
+        rules=[
+            RoutingRuleConfig(modality="video", roles=["dance_sequence"], profile="dance_choreo"),
+            RoutingRuleConfig(
+                modality="video", roles=["high_energy_cut"], profile="lipsync_rescue"
+            ),
+            RoutingRuleConfig(modality="video", profile="i2v"),
+        ]
+    )
+    router = ProfileRouter(
+        ProfileRouter.from_templates(templates, ProjectConfig()).profiles,
+        routing=routing,
+        has_explicit_profiles=True,
+    )
+    dance_shot = Shot(
+        id="s_dance",
+        index=0,
+        start=0.0,
+        end=4.0,
+        num_frames=97,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        video_role=VideoRole.DANCE_SEQUENCE,
+        audio_slice=AudioSlice(path="a.wav", start=0.0, end=4.0, head_handle=0.0),
+    )
+    perf_shot = Shot(
+        id="s_perf",
+        index=1,
+        start=4.0,
+        end=8.0,
+        num_frames=97,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        video_role=VideoRole.HIGH_ENERGY_CUT,
+        audio_slice=AudioSlice(path="a.wav", start=4.0, end=8.0, head_handle=0.0),
+    )
+
+    assert router.is_audio_only_profile(router.profiles["dance_choreo"]) is False
+    assert router.is_audio_only_profile(router.profiles["lipsync_rescue"]) is True
+    assert router.resolve(dance_shot, AssetKind.VIDEO).profile_id == "dance_choreo"
+    assert router.resolve(perf_shot, AssetKind.VIDEO).profile_id == "i2v"

@@ -1083,3 +1083,46 @@ def test_direct_shots_never_forces_singer_into_empty_room_lipsync_shot() -> None
     assert s031.character == "lead"
     assert s031.characters == ["lead"]
     assert s031.singers == ["lead"]
+
+
+@pytest.mark.parametrize(
+    ("still_prompt", "motion_prompt"),
+    [
+        (
+            "Crowded club with empty tables in the foreground",
+            "Slow pan",
+        ),
+        (
+            "Bustling diner with empty chairs in the corner",
+            "Static camera",
+        ),
+        (
+            "A solo cellist performing in a deserted cathedral",
+            "Slow dolly in",
+        ),
+        (
+            "A lone guitarist on an empty stage",
+            "Gentle zoom",
+        ),
+    ],
+)
+def test_empty_scene_lipsync_guard_rejects_crowded_or_instrumentalist_false_positives(
+    still_prompt: str, motion_prompt: str
+) -> None:
+    """Empty foreground furniture or instrumentalists in an empty venue are NOT uninhabited."""
+    chars = {"lead": Character(name="Julian", appearance="28-year-old male singer.")}
+    assert planner.is_empty_unoccupied_scene(still_prompt, motion_prompt, chars) is False
+
+    shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+    )
+    shot.character = "lead"
+    shot.characters = ["lead"]
+    shot.singers = ["lead"]
+
+    assert planner.reconcile_empty_scene_lipsync_shot(shot, characters=chars) is False
+    assert shot.type is ShotType.LIPSYNC
+    assert shot.singers == ["lead"]

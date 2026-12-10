@@ -297,15 +297,23 @@ class ProfileRouter:
 
     @classmethod
     def is_audio_only_profile(cls, profile: ResolvedProfile) -> bool:
-        """True when ``profile`` is an audio-required or audio-driven lip-sync workflow."""
+        """True when ``profile`` is a lip-sync / vocal-audio-driven video workflow.
+
+        Mix-conditioned silent choreography/motion workflows (``audio_source == 'mix'`` or
+        non-vocal ``outputs_audio == False``) are not lip-sync-only profiles, so non-lip-sync
+        dance shots can still route to them.
+        """
         if profile.capabilities.modality != "video":
             return False
-        if cls.requires_audio_input(profile):
+        caps = profile.capabilities
+        if caps.audio_source == "mix":
+            return False
+        if "duet_audio_masks" in caps.inputs:
             return True
-        return bool(
-            ({"audio_stem", "audio_video"} & profile.capabilities.inputs)
-            and profile.capabilities.outputs_audio
-        )
+        has_audio_input = bool({"audio_stem", "audio_video"} & caps.inputs)
+        if not has_audio_input and not cls.requires_audio_input(profile):
+            return False
+        return caps.outputs_audio or caps.audio_source == "vocals"
 
     def satisfies_shot(
         self,
