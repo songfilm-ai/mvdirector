@@ -501,6 +501,10 @@ def measure_color_exposure_drift(
         dtype=np.float64,
     )
     max_chroma_shift = float(np.percentile(chroma_shifts, 90))
+    step_chroma_jumps = [
+        math.hypot(rgs[i] - rgs[i - 1], bys[i] - bys[i - 1]) for i in range(1, len(rgs))
+    ]
+    max_chroma_step = float(max(step_chroma_jumps)) if step_chroma_jumps else 0.0
 
     issues: list[str] = []
     # Distinguish sudden exposure pops / crush-to-black / highlight blowouts from smooth natural
@@ -509,7 +513,11 @@ def measure_color_exposure_drift(
         issues.append(f"severe mid-clip exposure darkening vs Frame 1 (luma drop {luma_drop:.2f})")
     elif luma_spike >= luma_shift_max and (p90_luma >= 0.86 or max_step_jump >= 0.14):
         issues.append(f"severe mid-clip exposure blowout vs Frame 1 (luma spike {luma_spike:.2f})")
-    if max_chroma_shift >= chroma_shift_max:
+    # Mirror the luma smooth-pan guard for chroma: allow gradual camera movement across warm/cool
+    # practical lighting while still catching sudden color-cast pops or extreme global washes.
+    if max_chroma_shift >= chroma_shift_max and (
+        max_chroma_shift >= chroma_shift_max + 0.14 or max_chroma_step >= 0.08
+    ):
         issues.append(
             f"severe mid-clip color cast shift vs Frame 1 (chroma Δ {max_chroma_shift:.2f})"
         )

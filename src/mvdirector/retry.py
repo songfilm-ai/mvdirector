@@ -38,6 +38,20 @@ class AttemptPlan:
     target_profile_id: str | None = None
 
 
+_CONTENT_REFUSAL_ERROR_RE = re.compile(
+    r"\b(?:content[\s_-]*refusal|content\s+flagged|potentially\s+sensitive|"
+    r"safety[\s_-]*(?:filter|policy|check|block|violation|refusal)|"
+    r"policy[\s_-]*(?:violation|block|refusal)|prohibited\s+content|"
+    r"moderation[\s_-]*(?:block|refusal|flag)|nsfw)\b",
+    re.IGNORECASE,
+)
+
+
+def is_content_refusal_error(error: str | None) -> bool:
+    """True when a provider error indicates a content/safety refusal rather than infra failure."""
+    return bool(error and _CONTENT_REFUSAL_ERROR_RE.search(error))
+
+
 def select_escalation_profile(
     state: AssetState,
     rules: Iterable[ProfileEscalationRule],
@@ -48,7 +62,7 @@ def select_escalation_profile(
     policy_allows: Callable[[str], bool] | None = None,
     capability_check: Callable[[str], bool] | None = None,
 ) -> str | None:
-    """Pick the first eligible escalation profile when prior QC failures match a rule."""
+    """Pick the first eligible escalation profile after matching QC failures or refusals."""
     prior = [
         a
         for a in state.pass_attempts(after_fallback=after_fallback)
@@ -56,6 +70,49 @@ def select_escalation_profile(
     ]
     if not prior:
         return None
+
+    latest = prior[-1]
+    latest_refused = is_content_refusal_error(latest.error)
+
+    # Profiles that already ran cleanly OR refused content should not be re-entered.
+    visited = {
+        a.profile_id
+        for a in prior
+        if a.profile_id is not None and (a.error is None or is_content_refusal_error(a.error))
+    }
+    if current_profile_id is not None:
+        visited.add(current_profile_id)
+
+    def _first_eligible(candidates: Iterable[str]) -> str | None:
+        for cand in candidates:
+            if (
+                cand not in visited
+                and cand in available_profiles
+                and (policy_allows is None or policy_allows(cand))
+                and (capability_check is None or capability_check(cand))
+            ):
+                return cand
+        return None
+
+    rule_list = list(rules)
+    if latest_refused:
+        refused_pid = latest.profile_id
+        for rule in rule_list:
+            trigger_checks = set(rule.on_failed_checks)
+            matches_from = rule.from_profile in ("*", current_profile_id, refused_pid)
+            explicit_refusal = matches_from and "content_refusal" in trigger_checks
+            in_chain = (
+                refused_pid is not None
+                and refused_pid in rule.to_profiles
+                and rule.from_profile in ("*", current_profile_id)
+            )
+            if not (explicit_refusal or in_chain):
+                continue
+            cand = _first_eligible(rule.to_profiles)
+            if cand is not None:
+                return cand
+        return None
+
     last_qc_attempt = next((a for a in reversed(prior) if a.qc is not None), None)
     if last_qc_attempt is None or last_qc_attempt.qc is None:
         return None
@@ -63,11 +120,7 @@ def select_escalation_profile(
     if not last_failed:
         return None
 
-    visited = {a.profile_id for a in prior if a.profile_id is not None and a.error is None}
-    if current_profile_id is not None:
-        visited.add(current_profile_id)
-
-    for rule in rules:
+    for rule in rule_list:
         if rule.from_profile not in ("*", current_profile_id):
             continue
         trigger_checks = set(rule.on_failed_checks)
@@ -82,14 +135,9 @@ def select_escalation_profile(
         )
         if matching_failures < rule.min_failures:
             continue
-        for cand in rule.to_profiles:
-            if (
-                cand not in visited
-                and cand in available_profiles
-                and (policy_allows is None or policy_allows(cand))
-                and (capability_check is None or capability_check(cand))
-            ):
-                return cand
+        cand = _first_eligible(rule.to_profiles)
+        if cand is not None:
+            return cand
     return None
 
 
