@@ -517,7 +517,7 @@ def test_static_camera_motion_prompt_balances_framing_lock_with_living_motion() 
     manifest_perf = _make_manifest(perf_shot)
     composed_perf = prompts.compose_motion_prompt(manifest_perf, perf_shot)
     assert "locked identically to the opening frame" in composed_perf
-    assert "zero unintended zoom-in" in composed_perf
+    assert "keeping camera distance and lens framing steady" in composed_perf
     assert "continuous in-scene motion" in composed_perf
     assert "visibly alive" in composed_perf
     assert "frozen" not in composed_perf.lower()

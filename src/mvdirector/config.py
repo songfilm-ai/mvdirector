@@ -767,8 +767,17 @@ class VideoConfig(_Section):
         default=False,
         description=(
             "Automatically synthesize a matching target end-pose still after the starting still "
-            "passes on eligible non-lipsync first/last-frame and dance shots when an flf2v "
-            "workflow is configured and no driving video or explicit end_frame_path is set."
+            "passes on eligible non-lipsync first/last-frame, dance, and high-drift shots when an "
+            "flf2v workflow is configured and no driving video or explicit end_frame_path is set."
+        ),
+    )
+    auto_end_frame_high_drift: bool = Field(
+        default=True,
+        description=(
+            "When auto_generate_end_frames is enabled, also synthesize target end-frames for "
+            "non-lipsync high-drift shot classes (directional locomotion, rear-view holds, and "
+            "wide environmental performance shots) to anchor end-state blocking and prevent "
+            "mid-clip direction reversals or orientation flips."
         ),
     )
 
@@ -1559,6 +1568,18 @@ class VideoQCConfig(_Section):
     jump_cut_threshold: float = 0.25
     flicker_good: float = 0.03
     flicker_bad: float = 0.12
+    # Deterministic motion-smoothness (jitter / direction-reversal) guardrails.
+    motion_jitter_enabled: bool = True
+    motion_reversal_hard_max: float = Field(default=0.55, ge=0.0, le=1.0, allow_inf_nan=False)
+    motion_jerk_hard_max: float = Field(default=1.65, gt=0.0, allow_inf_nan=False)
+    # Deterministic mid-clip color & exposure drift guardrails (compared to Frame 1).
+    color_drift_enabled: bool = True
+    color_drift_luma_max: float = Field(default=0.22, gt=0.0, le=1.0, allow_inf_nan=False)
+    color_drift_chroma_max: float = Field(default=0.14, gt=0.0, le=1.0, allow_inf_nan=False)
+    # Deterministic non-singing mouth-leak guardrails (when lock_mouth is active).
+    mouth_leak_enabled: bool = True
+    mouth_leak_delta_max: float = Field(default=0.06, gt=0.0, le=0.5, allow_inf_nan=False)
+    mouth_leak_std_max: float = Field(default=0.018, gt=0.0, le=0.5, allow_inf_nan=False)
     vision_frames: int = Field(default=5, ge=1)
     vision_hard_min: float = Field(default=0.50, ge=0.0, le=1.0)
     vision_spec_hard_min: float = Field(default=0.60, ge=0.0, le=1.0)

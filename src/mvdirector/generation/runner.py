@@ -464,9 +464,11 @@ _FRAME1_DEFECT_CLAUSE_RE = re.compile(
     r"\b(?:"
     r"(?:already\s+)?(?:visible|present|appears?|shown|baked)\s+(?:at|on|in)\s+"
     r"(?:[^.;\n]{0,45}\b)?frames?\s*1\b"
-    r"|(?:extra|forbidden|unrequested|duplicate|duplicated|missing|malformed|wrong|spurious)\b"
-    r"[^.;\n]{0,60}\b(?:in|of)\s+frames?\s*1\b"
-    r"|(?:extra|forbidden|unrequested|duplicate|duplicated|visible|present|appears?|malformed)\b"
+    r"|(?:extra|forbidden|unrequested|duplicate|duplicated|missing|malformed|wrong|spurious|"
+    r"blinding|blown[-\s]?out|overexposed|glare|hotspot|unstable|broken)\b"
+    r"[^.;\n]{0,60}\b(?:in|of|on)\s+frames?\s*1\b"
+    r"|(?:extra|forbidden|unrequested|duplicate|duplicated|visible|present|appears?|malformed|"
+    r"blinding|blown[-\s]?out|overexposed|glare|hotspot)\b"
     r"[^.;\n]{0,60}\bframes?\s*1\s*(?:and|&|-|to)\s*2\b"
     r")\b",
     re.IGNORECASE,
@@ -2773,9 +2775,14 @@ class ShotRunner:
             return None
         if (shot.driving_video or "").strip() or (shot.end_frame_path or "").strip():
             return None
+        high_drift_eligible = (
+            self._project.config.video.auto_end_frame_high_drift
+            and prompts.is_high_drift_flf2v_candidate(shot)
+        )
         if not (
             shot.requires_first_last_frame
             or shot.video_role in (VideoRole.FIRST_LAST_HERO, VideoRole.DANCE_SEQUENCE)
+            or high_drift_eligible
         ):
             return None
         router = self._get_router()

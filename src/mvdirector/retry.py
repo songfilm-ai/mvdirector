@@ -94,7 +94,17 @@ class _RewriteReply(BaseModel):
     prompt: str
 
 
-_PROMPT_FAILURE_CHECKS = frozenset({"vision_spec", "no_people", "face_framing", "face_present"})
+_PROMPT_FAILURE_CHECKS = frozenset(
+    {
+        "vision_spec",
+        "no_people",
+        "face_framing",
+        "face_present",
+        "motion_smoothness",
+        "color_exposure_drift",
+        "mouth_leak",
+    }
+)
 
 
 def _is_prompt_failure_check(check: CheckResult) -> bool:

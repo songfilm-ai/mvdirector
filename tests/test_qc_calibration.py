@@ -1719,7 +1719,7 @@ def test_static_camera_motion_lock_and_redos_safety():
     manifest = _make_manifest(static_shot)
     composed = prompts.compose_motion_prompt(manifest, static_shot)
     assert "locked identically to the opening frame" in composed
-    assert "zero unintended zoom-in" in composed
+    assert "keeping camera distance and lens framing steady" in composed
 
     # No duplication if already present
     static_shot.video.prompt_override = (

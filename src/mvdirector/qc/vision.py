@@ -151,38 +151,47 @@ _VIDEO_SCOPE_NOTE = """
   accessory placement inherited from frame 1. NEVER hard-fail spec_match, artifact_free, or
   character_match for static framing, lighting polarity, or costume exposure already present in
   frame 1. Instead, judge spec_match and artifact_free strictly on temporal execution across
-  frames 1 -> N: motion adherence, lip-sync/expression, unintended camera-path dolly/zoom
-  overshoot or severe unintended zoom-in/scale drift (>~25% tighter framing or cropping the
-  subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1 when a
-  static/locked camera was requested; score spec_match <= 0.40), spontaneous mid-clip visual,
-  lighting, or physics glitches not present in frame 1 (stray light/energy streaks, spontaneous
-  unrequested internal/emissive/incandescent/neon glows or blinding halos radiating from opaque
-  non-luminous surfaces such as skin, fabric, paper, metal, furniture, or props that were not
-  self-luminous in frame 1, materialized 3D geometric lines or overlays cutting across the
-  face/body/scene, or detached floating/flying garments or objects defying gravity or airflow;
-  score artifact_free <= 0.40), completely frozen statue-like background crowds when active crowd
-  motion is requested (score spec_match <= 0.55), and temporal stability (no flicker, morphing,
-  melting, identity drift, unintended scene cuts, teeth collapse, broken eyelines/blinks,
-  hovering/clipping contact physics, lockstep crowds, shadow pops, waxy plastic skin drift,
-  extra/vanishing handheld props, or mid-clip chirality flips)."""
+  frames 1 -> N: motion adherence, natural grounded human acting and locomotion (penalize nervous
+  jitter, erratic head/shoulder twitching, aimless back-and-forth pacing or direction reversals,
+  or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
+  (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots), unintended
+  camera-path dolly/zoom overshoot or severe unintended zoom-in/scale drift (>~25% tighter framing
+  or cropping the subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1
+  when a static/locked camera was requested; score spec_match <= 0.40), spontaneous mid-clip
+  visual, lighting, or physics glitches not present in frame 1 (stray light/energy streaks,
+  unrequested mid-clip exposure darkening/crush-to-black or neon/green/cyan/yellow color-cast
+  shifts, spontaneous unrequested internal/emissive/incandescent/neon glows or blinding halos
+  radiating from opaque non-luminous surfaces such as skin, fabric, paper, metal, furniture, or
+  props that were not self-luminous in frame 1, materialized 3D geometric lines or overlays
+  cutting across the face/body/scene, or detached floating/flying garments or objects defying
+  gravity or airflow; score artifact_free <= 0.40), completely frozen statue-like background
+  crowds when active crowd motion is requested (score spec_match <= 0.55), and temporal stability
+  (no flicker, morphing, melting, identity drift, unintended scene cuts, teeth collapse, broken
+  eyelines/blinks, hovering/clipping contact physics, lockstep crowds, shadow pops, waxy plastic
+  skin drift, extra/vanishing handheld props, or mid-clip chirality flips)."""
 
 _VIDEO_FRAME1_DEFECT_NOTE = (
     " Set 'frame1_defect' to true ONLY when a failing defect (such as a violated explicit "
     "exclusion, duplicated singular focal prop, unwanted extra person/object, malformed focal "
-    "prop, or wrong character/wardrobe) is ALREADY visibly present in Frame 1 (the starting "
-    "still) rather than introduced in frames 2 -> N; otherwise set 'frame1_defect' to false."
+    "prop, harsh blinding glare/exposure hotspot baked into frame 1, broken/unstable starting "
+    "pose or anatomy, or wrong character/wardrobe) is ALREADY visibly present in Frame 1 (the "
+    "starting still) rather than introduced in frames 2 -> N; otherwise set 'frame1_defect' to "
+    "false."
 )
 
 _VIDEO_OBSERVER_NOTE = """
 - temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
   (initial framing/crop, baseline front-lit vs. silhouette lighting polarity, baseline costume
   colors, baseline practical light sources) from changes introduced across frames 2 -> N: note any
-  unintended camera zoom-in, scale drift (>~25% tighter framing), or dolly overshoot cropping the
-  subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1; any
-  spontaneous mid-clip light/energy streaks, unrequested internal/emissive/neon glows or blinding
-  halos erupting from opaque non-luminous surfaces (skin, fabric, paper, metal, furniture, props)
-  not glowing in frame 1, materialized 3D geometric overlays, or detached flying garments/objects
-  defying physics; and whether background crowds move naturally or remain frozen like statues."""
+  nervous jitter, erratic head/body twitching, aimless back-and-forth pacing or direction
+  reversals, abrupt unintended 180-degree orientation flips, or unwanted mouth opening on silent
+  shots; any unintended camera zoom-in, scale drift (>~25% tighter framing), or dolly overshoot
+  cropping the subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1;
+  any spontaneous mid-clip exposure darkening/blowout, neon/color-cast shifts, light/energy
+  streaks, unrequested internal/emissive/neon glows or blinding halos erupting from opaque
+  non-luminous surfaces (skin, fabric, paper, metal, furniture, props) not glowing in frame 1,
+  materialized 3D geometric overlays, or detached flying garments/objects defying physics; and
+  whether background crowds move naturally or remain frozen like statues."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are

@@ -4669,6 +4669,36 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
     return clauses
 
 
+_HIGH_DRIFT_LOCOMOTION_RE = re.compile(
+    r"\b(?:walk(?:s|ing)?|stride(?:s|ing)?|step(?:s|ping)?|climb(?:s|ing)?|ascend(?:s|ing)?|"
+    r"descend(?:s|ing)?|march(?:es|ing)?|run(?:s|ning)?|jog(?:s|ging)?|cross(?:es|ing)?|"
+    r"enter(?:s|ing)?|exit(?:s|ing)?|approach(?:es|ing)?|retreat(?:s|ing)?|"
+    r"stair(?:s|case|well)?|hallway|corridor|aisle|alley|walkway|bridge|path(?:way)?)\b",
+    re.IGNORECASE,
+)
+
+
+def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
+    """True for non-lipsync shots prone to mid-clip direction reversal, 180-deg flip, or zoom drift.
+
+    Covers directional locomotion (walking/climbing/corridors/stairs), rear-view holds, and wide
+    environmental performance shots so optional FLF2V end-frame anchoring can pin Frame N.
+    """
+    if shot.type is ShotType.LIPSYNC or shot.requires_audio_input or shot.allow_cuts:
+        return False
+    still_text = (shot.still.prompt_override or shot.still_prompt).strip()
+    motion_text = (shot.video.prompt_override or shot.motion_prompt).strip()
+    combined = f"{still_text} {motion_text}".strip()
+    if shot.type is ShotType.PERFORMANCE and is_rear_view_prompt(still_text):
+        return True
+    if (
+        shot.type is ShotType.PERFORMANCE
+        and effective_shot_framing(shot, still_text, secondary_text=motion_text) is Framing.WIDE
+    ):
+        return True
+    return bool(shot.type.shows_singer and _HIGH_DRIFT_LOCOMOTION_RE.search(combined))
+
+
 def compose_end_frame_prompt(manifest: Manifest, shot: Shot) -> str:
     """Compose an edit prompt deriving a shot's target ending keyframe from its starting still."""
     motion = sanitize_prompt_text(shot.video.prompt_override or shot.motion_prompt or "")
@@ -4681,14 +4711,23 @@ def compose_end_frame_prompt(manifest: Manifest, shot: Shot) -> str:
         "color palette, camera lens, and setting from the starting frame while advancing only "
         "the body pose and camera travel cleanly to the end of the beat.",
     ]
+    rear_view = shot.type is ShotType.PERFORMANCE and is_rear_view_prompt(still_desc)
     non_portrait = shot.type is ShotType.PERFORMANCE and (
-        is_rear_view_prompt(still_desc)
-        or is_silhouette_prompt(still_desc)
-        or is_hands_detail_prompt(still_desc)
+        rear_view or is_silhouette_prompt(still_desc) or is_hands_detail_prompt(still_desc)
     )
     eff_framing = effective_shot_framing(
         shot, still_desc, secondary_text=motion, non_portrait_performance=non_portrait
     )
+    if rear_view:
+        parts.append(
+            "Keep the subject facing away from the camera in the exact same rear orientation "
+            "and travel direction as the starting frame."
+        )
+    elif eff_framing is Framing.WIDE and shot.type is ShotType.PERFORMANCE:
+        parts.append(
+            "Preserve the same wide environmental framing, camera distance, and natural human "
+            "scale relative to the surrounding architecture."
+        )
     if (
         shot.video_role is VideoRole.DANCE_SEQUENCE
         and eff_framing in (Framing.WIDE, Framing.MEDIUM)
@@ -4716,31 +4755,42 @@ _OPERATIC_DELIVERY_STYLE_RE = re.compile(
 
 
 def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
-    """Expressive musical singing/rapping physicality cue to avoid stiff teleprompter speech."""
+    """Expressive musical singing/rapping physicality cue calibrated to prevent nervous jitter."""
     bible = manifest.visual_bible
     genre_context = f"{bible.style} {bible.camera_physics}"
+    tight_or_calm = shot.framing is Framing.CLOSE_UP or shot.intensity < 0.55
     if _RAP_DELIVERY_STYLE_RE.search(genre_context):
+        if tight_or_calm:
+            return (
+                "Vocal performance: deliver each bar with focused rhythmic cadence, engaged brows "
+                "and eyes, crisp jaw articulation, and grounded, steady shoulder poise."
+            )
         return (
             "Vocal performance: deliver each bar with expressive rhythmic energy, crisp head "
-            "nods on the beat, engaged brows and cheeks, and subtle shoulder bounce rather than "
-            "stiff spoken recitation."
+            "nods on the beat, engaged brows and cheeks, and grounded subtle shoulder rhythm."
         )
     if _OPERATIC_DELIVERY_STYLE_RE.search(genre_context):
         return (
             "Vocal performance: sing with commanding operatic breath support, wide open-vowel "
             "jaw projection on sustained phrases, lifted chest and chin, and dramatic brow and "
-            "eye intensity rather than restrained speech."
+            "eye intensity with composed posture."
+        )
+    if shot.intensity >= 0.65 and shot.framing is not Framing.CLOSE_UP:
+        return (
+            "Vocal performance: perform expressively as a singer with visible breath lift, full "
+            "open-vowel jaw movement on sustained notes, emotive brows and eyes, and smooth "
+            "grounded upper-body phrasing on the beat."
         )
     if shot.intensity >= 0.65:
         return (
             "Vocal performance: perform expressively as a singer with visible breath lift, full "
-            "open-vowel jaw movement on sustained notes, emotive brows and eyes, and rhythmic "
-            "head and shoulder sway on the beat rather than neutral speech."
+            "open-vowel jaw movement on sustained notes, emotive brows and eyes, and composed, "
+            "grounded head poise."
         )
     return (
         "Vocal performance: sing with genuine musical feeling—visible breath intake, natural "
-        "open-vowel phrasing, emotive eyes and brows softening on melodic peaks, and gentle "
-        "musical head sway rather than stiff spoken reading."
+        "open-vowel phrasing, emotive eyes and brows softening on melodic peaks, and calm, "
+        "grounded head and shoulder poise."
     )
 
 
@@ -4878,8 +4928,17 @@ def compose_motion_prompt(
         parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")
     if not effective_allow_cuts and 0.0 < shot.duration <= 1.6:
         parts.append(
-            "Short clip: execute one single smooth, continuous movement without abrupt cuts or "
-            "sudden impacts."
+            "Short clip: execute one single smooth, continuous movement with grounded timing."
+        )
+    elif (
+        not effective_allow_cuts
+        and shot.duration > 1.6
+        and shot.video_role is not VideoRole.DANCE_SEQUENCE
+        and (shot.type.shows_singer or bool(shot.characters))
+    ):
+        parts.append(
+            "Single unbroken physical arc: commit to one steady direction, natural human weight, "
+            "and calm grounded pacing from start to finish."
         )
     if (
         shot.type is ShotType.BROLL
@@ -4900,18 +4959,18 @@ def compose_motion_prompt(
         if include_performer_notes:
             parts.append(
                 "Keep focal length, camera distance, and subject framing locked identically to "
-                "the opening frame throughout (zero unintended zoom-in or push-in), while "
-                "animating clear, continuous in-scene motion (natural subject movement, subtle "
-                "breathing or gaze shifts, drifting atmosphere or light, or swaying fabric) so "
-                "the scene stays visibly alive."
+                "the opening frame throughout (keeping camera distance and lens framing steady), "
+                "while animating clear, continuous in-scene motion (natural subject movement, "
+                "subtle breathing or gaze shifts, drifting atmosphere or light, or swaying "
+                "fabric) so the scene stays visibly alive."
             )
         else:
             parts.append(
                 "Keep focal length, camera distance, and framing locked identically to "
-                "the opening frame throughout (zero unintended zoom-in or push-in), while "
-                "animating clear, continuous ambient motion (drifting haze, shifting light or "
-                "reflections, swaying foliage or fabric, or gentle weather movement) so the scene "
-                "stays visibly alive."
+                "the opening frame throughout (keeping camera distance and lens framing steady), "
+                "while animating clear, continuous ambient motion (drifting haze, shifting light "
+                "or reflections, swaying foliage or fabric, or gentle weather movement) so the "
+                "scene stays visibly alive."
             )
     if no_subtitles and manifest.mode is not ProjectMode.MIX:
         parts.append("No subtitles, no text.")
