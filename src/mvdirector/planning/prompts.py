@@ -1722,7 +1722,11 @@ as id='sakura' with name='さくら').
     headwear state as its own distinct wardrobe state (e.g. 'hat_on' and 'hat_off', or
     'hood_up' and 'hood_down') and NEVER place removable hats, caps, or hoods inside permanent
     'appearance' or 'invariants'. Only add a new state when clothing or headwear actually
-    changes—never for poses, props, or rooms. Use one state if their costume never changes.
+    changes—never for poses, props, or rooms. Describe ONLY wearable garments, headwear, footwear,
+    and worn/carried personal accessories on a standing figure—NEVER include beds, furniture,
+    blankets, sheets, quilts, pillows, chairs, desks, vehicles, room staging, or lying/seated
+    posture inside wardrobe descriptions (put furniture, bedding, and posture in shot descriptions
+    instead). Use one state if their costume never changes.
   - invariants: optional short phrase listing signature accessories or visual details that must
     survive across every costume change (e.g. symmetric earrings or a distinctive pendant). Prefer
     symmetric accessories over tiny single-sided jewelry pinned to anatomical left or right unless
@@ -2906,6 +2910,54 @@ def _sheet_studio(layout: str, background: str) -> str:
     )
 
 
+_WARDROBE_STAGING_FURNITURE_RE = re.compile(
+    r"(?:,\s*|\band\s+|\bwith\s+)?"
+    r"(?:"
+    r"\b(?:tucked|wrapped|covered|buried|nestled|lying|sleeping|sitting|seated|lounging|"
+    r"slumped|hunched|perched|leaning|resting)\s+"
+    r"(?:under|beneath|in|on|inside|beside|against|at|across|over)\s+"
+    r"(?:(?:an?|the|his|her|their|heavy|thick|warm|tangled|rumpled|wrinkled|soft|worn|"
+    r"vintage|patchwork|wool|cotton|silk|velvet|fleece|down|flannel|linen|knit|plush|"
+    r"puffy|floral|striped|plaid|feathered|old|wooden|metal|iron|brass|steel)\s+){0,6}"
+    r"(?:beds?|bedframes?|bedding|bedsheets?|sheets|quilts?|duvets?|comforters?|blankets?|pillows?|"
+    r"mattress(?:es)?|couches|couch|sofas?|armchairs?|chairs?|benches?|stools?|desks?|"
+    r"tables?|counters?|countertops?|floors?|carpets?|rugs?|cars?|booths?|bathtubs?|tubs?)"
+    r"[^,.;]{0,80}"
+    r"|\b(?:under|beneath)\s+"
+    r"(?:(?:an?|the|his|her|their|heavy|thick|warm|tangled|rumpled|wrinkled|soft|worn|"
+    r"vintage|patchwork|wool|cotton|silk|velvet|fleece|down|flannel|linen|knit|plush|"
+    r"puffy|floral|striped|plaid|feathered)\s+){0,6}"
+    r"(?:bedding|bedsheets?|sheets|quilts?|duvets?|comforters?|blankets?|covers?)"
+    r"[^,.;]{0,80}"
+    r"|\b(?:in|on)\s+"
+    r"(?:(?:an?|the|his|her|their|unmade|messy|rumpled|hospital|wooden|metal|iron|brass|"
+    r"leather)\s+){0,6}"
+    r"(?:beds?|bedframes?|cots?|bunks?|hammocks?|couches|couch|sofas?|armchairs?|chairs?|"
+    r"bathtubs?)"
+    r"[^,.;]{0,80}"
+    r"|\b(?:at|behind)\s+"
+    r"(?:(?:an?|the|his|her|their|wooden|metal|kitchen|office|study)\s+){0,6}"
+    r"(?:desks?|tables?|counters?|countertops?|workbench(?:es)?|podiums?|steering\s+wheels?)"
+    r"[^,.;]{0,80}"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def sanitize_wardrobe_description(text: str) -> str:
+    """Strip non-wearable furniture, bedding, and scene-staging clauses from wardrobe text."""
+    raw = " ".join((text or "").split())
+    if not raw:
+        return ""
+    cleaned = _WARDROBE_STAGING_FURNITURE_RE.sub("", raw)
+    cleaned = re.sub(r"\s*([,;])\s*(?:[,;]\s*)+", r"\1 ", cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"^[,.;:\s]+|[,;\s]+$", "", cleaned)
+    cleaned = re.sub(r"\b(?:and|with)\s*$", "", cleaned, flags=re.IGNORECASE).strip(" ,;")
+    cleaned = " ".join(cleaned.split())
+    return cleaned if cleaned else raw
+
+
 def _format_character_sheet(
     manifest: Manifest,
     template: str,
@@ -2917,9 +2969,28 @@ def _format_character_sheet(
     pin_details: bool,
 ) -> str:
     character = manifest.character_for(character_id)
-    description = (
-        character.describe(state_id) if state_id is not None else character.portrait_text()
-    )
+    if state_id is not None:
+        state = character.state(state_id)
+        if state is not None:
+            wear = sanitize_wardrobe_description(state.description)
+            description = (
+                f"{character.appearance}. Wearing {wear}"
+                if (character.appearance and wear)
+                else (character.appearance or wear)
+            )
+        else:
+            description = character.describe(state_id)
+    else:
+        base_wear = (
+            sanitize_wardrobe_description(character.wardrobe[0].description)
+            if character.wardrobe
+            else ""
+        )
+        description = (
+            f"{character.appearance}. Wearing {base_wear}"
+            if (character.appearance and base_wear)
+            else (character.appearance or base_wear)
+        )
     if pin_details:
         description = _with_pinned(character, description)
     description = rewrite_sheet_asymmetry_for_viewer(description, layout)
@@ -2981,7 +3052,11 @@ def state_sheet_prompt(
     state = character.state(state_id)
     invariants = character.pinned()
     invariants_note = f" Keep {_sentence(invariants)}" if invariants else ""
-    wardrobe_text = rewrite_sheet_asymmetry_for_viewer(state.description, layout) if state else ""
+    wardrobe_text = (
+        rewrite_sheet_asymmetry_for_viewer(sanitize_wardrobe_description(state.description), layout)
+        if state
+        else ""
+    )
     return STATE_SHEET_TEMPLATE.format(
         invariants_note=invariants_note,
         layout=PANEL_LAYOUT[layout],
@@ -3009,10 +3084,9 @@ def seed_sheet_prompt(
         if state_id
         else (character.wardrobe[0] if character.wardrobe else None)
     )
+    clean_outfit = sanitize_wardrobe_description(state.description) if state else ""
     outfit_note = (
-        f"Outfit, identical across every panel: {_sentence(state.description)} "
-        if state and state.description.strip()
-        else ""
+        f"Outfit, identical across every panel: {_sentence(clean_outfit)} " if clean_outfit else ""
     )
     invariants = character.pinned()
     invariants_note = f"Keep {_sentence(invariants)} " if invariants else ""
@@ -4180,7 +4254,7 @@ def compose_still_prompt(
     char_summary = " ".join(f"{char.name} {char.appearance}" for _, char, _ in visible)
     stylized = has_stylized_proportions(bible.style, char_summary)
     wants_headroom = stylized or requests_headroom(bible.style, bible.rules, raw_still)
-    silhouette = shot.type is ShotType.PERFORMANCE and is_silhouette_prompt(raw_still)
+    silhouette = shot.type.shows_singer and is_silhouette_prompt(raw_still)
     non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
         is_rear_view_prompt(raw_still) or silhouette or is_hands_detail_prompt(raw_still)
     )

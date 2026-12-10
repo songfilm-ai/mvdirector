@@ -944,12 +944,22 @@ def lock_reference(
     state: str | None = None,
     character: str | None = None,
     single: bool = False,
+    *,
+    panel_bounds: Mapping[str, tuple[int, int, int, int]] | None = None,
+    inset: float | None = None,
 ) -> ReferenceSet:
     """Lock a reference sheet, cut it into panels, and use it for this wardrobe state."""
     project = open_project(project_dir)
     with project.edit_manifest() as manifest:
         return reference_mod.lock_reference(
-            project, manifest, image, state, split=not single, character_id=character
+            project,
+            manifest,
+            image,
+            state,
+            split=not single,
+            character_id=character,
+            panel_bounds=panel_bounds,
+            inset=inset,
         )
 
 
@@ -1762,6 +1772,7 @@ def generate(
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
+    force_end_frame: bool = False,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -1956,6 +1967,7 @@ def generate(
                     comfy_provider=effective_provider,
                     router=router,
                     cancel_event=cancel_event,
+                    force_end_frame=force_end_frame,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
@@ -2050,6 +2062,7 @@ def regenerate_still(
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
+    force_end_frame: bool = False,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
 
@@ -2133,6 +2146,12 @@ def regenerate_still(
         and _workflow_bindings_exist(project, "skin_fix")
     ):
         names.append("skin_fix")
+    if (
+        project.config.video.auto_generate_end_frames
+        and "flf2v" not in names
+        and _workflow_bindings_exist(project, "flf2v")
+    ):
+        names.append("flf2v")
 
     with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
         templates, router = _load_templates_and_router(project, names)
@@ -2263,6 +2282,7 @@ def regenerate_still(
                     comfy_provider=effective_provider,
                     router=router,
                     cancel_event=cancel_event,
+                    force_end_frame=force_end_frame,
                 )
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
@@ -2299,6 +2319,7 @@ def repair_still(
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
+    force_end_frame: bool = False,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
     return regenerate_still(
@@ -2319,6 +2340,7 @@ def repair_still(
         cancel_event=cancel_event,
         max_gpu_seconds=max_gpu_seconds,
         max_wall_seconds=max_wall_seconds,
+        force_end_frame=force_end_frame,
     )
 
 

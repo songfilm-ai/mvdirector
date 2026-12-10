@@ -683,7 +683,7 @@ def lock_turnaround(
 
     panel_dir = project.path(Path("assets") / "plates" / slug)
     panel_dir.mkdir(parents=True, exist_ok=True)
-    cropped = split_sheet(sheet, "grid", inset, panel_names=PLATE_ANGLE_NAMES)
+    cropped = split_sheet(sheet, "grid", inset, panel_names=PLATE_ANGLE_NAMES, detect_gutters=False)
     panels: dict[str, str] = {}
     for angle, crop in cropped.items():
         panel_path = project.path(Path("assets") / "plates" / slug / f"{slug}_{angle}.png")

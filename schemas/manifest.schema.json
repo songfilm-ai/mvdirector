@@ -170,6 +170,31 @@
           "minimum": 0,
           "title": "Strategy Reset Through",
           "type": "integer"
+        },
+        "exhausted_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional structured exhaustion reason (e.g. 'model_limit') surfaced for user review.",
+          "title": "Exhausted Reason"
+        },
+        "model_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelLimitInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Structured customer-facing explanation and fix choices on a model limit."
         }
       },
       "title": "AssetState",
@@ -732,6 +757,38 @@
         "bpm"
       ],
       "title": "MixChapter",
+      "type": "object"
+    },
+    "ModelLimitInfo": {
+      "additionalProperties": false,
+      "description": "Structured customer-facing metadata when retries hit a persistent generator model limit.",
+      "properties": {
+        "category": {
+          "title": "Category",
+          "type": "string"
+        },
+        "label": {
+          "default": "Model Limit",
+          "title": "Label",
+          "type": "string"
+        },
+        "explanation": {
+          "title": "Explanation",
+          "type": "string"
+        },
+        "suggested_fixes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Suggested Fixes",
+          "type": "array"
+        }
+      },
+      "required": [
+        "category",
+        "explanation"
+      ],
+      "title": "ModelLimitInfo",
       "type": "object"
     },
     "PaletteMode": {

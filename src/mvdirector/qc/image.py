@@ -100,6 +100,13 @@ _OVERSIZE_SOFTENABLE_MULTIPLIERS: dict[Framing, float] = {
     Framing.MEDIUM: 1.2,
     Framing.MEDIUM_CLOSE: 1.12,
 }
+_WIDE_CONTEXT_MULTIPLIER = 1.6
+_WIDE_CONTEXT_CUE_RE = re.compile(
+    r"\b(?:medium[\s-]?wide|two[\s-]?shot|three[\s-]?shot|group\s+shot|"
+    r"seated\s+(?:at|in|inside|around|across|beside|together)|booth|table|sofa|couch|"
+    r"bench|car\s+interior|cab\s+interior|vehicle\s+interior|dining|facing\s+each\s+other)\b",
+    re.IGNORECASE,
+)
 # Narrow soft-tolerance band on undersize face_framing (up to 2 percentage points below
 # min_face_fraction, capped at 35% of the framing minimum so WIDE's 3% floor doesn't collapse).
 # When Vision QC runs and returns a high overall score without failing spec/artifacts/character,
@@ -290,6 +297,19 @@ def _is_distant_wide_shot(angle: str, raw_prompt: str, effective_framing: Framin
     )
 
 
+def _is_context_relaxed_wide(manifest: Manifest, shot: Shot, effective_framing: Framing) -> bool:
+    """True for non-distant WIDE compositions (multi-subject, booth/table/medium-wide framing)."""
+    if effective_framing is not Framing.WIDE:
+        return False
+    raw_prompt = shot.still_prompt or shot.motion_prompt or ""
+    angle = shot.camera_angle or ""
+    if _is_distant_wide_shot(angle, raw_prompt, effective_framing):
+        return False
+    return len(manifest.visible_characters(shot)) >= 2 or bool(
+        _WIDE_CONTEXT_CUE_RE.search(raw_prompt) or (angle and _WIDE_CONTEXT_CUE_RE.search(angle))
+    )
+
+
 def _has_empty_cast_in_multichar_manifest(manifest: Manifest, shot: Shot) -> bool:
     """True when a multi-character manifest shot explicitly assigns no visible or singing cast."""
     return (
@@ -402,7 +422,16 @@ class ImageQC:
         )
         return effective_shot_framing(shot, raw_prompt, non_portrait_performance=non_portrait)
 
-    def _is_softenable_oversize_framing(self, check: CheckResult, shot: Shot) -> bool:
+    def _effective_wide_max(
+        self, manifest: Manifest, shot: Shot, effective_framing: Framing, base_maximum: float
+    ) -> float:
+        if _is_context_relaxed_wide(manifest, shot, effective_framing):
+            return min(1.0, base_maximum * _WIDE_CONTEXT_MULTIPLIER)
+        return base_maximum
+
+    def _is_softenable_oversize_framing(
+        self, check: CheckResult, shot: Shot, manifest: Manifest | None = None
+    ) -> bool:
         """True for borderline oversize ``face_framing`` on WIDE/MEDIUM/MEDIUM_CLOSE shots."""
         if not shot.type.shows_singer:
             return False
@@ -416,6 +445,8 @@ class ImageQC:
             return False
         lo = self._cfg.min_face_fraction.get(effective_framing, 0.0)
         hi = self._cfg.max_face_fraction.get(effective_framing, 1.0)
+        if manifest is not None:
+            hi = self._effective_wide_max(manifest, shot, effective_framing, hi)
         hard_cap = hi * multiplier
         frac = check.metrics.get("face_height_fraction")
         return frac is not None and lo <= frac <= hard_cap
@@ -437,9 +468,11 @@ class ImageQC:
         frac = check.metrics.get("face_height_fraction")
         return frac is not None and soft_floor <= frac < lo
 
-    def _is_softenable_framing(self, check: CheckResult, shot: Shot) -> bool:
+    def _is_softenable_framing(
+        self, check: CheckResult, shot: Shot, manifest: Manifest | None = None
+    ) -> bool:
         return self._is_softenable_oversize_framing(
-            check, shot
+            check, shot, manifest=manifest
         ) or self._is_softenable_undersize_framing(check, shot)
 
     def _vision_overall_score(self, checks: list[CheckResult]) -> float | None:
@@ -506,7 +539,7 @@ class ImageQC:
             for c in checks
             if c.status is CheckStatus.FAILED
             and c.hard
-            and not self._is_softenable_framing(c, shot)
+            and not self._is_softenable_framing(c, shot, manifest=manifest)
         ]
         if self._qc.skip_vision_on_hard_fail and non_softenable_hard:
             reason = f"skipped vision QC after hard failure in: {', '.join(non_softenable_hard)}"
@@ -533,7 +566,7 @@ class ImageQC:
                 for c in checks
                 if c.status is CheckStatus.FAILED
                 and c.hard
-                and not self._is_softenable_framing(c, shot)
+                and not self._is_softenable_framing(c, shot, manifest=manifest)
             ]
             if self._qc.skip_vision_on_hard_fail and non_softenable_hard:
                 checks.append(
@@ -584,7 +617,10 @@ class ImageQC:
                 checks = [
                     c.model_copy(update={"hard": False})
                     if (
-                        (vision_spec_art_passed and self._is_softenable_oversize_framing(c, shot))
+                        (
+                            vision_spec_art_passed
+                            and self._is_softenable_oversize_framing(c, shot, manifest=manifest)
+                        )
                         or (
                             undersize_vision_high and self._is_softenable_undersize_framing(c, shot)
                         )
@@ -821,7 +857,12 @@ class ImageQC:
         )
         stylized_proportions = _uses_stylized_proportions(manifest, shot)
         minimum = self._cfg.min_face_fraction.get(effective_framing, 0.0)
-        base_maximum = self._cfg.max_face_fraction.get(effective_framing, 1.0)
+        base_maximum = self._effective_wide_max(
+            manifest,
+            shot,
+            effective_framing,
+            self._cfg.max_face_fraction.get(effective_framing, 1.0),
+        )
         maximum = (
             min(1.0, base_maximum * _STYLIZED_MAX_FACE_SCALE.get(effective_framing, 1.0))
             if stylized_proportions

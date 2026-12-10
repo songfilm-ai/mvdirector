@@ -1055,3 +1055,206 @@ def test_video_only_generate_recovers_shots_wedged_in_pending_still_restart(
     assert untouched.still.status is AssetStatus.PENDING
     assert untouched.still.selected_attempt is None
     assert untouched.video.status is AssetStatus.PENDING
+
+
+@pytest.mark.parametrize(
+    ("failed_check", "detail", "fix_hint", "expected_category"),
+    [
+        (
+            "vision_spec",
+            "Camera stayed at eye-level instead of the requested bird's-eye top-down angle.",
+            "Lower angle is wrong; render true overhead zenith view.",
+            "extreme_camera_angle",
+        ),
+        (
+            "vision_artifacts",
+            "Random garbled text and smeared watermark letters printed on wall sign.",
+            "Remove unwanted text from background wall.",
+            "unwanted_micro_text",
+        ),
+        (
+            "vision_spec",
+            "Subject has back turned facing away from doorway instead of entering toward camera.",
+            "Flip subject facing direction toward the doorway.",
+            "spatial_orientation",
+        ),
+        (
+            "vision_artifacts",
+            "Oversized pocket timepiece floating at gigantic implausible prop scale near corner.",
+            "Scale focal prop down to natural handheld size.",
+            "fine_prop_geometry_scale",
+        ),
+        (
+            "vision_artifacts",
+            "Mirror reflection pose mismatches foreground arm position.",
+            "Align reflection pose with foreground subject.",
+            "optical_reflection",
+        ),
+        (
+            "vision_spec",
+            "Shows 4 people instead of exact two characters; extra background clone present.",
+            "Keep cast parity strictly to the 2 characters.",
+            "multi_constraint_count",
+        ),
+    ],
+)
+def test_classify_model_limit_failure_covers_all_categories_and_skips_transient(
+    failed_check: str, detail: str, fix_hint: str, expected_category: str
+) -> None:
+    from mvdirector.retry import classify_model_limit_failure
+
+    report = QCReport(
+        passed=False,
+        score=0.45,
+        checks=[
+            CheckResult(
+                name=failed_check,
+                status=CheckStatus.FAILED,
+                score=0.35,
+                hard=True,
+                detail=detail,
+                fix_hint=fix_hint,
+            )
+        ],
+    )
+    assert classify_model_limit_failure(report) == expected_category
+
+    # Non-structural / non-vision failures (e.g. blur, face_framing, transient errors) do NOT
+    # trigger model-limit classification.
+    blur_report = QCReport(
+        passed=False,
+        score=0.40,
+        checks=[
+            CheckResult(
+                name="blur",
+                status=CheckStatus.FAILED,
+                score=0.20,
+                hard=True,
+                detail="Image too blurry.",
+            )
+        ],
+    )
+    assert classify_model_limit_failure(blur_report) is None
+    soft_report = QCReport(
+        passed=True,
+        score=0.78,
+        checks=[
+            CheckResult(
+                name=failed_check,
+                status=CheckStatus.PASSED,
+                score=0.78,
+                hard=False,
+                detail=detail,
+            )
+        ],
+    )
+    assert classify_model_limit_failure(soft_report) is None
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_shot_runner_stops_after_two_model_limit_failures_without_workarounds(
+    project: Project,
+    analysis: Any,
+    sample_png: bytes,
+    max_concurrency: int,
+) -> None:
+    from mvdirector.models import AssetState, ReferenceSet
+    from mvdirector.qc.factory import QualityGates
+    from mvdirector.retry import RetryPolicy
+    from tests.conftest import FakeComfy
+
+    project.config.retry.max_attempts = 4
+    project.config.retry.lipsync_fallback = True
+    templates = load_templates(project, ["still", "i2v"])
+
+    ref_file = project.path("assets/reference/default_front.png")
+    ref_file.parent.mkdir(parents=True, exist_ok=True)
+    ref_file.write_bytes(sample_png)
+    ref_set = ReferenceSet(
+        sheet="assets/reference/default_front.png",
+        panels={"front": "assets/reference/default_front.png"},
+    )
+
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        num_frames=97,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        wardrobe="default",
+        still=AssetState(attempts_allowed=4),
+        still_prompt="Top-down bird's-eye view straight down onto a wet street.",
+        motion_prompt="Camera hovers cleanly overhead.",
+        audio_slice=AudioSlice(path="assets/audio/s001.wav", start=0.0, end=4.0, head_handle=0.0),
+    )
+    manifest = Manifest(
+        title="Model Limit Stop Test",
+        duration=8.0,
+        fps=24,
+        character=Character(
+            name="The Performer",
+            appearance="Performer in dark coat.",
+            wardrobe=[WardrobeState(id="default", description="Dark coat.")],
+            references={"default": ref_set},
+        ),
+        visual_bible=VisualBible(style="Cinema", palette="Cool", lighting="Overcast"),
+        shots=[shot],
+    )
+    project.save_manifest(manifest)
+
+    class _ModelLimitImageGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(
+                passed=False,
+                score=0.45,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        score=0.35,
+                        hard=True,
+                        detail=(
+                            "Camera stayed at eye-level instead of true top-down bird's-eye angle."
+                        ),
+                        fix_hint="Render from overhead zenith camera elevation.",
+                    )
+                ],
+            )
+
+    class _PassVideoGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95, checks=[])
+
+    fake = FakeComfy(png=sample_png)
+    comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+    gates = QualityGates(
+        image=_ModelLimitImageGate(),  # type: ignore[arg-type]
+        video=_PassVideoGate(),  # type: ignore[arg-type]
+        face_analyzer=None,
+    )
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        gates,
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.STILL], shot_ids=["s001"])
+
+    saved = project.load_manifest()
+    state = saved.shot("s001").still
+    # Stops automatically after 2 consecutive failures (does NOT burn attempts 3 or 4).
+    assert len(state.attempts) == 2
+    assert len(fake.queued) == 2
+    assert state.status is AssetStatus.EXHAUSTED
+    assert state.exhausted_reason == "model_limit"
+    assert state.model_limit is not None
+    assert state.model_limit.category == "extreme_camera_angle"
+    assert state.model_limit.label == "Model Limit"
+    assert state.model_limit.explanation
+    assert state.model_limit.suggested_fixes

@@ -1828,3 +1828,167 @@ def test_vision_qc_project_static_prefix_is_identical_across_shots_single_and_bl
     combined = VisionJudge.specification(s1, manifest)
     assert "PROJECT BIBLE & RULES" in combined and "SHOT SPECIFICATION" in combined
     assert "Never add floating sparks." in combined
+
+
+def test_lipsync_nonfrontal_and_wide_action_reference_routing_and_vision_calibration(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from mvdirector.comfy.workflow import WorkflowTemplate
+    from mvdirector.config import ImageQCConfig, ProjectConfig, VideoQCConfig
+    from mvdirector.models import ReferenceSet, WardrobeState
+    from mvdirector.project import Project
+    from mvdirector.qc import vision
+    from tests.test_dual_panel_consistency import (
+        _make_project_and_manifest,
+        _make_runner,
+    )
+
+    # 1. Config hard-min alignment + calibration consistency.
+    assert ImageQCConfig().vision_spec_hard_min == pytest.approx(0.70)
+    assert VideoQCConfig().vision_spec_hard_min == pytest.approx(0.70)
+    cal = vision.format_scoring_calibration({"spec_match": 0.70, "artifact_free": 0.50})
+    assert "below 0.70" in cal
+    assert "spec_match < 0.70" in cal
+    cal_low = vision.format_scoring_calibration({"spec_match": 0.62, "artifact_free": 0.50})
+    assert "below 0.62" in cal_low
+    assert "spec_match < 0.62" in cal_low
+
+    # 2. Blind observer & auditor include dark silhouette, reversed facing, jump biomechanics,
+    # prop scale, cast parity, and matching accessories criteria.
+    assert "dark backlit silhouette vs front-lit" in vision._BLIND_OBSERVER_SYSTEM
+    assert "grossly implausible prop-to-subject scale" in vision._BLIND_OBSERVER_SYSTEM
+    assert "reversed subject facing" in vision._BLIND_AUDITOR_SYSTEM
+    assert "frozen mid-air levitation" in vision._BLIND_AUDITOR_SYSTEM
+
+    # 3. Generalized ShotType reference routing for LIPSYNC & multi-character wide action shots.
+    proj_dir = tmp_path / "routing_proj"
+    ref_dir = proj_dir / "assets" / "reference"
+    ref_dir.mkdir(parents=True)
+    for fname in ("front.png", "three_quarter.png", "profile.png", "back.png", "face.png"):
+        Image.new("RGB", (64, 64), (100, 100, 100)).save(ref_dir / fname)
+    Image.new("RGB", (64, 64), (60, 60, 60)).save(ref_dir / "plate.png")
+
+    cfg = ProjectConfig()
+    cfg.reference.closeup_face_panel = True
+    proj = Project(root=proj_dir, config=cfg)
+
+    ref_set = ReferenceSet(
+        sheet="assets/reference/front.png",
+        panels={
+            "front": "assets/reference/front.png",
+            "three_quarter": "assets/reference/three_quarter.png",
+            "profile": "assets/reference/profile.png",
+            "back": "assets/reference/back.png",
+            "face": "assets/reference/face.png",
+        },
+    )
+    char_a = Character(
+        name="Vocalist",
+        appearance="Performer in a dark coat.",
+        wardrobe=[WardrobeState(id="w1", description="Dark coat.")],
+        references={"w1": ref_set},
+    )
+    char_b = Character(
+        name="Partner",
+        appearance="Companion in a gray blazer.",
+        wardrobe=[WardrobeState(id="w1", description="Gray blazer.")],
+        references={"w1": ref_set},
+    )
+    _, base_manifest, base_shot = _make_project_and_manifest(tmp_path / "helper_seed")
+    manifest = base_manifest.model_copy(
+        update={
+            "title": "Routing Generalization",
+            "character": char_a,
+            "characters": {"a": char_a, "b": char_b},
+            "shots": [base_shot.model_copy(update={"type": ShotType.LIPSYNC})],
+        }
+    )
+    wf_dir = tmp_path / "wf_routing"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    graph = {
+        "1": {"class_type": "DummyPrompt", "inputs": {"text": ""}},
+        "2": {"class_type": "DummySampler", "inputs": {"seed": 1}},
+        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}},
+        **{str(n): {"class_type": "LoadImage", "inputs": {"image": ""}} for n in range(10, 17)},
+    }
+    (wf_dir / "multi_routing.api.json").write_text(json.dumps(graph), encoding="utf-8")
+    bindings_path = wf_dir / "multi_routing.bindings.json"
+    bindings_path.write_text(
+        json.dumps(
+            {
+                "workflow": "multi_routing.api.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "1", "field": "text"}],
+                    "seed": [{"node": "2", "field": "seed"}],
+                    "reference_image": [{"node": "10", "field": "image"}],
+                    "reference_face": [{"node": "11", "field": "image"}],
+                    "reference_profile": [{"node": "12", "field": "image"}],
+                    "reference_three_quarter": [{"node": "13", "field": "image"}],
+                    "reference_image_2": [{"node": "14", "field": "image"}],
+                    "reference_image_2_face": [{"node": "15", "field": "image"}],
+                    "set_image": [{"node": "16", "field": "image"}],
+                },
+                "required": ["positive_prompt", "seed", "reference_image"],
+                "output": {"node": "3", "extensions": [".png"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    tpl = WorkflowTemplate.load("multi_routing", bindings_path)
+    runner = _make_runner(proj, manifest, tpl)
+
+    # 3a. LIPSYNC backlit silhouette drops frontal face & turnaround panels, injects directive.
+    sil_ls = base_shot.model_copy(
+        update={
+            "type": ShotType.LIPSYNC,
+            "framing": Framing.MEDIUM,
+            "characters": ["a"],
+            "character": "a",
+            "wardrobe": "w1",
+            "still_prompt": (
+                "Medium shot: vocalist stands as a dark backlit silhouette in the doorway."
+            ),
+        }
+    )
+    sil_refs = runner._still_reference_paths(sil_ls, plate=ref_dir / "plate.png")
+    assert [r for _, r, _ in sil_refs] == ["reference_image", "set_image"]
+    sil_prompt = prompts.compose_still_prompt(
+        manifest, sil_ls, bound_references=["reference_image", "set_image"]
+    )
+    assert "Silhouette lighting:" in sil_prompt
+
+    # 3b. LIPSYNC rear view & overhead wide route non-front panels and clear extra frontal panels.
+    rear_ls = sil_ls.model_copy(
+        update={"still_prompt": "Over-the-shoulder rear view looking toward the lit stage."}
+    )
+    rear_refs = runner._still_reference_paths(rear_ls, plate=ref_dir / "plate.png")
+    assert rear_refs[0][2].name == "back.png"
+    assert all(p != "reference_face" for p, _, _ in rear_refs)
+
+    ovh_ls = sil_ls.model_copy(
+        update={
+            "framing": Framing.WIDE,
+            "still_prompt": "Top-down bird's-eye view straight down onto the wet crosswalk.",
+        }
+    )
+    ovh_refs = runner._still_reference_paths(ovh_ls, plate=ref_dir / "plate.png")
+    assert ovh_refs[0][2].name == "three_quarter.png"
+    assert [r for _, r, _ in ovh_refs] == ["reference_image", "set_image"]
+
+    # 3c. Wide multi-character action shot prefers three_quarter & omits multi-panel bloat.
+    action_wide = sil_ls.model_copy(
+        update={
+            "type": ShotType.PERFORMANCE,
+            "framing": Framing.WIDE,
+            "characters": ["a", "b"],
+            "character": "a",
+            "still_prompt": (
+                "Wide shot: both performers leap through rain across the brick courtyard."
+            ),
+        }
+    )
+    act_refs = runner._still_reference_paths(action_wide, plate=None)
+    assert [p for p, _, _ in act_refs] == ["reference_image", "reference_image_2"]
+    assert all(path.name == "three_quarter.png" for _, _, path in act_refs)

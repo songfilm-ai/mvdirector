@@ -1064,7 +1064,11 @@ def _write_bible(
         def _dedup_wardrobe(items: list[WardrobeReply]) -> list[WardrobeState]:
             seen_w: set[str] = set()
             return [
-                WardrobeState(id=_unique_id(w.id, seen_w), description=w.description) for w in items
+                WardrobeState(
+                    id=_unique_id(w.id, seen_w),
+                    description=prompts.sanitize_wardrobe_description(w.description),
+                )
+                for w in items
             ]
 
         characters: dict[str, Character] = {}

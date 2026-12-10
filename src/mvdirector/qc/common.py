@@ -494,14 +494,15 @@ def vision_checks(
             check_metrics["structural_defect"] = 1.0
         if failed and frame1_defect:
             check_metrics["frame1_defect"] = 1.0
+        soft_warning = not failed and value < 0.85 and bool(issues)
         results.append(
             CheckResult(
                 name=name,
                 status=CheckStatus.FAILED if failed else CheckStatus.PASSED,
                 hard=is_hard,
                 score=value,
-                detail=(issues or fallback_detail) if failed else "",
-                fix_hint=(verdict.fix or None) if failed else None,
+                detail=(issues or fallback_detail) if failed else (issues if soft_warning else ""),
+                fix_hint=(verdict.fix or None) if (failed or soft_warning) else None,
                 metrics=check_metrics,
             )
         )
