@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -28,6 +29,12 @@ from mvdirector.models import (
     QCReport,
     Shot,
     ShotType,
+    VideoRole,
+)
+from mvdirector.planning.prompts import (
+    is_hands_detail_prompt,
+    is_rear_view_prompt,
+    is_silhouette_prompt,
 )
 from mvdirector.qc import continuity as continuity_mod
 from mvdirector.qc import lipsync
@@ -45,6 +52,27 @@ log = logging.getLogger(__name__)
 
 _MOTION_SIDE = 64
 _STATIC_DETAIL = "clip is almost static"
+_INTENTIONAL_LIGHTING_SHIFT_RE = re.compile(
+    r"\b(?:fade\s+to\s+black|fade\s+out|fade\s+in|strobe|strobing|flash(?:es|ing)?|"
+    r"lightning|flicker(?:s|ing)?|color\s+shift|lights?\s+(?:turn|switch|go|cut)\s+(?:off|on|out)|"
+    r"blackout|darken(?:s|ing)?|dim(?:s|ming)?|brighten(?:s|ing)?|flare(?:s|ing)?|"
+    r"headlight(?:s)?\s+sweep|spotlight|laser(?:s)?|neon\s+pulse|sunrise|sunset|explosion)\b",
+    re.IGNORECASE,
+)
+_INTENTIONAL_OPEN_MOUTH_RE = re.compile(
+    r"\b(?:laugh(?:s|ing)?|gasp(?:s|ing)?|scream(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|"
+    r"yawn(?:s|ing)?|sigh(?:s|ing)?|speak(?:s|ing)?|talk(?:s|ing)?|whisper(?:s|ing)?|"
+    r"grin(?:s|ning)?\s+wide|wide\s+smile|open[\s-]+mouth|parted\s+lips|bite|biting|eat(?:s|ing)?|"
+    r"drink(?:s|ing)?|exhale\s+through\s+(?:the\s+)?mouth|blow(?:s|ing)?)\b",
+    re.IGNORECASE,
+)
+_INTENTIONAL_OSCILLATION_RE = re.compile(
+    r"\b(?:shake(?:s|ing)?\s+(?:head|body|hand)|headbang(?:s|ing)?|shiver(?:s|ing)?|"
+    r"trembl(?:e|es|ing)|vibrat(?:e|es|ing)|bounce(?:s|ing)?|bouncing|pendulum|swing(?:s|ing)?|"
+    r"rock(?:s|ing)?\s+back\s+and\s+forth|sway(?:s|ing)?\s+back\s+and\s+forth|"
+    r"choreograph(?:y|ed)|danc(?:e|es|ing))\b",
+    re.IGNORECASE,
+)
 
 
 def _waive_static_for_passing_lipsync(checks: list[CheckResult]) -> list[CheckResult]:
@@ -241,6 +269,14 @@ class VideoQC:
                 else self._temporal_checks(frames, allow_cuts=shot.allow_cuts)
             )
         checks = [*technical, *temporal_checks]
+        if self._cfg.motion_jitter_enabled and not shot.allow_cuts:
+            jitter_check = self._motion_smoothness_check(frames, fps, shot)
+            if jitter_check is not None:
+                checks.append(jitter_check)
+        if self._cfg.color_drift_enabled and not shot.allow_cuts:
+            drift_check = self._color_exposure_drift_check(frames, shot)
+            if drift_check is not None:
+                checks.append(drift_check)
         if prev_tail_frames:
             checks.append(self._join_continuity_check(prev_tail_frames, frames))
         if beat_times and len(beat_times) >= 2:
@@ -256,6 +292,10 @@ class VideoQC:
                 tempo_bpm=tempo_bpm,
             )
             checks = _waive_static_for_passing_lipsync(checks)
+        elif self._cfg.mouth_leak_enabled and shot.lock_mouth and shot.type.shows_singer:
+            leak_check = self._mouth_leak_check(frames, shot)
+            if leak_check is not None:
+                checks.append(leak_check)
         checks += self._plugin_checks(frames, fps, shot, manifest, audio_slice)
 
         pending_vlm_samples: list[tuple[np.ndarray, list[Face]]] | None = None
@@ -388,6 +428,142 @@ class VideoQC:
                 else:
                     results.append(skipped(name, f"plugin error: {exc}"))
         return results
+
+    def _motion_smoothness_check(
+        self, frames: list[np.ndarray], fps: float, shot: Shot
+    ) -> CheckResult | None:
+        """Flag nervous twitching, erratic jitter, or aimless back-and-forth pacing loops."""
+        if shot.video_role is VideoRole.DANCE_SEQUENCE:
+            return None
+        prompt_text = " ".join(
+            part
+            for part in (
+                shot.video.prompt_override or shot.motion_prompt,
+                shot.still.prompt_override or shot.still_prompt,
+            )
+            if part
+        )
+        if _INTENTIONAL_OSCILLATION_RE.search(prompt_text):
+            return None
+        report = continuity_mod.measure_motion_smoothness(
+            frames,
+            fps=fps,
+            reversal_max=self._cfg.motion_reversal_hard_max,
+            jerk_max=self._cfg.motion_jerk_hard_max,
+        )
+        return CheckResult(
+            name="motion_smoothness",
+            status=CheckStatus.PASSED if report.smooth else CheckStatus.FAILED,
+            score=None if report.smooth else 0.0,
+            weight=0.0,
+            hard=not report.smooth,
+            detail="; ".join(report.issues),
+            fix_hint=(
+                "Use one single steady, grounded physical movement in a consistent direction "
+                "with smooth natural pacing and a stable camera."
+                if report.issues
+                else None
+            ),
+            metrics={
+                "motion_reversal_rate": report.reversal_rate,
+                "motion_jerk_ratio": report.jerk_ratio,
+                "motion_active_steps": float(report.active_steps),
+                "motion_mean_speed": report.mean_speed,
+            },
+        )
+
+    def _color_exposure_drift_check(
+        self, frames: list[np.ndarray], shot: Shot
+    ) -> CheckResult | None:
+        """Flag unrequested mid-clip crush-to-black, exposure blowout, or severe color shift."""
+        prompt_text = " ".join(
+            part
+            for part in (
+                shot.video.prompt_override or shot.motion_prompt,
+                shot.still.prompt_override or shot.still_prompt,
+            )
+            if part
+        )
+        if _INTENTIONAL_LIGHTING_SHIFT_RE.search(prompt_text):
+            return None
+        report = continuity_mod.measure_color_exposure_drift(
+            frames,
+            luma_shift_max=self._cfg.color_drift_luma_max,
+            chroma_shift_max=self._cfg.color_drift_chroma_max,
+        )
+        return CheckResult(
+            name="color_exposure_drift",
+            status=CheckStatus.PASSED if report.stable else CheckStatus.FAILED,
+            score=None if report.stable else 0.0,
+            weight=0.0,
+            hard=not report.stable,
+            detail="; ".join(report.issues),
+            fix_hint=(
+                "Preserve the exact exposure, brightness, and color grade of Frame 1 steadily "
+                "across every frame of the clip."
+                if report.issues
+                else None
+            ),
+            metrics={
+                "luma_drop": report.luma_drop,
+                "luma_spike": report.luma_spike,
+                "max_chroma_shift": report.max_chroma_shift,
+            },
+        )
+
+    def _mouth_leak_check(self, frames: list[np.ndarray], shot: Shot) -> CheckResult | None:
+        """Detect unwanted jaw-drop or talking mouth movement on silent ``lock_mouth`` shots."""
+        if self._mouth is None or shot.framing not in self._cfg.lipsync_framings:
+            return None
+        raw_still = shot.still.prompt_override or shot.still_prompt
+        raw_motion = shot.video.prompt_override or shot.motion_prompt
+        if (
+            is_rear_view_prompt(raw_still)
+            or is_silhouette_prompt(raw_still)
+            or is_hands_detail_prompt(raw_still)
+            or _INTENTIONAL_OPEN_MOUTH_RE.search(f"{raw_still} {raw_motion}")
+        ):
+            return None
+        if len(frames) < 6:
+            return None
+        series = self._mouth.track(frames)
+        if series.size < 6:
+            return None
+        valid = series[np.isfinite(series)]
+        presence = float(valid.size) / float(series.size)
+        if presence < 0.50 or valid.size < 6:
+            return None
+        base_open = float(np.median(valid[: min(3, valid.size)]))
+        peak_open = float(np.percentile(valid, 95))
+        open_delta = max(0.0, peak_open - base_open)
+        open_std = float(np.std(valid))
+        leaked = (
+            open_delta >= self._cfg.mouth_leak_delta_max
+            and open_std >= self._cfg.mouth_leak_std_max
+        )
+        return CheckResult(
+            name="mouth_leak",
+            status=CheckStatus.FAILED if leaked else CheckStatus.PASSED,
+            score=0.0 if leaked else None,
+            weight=0.0,
+            hard=leaked,
+            detail=(
+                f"unwanted mouth opening detected on non-singing shot "
+                f"(delta {open_delta:.3f}, std {open_std:.3f})"
+                if leaked
+                else ""
+            ),
+            fix_hint=(
+                "Keep the performer's lips gently closed and relaxed throughout the shot."
+                if leaked
+                else None
+            ),
+            metrics={
+                "mouth_open_delta": round(open_delta, 4),
+                "mouth_open_std": round(open_std, 4),
+                "mouth_face_presence": round(presence, 4),
+            },
+        )
 
     @staticmethod
     def _join_continuity_check(

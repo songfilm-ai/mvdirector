@@ -60,6 +60,35 @@ class BeatMotionSyncReport:
     z_score: float
 
 
+@dataclass(frozen=True)
+class MotionSmoothnessReport:
+    """Intra-clip motion smoothness diagnostics (nervous jitter & direction-reversal pacing)."""
+
+    reversal_rate: float
+    jerk_ratio: float
+    active_steps: int
+    mean_speed: float
+    issues: list[str] = field(default_factory=list)
+
+    @property
+    def smooth(self) -> bool:
+        return not self.issues
+
+
+@dataclass(frozen=True)
+class ColorExposureDriftReport:
+    """Mid-clip luminance and chromaticity drift diagnostics relative to Frame 1."""
+
+    luma_drop: float
+    luma_spike: float
+    max_chroma_shift: float
+    issues: list[str] = field(default_factory=list)
+
+    @property
+    def stable(self) -> bool:
+        return not self.issues
+
+
 def _to_luma(frame: np.ndarray, side: int = _FLOW_SIDE) -> np.ndarray:
     img = Image.fromarray(frame).convert("L").resize((side, side), Image.Resampling.BILINEAR)
     return np.asarray(img, dtype=np.float64) / 255.0
@@ -270,4 +299,224 @@ def measure_beat_motion_sync(
         best_lag_seconds=round(best_lag / fps, 3),
         chance_baseline=round(baseline, 4),
         z_score=round(z, 2),
+    )
+
+
+def _to_rgb_small(frame: np.ndarray, side: int = 64) -> np.ndarray | None:
+    arr = np.asarray(frame)
+    if arr.size == 0 or arr.ndim not in (2, 3):
+        return None
+    if arr.dtype != np.uint8:
+        if not np.all(np.isfinite(arr)):
+            return None
+        max_val = float(np.max(arr))
+        scaled = arr * 255.0 if max_val <= 1.0 else arr
+        arr = np.clip(scaled, 0.0, 255.0).astype(np.uint8)
+    img = Image.fromarray(arr).convert("RGB").resize((side, side), Image.Resampling.BILINEAR)
+    return np.asarray(img, dtype=np.float64) / 255.0
+
+
+def _subject_roi(luma: np.ndarray) -> np.ndarray:
+    """Central 60% crop isolating subject motion inside the frame."""
+    h, w = luma.shape
+    y0, y1 = int(round(h * 0.2)), int(round(h * 0.8))
+    x0, x1 = int(round(w * 0.2)), int(round(w * 0.8))
+    if y1 - y0 < 8 or x1 - x0 < 8:
+        return luma
+    return luma[y0:y1, x0:x1]
+
+
+def _motion_metrics_for_vectors(
+    vectors: Sequence[tuple[float, float]],
+    *,
+    min_active_speed: float = 0.008,
+) -> tuple[float, float, int, float]:
+    """Compute ``(reversal_rate, jerk_ratio, active_steps, mean_speed)`` on motion vectors."""
+    active: list[tuple[float, float, float]] = []
+    for dx, dy in vectors:
+        spd = math.hypot(dx, dy)
+        if spd >= min_active_speed:
+            active.append((dx, dy, spd))
+    if len(active) < 4:
+        mean_spd = float(np.mean([s for _, _, s in active])) if active else 0.0
+        return 0.0, 0.0, len(active), mean_spd
+
+    reversals = 0
+    acc_mags: list[float] = []
+    pairs = len(active) - 1
+    for idx in range(pairs):
+        dx0, dy0, s0 = active[idx]
+        dx1, dy1, s1 = active[idx + 1]
+        cos_theta = (dx0 * dx1 + dy0 * dy1) / max(s0 * s1, 1e-12)
+        if cos_theta < -0.5:
+            reversals += 1
+        acc_mags.append(math.hypot(dx1 - dx0, dy1 - dy0))
+    mean_spd = float(np.mean([s for _, _, s in active]))
+    jerk_ratio = float(np.mean(acc_mags)) / max(mean_spd, 1e-9)
+    return reversals / pairs, jerk_ratio, len(active), mean_spd
+
+
+def measure_motion_smoothness(
+    frames: Sequence[np.ndarray],
+    *,
+    fps: float = 24.0,
+    reversal_max: float = 0.55,
+    jerk_max: float = 1.65,
+) -> MotionSmoothnessReport:
+    """Detect high-frequency nervous jitter and aimless back-and-forth pacing inside a clip.
+
+    Subsamples frames to ~10 Hz and estimates both global and subject-relative translation vectors
+    via FFT phase correlation. Smooth unidirectional camera moves, walks, or gentle arcs have low
+    reversal rates and low jerk ratios; erratic twitching or repetitive back-and-forth locomotion
+    produces repeated velocity direction reversals (angle > 120 deg) and high acceleration jerk.
+    """
+    if (
+        len(frames) < 8
+        or not math.isfinite(fps)
+        or fps <= 0.0
+        or not math.isfinite(reversal_max)
+        or not math.isfinite(jerk_max)
+        or reversal_max <= 0.0
+        or jerk_max <= 0.0
+    ):
+        return MotionSmoothnessReport(
+            reversal_rate=0.0, jerk_ratio=0.0, active_steps=0, mean_speed=0.0, issues=[]
+        )
+
+    # Bound work to <= 60 sampled frames (~10 Hz on normal clips, O(1) on long stress clips).
+    step = max(1, int(round(fps / 10.0)), len(frames) // 60)
+    sampled = [frames[i] for i in range(0, len(frames), step)]
+    if len(sampled) < 6:
+        sampled = list(frames[:60])
+
+    global_luma: list[np.ndarray] = []
+    for f in sampled:
+        arr = np.asarray(f)
+        if arr.size == 0 or arr.ndim not in (2, 3):
+            continue
+        if arr.dtype != np.uint8:
+            if not np.all(np.isfinite(arr)):
+                continue
+            max_val = float(np.max(arr))
+            arr = np.clip(arr * 255.0 if max_val <= 1.0 else arr, 0.0, 255.0).astype(np.uint8)
+        global_luma.append(_to_luma(arr, side=_FLOW_SIDE))
+    if len(global_luma) < 6:
+        return MotionSmoothnessReport(
+            reversal_rate=0.0, jerk_ratio=0.0, active_steps=0, mean_speed=0.0, issues=[]
+        )
+    global_vecs: list[tuple[float, float]] = []
+    subject_rel_vecs: list[tuple[float, float]] = []
+    for a, b in zip(global_luma[:-1], global_luma[1:]):
+        gdx, gdy, _ = estimate_frame_shift(a, b)
+        sdx, sdy, _ = estimate_frame_shift(_subject_roi(a), _subject_roi(b))
+        global_vecs.append((gdx, gdy))
+        subject_rel_vecs.append((sdx - gdx, sdy - gdy))
+
+    g_rev, g_jerk, g_steps, g_spd = _motion_metrics_for_vectors(global_vecs)
+    s_rev, s_jerk, s_steps, s_spd = _motion_metrics_for_vectors(subject_rel_vecs)
+
+    # Report whichever channel (global camera or subject-relative ROI) exhibits stronger jitter.
+    if (s_rev, s_jerk) >= (g_rev, g_jerk) and s_steps >= 4:
+        rev, jerk, steps, spd = s_rev, s_jerk, s_steps, s_spd
+    else:
+        rev, jerk, steps, spd = g_rev, g_jerk, g_steps, g_spd
+
+    issues: list[str] = []
+    extreme_rev = min(0.85, reversal_max + 0.20)
+    if steps >= 4 and (
+        (rev >= reversal_max and jerk >= jerk_max) or (steps >= 5 and rev >= extreme_rev)
+    ):
+        issues.append(
+            f"erratic back-and-forth motion or nervous jitter "
+            f"(direction reversals {rev:.0%}, jerk ratio {jerk:.2f})"
+        )
+
+    return MotionSmoothnessReport(
+        reversal_rate=round(rev, 4),
+        jerk_ratio=round(jerk, 4),
+        active_steps=steps,
+        mean_speed=round(spd, 5),
+        issues=issues,
+    )
+
+
+def measure_color_exposure_drift(
+    frames: Sequence[np.ndarray],
+    *,
+    luma_shift_max: float = 0.22,
+    chroma_shift_max: float = 0.14,
+) -> ColorExposureDriftReport:
+    """Detect severe unrequested mid-clip exposure crush/blowout or color-cast drift vs Frame 1."""
+    if (
+        len(frames) < 4
+        or not math.isfinite(luma_shift_max)
+        or not math.isfinite(chroma_shift_max)
+        or luma_shift_max <= 0.0
+        or chroma_shift_max <= 0.0
+    ):
+        return ColorExposureDriftReport(
+            luma_drop=0.0, luma_spike=0.0, max_chroma_shift=0.0, issues=[]
+        )
+
+    step = max(1, len(frames) // 16)
+    sampled = [frames[i] for i in range(0, len(frames), step)]
+    if sampled[-1] is not frames[-1]:
+        sampled.append(frames[-1])
+    if len(sampled) < 3:
+        return ColorExposureDriftReport(
+            luma_drop=0.0, luma_spike=0.0, max_chroma_shift=0.0, issues=[]
+        )
+
+    lumas: list[float] = []
+    rgs: list[float] = []
+    bys: list[float] = []
+    for frame in sampled:
+        rgb = _to_rgb_small(frame, side=64)
+        if rgb is None:
+            continue
+        r = float(np.mean(rgb[:, :, 0]))
+        g = float(np.mean(rgb[:, :, 1]))
+        b = float(np.mean(rgb[:, :, 2]))
+        lumas.append(0.2126 * r + 0.7152 * g + 0.0722 * b)
+        rgs.append(r - g)
+        bys.append(b - 0.5 * (r + g))
+    if len(lumas) < 3:
+        return ColorExposureDriftReport(
+            luma_drop=0.0, luma_spike=0.0, max_chroma_shift=0.0, issues=[]
+        )
+
+    base_luma = lumas[0]
+    base_rg = rgs[0]
+    base_by = bys[0]
+
+    later_lumas = np.array(lumas[1:], dtype=np.float64)
+    p10_luma = float(np.percentile(later_lumas, 10))
+    p90_luma = float(np.percentile(later_lumas, 90))
+    luma_drop = max(0.0, base_luma - p10_luma)
+    luma_spike = max(0.0, p90_luma - base_luma)
+    step_luma_jumps = np.abs(np.diff(np.array(lumas, dtype=np.float64)))
+    max_step_jump = float(np.max(step_luma_jumps)) if step_luma_jumps.size else 0.0
+    chroma_shifts = np.array(
+        [math.hypot(rg - base_rg, by - base_by) for rg, by in zip(rgs[1:], bys[1:])],
+        dtype=np.float64,
+    )
+    max_chroma_shift = float(np.percentile(chroma_shifts, 90))
+
+    issues: list[str] = []
+    # Distinguish sudden exposure pops / crush-to-black / highlight blowouts from smooth natural
+    # camera pans across varying room illumination.
+    if luma_drop >= luma_shift_max and (p10_luma <= 0.16 or max_step_jump >= 0.14):
+        issues.append(f"severe mid-clip exposure darkening vs Frame 1 (luma drop {luma_drop:.2f})")
+    elif luma_spike >= luma_shift_max and (p90_luma >= 0.86 or max_step_jump >= 0.14):
+        issues.append(f"severe mid-clip exposure blowout vs Frame 1 (luma spike {luma_spike:.2f})")
+    if max_chroma_shift >= chroma_shift_max:
+        issues.append(
+            f"severe mid-clip color cast shift vs Frame 1 (chroma Δ {max_chroma_shift:.2f})"
+        )
+
+    return ColorExposureDriftReport(
+        luma_drop=round(luma_drop, 4),
+        luma_spike=round(luma_spike, 4),
+        max_chroma_shift=round(max_chroma_shift, 4),
+        issues=issues,
     )

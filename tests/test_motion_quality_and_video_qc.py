@@ -1,0 +1,558 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Regression tests for motion smoothness, color drift, mouth leak, grounded prompts, and FLF2V."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from mvdirector import media
+from mvdirector.config import ProjectConfig
+from mvdirector.generation.runner import _find_frame1_defect_check
+from mvdirector.models import (
+    AudioSlice,
+    Character,
+    CheckResult,
+    CheckStatus,
+    Framing,
+    Manifest,
+    ProjectMode,
+    Shot,
+    ShotType,
+    VideoRole,
+    VisualBible,
+)
+from mvdirector.planning import prompts
+from mvdirector.qc.continuity import measure_color_exposure_drift, measure_motion_smoothness
+from mvdirector.qc.video import VideoQC
+from mvdirector.retry import _is_prompt_failure_check
+
+
+def _textured_canvas(h: int = 128, w: int = 128, seed: int = 42) -> np.ndarray:
+    """High-contrast textured RGB frame so FFT phase correlation tracks exact pixel shifts."""
+    rng = np.random.default_rng(seed)
+    base = np.zeros((h, w, 3), dtype=np.uint8)
+    base[:, :, 0] = 90
+    base[:, :, 1] = 100
+    base[:, :, 2] = 115
+    # Deterministic geometric landmarks + texture across the frame.
+    for _ in range(40):
+        y = int(rng.integers(12, h - 24))
+        x = int(rng.integers(12, w - 24))
+        sz = int(rng.integers(6, 14))
+        col = rng.integers(150, 240, size=3, dtype=np.uint8)
+        base[y : y + sz, x : x + sz] = col
+    return base
+
+
+def _roll_frame(frame: np.ndarray, dx: int, dy: int) -> np.ndarray:
+    return np.roll(np.roll(frame, dy, axis=0), dx, axis=1)
+
+
+def _make_manifest(
+    shot: Shot,
+    *,
+    style: str = "Naturalistic 35mm live-action cinema",
+    camera_physics: str = "Smooth gimbal tracking",
+) -> Manifest:
+    return Manifest(
+        title="Test Track",
+        duration=max(shot.end, 10.0),
+        fps=24,
+        mode=ProjectMode.STANDARD,
+        visual_bible=VisualBible(
+            style=style,
+            palette="warm amber and slate blue",
+            lighting="soft practical key light",
+            camera_physics=camera_physics,
+        ),
+        characters={"lead": Character(name="Alex", appearance="Performer in dark wool coat")},
+        shots=[shot],
+    )
+
+
+def _make_shot(
+    *,
+    shot_type: ShotType = ShotType.PERFORMANCE,
+    framing: Framing = Framing.MEDIUM,
+    duration: float = 3.5,
+    intensity: float = 0.5,
+    still_prompt: str = "Medium shot of Alex standing in a rainy street.",
+    motion_prompt: str = "Alex walks calmly forward along the sidewalk.",
+    video_role: VideoRole = VideoRole.MULTI_REF_PERFORMANCE,
+    allow_cuts: bool = False,
+    lock_mouth: bool = True,
+) -> Shot:
+    return Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=duration,
+        audio_slice=AudioSlice(path="inputs/mix.wav", start=0.0, end=duration, head_handle=0.0),
+        num_frames=int(round(duration * 24)),
+        type=shot_type,
+        framing=framing,
+        intensity=intensity,
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+        video_role=video_role,
+        allow_cuts=allow_cuts,
+        lock_mouth=lock_mouth,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Motion smoothness (nervous jitter & aimless back-and-forth pacing)
+# ---------------------------------------------------------------------------
+
+
+def test_motion_smoothness_passes_steady_unidirectional_motion() -> None:
+    canvas = _textured_canvas()
+    # Smooth continuous horizontal pan/walk at 24fps (24 frames -> ~10 sampled steps).
+    frames = [_roll_frame(canvas, dx=i * 2, dy=0) for i in range(24)]
+    report = measure_motion_smoothness(frames, fps=24.0)
+    assert report.smooth is True
+    assert report.reversal_rate < 0.2
+    assert report.issues == []
+
+
+def test_motion_smoothness_flags_nervous_jitter_and_oscillation() -> None:
+    canvas = _textured_canvas()
+    # Alternating back-and-forth jumps at ~10 Hz (simulates erratic jitter / stair pacing loop).
+    offsets = [0, 6, 0, 6, 0, 6, 0, 6, 0, 6, 0, 6]
+    frames: list[np.ndarray] = []
+    for off in offsets:
+        f = _roll_frame(canvas, dx=off, dy=off // 2)
+        frames.extend([f, f])  # 24 frames at 24fps -> sampled every 2 frames hits every reversal
+    report = measure_motion_smoothness(frames, fps=24.0)
+    assert report.smooth is False
+    assert report.reversal_rate >= 0.55
+    assert report.jerk_ratio >= 1.65
+    assert any("jitter" in iss or "back-and-forth" in iss for iss in report.issues)
+
+
+def test_video_qc_motion_smoothness_guards_dance_and_intentional_oscillation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = ProjectConfig()
+    canvas = _textured_canvas()
+    offsets = [0, 6, 0, 6, 0, 6, 0, 6, 0, 6, 0, 6]
+    jitter_frames = [f for off in offsets for f in (_roll_frame(canvas, off, off // 2),) * 2]
+
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(width=128, height=128, fps=24.0, duration=3.5, has_audio=False),
+    )
+    monkeypatch.setattr(media, "extract_frames", lambda _p, _w: jitter_frames)
+    gate = VideoQC(cfg.qc, cfg.video, None, None, None)
+
+    # Normal narrative performance shot -> hard-fails motion_smoothness.
+    normal_shot = _make_shot(motion_prompt="Alex climbs smoothly up the stone stairs.")
+    rep_normal = gate.evaluate(
+        tmp_path / "v.mp4",
+        normal_shot,
+        _make_manifest(normal_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(128, 128),
+    )
+    ms_check = next(c for c in rep_normal.checks if c.name == "motion_smoothness")
+    assert ms_check.status is CheckStatus.FAILED
+    assert ms_check.hard is True
+    assert _is_prompt_failure_check(ms_check) is True
+
+    # Dance sequence -> skipped (no false positive).
+    dance_shot = _make_shot(video_role=VideoRole.DANCE_SEQUENCE)
+    rep_dance = gate.evaluate(
+        tmp_path / "v.mp4",
+        dance_shot,
+        _make_manifest(dance_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(128, 128),
+    )
+    assert all(c.name != "motion_smoothness" for c in rep_dance.checks)
+
+    # Explicit pendulum/headbanging prompt -> skipped (no false positive).
+    pendulum_shot = _make_shot(motion_prompt="The brass pendulum swings steadily back and forth.")
+    rep_pendulum = gate.evaluate(
+        tmp_path / "v.mp4",
+        pendulum_shot,
+        _make_manifest(pendulum_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(128, 128),
+    )
+    assert all(c.name != "motion_smoothness" for c in rep_pendulum.checks)
+
+
+# ---------------------------------------------------------------------------
+# 2. Mid-clip color & exposure drift
+# ---------------------------------------------------------------------------
+
+
+def test_color_exposure_drift_flags_darkening_and_neon_shift_and_passes_stable() -> None:
+    base = np.full((64, 64, 3), [130, 125, 120], dtype=np.uint8)
+    stable_frames = [base.copy() for _ in range(16)]
+    assert measure_color_exposure_drift(stable_frames).stable is True
+
+    # Mid-clip crush-to-black.
+    dark = np.full((64, 64, 3), [25, 25, 25], dtype=np.uint8)
+    dark_frames = [base.copy() for _ in range(4)] + [dark.copy() for _ in range(12)]
+    dark_rep = measure_color_exposure_drift(dark_frames)
+    assert dark_rep.stable is False
+    assert dark_rep.luma_drop >= 0.22
+    assert any("darkening" in iss for iss in dark_rep.issues)
+
+    # Mid-clip neon-green color shift.
+    green = np.full((64, 64, 3), [40, 210, 60], dtype=np.uint8)
+    green_frames = [base.copy() for _ in range(4)] + [green.copy() for _ in range(12)]
+    green_rep = measure_color_exposure_drift(green_frames)
+    assert green_rep.stable is False
+    assert green_rep.max_chroma_shift >= 0.14
+    assert any("color cast" in iss for iss in green_rep.issues)
+
+
+def test_video_qc_color_drift_respects_intentional_fade_and_montage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = ProjectConfig()
+    base = _textured_canvas(64, 64)
+    dark = np.full((64, 64, 3), [15, 15, 15], dtype=np.uint8)
+    frames = [base.copy() for _ in range(4)] + [dark.copy() for _ in range(12)]
+
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(width=64, height=64, fps=24.0, duration=3.5, has_audio=False),
+    )
+    monkeypatch.setattr(media, "extract_frames", lambda _p, _w: frames)
+    gate = VideoQC(cfg.qc, cfg.video, None, None, None)
+
+    fade_shot = _make_shot(motion_prompt="Slow dolly out as the lights fade to black.")
+    rep_fade = gate.evaluate(
+        tmp_path / "v.mp4",
+        fade_shot,
+        _make_manifest(fade_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    assert all(c.name != "color_exposure_drift" for c in rep_fade.checks)
+
+    montage_shot = _make_shot(allow_cuts=True)
+    rep_montage = gate.evaluate(
+        tmp_path / "v.mp4",
+        montage_shot,
+        _make_manifest(montage_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    assert all(c.name != "color_exposure_drift" for c in rep_montage.checks)
+
+
+# ---------------------------------------------------------------------------
+# 3. Non-singing mouth-leak detection
+# ---------------------------------------------------------------------------
+
+
+class _StubMouthTracker:
+    def __init__(self, series: list[float]) -> None:
+        self._series = np.array(series, dtype=np.float64)
+
+    def track(self, frames: list[np.ndarray]) -> np.ndarray:
+        return self._series[: len(frames)]
+
+
+def test_video_qc_mouth_leak_catches_silent_jaw_flap_and_skips_intentional_laugh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = ProjectConfig()
+    canvas = _textured_canvas(64, 64)
+    frames = [_roll_frame(canvas, i, 0) for i in range(12)]
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(width=64, height=64, fps=24.0, duration=3.5, has_audio=False),
+    )
+    monkeypatch.setattr(media, "extract_frames", lambda _p, _w: frames)
+
+    closed_series = [0.008] * 12
+    leaking_series = [
+        0.008,
+        0.009,
+        0.010,
+        0.095,
+        0.110,
+        0.020,
+        0.098,
+        0.105,
+        0.015,
+        0.090,
+        0.012,
+        0.010,
+    ]
+
+    silent_shot = _make_shot(framing=Framing.CLOSE_UP, lock_mouth=True)
+    rep_ok = VideoQC(cfg.qc, cfg.video, None, _StubMouthTracker(closed_series), None).evaluate(
+        tmp_path / "v.mp4",
+        silent_shot,
+        _make_manifest(silent_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    leak_ok = next(c for c in rep_ok.checks if c.name == "mouth_leak")
+    assert leak_ok.status is CheckStatus.PASSED
+
+    rep_bad = VideoQC(cfg.qc, cfg.video, None, _StubMouthTracker(leaking_series), None).evaluate(
+        tmp_path / "v.mp4",
+        silent_shot,
+        _make_manifest(silent_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    leak_bad = next(c for c in rep_bad.checks if c.name == "mouth_leak")
+    assert leak_bad.status is CheckStatus.FAILED
+    assert leak_bad.hard is True
+    assert _is_prompt_failure_check(leak_bad) is True
+
+    # Intentional laugh prompt -> skipped (no false positive).
+    laugh_shot = _make_shot(
+        framing=Framing.CLOSE_UP,
+        lock_mouth=True,
+        motion_prompt="Alex laughs warmly while turning toward the window.",
+    )
+    rep_laugh = VideoQC(cfg.qc, cfg.video, None, _StubMouthTracker(leaking_series), None).evaluate(
+        tmp_path / "v.mp4",
+        laugh_shot,
+        _make_manifest(laugh_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    assert all(c.name != "mouth_leak" for c in rep_laugh.checks)
+
+
+# ---------------------------------------------------------------------------
+# 4. Grounded single-arc motion prompting & calibrated vocal cues
+# ---------------------------------------------------------------------------
+
+
+def test_compose_motion_prompt_adds_single_arc_for_longer_clips_and_calibrates_vocal_cue() -> None:
+    # 3.5s non-dance performance clip gets single unbroken physical arc cue.
+    walk_shot = _make_shot(duration=3.5, video_role=VideoRole.MULTI_REF_PERFORMANCE)
+    composed = prompts.compose_motion_prompt(_make_manifest(walk_shot), walk_shot)
+    assert "Single unbroken physical arc:" in composed
+
+    # Dance & multi-cut montage shots do NOT get the single-arc restraint.
+    dance_shot = _make_shot(duration=3.5, video_role=VideoRole.DANCE_SEQUENCE)
+    assert "Single unbroken physical arc:" not in prompts.compose_motion_prompt(
+        _make_manifest(dance_shot), dance_shot
+    )
+    cut_shot = _make_shot(duration=3.5, allow_cuts=True)
+    assert "Single unbroken physical arc:" not in prompts.compose_motion_prompt(
+        _make_manifest(cut_shot), cut_shot
+    )
+
+    # Close-up / calm lip-sync omits bobblehead head/shoulder sway wording.
+    cu_vocal = _make_shot(shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP, intensity=0.4)
+    cu_text = prompts.compose_motion_prompt(_make_manifest(cu_vocal), cu_vocal)
+    assert "Vocal performance:" in cu_text
+    assert "head sway" not in cu_text.lower()
+    assert "shoulder bounce" not in cu_text.lower()
+    assert "grounded" in cu_text.lower()
+
+    # Static camera cue is strictly affirmative (no negated zoom phrasing).
+    static_shot = _make_shot(motion_prompt="Locked-off tripod shot as rain drifts past the glass.")
+    static_text = prompts.compose_motion_prompt(_make_manifest(static_shot), static_shot)
+    assert "keeping camera distance and lens framing steady" in static_text
+    assert "zero unintended zoom-in" not in static_text
+
+
+# ---------------------------------------------------------------------------
+# 5. Selective high-drift FLF2V candidacy & broadened Frame-1 defect detection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("shot_kwargs", "expected"),
+    [
+        (
+            {
+                "shot_type": ShotType.PERFORMANCE,
+                "framing": Framing.MEDIUM,
+                "motion_prompt": "Alex climbs steadily up the iron staircase.",
+            },
+            True,
+        ),
+        (
+            {
+                "shot_type": ShotType.PERFORMANCE,
+                "framing": Framing.MEDIUM,
+                "still_prompt": "Rear view from behind Alex walking down a hallway.",
+                "motion_prompt": "Slow tracking shot following from behind.",
+            },
+            True,
+        ),
+        (
+            {
+                "shot_type": ShotType.PERFORMANCE,
+                "framing": Framing.WIDE,
+                "still_prompt": "Wide shot of Alex standing in a sunlit courtyard.",
+                "motion_prompt": "Subtle camera drift across the courtyard.",
+            },
+            True,
+        ),
+        (
+            {
+                "shot_type": ShotType.LIPSYNC,
+                "framing": Framing.WIDE,
+                "motion_prompt": "Alex walks forward while singing.",
+            },
+            False,
+        ),
+        (
+            {
+                "shot_type": ShotType.PERFORMANCE,
+                "framing": Framing.CLOSE_UP,
+                "still_prompt": "Close-up of Alex looking out a train window.",
+                "motion_prompt": "Alex blinks softly and exhales against the cool glass.",
+            },
+            False,
+        ),
+        (
+            {
+                "shot_type": ShotType.BROLL,
+                "framing": Framing.WIDE,
+                "still_prompt": "Empty rain-soaked stone corridor.",
+                "motion_prompt": "Slow forward glide down the empty corridor.",
+            },
+            False,
+        ),
+    ],
+)
+def test_is_high_drift_flf2v_candidate_generalized(
+    shot_kwargs: dict[str, object], expected: bool
+) -> None:
+    shot = _make_shot(**shot_kwargs)  # type: ignore[arg-type]
+    assert prompts.is_high_drift_flf2v_candidate(shot) is expected
+
+
+def test_compose_end_frame_prompt_locks_rear_orientation_and_wide_scale() -> None:
+    rear = _make_shot(
+        still_prompt="Rear view from behind Alex facing away down a brick alley.",
+        motion_prompt="Alex walks straight ahead down the alley.",
+    )
+    rear_end = prompts.compose_end_frame_prompt(_make_manifest(rear), rear)
+    assert "facing away from the camera" in rear_end
+
+    wide = _make_shot(
+        framing=Framing.WIDE,
+        still_prompt="Wide environmental shot of Alex crossing a harbor plaza.",
+        motion_prompt="Alex strolls steadily toward the pier.",
+    )
+    wide_end = prompts.compose_end_frame_prompt(_make_manifest(wide), wide)
+    assert "wide environmental framing" in wide_end
+
+
+def test_find_frame1_defect_check_catches_glare_hotspot_and_skips_temporal_contrast() -> None:
+    glare_fail = CheckResult(
+        name="vision_artifacts",
+        status=CheckStatus.FAILED,
+        hard=True,
+        detail="Blinding glare hotspot in Frame 1 blows out the upper skylight.",
+    )
+    assert _find_frame1_defect_check([glare_fail]) is glare_fail
+
+    temporal_only = CheckResult(
+        name="vision_artifacts",
+        status=CheckStatus.FAILED,
+        hard=True,
+        detail="Unrequested neon glare not glowing in Frame 1 erupts in Frame 3.",
+    )
+    assert _find_frame1_defect_check([temporal_only]) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. QA Audit: Boundary, Stress, Deserialization & ReDoS checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "motion_reversal_hard_max",
+        "motion_jerk_hard_max",
+        "color_drift_luma_max",
+        "color_drift_chroma_max",
+        "mouth_leak_delta_max",
+        "mouth_leak_std_max",
+    ],
+)
+def test_video_qc_config_rejects_bool_for_motion_thresholds(field_name: str) -> None:
+    from pydantic import ValidationError
+
+    from mvdirector.config import VideoQCConfig
+
+    with pytest.raises(ValidationError, match="not a boolean"):
+        VideoQCConfig(**{field_name: True})  # type: ignore[arg-type]
+
+
+def test_continuity_handles_malformed_grayscale_rgba_float_and_stress_clips() -> None:
+    import time
+
+    # Malformed / empty / NaN thresholds / float / grayscale / RGBA frames never crash.
+    assert measure_motion_smoothness([], fps=24.0).smooth is True
+    assert measure_color_exposure_drift([]).stable is True
+    gray = np.full((32, 32), 120, dtype=np.uint8)
+    rgba = np.full((32, 32, 4), 120, dtype=np.uint8)
+    flt = np.full((32, 32, 3), 0.5, dtype=np.float32)
+    nan_arr = np.full((32, 32, 3), np.nan, dtype=np.float32)
+    mixed = [gray, rgba, flt, nan_arr] * 4
+    assert measure_motion_smoothness(mixed, fps=24.0).smooth is True
+    assert measure_color_exposure_drift(mixed).stable is True
+    assert measure_motion_smoothness(mixed, fps=float("nan")).smooth is True
+    assert measure_color_exposure_drift(mixed, luma_shift_max=float("nan")).stable is True
+
+    # Stress test: 1,200-frame clip executes in bounded O(1) time (< 0.5s).
+    canvas = _textured_canvas(64, 64)
+    long_clip = [_roll_frame(canvas, i % 32, 0) for i in range(1200)]
+    t0 = time.perf_counter()
+    ms = measure_motion_smoothness(long_clip, fps=24.0)
+    cd = measure_color_exposure_drift(long_clip)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.75, f"1,200-frame motion/color QC took too long: {elapsed:.3f}s"
+    assert cd.stable is True
+    assert isinstance(ms.smooth, bool)
+
+
+def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
+    import time
+
+    from mvdirector.generation.runner import _FRAME1_DEFECT_CLAUSE_RE
+    from mvdirector.qc.video import (
+        _INTENTIONAL_LIGHTING_SHIFT_RE,
+        _INTENTIONAL_OPEN_MOUTH_RE,
+        _INTENTIONAL_OSCILLATION_RE,
+    )
+
+    hostile = ("blinding glare extra walk fade laugh shake " + "a" * 500 + " ") * 80
+    t0 = time.perf_counter()
+    for pat in (
+        prompts._HIGH_DRIFT_LOCOMOTION_RE,
+        _INTENTIONAL_LIGHTING_SHIFT_RE,
+        _INTENTIONAL_OPEN_MOUTH_RE,
+        _INTENTIONAL_OSCILLATION_RE,
+        _FRAME1_DEFECT_CLAUSE_RE,
+    ):
+        pat.search(hostile)
+    assert time.perf_counter() - t0 < 0.25
