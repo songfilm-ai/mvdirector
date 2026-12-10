@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-10
+
+Pipeline reliability, turnaround splitting, reference routing, Vision QC calibration, and customer-choice model-limit handling release — fully backwards compatible with `1.x`. Manifests from `1.0.0`–`1.7.1` load unchanged (`schema_version` `1`); `manifest.json` gains optional additive fields (`AssetState.exhausted_reason`, `AssetState.model_limit`, `ModelLimitInfo`) with `null` defaults, so builds older than `1.8.0` cannot read manifests carrying populated `model_limit` metadata.
+
+### Added
+
+- **Customer-choice model-limit detection (`models.py`, `retry.py`, `generation/runner.py`, `review/policy.py`, `schemas/manifest.schema.json`, `#139`):**
+  - Detects persistent generator capability limits early across repeated identical defects or multi-constraint exhaustion, stops burning automatic retries, and persists structured `ModelLimitInfo` (`category`, `label`, `explanation`, `suggested_fixes`) on `AssetState` for customer-chosen resolution rather than silent automatic workarounds.
+  - Clears `exhausted_reason` and `model_limit` on `review_policy.accept_still()` and integrates `_detect_model_limit` into `_still_restart_blocked`.
+- **Gutter-aware turnaround splitting, validated panel bounds & `force_end_frame` (`generation/reference.py`, `api.py`, `#139`):**
+  - Adds seam/gutter detection (`detect_gutters`), explicit `panel_bounds`, and validated `inset` (`[0.0, 0.5)`) to `split_sheet()` and `lock_reference()`, validating inputs atomically before overwriting saved sheets.
+  - Adds `force_end_frame` (`api.py`) so callers can explicitly regenerate FLF2V target end-frames even when an earlier end-frame path is already set.
+- **Generalized wardrobe hygiene & `AssetKind`-scoped preflight (`planning/prompts.py`, `planning/planner.py`, `generation/preflight.py`, `#139`):**
+  - Adds `sanitize_wardrobe_description()` to strip scene-specific action/setting phrasing and control/format characters from reusable character wardrobe descriptions.
+  - Scopes workflow preflight and escalation validation strictly by `AssetKind` so image-only or video-only stages do not fail on unrelated workflows.
+
+### Changed
+
+- **Vision QC calibration & shot-type reference routing (`config.py`, `qc/vision.py`, `qc/image.py`, `generation/runner.py`, `#139`):**
+  - Calibrates `ImageQCConfig.vision_spec_hard_min` default to `0.70`, adds plural-duplication, misplaced-prop, and physical-grounding auditing cues in blind Vision QC, context-gates `face_framing` hard failures on distant wide shots (including rewritten `prompt_override` cues), down-weights front-lit turnaround references on dark silhouettes, and honors `ShotType.shows_singer` when routing character references.
+
+### Fixed
+
+- **Parallel worker `ContextVar` propagation (`generation/runner.py`, `generation/candidates.py`, `generation/plates.py`, `generation/upscale.py`, `#139`):** Copies caller `contextvars` into GPU, QC, candidate, set-plate, and upscale worker pools so request-scoped provider and billing context stays intact across threads.
+- **Wedged still-restart recovery, `supersede` guards & deferred `repair_still` (`generation/runner.py`, `api.py`, `review/policy.py`, `#139`):** Recovers shots wedged in `still_restart`, prevents explicit `recreate` / sketch reset / video-reject discards from resurrecting superseded stills, and preserves `api.repair_still()` after a deferred still rejection (`ReviewDecision.REJECTED`).
+- **Safety refusal matching & motion-prompt scrub performance (`retry.py`, `planning/prompts.py`, `#139`):** Broadens `content_policy_violation` refusal matching and precompiles/fast-guards motion-prompt scrub regexes to avoid quadratic latency on long prompts.
+
 ## [1.7.1] - 2026-12-10
 
 Video QC sampling hardening and multi-step profile escalation release — fully backwards compatible with `1.x`.
