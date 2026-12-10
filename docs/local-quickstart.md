@@ -1,6 +1,6 @@
 # Running Locally: Cloudless Mode & Cloud Mode
 
-This guide walks you from a clean laptop to your first rendered draft music video on **`mvdirector` `v1.6.0`** in either **Cloudless Mode** (100% local, zero cloud APIs) or **Cloud Mode** (running `mvd` on your laptop while hitting real cloud LLMs and a real cloud GPU or paid ComfyUI API nodes).
+This guide walks you from a clean laptop to your first rendered draft music video on **`mvdirector` `v1.7.0`** in either **Cloudless Mode** (100% local, zero cloud APIs) or **Cloud Mode** (running `mvd` on your laptop while hitting real cloud LLMs and a real cloud GPU or paid ComfyUI API nodes).
 
 `mvdirector` is **setup-, model-, and ComfyUI-version-agnostic**:
 - **`mvdirector` (`mvd`)** always runs on your laptop (orchestration, audio analysis, quality checks, FFmpeg assembly, and Streamlit review UI).

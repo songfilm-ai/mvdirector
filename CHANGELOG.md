@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-09
+
+Motion quality & video QC hardening, beat-timestamped multi-cut shot blocks, prompt-budget compaction, live planning milestone callbacks, AI video glitch guard, and pipeline reliability release — fully backwards compatible with `1.x`. Manifests from `1.0.0`–`1.6.0` load unchanged (`schema_version` `1`); `manifest.json` gains an optional additive field with a safe default (`Shot.internal_cuts` / `SubCutBlock`), so builds older than `1.7.0` cannot read manifests carrying non-empty `internal_cuts`.
+
+### Added
+
+- **Deterministic motion smoothness, color/exposure drift, and silent-mouth-leak video QC (`qc/continuity.py`, `qc/video.py`, `qc/vision.py`, `retry.py`, `config.py`, `#135`):**
+  - Adds `measure_motion_smoothness` (~10 Hz global + central-ROI FFT phase-correlation velocity reversal and jerk scoring, bounded `<= 60` sampled frames) and `measure_color_exposure_drift` (Rec.709 exposure crush, highlight blowout, step-jump, and chromaticity shift vs. Frame 1), plus `_mouth_leak_check` reusing `MouthTracker.track()` with finite-sample filtering on silent/non-lipsync close-ups.
+  - Guards all three checks against intentional dance sequences, multi-cut montages, intentional fades/strobes, intentional rhythmic oscillations, rear/silhouette views, and intentional laughs/gasps; registers `motion_smoothness`, `color_exposure_drift`, and `mouth_leak` in `_PROMPT_FAILURE_CHECKS`.
+  - Adds `video.auto_end_frame_high_drift` (default `true`) and `is_high_drift_flf2v_candidate()` so high-drift locomotion, wide, rear, and travel shots automatically synthesize anchored FLF2V end-frames when `video.auto_generate_end_frames` is enabled; adds grounded single-arc motion cues, calibrated calm vocal cues, affirmative static-camera lock phrasing, and broadened Vision QC / Frame-1 defect auditing.
+- **Model-agnostic beat-timestamped multi-cut shot blocks (`models.py`, `planning/`, `profiles/`, `qc/`, `#134`):** Adds `SubCutBlock` / `Shot.internal_cuts` for declarative beat-aligned multi-cut sequences within single video generation blocks.
+- **Live planning milestone callbacks (`planning/`, `api.py`, `#131`):** Emits model-agnostic live milestone callbacks throughout planning so external UIs and orchestrators can stream structured planning progress.
+- **2-layer AI video glitch guard (`planning/`, `qc/`, `#127`):** Adds deterministic glitch-risk detection paired with selective batched LLM rewrites for shots prone to visual artifacts.
+- **Prompt budget compaction, parallel plates, QC gating, repair/infra retry routing, and stem-pack mix detection (`planning/prompts.py`, `generation/runner.py`, `generation/plates.py`, `qc/`, `retry.py`, `#129`):** Compacts reference boilerplate to preserve action/pose/prop budget, separates transient infra/worker retry budgets (`_infra_retry_budget_exhausted`) from visual QC attempts, deduplicates affirmative repair hints, routes structural vs. localized retries cleanly, parallelizes set-plate generation, and detects multi-stem mix archives.
+- **Genre directing grammar, age-calibrated appearance, phrase-aligned vocal cuts, and expressive singing cues (`planning/`, `#125`):** Integrates genre-specific cinematography grammar, age-calibrated character descriptions, phrase-aligned vocal cut timing, and expressive vocal direction.
+- **Stylized pop-art aesthetic support (`qc/`, `planning/`, `#126`):** Allows intentional plastic-doll, dollhouse, and hyper-glossy pop-art aesthetics without tripping realism QC false positives.
+
+### Fixed
+
+- **Voice mapping, empty-scene lipsync guard, non-audio rescue guard, and MPS concurrency lock (`planning/planner.py`, `comfy/router.py`, `generation/runner.py`, `qc/syncnet.py`, `#133`):** Hardens multi-voice character mapping, blocks lip-sync routing on uninhabited scenes, prevents non-audio video rescue on audio-driven shots, and serializes Apple Silicon MPS calls cleanly.
+- **Generalized motion-prompt hygiene (`planning/prompts.py`, `#132`):** Cleans audio cues, emissive-eye artifacts, lip-sync conflicts, short-clip pacing, and uninhabited B-roll motion drift in composed motion prompts.
+- **Framing contradiction checks, plural silhouettes, distant-in-frame, and non-facial lipsync guards (`planning/`, `qc/`, `#130`, `#124`):** Generalizes framing contradiction reconciliation across non-wide shots, adds proactive no-text blank-surface cues and static-clip motion hygiene, and guards plural silhouettes, distant subjects, and non-facial lip-sync shots against false-positive QC retries.
+- **Upscale source-FPS preservation (`generation/upscale.py`, `#123`):** Preserves source clip frame rate across spatial upscaling to eliminate tail-freeze stutter.
+- **CI runner modernization (`ci.yml`, `#128`):** Upgrades GitHub Actions workflows to Node.js 24, fixes `uv` cache globbing, and adds explicit job timeouts.
+
 ## [1.6.0] - 2026-12-08
 
 Self-healing pipeline, full-body dance framing & opt-in FLF2V end-frame generation, unified framing reconciliation, turnaround-sheet QC, and concurrency reliability release — fully backwards compatible with `1.x`. No manifest schema changes beyond `1.5.0` (`schema_version` `1`); manifests from `1.0.0`–`1.5.0` load unchanged.
