@@ -808,16 +808,38 @@ def test_musical_style_portion_stops_at_style_reference_images() -> None:
     assert "lo-fi" in tuning.musical_style_text(text)
 
 
-def test_guidance_heading_variants_are_recognised() -> None:
-    for heading in ("## Director Guidance", "#director_guidance", "# DIRECTOR   GUIDANCE"):
+def test_guidance_heading_variants_are_recognized() -> None:
+    for heading in (
+        "## Director Guidance",
+        "#director_guidance",
+        "# DIRECTOR   GUIDANCE",
+        "# Director Guidance:",
+        "## Director Guidance ##",
+        "### Style Reference Image:",
+    ):
         text = f"# Music Style\nfolk\n\n{heading}\nrap\n"
         assert "rap" not in tuning.musical_style_text(text), heading
+
+
+def test_guidance_heading_does_not_match_across_newlines() -> None:
+    text = "# Music Style\nfolk\n\n#\ndirector\nguidance\nindie rock\n"
+    portion = tuning.musical_style_text(text)
+    assert "indie rock" in portion
+
+
+def test_guidance_heading_handles_crlf_line_endings() -> None:
+    text = "# Music Style\r\nfolk\r\n\r\n# Director Guidance\r\nrap battle\r\n"
+    portion = tuning.musical_style_text(text)
+    assert "folk" in portion
+    assert "rap" not in portion
 
 
 def test_profile_ignores_guidance_but_not_music_style() -> None:
     base = tuning.profile_track(style_text="# Music Style\nindie folk ballad\n")
     with_guidance = tuning.profile_track(
-        style_text="# Music Style\nindie folk ballad\n\n# Director Guidance\nrap battle, fast flow\n"
+        style_text=(
+            "# Music Style\nindie folk ballad\n\n# Director Guidance\nrap battle, fast flow\n"
+        )
     )
     assert with_guidance.rap_or_fast_vocal == base.rap_or_fast_vocal
     assert with_guidance.reasons == base.reasons

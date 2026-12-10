@@ -804,7 +804,9 @@ _EXCLUSIONS_SECTION_RE = re.compile(
 # Both are visual direction, so audio analysis and track profiling must not read them: a changed
 # or auto-generated brief would otherwise change the analysis inputs without changing the audio.
 _GUIDANCE_SECTION_RE = re.compile(
-    r"(?im)^\s*#{1,6}\s*(?:director[\s_-]*guidance|style[\s_-]*reference[\s_-]*images?)\s*$"
+    r"(?im)^[ \t]*#{1,6}[ \t]*"
+    r"(?:director[ \t_-]*guidance|style[ \t_-]*reference[ \t_-]*images?)"
+    r"(?:[ \t]*:)?(?:[ \t]*#+)?[ \t]*\r?$"
 )
 # Capability flag for callers that cache analysis: True when the musical portion of ``style.md``
 # (``musical_style_text``) is the only part of it that analysis reads.
