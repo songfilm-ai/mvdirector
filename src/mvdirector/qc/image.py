@@ -301,7 +301,7 @@ def _is_context_relaxed_wide(manifest: Manifest, shot: Shot, effective_framing: 
     """True for non-distant WIDE compositions (multi-subject, booth/table/medium-wide framing)."""
     if effective_framing is not Framing.WIDE:
         return False
-    raw_prompt = shot.still_prompt or shot.motion_prompt or ""
+    raw_prompt = shot.still.prompt_override or shot.still_prompt or shot.motion_prompt or ""
     angle = shot.camera_angle or ""
     if _is_distant_wide_shot(angle, raw_prompt, effective_framing):
         return False

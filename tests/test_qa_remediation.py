@@ -1258,3 +1258,172 @@ def test_shot_runner_stops_after_two_model_limit_failures_without_workarounds(
     assert state.model_limit.label == "Model Limit"
     assert state.model_limit.explanation
     assert state.model_limit.suggested_fixes
+
+
+def test_recreate_sketch_reject_supersede_and_accept_clears_model_limit(
+    project: Project, analysis: Any, sample_png: bytes, tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Explicit still recreation/sketch/video-reject discard old still; accept clears limit."""
+    from PIL import Image
+
+    from mvdirector.models import AssetState
+    from mvdirector.retry import detect_model_limit
+
+    manifest = planner.build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    project.config.retry.max_attempts = 2
+    project.config.retry.keep_still_on_video_fail = False
+    shot = manifest.shots[0]
+    shot.type = ShotType.BROLL
+    shot.character = None
+    shot.characters = []
+
+    still_path = project.asset_path(shot, AssetKind.STILL, 1)
+    still_path.parent.mkdir(parents=True, exist_ok=True)
+    still_path.write_bytes(sample_png)
+    shot.still_restarts = 1
+    shot.still.status = AssetStatus.PASSED
+    shot.still.selected_attempt = 1
+    shot.still.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="old",
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.9),
+        )
+    ]
+    project.save_manifest(manifest)
+
+    fake = FakeComfy(png=sample_png)
+
+    class _Prov:
+        @contextmanager
+        def lease(self, proj: Any) -> Any:
+            yield ComfyClient(proj.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+
+    class _FailGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            return QCReport(
+                passed=False,
+                score=0.3,
+                checks=[
+                    CheckResult(
+                        name="blur", status=CheckStatus.FAILED, hard=True, detail="too blurry"
+                    )
+                ],
+            )
+
+    monkeypatch.setattr(
+        api,
+        "build_quality_gates",
+        lambda _c, _l: QualityGates(
+            image=_FailGate(),  # type: ignore[arg-type]
+            video=_FailGate(),  # type: ignore[arg-type]
+            face_analyzer=None,
+        ),
+    )
+
+    # 1. Explicit regenerate_still(..., strategy="recreate") must supersede prior still so failing
+    # recreation does NOT restore the discarded attempt 1.
+    res = api.regenerate_still(
+        project.root, shot.id, strategy="recreate", skip_preflight=True, comfy_provider=_Prov()
+    )
+    after = res.manifest.shot(shot.id)
+    assert after.still.status is AssetStatus.EXHAUSTED
+    assert after.still.selected_attempt != 1
+    assert after.still_restarts == 0
+
+    # 2. attach_shot_sketch(..., reset_still=True) also supersedes prior passing still.
+    sketch_file = tmp_path / "sketch.png"
+    Image.new("RGB", (64, 64), (100, 100, 100)).save(sketch_file)
+    m2 = project.load_manifest()
+    s2 = m2.shot(shot.id)
+    s2.still_restarts = 1
+    s2.still.status = AssetStatus.PASSED
+    s2.still.selected_attempt = 2
+    s2.still.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.INITIAL,
+            seed=2,
+            prompt="old2",
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.92),
+        )
+    )
+    project.save_manifest(m2)
+    api.attach_shot_sketch(project.root, shot.id, sketch_file, reset_still=True)
+    m2_after = project.load_manifest()
+    assert m2_after.shot(shot.id).still.superseded_through >= 2
+    assert m2_after.shot(shot.id).still_restarts == 0
+
+    # 3. review_policy.reject(target=VIDEO) with keep_still_on_video_fail=False supersedes still.
+    m3 = project.load_manifest()
+    s3 = m3.shot(shot.id)
+    s3.still_restarts = 1
+    s3.still.status = AssetStatus.PASSED
+    s3.still.attempts.append(
+        Attempt(
+            number=3,
+            strategy=RetryStrategy.INITIAL,
+            seed=3,
+            prompt="old3",
+            path=project.rel(still_path),
+            qc=QCReport(passed=True, score=0.93),
+        )
+    )
+    review_policy.reject(m3, shot.id, "replace still too", AssetKind.VIDEO, project.config)
+    assert s3.still.superseded_through >= 3
+    assert s3.still_restarts == 0
+
+    # 4. accept_still clears stale exhausted_reason and model_limit.
+    s3.still.status = AssetStatus.EXHAUSTED
+    s3.still.selected_attempt = 3
+    s3.still.exhausted_reason = "model_limit"
+    s3.still.model_limit = detect_model_limit(
+        AssetState(
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="p",
+                    qc=QCReport(
+                        passed=False,
+                        score=0.4,
+                        checks=[
+                            CheckResult(
+                                name="vision_spec",
+                                status=CheckStatus.FAILED,
+                                hard=True,
+                                detail="Eye-level instead of bird's-eye angle.",
+                            )
+                        ],
+                    ),
+                ),
+                Attempt(
+                    number=2,
+                    strategy=RetryStrategy.NEW_SEED,
+                    seed=2,
+                    prompt="p",
+                    qc=QCReport(
+                        passed=False,
+                        score=0.4,
+                        checks=[
+                            CheckResult(
+                                name="vision_spec",
+                                status=CheckStatus.FAILED,
+                                hard=True,
+                                detail="Eye-level instead of bird's-eye angle.",
+                            )
+                        ],
+                    ),
+                ),
+            ]
+        )
+    )
+    review_policy.accept_still(m3, shot.id)
+    assert s3.still.status is AssetStatus.PASSED
+    assert s3.still.exhausted_reason is None
+    assert s3.still.model_limit is None

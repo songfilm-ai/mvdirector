@@ -11,6 +11,7 @@ workflow as an image, so the layout, lighting and color grade stay fixed.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import logging
 import re
@@ -119,11 +120,15 @@ def _run_parallel_scene_wave(
                 raise
             return pos, res
 
+        caller_ctx = contextvars.copy_context()
         ordered: list[_R | None] = [None] * len(items)
         with ThreadPoolExecutor(
             max_workers=outer_workers, thread_name_prefix=thread_prefix
         ) as pool:
-            futures = [pool.submit(_run_one, pos, item) for pos, item in enumerate(items)]
+            futures = [
+                pool.submit(caller_ctx.copy().run, _run_one, pos, item)
+                for pos, item in enumerate(items)
+            ]
             try:
                 for fut in as_completed(futures):
                     if abort_event.is_set():

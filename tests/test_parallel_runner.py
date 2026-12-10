@@ -1810,3 +1810,74 @@ def test_parallel_runner_propagates_contextvars_to_legacy_lease_and_retry(
     assert len(qc_observations) >= 5
     assert any(tname.startswith("mvd-qc") for _, tname in qc_observations)
     assert all(val == "job-scope-legacy" for val, _ in qc_observations)
+
+
+def test_sibling_generation_pools_propagate_contextvars(planned_six) -> None:
+    """candidates and plates worker pools inherit caller ContextVars cleanly."""
+    from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
+    from mvdirector.generation import candidates, plates
+
+    project, _ = planned_six
+    scope_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "test_sibling_pool_scope", default="unset"
+    )
+    cand_obs: list[str] = []
+    plate_obs: list[str] = []
+
+    graph = {
+        "1": {"class_type": "DummyPrompt", "inputs": {"text": ""}},
+        "2": {"class_type": "DummySampler", "inputs": {"seed": 1}},
+        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}},
+    }
+    tpl = WorkflowTemplate(
+        "t2i",
+        WorkflowBindings(
+            workflow="t2i.json",
+            inputs={
+                "positive_prompt": [{"node": "1", "field": "text"}],
+                "seed": [{"node": "2", "field": "seed"}],
+            },
+            required=["positive_prompt"],
+        ),
+        graph,
+    )
+
+    class _CtxClient:
+        def run(self, _graph: dict[str, Any], _output: OutputSpec, dest: Path) -> Path:
+            cand_obs.append(scope_var.get())
+            scope_var.set("mutated-in-cand")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"png")
+            return dest
+
+    token = scope_var.set("req-sibling-ctx")
+    try:
+        candidates.render_candidate_batch(
+            _CtxClient(),  # type: ignore[arg-type]
+            tpl,
+            {"positive_prompt": "x"},
+            base_seed=1,
+            count=2,
+            folder=project.path("assets/reference"),
+            prefix="ctx",
+            label="ctx",
+            max_concurrency=2,
+        )
+        plates._run_parallel_scene_wave(
+            [1, 2],
+            worker_fn=lambda item, _ic, _ce: (
+                plate_obs.append(scope_var.get()),
+                scope_var.set("mutated-in-plate"),
+                item,
+            )[-1],
+            max_concurrency=2,
+            cancel_event=None,
+            cancel_message="cancelled",
+            thread_prefix="mvd-ctx-plate",
+        )
+    finally:
+        assert scope_var.get() == "req-sibling-ctx"
+        scope_var.reset(token)
+
+    assert cand_obs == ["req-sibling-ctx", "req-sibling-ctx"]
+    assert plate_obs == ["req-sibling-ctx", "req-sibling-ctx"]

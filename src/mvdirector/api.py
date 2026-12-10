@@ -1453,7 +1453,8 @@ def attach_shot_sketch(
             shot.sketch_guidance = ""
             if reset_still:
                 budget = project.config.attempt_budget(shot.start)
-                shot.still.reset(budget)
+                shot.still_restarts = 0
+                shot.still.reset(budget, supersede=True)
                 shot.video.reset(budget, supersede=True)
         return None
     if image is None:
@@ -1481,7 +1482,8 @@ def attach_shot_sketch(
             shot.sketch_guidance = ""
         if reset_still:
             budget = project.config.attempt_budget(shot.start)
-            shot.still.reset(budget)
+            shot.still_restarts = 0
+            shot.still.reset(budget, supersede=True)
             shot.video.reset(budget, supersede=True)
     return dst
 
@@ -2253,7 +2255,8 @@ def regenerate_still(
                         if attempts is not None
                         else project.config.attempt_budget(target_shot.start)
                     )
-                    target_shot.still.reset(extra, note=cleaned_instruction or None)
+                    target_shot.still_restarts = 0
+                    target_shot.still.reset(extra, note=cleaned_instruction or None, supersede=True)
                     target_shot.still.prompt_override = None
                     target_shot.still.param_overrides = {}
                     target_shot.still.pending_strategy = (

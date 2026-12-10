@@ -1098,3 +1098,35 @@ def test_wardrobe_literalization_guard_strips_bedding_furniture_and_staging() ->
     sheet_prompt = prompts.state_sheet_prompt(bible_manifest, "sleep", "row")
     assert "Cotton pajamas" in sheet_prompt
     assert "duvet" not in sheet_prompt.casefold()
+
+
+def test_sanitize_wardrobe_description_hygiene_and_non_regression() -> None:
+    import time
+
+    # Strips NUL/control/bidi format chars and furniture clauses without harming wearables.
+    dirty = (
+        "Charcoal coat\x00\u202e, tucked under a heavy patchwork quilt in an unmade bed, wool scarf"
+    )
+    cleaned = prompts.sanitize_wardrobe_description(dirty)
+    assert "\x00" not in cleaned and "\u202e" not in cleaned
+    assert "Charcoal coat" in cleaned and "wool scarf" in cleaned
+    assert "quilt" not in cleaned.casefold() and "bed" not in cleaned.casefold()
+
+    # Negative boundary: legitimate clothing words containing similar stems are preserved intact.
+    assert prompts.sanitize_wardrobe_description("quilted jacket") == "quilted jacket"
+    assert prompts.sanitize_wardrobe_description("slip-on boots") == "slip-on boots"
+    assert (
+        prompts.sanitize_wardrobe_description("silk blouse layered under a wool trench coat")
+        == "silk blouse layered under a wool trench coat"
+    )
+
+    # Adversarial large input runs in linear time (no ReDoS).
+    t0 = time.perf_counter()
+    huge = "wearing " + ("heavy patchwork wool cotton silk " * 500) + ", sitting on a wooden bench"
+    prompts.sanitize_wardrobe_description(huge)
+    assert time.perf_counter() - t0 < 0.25
+
+    # _format_character_sheet does not produce double periods when appearance ends with '.'.
+    m = _make_manifest()
+    sheet_text = prompts.sheet_prompt(m, "row")
+    assert ".." not in sheet_text

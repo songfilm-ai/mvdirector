@@ -202,6 +202,8 @@ def accept_still(manifest: Manifest, shot_id: str) -> None:
         raise ValueError(f"{shot_id} has no exhausted still with a usable attempt")
     shot.still.status = AssetStatus.PASSED
     shot.still.accepted_by_reviewer = True
+    shot.still.exhausted_reason = None
+    shot.still.model_limit = None
     shot.review = Review()
 
 
@@ -238,7 +240,8 @@ def reject(
         replace_still = not config.retry.keep_still_on_video_fail
         shot.video.reset(extra, note, supersede=replace_still)
         if replace_still:
-            shot.still.reset(default_extra)
+            shot.still_restarts = 0
+            shot.still.reset(default_extra, supersede=True)
     # The decision is recorded on the old review; the runner clears it on regeneration, so the
     # durable count is what reports read.
     shot.rejection_count += 1

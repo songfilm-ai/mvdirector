@@ -2946,7 +2946,7 @@ _WARDROBE_STAGING_FURNITURE_RE = re.compile(
 
 def sanitize_wardrobe_description(text: str) -> str:
     """Strip non-wearable furniture, bedding, and scene-staging clauses from wardrobe text."""
-    raw = " ".join((text or "").split())
+    raw = sanitize_prompt_text(text or "", max_chars=0)
     if not raw:
         return ""
     cleaned = _WARDROBE_STAGING_FURNITURE_RE.sub("", raw)
@@ -2973,9 +2973,10 @@ def _format_character_sheet(
         state = character.state(state_id)
         if state is not None:
             wear = sanitize_wardrobe_description(state.description)
+            appearance = character.appearance.rstrip(". ")
             description = (
-                f"{character.appearance}. Wearing {wear}"
-                if (character.appearance and wear)
+                f"{appearance}. Wearing {wear}"
+                if (appearance and wear)
                 else (character.appearance or wear)
             )
         else:
@@ -2986,9 +2987,10 @@ def _format_character_sheet(
             if character.wardrobe
             else ""
         )
+        appearance = character.appearance.rstrip(". ")
         description = (
-            f"{character.appearance}. Wearing {base_wear}"
-            if (character.appearance and base_wear)
+            f"{appearance}. Wearing {base_wear}"
+            if (appearance and base_wear)
             else (character.appearance or base_wear)
         )
     if pin_details:

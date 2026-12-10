@@ -690,3 +690,87 @@ def test_split_sheet_gutter_detection_bleed_trim_and_explicit_bounds(project, st
     )
     locked_tq = Image.open(project.path(ref_set.panels["three_quarter"]))
     assert locked_tq.size == (240, 460)
+
+
+def test_split_sheet_and_lock_reference_validate_bounds_and_preserve_disk_state(
+    project, staged, tmp_path
+) -> None:
+    import math
+
+    from mvdirector import api
+
+    sheet = Image.new("RGB", (512, 256), (242, 242, 242))
+    # Invalid insets raise ConfigError cleanly without negative-crop padding or ValueError.
+    for bad_inset in (-0.25, -0.01, 0.5, 0.9, math.nan, math.inf, True):
+        with pytest.raises(ConfigError):
+            reference.split_sheet(sheet, "row", bad_inset)  # type: ignore[arg-type]
+
+    # Malformed panel_bounds raise ConfigError (never TypeError/ValueError).
+    for bad_bounds in (
+        {
+            "front": (True, False, 10, 10),
+            "profile": (10, 0, 20, 10),
+            "three_quarter": (20, 0, 30, 10),
+            "face": (30, 0, 40, 10),
+        },
+        {
+            "front": (0, 0, 10),
+            "profile": (10, 0, 20, 10),
+            "three_quarter": (20, 0, 30, 10),
+            "face": (30, 0, 40, 10),
+        },
+        {
+            "front": (0.5, 0.5, 10.5, 10.5),
+            "profile": (10, 0, 20, 10),
+            "three_quarter": (20, 0, 30, 10),
+            "face": (30, 0, 40, 10),
+        },
+    ):
+        with pytest.raises(ConfigError):
+            reference.split_sheet(sheet, "row", 0.0, panel_bounds=bad_bounds)  # type: ignore[arg-type]
+
+    # Narrow 32x32 row sheet with foreground blocks clamps gutter search so cells never collapse.
+    tiny = Image.new("RGB", (32, 32), (245, 245, 245))
+    for y in range(4, 28):
+        for x in (*range(2, 6), *range(8, 12), *range(18, 22), *range(25, 30)):
+            tiny.putpixel((x, y), (30, 30, 30))
+    tiny_panels = reference.split_sheet(tiny, "row", 0.0)
+    assert len(tiny_panels) == 4 and all(p.width >= 2 for p in tiny_panels.values())
+
+    # Diverse image modes and extreme aspect ratios succeed cleanly.
+    for mode in ("RGBA", "L", "P"):
+        mode_panels = reference.split_sheet(Image.new(mode, (400, 100)), "row", 0.012)
+        assert len(mode_panels) == 4 and all(p.width > 0 for p in mode_panels.values())
+
+    # Atomic lock_reference: failed panel_bounds must NOT overwrite existing sheet.png on disk.
+    staged.character.wardrobe = [WardrobeState(id="cape", description="Red cape.")]
+    project.save_manifest(staged)
+    good_path = tmp_path / "good_row.png"
+    Image.new("RGB", (512, 256), (200, 30, 30)).save(good_path)
+    locked = api.lock_reference(project.root, good_path, state="cape")
+    before_bytes = project.path(locked.sheet).read_bytes()
+
+    bad_replacement = tmp_path / "new_row.png"
+    Image.new("RGB", (512, 256), (30, 200, 30)).save(bad_replacement)
+    with pytest.raises(ConfigError):
+        api.lock_reference(
+            project.root,
+            bad_replacement,
+            state="cape",
+            panel_bounds={
+                "front": (0, 0, 9999, 100),
+                "profile": (10, 0, 20, 10),
+                "three_quarter": (20, 0, 30, 10),
+                "face": (30, 0, 40, 10),
+            },
+        )
+    assert project.path(locked.sheet).read_bytes() == before_bytes
+
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"not-a-valid-image")
+    with pytest.raises(ConfigError):
+        api.lock_reference(project.root, corrupt, state="cape")
+    loop = tmp_path / "loop.png"
+    loop.symlink_to("loop.png")
+    with pytest.raises(ConfigError):
+        api.lock_reference(project.root, loop, state="cape")

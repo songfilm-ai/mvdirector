@@ -246,6 +246,11 @@ def split_sheet(
         raise ConfigError(
             f"Expected {expected_count} panel names for '{layout}' sheet, got {len(panel_names)}."
         )
+    if isinstance(inset, bool) or not isinstance(inset, (int, float)):
+        raise ConfigError(f"panel_inset must be a finite number in [0.0, 0.5), got {inset!r}.")
+    inset_val = float(inset)
+    if not math.isfinite(inset_val) or inset_val < 0.0 or inset_val >= 0.5:
+        raise ConfigError(f"panel_inset must be in [0.0, 0.5), got {inset!r}.")
     width, height = image.size
     if layout == "row":
         names: tuple[str, ...] = panel_names or PANEL_NAMES
@@ -265,7 +270,17 @@ def split_sheet(
         for name in names:
             if name not in panel_bounds:
                 raise ConfigError(f"Missing explicit panel_bounds entry for '{name}'.")
-            left, top, right, bottom = panel_bounds[name]
+            raw_box = panel_bounds[name]
+            if not isinstance(raw_box, (tuple, list)) or len(raw_box) != 4:
+                raise ConfigError(
+                    f"Invalid panel_bounds for '{name}': expected 4 integers, got {raw_box!r}."
+                )
+            if any(isinstance(coord, bool) or not isinstance(coord, int) for coord in raw_box):
+                raise ConfigError(
+                    f"Invalid panel_bounds for '{name}': coordinates must be integers, got "
+                    f"{raw_box!r}."
+                )
+            left, top, right, bottom = raw_box
             if (
                 left < 0
                 or top < 0
@@ -278,11 +293,11 @@ def split_sheet(
                     f"Invalid panel_bounds for '{name}': {(left, top, right, bottom)} "
                     f"for sheet ({width}x{height})."
                 )
-            dx, dy = int((right - left) * inset), int((bottom - top) * inset)
+            dx, dy = int((right - left) * inset_val), int((bottom - top) * inset_val)
             if right - dx <= left + dx or bottom - dy <= top + dy:
                 raise ConfigError(
                     f"Reference sheet ({width}x{height}) is too small for layout '{layout}' "
-                    f"with panel_inset={inset}."
+                    f"with panel_inset={inset_val}."
                 )
             panels[name] = image.crop((left + dx, top + dy, right - dx, bottom - dy))
         return panels
@@ -297,11 +312,14 @@ def split_sheet(
     def _seam_x(nom: int, cell_w: int, y0: int = 0, y1: int = height) -> int:
         if fg_mask is None:
             return nom
+        radius = min(max(0, (cell_w - 2) // 2), max(4, int(cell_w * 0.25)))
+        if radius < 1:
+            return nom
         return _find_clean_seam(
             fg_mask,
             axis=0,
             nominal=nom,
-            search_radius=max(4, int(cell_w * 0.25)),
+            search_radius=radius,
             span_start=y0,
             span_end=y1,
         )
@@ -309,11 +327,14 @@ def split_sheet(
     def _seam_y(nom: int, cell_h: int, x0: int = 0, x1: int = width) -> int:
         if fg_mask is None:
             return nom
+        radius = min(max(0, (cell_h - 2) // 2), max(4, int(cell_h * 0.25)))
+        if radius < 1:
+            return nom
         return _find_clean_seam(
             fg_mask,
             axis=1,
             nominal=nom,
-            search_radius=max(4, int(cell_h * 0.25)),
+            search_radius=radius,
             span_start=x0,
             span_end=x1,
         )
@@ -360,14 +381,14 @@ def split_sheet(
 
     panels = {}
     for name, (left, top, right, bottom), (tl, tr, tt, tb) in zip(names, cells, seam_flags):
-        dx, dy = int((right - left) * inset), int((bottom - top) * inset)
+        dx, dy = int((right - left) * inset_val), int((bottom - top) * inset_val)
         if right - dx <= left + dx or bottom - dy <= top + dy:
             raise ConfigError(
                 f"Reference sheet ({width}x{height}) is too small for layout '{layout}' "
-                f"with panel_inset={inset}."
+                f"with panel_inset={inset_val}."
             )
         cl, ct, cr, cb = left + dx, top + dy, right - dx, bottom - dy
-        if fg_mask is not None and inset <= 0.05:
+        if fg_mask is not None and inset_val <= 0.05:
             tx0, ty0, tx1, ty1 = _trim_edge_bleed_bounds(
                 fg_mask[ct:cb, cl:cr],
                 trim_left=tl,
@@ -1106,6 +1127,16 @@ def lock_reference(
                 "--single if this is one portrait and not a four-panel sheet."
             )
 
+    cropped_panels: dict[str, Image.Image] = {}
+    if split:
+        effective_inset = config.panel_inset if inset is None else inset
+        cropped_panels = split_sheet(
+            sheet,
+            config.layout,
+            effective_inset,
+            panel_bounds=panel_bounds,
+        )
+
     project.reference_dir.mkdir(parents=True, exist_ok=True)
     sheet_path = project.path(Path("assets") / "reference" / f"{prefix}_sheet.png")
     atomic_save_png(sheet, sheet_path)
@@ -1113,13 +1144,7 @@ def lock_reference(
     if split:
         panel_dir = project.path(Path("assets") / "reference" / prefix)
         panel_dir.mkdir(parents=True, exist_ok=True)
-        effective_inset = config.panel_inset if inset is None else inset
-        for name, crop in split_sheet(
-            sheet,
-            config.layout,
-            effective_inset,
-            panel_bounds=panel_bounds,
-        ).items():
+        for name, crop in cropped_panels.items():
             path = project.path(Path("assets") / "reference" / prefix / f"{prefix}_{name}.png")
             atomic_save_png(crop, path)
             panels[name] = project.rel(path)

@@ -627,3 +627,25 @@ def test_wide_context_gating_and_soft_warning_diagnostic_retention(tmp_path: Pat
     assert "Slight placement drift" in spec_check.detail
     assert spec_check.fix_hint == "Nudge prop slightly left."
     assert art_check.detail == ""
+
+    # 4. Rewritten prompt_override switching to distant wide disables context wide relaxation.
+    overridden_shot = booth_shot.model_copy(
+        update={
+            "still": AssetState(
+                attempts_allowed=4,
+                prompt_override="Distant wide establishing view of a tiny lone figure.",
+            )
+        }
+    )
+    vision_override = _CountingVisionJudge(
+        VisionVerdict(spec_match=0.95, artifact_free=0.95, character_match=0.95)
+    )
+    rep_override = ImageQC(
+        QCConfig(),
+        VideoConfig(width=1280, height=704),
+        _StubFaceAnalyzer([Face(height_fraction=0.15, confidence=0.95)]),
+        vision_override,  # type: ignore[arg-type]
+    ).evaluate(img, overridden_shot, booth_manifest, None, expected_size=(1280, 704))
+    assert vision_override.calls == 0
+    assert not rep_override.passed
+    assert any(c.name == "face_framing" and c.hard for c in rep_override.checks)

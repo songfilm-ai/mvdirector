@@ -6252,6 +6252,8 @@ class ShotRunner:
         still_state = shot.still
         if still_state.attempts and self._same_error_twice(still_state, still_state.attempts[-1]):
             return True
+        if self._detect_model_limit(shot, AssetKind.STILL, still_state) is not None:
+            return True
         return self._asset_attempts_exhausted(
             shot,
             AssetKind.STILL,

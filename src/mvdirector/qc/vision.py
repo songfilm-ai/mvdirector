@@ -231,9 +231,9 @@ Score from 0 to 1:
     accessories (such as matching gloves across both hands or paired cast accessories) are missing
     on one hand/person, (e) a requested dynamic action/leap renders as a stiff front-facing
     arms-at-sides cutout lineup, or (f) a hero/focal prop has grossly implausible scale relative to
-    floats impossibly in the upper third/edges. Do not hard-fail spec_match for minor polish
-    imperfections (subject slightly closer to center than left/right third, subtle camera-angle or
-    eyeline variance when scale and facing are right, slight ambient backdrop/decor intrusion near
+    the subject or floats impossibly in the upper third/edges. Do not hard-fail spec_match for
+    minor polish imperfections (subject slightly closer to center than left/right third, subtle
+    camera-angle or eyeline variance when scale and facing are right, slight ambient backdrop/decor
     frame edges or the upper third when scale is realistic, minor foreground/midground
     z-depth placement variance of an intact clearly legible hero prop on the same surface, or tiny
     secondary details like small buttons or subtle prop edge wear that do not resolve cleanly at
