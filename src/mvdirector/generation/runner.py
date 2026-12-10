@@ -81,7 +81,12 @@ from mvdirector.planning.segmenter import frames_for
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.faces import IdentityReference
 from mvdirector.qc.factory import QualityGates
-from mvdirector.retry import AttemptPlan, RetryPolicy, select_escalation_profile
+from mvdirector.retry import (
+    AttemptPlan,
+    RetryPolicy,
+    is_escalation_chain_exhausted,
+    select_escalation_profile,
+)
 from mvdirector.store import atomic_write
 
 log = logging.getLogger(__name__)
@@ -1500,6 +1505,11 @@ class ShotRunner:
                 and self._maybe_restart_still_on_character_fail(shot, state, attempt)
             ):
                 return _WorkItem(shot=shot, kind=AssetKind.STILL), None
+
+            if self._escalation_chain_exhausted(shot, item_kind, state):
+                with self._manifest_lock:
+                    run_attempts.pop((shot.id, item_kind), None)
+                return _handle_exhausted_shot(shot, item_kind, state, qc_job.cutaway_rescue)
 
             if self._same_error_twice(state, attempt):
                 with self._manifest_lock:
@@ -2983,10 +2993,14 @@ class ShotRunner:
                     raise ComfyCancelledError("Run cancelled.")
                 if self._abort_event.is_set():
                     break
-                if self._asset_attempts_exhausted(
-                    shot, kind, state, run_start_attempt=run_start_num
-                ) or self._should_bail_out_plateau(
-                    shot, kind, state, attempts_in_run=attempts_this_call
+                if (
+                    self._asset_attempts_exhausted(
+                        shot, kind, state, run_start_attempt=run_start_num
+                    )
+                    or self._should_bail_out_plateau(
+                        shot, kind, state, attempts_in_run=attempts_this_call
+                    )
+                    or self._escalation_chain_exhausted(shot, kind, state)
                 ):
                     if kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(
                         shot, state
@@ -3179,6 +3193,9 @@ class ShotRunner:
                         if shot.still.status is not AssetStatus.PASSED:
                             break
                         continue
+                if self._escalation_chain_exhausted(shot, kind, state):
+                    self._mark_exhausted(shot, kind, state)
+                    break
                 if self._same_error_twice(state, attempt):
                     # A different seed or prompt cannot fix a missing model or a dead network,
                     # so stop here and leave the shot pending for the next run.
@@ -4405,6 +4422,50 @@ class ShotRunner:
                 )
             ),
         )
+
+    def _escalation_chain_exhausted(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+    ) -> bool:
+        """True when an ``exhaust_after_chain`` escalation sequence finished without a pass."""
+        if state.pending_strategy is not None or (
+            state.director_note and state.director_note.strip()
+        ):
+            return False
+        rules = self._project.config.retry.profile_escalations
+        if not any(rule.exhaust_after_chain for rule in rules):
+            return False
+        router = self._get_router()
+        if router is None:
+            return False
+        with suppress(ConfigError):
+            current_profile = self._resolve_profile(shot, kind, apply_legacy_lipsync_rescue=False)
+            current_pid = current_profile.profile_id if current_profile is not None else None
+            after_fallback = shot.fallback_from is not None and (
+                kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
+            )
+            req_audio = router.effective_requires_audio(shot, kind)
+            return is_escalation_chain_exhausted(
+                state,
+                rules,
+                current_pid,
+                router.profiles.keys(),
+                after_fallback=after_fallback,
+                policy_allows=router.allows,
+                capability_check=lambda pid: (
+                    (prof := router.profiles.get(pid)) is not None
+                    and router.satisfies_shot(
+                        prof,
+                        shot,
+                        kind,
+                        effective_requires_audio=req_audio,
+                        allow_audio_only=req_audio,
+                    )
+                ),
+            )
+        return False
 
     def _still_repair_profile(self, shot: Shot) -> ResolvedProfile | None:
         router = self._get_router()

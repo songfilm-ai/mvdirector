@@ -745,3 +745,184 @@ def test_escalation_fails_over_on_content_refusal_and_skips_refused_profile() ->
         ]
     )
     assert select_escalation_profile(infra_state, rules, "cloud_i2v_primary", available) is None
+
+
+def test_escalation_chain_advances_on_qc_fail_and_exhausts_after_final_target() -> None:
+    """Ordered escalation chains advance on both QC failures and refusals, then flag exhausted."""
+    from mvdirector.config import ProfileEscalationRule
+    from mvdirector.models import AssetState, Attempt, QCReport, RetryStrategy
+    from mvdirector.retry import is_escalation_chain_exhausted, select_escalation_profile
+
+    rules = [
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=["vision_spec", "vision_artifacts", "content_refusal"],
+            to_profiles=["cloud_i2v_primary", "cloud_i2v_fallback"],
+            min_failures=1,
+            exhaust_after_chain=True,
+        )
+    ]
+    available = {"i2v", "cloud_i2v_primary", "cloud_i2v_fallback"}
+    qc_fail = QCReport(
+        passed=False,
+        score=0.45,
+        checks=[CheckResult(name="vision_spec", status=CheckStatus.FAILED, hard=True, score=0.3)],
+    )
+
+    # Attempt 1: default profile fails QC -> escalate to primary cloud profile (not exhausted).
+    state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="steady medium pan",
+                profile_id="i2v",
+                qc=qc_fail,
+            )
+        ]
+    )
+    assert select_escalation_profile(state, rules, "i2v", available) == "cloud_i2v_primary"
+    assert not is_escalation_chain_exhausted(state, rules, "i2v", available)
+
+    # Attempt 2: primary cloud profile fails QC -> advance to fallback cloud profile.
+    state.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.ESCALATE_PROFILE,
+            seed=2,
+            prompt="steady medium pan",
+            profile_id="cloud_i2v_primary",
+            qc=qc_fail,
+        )
+    )
+    assert (
+        select_escalation_profile(state, rules, "cloud_i2v_primary", available)
+        == "cloud_i2v_fallback"
+    )
+    assert not is_escalation_chain_exhausted(state, rules, "cloud_i2v_primary", available)
+
+    # Attempt 3: fallback cloud profile fails QC -> no target left, chain is exhausted.
+    state.attempts.append(
+        Attempt(
+            number=3,
+            strategy=RetryStrategy.ESCALATE_PROFILE,
+            seed=3,
+            prompt="steady medium pan",
+            profile_id="cloud_i2v_fallback",
+            qc=qc_fail,
+        )
+    )
+    assert select_escalation_profile(state, rules, "cloud_i2v_fallback", available) is None
+    assert is_escalation_chain_exhausted(state, rules, "cloud_i2v_fallback", available)
+
+    # Content refusal on final fallback also exhausts the chain cleanly.
+    refused_state = AssetState(
+        attempts=[
+            state.attempts[0],
+            Attempt(
+                number=2,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=2,
+                prompt="steady medium pan",
+                profile_id="cloud_i2v_primary",
+                error="content_refusal: no_media_generated due to unsafe content",
+            ),
+            Attempt(
+                number=3,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=3,
+                prompt="steady medium pan",
+                profile_id="cloud_i2v_fallback",
+                error="content_refusal: policy violation",
+            ),
+        ]
+    )
+    assert is_escalation_chain_exhausted(refused_state, rules, "i2v", available)
+
+    # Transient infra failure on final fallback does NOT prematurely exhaust the chain.
+    infra_state = AssetState(
+        attempts=[
+            state.attempts[0],
+            state.attempts[1],
+            Attempt(
+                number=3,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=3,
+                prompt="steady medium pan",
+                profile_id="cloud_i2v_fallback",
+                error="HTTP 502 Bad Gateway",
+            ),
+        ]
+    )
+    assert not is_escalation_chain_exhausted(infra_state, rules, "cloud_i2v_primary", available)
+
+    # Resetting strategy cycle (e.g., after AI assistant edit) clears exhaustion state.
+    state.strategy_reset_through = 3
+    assert not is_escalation_chain_exhausted(state, rules, "i2v", available)
+
+    # Rules with exhaust_after_chain=False preserve prior retry-until-budget behavior.
+    non_exhaust_rules = [
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=["vision_spec"],
+            to_profiles=["cloud_i2v_primary", "cloud_i2v_fallback"],
+            min_failures=1,
+            exhaust_after_chain=False,
+        )
+    ]
+    state.strategy_reset_through = 0
+    assert not is_escalation_chain_exhausted(
+        state, non_exhaust_rules, "cloud_i2v_fallback", available
+    )
+
+    # Refusal shortcut rule skips same-vendor primary and never steps backwards after final fails.
+    shortcut_rules = [
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=["content_refusal"],
+            to_profiles=["cloud_i2v_fallback"],
+            min_failures=1,
+            exhaust_after_chain=True,
+        ),
+        ProfileEscalationRule(
+            from_profile="i2v",
+            on_failed_checks=["vision_spec", "content_refusal"],
+            to_profiles=["cloud_i2v_primary", "cloud_i2v_fallback"],
+            min_failures=1,
+            exhaust_after_chain=True,
+        ),
+    ]
+    shortcut_state = AssetState(
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="steady medium pan",
+                profile_id="i2v",
+                error="content_refusal: no_media_generated due to unsafe content",
+            )
+        ]
+    )
+    assert (
+        select_escalation_profile(shortcut_state, shortcut_rules, "i2v", available)
+        == "cloud_i2v_fallback"
+    )
+    shortcut_state.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.ESCALATE_PROFILE,
+            seed=2,
+            prompt="steady medium pan",
+            profile_id="cloud_i2v_fallback",
+            qc=qc_fail,
+        )
+    )
+    assert (
+        select_escalation_profile(shortcut_state, shortcut_rules, "cloud_i2v_fallback", available)
+        is None
+    )
+    assert is_escalation_chain_exhausted(
+        shortcut_state, shortcut_rules, "cloud_i2v_fallback", available
+    )

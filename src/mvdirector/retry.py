@@ -40,6 +40,7 @@ class AttemptPlan:
 
 _CONTENT_REFUSAL_ERROR_RE = re.compile(
     r"\b(?:content[\s_-]*refusal|content\s+flagged|potentially\s+sensitive|"
+    r"unsafe\s+content|no_media_generated|"
     r"safety[\s_-]*(?:filter|policy|check|block|violation|refusal)|"
     r"policy[\s_-]*(?:violation|block|refusal)|prohibited\s+content|"
     r"moderation[\s_-]*(?:block|refusal|flag)|nsfw)\b",
@@ -108,7 +109,12 @@ def select_escalation_profile(
             )
             if not (explicit_refusal or in_chain):
                 continue
-            cand = _first_eligible(rule.to_profiles)
+            candidates = (
+                rule.to_profiles[rule.to_profiles.index(refused_pid) + 1 :]
+                if refused_pid is not None and refused_pid in rule.to_profiles
+                else rule.to_profiles
+            )
+            cand = _first_eligible(candidates)
             if cand is not None:
                 return cand
         return None
@@ -121,24 +127,80 @@ def select_escalation_profile(
         return None
 
     for rule in rule_list:
-        if rule.from_profile not in ("*", current_profile_id):
+        in_chain = current_profile_id is not None and current_profile_id in rule.to_profiles
+        if rule.from_profile not in ("*", current_profile_id) and not in_chain:
             continue
         trigger_checks = set(rule.on_failed_checks)
         if not (last_failed & trigger_checks):
             continue
-        matching_failures = sum(
-            1
-            for attempt in prior
-            if attempt.error is None
-            and attempt.qc is not None
-            and any(check.name in trigger_checks for check in attempt.qc.failed_checks)
+        if not in_chain:
+            matching_failures = sum(
+                1
+                for attempt in prior
+                if attempt.error is None
+                and attempt.qc is not None
+                and any(check.name in trigger_checks for check in attempt.qc.failed_checks)
+            )
+            if matching_failures < rule.min_failures:
+                continue
+        candidates = (
+            rule.to_profiles[rule.to_profiles.index(current_profile_id) + 1 :]
+            if in_chain and current_profile_id is not None
+            else rule.to_profiles
         )
-        if matching_failures < rule.min_failures:
-            continue
-        cand = _first_eligible(rule.to_profiles)
+        cand = _first_eligible(candidates)
         if cand is not None:
             return cand
     return None
+
+
+def is_escalation_chain_exhausted(
+    state: AssetState,
+    rules: Iterable[ProfileEscalationRule],
+    current_profile_id: str | None,
+    available_profiles: Collection[str],
+    *,
+    after_fallback: bool = False,
+    policy_allows: Callable[[str], bool] | None = None,
+    capability_check: Callable[[str], bool] | None = None,
+) -> bool:
+    """True when an ``exhaust_after_chain`` rule tried every eligible target without passing."""
+    prior = [
+        a
+        for a in state.pass_attempts(after_fallback=after_fallback)
+        if a.number > state.strategy_reset_through
+    ]
+    if not prior:
+        return False
+    latest = prior[-1]
+    if latest.qc is not None and latest.qc.passed:
+        return False
+    if latest.error is not None and not is_content_refusal_error(latest.error):
+        return False
+
+    visited = {
+        a.profile_id
+        for a in prior
+        if a.profile_id is not None and (a.error is None or is_content_refusal_error(a.error))
+    }
+    if current_profile_id is not None:
+        visited.add(current_profile_id)
+
+    for rule in rules:
+        if not rule.exhaust_after_chain:
+            continue
+        eligible_targets = [
+            cand
+            for cand in rule.to_profiles
+            if cand in available_profiles
+            and (policy_allows is None or policy_allows(cand))
+            and (capability_check is None or capability_check(cand))
+        ]
+        if not eligible_targets or latest.profile_id not in eligible_targets:
+            continue
+        if all(cand in visited for cand in eligible_targets):
+            return True
+    return False
 
 
 class _RewriteReply(BaseModel):
