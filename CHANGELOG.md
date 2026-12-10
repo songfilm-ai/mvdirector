@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-10
+
+Video QC sampling hardening and multi-step profile escalation release — fully backwards compatible with `1.x`.
+
+### Added
+
+- **Multi-step profile escalation chains & exhaustion signaling (`config.py`, `retry.py`, `generation/runner.py`, `#137`):**
+  - Adds `ProfileEscalationRule.exhaust_after_chain` (default `false`) and `is_escalation_chain_exhausted()` so multi-step fallback ladders advance cleanly across ordered target profiles on repeated QC failures and stop once every eligible target profile has been attempted.
+  - Adds `is_content_refusal_error()` and refusal-aware `select_escalation_profile()` routing so provider safety/content refusals immediately advance to the next eligible fallback profile instead of burning retries on the refusing backend.
+
+### Fixed
+
+- **Anomaly-anchored video QC sampling & smooth-pan chroma guard (`qc/continuity.py`, `qc/video.py`, `#137`):** Anchors video QC frame sampling around p25 anomaly windows and prevents false-positive color/exposure drift rejections during smooth camera pans.
+
 ## [1.7.0] - 2026-12-09
 
 Motion quality & video QC hardening, beat-timestamped multi-cut shot blocks, prompt-budget compaction, live planning milestone callbacks, AI video glitch guard, and pipeline reliability release — fully backwards compatible with `1.x`. Manifests from `1.0.0`–`1.6.0` load unchanged (`schema_version` `1`); `manifest.json` gains an optional additive field with a safe default (`Shot.internal_cuts` / `SubCutBlock`), so builds older than `1.7.0` cannot read manifests carrying non-empty `internal_cuts`.
