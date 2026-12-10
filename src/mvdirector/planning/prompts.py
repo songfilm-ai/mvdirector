@@ -4759,6 +4759,8 @@ def compose_motion_prompt(
     prompt_profile: str | None = None,
     extra_learned_rules: Sequence[str] | None = None,
     dialect: PromptDialectSpec | None = None,
+    supports_internal_cuts: bool = False,
+    max_internal_cuts_per_sec: float = 0.5,
 ) -> str:
     """Assemble the full motion prompt for video generation."""
     prompt_cue = _legacy_compat.composer_prompt_cue(prompt_cue, prompt_profile, is_motion=True)
@@ -4778,7 +4780,22 @@ def compose_motion_prompt(
         )
         if shot.previz_mapping.strip():
             parts.append(f"Stand-in mapping: {shot.previz_mapping.strip()}")
-    if shot.allow_cuts:
+    active_internal_cuts = []
+    if (
+        supports_internal_cuts
+        and shot.internal_cuts
+        and shot.type is not ShotType.LIPSYNC
+        and not shot.singers
+    ):
+        from mvdirector.planning.multicut import format_multicut_prompt, sanitize_internal_cuts
+
+        active_internal_cuts = sanitize_internal_cuts(
+            shot.internal_cuts,
+            clip_duration=shot.duration,
+            max_cuts_per_sec=max_internal_cuts_per_sec,
+        )
+    effective_allow_cuts = bool(shot.allow_cuts or active_internal_cuts)
+    if effective_allow_cuts:
         parts.append(_montage_synopsis(manifest, [shot]))
     raw_still_text = (shot.still.prompt_override or shot.still_prompt).strip()
     if shot.video.prompt_override:
@@ -4798,7 +4815,10 @@ def compose_motion_prompt(
         if shot.type is ShotType.LIPSYNC:
             sanitized = scrub_lipsync_mouth_conflicts(sanitized)
         raw_motion = sanitized
-    parts.append(raw_motion)
+    if active_internal_cuts:
+        parts.append(format_multicut_prompt(active_internal_cuts, base_motion_prompt=raw_motion))
+    else:
+        parts.append(raw_motion)
     if reference_notation == "tags":
         parts.append("Animate starting from @image1.")
     video_ref_note = _video_reference_note(
@@ -4806,7 +4826,7 @@ def compose_motion_prompt(
     )
     if video_ref_note is not None:
         parts.append(video_ref_note)
-    if shot.allow_cuts:
+    if effective_allow_cuts:
         parts.append(
             "Hard cuts between distinct camera angles within the clip while keeping the "
             "character, wardrobe, and location consistent across every cut."
@@ -4852,11 +4872,11 @@ def compose_motion_prompt(
             parts.append("Keep all subjects' mouths relaxed and closed throughout.")
         else:
             parts.append("Keep the subject's mouth relaxed and closed throughout.")
-    if single_take and not shot.allow_cuts:
+    if single_take and not effective_allow_cuts:
         effective_framing = effective_shot_framing(shot, raw_motion, secondary_text=raw_still_text)
         framing = _FRAMING_LABEL[effective_framing]
         parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")
-    if not shot.allow_cuts and 0.0 < shot.duration <= 1.6:
+    if not effective_allow_cuts and 0.0 < shot.duration <= 1.6:
         parts.append(
             "Short clip: execute one single smooth, continuous movement without abrupt cuts or "
             "sudden impacts."
