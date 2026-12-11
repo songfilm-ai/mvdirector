@@ -1932,3 +1932,49 @@ def test_sibling_generation_pools_propagate_contextvars(planned_six) -> None:
 
     assert cand_obs == ["req-sibling-ctx", "req-sibling-ctx"]
     assert plate_obs == ["req-sibling-ctx", "req-sibling-ctx"]
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_video_run_routes_blocked_still_restart_to_review_without_rendering(
+    planned_six, sample_png, max_concurrency: int
+) -> None:
+    """End to end: a used-up still restart with no passing still goes to review, no video spend."""
+    from mvdirector.models import Attempt, QCReport, RetryStrategy, ReviewReason
+    from mvdirector.review.policy import review_reasons
+
+    project, manifest = planned_six
+    shot = manifest.shots[0]
+    shot.still_restarts = 1
+    shot.still.status = AssetStatus.PENDING
+    shot.still.attempts_allowed = 2
+    for n, score in ((1, 0.55), (2, 0.71)):
+        rel = f"assets/stills/{shot.id}_restart_{n}.png"
+        project.path(rel).parent.mkdir(parents=True, exist_ok=True)
+        project.path(rel).write_bytes(sample_png)
+        shot.still.attempts.append(
+            Attempt(
+                number=n,
+                strategy=RetryStrategy.NEW_SEED,
+                seed=n,
+                prompt=shot.still_prompt,
+                path=rel,
+                qc=QCReport(passed=False, score=score, checks=[]),
+            )
+        )
+    project.save_manifest(manifest)
+    comfy = _ConcurrentStubComfy("pod0", sample_png)
+    runner = _make_runner(
+        project,
+        manifest,
+        comfy,
+        _TrackingGate(),
+        _TrackingGate(),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.VIDEO], shot_ids=[shot.id])
+
+    assert comfy.runs == 0  # no GPU time on a still that never passed QC
+    assert shot.still.status is AssetStatus.EXHAUSTED
+    assert shot.still.selected_attempt == 2
+    assert shot.video.status is AssetStatus.PENDING
+    assert ReviewReason.EXHAUSTED in review_reasons(shot, manifest, project.config)

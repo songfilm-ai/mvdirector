@@ -52,11 +52,32 @@ log = logging.getLogger(__name__)
 
 _MOTION_SIDE = 64
 _STATIC_DETAIL = "clip is almost static"
-_INTENTIONAL_LIGHTING_SHIFT_RE = re.compile(
-    r"\b(?:fade\s+to\s+black|fade\s+out|fade\s+in|strobe|strobing|flash(?:es|ing)?|"
-    r"lightning|flicker(?:s|ing)?|color\s+shift|lights?\s+(?:turn|switch|go|cut)\s+(?:off|on|out)|"
-    r"blackout|darken(?:s|ing)?|dim(?:s|ming)?|brighten(?:s|ing)?|flare(?:s|ing)?|"
-    r"headlight(?:s)?\s+sweep|spotlight|laser(?:s)?|neon\s+pulse|sunrise|sunset|explosion)\b",
+# Directional intentional-lighting cues, matched against the motion prompt only (static still
+# words such as "sunset" or "spotlights" describe frame 1, not a change). Each cue waives only its
+# own direction, so an unrequested blowout or color cast in the same clip is still caught. Only
+# change phrasing counts: scene words such as "a dim hallway", "at sunset" or "lens flares"
+# describe the look, not a transition, and waive nothing.
+_INTENTIONAL_DARKENING_RE = re.compile(
+    r"\b(?:fade(?:s|ing)?\s+(?:to\s+black|out)|"
+    r"(?:lights?|lamps?|candles?|neon|glow|screens?)\s+(?:slowly\s+|gradually\s+)?"
+    r"(?:dim(?:s|med)?|fade(?:s|d)?|die(?:s|d)?|go(?:es)?\s+(?:out|off|dark)|"
+    r"(?:turn|switch|cut)(?:s|ed)?\s+(?:off|out))|"
+    r"blackout|darken(?:s|ing|ed)?|dims|dimming|goes\s+dark|plunges?\s+into\s+darkness|"
+    r"sun\s+(?:sets|setting|goes\s+down|sinks)|nightfall\s+(?:falls|comes|descends)|"
+    r"dusk\s+falls)\b",
+    re.IGNORECASE,
+)
+_INTENTIONAL_BRIGHTENING_RE = re.compile(
+    r"\b(?:fade(?:s|ing)?\s+in|flash(?:es|ing)?|color\s+shift|"
+    r"(?:lights?|lamps?|neon|screens?)\s+(?:flick(?:s|ed)?\s+|switch(?:es|ed)?\s+|"
+    r"turn(?:s|ed)?\s+|come(?:s)?\s+|blink(?:s|ed)?\s+)on|"
+    r"brighten(?:s|ing|ed)?|headlights?\s+sweep(?:s|ing)?|"
+    r"spotlights?\s+(?:sweep|swing|snap|hit|land)(?:s|ing)?|lasers?\s+(?:sweep|cut|fire|flash)|"
+    r"lens\s+flares?\s+(?:bloom|burst|streak|flash|sweep)(?:s|ing)?|flares?\s+up|explosions?|"
+    r"sun\s+(?:rises|rising|comes\s+up|breaks\s+through)|dawn\s+breaks|"
+    # Strobes, flicker and lightning are brief bright spikes: they waive blowout only, never a
+    # sustained crush to black.
+    r"strobe|strobing|strobes|lightning|flicker(?:s|ing)?|neon\s+pulse|pulsing\s+lights?)\b",
     re.IGNORECASE,
 )
 _INTENTIONAL_OPEN_MOUTH_RE = re.compile(
@@ -476,20 +497,19 @@ class VideoQC:
         self, frames: list[np.ndarray], shot: Shot
     ) -> CheckResult | None:
         """Flag unrequested mid-clip crush-to-black, exposure blowout, or severe color shift."""
-        prompt_text = " ".join(
-            part
-            for part in (
-                shot.video.prompt_override or shot.motion_prompt,
-                shot.still.prompt_override or shot.still_prompt,
-            )
-            if part
-        )
-        if _INTENTIONAL_LIGHTING_SHIFT_RE.search(prompt_text):
-            return None
+        # Evaluate intentional lighting transitions against motion_prompt only so static still
+        # terms (e.g. 'lens flares', 'sunset', 'spotlights') never disable clip exposure QC.
+        motion_text = shot.video.prompt_override or shot.motion_prompt or ""
+        intentional_darkening = bool(_INTENTIONAL_DARKENING_RE.search(motion_text))
+        intentional_brightening = bool(_INTENTIONAL_BRIGHTENING_RE.search(motion_text))
         report = continuity_mod.measure_color_exposure_drift(
             frames,
             luma_shift_max=self._cfg.color_drift_luma_max,
             chroma_shift_max=self._cfg.color_drift_chroma_max,
+            allow_darkening=intentional_darkening,
+            allow_brightening=intentional_brightening,
+            # Large lighting changes legitimately move the color balance with them.
+            allow_chroma_shift=intentional_darkening or intentional_brightening,
         )
         return CheckResult(
             name="color_exposure_drift",

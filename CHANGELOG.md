@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Still restarts no longer strand videos or override reviewers (`generation/runner.py`, `#147`):**
+  - A reviewer-accepted still is never auto-restarted, including on `vision_character` failures.
+  - When an automatic still restart is blocked for a lasting reason (attempts used up or a model limit) and no earlier still passed QC, the still is marked `exhausted` and the shot goes to review instead of staying `pending` forever. Failed stills are never auto-passed; a repeated identical error stays pending for the next run.
+- **Exposure-drift QC (`qc/video.py`, `qc/continuity.py`, `#147`):**
+  - Intentional-lighting waivers read only the motion prompt, are directional (darkening vs brightening), and count only change phrasing ("the sun sets", "the lights dim"), so scene words such as "a dim hallway", "at sunset" or "lens flares" no longer disable the check and an unrequested blowout is caught alongside an intentional fade. Strobe, flicker and lightning waive blowout only.
+  - A relative low-key check catches dark scenes collapsing to black, which an absolute 0.22 luma drop cannot reach.
+- **Literal lighting verbs (`planning/prompts.py`, `#147`):** shot planners ask for "switches on" / "brightens" rather than "ignites" / "fires up", which video models render as flames or beams.
+
 ## [1.9.0] - 2026-12-11
 
 Prompt-contradiction guards, short-clip handle trimming, and 180-degree camera continuity release — fully backwards compatible with `1.x`. Manifest and analysis schemas (`schema_version` `1`) are unchanged; `PlanningConfig` gains optional `audit_composed_prompts` (default `off`).

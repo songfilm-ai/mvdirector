@@ -244,7 +244,10 @@ def test_video_qc_color_drift_respects_intentional_fade_and_montage(
         None,
         expected_size=(64, 64),
     )
-    assert all(c.name != "color_exposure_drift" for c in rep_fade.checks)
+    # The intentional fade waives darkening only: the check still runs (so a blowout or color
+    # cast in the same clip would be caught) and passes.
+    fade_checks = [c for c in rep_fade.checks if c.name == "color_exposure_drift"]
+    assert [c.status for c in fade_checks] == [CheckStatus.PASSED]
 
     montage_shot = _make_shot(allow_cuts=True)
     rep_montage = gate.evaluate(
@@ -256,6 +259,43 @@ def test_video_qc_color_drift_respects_intentional_fade_and_montage(
         expected_size=(64, 64),
     )
     assert all(c.name != "color_exposure_drift" for c in rep_montage.checks)
+
+    # Static still_prompt terms like 'lens flares' or 'sunset' must NOT disable exposure QC,
+    # and a brightening/strobe motion cue must still catch unrequested crush-to-black darkening.
+    flare_shot = _make_shot(
+        still_prompt="Night portrait with horizontal lens flares and sunset glow on the horizon.",
+        motion_prompt=(
+            "Subject steps forward slowly as a subtle strobe accent flickers behind them."
+        ),
+    )
+    rep_flare = gate.evaluate(
+        tmp_path / "v.mp4",
+        flare_shot,
+        _make_manifest(flare_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    drift_checks = [c for c in rep_flare.checks if c.name == "color_exposure_drift"]
+    assert len(drift_checks) == 1
+    assert drift_checks[0].status is CheckStatus.FAILED
+    assert "darkening" in drift_checks[0].detail
+
+
+def test_color_exposure_drift_catches_low_key_relative_crush_without_false_positive() -> None:
+    # Low-key night scene (base_luma ~ 0.16) collapsing to near-black (p10_luma ~ 0.03):
+    # absolute luma_drop is only ~0.13 (< 0.22), but relative collapse is ~81% (>= 45%).
+    night_base = np.full((64, 64, 3), [42, 40, 44], dtype=np.uint8)
+    crushed = np.full((64, 64, 3), [8, 8, 8], dtype=np.uint8)
+    collapsed_frames = [night_base.copy() for _ in range(4)] + [crushed.copy() for _ in range(12)]
+    collapsed_rep = measure_color_exposure_drift(collapsed_frames)
+    assert collapsed_rep.stable is False
+    assert any("darkening" in iss for iss in collapsed_rep.issues)
+
+    # Negative case: steady low-key night scene with gentle natural shadow variation must pass.
+    night_dim = np.full((64, 64, 3), [35, 34, 37], dtype=np.uint8)
+    steady_night = [night_base.copy() for _ in range(8)] + [night_dim.copy() for _ in range(8)]
+    assert measure_color_exposure_drift(steady_night).stable is True
 
 
 # ---------------------------------------------------------------------------
@@ -540,7 +580,8 @@ def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
 
     from mvdirector.generation.runner import _FRAME1_DEFECT_CLAUSE_RE
     from mvdirector.qc.video import (
-        _INTENTIONAL_LIGHTING_SHIFT_RE,
+        _INTENTIONAL_BRIGHTENING_RE,
+        _INTENTIONAL_DARKENING_RE,
         _INTENTIONAL_OPEN_MOUTH_RE,
         _INTENTIONAL_OSCILLATION_RE,
     )
@@ -549,7 +590,8 @@ def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
     t0 = time.perf_counter()
     for pat in (
         prompts._HIGH_DRIFT_LOCOMOTION_RE,
-        _INTENTIONAL_LIGHTING_SHIFT_RE,
+        _INTENTIONAL_DARKENING_RE,
+        _INTENTIONAL_BRIGHTENING_RE,
         _INTENTIONAL_OPEN_MOUTH_RE,
         _INTENTIONAL_OSCILLATION_RE,
         _FRAME1_DEFECT_CLAUSE_RE,
@@ -946,3 +988,46 @@ def test_escalation_chain_advances_on_qc_fail_and_exhausts_after_final_target() 
     assert is_escalation_chain_exhausted(
         shortcut_state, shortcut_rules, "cloud_i2v_fallback", available
     )
+
+
+def _exposure_clip(scale_end: float, n: int = 24) -> list[np.ndarray]:
+    base = _textured_canvas(64, 64).astype(np.float32)
+    return [
+        np.clip(base * (1 + (scale_end - 1) * i / (n - 1)), 0, 255).astype(np.uint8)
+        for i in range(n)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("motion", "scale_end", "expected"),
+    [
+        # The adjective "dim" describes the scene; it must not waive exposure QC.
+        ("She walks down the dim neon hallway.", 3.5, CheckStatus.FAILED),
+        ("She walks down the dim neon hallway.", 0.05, CheckStatus.FAILED),
+        # Scene words that describe the look, not a change, waive nothing either.
+        ("She walks along the beach at sunset.", 0.05, CheckStatus.FAILED),
+        ("Lens flares and lasers frame her as she sings.", 3.5, CheckStatus.FAILED),
+        # Motion-prompt lighting changes waive their own direction.
+        ("The sun sets behind her as she turns.", 0.25, CheckStatus.PASSED),
+        ("The lights dim slowly as she sings.", 0.05, CheckStatus.PASSED),
+        ("Slow fade to black.", 0.05, CheckStatus.PASSED),
+        ("A spotlight sweeps across the stage.", 3.5, CheckStatus.PASSED),
+        # ...but never the opposite direction.
+        ("The lights dim slowly as she sings.", 3.5, CheckStatus.FAILED),
+        ("A spotlight sweeps across the stage.", 0.05, CheckStatus.FAILED),
+        # Strobes are bright spikes: they waive blowout, never a sustained crush to black.
+        ("Strobe lights pulse to the beat.", 3.5, CheckStatus.PASSED),
+        ("Strobe lights pulse to the beat.", 0.05, CheckStatus.FAILED),
+    ],
+)
+def test_exposure_waivers_are_directional_and_ignore_scene_adjectives(
+    motion: str, scale_end: float, expected: CheckStatus
+) -> None:
+    cfg = ProjectConfig()
+    gate = VideoQC(cfg.qc, cfg.video, None, None, None)
+    shot = _make_shot()
+    shot.motion_prompt = motion
+    shot.still_prompt = "Medium shot on a terrace at sunset under spotlights."
+    result = gate._color_exposure_drift_check(_exposure_clip(scale_end), shot)
+    assert result is not None
+    assert result.status is expected

@@ -29,6 +29,7 @@ from mvdirector.models import (
     PropDesign,
     QCReport,
     RetryStrategy,
+    ReviewReason,
     SetDesign,
     Shot,
     ShotType,
@@ -887,3 +888,138 @@ def test_adversarial_malformed_verdict_and_large_payload_redos_resistance() -> N
     )
     elapsed = time.process_time() - t0
     assert elapsed < 2.0, f"Adversarial regex latency too high: {elapsed:.3f}s"
+
+
+def _restart_runner(tmp_path: Path, shot: Shot) -> tuple[ShotRunner, Project]:
+    cfg = ProjectConfig()
+    cfg.retry.max_still_restarts = 1
+    cfg.retry.restart_still_on_character_fail = True
+    proj_root = tmp_path / "proj"
+    (proj_root / "stills").mkdir(parents=True, exist_ok=True)
+    for n in (1, 2, 3):
+        (proj_root / "stills" / f"s01_a0{n}.png").write_bytes(b"fake-png")
+    project = Project(proj_root, cfg)
+    fake_router = MagicMock()
+    fake_router.resolve.return_value = MagicMock()
+    runner = ShotRunner(
+        project=project,
+        manifest=_make_manifest(shot=shot),
+        comfy=MagicMock(),
+        gates=MagicMock(),
+        policy=MagicMock(),
+        templates={"t2i": MagicMock(), "still": MagicMock()},
+        budget=RunBudget(limit=20),
+        router=fake_router,
+    )
+    return runner, project
+
+
+def _failed_still(number: int, score: float, *, error: str | None = None) -> Attempt:
+    return Attempt(
+        number=number,
+        strategy=RetryStrategy.INITIAL if number == 1 else RetryStrategy.NEW_SEED,
+        seed=10 + number,
+        prompt="Medium shot of the vocalist on a terrace at dusk.",
+        path=None if error else f"stills/s01_a0{number}.png",
+        error=error,
+        qc=None if error else QCReport(passed=False, score=score, checks=[]),
+    )
+
+
+def test_reviewer_accepted_still_is_never_restarted_on_character_fail(tmp_path: Path) -> None:
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    shot.still.status = AssetStatus.PASSED
+    shot.still.selected_attempt = 1
+    shot.still.accepted_by_reviewer = True
+    shot.still.attempts.append(_failed_still(1, 0.61))
+    runner, _ = _restart_runner(tmp_path, shot)
+    char_fail_vid = Attempt(
+        number=1,
+        strategy=RetryStrategy.INITIAL,
+        seed=20,
+        prompt=shot.motion_prompt,
+        path="videos/s01_a01.mp4",
+        qc=QCReport(
+            passed=False,
+            score=0.4,
+            checks=[
+                CheckResult(
+                    name="vision_character",
+                    status=CheckStatus.FAILED,
+                    hard=True,
+                    score=0.4,
+                    detail="Character wardrobe mismatch.",
+                )
+            ],
+        ),
+    )
+    shot.video.attempts.append(char_fail_vid)
+    assert not runner._maybe_restart_still_on_character_fail(shot, shot.video, char_fail_vid)
+    assert shot.still.status is AssetStatus.PASSED
+    assert shot.still.accepted_by_reviewer is True
+    assert shot.still_restarts == 0
+
+
+def test_blocked_still_restart_goes_to_review_instead_of_pending_limbo(tmp_path: Path) -> None:
+    """A restarted still whose attempts ran out (no passing prior) is EXHAUSTED for review.
+
+    It used to stay PENDING forever, stranding the video. It must never be auto-passed either:
+    videos only render from stills that passed QC or were accepted by a reviewer.
+    """
+    from mvdirector.review.policy import review_reasons
+
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    shot.still_restarts = 1
+    shot.still.status = AssetStatus.PENDING
+    shot.still.attempts_allowed = 2
+    shot.still.attempts.extend([_failed_still(1, 0.61), _failed_still(2, 0.74)])
+    runner, project = _restart_runner(tmp_path, shot)
+
+    assert runner._restore_prior_passing_still(shot) is False  # no auto-pass of a failed still
+    assert shot.still.status is AssetStatus.PENDING
+    assert runner._settle_blocked_still_restart(shot) is True
+    assert shot.still.status is AssetStatus.EXHAUSTED
+    assert shot.still.selected_attempt == 2  # best attempt kept for the reviewer
+    assert ReviewReason.EXHAUSTED in review_reasons(shot, runner._manifest, project.config)
+    # Idempotent: an already-exhausted still is left alone.
+    assert runner._settle_blocked_still_restart(shot) is False
+
+
+def test_blocked_still_restart_on_rejected_shot_is_left_to_the_reject_flow(tmp_path: Path) -> None:
+    from mvdirector.models import Review, ReviewDecision
+
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    shot.still_restarts = 1
+    shot.still.status = AssetStatus.PENDING
+    shot.still.attempts_allowed = 2
+    shot.still.attempts.extend([_failed_still(1, 0.61), _failed_still(2, 0.74)])
+    shot.review = Review(required=True, decision=ReviewDecision.REJECTED, note="redo")
+    runner, _ = _restart_runner(tmp_path, shot)
+    assert runner._settle_blocked_still_restart(shot) is False
+    assert shot.still.status is AssetStatus.PENDING
+
+
+def test_still_restart_with_attempts_left_or_repeated_error_stays_pending(tmp_path: Path) -> None:
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    shot.still_restarts = 1
+    shot.still.status = AssetStatus.PENDING
+    shot.still.attempts_allowed = 4
+    shot.still.attempts.append(_failed_still(1, 0.61))
+    runner, _ = _restart_runner(tmp_path, shot)
+    # Attempts remain: the restart can still run, so nothing is settled.
+    assert runner._settle_blocked_still_restart(shot) is False
+    assert shot.still.status is AssetStatus.PENDING
+
+    # The same hard error twice (e.g. a missing model) stays PENDING for the next run.
+    missing = "ComfyUI node error: checkpoint 'flux.safetensors' not found"
+    shot.still.attempts_allowed = 3
+    shot.still.attempts.extend(
+        [_failed_still(2, 0.0, error=missing), _failed_still(3, 0.0, error=missing)]
+    )
+    assert runner._settle_blocked_still_restart(shot) is False
+    assert shot.still.status is AssetStatus.PENDING
+
+
+def test_shot_planners_ask_for_literal_lighting_verbs() -> None:
+    for system in (prompts.SHOTS_SYSTEM, prompts.VISUAL_SHOTS_SYSTEM):
+        assert "ignites" in system and "literal" in system
