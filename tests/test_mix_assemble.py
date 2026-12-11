@@ -305,9 +305,12 @@ def test_render_hud_card_fits_content_and_caps_at_36_percent(tmp_path: Path) -> 
             )
             assert l_short is not None and l_med is not None and l_long is not None
 
-            w_short = Image.open(l_short.card_path).width
-            w_med = Image.open(l_med.card_path).width
-            w_long = Image.open(l_long.card_path).width
+            with Image.open(l_short.card_path) as short_img:
+                w_short, _ = short_img.size
+            with Image.open(l_med.card_path) as med_img:
+                w_med, _ = med_img.size
+            with Image.open(l_long.card_path) as long_img:
+                w_long, _ = long_img.size
 
             # Narrow content must not be padded out to 36% of the frame width.
             assert w_short < cap_px * 0.45
@@ -335,8 +338,12 @@ def test_render_hud_card_fits_content_and_caps_at_36_percent(tmp_path: Path) -> 
             frame_h,
         )
         assert l_wm is not None and l_spec is not None
-        assert Image.open(l_wm.card_path).width < cap_px * 0.45
-        assert Image.open(l_spec.card_path).width < cap_px * 0.50
+        with Image.open(l_wm.card_path) as wm_img:
+            w_wm, _ = wm_img.size
+        with Image.open(l_spec.card_path) as spec_img:
+            w_spec, _ = spec_img.size
+        assert w_wm < cap_px * 0.45
+        assert w_spec < cap_px * 0.50
 
 
 def test_hud_window_timing_and_short_clamping() -> None:
@@ -384,8 +391,9 @@ def _sample_video_luma(video_path: Path, timestamp: float, box: tuple[int, int, 
             ],
             check=True,
         )
-        crop = Image.open(frame_png).convert("L").crop(box)
-        return float(ImageStat.Stat(crop).mean[0])
+        with Image.open(frame_png) as frame_img:
+            crop = frame_img.convert("L").crop(box)
+            return float(ImageStat.Stat(crop).mean[0])
 
 
 def _make_bright_mp4(dst: Path, *, width: int = 320, height: int = 180, fps: int = 12) -> bytes:
@@ -499,12 +507,13 @@ def test_mix_hud_timed_window_and_persistent_modes_render_accurately(
     assert hud_layout is not None
     from PIL import Image
 
-    card_im = Image.open(hud_layout.card_path)
+    with Image.open(hud_layout.card_path) as card_im:
+        card_w, card_h = card_im.size
     hud_box = (
         hud_layout.card_x + 4,
         hud_layout.card_y + 4,
-        hud_layout.card_x + card_im.width - 4,
-        hud_layout.card_y + card_im.height - 4,
+        hud_layout.card_x + card_w - 4,
+        hud_layout.card_y + card_h - 4,
     )
     luma_t0 = _sample_video_luma(timed_mp4, 0.0, hud_box)
     luma_ch1_on = _sample_video_luma(timed_mp4, 0.75, hud_box)
@@ -540,4 +549,5 @@ def test_mix_hud_timed_window_and_persistent_modes_render_accurately(
         assert "enable='between" not in fg
         assert ":alpha=1" not in fg
 
-    assert _sample_video_luma(persist_mp4, 2.5, hud_box) < 170.0
+    luma_persist = _sample_video_luma(persist_mp4, 2.5, hud_box)
+    assert luma_persist < 170.0
