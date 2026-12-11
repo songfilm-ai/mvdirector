@@ -649,6 +649,42 @@ def _partition_intercut_windows(
     return windows
 
 
+def _probe_source_timeline_frames(
+    plan: ClipPlan,
+    rate: Fraction,
+) -> int | None:
+    """Return actual available source frames in ``rate`` units when ``plan.source`` is readable."""
+    if not plan.is_video or plan.source is None or not path_is_file(plan.source):
+        return None
+    try:
+        if plan.source.stat().st_size < 64:
+            return None
+        info = media.probe(plan.source)
+    except (MVDError, OSError, AttributeError):
+        return None
+    rate_f = float(rate)
+    if rate_f <= 0.0:
+        return None
+    if info.nb_frames is not None and info.nb_frames > 0:
+        src_fps = (
+            float(plan.actual_fps)
+            if (
+                plan.actual_fps is not None
+                and math.isfinite(plan.actual_fps)
+                and plan.actual_fps > 0.0
+            )
+            else (
+                info.fps
+                if (info.fps is not None and math.isfinite(info.fps) and info.fps > 0.0)
+                else rate_f
+            )
+        )
+        return max(0, math.floor(info.nb_frames * rate_f / src_fps + 1e-6))
+    if info.duration > 0.0 and math.isfinite(info.duration):
+        return max(0, math.floor(info.duration * rate_f + 1e-6))
+    return None
+
+
 def _intercut_window(
     run: list[tuple[Shot, ClipPlan]],
     beats: list[float],
@@ -741,14 +777,24 @@ def _intercut_window(
         source_frame_index(max(0.0, p.head_handle + p.sync_delay), False, 0, rate, fps_f)
         for p in originals
     ]
-    # Use the actual generated clip frame budget (shot.num_frames minus in-point and a small
-    # tail-drift margin) while subtracting positive sync_delay from tail_handle so we never
-    # allocate frames past the end of the source clip.
+    # Bound available frames strictly by actual probed source frames when readable (preventing
+    # sub-clip cuts or xfade tail borrowing from running past EOF into tpad=stop_mode=clone),
+    # or conservatively by shot.num_frames on synthetic manifest-only tests.
     remaining_frames: list[int] = []
     for (s, p), c_frame in zip(run, cursor_frames):
         eff_tail = max(0.0, p.tail_handle - max(0.0, p.sync_delay))
         tail_bonus = max(0, round((eff_tail - min(0.10, eff_tail)) * fps_f))
-        remaining_frames.append(max(p.frames + tail_bonus, s.num_frames - c_frame - 2))
+        probed_total = _probe_source_timeline_frames(p, rate)
+        if probed_total is not None:
+            avail_after_cursor = max(0, probed_total - c_frame)
+            if avail_after_cursor < p.frames:
+                return originals
+            remaining_frames.append(min(p.frames + tail_bonus, avail_after_cursor))
+        elif s.num_frames > p.frames:
+            avail_after_cursor = max(p.frames, s.num_frames - c_frame)
+            remaining_frames.append(min(p.frames + tail_bonus, avail_after_cursor))
+        else:
+            remaining_frames.append(p.frames)
     if any(r < min_sub_frames for r in remaining_frames):
         return originals
 
@@ -1061,12 +1107,16 @@ def intercut_plans(
         max(min_intensity, 0.90) if (genre_name == "ballad" or slow_non_hiphop) else min_intensity
     )
     has_performer_shots = any(s.type.shows_singer for s in manifest.shots)
+    has_explicit_allow_cuts = any(s.allow_cuts for s in manifest.shots)
 
     used_ids: set[str] = {p.shot_id for p in plans}
     result: list[ClipPlan] = []
     run: list[tuple[Shot, ClipPlan]] = []
+    run_section: str = ""
+    run_setting: str = ""
 
     def _flush() -> None:
+        nonlocal run_section, run_setting
         if not run:
             return
         # On performer/narrative videos, do not A-B-A-B ping-pong static B-roll-only cutaway pairs;
@@ -1074,6 +1124,8 @@ def intercut_plans(
         if has_performer_shots and all(s.type is ShotType.BROLL for s, _ in run):
             result.extend(p for _, p in run)
             run.clear()
+            run_section = ""
+            run_setting = ""
             return
         result.extend(
             _intercut_run(
@@ -1087,7 +1139,10 @@ def intercut_plans(
             )
         )
         run.clear()
+        run_section = ""
+        run_setting = ""
 
+    last_idx = len(manifest.shots) - 1
     for idx, (shot, plan) in enumerate(zip(manifest.shots, plans)):
         next_is_continue = (
             idx + 1 < len(plans) and plans[idx + 1].continuity is ContinuityMode.CONTINUE
@@ -1096,9 +1151,15 @@ def intercut_plans(
             genre_name in ("hiphop", "ballad")
             and tuning_mod.shot_syllable_rate(shot.lyrics, shot.duration) >= 3.5
         )
+        has_flf_anchor = bool((shot.end_frame_path or "").strip()) or shot.requires_first_last_frame
+        is_closing_finale = idx == last_idx and (len(manifest.shots) >= 4 or len(run) >= 2)
+        allow_cuts_locked = has_explicit_allow_cuts and not shot.allow_cuts
         eligible = (
             shot.type is not ShotType.LIPSYNC
             and not dense_narrative_lyrics
+            and not has_flf_anchor
+            and not is_closing_finale
+            and not allow_cuts_locked
             and plan.is_video
             and plan.source is not None
             and plan.continuity is ContinuityMode.CUT
@@ -1106,6 +1167,13 @@ def intercut_plans(
             and plan.frames > 0
         )
         if eligible:
+            cur_section = (shot.section or "").strip().casefold()
+            cur_setting = (shot.setting or "").strip().casefold()
+            if run and (cur_section != run_section or cur_setting != run_setting):
+                _flush()
+            if not run:
+                run_section = cur_section
+                run_setting = cur_setting
             run.append((shot, plan))
         else:
             _flush()
@@ -1205,9 +1273,18 @@ def clip_command(
             "-i",
             str(plan.source.resolve()),
         ]
-        filters = fit
+        if target_frames > 1 and plan.post_recolor_mask is None:
+            denom = max(1, target_frames - 1)
+            filters = (
+                f"fps={fps_expr},{fit},"
+                f"zoompan=z='1+0.06*on/{denom}':d=1:"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"s={width}x{height}:fps={fps_expr},setsar=1"
+            )
+        else:
+            filters = f"fps={fps_expr},{fit}"
     lb_vf = letterbox_filter(width, height, letterbox_aspect)
-    settb_vf = f"settb={tb_expr}" if timescale is not None else None
+    settb_vf = f"settb={tb_expr}"
     if (
         plan.source is not None
         and plan.post_recolor_mask is not None
@@ -1336,7 +1413,7 @@ def _native_draft_clip_size(
         if abs(clip_aspect / target_aspect - 1.0) > _DRAFT_ASPECT_TOLERANCE:
             continue
         area = w * h
-        if area >= max_width * max_height:
+        if area > max_width * max_height:
             continue
         if area > best_area:
             best = (w, h)
@@ -1391,7 +1468,7 @@ def _fit_active_pair(
     return np.asarray(prev_active), np.asarray(curr_active)
 
 
-def _transition_pieces(
+def _transition_pieces_with_frames(
     clips: list[tuple[ClipPlan, Path, int]],
     work: Path,
     fps: int | Fraction,
@@ -1399,32 +1476,26 @@ def _transition_pieces(
     *,
     encode_args: list[str] | None = None,
     workers: int = 1,
-) -> list[Path]:
-    """Body and crossfade pieces that concatenate into the frame-exact, beat-locked timeline.
-
-    Clip ``i`` was conformed with ``overlap_i`` spare tail frames. Its crossfade into clip
-    ``i + 1`` blends exactly those frames with the first ``overlap_i`` frames of the next clip,
-    which then continues from frame ``overlap_i``. Each crossfade is rendered from just its two
-    clips: one ffmpeg graph over every clip holds a decoder per shot open at once and needs
-    gigabytes of memory for a full-length video at 1080p.
-    """
+) -> list[tuple[Path, int]]:
+    """Build body and crossfade pieces with exact integer frame counts per piece."""
     codec_flags = encode_args if encode_args is not None else _ENCODE
     rate = as_frame_rate(fps)
+    fps_expr = ffmpeg_fps_expr(rate)
     tb = ffmpeg_timebase_expr(rate)
     timescale = mp4_video_track_timescale(rate)
     rational_out_args = (
-        ["-r", ffmpeg_fps_expr(rate), "-video_track_timescale", str(timescale)]
-        if timescale is not None
-        else []
+        ["-r", fps_expr, "-video_track_timescale", str(timescale)] if timescale is not None else []
     )
-    tasks: list[tuple[Path, list[str]]] = []
+    tasks: list[tuple[Path, int, list[str]]] = []
     head_skip = 0  # frames of this clip already shown inside the previous crossfade
     for idx, (plan, clip_path, overlap) in enumerate(clips):
         if plan.frames > head_skip:
             body = work / f"{clip_path.stem}_body.mp4"
+            body_frames = plan.frames - head_skip
             tasks.append(
                 (
                     body,
+                    body_frames,
                     [
                         "ffmpeg",
                         "-y",
@@ -1438,7 +1509,7 @@ def _transition_pieces(
                         f"trim=start_frame={head_skip}:end_frame={plan.frames},"
                         f"setpts=PTS-STARTPTS,settb={tb}",
                         "-frames:v",
-                        str(plan.frames - head_skip),
+                        str(body_frames),
                         *codec_flags,
                         *rational_out_args,
                         str(body.resolve()),
@@ -1455,11 +1526,13 @@ def _transition_pieces(
                 f"[0:v]trim=start_frame={plan.frames}:end_frame={tail_end},"
                 f"setpts=PTS-STARTPTS,settb={tb}[a];"
                 f"[1:v]trim=start_frame=0:end_frame={overlap},setpts=PTS-STARTPTS,settb={tb}[b];"
-                f"[a][b]xfade=transition={name}:duration={xfade_dur:.6f}:offset=0[v]"
+                f"[a][b]xfade=transition={name}:duration={xfade_dur:.9f}:offset=0,"
+                f"setpts=N/({fps_expr}*TB),settb={tb}[v]"
             )
             tasks.append(
                 (
                     blend,
+                    overlap,
                     [
                         "ffmpeg",
                         "-y",
@@ -1488,11 +1561,29 @@ def _transition_pieces(
             head_skip = overlap
     if workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
-            list(pool.map(lambda item: media.run(item[1]), tasks))
+            list(pool.map(lambda item: media.run(item[2]), tasks))
     else:
-        for _, cmd in tasks:
+        for _, _, cmd in tasks:
             media.run(cmd)
-    return [piece for piece, _ in tasks]
+    return [(piece, count) for piece, count, _ in tasks]
+
+
+def _transition_pieces(
+    clips: list[tuple[ClipPlan, Path, int]],
+    work: Path,
+    fps: int | Fraction,
+    transition: str | Sequence[str],
+    *,
+    encode_args: list[str] | None = None,
+    workers: int = 1,
+) -> list[Path]:
+    """Body and crossfade pieces that concatenate into the frame-exact, beat-locked timeline."""
+    return [
+        piece
+        for piece, _ in _transition_pieces_with_frames(
+            clips, work, fps, transition, encode_args=encode_args, workers=workers
+        )
+    ]
 
 
 def assemble(
@@ -1576,6 +1667,32 @@ def assemble(
         active_plans = [p for p in plans if p.frames > 0]
         if not active_plans:
             raise MVDError("No shots with frames to assemble.")
+        extra_tail_frames = 0
+        mix_duration: float | None = None
+        total_planned_frames = sum(p.frames for p in active_plans)
+        planned_dur = float(Fraction(total_planned_frames, 1) / timeline_rate)
+        try:
+            mix_info = media.probe(mix) if mix.stat().st_size >= 64 else None
+            if (
+                mix_info is not None
+                and mix_info.duration > 0.0
+                and math.isfinite(mix_info.duration)
+            ):
+                mix_duration = mix_info.duration
+                shortfall = mix_info.duration - planned_dur
+                if 0.02 <= shortfall <= 0.25:
+                    target_total_frames = max(
+                        total_planned_frames,
+                        math.ceil(mix_info.duration * timeline_fps_f - 1e-6),
+                    )
+                    extra_tail_frames = target_total_frames - total_planned_frames
+                    if extra_tail_frames > 0:
+                        last_plan = active_plans[-1]
+                        active_plans[-1] = replace(
+                            last_plan, frames=last_plan.frames + extra_tail_frames
+                        )
+        except (MVDError, OSError, AttributeError):
+            pass
 
         encoder = media.resolve_video_encoder(video_cfg.encoder)
         encode_args = media.encode_args_for(encoder)
@@ -1610,6 +1727,16 @@ def assemble(
                     avail_tail = max(
                         0, round((plan.tail_handle - max(0.0, plan.sync_delay)) * timeline_fps_f)
                     )
+                    probed_total = _probe_source_timeline_frames(plan, timeline_rate)
+                    if probed_total is not None:
+                        c_frame = source_frame_index(
+                            max(0.0, plan.head_handle + plan.sync_delay),
+                            plan.drop_first_frame,
+                            0,
+                            timeline_rate,
+                            timeline_fps_f,
+                        )
+                        avail_tail = min(avail_tail, max(0, probed_total - c_frame - plan.frames))
                     overlap = min(overlap, avail_tail)
                 if overlap < _MIN_XFADE_FRAMES:
                     overlap = 0
@@ -1765,8 +1892,8 @@ def assemble(
             if part
         ]
         post_vf = ",".join(post_vf_parts) if post_vf_parts else None
-        pieces = (
-            _transition_pieces(
+        pieces_with_frames = (
+            _transition_pieces_with_frames(
                 clips,
                 work,
                 timeline_rate,
@@ -1775,16 +1902,22 @@ def assemble(
                 workers=workers,
             )
             if has_any_xfade
-            else [clip_path for _, clip_path, _ in clips]
+            else [(clip_path, plan.frames) for plan, clip_path, _ in clips]
         )
-        entries = [f"file '{piece.name}'" for piece in pieces]
+        entries = [
+            f"file '{piece.name}'\nduration {float(Fraction(piece_frames, 1) / timeline_rate):.10f}"
+            for piece, piece_frames in pieces_with_frames
+        ]
         concat_list = work / "clips.txt"
         concat_list.write_text("\n".join(entries) + "\n", encoding="utf-8")
-        rational_post_args = (
-            ["-r", ffmpeg_fps_expr(timeline_rate), "-video_track_timescale", str(timescale)]
-            if timescale is not None
-            else []
-        )
+        fps_out_expr = ffmpeg_fps_expr(timeline_rate)
+        rational_post_args = [
+            "-r",
+            fps_out_expr,
+            "-fps_mode",
+            "cfr",
+            *(["-video_track_timescale", str(timescale)] if timescale is not None else []),
+        ]
         copy_timescale_args = (
             ["-video_track_timescale", str(timescale)] if timescale is not None else []
         )
@@ -1847,7 +1980,12 @@ def assemble(
             log.info("Blended %d diegetic SFX cue(s) with automatic song ducking", len(sfx_cues))
 
         try:
-            bqa = broadcast_qa_mod.analyze_broadcast_audio(mux_audio)
+            sfx_boundaries = (
+                sorted({t for cue in sfx_cues for t in (cue.start, cue.end) if t > 0.0})
+                if sfx_cues
+                else []
+            )
+            bqa = broadcast_qa_mod.analyze_broadcast_audio(mux_audio, boundary_times=sfx_boundaries)
             if bqa.problems():
                 log.warning("Final audio QA: %s", bqa.summary())
         except Exception as exc:  # noqa: BLE001
@@ -1858,6 +1996,11 @@ def assemble(
         )
         os.close(fd_out)
         out_part = Path(out_tmp)
+        final_video_dur = float(Fraction(sum(p.frames for p in active_plans), 1) / timeline_rate)
+        use_shortest = not (
+            extra_tail_frames > 0
+            or (mix_duration is not None and abs(final_video_dur - mix_duration) <= 0.25)
+        )
         try:
             mux_cmd = [
                 "ffmpeg",
@@ -1882,7 +2025,7 @@ def assemble(
                 "aac",
                 "-b:a",
                 "320k",
-                "-shortest",
+                *(["-shortest"] if use_shortest else []),
             ]
             if timescale is not None:
                 mux_cmd.extend(["-video_track_timescale", str(timescale)])

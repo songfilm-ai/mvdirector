@@ -108,6 +108,7 @@ def _make_resolved(
     modality: str = "video",
     inputs: set[str] | None = None,
     outputs_audio: bool | None = None,
+    audio_source: str = "default",
     supports_nag: bool = True,
     temporal: TemporalSpec | None = None,
     resolution: ResolutionSpec | None = None,
@@ -124,6 +125,7 @@ def _make_resolved(
             modality=modality,  # type: ignore[arg-type]
             inputs=cap_inputs,  # type: ignore[arg-type]
             outputs_audio=outputs_audio,
+            audio_source=audio_source,  # type: ignore[arg-type]
             supports_nag=supports_nag,
         ),
         temporal=temporal or TemporalSpec(),
@@ -1029,3 +1031,63 @@ def test_prompt_dialects_palette_cues_and_negative_formatting() -> None:
         )
         == "Avoid: blurry."
     )
+
+
+def test_explicit_lipsync_shot_with_stale_multi_ref_role_routes_to_lipsync() -> None:
+    """Visible-mouth ShotType.LIPSYNC never routes to silent i2v due to stale video_role."""
+    profiles = {
+        "lipsync": _make_resolved(
+            "lipsync",
+            modality="video",
+            inputs={"single_still", "audio_stem"},
+            outputs_audio=True,
+        ),
+        "choreo_mix": _make_resolved(
+            "choreo_mix",
+            modality="video",
+            inputs={"single_still", "audio_stem"},
+            outputs_audio=False,
+            audio_source="mix",
+        ),
+        "i2v": _make_resolved("i2v", modality="video", inputs={"single_still"}),
+    }
+    router = ProfileRouter(
+        profiles,
+        routing=RoutingConfig(
+            skip_lipsync_when_mouth_hidden=True,
+            rules=[
+                RoutingRuleConfig(
+                    modality="video",
+                    roles=["multi_ref_performance"],
+                    profile="choreo_mix",
+                ),
+                RoutingRuleConfig(
+                    modality="video",
+                    roles=["multi_ref_performance"],
+                    profile="i2v",
+                ),
+            ],
+        ),
+        has_explicit_profiles=True,
+    )
+
+    # 1. Explicit ShotType.LIPSYNC close/medium-close with stale MULTI_REF_PERFORMANCE role
+    # must route to audio-driven lipsync, NOT silent i2v or mix-conditioned choreo_mix.
+    stale_ls = _make_shot(
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="Medium close-up portrait of the singer under warm key light.",
+        video_role=VideoRole.MULTI_REF_PERFORMANCE,
+    )
+    assert router.effective_requires_audio(stale_ls, AssetKind.VIDEO) is True
+    assert router.resolve(stale_ls, AssetKind.VIDEO).profile_id == "lipsync"
+
+    # 2. Negative control: hidden-mouth LIPSYNC (wide / rear / silhouette) keeps its role
+    # and routes to the matching non-lipsync profile rather than audio lipsync.
+    wide_ls = _make_shot(
+        type=ShotType.LIPSYNC,
+        framing=Framing.WIDE,
+        video_role=VideoRole.MULTI_REF_PERFORMANCE,
+    )
+    assert router.effective_requires_audio(wide_ls, AssetKind.VIDEO) is False
+    assert router.resolve(wide_ls, AssetKind.VIDEO).profile_id == "choreo_mix"

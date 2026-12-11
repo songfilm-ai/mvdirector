@@ -259,13 +259,15 @@ def scan_splice_clicks(
             (i, min(wav.size - win_ms, i + step)) for i in range(win_ms, wav.size - win_ms, step)
         ]
 
+    effective_min_peak = min_hpf_peak if boundary_times is not None else max(min_hpf_peak, 0.08)
+    near_post_len = max(6, int(round(0.004 * sr)))
     for lo, hi in search_windows:
         if hi <= lo:
             continue
         local = hpf[lo:hi]
         rel_idx = int(np.argmax(local))
         peak = float(local[rel_idx])
-        if peak < min_hpf_peak:
+        if peak < effective_min_peak:
             continue
         idx = lo + rel_idx
         t_sec = idx / sr
@@ -275,6 +277,13 @@ def scan_splice_clicks(
         post = hpf[min(wav.size - 1, idx + 3) : min(wav.size, idx + win_ms)]
         if pre.size == 0 or post.size == 0:
             continue
+        if boundary_times is None:
+            near_post = hpf[min(wav.size - 1, idx + 3) : min(wav.size, idx + near_post_len)]
+            near_pre = hpf[max(0, idx - near_post_len) : max(1, idx - 2)]
+            if (near_post.size >= 4 and float(np.percentile(near_post, 85)) >= 0.22 * peak) or (
+                near_pre.size >= 4 and float(np.percentile(near_pre, 85)) >= 0.22 * peak
+            ):
+                continue
         floor = max(1e-5, float(np.median(np.concatenate([pre, post]))))
         tail_rms = float(np.sqrt(np.mean(post * post)))
         # True splice clicks are impulse-like (high peak-to-floor and low sustained tail).

@@ -1871,7 +1871,9 @@ def analyze_project(project: Project) -> Analysis:
     # Diagnostic only: a measurement failure must not stop the analysis (assembly treats it alike).
     broadcast_qa_model: BroadcastAudioQA | None = None
     try:
-        bqa_report = broadcast_qa_mod.analyze_broadcast_audio(mix_path, drum_onset_times=beats)
+        bqa_report = broadcast_qa_mod.analyze_broadcast_audio(
+            mix_path, boundary_times=[], drum_onset_times=beats
+        )
     except Exception as exc:  # noqa: BLE001
         log.warning("Skipped broadcast audio QA on %s: %s", mix_path.name, exc)
     else:

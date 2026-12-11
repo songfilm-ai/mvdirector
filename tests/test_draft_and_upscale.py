@@ -298,11 +298,22 @@ def test_draft_assemble_and_target_resolution_upscale(
     draft_plans = plan_clips(project, manifest, force=False, draft=True)
     assert all("_upscaled" not in str(p.source) for p in draft_plans)
 
-    # Draft assembly renders at draft resolution (640x360) and writes *_draft.mp4
+    # Draft assembly preserves native draft clip resolution (1280x720) and writes *_draft.mp4,
+    # while explicit draft_width/draft_height still scales down to 640x360.
     draft_out = mvd_api.assemble(project, draft=True)
     assert draft_out.name.endswith("_draft.mp4")
     draft_info = media.probe(draft_out)
-    assert (draft_info.width, draft_info.height) == (640, 360)
+    assert (draft_info.width, draft_info.height) == (1280, 720)
+
+    project.config.video.draft_width = 640
+    project.config.video.draft_height = 360
+    explicit_draft_out = mvd_api.assemble(
+        project, output=project.output_dir / "explicit_draft_640.mp4", draft=True
+    )
+    explicit_draft_info = media.probe(explicit_draft_out)
+    assert (explicit_draft_info.width, explicit_draft_info.height) == (640, 360)
+    project.config.video.draft_width = None
+    project.config.video.draft_height = None
 
     # Explicit target resolution assembly renders at 1920x1080
     hd_out = mvd_api.assemble(
@@ -474,4 +485,36 @@ def test_draft_assemble_preserves_native_clip_resolution(project, analysis, tmp_
     ]
     assert _resolve_output_size(
         project, draft=True, width=None, height=None, plans=square_plans
+    ) == project.config.video.generation_size(draft=True)
+
+    # Exact target-size native clips (1280x720 == max_width x max_height) are preserved in draft!
+    hd_native = tmp_path / "native_1280x720.mp4"
+    media.audio_to_black_video(
+        project.input_path(project.config.inputs.mix, "mix"),
+        hd_native,
+        width=1280,
+        height=720,
+        fps=24,
+    )
+    hd_plans = [
+        ClipPlan(shot_id="s_hd", frames=24, source=hd_native, is_video=True, head_handle=0.0)
+    ]
+    assert _resolve_output_size(project, draft=True, width=None, height=None, plans=hd_plans) == (
+        1280,
+        720,
+    )
+    # Clips strictly larger than max_width x max_height (1920x1080 > 1280x720) are still skipped.
+    uhd_clip = tmp_path / "fhd_1920x1080.mp4"
+    media.audio_to_black_video(
+        project.input_path(project.config.inputs.mix, "mix"),
+        uhd_clip,
+        width=1920,
+        height=1080,
+        fps=24,
+    )
+    uhd_plans = [
+        ClipPlan(shot_id="s_fhd", frames=24, source=uhd_clip, is_video=True, head_handle=0.0)
+    ]
+    assert _resolve_output_size(
+        project, draft=True, width=None, height=None, plans=uhd_plans
     ) == project.config.video.generation_size(draft=True)

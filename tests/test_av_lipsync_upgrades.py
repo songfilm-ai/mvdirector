@@ -1924,3 +1924,72 @@ def test_fold_tempo_preserves_stronger_onset_phase_on_pickup_beat():
     tempo, folded = audio_mod.fold_tempo(180.0, beats, onset_env=oenv, sr=sr, hop_length=hop)
     assert tempo == pytest.approx(90.0)
     assert folded == beats[1::2]
+
+
+def test_broadcast_qa_avoids_drum_transient_false_positives_on_non_chapter_tracks(
+    tmp_path: Path,
+) -> None:
+    """Non-chapter tracks must not flag musical percussion as splice clicks."""
+    from mvdirector import api
+    from mvdirector.audio import broadcast_qa
+    from mvdirector.models import MixChapter
+
+    sr = 22050
+    n = sr * 4
+    t = np.arange(n, dtype=np.float64) / sr
+    # Synthesize dense 16th-note percussive snare/hi-hat hits + bright synth plucks across 4s.
+    rng = np.random.default_rng(7)
+    sig = 0.12 * np.sin(2.0 * np.pi * 220.0 * t)
+    for k in range(1, 20):
+        idx = int(k * 0.187 * sr)
+        hit_len = min(int(0.025 * sr), n - idx)
+        if hit_len <= 8:
+            continue
+        env = np.exp(-np.arange(hit_len) / (0.004 * sr))
+        burst = (
+            0.25
+            * env
+            * (
+                np.sin(2.0 * np.pi * 2400.0 * np.arange(hit_len) / sr)
+                + 0.5 * rng.standard_normal(hit_len)
+            )
+        )
+        sig[idx : idx + hit_len] += burst
+
+    # 1. Unguided scan_splice_clicks (boundary_times=None) must reject sustained drum ring-outs.
+    assert broadcast_qa.scan_splice_clicks(sig, sr) == []
+
+    # 2. Non-chapter api.audio_qc does not run unguided whole-song click scanning.
+    proj_dir = tmp_path / "non_chapter_qa"
+    api.init_project(proj_dir)
+    proj = Project.open(proj_dir)
+    wav = proj.path("inputs/mix.wav")
+    wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(wav), sig, sr)
+    analysis = Analysis(
+        duration=4.0,
+        tempo_bpm=120.0,
+        beats=[0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5],
+        bars=[0.5, 2.5],
+        bar_intensity=[0.5, 0.5],
+        vocal_windows=[],
+    )
+    proj.save_analysis(analysis)
+    rep_non_ch = api.audio_qc(proj, audio_path=wav)
+    assert rep_non_ch.splice_clicks == []
+
+    # 3. Positive contrast: chaptered mix WITH an actual digital click at ch.start catches it.
+    clicked = sig.copy()
+    clicked[int(2.25 * sr)] += 0.85
+    sf.write(str(wav), clicked, sr)
+    ch_analysis = analysis.model_copy(
+        update={
+            "chapters": [
+                MixChapter(id="c1", index=0, start=0.0, end=2.25, title="A", bpm=120.0),
+                MixChapter(id="c2", index=1, start=2.25, end=4.0, title="B", bpm=120.0),
+            ]
+        }
+    )
+    proj.save_analysis(ch_analysis)
+    rep_ch = api.audio_qc(proj, audio_path=wav)
+    assert any(abs(c - 2.25) < 0.03 for c in rep_ch.splice_clicks)

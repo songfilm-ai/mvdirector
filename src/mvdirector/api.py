@@ -2700,10 +2700,10 @@ def audio_qc(project_dir: ProjectRef, audio_path: Path | None = None) -> Broadca
         if audio_path is not None
         else project.input_path(project.config.inputs.mix, "mix")
     )
-    boundary_times: list[float] | None = None
+    boundary_times: list[float] | None = []
     drum_onsets: list[float] = []
     with suppress(MVDError):
-        # Analysis is optional; fall back to unguided click scanning when absent.
+        # Single-song tracks have no splice joins; check chapter boundaries only when present.
         analysis = project.load_analysis()
         drum_onsets = list(analysis.beats)
         if analysis.chapters:

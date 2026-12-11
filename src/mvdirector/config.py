@@ -2127,11 +2127,14 @@ class MixConfig(_Section):
         ),
     )
     chapter_fade_seconds: float = Field(
-        default=0.75,
+        default=0.0,
         ge=0.0,
         le=5.0,
         allow_inf_nan=False,
-        description="Fade-in and fade-out duration in seconds at chapter boundaries.",
+        description=(
+            "Optional fade-in and fade-out duration in seconds at chapter boundaries "
+            "(0.0 keeps continuous visual flow across continuous audio mixes)."
+        ),
     )
     beat_pulse: float = Field(
         default=0.35,
