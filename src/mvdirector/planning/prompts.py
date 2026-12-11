@@ -1774,6 +1774,11 @@ as id='sakura' with name='さくら').
 - wardrobe: copy the primary/lead singer's wardrobe states here as well.
 - style, palette, lighting: short phrases an image model can act on. Keep a consistent film stock
   and color grade across all sets while letting practical light sources vary per location. Keep
+  global 'style' strictly about camera, lens, film texture, color grade, and optical behavior—never
+  put transient weather or airborne particulates (smoke, fog, haze, mist, steam, rain) into global
+  'style', because 'style' is appended to every shot and would bleed unwanted smoke or haze into
+  clean scenes; place smoke, fog, haze, or mist only inside specific 'settings' or shots whose
+  physical world has a real source for it (fire, stage hazer, steam, outdoor fog). Keep
   global 'lighting' about optical lighting quality, contrast, and color rolloff rather than naming
   set-specific fixtures (put location-specific light sources like fireplaces, ovens, or candles
   inside each set's 'description' so interior fixtures never bleed into exterior or macro shots).
@@ -2105,6 +2110,10 @@ Rules:
   * On short clips (< 1.8s), direct ONE single smooth motion beat rather than stacking multiple
     rapid actions; on atmospheric 'broll', include one continuous camera move or clear ambient
     motion from frame 1 so the clip never stalls static.
+  * Never add smoke, fog, haze, or mist as generic cinematic filler in still_prompt or
+    motion_prompt when the set has no physical source for it (such as fire, steam, a stage hazer,
+    or outdoor fog weather); use clean light shifts, shadows, reflections, or natural movement
+    instead.
 - Step 4 & Step 7 Doc 2 direction rules:
   * Honor each section's target_asl_sec and shot_scale_progression, stepping framing along the
     section arc rather than flattening consecutive shots to one scale.
@@ -2162,6 +2171,11 @@ letters, digits, and underscores only.
 - wardrobe: ALWAYS return an empty list [].
 - style, palette, lighting: short phrases an image model can act on. Keep a consistent film stock
   and color grade across all sets while letting practical light sources evolve per location.
+  Keep global 'style' strictly about camera, lens, film texture, color grade, and optical behavior—
+  never put transient weather or airborne particulates (smoke, fog, haze, mist, steam, rain) into
+  global 'style', because 'style' is appended to every shot and would bleed unwanted smoke or haze
+  into clean scenes; keep smoke, fog, haze, or mist inside specific 'settings' or shots whose
+  environment actually calls for it.
   Describe optical behavior (shallow depth of field, soft highlight rolloff, warm tungsten key,
   35mm grain) rather than hardware camera, lens, or lighting brand names (never name ARRI, Alexa,
   Panavision, RED V-Raptor, Sony Venice, Cooke, Aputure, Profoto, or Zeiss Supreme). Use natural
@@ -2236,7 +2250,9 @@ Rules:
   striking hero motif that establishes the world quickly (avoid plain generic establishing shots),
   build tension into peaks, strip back in calmer passages, and close on a lingering image.
 - Use at least three distinct sets or lighting looks across the video. Something should visibly
-  evolve every 2 to 4 seconds (light shifting, particles, water, fog, shadows, camera glide).
+  evolve every 2 to 4 seconds (light shifting, reflections, water, swaying foliage, shadows,
+  camera glide). Do not add smoke, fog, or haze as generic filler when the set has no physical
+  source for it.
 - still_prompt: in English, describes the first frame only using a top-loaded single-fact-per-slot
   spine—framing and angle first, then primary focal subject in active state, then lighting and
   atmosphere in an uninhabited scene (roughly 40 to 75 words, no raw schema enum names or VFX
@@ -2377,9 +2393,9 @@ Rules:
   captions in any field except 'negative_prompt', not even to exclude them: naming them in a
   prompt primes video models to render them.
 - Seamless loop physics: design every 'clip_prompts' entry and 'motion_style' for short (4-8s)
-  crossfade-looped clips. Use continuous cyclical or steady ambient motion (drifting fog, rippling
-  water, slow volumetric light sweeps, floating dust/embers, gentle camera glide). Avoid one-off
-  explosions, sudden whip-pans, narrative plot beats, internal cuts, or on-screen text.
+  crossfade-looped clips. Use continuous cyclical or steady ambient motion (shifting light shafts,
+  rippling water, slow volumetric light sweeps, floating dust/embers, gentle camera glide). Avoid
+  one-off explosions, sudden whip-pans, narrative plot beats, internal cuts, or on-screen text.
 - Write every field in English. For each chapter, provide exactly the requested number of
   complementary 'clip_prompts' (varying framing/angle within the same chapter environment).
 - When 'lyrics_excerpt' is provided for a chapter, draw concrete environmental imagery, motifs,
@@ -5078,15 +5094,15 @@ def compose_motion_prompt(
                 "Keep focal length, camera distance, and subject framing locked identically to "
                 "the opening frame throughout (keeping camera distance and lens framing steady), "
                 "while animating clear, continuous in-scene motion (natural subject movement, "
-                "subtle breathing or gaze shifts, drifting atmosphere or light, or swaying "
+                "subtle breathing or gaze shifts, shifting light or shadows, or swaying "
                 "fabric) so the scene stays visibly alive."
             )
         else:
             parts.append(
                 "Keep focal length, camera distance, and framing locked identically to "
                 "the opening frame throughout (keeping camera distance and lens framing steady), "
-                "while animating clear, continuous ambient motion (drifting haze, shifting light "
-                "or reflections, swaying foliage or fabric, or gentle weather movement) so the "
+                "while animating clear, continuous ambient motion (shifting light, reflections, "
+                "or shadows, swaying foliage or fabric, or gentle environmental movement) so the "
                 "scene stays visibly alive."
             )
     if no_subtitles and manifest.mode is not ProjectMode.MIX:
