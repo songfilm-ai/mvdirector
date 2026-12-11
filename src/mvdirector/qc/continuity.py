@@ -445,6 +445,7 @@ def measure_color_exposure_drift(
     *,
     luma_shift_max: float = 0.22,
     chroma_shift_max: float = 0.14,
+    allow_darkening: bool = False,
     allow_brightening: bool = False,
     allow_chroma_shift: bool = False,
 ) -> ColorExposureDriftReport:
@@ -514,8 +515,9 @@ def measure_color_exposure_drift(
     # an absolute 0.22 drop is unreachable even on a near-total crush to black, so also catch a
     # >=45% relative collapse into near-black (p10_luma <= 0.09).
     relative_drop = (luma_drop / base_luma) if base_luma >= 0.08 else 0.0
-    if (luma_drop >= luma_shift_max and (p10_luma <= 0.16 or max_step_jump >= 0.14)) or (
-        base_luma >= 0.08 and p10_luma <= 0.09 and relative_drop >= 0.45
+    if not allow_darkening and (
+        (luma_drop >= luma_shift_max and (p10_luma <= 0.16 or max_step_jump >= 0.14))
+        or (base_luma >= 0.08 and p10_luma <= 0.09 and relative_drop >= 0.45)
     ):
         issues.append(f"severe mid-clip exposure darkening vs Frame 1 (luma drop {luma_drop:.2f})")
     elif (

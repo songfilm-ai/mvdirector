@@ -985,6 +985,20 @@ def test_blocked_still_restart_goes_to_review_instead_of_pending_limbo(tmp_path:
     assert runner._settle_blocked_still_restart(shot) is False
 
 
+def test_blocked_still_restart_on_rejected_shot_is_left_to_the_reject_flow(tmp_path: Path) -> None:
+    from mvdirector.models import Review, ReviewDecision
+
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    shot.still_restarts = 1
+    shot.still.status = AssetStatus.PENDING
+    shot.still.attempts_allowed = 2
+    shot.still.attempts.extend([_failed_still(1, 0.61), _failed_still(2, 0.74)])
+    shot.review = Review(required=True, decision=ReviewDecision.REJECTED, note="redo")
+    runner, _ = _restart_runner(tmp_path, shot)
+    assert runner._settle_blocked_still_restart(shot) is False
+    assert shot.still.status is AssetStatus.PENDING
+
+
 def test_still_restart_with_attempts_left_or_repeated_error_stays_pending(tmp_path: Path) -> None:
     shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
     shot.still_restarts = 1
