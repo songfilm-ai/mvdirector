@@ -242,5 +242,302 @@ def test_mix_assemble_default_chapter_fade_is_continuous_zero(
     ]
     assert seg_fgs
     for fg in seg_fgs:
-        assert "fade=t=in" not in fg
-        assert "fade=t=out" not in fg
+        tail = fg.rsplit(";", 1)[-1]
+        assert "[vout]" in tail
+        assert "fade=t=in" not in tail
+        assert "fade=t=out" not in tail
+
+
+def test_mix_hud_config_display_seconds_validation() -> None:
+    from pydantic import ValidationError
+
+    from mvdirector.config import MixHudConfig
+
+    assert MixHudConfig().display_seconds == 8.0
+    assert MixHudConfig(display_seconds=None).display_seconds is None
+    assert MixHudConfig(display_seconds=0).display_seconds == 0.0
+    assert MixHudConfig(display_seconds=0.0).display_seconds == 0.0
+    assert MixHudConfig(display_seconds=12.5).display_seconds == 12.5
+
+    for bad in (-0.5, -1, True, False, float("nan"), float("inf"), float("-inf"), "abc"):
+        with pytest.raises(ValidationError):
+            MixHudConfig(display_seconds=bad)  # type: ignore[arg-type]
+
+
+def test_render_hud_card_fits_content_and_caps_at_36_percent(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from mvdirector.config import MixHudConfig
+    from mvdirector.models import MixChapter
+
+    for frame_w, frame_h in ((1280, 720), (1920, 1080)):
+        cap_px = int(frame_w * 0.36)
+        for show_spectrum in (True, False):
+            ch_short = MixChapter(id="ch01", index=0, start=0.0, end=10.0, title="Intro", bpm=120.0)
+            ch_med = MixChapter(
+                id="ch02",
+                index=1,
+                start=10.0,
+                end=20.0,
+                title="Midnight Horizon",
+                artist="Artist One",
+                bpm=124.0,
+            )
+            ch_long = MixChapter(
+                id="ch03",
+                index=2,
+                start=20.0,
+                end=30.0,
+                title="Very Long Orchestral Track Title That Exceeds Maximum Pill Width Easily",
+                artist="Featured Ensemble Collective",
+                bpm=128.0,
+            )
+            hud = MixHudConfig(enabled=True, show_title=True, show_spectrum=show_spectrum)
+
+            l_short = mix_assemble.render_hud_card(
+                tmp_path / f"{frame_w}_{show_spectrum}_short.png", ch_short, hud, frame_w, frame_h
+            )
+            l_med = mix_assemble.render_hud_card(
+                tmp_path / f"{frame_w}_{show_spectrum}_med.png", ch_med, hud, frame_w, frame_h
+            )
+            l_long = mix_assemble.render_hud_card(
+                tmp_path / f"{frame_w}_{show_spectrum}_long.png", ch_long, hud, frame_w, frame_h
+            )
+            assert l_short is not None and l_med is not None and l_long is not None
+
+            w_short = Image.open(l_short.card_path).width
+            w_med = Image.open(l_med.card_path).width
+            w_long = Image.open(l_long.card_path).width
+
+            # Narrow content must not be padded out to 36% of the frame width.
+            assert w_short < cap_px * 0.45
+            assert w_short < w_med < w_long <= cap_px
+            if show_spectrum:
+                assert l_short.spec_w > 0 and l_short.spec_h > 0
+                assert l_short.spec_x >= l_short.card_x
+                assert l_short.spec_x + l_short.spec_w <= l_short.card_x + w_short
+            else:
+                assert l_short.spec_w == 0 and l_short.spec_h == 0
+
+        # Watermark-only and spectrum-only modes also fit cleanly within the 36% cap.
+        l_wm = mix_assemble.render_hud_card(
+            tmp_path / f"{frame_w}_wm.png",
+            MixChapter(id="ch04", index=3, start=30.0, end=40.0, title="Ignored", bpm=120.0),
+            MixHudConfig(enabled=True, show_title=False, watermark="LIVE", show_spectrum=False),
+            frame_w,
+            frame_h,
+        )
+        l_spec = mix_assemble.render_hud_card(
+            tmp_path / f"{frame_w}_spec.png",
+            MixChapter(id="ch05", index=4, start=40.0, end=50.0, title="Ignored", bpm=120.0),
+            MixHudConfig(enabled=True, show_title=False, watermark="", show_spectrum=True),
+            frame_w,
+            frame_h,
+        )
+        assert l_wm is not None and l_spec is not None
+        assert Image.open(l_wm.card_path).width < cap_px * 0.45
+        assert Image.open(l_spec.card_path).width < cap_px * 0.50
+
+
+def test_hud_window_timing_and_short_clamping() -> None:
+    for disabled in (None, 0.0, -1.5):
+        t_off = mix_assemble.hud_window_timing(disabled)
+        assert t_off.display_seconds is None
+        assert t_off.fade_in == 0.0
+        assert t_off.fade_out == 0.0
+
+    t_default = mix_assemble.hud_window_timing(8.0)
+    assert t_default.display_seconds == 8.0
+    assert t_default.fade_in > 0.0 and t_default.fade_out > 0.0
+    assert t_default.fade_in + t_default.fade_out <= 8.0
+    assert t_default.fade_out_start == pytest.approx(8.0 - t_default.fade_out, abs=1e-4)
+
+    for short_sec in (0.8, 0.4, 0.15, 0.05):
+        t_short = mix_assemble.hud_window_timing(short_sec)
+        assert t_short.display_seconds == short_sec
+        assert t_short.fade_in > 0.0 and t_short.fade_out > 0.0
+        assert t_short.fade_in + t_short.fade_out <= short_sec + 1e-6
+        assert t_short.fade_out_start >= t_short.fade_in - 1e-6
+        assert t_short.fade_out_start + t_short.fade_out == pytest.approx(short_sec, abs=1e-4)
+
+
+def _sample_video_luma(video_path: Path, timestamp: float, box: tuple[int, int, int, int]) -> float:
+    import tempfile
+
+    from PIL import Image, ImageStat
+
+    with tempfile.TemporaryDirectory() as tmp:
+        frame_png = Path(tmp) / "frame.png"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{timestamp:.3f}",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                str(frame_png),
+            ],
+            check=True,
+        )
+        crop = Image.open(frame_png).convert("L").crop(box)
+        return float(ImageStat.Stat(crop).mean[0])
+
+
+def _make_bright_mp4(dst: Path, *, width: int = 320, height: int = 180, fps: int = 12) -> bytes:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=white:s={width}x{height}:r={fps}:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(dst),
+        ],
+        check=True,
+    )
+    return dst.read_bytes()
+
+
+@needs_ffmpeg
+def test_mix_hud_timed_window_and_persistent_modes_render_accurately(
+    tmp_path: Path, sample_png: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Build a 2-chapter mix (ch01: 0..4s, ch02: 4..8s) over a bright background so the dark HUD
+    # card produces an unmistakable luma drop while active and disappears completely afterward.
+    bright_mp4 = _make_bright_mp4(tmp_path / "bright.mp4")
+
+    def _make_proj(name: str, display_seconds: float | None) -> Project:
+        root = tmp_path / name
+        (root / "inputs").mkdir(parents=True)
+        sf.write(root / "inputs" / "mix.wav", click_track(seconds=8.0, bpm=120.0), SR)
+        (root / "inputs" / "tracklist.json").write_text(
+            json.dumps(
+                {
+                    "tracks": [
+                        {"start": "00:00", "title": "Track One", "bpm": 120.0},
+                        {"start": "00:04", "title": "Track Two", "bpm": 120.0},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        write_workflows(root / "workflows", {"t2i": ".png", "i2v": ".mp4"})
+        cfg = ProjectConfig(title="HUD Window Mix", mode=ProjectMode.MIX)
+        cfg.inputs.tracklist = "inputs/tracklist.json"
+        cfg.llm.enabled = False
+        cfg.review.mode = ReviewMode.STRICT
+        cfg.video.width = 320
+        cfg.video.height = 180
+        cfg.video.fps = 12
+        cfg.mix.visual_source = "clips"
+        cfg.mix.clips_per_segment = 1
+        cfg.mix.clip_seconds = 4.0
+        cfg.mix.xfade_seconds = 0.5
+        cfg.mix.chapter_fade_seconds = 0.0
+        cfg.mix.beat_pulse = 0.0
+        cfg.mix.hud.enabled = True
+        cfg.mix.hud.watermark = "LIVE"
+        cfg.mix.hud.show_spectrum = True
+        cfg.mix.hud.display_seconds = display_seconds
+        cfg.comfy.workflows = {"t2i": "t2i.bindings.json", "i2v": "i2v.bindings.json"}
+        (root / "project.yaml").write_text(yaml.safe_dump(cfg.model_dump(mode="json")))
+        p = Project.open(root)
+        api.analyze(p)
+        _, manifest = api.plan(p)
+        for shot in manifest.shots:
+            _mark_passed(p, shot, AssetKind.STILL, sample_png)
+            _mark_passed(p, shot, AssetKind.VIDEO, bright_mp4)
+        p.save_manifest(manifest)
+        return p
+
+    # 1. Timed intro mode (display_seconds=1.5): active in [0, 1.5s] per chapter, gone by 2.5s.
+    timed_proj = _make_proj("timed", display_seconds=1.5)
+    cmds: list[list[str]] = []
+    orig_run = media.run
+
+    def _spy_run(cmd: list[str], *args: object, **kwargs: object) -> object:
+        cmds.append(list(cmd))
+        return orig_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(media, "run", _spy_run)
+    timed_mp4 = api.assemble(timed_proj)
+    monkeypatch.undo()
+
+    seg_fgs = [
+        cmd[cmd.index("-filter_complex") + 1]
+        for cmd in cmds
+        if "-filter_complex" in cmd and "[vout]" in cmd[cmd.index("-filter_complex") + 1]
+    ]
+    assert len(seg_fgs) == 2
+    for fg in seg_fgs:
+        assert "fade=t=in:st=0:d=0.3500:alpha=1" in fg
+        assert "fade=t=out:st=1.0000:d=0.5000:alpha=1" in fg
+        assert fg.count("enable='between(t,0,1.5000)'") == 2  # both HUD card and spectrum overlay
+        assert "[vhud_src]" in fg and "[vspec]" in fg
+
+    # Locate the exact HUD pill box rendered for Track One on 320x180.
+    manifest_timed = timed_proj.load_manifest()
+    hud_layout = mix_assemble.render_hud_card(
+        tmp_path / "probe_hud.png",
+        manifest_timed.chapters[0],
+        timed_proj.config.mix.hud,
+        320,
+        180,
+    )
+    assert hud_layout is not None
+    from PIL import Image
+
+    card_im = Image.open(hud_layout.card_path)
+    hud_box = (
+        hud_layout.card_x + 4,
+        hud_layout.card_y + 4,
+        hud_layout.card_x + card_im.width - 4,
+        hud_layout.card_y + card_im.height - 4,
+    )
+    luma_t0 = _sample_video_luma(timed_mp4, 0.0, hud_box)
+    luma_ch1_on = _sample_video_luma(timed_mp4, 0.75, hud_box)
+    luma_ch1_off = _sample_video_luma(timed_mp4, 2.5, hud_box)
+    luma_ch2_on = _sample_video_luma(timed_mp4, 4.75, hud_box)
+    luma_ch2_off = _sample_video_luma(timed_mp4, 6.5, hud_box)
+
+    assert luma_t0 > 220.0  # Faded out at t=0 before fade-in completes
+    assert luma_ch1_on < 170.0  # Dark HUD card clearly visible during ch01 intro
+    assert luma_ch1_off > 225.0  # HUD completely gone after display_seconds=1.5
+    assert luma_ch2_on < 170.0  # HUD returns for ch02 intro
+    assert luma_ch2_off > 225.0  # HUD completely gone after ch02 intro window
+
+    # 2. Persistent mode (display_seconds=0.0): no enable window or alpha fade, HUD stays visible.
+    persist_proj = _make_proj("persist", display_seconds=0.0)
+    cmds_persist: list[list[str]] = []
+
+    def _spy_persist(cmd: list[str], *args: object, **kwargs: object) -> object:
+        cmds_persist.append(list(cmd))
+        return orig_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(media, "run", _spy_persist)
+    persist_mp4 = api.assemble(persist_proj)
+    monkeypatch.undo()
+
+    persist_fgs = [
+        cmd[cmd.index("-filter_complex") + 1]
+        for cmd in cmds_persist
+        if "-filter_complex" in cmd and "[vout]" in cmd[cmd.index("-filter_complex") + 1]
+    ]
+    assert len(persist_fgs) == 2
+    for fg in persist_fgs:
+        assert "enable='between" not in fg
+        assert ":alpha=1" not in fg
+
+    assert _sample_video_luma(persist_mp4, 2.5, hud_box) < 170.0

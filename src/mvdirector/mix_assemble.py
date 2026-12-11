@@ -68,6 +68,42 @@ class HudLayout:
     spec_y: int
 
 
+@dataclass(frozen=True)
+class HudTiming:
+    display_seconds: float | None
+    fade_in: float
+    fade_out: float
+    fade_out_start: float
+
+
+def hud_window_timing(display_seconds: float | None) -> HudTiming:
+    """Compute HUD display window and clamped alpha fade durations for one chapter."""
+    if display_seconds is None or not math.isfinite(display_seconds) or display_seconds <= 0.0:
+        return HudTiming(display_seconds=None, fade_in=0.0, fade_out=0.0, fade_out_start=0.0)
+
+    dur = float(display_seconds)
+    base_in = 0.35
+    base_out = 0.50
+    total_base = base_in + base_out
+    if dur < total_base:
+        ratio = dur / total_base
+        raw_in = base_in * ratio
+        raw_out = base_out * ratio
+    else:
+        raw_in = base_in
+        raw_out = base_out
+
+    fade_in = round(raw_in, 4)
+    fade_out = round(max(0.0, min(raw_out, dur - fade_in)), 4)
+    fade_out_start = round(max(fade_in, dur - fade_out), 4)
+    return HudTiming(
+        display_seconds=round(dur, 4),
+        fade_in=fade_in,
+        fade_out=fade_out,
+        fade_out_start=fade_out_start,
+    )
+
+
 def _even(value: float | int, minimum: int = 2) -> int:
     rounded = max(minimum, int(round(value)))
     return rounded - (rounded % 2)
@@ -107,6 +143,16 @@ def _truncate_text(draw: ImageDraw.ImageDraw, text: str, font: Any, max_px: int)
     return best
 
 
+def _measure_text_width(draw: ImageDraw.ImageDraw, text: str, font: Any) -> int:
+    if not text:
+        return 0
+    max_w = 0
+    for line in text.splitlines() or [""]:
+        bbox = draw.textbbox((0, 0), line, font=font)
+        max_w = max(max_w, math.ceil(max(bbox[2] - bbox[0], bbox[2])))
+    return max(0, max_w)
+
+
 def render_hud_card(
     dst: Path,
     chapter: MixChapter,
@@ -131,34 +177,54 @@ def render_hud_card(
     margin_x = min(max(12, round(frame_w * 0.028)), max(0, (frame_w - 64) // 2))
     margin_y = min(max(12, round(frame_h * 0.04)), max(0, (frame_h - 32) // 2))
 
-    max_card_w = _even(max(32, frame_w - 2 * margin_x), minimum=min(32, _even(frame_w, minimum=2)))
-    card_w = _even(min(max_card_w, max(160, round(frame_w * 0.36))), minimum=min(64, max_card_w))
-    card_w = min(card_w, _even(frame_w, minimum=2))
-    inner_w = max(16, card_w - 2 * pad_x)
+    frame_even_w = _even(frame_w, minimum=2)
+    available_w = _even(max(2, frame_w - 2 * margin_x), minimum=2)
+    cap_36_w = max(2, int(frame_w * 0.36) - (int(frame_w * 0.36) % 2))
+    max_card_w = min(frame_even_w, available_w, cap_36_w)
+    if max_card_w < 2 * pad_x + 4:
+        pad_x = max(1, (max_card_w - 2) // 4)
+    max_inner_w = max(2, max_card_w - 2 * pad_x)
 
     meta_font = _load_font(max(9, round(12 * scale)))
     title_font = _load_font(max(11, round(17 * scale)))
     probe_img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
     probe_draw = ImageDraw.Draw(probe_img)
 
-    y_cursor = pad_y
-    meta_line = ""
+    meta_raw = ""
     if has_watermark:
-        meta_line = _truncate_text(probe_draw, watermark.upper(), meta_font, inner_w)
+        meta_raw = watermark.upper()
     elif has_title:
-        meta_line = f"CHAPTER {chapter.index + 1:02d}"
+        meta_raw = f"CHAPTER {chapter.index + 1:02d}"
+    title_raw = format_chapter_label(chapter.title, chapter.artist) if has_title else ""
 
+    meta_line = _truncate_text(probe_draw, meta_raw, meta_font, max_inner_w) if meta_raw else ""
+    title_line = _truncate_text(probe_draw, title_raw, title_font, max_inner_w) if title_raw else ""
+
+    meta_w = _measure_text_width(probe_draw, meta_line, meta_font)
+    title_w = _measure_text_width(probe_draw, title_line, title_font)
+    content_w = max(meta_w, title_w)
+
+    if has_spec:
+        spec_min_w = round(140 * scale) if content_w == 0 else round(72 * scale)
+        needed_inner_w = max(content_w, min(max_inner_w, spec_min_w))
+    else:
+        needed_inner_w = max(content_w, min(max_inner_w, round(32 * scale)))
+
+    min_card_w = min(max_card_w, _even(2 * pad_x + 16, minimum=2))
+    card_w = min(max_card_w, _even(needed_inner_w + 2 * pad_x, minimum=min_card_w))
+    inner_w = max(2, card_w - 2 * pad_x)
+    if has_spec and inner_w < 16:
+        has_spec = False
+
+    y_cursor = pad_y
     meta_h = 0
     if meta_line:
         mb = probe_draw.textbbox((0, 0), meta_line, font=meta_font)
         meta_h = max(10, round(mb[3] - mb[1]))
         y_cursor += meta_h + gap_y
 
-    title_line = ""
     title_h = 0
-    if has_title:
-        label = format_chapter_label(chapter.title, chapter.artist)
-        title_line = _truncate_text(probe_draw, label, title_font, inner_w)
+    if title_line:
         tb = probe_draw.textbbox((0, 0), title_line, font=title_font)
         title_h = max(12, round(tb[3] - tb[1]))
         y_cursor += title_h + (gap_y if has_spec else 0)
@@ -677,6 +743,7 @@ def _render_chapter_segment(
         hud_layout = render_hud_card(
             work / "hud.png", chapter, mix_cfg.hud, frame_w=width, frame_h=height
         )
+        hud_timing = hud_window_timing(mix_cfg.hud.display_seconds)
         next_input = 1
         hud_input_idx: int | None = None
         spec_input_idx: int | None = None
@@ -699,6 +766,11 @@ def _render_chapter_segment(
             if hud_layout.spec_w > 0 and hud_layout.spec_h > 0:
                 spec_input_idx = next_input
                 next_input += 1
+                spec_dur = (
+                    min(chapter_dur, hud_timing.display_seconds)
+                    if hud_timing.display_seconds is not None
+                    else chapter_dur
+                )
                 inputs_argv.extend(
                     [
                         "-protocol_whitelist",
@@ -706,7 +778,7 @@ def _render_chapter_segment(
                         "-ss",
                         f"{chapter.start:.4f}",
                         "-t",
-                        f"{chapter_dur:.4f}",
+                        f"{spec_dur:.4f}",
                         "-i",
                         str(mix_path.resolve()),
                     ]
@@ -724,21 +796,45 @@ def _render_chapter_segment(
         current_label = "vbase"
 
         if hud_layout is not None and hud_input_idx is not None:
+            if hud_timing.display_seconds is not None:
+                alpha_filters = ["format=rgba"]
+                if hud_timing.fade_in > 0.0:
+                    alpha_filters.append(f"fade=t=in:st=0:d={hud_timing.fade_in:.4f}:alpha=1")
+                if hud_timing.fade_out > 0.0:
+                    alpha_filters.append(
+                        f"fade=t=out:st={hud_timing.fade_out_start:.4f}:"
+                        f"d={hud_timing.fade_out:.4f}:alpha=1"
+                    )
+                alpha_chain = ",".join(alpha_filters)
+                enable_opt = f":enable='between(t,0,{hud_timing.display_seconds:.4f})'"
+                graph_parts.append(f"[{hud_input_idx}:v]{alpha_chain}[vhud_src]")
+                hud_src_label = "vhud_src"
+            else:
+                alpha_chain = "format=rgba"
+                enable_opt = ""
+                hud_src_label = f"{hud_input_idx}:v"
+
             graph_parts.append(
-                f"[{current_label}][{hud_input_idx}:v]overlay="
-                f"x={hud_layout.card_x}:y={hud_layout.card_y}:format=auto[vhud]"
+                f"[{current_label}][{hud_src_label}]overlay="
+                f"x={hud_layout.card_x}:y={hud_layout.card_y}:format=auto{enable_opt}[vhud]"
             )
             current_label = "vhud"
             if spec_input_idx is not None:
+                spec_whole = (
+                    min(chapter_dur, hud_timing.display_seconds) + 0.5
+                    if hud_timing.display_seconds is not None
+                    else chapter_dur + 1.0
+                )
                 graph_parts.append(
-                    f"[{spec_input_idx}:a:0]apad=whole_dur={chapter_dur + 1.0:.3f},"
+                    f"[{spec_input_idx}:a:0]apad=whole_dur={spec_whole:.3f},"
                     f"showfreqs=s={hud_layout.spec_w}x{hud_layout.spec_h}:rate={fps}:"
                     f"mode=bar:fscale=log:ascale=cbrt:averaging=3:cmode=combined:"
-                    f"colors=white@0.72,format=rgba[vspec]"
+                    f"colors=white@0.72,{alpha_chain}[vspec]"
                 )
                 graph_parts.append(
                     f"[{current_label}][vspec]overlay="
-                    f"x={hud_layout.spec_x}:y={hud_layout.spec_y}:eof_action=pass:format=auto[vcomp]"
+                    f"x={hud_layout.spec_x}:y={hud_layout.spec_y}:eof_action=pass:"
+                    f"format=auto{enable_opt}[vcomp]"
                 )
                 current_label = "vcomp"
 

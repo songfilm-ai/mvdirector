@@ -87,8 +87,10 @@ from mvdirector.qc.factory import QualityGates
 from mvdirector.retry import (
     AttemptPlan,
     RetryPolicy,
+    classify_video_lipsync_failure,
     detect_model_limit,
     is_escalation_chain_exhausted,
+    model_limit_info,
     select_escalation_profile,
 )
 from mvdirector.store import atomic_write
@@ -1252,20 +1254,28 @@ class ShotRunner:
                 item_kind is AssetKind.VIDEO
                 and self._project.config.retry.lipsync_fallback
                 and shot.type is ShotType.LIPSYNC
+                and not self._shot_failed_on_background_drift(shot, state)
                 and self._can_fall_back_from_lipsync(shot)
             ):
-                if self._project.config.retry.lipsync_fallback_mode == "broll":
+                prefer_broll = (
+                    self._project.config.retry.lipsync_fallback_mode == "broll"
+                    or self._is_lead_vocal_lipsync_shot(shot)
+                )
+                if prefer_broll:
                     rescue = self._begin_cutaway_rescue(
-                        shot, state, on_fail="fallback_to_performance"
+                        shot,
+                        state,
+                        on_fail="exhaust",
                     )
                     if rescue is not None:
                         return (
                             _WorkItem(shot=shot, kind=AssetKind.STILL, cutaway_rescue=rescue),
                             None,
                         )
-                if self._fall_back_to_performance(shot, state):
+                elif self._fall_back_to_performance(shot, state):
                     return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
-            self._mark_exhausted(shot, item_kind, state)
+            inferred_limit = self._infer_exhausted_model_limit(shot, item_kind, state)
+            self._mark_exhausted(shot, item_kind, state, model_limit=inferred_limit)
             if (
                 item_kind is AssetKind.STILL
                 and kind is AssetKind.VIDEO
@@ -1296,9 +1306,17 @@ class ShotRunner:
                     shot, AssetKind.VIDEO, ctx.video_state, ctx.passed_attempt
                 )
                 return None, shot.id
-            if self._fall_back_to_performance(shot, ctx.video_state):
+            if (
+                ctx.on_fail == "fallback_to_performance"
+                and not self._is_lead_vocal_lipsync_shot(shot)
+                and not self._shot_failed_on_background_drift(shot, ctx.video_state)
+                and self._fall_back_to_performance(shot, ctx.video_state)
+            ):
                 return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
-            self._mark_exhausted(shot, AssetKind.VIDEO, ctx.video_state)
+            inferred_limit = self._infer_exhausted_model_limit(
+                shot, AssetKind.VIDEO, ctx.video_state
+            )
+            self._mark_exhausted(shot, AssetKind.VIDEO, ctx.video_state, model_limit=inferred_limit)
             return None, shot.id
 
         def _execute_gpu_item(
@@ -3155,7 +3173,8 @@ class ShotRunner:
                         ):
                             attempts_this_call = 0
                             continue
-                    self._mark_exhausted(shot, kind, state)
+                    inferred_limit = self._infer_exhausted_model_limit(shot, kind, state)
+                    self._mark_exhausted(shot, kind, state, model_limit=inferred_limit)
                     break
                 generations_used = self._budget.consume()
                 can_repair = (
@@ -5822,12 +5841,67 @@ class ShotRunner:
         except ConfigError:
             return False
 
+    def _is_lead_vocal_lipsync_shot(self, shot: Shot) -> bool:
+        """True when a lip-sync shot sits over active lead vocals or explicit singers."""
+        if shot.type is not ShotType.LIPSYNC:
+            return False
+        if shot.singers:
+            return True
+        analysis = self._load_analysis_cached()
+        if analysis is None:
+            return False
+        if any(w.overlap(shot.start, shot.end) > 0.0 for w in analysis.vocal_windows):
+            return True
+        if analysis.stems is not None:
+            for track in analysis.stems.stems:
+                if track.role in ("lead_vocals", "vocals") and any(
+                    span.overlap(shot.start, shot.end) > 0.0 for span in track.active_spans
+                ):
+                    return True
+        return False
+
+    def _shot_failed_on_background_drift(self, shot: Shot, state: AssetState) -> bool:
+        """True when the latest evaluated pass attempt failed purely on background drift."""
+        after_fallback = shot.fallback_from is not None
+        evaluated = [
+            a
+            for a in state.pass_attempts(after_fallback=after_fallback)
+            if a.error is None and a.qc is not None
+        ]
+        if not evaluated:
+            return False
+        return classify_video_lipsync_failure(evaluated[-1].qc) == "background_drift"
+
+    def _infer_exhausted_model_limit(
+        self, shot: Shot, kind: AssetKind, state: AssetState
+    ) -> ModelLimitInfo | None:
+        """Attach ModelLimitInfo when lead-vocal or background-drift failures stop retries."""
+        if kind is not AssetKind.VIDEO or shot.type is not ShotType.LIPSYNC:
+            return None
+        after_fallback = shot.fallback_from is not None
+        evaluated = [
+            a
+            for a in state.pass_attempts(after_fallback=after_fallback)
+            if a.error is None and a.qc is not None
+        ]
+        if not evaluated:
+            return None
+        failure_kind = classify_video_lipsync_failure(evaluated[-1].qc)
+        if failure_kind == "background_drift":
+            return model_limit_info("background_drift")
+        if failure_kind in ("lipsync_tracking", "mixed") and (
+            self._is_lead_vocal_lipsync_shot(shot)
+            or self._project.config.retry.lipsync_fallback_mode == "broll"
+        ):
+            return model_limit_info("lipsync_tracking")
+        return None
+
     def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:
         if (
             self._project.config.retry.lipsync_fallback_mode == "broll"
-            and self._can_fall_back_to_broll(shot)
+            or self._is_lead_vocal_lipsync_shot(shot)
         ):
-            return True
+            return self._can_become_cutaway(shot) and self._can_fall_back_to_broll(shot)
         return self._can_fall_back_to_performance(shot)
 
     def _can_restart_still(self, shot: Shot) -> bool:
@@ -6060,18 +6134,19 @@ class ShotRunner:
         *,
         client: ComfyClient | None = None,
     ) -> bool:
-        """Convert an exhausted singing shot to b-roll (when configured) or performance."""
+        """Convert an exhausted singing shot to b-roll (or performance when non-lead-vocal)."""
         if (
             not self._project.config.retry.lipsync_fallback
             or shot.type is not ShotType.LIPSYNC
+            or self._shot_failed_on_background_drift(shot, state)
             or not self._can_fall_back_from_lipsync(shot)
         ):
             return False
         if (
             self._project.config.retry.lipsync_fallback_mode == "broll"
-            and self._convert_lipsync_to_broll(shot, state, client=client)
+            or self._is_lead_vocal_lipsync_shot(shot)
         ):
-            return True
+            return self._convert_lipsync_to_broll(shot, state, client=client)
         return self._fall_back_to_performance(shot, state)
 
     def _fall_back_to_performance(self, shot: Shot, state: AssetState) -> bool:
