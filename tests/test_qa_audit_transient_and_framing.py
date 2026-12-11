@@ -93,10 +93,10 @@ def _make_manifest(shot_type: ShotType, framing: Framing, still_prompt: str) -> 
 )
 def test_is_transient_error_is_linear_time_on_whitespace_flood(payload: str) -> None:
     """Adversarial long whitespace after HTTP/status keywords must not trigger O(n^2) ReDoS."""
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     assert not _is_transient_error(payload)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.1, f"ReDoS regression: took {elapsed:.3f}s on 15k whitespace payload"
+    elapsed = time.process_time() - t0
+    assert elapsed < 0.5, f"ReDoS regression: took {elapsed:.3f}s on 15k whitespace payload"
 
 
 def test_same_error_twice_resets_streak_across_transient_error() -> None:

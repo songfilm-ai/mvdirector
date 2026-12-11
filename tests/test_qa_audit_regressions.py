@@ -11,7 +11,6 @@ import math
 import os
 import pickle
 import threading
-import time
 import zipfile
 from email.message import Message
 from pathlib import Path
@@ -317,6 +316,8 @@ def test_lock_stress_contention_and_stale_reclaim_atomicity(
     barrier = threading.Barrier(16)
     counter_lock = threading.Lock()
 
+    all_others_locked_out = threading.Event()
+
     def _worker() -> None:
         nonlocal acquired, locked_out
         barrier.wait()
@@ -326,10 +327,14 @@ def test_lock_stress_contention_and_stale_reclaim_atomicity(
                     acquired += 1
                 # Lock file must never be 0-byte while held.
                 assert lock_path.stat().st_size > 0
-                time.sleep(0.03)
+                # Hold until every other thread has been turned away (not a fixed sleep: a
+                # thread descheduled past the sleep could otherwise take the released lock).
+                all_others_locked_out.wait(timeout=10.0)
         except ProjectLocked:
             with counter_lock:
                 locked_out += 1
+                if locked_out == 15:
+                    all_others_locked_out.set()
 
     threads = [threading.Thread(target=_worker) for _ in range(16)]
     for t in threads:

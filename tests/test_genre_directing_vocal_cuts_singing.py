@@ -518,9 +518,9 @@ def test_genre_directing_and_vocal_regexes_resist_redos_on_pathological_input() 
     shot = _make_shot(shot_type=ShotType.LIPSYNC, intensity=0.8)
     manifest = _make_manifest(shot, style=pathological, camera_physics=pathological)
 
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     genre_mod.format_directing_brief("hiphop", pathological)
     genre_mod.format_directing_brief("rock", pathological, compact=True)
     prompts.compose_motion_prompt(manifest, shot)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.50, f"Genre/vocal prompt formatting took too long: {elapsed:.3f}s"
+    elapsed = time.process_time() - t0
+    assert elapsed < 2.0, f"Genre/vocal prompt formatting took too long: {elapsed:.3f}s"

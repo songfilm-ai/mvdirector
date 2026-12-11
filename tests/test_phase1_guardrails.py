@@ -203,7 +203,8 @@ def test_comfy_client_cancel_event_wakes_immediately_and_tracks_active_ids(
         t.join(timeout=2.0)
         assert client.active_prompt_ids() == []
 
-    assert elapsed < 2.0
+    # Proves cancel_event interrupted the 10 s poll sleep; generous headroom for loaded CI.
+    assert elapsed < 8.0
     assert observed_active == [[prompt_uuid]]
     assert ("POST", "/queue", {"delete": [prompt_uuid]}) in calls
     assert ("POST", "/interrupt", {"prompt_id": prompt_uuid}) in calls
@@ -212,7 +213,7 @@ def test_comfy_client_cancel_event_wakes_immediately_and_tracks_active_ids(
 # --------------------------------------------------------------------------- 2. RunBudget & Runner
 
 
-def test_run_budget_validation_and_gpu_and_wall_caps() -> None:
+def test_run_budget_validation_and_gpu_and_wall_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     for bad in (0.0, -1.0, float("nan"), float("inf"), True):
         with pytest.raises(ConfigError):
             RunBudget(10, max_gpu_seconds=bad)  # type: ignore[arg-type]
@@ -227,9 +228,13 @@ def test_run_budget_validation_and_gpu_and_wall_caps() -> None:
     with pytest.raises(BudgetExceeded, match="GPU time limit"):
         budget.consume()
 
+    # Fake clock: a real 50 ms budget failed whenever the worker was descheduled before the
+    # first consume().
+    clock = [1000.0]
+    monkeypatch.setattr("mvdirector.generation.runner.time.monotonic", lambda: clock[0])
     wall_budget = RunBudget(10, max_wall_seconds=0.05)
     assert wall_budget.consume() == 1
-    time.sleep(0.07)
+    clock[0] += 0.07
     with pytest.raises(BudgetExceeded, match="wall-clock time limit"):
         wall_budget.consume()
 

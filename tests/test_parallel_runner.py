@@ -51,6 +51,52 @@ from mvdirector.retry import RetryPolicy
 from tests.conftest import FakeComfy, needs_ffmpeg, write_workflows
 
 
+class _Rendezvous:
+    """Hold callers until ``parties`` of them are inside at once, then let everyone through.
+
+    Replaces ``threading.Barrier`` + "done" event in the stubs below: with a barrier, a caller
+    that checked the event just before it was set waited on the auto-reset barrier and either
+    paired with an unrelated later caller or broke after the timeout. Here late callers pass
+    straight through once the overlap has been reached, and a timeout never raises (the test's
+    own peak assertion reports a missed overlap instead).
+    """
+
+    def __init__(self, parties: int, timeout: float = 5.0) -> None:
+        self.parties = parties
+        self.timeout = timeout
+        self._cond = threading.Condition()
+        self._inside = 0
+        self._reached = False
+
+    def enter(self) -> None:
+        with self._cond:
+            self._inside += 1
+            if self._inside >= self.parties:
+                self._reached = True
+                self._cond.notify_all()
+            self._cond.wait_for(lambda: self._reached, timeout=self.timeout)
+
+    def leave(self) -> None:
+        with self._cond:
+            self._inside -= 1
+
+
+_RENDEZVOUS_LOCK = threading.Lock()
+_RENDEZVOUS_BY_BARRIER: dict[threading.Barrier, _Rendezvous] = {}
+
+
+def _rendezvous_for(barrier: threading.Barrier | None) -> _Rendezvous | None:
+    """One shared rendezvous per barrier object, so stub instances sharing it overlap together."""
+    if barrier is None:
+        return None
+    with _RENDEZVOUS_LOCK:
+        rendezvous = _RENDEZVOUS_BY_BARRIER.get(barrier)
+        if rendezvous is None:
+            rendezvous = _Rendezvous(barrier.parties)
+            _RENDEZVOUS_BY_BARRIER[barrier] = rendezvous
+        return rendezvous
+
+
 class _TrackingGate:
     """Thread-safe stub QC gate tracking concurrent overlap and call counts."""
 
@@ -71,8 +117,7 @@ class _TrackingGate:
         self._pass_all = pass_all
         self._correlation = correlation
         self._delay = delay
-        self._barrier = barrier
-        self._barrier_done = threading.Event()
+        self._rendezvous = _rendezvous_for(barrier)
         self._fail_remaining = dict(fail_attempts_by_shot or {})
 
     def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
@@ -88,10 +133,9 @@ class _TrackingGate:
             if shot_id and self._fail_remaining.get(shot_id, 0) > 0:
                 self._fail_remaining[shot_id] -= 1
                 should_fail = True
+        if self._rendezvous is not None:
+            self._rendezvous.enter()
         try:
-            if self._barrier is not None and not self._barrier_done.is_set():
-                self._barrier.wait()
-                self._barrier_done.set()
             if self._delay:
                 time.sleep(self._delay)
             passed = False if should_fail else self._pass_all
@@ -120,6 +164,8 @@ class _TrackingGate:
                 checks=checks,
             )
         finally:
+            if self._rendezvous is not None:
+                self._rendezvous.leave()
             with self._lock:
                 self._active -= 1
 
@@ -144,8 +190,9 @@ class _ConcurrentStubComfy:
         self.name = name
         self._png = png
         self._mp4 = mp4
-        self._barrier = barrier
-        self._barrier_done = barrier_done if barrier_done is not None else threading.Event()
+        # ``barrier_done`` is accepted for compatibility; the shared rendezvous replaces it.
+        del barrier_done
+        self._rendezvous = _rendezvous_for(barrier)
         self._delay = delay
         self._require_local_upload = require_local_upload
         self._lock = threading.Lock()
@@ -189,10 +236,9 @@ class _ConcurrentStubComfy:
             self.active += 1
             self.peak_active = max(self.peak_active, self.active)
             self.runs += 1
+        if self._rendezvous is not None:
+            self._rendezvous.enter()
         try:
-            if self._barrier is not None and not self._barrier_done.is_set():
-                self._barrier.wait()
-                self._barrier_done.set()
             if self._delay:
                 time.sleep(self._delay)
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +246,8 @@ class _ConcurrentStubComfy:
             destination.write_bytes(self._mp4 if is_video else self._png)
             return destination
         finally:
+            if self._rendezvous is not None:
+                self._rendezvous.leave()
             with self._lock:
                 self.active -= 1
 
@@ -680,7 +728,10 @@ def test_static_provider_shares_primary_client_instead_of_leasing_per_shot(plann
         def lease(self, proj):  # type: ignore[override]
             raise AssertionError("static provider must not lease extra per-shot clients")
 
-    comfy = _ConcurrentStubComfy("pod0", sample_png, delay=0.02)
+    # Hold runs until two overlap so the peak does not depend on thread start-up timing.
+    comfy = _ConcurrentStubComfy(
+        "pod0", sample_png, barrier=threading.Barrier(2, timeout=5.0), delay=0.02
+    )
     runner = _make_runner(
         project,
         manifest,
