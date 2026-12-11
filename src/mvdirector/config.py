@@ -1321,9 +1321,10 @@ class PlanningConfig(_Section):
     @field_validator("audit_composed_prompts", mode="before")
     @classmethod
     def _yaml_bool_audit_mode(cls, value: Any) -> Any:
-        # YAML 1.1 reads a bare `off` / `on` as a boolean.
+        # YAML 1.1 reads a bare `off` / `on` (and yes/no/true/false) as a boolean. "On" means the
+        # non-destructive audit; prompt rewrites must be requested explicitly with `rewrite`.
         if isinstance(value, bool):
-            return "rewrite" if value else "off"
+            return "log" if value else "off"
         return value
 
     @field_validator("max_props", "opening_seconds", mode="before")

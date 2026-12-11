@@ -224,9 +224,29 @@ def test_audit_survives_llm_errors() -> None:
 
 def test_audit_mode_config_defaults_off_and_accepts_yaml_booleans() -> None:
     assert PlanningConfig().audit_composed_prompts == "off"
-    assert PlanningConfig.model_validate(
-        {"audit_composed_prompts": False}
-    ).audit_composed_prompts == ("off")
-    assert PlanningConfig.model_validate(
-        {"audit_composed_prompts": True}
-    ).audit_composed_prompts == ("rewrite")
+    # YAML `on`/`yes`/`true` enable the non-destructive mode, never prompt rewrites.
+    for raw, expected in ((False, "off"), (True, "log")):
+        parsed = PlanningConfig.model_validate({"audit_composed_prompts": raw})
+        assert parsed.audit_composed_prompts == expected
+
+
+def test_audit_merges_duplicate_prompt_entries_from_the_llm() -> None:
+    shot = _shot(motion=f"Alex sways with {_PROSE_SHUT} as rain falls.")
+    claims = [
+        {"axis": "mouth", "value": "closed", "quote": _PROSE_SHUT},
+        {"axis": "mouth", "value": "singing", "quote": _COMPOSER_SING},
+    ]
+
+    class _DuplicatingLLM(_ScriptedLLM):
+        def complete_json(self, *, system: str, content: Any, schema: Any, **_: Any) -> Any:
+            self.texts.append("call")
+            entry = {"id": "s001", "kind": "motion", "claims": claims}
+            return schema.model_validate({"prompts": [entry, entry, {**entry, "kind": "Motion"}]})
+
+    report = prompt_audit.audit_composed_prompts(
+        _manifest([shot]),
+        _DuplicatingLLM(claims={}),  # type: ignore[arg-type]
+        rewrite=False,
+    )
+    assert len(report.conflicts) == 1
+    assert len(report.conflicts[0].claims) == 2

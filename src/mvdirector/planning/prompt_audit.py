@@ -283,20 +283,28 @@ def audit_composed_prompts(
             log.warning("Composed-prompt audit skipped for %d shot(s) (%s)", len(batch), exc)
             continue
         by_id = {s.id: s for s in batch}
+        # Merge repeated entries for the same prompt so each conflict is reported once.
+        claims_by_key: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
         for item in reply.prompts:
             key = (item.id, item.kind.strip().lower())
             if key not in composed:
                 continue
-            text, prose = composed[key]
-            item_kind: PromptKind = "still" if key[1] == "still" else "motion"
+            bucket = claims_by_key.setdefault(key, [])
+            for c in item.claims:
+                claim = (c.axis, c.value, c.quote)
+                if claim not in bucket:
+                    bucket.append(claim)
+        for (shot_id, kind_key), raw_claims in claims_by_key.items():
+            text, prose = composed[(shot_id, kind_key)]
+            item_kind: PromptKind = "still" if kind_key == "still" else "motion"
             conflicts.extend(
                 find_prompt_conflicts(
-                    item.id,
+                    shot_id,
                     item_kind,
                     text,
                     prose,
-                    [(c.axis, c.value, c.quote) for c in item.claims],
-                    planned=_planned_values(manifest, by_id[item.id], item_kind),
+                    raw_claims,
+                    planned=_planned_values(manifest, by_id[shot_id], item_kind),
                 )
             )
 
