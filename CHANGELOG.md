@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Track profiling and analysis no longer read `# Director Guidance` or `# Style Reference
+  Images` from `style.md`.** Like `Visual direction:` and `Never show:`, they are visual direction,
+  so the musical portion (`musical_style_text`) ends at them. A changed or auto-generated visual
+  brief can no longer shift detected vocal mode, languages, rap/drop cues, meter or genre. Music
+  style and prepare-written `Music style:` text are unaffected. Callers that cache analysis can
+  check `mvdirector.tuning.ANALYSIS_IGNORES_DIRECTOR_GUIDANCE` and key the cache on
+  `musical_style_text(style_md)` instead of the raw file.
+
 ## [1.8.0] - 2026-12-10
 
 Pipeline reliability, turnaround splitting, reference routing, Vision QC calibration, and customer-choice model-limit handling release — fully backwards compatible with `1.x`. Manifests from `1.0.0`–`1.7.1` load unchanged (`schema_version` `1`); `manifest.json` gains optional additive fields (`AssetState.exhausted_reason`, `AssetState.model_limit`, `ModelLimitInfo`) with `null` defaults, so builds older than `1.8.0` cannot read manifests carrying populated `model_limit` metadata.

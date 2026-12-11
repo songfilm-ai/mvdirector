@@ -800,6 +800,17 @@ _VISUAL_SECTION_RE = re.compile(
 _EXCLUSIONS_SECTION_RE = re.compile(
     r"(?im)^\s*(?:\*{0,2})(?:exclusions?|do\s+not\s+show|never\s+show)(?:\*{0,2})\s*:(?:\*{0,2})"
 )
+# SongFilm writes ``# Director Guidance`` and ``# Style Reference Images`` after the music style.
+# Both are visual direction, so audio analysis and track profiling must not read them: a changed
+# or auto-generated brief would otherwise change the analysis inputs without changing the audio.
+_GUIDANCE_SECTION_RE = re.compile(
+    r"(?im)^[ \t]*#{1,6}[ \t]*"
+    r"(?:director[ \t_-]*guidance|style[ \t_-]*reference[ \t_-]*images?)"
+    r"(?:[ \t]*:)?(?:[ \t]*#+)?[ \t]*\r?$"
+)
+# Capability flag for callers that cache analysis: True when the musical portion of ``style.md``
+# (``musical_style_text``) is the only part of it that analysis reads.
+ANALYSIS_IGNORES_DIRECTOR_GUIDANCE = True
 # Voice-range words also name instruments ("tenor sax", "baritone guitar"); not vocal cues.
 _NOT_AN_INSTRUMENT = (
     r"(?![\s-]*(?:sax(?:ophone)?s?|guitars?|ukuleles?|ukes?|banjos?|horns?|trombones?|"
@@ -826,7 +837,7 @@ def _musical_style_portion(style_text: str) -> str:
     """Return only the musical/style portion of ``style.md`` before Visual/Exclusions sections."""
     stops = [
         m.start()
-        for pattern in (_VISUAL_SECTION_RE, _EXCLUSIONS_SECTION_RE)
+        for pattern in (_VISUAL_SECTION_RE, _EXCLUSIONS_SECTION_RE, _GUIDANCE_SECTION_RE)
         if (m := pattern.search(style_text)) is not None
     ]
     return style_text[: min(stops)].strip() if stops else style_text
