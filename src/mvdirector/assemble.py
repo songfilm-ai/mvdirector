@@ -1667,6 +1667,8 @@ def assemble(
         active_plans = [p for p in plans if p.frames > 0]
         if not active_plans:
             raise MVDError("No shots with frames to assemble.")
+        extra_tail_frames = 0
+        mix_duration: float | None = None
         total_planned_frames = sum(p.frames for p in active_plans)
         planned_dur = float(Fraction(total_planned_frames, 1) / timeline_rate)
         try:
@@ -1676,6 +1678,7 @@ def assemble(
                 and mix_info.duration > 0.0
                 and math.isfinite(mix_info.duration)
             ):
+                mix_duration = mix_info.duration
                 shortfall = mix_info.duration - planned_dur
                 if 0.02 <= shortfall <= 0.25:
                     target_total_frames = max(
@@ -1993,6 +1996,11 @@ def assemble(
         )
         os.close(fd_out)
         out_part = Path(out_tmp)
+        final_video_dur = float(Fraction(sum(p.frames for p in active_plans), 1) / timeline_rate)
+        use_shortest = not (
+            extra_tail_frames > 0
+            or (mix_duration is not None and abs(final_video_dur - mix_duration) <= 0.25)
+        )
         try:
             mux_cmd = [
                 "ffmpeg",
@@ -2017,7 +2025,7 @@ def assemble(
                 "aac",
                 "-b:a",
                 "320k",
-                "-shortest",
+                *(["-shortest"] if use_shortest else []),
             ]
             if timescale is not None:
                 mux_cmd.extend(["-video_track_timescale", str(timescale)])

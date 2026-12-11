@@ -664,17 +664,28 @@ class TestAssembleRationalAndLiveActionEndToEnd:
             frame_counts(manifest.shots, Fraction(24000, 1001))
         )
 
+    @pytest.mark.parametrize(
+        ("fps_rational", "mix_seconds", "expected_rate", "expected_tick"),
+        [
+            (None, 6.09, "24/1", 512),
+            ("24000/1001", 6.10, "24000/1001", 1001),
+        ],
+    )
     def test_24fps_xfade_concat_uniform_cfr_and_trailing_audio_tail_coverage(
-        self, tmp_path: Path
+        self,
+        tmp_path: Path,
+        fps_rational: str | None,
+        mix_seconds: float,
+        expected_rate: str,
+        expected_tick: int,
     ) -> None:
-        """24fps xfade+concat emits exact uniform packet durations and covers trailing audio."""
+        """24fps & 24000/1001 xfade+concat preserve CFR packets and all padded tail frames."""
         import wave
 
         from mvdirector.config import VideoConfig
 
         sr = 24000
-        # 6.090s mix WAV (90ms trailing reverb/tail beyond 6.0s last shot)
-        n_samples = int(round(6.09 * sr))
+        n_samples = int(round(mix_seconds * sr))
         wav_path = tmp_path / "inputs" / "mix.wav"
         wav_path.parent.mkdir(parents=True, exist_ok=True)
         with wave.open(str(wav_path), "wb") as wf:
@@ -695,7 +706,7 @@ class TestAssembleRationalAndLiveActionEndToEnd:
                     "-f",
                     "lavfi",
                     "-i",
-                    "testsrc2=s=128x128:r=24:d=5",
+                    f"testsrc2=s=128x128:r={expected_rate}:d=5",
                     "-c:v",
                     "libx264",
                     "-pix_fmt",
@@ -711,6 +722,7 @@ class TestAssembleRationalAndLiveActionEndToEnd:
                 width=128,
                 height=128,
                 fps=24,
+                fps_rational=fps_rational,
                 encoder="libx264",
                 transition="blend",
                 transition_seconds=0.33,  # 8 frames at 24fps (previously produced 508/12288)
@@ -718,7 +730,12 @@ class TestAssembleRationalAndLiveActionEndToEnd:
             ),
         )
         project = Project(root=tmp_path, config=cfg)
-        bounds = [(0.0, 47 / 24), (47 / 24, 96 / 24), (96 / 24, 144 / 24)]
+        frame_dur = 1001.0 / 24000.0 if fps_rational == "24000/1001" else 1.0 / 24.0
+        bounds = [
+            (0.0, 47 * frame_dur),
+            (47 * frame_dur, 96 * frame_dur),
+            (96 * frame_dur, 144 * frame_dur),
+        ]
         shots = [
             Shot(
                 index=i,
@@ -746,7 +763,13 @@ class TestAssembleRationalAndLiveActionEndToEnd:
             )
             for i, (s0, s1) in enumerate(bounds)
         ]
-        manifest = Manifest(title="CFRCheck", duration=6.09, fps=24, shots=shots)
+        manifest = Manifest(
+            title="CFRCheck",
+            duration=mix_seconds,
+            fps=24,
+            fps_rational=fps_rational,
+            shots=shots,
+        )
         out_mp4 = tmp_path / "cfr_out.mp4"
         assemble(project, manifest, out_mp4, force=True)
 
@@ -756,6 +779,7 @@ class TestAssembleRationalAndLiveActionEndToEnd:
                     "ffprobe",
                     "-v",
                     "error",
+                    "-count_frames",
                     "-show_streams",
                     "-show_packets",
                     "-select_streams",
@@ -768,7 +792,8 @@ class TestAssembleRationalAndLiveActionEndToEnd:
         )
         vs = probe["streams"][0]
         pkt_durs = {pk.get("duration") for pk in probe["packets"]}
-        assert vs["r_frame_rate"] == "24/1"
-        assert vs["avg_frame_rate"] == "24/1"
-        assert pkt_durs == {512}, f"Non-uniform packet durations: {sorted(pkt_durs)}"
-        assert float(vs["duration"]) >= 6.08
+        assert vs["r_frame_rate"] == expected_rate
+        assert vs["avg_frame_rate"] == expected_rate
+        assert pkt_durs == {expected_tick}, f"Non-uniform packet durations: {sorted(pkt_durs)}"
+        assert int(vs["nb_read_frames"]) == 147
+        assert float(vs["duration"]) >= mix_seconds
