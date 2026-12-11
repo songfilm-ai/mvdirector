@@ -340,3 +340,98 @@ def test_previz_refine_updates_saved_plan_and_rerenders(
     assert project.load_manifest().shot("s001").previz_mapping == "Tighter close-up on the singer."
     saved = PrevizPlan.model_validate_json(plan_file.read_text(encoding="utf-8"))
     assert saved.actors[0].id == "singer"
+
+
+def test_plan_previz_includes_previous_shot_camera_only_for_same_setting(project, analysis) -> None:
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    s1, s2 = manifest.shots[0], manifest.shots[1]
+    s1.setting = "Jazz Club"
+    s1.camera_angle = "low three-quarter"
+    s1.camera_side = "left"
+    s2.setting = "Jazz Club"
+    s2.camera_angle = "eye-level medium"
+    s2.camera_side = "left"
+
+    prev_plan = PrevizPlan(
+        stand_in_mapping="Lead on stage.",
+        actors=[
+            BlockingActor(
+                id="singer",
+                kind="figure",
+                role="primary",
+                keyframes=[BlockingKeyframe(time=0.0, position=(0.0, 0.0, 0.0))],
+            )
+        ],
+        camera=[
+            CameraKeyframe(time=0.0, eye=(-1.2, 1.4, 2.4), look_at=(0.0, 1.3, 0.0)),
+            CameraKeyframe(time=3.0, eye=(-1.0, 1.4, 2.0), look_at=(0.0, 1.3, 0.0)),
+        ],
+    )
+
+    seen_prompts: list[str] = []
+
+    class CaptureLLM:
+        def complete_json(self, *, system, content, schema):
+            assert "180-degree" in system
+            seen_prompts.append(content[-1]["text"])
+            return prev_plan
+
+    plan_previz(s2, manifest, CaptureLLM(), prev_shot=s1, prev_plan=prev_plan)
+    assert len(seen_prompts) == 1
+    assert "PREVIOUS SHOT CAMERA" in seen_prompts[0]
+    assert "side=left" in seen_prompts[0]
+    assert "end_eye=(-1.00, 1.40, 2.00)" in seen_prompts[0]
+
+    # Different setting must NOT inject previous shot camera continuity context
+    s2.setting = "Subway Platform"
+    plan_previz(s2, manifest, CaptureLLM(), prev_shot=s1, prev_plan=prev_plan)
+    assert len(seen_prompts) == 2
+    assert "PREVIOUS SHOT CAMERA" not in seen_prompts[1]
+
+
+@needs_ffmpeg
+def test_generate_previz_threads_previous_same_setting_plan_across_shots(project, analysis) -> None:
+    project.config.video.max_clip_seconds = 4.0
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    assert len(manifest.shots) >= 2
+    s1, s2 = manifest.shots[0], manifest.shots[1]
+    s1.setting = "Warehouse Stage"
+    s1.camera_side = "left"
+    s2.setting = "Warehouse Stage"
+    s2.camera_side = "left"
+    project.save_manifest(manifest)
+
+    seen_by_shot: dict[str, str] = {}
+
+    class SequenceLLM:
+        def complete_json(self, *, system, content, schema):
+            text = content[-1]["text"]
+            for line in text.splitlines():
+                if line.startswith("Shot ID:"):
+                    seen_by_shot[line.split(":", 1)[1].strip()] = text
+            return PrevizPlan(
+                stand_in_mapping="Lead on stage.",
+                actors=[
+                    BlockingActor(
+                        id="singer",
+                        kind="figure",
+                        role="primary",
+                        keyframes=[BlockingKeyframe(time=0.0, position=(0.0, 0.0, 0.0))],
+                    )
+                ],
+                camera=[
+                    CameraKeyframe(time=0.0, eye=(-0.9, 1.4, 2.5), look_at=(0.0, 1.3, 0.0)),
+                ],
+            )
+
+    llm = SequenceLLM()
+    previz.generate_previz(project, manifest, llm, shot_ids=[s1.id, s2.id])
+    assert "PREVIOUS SHOT CAMERA" not in seen_by_shot[s1.id]
+    assert "PREVIOUS SHOT CAMERA" in seen_by_shot[s2.id]
+    assert f"shot={s1.id}" in seen_by_shot[s2.id]
+
+    # Regenerating ONLY s2 loads s1's saved plan from disk so continuity still holds
+    seen_by_shot.clear()
+    previz.generate_previz(project, manifest, llm, shot_ids=[s2.id], overwrite=True)
+    assert "PREVIOUS SHOT CAMERA" in seen_by_shot[s2.id]
+    assert f"shot={s1.id}" in seen_by_shot[s2.id]

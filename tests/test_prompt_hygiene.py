@@ -1130,3 +1130,195 @@ def test_sanitize_wardrobe_description_hygiene_and_non_regression() -> None:
     m = _make_manifest()
     sheet_text = prompts.sheet_prompt(m, "row")
     assert ".." not in sheet_text
+
+
+def test_check_axis_continuity_flags_180_degree_multi_character_flips_only() -> None:
+    def _cast_shot(
+        shot_id: str,
+        index: int,
+        *,
+        framing: Framing,
+        setting: str,
+        camera_side: str,
+        camera_angle: str = "eye-level three-quarter",
+        characters: list[str] | None = None,
+    ) -> Shot:
+        shot = _make_shot(
+            shot_id,
+            index,
+            framing=framing,
+            setting=setting,
+            camera_angle=camera_angle,
+            camera_side=camera_side,
+        )
+        if characters is not None:
+            shot.characters = list(characters)
+        return shot
+
+    # Same setting + shared interacting pair + direct left <-> right flip -> flagged
+    s1 = _cast_shot(
+        "s001",
+        0,
+        framing=Framing.MEDIUM,
+        setting="Diner Booth",
+        camera_angle="eye-level three-quarter",
+        camera_side="left",
+        characters=["lead", "partner"],
+    )
+    s2 = _cast_shot(
+        "s002",
+        1,
+        framing=Framing.MEDIUM_CLOSE,
+        setting="Diner Booth",
+        camera_angle="over-shoulder",
+        camera_side="right",
+        characters=["lead", "partner"],
+    )
+    warnings = planner.check_axis_continuity([s1, s2])
+    assert len(warnings) == 1
+    assert "s001 -> s002" in warnings[0] and "180-degree" in warnings[0]
+
+    # Bridging through 'center' or a 'wide' establishing shot avoids breaking the 180-degree line
+    s_center = _cast_shot(
+        "s001b",
+        1,
+        framing=Framing.MEDIUM,
+        setting="Diner Booth",
+        camera_angle="front neutral",
+        camera_side="center",
+        characters=["lead", "partner"],
+    )
+    assert planner.check_axis_continuity([s1, s_center, s2]) == []
+
+    s_wide = _cast_shot(
+        "s002w",
+        1,
+        framing=Framing.WIDE,
+        setting="Diner Booth",
+        camera_angle="high establishing",
+        camera_side="right",
+        characters=["lead", "partner"],
+    )
+    assert planner.check_axis_continuity([s1, s_wide]) == []
+
+    # Negative boundaries: different settings, solo performer, or disjoint reverse-shot singles
+    s_other_set = _cast_shot(
+        "s003",
+        1,
+        framing=Framing.MEDIUM_CLOSE,
+        setting="Rooftop",
+        camera_side="right",
+        characters=["lead", "partner"],
+    )
+    assert planner.check_axis_continuity([s1, s_other_set]) == []
+
+    solo_l = _cast_shot("s004", 0, framing=Framing.CLOSE_UP, setting="Stage", camera_side="left")
+    solo_r = _cast_shot(
+        "s005", 1, framing=Framing.MEDIUM_CLOSE, setting="Stage", camera_side="right"
+    )
+    assert planner.check_axis_continuity([solo_l, solo_r]) == []
+
+    ots_a = _cast_shot(
+        "s006",
+        0,
+        framing=Framing.MEDIUM_CLOSE,
+        setting="Hallway",
+        camera_side="left",
+        characters=["lead"],
+    )
+    ots_b = _cast_shot(
+        "s007",
+        1,
+        framing=Framing.MEDIUM_CLOSE,
+        setting="Hallway",
+        camera_side="right",
+        characters=["partner"],
+    )
+    assert planner.check_axis_continuity([ots_a, ots_b]) == []
+
+
+def test_format_lyrics_for_motion_prompt_adds_breath_pauses_cleanly() -> None:
+    assert prompts.format_lyrics_for_motion_prompt("Hold the line") == "Hold the line"
+    assert (
+        prompts.format_lyrics_for_motion_prompt("Hold the line / Let the rhythm breathe")
+        == "Hold the line ... Let the rhythm breathe"
+    )
+    assert (
+        prompts.format_lyrics_for_motion_prompt("First line\nSecond line\r\n\nThird line")
+        == "First line ... Second line ... Third line"
+    )
+    # Preserves inline slashes (no spaces) and avoids duplicate ellipses
+    assert (
+        prompts.format_lyrics_for_motion_prompt("Open 24/7 / rock/pop all night")
+        == "Open 24/7 ... rock/pop all night"
+    )
+    assert prompts.format_lyrics_for_motion_prompt("Wait...\nDon't go") == "Wait... Don't go"
+    assert prompts.format_lyrics_for_motion_prompt("  \n /  ") == ""
+
+    # End-to-end compose_motion_prompt with motion_include_lyrics=True on realistic style
+    m = _make_manifest()
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        num_frames=97,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM,
+        setting="Alley",
+        wardrobe="coat",
+        lyrics="Running through the rain / Calling out your name",
+        still_prompt="Medium shot on wet street.",
+        motion_prompt="Performer leans forward on the downbeat.",
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s001.wav", start=0.0, end=4.0, head_handle=0.0
+        ),
+    )
+    motion = prompts.compose_motion_prompt(
+        m, shot, video_config=VideoConfig(motion_include_lyrics=True)
+    )
+    assert 'The song lyrics are: "Running through the rain ... Calling out your name".' in motion
+    assert "breath pauses between phrases" in motion
+
+    # Accidental double periods are still collapsed while deliberate ellipses survive sanitization
+    assert (
+        prompts.sanitize_plastic_skin_words("Dry skin.. Wait ... breathe.", style="35mm cinema")
+        == "Dry skin. Wait ... breathe."
+    )
+
+
+def test_director_prompts_include_180_degree_continuity_and_physical_business() -> None:
+    shot_sys = " ".join(prompts.SHOTS_SYSTEM.split()).casefold()
+    assert "180-degree" in shot_sys
+    assert "physical business" in shot_sys
+    assert "below the chin" in shot_sys
+
+    rewrite_sys = " ".join(prompts.REWRITE_SYSTEM.split()).casefold()
+    assert "physical business" in rewrite_sys
+
+    # Short or tight close-up lipsync shots do not append the sustained upper-body tail
+    m = _make_manifest()
+    short_lip = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=2.0,
+        num_frames=49,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM,
+        setting="Alley",
+        audio_slice=AudioSlice(path="a.wav", start=0.0, end=2.0, head_handle=0.0),
+    )
+    cu_lip = Shot(
+        id="s002",
+        index=1,
+        start=2.0,
+        end=6.0,
+        num_frames=97,
+        type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        setting="Alley",
+        audio_slice=AudioSlice(path="b.wav", start=2.0, end=6.0, head_handle=0.0),
+    )
+    assert "below the chin" not in prompts._vocal_performance_cue(m, short_lip)
+    assert "below the chin" not in prompts._vocal_performance_cue(m, cu_lip)

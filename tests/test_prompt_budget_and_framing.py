@@ -1168,3 +1168,55 @@ def test_map_voices_to_characters_ignores_non_finite_f0_values() -> None:
     )
     mapping = planner._map_voices_to_characters(analysis, manifest)
     assert mapping == {"voice_1": "baritone_lead", "voice_2": "soprano_lead"}
+
+
+def test_distant_wide_omits_closeup_face_directive() -> None:
+    """Distant wide shots must not force close-up facial features onto a tiny background head."""
+    shot = _make_shot(
+        framing=Framing.WIDE,
+        still_prompt=(
+            "Wide establishing view far down the rain-drenched stone arcade where the singer "
+            "appears as a small distant figure in the background under flickering streetlamps."
+        ),
+    )
+    manifest = _make_manifest(shot)
+    composed = prompts.compose_still_prompt(
+        manifest,
+        shot,
+        plate_attached=True,
+        reference_notation="prose",
+        bound_references=["reference_image", "reference_face", "set_image"],
+    )
+    assert "close-up facial features" not in composed
+    assert "head shape and hair" in composed
+    assert "barely visible in silhouette, profile, or deep shadow" in composed
+
+
+def test_axial_corridor_adds_lengthwise_orientation_guard() -> None:
+    """Narrow axial spaces with a set plate must orient the subject lengthwise, even without lateral cues."""
+    for angle, prompt in [
+        (
+            "side profile tracking",
+            "Side profile medium shot of the singer walking across the narrow brick alleyway "
+            "between damp walls under sodium lamps.",
+        ),
+        (
+            "high oblique",
+            "Wide high oblique view of a concrete corridor where the singer pauses mid-breath "
+            "beneath a single overhead beam.",
+        ),
+    ]:
+        shot = _make_shot(
+            framing=Framing.MEDIUM,
+            camera_angle=angle,
+            still_prompt=prompt,
+        )
+        manifest = _make_manifest(shot)
+        composed = prompts.compose_still_prompt(
+            manifest,
+            shot,
+            plate_attached=True,
+            reference_notation="prose",
+            bound_references=["reference_image", "set_image"],
+        )
+        assert "lengthwise depth axis" in composed

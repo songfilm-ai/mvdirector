@@ -72,6 +72,8 @@ _DEFAULT_AUTO_TRANSITION_SECONDS = 0.33
 _BUCKET_WEIGHT = 0.8  # most a clip can lose for missing every video.clip_bucket_seconds length
 _LJ_RANGE = (0.2, 0.5)  # L/J-cut offset off the breath, seconds
 _LJ_ATTACK = 0.15  # never cut within this long of a sung word's attack
+_DROP_PAYOFF_HOLD = 1.35  # widen opening high-section window after a rising build
+_FAST_TEMPO_ANTICIPATION_BPM = 135.0  # step anticipation down to 1 frame at fast tempos
 # Off-grid passages (CutFeatures.beat_pulse): below _LOOSE_PULSE breaths stay unsnapped, phrase
 # entries become candidates and cuts are not anticipated; grid cues lose up to 70% of their score.
 _LOOSE_PULSE = 0.4
@@ -750,6 +752,7 @@ def _solve_section(
     salience: list[float],
     *,
     locks: Sequence[TimeSpan] = (),
+    drop_payoff: bool = False,
 ) -> list[float]:
     """Best cut sequence from ``section.start`` to ``section.end`` (both included)."""
     a, b = section.start, section.end
@@ -811,6 +814,10 @@ def _solve_section(
                 if dur < floor - 1e-6:
                     continue
                 lo_s, hi_s = _target_window(section, mid, ctx.beat_s, in_fill)
+                clamped_to_ceiling = lo_s >= max_clip - 1e-6
+                if drop_payoff and i == 0:
+                    # Resolve a rising build into a slightly held payoff shot on the drop.
+                    hi_s = min(max_clip, max(hi_s, hi_s * _DROP_PAYOFF_HOLD))
                 # A target below the floor would make every legal clip equally "too long" and push
                 # the solver toward fewer, longer clips; the shortest legal clip is closest.
                 lo_s, hi_s = max(lo_s, floor), max(hi_s, floor)
@@ -828,9 +835,10 @@ def _solve_section(
                     + _bucket_cost(dur, buckets)
                 )
                 length = max(1, round(dur / ctx.beat_s))
+                eff_monotony = 0.0 if clamped_to_ceiling else monotony_weight
                 for (prev_len, prev_run), (cost, _, _) in dp[i].items():
                     run = prev_run + 1 if prev_len == length else 1
-                    monotony = monotony_weight * (run - 2) if run >= 3 else 0.0
+                    monotony = eff_monotony * (run - 2) if run >= 3 else 0.0
                     total = cost + clip_cost + monotony
                     state = (length, min(run, 3))
                     best = dp[j].get(state)
@@ -1016,6 +1024,8 @@ def _apply_anticipation(
     frames = video.cut_anticipation_frames
     if frames <= 0 or len(cuts) < 3:
         return cuts
+    if frames >= 2 and analysis.tempo_bpm > _FAST_TEMPO_ANTICIPATION_BPM:
+        frames = 1
     delta = frames / max(1, video.fps)
     words = ctx.feats.word_spans
     lines = [
@@ -1160,10 +1170,17 @@ def scored_cut_points(
         if sp.duration <= max(0.1, video.max_clip_seconds) + 1e-6
     ]
     cuts: list[float] = [0.0]
-    for section in sections:
+    for sec_idx, section in enumerate(sections):
+        follows_rising = (
+            sec_idx > 0 and section.kind == "high" and sections[sec_idx - 1].kind == "rising"
+        )
         inside = [t for t in times if section.start < t < section.end]
         salience = _candidate_salience(ctx, inside, section.profile, hints)
-        cuts.extend(_solve_section(ctx, section, inside, salience, locks=locks)[1:])
+        cuts.extend(
+            _solve_section(
+                ctx, section, inside, salience, locks=locks, drop_payoff=follows_rising
+            )[1:]
+        )
     cuts = sorted({round(c, 3) for c in cuts})
     if cuts[0] != 0.0:
         cuts.insert(0, 0.0)

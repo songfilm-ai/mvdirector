@@ -37,6 +37,10 @@ Rules:
   no sudden jumps, and never place the camera inside or passing through solid objects.
 - Give the primary singer a dark charcoal color (around [38, 42, 52]) and any secondary figures
   or extras a lighter neutral gray (around [155, 160, 170]) so the stand-in mapping is clear.
+- When PREVIOUS SHOT CAMERA context in the same setting is provided, preserve the 180-degree line
+  of action (keep the camera on the same side of the subject axis while shifting angle by at least
+  30 degrees so screen-left/screen-right character positions and eyelines do not flip across cuts,
+  unless the new shot is a wide establishing shot or neutral center bridge).
 - Write a concise 'stand_in_mapping' sentence in English explaining which colored blocks represent
   the real subjects, extras, and props."""
 
@@ -186,7 +190,13 @@ def default_previz_plan(shot: Shot, manifest: Manifest) -> PrevizPlan:
     )
 
 
-def _shot_previz_prompt(shot: Shot, manifest: Manifest) -> str:
+def _shot_previz_prompt(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    prev_shot: Shot | None = None,
+    prev_plan: PrevizPlan | None = None,
+) -> str:
     bible = manifest.visual_bible
     scene = bible.find_set(shot.setting)
     duration = max(0.5, round(shot.audio_slice.end - shot.audio_slice.start, 3))
@@ -198,17 +208,53 @@ def _shot_previz_prompt(shot: Shot, manifest: Manifest) -> str:
         if shot.type.shows_singer
         else []
     )
-    return "\n".join(
+    lines = [
+        f"Shot ID: {shot.id}",
+        f"Duration: {duration:.2f}s",
+        f"Type: {shot.type.value}   Framing: {shot.framing.value}",
+        f"Setting: {shot.setting}" + (f" — {scene.description}" if scene else ""),
+        f"Visible cast: {', '.join(cast) if cast else 'none (b-roll)'}",
+    ]
+    if shot.camera_angle or shot.camera_side:
+        cam_bits = [
+            bit
+            for bit in (
+                f"angle={shot.camera_angle}" if shot.camera_angle else "",
+                f"side={shot.camera_side}" if shot.camera_side else "",
+            )
+            if bit
+        ]
+        lines.append(f"Planned camera: {', '.join(cam_bits)}")
+    if (
+        prev_shot is not None
+        and prev_plan is not None
+        and prev_plan.camera
+        and shot.setting.strip()
+        and prev_shot.setting.strip().casefold() == shot.setting.strip().casefold()
+    ):
+        last_cam = max(prev_plan.camera, key=lambda k: k.time)
+        prev_bits = [f"shot={prev_shot.id}", f"framing={prev_shot.framing.value}"]
+        if prev_shot.camera_angle:
+            prev_bits.append(f"angle={prev_shot.camera_angle}")
+        if prev_shot.camera_side:
+            prev_bits.append(f"side={prev_shot.camera_side}")
+        eye_s = f"({last_cam.eye[0]:.2f}, {last_cam.eye[1]:.2f}, {last_cam.eye[2]:.2f})"
+        look_s = (
+            f"({last_cam.look_at[0]:.2f}, {last_cam.look_at[1]:.2f}, {last_cam.look_at[2]:.2f})"
+        )
+        prev_bits.append(f"end_eye={eye_s}")
+        prev_bits.append(f"end_look_at={look_s}")
+        lines.append(
+            "PREVIOUS SHOT CAMERA (same setting — keep camera on the same side of the 180-degree "
+            "axis unless bridging via center/wide): " + ", ".join(prev_bits)
+        )
+    lines.extend(
         [
-            f"Shot ID: {shot.id}",
-            f"Duration: {duration:.2f}s",
-            f"Type: {shot.type.value}   Framing: {shot.framing.value}",
-            f"Setting: {shot.setting}" + (f" — {scene.description}" if scene else ""),
-            f"Visible cast: {', '.join(cast) if cast else 'none (b-roll)'}",
             f"First frame: {shot.still_prompt}",
             f"Motion & camera: {shot.motion_prompt}",
         ]
     )
+    return "\n".join(lines)
 
 
 def plan_previz(
@@ -218,12 +264,16 @@ def plan_previz(
     *,
     set_plate_path: Path | None = None,
     sketch_path: Path | None = None,
+    prev_shot: Shot | None = None,
+    prev_plan: PrevizPlan | None = None,
 ) -> PrevizPlan:
     """Design a 3D blocking plan for ``shot`` via LLM (using plate/sketch if present)."""
     if llm is None:
         return default_previz_plan(shot, manifest)
 
-    prompt_block = text_block(_shot_previz_prompt(shot, manifest))
+    prompt_block = text_block(
+        _shot_previz_prompt(shot, manifest, prev_shot=prev_shot, prev_plan=prev_plan)
+    )
     try:
         content = []
         has_image = False

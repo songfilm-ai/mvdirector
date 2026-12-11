@@ -727,3 +727,20 @@ def test_populate_slice_mutes_silences_non_lyric_lead_in_and_preserves_breaths()
     )
     _populate_slice_mutes(manifest, analysis, voice_map={})
     assert shot.audio_slice.mute_spans == [TimeSpan(start=13.75, end=14.5)]
+
+
+def test_shot_handles_trims_waste_on_short_hard_cuts_and_preserves_transitions() -> None:
+    from mvdirector.planning.planner import _shot_handles
+
+    # Short hard-cut shots (< 1.5s) scale head handle down and drop unused tail handle.
+    assert _shot_handles(0.6, 0.25) == (0.10, 0.0)
+    assert _shot_handles(1.2, 0.25) == (0.18, 0.0)
+    # Shots >= 1.5s keep full handles on both sides.
+    assert _shot_handles(1.5, 0.25) == (0.25, 0.25)
+    assert _shot_handles(4.0, 0.25) == (0.25, 0.25)
+    # Non-cut transitions preserve full handles on their active side even on short shots.
+    assert _shot_handles(0.8, 0.25, transition_in="blend", transition_out="cut") == (0.25, 0.0)
+    assert _shot_handles(0.8, 0.25, transition_in="cut", transition_out="flash") == (0.12, 0.25)
+    assert _shot_handles(0.8, 0.25, default_transition="blend") == (0.25, 0.25)
+    # Zero configured handle always yields (0.0, 0.0).
+    assert _shot_handles(0.8, 0.0) == (0.0, 0.0)
