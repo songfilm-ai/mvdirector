@@ -1183,22 +1183,69 @@ def _section_order(lyrics_text: str) -> list[str]:
     return order
 
 
+_SHORT_HARD_CUT_SECONDS = 1.5
+_SHORT_HARD_CUT_HEAD_FRACTION = 0.15
+_SHORT_HARD_CUT_MIN_HEAD_SECONDS = 0.10
+
+
+def _shot_handles(
+    duration: float,
+    handle_seconds: float,
+    *,
+    transition_in: str | None = None,
+    transition_out: str | None = None,
+    default_transition: str = "cut",
+) -> tuple[float, float]:
+    """Compute ``(head_handle, tail_handle)`` in seconds, trimming waste on short hard cuts.
+
+    Non-cut transitions (``blend``, ``flash``, ``whip``) always retain full ``handle_seconds``
+    on their active side so assembly crossfades never starve. Short hard-cut shots (< 1.5 s)
+    scale the head handle down and drop the unused tail handle to avoid generating excessive
+    throwaway frames.
+    """
+    base = max(0.0, float(handle_seconds))
+    if base <= 0.0 or duration >= _SHORT_HARD_CUT_SECONDS:
+        return base, base
+    eff_in = transition_in or default_transition
+    eff_out = transition_out or default_transition
+    head = (
+        base
+        if eff_in != "cut"
+        else min(
+            base,
+            max(
+                _SHORT_HARD_CUT_MIN_HEAD_SECONDS,
+                round(duration * _SHORT_HARD_CUT_HEAD_FRACTION, 3),
+            ),
+        )
+    )
+    tail = base if eff_out != "cut" else 0.0
+    return head, tail
+
+
 def _timed_shots(
     config: ProjectConfig, analysis: Analysis, *, snap_sections: bool = False
 ) -> list[Shot]:
     video, video_style, shots = config.video, config.planning.video_style, []
-    for index, seg in enumerate(
-        segment(
-            analysis,
-            video,
-            snap_sections=snap_sections,
-            pacing_plugin=config.plugins.pacing,
-            genre_override=config.music.genre,
-        )
-    ):
+    segments = segment(
+        analysis,
+        video,
+        snap_sections=snap_sections,
+        pacing_plugin=config.plugins.pacing,
+        genre_override=config.music.genre,
+    )
+    for index, seg in enumerate(segments):
         shot_id = f"s{index + 1:03d}"
-        slice_start = max(0.0, seg.start - video.handle_seconds)
-        slice_end = min(analysis.duration, seg.end + video.handle_seconds)
+        next_trans = segments[index + 1].transition if index + 1 < len(segments) else "cut"
+        head_h, tail_h = _shot_handles(
+            seg.duration,
+            video.handle_seconds,
+            transition_in=seg.transition,
+            transition_out=next_trans,
+            default_transition=video.transition,
+        )
+        slice_start = max(0.0, seg.start - head_h)
+        slice_end = min(analysis.duration, seg.end + tail_h)
         if video_style is VideoStyle.VISUAL:
             shot_type = ShotType.BROLL
         elif video_style is VideoStyle.NARRATIVE:
@@ -3245,6 +3292,8 @@ def _direct_shots(
         infer_shot_roles(shot, has_vocals=shot_has_vocals, has_anchors=has_anchors)
     for warning in check_consecutive_camera_repetition(manifest.shots):
         log.warning("Camera anti-repetition: %s", warning)
+    for warning in check_axis_continuity(manifest.shots):
+        log.warning("Camera 180-degree axis: %s", warning)
 
 
 def _motion_summary(motion_prompt: str, max_chars: int = 96) -> str:
@@ -3307,6 +3356,47 @@ def check_consecutive_camera_repetition(shots: Sequence[Shot]) -> list[str]:
                 )
         else:
             same_setup_run = 1
+    return warnings
+
+
+def _shot_cast_ids(shot: Shot) -> set[str]:
+    """Normalized set of non-empty character identifiers present in ``shot``."""
+    ids = {cid.strip().casefold() for cid in shot.characters if cid and cid.strip()}
+    if shot.character and shot.character.strip():
+        ids.add(shot.character.strip().casefold())
+    ids.update(cid.strip().casefold() for cid in shot.singers if cid and cid.strip())
+    return ids
+
+
+def check_axis_continuity(shots: Sequence[Shot]) -> list[str]:
+    """Deterministically flag 180-degree line-of-action flips on multi-character cuts.
+
+    Flags adjacent shots in the same non-empty ``setting`` that share at least two
+    interacting characters and flip ``camera_side`` directly between ``'left'`` and
+    ``'right'`` without an intervening ``'center'`` or ``wide`` establishing bridge.
+    """
+    if len(shots) < 2:
+        return []
+    warnings: list[str] = []
+    for prev, curr in zip(shots, shots[1:]):
+        prev_setting = prev.setting.strip().casefold()
+        curr_setting = curr.setting.strip().casefold()
+        if not prev_setting or prev_setting != curr_setting:
+            continue
+        if prev.framing is Framing.WIDE or curr.framing is Framing.WIDE:
+            continue
+        prev_side = prev.camera_side.strip().casefold()
+        curr_side = curr.camera_side.strip().casefold()
+        if {prev_side, curr_side} != {"left", "right"}:
+            continue
+        shared_cast = _shot_cast_ids(prev) & _shot_cast_ids(curr)
+        if len(shared_cast) < 2:
+            continue
+        warnings.append(
+            f"{prev.id} -> {curr.id}: consecutive multi-character shots in {curr.setting!r} "
+            f"flip camera_side from {prev_side!r} to {curr_side!r} across the 180-degree line "
+            f"of action (stay on one side or bridge through 'center' or a wide establishing shot)."
+        )
     return warnings
 
 
@@ -3666,7 +3756,9 @@ def _ask_for_batch(
             prev_lines.append("- " + " ".join(bits))
         lines.append(
             "ALREADY DIRECTED (for continuity — advance the visual action from the previous shot, "
-            "and vary framing, camera_angle by >= 30°, and camera_side on the next cut):\n"
+            "vary framing and camera_angle by >= 30°, and preserve the 180-degree line of action "
+            "without flipping camera_side left<->right across multi-character cuts in the same "
+            "setting unless bridged by a 'center' or wide establishing shot):\n"
             + "\n".join(prev_lines)
         )
     if current_wardrobe:
@@ -5303,8 +5395,16 @@ def _retime_shots_for_section_asl(
         return
     for idx, shot in enumerate(new_shots):
         shot_id = f"s{idx + 1:03d}"
-        slice_start = max(0.0, shot.start - video.handle_seconds)
-        slice_end = min(analysis.duration, shot.end + video.handle_seconds)
+        next_trans = new_shots[idx + 1].transition_in if idx + 1 < len(new_shots) else "cut"
+        head_h, tail_h = _shot_handles(
+            shot.duration,
+            video.handle_seconds,
+            transition_in=shot.transition_in,
+            transition_out=next_trans,
+            default_transition=video.transition,
+        )
+        slice_start = max(0.0, shot.start - head_h)
+        slice_end = min(analysis.duration, shot.end + tail_h)
         shot.id = shot_id
         shot.index = idx
         shot.audio_slice = AudioSlice(

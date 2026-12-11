@@ -380,3 +380,75 @@ def test_beat_pulse_stays_fast_on_a_very_long_song() -> None:
     # Bisecting stays near-linear (~8x); quadratic masking would be ~64x slower.
     assert large_elapsed < max(5.0, small_elapsed * 16.0)
     assert len(pulse) == beats.size
+
+
+def test_anti_monotony_dampened_when_target_clamped_to_max_clip() -> None:
+    # Ballad low window is 8-16 beats (4-8 s at 120 BPM); with max_clip_seconds=4.0,
+    # lo_s == max_clip so calm holds should not be broken by artificial short cuts.
+    analysis = _analysis(duration=24.0, energy=[0.2] * 12)
+    video = _video(max_clip_seconds=4.0, anti_monotony_weight=4.0, cut_anticipation_frames=0)
+    cuts = sg.cut_points(analysis, video, genre_override="ballad")
+    spans = [round(b - a, 3) for a, b in zip(cuts[:-1], cuts[1:])]
+    assert all(s == 4.0 for s in spans), f"Expected uniform 4.0s holds when clamped, got {spans}"
+
+
+def test_anticipation_steps_down_to_one_frame_at_fast_tempos() -> None:
+    fast_bpm = 150.0
+    beat_s = 60.0 / fast_bpm
+    duration = 16.0
+    beats = [round(k * beat_s, 3) for k in range(int(duration / beat_s))]
+    bars = beats[::4]
+    analysis = Analysis(
+        duration=duration,
+        tempo_bpm=fast_bpm,
+        beats=beats,
+        bars=bars,
+        bar_intensity=[0.7] * len(bars),
+        vocal_windows=[],
+    )
+    video_2f = _video(cut_anticipation_frames=2, fps=24, lj_cuts=False)
+    video_1f = _video(cut_anticipation_frames=1, fps=24, lj_cuts=False)
+    cuts_2f = sg.cut_points(analysis, video_2f, genre_override="dance_pop")
+    cuts_1f = sg.cut_points(analysis, video_1f, genre_override="dance_pop")
+    assert cuts_2f == cuts_1f
+    assert len(cuts_2f) >= 4
+    # Verify interior cuts are shifted by 1 frame (not 2) ahead of a beat.
+    beat_set = set(beats)
+    one_frame = round(1 / 24, 3)
+    assert any(any(abs((c + one_frame) - b) <= 0.002 for b in beat_set) for c in cuts_2f[1:-1])
+
+
+def test_drop_payoff_widens_opening_shot_after_rising_build() -> None:
+    from mvdirector.audio import genre as genre_mod
+    from mvdirector.planning import scored_cutter as sc
+
+    analysis = _analysis(duration=16.0, energy=[0.8] * 8)
+    video = _video(
+        max_clip_seconds=8.0,
+        anti_monotony_weight=0.0,
+        cut_anticipation_frames=0,
+        lj_cuts=False,
+    )
+    ctx = sc._context(analysis, video, "pop")
+    assert ctx is not None
+    profile = genre_mod.profile_for("pop")
+    # Pop high window is (2, 4) beats = (1.0, 2.0)s at 120 BPM.
+    # Place strong salience at 2.5s (inside 1.35x * 2.0 = 2.7s payoff window) vs 2.0s.
+    section = sc.ScoredSection(
+        start=0.0,
+        end=8.0,
+        kind="high",
+        label="Chorus",
+        energy=0.85,
+        slope=0.0,
+        window_beats=(2.0, 4.0),
+        ramp_beats=(2.0, 4.0),
+        drive=1.0,
+        profile=profile,
+    )
+    times = [2.0, 2.5, 4.0, 6.0]
+    salience = [0.6, 0.9, 0.5, 0.5]
+    normal = sc._solve_section(ctx, section, times, salience, drop_payoff=False)
+    payoff = sc._solve_section(ctx, section, times, salience, drop_payoff=True)
+    assert normal[1] == 2.0
+    assert payoff[1] == 2.5

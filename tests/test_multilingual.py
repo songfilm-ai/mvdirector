@@ -568,5 +568,5 @@ def test_bom_bidi_marks_structural_dashes_diacritics_and_quoted_lyrics() -> None
     motion = prompts.compose_motion_prompt(
         manifest, shot, video_config=VideoConfig(motion_include_lyrics=True)
     )
-    assert """The song lyrics are: "Dijo 'adiós' / 「さよなら」".""" in motion
+    assert """The song lyrics are: "Dijo 'adiós' ... 「さよなら」".""" in motion
     assert "in English" in previz_mod.PREVIZ_SYSTEM

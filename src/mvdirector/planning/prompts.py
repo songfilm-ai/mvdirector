@@ -694,9 +694,10 @@ def sanitize_plastic_skin_words(text: str, *, style: str) -> str:
         cleaned = pattern.sub(replacement, cleaned)
     cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
     cleaned = re.sub(r":\s*[,;.]+", ".", cleaned)
-    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s+([,;:!?]|\.(?!\.\.))", r"\1", cleaned)
     cleaned = re.sub(r"[,;:]+\.", ".", cleaned)
-    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r"(?<!\.)\.\.(?!\.)", ".", cleaned)
+    cleaned = re.sub(r"\.{4,}", "...", cleaned)
     cleaned = re.sub(r"(^|[.!?]\s+)[,;:]+\s*", r"\1", cleaned)
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
@@ -708,7 +709,7 @@ def strip_camera_brand_jargon(text: str) -> str:
     cleaned = _CAMERA_BRAND_JARGON_RE.sub("", text)
     cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
     cleaned = re.sub(r"\(\s*\)", "", cleaned)
-    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s+([,;:!?]|\.(?!\.\.))", r"\1", cleaned)
     cleaned = re.sub(r"(^|[.!?]\s+)[,;:]+\s*", r"\1", cleaned)
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
@@ -1972,14 +1973,24 @@ Rules:
 - Never give two neighboring shots the same framing: step the scale (wide, medium, medium_close,
   close_up) at every cut so no cut reads as an accidental jump cut, and stay consistent with the
   shots already directed.
-- 30-degree camera-angle rule & anti-repetition: across every cut in the same setting, shift the
-  camera axis by at least 30 degrees and vary both 'camera_angle' (short angle descriptor such as
-  'eye-level', 'low three-quarter', 'high oblique', 'side three-quarter') and 'camera_side'
-  ('left', 'center', or 'right') so consecutive shots never repeat the same camera setup. Populate
-  'camera_angle' and 'camera_side' on every shot.
+- 30-degree camera-angle rule & 180-degree line-of-action continuity: across every cut in the
+  same setting, shift the camera axis by at least 30 degrees and vary 'camera_angle' (short angle
+  descriptor such as 'eye-level', 'low three-quarter', 'high oblique', 'side three-quarter') so
+  consecutive shots never repeat the same camera setup. Populate 'camera_angle' and 'camera_side'
+  ('left', 'center', or 'right') on every shot. On multi-character scenes and shot/reverse-shot
+  coverage in the same setting, preserve the 180-degree line of action—keep the camera on one side
+  of the axis between subjects (shifting angle >= 30 degrees on that side, or bridging through
+  'center' or a 'wide' establishing shot) rather than flipping 'camera_side' directly between
+  'left' and 'right' so screen-left/screen-right positions and eyelines never reverse across cuts.
 - Match visual complexity to shot duration. Shots under about 1.5 seconds get one simple,
   high-contrast subject the eye reads instantly (a face, a hand, a single bright object). Holds of
   4 seconds or longer can carry wide environments, slow camera moves or intricate action.
+- Balance in-frame motion against cut speed: on rapid cuts (under 1.5 seconds), keep camera motion
+  restrained (locked-off, subtle push, or a single crisp beat) so fast cutting plus aggressive
+  camera travel does not feel dizzying; reserve sweeping camera moves and sustained choreography for
+  longer holds (3.5 seconds or longer). When short clips cover a sustained musical moment, use
+  multi-angle coverage of the same scene (wide -> medium -> tight close-up) and cut on motion
+  direction so the sequence feels directed rather than choppy.
 - Eye trace: across short neighboring shots (under about 2.5 seconds), keep the main subject in
   roughly the same part of the frame while changing shot scale, so the eye lands without
   searching. When cutting on movement, keep the direction of movement or camera travel the same
@@ -2073,7 +2084,12 @@ Rules:
   into one short clip, and never leave moderate/high-energy shots passively still. Avoid
   literal freeze words ('stands frozen in place', 'completely motionless', 'without moving a
   muscle', 'goes limp')—video models obey them like wax mannequins; describe living movement
-  instead. In multi-character shots where one person sings or raps while co-stars listen, describe
+  instead. On sustained performance or narrative holds (>= 2.5s), give subjects grounded physical
+  business / natural multitasking below the chin (such as gripping a mic stand or instrument,
+  fingers resting or tightening on a collar, railing, or scene prop, shifting stance, or leaning
+  into the light between phrases—always keeping hands and props clear of the face/mouth on
+  lipsync shots) so body language stays alive rather than staring blankly at the lens. In
+  multi-character shots where one person sings or raps while co-stars listen, describe
   active silent physical reactions for the listeners (eyes tracking, rhythmic nod or head tilt,
   weight shift, natural blinking, mouth closed). Describe movement, acting/expression changes,
   ambient motion (including falling rain or drifting snow when the scene is rainy/snowy), and camera
@@ -2291,7 +2307,10 @@ the shot's intent, framing and setting.
   pose, and concrete scale against doors, windows, or architecture. For stylized, puppet, doll, or
   animated characters, preserve the exact head-to-body proportions of the locked reference sheet.
 - When rewriting a video motion_prompt, keep it strictly about movement, acting, and camera
-  motion; strip any re-described locked wardrobe, facial features, or static room details.
+  motion; strip any re-described locked wardrobe, facial features, or static room details. If the
+  rejection cites wooden, frozen, or blank acting, replace passive stillness with one concrete
+  micro-action or below-the-chin physical business (keeping the mouth unobstructed on lipsync
+  shots).
 Return the new prompt only, in the 'prompt' field."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You rewrite a prompt from a CLEAN SLATE after earlier patched
@@ -2661,6 +2680,12 @@ _STYLIZED_FRAMING_SCALE_NOTE = {
 }
 _EYE_HEIGHT_PREFIX_RE = re.compile(
     r"Camera positioned in open floor space at (?:human|subject) eye height;\s*",
+    re.IGNORECASE,
+)
+
+
+_AXIAL_CORRIDOR_SPACE_RE = re.compile(
+    r"\b(?:corridor|tunnel|alley|alleyway|hallway|stairwell|aisle|catwalk|narrow passage)\b",
     re.IGNORECASE,
 )
 
@@ -4203,7 +4228,12 @@ def _compose_unified_prose_ref_block(
             else:
                 slot_notes.append(f"Picture {slot_idx} defines {p_label}'s appearance")
         elif param == "reference_face":
-            slot_notes.append(f"Picture {slot_idx} defines {p_label}'s close-up facial features")
+            if distant_wide or silhouette:
+                slot_notes.append(f"Picture {slot_idx} defines {p_label}'s head shape and hair")
+            else:
+                slot_notes.append(
+                    f"Picture {slot_idx} defines {p_label}'s close-up facial features"
+                )
         elif param == "reference_profile":
             slot_notes.append(f"Picture {slot_idx} defines {p_label}'s side profile")
         elif param == "reference_three_quarter":
@@ -4215,7 +4245,12 @@ def _compose_unified_prose_ref_block(
         elif (face_idx := _extra_face_index(param)) is not None and face_idx < len(visible):
             default_label = "the second performer" if face_idx == 1 else f"performer {face_idx + 1}"
             s_label = visible[face_idx][1].name or visible[face_idx][0] or default_label
-            slot_notes.append(f"Picture {slot_idx} defines {s_label}'s close-up facial features")
+            if distant_wide or silhouette:
+                slot_notes.append(f"Picture {slot_idx} defines {s_label}'s head shape and hair")
+            else:
+                slot_notes.append(
+                    f"Picture {slot_idx} defines {s_label}'s close-up facial features"
+                )
         elif (prop_idx := _prop_ref_index(param)) is not None:
             prop_label = (prop_names or {}).get(param) or f"hero prop #{prop_idx + 1}"
             slot_notes.append(f"Picture {slot_idx} defines {prop_label}'s design")
@@ -4580,10 +4615,21 @@ def compose_still_prompt(
         )
         parts.append(_format_framing_scale_note(raw_scale_note, non_eye_level=non_eye_level))
         if distant_wide:
+            distant_note = (
+                "Distant background placement: render the character very small and deep in the "
+                "background scene, never as a large foreground figure, keeping the foreground "
+                "unobstructed"
+            )
+            if not silhouette:
+                distant_note += (
+                    "; keep the distant figure barely visible in silhouette, profile, or "
+                    "deep shadow so no tiny frontal face is exposed"
+                )
+            parts.append(f"{distant_note}.")
+        if plate_attached and _AXIAL_CORRIDOR_SPACE_RE.search(f"{shot.setting or ''} {raw_still}"):
             parts.append(
-                "Distant background placement: render the character small and integrated far in "
-                "the background scene, never as a large foreground figure, keeping the foreground "
-                "unobstructed."
+                "Orient the subject along the space's lengthwise depth axis "
+                "(never facing or walking sideways into a side wall)."
             )
         rear_view = shot.type is not ShotType.LIPSYNC and is_rear_view_prompt(raw_still)
         if rear_view:
@@ -4942,32 +4988,65 @@ _EXPLICIT_BG_ACTIVITY_RE = re.compile(
 )
 
 
+def format_lyrics_for_motion_prompt(raw_lyrics: str) -> str:
+    """Format shot lyrics for prompt-reading lip-sync workflows with natural pause ellipses.
+
+    Converts explicit phrase boundaries (newlines or whitespace-delimited ``' / '`` line
+    separators) into ``' ... '`` breath pauses so generative models pace vocal delivery
+    naturally across phrases instead of rushing uninterrupted, while preserving inline slashes
+    such as ``'24/7'`` and avoiding duplicate ellipses.
+    """
+    normalized = raw_lyrics.replace('"', "'")
+    chunks = [
+        " ".join(part.split())
+        for part in re.split(r"(?:\r?\n+|\s+/\s+)", normalized)
+        if part.strip()
+    ]
+    if not chunks:
+        return ""
+    out = chunks[0]
+    for chunk in chunks[1:]:
+        if out.endswith(("...", "…")) or chunk.startswith(("...", "…")):
+            out = f"{out} {chunk}"
+        else:
+            out = f"{out} ... {chunk}"
+    return out
+
+
 def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
     """Expressive musical singing/rapping physicality cue calibrated to prevent nervous jitter."""
     bible = manifest.visual_bible
     genre_context = f"{bible.style} {bible.camera_physics}"
     tight_or_calm = shot.framing is Framing.CLOSE_UP or shot.intensity < 0.55
+    sustained_body = shot.duration >= 3.0 and shot.framing is not Framing.CLOSE_UP
+    body_tail = (
+        ", with natural breath pauses between phrases and subtle, grounded posture and hand life "
+        "below the chin"
+        if sustained_body
+        else ""
+    )
     if _RAP_DELIVERY_STYLE_RE.search(genre_context):
         if tight_or_calm:
             return (
                 "Vocal performance: deliver each bar with focused rhythmic cadence, engaged brows "
-                "and eyes, crisp jaw articulation, and grounded, steady shoulder poise."
+                f"and eyes, crisp jaw articulation, and grounded, steady shoulder poise{body_tail}."
             )
         return (
             "Vocal performance: deliver each bar with expressive rhythmic energy, crisp head "
-            "nods on the beat, engaged brows and cheeks, and grounded subtle shoulder rhythm."
+            f"nods on the beat, engaged brows and cheeks, and grounded subtle shoulder rhythm"
+            f"{body_tail}."
         )
     if _OPERATIC_DELIVERY_STYLE_RE.search(genre_context):
         return (
             "Vocal performance: sing with commanding operatic breath support, wide open-vowel "
             "jaw projection on sustained phrases, lifted chest and chin, and dramatic brow and "
-            "eye intensity with composed posture."
+            f"eye intensity with composed posture{body_tail}."
         )
     if shot.intensity >= 0.65 and shot.framing is not Framing.CLOSE_UP:
         return (
             "Vocal performance: perform expressively as a singer with visible breath lift, full "
             "open-vowel jaw movement on sustained notes, emotive brows and eyes, and smooth "
-            "grounded upper-body phrasing on the beat."
+            f"grounded upper-body phrasing on the beat{body_tail}."
         )
     if shot.intensity >= 0.65:
         return (
@@ -4978,7 +5057,7 @@ def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
     return (
         "Vocal performance: sing with genuine musical feeling—visible breath intake, natural "
         "open-vowel phrasing, emotive eyes and brows softening on melodic peaks, and calm, "
-        "grounded head and shoulder poise."
+        f"grounded head and shoulder poise{body_tail}."
     )
 
 
@@ -5107,7 +5186,7 @@ def compose_motion_prompt(
         else:
             parts.append(f"The singer sings with clear, natural mouth movement {target_audio}.")
         parts.append(_vocal_performance_cue(manifest, shot))
-        lyrics = " ".join(shot.lyrics.replace('"', "'").split())
+        lyrics = format_lyrics_for_motion_prompt(shot.lyrics)
         if include_lyrics and lyrics:
             parts.append(f'The song lyrics are: "{lyrics}".')
         if (

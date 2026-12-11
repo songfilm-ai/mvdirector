@@ -381,6 +381,17 @@ def _render_and_save_plan(
     return dst
 
 
+def _load_saved_previz_plan(project: Project, shot_id: str) -> PrevizPlan | None:
+    """Load an existing saved 3D blocking plan if present and valid."""
+    plan_path = project.previz_plan_path(shot_id)
+    if plan_path.is_symlink() or not plan_path.is_file():
+        return None
+    try:
+        return PrevizPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValidationError):
+        return None
+
+
 def generate_previz(
     project: Project,
     manifest: Manifest,
@@ -391,17 +402,39 @@ def generate_previz(
 ) -> list[Path]:
     """Plan and render 3D blocking previz MP4s for the selected shots."""
     written: list[Path] = []
+    prev_shot: Shot | None = None
+    prev_plan: PrevizPlan | None = None
     for shot in manifest.shots:
         if shot_ids is not None and shot.id not in shot_ids:
+            prev_shot = shot
+            prev_plan = _load_saved_previz_plan(project, shot.id)
             continue
         if shot.previz_video and project.path(shot.previz_video).is_file() and not overwrite:
             log.info("%s already has previz (%s); skipping", shot.id, shot.previz_video)
+            prev_shot = shot
+            prev_plan = _load_saved_previz_plan(project, shot.id)
             continue
         scene = manifest.visual_bible.find_set(shot.setting)
         plate_path = project.path(scene.plate) if (scene and scene.plate) else None
         sketch_path = project.path(shot.sketch_image) if shot.sketch_image else None
-        plan = plan_previz(shot, manifest, llm, set_plate_path=plate_path, sketch_path=sketch_path)
+        same_setting = (
+            prev_shot is not None
+            and prev_plan is not None
+            and bool(shot.setting.strip())
+            and prev_shot.setting.strip().casefold() == shot.setting.strip().casefold()
+        )
+        plan = plan_previz(
+            shot,
+            manifest,
+            llm,
+            set_plate_path=plate_path,
+            sketch_path=sketch_path,
+            prev_shot=prev_shot if same_setting else None,
+            prev_plan=prev_plan if same_setting else None,
+        )
         written.append(_render_and_save_plan(project, shot, plan))
+        prev_shot = shot
+        prev_plan = plan
     return written
 
 
