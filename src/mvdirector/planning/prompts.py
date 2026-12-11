@@ -3436,16 +3436,58 @@ def _filter_lighting_for_set(lighting: str, set_name: str, set_description: str)
     return " ".join(kept_sentences).strip()
 
 
+_PARTICULATE_RE = re.compile(
+    r"\b(?:\w*smoke|smoky|smokey|fog|foggy|haze|hazy|mist|misty|steam|steamy|vapou?rs?)\b",
+    re.IGNORECASE,
+)
+
+
+def filter_style_particulates(style: str, context: str) -> str:
+    """Drop smoke/fog/haze/mist clauses from global style unless the local context names one.
+
+    Global visual-bible style is appended to every plate, still, and motion prompt, so a single
+    style clause such as ``atmospheric haze`` would otherwise fill every scene with smoke. The
+    clauses are kept intact whenever the shot prompts or set description already call for a
+    particulate (fire smoke, outdoor fog, stage haze), so intentional atmosphere is preserved.
+    """
+    cleaned = (style or "").strip()
+    if not cleaned or _PARTICULATE_RE.search(context or ""):
+        return cleaned
+    kept = [
+        part.strip().rstrip(".!?")
+        for part in re.split(r"[,;]+|(?<=[.!?])\s+", cleaned)
+        if part.strip() and not _PARTICULATE_RE.search(part)
+    ]
+    return ", ".join(p for p in kept if p)
+
+
+def _scoped_style(manifest: Manifest, shots: Sequence[Shot]) -> str:
+    """Global style scoped to the given shots' own prompts and set descriptions."""
+    bible = manifest.visual_bible
+    texts: list[str] = []
+    for shot in shots:
+        scene = bible.find_set(shot.setting)
+        texts += [
+            shot.still_prompt,
+            shot.still.prompt_override or "",
+            shot.motion_prompt,
+            shot.video.prompt_override or "",
+            scene.description if scene is not None else "",
+        ]
+    return filter_style_particulates(bible.style, " ".join(t for t in texts if t))
+
+
 def _format_plate_prompt(manifest: Manifest, set_name: str, template: str, **extra: str) -> str:
     bible = manifest.visual_bible
     scene = bible.find_set(set_name)
     target_name = scene.name if scene else set_name
     description = scene.description if scene else set_name
     filtered_lighting = _filter_lighting_for_set(bible.lighting, target_name, description)
+    plate_style = filter_style_particulates(bible.style, description)
     formatted = template.format(
         target_name=target_name,
         description=description,
-        style=_style_line(bible.style, bible.palette, filtered_lighting),
+        style=_style_line(plate_style, bible.palette, filtered_lighting),
         **extra,
     )
     return _apply_patina_policy(formatted, bible)
@@ -3484,7 +3526,9 @@ def prop_prompt(manifest: Manifest, prop_query: str) -> str:
     )
     formatted = PROP_TEMPLATE.format(
         description=description,
-        style=_style_line(bible.style, bible.palette, bible.lighting),
+        style=_style_line(
+            filter_style_particulates(bible.style, description), bible.palette, bible.lighting
+        ),
     )
     return _apply_patina_policy(formatted, bible)
 
@@ -4653,6 +4697,7 @@ def compose_still_prompt(
         scene.name if scene is not None else shot.setting,
         scene.description if scene is not None else "",
     )
+    shot_style = _scoped_style(manifest, [shot])
     if bible.world_facts:
         ledger = build_ledger_from_facts(
             (f.entity, f.attribute, f.value, f.start_shot, f.irreversible)
@@ -4661,12 +4706,8 @@ def compose_still_prompt(
         active_states = ledger.state_at(shot.index)
         if active_states:
             lighting = filter_look_for_state(lighting, active_states)
-            style_filtered = filter_look_for_state(bible.style, active_states)
-            parts.append(_style_line(style_filtered, palette, lighting))
-        else:
-            parts.append(_style_line(bible.style, palette, lighting))
-    else:
-        parts.append(_style_line(bible.style, palette, lighting))
+            shot_style = filter_look_for_state(shot_style, active_states)
+    parts.append(_style_line(shot_style, palette, lighting))
     if shot.palette_mode is not None:
         parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
     include_performer_notes = shot.type.shows_singer or bool(shot.characters)
@@ -5111,8 +5152,9 @@ def compose_motion_prompt(
         parts.append("No music.")
     if pin_character_details:
         parts.extend(_pinned_motion_clauses(manifest, shot))
-    if manifest.visual_bible.style:
-        parts.append(f"Style: {manifest.visual_bible.style}.")
+    shot_style = _scoped_style(manifest, [shot])
+    if shot_style:
+        parts.append(f"Style: {shot_style}.")
     if shot.palette_mode is not None:
         parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
     parts.extend(
@@ -5215,7 +5257,7 @@ def draft_grid_prompt(
             f"{_sentence(raw)}{cast_note}{loc_note}"
         )
 
-    parts.append(_style_line(bible.style, bible.palette, bible.lighting))
+    parts.append(_style_line(_scoped_style(manifest, shots), bible.palette, bible.lighting))
     return " ".join(part.strip() for part in parts if part.strip())
 
 
@@ -5276,8 +5318,9 @@ def draft_grid_motion_prompt(
         parts.append("No subtitles, no text.")
     if no_music:
         parts.append("No music.")
-    if manifest.visual_bible.style:
-        parts.append(f"Style: {manifest.visual_bible.style}.")
+    grid_style = _scoped_style(manifest, shots)
+    if grid_style:
+        parts.append(f"Style: {grid_style}.")
     include_performer_notes = any(s.type.shows_singer or bool(s.characters) for s in shots)
     parts.extend(
         _bible_constraint_clauses(
