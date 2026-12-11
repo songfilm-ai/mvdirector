@@ -18,6 +18,7 @@ import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -166,8 +167,96 @@ _MODEL_LIMIT_SPECS: tuple[tuple[str, re.Pattern[str], str, tuple[str, ...]], ...
 )
 
 _MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
-    cat: (explanation, fixes) for cat, _pat, explanation, fixes in _MODEL_LIMIT_SPECS
+    **{cat: (explanation, fixes) for cat, _pat, explanation, fixes in _MODEL_LIMIT_SPECS},
+    "background_drift": (
+        "The video generator repeatedly introduced unrequested background movement or entering "
+        "objects instead of keeping the opening environment locked.",
+        ("try_different_model", "simplify_constraint", "targeted_edit_pass"),
+    ),
+    "lipsync_tracking": (
+        "The video generator could not sustain accurate lip-sync mouth tracking across retry "
+        "attempts during this lead-vocal phrase.",
+        ("try_alternate_angle", "simplify_constraint", "try_different_model"),
+    ),
 }
+
+_BACKGROUND_DRIFT_RE = re.compile(
+    r"(?:"
+    r"\b(?:new(?:ly)?\s+)?(?:entering|enter(?:s|ed|ing)?|approaching|passing|crossing|"
+    r"intrud(?:es?|ed|ing)|materializ(?:e|es|ed|ing)|spawn(?:s|ed|ing)|appear(?:s|ed|ing)|"
+    r"walk(?:s|ed|ing)?\s+(?:into|through|across|past)|"
+    r"driv(?:es?|ing)\s+(?:into|through|across|past)|drove\s+(?:into|through|across|past))\b"
+    r"[^.;\n]{0,60}\b(?:background|vehicle|car|truck|van|"
+    r"bus|bicycle|motorcycle|pedestrian|passerby|figure|person|people|object|prop)s?\b"
+    r"|\b(?:background|ambient|peripheral)\s+(?:drift|shift|change|morph(?:ing)?|movement|"
+    r"motion|activity|intrusion|crowds?|traffic|vehicles?|cars?|pedestrians?|passers?by|"
+    r"figures?|people|objects?)\b[^.;\n]{0,60}\b(?:not\s+present|"
+    r"absent\s+in\s+frame\s*1|unrequested|extraneous|hallucinated|spurious|distracting|"
+    r"unexpected|off[\s-]+spec|entered|appeared|drifted|changed|shifted)\b"
+    r"|\b(?:unrequested|extraneous|hallucinated|spurious|stray|unexpected)\b"
+    r"[^.;\n]{0,60}\b(?:background\s+)?(?:vehicle|car|truck|van|bus|bicycle|motorcycle|"
+    r"pedestrian|passerby|person|people|figure|crowd|object|prop|traffic|activity|motion)s?\b"
+    r"|\bbackground\s+(?:setting|environment|scenery|props?)\s+"
+    r"(?:drifted|changed|shifted|morphed)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_LIPSYNC_TRACKING_RE = re.compile(
+    r"\b(?:lip[\s-]?sync|mouth\s+(?:did\s+not\s+open|remained\s+closed|closed|movement|"
+    r"tracking|sync)|jaw\s+(?:did\s+not|remained)|sync\s+correlation|audio[\s-]+mouth|"
+    r"face\s+not\s+tracked|no\s+face\s+detected)\b",
+    re.IGNORECASE,
+)
+
+
+def model_limit_info(category: str) -> ModelLimitInfo | None:
+    """Build a structured ModelLimitInfo payload for a normalized limit category."""
+    entry = _MODEL_LIMIT_DESCRIPTIONS.get(category)
+    if entry is None:
+        return None
+    explanation, fixes = entry
+    return ModelLimitInfo(
+        category=category,
+        label="Model Limit",
+        explanation=explanation,
+        suggested_fixes=list(fixes),
+    )
+
+
+def is_background_drift_failure(qc: QCReport | None) -> bool:
+    """True when hard vision_spec/vision_artifacts failed on background drift or intrusion."""
+    if qc is None or qc.passed:
+        return False
+    for check in qc.failed_checks:
+        if not check.hard or check.name not in ("vision_spec", "vision_artifacts"):
+            continue
+        text = f"{check.detail or ''} {check.fix_hint or ''}".strip()
+        if text and _BACKGROUND_DRIFT_RE.search(text):
+            return True
+    return False
+
+
+def classify_video_lipsync_failure(
+    qc: QCReport | None,
+) -> Literal["background_drift", "mixed", "lipsync_tracking", "other"] | None:
+    """Classify a failed video QC report as background drift vs lip-sync tracking failure."""
+    if qc is None or qc.passed:
+        return None
+    bg_drift = is_background_drift_failure(qc)
+    ls_fail = any(
+        c.hard and c.name in ("lipsync", "face_present") for c in qc.failed_checks
+    ) or any(
+        c.hard and _LIPSYNC_TRACKING_RE.search(f"{c.detail or ''} {c.fix_hint or ''}")
+        for c in qc.failed_checks
+    )
+    if bg_drift and ls_fail:
+        return "mixed"
+    if bg_drift:
+        return "background_drift"
+    if ls_fail:
+        return "lipsync_tracking"
+    return "other"
 
 
 def classify_model_limit_failure(qc: QCReport | None) -> str | None:
@@ -206,17 +295,21 @@ def detect_model_limit(state: AssetState, *, after_fallback: bool = False) -> Mo
     if prev.error is not None or last.error is not None:
         return None
     prev_cat = classify_model_limit_failure(prev.qc)
-    if prev_cat is None:
-        return None
-    if classify_model_limit_failure(last.qc) != prev_cat:
-        return None
-    explanation, fixes = _MODEL_LIMIT_DESCRIPTIONS[prev_cat]
-    return ModelLimitInfo(
-        category=prev_cat,
-        label="Model Limit",
-        explanation=explanation,
-        suggested_fixes=list(fixes),
-    )
+    if prev_cat is not None:
+        if classify_model_limit_failure(last.qc) != prev_cat:
+            return None
+        return model_limit_info(prev_cat)
+    if (
+        is_background_drift_failure(prev.qc)
+        and is_background_drift_failure(last.qc)
+        and any(
+            a.strategy is RetryStrategy.REWRITE_PROMPT
+            or "strict background lock:" in (a.prompt or "").lower()
+            for a in prior
+        )
+    ):
+        return model_limit_info("background_drift")
+    return None
 
 
 def select_escalation_profile(
@@ -682,6 +775,14 @@ class RetryPolicy:
         if (
             last_qc is not None
             and RetryStrategy.REWRITE_PROMPT in ladder
+            and is_background_drift_failure(last_qc)
+            and not any("strict background lock:" in (a.prompt or "").lower() for a in cycle_prior)
+            and "strict background lock:" not in (state.prompt_override or "").lower()
+        ):
+            return RetryStrategy.REWRITE_PROMPT
+        if (
+            last_qc is not None
+            and RetryStrategy.REWRITE_PROMPT in ladder
             and RetryStrategy.REWRITE_PROMPT not in used
             and any(_is_prompt_failure_check(c) for c in last_qc.failed_checks)
         ):
@@ -738,6 +839,14 @@ class RetryPolicy:
                     "- Keep the character staged as a dark/rim-lit silhouette (do not brighten "
                     "the front face)."
                 )
+            if kind is AssetKind.VIDEO and is_background_drift_failure(last_report):
+                extra_sections.append(
+                    "INVARIANTS:\n"
+                    "- Lock the background scenery, props, and frame perimeter identically to "
+                    "Frame 1 with zero newly entering people, pedestrians, vehicles, or moving "
+                    "background objects; confine motion strictly to facial singing and subtle "
+                    "upper-body delivery."
+                )
             extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
             effective_framing = prompts.effective_shot_framing(
                 shot,
@@ -763,7 +872,14 @@ class RetryPolicy:
                     schema=_RewriteReply,
                 )
                 if reply.prompt.strip():
-                    return reply.prompt.strip()
+                    rewritten = reply.prompt.strip()
+                    if (
+                        kind is AssetKind.VIDEO
+                        and is_background_drift_failure(last_report)
+                        and "strict background lock:" not in rewritten.lower()
+                    ):
+                        rewritten = f"{rewritten} {prompts.LIPSYNC_STRICT_BACKGROUND_LOCK}".strip()
+                    return rewritten
             except LLMUnavailableError as exc:
                 with self._lock:
                     first_disable = self._llm is not None
@@ -790,4 +906,10 @@ class RetryPolicy:
                 continue
             seen_keys.add(key)
             additions.append(cleaned)
+        if (
+            kind is AssetKind.VIDEO
+            and is_background_drift_failure(last_report)
+            and "strict background lock:" not in base_norm
+        ):
+            additions.append(prompts.LIPSYNC_STRICT_BACKGROUND_LOCK)
         return " ".join([source_prompt, *additions]).strip()

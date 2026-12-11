@@ -4922,6 +4922,25 @@ _OPERATIC_DELIVERY_STYLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+LIPSYNC_BACKGROUND_LOCK = (
+    "Background lock: keep the background setting, props, and surrounding environment steady "
+    "against the opening frame with no newly entering people, vehicles, or stray background "
+    "motion, focusing all movement on facial singing and natural upper-body delivery."
+)
+LIPSYNC_STRICT_BACKGROUND_LOCK = (
+    "Strict background lock: keep the background scenery, architecture, props, and frame "
+    "perimeter completely steady and unchanged from frame 1; allow zero newly entering people, "
+    "pedestrians, vehicles, or stray background objects, and confine all motion strictly to "
+    "facial lip-sync and subtle upper-body delivery."
+)
+_EXPLICIT_BG_ACTIVITY_RE = re.compile(
+    r"\b(?:traffic|cars?|vehicles?|crowd|pedestrians?|passers?by|dancers?|onlookers?)\b"
+    r"[^.;\n]{0,40}\b(?:passing|walking|moving|driving|dancing|streaming|cheering|behind)\b"
+    r"|\b(?:passing|moving|driving|walking|dancing|cheering)\s+"
+    r"(?:traffic|cars?|vehicles?|crowd|pedestrians?|dancers?|figures?)\b",
+    re.IGNORECASE,
+)
+
 
 def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
     """Expressive musical singing/rapping physicality cue calibrated to prevent nervous jitter."""
@@ -5091,6 +5110,12 @@ def compose_motion_prompt(
         lyrics = " ".join(shot.lyrics.replace('"', "'").split())
         if include_lyrics and lyrics:
             parts.append(f'The song lyrics are: "{lyrics}".')
+        if (
+            not effective_allow_cuts
+            and "background lock:" not in raw_motion.lower()
+            and not _EXPLICIT_BG_ACTIVITY_RE.search(f"{raw_still_text} {raw_motion}")
+        ):
+            parts.append(LIPSYNC_BACKGROUND_LOCK)
     elif shot.lock_mouth and shot.type.shows_singer:
         if len(manifest.visible_characters(shot)) > 1:
             parts.append("Keep all subjects' mouths relaxed and closed throughout.")

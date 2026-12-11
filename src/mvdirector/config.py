@@ -2082,6 +2082,23 @@ class MixHudConfig(_Section):
     watermark: str = ""
     show_spectrum: bool = True
     position: Literal["bottom_left", "bottom_right", "top_left", "top_right"] = "bottom_left"
+    display_seconds: float | None = Field(
+        default=8.0,
+        ge=0.0,
+        le=86400.0,
+        allow_inf_nan=False,
+        description=(
+            "Seconds to show the HUD card at the start of each chapter before fading out "
+            "(null or 0 keeps the HUD persistent across the entire chapter)."
+        ),
+    )
+
+    @field_validator("display_seconds", mode="before")
+    @classmethod
+    def _reject_bool_display_seconds(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("mix.hud.display_seconds must be a number or null, not a boolean.")
+        return value
 
 
 class MixConfig(_Section):
