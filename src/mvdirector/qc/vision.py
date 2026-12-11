@@ -105,8 +105,10 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     5. Shadow pops & lighting flicker: shadows snapping, disappearing, detaching from subjects,
        or contradicting light direction across frames (do NOT penalize intentional strobe, laser,
        or stage-lighting pulses explicitly requested by the shot specification).
-    6. Waxy / plastic skin: unnaturally smooth, glossy, porcelain, or plastic skin sheen lacking
-       realistic pores and light falloff (when targeting live-action photorealism).
+    6. Waxy / plastic skin: glossy, waxy, porcelain, or plastic skin sheen lacking natural
+       texture and light falloff (when targeting live-action photorealism). Judge texture against
+       the subject's apparent age: fresh, clear skin with fine texture is correct for teens and
+       young adults and is not a defect.
     7. Extra, duplicated, or fused handheld props & scene objects: objects spontaneously appearing,
        duplicating, vanishing, or fusing into hands/fingers mid-shot; in stills or video,
        physically impossible prop-to-prop fusion (one object growing out of, impaled on, or merged
@@ -338,10 +340,11 @@ Describe concretely:
   figure appears), their pose (dynamic action/jump biomechanics vs stiff straight-armed cutout
   stance), facing direction (relative to camera, doorways, exits, and props), lighting polarity on
   the subject (dark backlit silhouette vs front-lit illuminated face/front wardrobe), mouth state
-  (open/singing vs closed), teeth clarity, eyelines and blink naturalness, skin texture (natural
-  pores vs waxy/plastic sheen), hair, clothing layers and neckline coverage (e.g. high-neck
-  turtleneck/undershirt vs. open neckline/bare skin, coat, sleeves, matching vs mismatched gloves
-  or paired accessories across hands and characters), exact left/right placement (chirality) of
+  (open/singing vs closed), teeth clarity, eyelines and blink naturalness, skin texture
+  (age-appropriate natural texture vs waxy/plastic sheen), apparent age, hair, clothing layers
+  and neckline coverage (e.g. high-neck turtleneck/undershirt vs. open neckline/bare skin, coat,
+  sleeves, matching vs mismatched gloves or paired accessories across hands and characters),
+  exact left/right placement (chirality) of
   any asymmetric marks/accessories, anatomical proportions and joint/neck orientation (hands,
   limbs, face, body scale, or any head/neck twisted backward past natural limits), contact
   physics (feet/hands/props resting firmly vs hovering, static mid-air levitation, or clipping),

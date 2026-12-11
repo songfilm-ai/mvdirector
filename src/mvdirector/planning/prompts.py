@@ -32,6 +32,7 @@ from mvdirector.models import (
     normalize_exclusions,
     sanitize_prompt_text,
 )
+from mvdirector.planning.age import AgeBand, character_age_band
 from mvdirector.planning.prompt_intent import (
     Axis,
     CameraMotion,
@@ -665,6 +666,26 @@ _PLASTIC_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bhighlighter\b", re.IGNORECASE), "matte finish"),
 )
 
+# Same triggers, mapped for youth-band characters: "matte", "textured" and "dry" read as aged
+# skin on teens and early-20s faces, so they get fresh, clear natural wording instead.
+_YOUTH_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        pattern,
+        {
+            "matte natural skin": "fresh clear natural skin",
+            "dry matte skin": "fresh natural skin",
+            "unretouched natural skin": "fresh natural skin",
+            "matte skin tone": "healthy natural skin tone",
+            "matte skin": "fresh natural skin",
+            "matte": "fresh",
+            "textured": "natural",
+            "unretouched": "natural",
+            "matte finish": "natural finish",
+        }.get(replacement, replacement),
+    )
+    for pattern, replacement in _PLASTIC_SKIN_REPLACEMENTS
+)
+
 _CAMERA_BRAND_JARGON_RE = re.compile(
     r"(?:(?:shot|filmed|captured|lit)\s+)?(?:(?:on|with|by|using)\s+(?:an?\s+)?)?"
     r"\b(?:"
@@ -701,12 +722,17 @@ def is_realistic_style(style: str) -> bool:
     return not bool(_NON_REALISTIC_STYLE_RE.search(style))
 
 
-def sanitize_plastic_skin_words(text: str, *, style: str) -> str:
-    """Replace oily/plastic-skin triggers with natural matte vocabulary for realistic styles."""
+def sanitize_plastic_skin_words(text: str, *, style: str, youthful: bool = False) -> str:
+    """Replace oily/plastic-skin triggers with natural vocabulary for realistic styles.
+
+    ``youthful`` (the shot's lead character is in the youth age band) maps the same triggers to
+    fresh, clear wording instead of matte/textured wording that ages young faces.
+    """
     if not text or not is_realistic_style(style):
         return text
     cleaned = _NEGATED_PLASTIC_SKIN_RE.sub("", text)
-    for pattern, replacement in _PLASTIC_SKIN_REPLACEMENTS:
+    table = _YOUTH_SKIN_REPLACEMENTS if youthful else _PLASTIC_SKIN_REPLACEMENTS
+    for pattern, replacement in table:
         cleaned = pattern.sub(replacement, cleaned)
     cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
     cleaned = re.sub(r":\s*[,;.]+", ".", cleaned)
@@ -1741,6 +1767,8 @@ as id='sakura' with name='さくら').
     'vocalist_1', 'vocalist_2', 'guitarist').
   - name: display name or role invented specifically for this song (never copy generic example
     names from instructions).
+  - age: the apparent age as a number or short range (e.g. '19', 'early 20s', 'mid 40s'),
+    consistent with 'appearance'. It selects age-appropriate skin wording for every image.
   - appearance: one dense paragraph on that person's PERMANENT physical look: exact age stage
     calibrated faithfully to the lyrics, setting, and style brief (e.g. a high-school or
     coming-of-age story MUST depict genuinely youthful late-teen / 18-19-year-old facial
@@ -2352,7 +2380,7 @@ problems found. Do NOT patch or stack negative clauses onto a previous failed pr
   intent, framing, and setting.
 - Zero negative stacking: never pile up 'no X', 'without Y', 'do not Z', or 'avoid W' lists.
   State positively what IS visibly in frame or physically happening instead (for example, 'hands
-  resting out of frame below the collar', 'dry matte natural skin with visible pores', 'plain
+  resting out of frame below the collar', 'natural skin texture true to their age', 'plain
   shadowed wall filling the upper third of the frame', 'plain unmarked surfaces with sparse
   abstract marks', 'calm steady eye-level framing in open space').
 - Preserve the original shot's lighting mode (keep intentional silhouettes backlit and dark on the
@@ -2526,6 +2554,46 @@ SHEET_STUDIO = (
     f"{_SHEET_BACKGROUNDS['white']} {_SHEET_BODY_REALISM} "
     "No text, no labels, no captions, no watermarks anywhere in or around the panels."
 )
+
+# Face-panel and body-realism wording per age band. The mature wording ("maximum pore detail",
+# "uneven tone", "no smoothing") reads as aging on young faces, and the sheet's face panel becomes
+# the identity reference for every shot, so youth gets fresh-skin wording instead.
+_FACE_PANEL_MATURE_DETAIL = "showing maximum pore detail, natural skin texture, and iris texture."
+_FACE_PANEL_DETAIL = {
+    AgeBand.YOUTH: (
+        "showing fresh, clear youthful skin with fine natural texture and crisp iris detail."
+    ),
+    AgeBand.ADULT: "showing natural skin texture and crisp iris detail.",
+    AgeBand.UNKNOWN: "showing natural skin texture true to the person's age and crisp iris detail.",
+    AgeBand.MATURE: _FACE_PANEL_MATURE_DETAIL,
+}
+_SHEET_SKIN_REALISM = {
+    AgeBand.YOUTH: (
+        "Neutral expression and mouth closed in every panel. Photorealistic natural photography "
+        "true to the person's youthful age: fresh, clear skin with fine natural texture and an "
+        "even, healthy tone, subtle facial asymmetry, and individual hair strands with flyaways. "
+        "No airbrushing, no glass-skin glow, no CGI or 3D-render look."
+    ),
+    AgeBand.ADULT: (
+        "Neutral expression and mouth closed in every panel. Photorealistic unretouched "
+        "photography true to the person's age: natural skin texture with fine pores, natural "
+        "tone, subtle facial asymmetry, and individual hair strands with flyaways. No "
+        "airbrushing, no glass-skin glow, no CGI or 3D-render look."
+    ),
+    AgeBand.UNKNOWN: (
+        "Neutral expression and mouth closed in every panel. Photorealistic unretouched "
+        "photography true to the person's described age: natural skin texture, natural tone, "
+        "subtle facial asymmetry, and individual hair strands with flyaways. No airbrushing, no "
+        "glass-skin glow, no CGI or 3D-render look."
+    ),
+    AgeBand.MATURE: _SHEET_BODY_REALISM,
+}
+
+
+def _age_panels(panels: str, band: AgeBand) -> str:
+    return panels.replace(_FACE_PANEL_MATURE_DETAIL, _FACE_PANEL_DETAIL[band])
+
+
 # The first sheet is built from a written description.
 SHEET_TEMPLATE = (
     "Character reference sheet of a single person. {layout} {panels} The person looks identical in "
@@ -3002,19 +3070,19 @@ def _still_reference_note(
     return " ".join(clauses)
 
 
-def _sheet_panels(layout: str) -> str:
+def _sheet_panels(layout: str, band: AgeBand = AgeBand.UNKNOWN) -> str:
     if layout == "columns":
         return PANEL_LIST_COLUMNS
     if layout == "headless_3panel":
         return PANEL_LIST_HEADLESS_3PANEL
-    return PANEL_LIST
+    return _age_panels(PANEL_LIST, band)
 
 
-def _sheet_studio(layout: str, background: str) -> str:
+def _sheet_studio(layout: str, background: str, band: AgeBand = AgeBand.UNKNOWN) -> str:
     del layout  # panel layout is already described by _sheet_panels(); omit text labels
     bg = _SHEET_BACKGROUNDS.get(background, _SHEET_BACKGROUNDS["white"])
     return (
-        f"{bg} {_SHEET_BODY_REALISM} "
+        f"{bg} {_SHEET_SKIN_REALISM[band]} "
         "No text, no labels, no captions, no watermarks anywhere in or around the panels."
     )
 
@@ -3105,10 +3173,11 @@ def _format_character_sheet(
     if pin_details:
         description = _with_pinned(character, description)
     description = rewrite_sheet_asymmetry_for_viewer(description, layout)
+    band = character_age_band(character)
     return template.format(
         layout=PANEL_LAYOUT[layout],
-        panels=_sheet_panels(layout),
-        studio=_sheet_studio(layout, background),
+        panels=_sheet_panels(layout, band),
+        studio=_sheet_studio(layout, background, band),
         description=description,
     )
 
@@ -3171,9 +3240,9 @@ def state_sheet_prompt(
     return STATE_SHEET_TEMPLATE.format(
         invariants_note=invariants_note,
         layout=PANEL_LAYOUT[layout],
-        panels=_sheet_panels(layout),
+        panels=_sheet_panels(layout, character_age_band(character)),
         wardrobe=wardrobe_text,
-        studio=_sheet_studio(layout, background),
+        studio=_sheet_studio(layout, background, character_age_band(character)),
     )
 
 
@@ -3221,8 +3290,11 @@ def seed_sheet_prompt(
     else:
         panel_word = "three" if layout == "headless_3panel" else "four"
         infer_note = f"maintain consistent proportions and clothing across all {panel_word} angles"
+    band = character_age_band(character)
     panels = (
-        SEED_GRID_PANEL_LIST if (layout == "grid" and include_grid_back) else _sheet_panels(layout)
+        _age_panels(SEED_GRID_PANEL_LIST, band)
+        if (layout == "grid" and include_grid_back)
+        else _sheet_panels(layout, band)
     )
     formatted = SEED_SHEET_TEMPLATE.format(
         source_desc=source_desc,
@@ -3231,7 +3303,7 @@ def seed_sheet_prompt(
         panels=panels,
         outfit_note=outfit_note,
         invariants_note=invariants_note,
-        studio=_sheet_studio(layout, background),
+        studio=_sheet_studio(layout, background, band),
     )
     if layout == "headless_3panel":
         formatted = formatted.replace("4-panel", "3-panel", 1)
@@ -4131,15 +4203,24 @@ def _apply_prompt_cue(prompt: str, *, cue: str | None, style: str = "") -> str:
     return f"{_sentence(normalized)} {effective_cue}"
 
 
+def _lead_is_youthful(manifest: Manifest, shot: Shot) -> bool:
+    """True when the shot's lead on-camera character resolves to the youth age band."""
+    if not (shot.type.shows_singer or shot.characters):
+        return False
+    visible = manifest.visible_characters(shot)
+    return bool(visible) and character_age_band(visible[0][1]) is AgeBand.YOUTH
+
+
 def _finalize_prompt(
     parts: Sequence[str],
     *,
     style: str,
     prompt_cue: str | None,
+    youthful: bool = False,
 ) -> str:
     joined = " ".join(part.strip() for part in parts if part and part.strip())
     joined = strip_camera_brand_jargon(joined)
-    joined = sanitize_plastic_skin_words(joined, style=style)
+    joined = sanitize_plastic_skin_words(joined, style=style, youthful=youthful)
     return _apply_prompt_cue(joined, cue=prompt_cue, style=style)
 
 
@@ -4943,6 +5024,7 @@ def compose_still_prompt(
         [c.text for c in clauses],
         style=manifest.visual_bible.style,
         prompt_cue=prompt_cue,
+        youthful=_lead_is_youthful(manifest, shot),
     )
 
 
@@ -5539,6 +5621,7 @@ def compose_motion_prompt(
         [c.text for c in clauses],
         style=manifest.visual_bible.style,
         prompt_cue=prompt_cue,
+        youthful=_lead_is_youthful(manifest, shot),
     )
 
 

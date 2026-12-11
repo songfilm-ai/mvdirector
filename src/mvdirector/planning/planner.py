@@ -169,6 +169,7 @@ class WardrobeReply(_Reply):
 class CharacterReply(_Reply):
     id: str
     name: str = ""
+    age: str = ""
     appearance: str
     invariants: str = ""
     wardrobe: list[WardrobeReply] = Field(default_factory=list)
@@ -182,6 +183,11 @@ class CharacterReply(_Reply):
     @classmethod
     def _coerce_char_text(cls, value: object) -> object:
         return _coerce_text(value)
+
+    @field_validator("age", mode="before")
+    @classmethod
+    def _coerce_char_age(cls, value: object) -> object:
+        return _coerce_age(value)
 
 
 class SetReply(_Reply):
@@ -206,6 +212,15 @@ class PropReply(_Reply):
 
 def _none_to_str(value: object) -> object:
     return "" if value is None else value
+
+
+def _coerce_age(value: object) -> object:
+    """Accept ``19`` / ``19.0`` / ``null`` for an age the model was asked to give as text."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return f"{value:g}"
+    return _coerce_text(value)
 
 
 def _coerce_text(value: object, sep: str = ", ") -> object:
@@ -456,6 +471,7 @@ class SongInterpretationReply(_Reply):
 
 class BibleReply(_Reply):
     interpretation: SongInterpretationReply | None = None
+    age: str = ""
     appearance: str = ""
     invariants: str = ""
     style: str
@@ -474,6 +490,11 @@ class BibleReply(_Reply):
     characters: list[CharacterReply] = Field(default_factory=list)
     rules: list[str] = Field(default_factory=list)
     exclusions: list[str] = Field(default_factory=list)
+
+    @field_validator("age", mode="before")
+    @classmethod
+    def _coerce_bible_age(cls, value: object) -> object:
+        return _coerce_age(value)
 
     @field_validator("exclusions", mode="before")
     @classmethod
@@ -1087,6 +1108,7 @@ def _write_bible(
             char_id = _unique_id(item.id, seen_char_ids)
             characters[char_id] = Character(
                 name=item.name or char_id,
+                age=item.age.strip(),
                 appearance=item.appearance,
                 invariants=item.invariants,
                 wardrobe=_dedup_wardrobe(item.wardrobe),
@@ -1114,6 +1136,7 @@ def _write_bible(
             manifest.character = single
         else:
             manifest.character = Character(
+                age=bible.age.strip(),
                 appearance=bible.appearance,
                 invariants=bible.invariants,
                 wardrobe=_dedup_wardrobe(bible.wardrobe),

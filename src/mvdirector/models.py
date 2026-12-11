@@ -2338,6 +2338,13 @@ class Character(StrictModel):
     appearance: str = Field(
         default="", description="Permanent look: face, hair, makeup, build, marks. No clothing."
     )
+    age: str = Field(
+        default="",
+        description=(
+            "Apparent age or short range (e.g. '19', 'early 20s', 'mid 40s'). Overrides age "
+            "cues in 'appearance' when choosing age-appropriate skin-realism wording."
+        ),
+    )
     invariants: str = Field(
         default="",
         description=(
