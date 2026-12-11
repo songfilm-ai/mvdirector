@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-11
+
+Prompt-contradiction guards, short-clip handle trimming, and 180-degree camera continuity release — fully backwards compatible with `1.x`. Manifest and analysis schemas (`schema_version` `1`) are unchanged; `PlanningConfig` gains optional `audit_composed_prompts` (default `off`).
+
 ### Added
 
 - **Resolved prompt intents & self-describing clauses (`planning/prompt_intent.py`, `planning/prompts.py`):**
@@ -14,6 +18,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Shot direction replies may include optional `prompt_labels` (`still_framing`, `face_visible`, `camera`). `lint_shot_intent` feeds the glitch guard's targeted rewrite when prose disagrees with the plan: lip-sync stills staged with the face hidden (backlit silhouettes stay supported), framing labels two or more scale steps from the composed framing, and camera wording the composer would read the other way. `rewrite_flagged_shots` is now a reusable helper.
 - **Composed-prompt audit (`planning/prompt_audit.py`, `config.py`):**
   - New `planning.audit_composed_prompts` (`off` default, `log`, `rewrite`; YAML booleans accepted). The planner LLM extracts verbatim framing/face/camera/cut/mouth claims from each composed prompt; code drops claims not found in the prompt, flags axes with two values, logs composer-only conflicts as composer bugs, and (in `rewrite`) sends prose-caused conflicts to the targeted rewrite.
+
+- **180-degree line-of-action continuity (`planning/planner.py`, `planning/previz.py`, `generation/previz.py`, `#148`):**
+  - The shot-direction prompt asks for camera-side continuity on multi-character shot/reverse-shot coverage, `check_axis_continuity` warns when adjacent shots in the same setting that share two or more characters flip `camera_side` between `left` and `right` without a `center` or wide bridge, and previz planning receives the previous same-setting shot's camera (angle, side, end eye/look-at) to stay on one side of the axis.
+- **Pacing-aware motion direction (`planning/prompts.py`, `#148`):**
+  - Rapid cuts (under 1.5 s) keep camera motion restrained while sweeping moves are reserved for longer holds, sustained performance holds get grounded below-the-chin physical business, and rewrites of wooden or frozen acting add one concrete micro-action.
+
+### Changed
+
+- **Short hard-cut handles (`planning/planner.py`, `#148`):**
+  - Shots shorter than 1.5 s that cut in and out on a hard cut keep a scaled head handle (15% of the shot, minimum 0.1 s) and no tail handle, so they no longer render full handles of throwaway frames; `blend`, `flash` and `whip` transitions keep the full `video.handle_seconds` on their active side.
+- **Distant and silhouette reference notes (`planning/prompts.py`, `#148`):**
+  - Distant wide shots place the character very small and deep in the scene in silhouette, profile or shadow; distant and silhouette shots describe face references as head shape and hair; plated corridors, tunnels and alleys orient the subject along the space's depth axis.
 
 ### Fixed
 
