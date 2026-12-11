@@ -1231,6 +1231,16 @@ class PlanningConfig(_Section):
         default=False,
         description="Allow the planner to flag high-energy shots as multi-angle montage cuts.",
     )
+    audit_composed_prompts: Literal["off", "log", "rewrite"] = Field(
+        default="off",
+        description=(
+            "LLM backstop after deterministic prompt checks: compose every shot's final still "
+            "and motion prompt, have the planner LLM extract each framing/face/camera/cut/mouth "
+            "claim verbatim, and flag axes that carry two values. 'log' reports conflicts; "
+            "'rewrite' also sends prose-caused conflicts to the targeted prompt rewrite. Costs "
+            "about one LLM call per 6 shots (plus rewrites)."
+        ),
+    )
     lipsync_widest_framing: Framing = Field(
         default=Framing.MEDIUM_CLOSE,
         description=(
@@ -1307,6 +1317,14 @@ class PlanningConfig(_Section):
     @classmethod
     def _sanitize_learned_rules(cls, value: Any) -> list[str]:
         return sanitize_rule_list(value, field_name="planning.learned_rules")
+
+    @field_validator("audit_composed_prompts", mode="before")
+    @classmethod
+    def _yaml_bool_audit_mode(cls, value: Any) -> Any:
+        # YAML 1.1 reads a bare `off` / `on` as a boolean.
+        if isinstance(value, bool):
+            return "rewrite" if value else "off"
+        return value
 
     @field_validator("max_props", "opening_seconds", mode="before")
     @classmethod

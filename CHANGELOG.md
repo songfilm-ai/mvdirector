@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Resolved prompt intents & self-describing clauses (`planning/prompt_intent.py`, `planning/prompts.py`):**
+  - `resolve_still_intent` / `resolve_motion_intent` resolve framing, face visibility, camera behaviour, cut mode and mouth state once per shot with explicit precedence; every composer clause reads from them and declares what it asserts, and `find_clause_conflicts` reports any disagreement. `compose_still_clauses` / `compose_motion_clauses` expose the tagged clauses; `compose_still_prompt` / `compose_motion_prompt` keep their signatures.
+- **Planner prompt self-labels (`planning/planner.py`, `planning/glitch_guard.py`):**
+  - Shot direction replies may include optional `prompt_labels` (`still_framing`, `face_visible`, `camera`). `lint_shot_intent` feeds the glitch guard's targeted rewrite when prose disagrees with the plan: lip-sync stills staged with the face hidden (backlit silhouettes stay supported), framing labels two or more scale steps from the composed framing, and camera wording the composer would read the other way. `rewrite_flagged_shots` is now a reusable helper.
+- **Composed-prompt audit (`planning/prompt_audit.py`, `config.py`):**
+  - New `planning.audit_composed_prompts` (`off` default, `log`, `rewrite`; YAML booleans accepted). The planner LLM extracts verbatim framing/face/camera/cut/mouth claims from each composed prompt; code drops claims not found in the prompt, flags axes with two values, logs composer-only conflicts as composer bugs, and (in `rewrite`) sends prose-caused conflicts to the targeted rewrite.
+
+### Fixed
+
+- **Contradictory composed prompts:**
+  - Motion: shots with active `internal_cuts` but `allow_cuts: false` no longer also receive the locked-camera or continuous-drift single-take clause; attached previz suppresses the injected b-roll drift.
+  - Still: lip-sync shots no longer combine "Face clearly visible" with silhouette/distant face-hiding clauses; medium dance shots get a full-body scale note instead of "waist-up or knee-up"; rear-view face references describe head shape and hair rather than close-up facial features.
+  - The shot-direction system prompts no longer demand a single continuous take on every shot while montage mode allows `allow_cuts=true`.
+
 ## [1.8.1] - 2026-12-11
 
 Prompt and QC hygiene, Stage 5 assembly reliability, lip-sync background locking, and Mix HUD sizing/persistence release — fully backwards compatible with `1.x`. Manifest and analysis schemas (`schema_version` `1`) are unchanged; `MixHudConfig` gains optional `display_seconds` (default `8.0`).

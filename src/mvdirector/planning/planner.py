@@ -73,6 +73,8 @@ from mvdirector.models import (
 )
 from mvdirector.planning import prompts
 from mvdirector.planning.glitch_guard import guard_manifest_glitches
+from mvdirector.planning.prompt_audit import audit_composed_prompts
+from mvdirector.planning.prompt_intent import PromptLabels
 from mvdirector.planning.segmenter import (
     dominant_voice,
     editorial_lock_spans,
@@ -552,6 +554,12 @@ class ShotCreative(_Reply):
     anchor_line: str = ""
     visual_setup: str = ""
     music_direction_cues: list[str] = Field(default_factory=list)
+    prompt_labels: PromptLabels | None = None
+
+    @field_validator("prompt_labels", mode="before")
+    @classmethod
+    def _tolerate_prompt_labels(cls, value: object) -> object:
+        return value if isinstance(value, dict) else None
 
     @field_validator("anchor_line", "visual_setup", mode="before")
     @classmethod
@@ -3274,11 +3282,28 @@ def _direct_shots(
             f"{unavailable_fallback_shots}/{len(manifest.shots)} shots ({unavailable_exc})."
         ) from unavailable_exc
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
-    glitch_report = guard_manifest_glitches(manifest, llm=llm)
+    glitch_report = guard_manifest_glitches(
+        manifest,
+        llm=llm,
+        prompt_labels={
+            sid: creative.prompt_labels
+            for sid, creative in creative_by_id.items()
+            if creative.prompt_labels is not None
+        },
+    )
     if glitch_report.rewritten_shot_ids:
         rewritten_set = set(glitch_report.rewritten_shot_ids)
         for shot in manifest.shots:
             if shot.id in rewritten_set:
+                _reconcile_shot_framing_prompts(shot)
+    audit_mode = config.planning.audit_composed_prompts
+    if audit_mode != "off" and llm is not None:
+        audit = audit_composed_prompts(
+            manifest, llm, config=config, rewrite=audit_mode == "rewrite"
+        )
+        audit_rewritten = set(audit.rewritten_shot_ids)
+        for shot in manifest.shots:
+            if shot.id in audit_rewritten:
                 _reconcile_shot_framing_prompts(shot)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:

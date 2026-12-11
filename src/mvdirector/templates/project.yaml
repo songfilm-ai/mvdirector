@@ -131,6 +131,7 @@ planning:
   vocals: auto                   # auto | solo (lock singing to primary protagonist) | multi (duet/ensemble)
   wardrobe_monotonic: true       # a costume change is one-way (a cape taken off stays off)
   allow_multicut_shots: false    # allow the planner to emit multi-angle montage cuts (allow_cuts)
+  # audit_composed_prompts: log  # off (default) | log | rewrite: LLM-extract claims from composed prompts, flag contradictions
   lipsync_widest_framing: medium_close  # close_up | medium_close | medium | wide (widest framing for singing shots)
   max_lipsync_share: 0.45        # cap on screen time the singer sings to camera: 0.7 performance,
                                  #   0.45 hybrid, 0.2 narrative; the rest becomes cutaways (null = no cap)
