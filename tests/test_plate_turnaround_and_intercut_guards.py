@@ -347,3 +347,143 @@ def test_intercut_plans_skips_broll_only_pairs_on_performer_videos_and_slow_non_
     )
     out_hh = intercut_plans(plans_pair, manifest_slow, analysis_slow_hh, min_intensity=0.70)
     assert len(out_hh) > len(plans_pair)
+
+
+def test_intercut_plans_respects_section_setting_flf_allow_cuts_finale_and_clip_eof(
+    tmp_path: Path,
+) -> None:
+    """intercut_plans honors section/setting/flf2v/allow_cuts/finale boundaries & source EOF."""
+    from mvdirector import media
+
+    fps = 24
+    clips = []
+    for idx in range(6):
+        p = tmp_path / f"ic_guard_{idx}.mp4"
+        p.write_bytes(b"v")
+        clips.append(p)
+    beats = [round(i * (60.0 / 132.0), 3) for i in range(60)]
+    analysis_fast = Analysis(
+        duration=24.0,
+        tempo_bpm=132.0,
+        beats=beats,
+        bars=beats[::4],
+        bar_intensity=[0.90] * 15,
+        vocal_windows=[],
+        genre=GenreInference(genre="pop", source="config", confidence=1.0),
+    )
+
+    # 1. Shots across different sections or settings never intercut together; FLF2V-anchored shots
+    # stay untouched; closing finale (shots[-1]) stays pinned in 4+ shot manifests.
+    shots = [
+        _make_shot(
+            "s001", 0, 0.0, 4.0, ShotType.PERFORMANCE, Framing.WIDE, intensity=0.90
+        ).model_copy(update={"section": "verse", "setting": "Studio"}),
+        _make_shot(
+            "s002", 1, 4.0, 8.0, ShotType.PERFORMANCE, Framing.MEDIUM, intensity=0.90
+        ).model_copy(update={"section": "chorus", "setting": "Studio"}),
+        _make_shot("s003", 2, 8.0, 12.0, ShotType.BROLL, Framing.WIDE, intensity=0.90).model_copy(
+            update={"section": "chorus", "setting": "Rooftop"}
+        ),
+        _make_shot(
+            "s004", 3, 12.0, 16.0, ShotType.PERFORMANCE, Framing.WIDE, intensity=0.90
+        ).model_copy(
+            update={
+                "section": "chorus",
+                "setting": "Rooftop",
+                "end_frame_path": "assets/stills/s004_end.png",
+            }
+        ),
+        _make_shot(
+            "s005", 4, 16.0, 20.0, ShotType.PERFORMANCE, Framing.WIDE, intensity=0.90
+        ).model_copy(update={"section": "chorus", "setting": "Rooftop"}),
+        _make_shot(
+            "s006", 5, 20.0, 24.0, ShotType.PERFORMANCE, Framing.WIDE, intensity=0.90
+        ).model_copy(update={"section": "chorus", "setting": "Rooftop"}),
+    ]
+    plans = [ClipPlan(s.id, 96, clips[i], True, 0.0) for i, s in enumerate(shots)]
+    manifest = Manifest(title="Boundary Guards", duration=24.0, fps=fps, shots=shots)
+    out = intercut_plans(plans, manifest, analysis_fast, min_intensity=0.70)
+    # None of s001..s004 share a contiguous same-section + same-setting + non-FLF run of >=2,
+    # and s006 is the closing finale of a 6-shot manifest -> leaves every shot untouched!
+    assert out == plans
+
+    # 2. Same-section, same-setting middle run intercuts cleanly while finale remains pinned.
+    shots[1] = shots[1].model_copy(update={"setting": "Rooftop"})
+    shots[3] = shots[3].model_copy(update={"end_frame_path": None})
+    manifest2 = Manifest(title="Middle Intercut", duration=24.0, fps=fps, shots=shots)
+    out2 = intercut_plans(plans, manifest2, analysis_fast, min_intensity=0.70)
+    assert out2[0] == plans[0]  # verse isolated
+    assert out2[-1] == plans[-1]  # closing finale pinned untouched
+    assert sum(p.frames for p in out2) == sum(p.frames for p in plans)
+    assert len(out2) > len(plans)
+
+    # 3. When manifest uses explicit allow_cuts=True, allow_cuts=False locks protected shots.
+    montage_shots = [
+        _make_shot(
+            "m1", 0, 0.0, 4.0, ShotType.PERFORMANCE, Framing.WIDE, intensity=0.90
+        ).model_copy(update={"section": "chorus", "setting": "Alley", "allow_cuts": True}),
+        _make_shot(
+            "m2", 1, 4.0, 8.0, ShotType.PERFORMANCE, Framing.MEDIUM, intensity=0.90
+        ).model_copy(update={"section": "chorus", "setting": "Alley", "allow_cuts": False}),
+        _make_shot("m3", 2, 8.0, 12.0, ShotType.BROLL, Framing.WIDE, intensity=0.90).model_copy(
+            update={"section": "chorus", "setting": "Alley", "allow_cuts": True}
+        ),
+        _make_shot(
+            "m4", 3, 12.0, 16.0, ShotType.PERFORMANCE, Framing.WIDE, intensity=0.90
+        ).model_copy(update={"section": "chorus", "setting": "Alley", "allow_cuts": False}),
+    ]
+    m_plans = [ClipPlan(s.id, 96, clips[i], True, 0.0) for i, s in enumerate(montage_shots)]
+    m_manifest = Manifest(title="Allow Cuts Lock", duration=16.0, fps=fps, shots=montage_shots)
+    assert intercut_plans(m_plans, m_manifest, analysis_fast, min_intensity=0.70) == m_plans
+
+    # 4. Real short MP4 clips on disk never allocate sub-clips past probed EOF (no tpad freeze).
+    short_mp4 = tmp_path / "short_80f.mp4"
+    full_mp4 = tmp_path / "full_120f.mp4"
+    media.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:r=24",
+            "-frames:v",
+            "80",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(short_mp4),
+        ]
+    )
+    media.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=64x64:r=24",
+            "-frames:v",
+            "120",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(full_mp4),
+        ]
+    )
+    eof_shots = [
+        _make_shot("e1", 0, 0.0, 4.0, ShotType.PERFORMANCE, Framing.WIDE, intensity=0.90),
+        _make_shot("e2", 1, 4.0, 8.0, ShotType.BROLL, Framing.WIDE, intensity=0.90),
+    ]
+    eof_plans = [
+        ClipPlan("e1", 96, short_mp4, True, 0.0, tail_handle=0.5),
+        ClipPlan("e2", 96, full_mp4, True, 0.0, tail_handle=0.5),
+    ]
+    eof_manifest = Manifest(title="EOF Guard", duration=8.0, fps=fps, shots=eof_shots)
+    assert intercut_plans(eof_plans, eof_manifest, analysis_fast, min_intensity=0.70) == eof_plans

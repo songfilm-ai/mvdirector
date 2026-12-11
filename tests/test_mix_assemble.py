@@ -10,6 +10,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
 import soundfile as sf
 import yaml
 
@@ -200,3 +201,46 @@ def test_mix_assemble_force_handles_single_clip_and_empty_placeholder_chapters(
     info = media.probe(out_mp4)
     assert info.width == 320 and info.height == 180 and info.has_audio
     assert abs(info.duration - 18.0) < 0.35
+
+
+@needs_ffmpeg
+def test_mix_assemble_default_chapter_fade_is_continuous_zero(
+    tmp_path: Path, sample_mp4: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default MixConfig keeps chapter_fade_seconds=0.0 so joins do not dip to black."""
+    from mvdirector.config import MixConfig
+
+    assert MixConfig().chapter_fade_seconds == 0.0
+
+    project = _setup_mix_for_assembly(tmp_path, visual_source="clips")
+    project.config.mix.chapter_fade_seconds = MixConfig().chapter_fade_seconds
+    project.path("project.yaml").write_text(
+        yaml.safe_dump(project.config.model_dump(mode="json")), encoding="utf-8"
+    )
+    project = Project.open(project.root)
+    api.analyze(project)
+    _, manifest = api.plan(project)
+    for shot in manifest.shots:
+        _mark_passed(project, shot, AssetKind.VIDEO, sample_mp4)
+    project.save_manifest(manifest)
+
+    # Confirm the built ffmpeg filtergraph omits fade-in/fade-out blackouts when fade == 0.
+    cmds: list[list[str]] = []
+    orig_run = media.run
+
+    def _spy_run(cmd: list[str], *args: object, **kwargs: object) -> object:
+        cmds.append(list(cmd))
+        return orig_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(media, "run", _spy_run)
+    api.assemble(project)
+
+    seg_fgs = [
+        cmd[cmd.index("-filter_complex") + 1]
+        for cmd in cmds
+        if "-filter_complex" in cmd and "[vout]" in cmd[cmd.index("-filter_complex") + 1]
+    ]
+    assert seg_fgs
+    for fg in seg_fgs:
+        assert "fade=t=in" not in fg
+        assert "fade=t=out" not in fg

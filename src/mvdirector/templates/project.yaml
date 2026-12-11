@@ -76,7 +76,7 @@ mix:                             # used when mode: mix (30-90+ minute continuous
   clips_per_segment: 3           # 2-3 loopable visual units generated per track chapter
   clip_seconds: 6.0              # target loop clip duration in seconds (4.0..8.0)
   xfade_seconds: 1.0             # crossfade overlap inside each chapter's seamless loop cycle
-  chapter_fade_seconds: 0.75     # fade-in / fade-out duration at chapter boundaries
+  chapter_fade_seconds: 0.0      # opt-in fade-in/out duration at chapter boundaries (0 = continuous)
   beat_pulse: 0.35               # BPM/downbeat-synced subtle visual pulse strength (0..1)
   chapters_sidecar: true         # write YouTube-compatible <output>.chapters.txt during assemble
   hud:

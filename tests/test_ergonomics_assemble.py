@@ -38,7 +38,7 @@ from mvdirector.planning.planner import build_manifest
 from mvdirector.qc.factory import QualityGates
 from mvdirector.qc.vision import VisionVerdict
 from mvdirector.review import policy as review_policy
-from tests.conftest import FakeComfy
+from tests.conftest import FakeComfy, needs_ffmpeg
 from tests.test_api_stages import _LeaseRecorder
 from tests.test_pipeline import ScriptedGate
 
@@ -789,3 +789,50 @@ def test_evaluate_turnaround_candidate_bounds_fps_on_long_videos(
     )
     reference.evaluate_turnaround_candidate(vid, manifest.character, manifest, vision_judge=None)
     assert seen_fps[-1] is None
+
+
+@needs_ffmpeg
+def test_still_fallback_applies_smooth_motion_instead_of_frozen_frame(
+    project, analysis, tmp_path: Path
+) -> None:
+    """Draft/force fallback to a still image renders smooth subtle zoom rather than a freeze."""
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    shot = manifest.shots[0]
+    shot.start = 0.0
+    shot.end = 2.0
+    still_path = project.asset_path(shot, AssetKind.STILL, 1)
+    still_path.parent.mkdir(parents=True, exist_ok=True)
+    # Textured gradient + crisp geometric pattern so subtle zoom is cleanly measurable.
+    img = Image.new("RGB", (320, 180))
+    for y in range(180):
+        for x in range(320):
+            img.putpixel((x, y), ((x * 3) % 255, (y * 5) % 255, ((x + y) * 2) % 255))
+    img.save(still_path)
+    shot.still = AssetState(
+        status=AssetStatus.PASSED,
+        selected_attempt=1,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="textured frame",
+                path=project.rel(still_path),
+                qc=QCReport(passed=True, score=0.95),
+            )
+        ],
+    )
+    manifest.shots = [shot]
+    manifest.duration = 2.0
+    project.save_manifest(manifest)
+
+    out = assemble.assemble(
+        project, manifest, tmp_path / "moving_still.mp4", force=True, draft=True
+    )
+    f0 = tmp_path / "f0.png"
+    f_last = tmp_path / "f_last.png"
+    media.extract_frame_at_index(out, 0, f0)
+    media.extract_frame_at_index(out, 40, f_last)
+    a0 = np.asarray(Image.open(f0).convert("RGB"), dtype=np.float32)
+    a1 = np.asarray(Image.open(f_last).convert("RGB"), dtype=np.float32)
+    assert float(np.mean(np.abs(a1 - a0))) > 2.0

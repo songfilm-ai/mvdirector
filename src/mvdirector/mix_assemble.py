@@ -979,9 +979,7 @@ def assemble_mix(
 
     chapter_boundaries = [ch.start for ch in manifest.chapters if ch.start > 0.0]
     try:
-        bqa = broadcast_qa_mod.analyze_broadcast_audio(
-            mix_path, boundary_times=chapter_boundaries or None
-        )
+        bqa = broadcast_qa_mod.analyze_broadcast_audio(mix_path, boundary_times=chapter_boundaries)
         level = logging.WARNING if bqa.problems() else logging.INFO
         log.log(level, "Mix audio QA (clicks checked at chapter joins): %s", bqa.summary())
     except Exception as exc:  # noqa: BLE001

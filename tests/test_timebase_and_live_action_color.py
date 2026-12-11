@@ -663,3 +663,112 @@ class TestAssembleRationalAndLiveActionEndToEnd:
         assert int(stream["nb_read_frames"]) == sum(
             frame_counts(manifest.shots, Fraction(24000, 1001))
         )
+
+    def test_24fps_xfade_concat_uniform_cfr_and_trailing_audio_tail_coverage(
+        self, tmp_path: Path
+    ) -> None:
+        """24fps xfade+concat emits exact uniform packet durations and covers trailing audio."""
+        import wave
+
+        from mvdirector.config import VideoConfig
+
+        sr = 24000
+        # 6.090s mix WAV (90ms trailing reverb/tail beyond 6.0s last shot)
+        n_samples = int(round(6.09 * sr))
+        wav_path = tmp_path / "inputs" / "mix.wav"
+        wav_path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(b"\x00\x00" * n_samples)
+
+        clips_dir = tmp_path / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(1, 4):
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=128x128:r=24:d=5",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(clips_dir / f"c{idx}.mp4"),
+                ],
+                check=True,
+            )
+
+        cfg = ProjectConfig(
+            title="CFRCheck",
+            video=VideoConfig(
+                width=128,
+                height=128,
+                fps=24,
+                encoder="libx264",
+                transition="blend",
+                transition_seconds=0.33,  # 8 frames at 24fps (previously produced 508/12288)
+                color_drift_correction=False,
+            ),
+        )
+        project = Project(root=tmp_path, config=cfg)
+        bounds = [(0.0, 47 / 24), (47 / 24, 96 / 24), (96 / 24, 144 / 24)]
+        shots = [
+            Shot(
+                index=i,
+                id=f"s{i + 1:03d}",
+                type=ShotType.BROLL,
+                start=s0,
+                end=s1,
+                audio_slice=AudioSlice(
+                    path="inputs/mix.wav", start=s0, end=s1 + 0.5, head_handle=0.0
+                ),
+                num_frames=72,
+                video=AssetState(
+                    status=AssetStatus.PASSED,
+                    attempts=[
+                        Attempt(
+                            number=1,
+                            strategy=RetryStrategy.INITIAL,
+                            seed=i + 1,
+                            prompt="p",
+                            path=f"clips/c{i + 1}.mp4",
+                        )
+                    ],
+                    selected_attempt=1,
+                ),
+            )
+            for i, (s0, s1) in enumerate(bounds)
+        ]
+        manifest = Manifest(title="CFRCheck", duration=6.09, fps=24, shots=shots)
+        out_mp4 = tmp_path / "cfr_out.mp4"
+        assemble(project, manifest, out_mp4, force=True)
+
+        probe = json.loads(
+            subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_streams",
+                    "-show_packets",
+                    "-select_streams",
+                    "v:0",
+                    "-of",
+                    "json",
+                    str(out_mp4),
+                ]
+            ).decode()
+        )
+        vs = probe["streams"][0]
+        pkt_durs = {pk.get("duration") for pk in probe["packets"]}
+        assert vs["r_frame_rate"] == "24/1"
+        assert vs["avg_frame_rate"] == "24/1"
+        assert pkt_durs == {512}, f"Non-uniform packet durations: {sorted(pkt_durs)}"
+        assert float(vs["duration"]) >= 6.08

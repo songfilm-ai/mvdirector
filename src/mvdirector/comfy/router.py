@@ -335,6 +335,8 @@ class ProfileRouter:
                 else effective_requires_audio
             )
         )
+        if kind is AssetKind.VIDEO and req_audio and profile.capabilities.audio_source == "mix":
+            return False
         if (
             kind is AssetKind.VIDEO
             and not req_audio
@@ -360,6 +362,17 @@ class ProfileRouter:
             required_inputs=required_inputs,
         )
 
+    @staticmethod
+    def _effective_video_role(shot: Shot, *, effective_requires_audio: bool) -> VideoRole | None:
+        role = shot.video_role
+        if (
+            shot.type is ShotType.LIPSYNC
+            and effective_requires_audio
+            and role is VideoRole.MULTI_REF_PERFORMANCE
+        ):
+            return VideoRole.VOCAL_LIPSYNC_CLOSEUP
+        return role
+
     def _rule_matches(
         self,
         rule: RoutingRuleConfig,
@@ -374,12 +387,15 @@ class ProfileRouter:
         if rule.modality is not None and rule.modality != _kind_modality(kind):
             return False
         if rule.roles:
+            effective_vid_role = self._effective_video_role(
+                shot, effective_requires_audio=effective_requires_audio
+            )
             shot_role = (
                 shot.image_role.value
                 if kind is AssetKind.STILL and shot.image_role is not None
                 else (
-                    shot.video_role.value
-                    if kind is AssetKind.VIDEO and shot.video_role is not None
+                    effective_vid_role.value
+                    if kind is AssetKind.VIDEO and effective_vid_role is not None
                     else None
                 )
             )
@@ -573,7 +589,10 @@ class ProfileRouter:
 
         # Non-lipsync dance choreography shots route to a dedicated dance slot when configured
         # and every required workflow input (e.g. driving_video or end_image) is available.
-        if not is_lipsync and shot.video_role is VideoRole.DANCE_SEQUENCE:
+        effective_vid_role = self._effective_video_role(
+            shot, effective_requires_audio=effective_requires_audio
+        )
+        if not is_lipsync and effective_vid_role is VideoRole.DANCE_SEQUENCE:
             dance_prof = self._usable_slot(
                 "dance",
                 shot,
