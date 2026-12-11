@@ -148,7 +148,9 @@ def slow_read_server(tmp_path: Path):
         token="tok",
         loopback_only=True,
         max_concurrent_requests=4,
-        read_deadline=0.4,
+        # Long enough that a loaded CI worker sees every slot held before the deadline frees
+        # it, short enough to stay well inside the 3 s socket timeouts below.
+        read_deadline=1.5,
     )
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -168,6 +170,16 @@ def _ping(port: int) -> int:
     ).status_code
 
 
+def _wait_for_ping(port: int, expected: int, *, timeout: float) -> bool:
+    """Poll until the server answers ``expected`` (instead of sleeping a fixed time)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _ping(port) == expected:
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def test_mcp_http_slow_clients_cannot_hold_request_slots(slow_read_server):
     port = slow_read_server.server_address[1]
     holders = []
@@ -182,8 +194,7 @@ def test_mcp_http_slow_clients_cannot_hold_request_slots(slow_read_server):
         else:
             sock.sendall(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")  # trickled headers
         holders.append(sock)
-    time.sleep(0.1)
-    assert _ping(port) == 503  # every slot is held
+    assert _wait_for_ping(port, 503, timeout=1.0)  # every slot is held
 
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -235,8 +246,7 @@ def test_mcp_http_deadline_closed_request_is_dropped_quietly(slow_read_server, c
         sock.settimeout(3.0)
         sock.sendall(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")  # headers never finish
         assert sock.recv(200) == b""  # closed by the deadline, no truncated-request reply
-    time.sleep(0.2)
-    assert _ping(port) == 200
+    assert _wait_for_ping(port, 200, timeout=3.0)
     assert "Traceback" not in capfd.readouterr().err
 
 

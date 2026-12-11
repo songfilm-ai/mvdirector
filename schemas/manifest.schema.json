@@ -430,6 +430,12 @@
           "title": "Appearance",
           "type": "string"
         },
+        "age": {
+          "default": "",
+          "description": "Apparent age or short range (e.g. '19', 'early 20s', 'mid 40s'). Overrides age cues in 'appearance' when choosing age-appropriate skin-realism wording.",
+          "title": "Age",
+          "type": "string"
+        },
         "invariants": {
           "default": "",
           "description": "Details written into every still of this character and kept across wardrobe changes (accessories, hair). Nothing a costume change would alter.",

@@ -6,6 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-11
+
+Prompt-contradiction guards, short-clip handle trimming, and 180-degree camera continuity release — fully backwards compatible with `1.x`. Manifest and analysis schemas (`schema_version` `1`) are unchanged; `PlanningConfig` gains optional `audit_composed_prompts` (default `off`).
+
+### Added
+
+- **Resolved prompt intents & self-describing clauses (`planning/prompt_intent.py`, `planning/prompts.py`):**
+  - `resolve_still_intent` / `resolve_motion_intent` resolve framing, face visibility, camera behaviour, cut mode and mouth state once per shot with explicit precedence; every composer clause reads from them and declares what it asserts, and `find_clause_conflicts` reports any disagreement. `compose_still_clauses` / `compose_motion_clauses` expose the tagged clauses; `compose_still_prompt` / `compose_motion_prompt` keep their signatures.
+- **Planner prompt self-labels (`planning/planner.py`, `planning/glitch_guard.py`):**
+  - Shot direction replies may include optional `prompt_labels` (`still_framing`, `face_visible`, `camera`). `lint_shot_intent` feeds the glitch guard's targeted rewrite when prose disagrees with the plan: lip-sync stills staged with the face hidden (backlit silhouettes stay supported), framing labels two or more scale steps from the composed framing, and camera wording the composer would read the other way. `rewrite_flagged_shots` is now a reusable helper.
+- **Composed-prompt audit (`planning/prompt_audit.py`, `config.py`):**
+  - New `planning.audit_composed_prompts` (`off` default, `log`, `rewrite`; a YAML `on`/`yes` means `log`). The planner LLM extracts verbatim framing/face/camera/cut/mouth claims from each composed prompt; code drops claims not found in the prompt, flags axes with two values, logs composer-only conflicts as composer bugs, and (in `rewrite`) sends prose-caused conflicts to the targeted rewrite.
+
+- **180-degree line-of-action continuity (`planning/planner.py`, `planning/previz.py`, `generation/previz.py`, `#148`):**
+  - The shot-direction prompt asks for camera-side continuity on multi-character shot/reverse-shot coverage, `check_axis_continuity` warns when adjacent shots in the same setting that share two or more characters flip `camera_side` between `left` and `right` without a `center` or wide bridge, and previz planning receives the previous same-setting shot's camera (angle, side, end eye/look-at) to stay on one side of the axis.
+- **Pacing-aware motion direction (`planning/prompts.py`, `#148`):**
+  - Rapid cuts (under 1.5 s) keep camera motion restrained while sweeping moves are reserved for longer holds, sustained performance holds get grounded below-the-chin physical business, and rewrites of wooden or frozen acting add one concrete micro-action.
+
+### Changed
+
+- **Short hard-cut handles (`planning/planner.py`, `#148`):**
+  - Shots shorter than 1.5 s that cut in and out on a hard cut keep a scaled head handle (15% of the shot, minimum 0.1 s) and no tail handle, so they no longer render full handles of throwaway frames; `blend`, `flash` and `whip` transitions keep the full `video.handle_seconds` on their active side.
+- **Distant and silhouette reference notes (`planning/prompts.py`, `#148`):**
+  - Distant wide shots place the character very small and deep in the scene in silhouette, profile or shadow; distant and silhouette shots describe face references as head shape and hair; plated corridors, tunnels and alleys orient the subject along the space's depth axis.
+
+### Fixed
+
+- **Young singers rendering older (`planning/age.py`, `planning/prompts.py`, `qc/vision.py`):**
+  - Characters gain an optional `age` field, and an age band (from `age`, else age cues in `appearance`) now selects skin-realism wording. Reference sheets no longer ask every face for "maximum pore detail" and "uneven tone", the skin sanitizer maps glossy-skin words to fresh, clear wording for youth-band leads instead of "matte/textured/dry", and the clean-slate rewrite example and vision QC no longer treat fresh young skin as a defect. `manifest.schema.json` gains the optional field.
+- **LLM ping cache (`llm/check.py`):**
+  - Clients without a model, URL or provider are no longer cached by `id()`; a new client reusing a garbage-collected client's address could skip its pre-run ping.
+- **Test-suite flakiness:**
+  - Timing-sensitive tests use CPU time, rendezvous-based overlap, server-state polling and fake clocks instead of tight wall-clock limits and fixed sleeps.
+- **Contradictory composed prompts:**
+  - Motion: shots with active `internal_cuts` but `allow_cuts: false` no longer also receive the locked-camera or continuous-drift single-take clause; attached previz suppresses the injected b-roll drift.
+  - Still: lip-sync shots no longer combine "Face clearly visible" with silhouette/distant face-hiding clauses; medium dance shots get a full-body scale note instead of "waist-up or knee-up"; rear-view face references describe head shape and hair rather than close-up facial features.
+  - The shot-direction system prompts no longer demand a single continuous take on every shot while montage mode allows `allow_cuts=true`.
+
 ## [1.8.1] - 2026-12-11
 
 Prompt and QC hygiene, Stage 5 assembly reliability, lip-sync background locking, and Mix HUD sizing/persistence release — fully backwards compatible with `1.x`. Manifest and analysis schemas (`schema_version` `1`) are unchanged; `MixHudConfig` gains optional `display_seconds` (default `8.0`).

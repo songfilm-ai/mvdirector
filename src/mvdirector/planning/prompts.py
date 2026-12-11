@@ -10,8 +10,10 @@ prompt lives next to its code in ``qc/vision.py``.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping, Sequence
+from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
 from mvdirector.compat import legacy as _legacy_compat
@@ -24,16 +26,31 @@ from mvdirector.models import (
     ProjectMode,
     Shot,
     ShotType,
+    SubCutBlock,
     VideoRole,
     VisualBible,
     normalize_exclusions,
     sanitize_prompt_text,
+)
+from mvdirector.planning.age import AgeBand, character_age_band
+from mvdirector.planning.prompt_intent import (
+    Axis,
+    CameraMotion,
+    Clause,
+    CutMode,
+    FaceVisibility,
+    MotionIntent,
+    MouthState,
+    StillIntent,
+    find_clause_conflicts,
 )
 from mvdirector.planning.world_state import build_ledger_from_facts, filter_look_for_state
 
 if TYPE_CHECKING:
     from mvdirector.comfy.profiles import PromptDialectSpec
     from mvdirector.config import VideoConfig
+
+log = logging.getLogger(__name__)
 
 # Still-photography tokens that can cause I2V/FLF2V video models to freeze or crossfade.
 # A bare "photograph" is deliberately absent: it is also an ordinary prop noun ("she studies a
@@ -649,6 +666,26 @@ _PLASTIC_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bhighlighter\b", re.IGNORECASE), "matte finish"),
 )
 
+# Same triggers, mapped for youth-band characters: "matte", "textured" and "dry" read as aged
+# skin on teens and early-20s faces, so they get fresh, clear natural wording instead.
+_YOUTH_SKIN_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (
+        pattern,
+        {
+            "matte natural skin": "fresh clear natural skin",
+            "dry matte skin": "fresh natural skin",
+            "unretouched natural skin": "fresh natural skin",
+            "matte skin tone": "healthy natural skin tone",
+            "matte skin": "fresh natural skin",
+            "matte": "fresh",
+            "textured": "natural",
+            "unretouched": "natural",
+            "matte finish": "natural finish",
+        }.get(replacement, replacement),
+    )
+    for pattern, replacement in _PLASTIC_SKIN_REPLACEMENTS
+)
+
 _CAMERA_BRAND_JARGON_RE = re.compile(
     r"(?:(?:shot|filmed|captured|lit)\s+)?(?:(?:on|with|by|using)\s+(?:an?\s+)?)?"
     r"\b(?:"
@@ -685,12 +722,17 @@ def is_realistic_style(style: str) -> bool:
     return not bool(_NON_REALISTIC_STYLE_RE.search(style))
 
 
-def sanitize_plastic_skin_words(text: str, *, style: str) -> str:
-    """Replace oily/plastic-skin triggers with natural matte vocabulary for realistic styles."""
+def sanitize_plastic_skin_words(text: str, *, style: str, youthful: bool = False) -> str:
+    """Replace oily/plastic-skin triggers with natural vocabulary for realistic styles.
+
+    ``youthful`` (the shot's lead character is in the youth age band) maps the same triggers to
+    fresh, clear wording instead of matte/textured wording that ages young faces.
+    """
     if not text or not is_realistic_style(style):
         return text
     cleaned = _NEGATED_PLASTIC_SKIN_RE.sub("", text)
-    for pattern, replacement in _PLASTIC_SKIN_REPLACEMENTS:
+    table = _YOUTH_SKIN_REPLACEMENTS if youthful else _PLASTIC_SKIN_REPLACEMENTS
+    for pattern, replacement in table:
         cleaned = pattern.sub(replacement, cleaned)
     cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
     cleaned = re.sub(r":\s*[,;.]+", ".", cleaned)
@@ -1725,6 +1767,8 @@ as id='sakura' with name='さくら').
     'vocalist_1', 'vocalist_2', 'guitarist').
   - name: display name or role invented specifically for this song (never copy generic example
     names from instructions).
+  - age: the apparent age as a number or short range (e.g. '19', 'early 20s', 'mid 40s'),
+    consistent with 'appearance'. It selects age-appropriate skin wording for every image.
   - appearance: one dense paragraph on that person's PERMANENT physical look: exact age stage
     calibrated faithfully to the lyrics, setting, and style brief (e.g. a high-school or
     coming-of-age story MUST depict genuinely youthful late-teen / 18-19-year-old facial
@@ -2100,10 +2144,18 @@ Rules:
   push-in on energetic hooks and rap bars) while directing vivid musical vocal performance. On
   'broll' and 'performance' clips, keep motion physically coherent—one continuous camera move plus
   purposeful body or ambient motion—and avoid sudden chaotic impacts or collapses that trigger
-  video-model flicker or unintended scene cuts. Every shot MUST remain a single continuous take
-  with no internal cuts and no subtitles or on-screen text. For shots 4.0 seconds or longer with
-  distinct movement beats or camera shifts, you may structure motion_prompt as timestamped
-  sub-beats covering the shot duration (e.g. '0-2.0s: ... 2.0-4.0s: ...').
+  video-model flicker or unintended scene cuts. Unless you set allow_cuts=true, every shot MUST
+  remain a single continuous take with no internal cuts; never add subtitles or on-screen text.
+  For shots 4.0 seconds or longer with distinct movement beats or camera shifts, you may structure
+  motion_prompt as timestamped sub-beats covering the shot duration (e.g. '0-2.0s: ...
+  2.0-4.0s: ...').
+- prompt_labels: after writing still_prompt and motion_prompt, report what they ACTUALLY depict
+  (these labels are audited against the shot's fields, so describe the prose honestly rather than
+  echoing the fields): 'still_framing' is the shot scale still_prompt shows ('close_up',
+  'medium_close', 'medium', or 'wide'); 'face_visible' is whether Frame 1 shows the primary
+  character's face to camera (null on 'broll'); 'camera' is the camera behaviour motion_prompt
+  asks for ('locked' for a static/locked-off camera, 'moving' for any push-in, pull-back, pan,
+  tilt, glide, track, arc, or handheld move, 'unspecified' when it names none).
 - AI video glitch prevention (avoid known image-to-video failure modes upfront):
   * Never write 360-degree camera orbits, whip pans, crash/snap/vertigo zooms, or fly-throughs
     passing through walls, doorways, or glass; use one smooth push-in, pull-back, lateral glide, or
@@ -2276,8 +2328,16 @@ Rules:
   emerging light or object).
 - motion_prompt: in English, describes ONLY concrete physical movement in the scene (light,
   falling rain/snow, particles, water ripples, objects) and how the camera moves—never re-describe
-  static architecture, set dressing, or materials fixed in the first frame. Every shot MUST remain
-  a single continuous take with no internal cuts and no subtitles or on-screen text.
+  static architecture, set dressing, or materials fixed in the first frame. Unless you set
+  allow_cuts=true, every shot MUST remain a single continuous take with no internal cuts; never
+  add subtitles or on-screen text.
+- prompt_labels: after writing still_prompt and motion_prompt, report what they ACTUALLY depict
+  (these labels are audited against the shot's fields, so describe the prose honestly rather than
+  echoing the fields): 'still_framing' is the shot scale still_prompt shows ('close_up',
+  'medium_close', 'medium', or 'wide'); 'face_visible' is whether Frame 1 shows the primary
+  character's face to camera (null on 'broll'); 'camera' is the camera behaviour motion_prompt
+  asks for ('locked' for a static/locked-off camera, 'moving' for any push-in, pull-back, pan,
+  tilt, glide, track, arc, or handheld move, 'unspecified' when it names none).
 - Honor each section's shot_scale_progression, target_asl_sec, visual_setup ('A'-'E'),
   dominant_hues (2-3 hue Mute Test restraint), camera_physics, and deliberate_subversion. Never
   depict phrases under Literal traps to avoid; honor any fatigue-zone or stem-cue hints attached to
@@ -2320,7 +2380,7 @@ problems found. Do NOT patch or stack negative clauses onto a previous failed pr
   intent, framing, and setting.
 - Zero negative stacking: never pile up 'no X', 'without Y', 'do not Z', or 'avoid W' lists.
   State positively what IS visibly in frame or physically happening instead (for example, 'hands
-  resting out of frame below the collar', 'dry matte natural skin with visible pores', 'plain
+  resting out of frame below the collar', 'natural skin texture true to their age', 'plain
   shadowed wall filling the upper third of the frame', 'plain unmarked surfaces with sparse
   abstract marks', 'calm steady eye-level framing in open space').
 - Preserve the original shot's lighting mode (keep intentional silhouettes backlit and dark on the
@@ -2494,6 +2554,46 @@ SHEET_STUDIO = (
     f"{_SHEET_BACKGROUNDS['white']} {_SHEET_BODY_REALISM} "
     "No text, no labels, no captions, no watermarks anywhere in or around the panels."
 )
+
+# Face-panel and body-realism wording per age band. The mature wording ("maximum pore detail",
+# "uneven tone", "no smoothing") reads as aging on young faces, and the sheet's face panel becomes
+# the identity reference for every shot, so youth gets fresh-skin wording instead.
+_FACE_PANEL_MATURE_DETAIL = "showing maximum pore detail, natural skin texture, and iris texture."
+_FACE_PANEL_DETAIL = {
+    AgeBand.YOUTH: (
+        "showing fresh, clear youthful skin with fine natural texture and crisp iris detail."
+    ),
+    AgeBand.ADULT: "showing natural skin texture and crisp iris detail.",
+    AgeBand.UNKNOWN: "showing natural skin texture true to the person's age and crisp iris detail.",
+    AgeBand.MATURE: _FACE_PANEL_MATURE_DETAIL,
+}
+_SHEET_SKIN_REALISM = {
+    AgeBand.YOUTH: (
+        "Neutral expression and mouth closed in every panel. Photorealistic natural photography "
+        "true to the person's youthful age: fresh, clear skin with fine natural texture and an "
+        "even, healthy tone, subtle facial asymmetry, and individual hair strands with flyaways. "
+        "No airbrushing, no glass-skin glow, no CGI or 3D-render look."
+    ),
+    AgeBand.ADULT: (
+        "Neutral expression and mouth closed in every panel. Photorealistic unretouched "
+        "photography true to the person's age: natural skin texture with fine pores, natural "
+        "tone, subtle facial asymmetry, and individual hair strands with flyaways. No "
+        "airbrushing, no glass-skin glow, no CGI or 3D-render look."
+    ),
+    AgeBand.UNKNOWN: (
+        "Neutral expression and mouth closed in every panel. Photorealistic unretouched "
+        "photography true to the person's described age: natural skin texture, natural tone, "
+        "subtle facial asymmetry, and individual hair strands with flyaways. No airbrushing, no "
+        "glass-skin glow, no CGI or 3D-render look."
+    ),
+    AgeBand.MATURE: _SHEET_BODY_REALISM,
+}
+
+
+def _age_panels(panels: str, band: AgeBand) -> str:
+    return panels.replace(_FACE_PANEL_MATURE_DETAIL, _FACE_PANEL_DETAIL[band])
+
+
 # The first sheet is built from a written description.
 SHEET_TEMPLATE = (
     "Character reference sheet of a single person. {layout} {panels} The person looks identical in "
@@ -2970,19 +3070,19 @@ def _still_reference_note(
     return " ".join(clauses)
 
 
-def _sheet_panels(layout: str) -> str:
+def _sheet_panels(layout: str, band: AgeBand = AgeBand.UNKNOWN) -> str:
     if layout == "columns":
         return PANEL_LIST_COLUMNS
     if layout == "headless_3panel":
         return PANEL_LIST_HEADLESS_3PANEL
-    return PANEL_LIST
+    return _age_panels(PANEL_LIST, band)
 
 
-def _sheet_studio(layout: str, background: str) -> str:
+def _sheet_studio(layout: str, background: str, band: AgeBand = AgeBand.UNKNOWN) -> str:
     del layout  # panel layout is already described by _sheet_panels(); omit text labels
     bg = _SHEET_BACKGROUNDS.get(background, _SHEET_BACKGROUNDS["white"])
     return (
-        f"{bg} {_SHEET_BODY_REALISM} "
+        f"{bg} {_SHEET_SKIN_REALISM[band]} "
         "No text, no labels, no captions, no watermarks anywhere in or around the panels."
     )
 
@@ -3073,10 +3173,11 @@ def _format_character_sheet(
     if pin_details:
         description = _with_pinned(character, description)
     description = rewrite_sheet_asymmetry_for_viewer(description, layout)
+    band = character_age_band(character)
     return template.format(
         layout=PANEL_LAYOUT[layout],
-        panels=_sheet_panels(layout),
-        studio=_sheet_studio(layout, background),
+        panels=_sheet_panels(layout, band),
+        studio=_sheet_studio(layout, background, band),
         description=description,
     )
 
@@ -3139,9 +3240,9 @@ def state_sheet_prompt(
     return STATE_SHEET_TEMPLATE.format(
         invariants_note=invariants_note,
         layout=PANEL_LAYOUT[layout],
-        panels=_sheet_panels(layout),
+        panels=_sheet_panels(layout, character_age_band(character)),
         wardrobe=wardrobe_text,
-        studio=_sheet_studio(layout, background),
+        studio=_sheet_studio(layout, background, character_age_band(character)),
     )
 
 
@@ -3189,8 +3290,11 @@ def seed_sheet_prompt(
     else:
         panel_word = "three" if layout == "headless_3panel" else "four"
         infer_note = f"maintain consistent proportions and clothing across all {panel_word} angles"
+    band = character_age_band(character)
     panels = (
-        SEED_GRID_PANEL_LIST if (layout == "grid" and include_grid_back) else _sheet_panels(layout)
+        _age_panels(SEED_GRID_PANEL_LIST, band)
+        if (layout == "grid" and include_grid_back)
+        else _sheet_panels(layout, band)
     )
     formatted = SEED_SHEET_TEMPLATE.format(
         source_desc=source_desc,
@@ -3199,7 +3303,7 @@ def seed_sheet_prompt(
         panels=panels,
         outfit_note=outfit_note,
         invariants_note=invariants_note,
-        studio=_sheet_studio(layout, background),
+        studio=_sheet_studio(layout, background, band),
     )
     if layout == "headless_3panel":
         formatted = formatted.replace("4-panel", "3-panel", 1)
@@ -4099,15 +4203,24 @@ def _apply_prompt_cue(prompt: str, *, cue: str | None, style: str = "") -> str:
     return f"{_sentence(normalized)} {effective_cue}"
 
 
+def _lead_is_youthful(manifest: Manifest, shot: Shot) -> bool:
+    """True when the shot's lead on-camera character resolves to the youth age band."""
+    if not (shot.type.shows_singer or shot.characters):
+        return False
+    visible = manifest.visible_characters(shot)
+    return bool(visible) and character_age_band(visible[0][1]) is AgeBand.YOUTH
+
+
 def _finalize_prompt(
     parts: Sequence[str],
     *,
     style: str,
     prompt_cue: str | None,
+    youthful: bool = False,
 ) -> str:
     joined = " ".join(part.strip() for part in parts if part and part.strip())
     joined = strip_camera_brand_jargon(joined)
-    joined = sanitize_plastic_skin_words(joined, style=style)
+    joined = sanitize_plastic_skin_words(joined, style=style, youthful=youthful)
     return _apply_prompt_cue(joined, cue=prompt_cue, style=style)
 
 
@@ -4179,9 +4292,11 @@ def _compose_unified_prose_ref_block(
     distant_wide: bool,
     effective_wide: bool,
     adapt_plate_fidelity: bool,
+    face_hidden: bool | None = None,
 ) -> str | None:
     """Build ONE concise ``Picture N defines ...`` mapping block (no duplicated ordinal prose)."""
     plate_fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
+    hide_face_ref = (distant_wide or silhouette) if face_hidden is None else face_hidden
     if len(bound_references) == 1:
         only_ref = bound_references[0]
         if only_ref == "sketch_image":
@@ -4228,7 +4343,7 @@ def _compose_unified_prose_ref_block(
             else:
                 slot_notes.append(f"Picture {slot_idx} defines {p_label}'s appearance")
         elif param == "reference_face":
-            if distant_wide or silhouette:
+            if hide_face_ref:
                 slot_notes.append(f"Picture {slot_idx} defines {p_label}'s head shape and hair")
             else:
                 slot_notes.append(
@@ -4245,7 +4360,7 @@ def _compose_unified_prose_ref_block(
         elif (face_idx := _extra_face_index(param)) is not None and face_idx < len(visible):
             default_label = "the second performer" if face_idx == 1 else f"performer {face_idx + 1}"
             s_label = visible[face_idx][1].name or visible[face_idx][0] or default_label
-            if distant_wide or silhouette:
+            if hide_face_ref:
                 slot_notes.append(f"Picture {slot_idx} defines {s_label}'s head shape and hair")
             else:
                 slot_notes.append(
@@ -4351,7 +4466,83 @@ def _pose_prop_continuity_echo(
     return None
 
 
-def compose_still_prompt(
+_DANCE_MEDIUM_SCALE_NOTE = (
+    "Camera positioned in open floor space at human eye height; full-body medium-wide framing "
+    f"from head to feet with natural human proportions, {_AFFIRMATIVE_POSE_CUE}, no solid "
+    "furniture occluding the subject."
+)
+_STYLIZED_DANCE_MEDIUM_SCALE_NOTE = (
+    "Camera positioned in open floor space at subject eye height; full-body medium-wide framing "
+    f"from head to feet preserving locked reference proportions, {_AFFIRMATIVE_POSE_CUE}, no "
+    "solid furniture occluding the subject."
+)
+
+
+def resolve_still_intent(manifest: Manifest, shot: Shot) -> StillIntent:
+    """Resolve every axis the still prompt asserts, once, with explicit precedence.
+
+    Face visibility precedence (first match wins):
+
+    1. A silhouette cue hides the face on every performer shot, ``LIPSYNC`` included: reference
+       routing and vision QC already support backlit lip-sync silhouettes, so the singing line
+       switches to a jaw/lip outline cue instead of demanding a visible face.
+    2. ``LIPSYNC`` otherwise always shows the face: rear-view and distant face-hiding treatments
+       are suppressed (the planner glitch guard rewrites such prose; see ``lint_shot_intent``).
+    3. Any rear-view or distant-wide cue hides the face.
+    """
+    raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
+    visible = (
+        manifest.visible_characters(shot)[:MAX_SIMULTANEOUS_MEMBERS]
+        if shot.type.shows_singer
+        else []
+    )
+    char_summary = " ".join(f"{char.name} {char.appearance}" for _, char, _ in visible)
+    style = manifest.visual_bible.style
+    stylized = has_stylized_proportions(style, char_summary)
+    wants_headroom = stylized or requests_headroom(style, manifest.visual_bible.rules, raw_still)
+    lipsync = shot.type is ShotType.LIPSYNC
+    silhouette = shot.type.shows_singer and is_silhouette_prompt(raw_still)
+    rear_view = shot.type.shows_singer and not lipsync and is_rear_view_prompt(raw_still)
+    non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
+        rear_view or silhouette or is_hands_detail_prompt(raw_still)
+    )
+    framing = effective_shot_framing(
+        shot, raw_still, non_portrait_performance=non_portrait_performance
+    )
+    distant_wide = (
+        framing is Framing.WIDE and not silhouette and is_distant_subject_prompt(raw_still)
+    )
+    if silhouette:
+        face = FaceVisibility.HIDDEN
+    elif lipsync:
+        face = FaceVisibility.SHOWN
+    elif shot.type.shows_singer and (rear_view or distant_wide):
+        face = FaceVisibility.HIDDEN
+    else:
+        face = FaceVisibility.UNCONSTRAINED
+    dance_full_body = (
+        shot.video_role is VideoRole.DANCE_SEQUENCE
+        and framing in (Framing.WIDE, Framing.MEDIUM)
+        and not non_portrait_performance
+        and not _EXPLICIT_TIGHT_FRAMING_RE.search(raw_still)
+        and not _has_tight_closeup_cue(raw_still)
+    )
+    return StillIntent(
+        framing=framing,
+        face=face,
+        silhouette=silhouette,
+        rear_view=rear_view,
+        distant_wide=distant_wide,
+        non_portrait_performance=non_portrait_performance,
+        dance_full_body=dance_full_body,
+        stylized=stylized,
+        wants_headroom=wants_headroom,
+        non_eye_level=has_non_eye_level_angle(shot.camera_angle, raw_still),
+        raw_still=raw_still,
+    )
+
+
+def compose_still_clauses(
     manifest: Manifest,
     shot: Shot,
     plate_attached: bool = False,
@@ -4363,76 +4554,64 @@ def compose_still_prompt(
     sketch_attached: bool = False,
     sketch_guidance: str | None = None,
     pin_character_details: bool = True,
-    prompt_cue: str | None = None,
-    prompt_profile: str | None = None,
     extra_learned_rules: Sequence[str] | None = None,
-    dialect: PromptDialectSpec | None = None,
-) -> str:
-    """The prompt for a shot's still.
-
-    With a set plate attached as a reference image, the plate carries the location, so its
-    multi-paragraph text description is left out and a concise mapping note explains the refs.
-    """
-    prompt_cue = _legacy_compat.composer_prompt_cue(prompt_cue, prompt_profile, is_motion=False)
-    prompt_cue, reference_notation = _resolve_dialect(
-        prompt_cue, reference_notation, dialect, is_motion=False
-    )
+) -> tuple[StillIntent, list[Clause]]:
+    """Resolve the shot's still intent and build its tagged prompt clauses (pre-finalize)."""
+    intent = resolve_still_intent(manifest, shot)
     bible = manifest.visual_bible
-    raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
+    raw_still = intent.raw_still
     visible = (
         manifest.visible_characters(shot)[:MAX_SIMULTANEOUS_MEMBERS]
         if shot.type.shows_singer
         else []
     )
-    char_summary = " ".join(f"{char.name} {char.appearance}" for _, char, _ in visible)
-    stylized = has_stylized_proportions(bible.style, char_summary)
-    wants_headroom = stylized or requests_headroom(bible.style, bible.rules, raw_still)
-    silhouette = shot.type.shows_singer and is_silhouette_prompt(raw_still)
-    non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
-        is_rear_view_prompt(raw_still) or silhouette or is_hands_detail_prompt(raw_still)
-    )
-    effective_framing = effective_shot_framing(
-        shot,
-        raw_still,
-        non_portrait_performance=non_portrait_performance,
-    )
+    effective_framing = intent.framing
     effective_wide = effective_framing is Framing.WIDE
-    distant_wide = effective_wide and not silhouette and is_distant_subject_prompt(raw_still)
-    non_eye_level = has_non_eye_level_angle(shot.camera_angle, raw_still)
+    silhouette = intent.silhouette
+    distant_wide = intent.distant_wide
+    non_portrait_performance = intent.non_portrait_performance
+    face_hidden = intent.face is FaceVisibility.HIDDEN
     adapt_plate = should_adapt_plate_fidelity(
         framing=effective_framing,
         camera_angle=shot.camera_angle,
         still_prompt=raw_still,
         silhouette=silhouette,
     )
-    parts: list[str] = []
+    clauses: list[Clause] = []
+
+    def add(text: str, source: str, **asserts: Enum) -> None:
+        if text and text.strip():
+            clauses.append(Clause(text, {Axis(k): v for k, v in asserts.items()}, source=source))
+
     if (
         shot.type.shows_singer
         and effective_framing is Framing.CLOSE_UP
         and not non_portrait_performance
     ):
-        parts.append(CLOSE_UP_HEADROOM_ANCHOR if wants_headroom else CLOSE_UP_SIZE_ANCHOR)
+        add(
+            CLOSE_UP_HEADROOM_ANCHOR if intent.wants_headroom else CLOSE_UP_SIZE_ANCHOR,
+            "close_up_anchor",
+            framing=Framing.CLOSE_UP,
+        )
     elif (
         shot.type.shows_singer
         and effective_framing is Framing.MEDIUM_CLOSE
         and not non_portrait_performance
         and not _EXPLICIT_TIGHT_FRAMING_RE.search(raw_still)
     ):
-        parts.append(
+        add(
             "Chest-up medium close-up shot with comfortable headroom above the top of the head."
-            if wants_headroom
-            else "Chest-up medium close-up shot (head and upper chest fill frame)."
+            if intent.wants_headroom
+            else "Chest-up medium close-up shot (head and upper chest fill frame).",
+            "medium_close_anchor",
+            framing=Framing.MEDIUM_CLOSE,
         )
-    elif (
-        shot.video_role is VideoRole.DANCE_SEQUENCE
-        and effective_framing in (Framing.WIDE, Framing.MEDIUM)
-        and not non_portrait_performance
-        and not _EXPLICIT_TIGHT_FRAMING_RE.search(raw_still)
-        and not _has_tight_closeup_cue(raw_still)
-    ):
-        parts.append(
+    elif intent.dance_full_body:
+        add(
             "Full-body dance framing: keep comfortable headroom and feet clearly visible inside "
-            "frame with open floor space for unobstructed choreography."
+            "frame with open floor space for unobstructed choreography.",
+            "dance_anchor",
+            framing=effective_framing,
         )
     angle_text = shot.camera_angle.strip()
     if (
@@ -4440,8 +4619,8 @@ def compose_still_prompt(
         and not _EYE_LEVEL_ONLY_RE.match(angle_text)
         and not _camera_angle_in_text(angle_text, raw_still)
     ):
-        parts.append(f"Camera angle: {angle_text}.")
-    parts.append(raw_still)
+        add(f"Camera angle: {angle_text}.", "camera_angle")
+    add(raw_still, "planner_still")
     resolved_props = [
         prop
         for prop in bible.resolve_props(shot.props)
@@ -4469,24 +4648,27 @@ def compose_still_prompt(
             else:
                 attached_names = [p.name for p in resolved_props]
             if attached_names:
-                parts.append(
+                add(
                     f"Match prop reference ({', '.join(attached_names)}). "
-                    "Render strictly one single instance of each referenced hero prop."
+                    "Render strictly one single instance of each referenced hero prop.",
+                    "prop_reference",
                 )
             attached_set = {name.casefold() for name in attached_names}
             for prop in resolved_props:
                 if prop.name.casefold() not in attached_set and prop.description:
-                    parts.append(_hero_prop_clause(prop.name, prop.description))
+                    add(_hero_prop_clause(prop.name, prop.description), "hero_prop")
         else:
             for prop in resolved_props:
                 if prop.description:
-                    parts.append(_hero_prop_clause(prop.name, prop.description))
+                    add(_hero_prop_clause(prop.name, prop.description), "hero_prop")
     if silhouette:
-        parts.append(
+        add(
             "Silhouette lighting: keep the subject completely unlit and deeply shadowed on the "
             "front (do NOT copy the bright front studio lighting, lit face, or illuminated fabric "
             "colors from the reference image); define the figure strictly by outline and rim light "
-            "or backlight."
+            "or backlight.",
+            "silhouette_lighting",
+            face=FaceVisibility.HIDDEN,
         )
     fallback_wardrobe = bool(visible and uses_fallback_wardrobe_sheet(visible[0][1], visible[0][2]))
     scene = bible.find_set(shot.setting)
@@ -4500,6 +4682,7 @@ def compose_still_prompt(
             distant_wide=distant_wide,
             effective_wide=effective_wide,
             adapt_plate_fidelity=adapt_plate,
+            face_hidden=face_hidden,
         )
     else:
         ref_note = _still_reference_note(
@@ -4511,11 +4694,12 @@ def compose_still_prompt(
             adapt_plate_fidelity=adapt_plate,
         )
     if ref_note is not None:
-        parts.append(ref_note)
+        add(ref_note, "reference_note")
     elif fallback_wardrobe:
-        parts.append(
+        add(
             "Wardrobe change: keep ONLY the character's face and hair from the reference image "
-            "and replace their outfit completely with the wardrobe described below."
+            "and replace their outfit completely with the wardrobe described below.",
+            "fallback_wardrobe",
         )
     has_char_ref = bool(
         shot.type.shows_singer
@@ -4536,9 +4720,10 @@ def compose_still_prompt(
         part for part in (raw_still, shot.setting, scene.description if scene else "") if part
     )
     if has_char_ref and not silhouette and not _STUDIO_SETTING_RE.search(scene_context_text):
-        parts.append(
+        add(
             "Discard the plain studio backdrop and flat studio lighting from the reference sheet; "
-            "match scene light and shadows."
+            "match scene light and shadows.",
+            "discard_studio",
         )
     effective_sketch_guidance = (
         sketch_guidance if sketch_guidance is not None else shot.sketch_guidance
@@ -4547,11 +4732,15 @@ def compose_still_prompt(
         ref_note is not None and bound_references and "sketch_image" in bound_references
     )
     if effective_sketch_guidance:
-        parts.append(f"Framing and blocking guide (from rough sketch): {effective_sketch_guidance}")
+        add(
+            f"Framing and blocking guide (from rough sketch): {effective_sketch_guidance}",
+            "sketch_guidance",
+        )
     elif sketch_attached and not sketch_in_ref_note:
-        parts.append(
+        add(
             "Match the exact composition, camera angle, and subject blocking from the attached "
-            "rough framing sketch while rendering photorealistic scene details and textures."
+            "rough framing sketch while rendering photorealistic scene details and textures.",
+            "sketch_attached",
         )
     injected_setting_text = ""
     if not has_set_ref and scene is not None and scene.description:
@@ -4576,21 +4765,19 @@ def compose_still_prompt(
         else:
             short_set = _first_sentences_summary(scene.description, max_sentences=2, max_chars=220)
             injected_setting_text = f"Setting: {short_set or scene.description}"
-        if injected_setting_text:
-            parts.append(injected_setting_text)
+        add(injected_setting_text, "setting")
     singing = manifest.singing_characters(shot)
     singing_ids = {cid for cid, _, _ in singing if cid is not None}
-    if shot.type is ShotType.LIPSYNC:
+    if intent.face is FaceVisibility.SHOWN:
         if len(singing) >= 2:
             names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
             prefix = "Both" if len(singing) == 2 else "All singers (" + names + ")"
-            together_line = (
+            face_line = (
                 f"Both {names} singing together, both faces clearly visible and "
                 "mouths unobstructed."
                 if len(singing) == 2
                 else f"{prefix} singing together, faces clearly visible and mouths unobstructed."
             )
-            parts.append(together_line)
         elif len(visible) > 1 and len(singing) == 1:
             solo_id, solo_char, _ = singing[0]
             solo_label = solo_char.name or solo_id or "lead"
@@ -4598,135 +4785,124 @@ def compose_still_prompt(
             listener_text = join_names(listeners)
             verb = "listen" if len(listeners) > 1 else "listens"
             mouth_noun = "mouths" if len(listeners) > 1 else "mouth"
-            parts.append(
+            face_line = (
                 f"Face clearly visible, mouth unobstructed. Only {solo_label} is singing; "
                 f"{listener_text} {verb} with {mouth_noun} closed."
             )
         else:
-            parts.append("Face clearly visible, mouth unobstructed.")
-    if shot.type.shows_singer:
-        scale_note = (
-            _STYLIZED_FRAMING_SCALE_NOTE.get(effective_framing) if stylized else None
-        ) or _FRAMING_SCALE_NOTE.get(effective_framing, CAMERA_PLACEMENT_NOTE)
-        raw_scale_note = (
-            CAMERA_PLACEMENT_NOTE
-            if (non_portrait_performance and not effective_wide)
-            else scale_note
+            face_line = "Face clearly visible, mouth unobstructed."
+        add(face_line, "lipsync_face", face=FaceVisibility.SHOWN)
+    elif shot.type is ShotType.LIPSYNC:
+        add(
+            "Mouth unobstructed: keep the singing jaw and lips readable in the backlit "
+            "silhouette outline.",
+            "lipsync_silhouette_mouth",
+            face=FaceVisibility.HIDDEN,
         )
-        parts.append(_format_framing_scale_note(raw_scale_note, non_eye_level=non_eye_level))
+    if shot.type.shows_singer:
+        scale_note: str | None = None
+        if intent.dance_full_body and effective_framing is Framing.MEDIUM:
+            scale_note = (
+                _STYLIZED_DANCE_MEDIUM_SCALE_NOTE if intent.stylized else _DANCE_MEDIUM_SCALE_NOTE
+            )
+        elif intent.stylized:
+            scale_note = _STYLIZED_FRAMING_SCALE_NOTE.get(effective_framing)
+        if scale_note is None:
+            scale_note = _FRAMING_SCALE_NOTE.get(effective_framing, CAMERA_PLACEMENT_NOTE)
+        if non_portrait_performance and not effective_wide:
+            add(
+                _format_framing_scale_note(
+                    CAMERA_PLACEMENT_NOTE, non_eye_level=intent.non_eye_level
+                ),
+                "camera_placement",
+            )
+        else:
+            add(
+                _format_framing_scale_note(scale_note, non_eye_level=intent.non_eye_level),
+                "framing_scale_note",
+                framing=effective_framing,
+            )
         if distant_wide:
             distant_note = (
                 "Distant background placement: render the character very small and deep in the "
                 "background scene, never as a large foreground figure, keeping the foreground "
                 "unobstructed"
             )
-            if not silhouette:
-                distant_note += (
-                    "; keep the distant figure barely visible in silhouette, profile, or "
-                    "deep shadow so no tiny frontal face is exposed"
+            if face_hidden:
+                add(
+                    f"{distant_note}; keep the distant figure barely visible in silhouette, "
+                    "profile, or deep shadow so no tiny frontal face is exposed.",
+                    "distant_placement",
+                    face=FaceVisibility.HIDDEN,
+                    framing=Framing.WIDE,
                 )
-            parts.append(f"{distant_note}.")
+            else:
+                add(f"{distant_note}.", "distant_placement", framing=Framing.WIDE)
         if plate_attached and _AXIAL_CORRIDOR_SPACE_RE.search(f"{shot.setting or ''} {raw_still}"):
-            parts.append(
+            add(
                 "Orient the subject along the space's lengthwise depth axis "
-                "(never facing or walking sideways into a side wall)."
+                "(never facing or walking sideways into a side wall).",
+                "axial_orientation",
             )
-        rear_view = shot.type is not ShotType.LIPSYNC and is_rear_view_prompt(raw_still)
-        if rear_view:
-            parts.append(
+        if intent.rear_view:
+            add(
                 "Camera behind subject (rear view): show only the back of the head and back of "
-                "the outfit, turned completely away from the camera with face out of view."
+                "the outfit, turned completely away from the camera with face out of view.",
+                "rear_view",
+                face=FaceVisibility.HIDDEN,
             )
-        hide_facial = rear_view or silhouette or effective_wide
-        preserve_facial_accessories = not (rear_view or silhouette)
+        hide_facial = intent.rear_view or silhouette or effective_wide
+        preserve_facial_accessories = not (intent.rear_view or silhouette)
         has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
         lead_noun = "The singer" if has_lipsync else "The character"
-        if not silhouette and len(visible) == 1:
-            char_id, character, state_id = visible[0]
+
+        def _character_look(idx: int, character: Character, state_id: str | None) -> str:
             has_ref = _character_has_still_ref(
-                0, plate_attached=plate_attached, bound_references=bound_references
+                idx, plate_attached=plate_attached, bound_references=bound_references
             )
             if has_ref:
-                look = _compact_identity_anchor(
+                return _compact_identity_anchor(
                     character,
                     state_id,
                     framing=effective_framing,
                     pin_details=pin_character_details,
-                    fallback_wardrobe=fallback_wardrobe,
+                    fallback_wardrobe=(
+                        fallback_wardrobe
+                        if idx == 0
+                        else uses_fallback_wardrobe_sheet(character, state_id)
+                    ),
                     hide_facial=hide_facial,
                     preserve_accessories=preserve_facial_accessories,
                 )
-            else:
-                look = _look(
-                    character,
-                    state_id,
-                    framing=effective_framing,
-                    pin_details=pin_character_details,
+            look = _look(
+                character,
+                state_id,
+                framing=effective_framing,
+                pin_details=pin_character_details,
+            )
+            if look and hide_facial:
+                look = scrub_frontal_facial_details(
+                    look, preserve_accessories=preserve_facial_accessories
                 )
-                if look and hide_facial:
-                    look = scrub_frontal_facial_details(
-                        look, preserve_accessories=preserve_facial_accessories
-                    )
+            return look
+
+        if not silhouette and len(visible) == 1:
+            char_id, character, state_id = visible[0]
+            look = _character_look(0, character, state_id)
             if look:
                 if len(manifest.characters) <= 1 or char_id is None:
-                    parts.append(f"{lead_noun}: {look}")
+                    add(f"{lead_noun}: {look}", "character_look")
                 else:
                     label = character.name or char_id
-                    parts.append(f"{lead_noun} ({label}): {look}")
+                    add(f"{lead_noun} ({label}): {look}", "character_look")
         elif not silhouette and len(visible) > 1:
             primary_id, primary_char, primary_state = visible[0]
-            lead_has_ref = _character_has_still_ref(
-                0, plate_attached=plate_attached, bound_references=bound_references
-            )
-            if lead_has_ref:
-                lead_look = _compact_identity_anchor(
-                    primary_char,
-                    primary_state,
-                    framing=effective_framing,
-                    pin_details=pin_character_details,
-                    fallback_wardrobe=fallback_wardrobe,
-                    hide_facial=hide_facial,
-                    preserve_accessories=preserve_facial_accessories,
-                )
-            else:
-                lead_look = _look(
-                    primary_char,
-                    primary_state,
-                    framing=effective_framing,
-                    pin_details=pin_character_details,
-                )
-                if lead_look and hide_facial:
-                    lead_look = scrub_frontal_facial_details(
-                        lead_look, preserve_accessories=preserve_facial_accessories
-                    )
+            lead_look = _character_look(0, primary_char, primary_state)
             if lead_look:
                 label = primary_char.name or primary_id or "lead"
-                parts.append(f"{lead_noun} ({label}): {lead_look}")
+                add(f"{lead_noun} ({label}): {lead_look}", "character_look")
             for sec_idx, (sec_id, sec_char, sec_state) in enumerate(visible[1:], start=1):
-                sec_has_ref = _character_has_still_ref(
-                    sec_idx, plate_attached=plate_attached, bound_references=bound_references
-                )
-                if sec_has_ref:
-                    sec_look = _compact_identity_anchor(
-                        sec_char,
-                        sec_state,
-                        framing=effective_framing,
-                        pin_details=pin_character_details,
-                        fallback_wardrobe=uses_fallback_wardrobe_sheet(sec_char, sec_state),
-                        hide_facial=hide_facial,
-                        preserve_accessories=preserve_facial_accessories,
-                    )
-                else:
-                    sec_look = _look(
-                        sec_char,
-                        sec_state,
-                        framing=effective_framing,
-                        pin_details=pin_character_details,
-                    )
-                    if sec_look and hide_facial:
-                        sec_look = scrub_frontal_facial_details(
-                            sec_look, preserve_accessories=preserve_facial_accessories
-                        )
+                sec_look = _character_look(sec_idx, sec_char, sec_state)
                 if sec_look:
                     sec_label = sec_char.name or sec_id or "performer"
                     role_prefix = (
@@ -4734,7 +4910,7 @@ def compose_still_prompt(
                         if sec_id in singing_ids
                         else f"Also in frame ({sec_label})"
                     )
-                    parts.append(f"{role_prefix}: {sec_look}")
+                    add(f"{role_prefix}: {sec_look}", "character_look")
     chapter = manifest.find_chapter(shot.chapter_id)
     palette = chapter.palette if chapter and chapter.palette else bible.palette
     lighting = chapter.lighting if chapter and chapter.lighting else bible.lighting
@@ -4753,9 +4929,9 @@ def compose_still_prompt(
         if active_states:
             lighting = filter_look_for_state(lighting, active_states)
             shot_style = filter_look_for_state(shot_style, active_states)
-    parts.append(_style_line(shot_style, palette, lighting))
+    add(_style_line(shot_style, palette, lighting), "style")
     if shot.palette_mode is not None:
-        parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
+        add(_PALETTE_MODE_CUES[shot.palette_mode], "palette_mode")
     include_performer_notes = shot.type.shows_singer or bool(shot.characters)
     active_exclusions = [
         *(exclusion_core(e) for e in bible.exclusions),
@@ -4774,23 +4950,24 @@ def compose_still_prompt(
                 surface_parts.append(prop.description)
         surface_text = " ".join(surface_parts)
         if _PAPER_SURFACE_RE.search(surface_text):
-            parts.append(
+            add(
                 "Surface detail: keep all visible book, notebook, and paper pages completely "
-                "blank, clean, and empty with pure unmarked paper texture."
+                "blank, clean, and empty with pure unmarked paper texture.",
+                "blank_paper",
             )
         if _SIGNAGE_SURFACE_RE.search(surface_text):
-            parts.append(
+            add(
                 "Surface detail: render all signs, neon tubes, storefronts, posters, and screens "
                 "strictly as pure abstract geometric light shapes or clean blank panels with "
-                "completely unmarked surfaces."
+                "completely unmarked surfaces.",
+                "blank_signage",
             )
-    parts.extend(
-        _bible_constraint_clauses(
-            bible,
-            extra_learned_rules=extra_learned_rules,
-            include_performer_notes=include_performer_notes,
-        )
-    )
+    for text in _bible_constraint_clauses(
+        bible,
+        extra_learned_rules=extra_learned_rules,
+        include_performer_notes=include_performer_notes,
+    ):
+        add(text, "bible_constraint")
     echo = _pose_prop_continuity_echo(
         raw_still,
         shot.camera_angle,
@@ -4798,11 +4975,56 @@ def compose_still_prompt(
         has_subject=bool(visible),
     )
     if echo:
-        parts.append(echo)
+        add(echo, "pose_prop_echo")
+    return intent, clauses
+
+
+def compose_still_prompt(
+    manifest: Manifest,
+    shot: Shot,
+    plate_attached: bool = False,
+    *,
+    props_attached: bool = False,
+    reference_notation: str = "prose",
+    bound_references: list[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    sketch_attached: bool = False,
+    sketch_guidance: str | None = None,
+    pin_character_details: bool = True,
+    prompt_cue: str | None = None,
+    prompt_profile: str | None = None,
+    extra_learned_rules: Sequence[str] | None = None,
+    dialect: PromptDialectSpec | None = None,
+) -> str:
+    """The prompt for a shot's still.
+
+    With a set plate attached as a reference image, the plate carries the location, so its
+    multi-paragraph text description is left out and a concise mapping note explains the refs.
+    """
+    prompt_cue = _legacy_compat.composer_prompt_cue(prompt_cue, prompt_profile, is_motion=False)
+    prompt_cue, reference_notation = _resolve_dialect(
+        prompt_cue, reference_notation, dialect, is_motion=False
+    )
+    intent, clauses = compose_still_clauses(
+        manifest,
+        shot,
+        plate_attached,
+        props_attached=props_attached,
+        reference_notation=reference_notation,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        sketch_attached=sketch_attached,
+        sketch_guidance=sketch_guidance,
+        pin_character_details=pin_character_details,
+        extra_learned_rules=extra_learned_rules,
+    )
+    for conflict in find_clause_conflicts(intent, clauses):
+        log.warning("Still prompt clause conflict on shot %s: %s", shot.id, conflict.describe())
     return _finalize_prompt(
-        parts,
-        style=bible.style,
+        [c.text for c in clauses],
+        style=manifest.visual_bible.style,
         prompt_cue=prompt_cue,
+        youthful=_lead_is_youthful(manifest, shot),
     )
 
 
@@ -5061,6 +5283,301 @@ def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
     )
 
 
+def resolve_motion_intent(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    previz_attached: bool = False,
+    supports_internal_cuts: bool = False,
+    max_internal_cuts_per_sec: float = 0.5,
+) -> MotionIntent:
+    """Resolve every axis the motion prompt asserts, once, with explicit precedence.
+
+    Clause gates in :func:`compose_motion_clauses` read only from this object so two clauses can
+    never independently reach opposite conclusions (e.g. hard cuts vs a locked single take).
+    """
+    raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
+    if shot.video.prompt_override:
+        raw_motion = scrub_freeze_words(strip_still_words(shot.video.prompt_override))
+    else:
+        visual_ctx_parts = [raw_still]
+        for prop in manifest.visual_bible.resolve_props(shot.props):
+            visual_ctx_parts.append(f"{prop.name} {prop.description}")
+        for _, char, _ in manifest.visible_characters(shot):
+            visual_ctx_parts.append(f"{char.name} {char.appearance}")
+        visual_context = " ".join(part for part in visual_ctx_parts if part)
+        sanitized = scrub_freeze_words(strip_still_words(shot.motion_prompt))
+        sanitized = scrub_audio_arrangement_cues(sanitized, visual_context=visual_context)
+        sanitized = scrub_emissive_eye_glitches(
+            sanitized, visual_context=visual_context, style=manifest.visual_bible.style
+        )
+        if shot.type is ShotType.LIPSYNC:
+            sanitized = scrub_lipsync_mouth_conflicts(sanitized)
+        raw_motion = sanitized
+
+    internal_cuts: tuple[SubCutBlock, ...] = ()
+    if (
+        supports_internal_cuts
+        and shot.internal_cuts
+        and shot.type is not ShotType.LIPSYNC
+        and not shot.singers
+    ):
+        from mvdirector.planning.multicut import sanitize_internal_cuts
+
+        internal_cuts = tuple(
+            sanitize_internal_cuts(
+                shot.internal_cuts,
+                clip_duration=shot.duration,
+                max_cuts_per_sec=max_internal_cuts_per_sec,
+            )
+        )
+    cut_mode = CutMode.CUTS if (shot.allow_cuts or internal_cuts) else CutMode.SINGLE_TAKE
+
+    if cut_mode is CutMode.CUTS:
+        camera = CameraMotion.CUTS
+    elif is_static_camera_motion_prompt(raw_motion):
+        camera = CameraMotion.LOCKED
+    elif _ACTIVE_CAMERA_MOVE_RE.search(raw_motion):
+        camera = CameraMotion.MOVING
+    elif previz_attached:
+        camera = CameraMotion.PREVIZ
+    elif shot.type is ShotType.BROLL:
+        camera = CameraMotion.DRIFT
+    else:
+        camera = CameraMotion.UNSPECIFIED
+
+    if shot.type is ShotType.LIPSYNC:
+        mouth = MouthState.SINGING
+    elif shot.lock_mouth and shot.type.shows_singer:
+        mouth = MouthState.CLOSED
+    else:
+        mouth = MouthState.FREE
+
+    return MotionIntent(
+        cut_mode=cut_mode,
+        camera=camera,
+        mouth=mouth,
+        framing=effective_shot_framing(shot, raw_motion, secondary_text=raw_still),
+        internal_cuts=internal_cuts,
+        raw_motion=raw_motion,
+        raw_still=raw_still,
+    )
+
+
+def compose_motion_clauses(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    video_config: VideoConfig | None = None,
+    reference_notation: str = "prose",
+    has_audio_video: bool = False,
+    previz_attached: bool = False,
+    bound_references: list[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    pin_character_details: bool = True,
+    extra_learned_rules: Sequence[str] | None = None,
+    supports_internal_cuts: bool = False,
+    max_internal_cuts_per_sec: float = 0.5,
+) -> tuple[MotionIntent, list[Clause]]:
+    """Resolve the shot's motion intent and build its tagged prompt clauses (pre-finalize)."""
+    intent = resolve_motion_intent(
+        manifest,
+        shot,
+        previz_attached=previz_attached,
+        supports_internal_cuts=supports_internal_cuts,
+        max_internal_cuts_per_sec=max_internal_cuts_per_sec,
+    )
+    single_take = video_config.motion_single_take if video_config is not None else True
+    no_subtitles = video_config.motion_no_subtitles if video_config is not None else True
+    no_music = video_config.motion_no_music if video_config is not None else True
+    include_lyrics = video_config.motion_include_lyrics if video_config is not None else False
+    cuts = intent.cut_mode is CutMode.CUTS
+    raw_motion = intent.raw_motion
+    raw_still_text = intent.raw_still
+
+    clauses: list[Clause] = []
+
+    def add(text: str, source: str, **asserts: Enum) -> None:
+        if text and text.strip():
+            clauses.append(Clause(text, {Axis(k): v for k, v in asserts.items()}, source=source))
+
+    if previz_attached:
+        previz_surface = (
+            "realistic textures and lighting"
+            if is_realistic_style(manifest.visual_bible.style)
+            else "the target visual style's textures and lighting"
+        )
+        add(
+            "Use the previz reference video to define the pacing, camera angles, camera "
+            f"movement, and framing, mapping {previz_surface} onto the scene.",
+            "previz",
+        )
+        if shot.previz_mapping.strip():
+            add(f"Stand-in mapping: {shot.previz_mapping.strip()}", "previz_mapping")
+    if cuts:
+        add(_montage_synopsis(manifest, [shot]), "montage_synopsis", cut_mode=CutMode.CUTS)
+    if intent.internal_cuts:
+        from mvdirector.planning.multicut import format_multicut_prompt
+
+        add(
+            format_multicut_prompt(list(intent.internal_cuts), base_motion_prompt=raw_motion),
+            "multicut_block",
+            cut_mode=CutMode.CUTS,
+        )
+    else:
+        add(raw_motion, "planner_motion")
+    if reference_notation == "tags":
+        add("Animate starting from @image1.", "tag_anchor")
+    video_ref_note = _video_reference_note(
+        reference_notation, bound_references, prop_names=bound_prop_names
+    )
+    if video_ref_note is not None:
+        add(video_ref_note, "video_reference_note")
+    if cuts:
+        add(
+            "Hard cuts between distinct camera angles within the clip while keeping the "
+            "character, wardrobe, and location consistent across every cut.",
+            "hard_cuts",
+            cut_mode=CutMode.CUTS,
+        )
+    if intent.mouth is MouthState.SINGING:
+        target_audio = (
+            "in time with the vocal in @video1"
+            if (has_audio_video and reference_notation == "tags")
+            else "in time with the vocal"
+        )
+        singing = manifest.singing_characters(shot)
+        visible = manifest.visible_characters(shot)
+        if len(singing) >= 2:
+            names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
+            lead = f"Both {names}" if len(singing) == 2 else names
+            sing_line = f"{lead} sing together with clear, natural mouth movement {target_audio}."
+        elif len(singing) == 1 and len(visible) > 1:
+            solo_id, solo_char, _ = singing[0]
+            solo_label = solo_char.name or solo_id or "The singer"
+            listeners = [c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id]
+            listener_text = join_names(listeners)
+            keep_verb = "keep" if len(listeners) > 1 else "keeps"
+            react_verb = "react" if len(listeners) > 1 else "reacts"
+            mouth_noun = "mouths" if len(listeners) > 1 else "mouth"
+            sing_line = (
+                f"{solo_label} sings with clear, natural mouth movement {target_audio} while "
+                f"{listener_text} {keep_verb} {mouth_noun} gently closed (not singing) and "
+                f"{react_verb} with natural silent presence (eyes tracking, subtle head tilt, "
+                f"natural blinking, gentle breathing and posture shifts)."
+            )
+        elif len(singing) == 1 and len(manifest.characters) > 1 and singing[0][0] is not None:
+            solo_id, solo_char, _ = singing[0]
+            solo_label = solo_char.name or solo_id or "The singer"
+            sing_line = f"{solo_label} sings with clear, natural mouth movement {target_audio}."
+        else:
+            sing_line = f"The singer sings with clear, natural mouth movement {target_audio}."
+        add(sing_line, "lipsync_singing", mouth=MouthState.SINGING)
+        add(_vocal_performance_cue(manifest, shot), "vocal_performance_cue")
+        lyrics = format_lyrics_for_motion_prompt(shot.lyrics)
+        if include_lyrics and lyrics:
+            add(f'The song lyrics are: "{lyrics}".', "lyrics")
+        if (
+            not cuts
+            and "background lock:" not in raw_motion.lower()
+            and not _EXPLICIT_BG_ACTIVITY_RE.search(f"{raw_still_text} {raw_motion}")
+        ):
+            add(LIPSYNC_BACKGROUND_LOCK, "lipsync_background_lock", cut_mode=CutMode.SINGLE_TAKE)
+    elif intent.mouth is MouthState.CLOSED:
+        if len(manifest.visible_characters(shot)) > 1:
+            add(
+                "Keep all subjects' mouths relaxed and closed throughout.",
+                "lock_mouth",
+                mouth=MouthState.CLOSED,
+            )
+        else:
+            add(
+                "Keep the subject's mouth relaxed and closed throughout.",
+                "lock_mouth",
+                mouth=MouthState.CLOSED,
+            )
+    if single_take and not cuts:
+        framing = _FRAMING_LABEL[intent.framing]
+        add(
+            f"Maintain {framing} framing throughout. Single continuous shot, no cuts.",
+            "single_take_framing",
+            cut_mode=CutMode.SINGLE_TAKE,
+            framing=intent.framing,
+        )
+    if not cuts and 0.0 < shot.duration <= 1.6:
+        add(
+            "Short clip: execute one single smooth, continuous movement with grounded timing.",
+            "short_clip",
+            cut_mode=CutMode.SINGLE_TAKE,
+        )
+    elif (
+        not cuts
+        and shot.duration > 1.6
+        and shot.video_role is not VideoRole.DANCE_SEQUENCE
+        and (shot.type.shows_singer or bool(shot.characters))
+    ):
+        add(
+            "Single unbroken physical arc: commit to one steady direction, natural human weight, "
+            "and calm grounded pacing from start to finish.",
+            "physical_arc",
+            cut_mode=CutMode.SINGLE_TAKE,
+        )
+    if intent.camera is CameraMotion.DRIFT:
+        add(
+            "Maintain a gentle, continuous camera drift from the very first frame so the scene "
+            "stays visibly alive.",
+            "broll_drift",
+            camera=CameraMotion.DRIFT,
+            cut_mode=CutMode.SINGLE_TAKE,
+        )
+    include_performer_notes = shot.type.shows_singer or bool(shot.characters)
+    if (
+        intent.camera is CameraMotion.LOCKED
+        and "locked identically to the opening frame" not in raw_motion.lower()
+    ):
+        if include_performer_notes:
+            locked_text = (
+                "Keep focal length, camera distance, and subject framing locked identically to "
+                "the opening frame throughout (keeping camera distance and lens framing steady), "
+                "while animating clear, continuous in-scene motion (natural subject movement, "
+                "subtle breathing or gaze shifts, shifting light or shadows, or swaying "
+                "fabric) so the scene stays visibly alive."
+            )
+        else:
+            locked_text = (
+                "Keep focal length, camera distance, and framing locked identically to "
+                "the opening frame throughout (keeping camera distance and lens framing steady), "
+                "while animating clear, continuous ambient motion (shifting light, reflections, "
+                "or shadows, swaying foliage or fabric, or gentle environmental movement) so the "
+                "scene stays visibly alive."
+            )
+        add(
+            locked_text,
+            "locked_camera",
+            camera=CameraMotion.LOCKED,
+            cut_mode=CutMode.SINGLE_TAKE,
+        )
+    if no_subtitles and manifest.mode is not ProjectMode.MIX:
+        add("No subtitles, no text.", "no_subtitles")
+    if no_music:
+        add("No music.", "no_music")
+    if pin_character_details:
+        for text in _pinned_motion_clauses(manifest, shot):
+            add(text, "pinned_character")
+    shot_style = _scoped_style(manifest, [shot])
+    if shot_style:
+        add(f"Style: {shot_style}.", "style")
+    if shot.palette_mode is not None:
+        add(_PALETTE_MODE_CUES[shot.palette_mode], "palette_mode")
+    for text in _bible_constraint_clauses(
+        manifest.visual_bible,
+        extra_learned_rules=extra_learned_rules,
+        include_performer_notes=include_performer_notes,
+    ):
+        add(text, "bible_constraint")
+    return intent, clauses
+
+
 def compose_motion_prompt(
     manifest: Manifest,
     shot: Shot,
@@ -5084,194 +5601,27 @@ def compose_motion_prompt(
     prompt_cue, reference_notation = _resolve_dialect(
         prompt_cue, reference_notation, dialect, is_motion=True
     )
-    single_take = video_config.motion_single_take if video_config is not None else True
-    no_subtitles = video_config.motion_no_subtitles if video_config is not None else True
-    no_music = video_config.motion_no_music if video_config is not None else True
-    include_lyrics = video_config.motion_include_lyrics if video_config is not None else False
-
-    parts: list[str] = []
-    if previz_attached:
-        previz_surface = (
-            "realistic textures and lighting"
-            if is_realistic_style(manifest.visual_bible.style)
-            else "the target visual style's textures and lighting"
-        )
-        parts.append(
-            "Use the previz reference video to define the pacing, camera angles, camera "
-            f"movement, and framing, mapping {previz_surface} onto the scene."
-        )
-        if shot.previz_mapping.strip():
-            parts.append(f"Stand-in mapping: {shot.previz_mapping.strip()}")
-    active_internal_cuts = []
-    if (
-        supports_internal_cuts
-        and shot.internal_cuts
-        and shot.type is not ShotType.LIPSYNC
-        and not shot.singers
-    ):
-        from mvdirector.planning.multicut import format_multicut_prompt, sanitize_internal_cuts
-
-        active_internal_cuts = sanitize_internal_cuts(
-            shot.internal_cuts,
-            clip_duration=shot.duration,
-            max_cuts_per_sec=max_internal_cuts_per_sec,
-        )
-    effective_allow_cuts = bool(shot.allow_cuts or active_internal_cuts)
-    if effective_allow_cuts:
-        parts.append(_montage_synopsis(manifest, [shot]))
-    raw_still_text = (shot.still.prompt_override or shot.still_prompt).strip()
-    if shot.video.prompt_override:
-        raw_motion = scrub_freeze_words(strip_still_words(shot.video.prompt_override))
-    else:
-        visual_ctx_parts = [raw_still_text]
-        for prop in manifest.visual_bible.resolve_props(shot.props):
-            visual_ctx_parts.append(f"{prop.name} {prop.description}")
-        for _, char, _ in manifest.visible_characters(shot):
-            visual_ctx_parts.append(f"{char.name} {char.appearance}")
-        visual_context = " ".join(part for part in visual_ctx_parts if part)
-        sanitized = scrub_freeze_words(strip_still_words(shot.motion_prompt))
-        sanitized = scrub_audio_arrangement_cues(sanitized, visual_context=visual_context)
-        sanitized = scrub_emissive_eye_glitches(
-            sanitized, visual_context=visual_context, style=manifest.visual_bible.style
-        )
-        if shot.type is ShotType.LIPSYNC:
-            sanitized = scrub_lipsync_mouth_conflicts(sanitized)
-        raw_motion = sanitized
-    if active_internal_cuts:
-        parts.append(format_multicut_prompt(active_internal_cuts, base_motion_prompt=raw_motion))
-    else:
-        parts.append(raw_motion)
-    if reference_notation == "tags":
-        parts.append("Animate starting from @image1.")
-    video_ref_note = _video_reference_note(
-        reference_notation, bound_references, prop_names=bound_prop_names
+    intent, clauses = compose_motion_clauses(
+        manifest,
+        shot,
+        video_config=video_config,
+        reference_notation=reference_notation,
+        has_audio_video=has_audio_video,
+        previz_attached=previz_attached,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        pin_character_details=pin_character_details,
+        extra_learned_rules=extra_learned_rules,
+        supports_internal_cuts=supports_internal_cuts,
+        max_internal_cuts_per_sec=max_internal_cuts_per_sec,
     )
-    if video_ref_note is not None:
-        parts.append(video_ref_note)
-    if effective_allow_cuts:
-        parts.append(
-            "Hard cuts between distinct camera angles within the clip while keeping the "
-            "character, wardrobe, and location consistent across every cut."
-        )
-    if shot.type is ShotType.LIPSYNC:
-        target_audio = (
-            "in time with the vocal in @video1"
-            if (has_audio_video and reference_notation == "tags")
-            else "in time with the vocal"
-        )
-        singing = manifest.singing_characters(shot)
-        visible = manifest.visible_characters(shot)
-        if len(singing) >= 2:
-            names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
-            lead = f"Both {names}" if len(singing) == 2 else names
-            parts.append(f"{lead} sing together with clear, natural mouth movement {target_audio}.")
-        elif len(singing) == 1 and len(visible) > 1:
-            solo_id, solo_char, _ = singing[0]
-            solo_label = solo_char.name or solo_id or "The singer"
-            listeners = [c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id]
-            listener_text = join_names(listeners)
-            keep_verb = "keep" if len(listeners) > 1 else "keeps"
-            react_verb = "react" if len(listeners) > 1 else "reacts"
-            mouth_noun = "mouths" if len(listeners) > 1 else "mouth"
-            parts.append(
-                f"{solo_label} sings with clear, natural mouth movement {target_audio} while "
-                f"{listener_text} {keep_verb} {mouth_noun} gently closed (not singing) and "
-                f"{react_verb} with natural silent presence (eyes tracking, subtle head tilt, "
-                f"natural blinking, gentle breathing and posture shifts)."
-            )
-        elif len(singing) == 1 and len(manifest.characters) > 1 and singing[0][0] is not None:
-            solo_id, solo_char, _ = singing[0]
-            solo_label = solo_char.name or solo_id or "The singer"
-            parts.append(f"{solo_label} sings with clear, natural mouth movement {target_audio}.")
-        else:
-            parts.append(f"The singer sings with clear, natural mouth movement {target_audio}.")
-        parts.append(_vocal_performance_cue(manifest, shot))
-        lyrics = format_lyrics_for_motion_prompt(shot.lyrics)
-        if include_lyrics and lyrics:
-            parts.append(f'The song lyrics are: "{lyrics}".')
-        if (
-            not effective_allow_cuts
-            and "background lock:" not in raw_motion.lower()
-            and not _EXPLICIT_BG_ACTIVITY_RE.search(f"{raw_still_text} {raw_motion}")
-        ):
-            parts.append(LIPSYNC_BACKGROUND_LOCK)
-    elif shot.lock_mouth and shot.type.shows_singer:
-        if len(manifest.visible_characters(shot)) > 1:
-            parts.append("Keep all subjects' mouths relaxed and closed throughout.")
-        else:
-            parts.append("Keep the subject's mouth relaxed and closed throughout.")
-    if single_take and not effective_allow_cuts:
-        effective_framing = effective_shot_framing(shot, raw_motion, secondary_text=raw_still_text)
-        framing = _FRAMING_LABEL[effective_framing]
-        parts.append(f"Maintain {framing} framing throughout. Single continuous shot, no cuts.")
-    if not effective_allow_cuts and 0.0 < shot.duration <= 1.6:
-        parts.append(
-            "Short clip: execute one single smooth, continuous movement with grounded timing."
-        )
-    elif (
-        not effective_allow_cuts
-        and shot.duration > 1.6
-        and shot.video_role is not VideoRole.DANCE_SEQUENCE
-        and (shot.type.shows_singer or bool(shot.characters))
-    ):
-        parts.append(
-            "Single unbroken physical arc: commit to one steady direction, natural human weight, "
-            "and calm grounded pacing from start to finish."
-        )
-    if (
-        shot.type is ShotType.BROLL
-        and not shot.allow_cuts
-        and not is_static_camera_motion_prompt(raw_motion)
-        and not _ACTIVE_CAMERA_MOVE_RE.search(raw_motion)
-    ):
-        parts.append(
-            "Maintain a gentle, continuous camera drift from the very first frame so the scene "
-            "stays visibly alive."
-        )
-    include_performer_notes = shot.type.shows_singer or bool(shot.characters)
-    if (
-        not shot.allow_cuts
-        and is_static_camera_motion_prompt(raw_motion)
-        and "locked identically to the opening frame" not in raw_motion.lower()
-    ):
-        if include_performer_notes:
-            parts.append(
-                "Keep focal length, camera distance, and subject framing locked identically to "
-                "the opening frame throughout (keeping camera distance and lens framing steady), "
-                "while animating clear, continuous in-scene motion (natural subject movement, "
-                "subtle breathing or gaze shifts, shifting light or shadows, or swaying "
-                "fabric) so the scene stays visibly alive."
-            )
-        else:
-            parts.append(
-                "Keep focal length, camera distance, and framing locked identically to "
-                "the opening frame throughout (keeping camera distance and lens framing steady), "
-                "while animating clear, continuous ambient motion (shifting light, reflections, "
-                "or shadows, swaying foliage or fabric, or gentle environmental movement) so the "
-                "scene stays visibly alive."
-            )
-    if no_subtitles and manifest.mode is not ProjectMode.MIX:
-        parts.append("No subtitles, no text.")
-    if no_music:
-        parts.append("No music.")
-    if pin_character_details:
-        parts.extend(_pinned_motion_clauses(manifest, shot))
-    shot_style = _scoped_style(manifest, [shot])
-    if shot_style:
-        parts.append(f"Style: {shot_style}.")
-    if shot.palette_mode is not None:
-        parts.append(_PALETTE_MODE_CUES[shot.palette_mode])
-    parts.extend(
-        _bible_constraint_clauses(
-            manifest.visual_bible,
-            extra_learned_rules=extra_learned_rules,
-            include_performer_notes=include_performer_notes,
-        )
-    )
+    for conflict in find_clause_conflicts(intent, clauses):
+        log.warning("Motion prompt clause conflict on shot %s: %s", shot.id, conflict.describe())
     return _finalize_prompt(
-        parts,
+        [c.text for c in clauses],
         style=manifest.visual_bible.style,
         prompt_cue=prompt_cue,
+        youthful=_lead_is_youthful(manifest, shot),
     )
 
 

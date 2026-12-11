@@ -319,3 +319,13 @@ def test_generation_does_not_ping_a_model_that_is_switched_off(project, analysis
     monkeypatch.setattr("mvdirector.comfy.provider.ComfyClient", StopHere)
     result = CliRunner().invoke(app, ["stills", "--skip-preflight", "-p", str(project.root)])
     assert pinged == [] and "stop before the GPU server" in result.output
+
+
+def test_ping_never_caches_anonymous_clients():
+    # Anonymous clients used to be cached by id(); a new client reusing a garbage-collected
+    # client's address then skipped its ping. Same object, flipped answer: must re-ping.
+    client = Answers()
+    ping_llm(client)
+    client.ok = False
+    with pytest.raises(LLMError, match="not as instructed"):
+        ping_llm(client)

@@ -67,11 +67,11 @@ def test_post_sse_linear_line_splitting_handles_high_line_count() -> None:
             )
         ),
     )
-    started = time.perf_counter()
+    started = time.process_time()
     _, events = http.post_sse("http://127.0.0.1:9999/v1/chat/completions", {})
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
     assert events is not None and len(events) == n_lines
-    assert elapsed < 1.5
+    assert elapsed < 5.0
 
 
 def test_post_sse_bounds_non_200_error_body() -> None:

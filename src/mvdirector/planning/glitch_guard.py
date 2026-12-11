@@ -11,13 +11,17 @@ mid-clip morphs, lip-sync mouth obstructions, and short-clip multi-step action c
 
 Clean shots incur zero LLM calls. Only flagged shots are batched into a targeted LLM rewrite
 request that explains the exact glitch risk and how to rewrite while preserving the story beat.
+
+The same rewrite loop also repairs prose that disagrees with the shot's plan (``lint_shot_intent``):
+lip-sync stills staged with the face hidden, and — when the planner self-reports
+``PromptLabels`` — still framing or camera wording that the composer would read differently.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,7 +29,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
-from mvdirector.models import Manifest, Shot, ShotType, VisualBible
+from mvdirector.models import Framing, Manifest, Shot, ShotType, VisualBible
+from mvdirector.planning import prompts
+from mvdirector.planning.prompt_intent import CameraMotion, PromptLabels
 
 log = logging.getLogger(__name__)
 
@@ -370,12 +376,134 @@ def lint_shot_glitches(
     return findings
 
 
-def lint_manifest_glitches(manifest: Manifest) -> list[GlitchFinding]:
-    """Scan every shot in ``manifest`` for known AI video/image glitch triggers."""
+_FRAMING_SCALE = {Framing.WIDE: 0, Framing.MEDIUM: 1, Framing.MEDIUM_CLOSE: 2, Framing.CLOSE_UP: 3}
+_FRAMING_WORDS = {
+    Framing.WIDE: "wide",
+    Framing.MEDIUM: "medium",
+    Framing.MEDIUM_CLOSE: "medium close-up",
+    Framing.CLOSE_UP: "close-up",
+}
+
+
+def _lipsync_face_hidden_cue(still_prompt: str) -> str | None:
+    """Name the prose cue that stages a lipsync still with the singer's face hidden, if any.
+
+    Backlit silhouettes are deliberately absent: they are a supported lip-sync staging (reference
+    routing and the composer give them a jaw/lip outline cue instead of a visible face).
+    """
+    checks = (
+        ("rear view", prompts.is_rear_view_prompt),
+        ("overhead wide", prompts.is_overhead_wide_prompt),
+        ("hands detail", prompts.is_hands_detail_prompt),
+        ("distant subject", prompts.is_distant_subject_prompt),
+    )
+    for label, predicate in checks:
+        if predicate(still_prompt):
+            return label
+    return None
+
+
+def lint_shot_intent(
+    manifest: Manifest,
+    shot: Shot,
+    labels: PromptLabels | None = None,
+) -> list[GlitchFinding]:
+    """Flag prose that disagrees with the shot's structured fields or the composer's intent.
+
+    The composer resolves framing, face visibility and camera behaviour from the structured
+    fields plus regex cues in the prose. When the prose stages something else (detected by the
+    regex cues, or self-reported by the planner in ``labels``) the composed prompt would ask the
+    model for two different pictures, so the prose is rewritten to match the plan.
+    """
+    findings: list[GlitchFinding] = []
+    if shot.type is ShotType.LIPSYNC:
+        cue = _lipsync_face_hidden_cue(shot.still_prompt)
+        if cue is None and labels is not None and labels.face_visible is False:
+            cue = "planner reports face not visible"
+        if cue is not None:
+            findings.append(
+                GlitchFinding(
+                    shot_id=shot.id,
+                    field="still_prompt",
+                    rule_id="lipsync_face_hidden",
+                    matched=cue,
+                    reason=(
+                        "A lip-sync shot must show the singing face, but still_prompt stages the "
+                        "singer with the face hidden; the composed prompt would demand a clearly "
+                        "visible face and a hidden one at the same time."
+                    ),
+                    rewrite_guidance=(
+                        "Restage Frame 1 with the singer's face and mouth clearly visible to the "
+                        "camera (frontal or gentle three-quarter), keeping the setting, mood and "
+                        "story beat."
+                    ),
+                )
+            )
+    if labels is None:
+        return findings
+    if labels.still_framing is not None and shot.type is not ShotType.BROLL:
+        resolved = prompts.resolve_still_intent(manifest, shot).framing
+        if abs(_FRAMING_SCALE[labels.still_framing] - _FRAMING_SCALE[resolved]) >= 2:
+            findings.append(
+                GlitchFinding(
+                    shot_id=shot.id,
+                    field="still_prompt",
+                    rule_id="framing_label_mismatch",
+                    matched=f"prose={labels.still_framing.value} plan={resolved.value}",
+                    reason=(
+                        f"still_prompt depicts a {_FRAMING_WORDS[labels.still_framing]} frame but "
+                        f"the shot is composed as {_FRAMING_WORDS[resolved]}; the model receives "
+                        "two different shot scales."
+                    ),
+                    rewrite_guidance=(
+                        f"Rewrite still_prompt as an explicit {_FRAMING_WORDS[resolved]} frame, "
+                        "opening with that framing, while keeping subject, setting and mood."
+                    ),
+                )
+            )
+    if labels.camera in ("locked", "moving"):
+        resolved_camera = prompts.resolve_motion_intent(manifest, shot).camera
+        mismatch = (labels.camera == "moving" and resolved_camera is CameraMotion.LOCKED) or (
+            labels.camera == "locked" and resolved_camera is CameraMotion.MOVING
+        )
+        if mismatch:
+            findings.append(
+                GlitchFinding(
+                    shot_id=shot.id,
+                    field="motion_prompt",
+                    rule_id="camera_label_mismatch",
+                    matched=f"intended={labels.camera} parsed={resolved_camera.value}",
+                    reason=(
+                        f"motion_prompt is meant to be a {labels.camera} camera but its wording "
+                        f"reads as {resolved_camera.value}, so the composer would add camera "
+                        "instructions that fight the intended move."
+                    ),
+                    rewrite_guidance=(
+                        "State the camera behaviour unambiguously as "
+                        + (
+                            "one named move (e.g. 'slow push-in' or 'gentle lateral glide') and "
+                            "remove any static/locked-off wording."
+                            if labels.camera == "moving"
+                            else "a locked-off static camera and remove any push/pan/track/zoom "
+                            "wording, keeping subject and ambient motion alive."
+                        )
+                    ),
+                )
+            )
+    return findings
+
+
+def lint_manifest_glitches(
+    manifest: Manifest,
+    prompt_labels: Mapping[str, PromptLabels] | None = None,
+) -> list[GlitchFinding]:
+    """Scan every shot in ``manifest`` for known glitch triggers and prose/intent mismatches."""
     mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
+    labels_by_id = prompt_labels or {}
     findings: list[GlitchFinding] = []
     for shot in manifest.shots:
         findings.extend(lint_shot_glitches(shot, mirror_motif_allowed=mirror_allowed))
+        findings.extend(lint_shot_intent(manifest, shot, labels_by_id.get(shot.id)))
     return findings
 
 
@@ -399,42 +527,15 @@ def _format_rewrite_batch_request(
     return "\n\n".join(blocks)
 
 
-def guard_manifest_glitches(
-    manifest: Manifest,
-    *,
-    llm: LLMClient | None = None,
-) -> GlitchGuardReport:
-    """Lint all shots in ``manifest`` and ask ``llm`` to rewrite only the flagged ones.
+def rewrite_flagged_shots(
+    findings_by_shot: Sequence[tuple[Shot, list[GlitchFinding]]],
+    llm: LLMClient,
+) -> list[str]:
+    """Ask ``llm`` to rewrite only the flagged fields of each flagged shot, in batches.
 
-    Clean shots trigger zero LLM calls. When ``llm`` is ``None`` or temporarily fails,
-    the findings are logged and returned without aborting planning.
+    Returns the ids of shots whose prompts changed. LLM failures skip that batch and keep the
+    original prompts, so a flaky provider never aborts planning.
     """
-    mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
-    findings_by_shot: list[tuple[Shot, list[GlitchFinding]]] = []
-    all_findings: list[GlitchFinding] = []
-    for shot in manifest.shots:
-        shot_findings = lint_shot_glitches(shot, mirror_motif_allowed=mirror_allowed)
-        if shot_findings:
-            findings_by_shot.append((shot, shot_findings))
-            all_findings.extend(shot_findings)
-
-    if not findings_by_shot:
-        return GlitchGuardReport(findings=[], rewritten_shot_ids=[], remaining_findings=[])
-
-    log.info(
-        "AI video glitch guard flagged %d issue(s) across %d shot(s): %s",
-        len(all_findings),
-        len(findings_by_shot),
-        ", ".join(f"{s.id}({','.join(f.rule_id for f in fs)})" for s, fs in findings_by_shot),
-    )
-
-    if llm is None:
-        return GlitchGuardReport(
-            findings=all_findings,
-            rewritten_shot_ids=[],
-            remaining_findings=list(all_findings),
-        )
-
     rewritten_ids: list[str] = []
     for start in range(0, len(findings_by_shot), _REWRITE_BATCH_SIZE):
         chunk = findings_by_shot[start : start + _REWRITE_BATCH_SIZE]
@@ -469,8 +570,51 @@ def guard_manifest_glitches(
                 updated = True
             if updated:
                 rewritten_ids.append(shot.id)
+    return rewritten_ids
 
-    remaining = lint_manifest_glitches(manifest)
+
+def guard_manifest_glitches(
+    manifest: Manifest,
+    *,
+    llm: LLMClient | None = None,
+    prompt_labels: Mapping[str, PromptLabels] | None = None,
+) -> GlitchGuardReport:
+    """Lint all shots in ``manifest`` and ask ``llm`` to rewrite only the flagged ones.
+
+    Clean shots trigger zero LLM calls. When ``llm`` is ``None`` or temporarily fails,
+    the findings are logged and returned without aborting planning.
+    """
+    mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
+    labels_by_id = prompt_labels or {}
+    findings_by_shot: list[tuple[Shot, list[GlitchFinding]]] = []
+    all_findings: list[GlitchFinding] = []
+    for shot in manifest.shots:
+        shot_findings = lint_shot_glitches(shot, mirror_motif_allowed=mirror_allowed)
+        shot_findings += lint_shot_intent(manifest, shot, labels_by_id.get(shot.id))
+        if shot_findings:
+            findings_by_shot.append((shot, shot_findings))
+            all_findings.extend(shot_findings)
+
+    if not findings_by_shot:
+        return GlitchGuardReport(findings=[], rewritten_shot_ids=[], remaining_findings=[])
+
+    log.info(
+        "AI video glitch guard flagged %d issue(s) across %d shot(s): %s",
+        len(all_findings),
+        len(findings_by_shot),
+        ", ".join(f"{s.id}({','.join(f.rule_id for f in fs)})" for s, fs in findings_by_shot),
+    )
+
+    if llm is None:
+        return GlitchGuardReport(
+            findings=all_findings,
+            rewritten_shot_ids=[],
+            remaining_findings=list(all_findings),
+        )
+
+    rewritten_ids = rewrite_flagged_shots(findings_by_shot, llm)
+
+    remaining = lint_manifest_glitches(manifest, prompt_labels)
     if remaining:
         log.warning(
             "AI video glitch guard: %d finding(s) remain after rewrite (%s)",

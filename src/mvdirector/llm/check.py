@@ -134,7 +134,13 @@ def _client_auth_digest(target: object) -> str:
     return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
-def _ping_cache_key(client: object) -> tuple[Any, ...]:
+def _ping_cache_key(client: object) -> tuple[Any, ...] | None:
+    """Cache key for a configured client, or ``None`` when the client has no identity.
+
+    Anonymous clients (no model, URL or provider) are never cached: keying them on ``id()``
+    let a new client inherit a garbage-collected client's cached success when CPython reused
+    its address, so a broken endpoint could skip the ping.
+    """
     target = _unwrap_llm_client(client)
     model = str(getattr(target, "_model", "") or getattr(client, "_model", "") or "")
     url = str(getattr(target, "_url", "") or getattr(client, "_url", "") or "")
@@ -144,9 +150,10 @@ def _ping_cache_key(client: object) -> tuple[Any, ...]:
         if sdk_base is not None:
             url = str(sdk_base)
     provider = str(getattr(target, "_provider", "") or getattr(client, "_provider", "") or "")
+    if not (model or url or provider):
+        return None
     auth_digest = _client_auth_digest(target)
-    instance_scope = id(target) if not (model or url or provider) else None
-    return (type(target).__name__, model, url, provider, auth_digest, instance_scope)
+    return (type(target).__name__, model, url, provider, auth_digest)
 
 
 def ping_llm(client: LLMClient, *, force: bool = False, ttl_seconds: float = 300.0) -> None:
@@ -162,7 +169,7 @@ def ping_llm(client: LLMClient, *, force: bool = False, ttl_seconds: float = 300
         else 0.0
     )
     key = _ping_cache_key(client)
-    if not force and ttl > 0.0:
+    if not force and ttl > 0.0 and key is not None:
         now = time.monotonic()
         with _PING_CACHE_LOCK:
             cached_at = _PING_CACHE.get(key)
@@ -179,7 +186,7 @@ def ping_llm(client: LLMClient, *, force: bool = False, ttl_seconds: float = 300
     )
     if not reply.ok:
         raise LLMError("The model answered, but not as instructed (ok was not true).")
-    if ttl > 0.0:
+    if ttl > 0.0 and key is not None:
         with _PING_CACHE_LOCK:
             _PING_CACHE[key] = time.monotonic()
             _PING_CACHE.move_to_end(key)
