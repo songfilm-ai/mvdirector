@@ -1386,6 +1386,7 @@ class ShotRunner:
                 ):
                     return None, _WorkItem(shot=shot, kind=AssetKind.STILL), None
                 if not self._restore_prior_passing_still(shot):
+                    self._settle_blocked_still_restart(shot)
                     log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
                     return None, None, shot.id
             if state.status is not AssetStatus.PENDING:
@@ -3121,8 +3122,10 @@ class ShotRunner:
                     AssetKind.STILL,
                     client=None if is_profile_aware_client else client,
                 )
-            if shot.still.status is not AssetStatus.PASSED:
+            if shot.still.status is not AssetStatus.PASSED and not (
                 self._restore_prior_passing_still(shot)
+            ):
+                self._settle_blocked_still_restart(shot)
             if shot.still.status is not AssetStatus.PASSED:
                 # Never spend video time on a still that has not passed QC or been accepted.
                 log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
@@ -6228,7 +6231,9 @@ class ShotRunner:
             return False
         is_char_restart = char_fail is not None
         with self._manifest_lock:
-            if not is_char_restart and shot.still.accepted_by_reviewer:
+            # A reviewer-accepted still is a human decision: never wipe it automatically, even
+            # when the video fails on character/identity checks.
+            if shot.still.accepted_by_reviewer:
                 return False
             if shot.still_restarts >= retry.max_still_restarts:
                 return False
@@ -6321,6 +6326,37 @@ class ShotRunner:
         if not passing:
             return None
         return max(passing, key=lambda a: (a.qc.score, a.number))  # type: ignore[union-attr]
+
+    def _settle_blocked_still_restart(self, shot: Shot) -> bool:
+        """Send a still whose automatic restart can no longer run to review.
+
+        After a still restart, the video waits for the new still to pass. When that restart is
+        blocked for a lasting reason (its attempts are used up or a model limit was hit) and no
+        earlier still passed QC, the still used to stay ``PENDING`` forever: never retried, never
+        exhausted, never queued for review, so the video was stranded too. Marking it
+        ``EXHAUSTED`` (best attempt kept) puts the shot in the review queue, where a person can
+        accept a still or reject the shot. A failed still is never auto-passed: videos only
+        render from stills that passed QC or were accepted by a reviewer.
+
+        A repeated identical error (a missing model, a dead endpoint) deliberately stays
+        ``PENDING`` so the next run retries once the environment is fixed.
+        """
+        still = shot.still
+        if still.status is not AssetStatus.PENDING or shot.still_restarts <= 0:
+            return False
+        if not still.attempts or self._same_error_twice(still, still.attempts[-1]):
+            return False
+        model_limit = self._detect_model_limit(shot, AssetKind.STILL, still)
+        attempts_used_up = self._asset_attempts_exhausted(
+            shot,
+            AssetKind.STILL,
+            still,
+            run_start_attempt=still.strategy_reset_through,
+        )
+        if model_limit is None and not attempts_used_up:
+            return False
+        self._mark_exhausted(shot, AssetKind.STILL, still, model_limit=model_limit)
+        return True
 
     def _still_restart_blocked(self, shot: Shot) -> bool:
         """True when an automatic still restart already hit a stopping condition."""

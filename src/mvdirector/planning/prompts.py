@@ -2175,6 +2175,11 @@ Rules:
   * Never describe eyes or non-emissive props as 'glowing', 'glistening', or 'pulsing' light unless
     supernatural/strobe lighting is explicitly intended; use soft catchlights and gentle ambient
     reflections instead.
+  * Use literal, physically grounded verbs for practical lighting changes ('switches on',
+    'brightens', 'reflects', 'shifts'); avoid figurative energy or pyrotechnic verbs ('ignites',
+    'fires up', 'sends a pulse/wave rippling', 'energy/glow spreading from hands') unless literal
+    fire, fireworks, lasers, or VFX overlays are explicitly part of the concept—video models
+    interpret those words literally and spawn unwanted flames, beams, or graphic waveforms.
   * On short clips (< 1.8s), direct ONE single smooth motion beat rather than stacking multiple
     rapid actions; on atmospheric 'broll', include one continuous camera move or clear ambient
     motion from frame 1 so the clip never stalls static.
@@ -2331,6 +2336,9 @@ Rules:
   static architecture, set dressing, or materials fixed in the first frame. Unless you set
   allow_cuts=true, every shot MUST remain a single continuous take with no internal cuts; never
   add subtitles or on-screen text.
+  Describe practical lighting changes with literal verbs ('switches on', 'brightens', 'shifts'),
+  never figurative pyrotechnic ones ('ignites', 'fires up', 'pulse/wave rippling') unless literal
+  fire, lasers, or VFX are part of the concept.
 - prompt_labels: after writing still_prompt and motion_prompt, report what they ACTUALLY depict
   (these labels are audited against the shot's fields, so describe the prose honestly rather than
   echoing the fields): 'still_framing' is the shot scale still_prompt shows ('close_up',

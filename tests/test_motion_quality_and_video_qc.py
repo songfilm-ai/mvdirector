@@ -257,6 +257,43 @@ def test_video_qc_color_drift_respects_intentional_fade_and_montage(
     )
     assert all(c.name != "color_exposure_drift" for c in rep_montage.checks)
 
+    # Static still_prompt terms like 'lens flares' or 'sunset' must NOT disable exposure QC,
+    # and a brightening/strobe motion cue must still catch unrequested crush-to-black darkening.
+    flare_shot = _make_shot(
+        still_prompt="Night portrait with horizontal lens flares and sunset glow on the horizon.",
+        motion_prompt=(
+            "Subject steps forward slowly as a subtle strobe accent flickers behind them."
+        ),
+    )
+    rep_flare = gate.evaluate(
+        tmp_path / "v.mp4",
+        flare_shot,
+        _make_manifest(flare_shot),
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    drift_checks = [c for c in rep_flare.checks if c.name == "color_exposure_drift"]
+    assert len(drift_checks) == 1
+    assert drift_checks[0].status is CheckStatus.FAILED
+    assert "darkening" in drift_checks[0].detail
+
+
+def test_color_exposure_drift_catches_low_key_relative_crush_without_false_positive() -> None:
+    # Low-key night scene (base_luma ~ 0.16) collapsing to near-black (p10_luma ~ 0.03):
+    # absolute luma_drop is only ~0.13 (< 0.22), but relative collapse is ~81% (>= 45%).
+    night_base = np.full((64, 64, 3), [42, 40, 44], dtype=np.uint8)
+    crushed = np.full((64, 64, 3), [8, 8, 8], dtype=np.uint8)
+    collapsed_frames = [night_base.copy() for _ in range(4)] + [crushed.copy() for _ in range(12)]
+    collapsed_rep = measure_color_exposure_drift(collapsed_frames)
+    assert collapsed_rep.stable is False
+    assert any("darkening" in iss for iss in collapsed_rep.issues)
+
+    # Negative case: steady low-key night scene with gentle natural shadow variation must pass.
+    night_dim = np.full((64, 64, 3), [35, 34, 37], dtype=np.uint8)
+    steady_night = [night_base.copy() for _ in range(8)] + [night_dim.copy() for _ in range(8)]
+    assert measure_color_exposure_drift(steady_night).stable is True
+
 
 # ---------------------------------------------------------------------------
 # 3. Non-singing mouth-leak detection
@@ -540,7 +577,8 @@ def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
 
     from mvdirector.generation.runner import _FRAME1_DEFECT_CLAUSE_RE
     from mvdirector.qc.video import (
-        _INTENTIONAL_LIGHTING_SHIFT_RE,
+        _INTENTIONAL_BRIGHTENING_RE,
+        _INTENTIONAL_DARKENING_RE,
         _INTENTIONAL_OPEN_MOUTH_RE,
         _INTENTIONAL_OSCILLATION_RE,
     )
@@ -549,7 +587,8 @@ def test_motion_qc_and_flf2v_regexes_resist_redos() -> None:
     t0 = time.perf_counter()
     for pat in (
         prompts._HIGH_DRIFT_LOCOMOTION_RE,
-        _INTENTIONAL_LIGHTING_SHIFT_RE,
+        _INTENTIONAL_DARKENING_RE,
+        _INTENTIONAL_BRIGHTENING_RE,
         _INTENTIONAL_OPEN_MOUTH_RE,
         _INTENTIONAL_OSCILLATION_RE,
         _FRAME1_DEFECT_CLAUSE_RE,

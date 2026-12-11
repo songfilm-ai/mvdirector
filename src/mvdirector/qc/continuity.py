@@ -445,6 +445,8 @@ def measure_color_exposure_drift(
     *,
     luma_shift_max: float = 0.22,
     chroma_shift_max: float = 0.14,
+    allow_brightening: bool = False,
+    allow_chroma_shift: bool = False,
 ) -> ColorExposureDriftReport:
     """Detect severe unrequested mid-clip exposure crush/blowout or color-cast drift vs Frame 1."""
     if (
@@ -508,15 +510,26 @@ def measure_color_exposure_drift(
 
     issues: list[str] = []
     # Distinguish sudden exposure pops / crush-to-black / highlight blowouts from smooth natural
-    # camera pans across varying room illumination.
-    if luma_drop >= luma_shift_max and (p10_luma <= 0.16 or max_step_jump >= 0.14):
+    # camera pans across varying room illumination. On low-key/night scenes (base_luma ~0.10-0.21),
+    # an absolute 0.22 drop is unreachable even on a near-total crush to black, so also catch a
+    # >=45% relative collapse into near-black (p10_luma <= 0.09).
+    relative_drop = (luma_drop / base_luma) if base_luma >= 0.08 else 0.0
+    if (luma_drop >= luma_shift_max and (p10_luma <= 0.16 or max_step_jump >= 0.14)) or (
+        base_luma >= 0.08 and p10_luma <= 0.09 and relative_drop >= 0.45
+    ):
         issues.append(f"severe mid-clip exposure darkening vs Frame 1 (luma drop {luma_drop:.2f})")
-    elif luma_spike >= luma_shift_max and (p90_luma >= 0.86 or max_step_jump >= 0.14):
+    elif (
+        not allow_brightening
+        and luma_spike >= luma_shift_max
+        and (p90_luma >= 0.86 or max_step_jump >= 0.14)
+    ):
         issues.append(f"severe mid-clip exposure blowout vs Frame 1 (luma spike {luma_spike:.2f})")
     # Mirror the luma smooth-pan guard for chroma: allow gradual camera movement across warm/cool
     # practical lighting while still catching sudden color-cast pops or extreme global washes.
-    if max_chroma_shift >= chroma_shift_max and (
-        max_chroma_shift >= chroma_shift_max + 0.14 or max_chroma_step >= 0.08
+    if (
+        not allow_chroma_shift
+        and max_chroma_shift >= chroma_shift_max
+        and (max_chroma_shift >= chroma_shift_max + 0.14 or max_chroma_step >= 0.08)
     ):
         issues.append(
             f"severe mid-clip color cast shift vs Frame 1 (chroma Δ {max_chroma_shift:.2f})"

@@ -52,11 +52,15 @@ log = logging.getLogger(__name__)
 
 _MOTION_SIDE = 64
 _STATIC_DETAIL = "clip is almost static"
-_INTENTIONAL_LIGHTING_SHIFT_RE = re.compile(
-    r"\b(?:fade\s+to\s+black|fade\s+out|fade\s+in|strobe|strobing|flash(?:es|ing)?|"
-    r"lightning|flicker(?:s|ing)?|color\s+shift|lights?\s+(?:turn|switch|go|cut)\s+(?:off|on|out)|"
-    r"blackout|darken(?:s|ing)?|dim(?:s|ming)?|brighten(?:s|ing)?|flare(?:s|ing)?|"
-    r"headlight(?:s)?\s+sweep|spotlight|laser(?:s)?|neon\s+pulse|sunrise|sunset|explosion)\b",
+_INTENTIONAL_DARKENING_RE = re.compile(
+    r"\b(?:fade\s+to\s+black|fade\s+out|lights?\s+(?:turn|switch|go|cut)\s+(?:off|out)|"
+    r"blackout|darken(?:s|ing)?|dim(?:s|ming)?)\b",
+    re.IGNORECASE,
+)
+_INTENTIONAL_BRIGHTENING_RE = re.compile(
+    r"\b(?:fade\s+in|strobe|strobing|flash(?:es|ing)?|lightning|color\s+shift|"
+    r"lights?\s+(?:turn|switch|go)\s+on|brighten(?:s|ing)?|headlight(?:s)?\s+sweep|"
+    r"explosion)\b",
     re.IGNORECASE,
 )
 _INTENTIONAL_OPEN_MOUTH_RE = re.compile(
@@ -476,20 +480,18 @@ class VideoQC:
         self, frames: list[np.ndarray], shot: Shot
     ) -> CheckResult | None:
         """Flag unrequested mid-clip crush-to-black, exposure blowout, or severe color shift."""
-        prompt_text = " ".join(
-            part
-            for part in (
-                shot.video.prompt_override or shot.motion_prompt,
-                shot.still.prompt_override or shot.still_prompt,
-            )
-            if part
-        )
-        if _INTENTIONAL_LIGHTING_SHIFT_RE.search(prompt_text):
+        # Evaluate intentional lighting transitions against motion_prompt only so static still
+        # terms (e.g. 'lens flares', 'sunset', 'spotlights') never disable clip exposure QC.
+        motion_text = shot.video.prompt_override or shot.motion_prompt or ""
+        if _INTENTIONAL_DARKENING_RE.search(motion_text):
             return None
+        intentional_brightening = bool(_INTENTIONAL_BRIGHTENING_RE.search(motion_text))
         report = continuity_mod.measure_color_exposure_drift(
             frames,
             luma_shift_max=self._cfg.color_drift_luma_max,
             chroma_shift_max=self._cfg.color_drift_chroma_max,
+            allow_brightening=intentional_brightening,
+            allow_chroma_shift=intentional_brightening,
         )
         return CheckResult(
             name="color_exposure_drift",
