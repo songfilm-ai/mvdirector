@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-11
+
+Still-restart review routing and exposure-drift QC fix release — fully backwards compatible with `1.x`. Manifest and analysis schemas (`schema_version` `1`) and configuration are unchanged.
+
 ### Fixed
 
 - **Still restarts no longer strand videos or override reviewers (`generation/runner.py`, `#147`):**
