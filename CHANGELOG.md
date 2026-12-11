@@ -6,15 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-11
+
+Prompt and QC hygiene, Stage 5 assembly reliability, lip-sync background locking, and Mix HUD sizing/persistence release — fully backwards compatible with `1.x`. Manifest and analysis schemas (`schema_version` `1`) are unchanged; `MixHudConfig` gains optional `display_seconds` (default `8.0`).
+
 ### Changed
 
-- **Track profiling and analysis no longer read `# Director Guidance` or `# Style Reference
-  Images` from `style.md`.** Like `Visual direction:` and `Never show:`, they are visual direction,
-  so the musical portion (`musical_style_text`) ends at them. A changed or auto-generated visual
-  brief can no longer shift detected vocal mode, languages, rap/drop cues, meter or genre. Music
-  style and prepare-written `Music style:` text are unaffected. Callers that cache analysis can
-  check `mvdirector.tuning.ANALYSIS_IGNORES_DIRECTOR_GUIDANCE` and key the cache on
-  `musical_style_text(style_md)` instead of the raw file.
+- **Director-guidance isolation in track profiling & analysis (`tuning.py`, `#142`):**
+  - Excludes `# Director Guidance` and `# Style Reference Images` sections in `style.md` from `musical_style_text()` (mirroring `Visual direction:` and `Never show:`) so visual briefs cannot shift detected vocal mode, language, rap/drop cues, meter, or genre. Exposes `ANALYSIS_IGNORES_DIRECTOR_GUIDANCE` so callers can key analysis caches on `musical_style_text(style_md)`.
+- **Scoped particulate prompting & raised video QC floors (`config.py`, `planning/prompts.py`, `#143`):**
+  - Raises `VideoQCConfig.vision_hard_min` default to `0.70` and `vision_character_hard_min` default to `0.65`, removes unnecessary default smoke/haze wording, and scopes particulate clauses in global style to shots and sets that call for them.
+- **Continuous mix joins & vocal lip-sync role routing (`config.py`, `comfy/router.py`, `assemble.py`, `#144`):**
+  - Sets `MixConfig.chapter_fade_seconds` default to `0.0` so chapter boundaries do not dip to black by default, remaps `MULTI_REF_PERFORMANCE` singing shots with isolated vocal audio to `VOCAL_LIPSYNC_CLOSEUP`, excludes `audio_source: "mix"` profiles from vocal-isolated lip-sync, and omits `-shortest` when the assembled video timeline already covers audio duration.
+
+### Fixed
+
+- **Style-aware previz motion phrasing (`planning/prompts.py`, `#141`):** Replaces hardcoded realistic-texture wording in previz motion prompts with style-aware surface phrasing (`is_realistic_style`) and expands non-realistic style patterns.
+- **Stage 5 draft assembly, CFR timebase & splice-click QA (`assemble.py`, `audio/broadcast_qa.py`, `mix_assemble.py`, `api.py`, `#144`):** Hardens draft assembly reliability and constant-frame-rate conformance, restricts unguided splice-click detection to avoid false positives on percussive transients, and limits mix audio click QA to actual chapter boundary joins.
+- **Lip-sync background-lock retries & vocal-demotion guards (`planning/prompts.py`, `retry.py`, `generation/runner.py`, `#145`):**
+  - Appends `LIPSYNC_BACKGROUND_LOCK` to single-take lip-sync shots without explicit background activity, distinguishes `background_drift` from `lipsync_tracking` failures to inject `LIPSYNC_STRICT_BACKGROUND_LOCK` on prompt rewrites, detects persistent background-drift `model_limit` exhaustion, and prevents vocal-to-broll demotion on background-drift failures.
+- **Content-fit Mix HUD & timed intro fade (`mix_assemble.py`, `config.py`, `#145`):**
+  - Sizes Mix HUD pills to measured `meta_line` and `title_line` widths (capped at `36%` frame width instead of forcing a `36%` minimum) and adds `MixHudConfig.display_seconds` (default `8.0`, `null`/`0` for persistent) driving per-chapter FFmpeg alpha fade-in/fade-out and `enable` windows on both card and spectrum overlays.
 
 ## [1.8.0] - 2026-12-10
 
