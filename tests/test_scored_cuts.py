@@ -415,9 +415,7 @@ def test_anticipation_steps_down_to_one_frame_at_fast_tempos() -> None:
     # Verify interior cuts are shifted by 1 frame (not 2) ahead of a beat.
     beat_set = set(beats)
     one_frame = round(1 / 24, 3)
-    assert any(
-        any(abs((c + one_frame) - b) <= 0.002 for b in beat_set) for c in cuts_2f[1:-1]
-    )
+    assert any(any(abs((c + one_frame) - b) <= 0.002 for b in beat_set) for c in cuts_2f[1:-1])
 
 
 def test_drop_payoff_widens_opening_shot_after_rising_build() -> None:

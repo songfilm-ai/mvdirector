@@ -1177,9 +1177,9 @@ def scored_cut_points(
         inside = [t for t in times if section.start < t < section.end]
         salience = _candidate_salience(ctx, inside, section.profile, hints)
         cuts.extend(
-            _solve_section(
-                ctx, section, inside, salience, locks=locks, drop_payoff=follows_rising
-            )[1:]
+            _solve_section(ctx, section, inside, salience, locks=locks, drop_payoff=follows_rising)[
+                1:
+            ]
         )
     cuts = sorted({round(c, 3) for c in cuts})
     if cuts[0] != 0.0:

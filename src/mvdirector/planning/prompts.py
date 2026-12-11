@@ -2688,6 +2688,8 @@ _AXIAL_CORRIDOR_SPACE_RE = re.compile(
     r"\b(?:corridor|tunnel|alley|alleyway|hallway|stairwell|aisle|catwalk|narrow passage)\b",
     re.IGNORECASE,
 )
+
+
 def _format_framing_scale_note(note: str, *, non_eye_level: bool) -> str:
     """Strip eye-height placement claims when the shot uses a non-eye-level elevation."""
     if not non_eye_level:

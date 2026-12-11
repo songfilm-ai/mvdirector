@@ -1193,7 +1193,7 @@ def test_distant_wide_omits_closeup_face_directive() -> None:
 
 
 def test_axial_corridor_adds_lengthwise_orientation_guard() -> None:
-    """Narrow axial spaces with a set plate must orient the subject lengthwise, even without lateral cues."""
+    """Narrow axial spaces with a plate orient the subject lengthwise, even without lateral cues."""
     for angle, prompt in [
         (
             "side profile tracking",

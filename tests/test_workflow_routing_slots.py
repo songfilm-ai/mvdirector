@@ -1883,7 +1883,7 @@ def test_distant_wide_shot_preserves_lead_first_slots_and_reinforces_scale_note(
     tags_prompt = distant_shot.still.attempts[0].prompt
     assert "@image1 shows the singer" in tags_prompt
     assert "@image2 shows the location" in tags_prompt
-    assert "render the character small and integrated far in the background scene" in tags_prompt
+    assert "render the character very small and deep in the background scene" in tags_prompt
     assert "never as a large foreground figure" in tags_prompt
     assert "keeping the foreground unobstructed" in tags_prompt
 
