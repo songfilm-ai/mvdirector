@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Age-aware skin realism (`planning/age.py`):** era styling such as "70s shag haircut", "'80s hair" or "60s beehive" no longer marks a character as mature (which selected aged-skin realism wording for young faces). A decade counts as an age only when qualified ("late 30s"), possessed ("in her 40s") or naming a person ("40s woman"); a bare decade in the explicit `age` field still counts. "Senior in high school" no longer reads as mature. Bare-age matching is now linear on long whitespace runs (it took tens of seconds before).
+- **Background-drift classification (`retry.py`):** face and mouth QC wording ("mouth appears closed while the person sings", "unexpected mouth motion") is no longer classified as background drift, which skipped the lip-sync fallback, surfaced a wrong "Model Limit" explanation and added a strict-background-lock clause to the retry prompt.
+- **Glitch-guard report (`planning/glitch_guard.py`):** shots whose prose was rewritten are no longer re-linted against the planner's stale `prompt_labels`, so fixed shots stop appearing in `remaining_findings`.
+- **Still rejection (`review/policy.py`):** rejecting a still resets `still_restarts`, as `regenerate_still` and video rejections already do, so the new still can use its own automatic restart.
+
 ## [1.9.1] - 2026-12-11
 
 Still-restart review routing and exposure-drift QC fix release — fully backwards compatible with `1.x`. Manifest and analysis schemas (`schema_version` `1`) and configuration are unchanged.

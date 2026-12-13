@@ -39,10 +39,25 @@ _NUMERIC_AGE_RE = re.compile(
 )
 _AGED_NUMBER_RE = re.compile(rf"\baged\s+{_AGE_NUMBERS}\b", re.IGNORECASE)
 # The explicit ``age`` field may be just a number or range ("19", "18-19").
-_BARE_AGE_RE = re.compile(rf"\s*{_AGE_NUMBERS}\s*", re.IGNORECASE)
+_BARE_AGE_RE = re.compile(_AGE_NUMBERS, re.IGNORECASE)
+_DECADE_CORE = (
+    r"(?:(early|mid|late)[\s-]*)?(?:(20|30|40|50|60|70|80)(?:'?s)|"
+    r"(twenties|thirties|forties|fifties|sixties|seventies))"
+)
+# A bare decade is usually an era ("70s shag haircut", "'80s hair", "60s beehive"), not an age.
+# It counts as an age only when qualified (early/mid/late), possessed ("in her 40s"), or naming
+# a person ("40s woman").
 _DECADE_RE = re.compile(
-    r"\b(?:(early|mid|late)[\s-]*)?(20|30|40|50|60|70|80)(?:'?s)\b"
-    r"|\b(?:(early|mid|late)[\s-]*)?(twenties|thirties|forties|fifties|sixties|seventies)\b",
+    rf"(?<!['\u2019\w]){_DECADE_CORE}\b",
+    re.IGNORECASE,
+)
+# The explicit ``age`` field may also be just a decade ("40s", "sixties").
+_BARE_DECADE_RE = re.compile(rf"'?{_DECADE_CORE}", re.IGNORECASE)
+_DECADE_POSSESSIVE_RE = re.compile(r"\b(?:his|her|their|one's)\s{1,3}$", re.IGNORECASE)
+_DECADE_PERSON_RE = re.compile(
+    r"[\s-]{0,3}(?:(?:year[\s-]*)?old\s+)?(?:woman|man|person|lady|gentleman|guy|girl|boy|female|"
+    r"male|singer|vocalist|rapper|artist|performer|dancer|musician|figure|character|mother|"
+    r"father|mom|dad)s?\b",
     re.IGNORECASE,
 )
 _DECADE_WORDS = {
@@ -60,8 +75,8 @@ _YOUTH_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 _MATURE_WORD_RE = re.compile(
-    r"\b(?:middle[\s-]aged|elderly|senior|grandmother|grandfather|grandparent|aged\s+man|"
-    r"aged\s+woman|older\s+(?:man|woman|person)|silver[\s-]haired|grey[\s-]haired|"
+    r"\b(?:middle[\s-]aged|elderly|senior(?![\s-]+(?:in|at|year)\b)|grandmother|grandfather|"
+    r"grandparent|aged\s+man|aged\s+woman|older\s+(?:man|woman|person)|silver[\s-]haired|grey[\s-]haired|"
     r"gray[\s-]haired|weathered)\b",
     re.IGNORECASE,
 )
@@ -88,24 +103,41 @@ def _decade_band(qualifier: str, decade: int) -> AgeBand:
     return _band_for_years(decade)
 
 
+def _decade_cue_band(match: re.Match[str]) -> AgeBand:
+    qualifier = (match.group(1) or "").lower()
+    value = match.group(2) or ""
+    years = int(value) if value else _DECADE_WORDS[(match.group(3) or "").lower()]
+    return _decade_band(qualifier, years)
+
+
 def age_band_from_text(text: str) -> AgeBand:
     """Earliest age cue in ``text`` wins (numbers, decades, then descriptive words)."""
     if not text or not text.strip():
         return AgeBand.UNKNOWN
-    bare = _BARE_AGE_RE.fullmatch(text)
+    # Match the bare forms on stripped text: `\s*` padding inside a fullmatch backtracks
+    # quadratically on long whitespace runs.
+    stripped = text.strip()
+    bare = _BARE_AGE_RE.fullmatch(stripped)
     if bare:
         return _band_for_years(_mean_age(bare))
+    bare_decade = _BARE_DECADE_RE.fullmatch(stripped)
+    if bare_decade:
+        return _decade_cue_band(bare_decade)
     cues: list[tuple[int, AgeBand]] = []
     for pattern in (_NUMERIC_AGE_RE, _AGED_NUMBER_RE):
         numeric = pattern.search(text)
         if numeric:
             cues.append((numeric.start(), _band_for_years(_mean_age(numeric))))
-    decade = _DECADE_RE.search(text)
-    if decade:
-        qualifier = (decade.group(1) or decade.group(3) or "").lower()
-        value = decade.group(2) or ""
-        years = int(value) if value else _DECADE_WORDS[(decade.group(4) or "").lower()]
-        cues.append((decade.start(), _decade_band(qualifier, years)))
+    for decade in _DECADE_RE.finditer(text):
+        qualifier = (decade.group(1) or "").lower()
+        if not (
+            qualifier
+            or _DECADE_POSSESSIVE_RE.search(text[max(0, decade.start() - 16) : decade.start()])
+            or _DECADE_PERSON_RE.match(text, decade.end())
+        ):
+            continue
+        cues.append((decade.start(), _decade_cue_band(decade)))
+        break
     youth = _YOUTH_WORD_RE.search(text)
     if youth:
         cues.append((youth.start(), AgeBand.YOUTH))
