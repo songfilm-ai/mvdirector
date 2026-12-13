@@ -148,3 +148,10 @@ def test_serialize_interpretation_milestone_handles_empty_and_rich_fields() -> N
             }
         ],
     }
+
+    # literal_traps alone is still meaningful director guidance and must not be dropped
+    traps_only = _serialize_interpretation_milestone(
+        SongInterpretation(literal_traps=["  floating calendar pages  ", ""])
+    )
+    assert traps_only is not None
+    assert traps_only["literal_traps"] == ["floating calendar pages"]
