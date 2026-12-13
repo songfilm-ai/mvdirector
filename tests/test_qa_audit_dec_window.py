@@ -89,6 +89,8 @@ def _failed(detail: str, name: str = "vision_spec") -> QCReport:
         "Unexpected mouth motion between phrases.",
         "Lips appear out of sync with the figure's vocal.",
         "Hands appear fused with the prop.",
+        "Unexpected extra teeth visible in the open mouth.",
+        "Unrequested extra fingers on the left hand.",
     ],
 )
 def test_face_and_mouth_failures_are_not_background_drift(detail: str) -> None:

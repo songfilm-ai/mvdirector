@@ -75,8 +75,8 @@ _YOUTH_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 _MATURE_WORD_RE = re.compile(
-    r"\b(?:middle[\s-]aged|elderly|senior(?![\s-]+(?:in|at|year)\b)|grandmother|grandfather|grandparent|aged\s+man|"
-    r"aged\s+woman|older\s+(?:man|woman|person)|silver[\s-]haired|grey[\s-]haired|"
+    r"\b(?:middle[\s-]aged|elderly|senior(?![\s-]+(?:in|at|year)\b)|grandmother|grandfather|"
+    r"grandparent|aged\s+man|aged\s+woman|older\s+(?:man|woman|person)|silver[\s-]haired|grey[\s-]haired|"
     r"gray[\s-]haired|weathered)\b",
     re.IGNORECASE,
 )

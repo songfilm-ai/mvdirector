@@ -182,7 +182,7 @@ _MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
 
 _DRIFT_INTRUDER = (
     r"(?:vehicle|car|truck|van|bus|bicycle|bike|motorcycle|pedestrian|passerby|passers[\s-]?by|"
-    r"stranger|bystander|extra|crowd|traffic)s?"
+    r"stranger|bystander|crowd|traffic)s?"
 )
 _DRIFT_SPOT = (
     r"(?:in(?:to)?\s+(?:the\s+)?(?:background|backdrop|distance|scene|shot)|"
