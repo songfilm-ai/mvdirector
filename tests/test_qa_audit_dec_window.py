@@ -134,3 +134,26 @@ def test_mouth_failure_with_person_wording_classifies_as_lipsync_tracking() -> N
 )
 def test_real_background_intrusions_still_detected(detail: str) -> None:
     assert is_background_drift_failure(_failed(detail)) is True
+
+
+# --- review: rejecting a still clears the automatic restart count ------------------------------
+
+
+def test_reject_still_resets_still_restarts() -> None:
+    from mvdirector.config import ProjectConfig
+    from mvdirector.models import AssetKind, AudioSlice, Manifest, Shot, ShotType
+    from mvdirector.review.policy import reject
+
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.PERFORMANCE,
+        audio_slice=AudioSlice(path="audio/s001.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=96,
+        still_restarts=1,
+    )
+    manifest = Manifest(title="T", duration=60.0, fps=24, shots=[shot])
+    reject(manifest, "s001", "new pose", AssetKind.STILL, ProjectConfig())
+    assert manifest.shot("s001").still_restarts == 0

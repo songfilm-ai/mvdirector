@@ -614,7 +614,11 @@ def guard_manifest_glitches(
 
     rewritten_ids = rewrite_flagged_shots(findings_by_shot, llm)
 
-    remaining = lint_manifest_glitches(manifest, prompt_labels)
+    # Labels are the planner's self-report about the prose it wrote; once a shot's prose has been
+    # rewritten they describe text that no longer exists, so re-lint those shots without them.
+    rewritten_set = set(rewritten_ids)
+    current_labels = {sid: lab for sid, lab in labels_by_id.items() if sid not in rewritten_set}
+    remaining = lint_manifest_glitches(manifest, current_labels)
     if remaining:
         log.warning(
             "AI video glitch guard: %d finding(s) remain after rewrite (%s)",

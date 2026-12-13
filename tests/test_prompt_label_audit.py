@@ -172,3 +172,34 @@ def test_shot_system_prompts_document_labels_and_gate_single_take_on_allow_cuts(
             or "Unless you set allow_cuts=true" in (system)
         )
         assert "Every shot MUST remain a single continuous take" not in system
+
+
+def test_rewritten_shots_are_not_relinted_against_stale_labels() -> None:
+    """Labels describe the pre-rewrite prose; a fixed shot must not stay in remaining_findings."""
+    shot = _shot(framing=Framing.CLOSE_UP)
+    manifest = _manifest([shot])
+    labels = {"s001": PromptLabels(still_framing=Framing.WIDE)}
+
+    class _FixingLLM:
+        def complete_json(self, *, schema: type[Any], **_kwargs: Any) -> Any:
+            return schema.model_validate(
+                {
+                    "shots": [
+                        {
+                            "id": "s001",
+                            "still_prompt": "Close-up of Alex's face against wet brick, sodium "
+                            "light catching the rain on his cheek.",
+                            "motion_prompt": "",
+                        }
+                    ]
+                }
+            )
+
+    report = glitch_guard.guard_manifest_glitches(
+        manifest,
+        llm=_FixingLLM(),  # type: ignore[arg-type]
+        prompt_labels=labels,
+    )
+    assert {f.rule_id for f in report.findings} == {"framing_label_mismatch"}
+    assert report.rewritten_shot_ids == ["s001"]
+    assert report.remaining_findings == []
