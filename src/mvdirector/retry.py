@@ -180,22 +180,48 @@ _MODEL_LIMIT_DESCRIPTIONS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
 }
 
+_DRIFT_INTRUDER = (
+    r"(?:vehicle|car|truck|van|bus|bicycle|bike|motorcycle|pedestrian|passerby|passers[\s-]?by|"
+    r"stranger|bystander|extra|crowd|traffic)s?"
+)
+_DRIFT_SPOT = (
+    r"(?:in(?:to)?\s+(?:the\s+)?(?:background|backdrop|distance|scene|shot)|"
+    r"into\s+(?:the\s+)?frame|in\s+the\s+frame(?!\s*\d)|behind\s+the\s+"
+    r"(?:singer|subject|performer|character)|from\s+(?:nowhere|off[\s-]?screen|the\s+edge)|"
+    r"out\s+of\s+nowhere|mid[\s-]?(?:clip|shot))"
+)
+# Background drift: unrequested people/vehicles/objects entering or appearing behind the subject,
+# or the set itself drifting. Every alternative is anchored on the background, a spatial cue or a
+# named intruder, so face/mouth wording ("mouth appears closed while the person sings",
+# "unexpected mouth motion") is never read as drift.
 _BACKGROUND_DRIFT_RE = re.compile(
     r"(?:"
-    r"\b(?:new(?:ly)?\s+)?(?:entering|enter(?:s|ed|ing)?|approaching|passing|crossing|"
-    r"intrud(?:es?|ed|ing)|materializ(?:e|es|ed|ing)|spawn(?:s|ed|ing)|appear(?:s|ed|ing)|"
+    # Motion verbs aimed at the background or an intruder ("a car drove into the background").
+    r"\b(?:entering|enter(?:s|ed)?|approaching|passing|crossing|intrud(?:es?|ed|ing)|"
     r"walk(?:s|ed|ing)?\s+(?:into|through|across|past)|"
     r"driv(?:es?|ing)\s+(?:into|through|across|past)|drove\s+(?:into|through|across|past))\b"
-    r"[^.;\n]{0,60}\b(?:background|vehicle|car|truck|van|"
-    r"bus|bicycle|motorcycle|pedestrian|passerby|figure|person|people|object|prop)s?\b"
+    rf"[^.;\n]{{0,60}}\b(?:background|backdrop|{_DRIFT_INTRUDER})\b"
+    # Appear/materialize/spawn only with a spatial anchor ("figure appeared in the background").
+    r"|\b(?:appear(?:s|ed|ing)?|materializ(?:e|es|ed|ing)|spawn(?:s|ed|ing)?|"
+    r"pop(?:s|ped)?\s+up)\b[^.;\n]{0,30}"
+    rf"\b{_DRIFT_SPOT}"
+    # A named intruder or "new ..." subject that appears/enters ("new pedestrian appears").
+    rf"|\b{_DRIFT_INTRUDER}\s+(?:suddenly\s+)?(?:appear|enter|materializ|spawn|walk|drive|pass)"
+    r"|\bnew(?:ly)?\s+(?:background\s+)?(?:person|people|figure|object|prop|"
+    r"vehicle|car|pedestrian|passerby|crowd)s?\s+(?:suddenly\s+)?"
+    r"(?:appear|enter|materializ|spawn|walk|drive|pass)"
+    # The background/ambient layer itself drifting or filling with activity.
     r"|\b(?:background|ambient|peripheral)\s+(?:drift|shift|change|morph(?:ing)?|movement|"
     r"motion|activity|intrusion|crowds?|traffic|vehicles?|cars?|pedestrians?|passers?by|"
     r"figures?|people|objects?)\b[^.;\n]{0,60}\b(?:not\s+present|"
     r"absent\s+in\s+frame\s*1|unrequested|extraneous|hallucinated|spurious|distracting|"
     r"unexpected|off[\s-]+spec|entered|appeared|drifted|changed|shifted)\b"
-    r"|\b(?:unrequested|extraneous|hallucinated|spurious|stray|unexpected)\b"
-    r"[^.;\n]{0,60}\b(?:background\s+)?(?:vehicle|car|truck|van|bus|bicycle|motorcycle|"
-    r"pedestrian|passerby|person|people|figure|crowd|object|prop|traffic|activity|motion)s?\b"
+    # Unrequested intruders; generic motion/objects count only when tied to the background.
+    r"|\b(?:unrequested|extraneous|hallucinated|spurious|stray|unexpected)\b[^.;\n]{0,60}"
+    rf"\b(?:{_DRIFT_INTRUDER}|(?:background|backdrop)\s+(?:person|people|figure|object|prop|"
+    r"motion|movement|activity)s?)\b"
+    r"|\b(?:unrequested|extraneous|hallucinated|spurious|stray|unexpected)\s+"
+    r"(?:person|people|figure)s?\b[^.;\n]{0,40}\b(?:background|behind|enter|appear|walk)"
     r"|\bbackground\s+(?:setting|environment|scenery|props?)\s+"
     r"(?:drifted|changed|shifted|morphed)\b"
     r")",
