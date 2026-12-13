@@ -641,6 +641,54 @@ def _emit_milestone(
         log.warning("Planning milestone callback %r failed: %s", key, exc)
 
 
+def _serialize_interpretation_milestone(
+    interp: SongInterpretation | None,
+) -> dict[str, Any] | None:
+    if interp is None:
+        return None
+    meaning = interp.meaning.strip()
+    tone = interp.tone.strip()
+    music_feel = interp.music_feel.strip()
+    visual_motifs = [m.strip() for m in interp.visual_motifs if m.strip()]
+    lyric_music_friction = interp.lyric_music_friction.strip()
+    anchor_lines = [a.strip() for a in interp.anchor_lines if a.strip()]
+    napkin_motif = interp.napkin_motif.strip()
+    literal_traps = [t.strip() for t in interp.literal_traps if t.strip()]
+    section_beats = [
+        {
+            "section": beat.section.strip(),
+            "emotion": beat.emotion.strip(),
+            "story_function": beat.story_function.strip(),
+            "visual_beat": beat.visual_beat.strip(),
+            "camera_energy": beat.camera_energy.strip(),
+        }
+        for beat in interp.section_beats
+        if beat.section.strip()
+    ]
+    if not (
+        meaning
+        or tone
+        or music_feel
+        or visual_motifs
+        or lyric_music_friction
+        or anchor_lines
+        or napkin_motif
+        or section_beats
+    ):
+        return None
+    return {
+        "meaning": meaning,
+        "tone": tone,
+        "music_feel": music_feel,
+        "visual_motifs": visual_motifs,
+        "lyric_music_friction": lyric_music_friction,
+        "anchor_lines": anchor_lines,
+        "napkin_motif": napkin_motif,
+        "literal_traps": literal_traps,
+        "section_beats": section_beats,
+    }
+
+
 def _treatment_cast_payload(manifest: Manifest) -> dict[str, Any]:
     bible = manifest.visual_bible
     if manifest.characters:
@@ -672,11 +720,15 @@ def _treatment_cast_payload(manifest: Manifest) -> dict[str, Any]:
         ]
     else:
         characters = []
-    return {
+    payload: dict[str, Any] = {
         "characters": characters,
         "settings": [{"name": s.name, "description": s.description} for s in bible.settings],
         "concept": bible.concept,
     }
+    interp_payload = _serialize_interpretation_milestone(bible.interpretation)
+    if interp_payload is not None:
+        payload["interpretation"] = interp_payload
+    return payload
 
 
 def build_manifest(

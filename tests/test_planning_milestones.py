@@ -52,6 +52,13 @@ def test_build_manifest_emits_milestones_and_preserves_determinism(analysis: Ana
         for s in manifest_with_cb.visual_bible.settings
     ]
     assert cast_payload.get("concept") == manifest_with_cb.visual_bible.concept
+    if manifest_with_cb.visual_bible.interpretation is not None:
+        interp = cast_payload.get("interpretation")
+        assert isinstance(interp, dict)
+        assert interp["meaning"] == manifest_with_cb.visual_bible.interpretation.meaning.strip()
+        assert interp["tone"] == manifest_with_cb.visual_bible.interpretation.tone.strip()
+        assert isinstance(interp["visual_motifs"], list)
+        assert isinstance(interp["section_beats"], list)
 
     shot_payload = events[1][1]
     assert shot_payload["total_shots"] == len(manifest_with_cb.shots)
@@ -92,3 +99,52 @@ def test_api_plan_emits_milestones_and_isolates_callback_errors(
     assert _normalize_manifest_for_determinism(
         manifest_ok.model_dump(mode="json")
     ) == _normalize_manifest_for_determinism(manifest_resilient.model_dump(mode="json"))
+
+
+def test_serialize_interpretation_milestone_handles_empty_and_rich_fields() -> None:
+    from mvdirector.models import SectionBeat, SongInterpretation
+    from mvdirector.planning.planner import _serialize_interpretation_milestone
+
+    assert _serialize_interpretation_milestone(None) is None
+    assert _serialize_interpretation_milestone(SongInterpretation()) is None
+
+    rich = SongInterpretation(
+        meaning="  Quiet resolve beneath a hurried surface.  ",
+        tone=" restrained and hopeful ",
+        music_feel="Driving pulse with sparse verse openings.",
+        visual_motifs=["  wet reflections ", "", "open doorways"],
+        lyric_music_friction="Reflective words over an insistent upbeat rhythm.",
+        anchor_lines=["keep moving forward", "   "],
+        napkin_motif="Lone figure crossing a lit threshold at dusk.",
+        literal_traps=["giant clock faces"],
+        section_beats=[
+            SectionBeat(
+                section="Verse 1",
+                emotion="guarded tension",
+                story_function="world setup",
+                visual_beat="Confined corridor bathed in cool light.",
+                camera_energy="slow measured drift",
+            ),
+            SectionBeat(section="   ", emotion="ignored"),
+        ],
+    )
+    serialized = _serialize_interpretation_milestone(rich)
+    assert serialized == {
+        "meaning": "Quiet resolve beneath a hurried surface.",
+        "tone": "restrained and hopeful",
+        "music_feel": "Driving pulse with sparse verse openings.",
+        "visual_motifs": ["wet reflections", "open doorways"],
+        "lyric_music_friction": "Reflective words over an insistent upbeat rhythm.",
+        "anchor_lines": ["keep moving forward"],
+        "napkin_motif": "Lone figure crossing a lit threshold at dusk.",
+        "literal_traps": ["giant clock faces"],
+        "section_beats": [
+            {
+                "section": "Verse 1",
+                "emotion": "guarded tension",
+                "story_function": "world setup",
+                "visual_beat": "Confined corridor bathed in cool light.",
+                "camera_energy": "slow measured drift",
+            }
+        ],
+    }
