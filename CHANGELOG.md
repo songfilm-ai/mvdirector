@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Interpretation in the `treatment_cast` planning milestone (`planning/planner.py`):** the payload passed to `on_milestone` now carries an optional `interpretation` object with the song's meaning, tone, music feel, visual motifs, lyric/music friction, anchor lines, napkin motif, literal traps and per-section beats (section, emotion, story function, visual beat, camera energy). Strings are trimmed and blank entries dropped. The key is left out when there is no interpretation or every field is empty. Existing keys are unchanged.
+
 ### Fixed
 
 - **Age-aware skin realism (`planning/age.py`):** era styling such as "70s shag haircut", "'80s hair" or "60s beehive" no longer marks a character as mature (which selected aged-skin realism wording for young faces). A decade counts as an age only when qualified ("late 30s"), possessed ("in her 40s") or naming a person ("40s woman"); a bare decade in the explicit `age` field still counts. "Senior in high school" no longer reads as mature. Bare-age matching is now linear on long whitespace runs (it took tens of seconds before).
