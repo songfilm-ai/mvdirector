@@ -24,7 +24,7 @@ import numpy as np
 import soundfile as sf
 from PIL import Image
 
-from mvdirector.errors import ConfigError, MediaToolError
+from mvdirector.errors import ConfigError, MediaToolError, MVDError
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +37,9 @@ SDR_BT709_RGB_TO_YUV_FILTER = f"scale=flags=accurate_rnd:{SDR_BT709_SCALE_OPTS},
 SDR_BT709_SETPARAMS_FILTER = (
     "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 )
+# Matrix tags ffprobe reports when a stream carries no usable matrix coefficients.
+_UNSPECIFIED_COLOR_SPACES = frozenset({"", "unknown", "unspecified", "reserved"})
+_COLOR_SPACE_RE = re.compile(r"^[a-z0-9_-]{1,32}\Z")
 SDR_BT709_COLOR_ARGS: tuple[str, ...] = (
     "-color_range",
     "tv",
@@ -140,6 +143,35 @@ def resolve_video_encoder(requested: str) -> str:
     return "libx264"
 
 
+def sdr_bt709_scale_opts(source_color_space: str | None) -> str:
+    """Return swscale BT.709 options for a YUV source whose matrix tag is ``source_color_space``.
+
+    swscale reads an untagged YUV source as BT.601, so asking it for BT.709 output would apply a
+    601-to-709 matrix conversion and visibly shift hues on untagged HD clips (the common case for
+    generated video). An untagged source is therefore read as BT.709, the HD convention and how
+    players already displayed it, which leaves its pixels unchanged. A source that does carry a
+    matrix tag (for example ``bt470bg`` or ``smpte170m``) is converted from that tag.
+    """
+    cs = (source_color_space or "").strip().lower()
+    if cs in _UNSPECIFIED_COLOR_SPACES:
+        return f"in_color_matrix=bt709:{SDR_BT709_SCALE_OPTS}"
+    return SDR_BT709_SCALE_OPTS
+
+
+def probe_color_space(path: Path) -> str | None:
+    """Return the video stream matrix tag for ``path``, or ``None`` when unknown or unreadable.
+
+    Best effort: a color-tag lookup never aborts a render. ``None`` makes callers read the
+    source as BT.709, which leaves its pixels unchanged.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size < 64:
+            return None
+        return probe(path).color_space
+    except (MVDError, OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
 def encode_args_for(encoder: str) -> list[str]:
     """Return ffmpeg video-encoding flags for ``encoder`` with explicit SDR BT.709 color tags."""
     if encoder == "h264_nvenc":
@@ -188,6 +220,7 @@ class MediaInfo:
     fps: float | None
     has_audio: bool
     nb_frames: int | None = None
+    color_space: str | None = None
 
 
 def require_tool(name: str) -> str:
@@ -260,6 +293,7 @@ def probe(path: Path) -> MediaInfo:
     width: int | None = None
     height: int | None = None
     nb_frames: int | None = None
+    color_space: str | None = None
     if video is not None:
         try:
             if video.get("width") is not None:
@@ -268,6 +302,9 @@ def probe(path: Path) -> MediaInfo:
                 height = int(video["height"])
         except (TypeError, ValueError):
             width = height = None
+        raw_cs = video.get("color_space")
+        if isinstance(raw_cs, str) and _COLOR_SPACE_RE.match(raw_cs.strip().lower()):
+            color_space = raw_cs.strip().lower()
         raw_nb = video.get("nb_frames")
         if raw_nb not in (None, "", "N/A"):
             try:
@@ -283,6 +320,7 @@ def probe(path: Path) -> MediaInfo:
         fps=fps,
         has_audio=any(isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams),
         nb_frames=nb_frames,
+        color_space=color_space,
     )
 
 
@@ -680,7 +718,9 @@ def zoom_crop_image(src: Path, dst: Path, *, zoom_factor: float = 1.4) -> Path:
     return dst
 
 
-def _write_with_silent_audio(video_path: Path, dst: Path) -> None:
+def _write_with_silent_audio(
+    video_path: Path, dst: Path, *, source_color_space: str | None = None
+) -> None:
     """Write ``video_path`` plus a silent stereo AAC track to ``dst`` (an MP4) atomically.
 
     The video stream is copied when MP4 can carry it and re-encoded to H.264 otherwise (for
@@ -693,7 +733,10 @@ def _write_with_silent_audio(video_path: Path, dst: Path) -> None:
     copy_video = ["-c:v", "copy"]
     reencode_video = [
         "-vf",
-        f"{SDR_BT709_RGB_TO_YUV_FILTER},{SDR_BT709_SETPARAMS_FILTER}",
+        (
+            f"scale=flags=accurate_rnd:{sdr_bt709_scale_opts(source_color_space)},"
+            f"format=yuv420p,{SDR_BT709_SETPARAMS_FILTER}"
+        ),
         "-c:v",
         "libx264",
         "-preset",
@@ -757,7 +800,8 @@ def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Pat
     info = probe(video_path)
     if info.width == width and info.height == height:
         return video_path
-    key = hashlib.sha256(f"{video_path.resolve()}|{width}x{height}".encode()).hexdigest()[:12]
+    # The "bt709" suffix retires copies cached before outputs carried explicit BT.709 tags.
+    key = hashlib.sha256(f"{video_path.resolve()}|{width}x{height}|bt709".encode()).hexdigest()[:12]
     dst = cache_dir / key / f"{video_path.stem}.mp4"
     if dst.is_file() and dst.stat().st_mtime_ns >= video_path.stat().st_mtime_ns:
         return dst
@@ -784,7 +828,8 @@ def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Pat
                 "0:a:0?",
                 "-vf",
                 (
-                    f"scale={width}:{height}:flags=lanczos+accurate_rnd:{SDR_BT709_SCALE_OPTS},"
+                    f"scale={width}:{height}:flags=lanczos+accurate_rnd:"
+                    f"{sdr_bt709_scale_opts(info.color_space)},"
                     f"setsar=1,{SDR_BT709_SETPARAMS_FILTER}"
                 ),
                 "-c:v",
@@ -897,9 +942,10 @@ def ensure_audio_track(video_path: Path, dst: Path) -> Path:
         Clean-room silent-audio guard inspired by ``heroesjouney/aimoviestudiov2``
         (https://github.com/heroesjouney/aimoviestudiov2 — ``comfy_video.py``).
     """
-    if probe(video_path).has_audio:
+    info = probe(video_path)
+    if info.has_audio:
         return video_path
-    _write_with_silent_audio(video_path, dst)
+    _write_with_silent_audio(video_path, dst, source_color_space=info.color_space)
     return dst
 
 
@@ -910,13 +956,14 @@ def with_audio_track(video_path: Path, cache_dir: Path) -> Path:
     uploads look the same in ComfyUI) inside a per-source folder of ``cache_dir``, and is rebuilt
     only when the source is newer than it.
     """
-    if probe(video_path).has_audio:
+    info = probe(video_path)
+    if info.has_audio:
         return video_path
     key = hashlib.sha256(str(video_path.resolve()).encode("utf-8")).hexdigest()[:12]
     dst = cache_dir / key / f"{video_path.stem}.mp4"
     if dst.is_file() and dst.stat().st_mtime_ns >= video_path.stat().st_mtime_ns:
         return dst
-    _write_with_silent_audio(video_path, dst)
+    _write_with_silent_audio(video_path, dst, source_color_space=info.color_space)
     return dst
 
 

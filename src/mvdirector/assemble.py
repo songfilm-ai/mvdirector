@@ -1211,8 +1211,12 @@ def clip_command(
     letterbox_aspect: str = "none",
     encode_args: list[str] | None = None,
     step_down_fps: int | None = None,
+    source_color_space: str | None = None,
 ) -> list[str]:
     """ffmpeg command that conforms one source to ``plan.frames + extra_frames`` frames.
+
+    ``source_color_space`` is the video source's probed matrix tag; an untagged video source is
+    read as BT.709 so the BT.709 output conversion leaves its pixels unchanged.
 
     Applies per-take ``sync_delay`` offset compensation (inspired by
     ``VisualFrisson/ComfyUI-OneShotMV``) and ``trim=start_frame=1`` seam-frame drop on
@@ -1230,9 +1234,16 @@ def clip_command(
     rational_out_args = (
         ["-r", fps_expr, "-video_track_timescale", str(timescale)] if timescale is not None else []
     )
+    # Still images define their own matrix (JPEG/WebP are tagged or BT.601 by spec, PNG is RGB),
+    # so only video sources get the untagged-means-BT.709 assumption.
+    scale_opts = (
+        media.sdr_bt709_scale_opts(source_color_space)
+        if plan.is_video
+        else media.SDR_BT709_SCALE_OPTS
+    )
     fit = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
-        f"flags=accurate_rnd:{media.SDR_BT709_SCALE_OPTS},"
+        f"flags=accurate_rnd:{scale_opts},"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
     target_frames = plan.frames + max(0, extra_frames)
@@ -1871,6 +1882,11 @@ def assemble(
                         extra_vf=",".join(vf_parts) if vf_parts else None,
                         letterbox_aspect="none" if defer_letterbox else video_cfg.letterbox_aspect,
                         encode_args=encode_args,
+                        source_color_space=(
+                            media.probe_color_space(plan.source)
+                            if plan.is_video and plan.source is not None
+                            else None
+                        ),
                     )
                 )
                 prev_clip_info = (

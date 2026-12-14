@@ -467,7 +467,7 @@ def _conform_unit_clip(
     if src.is_video:
         fit = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
-            f"flags=accurate_rnd:{media.SDR_BT709_SCALE_OPTS},"
+            f"flags=accurate_rnd:{media.sdr_bt709_scale_opts(media.probe_color_space(src.path))},"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
             f"{media.SDR_BT709_SETPARAMS_FILTER}"
         )
