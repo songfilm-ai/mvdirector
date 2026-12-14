@@ -1853,14 +1853,14 @@ as id='sakura' with name='さくら').
   directives like 'focus on a close-up' and without listing movable hero props that performers
   pick up or handle—put interactive recurring objects in 'props' instead so unrelated shots never
   hallucinate them; for wet/winter weather, describe wet surfaces, puddles, reflections, or mist,
-  never frozen mid-air rain or snow streaks in static set descriptions), set_dressing (optional list
-  persistent static environmental/tabletop items baked permanently into the location plate so they
-  stay identical across shots without separate prop sheets—distinct from interactive hero objects
-  in 'props'), how the performers move and the camera
-  works there (movement), and an optional parent_set naming an earlier set when this location is a
-  stripped, altered, or nested variant of it. Unless the style brief explicitly calls for fantasy,
-  sci-fi, or surreal worlds, ground sets in physically shootable real-world locations (everyday
-  streets, apartments, transit, cafés, rooftops) that an indie crew could film on location. Unless
+  never frozen mid-air rain or snow streaks in static set descriptions), set_dressing (optional
+  list of persistent static environmental/tabletop items baked permanently into the location
+  plate so they stay identical across shots without separate prop sheets—distinct from interactive
+  hero objects in 'props'), how the performers move and the camera works there (movement), and
+  an optional parent_set naming an earlier set when this location is a stripped, altered, or
+  nested variant of it. Unless the style brief explicitly calls for fantasy, sci-fi, or surreal
+  worlds, ground sets in physically shootable real-world locations (everyday streets,
+  apartments, transit, cafés, rooftops) that an indie crew could film on location. Unless
   the style brief explicitly asks for sleek, pristine, or futuristic looks, give sets subtle
   lived-in wear and patina (light floor scuffs, weathered paint, handling marks, natural surface
   imperfections) rather than brand-new CGI perfection.
@@ -4323,6 +4323,38 @@ _EYE_LEVEL_ONLY_RE = re.compile(
 )
 
 
+_SCREEN_DIRECTION_TEXT_RE = re.compile(r"\b(?:screen|frame)[\s-]+(?:left|right)\b", re.IGNORECASE)
+_OTS_TEXT_RE = re.compile(
+    r"\bover[\s-]+(?:the[\s-]+)?(?:left|right)[\s-]+shoulder\b", re.IGNORECASE
+)
+
+
+def _axis_continuity_clause(shot: Shot, raw_still: str, intent: StillIntent) -> str:
+    """Render planned 180-degree eyeline / OTS metadata as a short still-prompt cue.
+
+    ``look_direction`` and ``ots_shoulder`` are planned (and auto-repaired) for shot/reverse-shot
+    continuity; without this cue the repaired values would never reach the image model.
+    """
+    has_subject = shot.type.shows_singer or bool(shot.characters or shot.character)
+    if not has_subject:
+        return ""
+    bits: list[str] = []
+    look = shot.look_direction
+    if (
+        look in ("screen_left", "screen_right")
+        and not (intent.rear_view or intent.silhouette)
+        and not _SCREEN_DIRECTION_TEXT_RE.search(raw_still)
+    ):
+        side = "left" if look == "screen_left" else "right"
+        bits.append(f"Eyeline: the subject looks off-camera toward screen-{side}.")
+    if shot.ots_shoulder in ("left", "right") and not _OTS_TEXT_RE.search(raw_still):
+        bits.append(
+            f"Over-the-shoulder framing past the foreground character's {shot.ots_shoulder} "
+            "shoulder."
+        )
+    return " ".join(bits)
+
+
 def _camera_angle_in_text(camera_angle: str, text: str) -> bool:
     angle_tokens = re.findall(r"[a-z0-9/]+", camera_angle.lower())
     if not angle_tokens:
@@ -4669,6 +4701,9 @@ def compose_still_clauses(
         and not _camera_angle_in_text(angle_text, raw_still)
     ):
         add(f"Camera angle: {angle_text}.", "camera_angle")
+    axis_clause = _axis_continuity_clause(shot, raw_still, intent)
+    if axis_clause:
+        add(axis_clause, "axis_continuity")
     add(raw_still, "planner_still")
     resolved_props = [
         prop

@@ -3572,11 +3572,7 @@ def check_axis_continuity(shots: Sequence[Shot]) -> list[str]:
 
         prev_ots = prev.ots_shoulder.strip().casefold()
         curr_ots = curr.ots_shoulder.strip().casefold()
-        if (
-            {prev_ots, curr_ots} == {"left", "right"}
-            and prev_cast
-            and prev_cast == curr_cast
-        ):
+        if {prev_ots, curr_ots} == {"left", "right"} and prev_cast and prev_cast == curr_cast:
             warnings.append(
                 f"{prev.id} -> {curr.id}: consecutive over-the-shoulder shots of the same cast "
                 f"in {curr.setting!r} flip ots_shoulder from {prev_ots!r} to {curr_ots!r} across "

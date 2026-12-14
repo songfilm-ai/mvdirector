@@ -802,9 +802,7 @@ def edit_plate(
         normalized_angle = angle.strip().lower()
         if normalized_angle not in PLATE_ANGLE_NAMES:
             allowed = ", ".join(PLATE_ANGLE_NAMES)
-            raise ConfigError(
-                f"Unknown plate angle {angle!r}; expected one of: {allowed}."
-            )
+            raise ConfigError(f"Unknown plate angle {angle!r}; expected one of: {allowed}.")
 
     bible, video = manifest.visual_bible, project.config.video
     scene = find_set(manifest, set_name)
@@ -847,6 +845,12 @@ def edit_plate(
         load_rgb_candidate(mask, "Plate edit mask")
         if still_tpl.accepts("mask_image"):
             base_params["mask_image"] = comfy.upload(mask)
+        else:
+            log.warning(
+                "Workflow '%s' has no mask_image input; editing plate '%s' without the mask.",
+                still_tpl.name,
+                scene.name,
+            )
 
     substituted_markup = False
     if markup is not None:

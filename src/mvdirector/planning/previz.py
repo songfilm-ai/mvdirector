@@ -215,12 +215,14 @@ def _shot_previz_prompt(
         f"Setting: {shot.setting}" + (f" — {scene.description}" if scene else ""),
         f"Visible cast: {', '.join(cast) if cast else 'none (b-roll)'}",
     ]
-    if shot.camera_angle or shot.camera_side:
+    if shot.camera_angle or shot.camera_side or shot.look_direction or shot.ots_shoulder:
         cam_bits = [
             bit
             for bit in (
                 f"angle={shot.camera_angle}" if shot.camera_angle else "",
                 f"side={shot.camera_side}" if shot.camera_side else "",
+                f"subject_look={shot.look_direction}" if shot.look_direction else "",
+                f"ots_shoulder={shot.ots_shoulder}" if shot.ots_shoulder else "",
             )
             if bit
         ]
@@ -238,6 +240,10 @@ def _shot_previz_prompt(
             prev_bits.append(f"angle={prev_shot.camera_angle}")
         if prev_shot.camera_side:
             prev_bits.append(f"side={prev_shot.camera_side}")
+        if prev_shot.look_direction:
+            prev_bits.append(f"subject_look={prev_shot.look_direction}")
+        if prev_shot.ots_shoulder:
+            prev_bits.append(f"ots_shoulder={prev_shot.ots_shoulder}")
         eye_s = f"({last_cam.eye[0]:.2f}, {last_cam.eye[1]:.2f}, {last_cam.eye[2]:.2f})"
         look_s = (
             f"({last_cam.look_at[0]:.2f}, {last_cam.look_at[1]:.2f}, {last_cam.look_at[2]:.2f})"

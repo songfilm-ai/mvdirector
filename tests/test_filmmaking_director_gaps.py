@@ -384,9 +384,7 @@ def test_previz_frame_saved_and_used_as_still_framing_guide(
             )
         ],
         camera=[
-            CameraKeyframe(
-                time=0.0, eye=(0.0, 1.4, 3.2), look_at=(0.0, 1.1, 0.0), fov_deg=46.0
-            )
+            CameraKeyframe(time=0.0, eye=(0.0, 1.4, 3.2), look_at=(0.0, 1.1, 0.0), fov_deg=46.0)
         ],
         stand_in_mapping="Blue figure is Alex seated near the window.",
     )
@@ -459,3 +457,91 @@ def test_api_exports_edit_plate() -> None:
     assert "look_direction" in committed["$defs"]["Shot"]["properties"]
     assert "ots_shoulder" in committed["$defs"]["Shot"]["properties"]
     assert "previz_frame" in committed["$defs"]["Shot"]["properties"]
+
+
+def test_sketch_guidance_uses_previz_mapping_only_when_previz_frame_is_bound(
+    project: Project,
+) -> None:
+    shot = _make_shot("s001", 0)
+    frame = project.path("assets/previz/s001_frame.png")
+    frame.parent.mkdir(parents=True, exist_ok=True)
+    frame.write_bytes(_png_bytes())
+    shot.previz_frame = project.rel(frame)
+    shot.previz_mapping = "Blue figure is Alex."
+    runner = ShotRunner.__new__(ShotRunner)
+    runner._project = project  # type: ignore[attr-defined]
+
+    assert runner._sketch_guidance_for(shot, ("sketch_image", "sketch_image", frame)) == (
+        "Blue figure is Alex."
+    )
+    # Not bound (workflow had no free slot) -> no stand-in mapping text.
+    assert runner._sketch_guidance_for(shot, None) is None
+    # A stale/missing manual sketch_image path must not suppress the previz mapping.
+    shot.sketch_image = "assets/sketches/missing.png"
+    assert runner._sketch_for(shot) == frame
+    assert runner._sketch_guidance_for(shot, ("sketch_image", "sketch_image", frame)) == (
+        "Blue figure is Alex."
+    )
+    # Manual guidance always wins.
+    shot.sketch_guidance = "Keep subject on the left third."
+    assert runner._sketch_guidance_for(shot, None) == "Keep subject on the left third."
+
+
+def test_axis_metadata_reaches_still_prompt_after_repair() -> None:
+    manifest = _make_manifest()
+    look = "screen_right"
+    a = _make_shot("s001", 0, setting="Corner Cafe", look_direction=look, characters=["a"])
+    b = _make_shot("s002", 1, setting="Corner Cafe", look_direction=look, characters=["b"])
+    manifest.shots = [a, b]
+    planner.repair_axis_continuity(manifest.shots)
+    assert b.look_direction == "screen_left"
+    prompt_b = prompts.compose_still_prompt(manifest, b)
+    assert "screen-left" in prompt_b
+    assert "screen-right" not in prompt_b
+
+    b.ots_shoulder = "right"
+    assert "right shoulder" in prompts.compose_still_prompt(manifest, b)
+
+    # Planner prose that already states the direction is not duplicated.
+    b.still_prompt = "Bea glances toward screen left over the right shoulder of Alex."
+    prompt_dup = prompts.compose_still_prompt(manifest, b)
+    assert "Eyeline:" not in prompt_dup
+    assert "Over-the-shoulder framing past" not in prompt_dup
+
+
+def test_previz_context_includes_eyeline_and_ots_metadata() -> None:
+    from mvdirector.planning import previz as previz_planning
+
+    manifest = _make_manifest()
+    shot = manifest.shots[0]
+    shot.look_direction = "screen_left"
+    shot.ots_shoulder = "left"
+    text = previz_planning._shot_previz_prompt(shot, manifest)
+    assert "subject_look=screen_left" in text
+    assert "ots_shoulder=left" in text
+
+
+def test_edit_plate_warns_when_mask_not_supported(
+    project: Project, caplog: pytest.LogCaptureFixture
+) -> None:
+    manifest = _make_manifest()
+    plate = project.path("assets/plates/corner_cafe.png")
+    plate.parent.mkdir(parents=True, exist_ok=True)
+    plate.write_bytes(_png_bytes())
+    manifest.visual_bible.settings[0].plate = project.rel(plate)
+    mask = project.path("inputs/mask.png")
+    mask.parent.mkdir(parents=True, exist_ok=True)
+    mask.write_bytes(_png_bytes((255, 255, 255)))
+    comfy = _StubComfy()
+    with caplog.at_level("WARNING"):
+        plates_mod.edit_plate(
+            project,
+            manifest,
+            comfy,  # type: ignore[arg-type]
+            _still_template(accept_mask=False),
+            "Corner Cafe",
+            "Move the lamp forward",
+            mask=mask,
+            lock=False,
+        )
+    assert "no mask_image input" in caplog.text
