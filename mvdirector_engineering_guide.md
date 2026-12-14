@@ -129,7 +129,7 @@ flowchart LR
 | Analyze | `mvd analyze` | Mix, vocal stem, drums, lyrics | `analysis.json` | No network access. |
 | Plan | `mvd plan` | `analysis.json`, lyrics, style brief | `manifest.json` | Calls the LLM under `.run.lock`. Refuses to overwrite an existing manifest without `--overwrite`. |
 | Reference | `mvd reference generate`, `mvd reference lock <image>` | `manifest.json` | `assets/reference/*`, `manifest.json` | Base sheet comes from `t2i`; later wardrobe state sheets are edits of the base sheet via `still`. Cuts 4 panels and updates the manifest under `edit_manifest()`. |
-| Plates | `mvd plates generate`, `mvd plates lock <image> --set <name>` | `manifest.json` | `assets/plates/*`, `manifest.json` | Candidate empty-set images come from `t2i`. Locking records `plate` on the set under `edit_manifest()`. |
+| Plates | `mvd plates generate`, `mvd plates lock <image> --set <name>`, `mvd plates edit --set <name> --instruction <text>` | `manifest.json` | `assets/plates/*`, `manifest.json` | Candidate empty-set images come from `t2i`. Locking records `plate` on the set under `edit_manifest()`. `plates edit` changes a locked plate or turnaround panel in place through `still`. |
 | Preflight | `mvd assets` | `manifest.json` | Nothing | Reports which wardrobe reference sheets and set plates are locked or missing. |
 | Generate | `mvd run`, `mvd stills`, `mvd videos` | `manifest.json`, workflows | `assets/*`, `manifest.json` | Checks preflight assets, pings LLM/ComfyUI, holds `.run.lock`. `--shot` limits shots. |
 | Review | `mvd review`, `mvd status`, `mvd approve`, `mvd reject` | `manifest.json` | `manifest.json` | Decisions use `project.edit_manifest()`. The UI is read-only while a run holds `.run.lock`. |
@@ -778,8 +778,8 @@ Configuration lives in `project.yaml` and is validated by pydantic models in `co
 | `--state` | `reference generate`, `reference lock` | Wardrobe state id (defaults to the first state). |
 | `--character`, `-c` | `reference generate`, `reference lock` | Character id (for duets or groups; defaults to the primary character). |
 | `--single` | `reference lock` | Lock a single portrait instead of splitting a four-panel sheet. |
-| `--set` | `plates generate`, `plates lock` | Target set name in the visual bible. |
-| `--count` | `reference generate`, `plates generate` | Number of candidate images to render. |
+| `--set` | `plates generate`, `plates lock`, `plates edit` | Target set name in the visual bible. |
+| `--count` | `reference generate`, `plates generate`, `plates edit` | Number of candidate images to render. |
 | `--skip-image` | `llm-check` | Test JSON output only; skip the test image probe. |
 | `--note`, `-n` | `reject` | Required. Direction for the next attempt. |
 | `--target` | `reject` | `video` (default) or `still`. |

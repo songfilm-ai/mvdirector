@@ -161,10 +161,16 @@ second shows the location" (or `@image1` / `@image2` when `comfy.reference_notat
 in `project.yaml` for workflows that address inputs by tag). If your edit model refers to input
 images differently, change `PLATE_NOTE` in `planning/prompts.py`.
 
+`mvd plates edit` (in-place plate edits) also runs through `still`: the locked plate or turnaround
+panel goes to `reference_image` (or `set_image`). Bind `mask_image` to restrict the edit to a
+region, and `markup_image` to pass an annotated copy separately; without `markup_image` the
+annotated copy is sent in place of the plate.
+
 ## 3D Blocking Previz (`previz_video`)
 
 For shots with complex camera paths or multi-figure choreography, generate flat-shaded 3D blocking
 videos with `mvd previz generate --shot s001` (or attach an external Blender/Three.js render via
 `mvd previz lock <clip.mp4> --shot s001 --mapping "..."`). If your `i2v` or `lipsync` workflow
 binds `previz_video`, `ShotRunner` uploads the blocking video and prepends the stand-in mapping
-instructions to the motion prompt.
+instructions to the motion prompt. The first frame of the clip is also saved as `Shot.previz_frame`
+and bound to stills like a `sketch_image` when the shot has no manual sketch.

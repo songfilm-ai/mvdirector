@@ -25,7 +25,7 @@ Use the `mvdirector` MCP tools (`mvd_*`) to drive an end-to-end music video proj
 3. **Lock Pre-Production Continuity Assets (Before Generating Shots)**
    - Characters: `mvd_generate_references` -> inspect candidates -> `mvd_lock_reference`.
    - Turnaround videos (optional): `mvd_generate_reference_videos` -> `mvd_lock_reference_video`.
-   - Empty set plates: `mvd_generate_plates` -> `mvd_lock_plate`.
+   - Empty set plates: `mvd_generate_plates` -> `mvd_lock_plate`; change one detail of a locked plate (or turnaround panel) with `mvd_edit_plate` instead of regenerating it.
    - Hero props: `mvd_generate_props` -> `mvd_lock_prop`.
    - 3D camera-blocking previz (optional): `mvd_generate_previz` / `mvd_refine_previz` / `mvd_lock_previz`.
 

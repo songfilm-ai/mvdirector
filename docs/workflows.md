@@ -15,7 +15,7 @@ Each workflow is a pair of files in the project's `workflows/` folder:
 | `lipsync_duet` *(optional)* | Dedicated simultaneous two-singer lip-sync workflow (e.g. a two-speaker model with `audio_2`, face-guided `mask_1`/`mask_2`, `speaker_mode`, and mod-16 `latent_width`/`latent_height`; falls back to `lipsync`) |
 | `lipsync_rescue` *(optional)* | Dedicated lip-sync rescue workflow routed automatically on retry after a severe lip-sync failure (falls back to `lipsync`) |
 | `i2v` | Image to video for non-singing shots and silent character turnaround reference videos |
-| `plates_image` *(optional)* | Dedicated architecture/environment model used by `mvd plates` and `mvd plates --dual` (falls back to `t2i` when absent) |
+| `plates_image` *(optional)* | Dedicated architecture/environment model used by `mvd plates generate` and `mvd plates generate --dual` (falls back to `t2i` when absent) |
 | `skin_fix` *(optional)* | Post-still skin-texture restoration pass enabled when `skin_fix.enabled: true`, scaled by shot framing (`skin_fix.strength_by_framing`) |
 | `hero_video` *(optional)* | Higher-quality video workflow routed automatically for hero/opening/close-up shots (falls back to `lipsync` / `i2v`) |
 | `broll_video` *(optional)* | Specialized or faster video workflow routed automatically for non-singer B-roll shots (falls back to `i2v`) |
