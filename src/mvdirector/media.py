@@ -33,6 +33,7 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 _HW_ENCODERS = ("h264_nvenc", "h264_videotoolbox")
 # Explicit SDR BT.709 limited-range color metadata and swscale conversion defaults.
 SDR_BT709_SCALE_OPTS = "out_color_matrix=bt709:out_range=tv"
+SDR_BT709_RGB_TO_YUV_FILTER = f"scale=flags=accurate_rnd:{SDR_BT709_SCALE_OPTS},format=yuv420p"
 SDR_BT709_SETPARAMS_FILTER = (
     "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 )
@@ -692,7 +693,7 @@ def _write_with_silent_audio(video_path: Path, dst: Path) -> None:
     copy_video = ["-c:v", "copy"]
     reencode_video = [
         "-vf",
-        f"scale={SDR_BT709_SCALE_OPTS},format=yuv420p,{SDR_BT709_SETPARAMS_FILTER}",
+        f"{SDR_BT709_RGB_TO_YUV_FILTER},{SDR_BT709_SETPARAMS_FILTER}",
         "-c:v",
         "libx264",
         "-preset",
@@ -783,7 +784,7 @@ def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Pat
                 "0:a:0?",
                 "-vf",
                 (
-                    f"scale={width}:{height}:flags=lanczos:{SDR_BT709_SCALE_OPTS},"
+                    f"scale={width}:{height}:flags=lanczos+accurate_rnd:{SDR_BT709_SCALE_OPTS},"
                     f"setsar=1,{SDR_BT709_SETPARAMS_FILTER}"
                 ),
                 "-c:v",
@@ -950,5 +951,5 @@ def recolor_filter_complex(
         f"[0:v]{base_part}format=gbrp,split[base][tint_src];"
         f"[tint_src]drawbox=x=0:y=0:w=iw:h=ih:color=0x{hex_digits}@{opacity:.2f}:t=fill[tinted];"
         f"[1:v]{mask_part}format=gray[mask];"
-        f"[base][tinted][mask]maskedmerge,scale={SDR_BT709_SCALE_OPTS},format=yuv420p{post_part}[out]"
+        f"[base][tinted][mask]maskedmerge,{SDR_BT709_RGB_TO_YUV_FILTER}{post_part}[out]"
     )

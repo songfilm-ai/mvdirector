@@ -28,7 +28,7 @@ def test_all_cinema_luts_produce_distinct_gbrp_filters() -> None:
     assert all(
         c is not None
         and "format=gbrp" in c
-        and f"scale={media.SDR_BT709_SCALE_OPTS},format=yuv420p" in c
+        and media.SDR_BT709_RGB_TO_YUV_FILTER in c
         and c.endswith("format=yuv420p")
         for c in chains
     )

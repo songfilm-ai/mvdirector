@@ -466,7 +466,8 @@ def _conform_unit_clip(
     """Conform one video clip or hero still into an exact ``unit_frames`` MP4."""
     if src.is_video:
         fit = (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease:{media.SDR_BT709_SCALE_OPTS},"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
+            f"flags=accurate_rnd:{media.SDR_BT709_SCALE_OPTS},"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
             f"{media.SDR_BT709_SETPARAMS_FILTER}"
         )
@@ -516,7 +517,7 @@ def _conform_unit_clip(
         f"scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=increase,"
         f"crop={canvas_w}:{canvas_h},"
         f"crop=w={win_w}:h={win_h}:x='{x_expr}':y='{y_expr}',"
-        f"scale={width}:{height}:flags=bilinear:{media.SDR_BT709_SCALE_OPTS},setsar=1,"
+        f"scale={width}:{height}:flags=bilinear+accurate_rnd:{media.SDR_BT709_SCALE_OPTS},setsar=1,"
         f"format=yuv420p,{media.SDR_BT709_SETPARAMS_FILTER}"
     )
     cmd = [

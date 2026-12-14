@@ -115,7 +115,7 @@ def color_grade_filter(grade: str, film_grain: float = 0.0) -> str | None:
         (https://github.com/hexeosis-prime/nightshift — ``nightshift/grade.py``).
     """
     stages: list[str] = []
-    rgb_to_yuv = f"scale={media.SDR_BT709_SCALE_OPTS},format=yuv420p"
+    rgb_to_yuv = media.SDR_BT709_RGB_TO_YUV_FILTER
     if grade == "kodak_2383":
         stages.append(
             "eq=contrast=1.10:saturation=1.12,format=gbrp,"
@@ -1231,7 +1231,8 @@ def clip_command(
         ["-r", fps_expr, "-video_track_timescale", str(timescale)] if timescale is not None else []
     )
     fit = (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease:{media.SDR_BT709_SCALE_OPTS},"
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
+        f"flags=accurate_rnd:{media.SDR_BT709_SCALE_OPTS},"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
     target_frames = plan.frames + max(0, extra_frames)
