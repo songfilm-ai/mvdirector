@@ -3674,6 +3674,25 @@ _PLATE_CANDIDATE_VARIATIONS: tuple[str, ...] = (
     ),
 )
 
+_LOCKED_LAYOUT_PLATE_VARIATIONS: tuple[str, ...] = (
+    (
+        "Alternate atmospheric lighting take: keep the exact camera perspective and room "
+        "architecture locked to the reference while heightening directional key-and-rim contrast "
+        "and deeper practical light pools, keeping the space completely empty."
+    ),
+    (
+        "Alternate atmospheric lighting take: keep the exact camera perspective and room "
+        "architecture locked to the reference while shifting to softer diffused ambient light "
+        "and heightened surface texture clarity, keeping the space completely empty."
+    ),
+    (
+        "Alternate atmospheric lighting take: keep the exact camera perspective and room "
+        "architecture locked to the reference while enriching atmospheric depth and subtle "
+        "warm-to-cool tonal contrast within the scene's palette, keeping the space "
+        "completely empty."
+    ),
+)
+
 _BASE_CHARACTER_CANDIDATE_VARIATIONS: tuple[str, ...] = (
     (
         "Alternate casting and styling take: explore a distinctly different facial bone structure "
@@ -3725,9 +3744,12 @@ def _build_candidate_prompt_variants(
     return result
 
 
-def plate_candidate_prompts(base_prompt: str, count: int) -> list[str]:
+def plate_candidate_prompts(
+    base_prompt: str, count: int, *, preserve_layout: bool = False
+) -> list[str]:
     """Return ``count`` set-plate prompts with distinct art-direction takes after Candidate 1."""
-    return _build_candidate_prompt_variants(base_prompt, count, _PLATE_CANDIDATE_VARIATIONS)
+    variations = _LOCKED_LAYOUT_PLATE_VARIATIONS if preserve_layout else _PLATE_CANDIDATE_VARIATIONS
+    return _build_candidate_prompt_variants(base_prompt, count, variations)
 
 
 def reference_candidate_prompts(

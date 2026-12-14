@@ -149,8 +149,7 @@ def test_is_starter_input_text_matches_templates_and_allows_real_songs(tmp_path:
 
     # Genuine lyrics mentioning similar words must NOT be treated as starter placeholder.
     real_lyrics = (
-        "[Verse 1]\nReplace this silence with a louder sound\n"
-        "Paste the skyline on my windshield\n"
+        "[Verse 1]\nReplace this silence with a louder sound\nPaste the skyline on my windshield\n"
     )
     assert is_starter_input_text(real_lyrics, "lyrics.txt") is False
     assert is_starter_input_text("Dreamy shoegaze with warm analog tape haze", "style.md") is False
@@ -334,3 +333,79 @@ def test_render_candidate_batch_rejects_mismatched_variant_params(
             label="Test",
             variant_params=[{"positive_prompt": "only one"}],
         )
+
+
+def test_starter_input_template_rejects_path_traversal_and_handles_load() -> None:
+    for bad_name in ("../project.yaml", "../../__init__.py", "/etc/passwd", "lyrics.txt\x00"):
+        assert is_starter_input_text("anything", bad_name) is False
+
+    # High-volume / large-input stress check stays fast and returns False cleanly.
+    big_text = ("Echoes across the valley\n" * 4000).strip()
+    for _ in range(500):
+        assert is_starter_input_text(big_text, "lyrics.txt") is False
+
+
+def test_derived_plate_preserves_layout_under_concurrent_candidate_stress(
+    project: Any, analysis: Analysis, sample_png: bytes
+) -> None:
+    proj = project
+    manifest = build_manifest(
+        proj.config,
+        analysis,
+        "[Verse 1]\nTides turning at twilight",
+        "Music style: ambient electronica\nVisual direction: minimalist architectural 35mm",
+        None,
+    )
+    parent_plate = proj.plates_dir / "harbor_locked.png"
+    parent_plate.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (40, 60, 80)).save(parent_plate)
+
+    manifest.visual_bible.settings = [
+        SetDesign(
+            name="Harbor Pier",
+            description="Empty weathered timber pier",
+            plate=proj.rel(parent_plate),
+        ),
+        SetDesign(
+            name="Harbor Pier Dusk",
+            description="Same pier bathed in twilight fog",
+            parent_set="Harbor Pier",
+        ),
+        *[
+            SetDesign(name=f"Gallery {i:02d}", description=f"Empty exhibition hall {i}")
+            for i in range(6)
+        ],
+    ]
+    proj.config.comfy.max_concurrency = 8
+    proj.save_manifest(manifest)
+
+    comfy, recorded = _capture_comfy(sample_png)
+    templates = load_templates(proj, ["t2i", "still"])
+    try:
+        # 1. Derived set with parent_set preserves architectural perspective on Candidate 2+.
+        derived_res = plates_mod.generate_candidates(
+            proj, manifest, comfy, templates, set_name="Harbor Pier Dusk", count=3
+        )
+        assert len(derived_res["Harbor Pier Dusk"]) == 3
+        derived_prompts = [p for p, _ in recorded[:3]]
+        assert "Alternate atmospheric lighting take:" not in derived_prompts[0]
+        assert "exact camera perspective and room architecture locked" in derived_prompts[1]
+        assert "exact camera perspective and room architecture locked" in derived_prompts[2]
+        assert derived_prompts[1] != derived_prompts[2]
+
+        # 2. High-concurrency stress across 6 independent sets x 4 candidates = 24 jobs.
+        recorded.clear()
+        stress_res = plates_mod.generate_candidates(
+            proj, manifest, comfy, templates, set_name=None, count=4
+        )
+        assert len(stress_res) == 8  # 7 base + 1 derived
+        assert all(len(v) == 4 for v in stress_res.values())
+        assert len(recorded) == 32
+    finally:
+        comfy.close()
+
+    # Large-count cycling never raises and keeps Candidate 1 canonical.
+    cycled = prompts.plate_candidate_prompts("Empty atrium", 25)
+    assert len(cycled) == 25
+    assert cycled[0] == "Empty atrium"
+    assert len(set(cycled)) == 4

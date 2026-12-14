@@ -494,13 +494,18 @@ class Adjustment:
     applied: bool = True
 
 
+_ALLOWED_STARTER_TEMPLATES = frozenset({"lyrics.txt", "style.md"})
+
+
 @lru_cache(maxsize=8)
 def _starter_template_text(template_name: str) -> str | None:
     """Return normalized text of ``templates/inputs/<template_name>`` or ``None`` if unavailable."""
+    if template_name not in _ALLOWED_STARTER_TEMPLATES:
+        return None
     try:
-        raw = (
-            resources.files("mvdirector") / "templates" / "inputs" / template_name
-        ).read_text(encoding="utf-8")
+        raw = (resources.files("mvdirector") / "templates" / "inputs" / template_name).read_text(
+            encoding="utf-8"
+        )
     except (OSError, UnicodeDecodeError, FileNotFoundError, ModuleNotFoundError):
         return None
     return raw.lstrip("\ufeff").replace("\r\n", "\n").strip()

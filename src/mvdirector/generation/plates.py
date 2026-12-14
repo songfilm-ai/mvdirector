@@ -373,11 +373,14 @@ def generate_candidates(
         task_cancel: threading.Event | None,
     ) -> tuple[int, list[Path]]:
         scene_index, scene, chosen_template, base_params = task
+        preserve_layout = bool(from_set or scene.parent_set) and embed_set is None
         variant_params = (
             [
                 {"positive_prompt": prompt}
                 for prompt in prompts.plate_candidate_prompts(
-                    str(base_params["positive_prompt"]), count
+                    str(base_params["positive_prompt"]),
+                    count,
+                    preserve_layout=preserve_layout,
                 )
             ]
             if count > 1
