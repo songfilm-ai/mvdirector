@@ -814,6 +814,9 @@ def plan(
                 style_path = project.path(inputs.style)
                 if style_path.is_file():
                     style_text = _read_text_input(style_path, "style")
+                    if tuning_mod.is_starter_input_text(style_text, "style.md"):
+                        log.info("Ignoring unmodified starter %s in mix plan.", style_path.name)
+                        style_text = ""
             with _close_llm(_build_project_llm(project)) as llm:
                 manifest = build_mix_manifest(
                     project.config,
@@ -844,6 +847,19 @@ def plan(
                     if lyrics_candidate is not None and lyrics_candidate.is_file()
                     else ""
                 )
+            if tuning_mod.is_starter_input_text(lyrics_text, "lyrics.txt"):
+                log.info(
+                    "Ignoring unmodified starter lyrics template; "
+                    "planning without placeholder lyrics."
+                )
+                lyrics_text = ""
+            style_text = _read_text_input(project.input_path(inputs.style, "style"), "style")
+            if tuning_mod.is_starter_input_text(style_text, "style.md"):
+                log.info(
+                    "Ignoring unmodified starter style template; "
+                    "planning without placeholder brief."
+                )
+                style_text = ""
             with _close_llm(_build_project_llm(project, plan_config.llm)) as llm:
                 wants_audio_listen = (
                     llm is not None
@@ -865,7 +881,7 @@ def plan(
                         plan_config,
                         project.load_analysis(),
                         lyrics_text,
-                        _read_text_input(project.input_path(inputs.style, "style"), "style"),
+                        style_text,
                         llm,
                         mix_path=mix_path,
                         audio_llm=audio_llm,

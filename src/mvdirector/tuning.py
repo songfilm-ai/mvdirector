@@ -17,6 +17,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -493,18 +494,38 @@ class Adjustment:
     applied: bool = True
 
 
+@lru_cache(maxsize=8)
+def _starter_template_text(template_name: str) -> str | None:
+    """Return normalized text of ``templates/inputs/<template_name>`` or ``None`` if unavailable."""
+    try:
+        raw = (
+            resources.files("mvdirector") / "templates" / "inputs" / template_name
+        ).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError, FileNotFoundError, ModuleNotFoundError):
+        return None
+    return raw.lstrip("\ufeff").replace("\r\n", "\n").strip()
+
+
+def is_starter_input_text(text: str | None, template_name: str) -> bool:
+    """True when ``text`` matches the unmodified ``templates/inputs/<template_name>`` template."""
+    if not text:
+        return False
+    starter = _starter_template_text(template_name)
+    if not starter:
+        return False
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").strip()
+    return normalized == starter
+
+
 def is_starter_input(path: Path, template_name: str) -> bool:
     """True when ``path`` is missing or unchanged from ``templates/inputs/<template_name>``."""
     if not path.is_file():
         return True
     try:
-        starter = (
-            resources.files("mvdirector") / "templates" / "inputs" / template_name
-        ).read_text(encoding="utf-8")
         current = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return False
-    return current.strip() == starter.strip()
+    return is_starter_input_text(current, template_name)
 
 
 def read_optional_project_inputs(project: Project) -> tuple[str, str]:

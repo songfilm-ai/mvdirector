@@ -3655,6 +3655,93 @@ def plate_turnaround_prompt(manifest: Manifest, set_name: str) -> str:
     )
 
 
+_PLATE_CANDIDATE_VARIATIONS: tuple[str, ...] = (
+    (
+        "Alternate art-direction take: frame from an off-axis architectural angle with stronger "
+        "directional key-and-rim lighting contrast, deeper foreground-to-background perspective, "
+        "and a contrasting atmospheric accent within the scene's palette, keeping the space "
+        "completely empty."
+    ),
+    (
+        "Alternate art-direction take: compose from a slightly elevated wide vantage with softer "
+        "diffused ambient light, heightened surface and material texture detail, and a distinct "
+        "warm-to-cool tonal balance within the world's mood, keeping the space completely empty."
+    ),
+    (
+        "Alternate art-direction take: frame a bold low-angle spatial sweep emphasizing vertical "
+        "scale, dramatic practical light pools, and richer atmospheric depth, keeping the space "
+        "completely empty."
+    ),
+)
+
+_BASE_CHARACTER_CANDIDATE_VARIATIONS: tuple[str, ...] = (
+    (
+        "Alternate casting and styling take: explore a distinctly different facial bone structure "
+        "and expression poise, a different hairstyle cut or drape, and an alternate garment "
+        "silhouette, layering, and material finish that fits the same brief and turnaround layout."
+    ),
+    (
+        "Alternate casting and styling take: explore a fresh facial archetype and presence, "
+        "alternative hair texture or styling, and a sharper tailored or sculptural variation on "
+        "the outfit's cut, trim, and accessories while keeping the same turnaround layout."
+    ),
+    (
+        "Alternate casting and styling take: explore a bolder editorial casting look with "
+        "distinct facial proportions, fresh hair styling, and a contrasting textured variation of "
+        "the wardrobe pieces and footwear while keeping the same turnaround layout."
+    ),
+)
+
+_LOCKED_IDENTITY_CANDIDATE_VARIATIONS: tuple[str, ...] = (
+    (
+        "Alternate wardrobe styling take: keep the exact same face and identity locked from the "
+        "reference while varying the garment silhouette, layering structure, and material finish."
+    ),
+    (
+        "Alternate wardrobe styling take: keep the exact same face and identity locked from the "
+        "reference while exploring a cleaner tailored cut and contrasting subtle trim or "
+        "accessory accents."
+    ),
+    (
+        "Alternate wardrobe styling take: keep the exact same face and identity locked from the "
+        "reference while exploring a more relaxed, textured draping and layered styling variation."
+    ),
+)
+
+
+def _build_candidate_prompt_variants(
+    base_prompt: str, count: int, variations: Sequence[str]
+) -> list[str]:
+    """Return ``count`` prompts: canonical ``base_prompt`` first, then distinct creative takes."""
+    if count < 1:
+        return []
+    result = [base_prompt]
+    if count == 1 or not variations:
+        return result * count
+    prefix = _sentence(base_prompt)
+    for idx in range(1, count):
+        directive = variations[(idx - 1) % len(variations)]
+        result.append(f"{prefix} {directive}" if prefix else directive)
+    return result
+
+
+def plate_candidate_prompts(base_prompt: str, count: int) -> list[str]:
+    """Return ``count`` set-plate prompts with distinct art-direction takes after Candidate 1."""
+    return _build_candidate_prompt_variants(base_prompt, count, _PLATE_CANDIDATE_VARIATIONS)
+
+
+def reference_candidate_prompts(
+    base_prompt: str, count: int, *, preserve_identity: bool = False
+) -> list[str]:
+    """Return ``count`` character-sheet prompts with distinct casting/styling takes after #1."""
+    variations = (
+        _LOCKED_IDENTITY_CANDIDATE_VARIATIONS
+        if preserve_identity
+        else _BASE_CHARACTER_CANDIDATE_VARIATIONS
+    )
+    return _build_candidate_prompt_variants(base_prompt, count, variations)
+
+
 def prop_prompt(manifest: Manifest, prop_query: str) -> str:
     bible = manifest.visual_bible
     prop = bible.find_prop(prop_query)

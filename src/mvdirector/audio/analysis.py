@@ -1567,17 +1567,19 @@ def analyze_project(project: Project) -> Analysis:
         # Same clean error `plan` gives for this file; unhandled, a stray non-UTF-8 byte (a
         # lyrics file saved as Latin-1/CP1252) crashed `analyze` with a traceback.
         raise ConfigError(f"Could not read lyrics file {lyrics_path}: {exc}") from exc
+    if lyrics_path is not None and tuning_mod.is_starter_input_text(lyrics_raw, "lyrics.txt"):
+        log.info(
+            "Ignoring unmodified starter %s; treating track as having no provided lyrics.",
+            lyrics_path.name,
+        )
+        lyrics_raw = ""
     tags_inferred = lyrics_mod.lyrics_tags_inferred(lyrics_path, lyrics_raw)
     if tags_inferred:
         log.info(
             "lyrics.txt tags were derived by `mvd prepare`; audio voice turns outweigh them "
             "(edit the file to make its tags authoritative)"
         )
-    lyrics_for_tuning = (
-        ""
-        if lyrics_path is None or tuning_mod.is_starter_input(lyrics_path, "lyrics.txt")
-        else lyrics_raw
-    )
+    lyrics_for_tuning = lyrics_raw
     _, style_for_tuning = tuning_mod.read_optional_project_inputs(project)
     pre_profile = tuning_mod.profile_track(
         lyrics_text=lyrics_for_tuning,
