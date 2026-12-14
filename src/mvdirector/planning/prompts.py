@@ -1850,10 +1850,13 @@ as id='sakura' with name='さくら').
   location just to minimize set count. Each has a name, the sections of the song it serves
   (sections), a description of how it looks (for an image model, describing the room/environment
   layout, surfaces, lighting, and one mid-depth architectural landmark without camera-framing
-  directives like 'focus on a close-up' and without listing movable cutaway props that belong only
-  in specific shots—put recurring objects in 'props' instead so unrelated shots never hallucinate
-  them; for wet/winter weather, describe wet surfaces, puddles, reflections, or mist—never frozen
-  mid-air rain or snow streaks in static set descriptions), how the performers move and the camera
+  directives like 'focus on a close-up' and without listing movable hero props that performers
+  pick up or handle—put interactive recurring objects in 'props' instead so unrelated shots never
+  hallucinate them; for wet/winter weather, describe wet surfaces, puddles, reflections, or mist,
+  never frozen mid-air rain or snow streaks in static set descriptions), set_dressing (optional list
+  persistent static environmental/tabletop items baked permanently into the location plate so they
+  stay identical across shots without separate prop sheets—distinct from interactive hero objects
+  in 'props'), how the performers move and the camera
   works there (movement), and an optional parent_set naming an earlier set when this location is a
   stripped, altered, or nested variant of it. Unless the style brief explicitly calls for fantasy,
   sci-fi, or surreal worlds, ground sets in physically shootable real-world locations (everyday
@@ -2021,11 +2024,14 @@ Rules:
   same setting, shift the camera axis by at least 30 degrees and vary 'camera_angle' (short angle
   descriptor such as 'eye-level', 'low three-quarter', 'high oblique', 'side three-quarter') so
   consecutive shots never repeat the same camera setup. Populate 'camera_angle' and 'camera_side'
-  ('left', 'center', or 'right') on every shot. On multi-character scenes and shot/reverse-shot
+  ('left', 'center', or 'right') on every shot, and populate 'look_direction' ('screen_left',
+  'screen_right', or 'camera') and 'ots_shoulder' ('left' or 'right' on over-the-shoulder angles)
+  whenever characters interact across cuts. On multi-character scenes and shot/reverse-shot
   coverage in the same setting, preserve the 180-degree line of action—keep the camera on one side
   of the axis between subjects (shifting angle >= 30 degrees on that side, or bridging through
-  'center' or a 'wide' establishing shot) rather than flipping 'camera_side' directly between
-  'left' and 'right' so screen-left/screen-right positions and eyelines never reverse across cuts.
+  'center' or a 'wide' establishing shot) rather than flipping 'camera_side' or 'ots_shoulder'
+  directly between 'left' and 'right', and give alternating solo reverse-shots complementary
+  eyelines ('screen_right' <-> 'screen_left') so screen positions and gaze directions never cross.
 - Match visual complexity to shot duration. Shots under about 1.5 seconds get one simple,
   high-contrast subject the eye reads instantly (a face, a hand, a single bright object). Holds of
   4 seconds or longer can carry wide environments, slow camera moves or intricate action.
@@ -2683,6 +2689,12 @@ PLATE_EDIT_TEMPLATE = (
     "keeping no people and matching the camera perspective, architecture, and film stock where "
     f"unchanged. Required changes: {{description}} {_SUBTLE_PATINA_CUE} {{style}} "
     "No people, no figures, no faces, no readable text or logos."
+)
+PLATE_INPLACE_EDIT_TEMPLATE = (
+    "Edit the existing empty location photograph ('{target_name}'{angle_note}) in place: "
+    "{instruction}. Keep everything else in the frame identical—exact same camera framing, "
+    "perspective, architecture, lighting, color grade, and film stock. "
+    "{style} No people, no figures, no faces, no readable text or logos."
 )
 PLATE_TURNAROUND_TEMPLATE = (
     "Generate a 2x2 multi-angle location turnaround sheet of the EXACT same empty location shown "
@@ -3619,6 +3631,16 @@ def _format_plate_prompt(manifest: Manifest, set_name: str, template: str, **ext
     scene = bible.find_set(set_name)
     target_name = scene.name if scene else set_name
     description = scene.description if scene else set_name
+    if scene and scene.set_dressing:
+        desc_lower = description.casefold()
+        missing_dressing = [
+            item
+            for item in scene.set_dressing
+            if item.strip() and item.casefold() not in desc_lower
+        ]
+        if missing_dressing:
+            dressing_clause = f"Persistent set dressing in place: {', '.join(missing_dressing)}."
+            description = f"{_sentence(description)} {dressing_clause}".strip()
     filtered_lighting = _filter_lighting_for_set(bible.lighting, target_name, description)
     plate_style = filter_style_particulates(bible.style, description)
     formatted = template.format(
@@ -3644,6 +3666,25 @@ def plate_embed_prompt(manifest: Manifest, set_name: str, source_name: str) -> s
 
 def plate_edit_prompt(manifest: Manifest, set_name: str, source_name: str) -> str:
     return _format_plate_prompt(manifest, set_name, PLATE_EDIT_TEMPLATE, source_name=source_name)
+
+
+def plate_inplace_edit_prompt(
+    manifest: Manifest,
+    set_name: str,
+    instruction: str,
+    *,
+    angle: str | None = None,
+) -> str:
+    """Build an in-place edit prompt preserving the locked plate except for ``instruction``."""
+    cleaned_instruction = sanitize_prompt_text(instruction, max_chars=800).strip().rstrip(".")
+    angle_note = f", {angle} angle" if angle else ""
+    return _format_plate_prompt(
+        manifest,
+        set_name,
+        PLATE_INPLACE_EDIT_TEMPLATE,
+        instruction=cleaned_instruction,
+        angle_note=angle_note,
+    )
 
 
 def plate_turnaround_prompt(manifest: Manifest, set_name: str) -> str:

@@ -192,6 +192,15 @@ class DualPlateResult:
     spot_path: str | None = None
 
 
+@dataclass(frozen=True)
+class PlateEditResult:
+    set_name: str
+    candidates: list[Path]
+    angle: str | None = None
+    plate: str | None = None
+    panels: dict[str, str] = field(default_factory=dict)
+
+
 def plate_slug(name: str) -> str:
     """A collision-safe ASCII filename stem (<= 64 chars) for a set name across any script."""
     cleaned = unicodedata.normalize("NFKC", name).strip()
@@ -757,5 +766,136 @@ def generate_turnaround(
         set_name=scene.name,
         candidates=candidates,
         sheet=scene.sheet,
+        panels=dict(scene.panels),
+    )
+
+
+def edit_plate(
+    project: Project,
+    manifest: Manifest,
+    comfy: ComfyClient,
+    templates: dict[str, WorkflowTemplate] | WorkflowTemplate,
+    set_name: str,
+    instruction: str,
+    count: int = 1,
+    *,
+    angle: str | None = None,
+    mask: Path | None = None,
+    markup: Path | None = None,
+    lock: bool = True,
+    cancel_event: threading.Event | None = None,
+    budget: RunBudget | None = None,
+) -> PlateEditResult:
+    """Edit an existing locked set plate (or turnaround angle panel) in place.
+
+    Preserves the existing location's architecture, camera perspective, and lighting while
+    applying only the requested blocking/object change via the image-edit workflow.
+    """
+    if isinstance(count, bool) or count < 1:
+        raise ConfigError(f"Plate edit candidate count must be >= 1, got {count}.")
+    cleaned_instruction = instruction.strip()
+    if not cleaned_instruction:
+        raise ConfigError("Provide a non-empty instruction for in-place plate editing.")
+
+    normalized_angle: str | None = None
+    if angle is not None and angle.strip():
+        normalized_angle = angle.strip().lower()
+        if normalized_angle not in PLATE_ANGLE_NAMES:
+            allowed = ", ".join(PLATE_ANGLE_NAMES)
+            raise ConfigError(
+                f"Unknown plate angle {angle!r}; expected one of: {allowed}."
+            )
+
+    bible, video = manifest.visual_bible, project.config.video
+    scene = find_set(manifest, set_name)
+    if normalized_angle is not None:
+        source_rel = scene.panels.get(normalized_angle)
+        if not source_rel:
+            raise ConfigError(
+                f"No locked '{normalized_angle}' turnaround panel exists for set '{scene.name}'. "
+                "Generate or lock a plate turnaround first."
+            )
+    else:
+        source_rel = scene.plate
+        if not source_rel:
+            raise ConfigError(
+                f"Lock a plate for '{scene.name}' before editing it in place: "
+                f'`mvd plates lock <image> --set "{scene.name}"`.'
+            )
+
+    source_path = project.path(source_rel)
+    if not source_path.is_file():
+        raise ConfigError(f"Plate file for '{scene.name}' is missing: {source_rel}")
+
+    tpl_map = templates if isinstance(templates, dict) else {"still": templates}
+    still_tpl, ref_param = resolve_ref_workflow(tpl_map, f"edit plate '{scene.name}' in place")
+    base_negative = prompts.merge_negative_prompt(bible.negative_prompt, bible.exclusions)
+    negative = f"{base_negative}, {prompts.PLATE_NEGATIVE}".strip(", ")
+
+    base_params: dict[str, Any] = {
+        "positive_prompt": prompts.plate_inplace_edit_prompt(
+            manifest,
+            scene.name,
+            cleaned_instruction,
+            angle=normalized_angle,
+        ),
+        "negative_prompt": negative,
+        "width": video.width,
+        "height": video.height,
+    }
+    if mask is not None:
+        load_rgb_candidate(mask, "Plate edit mask")
+        if still_tpl.accepts("mask_image"):
+            base_params["mask_image"] = comfy.upload(mask)
+
+    substituted_markup = False
+    if markup is not None:
+        load_rgb_candidate(markup, "Plate edit markup")
+        uploaded_markup = comfy.upload(markup)
+        if still_tpl.accepts("markup_image"):
+            base_params["markup_image"] = uploaded_markup
+        else:
+            base_params[ref_param] = uploaded_markup
+            substituted_markup = True
+    if not substituted_markup:
+        base_params[ref_param] = comfy.upload(source_path)
+
+    slug = plate_slug(scene.name)
+    scene_index = next((i for i, item in enumerate(bible.settings) if item.name == scene.name), 0)
+    prefix = f"{slug}_{normalized_angle}_edit" if normalized_angle else f"{slug}_edit"
+    candidates = render_candidate_batch(
+        comfy=comfy,
+        template=still_tpl,
+        base_params=base_params,
+        base_seed=project.config.seed + 1700 + scene_index * 100,
+        count=count,
+        folder=project.plates_dir,
+        prefix=prefix,
+        label=f"In-place plate edit for '{scene.name}'",
+        max_concurrency=project.config.comfy.max_concurrency,
+        cancel_event=cancel_event,
+        budget=budget,
+    )
+
+    if lock:
+        if normalized_angle is not None:
+            edited_img = load_rgb_candidate(candidates[0], "Edited plate panel")
+            panel_dir = project.path(Path("assets") / "plates" / slug)
+            panel_dir.mkdir(parents=True, exist_ok=True)
+            panel_path = panel_dir / f"{slug}_{normalized_angle}.png"
+            atomic_save_png(edited_img, panel_path)
+            rel_panel = project.rel(panel_path)
+            old_panel = scene.panels.get(normalized_angle)
+            scene.panels[normalized_angle] = rel_panel
+            if normalized_angle == "wide" and (scene.plate is None or scene.plate == old_panel):
+                scene.plate = rel_panel
+        else:
+            lock_plate(project, manifest, candidates[0], scene.name)
+
+    return PlateEditResult(
+        set_name=scene.name,
+        candidates=candidates,
+        angle=normalized_angle,
+        plate=scene.plate,
         panels=dict(scene.panels),
     )

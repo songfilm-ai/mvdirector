@@ -1133,6 +1133,14 @@
           "title": "Description",
           "type": "string"
         },
+        "set_dressing": {
+          "description": "Static environmental or tabletop set-dressing items baked into the location plate (distinct from movable/interactive hero props).",
+          "items": {
+            "type": "string"
+          },
+          "title": "Set Dressing",
+          "type": "array"
+        },
         "movement": {
           "default": "",
           "description": "How the singer moves and the camera works here.",
@@ -1505,6 +1513,19 @@
           "title": "Previz Mapping",
           "type": "string"
         },
+        "previz_frame": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional project-relative keyframe PNG extracted from previz_video to guide still framing and camera blocking when no manual sketch_image is attached.",
+          "title": "Previz Frame"
+        },
         "sketch_image": {
           "anyOf": [
             {
@@ -1653,6 +1674,29 @@
             "right"
           ],
           "title": "Camera Side",
+          "type": "string"
+        },
+        "look_direction": {
+          "default": "",
+          "description": "Optional primary subject eyeline direction ('screen_left', 'screen_right', or 'camera') for 180-degree shot/reverse-shot continuity.",
+          "enum": [
+            "",
+            "screen_left",
+            "screen_right",
+            "camera"
+          ],
+          "title": "Look Direction",
+          "type": "string"
+        },
+        "ots_shoulder": {
+          "default": "",
+          "description": "Optional foreground shoulder side ('left' or 'right') on over-the-shoulder shots for 180-degree axis enforcement.",
+          "enum": [
+            "",
+            "left",
+            "right"
+          ],
+          "title": "Ots Shoulder",
           "type": "string"
         },
         "workflow_class": {

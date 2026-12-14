@@ -194,8 +194,14 @@ class SetReply(_Reply):
     name: str
     sections: list[str] = Field(default_factory=list)
     description: str = ""
+    set_dressing: list[str] = Field(default_factory=list)
     movement: str = ""
     parent_set: str | None = None
+
+    @field_validator("set_dressing", mode="before")
+    @classmethod
+    def _coerce_set_dressing(cls, value: object) -> object:
+        return _none_to_list(value)
 
 
 class PropReply(_Reply):
@@ -572,6 +578,8 @@ class ShotCreative(_Reply):
     props: list[str] = Field(default_factory=list)
     camera_angle: str = ""
     camera_side: Literal["", "left", "center", "right"] = ""
+    look_direction: Literal["", "screen_left", "screen_right", "camera"] = ""
+    ots_shoulder: Literal["", "left", "right"] = ""
     anchor_line: str = ""
     visual_setup: str = ""
     music_direction_cues: list[str] = Field(default_factory=list)
@@ -606,6 +614,32 @@ class ShotCreative(_Reply):
             return ""
         norm = value.strip().lower()
         return norm if norm in ("left", "center", "right") else ""
+
+    @field_validator("look_direction", mode="before")
+    @classmethod
+    def _tolerate_look_direction(cls, value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        norm = "_".join(value.strip().lower().replace("-", " ").split())
+        if norm in ("left", "screen_left", "frame_left"):
+            return "screen_left"
+        if norm in ("right", "screen_right", "frame_right"):
+            return "screen_right"
+        if norm in ("camera", "lens", "direct", "center"):
+            return "camera"
+        return ""
+
+    @field_validator("ots_shoulder", mode="before")
+    @classmethod
+    def _tolerate_ots_shoulder(cls, value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        norm = value.strip().lower()
+        if "left" in norm:
+            return "left"
+        if "right" in norm:
+            return "right"
+        return ""
 
     @field_validator("id")
     @classmethod
@@ -3406,6 +3440,8 @@ def _direct_shots(
         infer_shot_roles(shot, has_vocals=shot_has_vocals, has_anchors=has_anchors)
     for warning in check_consecutive_camera_repetition(manifest.shots):
         log.warning("Camera anti-repetition: %s", warning)
+    for repair_note in repair_axis_continuity(manifest.shots):
+        log.info("Camera 180-degree axis auto-repaired: %s", repair_note)
     for warning in check_axis_continuity(manifest.shots):
         log.warning("Camera 180-degree axis: %s", warning)
 
@@ -3483,11 +3519,16 @@ def _shot_cast_ids(shot: Shot) -> set[str]:
 
 
 def check_axis_continuity(shots: Sequence[Shot]) -> list[str]:
-    """Deterministically flag 180-degree line-of-action flips on multi-character cuts.
+    """Deterministically flag 180-degree line-of-action and shot-reverse-shot eyeline flips.
 
-    Flags adjacent shots in the same non-empty ``setting`` that share at least two
-    interacting characters and flip ``camera_side`` directly between ``'left'`` and
-    ``'right'`` without an intervening ``'center'`` or ``wide`` establishing bridge.
+    Flags adjacent non-wide shots in the same non-empty ``setting`` when:
+    1. Multi-character cuts sharing ``>= 2`` characters flip ``camera_side`` directly between
+       ``'left'`` and ``'right'`` without an intervening ``'center'`` or ``wide`` bridge.
+    2. Alternating solo shot-reverse-shot cuts (distinct single characters ``A -> B``) both
+       assign the same off-camera ``look_direction`` (``screen_left`` -> ``screen_left`` or
+       ``screen_right`` -> ``screen_right``), breaking complementary 180-degree eyelines.
+    3. Consecutive over-the-shoulder shots sharing the same character set flip ``ots_shoulder``
+       directly between ``'left'`` and ``'right'``.
     """
     if len(shots) < 2:
         return []
@@ -3499,19 +3540,103 @@ def check_axis_continuity(shots: Sequence[Shot]) -> list[str]:
             continue
         if prev.framing is Framing.WIDE or curr.framing is Framing.WIDE:
             continue
+        prev_cast = _shot_cast_ids(prev)
+        curr_cast = _shot_cast_ids(curr)
+        shared_cast = prev_cast & curr_cast
+
         prev_side = prev.camera_side.strip().casefold()
         curr_side = curr.camera_side.strip().casefold()
-        if {prev_side, curr_side} != {"left", "right"}:
-            continue
-        shared_cast = _shot_cast_ids(prev) & _shot_cast_ids(curr)
-        if len(shared_cast) < 2:
-            continue
-        warnings.append(
-            f"{prev.id} -> {curr.id}: consecutive multi-character shots in {curr.setting!r} "
-            f"flip camera_side from {prev_side!r} to {curr_side!r} across the 180-degree line "
-            f"of action (stay on one side or bridge through 'center' or a wide establishing shot)."
-        )
+        if {prev_side, curr_side} == {"left", "right"} and len(shared_cast) >= 2:
+            warnings.append(
+                f"{prev.id} -> {curr.id}: consecutive multi-character shots in {curr.setting!r} "
+                f"flip camera_side from {prev_side!r} to {curr_side!r} across the 180-degree line "
+                f"of action (stay on one side or bridge through 'center' or a wide establishing "
+                "shot)."
+            )
+
+        prev_look = prev.look_direction.strip().casefold()
+        curr_look = curr.look_direction.strip().casefold()
+        if (
+            len(prev_cast) == 1
+            and len(curr_cast) == 1
+            and prev_cast != curr_cast
+            and prev_look in ("screen_left", "screen_right")
+            and curr_look == prev_look
+        ):
+            expected = "screen_right" if prev_look == "screen_left" else "screen_left"
+            warnings.append(
+                f"{prev.id} -> {curr.id}: alternating reverse-shot singles in {curr.setting!r} "
+                f"both set look_direction={curr_look!r}, breaking 180-degree eyeline continuity "
+                f"(use complementary {expected!r} or bridge via a wide/center shot)."
+            )
+
+        prev_ots = prev.ots_shoulder.strip().casefold()
+        curr_ots = curr.ots_shoulder.strip().casefold()
+        if (
+            {prev_ots, curr_ots} == {"left", "right"}
+            and prev_cast
+            and prev_cast == curr_cast
+        ):
+            warnings.append(
+                f"{prev.id} -> {curr.id}: consecutive over-the-shoulder shots of the same cast "
+                f"in {curr.setting!r} flip ots_shoulder from {prev_ots!r} to {curr_ots!r} across "
+                "the 180-degree axis."
+            )
     return warnings
+
+
+def repair_axis_continuity(shots: Sequence[Shot]) -> list[str]:
+    """Deterministically repair 180-degree metadata flips on planned shots."""
+    if len(shots) < 2:
+        return []
+    repairs: list[str] = []
+    for prev, curr in zip(shots, shots[1:]):
+        prev_setting = prev.setting.strip().casefold()
+        curr_setting = curr.setting.strip().casefold()
+        if not prev_setting or prev_setting != curr_setting:
+            continue
+        if prev.framing is Framing.WIDE or curr.framing is Framing.WIDE:
+            continue
+        prev_cast = _shot_cast_ids(prev)
+        curr_cast = _shot_cast_ids(curr)
+        shared_cast = prev_cast & curr_cast
+
+        if {prev.camera_side, curr.camera_side} == {"left", "right"} and len(shared_cast) >= 2:
+            old_side = curr.camera_side
+            curr.camera_side = prev.camera_side
+            repairs.append(
+                f"{prev.id} -> {curr.id}: kept camera_side={prev.camera_side!r} "
+                f"(was {old_side!r}) to preserve 180-degree axis"
+            )
+
+        if (
+            len(prev_cast) == 1
+            and len(curr_cast) == 1
+            and prev_cast != curr_cast
+            and prev.look_direction in ("screen_left", "screen_right")
+            and curr.look_direction == prev.look_direction
+        ):
+            old_look = curr.look_direction
+            curr.look_direction = (
+                "screen_right" if prev.look_direction == "screen_left" else "screen_left"
+            )
+            repairs.append(
+                f"{prev.id} -> {curr.id}: flipped reverse-shot look_direction from {old_look!r} "
+                f"to {curr.look_direction!r} for complementary 180-degree eyelines"
+            )
+
+        if (
+            {prev.ots_shoulder, curr.ots_shoulder} == {"left", "right"}
+            and prev_cast
+            and prev_cast == curr_cast
+        ):
+            old_ots = curr.ots_shoulder
+            curr.ots_shoulder = prev.ots_shoulder
+            repairs.append(
+                f"{prev.id} -> {curr.id}: kept ots_shoulder={prev.ots_shoulder!r} "
+                f"(was {old_ots!r}) to preserve 180-degree axis"
+            )
+    return repairs
 
 
 def _clock(seconds: float) -> str:
@@ -3827,8 +3952,9 @@ def _ask_for_batch(
         lines.append(
             "SETS (use these exact names):\n"
             + "\n".join(
-                f"- {s.name} | sections: {', '.join(s.sections) or 'any'} | look: {s.description} "
-                f"| movement: {s.movement}"
+                f"- {s.name} | sections: {', '.join(s.sections) or 'any'} | look: {s.description}"
+                + (f" | set_dressing: {', '.join(s.set_dressing)}" if s.set_dressing else "")
+                + f" | movement: {s.movement}"
                 for s in bible.settings
             )
         )
@@ -3863,6 +3989,10 @@ def _ask_for_batch(
                 bits.append(f"camera_angle={s.camera_angle!r}")
             if s.camera_side:
                 bits.append(f"camera_side={s.camera_side}")
+            if s.look_direction:
+                bits.append(f"look_direction={s.look_direction}")
+            if s.ots_shoulder:
+                bits.append(f"ots_shoulder={s.ots_shoulder}")
             if s.still_prompt:
                 bits.append(f"visual={_motion_summary(s.still_prompt)!r}")
             if s.motion_prompt:
@@ -4599,6 +4729,8 @@ def _apply_creative(
     shot.props = _resolve_props(bible, creative.props, shot.id)
     shot.camera_angle = creative.camera_angle
     shot.camera_side = creative.camera_side
+    shot.look_direction = creative.look_direction
+    shot.ots_shoulder = creative.ots_shoulder
     shot.still_prompt = creative.still_prompt
     if shot.props:
         kept_props: list[str] = []

@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from mvdirector import media
 from mvdirector.audio.stems import atomic_copy
 from mvdirector.errors import ConfigError, MediaToolError
+from mvdirector.generation.candidates import atomic_save_png
 from mvdirector.llm import LLMClient
 from mvdirector.models import Manifest, Shot
 from mvdirector.planning.previz import (
@@ -374,8 +375,12 @@ def _render_and_save_plan(
     media.ensure_audio_track(depth_dst, depth_dst)
     plan_path = project.previz_plan_path(shot.id)
     project.write_text(project.rel(plan_path), plan.model_dump_json(indent=2) + "\n")
+    frame_dst = dst.with_name(f"{dst.stem}_frame.png")
+    first_frame = render_blocking_frame(plan, 0.0, width=render_w, height=render_h)
+    atomic_save_png(first_frame, frame_dst)
     shot.previz_video = project.rel(dst)
     shot.previz_depth_video = project.rel(depth_dst)
+    shot.previz_frame = project.rel(frame_dst)
     if plan.stand_in_mapping and (overwrite_mapping or not shot.previz_mapping):
         shot.previz_mapping = plan.stand_in_mapping
     return dst
@@ -512,6 +517,14 @@ def lock_previz(
     # A depth pass rendered for earlier auto-previz shows a different camera move; sending both
     # would give the video model two conflicting guides.
     shot.previz_depth_video = None
+    frame_dst = dst.with_name(f"{dst.stem}_frame.png")
+    try:
+        media.extract_frame_at_index(dst, 0, frame_dst)
+    except MediaToolError as exc:
+        log.warning("Could not extract previz framing keyframe for %s: %s", shot.id, exc)
+        shot.previz_frame = None
+    else:
+        shot.previz_frame = project.rel(frame_dst)
     if mapping is not None:
         shot.previz_mapping = mapping
     return dst
