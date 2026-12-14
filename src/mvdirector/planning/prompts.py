@@ -3693,6 +3693,26 @@ _LOCKED_LAYOUT_PLATE_VARIATIONS: tuple[str, ...] = (
     ),
 )
 
+_REFERENCE_MATCHED_SPOT_VARIATIONS: tuple[str, ...] = (
+    # A spot plate edited from a wide plate must keep that wide's lighting and grade so the
+    # pair cuts together; only the chosen corner and lens feel of the close-up vary.
+    (
+        "Alternate spot framing take: pick a different hero corner of the same room as the "
+        "background, keeping the reference's architecture, practical light sources, and color "
+        "grade exactly matched, keeping the space completely empty."
+    ),
+    (
+        "Alternate spot framing take: frame a tighter background area with shallower optical "
+        "falloff, keeping the reference's architecture, practical light sources, and color "
+        "grade exactly matched, keeping the space completely empty."
+    ),
+    (
+        "Alternate spot framing take: frame a slightly wider background area with more "
+        "surface texture detail, keeping the reference's architecture, practical light "
+        "sources, and color grade exactly matched, keeping the space completely empty."
+    ),
+)
+
 _BASE_CHARACTER_CANDIDATE_VARIATIONS: tuple[str, ...] = (
     (
         "Alternate casting and styling take: explore a distinctly different facial bone structure "
@@ -3728,8 +3748,28 @@ _LOCKED_IDENTITY_CANDIDATE_VARIATIONS: tuple[str, ...] = (
 )
 
 
+_HEADLESS_SHEET_CANDIDATE_VARIATIONS: tuple[str, ...] = (
+    # Neck-down sheets crop the head, so a take must never ask for a face or hair change.
+    (
+        "Alternate wardrobe styling take: vary the garment silhouette, layering structure, and "
+        "material finish while keeping every panel cropped neck-down with no head visible."
+    ),
+    (
+        "Alternate wardrobe styling take: explore a cleaner tailored cut and contrasting subtle "
+        "trim or accessory accents while keeping every panel cropped neck-down with no head "
+        "visible."
+    ),
+    (
+        "Alternate wardrobe styling take: explore a more relaxed, textured draping and layered "
+        "styling variation while keeping every panel cropped neck-down with no head visible."
+    ),
+)
+
+_LOCKED_DETAILS_GUARD = "Never alter any locked detail stated above."
+
+
 def _build_candidate_prompt_variants(
-    base_prompt: str, count: int, variations: Sequence[str]
+    base_prompt: str, count: int, variations: Sequence[str], *, guard: str = ""
 ) -> list[str]:
     """Return ``count`` prompts: canonical ``base_prompt`` first, then distinct creative takes."""
     if count < 1:
@@ -3740,28 +3780,55 @@ def _build_candidate_prompt_variants(
     prefix = _sentence(base_prompt)
     for idx in range(1, count):
         directive = variations[(idx - 1) % len(variations)]
+        if guard:
+            directive = f"{directive} {guard}"
         result.append(f"{prefix} {directive}" if prefix else directive)
     return result
 
 
 def plate_candidate_prompts(
-    base_prompt: str, count: int, *, preserve_layout: bool = False
+    base_prompt: str,
+    count: int,
+    *,
+    preserve_layout: bool = False,
+    match_reference: bool = False,
 ) -> list[str]:
-    """Return ``count`` set-plate prompts with distinct art-direction takes after Candidate 1."""
-    variations = _LOCKED_LAYOUT_PLATE_VARIATIONS if preserve_layout else _PLATE_CANDIDATE_VARIATIONS
+    """Return ``count`` set-plate prompts with distinct art-direction takes after Candidate 1.
+
+    ``preserve_layout`` locks camera and architecture to a reference plate (derived sets);
+    ``match_reference`` keeps a reference plate's lighting and grade while only the framing
+    varies (a spot plate edited from its wide plate, which must cut together with it).
+    """
+    if match_reference:
+        variations = _REFERENCE_MATCHED_SPOT_VARIATIONS
+    elif preserve_layout:
+        variations = _LOCKED_LAYOUT_PLATE_VARIATIONS
+    else:
+        variations = _PLATE_CANDIDATE_VARIATIONS
     return _build_candidate_prompt_variants(base_prompt, count, variations)
 
 
 def reference_candidate_prompts(
-    base_prompt: str, count: int, *, preserve_identity: bool = False
+    base_prompt: str,
+    count: int,
+    *,
+    preserve_identity: bool = False,
+    headless: bool = False,
+    has_locked_details: bool = False,
 ) -> list[str]:
-    """Return ``count`` character-sheet prompts with distinct casting/styling takes after #1."""
-    variations = (
-        _LOCKED_IDENTITY_CANDIDATE_VARIATIONS
-        if preserve_identity
-        else _BASE_CHARACTER_CANDIDATE_VARIATIONS
-    )
-    return _build_candidate_prompt_variants(base_prompt, count, variations)
+    """Return ``count`` character-sheet prompts with distinct casting/styling takes after #1.
+
+    ``headless`` (a neck-down sheet layout) restricts takes to wardrobe styling, and
+    ``has_locked_details`` appends a guard so no take overrides the character's pinned details.
+    """
+    if headless:
+        variations = _HEADLESS_SHEET_CANDIDATE_VARIATIONS
+    elif preserve_identity:
+        variations = _LOCKED_IDENTITY_CANDIDATE_VARIATIONS
+    else:
+        variations = _BASE_CHARACTER_CANDIDATE_VARIATIONS
+    guard = _LOCKED_DETAILS_GUARD if has_locked_details else ""
+    return _build_candidate_prompt_variants(base_prompt, count, variations, guard=guard)
 
 
 def prop_prompt(manifest: Manifest, prop_query: str) -> str:

@@ -1524,11 +1524,18 @@ def load_or_transcribe_words(project: Project) -> list[Word]:
         lyrics_file = project.path(inputs.lyrics)
         if lyrics_file.is_file():
             try:
-                parsed_hint = parse_lyrics(lyrics_file.read_text("utf-8-sig"))
+                hint_text = lyrics_file.read_text("utf-8-sig")
             except (OSError, UnicodeDecodeError) as exc:
                 # Only a vocabulary hint for Whisper: transcribe without it rather than crash.
                 log.warning("Ignoring unreadable lyrics file %s as a hint: %s", lyrics_file, exc)
-                parsed_hint = []
+                hint_text = ""
+            from mvdirector import tuning as tuning_mod
+
+            # The unmodified starter template's scaffold instructions are not the song's words;
+            # as a Whisper initial prompt they would bias transcription toward them.
+            if tuning_mod.is_starter_input_text(hint_text, "lyrics.txt"):
+                hint_text = ""
+            parsed_hint = parse_lyrics(hint_text) if hint_text else []
             if parsed_hint:
                 vocab_hint = build_stratified_vocab_hint(parsed_hint, max_chars=800) or None
     transcriber = WhisperTranscriber(

@@ -652,7 +652,11 @@ def generate_candidates(
         [
             {"positive_prompt": prompt}
             for prompt in prompts.reference_candidate_prompts(
-                str(params["positive_prompt"]), count, preserve_identity=preserve_identity
+                str(params["positive_prompt"]),
+                count,
+                preserve_identity=preserve_identity,
+                headless=config.layout == "headless_3panel",
+                has_locked_details=bool(character.pinned()),
             )
         ]
         if count > 1

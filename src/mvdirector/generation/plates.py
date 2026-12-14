@@ -626,7 +626,9 @@ def generate_dual_plate_candidates(
             [
                 {"positive_prompt": prompt}
                 for prompt in prompts.plate_candidate_prompts(
-                    str(spot_params["positive_prompt"]), count
+                    str(spot_params["positive_prompt"]),
+                    count,
+                    match_reference=spot_tpl is spot_edit_tpl,
                 )
             ]
             if count > 1

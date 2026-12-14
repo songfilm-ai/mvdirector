@@ -409,3 +409,126 @@ def test_derived_plate_preserves_layout_under_concurrent_candidate_stress(
     assert len(cycled) == 25
     assert cycled[0] == "Empty atrium"
     assert len(set(cycled)) == 4
+
+
+def test_spot_plate_variants_from_wide_keep_reference_lighting_and_grade() -> None:
+    """A spot edited from its wide plate must cut with it: no angle or tonal-contrast takes."""
+    base = "Create an intimate close-up performance spot photograph from INSIDE the room"
+    variants = prompts.plate_candidate_prompts(base, 4, match_reference=True)
+    assert variants[0] == base
+    assert len(set(variants)) == 4
+    for variant in variants[1:]:
+        lower = variant.lower()
+        assert "color grade exactly matched" in lower
+        assert "warm-to-cool" not in lower
+        assert "off-axis" not in lower
+        assert "contrasting atmospheric" not in lower
+
+
+def test_dual_spot_plates_from_wide_use_reference_matched_variants(
+    project: Any, analysis: Analysis, sample_png: bytes
+) -> None:
+    proj = project
+    manifest = build_manifest(proj.config, analysis, "[Verse]\nDust on the road", "", None)
+    manifest.visual_bible.settings = [
+        SetDesign(name="Diner", description="Chrome roadside diner with neon signage")
+    ]
+    proj.save_manifest(manifest)
+    comfy, recorded = _capture_comfy(sample_png)
+    templates = load_templates(proj, ["t2i", "still"])
+    plates_mod.generate_dual_plate_candidates(proj, manifest, comfy, templates, "Diner", count=2)
+    spot_prompts = [p for p, _seed in recorded if "close-up performance spot" in p]
+    wide_prompts = [p for p, _seed in recorded if p.startswith("Wide establishing")]
+    assert len(spot_prompts) == 2 and len(wide_prompts) == 2
+    assert "from INSIDE the exact empty location" in spot_prompts[0]
+    assert "Alternate spot framing take:" in spot_prompts[1]
+    assert "Alternate art-direction take:" not in spot_prompts[1]
+    assert "Alternate art-direction take:" in wide_prompts[1]
+
+
+def test_reference_variants_honor_pinned_details_and_headless_layout() -> None:
+    base = "Turnaround sheet. Always: shaved head, scar over left eyebrow."
+    guarded = prompts.reference_candidate_prompts(base, 3, has_locked_details=True)
+    assert guarded[0] == base
+    for variant in guarded[1:]:
+        assert variant.endswith("Never alter any locked detail stated above.")
+    unguarded = prompts.reference_candidate_prompts(base, 3)
+    assert all("Never alter any locked detail" not in v for v in unguarded)
+
+    headless = prompts.reference_candidate_prompts(base, 4, headless=True)
+    assert headless[0] == base
+    assert len(set(headless)) == 4
+    for variant in headless[1:]:
+        lower = variant.removeprefix(base).lower()
+        assert "facial" not in lower and "face" not in lower and "hair" not in lower
+        assert "no head visible" in lower
+
+
+def test_reference_generation_passes_pinned_guard_and_headless_layout(
+    project: Any, analysis: Analysis, sample_png: bytes
+) -> None:
+    proj = project
+    manifest = build_manifest(proj.config, analysis, "[Verse]\nNorthern lights", "", None)
+    manifest.characters = {
+        "lead": Character(
+            name="Lead",
+            appearance="Early-30s singer",
+            invariants="shaved head, scar over left eyebrow",
+            wardrobe=[WardrobeState(id="base", description="Black wool overcoat")],
+        )
+    }
+    proj.save_manifest(manifest)
+    templates = load_templates(proj, ["t2i", "still"])
+
+    comfy, recorded = _capture_comfy(sample_png)
+    reference_mod.generate_candidates(
+        proj, manifest, comfy, templates, state_id=None, count=2, character_id="lead"
+    )
+    assert "Never alter any locked detail stated above." in recorded[1][0]
+    assert "Never alter any locked detail" not in recorded[0][0]
+
+    proj.config.reference.layout = "headless_3panel"
+    comfy_h, recorded_h = _capture_comfy(sample_png)
+    reference_mod.generate_candidates(
+        proj, manifest, comfy_h, templates, state_id=None, count=2, character_id="lead"
+    )
+    assert "no head visible" in recorded_h[1][0]
+    assert "facial bone structure" not in recorded_h[1][0]
+
+
+def test_transcription_ignores_starter_lyrics_as_whisper_vocab_hint(
+    project: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from importlib import resources
+
+    from mvdirector.audio import lyrics as lyrics_mod
+
+    proj = project
+    starter = (resources.files("mvdirector") / "templates" / "inputs" / "lyrics.txt").read_text(
+        "utf-8"
+    )
+    lyrics_rel = proj.config.inputs.lyrics or "inputs/lyrics.txt"
+    proj.config.inputs.lyrics = lyrics_rel
+    lyrics_file = proj.path(lyrics_rel)
+    lyrics_file.parent.mkdir(parents=True, exist_ok=True)
+
+    captured: list[str | None] = []
+
+    class _FakeTranscriber:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(kwargs.get("initial_prompt"))
+
+        def transcribe(self, _path: Path) -> Any:
+            return type("R", (), {"words": []})()
+
+    monkeypatch.setattr(lyrics_mod, "WhisperTranscriber", _FakeTranscriber)
+    monkeypatch.setattr(proj, "input_path", lambda *_a, **_k: lyrics_file)
+    proj.config.inputs.word_timestamps = None
+
+    lyrics_file.write_text(starter, encoding="utf-8")
+    lyrics_mod.load_or_transcribe_words(proj)
+    assert captured[-1] is None
+
+    lyrics_file.write_text("[Verse]\nNorthern lights over frozen harbor\n", encoding="utf-8")
+    lyrics_mod.load_or_transcribe_words(proj)
+    assert captured[-1] and "harbor" in captured[-1]
