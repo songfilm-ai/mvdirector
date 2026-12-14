@@ -12,6 +12,7 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,13 +44,22 @@ def render_candidate_batch(
     label: str,
     extension: str = ".png",
     *,
+    variant_params: Sequence[Mapping[str, Any]] | None = None,
     max_concurrency: int = 1,
     cancel_event: threading.Event | None = None,
     budget: RunBudget | None = None,
 ) -> list[Path]:
-    """Render ``count`` candidate files into ``folder`` with deterministic sequential seeds."""
+    """Render ``count`` candidate files into ``folder`` with deterministic sequential seeds.
+
+    When ``variant_params`` is provided, each entry's keys override ``base_params`` for the
+    corresponding candidate index (while keeping deterministic ``base_seed + index`` seeds).
+    """
     if isinstance(count, bool) or count < 1:
         raise ConfigError(f"{label} candidate count must be >= 1, got {count}.")
+    if variant_params is not None and len(variant_params) != count:
+        raise ConfigError(
+            f"{label} variant_params length ({len(variant_params)}) must match count ({count})."
+        )
     if cancel_event is not None and cancel_event.is_set():
         raise ComfyCancelledError(f"{label} cancelled.")
     effective_concurrency = validate_max_concurrency(max_concurrency)
@@ -62,7 +72,12 @@ def render_candidate_batch(
         ).resolve()
         if not destination.is_relative_to(resolved_folder):
             raise ConfigError(f"Candidate path '{destination}' escapes {resolved_folder}")
-        graph = template.render({**base_params, "seed": base_seed + index})
+        merged_params = (
+            {**base_params, **variant_params[index], "seed": base_seed + index}
+            if variant_params is not None
+            else {**base_params, "seed": base_seed + index}
+        )
+        graph = template.render(merged_params)
         tasks.append((index, destination, graph))
 
     worker_count = min(effective_concurrency, len(tasks))

@@ -757,6 +757,10 @@ def build_manifest(
     exclusions: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> Manifest:
+    if tuning_mod.is_starter_input_text(lyrics_text, "lyrics.txt"):
+        lyrics_text = ""
+    if tuning_mod.is_starter_input_text(style_text, "style.md"):
+        style_text = ""
     config, tuned_adjustments = tuning_mod.tune_config_for_planning(
         config, analysis, lyrics_text=lyrics_text, style_text=style_text
     )
@@ -1128,7 +1132,14 @@ def _write_bible(
         )
     parts.append("DIRECTION TARGETS (DOC 2):\n" + "\n".join(f"- {t}" for t in doc2_targets))
     parts.append(f"SONG SECTIONS, IN ORDER:\n{section_list}")
-    parts.append(f"LYRICS:\n{lyrics_text}")
+    parts.append(
+        f"LYRICS:\n{lyrics_text}"
+        if lyrics_text.strip()
+        else (
+            "LYRICS:\n(none provided — base the visual interpretation on the audio, "
+            "musical features, and style brief)"
+        )
+    )
     if video_style is VideoStyle.VISUAL:
         bible_system = prompts.bible_system_prompt(prompts.VISUAL_BIBLE_SYSTEM, max_props)
     elif video_style is VideoStyle.NARRATIVE:

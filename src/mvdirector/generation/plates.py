@@ -373,6 +373,19 @@ def generate_candidates(
         task_cancel: threading.Event | None,
     ) -> tuple[int, list[Path]]:
         scene_index, scene, chosen_template, base_params = task
+        preserve_layout = bool(from_set or scene.parent_set) and embed_set is None
+        variant_params = (
+            [
+                {"positive_prompt": prompt}
+                for prompt in prompts.plate_candidate_prompts(
+                    str(base_params["positive_prompt"]),
+                    count,
+                    preserve_layout=preserve_layout,
+                )
+            ]
+            if count > 1
+            else None
+        )
         paths = render_candidate_batch(
             comfy=comfy,
             template=chosen_template,
@@ -382,6 +395,7 @@ def generate_candidates(
             folder=project.plates_dir,
             prefix=plate_slug(scene.name),
             label=f"Plate for '{scene.name}'",
+            variant_params=variant_params,
             max_concurrency=task_concurrency,
             cancel_event=task_cancel,
             budget=budget,
@@ -565,6 +579,16 @@ def generate_dual_plate_candidates(
             "width": video.width,
             "height": video.height,
         }
+        wide_variant_params = (
+            [
+                {"positive_prompt": prompt}
+                for prompt in prompts.plate_candidate_prompts(
+                    str(wide_params["positive_prompt"]), count
+                )
+            ]
+            if count > 1
+            else None
+        )
         wide_candidates = render_candidate_batch(
             comfy=comfy,
             template=base_tpl,
@@ -574,6 +598,7 @@ def generate_dual_plate_candidates(
             folder=project.plates_dir,
             prefix=f"{slug}_wide",
             label=f"Wide plate for '{scene.name}'",
+            variant_params=wide_variant_params,
             max_concurrency=task_concurrency,
             cancel_event=task_cancel,
             budget=budget,
@@ -597,6 +622,18 @@ def generate_dual_plate_candidates(
                 "width": video.width,
                 "height": video.height,
             }
+        spot_variant_params = (
+            [
+                {"positive_prompt": prompt}
+                for prompt in prompts.plate_candidate_prompts(
+                    str(spot_params["positive_prompt"]),
+                    count,
+                    match_reference=spot_tpl is spot_edit_tpl,
+                )
+            ]
+            if count > 1
+            else None
+        )
         spot_candidates = render_candidate_batch(
             comfy=comfy,
             template=spot_tpl,
@@ -606,6 +643,7 @@ def generate_dual_plate_candidates(
             folder=project.plates_dir,
             prefix=f"{slug}_spot",
             label=f"Spot plate for '{scene.name}'",
+            variant_params=spot_variant_params,
             max_concurrency=task_concurrency,
             cancel_event=task_cancel,
             budget=budget,

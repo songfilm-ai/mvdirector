@@ -645,6 +645,23 @@ def generate_candidates(
                 ),
             }
 
+    preserve_identity = not is_base_state(manifest, state_id, character_id) or (
+        from_character is not None or character.parent_character is not None
+    )
+    variant_params = (
+        [
+            {"positive_prompt": prompt}
+            for prompt in prompts.reference_candidate_prompts(
+                str(params["positive_prompt"]),
+                count,
+                preserve_identity=preserve_identity,
+                headless=config.layout == "headless_3panel",
+                has_locked_details=bool(character.pinned()),
+            )
+        ]
+        if count > 1
+        else None
+    )
     offset = _seed_offset(manifest, char_id, character, key)
     return render_candidate_batch(
         comfy=comfy,
@@ -655,6 +672,7 @@ def generate_candidates(
         folder=project.reference_dir,
         prefix=prefix,
         label=f"Reference for '{prefix}'",
+        variant_params=variant_params,
         max_concurrency=project.config.comfy.max_concurrency,
         cancel_event=cancel_event,
         budget=budget,
