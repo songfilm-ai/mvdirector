@@ -183,12 +183,12 @@ def test_concurrent_phase_calls_serialize_and_never_corrupt_the_manifest(
     project.save_analysis(analysis)
     api.plan_treatment(project, overwrite=True)
 
-    def _direct(_: int) -> str:
+    def _direct(worker: int) -> str:
         try:
             _, manifest = api.plan_shots_from_treatment(project)
         except MVDError as exc:  # lock contention is an acceptable, explicit failure
             return f"err:{type(exc).__name__}"
-        return f"ok:{len(manifest.shots)}"
+        return f"ok:{len(manifest.shots)}" if worker >= 0 else "unreachable"
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(_direct, range(8)))
