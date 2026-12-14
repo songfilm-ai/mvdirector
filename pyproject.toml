@@ -69,6 +69,7 @@ dev = ["anthropic>=0.40,<3", "pytest>=8.0,<10", "pytest-xdist>=3.6,<4", "ruff>=0
 
 [project.scripts]
 mvd = "mvdirector.cli:app"
+mvdirector = "mvdirector.cli:app"
 
 [project.urls]
 Homepage = "https://github.com/songfilm-ai/mvdirector"

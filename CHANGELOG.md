@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- **CLI alias & module entrypoint (`mvdirector` / `python -m mvdirector`):** registered `mvdirector` alongside `mvd` in `[project.scripts]` and added `mvdirector.__main__` so `mvdirector --version` and `python -m mvdirector --version` work out of the box.
+
 ## [1.11.0] - 2026-12-14
 
 Two-phase planning release — fully backwards compatible with `1.x`; `plan()` defaults to `phase="full"`.
