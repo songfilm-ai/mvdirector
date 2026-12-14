@@ -63,7 +63,7 @@ from mvdirector.timebase import (
 
 log = logging.getLogger(__name__)
 
-_ENCODE = ["-an", "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p"]
+_ENCODE = media.encode_args_for("libx264")
 _XFADE_MAP = {
     "blend": "fade",
     "whip": "smoothleft",
@@ -115,59 +115,60 @@ def color_grade_filter(grade: str, film_grain: float = 0.0) -> str | None:
         (https://github.com/hexeosis-prime/nightshift — ``nightshift/grade.py``).
     """
     stages: list[str] = []
+    rgb_to_yuv = f"scale={media.SDR_BT709_SCALE_OPTS},format=yuv420p"
     if grade == "kodak_2383":
         stages.append(
             "eq=contrast=1.10:saturation=1.12,format=gbrp,"
             "colorbalance=rs=-0.03:gs=0.01:bs=0.04:rm=0.02:gm=0.0:bm=-0.02:rh=0.05:gh=0.02:bh=-0.04,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     elif grade == "teal_amber":
         stages.append(
             "eq=contrast=1.12:saturation=1.16,format=gbrp,"
             "colorbalance=rs=-0.07:gs=0.02:bs=0.07:rm=-0.02:gm=0.01:bm=0.02:rh=0.08:gh=0.03:bh=-0.06,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     elif grade == "neon_noir":
         stages.append(
             "eq=contrast=1.20:brightness=-0.03:saturation=0.92,format=gbrp,"
             "colorbalance=rs=-0.05:gs=-0.02:bs=0.08:rm=-0.02:gm=-0.01:bm=0.04:rh=0.04:gh=-0.01:bh=0.05,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     elif grade == "warm_35mm":
         stages.append(
             "eq=contrast=1.05:brightness=0.02:saturation=1.08,format=gbrp,"
             "colorbalance=rs=0.05:gs=0.02:bs=-0.03:rm=0.05:gm=0.02:bm=-0.05:rh=0.07:gh=0.03:bh=-0.06,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     elif grade == "bleach_bypass":
         stages.append(
             "eq=contrast=1.28:brightness=0.01:saturation=0.48,format=gbrp,"
             "colorbalance=rs=-0.02:gs=0.0:bs=0.02:rm=0.0:gm=0.0:bm=0.0:rh=0.02:gh=0.02:bh=0.01,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     elif grade == "portra_dusk":
         stages.append(
             "eq=contrast=1.04:saturation=1.06,format=gbrp,"
             "colorbalance=rs=0.03:gs=0.01:bs=-0.02:rm=0.02:gm=0.0:bm=-0.03:rh=0.04:gh=0.02:bh=-0.03,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     elif grade == "cinestill_night":
         stages.append(
             "eq=contrast=1.08:saturation=1.08,format=gbrp,"
             "colorbalance=rs=-0.04:gs=0.01:bs=0.05:rm=-0.02:gm=0.0:bm=0.03:rh=0.05:gh=0.01:bh=-0.02,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     elif grade == "faded_pastel":
         stages.append(
             "eq=contrast=0.92:brightness=0.02:saturation=0.88,format=gbrp,"
             "colorbalance=rs=0.02:gs=0.02:bs=0.03:rh=0.02:gh=0.01:bh=0.0,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     elif grade == "neutral_film":
         stages.append(
             "eq=contrast=1.03:saturation=0.98,format=gbrp,"
             "colorbalance=rs=0.01:bs=-0.01:rh=0.01:bh=-0.01,"
-            "format=yuv420p"
+            f"{rgb_to_yuv}"
         )
     if film_grain > 0.0:
         strength = max(0.0, min(25.0, float(film_grain)))
@@ -1230,7 +1231,7 @@ def clip_command(
         ["-r", fps_expr, "-video_track_timescale", str(timescale)] if timescale is not None else []
     )
     fit = (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:{media.SDR_BT709_SCALE_OPTS},"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
     target_frames = plan.frames + max(0, extra_frames)
@@ -1290,7 +1291,9 @@ def clip_command(
         and plan.post_recolor_mask is not None
         and plan.post_recolor_hex is not None
     ):
-        post_parts = [part for part in (extra_vf, lb_vf, settb_vf) if part]
+        post_parts = [
+            part for part in (extra_vf, lb_vf, media.SDR_BT709_SETPARAMS_FILTER, settb_vf) if part
+        ]
         graph = media.recolor_filter_complex(
             filters,
             fit,
@@ -1325,6 +1328,7 @@ def clip_command(
         filters = f"{filters},{extra_vf}"
     if lb_vf:
         filters = f"{filters},{lb_vf}"
+    filters = f"{filters},{media.SDR_BT709_SETPARAMS_FILTER}"
     if settb_vf:
         filters = f"{filters},{settb_vf}"
     return [
@@ -1891,7 +1895,9 @@ def assemble(
             )
             if part
         ]
-        post_vf = ",".join(post_vf_parts) if post_vf_parts else None
+        post_vf = (
+            ",".join([*post_vf_parts, media.SDR_BT709_SETPARAMS_FILTER]) if post_vf_parts else None
+        )
         pieces_with_frames = (
             _transition_pieces_with_frames(
                 clips,

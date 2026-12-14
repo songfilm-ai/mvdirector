@@ -31,6 +31,21 @@ log = logging.getLogger(__name__)
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 
 _HW_ENCODERS = ("h264_nvenc", "h264_videotoolbox")
+# Explicit SDR BT.709 limited-range color metadata and swscale conversion defaults.
+SDR_BT709_SCALE_OPTS = "out_color_matrix=bt709:out_range=tv"
+SDR_BT709_SETPARAMS_FILTER = (
+    "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+)
+SDR_BT709_COLOR_ARGS: tuple[str, ...] = (
+    "-color_range",
+    "tv",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+)
 # Highest frame rate ``probe`` reports; above it the container's avg_frame_rate is bogus.
 _MAX_PLAUSIBLE_FPS = 1000
 _ENCODERS_LOCK = threading.Lock()
@@ -125,12 +140,43 @@ def resolve_video_encoder(requested: str) -> str:
 
 
 def encode_args_for(encoder: str) -> list[str]:
-    """Return ffmpeg video-encoding flags for ``encoder``."""
+    """Return ffmpeg video-encoding flags for ``encoder`` with explicit SDR BT.709 color tags."""
     if encoder == "h264_nvenc":
-        return ["-an", "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "16", "-pix_fmt", "yuv420p"]
+        return [
+            "-an",
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-cq",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+            *SDR_BT709_COLOR_ARGS,
+        ]
     if encoder == "h264_videotoolbox":
-        return ["-an", "-c:v", "h264_videotoolbox", "-q:v", "75", "-pix_fmt", "yuv420p"]
-    return ["-an", "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p"]
+        return [
+            "-an",
+            "-c:v",
+            "h264_videotoolbox",
+            "-q:v",
+            "75",
+            "-pix_fmt",
+            "yuv420p",
+            *SDR_BT709_COLOR_ARGS,
+        ]
+    return [
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "16",
+        "-pix_fmt",
+        "yuv420p",
+        *SDR_BT709_COLOR_ARGS,
+    ]
 
 
 @dataclass(frozen=True)
@@ -644,7 +690,19 @@ def _write_with_silent_audio(video_path: Path, dst: Path) -> None:
     os.close(fd)
     tmp_path = Path(tmp_name)
     copy_video = ["-c:v", "copy"]
-    reencode_video = ["-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p"]
+    reencode_video = [
+        "-vf",
+        f"scale={SDR_BT709_SCALE_OPTS},format=yuv420p,{SDR_BT709_SETPARAMS_FILTER}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "16",
+        "-pix_fmt",
+        "yuv420p",
+        *SDR_BT709_COLOR_ARGS,
+    ]
     try:
         for video_codec in (copy_video, reencode_video):
             try:
@@ -724,7 +782,10 @@ def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Pat
                 "-map",
                 "0:a:0?",
                 "-vf",
-                f"scale={width}:{height}:flags=lanczos,setsar=1",
+                (
+                    f"scale={width}:{height}:flags=lanczos:{SDR_BT709_SCALE_OPTS},"
+                    f"setsar=1,{SDR_BT709_SETPARAMS_FILTER}"
+                ),
                 "-c:v",
                 "libx264",
                 "-crf",
@@ -733,6 +794,7 @@ def with_size(video_path: Path, cache_dir: Path, width: int, height: int) -> Pat
                 "fast",
                 "-pix_fmt",
                 "yuv420p",
+                *SDR_BT709_COLOR_ARGS,
                 "-c:a",
                 "copy",
                 "-movflags",
@@ -888,5 +950,5 @@ def recolor_filter_complex(
         f"[0:v]{base_part}format=gbrp,split[base][tint_src];"
         f"[tint_src]drawbox=x=0:y=0:w=iw:h=ih:color=0x{hex_digits}@{opacity:.2f}:t=fill[tinted];"
         f"[1:v]{mask_part}format=gray[mask];"
-        f"[base][tinted][mask]maskedmerge,format=yuv420p{post_part}[out]"
+        f"[base][tinted][mask]maskedmerge,scale={SDR_BT709_SCALE_OPTS},format=yuv420p{post_part}[out]"
     )

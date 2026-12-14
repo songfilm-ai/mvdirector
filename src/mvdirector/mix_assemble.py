@@ -466,8 +466,9 @@ def _conform_unit_clip(
     """Conform one video clip or hero still into an exact ``unit_frames`` MP4."""
     if src.is_video:
         fit = (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease:{media.SDR_BT709_SCALE_OPTS},"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
+            f"{media.SDR_BT709_SETPARAMS_FILTER}"
         )
         vf = f"fps={fps},tpad=stop_mode=clone:stop_duration=4,{fit}"
         cmd = [
@@ -494,6 +495,7 @@ def _conform_unit_clip(
             "14",
             "-pix_fmt",
             "yuv420p",
+            *media.SDR_BT709_COLOR_ARGS,
             "-r",
             str(fps),
             str(dst),
@@ -514,7 +516,8 @@ def _conform_unit_clip(
         f"scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=increase,"
         f"crop={canvas_w}:{canvas_h},"
         f"crop=w={win_w}:h={win_h}:x='{x_expr}':y='{y_expr}',"
-        f"scale={width}:{height}:flags=bilinear,setsar=1,format=yuv420p"
+        f"scale={width}:{height}:flags=bilinear:{media.SDR_BT709_SCALE_OPTS},setsar=1,"
+        f"format=yuv420p,{media.SDR_BT709_SETPARAMS_FILTER}"
     )
     cmd = [
         "ffmpeg",
@@ -542,6 +545,7 @@ def _conform_unit_clip(
         "14",
         "-pix_fmt",
         "yuv420p",
+        *media.SDR_BT709_COLOR_ARGS,
         "-r",
         str(fps),
         str(dst),
@@ -666,6 +670,7 @@ def _build_seamless_loop(
             "15",
             "-pix_fmt",
             "yuv420p",
+            *media.SDR_BT709_COLOR_ARGS,
             "-r",
             str(fps),
             str(loop_dst),
@@ -845,6 +850,7 @@ def _render_chapter_segment(
             tail_filters.append(f"fade=t=in:st=0:d={eff_fade:.4f}")
             tail_filters.append(f"fade=t=out:st={fade_out_start:.4f}:d={eff_fade:.4f}")
         tail_filters.append("format=yuv420p")
+        tail_filters.append(media.SDR_BT709_SETPARAMS_FILTER)
         graph_parts.append(f"[{current_label}]{','.join(tail_filters)}[vout]")
 
         fd, part_name = tempfile.mkstemp(
@@ -875,6 +881,7 @@ def _render_chapter_segment(
                     "18",
                     "-pix_fmt",
                     "yuv420p",
+                    *media.SDR_BT709_COLOR_ARGS,
                     "-r",
                     str(fps),
                     "-video_track_timescale",

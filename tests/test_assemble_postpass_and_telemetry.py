@@ -392,7 +392,9 @@ def test_recolor_filter_complex_normalization_and_validation() -> None:
     assert graph_empty_base.startswith("[0:v]format=gbrp,split[base][tint_src];")
     assert "color=0x1A2b3C@0.50:t=fill[tinted];" in graph_empty_base
     assert "[1:v]scale=1280:720,format=gray[mask];" in graph_empty_base
-    assert graph_empty_base.endswith("format=yuv420p,eq=contrast=1.1[out]")
+    assert graph_empty_base.endswith(
+        f"scale={media.SDR_BT709_SCALE_OPTS},format=yuv420p,eq=contrast=1.1[out]"
+    )
 
     graph_with_base = media.recolor_filter_complex("fps=24", "scale=640:360", "#FF00AA")
     assert graph_with_base.startswith("[0:v]fps=24,format=gbrp,split[base][tint_src];")
