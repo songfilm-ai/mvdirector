@@ -1893,6 +1893,13 @@ class Shot(StrictModel):
         default="",
         description="Stand-in mapping from blocking shapes in previz_video to real subjects/props.",
     )
+    previz_frame: str | None = Field(
+        default=None,
+        description=(
+            "Optional project-relative keyframe PNG extracted from previz_video to guide still "
+            "framing and camera blocking when no manual sketch_image is attached."
+        ),
+    )
     sketch_image: str | None = Field(
         default=None,
         description=(
@@ -1975,6 +1982,20 @@ class Shot(StrictModel):
     camera_side: Literal["", "left", "center", "right"] = Field(
         default="",
         description="Optional planned camera side placement relative to the subject.",
+    )
+    look_direction: Literal["", "screen_left", "screen_right", "camera"] = Field(
+        default="",
+        description=(
+            "Optional primary subject eyeline direction ('screen_left', 'screen_right', or "
+            "'camera') for 180-degree shot/reverse-shot continuity."
+        ),
+    )
+    ots_shoulder: Literal["", "left", "right"] = Field(
+        default="",
+        description=(
+            "Optional foreground shoulder side ('left' or 'right') on over-the-shoulder shots "
+            "for 180-degree axis enforcement."
+        ),
     )
     workflow_class: Literal["", "hero", "standard", "broll"] = Field(
         default="",
@@ -2122,6 +2143,11 @@ class Shot(StrictModel):
     @classmethod
     def _check_end_frame_path(cls, value: str | None) -> str | None:
         return validate_relative_asset_path(value, "end_frame_path")
+
+    @field_validator("previz_frame")
+    @classmethod
+    def _check_previz_frame(cls, value: str | None) -> str | None:
+        return validate_relative_asset_path(value, "previz_frame")
 
     @field_validator("driving_video")
     @classmethod
@@ -2437,6 +2463,13 @@ class SetDesign(StrictModel):
         default_factory=list, description="Parts of the song this set is used for."
     )
     description: str = Field(default="", description="What the set looks like.")
+    set_dressing: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Static environmental or tabletop set-dressing items baked into the location plate "
+            "(distinct from movable/interactive hero props)."
+        ),
+    )
     movement: str = Field(default="", description="How the singer moves and the camera works here.")
     parent_set: str | None = Field(
         default=None,
@@ -2462,6 +2495,26 @@ class SetDesign(StrictModel):
     @classmethod
     def _check_spot_path(cls, value: str | None) -> str | None:
         return validate_relative_asset_path(value, "spot_path")
+
+    @field_validator("set_dressing", mode="before")
+    @classmethod
+    def _normalize_set_dressing(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            items = [p.strip() for p in value.split(",") if p.strip()]
+        elif isinstance(value, list):
+            items = [" ".join(str(item).split()) for item in value if str(item).strip()]
+        else:
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in items:
+            key = item.casefold()
+            if key not in seen:
+                seen.add(key)
+                out.append(item[:160])
+        return out[:12]
 
     def panel(self, angle: str | None = None) -> str | None:
         """Return the requested angle panel, falling back to primary plate or 'wide'."""

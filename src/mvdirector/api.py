@@ -69,7 +69,7 @@ from mvdirector.generation import reference as reference_mod
 from mvdirector.generation import upscale as upscale_mod
 from mvdirector.generation.candidates import atomic_save_png, load_rgb_candidate
 from mvdirector.generation.draft_grid import DraftGridResult
-from mvdirector.generation.plates import DualPlateResult, PlateTurnaroundResult
+from mvdirector.generation.plates import DualPlateResult, PlateEditResult, PlateTurnaroundResult
 from mvdirector.generation.preflight import CoverageFinding, check_assets, lint_reference_coverage
 from mvdirector.generation.reference import SeedReferenceResult
 from mvdirector.generation.runner import RunBudget, RunEvent, ShotRunner, load_templates
@@ -124,6 +124,7 @@ __all__ = [
     "GenerateResult",
     "LLMCheckOutcome",
     "Observer",
+    "PlateEditResult",
     "PlateTurnaroundResult",
     "PrepareResult",
     "ProjectRef",
@@ -146,6 +147,7 @@ __all__ = [
     "check_llm",
     "clean",
     "export_schemas",
+    "edit_plate",
     "generate",
     "generate_draft_grid",
     "generate_dual_plates",
@@ -1366,6 +1368,76 @@ def generate_plate_turnaround(
         if lock:
             project.save_manifest(manifest)
             return result
+    project.storage.push()
+    return result
+
+
+def edit_plate(
+    project_dir: ProjectRef,
+    set_name: str,
+    instruction: str,
+    *,
+    angle: str | None = None,
+    count: int = 1,
+    lock: bool = True,
+    mask: Path | None = None,
+    markup: Path | None = None,
+    comfy_provider: ComfyEndpointProvider | None = None,
+    cancel_event: threading.Event | None = None,
+    max_gpu_seconds: float | None = None,
+    max_wall_seconds: float | None = None,
+) -> PlateEditResult:
+    """Edit an existing locked set plate (or turnaround angle panel) in place."""
+    if isinstance(count, bool) or count < 1:
+        raise ConfigError(f"Plate edit candidate count must be >= 1, got {count}.")
+    if not instruction or not instruction.strip():
+        raise ConfigError("Provide a non-empty instruction for in-place plate editing.")
+
+    project = open_project(project_dir)
+    manifest = project.load_manifest()
+    scene = plates_mod.find_set(manifest, set_name)
+    if angle is not None and angle.strip():
+        norm_angle = angle.strip().lower()
+        source_rel = scene.panels.get(norm_angle)
+        if not source_rel:
+            raise ConfigError(
+                f"No locked '{norm_angle}' turnaround panel exists for set '{scene.name}'."
+            )
+    else:
+        source_rel = scene.plate
+        if not source_rel:
+            raise ConfigError(
+                f"Lock a plate for '{scene.name}' before editing it in place: "
+                f'`mvd plates lock <image> --set "{scene.name}"`.'
+            )
+    if not project.path(source_rel).is_file():
+        raise ConfigError(f"Plate file for '{scene.name}' is missing: {source_rel}")
+
+    templates = load_templates(project, ["still"])
+    plates_mod.resolve_ref_workflow(templates, f"edit plate '{scene.name}' in place")
+    budget = _build_run_budget(
+        project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
+    )
+
+    with project.run_lock(), _lease(project, comfy_provider) as comfy:
+        manifest = project.load_manifest()
+        result = plates_mod.edit_plate(
+            project,
+            manifest,
+            comfy,
+            templates,
+            set_name,
+            instruction,
+            count=count,
+            angle=angle,
+            mask=mask,
+            markup=markup,
+            lock=lock,
+            cancel_event=cancel_event,
+            budget=budget,
+        )
+        if lock:
+            project.save_manifest(manifest)
     project.storage.push()
     return result
 

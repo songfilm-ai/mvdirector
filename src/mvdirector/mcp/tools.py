@@ -749,6 +749,42 @@ def build_tool_registry(
         locked = api.lock_plate(project_dir, image, set_name)
         return {"set_name": set_name, "plate": str(locked)}
 
+    def h_edit_plate(args: dict[str, Any]) -> dict[str, Any]:
+        project_dir = guard.resolve_project(args.get("project_dir"))
+        set_name = _req_str(args, "set_name")
+        instruction = _req_str(args, "instruction")
+        angle = _opt_str(args, "angle")
+        count = _opt_int(args, "count", minimum=1, maximum=16) or 1
+        lock = _opt_bool(args, "lock", True)
+        mask_raw = _opt_str(args, "mask")
+        markup_raw = _opt_str(args, "markup")
+        mask = guard.resolve_path(project_dir, mask_raw, label="mask") if mask_raw else None
+        markup = guard.resolve_path(project_dir, markup_raw, label="markup") if markup_raw else None
+        background = _opt_bool(args, "background", True)
+
+        def _work(ctx: JobContext | None) -> dict[str, Any]:
+            res = api.edit_plate(
+                project_dir,
+                set_name,
+                instruction,
+                angle=angle,
+                count=count,
+                lock=lock,
+                mask=mask,
+                markup=markup,
+                comfy_provider=comfy_provider,
+                cancel_event=ctx.cancel_event if ctx is not None else None,
+            )
+            return {
+                "set_name": res.set_name,
+                "angle": res.angle,
+                "plate": res.plate,
+                "panels": res.panels,
+                "candidates": [str(p) for p in res.candidates],
+            }
+
+        return _run_or_submit("edit_plate", project_dir, background, _work)
+
     def h_generate_props(args: dict[str, Any]) -> dict[str, Any]:
         project_dir = guard.resolve_project(args.get("project_dir"))
         prop = _opt_str(args, "prop")
@@ -1233,6 +1269,29 @@ def build_tool_registry(
             ),
             h_lock_plate,
             _IDEMPOTENT_MUTATING,
+        ),
+        ToolSpec(
+            "mvd_edit_plate",
+            (
+                "Edit a locked set plate (or turnaround angle panel) in place while preserving "
+                "unchanged architecture and framing."
+            ),
+            _schema(
+                {
+                    "project_dir": _project_prop(),
+                    "set_name": {"type": "string"},
+                    "instruction": {"type": "string"},
+                    "angle": {"type": "string", "enum": ["wide", "reverse", "side", "detail"]},
+                    "count": {"type": "integer", "minimum": 1},
+                    "lock": {"type": "boolean"},
+                    "mask": {"type": "string"},
+                    "markup": {"type": "string"},
+                    "background": _background_prop(True),
+                },
+                required=["set_name", "instruction"],
+            ),
+            h_edit_plate,
+            _MUTATING,
         ),
         ToolSpec(
             "mvd_generate_props",

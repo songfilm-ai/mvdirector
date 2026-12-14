@@ -2112,10 +2112,28 @@ class ShotRunner:
         return None
 
     def _sketch_for(self, shot: Shot) -> Path | None:
-        if not shot.sketch_image:
+        if shot.sketch_image:
+            path = self._project.path(shot.sketch_image)
+            if path.is_file():
+                return path
+        if shot.previz_frame:
+            previz_path = self._project.path(shot.previz_frame)
+            if previz_path.is_file():
+                return previz_path
+        return None
+
+    def _sketch_guidance_for(
+        self, shot: Shot, sketch_binding: tuple[str, str, Path] | None
+    ) -> str | None:
+        """Manual sketch guidance, else previz stand-in mapping when the previz frame is bound."""
+        manual = shot.sketch_guidance.strip()
+        if manual:
+            return manual
+        if sketch_binding is None or not shot.previz_frame:
             return None
-        path = self._project.path(shot.sketch_image)
-        return path if path.is_file() else None
+        if sketch_binding[2] != self._project.path(shot.previz_frame):
+            return None
+        return shot.previz_mapping.strip() or None
 
     def _sketch_binding(
         self,
@@ -3533,7 +3551,7 @@ class ShotRunner:
                     bound_references=bound_ref_roles,
                     bound_prop_names=bound_prop_names or None,
                     sketch_attached=sketch_binding is not None,
-                    sketch_guidance=shot.sketch_guidance.strip() or None,
+                    sketch_guidance=self._sketch_guidance_for(shot, sketch_binding),
                     pin_character_details=self._project.config.planning.pin_character_details,
                     prompt_cue=self._project.config.comfy.still_prompt_cue,
                     extra_learned_rules=self._project.config.planning.learned_rules,

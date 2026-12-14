@@ -1450,6 +1450,48 @@ def plates_turnaround(
     )
 
 
+@plates_app.command("edit")
+def plates_edit(
+    set_name: str = typer.Option(..., "--set", help="Target set name."),
+    instruction: str = typer.Option(
+        ..., "--instruction", help="Targeted in-place blocking/object edit instruction."
+    ),
+    angle: str | None = typer.Option(
+        None, "--angle", help="Optional turnaround panel angle (wide, reverse, side, detail)."
+    ),
+    count: int = typer.Option(1, "--count", min=1, help="Number of edited candidates to render."),
+    no_lock: bool = typer.Option(
+        False, "--no-lock", help="Only render candidates without locking onto the set."
+    ),
+    mask: Path | None = typer.Option(
+        None, "--mask", help="Optional binary mask image restricting the edit region."
+    ),
+    markup: Path | None = typer.Option(
+        None, "--markup", help="Optional annotated markup image highlighting the edit target."
+    ),
+    project_dir: Path = ProjectDir,
+) -> None:
+    """Edit a locked set plate (or turnaround angle panel) in place."""
+    try:
+        result = api.edit_plate(
+            project_dir,
+            set_name,
+            instruction,
+            angle=angle,
+            count=count,
+            lock=not no_lock,
+            mask=mask,
+            markup=markup,
+        )
+    except MVDError as exc:
+        raise _fail(exc) from exc
+    if no_lock:
+        typer.echo("Edited plate candidates:\n" + _lines(result.candidates))
+        return
+    target = result.panels.get(result.angle) if result.angle else result.plate
+    typer.echo(f"Locked edited plate for '{result.set_name}': {target}")
+
+
 @plates_app.command("lock-turnaround")
 def plates_lock_turnaround(
     image: Path = typer.Argument(..., help="2x2 turnaround sheet image for the set."),
