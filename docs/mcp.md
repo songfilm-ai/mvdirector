@@ -53,11 +53,11 @@ Point your MCP client at `http://<gpu-host>:8765/mcp` with header `Authorization
 
 ## Async Background Jobs
 
-GPU-heavy tools (`mvd_generate`, `mvd_upscale`, `mvd_assemble`, `mvd_generate_references`, `mvd_generate_reference_videos`, `mvd_generate_plates`, `mvd_generate_props`, `mvd_generate_previz`, `mvd_refine_previz`) default to `background: true` and immediately return a `job_id`:
+GPU-heavy tools (`mvd_generate`, `mvd_upscale`, `mvd_assemble`, `mvd_generate_references`, `mvd_generate_reference_videos`, `mvd_generate_plates`, `mvd_edit_plate`, `mvd_generate_props`, `mvd_generate_previz`, `mvd_refine_previz`) default to `background: true` and immediately return a `job_id`:
 
 1. Call `mvd_generate(project_dir=..., kinds=["still"])` → returns `{"job_id": "job_...", "status": "queued"}`.
 2. Poll `mvd_task_status(job_id="job_...")` to view live `RunEvent` progress, `generations_used`, and the final result.
-3. Call `mvd_task_stop(job_id="job_...")` to cancel cooperatively: the server relays `cancel_event` across all background GPU tools (`mvd_generate`, `mvd_upscale`, `mvd_generate_references`, `mvd_generate_reference_videos`, `mvd_generate_plates`, `mvd_generate_props`), interrupting active ComfyUI prompts without burning attempt budgets while preserving all completed attempts in `manifest.json`.
+3. Call `mvd_task_stop(job_id="job_...")` to cancel cooperatively: the server relays `cancel_event` across all background GPU tools (`mvd_generate`, `mvd_upscale`, `mvd_generate_references`, `mvd_generate_reference_videos`, `mvd_generate_plates`, `mvd_edit_plate`, `mvd_generate_props`), interrupting active ComfyUI prompts without burning attempt budgets while preserving all completed attempts in `manifest.json`.
 
 Pass `background: false` on any async tool when you want to run synchronously (for example, a quick 1-shot test).
 
@@ -67,7 +67,7 @@ Pass `background: false` on any async tool when you want to run synchronously (f
 | :--- | :--- |
 | **Project & Diagnostics** | `mvd_init_project`, `mvd_validate_project`, `mvd_check_llm`, `mvd_status`, `mvd_get_shot`, `mvd_get_manifest_summary`, `mvd_qc_report`, `mvd_calibrate`, `mvd_tune` |
 | **Brief, Audio & Plan** | `mvd_brief`, `mvd_prepare`, `mvd_analyze`, `mvd_plan` |
-| **Pre-Production Assets** | `mvd_generate_references`, `mvd_lock_reference`, `mvd_generate_reference_videos`, `mvd_lock_reference_video`, `mvd_generate_plates`, `mvd_lock_plate`, `mvd_generate_props`, `mvd_lock_prop`, `mvd_generate_previz`, `mvd_lock_previz`, `mvd_refine_previz` |
+| **Pre-Production Assets** | `mvd_generate_references`, `mvd_lock_reference`, `mvd_generate_reference_videos`, `mvd_lock_reference_video`, `mvd_generate_plates`, `mvd_lock_plate`, `mvd_edit_plate`, `mvd_generate_props`, `mvd_lock_prop`, `mvd_generate_previz`, `mvd_lock_previz`, `mvd_refine_previz` |
 | **Generate, Review & Export** | `mvd_generate`, `mvd_upscale`, `mvd_approve`, `mvd_reject`, `mvd_assemble`, `mvd_clean` |
 | **Async Job Control** | `mvd_task_status`, `mvd_task_stop` |
 
