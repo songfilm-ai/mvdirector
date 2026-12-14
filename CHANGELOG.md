@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Two-phase planning: `mvdirector.api.plan(..., phase="treatment" | "shots" | "full")` plus the `plan_treatment` and `plan_shots_from_treatment` helpers. A host can draft the Visual Bible, story arc, cast and sets first, let the user edit them, then direct shots from the edited treatment. `phase="full"` (the default) and `build_manifest` behave as before; `phase="shots"` requires an existing treatment manifest, and non-`full` phases are rejected in mix mode.
+
 ## [1.10.0] - 2026-12-14
 
 Filmmaking-director release: in-place plate edits, 180-degree shot/reverse-shot continuity, persistent set dressing, previz still framing, BT.709 color tagging and planning-milestone interpretation — fully backwards compatible with `1.x`. New manifest fields are optional with empty defaults, so existing `schema_version` `1` manifests load unchanged.
