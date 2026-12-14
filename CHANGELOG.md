@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-14
+
+Two-phase planning release — fully backwards compatible with `1.x`; `plan()` defaults to `phase="full"`.
+
 ### Added
 
 - Two-phase planning: `mvdirector.api.plan(..., phase="treatment" | "shots" | "full")` plus the `plan_treatment` and `plan_shots_from_treatment` helpers. A host can draft the Visual Bible, story arc, cast and sets first, let the user edit them, then direct shots from the edited treatment. `phase="full"` (the default) and `build_manifest` behave as before; `phase="shots"` requires an existing treatment manifest, and non-`full` phases are rejected in mix mode.
