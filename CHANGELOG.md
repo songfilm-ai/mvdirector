@@ -6,8 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-14
+
+Filmmaking-director release: in-place plate edits, 180-degree shot/reverse-shot continuity, persistent set dressing, previz still framing, BT.709 color tagging and planning-milestone interpretation — fully backwards compatible with `1.x`. New manifest fields are optional with empty defaults, so existing `schema_version` `1` manifests load unchanged.
+
 ### Added
 
+- **In-place location plate editing (`generation/plates.py`, `api.edit_plate`, `mvd plates edit`, `mvd_edit_plate`, `#155`):** edit a locked set plate, or one turnaround panel (`wide`/`reverse`/`side`/`detail`), with a targeted instruction while keeping framing, architecture, lighting and film stock. Optional `mask`/`markup` images are bound when the `still` workflow accepts them (a dropped mask is logged).
+- **180-degree eyeline and over-the-shoulder continuity (`models.py`, `planning/planner.py`, `#155`):** optional `Shot.look_direction` (`screen_left`/`screen_right`/`camera`) and `Shot.ots_shoulder` (`left`/`right`). The planner auto-repairs `camera_side` flips on multi-character cuts, matching eyelines on alternating solo reverse shots and OTS shoulder flips, and the repaired values are written into still prompts and previz planning context.
+- **Persistent set dressing (`SetDesign.set_dressing`, `#155`):** static environmental items baked into the location plate, kept separate from interactive hero `props`; missing items are added to plate prompts.
+- **Previz still framing (`Shot.previz_frame`, `#155`):** previz renders and `lock_previz` save a frame-0 keyframe that guides still framing when no manual `sketch_image` is attached; the stand-in mapping is used as sketch guidance only when that frame is actually bound.
 - **Interpretation in the `treatment_cast` planning milestone (`planning/planner.py`):** the payload passed to `on_milestone` now carries an optional `interpretation` object with the song's meaning, tone, music feel, visual motifs, lyric/music friction, anchor lines, napkin motif, literal traps and per-section beats (section, emotion, story function, visual beat, camera energy). Strings are trimmed and blank entries dropped. The key is left out when there is no interpretation or every field is empty. Existing keys are unchanged.
 
 ### Changed
