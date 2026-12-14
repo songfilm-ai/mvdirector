@@ -821,9 +821,7 @@ def plan(
         inputs = project.config.inputs
         if project.config.mode is ProjectMode.MIX:
             if phase != "full":
-                raise ConfigError(
-                    f"Plan phase {phase!r} applies to standard mode, not mix mode."
-                )
+                raise ConfigError(f"Plan phase {phase!r} applies to standard mode, not mix mode.")
             if video_style is not None:
                 raise ConfigError("--style / video_style applies to standard mode, not mix mode.")
             resolved_tracklist = _resolve_tracklist_arg(project, tracklist)
