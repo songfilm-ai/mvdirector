@@ -100,7 +100,11 @@ from mvdirector.models import (
 from mvdirector.planning import previz as previz_plan_mod
 from mvdirector.planning.brief import ensure_writable, generate_brief, write_brief
 from mvdirector.planning.mix_planner import build_mix_manifest
-from mvdirector.planning.planner import build_manifest
+from mvdirector.planning.planner import (
+    build_manifest,
+    build_treatment,
+    direct_manifest_shots,
+)
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.factory import build_quality_gates
 from mvdirector.qc.vision import VisionJudge, VisionVerdict
@@ -171,6 +175,8 @@ __all__ = [
     "lock_reference_video",
     "open_project",
     "plan",
+    "plan_shots_from_treatment",
+    "plan_treatment",
     "prepare",
     "qc_report",
     "refine_previz",
@@ -784,6 +790,9 @@ def _read_text_input(path: Path, label: str) -> str:
         raise ConfigError(f"Could not read {label} file {path}: {exc}") from exc
 
 
+PlanPhase = Literal["full", "treatment", "shots"]
+
+
 def plan(
     project_dir: ProjectRef,
     overwrite: bool = False,
@@ -794,15 +803,25 @@ def plan(
     exclusions: Sequence[str] | None = None,
     do_not_show: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+    phase: PlanPhase = "full",
 ) -> tuple[Project, Manifest]:
-    """Create the shot manifest from the analysis, lyrics/tracklist and style brief."""
+    """Create the shot manifest (or just the pre-shot treatment / shots from treatment)."""
+    if phase not in ("full", "treatment", "shots"):
+        raise ConfigError(
+            f"Unsupported plan phase {phase!r}; expected 'full', 'treatment', or 'shots'."
+        )
     project = _with_mode(open_project(project_dir), mode)
     merged_exclusions = normalize_exclusions([*(exclusions or ()), *(do_not_show or ())])
     with project.run_lock():
-        if project.state.has_manifest() and not overwrite:
+        if phase == "shots":
+            if not project.state.has_manifest():
+                raise MVDError("No treatment manifest found. Run plan_treatment first.")
+        elif project.state.has_manifest() and not overwrite:
             raise MVDError("manifest.json already exists. Pass --overwrite to replace it.")
         inputs = project.config.inputs
         if project.config.mode is ProjectMode.MIX:
+            if phase != "full":
+                raise ConfigError(f"Plan phase {phase!r} applies to standard mode, not mix mode.")
             if video_style is not None:
                 raise ConfigError("--style / video_style applies to standard mode, not mix mode.")
             resolved_tracklist = _resolve_tracklist_arg(project, tracklist)
@@ -863,35 +882,104 @@ def plan(
                 )
                 style_text = ""
             with _close_llm(_build_project_llm(project, plan_config.llm)) as llm:
-                wants_audio_listen = (
-                    llm is not None
-                    and mix_path is not None
-                    and plan_config.planning.audio_listen != "never"
-                    and (
-                        plan_config.planning.audio_listen == "always"
-                        or not getattr(llm, "supports_audio", False)
-                    )
-                )
-                audio_cfg = _resolve_audio_llm_config(plan_config) if wants_audio_listen else None
-                audio_ctx = (
-                    _close_llm(_build_project_llm(project, audio_cfg))
-                    if audio_cfg is not None
-                    else nullcontext(None)
-                )
-                with audio_ctx as audio_llm:
-                    manifest = build_manifest(
+                if phase == "shots":
+                    existing = project.load_manifest()
+                    manifest = direct_manifest_shots(
+                        existing,
                         plan_config,
                         project.load_analysis(),
                         lyrics_text,
                         style_text,
                         llm,
-                        mix_path=mix_path,
-                        audio_llm=audio_llm,
                         exclusions=merged_exclusions,
                         on_milestone=on_milestone,
                     )
+                else:
+                    wants_audio_listen = (
+                        llm is not None
+                        and mix_path is not None
+                        and plan_config.planning.audio_listen != "never"
+                        and (
+                            plan_config.planning.audio_listen == "always"
+                            or not getattr(llm, "supports_audio", False)
+                        )
+                    )
+                    audio_cfg = (
+                        _resolve_audio_llm_config(plan_config) if wants_audio_listen else None
+                    )
+                    audio_ctx = (
+                        _close_llm(_build_project_llm(project, audio_cfg))
+                        if audio_cfg is not None
+                        else nullcontext(None)
+                    )
+                    with audio_ctx as audio_llm:
+                        if phase == "treatment":
+                            manifest = build_treatment(
+                                plan_config,
+                                project.load_analysis(),
+                                lyrics_text,
+                                style_text,
+                                llm,
+                                mix_path=mix_path,
+                                audio_llm=audio_llm,
+                                exclusions=merged_exclusions,
+                                on_milestone=on_milestone,
+                            )
+                        else:
+                            manifest = build_manifest(
+                                plan_config,
+                                project.load_analysis(),
+                                lyrics_text,
+                                style_text,
+                                llm,
+                                mix_path=mix_path,
+                                audio_llm=audio_llm,
+                                exclusions=merged_exclusions,
+                                on_milestone=on_milestone,
+                            )
         project.save_manifest(manifest)
     return project, manifest
+
+
+def plan_treatment(
+    project_dir: ProjectRef,
+    overwrite: bool = False,
+    *,
+    video_style: VideoStyle | None = None,
+    exclusions: Sequence[str] | None = None,
+    do_not_show: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+) -> tuple[Project, Manifest]:
+    """Draft only the visual bible, story arc, cast, and sets before directing individual shots."""
+    return plan(
+        project_dir,
+        overwrite=overwrite,
+        video_style=video_style,
+        exclusions=exclusions,
+        do_not_show=do_not_show,
+        on_milestone=on_milestone,
+        phase="treatment",
+    )
+
+
+def plan_shots_from_treatment(
+    project_dir: ProjectRef,
+    *,
+    video_style: VideoStyle | None = None,
+    exclusions: Sequence[str] | None = None,
+    do_not_show: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+) -> tuple[Project, Manifest]:
+    """Direct beat-locked shots using the project's existing approved treatment manifest."""
+    return plan(
+        project_dir,
+        overwrite=True,
+        video_style=video_style,
+        exclusions=exclusions,
+        do_not_show=do_not_show,
+        on_milestone=on_milestone,
+        phase="shots",
+    )
 
 
 # --- references, plates, props, previz --------------------------------------------------------

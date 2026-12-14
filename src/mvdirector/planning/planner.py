@@ -779,18 +779,13 @@ def _treatment_cast_payload(manifest: Manifest) -> dict[str, Any]:
     return payload
 
 
-def build_manifest(
+def _prepare_planning_inputs(
     config: ProjectConfig,
     analysis: Analysis,
     lyrics_text: str,
     style_text: str,
-    llm: LLMClient | None,
-    *,
-    mix_path: Path | None = None,
-    audio_llm: LLMClient | None = None,
     exclusions: Sequence[str] | None = None,
-    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
-) -> Manifest:
+) -> tuple[ProjectConfig, str, str, list[str], bool]:
     if tuning_mod.is_starter_input_text(lyrics_text, "lyrics.txt"):
         lyrics_text = ""
     if tuning_mod.is_starter_input_text(style_text, "style.md"):
@@ -806,21 +801,6 @@ def build_manifest(
             adj.recommended,
             adj.reason,
         )
-    manifest = Manifest(
-        title=config.title,
-        duration=analysis.duration,
-        fps=config.video.fps,
-        fps_rational=config.video.fps_rational,
-    )
-    # Derive multi-singer section snapping deterministically from lyric section tags and
-    # acoustic voice turns BEFORE calling the LLM, so cut points never vary with model output.
-    if config.video.snap_sections == "auto":
-        solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
-        snap_sections = has_multiple_section_singers(analysis, lyrics_text) or len(solo_voices) >= 2
-    else:
-        snap_sections = config.video.snap_sections == "always"
-    manifest.shots = _timed_shots(config, analysis, snap_sections=snap_sections)
-    video_style = config.planning.video_style
     merged_exclusions = normalize_exclusions(
         [
             *config.inputs.exclusions,
@@ -831,6 +811,31 @@ def build_manifest(
     solo_vocals = _is_solo_vocal_track(
         config, analysis, lyrics_text=lyrics_text, style_text=style_text
     )
+    return config, lyrics_text, style_text, merged_exclusions, solo_vocals
+
+
+def _build_treatment_internal(
+    config: ProjectConfig,
+    analysis: Analysis,
+    lyrics_text: str,
+    style_text: str,
+    llm: LLMClient | None,
+    *,
+    mix_path: Path | None = None,
+    audio_llm: LLMClient | None = None,
+    exclusions: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+) -> tuple[Manifest, set[str]]:
+    config, lyrics_text, style_text, merged_exclusions, solo_vocals = _prepare_planning_inputs(
+        config, analysis, lyrics_text, style_text, exclusions=exclusions
+    )
+    manifest = Manifest(
+        title=config.title,
+        duration=analysis.duration,
+        fps=config.video.fps,
+        fps_rational=config.video.fps_rational,
+    )
+    video_style = config.planning.video_style
     if llm is None:
         log.warning("LLM disabled: using rule-based direction. Edit manifest.json to refine it.")
         manifest.visual_bible = prompts.sync_bible_exclusions(
@@ -898,11 +903,86 @@ def build_manifest(
     )
     if on_milestone is not None:
         _emit_milestone(on_milestone, "treatment_cast", _treatment_cast_payload(manifest))
+    return manifest, explicit_asl_sections
+
+
+def build_treatment(
+    config: ProjectConfig,
+    analysis: Analysis,
+    lyrics_text: str,
+    style_text: str,
+    llm: LLMClient | None,
+    *,
+    mix_path: Path | None = None,
+    audio_llm: LLMClient | None = None,
+    exclusions: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+) -> Manifest:
+    """Draft the pre-shot visual bible, story arc, cast, and sets without directing shots yet."""
+    manifest, _ = _build_treatment_internal(
+        config,
+        analysis,
+        lyrics_text,
+        style_text,
+        llm,
+        mix_path=mix_path,
+        audio_llm=audio_llm,
+        exclusions=exclusions,
+        on_milestone=on_milestone,
+    )
+    return manifest
+
+
+def direct_manifest_shots(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis,
+    lyrics_text: str,
+    style_text: str,
+    llm: LLMClient | None,
+    *,
+    exclusions: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+    explicit_asl_sections: set[str] | None = None,
+) -> Manifest:
+    """Direct beat-locked shots using an existing (possibly user-edited) treatment manifest."""
+    config, lyrics_text, style_text, merged_exclusions, solo_vocals = _prepare_planning_inputs(
+        config, analysis, lyrics_text, style_text, exclusions=exclusions
+    )
+    manifest.duration = analysis.duration
+    manifest.fps = config.video.fps
+    manifest.fps_rational = config.video.fps_rational
+    combined_exclusions = normalize_exclusions(
+        [*manifest.visual_bible.exclusions, *merged_exclusions]
+    )
+    manifest.visual_bible.exclusions = combined_exclusions
+    prompts.sync_bible_exclusions(manifest.visual_bible)
+
+    video_style = config.planning.video_style
+    if manifest.visual_bible.interpretation is None or not manifest.visual_bible.setup_blueprint:
+        _finalize_visual_bible(
+            manifest,
+            config,
+            analysis,
+            lyrics_text,
+            style_text,
+            video_style=video_style,
+            from_llm=llm is not None,
+        )
+
+    # Derive multi-singer section snapping deterministically from lyric section tags and
+    # acoustic voice turns BEFORE directing shots, so cut points never vary with model output.
+    if config.video.snap_sections == "auto":
+        solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+        snap_sections = has_multiple_section_singers(analysis, lyrics_text) or len(solo_voices) >= 2
+    else:
+        snap_sections = config.video.snap_sections == "always"
+    manifest.shots = _timed_shots(config, analysis, snap_sections=snap_sections)
     _retime_shots_for_section_asl(
         manifest,
         config,
         analysis,
-        explicit_sections=explicit_asl_sections,
+        explicit_sections=explicit_asl_sections if explicit_asl_sections is not None else set(),
         from_llm=llm is not None,
     )
     voice_map = (
@@ -962,6 +1042,42 @@ def build_manifest(
         duration=analysis.duration,
     )
     return manifest
+
+
+def build_manifest(
+    config: ProjectConfig,
+    analysis: Analysis,
+    lyrics_text: str,
+    style_text: str,
+    llm: LLMClient | None,
+    *,
+    mix_path: Path | None = None,
+    audio_llm: LLMClient | None = None,
+    exclusions: Sequence[str] | None = None,
+    on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+) -> Manifest:
+    manifest, explicit_asl_sections = _build_treatment_internal(
+        config,
+        analysis,
+        lyrics_text,
+        style_text,
+        llm,
+        mix_path=mix_path,
+        audio_llm=audio_llm,
+        exclusions=exclusions,
+        on_milestone=on_milestone,
+    )
+    return direct_manifest_shots(
+        manifest,
+        config,
+        analysis,
+        lyrics_text,
+        style_text,
+        llm,
+        exclusions=exclusions,
+        on_milestone=on_milestone,
+        explicit_asl_sections=explicit_asl_sections,
+    )
 
 
 def _build_interpretation(raw: SongInterpretationReply | None) -> SongInterpretation | None:
