@@ -1766,12 +1766,15 @@ def analyze_project(
     )
 
     is_lipsync_style = project.config.planning.video_style is VideoStyle.LIPSYNC
-    words = (
-        lyrics_mod.load_or_transcribe_words(project, transcriber=transcriber)
-        if (lines and (vocals is not None or inputs.word_timestamps))
-        or (is_lipsync_style and vocals is not None and bool(windows))
-        else []
+    should_transcribe = (lines and (vocals is not None or inputs.word_timestamps)) or (
+        is_lipsync_style and vocals is not None and bool(windows)
     )
+    if not should_transcribe:
+        words = []
+    elif transcriber is not None:
+        words = lyrics_mod.load_or_transcribe_words(project, transcriber=transcriber)
+    else:
+        words = lyrics_mod.load_or_transcribe_words(project)
     if words and windows:
         refined_windows = filter_vocal_windows_by_words(windows, words)
         if refined_windows != windows:
