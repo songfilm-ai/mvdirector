@@ -255,18 +255,22 @@ def _is_ghost_or_low_confidence_segment(seg: Any) -> bool:
     """
     text = (getattr(seg, "text", None) or "").strip()
     if not text:
-        return True
-    try:
-        start = float(getattr(seg, "start", 0.0))
-        end = float(getattr(seg, "end", 0.0))
-    except (TypeError, ValueError):
-        return False
-    duration = end - start
-    word_count = len(text.split())
-    if duration <= 0.01 and len(text) > 1:
-        return True
-    if duration <= 0.03 and word_count >= 2:
-        return True
+        # Preserve word-only segments (no segment-level text) so word timestamps survive.
+        return not bool(getattr(seg, "words", None))
+    raw_start = getattr(seg, "start", None)
+    raw_end = getattr(seg, "end", None)
+    if raw_start is not None and raw_end is not None:
+        try:
+            start = float(raw_start)
+            end = float(raw_end)
+        except (TypeError, ValueError):
+            start, end = 0.0, 1.0
+        duration = end - start
+        word_count = len(text.split())
+        if duration <= 0.01 and len(text) > 1:
+            return True
+        if duration <= 0.03 and word_count >= 2:
+            return True
 
     no_speech = getattr(seg, "no_speech_prob", None)
     avg_logprob = getattr(seg, "avg_logprob", None)
@@ -293,6 +297,8 @@ def filter_hallucinated_segments(raw_segments: Sequence[Any]) -> list[Any]:
         seg = raw_segments[i]
         key = _normalize_segment_key((getattr(seg, "text", None) or "").strip())
         if not key:
+            if getattr(seg, "words", None):
+                kept.append(seg)
             i += 1
             continue
 
