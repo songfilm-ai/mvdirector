@@ -89,6 +89,32 @@ def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) ->
 
 _SCORING_CALIBRATION = format_scoring_calibration()
 
+_DIRECTION_BEATS_RUBRIC = """Structured direction adherence ('direction_beats'):
+- Extract up to 4 explicit direction commitments requested in the shot specification and judge
+  each one independently:
+  * 'camera_move' (video ONLY; omit on single stills): explicit camera movement (e.g., dolly
+    push-in, pull-back, crane rise, pan, tracking glide). Mark 'missed' if the camera remains
+    static when movement was explicitly requested, or 'reversed' if it moves the opposite way
+    (e.g., zooms in on a pull-back).
+  * 'primary_action': main physical action or pose requested (e.g., walking mid-stride, lowering
+    hands, turning head, opening door). Mark 'missed' if never executed, or 'reversed' if the
+    subject does the opposite (e.g., raises arms instead of lowering hands).
+  * 'gaze_or_pose': explicit eyeline/facing/orientation (e.g., looking downcast, angled
+    screen-right, holding unbroken eye contact). Mark 'missed' or 'reversed' if clearly
+    contradicted (e.g., eyes close or look down when unbroken eye contact was requested, or
+    facing camera instead of angled away).
+  * 'mouth_state': explicit singing vs. closed-mouth constraint (e.g., mouth stays closed on a
+    silent shot). Mark 'reversed' if a silent subject opens their mouth wide or smiles toothily
+    when closed lips were specified.
+  * 'prop_or_framing': explicit hero prop presence/interaction or framing scale (on videos, judge
+    temporal prop/framing continuity across frames 2 -> N rather than static frame-1 layout).
+- Only include aspects explicitly requested in the shot specification (omit unrequested aspects).
+- Use status 'matched' (clearly executed), 'partial' (subtle or partially executed in the right
+  direction), 'missed' (completely absent), or 'reversed' (contradicted/opposite).
+- Do NOT excuse a 'missed' explicit camera move (static camera on a dolly/crane/push-in/pull-back)
+  or a 'reversed' action, gaze, or mouth state as a minor polish imperfection.
+"""
+
 _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect explicitly for these AI
     video/image failure tells:
     1. Teeth collapse: blurred, fused, melting, or flickering tooth bars during speech, singing,
@@ -297,6 +323,8 @@ Score from 0 to 1:
   Use null if the specification says no singer should be visible.{video_scope}
 
 """
+    + _DIRECTION_BEATS_RUBRIC
+    + "\n"
     + _SCORING_CALIBRATION
     + """
 
@@ -435,6 +463,8 @@ Score from 0 to 1:
   reference to expose bare skin), score character_match <= 0.4.{video_scope}
 
 """
+    + _DIRECTION_BEATS_RUBRIC
+    + "\n"
     + _SCORING_CALIBRATION
     + """
 
@@ -511,6 +541,55 @@ class _BlindObservation(BaseModel):
     temporal_changes: str = ""
 
 
+_VALID_BEAT_ASPECTS = frozenset(
+    {"camera_move", "primary_action", "gaze_or_pose", "mouth_state", "prop_or_framing"}
+)
+_VALID_BEAT_STATUSES = frozenset({"matched", "partial", "missed", "reversed"})
+_MAX_BEAT_TEXT_CHARS = 180
+_MAX_DIRECTION_BEATS = 6
+
+
+class DirectionBeatCheck(BaseModel):
+    """Per-beat adherence verdict for one explicit commitment in the shot specification."""
+
+    model_config = ConfigDict(extra="ignore")
+    aspect: Literal[
+        "camera_move", "primary_action", "gaze_or_pose", "mouth_state", "prop_or_framing"
+    ]
+    requested: str = ""
+    observed: str = ""
+    status: Literal["matched", "partial", "missed", "reversed"]
+
+    @field_validator("aspect", mode="before")
+    @classmethod
+    def _normalize_aspect(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            norm = value.strip().lower().replace("-", "_").replace(" ", "_")
+            if norm in _VALID_BEAT_ASPECTS:
+                return norm
+        return value
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _normalize_status(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in _VALID_BEAT_STATUSES:
+                return norm
+        return value
+
+    @field_validator("requested", "observed", mode="before")
+    @classmethod
+    def _sanitize_text(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        printable = "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in str(value))
+        cleaned = " ".join(printable.split())
+        if len(cleaned) <= _MAX_BEAT_TEXT_CHARS:
+            return cleaned
+        return cleaned[: _MAX_BEAT_TEXT_CHARS - 3].rstrip() + "..."
+
+
 class VisionVerdict(BaseModel):
     model_config = ConfigDict(extra="ignore")
     observed_summary: str = Field(default="")
@@ -521,6 +600,27 @@ class VisionVerdict(BaseModel):
     fix: str = ""
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
     frame1_defect: bool = Field(default=False)
+    direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
+
+    @field_validator("direction_beats", mode="before")
+    @classmethod
+    def _coerce_direction_beats(cls, value: Any) -> list[Any]:
+        if not isinstance(value, list):
+            return []
+        valid: list[Any] = []
+        for item in value:
+            if len(valid) >= _MAX_DIRECTION_BEATS:
+                break
+            if isinstance(item, DirectionBeatCheck):
+                valid.append(item)
+                continue
+            if not isinstance(item, Mapping):
+                continue
+            try:
+                valid.append(DirectionBeatCheck.model_validate(item))
+            except ValueError:
+                continue
+        return valid
 
     @field_validator("observed_summary", mode="before")
     @classmethod
@@ -548,6 +648,58 @@ class VisionVerdict(BaseModel):
         if isinstance(value, str):
             return value.strip().lower() in ("true", "1", "yes")
         return False
+
+
+def evaluate_direction_beats(
+    verdict: VisionVerdict,
+    *,
+    kind: AssetKind,
+    spec_hard_min: float,
+) -> tuple[float, list[str], dict[str, float]]:
+    """Enforce structured per-beat direction adherence on ``verdict.spec_match``.
+
+    When ``verdict.direction_beats`` is empty (legacy responses or stubs), this is a no-op.
+    A ``missed`` or ``reversed`` explicit direction beat deterministically caps ``spec_match``
+    below ``spec_hard_min`` so static cameras on dolly shots or opposite actions cannot pass.
+    ``partial`` and ``matched`` beats never trigger a hard failure.
+    """
+    relevant = [
+        beat
+        for beat in verdict.direction_beats
+        if not (kind is AssetKind.STILL and beat.aspect == "camera_move")
+    ]
+    if not relevant:
+        return verdict.spec_match, list(verdict.issues), {}
+
+    missed = [b for b in relevant if b.status == "missed"]
+    reversed_beats = [b for b in relevant if b.status == "reversed"]
+    failing = [*reversed_beats, *missed]
+    metrics: dict[str, float] = {
+        "beats_checked": float(len(relevant)),
+        "beats_missed": float(len(missed)),
+        "beats_reversed": float(len(reversed_beats)),
+    }
+    issues = list(verdict.issues)
+    if not failing:
+        return verdict.spec_match, issues, metrics
+
+    capped_score = min(verdict.spec_match, max(0.0, round(spec_hard_min - 0.05, 4)))
+    existing_lower = " ".join(issues).lower()
+    for beat in failing:
+        summary_parts = [f"{beat.aspect} {beat.status}"]
+        if beat.requested and beat.observed:
+            summary_parts.append(f"requested {beat.requested}; observed {beat.observed}")
+        elif beat.observed:
+            summary_parts.append(beat.observed)
+        elif beat.requested:
+            summary_parts.append(f"requested {beat.requested}")
+        line = ": ".join(summary_parts)
+        if beat.aspect not in existing_lower and (
+            not beat.observed or beat.observed.lower() not in existing_lower
+        ):
+            issues.append(line)
+            existing_lower = f"{existing_lower} {line.lower()}"
+    return capped_score, issues, metrics
 
 
 _MAX_IDENTITY_REASON_CHARS = 500
