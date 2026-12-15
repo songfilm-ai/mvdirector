@@ -1178,20 +1178,39 @@ _NON_EYE_LEVEL_ANGLE_METADATA_RE = re.compile(
     r"high(?:[\s-]+(?:angle|oblique|shot|view|camera|tilt|three[\s-]?quarter|3/4))?|"
     r"low(?:[\s-]+(?:angle|oblique|shot|view|camera|tilt|three[\s-]?quarter|3/4))?|"
     r"overhead|top[\s-]+down|bird'?s[\s-]+eye|worm'?s[\s-]+eye|"
-    r"ground[\s-]+level|floor[\s-]+level|street[\s-]+level|ankle[\s-]+level|"
-    r"knee[\s-]+level|waist[\s-]+level|hip[\s-]+level|"
+    r"(?:ground|floor|street|ankle|knee|waist|hip|seated|table)[\s-]+(?:level|height)|"
     r"upward|downward|dutch|canted|aerial|elevated|steep|looking\s+(?:up|down)|"
-    r"from\s+(?:above|below)"
+    r"from\s+(?:slightly\s+)?(?:above|below)"
     r")\b",
     re.IGNORECASE,
+)
+_HEIGHT_VANTAGE = r"(?:ground|floor|street|ankle|knee|waist|hip|seated|table)[\s-]+(?:level|height)"
+_ANGLE_MODIFIER = (
+    r"(?:side|front|frontal|rear|back|left|right|three[\s-]+quarter|3/4|wide|medium|close|"
+    r"low|high|tracking|static|handheld)"
+)
+_CAMERA_NOUN = (
+    r"(?:angle|shot|view|camera|frame|framing|perspective|lens|vantage|close[\s-]?up|"
+    r"portrait|pov)\b"
 )
 _NON_EYE_LEVEL_PROSE_RE = re.compile(
     r"\b(?:"
     r"bird'?s[\s-]+eye|worm'?s[\s-]+eye|top[\s-]+down|"
-    r"ground[\s-]+level|floor[\s-]+level|ankle[\s-]+level|knee[\s-]+level|"
+    r"(?:ground|floor|ankle|knee)[\s-]+level|"
+    # Set-dressing modifiers ("street-level shopfronts", "knee-height boots", "waist-height
+    # railing") only count as camera height when tied to a camera noun or an at/from vantage.
+    rf"{_HEIGHT_VANTAGE}(?:[\s-]+{_ANGLE_MODIFIER}){{0,3}}[\s-]+{_CAMERA_NOUN}|"
+    rf"(?:camera|lens|shot|view|angle|frame|framed|filmed|captured)\s+(?:[a-z]+\s+){{0,3}}?"
+    rf"(?:at|from)\s+(?:a\s+|the\s+)?{_HEIGHT_VANTAGE}|"
+    rf"\bfrom\s+(?:a\s+)?{_HEIGHT_VANTAGE}|"
     r"dutch[\s-]+(?:angle|tilt|frame|shot)|canted[\s-]+(?:angle|frame|shot|horizon)|"
-    r"(?:high|low|steep|elevated|aerial|overhead)[\s-]+(?:angle|angles|oblique|"
-    r"three[\s-]+quarter|3/4|shot|view|frame|framing|camera|perspective|tilt|establishing)|"
+    r"(?:slightly\s+)?(?:high|low|steep|elevated|aerial|overhead)"
+    r"(?:[\s-]+(?:left|right|side|frontal|front|rear|back|wide|medium|close))?"
+    r"[\s-]+(?:angle|angles|oblique|three[\s-]+quarter|3/4|shot|view|frame|framing|"
+    r"camera|perspective|tilt|establishing|close[\s-]?up|portrait)"
+    r"(?![\s-]+(?:light|lighting|lit|rate|key))|"
+    r"(?:close[\s-]?up|medium(?:[\s-]+close)?|wide|shot|view|angle|frame|framing|camera|lens)"
+    r"\s+from\s+(?:slightly\s+)?(?:above|below)\b|"
     r"(?:camera|lens|angle|shot|view|frame)\s+(?:is\s+)?(?:positioned|placed|mounted|set|angled|tilted)?\s*"
     r"(?:(?:at|near|close\s+to)\s+(?:the\s+)?)?(?:ground|floor|ceiling|above|below)\b|"
     r"(?:camera|lens|angle|shot|view|frame)\s+(?:is\s+)?(?:angled|tilted|looking|pointing|aimed)\s+"
@@ -1199,7 +1218,7 @@ _NON_EYE_LEVEL_PROSE_RE = re.compile(
     r"(?:angled|tilted)\s+(?:upward|downward)\b|"
     r"(?:upward|downward)[\s-]+(?:angle|tilt|view|shot|perspective|camera|framing)|"
     r"looking\s+(?:straight\s+)?down\s+from\s+(?:high\s+)?above\b|"
-    r"(?:shot|filmed|framed|viewed|captured)\s+from\s+(?:(?:high|low)\s+)?(?:above|below)\b"
+    r"(?:shot|filmed|framed|viewed|captured)\s+from\s+(?:(?:high|low|slightly)\s+)?(?:above|below)\b"
     r")\b",
     re.IGNORECASE,
 )
@@ -4354,6 +4373,25 @@ def effective_shot_framing(
     return shot.framing
 
 
+_PLANNING_ONLY_LEARNED_RULE_RE = re.compile(
+    r"(?:"
+    r"\btranslate\s+(?:lyric|lyrics|foreign|song)\b"
+    r"|\bfrom\s+all\s+languages\b"
+    r"|\binto\s+(?:concrete\s+)?english\s+(?:visual\s+)?descriptions?\b"
+    r"|\b(?:decisive\s+)?(?:kinetic\s+)?cut\s+rhythm\b"
+    r"|\bcutaway\s+rhythm\b"
+    r"|\bvisual\s+transitions?\s+aligned\b"
+    r"|\bbeat[\s-]+by[\s-]+beat\b[^.;\n]{0,30}\bcuts?\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_planning_only_learned_rule(rule: str) -> bool:
+    """True for planner/editorial meta-rules that should not be injected into diffusion prompts."""
+    return bool(_PLANNING_ONLY_LEARNED_RULE_RE.search(rule))
+
+
 def _bible_constraint_clauses(
     bible: VisualBible,
     *,
@@ -4364,13 +4402,18 @@ def _bible_constraint_clauses(
 
     Deliberately excludes ``palette_hex`` so raw ``#RRGGBB`` codes never enter diffusion prompts.
     When ``include_performer_notes`` is False (uninhabited b-roll), performer/dance/crowd rules
-    are omitted so empty cutaways do not hallucinate unrequested people.
+    are omitted so empty cutaways do not hallucinate unrequested people. Planning-only editorial
+    or lyric-translation meta-rules are also kept out of per-shot diffusion prompts.
     """
     clauses: list[str] = []
     world_rules = _world_physics_rules(bible)
     if world_rules:
         clauses.append(f"World rule: {'; '.join(world_rules)}.")
-    rules = merged_learned_rules(bible, extra_learned_rules)
+    rules = [
+        r
+        for r in merged_learned_rules(bible, extra_learned_rules)
+        if not is_planning_only_learned_rule(r)
+    ]
     if not include_performer_notes:
         rules = [r for r in rules if not _PERFORMER_LEARNED_RULE_RE.search(r)]
     if rules:
@@ -5455,11 +5498,23 @@ LIPSYNC_BACKGROUND_LOCK = (
     "against the opening frame with no newly entering people, vehicles, or stray background "
     "motion, focusing all movement on facial singing and natural upper-body delivery."
 )
+LIPSYNC_MOVING_SHOT_GUARD = (
+    "Continuity guard: preserve natural perspective shift from the requested camera or subject "
+    "travel while keeping the environment consistent, with no newly entering unrequested people, "
+    "vehicles, or sudden scene cuts."
+)
 LIPSYNC_STRICT_BACKGROUND_LOCK = (
     "Strict background lock: keep the background scenery, architecture, props, and frame "
     "perimeter completely steady and unchanged from frame 1; allow zero newly entering people, "
     "pedestrians, vehicles, or stray background objects, and confine all motion strictly to "
     "facial lip-sync and subtle upper-body delivery."
+)
+# Shares the "Strict background lock:" marker so retry loop-breakers treat both variants alike.
+LIPSYNC_STRICT_MOVING_BACKGROUND_LOCK = (
+    "Strict background lock: allow zero newly entering people, pedestrians, vehicles, or stray "
+    "background objects and no sudden scene cuts; keep the environment, architecture, and props "
+    "consistent while preserving only the requested camera or subject travel and its natural "
+    "perspective shift."
 )
 _EXPLICIT_BG_ACTIVITY_RE = re.compile(
     r"\b(?:traffic|cars?|vehicles?|crowd|pedestrians?|passers?by|dancers?|onlookers?)\b"
@@ -5468,6 +5523,71 @@ _EXPLICIT_BG_ACTIVITY_RE = re.compile(
     r"(?:traffic|cars?|vehicles?|crowd|pedestrians?|dancers?|figures?)\b",
     re.IGNORECASE,
 )
+_LIPSYNC_TRAVEL_MOTION_RE = re.compile(
+    r"\b(?:"
+    r"doll(?:y|ies|ying)|push[\s-]+in|pull[\s-]+back|pullback|"
+    r"crane\s+(?:up|down|rise|rises|rising|tilt|tilts|arc|move|moves|back|forward)|"
+    r"tracking\s+(?:shot|camera|move|glide|along)|"
+    r"(?:smooth|slow|steady|gentle|lifting|lateral|backward|forward)\s+"
+    r"(?:track|glide|retreat|arc|orbit|pan|creep|push|pull)|"
+    r"(?:camera|lens)\s+(?:[a-z]+ly\s+)?(?:tracks?|glides?|drifts?|creeps?|lifts?|rises?|pans?|"
+    r"arcs?|orbits?|moves?|follows?|retreats?|pulls?\s+back|pushes?\s+in|swings?|sweeps?)|"
+    r"steadicam|handheld\s+(?:follow|track|walk|drift)|"
+    r"walks?|walking|strides?|striding|mid[\s-]+stride|runs?|running|jogs?|jogging|"
+    r"strolls?|strolling|marches?|marching|descends?|descending|ascends?|ascending|"
+    r"rounds?\s+(?:the\s+)?corner|"
+    r"steps?\s+(?:forward|backward|back|down|up|onto|off|across|through|into|out)|"
+    r"stepping\s+(?:forward|backward|back|down|up|onto|off|across|through|into|out)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+_TRAVEL_NEGATION_WORDS = frozenset(
+    {"no", "not", "never", "without", "avoid", "avoiding", "zero", "nor", "instead"}
+)
+_TRAVEL_SCOPE_BREAK_WORDS = frozenset(
+    {"as", "while", "when", "but", "then", "and", "until", "before", "after", "once", "so"}
+)
+# Non-subject motion such as "mascara runs", "rain runs down the glass" or "darkness descends".
+_NON_SUBJECT_TRAVEL_RE = re.compile(
+    r"\b(?:rain|raindrops?|tears?|mascara|water|sweat|wax|paint|ink|darkness|night|dusk|"
+    r"fog|mist|smoke|haze|snow|light|shadows?|silence|curtains?)\s+(?:[a-z]+\s+)?$",
+    re.IGNORECASE,
+)
+
+
+def has_camera_or_subject_travel(motion_text: str) -> bool:
+    """True when ``motion_text`` requests camera travel or subject locomotion.
+
+    Negated requests ("no dolly", "never walking", "without stepping forward") and non-subject
+    motion ("mascara runs", "darkness descends") do not count as travel.
+    """
+    if not motion_text:
+        return False
+    for match in _LIPSYNC_TRAVEL_MOTION_RE.finditer(motion_text):
+        prefix = motion_text[max(0, match.start() - 48) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        # Negation scope: at most 3 words back, never across a clause connector ("with no
+        # hesitation as she walks" still walks; "no dolly or push-in" negates both moves).
+        scope: list[str] = []
+        for word in reversed(re.findall(r"[a-z]+", clause.lower())[-3:]):
+            if word in _TRAVEL_SCOPE_BREAK_WORDS:
+                break
+            scope.append(word)
+        if any(w in _TRAVEL_NEGATION_WORDS for w in scope):
+            continue
+        if _NON_SUBJECT_TRAVEL_RE.search(clause):
+            continue
+        return True
+    return False
+
+
+def strict_background_lock_for(motion_text: str) -> str:
+    """Strict drift-retry lock that never freezes a shot that requests camera/subject travel."""
+    if has_camera_or_subject_travel(motion_text):
+        return LIPSYNC_STRICT_MOVING_BACKGROUND_LOCK
+    return LIPSYNC_STRICT_BACKGROUND_LOCK
 
 
 def format_lyrics_for_motion_prompt(raw_lyrics: str) -> str:
@@ -5742,7 +5862,18 @@ def compose_motion_clauses(
             and "background lock:" not in raw_motion.lower()
             and not _EXPLICIT_BG_ACTIVITY_RE.search(f"{raw_still_text} {raw_motion}")
         ):
-            add(LIPSYNC_BACKGROUND_LOCK, "lipsync_background_lock", cut_mode=CutMode.SINGLE_TAKE)
+            if has_camera_or_subject_travel(raw_motion):
+                add(
+                    LIPSYNC_MOVING_SHOT_GUARD,
+                    "lipsync_moving_shot_guard",
+                    cut_mode=CutMode.SINGLE_TAKE,
+                )
+            else:
+                add(
+                    LIPSYNC_BACKGROUND_LOCK,
+                    "lipsync_background_lock",
+                    cut_mode=CutMode.SINGLE_TAKE,
+                )
     elif intent.mouth is MouthState.CLOSED:
         if len(manifest.visible_characters(shot)) > 1:
             add(

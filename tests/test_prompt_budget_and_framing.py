@@ -291,6 +291,46 @@ def test_non_eye_level_detector_avoids_lighting_wardrobe_and_gaze_false_positive
     assert "match its layout, lighting and color grade exactly" in composed
 
 
+@pytest.mark.parametrize(
+    "still_prompt",
+    [
+        "Seated-height side three-quarter view of the vocalist from the chest up by a window.",
+        "Low side-angle view of the dancer from the knees up mid-stride along a neon alley.",
+        "Low hip-height wide view down a forest path in cold moonlight.",
+        "Close slightly high three-quarter view of the singer's face against a dark backdrop.",
+        "Medium close-up, high right three-quarter angle from the upper balcony.",
+        "Close view from slightly above looking over a wooden table.",
+        "Table-height medium shot across a cluttered workshop desk.",
+    ],
+)
+def test_non_eye_level_detector_covers_seated_hip_and_compound_angles(still_prompt: str) -> None:
+    assert prompts.has_non_eye_level_angle("", still_prompt)
+    shot = _make_shot(framing=Framing.MEDIUM, camera_angle="", still_prompt=still_prompt)
+    manifest = _make_manifest(shot)
+    composed = prompts.compose_still_prompt(manifest, shot)
+    assert "at human eye height" not in composed
+    assert "at subject eye height" not in composed
+
+
+def test_bible_constraint_clauses_filters_planning_only_meta_rules() -> None:
+    shot = _make_shot(framing=Framing.MEDIUM, still_prompt="Medium shot in rain.")
+    manifest = _make_manifest(shot)
+    manifest.visual_bible.learned_rules = [
+        "Translate lyric imagery from all languages in the song into concrete English visual "
+        "descriptions without placing raw lyric text or subtitles on screen.",
+        "Match musical builds and drops with bold lighting contrast, clean geometric environments, "
+        "and decisive kinetic cut rhythm across extended instrumental drops.",
+        "Keep practical warm tungsten highlights and natural film grain.",
+    ]
+    still_composed = prompts.compose_still_prompt(manifest, shot)
+    motion_composed = prompts.compose_motion_prompt(manifest, shot)
+
+    for text in (still_composed, motion_composed):
+        assert "Translate lyric imagery" not in text
+        assert "kinetic cut rhythm" not in text
+        assert "Keep practical warm tungsten highlights and natural film grain." in text
+
+
 def test_plate_fidelity_adapts_on_tight_insert_and_backlit_silhouette_shots() -> None:
     tight_shot = _make_shot(
         shot_type=ShotType.LIPSYNC,
@@ -1220,3 +1260,29 @@ def test_axial_corridor_adds_lengthwise_orientation_guard() -> None:
             bound_references=["reference_image", "set_image"],
         )
         assert "lengthwise depth axis" in composed
+
+
+@pytest.mark.parametrize(
+    "still_prompt",
+    [
+        "Medium shot of the singer at eye level beside street-level shopfronts at dusk.",
+        "Eye-level medium shot, singer in knee-height boots by a table-height counter.",
+        "Eye-level portrait, she leans on a waist-height railing.",
+        "Eye-level shot of a seated-height bench in the park.",
+        "Eye-level close-up with low wide portrait lighting.",
+    ],
+)
+def test_non_eye_level_detector_ignores_set_dressing_height_modifiers(still_prompt: str) -> None:
+    assert not prompts.has_non_eye_level_angle("", still_prompt)
+
+
+@pytest.mark.parametrize(
+    "still_prompt",
+    [
+        "Camera at knee height looking along the wet street toward the singer.",
+        "Shot from waist height across the crowded bar.",
+        "Street-level wide view of the singer under neon signs.",
+    ],
+)
+def test_non_eye_level_detector_keeps_camera_anchored_height_cues(still_prompt: str) -> None:
+    assert prompts.has_non_eye_level_angle("", still_prompt)
