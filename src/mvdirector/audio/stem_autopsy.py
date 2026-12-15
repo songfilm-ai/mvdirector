@@ -212,7 +212,7 @@ def analyze_stem_autopsy(
 
     for key in _CANONICAL_STEMS:
         if key not in loaded_stems:
-            loaded_stems[key] = np.zeros((n_samples, 2), dtype=np.float64)
+            loaded_stems[key] = np.zeros((n_samples, 2), dtype=np.float32)
 
     beat_arr, downbeat_arr = _resolve_beat_grid(
         beats=beats,
@@ -252,6 +252,7 @@ def analyze_stem_autopsy(
                 use_ml=use_ml,
             )
         )
+    clean_stems.pop("vocals", None)
 
     if active_flags["drums"] or any(active_flags[k] for k in ("vocals", "bass", "harmony_fx")):
         raw_events.extend(
@@ -268,6 +269,7 @@ def analyze_stem_autopsy(
                 dropout_max_sec=fallback_max_sec if "drums" in fallback_keys else None,
             )
         )
+    clean_stems.pop("drums", None)
 
     if active_flags["bass"]:
         raw_events.extend(
@@ -281,6 +283,7 @@ def analyze_stem_autopsy(
                 dropout_max_sec=fallback_max_sec if "bass" in fallback_keys else None,
             )
         )
+    clean_stems.pop("bass", None)
 
     raw_events.extend(
         _analyze_harmony_fx(
@@ -296,6 +299,7 @@ def analyze_stem_autopsy(
             use_ml=use_ml,
         )
     )
+    clean_stems.clear()
 
     events = _arbitrate_and_finalize(
         raw_events,
@@ -332,13 +336,20 @@ def write_stem_autopsy_events(report: StemAutopsyReport, out_path: Path) -> Path
 def load_and_sum_stereo_stems(paths: Sequence[Path], *, sr: int = STEM_DSP_SR) -> np.ndarray:
     """Load multiple stem files, resample to ``sr``, and sum while preserving stereo."""
     if not paths:
-        return np.zeros((0, 2), dtype=np.float64)
-    loaded = [_load_stereo_input(p, input_sr=sr, target_sr=sr) for p in paths]
-    max_len = max(arr.shape[0] for arr in loaded)
-    out = np.zeros((max_len, 2), dtype=np.float64)
-    for arr in loaded:
-        out[: arr.shape[0]] += arr
-    return out
+        return np.zeros((0, 2), dtype=np.float32)
+    out: np.ndarray | None = None
+    for path in paths:
+        arr = _load_stereo_input(path, input_sr=sr, target_sr=sr)
+        if out is None:
+            out = arr.astype(np.float32, copy=True)
+        elif arr.shape[0] <= out.shape[0]:
+            out[: arr.shape[0]] += arr
+        else:
+            grown = np.zeros((arr.shape[0], 2), dtype=np.float32)
+            grown[: out.shape[0]] = out
+            grown += arr
+            out = grown
+    return out if out is not None else np.zeros((0, 2), dtype=np.float32)
 
 
 # --------------------------------------------------------------------------- Validation & I/O
@@ -441,7 +452,7 @@ def _load_stereo_file(path: Path) -> tuple[np.ndarray, int]:
 def _read_soundfile_stereo(path: Path) -> tuple[np.ndarray, int]:
     with sf.SoundFile(str(path)) as handle:
         file_sr = int(handle.samplerate)
-        data = handle.read(dtype="float64", always_2d=True)
+        data = handle.read(dtype="float32", always_2d=True)
     return _normalize_stereo(data, file_sr), file_sr
 
 
@@ -454,14 +465,14 @@ def _normalize_stereo(audio: np.ndarray, sr: int) -> np.ndarray:
             f"Expected 1D or 2D audio array, got shape {arr.shape} (ndim={arr.ndim})."
         )
     if arr.size == 0:
-        return np.zeros((0, 2), dtype=np.float64)
+        return np.zeros((0, 2), dtype=np.float32)
 
     if np.issubdtype(arr.dtype, np.integer):
         info = np.iinfo(arr.dtype)
-        scale = float(max(abs(info.min), info.max))
-        arr_f = arr.astype(np.float64) / scale
+        scale = np.float32(max(abs(info.min), info.max))
+        arr_f = arr.astype(np.float32) / scale
     else:
-        arr_f = np.asarray(arr, dtype=np.float64)
+        arr_f = np.asarray(arr, dtype=np.float32)
 
     if arr_f.ndim == 1:
         stereo = np.column_stack([arr_f, arr_f])
@@ -470,21 +481,21 @@ def _normalize_stereo(audio: np.ndarray, sr: int) -> np.ndarray:
             arr_f = arr_f.T
         n_ch = arr_f.shape[1]
         if n_ch == 0:
-            return np.zeros((0, 2), dtype=np.float64)
+            return np.zeros((0, 2), dtype=np.float32)
         if n_ch == 1:
             stereo = np.column_stack([arr_f[:, 0], arr_f[:, 0]])
         elif n_ch == 2:
             stereo = arr_f
         elif n_ch >= 5:
-            c = 0.7071067811865476 * arr_f[:, 2]
+            c = np.float32(0.70710678) * arr_f[:, 2]
             if n_ch >= 6:
-                lfe = 0.35 * arr_f[:, 3]
-                ls = 0.7071067811865476 * arr_f[:, 4]
-                rs = 0.7071067811865476 * arr_f[:, 5]
+                lfe = np.float32(0.35) * arr_f[:, 3]
+                ls = np.float32(0.70710678) * arr_f[:, 4]
+                rs = np.float32(0.70710678) * arr_f[:, 5]
                 stereo = np.column_stack([arr_f[:, 0] + c + lfe + ls, arr_f[:, 1] + c + lfe + rs])
             else:
-                ls = 0.7071067811865476 * arr_f[:, 3]
-                rs = 0.7071067811865476 * arr_f[:, 4]
+                ls = np.float32(0.70710678) * arr_f[:, 3]
+                rs = np.float32(0.70710678) * arr_f[:, 4]
                 stereo = np.column_stack([arr_f[:, 0] + c + ls, arr_f[:, 1] + c + rs])
         else:
             stereo = arr_f[:, :2]
@@ -494,7 +505,7 @@ def _normalize_stereo(audio: np.ndarray, sr: int) -> np.ndarray:
         log.warning("Replaced %d non-finite sample(s) with 0.0 in Stem Autopsy.", n_bad)
         stereo = np.nan_to_num(stereo, nan=0.0, posinf=0.0, neginf=0.0)
 
-    return np.ascontiguousarray(stereo, dtype=np.float64)
+    return np.ascontiguousarray(stereo, dtype=np.float32)
 
 
 def _resample_stereo(stereo: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
@@ -504,12 +515,12 @@ def _resample_stereo(stereo: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray
         import soxr
 
         resampled = soxr.resample(stereo, src_sr, dst_sr, quality="HQ")
-        return np.asarray(resampled, dtype=np.float64)
+        return np.asarray(resampled, dtype=np.float32)
     except ImportError:
         g = math.gcd(src_sr, dst_sr)
         return np.asarray(
             signal.resample_poly(stereo, dst_sr // g, src_sr // g, axis=0),
-            dtype=np.float64,
+            dtype=np.float32,
         )
 
 
@@ -541,13 +552,16 @@ def _ingest_and_align_stems(
 
     aligned: dict[str, np.ndarray] = {}
     for canon, arrs in buckets.items():
-        buf = np.zeros((n_samples, 2), dtype=np.float64)
+        if len(arrs) == 1 and arrs[0].shape[0] == n_samples and arrs[0].dtype == np.float32:
+            aligned[canon] = arrs[0]
+            continue
+        buf = np.zeros((n_samples, 2), dtype=np.float32)
         for arr in arrs:
             buf[: arr.shape[0]] += arr
         aligned[canon] = buf
 
     if master_stereo is not None and master_len < n_samples:
-        padded = np.zeros((n_samples, 2), dtype=np.float64)
+        padded = np.zeros((n_samples, 2), dtype=np.float32)
         padded[:master_len] = master_stereo
         master_stereo = padded
 
@@ -622,7 +636,7 @@ def _try_ml_separate(
                     if _is_safe_cache_file(cand, cache_root):
                         cand.unlink(missing_ok=True)
                     continue
-                buf = np.zeros((n_samples, 2), dtype=np.float64)
+                buf = np.zeros((n_samples, 2), dtype=np.float32)
                 copy_n = min(bound_n, arr.shape[0])
                 buf[:copy_n] = arr[:copy_n]
                 found[canon] = buf
@@ -735,62 +749,83 @@ def _populate_fallback_stems(
     if n_samples < _STFT_N_FFT or master_len == 0 or float(np.max(np.abs(residual))) < 1e-9:
         for key in ("drums", "bass", "harmony_fx"):
             if key not in loaded_stems:
-                loaded_stems[key] = np.zeros((n_samples, 2), dtype=np.float64)
+                loaded_stems[key] = np.zeros((n_samples, 2), dtype=np.float32)
                 populated.add(key)
         return populated
 
     # Deterministic CPU DSP fallback: stereo-power STFT HPSS + time-median harmonic-floor
     # suppression (eliminating low-frequency harmonic bleed into drums) + 180 Hz Butterworth split.
-    z_l = librosa.stft(residual[:, 0], n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
-    z_r = (
-        z_l
-        if np.array_equal(residual[:, 0], residual[:, 1])
-        else librosa.stft(residual[:, 1], n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
+    res_l = np.asarray(residual[:, 0], dtype=np.float32)
+    res_r = np.asarray(residual[:, 1], dtype=np.float32)
+    same_lr = np.array_equal(res_l, res_r)
+    z_l = librosa.stft(res_l, n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
+    z_r = z_l if same_lr else librosa.stft(res_r, n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
+    del residual, res_l, res_r
+    mag_lr = np.sqrt(np.float32(0.5) * (np.abs(z_l) ** 2 + np.abs(z_r) ** 2)).astype(
+        np.float32, copy=False
     )
-    mag_lr = np.sqrt(0.5 * (np.abs(z_l) ** 2 + np.abs(z_r) ** 2))
     h_mag, p_mag = librosa.decompose.hpss(mag_lr)
-    denom = h_mag + p_mag + 1e-12
+    denom = h_mag + p_mag + np.float32(1e-12)
     mask_soft_p = p_mag / denom
     h_med = ndimage.median_filter(mag_lr, size=(1, 31), mode="reflect")
-    p_excess = np.clip((mag_lr - 1.4 * h_med) / (mag_lr + 1e-12), 0.0, 1.0)
-    mask_p = mask_soft_p * p_excess
-    mask_h = 1.0 - mask_p
+    p_excess = np.clip(
+        (mag_lr - np.float32(1.4) * h_med) / (mag_lr + np.float32(1e-12)),
+        np.float32(0.0),
+        np.float32(1.0),
+    )
+    mask_p = (mask_soft_p * p_excess).astype(np.float32, copy=False)
+    del mag_lr, h_mag, p_mag, denom, mask_soft_p, h_med, p_excess
 
     if "drums" not in loaded_stems:
-        d_l = librosa.istft(z_l * mask_p, hop_length=_STFT_HOP, length=n_samples)
+        d_l = librosa.istft(z_l * mask_p, hop_length=_STFT_HOP, length=n_samples, dtype=np.float32)
         d_r = (
             d_l
             if z_r is z_l
-            else librosa.istft(z_r * mask_p, hop_length=_STFT_HOP, length=n_samples)
+            else librosa.istft(
+                z_r * mask_p, hop_length=_STFT_HOP, length=n_samples, dtype=np.float32
+            )
         )
-        drums_arr = np.column_stack([d_l, d_r])
+        drums_arr = np.column_stack([d_l, d_r]).astype(np.float32, copy=False)
         if master_len < n_samples:
             drums_arr[master_len:] = 0.0
         loaded_stems["drums"] = drums_arr
         populated.add("drums")
 
     if "bass" not in loaded_stems or "harmony_fx" not in loaded_stems:
-        h_l = librosa.istft(z_l * mask_h, hop_length=_STFT_HOP, length=n_samples)
+        mask_h = np.float32(1.0) - mask_p
+        del mask_p
+        h_l = librosa.istft(z_l * mask_h, hop_length=_STFT_HOP, length=n_samples, dtype=np.float32)
         h_r = (
             h_l
             if z_r is z_l
-            else librosa.istft(z_r * mask_h, hop_length=_STFT_HOP, length=n_samples)
+            else librosa.istft(
+                z_r * mask_h, hop_length=_STFT_HOP, length=n_samples, dtype=np.float32
+            )
         )
-        harmonic = np.column_stack([h_l, h_r])
+        del z_l, z_r, mask_h
+        # Keep Butterworth IIR filtering in float64 for numerical stability, then store float32.
+        harmonic_f64 = np.column_stack([h_l, h_r]).astype(np.float64)
+        del h_l, h_r
         if "bass" not in loaded_stems:
             sos_lp = signal.butter(4, 180.0, btype="lowpass", fs=sr, output="sos")
-            bass_arr = signal.sosfiltfilt(sos_lp, harmonic, axis=0)
+            bass_arr = np.asarray(
+                signal.sosfiltfilt(sos_lp, harmonic_f64, axis=0), dtype=np.float32
+            )
             if master_len < n_samples:
                 bass_arr[master_len:] = 0.0
             loaded_stems["bass"] = bass_arr
             populated.add("bass")
         if "harmony_fx" not in loaded_stems:
             sos_hp = signal.butter(4, 180.0, btype="highpass", fs=sr, output="sos")
-            harm_arr = signal.sosfiltfilt(sos_hp, harmonic, axis=0)
+            harm_arr = np.asarray(
+                signal.sosfiltfilt(sos_hp, harmonic_f64, axis=0), dtype=np.float32
+            )
             if master_len < n_samples:
                 harm_arr[master_len:] = 0.0
             loaded_stems["harmony_fx"] = harm_arr
             populated.add("harmony_fx")
+    else:
+        del z_l, z_r, mask_p
 
     return populated
 
@@ -829,29 +864,40 @@ def _gate_bleed_and_noise(
     sr: int,
     override_zones: Sequence[FatigueZone],
 ) -> tuple[dict[str, np.ndarray], dict[str, bool]]:
-    """Apply per-TF-bin +6 dB cross-stem dominance mask and -42 dBFS noise floor gate."""
+    """Apply per-TF-bin +6 dB cross-stem dominance mask and -42 dBFS noise floor gate.
+
+    Streams complex STFTs one stem at a time in ``float32``/``complex64`` so only the compact
+    real-valued power spectrograms reside in RAM simultaneously (~75-85% lower peak memory than
+    retaining all stereo ``complex128`` STFT matrices at once).
+    """
     n_samples = next(iter(stems.values())).shape[0]
     if n_samples < _STFT_N_FFT:
         return (
-            {key: np.zeros((n_samples, 2), dtype=np.float64) for key in _CANONICAL_STEMS},
+            {key: np.zeros((n_samples, 2), dtype=np.float32) for key in _CANONICAL_STEMS},
             {key: False for key in _CANONICAL_STEMS},
         )
-    stfts_l: dict[str, np.ndarray] = {}
-    stfts_r: dict[str, np.ndarray] = {}
     powers: dict[str, np.ndarray] = {}
+    same_lr_flags: dict[str, bool] = {}
 
+    # Pass 1: compute compact float32 power spectrograms one stem at a time.
     for key in _CANONICAL_STEMS:
-        l_ch = stems[key][:, 0]
-        r_ch = stems[key][:, 1]
+        l_ch = np.asarray(stems[key][:, 0], dtype=np.float32)
+        r_ch = np.asarray(stems[key][:, 1], dtype=np.float32)
+        is_mono_dup = bool(np.array_equal(l_ch, r_ch))
+        same_lr_flags[key] = is_mono_dup
         z_l = librosa.stft(l_ch, n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
-        z_r = (
-            z_l
-            if np.array_equal(l_ch, r_ch)
-            else librosa.stft(r_ch, n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
-        )
-        stfts_l[key] = z_l
-        stfts_r[key] = z_r
-        powers[key] = 0.5 * (np.abs(z_l) ** 2 + np.abs(z_r) ** 2)
+        if is_mono_dup:
+            p_l = z_l.real * z_l.real + z_l.imag * z_l.imag
+            powers[key] = np.asarray(p_l, dtype=np.float32)
+            del z_l, p_l
+        else:
+            p_l = z_l.real * z_l.real + z_l.imag * z_l.imag
+            del z_l
+            z_r = librosa.stft(r_ch, n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
+            p_r = z_r.real * z_r.real + z_r.imag * z_r.imag
+            del z_r
+            powers[key] = np.asarray(np.float32(0.5) * (p_l + p_r), dtype=np.float32)
+            del p_l, p_r
 
     n_frames = powers["vocals"].shape[1]
     frame_times = librosa.frames_to_time(np.arange(n_frames), sr=sr, hop_length=_STFT_HOP)
@@ -859,32 +905,56 @@ def _gate_bleed_and_noise(
     for zone in override_zones:
         in_override |= (frame_times >= zone.start_sec) & (frame_times <= zone.end_sec)
 
-    base_dom_ratio = 10.0 ** (_BLEED_DOMINANCE_DB / 10.0)
-    boost_dom_ratio = 10.0 ** ((_BLEED_DOMINANCE_DB * _FATIGUE_SENSITIVITY_FACTOR) / 10.0)
-    dom_ratio_vec = np.where(in_override, boost_dom_ratio, base_dom_ratio)[None, :]
+    base_dom_ratio = np.float32(10.0 ** (_BLEED_DOMINANCE_DB / 10.0))
+    boost_dom_ratio = np.float32(
+        10.0 ** ((_BLEED_DOMINANCE_DB * _FATIGUE_SENSITIVITY_FACTOR) / 10.0)
+    )
+    dom_ratio_vec = np.where(in_override, boost_dom_ratio, base_dom_ratio).astype(np.float32)[
+        None, :
+    ]
 
     noise_amp_thresh = 10.0 ** (_NOISE_FLOOR_DBFS / 20.0)
     clean: dict[str, np.ndarray] = {}
     active: dict[str, bool] = {}
 
+    # Pass 2: mask and invert one stem at a time so at most one complex64 STFT is live.
     for key in _CANONICAL_STEMS:
+        stem_power = powers[key]
+        if stem_power.size == 0 or float(np.max(stem_power)) <= 0.0:
+            active[key] = False
+            clean[key] = np.zeros((n_samples, 2), dtype=np.float32)
+            continue
+
         other_powers = [powers[k] for k in _CANONICAL_STEMS if k != key]
         p_other = np.maximum.reduce(other_powers)
-        dom_mask = (powers[key] >= dom_ratio_vec * p_other).astype(np.float64)
+        dom_mask = (stem_power >= dom_ratio_vec * p_other).astype(np.float32)
+        del p_other
 
-        c_l = librosa.istft(stfts_l[key] * dom_mask, hop_length=_STFT_HOP, length=n_samples)
-        c_r = (
-            c_l
-            if stfts_r[key] is stfts_l[key]
-            else librosa.istft(stfts_r[key] * dom_mask, hop_length=_STFT_HOP, length=n_samples)
-        )
-        arr_clean = np.column_stack([c_l, c_r])
+        l_ch = np.asarray(stems[key][:, 0], dtype=np.float32)
+        z_l = librosa.stft(l_ch, n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
+        z_l *= dom_mask
+        c_l = librosa.istft(z_l, hop_length=_STFT_HOP, length=n_samples, dtype=np.float32)
+        del z_l
+
+        if same_lr_flags[key]:
+            c_r = c_l
+        else:
+            r_ch = np.asarray(stems[key][:, 1], dtype=np.float32)
+            z_r = librosa.stft(r_ch, n_fft=_STFT_N_FFT, hop_length=_STFT_HOP)
+            z_r *= dom_mask
+            c_r = librosa.istft(z_r, hop_length=_STFT_HOP, length=n_samples, dtype=np.float32)
+            del z_r
+        del dom_mask
+
+        arr_clean = np.column_stack([c_l, c_r]).astype(np.float32, copy=False)
+        del c_l, c_r
 
         rms_env, _ = _fast_stereo_rms_envelope(arr_clean, sr, frame_sec=0.10, hop_sec=0.05)
         is_active = bool(rms_env.size > 0 and float(np.max(rms_env)) >= noise_amp_thresh)
         active[key] = is_active
-        clean[key] = arr_clean if is_active else np.zeros((n_samples, 2), dtype=np.float64)
+        clean[key] = arr_clean if is_active else np.zeros((n_samples, 2), dtype=np.float32)
 
+    powers.clear()
     return clean, active
 
 
@@ -943,13 +1013,17 @@ def _stereo_stft_power(
     hop_length: int,
     center: bool = True,
 ) -> np.ndarray:
-    l_ch = stereo[:, 0]
-    r_ch = stereo[:, 1]
+    l_ch = np.asarray(stereo[:, 0], dtype=np.float32)
+    r_ch = np.asarray(stereo[:, 1], dtype=np.float32)
     z_l = librosa.stft(l_ch, n_fft=n_fft, hop_length=hop_length, center=center)
+    p_l = z_l.real * z_l.real + z_l.imag * z_l.imag
+    del z_l
     if np.array_equal(l_ch, r_ch):
-        return np.asarray(np.abs(z_l) ** 2, dtype=np.float64)
+        return np.asarray(p_l, dtype=np.float32)
     z_r = librosa.stft(r_ch, n_fft=n_fft, hop_length=hop_length, center=center)
-    return np.asarray(0.5 * (np.abs(z_l) ** 2 + np.abs(z_r) ** 2), dtype=np.float64)
+    p_r = z_r.real * z_r.real + z_r.imag * z_r.imag
+    del z_r
+    return np.asarray(np.float32(0.5) * (p_l + p_r), dtype=np.float32)
 
 
 def _stereo_to_analysis_mono(stereo: np.ndarray) -> np.ndarray:
@@ -1082,18 +1156,30 @@ def _extract_f0(
     if wav_16k.size < frame_length:
         return np.zeros(0, dtype=np.float64), None
 
+    # Chunk librosa.yin in frame-aligned windows (center=False makes every frame strictly local
+    # to [k * hop_length : k * hop_length + frame_length]), avoiding multi-GB autocorrelation
+    # matrices on full-length tracks while producing identical frame alignment.
+    wav_f32 = np.asarray(wav_16k, dtype=np.float32)
+    n_frames = 1 + (wav_f32.size - frame_length) // hop_length
+    chunk_frames = 1024
+    out = np.empty(n_frames, dtype=np.float64)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        f0 = librosa.yin(
-            wav_16k,
-            fmin=fmin,
-            fmax=fmax,
-            sr=_ML_F0_SR,
-            frame_length=frame_length,
-            hop_length=hop_length,
-            center=False,
-        )
-    return np.asarray(f0, dtype=np.float64), None
+        for f_start in range(0, n_frames, chunk_frames):
+            f_end = min(n_frames, f_start + chunk_frames)
+            s_start = f_start * hop_length
+            s_end = (f_end - 1) * hop_length + frame_length
+            chunk_f0 = librosa.yin(
+                wav_f32[s_start:s_end],
+                fmin=fmin,
+                fmax=fmax,
+                sr=_ML_F0_SR,
+                frame_length=frame_length,
+                hop_length=hop_length,
+                center=False,
+            )
+            out[f_start:f_end] = chunk_f0[: f_end - f_start]
+    return out, None
 
 
 def _in_override_zone(start_sec: float, end_sec: float, zones: Sequence[FatigueZone]) -> bool:

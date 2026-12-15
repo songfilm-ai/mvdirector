@@ -1575,3 +1575,66 @@ def test_qa_ml_cache_blocks_symlinks_and_outside_separator_outputs(
     mix_link.unlink()
     assert sa._try_ml_separate(arr, None, sr=44100, n_samples=4410, master_len=4410) == {}
     assert outside.exists() and outside.read_bytes() == b"PRECIOUS_DATA"
+
+
+def test_gate_bleed_and_noise_streams_float32_and_handles_silent_stems() -> None:
+    """Streaming bleed gate stores compact float32 outputs and skips silent stems cleanly."""
+    import tracemalloc
+
+    dur = 12.0
+    t = _time_axis(dur, SR)
+    vocals = np.column_stack(
+        [
+            0.35 * np.sin(2 * np.pi * 440.0 * t),
+            0.25 * np.sin(2 * np.pi * 440.0 * t + 0.3),
+        ]
+    ).astype(np.float32)
+    drums = _synth_drums(dur, bpm=120.0).astype(np.float32)
+    silent = np.zeros_like(vocals, dtype=np.float32)
+
+    stems = {
+        "vocals": vocals,
+        "drums": drums,
+        "bass": silent,
+        "harmony_fx": silent.copy(),
+    }
+
+    tracemalloc.start()
+    try:
+        clean, active = sa._gate_bleed_and_noise(stems, sr=SR, override_zones=())
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert active["vocals"] is True
+    assert active["drums"] is True
+    assert active["bass"] is False
+    assert active["harmony_fx"] is False
+    for key in sa._CANONICAL_STEMS:
+        assert clean[key].dtype == np.float32
+        assert clean[key].shape == vocals.shape
+    assert float(np.max(np.abs(clean["bass"]))) == 0.0
+    # Streaming float32/complex64 gating on a 12s 44.1 kHz stereo track stays compact (<120 MB).
+    assert peak_bytes < 120 * 1024 * 1024, (
+        f"Unexpectedly high peak memory: {peak_bytes / 1e6:.1f} MB"
+    )
+
+
+def test_chunked_extract_f0_matches_unchunked_librosa_yin() -> None:
+    """Chunked YIN spans multiple 1024-frame windows and matches unchunked frame alignment."""
+    import librosa
+
+    dur = 15.0  # ~1500 frames at 10ms hop -> crosses the 1024-frame chunk boundary
+    t = np.linspace(0.0, dur, int(dur * sa._ML_F0_SR), endpoint=False, dtype=np.float32)
+    wav = (0.4 * np.sin(2 * np.pi * (80.0 + 40.0 * t / dur) * t)).astype(np.float32)
+
+    chunked, period = sa._extract_f0(
+        wav, fmin=28.0, fmax=220.0, frame_length=2048, hop_length=160, use_ml=False
+    )
+    direct = librosa.yin(
+        wav, fmin=28.0, fmax=220.0, sr=sa._ML_F0_SR, frame_length=2048, hop_length=160, center=False
+    )
+
+    assert period is None
+    assert chunked.shape == direct.shape
+    assert np.allclose(chunked, direct, rtol=1e-5, atol=1e-4)

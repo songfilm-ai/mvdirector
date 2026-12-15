@@ -1523,7 +1523,11 @@ def analyze_musical_features(
     )
 
 
-def analyze_project(project: Project) -> Analysis:
+def analyze_project(
+    project: Project,
+    *,
+    transcriber: lyrics_mod.Transcriber | None = None,
+) -> Analysis:
     """Analyze the project's mix and stems and return the result.
 
     Writes the Stage 1 ``blind_gut_profile.json`` sidecar alongside ``analysis.json`` when
@@ -1763,7 +1767,7 @@ def analyze_project(project: Project) -> Analysis:
 
     is_lipsync_style = project.config.planning.video_style is VideoStyle.LIPSYNC
     words = (
-        lyrics_mod.load_or_transcribe_words(project)
+        lyrics_mod.load_or_transcribe_words(project, transcriber=transcriber)
         if (lines and (vocals is not None or inputs.word_timestamps))
         or (is_lipsync_style and vocals is not None and bool(windows))
         else []

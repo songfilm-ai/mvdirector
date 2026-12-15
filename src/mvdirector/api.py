@@ -656,6 +656,7 @@ def analyze(
     apply_tuning: bool = False,
     mode: ProjectMode | None = None,
     tracklist: Path | None = None,
+    transcriber: Transcriber | None = None,
 ) -> tuple[Project, Analysis]:
     """Analyze the audio: beats, bars, vocal activity, lyric timing, profile, or mix chapters."""
     project = _with_mode(open_project(project_dir), mode)
@@ -674,7 +675,7 @@ def analyze(
             analysis = analyze_mix_project(project, tracklist_override=resolved_tracklist)
             project.save_analysis(analysis)
             return project, analysis
-        analysis = analyze_project(project)
+        analysis = analyze_project(project, transcriber=transcriber)
         project.save_analysis(analysis)
         if apply_tuning and analysis.track_profile is not None:
             from mvdirector.audio import genre as genre_mod
