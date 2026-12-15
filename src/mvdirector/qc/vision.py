@@ -690,7 +690,8 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
     bible = manifest.visual_bible
     character = manifest.shot_character(shot)
     scene = bible.find_set(shot.setting)
-    active_still = shot.still.prompt_override or shot.still_prompt
+    active_still = (shot.still.prompt_override or "").strip() or shot.still_prompt
+    active_motion = (shot.video.prompt_override or "").strip() or shot.motion_prompt
     non_portrait = shot.type is ShotType.PERFORMANCE and (
         is_rear_view_prompt(active_still)
         or is_silhouette_prompt(active_still)
@@ -699,7 +700,7 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
     effective_framing = effective_shot_framing(
         shot,
         active_still,
-        secondary_text=shot.motion_prompt,
+        secondary_text=active_motion,
         non_portrait_performance=non_portrait,
     )
     lines = [
@@ -708,9 +709,20 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
         f"Framing: {effective_framing.value}",
         f"Section of the song: {shot.section or 'n/a'}",
         f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else ""),
-        f"First frame: {shot.still_prompt}",
-        f"Action: {shot.motion_prompt}",
     ]
+    camera_angle = " ".join((shot.camera_angle or "").split())[:120]
+    if camera_angle:
+        lines.append(f"Camera angle: {camera_angle}")
+    has_subject = shot.type.shows_singer or bool(shot.characters or shot.character)
+    look_direction = " ".join((shot.look_direction or "").split())[:32]
+    if has_subject and look_direction:
+        lines.append(f"Look direction: {look_direction}")
+    lines.extend(
+        [
+            f"First frame: {active_still}",
+            f"Action: {active_motion}",
+        ]
+    )
     if shot.type.shows_singer and len(manifest.characters) > 1:
         singing = manifest.singing_characters(shot)
         visible = manifest.visible_characters(shot)
@@ -804,7 +816,7 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
     seen_exclusions: set[str] = set()
     for item in [
         *(exclusion_core(e) for e in bible.exclusions),
-        *extract_negative_exclusions(shot.still_prompt),
+        *extract_negative_exclusions(active_still),
     ]:
         cleaned = " ".join(item.split())
         if cleaned and cleaned.casefold() not in seen_exclusions:
@@ -813,7 +825,7 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
     if exclusions:
         lines.append("Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions))
     if _forbids_text_or_logo(exclusions, bible.rules) and not has_quoted_diegetic_text(
-        shot.still.prompt_override or shot.still_prompt
+        active_still
     ):
         lines.append(
             "Strict no-text / no-logo audit: inspect every focal foreground/midground book, page, "
@@ -861,6 +873,7 @@ class VisionJudge:
         self._extra_learned_rules: tuple[str, ...] = tuple(extra_learned_rules)
         self._lock = threading.Lock()
         self._disabled_reason: str | None = None
+        self._disabled_for_unsupported_images: bool = False
         self._unavailable_in_a_row = 0
 
     @property
@@ -869,12 +882,19 @@ class VisionJudge:
         with self._lock:
             return self._disabled_reason
 
-    def disable(self, reason: str) -> bool:
+    @property
+    def disabled_for_unsupported_images(self) -> bool:
+        """True when the judge was turned off because the model does not accept image input."""
+        with self._lock:
+            return self._disabled_for_unsupported_images
+
+    def disable(self, reason: str, *, unsupported_images: bool = False) -> bool:
         """Stop sending requests for the rest of the run. Returns True on first transition."""
         with self._lock:
             if self._disabled_reason is not None:
                 return False
             self._disabled_reason = reason
+            self._disabled_for_unsupported_images = unsupported_images
             return True
 
     def record_success(self) -> None:

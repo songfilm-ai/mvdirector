@@ -90,6 +90,7 @@ from mvdirector.retry import (
     classify_video_lipsync_failure,
     detect_model_limit,
     is_escalation_chain_exhausted,
+    is_vision_unverified_check,
     model_limit_info,
     select_escalation_profile,
 )
@@ -499,6 +500,8 @@ _FRAME1_DEFECT_CLAUSE_RE = re.compile(
 def _find_frame1_defect_check(failed_checks: Sequence[CheckResult]) -> CheckResult | None:
     """Return a hard-failed vision check whose defect is already baked into Frame 1."""
     for check in failed_checks:
+        if is_vision_unverified_check(check):
+            continue
         if (
             check.hard
             and check.name in ("vision_spec", "vision_artifacts", "vision_character")
@@ -506,6 +509,8 @@ def _find_frame1_defect_check(failed_checks: Sequence[CheckResult]) -> CheckResu
         ):
             return check
     for check in failed_checks:
+        if is_vision_unverified_check(check):
+            continue
         if not check.hard or check.name not in ("vision_spec", "vision_artifacts"):
             continue
         detail = (check.detail or "").strip()
@@ -2194,7 +2199,9 @@ class ShotRunner:
                 failed_details = [
                     c.detail
                     for c in attempt.qc.failed_checks
-                    if c.name in ("vision_spec", "vision_artifacts") and c.detail
+                    if c.name in ("vision_spec", "vision_artifacts")
+                    and not is_vision_unverified_check(c)
+                    and c.detail
                 ]
                 if not failed_details:
                     continue

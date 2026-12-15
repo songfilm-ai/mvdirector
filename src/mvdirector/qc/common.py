@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import logging
 import os
+import random
+import re
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,6 +24,7 @@ from mvdirector.errors import (
     DependencyMissing,
     ImagesNotSupportedError,
     LLMError,
+    LLMQuotaError,
     LLMUnavailableError,
 )
 from mvdirector.models import AssetKind, CheckResult, CheckStatus, Manifest, Shot
@@ -33,6 +37,73 @@ if TYPE_CHECKING:  # faces.py imports this module, so only import its types for 
 log = logging.getLogger(__name__)
 
 _MAX_MODEL_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap on model downloads
+_VISION_TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
+_TRANSIENT_VISION_ERROR_RE = re.compile(
+    r"(?:"
+    r"(?:HTTP(?:/\d+(?:\.\d+)?)?(?:\s+error)?|status(?:\s+code)?|returned)(?:\s*[:=]\s*|\s+)"
+    r"(?:429|502|503|504)\b"
+    r"|\b(?:429|502|503|504)(?:\s*[:,-]\s*|\s+)"
+    r"(?:too\s+many\s+requests|bad\s+gateway|service\s+unavailable|gateway[\s_-]+time[\s_-]*out)\b"
+    r"|\b(?:rate[\s-]+limit(?:ing|ed)?|too\s+many\s+requests|high\s+demand|overloaded"
+    r"|service\s+unavailable|temporarily\s+unavailable|bad\s+gateway|gateway[\s_-]+time[\s_-]*out"
+    r"|timed?\s*out|try\s+again\s+shortly)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+_PERMANENT_VISION_ERROR_RE = re.compile(
+    r"\b(?:rejected\s+the\s+credentials|could\s+not\s+find\s+the\s+model|"
+    r"connection\s+refused|invalid\s+api[\s_-]?key|unauthorized|forbidden)\b",
+    re.IGNORECASE,
+)
+
+
+def is_transient_vision_error(exc: LLMError) -> bool:
+    """True for temporary overload, rate-limit, gateway, or timeout errors.
+
+    Quota/billing exhaustion, bad credentials, missing models, and connection refusals are
+    never transient and should still trip the permanent unavailability circuit breaker.
+    """
+    if isinstance(exc, LLMQuotaError):
+        return False
+    msg = str(exc)
+    if _PERMANENT_VISION_ERROR_RE.search(msg):
+        return False
+    return bool(_TRANSIENT_VISION_ERROR_RE.search(msg))
+
+
+_MAX_VISION_ERROR_DETAIL_CHARS = 300
+
+
+def _format_vision_error_reason(
+    reason: str, *, max_chars: int = _MAX_VISION_ERROR_DETAIL_CHARS
+) -> str:
+    """Collapse control chars/newlines and bound error text for safe logs and persistence."""
+    cleaned = "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in str(reason or ""))
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return "unknown vision error"
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 3)].rstrip() + "..."
+
+
+def _vision_unverified_results(reason: str) -> list[CheckResult]:
+    """Fail vision_spec so an unverified asset never silently passes on sharpness alone."""
+    detail = f"vision unverified: {_format_vision_error_reason(reason)}"
+    return [
+        CheckResult(
+            name="vision_spec",
+            status=CheckStatus.FAILED,
+            hard=True,
+            score=None,
+            detail=detail,
+            metrics={"vision_unverified": 1.0},
+        ),
+        skipped("vision_artifacts", detail),
+        skipped("vision_character", detail),
+    ]
 
 
 def download_cached_model(
@@ -225,7 +296,7 @@ def _skip_incomplete_identity(
 
 def _disable_for_unsupported_images(judge: VisionJudge, exc: ImagesNotSupportedError) -> str:
     reason = f"the model does not accept images ({exc})"
-    if judge.disable(reason):
+    if judge.disable(reason, unsupported_images=True):
         log.warning(
             "Vision checks are off for the rest of this run: %s. They catch wrong costumes, "
             "mirrored marks and malformed hands. Choose a model that accepts images, or set "
@@ -236,10 +307,14 @@ def _disable_for_unsupported_images(judge: VisionJudge, exc: ImagesNotSupportedE
 
 
 def _record_vision_unavailable(judge: VisionJudge, exc: LLMError) -> None:
-    if isinstance(exc, LLMUnavailableError) and judge.record_unavailable(str(exc)):
+    if (
+        isinstance(exc, LLMUnavailableError)
+        and not is_transient_vision_error(exc)
+        and judge.record_unavailable(str(exc))
+    ):
         log.warning(
-            "Vision checks are off for the rest of this run: %s. Attempts made without them "
-            "are recorded with the vision checks skipped. Fix the model (`mvd llm-check` "
+            "Vision checks are off for the rest of this run: %s. Later attempts cannot be "
+            "vision-verified and will fail as vision unverified. Fix the model (`mvd llm-check` "
             "tests it) and generate those shots again.",
             judge.disabled_reason,
         )
@@ -451,28 +526,54 @@ def vision_checks(
     if judge is None:
         return [skipped(name, "vision check disabled") for name in names]
     if judge.disabled_reason:
-        return [skipped(name, judge.disabled_reason) for name in names]
+        if getattr(judge, "disabled_for_unsupported_images", False):
+            return [skipped(name, judge.disabled_reason) for name in names]
+        return _vision_unverified_results(judge.disabled_reason)
     effective_spec_min = spec_hard_min if spec_hard_min is not None else hard_min
     active_thresholds = {
         "spec_match": effective_spec_min,
         "artifact_free": hard_min,
         "character_match": character_hard_min,
     }
-    try:
-        judge_kwargs: dict[str, Any] = {}
-        if extra_references:
-            judge_kwargs["extra_references"] = extra_references
-        if isinstance(judge, VisionJudge):
-            judge_kwargs["thresholds"] = active_thresholds
-        verdict = judge.judge(images, shot, manifest, kind, reference_image, **judge_kwargs)
-    except ImagesNotSupportedError as exc:
-        reason = _disable_for_unsupported_images(judge, exc)
-        return [skipped(name, reason) for name in names]
-    except LLMError as exc:
-        # A flaky judge must not block the pipeline; the other checks still apply.
-        log.warning("Vision check failed for %s: %s", shot.id, exc)
-        _record_vision_unavailable(judge, exc)
-        return [skipped(name, f"vision check errored: {exc}") for name in names]
+    judge_kwargs: dict[str, Any] = {}
+    if extra_references:
+        judge_kwargs["extra_references"] = extra_references
+    if isinstance(judge, VisionJudge):
+        judge_kwargs["thresholds"] = active_thresholds
+    verdict = None
+    last_exc: LLMError | None = None
+    max_attempts = 1 + len(_VISION_TRANSIENT_RETRY_DELAYS)
+    for attempt_idx in range(max_attempts):
+        try:
+            verdict = judge.judge(images, shot, manifest, kind, reference_image, **judge_kwargs)
+            break
+        except ImagesNotSupportedError as exc:
+            reason = _disable_for_unsupported_images(judge, exc)
+            return [skipped(name, reason) for name in names]
+        except LLMError as exc:
+            last_exc = exc
+            if is_transient_vision_error(exc) and attempt_idx < len(_VISION_TRANSIENT_RETRY_DELAYS):
+                base_delay = _VISION_TRANSIENT_RETRY_DELAYS[attempt_idx]
+                delay = base_delay * random.uniform(0.85, 1.15)
+                log.warning(
+                    "Transient vision check error for %s (%s); retrying in %.1fs (%d/%d)",
+                    shot.id,
+                    _format_vision_error_reason(str(exc)),
+                    delay,
+                    attempt_idx + 1,
+                    len(_VISION_TRANSIENT_RETRY_DELAYS),
+                )
+                time.sleep(delay)
+                continue
+            log.warning(
+                "Vision check failed for %s: %s",
+                shot.id,
+                _format_vision_error_reason(str(exc)),
+            )
+            _record_vision_unavailable(judge, exc)
+            return _vision_unverified_results(str(exc))
+    if verdict is None:
+        return _vision_unverified_results(str(last_exc or "unknown vision error"))
 
     issues = "; ".join(verdict.issues)
     scored = [
