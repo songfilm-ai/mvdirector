@@ -236,9 +236,146 @@ def test_the_judge_gives_up_after_repeated_unavailability_with_one_warning(caplo
     assert llm.calls == MAX_UNAVAILABLE_IN_A_ROW  # the later attempts never reached the model
     assert caplog.text.count("Vision checks are off for the rest of this run") == 1
     last = results[-1]
-    assert all(c.status.value == "skipped" for c in last)
+    assert last[0].name == "vision_spec"
+    assert last[0].status.value == "failed" and last[0].hard
+    assert last[0].metrics.get("vision_unverified") == 1.0
+    assert "vision unverified:" in last[0].detail
     assert f"unavailable {MAX_UNAVAILABLE_IN_A_ROW} times in a row" in last[0].detail
     assert "connection refused" in last[0].detail
+    assert all(c.status.value == "skipped" for c in last[1:])
+
+
+def test_transient_503_and_429_retry_with_backoff_and_never_disable_judge(monkeypatch):
+    import mvdirector.qc.common as qc_common
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(qc_common.time, "sleep", lambda s: sleeps.append(s))
+
+    # Recovers on retry within a single shot evaluation.
+    transient_503 = LLMError("Provider returned HTTP 503: high demand, try again later")
+    transient_429 = LLMError("Provider is rate limiting requests (HTTP 429). Try again shortly.")
+    llm = ScriptedLLM(transient_503, transient_429, VERDICT)
+    judge = VisionJudge(llm)
+    recovered = judge_once(judge)
+    assert llm.calls == 3
+    assert len(sleeps) == 2
+    assert judge.disabled_reason is None
+    assert recovered[0].status.value == "passed"
+
+    # Exhausting transient 503/timeout across many shots fails each shot as unverified
+    # without permanently turning Vision QC off for later shots once the service recovers.
+    sleeps.clear()
+    timeout_err = LLMUnavailableError(
+        "The request to https://api.example.com timed out after 60 s."
+    )
+    outage_outcomes = [transient_503] * 9 + [timeout_err] * 9 + [VERDICT]
+    llm2 = ScriptedLLM(*outage_outcomes)
+    judge2 = VisionJudge(llm2)
+    for _ in range(6):
+        failed_batch = judge_once(judge2)
+        assert failed_batch[0].status.value == "failed" and failed_batch[0].hard
+        assert failed_batch[0].metrics.get("vision_unverified") == 1.0
+        assert judge2.disabled_reason is None
+    after_recovery = judge_once(judge2)
+    assert after_recovery[0].status.value == "passed"
+    assert judge2.disabled_reason is None
+
+
+def test_quota_error_is_not_transient_and_still_trips_breaker(monkeypatch):
+    import mvdirector.qc.common as qc_common
+    from mvdirector.errors import LLMQuotaError
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(qc_common.time, "sleep", lambda s: sleeps.append(s))
+
+    quota_err = LLMQuotaError("Provider quota exceeded (HTTP 429: insufficient_quota)")
+    llm = ScriptedLLM(quota_err)
+    judge = VisionJudge(llm)
+    for _ in range(MAX_UNAVAILABLE_IN_A_ROW + 1):
+        res = judge_once(judge)
+        assert res[0].status.value == "failed" and res[0].metrics.get("vision_unverified") == 1.0
+    assert llm.calls == MAX_UNAVAILABLE_IN_A_ROW
+    assert sleeps == []
+    assert judge.disabled_reason is not None
+
+
+def test_vision_unverified_does_not_trigger_repair_rewrite_or_escalation():
+    from mvdirector.config import ProfileEscalationRule, RetryConfig
+    from mvdirector.models import Attempt, CheckResult, CheckStatus, QCReport, RetryStrategy
+    from mvdirector.retry import (
+        RetryPolicy,
+        classify_model_limit_failure,
+        select_escalation_profile,
+    )
+
+    unverified_check = CheckResult(
+        name="vision_spec",
+        status=CheckStatus.FAILED,
+        hard=True,
+        score=None,
+        detail="vision unverified: Provider returned HTTP 503: service unavailable",
+        metrics={"vision_unverified": 1.0},
+    )
+    report = QCReport(passed=False, score=0.9, checks=[unverified_check])
+    shot = _shot()
+    shot.still.attempts.append(
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=42,
+            prompt="Medium shot in rain",
+            path="stills/s010_01.png",
+            profile_id="still",
+            qc=report,
+        )
+    )
+    policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=1, llm=None)
+    assert not policy.can_repair_still(shot.still)
+    assert policy._strategy_for(shot.still) is RetryStrategy.NEW_SEED
+    assert classify_model_limit_failure(report) is None
+    rules = [
+        ProfileEscalationRule(
+            from_profile="still",
+            to_profiles=["fallback_still"],
+            on_failed_checks=["vision_spec"],
+            min_failures=1,
+        )
+    ]
+    assert (
+        select_escalation_profile(
+            shot.still,
+            rules,
+            current_profile_id="still",
+            available_profiles={"still", "fallback_still"},
+        )
+        is None
+    )
+    from mvdirector.generation.runner import _find_frame1_defect_check
+
+    tricky_unverified = CheckResult(
+        name="vision_spec",
+        status=CheckStatus.FAILED,
+        hard=True,
+        score=None,
+        detail="vision unverified: upstream proxy reported broken in frame 1",
+        metrics={"vision_unverified": 1.0},
+    )
+    assert _find_frame1_defect_check([tricky_unverified]) is None
+
+
+def test_vision_unverified_bounds_and_sanitizes_oversized_error_messages(monkeypatch):
+    import mvdirector.qc.common as qc_common
+
+    monkeypatch.setattr(qc_common.time, "sleep", lambda _: None)
+    huge_html = "HTTP 503\r\n" + ("<html>service overloaded</html>\n" * 500)
+    llm = ScriptedLLM(LLMError(huge_html))
+    judge = VisionJudge(llm)
+    res = judge_once(judge)
+    detail = res[0].detail
+    assert detail.startswith("vision unverified: ")
+    assert "\n" not in detail and "\r" not in detail
+    assert len(detail) <= len("vision unverified: ") + qc_common._MAX_VISION_ERROR_DETAIL_CHARS
+    assert detail.endswith("...")
 
 
 def test_bad_replies_never_make_the_judge_give_up():
@@ -329,3 +466,96 @@ def test_ping_never_caches_anonymous_clients():
     client.ok = False
     with pytest.raises(LLMError, match="not as instructed"):
         ping_llm(client)
+
+
+def test_unverified_results_flag_a_disabled_judge(monkeypatch):
+    import mvdirector.qc.common as qc_common
+    from mvdirector.models import QCReport
+    from mvdirector.retry import is_vision_unretryable_failure
+
+    monkeypatch.setattr(qc_common.time, "sleep", lambda _: None)
+    # A transient outage that outlasts the retries is unverified, but the judge stays on.
+    transient = judge_once(VisionJudge(ScriptedLLM(LLMError("HTTP 503 service unavailable"))))
+    assert transient[0].metrics.get("vision_unverified") == 1.0
+    assert "vision_judge_disabled" not in transient[0].metrics
+    assert not is_vision_unretryable_failure(QCReport(passed=False, score=0.5, checks=transient))
+
+    llm = ScriptedLLM(LLMUnavailableError("connection refused"))
+    judge = VisionJudge(llm)
+    results = [judge_once(judge) for _ in range(MAX_UNAVAILABLE_IN_A_ROW + 1)]
+    # The call that trips the breaker and every later call are flagged as unretryable.
+    assert "vision_judge_disabled" not in results[0][0].metrics
+    for res in results[MAX_UNAVAILABLE_IN_A_ROW - 1 :]:
+        assert res[0].metrics.get("vision_judge_disabled") == 1.0
+        assert is_vision_unretryable_failure(QCReport(passed=False, score=0.5, checks=res))
+
+
+def test_unretryable_requires_every_hard_failure_to_be_unverified():
+    from mvdirector.models import CheckResult, CheckStatus, QCReport
+    from mvdirector.retry import is_vision_unretryable_failure
+
+    unverified = CheckResult(
+        name="vision_spec",
+        status=CheckStatus.FAILED,
+        hard=True,
+        detail="vision unverified: off",
+        metrics={"vision_unverified": 1.0, "vision_judge_disabled": 1.0},
+    )
+    blurry = CheckResult(name="sharpness", status=CheckStatus.FAILED, hard=True, detail="blurry")
+    assert is_vision_unretryable_failure(QCReport(passed=False, score=0.5, checks=[unverified]))
+    # A real, fixable defect still deserves a new attempt.
+    assert not is_vision_unretryable_failure(
+        QCReport(passed=False, score=0.5, checks=[unverified, blurry])
+    )
+    assert not is_vision_unretryable_failure(None)
+
+
+def test_vision_unverified_never_reaches_rewrite_drift_or_bench_tags():
+    from mvdirector.bench.dataset import _infer_tags_from_qc
+    from mvdirector.config import RetryConfig
+    from mvdirector.models import Attempt, CheckResult, CheckStatus, QCReport, RetryStrategy
+    from mvdirector.retry import RetryPolicy, is_background_drift_failure
+
+    # Provider error text that would otherwise look like background drift.
+    unverified = CheckResult(
+        name="vision_spec",
+        status=CheckStatus.FAILED,
+        hard=True,
+        score=None,
+        detail="vision unverified: a new pedestrian appears in the background of HTTP 503",
+        metrics={"vision_unverified": 1.0},
+    )
+    real = CheckResult(
+        name="vision_artifacts",
+        status=CheckStatus.FAILED,
+        hard=True,
+        score=0.3,
+        detail="malformed hand",
+    )
+    report = QCReport(passed=False, score=0.4, checks=[unverified, real])
+    assert not is_background_drift_failure(QCReport(passed=False, score=0.4, checks=[unverified]))
+
+    shot = _shot()
+    shot.still.attempts.append(
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path="stills/s010_01.png",
+            qc=report,
+        )
+    )
+    seen: list[str] = []
+
+    class _CapturingLLM:
+        def complete_json(self, *, system, content, schema):
+            seen.append(content[0]["text"] if isinstance(content[0], dict) else str(content[0]))
+            return schema(prompt="rewritten prompt")
+
+    policy = RetryPolicy(RetryConfig(), project_seed=1, llm=_CapturingLLM())  # type: ignore[arg-type]
+    assert policy._rewrite(shot, AssetKind.STILL, shot.still) == "rewritten prompt"
+    assert seen and "malformed hand" in seen[0]
+    assert "vision unverified" not in seen[0] and "HTTP 503" not in seen[0]
+
+    assert _infer_tags_from_qc(shot, 1) == ["artifact"]

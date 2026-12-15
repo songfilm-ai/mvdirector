@@ -90,6 +90,8 @@ from mvdirector.retry import (
     classify_video_lipsync_failure,
     detect_model_limit,
     is_escalation_chain_exhausted,
+    is_vision_unretryable_failure,
+    is_vision_unverified_check,
     model_limit_info,
     select_escalation_profile,
 )
@@ -499,6 +501,8 @@ _FRAME1_DEFECT_CLAUSE_RE = re.compile(
 def _find_frame1_defect_check(failed_checks: Sequence[CheckResult]) -> CheckResult | None:
     """Return a hard-failed vision check whose defect is already baked into Frame 1."""
     for check in failed_checks:
+        if is_vision_unverified_check(check):
+            continue
         if (
             check.hard
             and check.name in ("vision_spec", "vision_artifacts", "vision_character")
@@ -506,6 +510,8 @@ def _find_frame1_defect_check(failed_checks: Sequence[CheckResult]) -> CheckResu
         ):
             return check
     for check in failed_checks:
+        if is_vision_unverified_check(check):
+            continue
         if not check.hard or check.name not in ("vision_spec", "vision_artifacts"):
             continue
         detail = (check.detail or "").strip()
@@ -1589,6 +1595,13 @@ class ShotRunner:
                     model_limit=model_limit,
                 )
 
+            if self._stop_on_unverifiable_vision(shot, item_kind, state, attempt):
+                with self._manifest_lock:
+                    run_attempts.pop((shot.id, item_kind), None)
+                if qc_job.cutaway_rescue is not None:
+                    return _finish_cutaway_rescue_still(qc_job.cutaway_rescue)
+                return None, shot.id
+
             if self._escalation_chain_exhausted(shot, item_kind, state):
                 with self._manifest_lock:
                     run_attempts.pop((shot.id, item_kind), None)
@@ -2194,7 +2207,9 @@ class ShotRunner:
                 failed_details = [
                     c.detail
                     for c in attempt.qc.failed_checks
-                    if c.name in ("vision_spec", "vision_artifacts") and c.detail
+                    if c.name in ("vision_spec", "vision_artifacts")
+                    and not is_vision_unverified_check(c)
+                    and c.detail
                 ]
                 if not failed_details:
                     continue
@@ -3370,6 +3385,8 @@ class ShotRunner:
                 model_limit = self._detect_model_limit(shot, kind, state)
                 if model_limit is not None:
                     self._mark_exhausted(shot, kind, state, model_limit=model_limit)
+                    break
+                if self._stop_on_unverifiable_vision(shot, kind, state, attempt):
                     break
                 if self._escalation_chain_exhausted(shot, kind, state):
                     self._mark_exhausted(shot, kind, state)
@@ -6443,6 +6460,26 @@ class ShotRunner:
             )
         return info
 
+    def _stop_on_unverifiable_vision(
+        self, shot: Shot, kind: AssetKind, state: AssetState, attempt: Attempt
+    ) -> bool:
+        """Send the asset to review when vision QC is off for the run and nothing else failed.
+
+        A new generation would hit the same disabled judge and fail the same way, so further
+        attempts only burn generation budget. Returns True when the asset was marked exhausted.
+        """
+        if attempt.error is not None or not is_vision_unretryable_failure(attempt.qc):
+            return False
+        log.warning(
+            "%s %s: vision checks are off for this run, so further attempts cannot be verified; "
+            "keeping it for review. Fix the vision model (`mvd llm-check` tests it) and generate "
+            "this shot again.",
+            shot.id,
+            kind.value,
+        )
+        self._mark_exhausted(shot, kind, state, vision_unverified=True)
+        return True
+
     def _mark_exhausted(
         self,
         shot: Shot,
@@ -6450,6 +6487,7 @@ class ShotRunner:
         state: AssetState,
         *,
         model_limit: ModelLimitInfo | None = None,
+        vision_unverified: bool = False,
     ) -> None:
         if kind is AssetKind.STILL and self._restore_prior_passing_still(shot):
             return
@@ -6467,12 +6505,19 @@ class ShotRunner:
             best = state.best_attempt(beat_motion_bonus=bm_bonus)
             state.status = AssetStatus.EXHAUSTED
             state.selected_attempt = best.number if best else None
-            state.exhausted_reason = "model_limit" if model_limit is not None else None
+            state.exhausted_reason = (
+                "model_limit"
+                if model_limit is not None
+                else "vision_unverified"
+                if vision_unverified
+                else None
+            )
             state.model_limit = model_limit
             state.clear_pending_overrides()
             retry = self._project.config.retry
             wants_restart = (
                 model_limit is None
+                and not vision_unverified
                 and kind is AssetKind.VIDEO
                 and not retry.keep_still_on_video_fail
             )

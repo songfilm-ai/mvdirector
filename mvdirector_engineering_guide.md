@@ -497,7 +497,7 @@ Seeds are derived from the project seed, shot id, asset kind and attempt number,
 | LLM unreachable before a run (`ping_llm`) | The run stops before any GPU time is spent. |
 | Job rejected, failed or timed out (`ComfyJobError`), or an `ffmpeg` error | Recorded as an attempt with an error. The loop continues. |
 | A quality check fails | The attempt is recorded with its report and the loop retries. |
-| The vision API fails or rejects images | Vision checks are recorded as `skipped`. If the model rejects image input, or is unreachable 3 times in a row, vision checks disable for the rest of the run with one warning. |
+| The vision API fails or rejects images | If the model rejects image input, vision checks are recorded as `skipped` and disable for the rest of the run with one warning. Transient `429`/`502`/`503`/`504`/timeout errors are retried with jittered backoff and never disable the judge. Any other failure records `vision_spec` as a hard `vision unverified: ...` failure (`metrics.vision_unverified`) so the asset never passes unchecked; 3 consecutive lasting unavailable errors (connection refused, bad key, missing model, quota) disable vision checks for the run, after which assets that fail only on `vision unverified` go to review (`exhausted_reason: vision_unverified`) without further generations. |
 | Run budget reached (`retry.max_generations_per_run`, default 300) | The run stops cleanly with a message. Progress is saved and a later run continues. |
 | An optional library is missing | The affected checks are skipped, or the run stops when `qc.on_missing_dependency` is `fail`. |
 | Another live run holds `.run.lock` | `ProjectLocked` is raised before any work starts. A stale lock from a dead local PID is cleared automatically. |
@@ -797,7 +797,7 @@ Every error the code raises on purpose derives from `MVDError` (`errors.py`). Th
 | `ComfyConnectionError` | ComfyUI is unreachable after retries. | Stops the run without using an attempt. |
 | `ComfyJobError` | A job is rejected, fails, times out or yields no output. | Counts as a failed attempt. |
 | `WorkflowBindingError` | A bindings file and its workflow disagree. | CLI error, shown by `mvd validate`. |
-| `LLMError` / `LLMUnavailableError` | The API call fails or the reply is invalid twice. | Planning fails. Vision checks are skipped (and disabled after 3 consecutive unavailable errors). A prompt rewrite falls back to the fix hints. |
+| `LLMError` / `LLMUnavailableError` | The API call fails or the reply is invalid twice. | Planning fails. Vision checks fail as `vision unverified` after transient retries (and disable after 3 consecutive non-transient unavailable errors). A prompt rewrite falls back to the fix hints. |
 | `DependencyMissing` | An optional library is not installed. | The check is skipped, or the run stops if `qc.on_missing_dependency` is `fail`. |
 | `BudgetExceeded` | The run reached `retry.max_generations_per_run`. | Clean stop with a message. |
 | `ProjectLocked` | `.run.lock` is held by an active process (or another host). | CLI error. Stale locks from dead local PIDs are removed automatically. |

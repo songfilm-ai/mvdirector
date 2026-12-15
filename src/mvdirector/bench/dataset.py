@@ -208,6 +208,9 @@ def _infer_tags_from_qc(shot: Shot, attempt_num: int) -> list[FailureTag]:
         low = check.score is not None and check.score < 0.70
         if not (failed or low):
             continue
+        if check.metrics.get("vision_unverified", 0.0) >= 0.5:
+            # The judge never saw the asset; an outage is not a spec failure.
+            continue
         if check.name == "vision_spec" and "spec" not in tags:
             tags.append("spec")
         elif check.name == "vision_artifacts" and "artifact" not in tags:

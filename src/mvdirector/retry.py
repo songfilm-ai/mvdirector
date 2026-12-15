@@ -257,6 +257,8 @@ def is_background_drift_failure(qc: QCReport | None) -> bool:
     for check in qc.failed_checks:
         if not check.hard or check.name not in ("vision_spec", "vision_artifacts"):
             continue
+        if is_vision_unverified_check(check):
+            continue
         text = f"{check.detail or ''} {check.fix_hint or ''}".strip()
         if text and _BACKGROUND_DRIFT_RE.search(text):
             return True
@@ -285,12 +287,36 @@ def classify_video_lipsync_failure(
     return "other"
 
 
+def is_vision_unverified_check(check: CheckResult) -> bool:
+    """True when a vision check failed only because the vision model could not verify the asset."""
+    return check.metrics.get("vision_unverified", 0.0) >= 0.5
+
+
+def is_vision_unretryable_failure(qc: QCReport | None) -> bool:
+    """True when every hard failure is a vision check the run's disabled judge cannot verify.
+
+    A new generation would hit the same disabled judge and fail the same way, so retrying only
+    burns generation budget; the asset should go straight to review instead.
+    """
+    if qc is None or qc.passed:
+        return False
+    hard_failed = [c for c in qc.failed_checks if c.hard]
+    return bool(hard_failed) and all(
+        is_vision_unverified_check(c) and c.metrics.get("vision_judge_disabled", 0.0) >= 0.5
+        for c in hard_failed
+    )
+
+
 def classify_model_limit_failure(qc: QCReport | None) -> str | None:
     """Classify hard vision_spec/vision_artifacts failures into a persistent limit category."""
     if qc is None or qc.passed:
         return None
     vision_hard = [
-        c for c in qc.failed_checks if c.hard and c.name in ("vision_spec", "vision_artifacts")
+        c
+        for c in qc.failed_checks
+        if c.hard
+        and c.name in ("vision_spec", "vision_artifacts")
+        and not is_vision_unverified_check(c)
     ]
     if not vision_hard:
         return None
@@ -407,7 +433,11 @@ def select_escalation_profile(
     last_qc_attempt = next((a for a in reversed(prior) if a.qc is not None), None)
     if last_qc_attempt is None or last_qc_attempt.qc is None:
         return None
-    last_failed = {check.name for check in last_qc_attempt.qc.failed_checks}
+    last_failed = {
+        check.name
+        for check in last_qc_attempt.qc.failed_checks
+        if not is_vision_unverified_check(check)
+    }
     if not last_failed:
         return None
 
@@ -424,7 +454,10 @@ def select_escalation_profile(
                 for attempt in prior
                 if attempt.error is None
                 and attempt.qc is not None
-                and any(check.name in trigger_checks for check in attempt.qc.failed_checks)
+                and any(
+                    check.name in trigger_checks and not is_vision_unverified_check(check)
+                    for check in attempt.qc.failed_checks
+                )
             )
             if matching_failures < rule.min_failures:
                 continue
@@ -508,6 +541,8 @@ _PROMPT_FAILURE_CHECKS = frozenset(
 
 def _is_prompt_failure_check(check: CheckResult) -> bool:
     """True when a failed check is best fixed by rewriting the prompt before new seeds."""
+    if is_vision_unverified_check(check):
+        return False
     if check.name in _PROMPT_FAILURE_CHECKS:
         return True
     if _has_structural_still_failure((check,)):
@@ -735,6 +770,8 @@ class RetryPolicy:
         last = next((a for a in reversed(prior) if a.error is None), None)
         if last is None or last.path is None or last.qc is None or last.qc.passed:
             return False
+        if any(is_vision_unverified_check(c) for c in last.qc.failed_checks):
+            return False
         failed_names = {c.name for c in last.qc.failed_checks}
         if not failed_names or not failed_names.issubset(_REPAIRABLE_STILL_CHECKS):
             return False
@@ -837,7 +874,17 @@ class RetryPolicy:
         clean_slate = prior_rewrites >= 1
         source_prompt = base if clean_slate else (state.prompt_override or base)
         last_report = next((a.qc for a in reversed(prior) if a.qc is not None), None)
-        issues = last_report.issues if last_report else []
+        # Unverified vision checks describe provider outages, not the asset: keep them out of
+        # the rewrite request so an outage message never steers the prompt.
+        issues = (
+            [
+                f"{c.name}: {c.detail}" if c.detail else c.name
+                for c in last_report.failed_checks
+                if not is_vision_unverified_check(c)
+            ]
+            if last_report
+            else []
+        )
         hints = last_report.fix_hints if last_report else []
         if state.director_note and state.director_note.strip():
             hints = [state.director_note.strip(), *hints]

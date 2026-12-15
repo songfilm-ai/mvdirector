@@ -1260,6 +1260,123 @@ def test_shot_runner_stops_after_two_model_limit_failures_without_workarounds(
     assert state.model_limit.suggested_fixes
 
 
+def _run_still_with_unverified_gate(
+    project: Project,
+    sample_png: bytes,
+    max_concurrency: int,
+    *,
+    judge_disabled: bool,
+) -> tuple[Any, Any]:
+    from mvdirector.models import AssetState
+    from mvdirector.retry import RetryPolicy
+    from tests.conftest import FakeComfy
+
+    project.config.retry.max_attempts = 4
+    templates = load_templates(project, ["still", "i2v"])
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        num_frames=97,
+        type=ShotType.BROLL,
+        framing=Framing.WIDE,
+        wardrobe="default",
+        still=AssetState(attempts_allowed=4),
+        still_prompt="Wide shot of a rain-soaked street at night.",
+        motion_prompt="Slow push in.",
+        audio_slice=AudioSlice(path="assets/audio/s001.wav", start=0.0, end=4.0, head_handle=0.0),
+    )
+    manifest = Manifest(
+        title="Vision Unverified Stop Test",
+        duration=8.0,
+        fps=24,
+        character=Character(
+            name="The Performer",
+            appearance="Performer in dark coat.",
+            wardrobe=[WardrobeState(id="default", description="Dark coat.")],
+        ),
+        visual_bible=VisualBible(style="Cinema", palette="Cool", lighting="Overcast"),
+        shots=[shot],
+    )
+    project.save_manifest(manifest)
+    metrics = {"vision_unverified": 1.0}
+    if judge_disabled:
+        metrics["vision_judge_disabled"] = 1.0
+
+    class _UnverifiedImageGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(
+                passed=False,
+                score=0.9,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        score=None,
+                        hard=True,
+                        detail="vision unverified: connection refused",
+                        metrics=dict(metrics),
+                    )
+                ],
+            )
+
+    class _PassVideoGate:
+        def evaluate(self, *_args: Any, **_kwargs: Any) -> QCReport:
+            return QCReport(passed=True, score=0.95, checks=[])
+
+    fake = FakeComfy(png=sample_png)
+    comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)
+    gates = QualityGates(
+        image=_UnverifiedImageGate(),  # type: ignore[arg-type]
+        video=_PassVideoGate(),  # type: ignore[arg-type]
+        face_analyzer=None,
+    )
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,
+        gates,
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(20),
+        max_concurrency=max_concurrency,
+    )
+    runner.run([AssetKind.STILL], shot_ids=["s001"])
+    return project.load_manifest().shot("s001").still, fake
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_shot_runner_stops_retrying_when_vision_judge_is_disabled(
+    project: Project,
+    sample_png: bytes,
+    max_concurrency: int,
+) -> None:
+    state, fake = _run_still_with_unverified_gate(
+        project, sample_png, max_concurrency, judge_disabled=True
+    )
+    # The judge is off for the run: one generation, then straight to review.
+    assert len(state.attempts) == 1
+    assert len(fake.queued) == 1
+    assert state.status is AssetStatus.EXHAUSTED
+    assert state.exhausted_reason == "vision_unverified"
+    assert state.model_limit is None
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_shot_runner_keeps_retrying_transient_vision_unverified(
+    project: Project,
+    sample_png: bytes,
+    max_concurrency: int,
+) -> None:
+    state, _fake = _run_still_with_unverified_gate(
+        project, sample_png, max_concurrency, judge_disabled=False
+    )
+    # A transient outage may clear, so the normal attempt budget still applies.
+    assert len(state.attempts) > 1
+    assert state.exhausted_reason != "vision_unverified"
+
+
 def test_recreate_sketch_reject_supersede_and_accept_clears_model_limit(
     project: Project, analysis: Any, sample_png: bytes, tmp_path: Path, monkeypatch: Any
 ) -> None:
