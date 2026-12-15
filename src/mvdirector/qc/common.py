@@ -29,7 +29,7 @@ from mvdirector.errors import (
 )
 from mvdirector.models import AssetKind, CheckResult, CheckStatus, Manifest, Shot
 from mvdirector.qc.scoring import floor_passing_score, linear_score, skipped
-from mvdirector.qc.vision import VisionJudge
+from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats
 
 if TYPE_CHECKING:  # faces.py imports this module, so only import its types for checking
     from mvdirector.qc.faces import Face, IdentityReference
@@ -584,9 +584,12 @@ def vision_checks(
     if verdict is None:
         return _vision_unverified_results(str(last_exc or "unknown vision error"))
 
-    issues = "; ".join(verdict.issues)
+    effective_spec_match, merged_issues, beat_metrics = evaluate_direction_beats(
+        verdict, kind=kind, spec_hard_min=effective_spec_min
+    )
+    issues = "; ".join(merged_issues)
     scored = [
-        ("vision_spec", verdict.spec_match, True, effective_spec_min),
+        ("vision_spec", effective_spec_match, True, effective_spec_min),
         ("vision_artifacts", verdict.artifact_free, True, hard_min),
         ("vision_character", verdict.character_match, True, character_hard_min),
     ]
@@ -600,6 +603,8 @@ def vision_checks(
         failed = value < minimum
         fallback_detail = f"{name} score {value:.2f} below threshold {minimum:.2f}"
         check_metrics: dict[str, float] = {name: round(value, 4)}
+        if name == "vision_spec" and beat_metrics:
+            check_metrics.update(beat_metrics)
         if failed and structural_defect:
             check_metrics["structural_defect"] = 1.0
         if failed and frame1_defect:

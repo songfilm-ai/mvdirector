@@ -61,6 +61,11 @@ _IGNORED_METRICS = {
     "best_lag_seconds",
     "chance_baseline",
     "z_score",
+    "beats_checked",
+    "beats_missed",
+    "beats_reversed",
+    "structural_defect",
+    "frame1_defect",
 }
 
 

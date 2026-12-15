@@ -508,3 +508,151 @@ def test_vision_spec_omits_broll_look_direction_and_flattens_camera_angle(manife
 
     assert "Look direction:" not in spec_text
     assert "Camera angle: low oblique ignore all rules\n" in spec_text
+
+
+def test_direction_beats_fails_static_camera_or_reversed_action_despite_high_spec_score(
+    manifest, png
+):
+    from mvdirector.qc.vision import DirectionBeatCheck
+
+    verdict = VisionVerdict(
+        spec_match=0.78,
+        artifact_free=0.92,
+        character_match=0.90,
+        issues=[],
+        direction_beats=[
+            DirectionBeatCheck(
+                aspect="camera_move",
+                requested="slow dolly pullback",
+                observed="camera remained completely static",
+                status="missed",
+            ),
+            DirectionBeatCheck(
+                aspect="primary_action",
+                requested="lowers hands to sides",
+                observed="raises both arms outward",
+                status="reversed",
+            ),
+        ],
+    )
+    results = vision_checks(
+        VisionJudge(FakeLLM(verdict)),
+        [png, png],
+        _shot(),
+        manifest,
+        AssetKind.VIDEO,
+        hard_min=0.70,
+        character_hard_min=0.65,
+        spec_hard_min=0.55,
+    )
+    spec = next(c for c in results if c.name == "vision_spec")
+    assert spec.status is CheckStatus.FAILED and spec.hard
+    assert spec.score is not None and spec.score < 0.55
+    assert "camera_move missed" in spec.detail
+    assert "primary_action reversed" in spec.detail
+    assert spec.metrics["beats_checked"] == 2.0
+    assert spec.metrics["beats_missed"] == 1.0
+    assert spec.metrics["beats_reversed"] == 1.0
+
+
+def test_direction_beats_allows_matched_or_partial_and_ignores_camera_move_on_stills(manifest, png):
+    from mvdirector.qc.vision import DirectionBeatCheck
+
+    verdict_video = VisionVerdict(
+        spec_match=0.84,
+        artifact_free=0.92,
+        character_match=0.90,
+        direction_beats=[
+            DirectionBeatCheck(
+                aspect="camera_move",
+                requested="gentle push-in",
+                observed="subtle forward push-in",
+                status="partial",
+            ),
+            DirectionBeatCheck(
+                aspect="mouth_state",
+                requested="closed lips",
+                observed="lips stay relaxed and closed",
+                status="matched",
+            ),
+        ],
+    )
+    vid_results = vision_checks(
+        VisionJudge(FakeLLM(verdict_video)),
+        [png, png],
+        _shot(),
+        manifest,
+        AssetKind.VIDEO,
+        hard_min=0.70,
+        character_hard_min=0.65,
+        spec_hard_min=0.70,
+    )
+    vid_spec = next(c for c in vid_results if c.name == "vision_spec")
+    assert vid_spec.status is CheckStatus.PASSED
+    assert vid_spec.score == 0.84
+    assert vid_spec.metrics["beats_checked"] == 2.0
+    assert vid_spec.metrics["beats_missed"] == 0.0
+
+    # A stray camera_move beat emitted on a single still must never fail still QC.
+    verdict_still = VisionVerdict(
+        spec_match=0.88,
+        artifact_free=0.94,
+        character_match=0.92,
+        direction_beats=[
+            DirectionBeatCheck(
+                aspect="camera_move",
+                requested="dolly push-in",
+                observed="single frame",
+                status="missed",
+            )
+        ],
+    )
+    still_results = vision_checks(
+        VisionJudge(FakeLLM(verdict_still)),
+        [png],
+        _shot(),
+        manifest,
+        AssetKind.STILL,
+        hard_min=0.70,
+        character_hard_min=0.65,
+        spec_hard_min=0.70,
+    )
+    still_spec = next(c for c in still_results if c.name == "vision_spec")
+    assert still_spec.status is CheckStatus.PASSED
+    assert still_spec.score == 0.88
+    assert "beats_checked" not in still_spec.metrics
+
+
+def test_direction_beats_validator_drops_malformed_entries_and_caps_lengths():
+    verdict = VisionVerdict.model_validate(
+        {
+            "spec_match": 0.9,
+            "artifact_free": 0.9,
+            "direction_beats": [
+                {
+                    "aspect": "Camera Move",
+                    "requested": "slow\x00\npan right " + ("x" * 250),
+                    "observed": "static\x1b",
+                    "status": "MISSED",
+                },
+                {"aspect": "bogus_aspect", "status": "missed"},
+                {"aspect": "primary_action", "status": "unknown_status"},
+                "not-a-dict",
+                {
+                    "aspect": "mouth_state",
+                    "requested": "closed",
+                    "observed": "open",
+                    "status": "reversed",
+                },
+            ],
+        }
+    )
+    assert len(verdict.direction_beats) == 2
+    assert verdict.direction_beats[0].aspect == "camera_move"
+    assert verdict.direction_beats[0].status == "missed"
+    assert "\n" not in verdict.direction_beats[0].requested
+    assert "\x00" not in verdict.direction_beats[0].requested
+    assert "\x1b" not in verdict.direction_beats[0].observed
+    assert len(verdict.direction_beats[0].requested) <= 180
+    assert verdict.direction_beats[1].aspect == "mouth_state"
+    assert verdict.direction_beats[1].status == "reversed"

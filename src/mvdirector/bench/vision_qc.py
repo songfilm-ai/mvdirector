@@ -51,7 +51,7 @@ from mvdirector.llm.base import is_refusal_error
 from mvdirector.llm.factory import build_llm
 from mvdirector.models import AssetKind, Manifest, Shot
 from mvdirector.project import Project
-from mvdirector.qc.vision import VisionJudge
+from mvdirector.qc.vision import DirectionBeatCheck, VisionJudge, evaluate_direction_beats
 from mvdirector.store import atomic_write
 
 log = logging.getLogger(__name__)
@@ -129,8 +129,12 @@ class QCItemVerdict(BaseModel):
     failure_tags: list[FailureTag] = Field(default_factory=list)
     notes: str = ""
     vision_spec: float | None = None
+    vision_spec_raw: float | None = None
     vision_artifacts: float | None = None
     vision_character: float | None = None
+    direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
+    beats_missed: int = Field(default=0, ge=0)
+    beats_reversed: int = Field(default=0, ge=0)
     issues: list[str] = Field(default_factory=list)
     fix: str = ""
     refused: bool = False
@@ -229,6 +233,16 @@ def _verdict_passes_gate(
     """True when ``v`` passes the combined hard gate (refused/errored/missing calls pass)."""
     if v.error is not None or v.refused or v.vision_spec is None or v.vision_artifacts is None:
         return True
+    has_failing_beat = (
+        v.beats_missed > 0
+        or v.beats_reversed > 0
+        or any(
+            b.status in ("missed", "reversed") and b.aspect != "camera_move"
+            for b in v.direction_beats
+        )
+    )
+    if has_failing_beat:
+        return False
     return (
         v.vision_spec >= spec_min
         and v.vision_artifacts >= artifacts_min
@@ -250,6 +264,7 @@ def _qc_cache_fingerprint(
         "max_tokens": arm.max_tokens,
         "json_mode": arm.json_mode,
         "base_url": arm.base_url,
+        "direction_beats_v1": True,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
@@ -606,8 +621,12 @@ def run_vision_qc_arm(
             before_count = len(instrumented.records)
             item_started = time.monotonic()
             v_spec: float | None = None
+            v_spec_raw: float | None = None
             v_art: float | None = None
             v_char: float | None = None
+            direction_beats: list[DirectionBeatCheck] = []
+            beats_missed = 0
+            beats_reversed = 0
             issues: list[str] = []
             fix = ""
             refused = False
@@ -622,14 +641,23 @@ def run_vision_qc_arm(
                         reference_image=ref_img,
                         extra_references=extra_refs or None,
                     )
-                v_spec = round(float(verdict.spec_match), 4)
+                eff_spec, merged_issues, beat_metrics = evaluate_direction_beats(
+                    verdict,
+                    kind=AssetKind.STILL,
+                    spec_hard_min=_DEFAULT_THRESHOLDS["vision_spec"],
+                )
+                v_spec_raw = round(float(verdict.spec_match), 4)
+                v_spec = round(float(eff_spec), 4)
                 v_art = round(float(verdict.artifact_free), 4)
                 v_char = (
                     round(float(verdict.character_match), 4)
                     if verdict.character_match is not None
                     else None
                 )
-                issues = list(verdict.issues)
+                direction_beats = list(verdict.direction_beats)
+                beats_missed = int(beat_metrics.get("beats_missed", 0))
+                beats_reversed = int(beat_metrics.get("beats_reversed", 0))
+                issues = merged_issues
                 fix = verdict.fix
             except ImagesNotSupportedError as exc:
                 error_text = str(exc)
@@ -677,8 +705,12 @@ def run_vision_qc_arm(
                 failure_tags=list(item.tags),
                 notes=item.notes,
                 vision_spec=v_spec,
+                vision_spec_raw=v_spec_raw,
                 vision_artifacts=v_art,
                 vision_character=v_char,
+                direction_beats=direction_beats,
+                beats_missed=beats_missed,
+                beats_reversed=beats_reversed,
                 issues=issues,
                 fix=fix,
                 refused=refused,
