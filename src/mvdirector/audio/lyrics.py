@@ -14,6 +14,7 @@ Timing comes from the best available source, in this order:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import queue
@@ -239,11 +240,112 @@ def _drain_segments_with_timeout(
         canceled.set()
 
 
+def _normalize_segment_key(text: str) -> str:
+    """Normalize a segment's text for cross-segment repetition loop detection."""
+    cleaned = re.sub(r"[^\w\s]+", "", text.casefold(), flags=re.UNICODE)
+    return " ".join(cleaned.split())
+
+
+def _is_ghost_or_low_confidence_segment(seg: Any) -> bool:
+    """Detect single-segment Whisper hallucinations on silence or fading percussion.
+
+    Filters two song-agnostic acoustic/decoder anomalies:
+    1. Zero/near-zero duration ghost segments (e.g. ``start == end`` carrying text).
+    2. High ``no_speech_prob`` (>= 0.80) paired with poor ``avg_logprob`` (<= -1.0).
+    """
+    text = (getattr(seg, "text", None) or "").strip()
+    if not text:
+        return True
+    try:
+        start = float(getattr(seg, "start", 0.0))
+        end = float(getattr(seg, "end", 0.0))
+    except (TypeError, ValueError):
+        return False
+    duration = end - start
+    word_count = len(text.split())
+    if duration <= 0.01 and len(text) > 1:
+        return True
+    if duration <= 0.03 and word_count >= 2:
+        return True
+
+    no_speech = getattr(seg, "no_speech_prob", None)
+    avg_logprob = getattr(seg, "avg_logprob", None)
+    return bool(
+        isinstance(no_speech, (int, float))
+        and isinstance(avg_logprob, (int, float))
+        and float(no_speech) >= 0.80
+        and float(avg_logprob) <= -1.0
+    )
+
+
+def filter_hallucinated_segments(raw_segments: Sequence[Any]) -> list[Any]:
+    """Filter ghost, low-confidence, and cross-segment decoding-loop hallucinations.
+
+    Preserves legitimate repeated hooks/refrains that have real spread-out timing and
+    vocal confidence, while dropping degenerate silence/percussion loops (e.g., 3+
+    identical consecutive segments containing zero-length/sub-150ms bursts or 4+
+    rapidly repeated single-word fragments).
+    """
+    kept: list[Any] = []
+    i = 0
+    n = len(raw_segments)
+    while i < n:
+        seg = raw_segments[i]
+        key = _normalize_segment_key((getattr(seg, "text", None) or "").strip())
+        if not key:
+            i += 1
+            continue
+
+        # Group consecutive segments with identical normalized text (even if one
+        # entry in the burst is zero-duration) so cross-segment loops are caught whole.
+        j = i + 1
+        while j < n:
+            next_key = _normalize_segment_key(
+                (getattr(raw_segments[j], "text", None) or "").strip()
+            )
+            if next_key != key:
+                break
+            j += 1
+
+        run = raw_segments[i:j]
+        if len(run) >= 3:
+            durations = [
+                max(0.0, float(getattr(s, "end", 0.0)) - float(getattr(s, "start", 0.0)))
+                for s in run
+            ]
+            has_degenerate = any(d <= 0.15 for d in durations)
+            token_count = len(key.split())
+            avg_dur = sum(durations) / len(durations)
+            no_speech_vals = [
+                float(ns)
+                for s in run
+                if isinstance((ns := getattr(s, "no_speech_prob", None)), (int, float))
+            ]
+            mostly_non_speech = bool(no_speech_vals) and (
+                sum(1 for v in no_speech_vals if v >= 0.50) >= max(1, len(no_speech_vals) // 2)
+            )
+            if (
+                has_degenerate
+                or mostly_non_speech
+                or (len(run) >= 4 and token_count <= 2 and avg_dur <= 0.35)
+            ):
+                # Drop degenerate silence/outro loops completely.
+                i = j
+                continue
+
+        for entry in run:
+            if not _is_ghost_or_low_confidence_segment(entry):
+                kept.append(entry)
+        i = j
+    return kept
+
+
 class WhisperTranscriber:
     """Local vocal transcription backed by faster-whisper.
 
-    Hardened with ``condition_on_previous_text=False``, optional known-lyrics ``initial_prompt``
-    vocabulary seeding, a per-segment stall watchdog, and consecutive repetition collapsing
+    Hardened with ``condition_on_previous_text=False``, Silero VAD filtering when supported,
+    optional known-lyrics ``initial_prompt`` vocabulary seeding, a per-segment stall watchdog,
+    cross-segment hallucination filtering, and consecutive repetition collapsing
     (inspired by ``GeekatplayStudio/ComfyUI-Music-to-Video``).
     """
 
@@ -255,12 +357,14 @@ class WhisperTranscriber:
         multilingual: bool = False,
         initial_prompt: str | None = None,
         stall_timeout_seconds: float = 600.0,
+        vad_filter: bool = True,
     ) -> None:
         self.model_size = model_size
         self.language = language.strip().lower() if language else None
         self.multilingual = multilingual
         self.initial_prompt = initial_prompt
         self.stall_timeout_seconds = stall_timeout_seconds
+        self.vad_filter = vad_filter
 
     def transcribe(self, audio_path: Path) -> Transcript:
         if self.model_size.lower().endswith(".en") and (
@@ -295,7 +399,33 @@ class WhisperTranscriber:
             transcribe_kwargs["multilingual"] = True
         if self.initial_prompt and self.initial_prompt.strip():
             transcribe_kwargs["initial_prompt"] = self.initial_prompt.strip()[:800]
-        raw_segments, info = model.transcribe(samples, **transcribe_kwargs)  # type: ignore[arg-type]
+
+        use_vad = False
+        if self.vad_filter:
+            try:
+                sig = inspect.signature(model.transcribe)
+                has_varkw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                use_vad = has_varkw or "vad_filter" in sig.parameters
+            except (TypeError, ValueError):
+                use_vad = False
+        if use_vad:
+            transcribe_kwargs["vad_filter"] = True
+            transcribe_kwargs["vad_parameters"] = {"min_silence_duration_ms": 500}
+
+        try:
+            raw_segments, info = model.transcribe(samples, **transcribe_kwargs)  # type: ignore[arg-type]
+        except (TypeError, ImportError, RuntimeError) as exc:
+            if not use_vad:
+                raise
+            log.warning(
+                "faster-whisper VAD filter unavailable (%s); retrying transcription without VAD.",
+                exc,
+            )
+            transcribe_kwargs.pop("vad_filter", None)
+            transcribe_kwargs.pop("vad_parameters", None)
+            raw_segments, info = model.transcribe(samples, **transcribe_kwargs)  # type: ignore[arg-type]
         try:
             drained = _drain_segments_with_timeout(
                 raw_segments,
@@ -308,9 +438,10 @@ class WhisperTranscriber:
                 f"{exc} Raise prepare.whisper_stall_timeout_seconds for slow hardware or large "
                 "models (0 disables the watchdog)."
             ) from exc
+        filtered = filter_hallucinated_segments(drained)
         segments: list[TranscriptSegment] = []
         words: list[Word] = []
-        for seg in drained:
+        for seg in filtered:
             seg_words = [
                 Word(word=w.word, start=round(float(w.start), 3), end=round(float(w.end), 3))
                 for w in seg.words or []
