@@ -89,9 +89,16 @@ def _format_vision_error_reason(
     return cleaned[: max(1, max_chars - 3)].rstrip() + "..."
 
 
-def _vision_unverified_results(reason: str) -> list[CheckResult]:
-    """Fail vision_spec so an unverified asset never silently passes on sharpness alone."""
+def _vision_unverified_results(reason: str, *, judge_disabled: bool = False) -> list[CheckResult]:
+    """Fail vision_spec so an unverified asset never silently passes on sharpness alone.
+
+    ``judge_disabled`` marks results produced after the judge was turned off for the run: a new
+    generation can never be verified, so the runner stops retrying instead of burning budget.
+    """
     detail = f"vision unverified: {_format_vision_error_reason(reason)}"
+    metrics = {"vision_unverified": 1.0}
+    if judge_disabled:
+        metrics["vision_judge_disabled"] = 1.0
     return [
         CheckResult(
             name="vision_spec",
@@ -99,7 +106,7 @@ def _vision_unverified_results(reason: str) -> list[CheckResult]:
             hard=True,
             score=None,
             detail=detail,
-            metrics={"vision_unverified": 1.0},
+            metrics=metrics,
         ),
         skipped("vision_artifacts", detail),
         skipped("vision_character", detail),
@@ -528,7 +535,7 @@ def vision_checks(
     if judge.disabled_reason:
         if getattr(judge, "disabled_for_unsupported_images", False):
             return [skipped(name, judge.disabled_reason) for name in names]
-        return _vision_unverified_results(judge.disabled_reason)
+        return _vision_unverified_results(judge.disabled_reason, judge_disabled=True)
     effective_spec_min = spec_hard_min if spec_hard_min is not None else hard_min
     active_thresholds = {
         "spec_match": effective_spec_min,
@@ -571,7 +578,9 @@ def vision_checks(
                 _format_vision_error_reason(str(exc)),
             )
             _record_vision_unavailable(judge, exc)
-            return _vision_unverified_results(str(exc))
+            return _vision_unverified_results(
+                str(exc), judge_disabled=bool(getattr(judge, "disabled_reason", None))
+            )
     if verdict is None:
         return _vision_unverified_results(str(last_exc or "unknown vision error"))
 

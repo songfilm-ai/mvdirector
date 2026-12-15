@@ -466,3 +466,96 @@ def test_ping_never_caches_anonymous_clients():
     client.ok = False
     with pytest.raises(LLMError, match="not as instructed"):
         ping_llm(client)
+
+
+def test_unverified_results_flag_a_disabled_judge(monkeypatch):
+    import mvdirector.qc.common as qc_common
+    from mvdirector.models import QCReport
+    from mvdirector.retry import is_vision_unretryable_failure
+
+    monkeypatch.setattr(qc_common.time, "sleep", lambda _: None)
+    # A transient outage that outlasts the retries is unverified, but the judge stays on.
+    transient = judge_once(VisionJudge(ScriptedLLM(LLMError("HTTP 503 service unavailable"))))
+    assert transient[0].metrics.get("vision_unverified") == 1.0
+    assert "vision_judge_disabled" not in transient[0].metrics
+    assert not is_vision_unretryable_failure(QCReport(passed=False, score=0.5, checks=transient))
+
+    llm = ScriptedLLM(LLMUnavailableError("connection refused"))
+    judge = VisionJudge(llm)
+    results = [judge_once(judge) for _ in range(MAX_UNAVAILABLE_IN_A_ROW + 1)]
+    # The call that trips the breaker and every later call are flagged as unretryable.
+    assert "vision_judge_disabled" not in results[0][0].metrics
+    for res in results[MAX_UNAVAILABLE_IN_A_ROW - 1 :]:
+        assert res[0].metrics.get("vision_judge_disabled") == 1.0
+        assert is_vision_unretryable_failure(QCReport(passed=False, score=0.5, checks=res))
+
+
+def test_unretryable_requires_every_hard_failure_to_be_unverified():
+    from mvdirector.models import CheckResult, CheckStatus, QCReport
+    from mvdirector.retry import is_vision_unretryable_failure
+
+    unverified = CheckResult(
+        name="vision_spec",
+        status=CheckStatus.FAILED,
+        hard=True,
+        detail="vision unverified: off",
+        metrics={"vision_unverified": 1.0, "vision_judge_disabled": 1.0},
+    )
+    blurry = CheckResult(name="sharpness", status=CheckStatus.FAILED, hard=True, detail="blurry")
+    assert is_vision_unretryable_failure(QCReport(passed=False, score=0.5, checks=[unverified]))
+    # A real, fixable defect still deserves a new attempt.
+    assert not is_vision_unretryable_failure(
+        QCReport(passed=False, score=0.5, checks=[unverified, blurry])
+    )
+    assert not is_vision_unretryable_failure(None)
+
+
+def test_vision_unverified_never_reaches_rewrite_drift_or_bench_tags():
+    from mvdirector.bench.dataset import _infer_tags_from_qc
+    from mvdirector.config import RetryConfig
+    from mvdirector.models import Attempt, CheckResult, CheckStatus, QCReport, RetryStrategy
+    from mvdirector.retry import RetryPolicy, is_background_drift_failure
+
+    # Provider error text that would otherwise look like background drift.
+    unverified = CheckResult(
+        name="vision_spec",
+        status=CheckStatus.FAILED,
+        hard=True,
+        score=None,
+        detail="vision unverified: a new pedestrian appears in the background of HTTP 503",
+        metrics={"vision_unverified": 1.0},
+    )
+    real = CheckResult(
+        name="vision_artifacts",
+        status=CheckStatus.FAILED,
+        hard=True,
+        score=0.3,
+        detail="malformed hand",
+    )
+    report = QCReport(passed=False, score=0.4, checks=[unverified, real])
+    assert not is_background_drift_failure(QCReport(passed=False, score=0.4, checks=[unverified]))
+
+    shot = _shot()
+    shot.still.attempts.append(
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p",
+            path="stills/s010_01.png",
+            qc=report,
+        )
+    )
+    seen: list[str] = []
+
+    class _CapturingLLM:
+        def complete_json(self, *, system, content, schema):
+            seen.append(content[0]["text"] if isinstance(content[0], dict) else str(content[0]))
+            return schema(prompt="rewritten prompt")
+
+    policy = RetryPolicy(RetryConfig(), project_seed=1, llm=_CapturingLLM())  # type: ignore[arg-type]
+    assert policy._rewrite(shot, AssetKind.STILL, shot.still) == "rewritten prompt"
+    assert seen and "malformed hand" in seen[0]
+    assert "vision unverified" not in seen[0] and "HTTP 503" not in seen[0]
+
+    assert _infer_tags_from_qc(shot, 1) == ["artifact"]
