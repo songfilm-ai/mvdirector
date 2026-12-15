@@ -222,7 +222,8 @@ def _record_attempt_samples(
     assert attempt.qc is not None
     for check in attempt.qc.checks:
         for metric, value in check.metrics.items():
-            if metric in _IGNORED_METRICS:
+            # Direction-beat counts (beats_*) are telemetry, not calibratable scores.
+            if metric in _IGNORED_METRICS or metric.startswith("beats_"):
                 continue
             val = float(value)
             if math.isfinite(val):

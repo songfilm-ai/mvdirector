@@ -679,6 +679,11 @@ def evaluate_direction_beats(
         "beats_missed": float(len(missed)),
         "beats_reversed": float(len(reversed_beats)),
     }
+    # Per-aspect counts (only for aspects the judge checked) so hosts can track, e.g., how often
+    # a requested camera move is judged missed without parsing issue text.
+    for aspect in sorted({b.aspect for b in relevant}):
+        metrics[f"beats_checked_{aspect}"] = float(sum(1 for b in relevant if b.aspect == aspect))
+        metrics[f"beats_failed_{aspect}"] = float(sum(1 for b in failing if b.aspect == aspect))
     issues = list(verdict.issues)
     if not failing:
         return verdict.spec_match, issues, metrics
