@@ -419,3 +419,94 @@ def test_glitch_guard_resists_redos_on_pathological_inputs() -> None:
     glitch_guard.lint_shot_glitches(shot)
     elapsed = time.process_time() - t0
     assert elapsed < 2.0, f"Glitch linter took too long: {elapsed:.3f}s"
+
+
+@pytest.mark.parametrize(
+    ("duration", "motion_prompt"),
+    [
+        # 2 sequence connectors (= 3 sequential steps) inside <= 4.0s
+        (
+            3.8,
+            "He steps to the window, then reaches for the latch before turning toward the hallway.",
+        ),
+        # Timestamped sub-beat split inside <= 4.0s
+        (
+            3.3,
+            "0-1.6s: she draws a slow breath gazing at the door. "
+            "1.6-3.3s: she turns deliberately toward the lens as light warms.",
+        ),
+        (
+            4.0,
+            "0-2.0s: slow dolly forward through mist. 2.0-4.0s: performer spins and leaps.",
+        ),
+        # Two distinct camera moves stacked in one <= 4.0s clip
+        (
+            3.5,
+            "A smooth crane rise and pull-back as the performer lowers both hands.",
+        ),
+        (
+            4.0,
+            "Slow push-in toward the guitarist while the camera pans right across the amp.",
+        ),
+    ],
+)
+def test_short_clip_beat_budget_flags_overpacked_2_to_4s_directions(
+    duration: float, motion_prompt: str
+) -> None:
+    shot = _shot(duration=duration, motion_prompt=motion_prompt)
+    findings = glitch_guard.lint_shot_glitches(shot)
+    rule_ids = {f.rule_id for f in findings}
+    assert "multi_step_action_cramming" in rule_ids
+    match = next(f for f in findings if f.rule_id == "multi_step_action_cramming")
+    assert "ONE continuous camera move" in match.rewrite_guidance
+    assert "ONE primary subject action" in match.rewrite_guidance
+
+
+@pytest.mark.parametrize(
+    ("duration", "motion_prompt", "allow_cuts"),
+    [
+        # Single gentle 'then' transition with 1 camera move is clean
+        (3.2, "Slow push-in as the vocalist draws a quiet breath, then sings warmly.", False),
+        # Single lateral glide with subject walking is 1 camera move + 1 action
+        (3.8, "Smooth lateral glide alongside the dancer striding across the wet plaza.", False),
+        # Head/chin tilting up or prop pulling back must not be misread as a second camera move
+        (
+            3.5,
+            "Slow dolly push-in as the vocalist lifts her chin, head tilting upward toward light.",
+            False,
+        ),
+        (
+            3.7,
+            "A slow push-in tightens on her hands as she tugs the rope and feels it "
+            "pull back taut.",
+            False,
+        ),
+        # Negated second camera move must not false-flag
+        (3.5, "Gentle pull-back with no push-in as embers drift upward.", False),
+        # Longer >= 4.5s clips may use two timestamped phases
+        (
+            4.8,
+            "0-2.4s: slow push-in as the pianist plays softly. "
+            "2.4-4.8s: she lifts her gaze to the skylight.",
+            False,
+        ),
+        # allow_cuts=True montage clips are exempt
+        (
+            3.0,
+            "0-1.5s: slow push-in. 1.5-3.0s: crane up and pan right.",
+            True,
+        ),
+    ],
+)
+def test_short_clip_beat_budget_avoids_false_positives(
+    duration: float, motion_prompt: str, allow_cuts: bool
+) -> None:
+    shot = _shot(duration=duration, motion_prompt=motion_prompt, allow_cuts=allow_cuts)
+    assert glitch_guard.lint_shot_glitches(shot) == []
+
+
+def test_planner_system_prompts_state_one_camera_move_and_one_action_budget() -> None:
+    assert "AT MOST ONE" in prompts.SHOTS_SYSTEM
+    assert "ONE primary subject action" in prompts.SHOTS_SYSTEM
+    assert "4.5 seconds" in prompts.SHOTS_SYSTEM
+    assert "ONE continuous camera move" in prompts.VISUAL_SHOTS_SYSTEM

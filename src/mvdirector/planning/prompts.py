@@ -2146,11 +2146,15 @@ Rules:
   as breath lifting the chest, chin tilting toward window light, fingers tightening on a lapel—
   never vague adverbs like 'sadly' or 'passionately') and physical camera operation (describe real
   camera feel such as rhythmic handheld bounce, weighted low-angle tracking push-in, lateral glide,
-  or soft operator breathing sway rather than bare labels). Real-time action budgeting: fit
-  physical actions cleanly to real-world seconds—roughly 1 clear beat per 2 seconds (1 strong
-  continuous dynamic beat in a 2-3s shot; 1-2 fluid beats in a 4s shot). Never cram 3+
-  disconnected multi-room plot steps (standing up, crossing a room, grabbing props, exiting)
-  into one short clip, and never leave moderate/high-energy shots passively still. Avoid
+  or soft operator breathing sway rather than bare labels). Real-time action budgeting (roughly
+  1 clear beat per 2 seconds; 1 camera move + 1 primary action per 2-4s clip): on single-take
+  clips <= 4.0s, commit to AT MOST ONE continuous camera move (either locked-off OR one smooth
+  push-in, pull-back, lateral glide, pan, or gentle crane/arc—never combine two distinct camera
+  moves) and ONE primary subject action (do not stack a camera move, a gaze change, a prop
+  gesture, and body travel all inside one 2-4s clip). Keep motion_prompt focused and executable
+  (roughly 20 to 38 words on <= 4.0s clips). Never cram multiple sequential plot steps (standing
+  up, crossing a room, grabbing props, exiting) into one short clip, and never leave
+  moderate/high-energy shots passively still. Avoid
   literal freeze words ('stands frozen in place', 'completely motionless', 'without moving a
   muscle', 'goes limp')—video models obey them like wax mannequins; describe living movement
   instead. On sustained performance or narrative holds (>= 2.5s), give subjects grounded physical
@@ -2171,9 +2175,9 @@ Rules:
   purposeful body or ambient motion—and avoid sudden chaotic impacts or collapses that trigger
   video-model flicker or unintended scene cuts. Unless you set allow_cuts=true, every shot MUST
   remain a single continuous take with no internal cuts; never add subtitles or on-screen text.
-  For shots 4.0 seconds or longer with distinct movement beats or camera shifts, you may structure
-  motion_prompt as timestamped sub-beats covering the shot duration (e.g. '0-2.0s: ...
-  2.0-4.0s: ...').
+  Only for longer clips (>= 4.5 seconds) with two genuinely distinct phases may you structure
+  motion_prompt as timestamped sub-beats (e.g. '0-2.5s: ... 2.5-5.0s: ...'); keep <= 4.0s clips
+  as one single unbroken arc without timestamp splits.
 - prompt_labels: after writing still_prompt and motion_prompt, report what they ACTUALLY depict
   (these labels are audited against the shot's fields, so describe the prose honestly rather than
   echoing the fields): 'still_framing' is the shot scale still_prompt shows ('close_up',
@@ -2358,7 +2362,9 @@ Rules:
   emerging light or object).
 - motion_prompt: in English, describes ONLY concrete physical movement in the scene (light,
   falling rain/snow, particles, water ripples, objects) and how the camera moves—never re-describe
-  static architecture, set dressing, or materials fixed in the first frame. Unless you set
+  static architecture, set dressing, or materials fixed in the first frame. On single-take clips
+  <= 4.0s, commit to at most ONE continuous camera move plus ONE primary ambient or object motion
+  (roughly 20 to 38 words, no timestamp splits). Unless you set
   allow_cuts=true, every shot MUST remain a single continuous take with no internal cuts; never
   add subtitles or on-screen text.
   Describe practical lighting changes with literal verbs ('switches on', 'brightens', 'shifts'),
