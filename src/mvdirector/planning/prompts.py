@@ -5546,6 +5546,9 @@ _LIPSYNC_TRAVEL_MOTION_RE = re.compile(
 _TRAVEL_NEGATION_WORDS = frozenset(
     {"no", "not", "never", "without", "avoid", "avoiding", "zero", "nor", "instead"}
 )
+_TRAVEL_SCOPE_BREAK_WORDS = frozenset(
+    {"as", "while", "when", "but", "then", "and", "until", "before", "after", "once", "so"}
+)
 # Non-subject motion such as "mascara runs", "rain runs down the glass" or "darkness descends".
 _NON_SUBJECT_TRAVEL_RE = re.compile(
     r"\b(?:rain|raindrops?|tears?|mascara|water|sweat|wax|paint|ink|darkness|night|dusk|"
@@ -5565,7 +5568,14 @@ def has_camera_or_subject_travel(motion_text: str) -> bool:
     for match in _LIPSYNC_TRAVEL_MOTION_RE.finditer(motion_text):
         prefix = motion_text[max(0, match.start() - 48) : match.start()]
         clause = re.split(r"[.!?;:\n]", prefix)[-1]
-        if any(w in _TRAVEL_NEGATION_WORDS for w in re.findall(r"[a-z]+", clause.lower())[-4:]):
+        # Negation scope: at most 3 words back, never across a clause connector ("with no
+        # hesitation as she walks" still walks; "no dolly or push-in" negates both moves).
+        scope: list[str] = []
+        for word in reversed(re.findall(r"[a-z]+", clause.lower())[-3:]):
+            if word in _TRAVEL_SCOPE_BREAK_WORDS:
+                break
+            scope.append(word)
+        if any(w in _TRAVEL_NEGATION_WORDS for w in scope):
             continue
         if _NON_SUBJECT_TRAVEL_RE.search(clause):
             continue

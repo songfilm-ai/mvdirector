@@ -462,6 +462,8 @@ def test_runner_retries_background_drift_and_never_demotes_lead_vocal_to_closed_
         "The performer descends the stone stairs singing while the camera glides downward.",
         "Slow crane rise above the stage as the singer delivers the sustained final note.",
         "The camera slowly glides laterally across the wet cobblestones as she sings.",
+        "She sings with no hesitation as she walks toward the lens.",
+        "Without breaking eye contact, the camera dollies in on her face.",
     ],
 )
 def test_moving_lipsync_shots_use_continuity_guard_instead_of_background_lock(
