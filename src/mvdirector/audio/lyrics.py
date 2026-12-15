@@ -1619,8 +1619,12 @@ def _sung_weight(text: str) -> int:
     return max(1, total)
 
 
-def load_or_transcribe_words(project: Project) -> list[Word]:
-    """Word timestamps from the configured JSON file, else faster-whisper, else none."""
+def load_or_transcribe_words(
+    project: Project,
+    *,
+    transcriber: Transcriber | None = None,
+) -> list[Word]:
+    """Word timestamps from the configured JSON file, else an injected/default transcriber."""
     inputs = project.config.inputs
     if inputs.word_timestamps:
         ts_path = project.input_path(inputs.word_timestamps, "word_timestamps")
@@ -1640,50 +1644,58 @@ def load_or_transcribe_words(project: Project) -> list[Word]:
             return [Word.model_validate(item) for item in raw]
         except ValidationError as exc:
             raise ConfigError(f"Invalid word timestamps in {ts_path}:\n{exc}") from exc
-    prepare_cfg = project.config.prepare
-    if project.config.auto_tune:
-        from mvdirector import tuning as tuning_mod
-
-        lyrics_text, style_text = tuning_mod.read_optional_project_inputs(project)
-        prepare_cfg, whisper_adjustments = tuning_mod.tune_prepare_config(
-            project.config,
-            lyrics_text=lyrics_text,
-            style_text=style_text,
-            title_hint=project.config.title,
-        )
-        for adj in whisper_adjustments:
-            log.info(
-                "Auto-tuned %s: %r -> %r (%s)", adj.key, adj.current, adj.recommended, adj.reason
-            )
     vocals_path = project.input_path(inputs.vocals, "vocals")
-    vocab_hint: str | None = None
-    if inputs.lyrics:
-        lyrics_file = project.path(inputs.lyrics)
-        if lyrics_file.is_file():
-            try:
-                hint_text = lyrics_file.read_text("utf-8-sig")
-            except (OSError, UnicodeDecodeError) as exc:
-                # Only a vocabulary hint for Whisper: transcribe without it rather than crash.
-                log.warning("Ignoring unreadable lyrics file %s as a hint: %s", lyrics_file, exc)
-                hint_text = ""
+    active_transcriber = transcriber
+    if active_transcriber is None:
+        prepare_cfg = project.config.prepare
+        if project.config.auto_tune:
             from mvdirector import tuning as tuning_mod
 
-            # The unmodified starter template's scaffold instructions are not the song's words;
-            # as a Whisper initial prompt they would bias transcription toward them.
-            if tuning_mod.is_starter_input_text(hint_text, "lyrics.txt"):
-                hint_text = ""
-            parsed_hint = parse_lyrics(hint_text) if hint_text else []
-            if parsed_hint:
-                vocab_hint = build_stratified_vocab_hint(parsed_hint, max_chars=800) or None
-    transcriber = WhisperTranscriber(
-        model_size=prepare_cfg.whisper_model,
-        language=prepare_cfg.whisper_language,
-        multilingual=prepare_cfg.whisper_multilingual,
-        initial_prompt=vocab_hint,
-        stall_timeout_seconds=prepare_cfg.whisper_stall_timeout_seconds,
-    )
+            lyrics_text, style_text = tuning_mod.read_optional_project_inputs(project)
+            prepare_cfg, whisper_adjustments = tuning_mod.tune_prepare_config(
+                project.config,
+                lyrics_text=lyrics_text,
+                style_text=style_text,
+                title_hint=project.config.title,
+            )
+            for adj in whisper_adjustments:
+                log.info(
+                    "Auto-tuned %s: %r -> %r (%s)",
+                    adj.key,
+                    adj.current,
+                    adj.recommended,
+                    adj.reason,
+                )
+        vocab_hint: str | None = None
+        if inputs.lyrics:
+            lyrics_file = project.path(inputs.lyrics)
+            if lyrics_file.is_file():
+                try:
+                    hint_text = lyrics_file.read_text("utf-8-sig")
+                except (OSError, UnicodeDecodeError) as exc:
+                    # Only a vocabulary hint: transcribe without it rather than crash.
+                    log.warning(
+                        "Ignoring unreadable lyrics file %s as a hint: %s", lyrics_file, exc
+                    )
+                    hint_text = ""
+                from mvdirector import tuning as tuning_mod
+
+                # The unmodified starter template's scaffold instructions are not the song's
+                # words; as an initial prompt they would bias transcription toward them.
+                if tuning_mod.is_starter_input_text(hint_text, "lyrics.txt"):
+                    hint_text = ""
+                parsed_hint = parse_lyrics(hint_text) if hint_text else []
+                if parsed_hint:
+                    vocab_hint = build_stratified_vocab_hint(parsed_hint, max_chars=800) or None
+        active_transcriber = WhisperTranscriber(
+            model_size=prepare_cfg.whisper_model,
+            language=prepare_cfg.whisper_language,
+            multilingual=prepare_cfg.whisper_multilingual,
+            initial_prompt=vocab_hint,
+            stall_timeout_seconds=prepare_cfg.whisper_stall_timeout_seconds,
+        )
     try:
-        return transcriber.transcribe(vocals_path).words
+        return active_transcriber.transcribe(vocals_path).words
     except ConfigError as exc:
         log.warning(
             "%s Lyric timings will be estimated from vocal activity.",

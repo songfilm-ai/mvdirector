@@ -250,7 +250,9 @@ def test_full_pipeline_from_audio_to_final_video(
 ):
     """analyze -> plan -> stills -> videos -> review -> assemble, with real QC and ffmpeg."""
     # The synthetic vocal is a tone with no words: keep transcription out of this test.
-    monkeypatch.setattr("mvdirector.audio.lyrics.load_or_transcribe_words", lambda _: [])
+    monkeypatch.setattr(
+        "mvdirector.audio.lyrics.load_or_transcribe_words", lambda _project, **_kw: []
+    )
     project.config.video.max_clip_seconds = 4.0
     analysis = analyze_project(project)
     assert abs(analysis.tempo_bpm - 120) < 4

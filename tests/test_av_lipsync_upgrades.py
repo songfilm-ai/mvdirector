@@ -1410,7 +1410,7 @@ def test_analyze_project_survives_broadcast_qa_failure(
         raise RuntimeError("decoder exploded")
 
     monkeypatch.setattr(broadcast_qa, "analyze_broadcast_audio", _boom)
-    monkeypatch.setattr(lyrics_mod, "load_or_transcribe_words", lambda _project: [])
+    monkeypatch.setattr(lyrics_mod, "load_or_transcribe_words", lambda _project, **_kw: [])
     analysis = analyze_project(project)
     assert analysis.broadcast_qa is None
     assert analysis.beats  # the core analysis still completed

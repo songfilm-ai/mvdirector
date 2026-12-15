@@ -47,3 +47,56 @@ def test_transcription_failure_falls_back_to_estimated_timing(project, monkeypat
     _install_fake_whisper(monkeypatch, Broken)
     assert lyrics.load_or_transcribe_words(project) == []
     assert "Transcription failed" in caplog.text
+
+
+def test_injected_transcriber_is_used_and_skips_local_model(project, monkeypatch):
+    """Custom Transcriber hook bypasses local transcription model loading."""
+    from mvdirector import api as mvd_api
+
+    class ForbiddenLocalModel:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("Local transcription model should not be instantiated")
+
+    _install_fake_whisper(monkeypatch, ForbiddenLocalModel)
+
+    calls = []
+
+    class StubTranscriber:
+        def transcribe(self, audio_path):
+            calls.append(audio_path)
+            return lyrics.Transcript(
+                segments=[lyrics.TranscriptSegment(text="steady pulse", start=1.0, end=2.0)],
+                words=[
+                    lyrics.Word(word="steady", start=1.0, end=1.4),
+                    lyrics.Word(word="pulse", start=1.5, end=2.0),
+                ],
+                language="en",
+            )
+
+    words = lyrics.load_or_transcribe_words(project, transcriber=StubTranscriber())
+    assert [w.word for w in words] == ["steady", "pulse"]
+    assert len(calls) == 1
+
+    # Also verify mvd_api.analyze forwards transcriber through analyze_project.
+    _, analysis = mvd_api.analyze(project, transcriber=StubTranscriber())
+    assert len(calls) == 2
+    assert analysis.duration > 0
+
+
+def test_cached_word_timestamps_skips_injected_transcriber(project, tmp_path):
+    """Existing inputs/word_timestamps.json takes precedence over injected transcriber."""
+    import json
+
+    wt_path = project.root / "inputs" / "word_timestamps.json"
+    wt_path.write_text(
+        json.dumps([{"word": "cached", "start": 0.5, "end": 0.9}]),
+        encoding="utf-8",
+    )
+    project.config.inputs.word_timestamps = "inputs/word_timestamps.json"
+
+    class NeverCalledTranscriber:
+        def transcribe(self, audio_path):
+            raise AssertionError("Cached word timestamps must skip transcriber")
+
+    words = lyrics.load_or_transcribe_words(project, transcriber=NeverCalledTranscriber())
+    assert [(w.word, w.start) for w in words] == [("cached", 0.5)]
