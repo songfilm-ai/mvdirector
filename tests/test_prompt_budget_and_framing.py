@@ -1260,3 +1260,29 @@ def test_axial_corridor_adds_lengthwise_orientation_guard() -> None:
             bound_references=["reference_image", "set_image"],
         )
         assert "lengthwise depth axis" in composed
+
+
+@pytest.mark.parametrize(
+    "still_prompt",
+    [
+        "Medium shot of the singer at eye level beside street-level shopfronts at dusk.",
+        "Eye-level medium shot, singer in knee-height boots by a table-height counter.",
+        "Eye-level portrait, she leans on a waist-height railing.",
+        "Eye-level shot of a seated-height bench in the park.",
+        "Eye-level close-up with low wide portrait lighting.",
+    ],
+)
+def test_non_eye_level_detector_ignores_set_dressing_height_modifiers(still_prompt: str) -> None:
+    assert not prompts.has_non_eye_level_angle("", still_prompt)
+
+
+@pytest.mark.parametrize(
+    "still_prompt",
+    [
+        "Camera at knee height looking along the wet street toward the singer.",
+        "Shot from waist height across the crowded bar.",
+        "Street-level wide view of the singer under neon signs.",
+    ],
+)
+def test_non_eye_level_detector_keeps_camera_anchored_height_cues(still_prompt: str) -> None:
+    assert prompts.has_non_eye_level_angle("", still_prompt)

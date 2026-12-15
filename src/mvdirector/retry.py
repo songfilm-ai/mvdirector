@@ -915,10 +915,16 @@ class RetryPolicy:
             if kind is AssetKind.VIDEO and is_background_drift_failure(last_report):
                 extra_sections.append(
                     "INVARIANTS:\n"
-                    "- Lock the background scenery, props, and frame perimeter identically to "
-                    "Frame 1 with zero newly entering people, pedestrians, vehicles, or moving "
-                    "background objects; confine motion strictly to facial singing and subtle "
-                    "upper-body delivery."
+                    + (
+                        "- Keep the environment, architecture, and props consistent with zero "
+                        "newly entering people, pedestrians, vehicles, or stray background "
+                        "objects, while preserving the requested camera or subject travel."
+                        if prompts.has_camera_or_subject_travel(f"{base} {source_prompt}")
+                        else "- Lock the background scenery, props, and frame perimeter "
+                        "identically to Frame 1 with zero newly entering people, pedestrians, "
+                        "vehicles, or moving background objects; confine motion strictly to "
+                        "facial singing and subtle upper-body delivery."
+                    )
                 )
             extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
             effective_framing = prompts.effective_shot_framing(
@@ -951,7 +957,8 @@ class RetryPolicy:
                         and is_background_drift_failure(last_report)
                         and "strict background lock:" not in rewritten.lower()
                     ):
-                        rewritten = f"{rewritten} {prompts.LIPSYNC_STRICT_BACKGROUND_LOCK}".strip()
+                        strict_lock = prompts.strict_background_lock_for(f"{base} {source_prompt}")
+                        rewritten = f"{rewritten} {strict_lock}".strip()
                     return rewritten
             except LLMUnavailableError as exc:
                 with self._lock:
@@ -984,5 +991,5 @@ class RetryPolicy:
             and is_background_drift_failure(last_report)
             and "strict background lock:" not in base_norm
         ):
-            additions.append(prompts.LIPSYNC_STRICT_BACKGROUND_LOCK)
+            additions.append(prompts.strict_background_lock_for(f"{base} {source_prompt}"))
         return " ".join([source_prompt, *additions]).strip()

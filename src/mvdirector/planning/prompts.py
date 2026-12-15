@@ -1184,15 +1184,31 @@ _NON_EYE_LEVEL_ANGLE_METADATA_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_HEIGHT_VANTAGE = r"(?:ground|floor|street|ankle|knee|waist|hip|seated|table)[\s-]+(?:level|height)"
+_ANGLE_MODIFIER = (
+    r"(?:side|front|frontal|rear|back|left|right|three[\s-]+quarter|3/4|wide|medium|close|"
+    r"low|high|tracking|static|handheld)"
+)
+_CAMERA_NOUN = (
+    r"(?:angle|shot|view|camera|frame|framing|perspective|lens|vantage|close[\s-]?up|"
+    r"portrait|pov)\b"
+)
 _NON_EYE_LEVEL_PROSE_RE = re.compile(
     r"\b(?:"
     r"bird'?s[\s-]+eye|worm'?s[\s-]+eye|top[\s-]+down|"
-    r"(?:ground|floor|street|ankle|knee|waist|hip|seated|table)[\s-]+(?:level|height)|"
+    r"(?:ground|floor|ankle|knee)[\s-]+level|"
+    # Set-dressing modifiers ("street-level shopfronts", "knee-height boots", "waist-height
+    # railing") only count as camera height when tied to a camera noun or an at/from vantage.
+    rf"{_HEIGHT_VANTAGE}(?:[\s-]+{_ANGLE_MODIFIER}){{0,3}}[\s-]+{_CAMERA_NOUN}|"
+    rf"(?:camera|lens|shot|view|angle|frame|framed|filmed|captured)\s+(?:[a-z]+\s+){{0,3}}?"
+    rf"(?:at|from)\s+(?:a\s+|the\s+)?{_HEIGHT_VANTAGE}|"
+    rf"\bfrom\s+(?:a\s+)?{_HEIGHT_VANTAGE}|"
     r"dutch[\s-]+(?:angle|tilt|frame|shot)|canted[\s-]+(?:angle|frame|shot|horizon)|"
     r"(?:slightly\s+)?(?:high|low|steep|elevated|aerial|overhead)"
     r"(?:[\s-]+(?:left|right|side|frontal|front|rear|back|wide|medium|close))?"
     r"[\s-]+(?:angle|angles|oblique|three[\s-]+quarter|3/4|shot|view|frame|framing|"
-    r"camera|perspective|tilt|establishing|close[\s-]?up|portrait)|"
+    r"camera|perspective|tilt|establishing|close[\s-]?up|portrait)"
+    r"(?![\s-]+(?:light|lighting|lit|rate|key))|"
     r"(?:close[\s-]?up|medium(?:[\s-]+close)?|wide|shot|view|angle|frame|framing|camera|lens)"
     r"\s+from\s+(?:slightly\s+)?(?:above|below)\b|"
     r"(?:camera|lens|angle|shot|view|frame)\s+(?:is\s+)?(?:positioned|placed|mounted|set|angled|tilted)?\s*"
@@ -5493,6 +5509,13 @@ LIPSYNC_STRICT_BACKGROUND_LOCK = (
     "pedestrians, vehicles, or stray background objects, and confine all motion strictly to "
     "facial lip-sync and subtle upper-body delivery."
 )
+# Shares the "Strict background lock:" marker so retry loop-breakers treat both variants alike.
+LIPSYNC_STRICT_MOVING_BACKGROUND_LOCK = (
+    "Strict background lock: allow zero newly entering people, pedestrians, vehicles, or stray "
+    "background objects and no sudden scene cuts; keep the environment, architecture, and props "
+    "consistent while preserving only the requested camera or subject travel and its natural "
+    "perspective shift."
+)
 _EXPLICIT_BG_ACTIVITY_RE = re.compile(
     r"\b(?:traffic|cars?|vehicles?|crowd|pedestrians?|passers?by|dancers?|onlookers?)\b"
     r"[^.;\n]{0,40}\b(?:passing|walking|moving|driving|dancing|streaming|cheering|behind)\b"
@@ -5520,9 +5543,41 @@ _LIPSYNC_TRAVEL_MOTION_RE = re.compile(
 )
 
 
+_TRAVEL_NEGATION_WORDS = frozenset(
+    {"no", "not", "never", "without", "avoid", "avoiding", "zero", "nor", "instead"}
+)
+# Non-subject motion such as "mascara runs", "rain runs down the glass" or "darkness descends".
+_NON_SUBJECT_TRAVEL_RE = re.compile(
+    r"\b(?:rain|raindrops?|tears?|mascara|water|sweat|wax|paint|ink|darkness|night|dusk|"
+    r"fog|mist|smoke|haze|snow|light|shadows?|silence|curtains?)\s+(?:[a-z]+\s+)?$",
+    re.IGNORECASE,
+)
+
+
 def has_camera_or_subject_travel(motion_text: str) -> bool:
-    """True when ``motion_text`` requests camera travel or subject locomotion."""
-    return bool(motion_text and _LIPSYNC_TRAVEL_MOTION_RE.search(motion_text))
+    """True when ``motion_text`` requests camera travel or subject locomotion.
+
+    Negated requests ("no dolly", "never walking", "without stepping forward") and non-subject
+    motion ("mascara runs", "darkness descends") do not count as travel.
+    """
+    if not motion_text:
+        return False
+    for match in _LIPSYNC_TRAVEL_MOTION_RE.finditer(motion_text):
+        prefix = motion_text[max(0, match.start() - 48) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        if any(w in _TRAVEL_NEGATION_WORDS for w in re.findall(r"[a-z]+", clause.lower())[-4:]):
+            continue
+        if _NON_SUBJECT_TRAVEL_RE.search(clause):
+            continue
+        return True
+    return False
+
+
+def strict_background_lock_for(motion_text: str) -> str:
+    """Strict drift-retry lock that never freezes a shot that requests camera/subject travel."""
+    if has_camera_or_subject_travel(motion_text):
+        return LIPSYNC_STRICT_MOVING_BACKGROUND_LOCK
+    return LIPSYNC_STRICT_BACKGROUND_LOCK
 
 
 def format_lyrics_for_motion_prompt(raw_lyrics: str) -> str:
