@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-14
+
+Memory-efficiency and host-integration release — fully backwards compatible with `1.x`; no manifest, `project.yaml` or CLI changes.
+
+### Added
+
+- **Injectable transcriber in `analyze()` (`#164`):** `mvdirector.api.analyze(..., transcriber=...)`, `analysis.analyze_project(project, *, transcriber=...)` and `lyrics.load_or_transcribe_words(project, *, transcriber=...)` accept any object implementing the `Transcriber` protocol. Hosts that run Whisper elsewhere (for example a GPU worker) can supply their own, and mvdirector then skips building the local `WhisperTranscriber` (and its auto-tune and lyrics-hint setup). Cached `word_timestamps` still take precedence, and the default (`None`) behaves exactly as before.
+
+### Changed
+
+- **Lower peak RAM in Stem Autopsy (`audio/stem_autopsy.py`, `#164`):** stems are held as `float32` (and STFTs as `complex64`) instead of `float64`/`complex128`, cross-stem bleed gating streams one stem's STFT at a time so only the compact power spectrograms stay resident, the HPSS fallback frees intermediates eagerly, per-stem clean buffers are released as soon as each analyzer finishes, and `librosa.yin` runs in frame-aligned chunks instead of one multi-GB autocorrelation matrix on full-length tracks. Event detection and frame alignment are unchanged; Butterworth band-splits still filter in `float64` for numerical stability.
+
 ## [1.12.0] - 2026-12-14
 
 Lyric-transcription hardening release — fully backwards compatible with `1.x`. `WhisperTranscriber` gains an optional, on-by-default `vad_filter`; no manifest, `project.yaml` or CLI changes.

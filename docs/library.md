@@ -19,6 +19,15 @@ result = api.generate(
 print(api.assemble(project_dir))
 ```
 
+Hosts that transcribe lyrics outside the process (for example on a GPU worker) can pass their own
+transcriber to `analyze`. Any object with a `transcribe(audio_path) -> Transcript` method (the
+`mvdirector.audio.lyrics.Transcriber` protocol) works; mvdirector then skips constructing the local
+Whisper model. Word timestamps already supplied through `inputs.word_timestamps` still win.
+
+```python
+api.analyze(project_dir, transcriber=MyRemoteTranscriber())
+```
+
 Functions raise `mvdirector.MVDError` (or a subclass) on failure and return data instead of
 printing. `generate` reports progress through one callback, `observer`, which receives a
 `RunEvent` for each preflight `warning`, the `qc_summary` (active and skipped checks), and every
