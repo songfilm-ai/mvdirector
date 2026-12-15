@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-15
+
+Vision QC reliability release. It is backwards compatible with `1.x`, with no `project.yaml` or CLI changes. Manifests may now record `vision_spec` as a hard `vision unverified` failure (where it was `skipped` before) and `exhausted_reason: "vision_unverified"`. Both use existing fields.
+
+### Fixed
+
+- **Vision QC grades the prompt that was actually rendered (`qc/vision.py`, `#166`):** the shot spec sent to `VisionJudge` uses active `still.prompt_override` / `video.prompt_override` (whitespace-only overrides fall back to the planned prompt) for `First frame:`, `Action:`, framing inference, negative exclusions and the no-text audit, and adds sanitized single-line `Camera angle:` and `Look direction:` lines.
+- **Transient provider spikes no longer turn vision checks off (`qc/common.py`, `#166`):** `429`, `502`, `503`, `504` and timeout errors are retried twice with jittered backoff inside each vision check and no longer count toward `MAX_UNAVAILABLE_IN_A_ROW`. Lasting failures still trip the breaker quickly: connection refused, rejected credentials, a missing model, and quota or billing exhaustion (`LLMQuotaError`).
+- **Unverified shots never pass silently (`qc/common.py`, `retry.py`, `generation/runner.py`, `#166`):** when the vision model cannot check an asset, `vision_spec` is a hard failure with bounded single-line detail `vision unverified: <reason>` and `metrics.vision_unverified: 1.0`, not `skipped`. These failures never trigger in-place still repair, prompt rewrites, profile escalation, model-limit detection, frame-1 restarts, background-drift handling or benchmark failure tags. Only `qc.vision_enabled: false` and a model without image input still record vision checks as skipped.
+- **No wasted generations once vision QC is off (`generation/runner.py`, `#166`):** after the judge disables itself for the run, an asset whose only hard failures are `vision unverified` goes straight to review (`exhausted_reason: "vision_unverified"`). It gets no further attempts, still restart or lip-sync fallback, because no new attempt could be verified.
+
 ## [1.13.0] - 2026-12-14
 
 Memory-efficiency and host-integration release — fully backwards compatible with `1.x`; no manifest, `project.yaml` or CLI changes.
