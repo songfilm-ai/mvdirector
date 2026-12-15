@@ -6,7 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-- **CLI alias & module entrypoint (`mvdirector` / `python -m mvdirector`):** registered `mvdirector` alongside `mvd` in `[project.scripts]` and added `mvdirector.__main__` so `mvdirector --version` and `python -m mvdirector --version` work out of the box.
+## [1.12.0] - 2026-12-14
+
+Lyric-transcription hardening release — fully backwards compatible with `1.x`. `WhisperTranscriber` gains an optional, on-by-default `vad_filter`; no manifest, `project.yaml` or CLI changes.
+
+### Added
+
+- **CLI alias & module entrypoint (`mvdirector` / `python -m mvdirector`, `#160`):** registered `mvdirector` alongside `mvd` in `[project.scripts]` and added `mvdirector.__main__` so `mvdirector --version` and `python -m mvdirector --version` work out of the box.
+- **Song-agnostic Whisper hallucination filter (`audio/lyrics.py`, `filter_hallucinated_segments`, `#162`):** drops zero/near-zero-duration ghost segments, segments with `no_speech_prob >= 0.80` and `avg_logprob <= -1.0`, and degenerate cross-segment decoding loops (3+ identical consecutive segments containing a sub-150 ms burst or mostly non-speech, or 4+ rapid one/two-word fragments). Legitimate repeated hooks with real timing and confidence are preserved. The function is public so hosts that run Whisper elsewhere (for example a GPU worker) can apply the same filter to their own segments.
+
+### Changed
+
+- **Silero VAD in `WhisperTranscriber` (`vad_filter=True` by default, `#162`):** transcription passes `vad_filter` with `min_silence_duration_ms=500` when the installed `faster-whisper` supports it, which stops Whisper inventing lyrics over silence and fading percussion. If the VAD backend is unavailable at runtime the transcriber logs a warning and retries once without VAD. Pass `vad_filter=False` to restore the previous behaviour.
 
 ## [1.11.0] - 2026-12-14
 
