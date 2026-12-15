@@ -37,13 +37,57 @@ log = logging.getLogger(__name__)
 
 _NEGATION_WORDS = frozenset({"no", "not", "never", "without", "avoid", "avoiding", "zero"})
 _REWRITE_BATCH_SIZE = 8
-_SHORT_CLIP_MAX_SECONDS = 3.5
+_SHORT_CLIP_MAX_SECONDS = 4.0
 
 _MIRROR_MOTIF_RE = re.compile(r"\bmirrors?\b", re.IGNORECASE)
 _SEQUENCE_CHAIN_RE = re.compile(
     r"\b(?:then|next|after\s+that|finally|"
     r"before\s+(?:turning|walking|running|standing|sitting|opening|grabbing|leaving))\b",
     re.IGNORECASE,
+)
+_TIMESTAMP_BEAT_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:-|–|to)\s*\d+(?:\.\d+)?\s*s\s*:",
+    re.IGNORECASE,
+)
+_CAMERA_MOVE_AXIS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "push_in",
+        re.compile(
+            r"\b(?:push[\s-]+in|pushes?\s+in|dolly\s+(?:in|inward|forward)|"
+            r"creep(?:s|ing)?\s+inward|zoom(?:s|ing)?\s+in)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pull_back",
+        re.compile(
+            r"\b(?:pull-back|pullback|dolly\s+(?:out|back|backward|retreat)|"
+            r"backward\s+dolly|dolly\s+pull[\s-]*back|zoom(?:s|ing)?\s+out|"
+            r"(?:camera|lens)\s+(?:[a-z]+ly\s+)?(?:pulls?\s+back|retreats?|backs?\s+away))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "lateral_pan",
+        re.compile(
+            r"\b(?:lateral\s+(?:dolly|glide|track|tracking|pan|move)|"
+            r"pan(?:s|ning)?\s+(?:left|right|across|slowly|gently|smoothly)|"
+            r"sideways\s+(?:track|glide|dolly)|"
+            r"(?:camera|lens)\s+(?:[a-z]+ly\s+)?(?:pans?|arcs?|orbits?))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "vertical_crane",
+        re.compile(
+            r"\b(?:crane\s+(?:up|down|rise|rises|rising|upward|downward|tilt|tilts|lifts?)|"
+            r"cranes?\s+(?:[a-z]+ly\s+)?(?:up|down|upward|downward)|"
+            r"(?:upward|downward)\s+(?:crane|camera)\s+(?:tilt|rise|lift|move)|"
+            r"(?:camera|lens)\s+(?:[a-z]+ly\s+)?(?:tilts?|pedestals?|booms?)\s+"
+            r"(?:up|down|upward|downward))\b",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 
@@ -275,7 +319,9 @@ Rules:
    cut/montage words on single-take clips, or mouth obstructions/turn-aways on lipsync shots).
 3. Keep still_prompt focused on Frame 1 only (concise, concrete, top-loaded framing first) and
    motion_prompt focused strictly on physical action, expression, ambient motion, and coherent
-   camera movement (do not re-describe locked wardrobe or static room decor).
+   camera movement (do not re-describe locked wardrobe or static room decor). For single-take
+   clips <= 4.0s, limit motion_prompt to at most ONE continuous camera move and ONE primary
+   subject action with no timestamp splits.
 4. Return a JSON object with a 'shots' list containing one entry per input shot with its exact 'id',
    updated 'still_prompt', and updated 'motion_prompt'."""
 
@@ -354,22 +400,41 @@ def lint_shot_glitches(
                 )
 
     if not shot.allow_cuts and shot.duration <= _SHORT_CLIP_MAX_SECONDS and shot.motion_prompt:
-        seq_hits = _SEQUENCE_CHAIN_RE.findall(shot.motion_prompt)
-        if len(seq_hits) >= 3:
+        motion_text = shot.motion_prompt
+        seq_hits = _SEQUENCE_CHAIN_RE.findall(motion_text)
+        ts_hits = _TIMESTAMP_BEAT_RE.findall(motion_text)
+        cam_axes = [
+            axis
+            for axis, pat in _CAMERA_MOVE_AXIS_PATTERNS
+            if _find_unnegated_match(pat, motion_text) is not None
+        ]
+        cram_reasons: list[str] = []
+        matched_parts: list[str] = []
+        if len(seq_hits) >= 2:
+            cram_reasons.append(f"chaining {len(seq_hits) + 1} sequential steps")
+            matched_parts.extend(seq_hits[:4])
+        if len(ts_hits) >= 2:
+            cram_reasons.append(f"splitting into {len(ts_hits)} timestamped sub-beats")
+            matched_parts.extend(ts_hits[:3])
+        if len(cam_axes) >= 2:
+            cram_reasons.append(f"combining {len(cam_axes)} camera moves ({', '.join(cam_axes)})")
+            matched_parts.extend(cam_axes)
+        if cram_reasons:
             findings.append(
                 GlitchFinding(
                     shot_id=shot.id,
                     field="motion_prompt",
                     rule_id="multi_step_action_cramming",
-                    matched=", ".join(seq_hits[:4]),
+                    matched=", ".join(matched_parts[:6]),
                     reason=(
-                        f"Chaining {len(seq_hits)} sequential steps inside a short "
-                        f"{shot.duration:.1f}s clip causes chaotic motion blur and broken "
-                        "limb interpolation."
+                        f"{'; '.join(cram_reasons).capitalize()} inside a {shot.duration:.1f}s "
+                        "clip exceeds what image-to-video can execute cleanly and causes dropped "
+                        "beats, static cameras, or broken interpolation."
                     ),
                     rewrite_guidance=(
-                        f"Distill motion_prompt to 1-2 fluid continuous physical beats that fit "
-                        f"naturally inside {shot.duration:.1f} seconds."
+                        f"Simplify motion_prompt to ONE continuous camera move and ONE primary "
+                        f"subject action (no timestamp splits) that fit naturally inside "
+                        f"{shot.duration:.1f} seconds."
                     ),
                 )
             )
