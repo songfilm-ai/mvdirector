@@ -978,3 +978,189 @@ def test_invalid_qc_label_tags_raise_config_error(tmp_path: Path):
     bad.write_text("project,shot,attempt,label,tags\np,s001,1,fail,unknown_tag\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="Unknown failure tag"):
         load_qc_dataset(bad)
+
+
+def test_vision_qc_benchmark_enforces_direction_beats_in_replay_and_gate(tmp_path: Path):
+    from mvdirector.config import ImageQCConfig
+    from mvdirector.qc.vision import DirectionBeatCheck
+
+    # 1. evaluate_hard_gate enforces missed/reversed beats regardless of numeric spec_min sweep,
+    #    while ignoring camera_move beats on stills and passing matched/partial beats.
+    gpu_costs = GPUCostConfig(still_usd=0.02, video_usd=0.35, shots_per_video=90)
+    gate_verdicts = [
+        QCItemVerdict(
+            item_id="p:s1:a1",
+            project="p",
+            shot_id="s1",
+            still_path="s1.png",
+            ground_truth_good=True,
+            vision_spec=0.88,
+            vision_spec_raw=0.88,
+            vision_artifacts=0.90,
+            vision_character=0.90,
+            direction_beats=[
+                DirectionBeatCheck(
+                    aspect="gaze_or_pose",
+                    requested="look off-camera right",
+                    observed="looking off-camera right",
+                    status="matched",
+                ),
+                DirectionBeatCheck(
+                    aspect="camera_move",
+                    requested="slow dolly in",
+                    observed="single still frame",
+                    status="missed",
+                ),
+            ],
+        ),
+        QCItemVerdict(
+            item_id="p:s2:a1",
+            project="p",
+            shot_id="s2",
+            still_path="s2.png",
+            ground_truth_good=False,
+            vision_spec=0.76,  # Raw high score, but explicit beat missed
+            vision_spec_raw=0.76,
+            vision_artifacts=0.90,
+            vision_character=0.90,
+            direction_beats=[
+                DirectionBeatCheck(
+                    aspect="gaze_or_pose",
+                    requested="eyes downcast",
+                    observed="looking directly at camera",
+                    status="missed",
+                ),
+            ],
+            beats_missed=1,
+        ),
+    ]
+    gate = evaluate_hard_gate(
+        gate_verdicts,
+        spec_min=0.40,  # Below 0.76, yet s2 must still fail due to missed beat
+        artifacts_min=0.70,
+        character_min=0.65,
+        mean_llm_usd_per_still=0.001,
+        gpu_costs=gpu_costs,
+    )
+    assert gate.tp == 1 and gate.tn == 1 and gate.fp == 0 and gate.fn == 0
+    assert gate.balanced_accuracy == 1.0
+
+    # 2. End-to-end run_vision_qc_benchmark applies evaluate_direction_beats and caps vision_spec.
+    proj_dir = _make_sample_project(tmp_path / "beat_proj")
+    still_path = _save_png(proj_dir / "assets" / "stills" / "s001_a01.png", (60, 80, 100))
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        setting="Studio",
+        still_prompt="Subject looking downcast at a brass lantern on the table.",
+        motion_prompt="Subtle breath.",
+        audio_slice=AudioSlice(path="a.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+        still={
+            "status": AssetStatus.PASSED,
+            "selected_attempt": 1,
+            "attempts": [
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="p",
+                    path=str(still_path.relative_to(proj_dir)),
+                )
+            ],
+        },
+    )
+    manifest = Manifest(
+        title="Beat Bench",
+        duration=4.0,
+        fps=24,
+        visual_bible=VisualBible(
+            style="35mm",
+            lighting="warm",
+            settings=[SetDesign(name="Studio", description="Wooden table")],
+        ),
+        shots=[shot],
+    )
+    (proj_dir / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    labels_csv = tmp_path / "beat_labels.csv"
+    labels_csv.write_text(
+        f"project,shot,attempt,label,tags\n{proj_dir},s001,1,bad,spec\n",
+        encoding="utf-8",
+    )
+    dataset = load_qc_dataset(labels_csv)
+
+    raw_payload = {
+        "spec_match": 0.78,
+        "artifact_free": 0.90,
+        "character_match": None,
+        "issues": [],
+        "fix": "Direct subject eyes downward toward the lantern.",
+        "direction_beats": [
+            {
+                "aspect": "gaze_or_pose",
+                "requested": "looking downcast at lantern",
+                "observed": "staring straight into lens",
+                "status": "reversed",
+            }
+        ],
+    }
+
+    def _beat_factory(arm: ModelArm, _env: Any) -> Any:
+        def _handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": json.dumps(raw_payload)}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 80},
+                },
+            )
+
+        return build_llm(
+            arm.to_llm_config(),
+            environ={"GEMINI_API_KEY": "g-key"},
+            transport=httpx.MockTransport(_handler),
+            sleep=lambda _: None,
+        )
+
+    out_dir = tmp_path / "beat_out"
+    (arm_res,) = run_vision_qc_benchmark(
+        dataset,
+        BenchmarkConfig(gpu_costs=gpu_costs),
+        out_dir,
+        arm_ids=["A"],
+        llm_factory=_beat_factory,
+    )
+    assert len(arm_res.verdicts) == 1
+    v = arm_res.verdicts[0]
+    assert v.vision_spec_raw == 0.78
+    assert v.vision_spec is not None and v.vision_spec < ImageQCConfig().vision_spec_hard_min
+    assert v.beats_reversed == 1 and v.beats_missed == 0
+    assert len(v.direction_beats) == 1 and v.direction_beats[0].status == "reversed"
+    assert any("gaze_or_pose reversed" in issue for issue in v.issues)
+    assert arm_res.default_gate is not None
+    assert arm_res.default_gate.tn == 1 and arm_res.default_gate.fn == 0
+
+    # 3. Legacy cached QCItemVerdict without direction_beats fields still validates cleanly.
+    legacy = QCItemVerdict.model_validate(
+        {
+            "item_id": "legacy:s1:a1",
+            "project": "legacy",
+            "shot_id": "s1",
+            "still_path": "s1.png",
+            "ground_truth_good": True,
+            "vision_spec": 0.85,
+            "vision_artifacts": 0.90,
+        }
+    )
+    assert legacy.vision_spec_raw is None
+    assert legacy.direction_beats == []
+    assert legacy.beats_missed == 0 and legacy.beats_reversed == 0

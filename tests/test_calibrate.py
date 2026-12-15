@@ -152,3 +152,43 @@ def test_labels_without_qc_reports_or_shots_are_rejected():
     with pytest.raises(ConfigError, match="no QC report"):
         collect_samples(manifest, [Label("s001", AssetKind.STILL, None, True)])
     assert "no metric had both" in render([], 1)
+
+
+def test_calibrate_ignores_direction_beat_and_defect_advisory_metrics():
+    manifest = _manifest([0.85, 0.25])
+    for shot, spec_score, missed, rev in (
+        (manifest.shots[0], 0.90, 0.0, 0.0),
+        (manifest.shots[1], 0.45, 1.0, 1.0),
+    ):
+        attempt = shot.video.attempts[0]
+        assert attempt.qc is not None
+        attempt.qc.checks.append(
+            CheckResult(
+                name="vision_spec",
+                status=CheckStatus.PASSED if spec_score >= 0.6 else CheckStatus.FAILED,
+                hard=True,
+                score=spec_score,
+                metrics={
+                    "vision_spec": spec_score,
+                    "beats_checked": 3.0,
+                    "beats_missed": missed,
+                    "beats_reversed": rev,
+                    "structural_defect": 1.0 if missed else 0.0,
+                    "frame1_defect": 1.0 if rev else 0.0,
+                },
+            )
+        )
+    labels = [
+        Label("s001", AssetKind.VIDEO, None, True),
+        Label("s002", AssetKind.VIDEO, None, False),
+    ]
+    samples = collect_samples(manifest, labels)
+    assert "vision_spec" in samples
+    for ignored in (
+        "beats_checked",
+        "beats_missed",
+        "beats_reversed",
+        "structural_defect",
+        "frame1_defect",
+    ):
+        assert ignored not in samples
