@@ -553,6 +553,11 @@ def test_direction_beats_fails_static_camera_or_reversed_action_despite_high_spe
     assert spec.metrics["beats_checked"] == 2.0
     assert spec.metrics["beats_missed"] == 1.0
     assert spec.metrics["beats_reversed"] == 1.0
+    assert spec.metrics["beats_checked_camera_move"] == 1.0
+    assert spec.metrics["beats_failed_camera_move"] == 1.0
+    assert spec.metrics["beats_checked_primary_action"] == 1.0
+    assert spec.metrics["beats_failed_primary_action"] == 1.0
+    assert "beats_checked_mouth_state" not in spec.metrics
 
 
 def test_direction_beats_allows_matched_or_partial_and_ignores_camera_move_on_stills(manifest, png):
@@ -592,6 +597,8 @@ def test_direction_beats_allows_matched_or_partial_and_ignores_camera_move_on_st
     assert vid_spec.score == 0.84
     assert vid_spec.metrics["beats_checked"] == 2.0
     assert vid_spec.metrics["beats_missed"] == 0.0
+    assert vid_spec.metrics["beats_checked_camera_move"] == 1.0
+    assert vid_spec.metrics["beats_failed_camera_move"] == 0.0
 
     # A stray camera_move beat emitted on a single still must never fail still QC.
     verdict_still = VisionVerdict(

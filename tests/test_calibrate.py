@@ -173,6 +173,8 @@ def test_calibrate_ignores_direction_beat_and_defect_advisory_metrics():
                     "beats_checked": 3.0,
                     "beats_missed": missed,
                     "beats_reversed": rev,
+                    "beats_checked_camera_move": 1.0,
+                    "beats_failed_camera_move": missed,
                     "structural_defect": 1.0 if missed else 0.0,
                     "frame1_defect": 1.0 if rev else 0.0,
                 },
@@ -188,6 +190,8 @@ def test_calibrate_ignores_direction_beat_and_defect_advisory_metrics():
         "beats_checked",
         "beats_missed",
         "beats_reversed",
+        "beats_checked_camera_move",
+        "beats_failed_camera_move",
         "structural_defect",
         "frame1_defect",
     ):
