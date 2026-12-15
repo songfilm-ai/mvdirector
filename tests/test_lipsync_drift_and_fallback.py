@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.generation import reference
 from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
@@ -449,3 +451,49 @@ def test_runner_retries_background_drift_and_never_demotes_lead_vocal_to_closed_
     assert s4.video.exhausted_reason == "model_limit"
     assert s4.video.model_limit is not None
     assert s4.video.model_limit.category == "lipsync_tracking"
+
+
+@pytest.mark.parametrize(
+    "motion_prompt",
+    [
+        "The singer walks toward the camera along a sunlit sidewalk while the camera tracks back.",
+        "One continuous slow dolly pullback reveals the empty hallway as the vocalist sings.",
+        "The camera makes a smooth push-in toward the performer's face during the chorus.",
+        "The performer descends the stone stairs singing while the camera glides downward.",
+        "Slow crane rise above the stage as the singer delivers the sustained final note.",
+        "The camera slowly glides laterally across the wet cobblestones as she sings.",
+    ],
+)
+def test_moving_lipsync_shots_use_continuity_guard_instead_of_background_lock(
+    motion_prompt: str,
+) -> None:
+    moving_ls = _make_shot(
+        "s010",
+        0,
+        0.0,
+        4.0,
+        shot_type=ShotType.LIPSYNC,
+        motion_prompt=motion_prompt,
+    )
+    manifest = _make_manifest([moving_ls])
+    composed = prompts.compose_motion_prompt(manifest, moving_ls)
+    assert prompts.LIPSYNC_BACKGROUND_LOCK not in composed
+    assert prompts.LIPSYNC_MOVING_SHOT_GUARD in composed
+
+
+def test_static_lipsync_shots_still_keep_background_lock() -> None:
+    static_ls = _make_shot(
+        "s011",
+        0,
+        0.0,
+        4.0,
+        shot_type=ShotType.LIPSYNC,
+        motion_prompt=(
+            "The camera holds steady as the vocalist breathes deeply and sways gently on the pulse "
+            "while thin smoke drifts past the warm lamp."
+        ),
+    )
+    manifest = _make_manifest([static_ls])
+    composed = prompts.compose_motion_prompt(manifest, static_ls)
+    assert prompts.LIPSYNC_BACKGROUND_LOCK in composed
+    assert prompts.LIPSYNC_MOVING_SHOT_GUARD not in composed
