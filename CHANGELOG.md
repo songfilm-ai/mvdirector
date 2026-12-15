@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-15
+
+Telemetry patch. It is backwards compatible with `1.x`, with no `project.yaml`, CLI, manifest schema or scoring changes.
+
+### Added
+
+- **Per-aspect direction-beat counts (`qc/vision.py`, `#172`):** `vision_spec` check metrics now include `beats_checked_<aspect>` and `beats_failed_<aspect>` for each aspect the judge checked (`camera_move`, `primary_action`, `gaze_or_pose`, `mouth_state`, `prop_or_framing`). Hosts can track per-aspect adherence, such as how often a requested camera move is judged missed, without parsing issue text. Calibration ignores every `beats_*` telemetry metric.
+
 ## [1.14.0] - 2026-12-15
 
 Direction-adherence release. It is backwards compatible with `1.x`, with no `project.yaml`, CLI or manifest schema changes. Vision QC verdicts gain an optional `direction_beats` list, `vision_spec` check metrics may include `beats_checked` / `beats_missed` / `beats_reversed`, and `mvd bench qc` item verdicts record `vision_spec_raw` and beat telemetry. All of these are additive.
