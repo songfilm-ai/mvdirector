@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-15
+
+Direction-adherence release. It is backwards compatible with `1.x`, with no `project.yaml`, CLI or manifest schema changes. Vision QC verdicts gain an optional `direction_beats` list, `vision_spec` check metrics may include `beats_checked` / `beats_missed` / `beats_reversed`, and `mvd bench qc` item verdicts record `vision_spec_raw` and beat telemetry. All of these are additive.
+
+### Added
+
+- **Structured per-beat direction adherence in Vision QC (`qc/vision.py`, `qc/common.py`, `#169`):** the still and video judge rubrics ask for up to four explicit commitments from the shot spec (`camera_move` on video only, `primary_action`, `gaze_or_pose`, `mouth_state`, `prop_or_framing`), each graded `matched` / `partial` / `missed` / `reversed`. A `missed` or `reversed` beat caps `vision_spec` just below its hard minimum, so a static camera on a requested dolly or an opposite action can no longer pass on a high overall score. `partial` and `matched` never fail. Malformed entries are dropped, beat text is sanitized and capped at 180 characters, and verdicts without beats behave exactly as before. `camera_move` beats are ignored on stills.
+- **Direction beats in the Vision QC benchmark (`bench/vision_qc.py`, `calibrate.py`, `#169`):** `mvd bench qc` applies the same beat enforcement (failing beats fail the gate at any swept threshold), records `vision_spec_raw` alongside the capped `vision_spec`, and busts cached verdicts. Calibration ignores beat and defect-flag telemetry metrics.
+
+### Changed
+
+- **One camera move and one primary action for 2-4 s single takes (`planning/prompts.py`, `planning/glitch_guard.py`, `#170`):** `SHOTS_SYSTEM` and `VISUAL_SHOTS_SYSTEM` limit single-take clips of 4.0 s or less to at most one continuous camera move plus one primary action (roughly 20 to 38 words) with no timestamp splits. Timestamped sub-beats are reserved for clips of 4.5 s or more. The glitch guard's `multi_step_action_cramming` rule now covers clips up to 4.0 s and flags two or more chained steps, two or more timestamped sub-beats, or two distinct camera-move axes (push-in, pull-back, lateral/pan, vertical crane; negated moves ignored). `allow_cuts` montage shots stay exempt.
+
+### Fixed
+
+- **Moving lipsync shots no longer get a frozen-background lock (`planning/prompts.py`, `retry.py`, `#168`):** lipsync shots whose motion requests camera travel or subject locomotion get a continuity guard (no new intruders or cuts, natural perspective shift) instead of the static background lock. Background-drift retries on those shots use a moving-shot strict lock that bans intruders without confining motion to the face, and keep the `Strict background lock:` marker so model-limit escalation is unchanged. Negated requests ("no dolly", "never walking") and non-subject motion ("mascara runs", "darkness descends") do not count as travel.
+- **Wider non-eye-level angle detection without set-dressing false positives (`planning/prompts.py`, `#168`):** seated/table/hip/waist-height vantages, compound angles ("high right three-quarter angle", "close view from slightly above") and `from slightly above/below` now suppress the eye-height anchor. Height words that describe set dressing ("street-level shopfronts", "knee-height boots", "waist-height railing") only count when tied to a camera noun or an at/from vantage.
+- **Planning-only learned rules stay out of diffusion prompts (`planning/prompts.py`, `#168`):** lyric-translation and editorial cut-rhythm meta-rules in `learned_rules` are filtered out of per-shot still and motion prompts (`is_planning_only_learned_rule`). They still guide planning.
+
 ## [1.13.1] - 2026-12-15
 
 Vision QC reliability release. It is backwards compatible with `1.x`, with no `project.yaml` or CLI changes. Manifests may now record `vision_spec` as a hard `vision unverified` failure (where it was `skipped` before) and `exhausted_reason: "vision_unverified"`. Both use existing fields.
