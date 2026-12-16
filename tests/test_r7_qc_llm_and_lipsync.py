@@ -304,3 +304,67 @@ def test_lipsync_recall_guards_protect_partial_whisper_and_instrumental_phrase_m
     assert sole.type is ShotType.LIPSYNC
     assert planner.reconcile_empty_scene_lipsync_shot(sole, has_other_lipsync=True) is True
     assert sole.type is ShotType.BROLL
+
+
+def test_video_rewrite_invariants_ignore_mid_clip_exposure_wording() -> None:
+    """Exposure-drift issues say "mid-clip"/"unrequested"; they must not force a locked camera.
+
+    Regression: bare substring cues ("clip", "dress", "unrequested") matched every continuity
+    issue and injected camera-lock/action-simplify invariants that fight the requested move.
+    """
+    captured_requests: list[str] = []
+
+    class _FakeLLM:
+        def complete_json(self, system, content, schema, **kwargs):
+            captured_requests.append(content[0]["text"])
+            return schema(prompt="Slow dolly left as the performer turns toward the balcony.")
+
+    shot = Shot(
+        id="s003",
+        index=2,
+        start=5.0,
+        end=8.0,
+        num_frames=73,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_prompt="Performer on a stone terrace at dusk.",
+        motion_prompt="Slow dolly left as performer turns toward the balcony.",
+        audio_slice=AudioSlice(
+            path="assets/audio/s003.wav", start=4.75, end=8.25, head_handle=0.25
+        ),
+    )
+    policy = RetryPolicy(RetryConfig(max_attempts=3), project_seed=7, llm=_FakeLLM())
+    qc = QCReport(
+        passed=False,
+        score=0.4,
+        checks=[
+            CheckResult(
+                name="color_exposure_drift",
+                status=CheckStatus.FAILED,
+                score=0.0,
+                weight=1.0,
+                hard=True,
+                detail="severe mid-clip exposure darkening vs Frame 1 (luma drop 0.31)",
+                fix_hint="Avoid unrequested mid-clip exposure changes; address the lighting.",
+            )
+        ],
+    )
+    shot.video = AssetState(
+        attempts_allowed=3,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=shot.motion_prompt,
+                qc=qc,
+            )
+        ],
+    )
+    decision = policy.prepare(shot, AssetKind.VIDEO)
+    assert decision.strategy is RetryStrategy.REWRITE_PROMPT
+    assert captured_requests
+    req = captured_requests[0].lower()
+    assert "headroom and focal props" not in req
+    assert "omit secondary gestures" not in req
+    assert "exact wardrobe" not in req
