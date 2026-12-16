@@ -2072,7 +2072,9 @@ class ShotRunner:
     def _identity_for(self, shot: Shot) -> IdentityReference | None:
         """Identity embedding built from the shot's reference sheet, cached per set of images."""
         reference = self._reference_set(shot)
-        if reference is None or self._gates.face_analyzer is None:
+        if reference is None or (
+            self._gates.face_analyzer is None and not self._gates.remote_local_qc_active
+        ):
             return None
         images = tuple(reference.identity_images())
         if not images:

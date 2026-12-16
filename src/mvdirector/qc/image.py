@@ -45,6 +45,7 @@ from mvdirector.qc.common import (
     vision_identity_check,
 )
 from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, load_rgb
+from mvdirector.qc.remote import RemoteImageQCResult, RemoteLocalQCExecutor
 from mvdirector.qc.scoring import aggregate, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge
 
@@ -357,6 +358,7 @@ class ImageQC:
         vision: VisionJudge | None,
         *,
         opening_seconds: float = DEFAULT_OPENING_SECONDS,
+        remote_local_qc: RemoteLocalQCExecutor | None = None,
     ) -> None:
         self._qc = qc
         self._cfg = qc.image
@@ -364,6 +366,7 @@ class ImageQC:
         self._faces = face_analyzer
         self._vision = vision
         self._opening_seconds = opening_seconds
+        self._remote_local_qc = remote_local_qc
         self._ref_face_cache: dict[tuple[str, int, int], bool] = {}
         self._ref_face_lock = threading.Lock()
 
@@ -493,6 +496,49 @@ class ImageQC:
             return None
         return total_s / total_w
 
+    def evaluate_local_checks(
+        self,
+        path: Path,
+        shot: Shot,
+        manifest: Manifest,
+        reference: IdentityReference | None,
+        *,
+        reference_image: Path | None = None,
+        expected_size: tuple[int, int] | None = None,
+        margin: float | None = None,
+        image: np.ndarray | None = None,
+    ) -> RemoteImageQCResult:
+        """Run deterministic (non-vision) image QC checks locally."""
+        rgb = load_rgb(path) if image is None else image
+        height, width = rgb.shape[:2]
+        target_w, target_h = expected_size or (self._video.width, self._video.height)
+        eff_margin = self._opening_margin(shot) if margin is None else margin
+        checks: list[CheckResult] = [
+            dimensions_check(
+                width,
+                height,
+                target_w,
+                target_h,
+                self._cfg.aspect_tolerance,
+                self._cfg.min_resolution_scale,
+            ),
+            self._sharpness_check(rgb),
+        ]
+        deferred_faces: list[Face] | None = None
+        if shot.type.shows_singer:
+            face_checks, deferred_faces = self._deterministic_face_checks(
+                rgb,
+                shot,
+                manifest,
+                reference,
+                reference_image=reference_image,
+                margin=eff_margin,
+            )
+            checks += face_checks
+        else:
+            checks += self._broll_face_checks(rgb)
+        return RemoteImageQCResult(checks=checks, deferred_faces=deferred_faces)
+
     def evaluate(
         self,
         path: Path,
@@ -504,35 +550,35 @@ class ImageQC:
         extra_references: list[tuple[str, Path]] | None = None,
         expected_size: tuple[int, int] | None = None,
     ) -> QCReport:
-        image = load_rgb(path)
-        height, width = image.shape[:2]
-        target_w, target_h = expected_size or (self._video.width, self._video.height)
         margin = self._opening_margin(shot)
         effective_pass = min(1.0, self._qc.pass_score + margin)
-        checks: list[CheckResult] = [
-            dimensions_check(
-                width,
-                height,
-                target_w,
-                target_h,
-                self._cfg.aspect_tolerance,
-                self._cfg.min_resolution_scale,
-            ),
-            self._sharpness_check(image),
-        ]
-        deferred_faces: list[Face] | None = None
-        if shot.type.shows_singer:
-            face_checks, deferred_faces = self._deterministic_face_checks(
-                image,
+        image: np.ndarray | None = None
+        local_result: RemoteImageQCResult | None = None
+        if self._remote_local_qc is not None:
+            local_result = self._remote_local_qc.evaluate_image_local(
+                path=path,
+                shot=shot,
+                manifest=manifest,
+                reference_image=reference_image,
+                reference_images=reference.paths if reference is not None else [],
+                expected_size=expected_size,
+                margin=margin,
+                effective_pass=effective_pass,
+            )
+        if local_result is None:
+            image = load_rgb(path)
+            local_result = self.evaluate_local_checks(
+                path,
                 shot,
                 manifest,
                 reference,
                 reference_image=reference_image,
+                expected_size=expected_size,
                 margin=margin,
+                image=image,
             )
-            checks += face_checks
-        else:
-            checks += self._broll_face_checks(image)
+        checks = list(local_result.checks)
+        deferred_faces = local_result.deferred_faces
 
         non_softenable_hard = [
             c.name
@@ -549,6 +595,8 @@ class ImageQC:
             return aggregate(checks, self._qc.weights, effective_pass)
 
         if deferred_faces is not None and reference is not None:
+            if image is None:
+                image = load_rgb(path)
             eff_vi_min = min(1.0, self._cfg.vision_identity_hard_min + margin)
             checks.append(
                 vision_identity_check(
