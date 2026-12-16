@@ -161,13 +161,21 @@ class IdentityReference:
     over several angles is a steadier target.
     """
 
-    def __init__(self, analyzer: FaceAnalyzer, reference_images: Path | list[Path]) -> None:
+    def __init__(self, analyzer: FaceAnalyzer | None, reference_images: Path | list[Path]) -> None:
         self._analyzer = analyzer
         self._paths = (
             [reference_images] if isinstance(reference_images, Path) else list(reference_images)
         )
         self._embedding: np.ndarray | None = None
         self._lock = threading.Lock()
+
+    def bind_analyzer(self, analyzer: FaceAnalyzer | None) -> IdentityReference:
+        """Attach ``analyzer`` if this reference was built without one (remote-QC hosts)."""
+        if analyzer is not None and self._analyzer is None:
+            with self._lock:
+                if self._analyzer is None:
+                    self._analyzer = analyzer
+        return self
 
     @property
     def paths(self) -> list[Path]:
@@ -181,6 +189,8 @@ class IdentityReference:
             return cached
         with self._lock:
             if self._embedding is None:
+                if self._analyzer is None:
+                    raise ValueError("Face analyzer unavailable for computing identity embeddings")
                 vectors = []
                 for path in self._paths:
                     faces = self._analyzer.faces(load_rgb(path))

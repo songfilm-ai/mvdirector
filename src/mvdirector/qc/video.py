@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +45,7 @@ from mvdirector.qc.common import (
     vision_identity_check,
 )
 from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, MouthTracker
+from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, RemoteVideoQCResult
 from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge
 
@@ -190,6 +191,8 @@ class VideoQC:
         qc_check_plugins: Sequence[str] = (),
         *,
         opening_seconds: float = DEFAULT_OPENING_SECONDS,
+        remote_local_qc: RemoteLocalQCExecutor | None = None,
+        local_fallback: Callable[[], LocalQCBackends] | None = None,
     ) -> None:
         self._qc = qc
         self._cfg = qc.video
@@ -200,6 +203,24 @@ class VideoQC:
         self._lipsync_scorer = lipsync_scorer
         self._qc_check_plugins = tuple(dict.fromkeys(qc_check_plugins))
         self._opening_seconds = opening_seconds
+        self._remote_local_qc = remote_local_qc
+        self._local_fallback = local_fallback
+
+    def _ensure_local_backends(
+        self, reference: IdentityReference | None
+    ) -> IdentityReference | None:
+        """Load in-process backends when a remote executor declined, so no check is skipped."""
+        if self._local_fallback is None:
+            return reference
+        if self._faces is None and self._mouth is None and self._lipsync_scorer is None:
+            backends = self._local_fallback()
+            self._faces = backends.faces
+            self._mouth = backends.mouth
+            self._lipsync_scorer = backends.scorer
+        binder = getattr(reference, "bind_analyzer", None)
+        if callable(binder):
+            binder(self._faces)
+        return reference
 
     def _opening_margin(self, shot: Shot) -> float:
         margin = self._qc.opening_threshold_margin
@@ -207,7 +228,7 @@ class VideoQC:
             return margin
         return 0.0
 
-    def evaluate(
+    def evaluate_local_checks(
         self,
         path: Path,
         shot: Shot,
@@ -215,17 +236,20 @@ class VideoQC:
         audio_slice: Path,
         reference: IdentityReference | None,
         *,
-        reference_image: Path | None = None,
-        extra_references: list[tuple[str, Path]] | None = None,
         expected_size: tuple[int, int] | None = None,
         prev_tail_frames: list[np.ndarray] | None = None,
         beat_times: list[float] | None = None,
         preroll_seconds: float = 0.0,
         tempo_bpm: float | None = None,
         genre: str | None = None,
-    ) -> QCReport:
-        margin = self._opening_margin(shot)
-        effective_pass = min(1.0, self._qc.pass_score + margin)
+        margin: float | None = None,
+        effective_pass: float | None = None,
+    ) -> RemoteVideoQCResult:
+        """Run deterministic (non-vision) video QC checks and sample keyframes locally."""
+        eff_margin = self._opening_margin(shot) if margin is None else margin
+        eff_pass = (
+            min(1.0, self._qc.pass_score + eff_margin) if effective_pass is None else effective_pass
+        )
         preroll_s = (
             max(0.0, float(preroll_seconds))
             if (
@@ -242,7 +266,7 @@ class VideoQC:
         )
         if any(c.status is CheckStatus.FAILED for c in technical):
             # A broken file makes every later measurement meaningless.
-            return aggregate(technical, self._qc.weights, effective_pass)
+            return RemoteVideoQCResult(checks=technical, early_technical_fail=True)
 
         frames = media.extract_frames(path, self._cfg.analysis_width)
         fps = info.fps or float(self._video.fps)
@@ -309,7 +333,7 @@ class VideoQC:
                 shot,
                 manifest,
                 audio_slice,
-                pass_score=effective_pass,
+                pass_score=eff_pass,
                 tempo_bpm=tempo_bpm,
             )
             checks = _waive_static_for_passing_lipsync(checks)
@@ -331,16 +355,91 @@ class VideoQC:
                 has_embeddings = any(f.embedding is not None for _, faces in samples for f in faces)
                 if has_embeddings:
                     checks.append(
-                        self._embedding_identity_check(frames, fps, reference, margin=margin)
+                        self._embedding_identity_check(frames, fps, reference, margin=eff_margin)
                     )
                 else:
                     pending_vlm_samples = samples
             else:
                 checks.append(
                     self._identity_check(
-                        frames, fps, reference, margin=margin, pass_score=effective_pass
+                        frames, fps, reference, margin=eff_margin, pass_score=eff_pass
                     )
                 )
+
+        hard_failures = [c.name for c in checks if c.status is CheckStatus.FAILED and c.hard]
+        sampled = (
+            []
+            if (self._qc.skip_vision_on_hard_fail and hard_failures)
+            else self._sample(frames, self._cfg.vision_frames)
+        )
+        return RemoteVideoQCResult(
+            checks=checks,
+            vision_frames=sampled,
+            pending_vlm_samples=pending_vlm_samples,
+            early_technical_fail=False,
+        )
+
+    def evaluate(
+        self,
+        path: Path,
+        shot: Shot,
+        manifest: Manifest,
+        audio_slice: Path,
+        reference: IdentityReference | None,
+        *,
+        reference_image: Path | None = None,
+        extra_references: list[tuple[str, Path]] | None = None,
+        expected_size: tuple[int, int] | None = None,
+        prev_tail_frames: list[np.ndarray] | None = None,
+        beat_times: list[float] | None = None,
+        preroll_seconds: float = 0.0,
+        tempo_bpm: float | None = None,
+        genre: str | None = None,
+    ) -> QCReport:
+        margin = self._opening_margin(shot)
+        effective_pass = min(1.0, self._qc.pass_score + margin)
+        local_result: RemoteVideoQCResult | None = None
+        if self._remote_local_qc is not None:
+            local_result = self._remote_local_qc.evaluate_video_local(
+                path=path,
+                shot=shot,
+                manifest=manifest,
+                audio_slice=audio_slice,
+                reference_image=reference_image,
+                reference_images=reference.paths if reference is not None else [],
+                expected_size=expected_size,
+                prev_tail_frames=prev_tail_frames,
+                beat_times=beat_times,
+                preroll_seconds=preroll_seconds,
+                tempo_bpm=tempo_bpm,
+                genre=genre,
+                margin=margin,
+                effective_pass=effective_pass,
+                qc_config=self._qc,
+                video_config=self._video,
+                qc_check_plugins=self._qc_check_plugins,
+            )
+        if local_result is None:
+            reference = self._ensure_local_backends(reference)
+            local_result = self.evaluate_local_checks(
+                path,
+                shot,
+                manifest,
+                audio_slice,
+                reference,
+                expected_size=expected_size,
+                prev_tail_frames=prev_tail_frames,
+                beat_times=beat_times,
+                preroll_seconds=preroll_seconds,
+                tempo_bpm=tempo_bpm,
+                genre=genre,
+                margin=margin,
+                effective_pass=effective_pass,
+            )
+        checks = list(local_result.checks)
+        if local_result.early_technical_fail:
+            return aggregate(checks, self._qc.weights, effective_pass)
+        pending_vlm_samples = local_result.pending_vlm_samples
 
         hard_failures = [c.name for c in checks if c.status is CheckStatus.FAILED and c.hard]
         if self._qc.skip_vision_on_hard_fail and hard_failures:
@@ -375,7 +474,7 @@ class VideoQC:
 
         checks += vision_checks(
             self._vision,
-            self._sample(frames, self._cfg.vision_frames),
+            local_result.vision_frames,
             shot,
             manifest,
             AssetKind.VIDEO,
