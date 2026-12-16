@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-15
+
+Remote local-QC release. It is backwards compatible with `1.x`, with no `project.yaml`, CLI, manifest schema or scoring changes. Without a bound executor, QC runs exactly as in `1.14.1`.
+
+### Added
+
+- **Remote local-QC execution hook (`qc/remote.py`, `#174`):** hosts can bind a `RemoteLocalQCExecutor` with `use_remote_local_qc()` so `ImageQC` and `VideoQC` hand their deterministic checks (dimensions, sharpness, face presence and framing, lip-sync, temporal, join continuity, plugin checks, and keyframe sampling) to an out-of-process worker. Vision QC and the retry loop stay on the host. Executors receive the in-memory `qc_config`/`video_config` (and `qc_check_plugins` for video) the gates were built with, so runtime overrides that never reach `project.yaml` still apply. `ImageQC.evaluate_local_checks()` and `VideoQC.evaluate_local_checks()` expose the same deterministic stage to the worker side.
+- **Lazy local fallback:** with an executor bound, `build_quality_gates` does not load face, mouth or lip-sync models up front. When an executor returns `None`, the host loads them once (`LocalQCBackends`) and grades in-process, so no check is skipped. `QualityGates.close()` releases them. `IdentityReference` accepts `analyzer=None` and gains `bind_analyzer()`.
+
 ## [1.14.1] - 2026-12-15
 
 Telemetry patch. It is backwards compatible with `1.x`, with no `project.yaml`, CLI, manifest schema or scoring changes.
