@@ -71,6 +71,7 @@ from mvdirector.models import (
     sanitize_prompt_text,
     validate_safe_id,
 )
+from mvdirector.planning import coverage as coverage_mod
 from mvdirector.planning import prompts
 from mvdirector.planning.glitch_guard import guard_manifest_glitches
 from mvdirector.planning.prompt_audit import audit_composed_prompts
@@ -1008,6 +1009,19 @@ def direct_manifest_shots(
             allow_action_performance=allow_action_perf,
             verse_min_share=verse_min_share,
         )
+    if config.video.multi_take_coverage:
+        before_cov = len(manifest.shots)
+        manifest.shots = coverage_mod.apply_multi_take_coverage(
+            manifest.shots,
+            config.video,
+            analysis=analysis,
+        )
+        if len(manifest.shots) != before_cov:
+            log.info(
+                "Multi-take coverage consolidated %d shot(s) into %d coverage/narrative shot(s).",
+                before_cov,
+                len(manifest.shots),
+            )
     _direct_shots(
         manifest,
         config,

@@ -692,6 +692,42 @@ class VideoConfig(_Section):
             "prevents on-the-beat cuts from feeling perceptually late)."
         ),
     )
+    multi_take_coverage: bool = Field(
+        default=False,
+        description=(
+            "Consolidate rapid-cut non-lipsync bursts (< multi_take_burst_threshold_seconds) "
+            "in high-energy sections into 2-3 shared A/B/C coverage takes capped at "
+            "multi_take_max_seconds and intercut them at assembly time, while keeping "
+            "narrative beats (>= multi_take_solo_floor_seconds) and solo lip-sync shots 1:1."
+        ),
+    )
+    multi_take_max_seconds: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional maximum duration in seconds for each consolidated multi-take coverage "
+            "clip (defaults to max_clip_seconds when omitted)."
+        ),
+    )
+    multi_take_burst_threshold_seconds: float = Field(
+        default=1.8,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum single-shot duration in seconds eligible for consolidation into a "
+            "rapid-cut multi-take coverage burst."
+        ),
+    )
+    multi_take_solo_floor_seconds: float = Field(
+        default=2.2,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Minimum duration in seconds at or above which standalone narrative shots are "
+            "always preserved 1:1 rather than consolidated into multi-take coverage bursts."
+        ),
+    )
     letterbox_aspect: Literal["none", "21:9", "2.39:1"] = Field(
         default="none",
         description=(
@@ -836,6 +872,9 @@ class VideoConfig(_Section):
         "assembly_workers",
         "assembly_intercut_min_intensity",
         "assembly_intercut_anticipation_frames",
+        "multi_take_max_seconds",
+        "multi_take_burst_threshold_seconds",
+        "multi_take_solo_floor_seconds",
         "pacing_scale",
         "anti_monotony_weight",
         "cut_anticipation_frames",
@@ -894,6 +933,12 @@ class VideoConfig(_Section):
             raise ValueError(
                 f"video.broll_min_clip_seconds ({self.broll_min_clip_seconds}) must not exceed "
                 f"video.min_clip_seconds ({self.min_clip_seconds})."
+            )
+        if self.multi_take_burst_threshold_seconds > self.multi_take_solo_floor_seconds:
+            raise ValueError(
+                f"video.multi_take_burst_threshold_seconds "
+                f"({self.multi_take_burst_threshold_seconds}) must not exceed "
+                f"video.multi_take_solo_floor_seconds ({self.multi_take_solo_floor_seconds})."
             )
         if self.driving_video_min_tempo_ratio > self.driving_video_max_tempo_ratio:
             raise ValueError(
