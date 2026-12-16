@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,7 @@ from mvdirector.qc.faces import (
 )
 from mvdirector.qc.image import ImageQC
 from mvdirector.qc.lipsync import LipSyncScorer
-from mvdirector.qc.remote import RemoteLocalQCExecutor, get_remote_local_qc
+from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, get_remote_local_qc
 from mvdirector.qc.syncnet import StableSyncNetScorer
 from mvdirector.qc.video import VideoQC
 from mvdirector.qc.vision import VisionJudge
@@ -49,6 +50,7 @@ class QualityGates:
     qc_check_plugins: tuple[str, ...] = ()
     remote_local_qc_active: bool = False
     remote_local_qc: RemoteLocalQCExecutor | None = None
+    local_fallback: _LazyLocalBackends | None = None
 
     def close(self) -> None:
         """Release native resources held by the face and lip-sync backends (a no-op for fakes)."""
@@ -57,6 +59,7 @@ class QualityGates:
             self.face_analyzer,
             self.mouth_tracker,
             self.remote_local_qc,
+            self.local_fallback,
         ):
             closer = getattr(component, "close", None)
             if callable(closer):
@@ -133,40 +136,86 @@ def _optional(factory: Callable[[], T], policy: str) -> T | None:
         return None
 
 
+def _build_local_backends(
+    config: ProjectConfig,
+) -> tuple[FaceAnalyzer | None, MouthTracker | None, LipSyncScorer | None]:
+    """Instantiate the in-process face, mouth and lip-sync backends ``config`` selects."""
+    policy = config.qc.on_missing_dependency
+    face_cls: Callable[[], FaceAnalyzer] = (
+        InsightFaceAnalyzer if config.qc.face_backend == "insightface" else MediaPipeFaceAnalyzer
+    )
+    faces: FaceAnalyzer | None = _optional(face_cls, policy)
+    mouth: MouthTracker | None = None
+    scorer: LipSyncScorer | None = None
+    try:
+        if config.qc.lipsync_backend == "stable_syncnet":
+            model_path = (
+                Path(config.qc.syncnet_model_path) if config.qc.syncnet_model_path else None
+            )
+            shared_mp = faces if isinstance(faces, MediaPipeFaceAnalyzer) else None
+            scorer = _optional(
+                lambda: StableSyncNetScorer(
+                    model_path=model_path,
+                    device=config.qc.syncnet_device,
+                    face_analyzer=shared_mp,
+                ),
+                policy,
+            )
+        else:
+            mouth = _optional(MediaPipeMouthTracker, policy)
+    except Exception:
+        closer = getattr(faces, "close", None)
+        if callable(closer):
+            closer()
+        raise
+    return faces, mouth, scorer
+
+
+class _LazyLocalBackends:
+    """Builds the in-process QC backends on first use, for when a remote executor declines.
+
+    With a remote executor bound, the host skips loading face/lip-sync models up front. A remote
+    call that returns ``None`` (endpoint down, storage unsupported, transient error) must still be
+    graded by the same deterministic checks, so the fallback loads them here, once, on demand.
+    """
+
+    def __init__(self, config: ProjectConfig) -> None:
+        self._config = config
+        self._lock = threading.Lock()
+        self._backends: LocalQCBackends | None = None
+        self._closed = False
+
+    def get(self) -> LocalQCBackends:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("local QC fallback backends already closed")
+            if self._backends is None:
+                faces, mouth, scorer = _build_local_backends(self._config)
+                self._backends = LocalQCBackends(faces=faces, mouth=mouth, scorer=scorer)
+            return self._backends
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            backends, self._backends = self._backends, None
+        if backends is None:
+            return
+        for component in (backends.scorer, backends.faces, backends.mouth):
+            closer = getattr(component, "close", None)
+            if callable(closer):
+                closer()
+
+
 def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> QualityGates:
     remote = get_remote_local_qc()
     faces: FaceAnalyzer | None = None
     mouth: MouthTracker | None = None
     scorer: LipSyncScorer | None = None
+    lazy_local: _LazyLocalBackends | None = None
     if remote is None:
-        policy = config.qc.on_missing_dependency
-        face_cls: Callable[[], FaceAnalyzer] = (
-            InsightFaceAnalyzer
-            if config.qc.face_backend == "insightface"
-            else MediaPipeFaceAnalyzer
-        )
-        faces = _optional(face_cls, policy)
-        try:
-            if config.qc.lipsync_backend == "stable_syncnet":
-                model_path = (
-                    Path(config.qc.syncnet_model_path) if config.qc.syncnet_model_path else None
-                )
-                shared_mp = faces if isinstance(faces, MediaPipeFaceAnalyzer) else None
-                scorer = _optional(
-                    lambda: StableSyncNetScorer(
-                        model_path=model_path,
-                        device=config.qc.syncnet_device,
-                        face_analyzer=shared_mp,
-                    ),
-                    policy,
-                )
-            else:
-                mouth = _optional(MediaPipeMouthTracker, policy)
-        except Exception:
-            closer = getattr(faces, "close", None)
-            if callable(closer):
-                closer()
-            raise
+        faces, mouth, scorer = _build_local_backends(config)
+    else:
+        lazy_local = _LazyLocalBackends(config)
     vision = (
         VisionJudge(
             llm,
@@ -188,6 +237,7 @@ def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> Quality
             vision,
             opening_seconds=config.planning.opening_seconds,
             remote_local_qc=remote,
+            local_fallback=lazy_local.get if lazy_local is not None else None,
         ),
         video=VideoQC(
             config.qc,
@@ -199,6 +249,7 @@ def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> Quality
             qc_check_plugins=config.plugins.qc_checks,
             opening_seconds=config.planning.opening_seconds,
             remote_local_qc=remote,
+            local_fallback=lazy_local.get if lazy_local is not None else None,
         ),
         face_analyzer=faces,
         mouth_tracker=mouth,
@@ -211,4 +262,5 @@ def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> Quality
         qc_check_plugins=tuple(dict.fromkeys(config.plugins.qc_checks)),
         remote_local_qc_active=remote is not None,
         remote_local_qc=remote,
+        local_fallback=lazy_local,
     )

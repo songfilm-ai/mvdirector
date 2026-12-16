@@ -250,3 +250,134 @@ def test_identity_reference_without_analyzer_exposes_paths_and_fails_cleanly_on_
     assert ident.paths == [ref]
     with pytest.raises(ValueError, match="Face analyzer unavailable"):
         _ = ident.embedding
+
+
+class _FakeFaceAnalyzer:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.closed = False
+
+    def faces(self, image: np.ndarray) -> list[Face]:
+        self.calls += 1
+        h, w = image.shape[:2]
+        return [Face(bbox=(w // 4, h // 8, 3 * w // 4, 7 * h // 8), height_fraction=0.6)]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_remote_none_fallback_loads_local_backends_instead_of_skipping_face_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A declined remote call must still run face checks, not record them as skipped."""
+    fake_faces = _FakeFaceAnalyzer()
+    builds: list[int] = []
+
+    def _fake_build(_config: Any) -> tuple[Any, Any, Any]:
+        builds.append(1)
+        return fake_faces, None, None
+
+    monkeypatch.setattr(qc_factory, "_build_local_backends", _fake_build)
+    cfg = ProjectConfig(title="Fallback Faces")
+    cfg.qc.vision_enabled = False
+    manifest, shot = _sample_manifest_and_shot(ShotType.LIPSYNC)
+    still = _write_png(tmp_path / "s001.png", size=(832, 480))
+    ref_img = _write_png(tmp_path / "ref.png")
+    identity = IdentityReference(None, [ref_img])
+
+    executor = _RecordingRemoteExecutor(image_result=None)
+    with use_remote_local_qc(executor):
+        gates = qc_factory.build_quality_gates(cfg, llm=None)
+    assert builds == []  # nothing loaded until a remote call actually declines
+    assert gates.face_analyzer is None
+
+    for _ in range(2):
+        report = gates.image.evaluate(
+            still, shot, manifest, identity, reference_image=ref_img, expected_size=(832, 480)
+        )
+        statuses = {c.name: c.status for c in report.checks}
+        assert statuses["face_present"] is not CheckStatus.SKIPPED
+    assert builds == [1]  # built once, reused across evaluations
+    assert fake_faces.calls >= 2
+    assert len(executor.image_calls) == 2
+
+    gates.close()
+    assert fake_faces.closed is True
+    assert executor.closed is True
+
+
+def test_video_qc_remote_none_fallback_binds_local_backends(tmp_path: Path) -> None:
+    from mvdirector.qc.remote import LocalQCBackends
+
+    fake_faces = _FakeFaceAnalyzer()
+    fake_mouth = object()
+    fallback_calls: list[int] = []
+
+    def _fallback() -> LocalQCBackends:
+        fallback_calls.append(1)
+        return LocalQCBackends(faces=fake_faces, mouth=fake_mouth, scorer=None)  # type: ignore[arg-type]
+
+    cfg = ProjectConfig(title="Video Fallback")
+    ref_img = _write_png(tmp_path / "ref.png")
+    identity = IdentityReference(None, [ref_img])
+    qc = VideoQC(
+        cfg.qc,
+        cfg.video,
+        face_analyzer=None,
+        mouth_tracker=None,
+        vision=None,
+        remote_local_qc=_RecordingRemoteExecutor(video_result=None),
+        local_fallback=_fallback,
+    )
+    bound = qc._ensure_local_backends(identity)
+    qc._ensure_local_backends(identity)
+    assert fallback_calls == [1]
+    assert qc._faces is fake_faces and qc._mouth is fake_mouth
+    assert bound is identity
+    assert identity._analyzer is fake_faces
+
+
+def test_identity_reference_bind_analyzer_only_fills_missing() -> None:
+    first, second = _FakeFaceAnalyzer(), _FakeFaceAnalyzer()
+    ident = IdentityReference(None, [Path("ref.png")])
+    assert ident.bind_analyzer(None)._analyzer is None
+    assert ident.bind_analyzer(first)._analyzer is first
+    assert ident.bind_analyzer(second)._analyzer is first
+
+
+def test_lazy_local_backends_refuse_use_after_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(qc_factory, "_build_local_backends", lambda _c: (None, None, None))
+    lazy = qc_factory._LazyLocalBackends(ProjectConfig(title="x"))
+    lazy.close()
+    with pytest.raises(RuntimeError):
+        lazy.get()
+
+
+def test_remote_executor_receives_live_in_memory_qc_and_video_config(tmp_path: Path) -> None:
+    """Runtime overrides that never reach project.yaml must still reach the remote grader."""
+    cfg = ProjectConfig(title="Live Config")
+    cfg.qc.video.vision_frames = 3
+    cfg.qc.video.lipsync_blocking = True
+    cfg.video.width, cfg.video.height = 640, 360
+    cfg.plugins.qc_checks = []
+    manifest, shot = _sample_manifest_and_shot(ShotType.LIPSYNC)
+    still = _write_png(tmp_path / "s.png")
+    clip = tmp_path / "s.mp4"
+    clip.write_bytes(b"x")
+    wav = tmp_path / "s.wav"
+    wav.write_bytes(b"x")
+    ok = [CheckResult(name="dimensions", status=CheckStatus.PASSED, hard=True)]
+    executor = _RecordingRemoteExecutor(
+        image_result=RemoteImageQCResult(checks=ok), video_result=RemoteVideoQCResult(checks=ok)
+    )
+    with use_remote_local_qc(executor):
+        gates = qc_factory.build_quality_gates(cfg, llm=None)
+    gates.image.evaluate(still, shot, manifest, None)
+    gates.video.evaluate(clip, shot, manifest, wav, None)
+
+    for call in (executor.image_calls[0], executor.video_calls[0]):
+        assert call["qc_config"] is cfg.qc
+        assert call["video_config"] is cfg.video
+        assert call["qc_config"].video.vision_frames == 3
+        assert call["video_config"].width == 640
+    assert tuple(executor.video_calls[0]["qc_check_plugins"]) == ()

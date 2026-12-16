@@ -169,6 +169,14 @@ class IdentityReference:
         self._embedding: np.ndarray | None = None
         self._lock = threading.Lock()
 
+    def bind_analyzer(self, analyzer: FaceAnalyzer | None) -> IdentityReference:
+        """Attach ``analyzer`` if this reference was built without one (remote-QC hosts)."""
+        if analyzer is not None and self._analyzer is None:
+            with self._lock:
+                if self._analyzer is None:
+                    self._analyzer = analyzer
+        return self
+
     @property
     def paths(self) -> list[Path]:
         """Reference images, most reliable identity anchor first (face, front, three-quarter)."""

@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -45,7 +45,7 @@ from mvdirector.qc.common import (
     vision_identity_check,
 )
 from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, MouthTracker
-from mvdirector.qc.remote import RemoteLocalQCExecutor, RemoteVideoQCResult
+from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, RemoteVideoQCResult
 from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge
 
@@ -192,6 +192,7 @@ class VideoQC:
         *,
         opening_seconds: float = DEFAULT_OPENING_SECONDS,
         remote_local_qc: RemoteLocalQCExecutor | None = None,
+        local_fallback: Callable[[], LocalQCBackends] | None = None,
     ) -> None:
         self._qc = qc
         self._cfg = qc.video
@@ -203,6 +204,23 @@ class VideoQC:
         self._qc_check_plugins = tuple(dict.fromkeys(qc_check_plugins))
         self._opening_seconds = opening_seconds
         self._remote_local_qc = remote_local_qc
+        self._local_fallback = local_fallback
+
+    def _ensure_local_backends(
+        self, reference: IdentityReference | None
+    ) -> IdentityReference | None:
+        """Load in-process backends when a remote executor declined, so no check is skipped."""
+        if self._local_fallback is None:
+            return reference
+        if self._faces is None and self._mouth is None and self._lipsync_scorer is None:
+            backends = self._local_fallback()
+            self._faces = backends.faces
+            self._mouth = backends.mouth
+            self._lipsync_scorer = backends.scorer
+        binder = getattr(reference, "bind_analyzer", None)
+        if callable(binder):
+            binder(self._faces)
+        return reference
 
     def _opening_margin(self, shot: Shot) -> float:
         margin = self._qc.opening_threshold_margin
@@ -397,8 +415,12 @@ class VideoQC:
                 genre=genre,
                 margin=margin,
                 effective_pass=effective_pass,
+                qc_config=self._qc,
+                video_config=self._video,
+                qc_check_plugins=self._qc_check_plugins,
             )
         if local_result is None:
+            reference = self._ensure_local_backends(reference)
             local_result = self.evaluate_local_checks(
                 path,
                 shot,

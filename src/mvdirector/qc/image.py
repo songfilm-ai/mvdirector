@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -45,7 +46,7 @@ from mvdirector.qc.common import (
     vision_identity_check,
 )
 from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, load_rgb
-from mvdirector.qc.remote import RemoteImageQCResult, RemoteLocalQCExecutor
+from mvdirector.qc.remote import LocalQCBackends, RemoteImageQCResult, RemoteLocalQCExecutor
 from mvdirector.qc.scoring import aggregate, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge
 
@@ -359,6 +360,7 @@ class ImageQC:
         *,
         opening_seconds: float = DEFAULT_OPENING_SECONDS,
         remote_local_qc: RemoteLocalQCExecutor | None = None,
+        local_fallback: Callable[[], LocalQCBackends] | None = None,
     ) -> None:
         self._qc = qc
         self._cfg = qc.image
@@ -367,6 +369,7 @@ class ImageQC:
         self._vision = vision
         self._opening_seconds = opening_seconds
         self._remote_local_qc = remote_local_qc
+        self._local_fallback = local_fallback
         self._ref_face_cache: dict[tuple[str, int, int], bool] = {}
         self._ref_face_lock = threading.Lock()
 
@@ -539,6 +542,19 @@ class ImageQC:
             checks += self._broll_face_checks(rgb)
         return RemoteImageQCResult(checks=checks, deferred_faces=deferred_faces)
 
+    def _ensure_local_backends(
+        self, reference: IdentityReference | None
+    ) -> IdentityReference | None:
+        """Load in-process backends when a remote executor declined, so no check is skipped."""
+        if self._local_fallback is None:
+            return reference
+        if self._faces is None:
+            self._faces = self._local_fallback().faces
+        binder = getattr(reference, "bind_analyzer", None)
+        if callable(binder):
+            binder(self._faces)
+        return reference
+
     def evaluate(
         self,
         path: Path,
@@ -564,8 +580,11 @@ class ImageQC:
                 expected_size=expected_size,
                 margin=margin,
                 effective_pass=effective_pass,
+                qc_config=self._qc,
+                video_config=self._video,
             )
         if local_result is None:
+            reference = self._ensure_local_backends(reference)
             image = load_rgb(path)
             local_result = self.evaluate_local_checks(
                 path,

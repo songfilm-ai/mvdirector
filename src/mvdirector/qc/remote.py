@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -15,8 +15,19 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
+from mvdirector.config import QCConfig, VideoConfig
 from mvdirector.models import CheckResult, Manifest, Shot
-from mvdirector.qc.faces import Face
+from mvdirector.qc.faces import Face, FaceAnalyzer, MouthTracker
+from mvdirector.qc.lipsync import LipSyncScorer
+
+
+@dataclass(frozen=True)
+class LocalQCBackends:
+    """In-process face, mouth and lip-sync backends used when a remote executor declines a job."""
+
+    faces: FaceAnalyzer | None = None
+    mouth: MouthTracker | None = None
+    scorer: LipSyncScorer | None = None
 
 
 @dataclass(frozen=True)
@@ -39,7 +50,13 @@ class RemoteVideoQCResult:
 
 @runtime_checkable
 class RemoteLocalQCExecutor(Protocol):
-    """Capability interface for executing deterministic image/video QC outside the host process."""
+    """Capability interface for executing deterministic image/video QC outside the host process.
+
+    ``qc_config`` and ``video_config`` are the exact in-memory settings the host's gates were
+    built with (including runtime overrides never written to ``project.yaml``); a remote worker
+    must grade with them, not with whatever configuration it reloads from disk. Return ``None``
+    to decline, and the host runs the same checks in-process.
+    """
 
     def evaluate_image_local(
         self,
@@ -52,6 +69,8 @@ class RemoteLocalQCExecutor(Protocol):
         expected_size: tuple[int, int] | None,
         margin: float,
         effective_pass: float,
+        qc_config: QCConfig,
+        video_config: VideoConfig,
     ) -> RemoteImageQCResult | None: ...
 
     def evaluate_video_local(
@@ -71,6 +90,9 @@ class RemoteLocalQCExecutor(Protocol):
         genre: str | None,
         margin: float,
         effective_pass: float,
+        qc_config: QCConfig,
+        video_config: VideoConfig,
+        qc_check_plugins: Sequence[str],
     ) -> RemoteVideoQCResult | None: ...
 
 
