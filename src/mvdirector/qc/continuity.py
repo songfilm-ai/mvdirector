@@ -513,17 +513,17 @@ def measure_color_exposure_drift(
     # Distinguish sudden exposure pops / crush-to-black / highlight blowouts from smooth natural
     # camera pans across varying room illumination. On low-key/night scenes (base_luma ~0.10-0.21),
     # an absolute 0.22 drop is unreachable even on a near-total crush to black, so also catch a
-    # >=45% relative collapse into near-black (p10_luma <= 0.09).
+    # >=45% relative collapse into true near-black (p10_luma <= 0.06 with meaningful drop >= 0.09).
     relative_drop = (luma_drop / base_luma) if base_luma >= 0.08 else 0.0
     if not allow_darkening and (
-        (luma_drop >= luma_shift_max and (p10_luma <= 0.16 or max_step_jump >= 0.14))
-        or (base_luma >= 0.08 and p10_luma <= 0.09 and relative_drop >= 0.45)
+        (luma_drop >= luma_shift_max and (p10_luma <= 0.14 or max_step_jump >= 0.14))
+        or (base_luma >= 0.08 and p10_luma <= 0.06 and luma_drop >= 0.09 and relative_drop >= 0.45)
     ):
         issues.append(f"severe mid-clip exposure darkening vs Frame 1 (luma drop {luma_drop:.2f})")
     elif (
         not allow_brightening
         and luma_spike >= luma_shift_max
-        and (p90_luma >= 0.86 or max_step_jump >= 0.14)
+        and (p90_luma >= 0.88 or max_step_jump >= 0.14)
     ):
         issues.append(f"severe mid-clip exposure blowout vs Frame 1 (luma spike {luma_spike:.2f})")
     # Mirror the luma smooth-pan guard for chroma: allow gradual camera movement across warm/cool
@@ -531,7 +531,7 @@ def measure_color_exposure_drift(
     if (
         not allow_chroma_shift
         and max_chroma_shift >= chroma_shift_max
-        and (max_chroma_shift >= chroma_shift_max + 0.14 or max_chroma_step >= 0.08)
+        and (max_chroma_shift >= chroma_shift_max + 0.14 or max_chroma_step >= 0.10)
     ):
         issues.append(
             f"severe mid-clip color cast shift vs Frame 1 (chroma Δ {max_chroma_shift:.2f})"

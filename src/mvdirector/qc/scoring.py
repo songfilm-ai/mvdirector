@@ -48,6 +48,7 @@ def aggregate(checks: list[CheckResult], weights: dict[str, float], pass_score: 
     active = [c for c in checks if c.status is not CheckStatus.SKIPPED]
     for check in active:
         check.weight = weights.get(check.name, check.weight)
+    hard_failure = any(c.hard and c.status is CheckStatus.FAILED for c in active)
     scored = [
         c
         for c in active
@@ -56,14 +57,31 @@ def aggregate(checks: list[CheckResult], weights: dict[str, float], pass_score: 
         and math.isfinite(c.weight)
         and c.weight > 0.0
     ]
-    total_weight = sum(c.weight for c in scored)
+    # Include zero-weight or scoreless failed hard checks (e.g., color_exposure_drift,
+    # motion_smoothness, face_present) in the score denominator so fast-failed clips never display
+    # a misleading 100% score alongside passed=False.
+    unweighted_hard_fails = [
+        c
+        for c in active
+        if c.hard
+        and c.status is CheckStatus.FAILED
+        and (
+            c.score is None
+            or not math.isfinite(c.score)
+            or not math.isfinite(c.weight)
+            or c.weight <= 0.0
+        )
+    ]
+    total_weight = sum(c.weight for c in scored) + float(len(unweighted_hard_fails))
     if total_weight > 0:
         score = sum((c.score or 0.0) * c.weight for c in scored) / total_weight
     else:
         # Nothing is scored, so only a hard failure sinks the asset; an advisory failure is
         # reported without affecting it.
-        score = 0.0 if any(c.hard and c.status is CheckStatus.FAILED for c in active) else 1.0
-    hard_failure = any(c.hard and c.status is CheckStatus.FAILED for c in active)
+        score = 0.0 if hard_failure else 1.0
+    if hard_failure:
+        cap = max(0.0, min(1.0, pass_score) - 0.05) if math.isfinite(pass_score) else 0.0
+        score = min(score, cap)
     return QCReport(
         passed=not hard_failure and score >= pass_score, score=round(score, 4), checks=checks
     )

@@ -878,7 +878,11 @@ def _detect_vocal_mode(
     music_style = _musical_style_portion(pos_style)
     tags_text = " | ".join(section_tags)
     combined_cues = f"{music_style}\n{tags_text}"
-    if _INSTRUMENTAL_STYLE_RE.search(music_style):
+    if (
+        _INSTRUMENTAL_STYLE_RE.search(music_style)
+        and sung_line_count == 0
+        and (analysis is None or len(analysis.lyric_lines) == 0)
+    ):
         return "instrumental", "style prompt marks track as instrumental"
     if (
         section_tags

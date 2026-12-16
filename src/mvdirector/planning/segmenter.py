@@ -624,11 +624,23 @@ def _effective_aligned_lyric_spans(analysis: Analysis) -> list[TimeSpan]:
     """Aligned lyric spans that agree with ``analysis.vocal_windows``.
 
     If Whisper hallucinated words exclusively in silent sections outside every vocal window,
-    returns ``[]`` so callers fall back to ``vocal_windows`` instead of wiping out all lip-sync
-    shots.
+    or if only a small fraction (<50%) of timed lyric lines were aligned while the remainder
+    fell back to ``timing_source == "estimated"``, returns ``[]`` so callers fall back to
+    ``vocal_windows`` instead of wiping out estimated lyric shots from lip-sync eligibility.
     """
     aligned = _aligned_lyric_spans(analysis)
-    if not aligned or not analysis.vocal_windows:
+    if not aligned:
+        return aligned
+    timed_lines = [
+        ln
+        for ln in analysis.lyric_lines
+        if ln.start is not None and ln.end is not None and ln.end > ln.start
+    ]
+    aligned_line_count = sum(1 for ln in timed_lines if ln.timing_source == "aligned")
+    estimated_line_count = sum(1 for ln in timed_lines if ln.timing_source != "aligned")
+    if estimated_line_count > 0 and timed_lines and (aligned_line_count / len(timed_lines)) < 0.50:
+        return []
+    if not analysis.vocal_windows:
         return aligned
     overlapping = [
         span
