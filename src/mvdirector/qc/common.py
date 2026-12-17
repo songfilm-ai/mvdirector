@@ -527,6 +527,7 @@ def vision_checks(
     extra_references: list[tuple[str, Path]] | None = None,
     *,
     spec_hard_min: float | None = None,
+    supports_camera_motion: bool = True,
 ) -> list[CheckResult]:
     """Three results from one model call: shot spec, artifacts and the character's identity."""
     names = ("vision_spec", "vision_artifacts", "vision_character")
@@ -547,6 +548,8 @@ def vision_checks(
         judge_kwargs["extra_references"] = extra_references
     if isinstance(judge, VisionJudge):
         judge_kwargs["thresholds"] = active_thresholds
+        if not supports_camera_motion:
+            judge_kwargs["supports_camera_motion"] = False
     verdict = None
     last_exc: LLMError | None = None
     max_attempts = 1 + len(_VISION_TRANSIENT_RETRY_DELAYS)
@@ -585,7 +588,10 @@ def vision_checks(
         return _vision_unverified_results(str(last_exc or "unknown vision error"))
 
     effective_spec_match, merged_issues, beat_metrics = evaluate_direction_beats(
-        verdict, kind=kind, spec_hard_min=effective_spec_min
+        verdict,
+        kind=kind,
+        spec_hard_min=effective_spec_min,
+        supports_camera_motion=supports_camera_motion,
     )
     issues = "; ".join(merged_issues)
     scored = [

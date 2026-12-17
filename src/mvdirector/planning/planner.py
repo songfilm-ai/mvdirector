@@ -54,6 +54,7 @@ from mvdirector.models import (
     Framing,
     ImageRole,
     Manifest,
+    PaletteMode,
     PropDesign,
     SectionBeat,
     SetDesign,
@@ -389,6 +390,16 @@ class SectionBeatReply(_Reply):
     target_asl_sec: float | None = None
     shot_scale_progression: list[Framing] = Field(default_factory=list)
     visual_setup: str = ""
+    is_flashback: bool = False
+
+    @field_validator("is_flashback", mode="before")
+    @classmethod
+    def _coerce_beat_flashback(cls, value: object) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes")
+        return False
 
     @field_validator(
         "section",
@@ -573,8 +584,10 @@ class ShotCreative(_Reply):
     still_prompt: str
     motion_prompt: str
     wardrobe: str | None = None
+    character_wardrobes: dict[str, str] = Field(default_factory=dict)
     character: str | None = None
     characters: list[str] = Field(default_factory=list)
+    is_flashback: bool = False
     allow_cuts: bool = False
     props: list[str] = Field(default_factory=list)
     camera_angle: str = ""
@@ -585,6 +598,29 @@ class ShotCreative(_Reply):
     visual_setup: str = ""
     music_direction_cues: list[str] = Field(default_factory=list)
     prompt_labels: PromptLabels | None = None
+
+    @field_validator("character_wardrobes", mode="before")
+    @classmethod
+    def _coerce_character_wardrobes(cls, value: object) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        cleaned: dict[str, str] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and isinstance(v, str):
+                ks = k.strip()
+                vs = v.strip()
+                if ks and vs:
+                    cleaned[ks] = vs
+        return cleaned
+
+    @field_validator("is_flashback", mode="before")
+    @classmethod
+    def _coerce_shot_flashback(cls, value: object) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes")
+        return False
 
     @field_validator("prompt_labels", mode="before")
     @classmethod
@@ -815,6 +851,364 @@ def _prepare_planning_inputs(
     return config, lyrics_text, style_text, merged_exclusions, solo_vocals
 
 
+_TREATMENT_NEGATION_WORDS = frozenset(
+    {
+        "no",
+        "not",
+        "never",
+        "without",
+        "avoid",
+        "avoiding",
+        "zero",
+        "non",
+        "nobody",
+        "forbid",
+        "forbidden",
+        "forbidding",
+    }
+)
+_RULE_PROHIBITION_RE = re.compile(
+    r"\b(?:no|never|do\s+not|don't|avoid(?:ing)?|forbid(?:s|den|ding)?|zero|without|"
+    r"must\s+not|cannot|can't|ban(?:s|ned|ning)?|prohibit(?:s|ed|ing)?)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class TreatmentRuleConflict:
+    """One deterministic conflict between a treatment rule/exclusion and a section beat."""
+
+    section: str
+    rule: str
+    matched: str
+    reason: str
+
+
+class _SectionBeatRepairReply(_Reply):
+    section_beats: list[SectionBeatReply] = Field(default_factory=list)
+
+
+_TREATMENT_RULE_CATEGORIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], str, bool], ...] = (
+    (
+        "lipsync_ban",
+        re.compile(
+            r"\b(?:lip[\s-]?sync(?:ing)?|singing(?:\s+to\s+(?:the\s+)?camera)?|"
+            r"mouthing\s+lyrics?|vocal\s+lip[\s-]?sync|direct\s+singing)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:lip[\s-]?sync(?:s|ing)?|"
+            r"(?:sings?|singing)\s+(?:the|a|directly|to\s+(?:the\s+)?camera|into\s+(?:the\s+)?lens|"
+            r"lyrics?|chorus|verse|hook|lines?)|"
+            r"(?:mouths?|mouthing|whispers?|whispering)\s+(?:the\s+)?(?:lyrics?|words?|lines?|chorus|verse|song))\b",
+            re.IGNORECASE,
+        ),
+        "section beat requests singing/lip-sync despite a rule forbidding it",
+        False,
+    ),
+    (
+        "closeup_ban",
+        re.compile(r"\b(?:(?:extreme|tight)\s+)?close[\s-]?ups?\b", re.IGNORECASE),
+        re.compile(r"\b(?:(?:extreme|tight)\s+)?close[\s-]?ups?\b", re.IGNORECASE),
+        "section beat requests close-up framing despite a rule forbidding close-ups",
+        True,
+    ),
+    (
+        "supernatural_vanish_ban",
+        re.compile(
+            r"\b(?:vanish(?:es|ing)?|disappear(?:s|ing)?|fad(?:e|es|ing)\s+away|"
+            r"dissolv(?:e|es|ing)|teleport(?:s|ing)?|ghosts?|supernatural|"
+            r"phantom\s+reflections?|impossible\s+reflections?|magic(?:al)?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:vanish(?:es|ing)?(?:\s+into\s+thin\s+air)?|"
+            r"disappear(?:s|ing)?(?:\s+into\s+(?:thin\s+air|nothing|empty\s+air))?|"
+            r"(?:she|he|they|figure|person|singer|character|subject|reflection)\s+"
+            r"(?:(?:slowly|gradually|suddenly)\s+)?(?:dissolv(?:es?|ing)|fad(?:es?|ing))\s+"
+            r"(?:away|into)|"
+            r"teleport(?:s|ing)?|"
+            r"(?:appears?|visible|seen)\s+(?:only|solely)\s+in\s+(?:the|a)\s+mirror)\b",
+            re.IGNORECASE,
+        ),
+        "section beat depicts vanishing/dissolving/phantom effects forbidden by rules",
+        False,
+    ),
+    (
+        "mirror_ban",
+        re.compile(r"\b(?:mirrors?|mirror\s+reflections?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:mirrors?|mirror\s+reflections?)\b", re.IGNORECASE),
+        "section beat uses a mirror despite a rule forbidding mirrors",
+        False,
+    ),
+    (
+        "direct_camera_gaze_ban",
+        re.compile(
+            r"\b(?:direct\s+(?:eye\s+contact|camera\s+(?:gaze|look))|"
+            r"look(?:s|ing)?\s+(?:directly\s+)?(?:at|into)\s+(?:the\s+)?(?:camera|lens)|"
+            r"stare(?:s|ing)?\s+(?:directly\s+)?(?:at|into)\s+(?:the\s+)?(?:camera|lens)|"
+            r"break(?:s|ing)?\s+the\s+fourth\s+wall)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:direct\s+(?:eye\s+contact|gaze\s+(?:at|into)\s+(?:the\s+)?(?:camera|lens))|"
+            r"(?:looks?|looking|stares?|staring|gazes?|gazing)\s+directly\s+"
+            r"(?:at|into)\s+(?:the\s+)?(?:camera|lens)|"
+            r"breaks?\s+the\s+fourth\s+wall)\b",
+            re.IGNORECASE,
+        ),
+        "section beat requests direct camera eye contact forbidden by rules",
+        False,
+    ),
+    (
+        "handheld_ban",
+        re.compile(r"\b(?:handheld|shaky[\s-]?cam(?:era)?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:handheld|shaky[\s-]?cam(?:era)?)\b", re.IGNORECASE),
+        "section beat requests handheld/shaky camera forbidden by rules/camera_bans",
+        False,
+    ),
+    (
+        "aerial_ban",
+        re.compile(r"\b(?:aerial|drone|bird'?s[\s-]+eye|overhead\s+shots?)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:aerial|drone|bird'?s[\s-]+eye|overhead\s+(?:wide|shot|view))\b", re.IGNORECASE
+        ),
+        "section beat requests aerial/overhead camera forbidden by rules/camera_bans",
+        False,
+    ),
+    (
+        "montage_ban",
+        re.compile(r"\b(?:split[\s-]*screen|time[\s-]*lapse)\b", re.IGNORECASE),
+        re.compile(r"\b(?:split[\s-]*screen|time[\s-]*lapse)\b", re.IGNORECASE),
+        "section beat requests split-screen/time-lapse forbidden by rules",
+        False,
+    ),
+)
+
+_TREATMENT_CONFLICT_REPAIR_SYSTEM = """You are a senior music-video director fixing rule
+contradictions in a treatment's section_beats BEFORE shot direction begins.
+
+You receive:
+- The visual bible's production rules, global exclusions, and camera/lighting bans.
+- ONLY the conflicting section_beats entries and the exact conflict(s) detected on each.
+
+Rules:
+1. Revise ONLY the conflicting phrasing or shot_scale_progression on each listed section beat so
+   it 100% obeys every rule, exclusion, and ban while preserving the section's exact 'section'
+   name, emotional arc, story_function, visual_setup, and narrative continuity.
+2. Never introduce new rule violations or exclusions.
+3. Return a JSON object with 'section_beats' containing one revised entry per input section."""
+
+
+def _find_unnegated_treatment_match(pattern: re.Pattern[str], text: str) -> str | None:
+    if not text:
+        return None
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - 36) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        preceding = re.findall(r"[a-z]+", clause.lower())[-3:]
+        if any(word in _TREATMENT_NEGATION_WORDS for word in preceding):
+            continue
+        return match.group(0)
+    return None
+
+
+def _rule_forbids_pattern(rule: str, pattern: re.Pattern[str]) -> bool:
+    """True when a prohibition word precedes ``pattern`` within the same clause of ``rule``."""
+    for match in pattern.finditer(rule):
+        prefix = rule[max(0, match.start() - 56) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        if _RULE_PROHIBITION_RE.search(clause):
+            return True
+    return False
+
+
+def find_treatment_rule_conflicts(bible: VisualBible) -> list[TreatmentRuleConflict]:
+    """Deterministically detect conflicts between treatment rules/exclusions and section_beats."""
+    interp = bible.interpretation
+    if interp is None or not interp.section_beats:
+        return []
+    conflicts: list[TreatmentRuleConflict] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    # Collect active category bans from prohibitive rules and camera_bans.
+    active_bans: list[tuple[str, str, re.Pattern[str], str, bool]] = []
+    for rule in bible.rules:
+        if not rule or not _RULE_PROHIBITION_RE.search(rule):
+            continue
+        for cat_id, rule_pat, beat_pat, reason, check_closeup_prog in _TREATMENT_RULE_CATEGORIES:
+            if _rule_forbids_pattern(rule, rule_pat):
+                active_bans.append((cat_id, rule, beat_pat, reason, check_closeup_prog))
+    for ban in bible.camera_bans:
+        if not ban:
+            continue
+        for cat_id, rule_pat, beat_pat, reason, check_closeup_prog in _TREATMENT_RULE_CATEGORIES:
+            if rule_pat.search(ban):
+                active_bans.append(
+                    (cat_id, f"camera_ban: {ban}", beat_pat, reason, check_closeup_prog)
+                )
+
+    exclusion_patterns: list[tuple[str, re.Pattern[str]]] = []
+    for raw_excl in bible.exclusions:
+        core = prompts.exclusion_core(raw_excl).strip()
+        if len(core) < 3:
+            continue
+        if core.lower().endswith("ies") and len(core) > 4:
+            stem = re.escape(core[:-3]) + r"(?:y|ies)"
+        elif core.lower().endswith("es") and len(core) > 4 and core[-3].lower() in "sxzho":
+            stem = re.escape(core[:-2]) + r"(?:es)?"
+        elif core.lower().endswith("s") and not core.lower().endswith("ss") and len(core) > 3:
+            stem = re.escape(core[:-1]) + r"s?"
+        else:
+            stem = re.escape(core) + r"(?:s|es)?"
+        exclusion_patterns.append((raw_excl, re.compile(rf"\b{stem}\b", re.IGNORECASE)))
+
+    for beat in interp.section_beats:
+        beat_text = " ".join(
+            part
+            for part in (
+                beat.entry_state,
+                beat.visual_beat,
+                beat.blocking,
+                *beat.beat_progression,
+                beat.exit_state,
+                beat.camera_energy,
+            )
+            if part
+        )
+        for cat_id, rule_text, beat_pat, reason, check_closeup_prog in active_bans:
+            key = (beat.section.casefold(), cat_id)
+            if key in seen_keys:
+                continue
+            matched = _find_unnegated_treatment_match(beat_pat, beat_text)
+            if (
+                matched is None
+                and check_closeup_prog
+                and Framing.CLOSE_UP in beat.shot_scale_progression
+            ):
+                matched = "shot_scale_progression=close_up"
+            if matched is not None:
+                seen_keys.add(key)
+                conflicts.append(
+                    TreatmentRuleConflict(
+                        section=beat.section,
+                        rule=rule_text,
+                        matched=matched,
+                        reason=reason,
+                    )
+                )
+        for raw_excl, excl_pat in exclusion_patterns:
+            key = (beat.section.casefold(), f"excl:{raw_excl.casefold()}")
+            if key in seen_keys:
+                continue
+            matched = _find_unnegated_treatment_match(excl_pat, beat_text)
+            if matched is not None:
+                seen_keys.add(key)
+                conflicts.append(
+                    TreatmentRuleConflict(
+                        section=beat.section,
+                        rule=f"exclusion: {raw_excl}",
+                        matched=matched,
+                        reason=f"section beat depicts excluded element {raw_excl!r}",
+                    )
+                )
+    return conflicts
+
+
+def _repair_treatment_rule_conflicts(
+    bible: VisualBible,
+    conflicts: Sequence[TreatmentRuleConflict],
+    llm: LLMClient,
+) -> list[str]:
+    """Run one targeted LLM revision on ONLY the section beats that contradict rules/exclusions."""
+    interp = bible.interpretation
+    if interp is None or not conflicts:
+        return []
+    by_section: dict[str, list[TreatmentRuleConflict]] = {}
+    for c in conflicts:
+        by_section.setdefault(c.section.casefold(), []).append(c)
+
+    target_beats = [b for b in interp.section_beats if b.section.casefold() in by_section]
+    if not target_beats:
+        return []
+
+    parts: list[str] = []
+    if bible.rules:
+        parts.append("PRODUCTION RULES:\n" + "\n".join(f"- {r}" for r in bible.rules))
+    if bible.exclusions:
+        parts.append("GLOBAL EXCLUSIONS:\n" + "\n".join(f"- {e}" for e in bible.exclusions))
+    if bible.camera_bans:
+        parts.append("BANNED CAMERA CHOICES:\n" + "\n".join(f"- {b}" for b in bible.camera_bans))
+    if bible.lighting_bans:
+        parts.append(
+            "BANNED LIGHTING CHOICES:\n" + "\n".join(f"- {b}" for b in bible.lighting_bans)
+        )
+
+    beat_blocks: list[str] = []
+    for beat in target_beats:
+        c_lines = "\n".join(
+            f"  - rule={c.rule!r} matched={c.matched!r}: {c.reason}"
+            for c in by_section[beat.section.casefold()]
+        )
+        beat_blocks.append(
+            f"SECTION: {beat.section}\n"
+            f"CURRENT BEAT JSON: {beat.model_dump_json()}\n"
+            f"CONFLICTS TO RESOLVE:\n{c_lines}"
+        )
+    parts.append("\n\n".join(beat_blocks))
+
+    try:
+        reply = llm.complete_json(
+            system=_TREATMENT_CONFLICT_REPAIR_SYSTEM,
+            content=[text_block("\n\n".join(parts))],
+            schema=_SectionBeatRepairReply,
+        )
+    except (LLMError, LLMUnavailableError) as exc:
+        log.warning("Treatment rule-conflict repair skipped (%s); keeping original beats.", exc)
+        return []
+
+    revised_by_cf = {
+        sanitize_prompt_text(b.section, max_chars=160).casefold(): b
+        for b in reply.section_beats
+        if sanitize_prompt_text(b.section, max_chars=160)
+    }
+    repaired_sections: list[str] = []
+    for idx, beat in enumerate(interp.section_beats):
+        key = beat.section.casefold()
+        if key not in by_section or key not in revised_by_cf:
+            continue
+        rev = revised_by_cf[key]
+        interp.section_beats[idx] = SectionBeat(
+            section=beat.section,
+            emotion=sanitize_prompt_text(rev.emotion, max_chars=240) or beat.emotion,
+            story_function=(
+                sanitize_prompt_text(rev.story_function, max_chars=240) or beat.story_function
+            ),
+            entry_state=sanitize_prompt_text(rev.entry_state, max_chars=320) or beat.entry_state,
+            visual_beat=sanitize_prompt_text(rev.visual_beat, max_chars=400) or beat.visual_beat,
+            blocking=sanitize_prompt_text(rev.blocking, max_chars=320) or beat.blocking,
+            beat_progression=[
+                cleaned
+                for step in rev.beat_progression[:8]
+                if (cleaned := sanitize_prompt_text(step, max_chars=240))
+            ]
+            or list(beat.beat_progression),
+            exit_state=sanitize_prompt_text(rev.exit_state, max_chars=320) or beat.exit_state,
+            camera_energy=(
+                sanitize_prompt_text(rev.camera_energy, max_chars=240) or beat.camera_energy
+            ),
+            target_asl_sec=rev.target_asl_sec
+            if rev.target_asl_sec is not None
+            else beat.target_asl_sec,
+            shot_scale_progression=list(rev.shot_scale_progression)
+            or list(beat.shot_scale_progression),
+            visual_setup=rev.visual_setup.strip().upper() or beat.visual_setup,
+            is_flashback=bool(rev.is_flashback) if rev.is_flashback else beat.is_flashback,
+        )
+        repaired_sections.append(beat.section)
+    return repaired_sections
+
+
 def _build_treatment_internal(
     config: ProjectConfig,
     analysis: Analysis,
@@ -884,6 +1278,14 @@ def _build_treatment_internal(
             max_props=config.planning.max_props,
             solo_vocals=solo_vocals,
         )
+        rule_conflicts = find_treatment_rule_conflicts(manifest.visual_bible)
+        if rule_conflicts:
+            log.warning(
+                "Treatment rule conflict(s) detected (%d); running targeted beat repair: %s",
+                len(rule_conflicts),
+                "; ".join(f"{c.section}: {c.reason}" for c in rule_conflicts[:6]),
+            )
+            _repair_treatment_rule_conflicts(manifest.visual_bible, rule_conflicts, llm)
     explicit_asl_sections = {
         b.section.strip().casefold()
         for b in (
@@ -1137,6 +1539,7 @@ def _build_interpretation(raw: SongInterpretationReply | None) -> SongInterpreta
             target_asl_sec=b.target_asl_sec,
             shot_scale_progression=list(b.shot_scale_progression),
             visual_setup=b.visual_setup.strip().upper(),
+            is_flashback=bool(b.is_flashback),
         )
         for b in raw.section_beats
         if sanitize_prompt_text(b.section, max_chars=160)
@@ -2044,25 +2447,374 @@ def _report_pace(shots: list[Shot], *, visual_bible: VisualBible | None = None) 
 # ------------------------------------------------------------------- direction
 
 
+_FLASHBACK_CUE_RE = re.compile(
+    r"\b(?:"
+    r"flash[\s-]?backs?|"
+    r"memory\s+(?:sequence|beat|montage|flash|glimpse|return|recollection|scene|timeline)|"
+    r"(?:past|earlier|former|previous|bygone)\s+"
+    r"(?:timeline|self|life|days|years|era|memory|memories)|"
+    r"(?:years|months|weeks|days|seasons)\s+(?:ago|earlier|before)|"
+    r"reminisces?|reminiscing|recollection|nostalgic\s+(?:memory|flash|glimpse|return)|"
+    r"(?:cut\s+)?back\s+in\s+time|"
+    r"remembering\s+(?:when|the\s+(?:day|night|summer|winter|time|moment))|"
+    r"(?:in|from)\s+(?:a\s+|her\s+|his\s+|their\s+)?(?:distant\s+|faded\s+|old\s+|earlier\s+)?"
+    r"memory"
+    r")\b",
+    re.IGNORECASE,
+)
+_SECTION_FLASHBACK_RE = re.compile(r"\b(?:flash[\s-]?backs?|memory)\b", re.IGNORECASE)
+_PROMPT_FLASHBACK_RE = re.compile(r"\bflash[\s-]?backs?\b", re.IGNORECASE)
+
+_WARDROBE_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "with",
+        "over",
+        "under",
+        "into",
+        "from",
+        "that",
+        "this",
+        "their",
+        "her",
+        "his",
+        "its",
+        "for",
+        "worn",
+        "wearing",
+        "wears",
+        "pair",
+        "paired",
+        "styled",
+        "style",
+        "look",
+        "outfit",
+        "garment",
+        "clothing",
+        "clothes",
+        "drape",
+        "draped",
+        "cut",
+        "fit",
+        "fitted",
+        "tailored",
+        "loose",
+        "slightly",
+        "softly",
+        "lightly",
+    }
+)
+_GENERIC_WARDROBE_WORDS = frozenset(
+    {
+        "black",
+        "white",
+        "dark",
+        "light",
+        "gray",
+        "grey",
+        "brown",
+        "blue",
+        "red",
+        "green",
+        "navy",
+        "beige",
+        "tan",
+        "cream",
+        "gold",
+        "silver",
+        "coat",
+        "overcoat",
+        "jacket",
+        "shirt",
+        "blouse",
+        "dress",
+        "pants",
+        "trousers",
+        "jeans",
+        "skirt",
+        "boots",
+        "shoes",
+        "sneakers",
+        "heels",
+        "hat",
+        "cap",
+        "suit",
+        "blazer",
+        "sweater",
+        "hoodie",
+        "top",
+        "vest",
+        "scarf",
+        "gloves",
+        "belt",
+        "long",
+        "short",
+        "heavy",
+        "thin",
+        "soft",
+        "plain",
+        "simple",
+        "clean",
+        "classic",
+        "wool",
+        "cotton",
+        "denim",
+        "leather",
+        "linen",
+        "silk",
+        "fabric",
+        "cloth",
+    }
+)
+
+
+_NONLINEAR_TIMELINE_RE = re.compile(
+    r"\b(?:"
+    r"flash[\s-]?backs?|"
+    r"memory|memories|reminisc(?:e|es|ing|ence)|recollection|nostalg(?:ia|ic)|"
+    r"(?:past|earlier|former|previous|bygone|alternate|parallel|two|dual|split)\s+"
+    r"(?:timelines?|lives|eras?|selves|days|years|worlds?|moments?)|"
+    r"(?:years|months|weeks|summers?|winters?)\s+(?:ago|earlier|before)|"
+    r"childhood|teenage\s+years|younger\s+(?:self|version|days)|"
+    r"back\s+in\s+time|time[\s-]?jump"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _manifest_has_nonlinear_timeline(manifest: Manifest) -> bool:
+    """True when the treatment, sets, or shots establish a flashback/memory/parallel timeline.
+
+    Gates exclusive-setting wardrobe backtracking so linear multi-set present-day videos
+    keep strict monotonic wardrobe progression when revisiting an earlier set.
+    """
+    bible = manifest.visual_bible
+    chunks: list[str] = [bible.concept]
+    if bible.interpretation is not None:
+        chunks.extend([bible.interpretation.meaning, bible.interpretation.tone])
+        for beat in bible.interpretation.section_beats:
+            if _is_flashback_section_beat(beat):
+                return True
+            chunks.extend([beat.story_function, beat.visual_beat])
+    for s in bible.settings:
+        chunks.extend([s.name, s.description])
+    if any(
+        _find_unnegated_treatment_match(_NONLINEAR_TIMELINE_RE, chunk) is not None
+        for chunk in chunks
+        if chunk
+    ):
+        return True
+    return any(s.is_flashback or s.palette_mode is PaletteMode.MEMORY for s in manifest.shots)
+
+
+def _is_flashback_section_beat(beat: SectionBeat | None) -> bool:
+    """True when ``beat`` explicitly or implicitly depicts a flashback/memory timeline."""
+    if beat is None:
+        return False
+    if beat.is_flashback:
+        return True
+    if beat.section and _find_unnegated_treatment_match(_SECTION_FLASHBACK_RE, beat.section):
+        return True
+    for field_text in (beat.story_function, beat.visual_beat, beat.entry_state):
+        if field_text and _find_unnegated_treatment_match(_FLASHBACK_CUE_RE, field_text):
+            return True
+    return False
+
+
+def _is_flashback_shot(
+    shot: Shot,
+    item: ShotCreative | None,
+    bible: VisualBible,
+) -> bool:
+    """True when a shot belongs to a flashback/memory timeline (explicit or inferred)."""
+    if shot.is_flashback or (item is not None and item.is_flashback):
+        return True
+    if shot.palette_mode is PaletteMode.MEMORY:
+        return True
+    if shot.section and _find_unnegated_treatment_match(_SECTION_FLASHBACK_RE, shot.section):
+        return True
+    beat = bible.find_section_beat(shot.section)
+    if _is_flashback_section_beat(beat):
+        return True
+    return bool(
+        shot.still_prompt
+        and _find_unnegated_treatment_match(_PROMPT_FLASHBACK_RE, shot.still_prompt)
+    )
+
+
+def _wardrobe_ngrams(description: str) -> set[str]:
+    """Extract distinctive multi-word (2- and 3-word) garment phrases from a wardrobe."""
+    tokens = re.findall(r"[a-z]+(?:-[a-z]+)?", description.lower())
+    filtered = [t for t in tokens if len(t) >= 3 and t not in _WARDROBE_STOPWORDS]
+    phrases: set[str] = set()
+    for n in (2, 3):
+        for i in range(len(filtered) - n + 1):
+            window = filtered[i : i + n]
+            if any(tok not in _GENERIC_WARDROBE_WORDS for tok in window):
+                phrases.add(" ".join(window))
+    return phrases
+
+
+def _infer_character_wardrobe_from_prompt(
+    char: Character,
+    still_prompt: str,
+    *,
+    other_characters: Sequence[Character] = (),
+) -> str | None:
+    """Conservatively infer a character's wardrobe state from ``still_prompt`` when omitted.
+
+    Only matches an explicit state id (non-generic) or a multi-word distinctive phrase unique to
+    one state of ``char`` and absent from other visible characters' wardrobe descriptions.
+    Returns ``None`` when no unique unnegated match exists.
+    """
+    if not still_prompt or len(char.wardrobe) <= 1:
+        return None
+
+    other_ngrams: set[str] = set()
+    other_desc_lower: list[str] = []
+    for other in other_characters:
+        for w in other.wardrobe:
+            other_ngrams |= _wardrobe_ngrams(w.description)
+            other_desc_lower.append(w.description.lower())
+
+    per_state_ngrams = {w.id: _wardrobe_ngrams(w.description) for w in char.wardrobe}
+    ngram_counts: Counter[str] = Counter()
+    for ngs in per_state_ngrams.values():
+        ngram_counts.update(ngs)
+
+    matched_states: list[str] = []
+    for w in char.wardrobe:
+        hit = False
+        # 1. Explicit wardrobe id match (raw snake_case or space-separated multi-word id).
+        id_candidates: list[str] = []
+        if "_" in w.id:
+            id_candidates.append(w.id)
+            spaced = w.id.replace("_", " ").strip()
+            if spaced and spaced not in _GENERIC_WARDROBE_WORDS:
+                id_candidates.append(spaced)
+        elif len(w.id) >= 4 and w.id.lower() not in _GENERIC_WARDROBE_WORDS:
+            id_candidates.append(w.id)
+        for cand in id_candidates:
+            cand_pat = re.compile(rf"\b{re.escape(cand)}\b", re.IGNORECASE)
+            # Ensure the candidate id phrase does not appear in another state or character.
+            if any(cand_pat.search(ow.description) for ow in char.wardrobe if ow.id != w.id):
+                continue
+            if any(cand_pat.search(desc) for desc in other_desc_lower):
+                continue
+            if _find_unnegated_treatment_match(cand_pat, still_prompt) is not None:
+                hit = True
+                break
+        # 2. Unique multi-word distinctive description phrases (never single generic words).
+        if not hit:
+            unique_phrases = [
+                p for p in per_state_ngrams[w.id] if ngram_counts[p] == 1 and p not in other_ngrams
+            ]
+            for phrase in sorted(unique_phrases, key=len, reverse=True):
+                pat = re.compile(rf"\b{re.escape(phrase)}\b", re.IGNORECASE)
+                if _find_unnegated_treatment_match(pat, still_prompt) is not None:
+                    hit = True
+                    break
+        if hit:
+            matched_states.append(w.id)
+    return matched_states[0] if len(matched_states) == 1 else None
+
+
+def _shot_profile_supports_camera_motion(
+    shot: Shot, config: ProjectConfig, manifest: Manifest
+) -> bool:
+    """Return False when a LIPSYNC shot resolves to a profile with supports_camera_motion=False."""
+    if shot.type is not ShotType.LIPSYNC or not config.profiles:
+        return True
+    if shot.video_profile_override:
+        entry = config.profiles.get(shot.video_profile_override)
+        if entry is not None and entry.capabilities is not None:
+            return entry.capabilities.supports_camera_motion
+    is_duet = len(manifest.singing_characters(shot)) >= 2 or len(shot.singers) >= 2
+    effective_role = (
+        shot.video_role.value
+        if shot.video_role is not None
+        else VideoRole.VOCAL_LIPSYNC_CLOSEUP.value
+    )
+    for rule in config.routing.rules:
+        if rule.modality is not None and rule.modality != "video":
+            continue
+        if rule.draft is True:
+            continue
+        if rule.shot_types and shot.type not in rule.shot_types:
+            continue
+        if rule.framings and shot.framing not in rule.framings:
+            continue
+        if rule.roles and effective_role not in rule.roles:
+            continue
+        if rule.requires_audio is False:
+            continue
+        if rule.is_duet is not None and rule.is_duet != is_duet:
+            continue
+        if rule.min_intensity is not None and shot.intensity < rule.min_intensity:
+            continue
+        if rule.max_intensity is not None and shot.intensity > rule.max_intensity:
+            continue
+        entry = config.profiles.get(rule.profile)
+        if entry is not None and entry.capabilities is not None:
+            return entry.capabilities.supports_camera_motion
+        return True
+    entry = config.profiles.get("lipsync")
+    if entry is not None and entry.capabilities is not None:
+        return entry.capabilities.supports_camera_motion
+    return True
+
+
 class _Wardrobe:
-    """Tracks the costume state through the song and enforces one-way changes."""
+    """Tracks costume state through the song and enforces monotonic present-day progression.
+
+    Backtracking to an earlier state is permitted when ``is_flashback=True`` or when ``setting``
+    exclusively hosted that earlier state earlier in the timeline and never hosted the current
+    present-timeline state. Temporary flashback returns do not lower the present-day high-water
+    mark so subsequent present-timeline shots resume cleanly.
+    """
 
     def __init__(self, ids: list[str], monotonic: bool) -> None:
         self._ids, self._monotonic, self._current = ids, monotonic, 0
+        self._setting_states: dict[str, set[int]] = {}
 
     @property
     def current(self) -> str | None:
         return self._ids[self._current] if self._ids else None
 
-    def assign(self, requested: str | None, shot_id: str) -> str | None:
+    def _setting_exclusively_hosted(self, setting: str, target_index: int) -> bool:
+        key = setting.strip().casefold()
+        if not key:
+            return False
+        hosted = self._setting_states.get(key)
+        if not hosted:
+            return False
+        return hosted == {target_index} and self._current not in hosted
+
+    def assign(
+        self,
+        requested: str | None,
+        shot_id: str,
+        *,
+        is_flashback: bool = False,
+        setting: str = "",
+        allow_exclusive_setting: bool = True,
+    ) -> str | None:
         if not self._ids:
             return None
+        setting_key = setting.strip().casefold() if setting else ""
         index = self._ids.index(requested) if requested in self._ids else self._current
         if requested is not None and requested not in self._ids:
             log.warning(
                 "%s: unknown wardrobe state %r; keeping %s", shot_id, requested, self.current
             )
         if self._monotonic and index < self._current:
+            if is_flashback or (
+                allow_exclusive_setting and self._setting_exclusively_hosted(setting, index)
+            ):
+                if setting_key:
+                    self._setting_states.setdefault(setting_key, set()).add(index)
+                return self._ids[index]
             log.warning(
                 "%s: wardrobe %r would undo an earlier change; keeping %s",
                 shot_id,
@@ -2070,7 +2822,10 @@ class _Wardrobe:
                 self.current,
             )
             index = self._current
-        self._current = index
+        if not (self._monotonic and is_flashback and index < self._current):
+            self._current = index
+        if setting_key:
+            self._setting_states.setdefault(setting_key, set()).add(index)
         return self._ids[index]
 
 
@@ -3279,6 +4034,7 @@ def _direct_shots(
         else _is_solo_vocal_track(config, analysis, style_text=style_text)
     )
     monotonic = config.planning.wardrobe_monotonic
+    nonlinear_timeline = _manifest_has_nonlinear_timeline(manifest)
     wardrobe = _Wardrobe(manifest.character.wardrobe_ids, monotonic)
     cast_wardrobes = {
         cid: _Wardrobe(char.wardrobe_ids, monotonic) for cid, char in manifest.characters.items()
@@ -3292,11 +4048,21 @@ def _direct_shots(
         creative: dict[str, ShotCreative] = {}
         if llm:
             try:
+                primary_char_id = manifest.primary_character_id()
+                active_primary_wardrobe = (
+                    cast_wardrobes[primary_char_id].current
+                    if (
+                        manifest.characters
+                        and primary_char_id is not None
+                        and primary_char_id in cast_wardrobes
+                    )
+                    else wardrobe.current
+                )
                 creative = _ask_for_batch(
                     manifest,
                     batch,
                     offset,
-                    wardrobe.current,
+                    active_primary_wardrobe,
                     cast_wardrobes,
                     llm,
                     allow_multicut=config.planning.allow_multicut_shots,
@@ -3307,6 +4073,9 @@ def _direct_shots(
                     solo_vocals=effective_solo_vocals,
                     opening_seconds=config.planning.opening_seconds,
                     extra_learned_rules=config.planning.learned_rules,
+                    stationary_lipsync=any(
+                        not _shot_profile_supports_camera_motion(s, config, manifest) for s in batch
+                    ),
                 )
             except LLMUnavailableError as exc:
                 log.warning(
@@ -3352,6 +4121,10 @@ def _direct_shots(
                     s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
                 ),
             )
+            shot_flashback = _is_flashback_shot(shot, item, manifest.visual_bible)
+            shot.is_flashback = shot_flashback
+            if shot_flashback:
+                nonlinear_timeline = True
             if not shot.type.shows_singer:
                 shot.character = None
                 shot.characters = []
@@ -3361,7 +4134,13 @@ def _direct_shots(
                 continue
             if not manifest.characters:
                 shot.singers = []
-                shot.wardrobe = wardrobe.assign(item.wardrobe if item else None, shot.id)
+                shot.wardrobe = wardrobe.assign(
+                    item.wardrobe if item else None,
+                    shot.id,
+                    is_flashback=shot_flashback,
+                    setting=shot.setting,
+                    allow_exclusive_setting=nonlinear_timeline,
+                )
                 continue
 
             enforced_singers = _resolve_shot_singers(
@@ -3545,14 +4324,56 @@ def _direct_shots(
 
             shot.character = primary_id
             shot.characters = visible_ids
+            resolved_item_wardrobes: dict[str, str] = {}
+            if item and item.character_wardrobes:
+                for raw_cid, raw_state in item.character_wardrobes.items():
+                    resolved_cid = manifest.resolve_character_id(raw_cid)
+                    if resolved_cid is not None:
+                        resolved_item_wardrobes[resolved_cid] = raw_state
+            primary_requested = (
+                item.wardrobe
+                if (item and item.wardrobe is not None)
+                else resolved_item_wardrobes.get(primary_id)
+            )
             shot.wardrobe = cast_wardrobes[primary_id].assign(
-                item.wardrobe if item else None, shot.id
+                primary_requested,
+                shot.id,
+                is_flashback=shot_flashback,
+                setting=shot.setting,
+                allow_exclusive_setting=nonlinear_timeline,
             )
             if primary_id == manifest.primary_character_id():
-                wardrobe.assign(shot.wardrobe, shot.id)
+                wardrobe.assign(
+                    shot.wardrobe,
+                    shot.id,
+                    is_flashback=shot_flashback,
+                    setting=shot.setting,
+                    allow_exclusive_setting=nonlinear_timeline,
+                )
             char_wardrobes: dict[str, str] = {}
             for cid in visible_ids:
-                w = shot.wardrobe if cid == primary_id else cast_wardrobes[cid].current
+                if cid == primary_id:
+                    w = shot.wardrobe
+                else:
+                    sec_req = resolved_item_wardrobes.get(cid)
+                    if sec_req is None:
+                        other_chars = [
+                            manifest.characters[ocid]
+                            for ocid in visible_ids
+                            if ocid != cid and ocid in manifest.characters
+                        ]
+                        sec_req = _infer_character_wardrobe_from_prompt(
+                            manifest.characters[cid],
+                            shot.still_prompt,
+                            other_characters=other_chars,
+                        )
+                    w = cast_wardrobes[cid].assign(
+                        sec_req,
+                        shot.id,
+                        is_flashback=shot_flashback,
+                        setting=shot.setting,
+                        allow_exclusive_setting=nonlinear_timeline,
+                    )
                 if w is not None:
                     char_wardrobes[cid] = w
             shot.character_wardrobes = char_wardrobes
@@ -3599,6 +4420,10 @@ def _direct_shots(
                 or any(t.overlap(shot.start, shot.end) > 0.0 for t in analysis.vocal_turns)
             )
         infer_shot_roles(shot, has_vocals=shot_has_vocals, has_anchors=has_anchors)
+        if shot.type is ShotType.LIPSYNC and not _shot_profile_supports_camera_motion(
+            shot, config, manifest
+        ):
+            shot.motion_prompt = prompts.constrain_stationary_lipsync_motion(shot.motion_prompt)
     for warning in check_consecutive_camera_repetition(manifest.shots):
         log.warning("Camera anti-repetition: %s", warning)
     for repair_note in repair_axis_continuity(manifest.shots):
@@ -3923,6 +4748,12 @@ def _format_scene_arcs_for_batch(
                     "shot_scale_progression",
                     " -> ".join(f.value for f in beat.shot_scale_progression),
                 ),
+                (
+                    "timeline",
+                    "flashback/memory (is_flashback=true; earlier wardrobe states allowed)"
+                    if _is_flashback_section_beat(beat)
+                    else "",
+                ),
             )
             if val
         ]
@@ -4014,6 +4845,7 @@ def _ask_for_batch(
     solo_vocals: bool = False,
     opening_seconds: float = 8.0,
     extra_learned_rules: Sequence[str] | None = None,
+    stationary_lipsync: bool = False,
 ) -> dict[str, ShotCreative]:
     bible, character = manifest.visual_bible, manifest.character
     lines = []
@@ -4142,6 +4974,9 @@ def _ask_for_batch(
             ]
             if s.character:
                 bits.append(f"character={s.character}")
+            if len(s.character_wardrobes) > 1:
+                cw = ",".join(f"{cid}={st}" for cid, st in s.character_wardrobes.items())
+                bits.append(f"character_wardrobes={{{cw}}}")
             if s.camera_angle:
                 bits.append(f"camera_angle={s.camera_angle!r}")
             if s.camera_side:
@@ -4250,6 +5085,14 @@ def _ask_for_batch(
             "(rhythmic head nods, expressive brows, leaning into punchlines, and below-chin hand "
             "cadence rather than stiff spoken recitation)."
         )
+    if stationary_lipsync:
+        lines.append(
+            "STATIONARY LIP-SYNC PROFILE GUIDANCE: For lipsync shots routed to a stationary "
+            "camera profile (supports_camera_motion=false), keep motion_prompt anchored to a held "
+            "frame with natural singing, expressive brows, subtle breathing, and grounded head "
+            "movement—avoid walking, striding, or active camera travel (pan, dolly, crane, "
+            "tracking, or orbit)."
+        )
     if opening_seconds > 0.0 and any(s.is_opening_at(opening_seconds) for s in batch):
         if video_style is VideoStyle.VISUAL:
             lines.append(
@@ -4323,8 +5166,57 @@ def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> 
 
 
 _ANY_SHOT_LABEL_RE = re.compile(
-    r"\b(?:(?:extreme|tight|medium)\s+)?close[\s-]?ups?(?:\s+shot)?\b"
-    r"|\b(?:(?:extreme\s+)?wide|establishing|full[\s-]body|medium)\s+shot\b",
+    r"\b(?:medium[\s_-]*close(?:[\s_-]*up)?(?:\s+(?:macro|shot|view|frame|framing|portrait))?"
+    r"|(?:(?:extreme|tight|macro)\s+)?close[\s_-]?ups?"
+    r"(?:\s+(?:macro|shot|view|frame|framing|portrait))?"
+    r"|chest-up(?:\s+(?:shot|view|frame|framing|portrait))?"
+    r"|chest\s+up\s+(?:shot|view|frame|framing|portrait)"
+    r"|bust\s+shot"
+    r"|(?:(?:extreme|tight)\s+)?macro\s+(?:shot|view|detail|insert|framing|frame)"
+    r"|detail\s+shot"
+    r"|tight\s+portrait"
+    r"|insert\s+(?:shot|view|frame|framing)"
+    r"|(?:(?:extreme\s+)?wide|establishing|full[\s-]+(?:body|length)|"
+    r"(?:extreme\s+)?long|panoramic)\s+(?:shot|view|frame|framing|portrait|vista)"
+    r"|medium\s+(?:shot|view|frame|framing|portrait|two[\s-]*shot)"
+    r"|mid[\s-]+shot"
+    r"|(?:half-body|waist-up|knee-up)(?:\s+(?:shot|view|frame|framing|portrait))?"
+    r"|(?:half\s+body|waist\s+up|knee\s+up)\s+(?:shot|view|frame|framing|portrait))\b",
+    re.IGNORECASE,
+)
+_OPENING_WIDE_PREFIX_RE = re.compile(
+    r"^(?P<lead>\s*)(?P<art>an?\s+)?"
+    r"(?P<mods>(?:(?:extreme|monumental|symmetrical|static|locked(?:[\s-]+off)?|elevated|"
+    r"distant|high(?:[\s-]+(?:angle|level))?|low(?:[\s-]+(?:angle|level))?|"
+    r"(?:eye|ground|street|waist|chest)[\s-]+level|"
+    r"one[\s-]+point(?:\s+perspective)?|two[\s-]+point(?:\s+perspective)?|"
+    r"centered|central|frontal|side|lateral|tracking|handheld|crane|dolly|master|"
+    r"oblique|aerial|overhead|top[\s-]+down|bird'?s[\s-]+eye|sweeping|panoramic|"
+    r"grand|vast|full|deep|broad|architectural|long|establishing)\s+){0,3})"
+    r"(?P<core>"
+    r"wide-angle(?:\s+(?:establishing(?:\s+(?:shot|view|frame|framing|angle))?|"
+    r"master(?:\s+shot)?|shot|view|frame|framing|angle))?"
+    r"|wide(?:\s+(?:establishing(?:\s+(?:shot|view|frame|framing|angle))?|"
+    r"master(?:\s+shot)?|two[\s-]*shot|shot|view|frame|framing|angle|portrait))?"
+    r"|establishing(?:\s+wide)?\s+(?:shot|frame|view|angle|framing)"
+    r"|(?:extreme\s+)?long\s+(?:shot|view|frame|angle|framing)"
+    r"|panoramic\s+(?:shot|view|frame|vista|framing)"
+    r")(?=\s|[,:;.]|$)",
+    re.IGNORECASE,
+)
+_OPENING_OVERHEAD_RE = re.compile(
+    r"^(?P<lead>\s*)(?P<art>an?\s+)?"
+    r"(?P<core>bird'?s[\s-]+eye(?:\s+(?:wide|shot|view|angle|frame|framing))?"
+    r"|(?:top[\s-]+down|overhead)\s+(?:wide|shot|view|angle|camera|frame|framing|establishing))(?=\s|[,:;.]|$)",
+    re.IGNORECASE,
+)
+_OPENING_BARE_INSERT_RE = re.compile(
+    r"^(?P<lead>\s*)(?P<art>an?\s+)?(?:tight\s+|macro\s+)?insert\b",
+    re.IGNORECASE,
+)
+_WIDE_ONLY_MODIFIER_RE = re.compile(
+    r"^(?:extreme|monumental|elevated|distant|aerial|overhead|top[\s-]+down|bird'?s[\s-]+eye|"
+    r"sweeping|panoramic|grand|vast|full|deep|broad|long|establishing|master|crane)$",
     re.IGNORECASE,
 )
 _LOWER_CROP_PHRASE_RE = re.compile(
@@ -4359,10 +5251,89 @@ _UPPER_BODY_KEEP_RE = re.compile(
 
 
 def _shot_label_framing(raw: str) -> Framing:
-    lower = raw.lower()
-    if "close" in lower:
-        return Framing.MEDIUM_CLOSE if lower.startswith("medium") else Framing.CLOSE_UP
-    return Framing.MEDIUM if lower.startswith("medium") else Framing.WIDE
+    lower = raw.lower().strip()
+    if (
+        re.match(r"^medium[\s_-]*close", lower)
+        or lower.startswith("chest")
+        or lower.startswith("bust")
+    ):
+        return Framing.MEDIUM_CLOSE
+    if (
+        "close" in lower
+        or "macro" in lower
+        or lower.startswith(("detail", "tight portrait", "insert"))
+    ):
+        return Framing.CLOSE_UP
+    if lower.startswith(("medium", "mid", "half", "waist", "knee")):
+        return Framing.MEDIUM
+    return Framing.WIDE
+
+
+def _normalize_article(article: str, next_word: str) -> str:
+    if not article or not next_word:
+        return article
+    wants_an = next_word[0].lower() in "aeiou"
+    base = "an" if wants_an else "a"
+    if article[0].isupper():
+        base = base.capitalize()
+    return base + " "
+
+
+def _reconcile_opening_wide_or_insert(text: str, framing: Framing, target_label: str) -> str:
+    """Rewrite opening wide/overhead/bare-insert cues recognized by ``infer_opening_framing``."""
+    opening = prompts.infer_opening_framing(text)
+    if opening is None or opening is framing:
+        return text
+
+    if opening is Framing.WIDE and framing is not Framing.WIDE:
+        wide_m = _OPENING_WIDE_PREFIX_RE.match(text)
+        if wide_m is not None:
+            lead = wide_m.group("lead")
+            art = wide_m.group("art") or ""
+            raw_mods = wide_m.group("mods") or ""
+            kept_mods: list[str] = []
+            for tok in raw_mods.split():
+                if not _WIDE_ONLY_MODIFIER_RE.match(tok):
+                    kept_mods.append(tok)
+            if kept_mods:
+                # Preserve capitalization on the first kept modifier when there is no article.
+                if not art and wide_m.group(0).lstrip()[0].isupper():
+                    kept_mods[0] = kept_mods[0][0].upper() + kept_mods[0][1:]
+                mod_str = " ".join(kept_mods)
+                prefix = f"{lead}{_normalize_article(art, mod_str)}{mod_str} {target_label}"
+            else:
+                cap_target = (
+                    target_label.capitalize()
+                    if (not art and wide_m.group(0).lstrip()[0].isupper())
+                    else target_label
+                )
+                prefix = f"{lead}{_normalize_article(art, cap_target)}{cap_target}"
+            return prefix + text[wide_m.end() :]
+
+        over_m = _OPENING_OVERHEAD_RE.match(text)
+        if over_m is not None:
+            lead = over_m.group("lead")
+            art = over_m.group("art") or ""
+            cap_target = (
+                target_label.capitalize()
+                if (not art and over_m.group(0).lstrip()[0].isupper())
+                else target_label
+            )
+            return f"{lead}{_normalize_article(art, cap_target)}{cap_target}" + text[over_m.end() :]
+
+    if opening is Framing.CLOSE_UP and framing is not Framing.CLOSE_UP:
+        ins_m = _OPENING_BARE_INSERT_RE.match(text)
+        if ins_m is not None:
+            lead = ins_m.group("lead")
+            art = ins_m.group("art") or ""
+            cap_target = (
+                target_label.capitalize()
+                if (not art and ins_m.group(0).lstrip()[0].isupper())
+                else target_label
+            )
+            return f"{lead}{_normalize_article(art, cap_target)}{cap_target}" + text[ins_m.end() :]
+
+    return text
 
 
 def _reconcile_tight_framing_prompt(
@@ -4387,7 +5358,15 @@ def _reconcile_tight_framing_prompt(
 
         return _repl
 
-    updated = _ANY_SHOT_LABEL_RE.sub(_sub_shot_label, text)
+    updated = _reconcile_opening_wide_or_insert(text, framing, target_label)
+    updated = _ANY_SHOT_LABEL_RE.sub(_sub_shot_label, updated)
+    # Normalize any leading "An <consonant>" produced when an earlier label changed.
+    updated = re.sub(
+        r"^(\s*)(An)(\s+)(?=[bcdfghjklmnpqrstvwxyz])",
+        lambda m: f"{m.group(1)}{'A' if m.group(2)[0].isupper() else 'a'}{m.group(3)}",
+        updated,
+        flags=re.IGNORECASE,
+    )
     if not shows_singer:
         return updated
 
@@ -4417,6 +5396,33 @@ def _reconcile_tight_framing_prompt(
         if s and not (_TIGHT_FEET_SENTENCE_RE.search(s) and not _UPPER_BODY_KEEP_RE.search(s))
     ]
     return " ".join(kept_sentences) if kept_sentences else updated
+
+
+def _is_non_overridable_staging(shot: Shot, target: Framing) -> bool:
+    """True when overriding ``shot.framing`` to ``target`` would break inherent staging.
+
+    Editorial framing rules stay active for ordinary shots (and rewrite prose to match),
+    skipping only staging whose visual meaning depends on its scale:
+    - hands-only / macro detail inserts when an editorial rule would widen them;
+    - distant-subject / overhead / rear / silhouette wides when a rule would tighten them.
+    """
+    if target is shot.framing:
+        return False
+    raw = (shot.still_prompt or "").strip()
+    if not raw:
+        return False
+    widening = _TIGHT_TO_WIDE.index(target) > _TIGHT_TO_WIDE.index(shot.framing)
+    tightening = _TIGHT_TO_WIDE.index(target) < _TIGHT_TO_WIDE.index(shot.framing)
+    if widening and (prompts.is_hands_detail_prompt(raw) or prompts.is_macro_detail_prompt(raw)):
+        return True
+    if tightening and shot.type is not ShotType.LIPSYNC:
+        if prompts.is_distant_subject_prompt(raw) or prompts.is_overhead_wide_prompt(raw):
+            return True
+        if shot.framing is Framing.WIDE and (
+            prompts.is_rear_view_prompt(raw) or prompts.is_silhouette_prompt(raw)
+        ):
+            return True
+    return False
 
 
 _NON_FACE_LIPSYNC_ANGLE_RE = re.compile(
@@ -6407,7 +7413,7 @@ def _enforce_section_scale_progression(
                 and chosen is Framing.CLOSE_UP
             ):
                 chosen = Framing.MEDIUM_CLOSE
-            if chosen is not shot.framing:
+            if chosen is not shot.framing and not _is_non_overridable_staging(shot, chosen):
                 shot.framing = chosen
                 _reconcile_shot_framing_prompts(shot)
 
@@ -6450,8 +7456,10 @@ def _enforce_framing_readability_and_cuts(
             target_idx = 2 if len(shot.characters) >= 2 else 1
             if shot.type is ShotType.LIPSYNC:
                 target_idx = min(target_idx, max_ls_idx)
-            shot.framing = scale_order[target_idx]
-            _reconcile_shot_framing_prompts(shot)
+            target = scale_order[target_idx]
+            if not _is_non_overridable_staging(shot, target):
+                shot.framing = target
+                _reconcile_shot_framing_prompts(shot)
 
     # 2. Break accidental consecutive same-framing jump cuts in the same setting:
     #    - Any run of >= 3 consecutive identical-framing shots in the same setting, OR
@@ -6500,7 +7508,10 @@ def _enforce_framing_readability_and_cuts(
             )
         for cand_idx in step_order:
             if allowed_min <= cand_idx <= allowed_max and cand_idx != cur_idx:
-                curr.framing = scale_order[cand_idx]
+                cand_framing = scale_order[cand_idx]
+                if _is_non_overridable_staging(curr, cand_framing):
+                    continue
+                curr.framing = cand_framing
                 _reconcile_shot_framing_prompts(curr)
                 same_run = 1
                 break
@@ -6541,6 +7552,8 @@ def _enforce_framing_readability_and_cuts(
                 if not boxed_tight:
                     continue
                 chosen = preferred[0]
+            if _is_non_overridable_staging(curr, chosen):
+                continue
             curr.framing = chosen
             _reconcile_shot_framing_prompts(curr)
             tight_perf_count -= 1
@@ -6775,12 +7788,17 @@ def _apply_doc2_guards(
         if tagged_shots and not any(
             s.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) for s in tagged_shots
         ):
-            hero_tight = max(
-                [s for s in tagged_shots if s.type.shows_singer] or tagged_shots,
-                key=lambda s: (s.intensity, s.index),
-            )
-            hero_tight.framing = Framing.MEDIUM_CLOSE
-            _reconcile_shot_framing_prompts(hero_tight)
+            singer_tagged = [s for s in tagged_shots if s.type.shows_singer] or tagged_shots
+            overridable_tagged = [
+                s for s in singer_tagged if not _is_non_overridable_staging(s, Framing.MEDIUM_CLOSE)
+            ]
+            if overridable_tagged:
+                hero_tight = max(
+                    overridable_tagged,
+                    key=lambda s: (s.intensity, s.index),
+                )
+                hero_tight.framing = Framing.MEDIUM_CLOSE
+                _reconcile_shot_framing_prompts(hero_tight)
 
     # 6. Step 5 / Step 7 pre-beat anticipation frames (0..3)
     sa_frames = (
