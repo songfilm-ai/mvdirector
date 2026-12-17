@@ -864,6 +864,18 @@ def _compute_xfade_overlaps(
     return overlaps
 
 
+def _will_intercut(video_cfg: VideoConfig, manifest: Manifest, analysis: Analysis | None) -> bool:
+    """Whether ``assemble()`` will run ``intercut_plans`` for this manifest.
+
+    Shared by assembly and pre-upscale window planning so both always slice identical
+    sub-clips: explicit multi-take coverage groups are intercut even without analysis or with
+    ``assembly_intercut`` off; beat-driven intercutting otherwise needs the analysis.
+    """
+    has_coverage_groups = any((s.coverage_group or "").strip() for s in manifest.shots)
+    wants = video_cfg.assembly_intercut or video_cfg.multi_take_coverage or has_coverage_groups
+    return bool(wants and (analysis is not None or has_coverage_groups))
+
+
 def plan_upscale_windows(
     project: Project,
     manifest: Manifest,
@@ -890,12 +902,16 @@ def plan_upscale_windows(
     try:
         analysis = project.load_analysis()
     except Exception as exc:  # noqa: BLE001
-        if video_cfg.assembly_intercut:
+        if video_cfg.assembly_intercut and not _will_intercut(video_cfg, manifest, None):
             log.warning(
                 "Skipping pre-upscale trimming: assembly_intercut requires analysis (%s)", exc
             )
             return {}
-    if video_cfg.assembly_intercut and analysis is None:
+    if (
+        video_cfg.assembly_intercut
+        and analysis is None
+        and not _will_intercut(video_cfg, manifest, None)
+    ):
         return {}
 
     assembly_tempo = (
@@ -910,7 +926,7 @@ def plan_upscale_windows(
     )
 
     plans = plan_clips(project, manifest, force=True, draft=True)
-    if video_cfg.assembly_intercut and analysis is not None:
+    if _will_intercut(video_cfg, manifest, analysis):
         plans = intercut_plans(
             plans,
             manifest,
@@ -1178,8 +1194,13 @@ def _intercut_window(
     if total_frames <= 0:
         return originals
 
+    first_cov_group = (run[0][0].coverage_group or "").strip()
+    is_explicit_coverage = bool(
+        first_cov_group and all((s.coverage_group or "").strip() == first_cov_group for s, _ in run)
+    )
+
     weighted_intensity = sum(s.intensity * p.frames for s, p in run) / total_frames
-    if weighted_intensity < min_intensity:
+    if not is_explicit_coverage and weighted_intensity < min_intensity:
         return originals
 
     run_start = run[0][0].start
@@ -1189,55 +1210,82 @@ def _intercut_window(
     if run_end - run_start > _MAX_INTERCUT_WINDOW_SECONDS:
         return originals
 
-    run_beats = sorted(
-        {b for b in beats if math.isfinite(b) and run_start + 1e-3 < b < run_end - 1e-3}
-    )
-    if (
-        len(run_beats) < 2
-        and tempo_bpm is not None
-        and math.isfinite(tempo_bpm)
-        and 50.0 <= tempo_bpm <= 220.0
-    ):
-        step_s = 60.0 / tempo_bpm
-        k = 1
-        synth: list[float] = []
-        while run_start + k * step_s < run_end - 1e-3:
-            synth.append(run_start + k * step_s)
-            k += 1
-        run_beats = synth
-    if len(run_beats) < 2:
-        return originals
-
-    beat_step_s = float(np.median(np.diff(run_beats)))
     # Keep every intercut comfortably readable (>= 0.75s) so edits never feel stroby/jumpy,
     # while breaking up 3-4s B-roll holds that drag like slow motion.
     min_sub_frames = max(18, round(0.75 * fps_f))
     relaxed_min = max(12, round(0.50 * fps_f))
-    step_pattern: tuple[int, ...]
-    if beat_step_s >= 0.70:
-        # Mid-tempo / ballad (<= 85 BPM): 2-beat hold alternating with 1-beat punch (~1.6s / ~0.8s)
-        step_pattern = (2, 1, 1) if weighted_intensity >= 0.85 else (2,)
-    elif weighted_intensity >= 0.85:
-        # Upbeat peak (120-160 BPM): 1-bar (~1.75s) anchor + two half-bar (~0.88s) punches
-        step_pattern = (4, 2, 2)
-    else:
-        # Moderate-high energy: clean 1-bar (~1.75-2.0s) cuts
-        step_pattern = (4,)
+
+    explicit_cuts = (
+        sorted(
+            {
+                t
+                for s, _ in run
+                for t in s.coverage_cut_times
+                if not isinstance(t, bool)
+                and math.isfinite(t)
+                and run_start + 1e-3 < t < run_end - 1e-3
+            }
+        )
+        if is_explicit_coverage
+        else []
+    )
 
     frame_edges = [run_start_frame]
-    pat_idx = 0
-    beat_idx = step_pattern[0] - 1
-    while beat_idx < len(run_beats):
-        cut_frame = seconds_to_frames(run_beats[beat_idx], rate) - anticipation_frames
+    if explicit_cuts:
+        for cut_t in explicit_cuts:
+            cut_frame = seconds_to_frames(cut_t, rate) - anticipation_frames
+            if (
+                cut_frame - frame_edges[-1] >= min_sub_frames
+                and run_end_frame - cut_frame >= min_sub_frames
+            ):
+                frame_edges.append(cut_frame)
+    else:
+        run_beats = sorted(
+            {b for b in beats if math.isfinite(b) and run_start + 1e-3 < b < run_end - 1e-3}
+        )
         if (
-            cut_frame - frame_edges[-1] >= min_sub_frames
-            and run_end_frame - cut_frame >= min_sub_frames
+            len(run_beats) < 2
+            and tempo_bpm is not None
+            and math.isfinite(tempo_bpm)
+            and 50.0 <= tempo_bpm <= 220.0
         ):
-            frame_edges.append(cut_frame)
-            pat_idx += 1
-            beat_idx += step_pattern[pat_idx % len(step_pattern)]
+            step_s = 60.0 / tempo_bpm
+            k = 1
+            synth: list[float] = []
+            while run_start + k * step_s < run_end - 1e-3:
+                synth.append(run_start + k * step_s)
+                k += 1
+            run_beats = synth
+        if len(run_beats) < 2:
+            return originals
+
+        beat_step_s = float(np.median(np.diff(run_beats)))
+        step_pattern: tuple[int, ...]
+        if beat_step_s >= 0.70:
+            # Mid-tempo / ballad (<= 85 BPM): 2-beat hold alternating with 1-beat punch (~1.6s/0.8s)
+            step_pattern = (
+                (2, 1, 1) if (weighted_intensity >= 0.85 or is_explicit_coverage) else (2,)
+            )
+        elif weighted_intensity >= 0.85 or is_explicit_coverage:
+            # Upbeat peak (120-160 BPM): 1-bar (~1.75s) anchor + two half-bar (~0.88s) punches
+            step_pattern = (4, 2, 2)
         else:
-            beat_idx += 1
+            # Moderate-high energy: clean 1-bar (~1.75-2.0s) cuts
+            step_pattern = (4,)
+
+        pat_idx = 0
+        beat_idx = step_pattern[0] - 1
+        while beat_idx < len(run_beats):
+            cut_frame = seconds_to_frames(run_beats[beat_idx], rate) - anticipation_frames
+            if (
+                cut_frame - frame_edges[-1] >= min_sub_frames
+                and run_end_frame - cut_frame >= min_sub_frames
+            ):
+                frame_edges.append(cut_frame)
+                pat_idx += 1
+                beat_idx += step_pattern[pat_idx % len(step_pattern)]
+            else:
+                beat_idx += 1
     frame_edges.append(run_end_frame)
     if len(frame_edges) <= 2:
         return originals
@@ -1554,8 +1602,9 @@ def intercut_plans(
     Lip-sync shots, calm sections (< ``min_intensity``), still holds, and ``CONTINUE`` chains
     are preserved untouched. Total frame count is conserved identically for every run.
     """
+    has_coverage_groups = any((s.coverage_group or "").strip() for s in manifest.shots)
     if (
-        analysis is None
+        (analysis is None and not has_coverage_groups)
         or len(plans) != len(manifest.shots)
         or len(plans) < 2
         or isinstance(min_intensity, bool)
@@ -1568,11 +1617,18 @@ def intercut_plans(
     active_rate = (
         as_frame_rate(fps_rate) if fps_rate is not None else effective_frame_rate(manifest)
     )
-    genre_name = analysis.genre.genre.lower() if analysis.genre is not None else None
+    beats_list = analysis.beats if analysis is not None else []
+    tempo_bpm = analysis.tempo_bpm if analysis is not None else None
+    genre_name = (
+        analysis.genre.genre.lower()
+        if analysis is not None and analysis.genre is not None
+        else None
+    )
     slow_non_hiphop = (
-        not isinstance(analysis.tempo_bpm, bool)
-        and math.isfinite(analysis.tempo_bpm)
-        and 0.0 < analysis.tempo_bpm < 80.0
+        tempo_bpm is not None
+        and not isinstance(tempo_bpm, bool)
+        and math.isfinite(tempo_bpm)
+        and 0.0 < tempo_bpm < 80.0
         and genre_name != "hiphop"
     )
     effective_min_intensity = (
@@ -1586,25 +1642,40 @@ def intercut_plans(
     run: list[tuple[Shot, ClipPlan]] = []
     run_section: str = ""
     run_setting: str = ""
+    run_coverage_group: str = ""
 
     def _flush() -> None:
-        nonlocal run_section, run_setting
+        nonlocal run_section, run_setting, run_coverage_group
         if not run:
             return
-        # On performer/narrative videos, do not A-B-A-B ping-pong static B-roll-only cutaway pairs;
-        # preserve purely visual/characterless manifests (where every shot is BROLL) unchanged.
-        if has_performer_shots and all(s.type is ShotType.BROLL for s, _ in run):
+        # On performer/narrative videos, do not A-B-A-B ping-pong static B-roll-only cutaway pairs
+        # unless the shots were explicitly planned as a multi-take coverage group; preserve purely
+        # visual/characterless manifests (where every shot is BROLL) unchanged.
+        if (
+            not run_coverage_group
+            and has_performer_shots
+            and all(s.type is ShotType.BROLL for s, _ in run)
+        ):
             result.extend(p for _, p in run)
             run.clear()
             run_section = ""
             run_setting = ""
+            run_coverage_group = ""
+            return
+        # When analysis is absent, only intercut explicit multi-take coverage groups.
+        if analysis is None and not run_coverage_group:
+            result.extend(p for _, p in run)
+            run.clear()
+            run_section = ""
+            run_setting = ""
+            run_coverage_group = ""
             return
         result.extend(
             _intercut_run(
                 run,
-                analysis.beats,
+                beats_list,
                 active_rate,
-                tempo_bpm=analysis.tempo_bpm,
+                tempo_bpm=tempo_bpm,
                 min_intensity=effective_min_intensity,
                 anticipation_frames=safe_anticipation,
                 used_ids=used_ids,
@@ -1613,6 +1684,7 @@ def intercut_plans(
         run.clear()
         run_section = ""
         run_setting = ""
+        run_coverage_group = ""
 
     last_idx = len(manifest.shots) - 1
     for idx, (shot, plan) in enumerate(zip(manifest.shots, plans)):
@@ -1626,12 +1698,13 @@ def intercut_plans(
         has_flf_anchor = bool((shot.end_frame_path or "").strip()) or shot.requires_first_last_frame
         is_closing_finale = idx == last_idx and (len(manifest.shots) >= 4 or len(run) >= 2)
         allow_cuts_locked = has_explicit_allow_cuts and not shot.allow_cuts
+        cur_cov_group = (shot.coverage_group or "").strip()
         eligible = (
             shot.type is not ShotType.LIPSYNC
             and not dense_narrative_lyrics
             and not has_flf_anchor
             and not is_closing_finale
-            and not allow_cuts_locked
+            and (bool(cur_cov_group) or not allow_cuts_locked)
             and plan.is_video
             and plan.source is not None
             and plan.continuity is ContinuityMode.CUT
@@ -1641,11 +1714,16 @@ def intercut_plans(
         if eligible:
             cur_section = (shot.section or "").strip().casefold()
             cur_setting = (shot.setting or "").strip().casefold()
-            if run and (cur_section != run_section or cur_setting != run_setting):
+            if run and (
+                cur_cov_group != run_coverage_group
+                or cur_section != run_section
+                or cur_setting != run_setting
+            ):
                 _flush()
             if not run:
                 run_section = cur_section
                 run_setting = cur_setting
+                run_coverage_group = cur_cov_group
             run.append((shot, plan))
         else:
             _flush()
@@ -2114,7 +2192,7 @@ def assemble(
         if analysis is not None or project.config.music.genre != "auto"
         else None
     )
-    if video_cfg.assembly_intercut and analysis is not None:
+    if _will_intercut(video_cfg, manifest, analysis):
         before_count = len(plans)
         plans = intercut_plans(
             plans,

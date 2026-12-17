@@ -1870,6 +1870,21 @@ class Shot(StrictModel):
         default=False,
         description="Opt-in multi-angle montage mode: allows internal cuts inside this clip.",
     )
+    coverage_group: str | None = Field(
+        default=None,
+        description=(
+            "Optional identifier grouping 2-3 shared A/B/C coverage takes that are "
+            "beat-locked and intercut together at assembly time."
+        ),
+    )
+    coverage_cut_times: list[float] = Field(
+        default_factory=list,
+        max_length=32,
+        description=(
+            "Optional interior beat-locked cut timestamps (in song seconds) preserved when "
+            "consolidating a rapid-cut burst into shared multi-take coverage clips."
+        ),
+    )
     internal_cuts: list[SubCutBlock] = Field(
         default_factory=list,
         max_length=16,
@@ -2130,6 +2145,33 @@ class Shot(StrictModel):
         if isinstance(value, bool):
             raise ValueError(f"{info.field_name} must be a number, not a boolean.")
         return value
+
+    @field_validator("coverage_group")
+    @classmethod
+    def _validate_coverage_group(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_safe_id(cleaned, "coverage_group")
+
+    @field_validator("coverage_cut_times", mode="before")
+    @classmethod
+    def _validate_coverage_cut_times(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("coverage_cut_times must be a list of timestamps.")
+        cleaned: list[float] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise ValueError("coverage_cut_times entries must be finite numbers.")
+            f = float(item)
+            if not math.isfinite(f) or f < 0.0:
+                raise ValueError("coverage_cut_times entries must be non-negative finite numbers.")
+            cleaned.append(f)
+        return sorted(set(cleaned))
 
     @field_validator("driving_video_retime", mode="before")
     @classmethod

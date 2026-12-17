@@ -1464,6 +1464,28 @@
           "title": "Allow Cuts",
           "type": "boolean"
         },
+        "coverage_group": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional identifier grouping 2-3 shared A/B/C coverage takes that are beat-locked and intercut together at assembly time.",
+          "title": "Coverage Group"
+        },
+        "coverage_cut_times": {
+          "description": "Optional interior beat-locked cut timestamps (in song seconds) preserved when consolidating a rapid-cut burst into shared multi-take coverage clips.",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 32,
+          "title": "Coverage Cut Times",
+          "type": "array"
+        },
         "internal_cuts": {
           "description": "Optional beat-timestamped internal sub-cuts rendered inside one clip when the active video workflow profile declares capabilities.supports_internal_cuts.",
           "items": {
