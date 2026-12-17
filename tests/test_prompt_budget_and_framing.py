@@ -180,8 +180,9 @@ def test_compose_still_prompt_collapses_duplicate_ref_blocks_and_fits_budget() -
     assert "Maintain" in composed[style_idx:]
     assert "Brass Compass" in composed[style_idx:]
 
-    # Prompt stays compact within the ~800-1,400 character budget target.
-    assert 600 <= len(composed) <= 1450
+    # Prompt stays compact (multi-paragraph bio and set description are condensed without
+    # clipping distinctive appearance or wardrobe clauses).
+    assert 600 <= len(composed) <= 1650
 
 
 def test_compose_still_prompt_injects_camera_angle_at_front_when_omitted_in_prose() -> None:

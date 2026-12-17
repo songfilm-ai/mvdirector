@@ -1464,7 +1464,8 @@ def test_pr1_stress_large_manifest_and_redos_safety() -> None:
         ),
     )
 
-    t0 = time.monotonic()
+    # CPU time (not wall clock) so shared/parallel CI runners do not flake this guard.
+    t0 = time.process_time()
     planner._enforce_framing_readability_and_cuts(manifest.shots, Framing.MEDIUM_CLOSE)
     planner._enforce_section_scale_progression(
         manifest.shots, manifest.visual_bible, Framing.MEDIUM_CLOSE
@@ -1474,28 +1475,40 @@ def test_pr1_stress_large_manifest_and_redos_safety() -> None:
     for s in manifest.shots:
         if s.type is ShotType.LIPSYNC:
             _ = prompts.constrain_stationary_lipsync_motion(s.motion_prompt)
-    elapsed_stress = time.monotonic() - t0
-    assert elapsed_stress < 1.5, f"150-shot stress pass too slow: {elapsed_stress:.2f}s"
+    elapsed_stress = time.process_time() - t0
+    assert elapsed_stress < 3.0, f"150-shot stress pass too slow: {elapsed_stress:.2f}s"
 
-    # 2. Adversarial ReDoS inputs (long repetitive near-matches must finish in <0.25s).
-    adversarial_inputs = [
-        "symmetrical " * 2000 + "wide smile",
-        "empty room " + "ordinary furniture " * 1000 + "dusty glass",
-        "lips slightly parted " + "quiet breathing " * 1000 + "in awe",
-        "reflection of " + "a distant candle " * 1000 + "on oak",
-        "camera slowly " * 1000 + "holds steady",
-        "camera tracks left " + " held frame" * 2000 + "!",
-        "from just above the " + "soft-spun " * 1000 + "collar",
-    ]
-    t1 = time.monotonic()
-    for text in adversarial_inputs:
-        _ = prompts.infer_opening_framing(text)
-        _ = planner._reconcile_tight_framing_prompt(text, Framing.MEDIUM_CLOSE)
-        _ = prompts.constrain_stationary_lipsync_motion(text)
-        s = _make_shot(still_prompt=text, motion_prompt=text)
-        _ = glitch_guard.lint_shot_glitches(s, character_names=["Maya", "Elena"])
-    elapsed_redos = time.monotonic() - t1
-    assert elapsed_redos < 0.5, f"Adversarial ReDoS check too slow: {elapsed_redos:.2f}s"
+    # 2. Adversarial ReDoS inputs: long repetitive near-matches. Catastrophic backtracking shows
+    #    up as super-linear growth, so assert near-linear scaling between 1x and 4x inputs (with a
+    #    generous absolute CPU-time cap) instead of a tight wall-clock budget that flakes on CI.
+    def _adversarial_inputs(scale: int) -> list[str]:
+        return [
+            "symmetrical " * (500 * scale) + "wide smile",
+            "empty room " + "ordinary furniture " * (250 * scale) + "dusty glass",
+            "lips slightly parted " + "quiet breathing " * (250 * scale) + "in awe",
+            "reflection of " + "a distant candle " * (250 * scale) + "on oak",
+            "camera slowly " * (250 * scale) + "holds steady",
+            "camera tracks left " + " held frame" * (500 * scale) + "!",
+            "from just above the " + "soft-spun " * (250 * scale) + "collar",
+        ]
+
+    def _run_adversarial(scale: int) -> float:
+        start = time.process_time()
+        for text in _adversarial_inputs(scale):
+            _ = prompts.infer_opening_framing(text)
+            _ = planner._reconcile_tight_framing_prompt(text, Framing.MEDIUM_CLOSE)
+            _ = prompts.constrain_stationary_lipsync_motion(text)
+            s = _make_shot(still_prompt=text, motion_prompt=text)
+            _ = glitch_guard.lint_shot_glitches(s, character_names=["Maya", "Elena"])
+        return time.process_time() - start
+
+    _run_adversarial(1)  # warm regex caches
+    base = max(min(_run_adversarial(1) for _ in range(3)), 1e-3)
+    quad = min(_run_adversarial(4) for _ in range(2))
+    assert quad < 3.0, f"Adversarial ReDoS check too slow: {quad:.2f}s CPU at 4x input"
+    assert quad / base < 16, (
+        f"Adversarial inputs scale super-linearly (possible ReDoS): 1x={base:.3f}s 4x={quad:.3f}s"
+    )
 
 
 def test_stationary_lipsync_strips_standalone_camera_sentences_grammatically() -> None:

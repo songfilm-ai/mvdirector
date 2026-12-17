@@ -406,6 +406,11 @@ _EXPLICIT_SOLO_VOCAL_RE = re.compile(
     r"(?:lead\s+)?(?:vocal(?:ist|s)?|singer)\b",
     re.IGNORECASE,
 )
+_BACKING_CALL_RESPONSE_RE = re.compile(
+    r"\bcall[- ]and[- ]response\s+"
+    r"(?:backing|background|crowd|ad[\s-]?libs?|harmon(?:y|ies)|echo(?:es)?)\b",
+    re.IGNORECASE,
+)
 _RAP_CUE_RE = re.compile(
     r"\b(?:rap|rapping|hip[- ]hop|trap|fast flow|double[- ]time|spoken word|"
     r"sprechgesang|staccato rap|chopper)\b",
@@ -928,12 +933,16 @@ def _detect_vocal_mode(
     has_male = bool(_EXPLICIT_MALE_VOCAL_RE.search(music_style))
     has_female = bool(_EXPLICIT_FEMALE_VOCAL_RE.search(music_style))
     duet_match = _DUET_CUE_RE.search(combined_cues)
-    # "call-and-response ad-libs" inside an explicitly solo style brief (e.g. solo female pop with
-    # self-harmonized ad-libs) is not a two-singer duet unless both genders or 2+ singers appear.
+    # "call-and-response ad-libs" inside an explicitly solo style brief, or
+    # "call-and-response backing/background/crowd vocals" alongside a single-gender lead vocal,
+    # is not a two-singer duet unless both genders or 2+ named singers appear.
+    single_gender_backing_cr = (has_male ^ has_female) and bool(
+        _BACKING_CALL_RESPONSE_RE.search(music_style)
+    )
     is_solo_call_response = (
         duet_match is not None
         and "call" in duet_match.group(0).lower()
-        and bool(_EXPLICIT_SOLO_VOCAL_RE.search(music_style))
+        and (bool(_EXPLICIT_SOLO_VOCAL_RE.search(music_style)) or single_gender_backing_cr)
         and not (has_male and has_female)
         and not _DUET_CUE_RE.search(
             _DUET_CUE_RE.sub(

@@ -208,13 +208,49 @@ _OVER_SHOULDER_NON_CAMERA_PREFIX_RE = re.compile(
     r"sling|straps?|slung|draped?|draping|tossed|thrown|carried|carrying|"
     r"hangs?|hanging|hung|resting|rests?|looped|across|wears?|wearing|"
     r"holds?|holding|glanc(?:e|es|ed|ing)|peeks?|peeking|peers?|peering|"
-    r"looks?\s+back|looking\s+back"
-    r")\s+(?:(?:loosely|casually|diagonally|tightly|back)\s+)*$",
+    r"looks?\s+back|looking\s+back|turning\s+back|turns?\s+back|"
+    r"ris(?:e|es|ing)|protrud(?:e|es|ing)|extend(?:s|ing)?|stick(?:s|ing)?|"
+    r"fall(?:s|ing)?|spill(?:s|ing)?|cascad(?:e|es|ing)|drift(?:s|ing)?|"
+    r"sweep(?:s|ing)?|float(?:s|ing)?|flick(?:s|ing)?|toss(?:es|ing)?"
+    r")\b",
+    re.IGNORECASE,
+)
+_OTS_VISIBLE_SUBJECT_RE = re.compile(
+    r"\b(?:"
+    r"in\s+profile|"
+    r"facing\s+(?:screen\s+(?:left|right)|the\s+(?:camera|lens)|forward|him|her|them)|"
+    r"eyes\s+(?:locked|fixed|meet(?:ing)?|glanc(?:e|ing)|lift(?:s|ing)?|wide|soft|gazing)|"
+    r"(?:her|his|their)\s+(?:face|gaze|eyes|lips|smile|grin|chin|jaw)\b|"
+    r"toward\s+the\s+(?:camera|lens)|"
+    r"across\s+the\s+(?:table|room|desk|counter|bar|booth)\b"
+    r")",
+    re.IGNORECASE,
+)
+_OTS_BEHIND_SHOULDER_RE = re.compile(
+    r"\bfrom\s+behind\s+(?:(?:the|a|an|his|her|their)\s+)?(?:[a-z]+'s\s+)?"
+    r"(?:(?:left|right)\s+)?shoulder\b",
     re.IGNORECASE,
 )
 _FRONTAL_FACIAL_CLAUSE_RE = re.compile(
     r"\b(?:eyes?|eyebrows?|brows?|nose|lips?|mouth|jawline|cheeks?|freckles?|beauty\s+mark|"
     r"eyeliner|lipstick|makeup|pupil|gaze)\b",
+    re.IGNORECASE,
+)
+_HEAD_AND_FACE_CLAUSE_RE = re.compile(
+    r"\b(?:eyes?|eyebrows?|brows?|eyelashes?|eyelids?|lashes|pupils?|irises?|gaze|"
+    r"nose|nostrils?|lips?|lipstick|mouth|teeth|smile|smiling|jaw|jawline|chin|"
+    r"cheeks?|cheekbones?|dimples?|forehead|temples?|ears?|earrings?|freckles?|"
+    r"beauty\s+mark|eyeliner|makeup|face|facial|beard|mustache|moustache|stubble|"
+    r"goatee|sideburns?|hair(?:style|line|cut)?|braids?|braided|ponytail|pigtails?|"
+    r"bun|bangs|fringe|curls?|curly|wavy|waves|bob|afro|dreadlocks?|locs|cornrows?|"
+    r"buzz[\s-]?cut|shaved\s+head|bald|glasses|spectacles|sunglasses|goggles|"
+    r"mask|eyepatch|hat|cap|beanie|beret|fedora|headband)\b",
+    re.IGNORECASE,
+)
+_HAND_ARM_DETAIL_RE = re.compile(
+    r"\b(?:hands?|fingers?|fingertips?|thumbs?|knuckles?|palms?|nails?|fingernails?|"
+    r"wrists?|wristbands?|forearms?|sleeves?|cuffs?|rings?|signet|watch(?:es)?|"
+    r"bracelets?|bangles?|gloves?|mittens?|gauntlets?|armbands?)\b",
     re.IGNORECASE,
 )
 _FACIAL_ACCESSORY_INVARIANT_RE = re.compile(
@@ -282,7 +318,15 @@ _BACKGROUND_CROWD_SILHOUETTE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _PLURAL_DISTANT_SILHOUETTE_PREFIX_RE = re.compile(
-    r"\b(?:distant|background|far[\s-]+off|anonymous|blurred)\b",
+    r"\b(?:distant|background|far[\s-]+off|anonymous|blurred|soft|secondary|dim)\b",
+    re.IGNORECASE,
+)
+_BACKGROUND_SILHOUETTE_SUFFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"behind\s+(?:her|him|them|the\s+(?:singer|lead|performer|vocalist|subject)|[A-Z][a-z]+)"
+    r"|in\s+the\s+(?:far\s+)?(?:background|distance)"
+    r"|at\s+the\s+(?:back|rear|far\s+edge)"
+    r")\b",
     re.IGNORECASE,
 )
 _OVERHEAD_WIDE_RE = re.compile(
@@ -313,7 +357,7 @@ _STATIC_CAMERA_MOTION_RE = re.compile(
     r"\b(?:"
     r"(?:static|locked[\s-]?off|locked|fixed|stationary|immobile|unmoving)\s+"
     r"(?:(?:wide|medium(?:[\s-]?close)?|close[\s-]?up|full|establishing|two|tight|overhead|low|high)\s+)?"
-    r"(?:camera|tripod|shot|frame|framing|lens|view|angle)|"
+    r"(?:camera|tripod|shot|frame|framing|lens|view|angle|hold)|"
     r"tripod[\s-]?locked|"
     r"on\s+a\s+(?:locked|static|fixed|stationary)\s+tripod|"
     r"camera\s+(?:stays?|remains?|holds?)\s+(?:still|static|locked|fixed|steady|stationary|motionless)|"
@@ -736,14 +780,7 @@ def sanitize_plastic_skin_words(text: str, *, style: str, youthful: bool = False
     table = _YOUTH_SKIN_REPLACEMENTS if youthful else _PLASTIC_SKIN_REPLACEMENTS
     for pattern, replacement in table:
         cleaned = pattern.sub(replacement, cleaned)
-    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
-    cleaned = re.sub(r":\s*[,;.]+", ".", cleaned)
-    cleaned = re.sub(r"\s+([,;:!?]|\.(?!\.\.))", r"\1", cleaned)
-    cleaned = re.sub(r"[,;:]+\.", ".", cleaned)
-    cleaned = re.sub(r"(?<!\.)\.\.(?!\.)", ".", cleaned)
-    cleaned = re.sub(r"\.{4,}", "...", cleaned)
-    cleaned = re.sub(r"(^|[.!?]\s+)[,;:]+\s*", r"\1", cleaned)
-    return re.sub(r"\s{2,}", " ", cleaned).strip()
+    return _cleanup_scrubbed_text(cleaned)
 
 
 def strip_camera_brand_jargon(text: str) -> str:
@@ -751,11 +788,7 @@ def strip_camera_brand_jargon(text: str) -> str:
     if not text:
         return text
     cleaned = _CAMERA_BRAND_JARGON_RE.sub("", text)
-    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
-    cleaned = re.sub(r"\(\s*\)", "", cleaned)
-    cleaned = re.sub(r"\s+([,;:!?]|\.(?!\.\.))", r"\1", cleaned)
-    cleaned = re.sub(r"(^|[.!?]\s+)[,;:]+\s*", r"\1", cleaned)
-    return re.sub(r"\s{2,}", " ", cleaned).strip()
+    return _cleanup_scrubbed_text(cleaned)
 
 
 def strip_still_words(motion_text: str) -> str:
@@ -812,14 +845,28 @@ _INSTRUMENT_ARRANGEMENT_RULES: tuple[tuple[re.Pattern[str], re.Pattern[str], str
     ),
     (
         re.compile(
-            r"\b(?:with|to|on|at)\s+(?:the\s+|each\s+|every\s+)?"
-            r"(?:heavy\s+|sharp\s+|crisp\s+|driving\s+)?"
+            r"\b(?:with|to|on|at)\s+"
+            r"(?:"
+            r"(?:the|each|every)\s+"
+            r"(?:(?:heavy|sharp|crisp|driving|punchy|tight|steady|deep|loud|soft|offbeat)\s+)?"
+            r"(?:snare(?:\s+(?:drum|hits?))?|kick(?:\s+(?:drum(?:\s+hits?)?|hits?))?|"
+            r"hi[\s-]?hats?(?:\s+hits?)?|rim[\s-]?shots?(?:\s+hits?)?|"
+            r"bass\s+drums?(?:\s+hits?)?|cymbals?(?:\s+(?:crash(?:es)?|swells?|hits?))?|"
+            r"percussion(?:\s+hits?)?)"
+            r"(?:\s+and\s+(?:the\s+)?"
+            r"(?:snare(?:\s+(?:drum|hits?))?|kick(?:\s+(?:drum(?:\s+hits?)?|hits?))?|"
+            r"hi[\s-]?hats?(?:\s+hits?)?|rim[\s-]?shots?(?:\s+hits?)?|"
+            r"bass\s+drums?(?:\s+hits?)?|cymbals?(?:\s+(?:crash(?:es)?|swells?|hits?))?))?"
+            r"|"
+            r"(?:(?:heavy|sharp|crisp|driving|punchy|tight|steady|deep)\s+)?"
             r"(?:snare\s+hits?|kick\s+drum(?:\s+hits?)?|hi[\s-]?hat\s+hits?|"
-            r"cymbal\s+(?:crash|swells?|hits?)|percussion\s+hits?)\b",
+            r"rim[\s-]?shot\s+hits?|bass\s+drum\s+hits?|"
+            r"cymbal\s+(?:crash(?:es)?|swells?|hits?)|percussion\s+hits?)"
+            r")\b",
             re.IGNORECASE,
         ),
         re.compile(
-            r"\b(?:drum(?:s|mer|kit|sticks?)?|snare|cymbal|timpani|"
+            r"\b(?:drum(?:s|mer|kit|sticks?)?|snare|hi[\s-]?hat|rim[\s-]?shot|cymbal|timpani|"
             r"percussion|tambourine|bongo|conga)\b",
             re.IGNORECASE,
         ),
@@ -878,15 +925,227 @@ _LIPSYNC_OPEN_VOWEL_RE = re.compile(
     r"open\s+vowels?\b",
     re.IGNORECASE,
 )
-_SCRUB_MULTI_COMMA_RE = re.compile(r" ?, ?(?:, ?)+")
-_SCRUB_SPACE_PUNCT_RE = re.compile(r" ([,.;:!?])")
-_SCRUB_LEADING_PUNCT_RE = re.compile(r"(^|[.!?] )[,;:]+ ?")
+_SCRUB_MULTI_COMMA_RE = re.compile(r"\s*,\s*(?:,\s*)+")
+_SCRUB_EMPTY_PARENS_RE = re.compile(r"\(\s*\)")
+_SCRUB_COLON_PUNCT_RE = re.compile(r":\s*[,;.]+")
+_SCRUB_SPACE_PUNCT_RE = re.compile(r" +([,;:]|\.(?!\.\.)|[!?])")
+_SCRUB_PUNCT_BEFORE_STOP_RE = re.compile(r"[,;:]+\s*([.!?])")
+_SCRUB_DOUBLE_PERIOD_RE = re.compile(r"(?<!\.)\.\.(?!\.)")
+_SCRUB_QUAD_PERIOD_RE = re.compile(r"\.{4,}")
+_SCRUB_LEADING_PUNCT_RE = re.compile(r"(^|[.!?]\s+)[,;:]+\s*")
+_SCRUB_DANGLING_TAIL_RE = re.compile(
+    r"(?:[,;:]? +|(?<=^)|(?<=[.!?] ))"
+    r"\b(?:and|or|but|nor|with|without|of|into|onto|toward|towards|featuring|plus|a|an|the)\b"
+    r"[,;:]*(?=[.!?;]|$)",
+    re.IGNORECASE,
+)
+_INDEFINITE_ARTICLE_RE = re.compile(r"\b(a|an)\s+([A-Za-z][A-Za-z0-9'-]*)", re.IGNORECASE)
+_SILENT_H_ARTICLE_RE = re.compile(r"^(?:hour|honest|honor|honour|heir)", re.IGNORECASE)
+_CONSONANT_VOWEL_ARTICLE_RE = re.compile(
+    r"^(?:eu|ew|one(?=$|-|ness)|once(?=$|-)|"
+    r"uni(?:form|vers|que|t(?=$|s$|ed$|ing$|y$|ies$|ary$|-)|on|son|corn|cycle|sex|"
+    r"lateral|fy|fied|fying|directional|polar)|"
+    r"use(?:$|d|ful|less|r)|usual|usurp|utensil|utilit|utopi|ukulele|ubiquit|"
+    r"uranium|ukrain|ugand|uruguay|utah)",
+    re.IGNORECASE,
+)
+_VOWEL_SOUND_LETTERS = frozenset("AEFHILMNORSX")
+_VOWEL_SOUND_INITIALISMS = frozenset(
+    {
+        "led",
+        "leds",
+        "suv",
+        "suvs",
+        "faq",
+        "faqs",
+        "foh",
+        "mba",
+        "mfa",
+        "mit",
+        "mri",
+        "nra",
+        "nsa",
+        "sat",
+        "sec",
+        "seo",
+        "sla",
+        "sms",
+        "sos",
+        "sql",
+        "sse",
+        "ssh",
+        "ssl",
+        "sso",
+        "xlr",
+        "xmas",
+    }
+)
+_CONSONANT_SOUND_INITIALISMS = frozenset(
+    {
+        "usb",
+        "ufo",
+        "ufos",
+        "url",
+        "urls",
+        "uk",
+        "un",
+        "us",
+        "usa",
+        "uv",
+        "ui",
+        "ux",
+        "uae",
+        "upc",
+        "ups",
+    }
+)
+_ARTICLE_SKIP_FOLLOWERS = frozenset(
+    {
+        "and",
+        "or",
+        "is",
+        "are",
+        "was",
+        "were",
+        "if",
+        "it",
+        "at",
+        "in",
+        "of",
+        "on",
+        "as",
+        "into",
+        "onto",
+        "off",
+        "about",
+        "above",
+        "across",
+        "after",
+        "against",
+        "along",
+        "among",
+        "around",
+        "under",
+        "until",
+        "upon",
+    }
+)
 _ARRANGEMENT_RULE_HINTS: tuple[tuple[str, ...], ...] = (
     ("brass", "horn"),
     ("brass", "horn"),
-    ("snare", "kick", "hat", "cymbal", "percussion"),
+    (
+        "snare",
+        "kick",
+        "hat",
+        "cymbal",
+        "percussion",
+        "rimshot",
+        "rim shot",
+        "rim-shot",
+        "bass drum",
+    ),
     ("string", "synth", "pad", "chord", "piano", "guitar", "orchestra"),
 )
+_CLOSED_MOUTH_HUM_VERB_RE = re.compile(
+    r"\b(hums?|humming)\s+"
+    r"(?:(?:softly|gently|quietly|low|along|to\s+(?:himself|herself|themselves))\s+){0,2}"
+    r"(?:with\s+)?(?:(?:her|his|their)\s+)?"
+    r"(?:"
+    r"(?:mouth|lips?)\s+(?:(?:gently|softly|firmly|tightly|quietly)\s+)?"
+    r"(?:closed|shut|sealed|pressed\s+(?:shut|closed|together))"
+    r"|(?:gently\s+|softly\s+|firmly\s+|tightly\s+|quietly\s+)?"
+    r"(?:closed|shut|sealed|pressed)\s+(?:mouth|lips?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_VOCAL_HUM_VERB_RE = re.compile(
+    r"\b(hums?|humming)\b"
+    r"(?=\s+(?:softly|gently|quietly|low|along|to\s+(?:himself|herself|themselves)|"
+    r"a\s+(?:soft|quiet|low|gentle)\s+(?:tune|melody|note))\b)",
+    re.IGNORECASE,
+)
+_ENV_HUM_PREFIX_RE = re.compile(
+    r"\b(?:neon|sign|signs|light|lights|bulb|bulbs|fluorescent|lamp|lamps|fridge|"
+    r"refrigerator|engine|engines|motor|motors|generator|machine|machines|projector|"
+    r"fan|fans|city|street|traffic|amp|amplifier|speaker|speakers|radio|transformer|"
+    r"wire|wires|room|hall|crowd|wind|drone|synth|organ|chord|bass)\s+(?:[a-z]+\s+)?$",
+    re.IGNORECASE,
+)
+_CLOSED_MOUTH_STATIC_RE = re.compile(
+    r"\b(?:(?:with|in)\s+(?:(?:a|an|her|his|their)\s+)?|"
+    r"(?:keeping|holding)\s+(?:(?:her|his|their)\s+)?)?"
+    r"(?:"
+    r"closed[\s-]+mouth(?:\s+(?:hum(?:ming|s)?|melody|tune|smile|expression))?|"
+    r"(?:(?:gently|softly|firmly|tightly|quietly)\s+)?"
+    r"(?:closed|shut|sealed|pressed)\s+(?:lips?|mouth)"
+    r"(?:\s+in\s+(?:a\s+)?(?:(?:soft|gentle|quiet|low|subtle)\s+)?hum)?|"
+    r"(?:(?:her|his|their)\s+)?mouth\s+(?:(?:is|stays?|remains?|kept|held)\s+)?"
+    r"(?:(?:gently|softly|firmly|tightly|quietly|relaxed\s+and|still|kept|held)\s+){0,2}"
+    r"(?:closed|shut|sealed|pressed\s+(?:shut|closed|together))"
+    r"(?:\s+in\s+(?:a\s+)?(?:(?:soft|gentle|quiet|low|subtle)\s+)?hum)?|"
+    r"(?:(?:her|his|their)\s+)?lips?\s+(?:(?:are|stay|remain|kept|held)\s+)?"
+    r"(?:(?:gently|softly|firmly|tightly|quietly)\s+){0,2}"
+    r"(?:closed|shut|sealed|pressed\s+(?:shut|closed|together))"
+    r"(?:\s+in\s+(?:a\s+)?(?:(?:soft|gentle|quiet|low|subtle)\s+)?hum)?"
+    r")\b",
+    re.IGNORECASE,
+)
+_LISTENER_CLOSED_MOUTH_PREFIX_RE = re.compile(
+    r"\b(?:listen(?:s|ing)?|watch(?:es|ing)?|react(?:s|ing)?|not\s+singing)\b[^.;!?]{0,40}$",
+    re.IGNORECASE,
+)
+
+
+def _needs_an_article(word: str) -> bool:
+    """True when English phonetics choose ``an`` rather than ``a`` before ``word``."""
+    low = word.lower()
+    if len(word) >= 2 and word[0].isalpha() and word[1] in "-0123456789":
+        return word[0].upper() in _VOWEL_SOUND_LETTERS
+    head = word.split("-", 1)[0]
+    head_low = head.lower()
+    stem = head[:-1] if (len(head) >= 3 and head.endswith("s") and head[:-1].isupper()) else head
+    is_acronym = len(stem) >= 2 and stem.isupper() and stem.isalpha()
+    if is_acronym:
+        if head_low in _CONSONANT_SOUND_INITIALISMS:
+            return False
+        if head_low in _VOWEL_SOUND_INITIALISMS:
+            return True
+        if not any(ch in "AEIOU" for ch in stem):
+            return stem[0] in _VOWEL_SOUND_LETTERS
+    if _SILENT_H_ARTICLE_RE.match(low):
+        return True
+    if _CONSONANT_VOWEL_ARTICLE_RE.match(low):
+        return False
+    return low[0] in "aeiou"
+
+
+def _fix_indefinite_articles(text: str) -> str:
+    """Fix ``a``/``an`` mismatches left behind by clause/modifier scrubbing."""
+    if not text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        article, word = match.group(1), match.group(2)
+        if word.lower() in _ARTICLE_SKIP_FOLLOWERS:
+            return match.group(0)
+        # Uppercase "A" immediately after a word (e.g., "Room A orange") is a label, not an article.
+        if article == "A" and match.start() > 0:
+            before = text[: match.start()].rstrip()
+            if before and before[-1].isalnum():
+                return match.group(0)
+        want_an = _needs_an_article(word)
+        is_an = article.lower() == "an"
+        if want_an == is_an:
+            return match.group(0)
+        if article.isupper() and len(article) > 1:
+            fixed = "AN" if want_an else "A"
+        elif article[0].isupper():
+            fixed = "An" if want_an else "A"
+        else:
+            fixed = "an" if want_an else "a"
+        return f"{fixed} {word}"
+
+    return _INDEFINITE_ARTICLE_RE.sub(_replace, text)
 
 
 def _collapse_spaces_if_needed(text: str) -> str:
@@ -898,16 +1157,34 @@ def _collapse_spaces_if_needed(text: str) -> str:
 
 
 def _cleanup_scrubbed_text(text: str) -> str:
+    """Repair punctuation, dangling conjunctions/prepositions, and ``a``/``an`` after scrubbing."""
     cleaned = _collapse_spaces_if_needed(text)
     if not cleaned:
         return ""
+    if "(" in cleaned:
+        cleaned = _SCRUB_EMPTY_PARENS_RE.sub("", cleaned)
     if "," in cleaned:
         cleaned = _SCRUB_MULTI_COMMA_RE.sub(", ", cleaned)
+    if ":" in cleaned:
+        cleaned = _SCRUB_COLON_PUNCT_RE.sub(".", cleaned)
     if any(ch in cleaned for ch in ",.;:!?"):
         cleaned = _SCRUB_SPACE_PUNCT_RE.sub(r"\1", cleaned)
+        cleaned = _SCRUB_PUNCT_BEFORE_STOP_RE.sub(r"\1", cleaned)
+    for _ in range(4):
+        updated = _SCRUB_DANGLING_TAIL_RE.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = _collapse_spaces_if_needed(updated)
+        if any(ch in cleaned for ch in ",.;:!?"):
+            cleaned = _SCRUB_SPACE_PUNCT_RE.sub(r"\1", cleaned)
+            cleaned = _SCRUB_PUNCT_BEFORE_STOP_RE.sub(r"\1", cleaned)
+    if ".." in cleaned:
+        cleaned = _SCRUB_DOUBLE_PERIOD_RE.sub(".", cleaned)
+        cleaned = _SCRUB_QUAD_PERIOD_RE.sub("...", cleaned)
     if "," in cleaned or ";" in cleaned or ":" in cleaned:
         cleaned = _SCRUB_LEADING_PUNCT_RE.sub(r"\1", cleaned)
-    return _collapse_spaces_if_needed(cleaned)
+    cleaned = _collapse_spaces_if_needed(cleaned)
+    return _fix_indefinite_articles(cleaned)
 
 
 def scrub_audio_arrangement_cues(motion_text: str, *, visual_context: str = "") -> str:
@@ -970,11 +1247,45 @@ def scrub_emissive_eye_glitches(
     return _cleanup_scrubbed_text(cleaned)
 
 
+def _hum_to_sing(verb: str) -> str:
+    low = verb.lower()
+    if low == "humming":
+        out = "singing"
+    elif low == "hums":
+        out = "sings"
+    else:
+        out = "sing"
+    return out.capitalize() if verb and verb[0].isupper() else out
+
+
+def is_closed_mouth_hum_motion(motion_text: str) -> bool:
+    """True when ``motion_text`` explicitly stages a closed mouth, sealed lips, or vocal hum."""
+    cleaned = " ".join((motion_text or "").split())
+    if not cleaned:
+        return False
+    low = cleaned.lower()
+    if not any(tok in low for tok in ("mouth", "lip", "hum")):
+        return False
+    if _CLOSED_MOUTH_HUM_VERB_RE.search(cleaned):
+        return True
+    for match in _VOCAL_HUM_VERB_RE.finditer(cleaned):
+        prefix = cleaned[max(0, match.start() - 48) : match.start()]
+        if not _ENV_HUM_PREFIX_RE.search(prefix):
+            return True
+    for match in _CLOSED_MOUTH_STATIC_RE.finditer(cleaned):
+        prefix = cleaned[max(0, match.start() - 60) : match.start()]
+        if _LISTENER_CLOSED_MOUTH_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
 def scrub_lipsync_mouth_conflicts(motion_text: str) -> str:
-    """Remove lyric-quoted timing cues and jaw-shape mechanics that fight audio-driven lip-sync."""
+    """Remove lyric-quoted timing cues, jaw mechanics, and closed-mouth/hum contradictions."""
     cleaned = " ".join(motion_text.split())
     if not cleaned:
         return ""
+    started_upper = cleaned[0].isupper()
     if "'" in cleaned or '"' in cleaned:
         cleaned = _LIPSYNC_QUOTED_TIMING_RE.sub("", cleaned)
     low = cleaned.lower()
@@ -982,7 +1293,29 @@ def scrub_lipsync_mouth_conflicts(motion_text: str) -> str:
         cleaned = _LIPSYNC_JAW_WIDE_RE.sub("singing with expressive intensity", cleaned)
     if "vowel" in low:
         cleaned = _LIPSYNC_OPEN_VOWEL_RE.sub("with natural vocal expression", cleaned)
-    return _cleanup_scrubbed_text(cleaned)
+    if "hum" in low:
+        cleaned = _CLOSED_MOUTH_HUM_VERB_RE.sub(lambda m: _hum_to_sing(m.group(1)), cleaned)
+
+        def _replace_vocal_hum(match: re.Match[str]) -> str:
+            prefix = cleaned[max(0, match.start() - 48) : match.start()]
+            if _ENV_HUM_PREFIX_RE.search(prefix):
+                return match.group(0)
+            return _hum_to_sing(match.group(1))
+
+        cleaned = _VOCAL_HUM_VERB_RE.sub(_replace_vocal_hum, cleaned)
+    if "mouth" in low or "lip" in low or "hum" in low:
+
+        def _strip_closed_mouth(match: re.Match[str]) -> str:
+            prefix = cleaned[max(0, match.start() - 60) : match.start()]
+            if _LISTENER_CLOSED_MOUTH_PREFIX_RE.search(prefix):
+                return match.group(0)
+            return ""
+
+        cleaned = _CLOSED_MOUTH_STATIC_RE.sub(_strip_closed_mouth, cleaned)
+    cleaned = _cleanup_scrubbed_text(cleaned)
+    if started_upper and cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned
 
 
 def scrub_freeze_words(motion_text: str) -> str:
@@ -1105,21 +1438,33 @@ def rewrite_sheet_asymmetry_for_viewer(description: str, layout: str) -> str:
 
 
 def is_rear_view_prompt(text: str) -> bool:
-    """True when ``text`` specifies over-the-shoulder or back-of-head staging."""
+    """True when ``text`` stages the primary subject facing away with face out of view."""
     for match in _REAR_VIEW_RE.finditer(text):
-        if _OVER_SHOULDER_MATCH_RE.match(match.group(0)):
-            prefix = text[max(0, match.start() - 48) : match.start()]
-            if _OVER_SHOULDER_NON_CAMERA_PREFIX_RE.search(prefix):
+        matched_text = match.group(0)
+        is_ots = bool(_OVER_SHOULDER_MATCH_RE.match(matched_text)) or bool(
+            _OTS_BEHIND_SHOULDER_RE.search(text[max(0, match.start() - 12) : match.end() + 40])
+        )
+        if is_ots:
+            clause_prefix = re.split(r"[.!?;:\n]", text[: match.start()])[-1]
+            if _OVER_SHOULDER_NON_CAMERA_PREFIX_RE.search(clause_prefix):
+                continue
+            # Classic over-the-shoulder (OTS) framing looks past a foreground shoulder toward a
+            # facing or profile primary subject; never hide the primary subject's face when the
+            # prompt explicitly describes their visible face, eyes, gaze, or profile.
+            if _OTS_VISIBLE_SUBJECT_RE.search(text):
                 continue
         return True
     return False
 
 
 def is_silhouette_prompt(text: str) -> bool:
-    """True when ``text`` explicitly stages the subject as a backlit/dark silhouette."""
+    """True when ``text`` explicitly stages the primary subject as a backlit/dark silhouette."""
     for match in _SILHOUETTE_RE.finditer(text):
         clause_prefix = re.split(r"[,.;:!?()]", text[: match.start()])[-1]
+        clause_suffix = re.split(r"[,.;:!?()]", text[match.end() :])[0]
         if _BACKGROUND_CROWD_SILHOUETTE_PREFIX_RE.search(clause_prefix):
+            continue
+        if _BACKGROUND_SILHOUETTE_SUFFIX_RE.search(clause_suffix):
             continue
         if match.group(0).lower().endswith("s") and _PLURAL_DISTANT_SILHOUETTE_PREFIX_RE.search(
             clause_prefix
@@ -1322,6 +1667,22 @@ def is_distant_subject_prompt(text: str) -> bool:
     return bool(_SUBJECT_NOUN_RE.search(text) and _BACKGROUND_DISTANCE_RE.search(text))
 
 
+def has_unnegated_face_focus(text: str) -> bool:
+    """True when ``text`` contains a non-negated, in-frame face/portrait focus cue."""
+    if not text:
+        return False
+    for match in _HANDS_DETAIL_EXCLUDE_RE.finditer(text):
+        clause_prefix = re.split(r"[,.;:!?()]", text[: match.start()])[-1]
+        if _HANDS_EXCLUDE_NEG_PREFIX_RE.search(clause_prefix):
+            continue
+        tail = _HANDS_EXCLUDE_INLINE_PAREN_RE.sub("", text[match.end() :], count=1)
+        clause_suffix = re.split(r"[,.;:!?()]", tail, maxsplit=1)[0]
+        if _HANDS_EXCLUDE_OUT_SUFFIX_RE.match(clause_suffix):
+            continue
+        return True
+    return False
+
+
 def is_hands_detail_prompt(text: str) -> bool:
     """True when ``text`` is a hands/fingers-only insert shot with no face/portrait cues.
 
@@ -1332,16 +1693,16 @@ def is_hands_detail_prompt(text: str) -> bool:
     hands_text = _BOTANICAL_PALM_RE.sub(" ", text)
     if not (_HANDS_DETAIL_RE.search(hands_text) and _HANDS_DETAIL_CUE_RE.search(text)):
         return False
-    for match in _HANDS_DETAIL_EXCLUDE_RE.finditer(text):
-        clause_prefix = re.split(r"[,.;:!?()]", text[: match.start()])[-1]
-        if _HANDS_EXCLUDE_NEG_PREFIX_RE.search(clause_prefix):
-            continue
-        tail = _HANDS_EXCLUDE_INLINE_PAREN_RE.sub("", text[match.end() :], count=1)
-        clause_suffix = re.split(r"[,.;:!?()]", tail, maxsplit=1)[0]
-        if _HANDS_EXCLUDE_OUT_SUFFIX_RE.match(clause_suffix):
-            continue
+    return not has_unnegated_face_focus(text)
+
+
+def is_non_facial_detail_prompt(text: str) -> bool:
+    """True when ``text`` is a hands-only insert or a non-facial macro detail shot."""
+    if not text:
         return False
-    return True
+    if is_hands_detail_prompt(text):
+        return True
+    return is_macro_detail_prompt(text) and not has_unnegated_face_focus(text)
 
 
 def is_face_obscured_prompt(text: str) -> bool:
@@ -1484,8 +1845,34 @@ def scrub_frontal_facial_details(description: str, *, preserve_accessories: bool
         ):
             continue
         kept.append(part.strip() + sep)
-    cleaned = " ".join(kept).strip().rstrip(",;").strip()
-    return cleaned or description
+    cleaned = _cleanup_scrubbed_text(" ".join(kept).strip().rstrip(",;").strip())
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return description
+    return cleaned
+
+
+def scrub_head_and_facial_details(description: str, *, allow_empty: bool = False) -> str:
+    """Remove facial and hair clauses for hands-only / non-facial macro inserts.
+
+    Preserves hand, wrist, sleeve, cuff, ring, watch, glove, bracelet, and clothing-arm details
+    so tight detail frames stay consistent without pulling the model toward a head/face portrait.
+    """
+    clauses = re.split(r"([,;.])", description)
+    kept: list[str] = []
+    i = 0
+    while i < len(clauses):
+        part = clauses[i]
+        sep = clauses[i + 1] if i + 1 < len(clauses) else ""
+        i += 2
+        if not part.strip():
+            continue
+        if _HEAD_AND_FACE_CLAUSE_RE.search(part) and not _HAND_ARM_DETAIL_RE.search(part):
+            continue
+        kept.append(part.strip() + sep)
+    cleaned = _cleanup_scrubbed_text(" ".join(kept).strip().rstrip(",;").strip())
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return "" if allow_empty else description
+    return cleaned
 
 
 def scrub_lower_body_wardrobe(
@@ -1514,6 +1901,7 @@ def scrub_lower_body_wardrobe(
             _UPPER_BODY_WARDROBE_RE.search(sentence)
             or _FRONTAL_FACIAL_CLAUSE_RE.search(sentence)
             or _HEAD_FACIAL_INVARIANT_RE.search(sentence)
+            or (not include_waist and _HAND_ARM_DETAIL_RE.search(sentence))
         ):
             continue
         clauses = re.split(r"([,;.])", sentence)
@@ -1541,11 +1929,13 @@ def scrub_lower_body_wardrobe(
                         sent_kept.append(stripped + sep)
                 continue
             sent_kept.append(part.strip() + sep)
-        rebuilt = " ".join(sent_kept).strip().rstrip(",;").strip()
-        if rebuilt:
+        rebuilt = _cleanup_scrubbed_text(" ".join(sent_kept).strip().rstrip(",;").strip())
+        if re.search(r"[A-Za-z0-9]", rebuilt):
             kept.append(rebuilt)
-    cleaned = " ".join(kept).strip().rstrip(",;").strip()
-    return cleaned if (cleaned or allow_empty) else description
+    cleaned = _cleanup_scrubbed_text(" ".join(kept).strip().rstrip(",;").strip())
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return "" if allow_empty else description
+    return cleaned
 
 
 _LOW_PRIORITY_TAIL_PREFIXES: tuple[str, ...] = (
@@ -1556,20 +1946,159 @@ _LOW_PRIORITY_TAIL_PREFIXES: tuple[str, ...] = (
     "Avoid camera choices:",
     "Avoid lighting choices:",
 )
+_TRAILING_DANGLING_WORDS = frozenset(
+    {
+        "a",
+        "across",
+        "against",
+        "along",
+        "although",
+        "among",
+        "an",
+        "and",
+        "any",
+        "around",
+        "as",
+        "at",
+        "behind",
+        "below",
+        "beneath",
+        "beside",
+        "between",
+        "beyond",
+        "both",
+        "but",
+        "by",
+        "carrying",
+        "deeply",
+        "draped",
+        "each",
+        "every",
+        "facing",
+        "fastened",
+        "featuring",
+        "firmly",
+        "for",
+        "from",
+        "gently",
+        "her",
+        "his",
+        "holding",
+        "in",
+        "inside",
+        "into",
+        "its",
+        "leaning",
+        "lightly",
+        "lined",
+        "looking",
+        "my",
+        "near",
+        "nor",
+        "of",
+        "off",
+        "on",
+        "onto",
+        "or",
+        "our",
+        "out",
+        "over",
+        "paired",
+        "past",
+        "pinned",
+        "plus",
+        "quite",
+        "rather",
+        "revealing",
+        "rising",
+        "showing",
+        "sits",
+        "sitting",
+        "slightly",
+        "so",
+        "softly",
+        "standing",
+        "some",
+        "such",
+        "that",
+        "the",
+        "their",
+        "these",
+        "this",
+        "those",
+        "though",
+        "through",
+        "throughout",
+        "to",
+        "toward",
+        "towards",
+        "trimmed",
+        "tucked",
+        "under",
+        "underneath",
+        "upon",
+        "very",
+        "via",
+        "wearing",
+        "whereas",
+        "which",
+        "while",
+        "who",
+        "whose",
+        "with",
+        "within",
+        "without",
+        "yet",
+        "your",
+    }
+)
+_CLAUSE_BOUNDARY_RE = re.compile(r"(?:[,;—–]|\s-\s)")
+
+
+def _strip_dangling_tail(chunk: str) -> str:
+    """Remove unbalanced openers, trailing punctuation, and dangling trailing function words."""
+    text = chunk.rstrip(" ,;:-—–")
+    if text.count('"') % 2 == 1:
+        text = text[: text.rfind('"')].rstrip(" ,;:-—–")
+    if text.count("(") > text.count(")"):
+        text = text[: text.rfind("(")].rstrip(" ,;:-—–")
+    words = text.split()
+    while words:
+        last = words[-1].rstrip(" ,;:-—–")
+        if not last or last.lower() in _TRAILING_DANGLING_WORDS:
+            words.pop()
+            if words:
+                words[-1] = words[-1].rstrip(" ,;:-—–")
+            continue
+        break
+    return " ".join(words).rstrip(" ,;:-—–")
 
 
 def _trim_sentence_to_budget(sentence: str, max_chars: int) -> str:
-    """Trim a single long sentence cleanly on a word boundary to fit within ``max_chars``."""
+    """Trim a single long sentence cleanly on a clause or word boundary within ``max_chars``."""
     if len(sentence) <= max_chars:
         return sentence
     if max_chars <= 1:
         return ""
     # Reserve 1 char for a trailing period when truncating mid-sentence.
     cutoff = max_chars - 1
-    chunk = sentence[:cutoff]
-    if " " in chunk:
-        chunk = chunk.rsplit(" ", 1)[0]
-    chunk = chunk.rstrip(" ,;:-")
+    raw_chunk = sentence[:cutoff]
+    min_clause_len = max(18, cutoff // 3)
+    # Prefer a clean clause boundary (comma, semicolon, dash) when enough prose precedes it.
+    clause_candidates = [
+        m.start() for m in _CLAUSE_BOUNDARY_RE.finditer(raw_chunk) if m.start() >= min_clause_len
+    ]
+    chunk = ""
+    for pos in reversed(clause_candidates):
+        candidate = _strip_dangling_tail(raw_chunk[:pos])
+        if len(candidate) >= min_clause_len:
+            chunk = candidate
+            break
+    if not chunk:
+        word_chunk = raw_chunk
+        if cutoff < len(sentence) and sentence[cutoff] not in " \t\n,.;:!?—–" and " " in word_chunk:
+            word_chunk = word_chunk.rsplit(" ", 1)[0]
+        chunk = _strip_dangling_tail(word_chunk)
     if not chunk:
         return ""
     if chunk[-1] not in ".!?":
@@ -2866,18 +3395,31 @@ _AXIAL_CORRIDOR_SPACE_RE = re.compile(
 )
 
 
-def _format_framing_scale_note(note: str, *, non_eye_level: bool) -> str:
-    """Strip eye-height placement claims when the shot uses a non-eye-level elevation."""
+_SYMMETRICAL_FRAMING_CUE_RE = re.compile(
+    r"\b(?:symmetrical|symmetry|centered|central|one[\s-]+point(?:\s+perspective)?)\b",
+    re.IGNORECASE,
+)
+_CANDID_OFFCENTER_CLAUSE_RE = re.compile(
+    r",\s*candid\s+off[\s-]+center\s+(?:framing|blocking)",
+    re.IGNORECASE,
+)
+
+
+def _format_framing_scale_note(note: str, *, non_eye_level: bool, symmetrical: bool = False) -> str:
+    """Strip eye-height claims on non-eye-level shots and off-center cues on symmetrical shots."""
+    result = note
+    if symmetrical:
+        result = _CANDID_OFFCENTER_CLAUSE_RE.sub("", result)
     if not non_eye_level:
-        return note
-    if note == CAMERA_PLACEMENT_NOTE:
+        return result
+    if result == CAMERA_PLACEMENT_NOTE:
         return (
             "Camera positioned in open floor space at the shot's angle; "
             "no solid furniture occluding the subject."
         )
-    stripped = _EYE_HEIGHT_PREFIX_RE.sub("", note).strip()
+    stripped = _EYE_HEIGHT_PREFIX_RE.sub("", result).strip()
     if not stripped:
-        return note
+        return result
     return stripped[0].upper() + stripped[1:]
 
 
@@ -3041,6 +3583,7 @@ def _still_ref_role(
     prop_name: str | None = None,
     fallback_wardrobe: bool = False,
     adapt_plate_fidelity: bool = False,
+    shows_performers: bool = True,
 ) -> str | None:
     if name == "reference_image" and fallback_wardrobe:
         return (
@@ -3049,7 +3592,9 @@ def _still_ref_role(
         )
     if name == "set_image":
         fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
-        return f"the location: place the performers in that location and {fidelity}"
+        if shows_performers:
+            return f"the location: place the performers in that location and {fidelity}"
+        return f"the location: {fidelity}"
     role = _STILL_REF_ROLES.get(name)
     if role is not None:
         return role
@@ -3085,11 +3630,16 @@ def _still_reference_note(
     prop_names: Mapping[str, str] | None = None,
     fallback_wardrobe: bool = False,
     adapt_plate_fidelity: bool = False,
+    shows_performers: bool = True,
 ) -> str | None:
     plate_fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
     if bound_references is None:
         if not plate_attached:
             return None
+        if not shows_performers:
+            if reference_notation == "tags":
+                return f"References: @image1 shows the location ({plate_fidelity})."
+            return f"The attached reference image shows the location: {plate_fidelity}."
         if fallback_wardrobe:
             if reference_notation == "tags":
                 return (
@@ -3123,6 +3673,7 @@ def _still_reference_note(
             prop_name=(prop_names or {}).get(name),
             fallback_wardrobe=fallback_wardrobe,
             adapt_plate_fidelity=adapt_plate_fidelity,
+            shows_performers=shows_performers,
         )
         if role is not None:
             active.append((name, role))
@@ -3203,12 +3754,11 @@ def sanitize_wardrobe_description(text: str) -> str:
     if not raw:
         return ""
     cleaned = _WARDROBE_STAGING_FURNITURE_RE.sub("", raw)
-    cleaned = re.sub(r"\s*([,;])\s*(?:[,;]\s*)+", r"\1 ", cleaned)
-    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = _cleanup_scrubbed_text(cleaned)
     cleaned = re.sub(r"^[,.;:\s]+|[,;\s]+$", "", cleaned)
     cleaned = re.sub(r"\b(?:and|with)\s*$", "", cleaned, flags=re.IGNORECASE).strip(" ,;")
-    cleaned = " ".join(cleaned.split())
-    return cleaned if cleaned else raw
+    cleaned = _cleanup_scrubbed_text(cleaned)
+    return cleaned if re.search(r"[A-Za-z0-9]", cleaned) else raw
 
 
 def _format_character_sheet(
@@ -3666,8 +4216,151 @@ def filter_style_particulates(style: str, context: str) -> str:
     return ", ".join(p for p in kept if p)
 
 
-def _scoped_style(manifest: Manifest, shots: Sequence[Shot]) -> str:
-    """Global style scoped to the given shots' own prompts and set descriptions."""
+_STYLE_TRANSITION_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:slow|soft|gentle|cross[\s-]?|lap[\s-]?|dreamy\s+)?dissolves?"
+    r"|cross[\s-]?fades?"
+    # Only editorial fades: "fade to black", "fade-in/out", "slow fades between scenes" -
+    # never a plain verb such as "colors that fade into shadow".
+    r"|fades?\s+to\s+(?:black|white)|fade[\s-]?(?:ins?|outs?)\b(?!\s+(?:of|from|into))"
+    r"|(?:slow|soft|gentle|quick|long)\s+fades?|fades?\s+between"
+    r"|(?:hard|quick|rapid|fast|jump|match|whip|montage)\s+cuts?"
+    r")\b",
+    re.IGNORECASE,
+)
+_STYLE_CAMERA_MOTION_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:slow|measured|gentle|smooth|sweeping|kinetic|floating|fluid|dynamic|steady)\s+"
+    r"(?:(?:measured|smooth|slow|gentle)\s+)?camera\s+(?:moves?|movements?|motion|drifts?|glides?)"
+    r"|camera\s+(?:moves?|movements?|motion)"
+    r"|handheld\s+(?:camera|sway|bounce|drift|motion|movement|feel)"
+    r"|(?:dolly|tracking|crane|gimbal|steadicam)\s+(?:moves?|movements?|shots?|glides?)"
+    r"|whip[\s-]?pans?|snap[\s-]?zooms?"
+    r")\b",
+    re.IGNORECASE,
+)
+_STYLE_WIDE_FRAME_CLAUSE_RE = re.compile(
+    r"\b(?:wide\s+(?:frames?|shots?|framing)|wide[\s-]shot\s+framing|expansive\s+wide\s+frames?)\b",
+    re.IGNORECASE,
+)
+_STYLE_TIGHT_FRAME_CLAUSE_RE = re.compile(
+    r"\b(?:tight\s+close[\s-]?ups?|intimate\s+close[\s-]?up\s+framing)\b",
+    re.IGNORECASE,
+)
+_NON_LATIN_SCRIPT_RUN_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]+"
+)
+_PAREN_ANNOTATION_RE = re.compile(r"\s*\([^)]{1,80}\)")
+_PLURAL_PROP_CUE_RE = re.compile(
+    r"\b(?:pair\s+of|pairs\s+of|set\s+of|twin|couple\s+of|"
+    r"two\s+(?:identical|matching|worn|small|large|wooden|ceramic|metal|glass|silver|gold|plain)?\s*[a-z]+|"
+    r"claves|earrings|boots|shoes|gloves|mugs|keys|dice|drumsticks|sticks|headphones|glasses|spectacles)\b",
+    re.IGNORECASE,
+)
+_TIGHT_ANGLE_CONFLICT_WORD_RE = re.compile(
+    # "wide-angle" names a lens, not a framing scale: keep it ("low wide-angle" must not
+    # become "low -angle"). Drop a degree adverb with the word so no "slightly" dangles.
+    r"\b(?:(?:slightly|very|extra|ultra|super|fairly|quite)\s+)?"
+    r"(?:wide(?![\s-]*angle)|establishing|panoramic|full[\s-]+body)\b",
+    re.IGNORECASE,
+)
+
+
+def _prompt_character_label(character: Character, fallback: str = "performer") -> str:
+    """Clean character display name for visual prompts (drops parenthetical notes & mixed CJK)."""
+    raw = (character.name or "").strip()
+    if not raw:
+        return fallback
+    cleaned = _PAREN_ANNOTATION_RE.sub("", raw).strip()
+    # Drop trailing role glosses after a comma (e.g. "Alex Park, lead guitarist" -> "Alex Park").
+    if "," in cleaned:
+        head = cleaned.split(",", 1)[0].strip()
+        if head:
+            cleaned = head
+    # When Latin text is present alongside CJK/Hangul/Kana, drop the non-Latin script run so
+    # image/video text encoders do not hallucinate floating script glyphs on screen.
+    if re.search(r"[A-Za-z]", cleaned) and _NON_LATIN_SCRIPT_RUN_RE.search(cleaned):
+        cleaned = _NON_LATIN_SCRIPT_RUN_RE.sub("", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;:-/()")
+    return cleaned or raw or fallback
+
+
+def _humanize_prop_label(raw_label: str, bible_props: Sequence[object] = ()) -> str:
+    """Resolve snake_case prop IDs to human display names from ``bible_props``."""
+    cleaned = (raw_label or "").strip()
+    if not cleaned:
+        return ""
+    low = cleaned.casefold()
+    for prop in bible_props:
+        pid = (getattr(prop, "id", None) or "").strip()
+        pname = (getattr(prop, "name", None) or "").strip()
+        if pid and pid.casefold() == low and pname:
+            return pname
+        if pname and pname.casefold() == low:
+            return pname
+    if "_" in cleaned and " " not in cleaned:
+        return cleaned.replace("_", " ").strip()
+    return cleaned
+
+
+def _is_plural_or_paired_prop(name: str, description: str = "") -> bool:
+    """True when a hero prop inherently represents a pair or set rather than a single object."""
+    return bool(_PLURAL_PROP_CUE_RE.search(f"{name} {description[:120]}"))
+
+
+def _sanitize_camera_angle_for_framing(angle_text: str, framing: Framing) -> str:
+    """Strip conflicting wide/establishing tokens from ``camera_angle`` on tight shots."""
+    cleaned = (angle_text or "").strip()
+    if not cleaned or framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        return cleaned
+    if not _TIGHT_ANGLE_CONFLICT_WORD_RE.search(cleaned):
+        return cleaned
+    stripped = _TIGHT_ANGLE_CONFLICT_WORD_RE.sub("", cleaned)
+    stripped = re.sub(r"\s*,\s*,+", ", ", stripped)
+    stripped = re.sub(r"\s{2,}", " ", stripped).strip(" ,;:-")
+    return stripped
+
+
+def _filter_style_for_shot(
+    style: str,
+    *,
+    framing: Framing | None = None,
+    strip_transitions: bool = False,
+    strip_camera_motion: bool = False,
+) -> str:
+    """Remove global style clauses that contradict a specific shot's framing, lock, or take mode."""
+    cleaned = (style or "").strip()
+    if not cleaned or not (framing is not None or strip_transitions or strip_camera_motion):
+        return cleaned
+    kept: list[str] = []
+    for part in re.split(r"[,;]+|(?<=[.!?])\s+", cleaned):
+        clause = part.strip().rstrip(".!?")
+        if not clause:
+            continue
+        if strip_transitions and _STYLE_TRANSITION_CLAUSE_RE.search(clause):
+            continue
+        if strip_camera_motion and _STYLE_CAMERA_MOTION_CLAUSE_RE.search(clause):
+            continue
+        if framing in (
+            Framing.CLOSE_UP,
+            Framing.MEDIUM_CLOSE,
+        ) and _STYLE_WIDE_FRAME_CLAUSE_RE.search(clause):
+            continue
+        if framing is Framing.WIDE and _STYLE_TIGHT_FRAME_CLAUSE_RE.search(clause):
+            continue
+        kept.append(clause)
+    return ", ".join(kept)
+
+
+def _scoped_style(
+    manifest: Manifest,
+    shots: Sequence[Shot],
+    *,
+    framing: Framing | None = None,
+    strip_transitions: bool = False,
+    strip_camera_motion: bool = False,
+) -> str:
+    """Global style scoped to the given shots' prompts, set descriptions, and shot constraints."""
     bible = manifest.visual_bible
     texts: list[str] = []
     for shot in shots:
@@ -3679,7 +4372,13 @@ def _scoped_style(manifest: Manifest, shots: Sequence[Shot]) -> str:
             shot.video.prompt_override or "",
             scene.description if scene is not None else "",
         ]
-    return filter_style_particulates(bible.style, " ".join(t for t in texts if t))
+    scoped = filter_style_particulates(bible.style, " ".join(t for t in texts if t))
+    return _filter_style_for_shot(
+        scoped,
+        framing=framing,
+        strip_transitions=strip_transitions,
+        strip_camera_motion=strip_camera_motion,
+    )
 
 
 def _format_plate_prompt(manifest: Manifest, set_name: str, template: str, **extra: str) -> str:
@@ -4025,6 +4724,7 @@ def _compact_identity_anchor(
     pin_details: bool = True,
     fallback_wardrobe: bool = False,
     hide_facial: bool = False,
+    hide_head_and_face: bool = False,
     preserve_accessories: bool = True,
 ) -> str:
     """Short 1-2 sentence identity anchor + active wardrobe state when visual refs are attached."""
@@ -4033,24 +4733,33 @@ def _compact_identity_anchor(
     resolved = state_id
     if resolved and character.state(resolved) is None and character.wardrobe:
         resolved = character.wardrobe[0].id
+    include_waist = framing is Framing.CLOSE_UP and not hide_head_and_face
     appearance = character.appearance.strip()
-    if hide_facial:
+    if hide_head_and_face:
+        appearance = scrub_head_and_facial_details(appearance, allow_empty=True)
+    elif hide_facial:
         appearance = scrub_frontal_facial_details(
             appearance, preserve_accessories=preserve_accessories
         )
-    short_app = _first_sentences_summary(appearance, max_sentences=1, max_chars=90)
+    short_app = (
+        _first_sentences_summary(appearance, max_sentences=2, max_chars=160) if appearance else ""
+    )
     parts: list[str] = [short_app] if short_app else []
     state = character.state(resolved) if resolved else None
     if state is not None and state.description.strip():
         wear = state.description.strip()
         if framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
-            wear = scrub_lower_body_wardrobe(wear, include_waist=(framing is Framing.CLOSE_UP))
-        if hide_facial:
+            wear = scrub_lower_body_wardrobe(
+                wear, include_waist=include_waist, allow_empty=hide_head_and_face
+            )
+        if wear and hide_head_and_face:
+            wear = scrub_head_and_facial_details(wear, allow_empty=True)
+        elif wear and hide_facial:
             wear = scrub_frontal_facial_details(wear, preserve_accessories=preserve_accessories)
         short_wear = (
             _sentence(wear)
             if fallback_wardrobe
-            else _first_sentences_summary(wear, max_sentences=1, max_chars=95)
+            else _first_sentences_summary(wear, max_sentences=2, max_chars=220)
         )
         if short_wear:
             parts.append(f"Wearing: {short_wear}")
@@ -4058,16 +4767,18 @@ def _compact_identity_anchor(
         pinned = character.pinned()
         if pinned and framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
             pinned = scrub_lower_body_wardrobe(
-                pinned, include_waist=(framing is Framing.CLOSE_UP), allow_empty=True
+                pinned, include_waist=include_waist, allow_empty=True
             )
-        if pinned and hide_facial:
+        if pinned and hide_head_and_face:
+            pinned = scrub_head_and_facial_details(pinned, allow_empty=True)
+        elif pinned and hide_facial:
             pinned = scrub_frontal_facial_details(pinned, preserve_accessories=preserve_accessories)
         pinned = pinned.strip()
         if pinned:
-            short_pin = _first_sentences_summary(pinned, max_sentences=1, max_chars=80)
+            full_pin = _sentence(pinned)
             joined_so_far = " ".join(parts).casefold()
-            if short_pin and short_pin.rstrip(".").casefold() not in joined_so_far:
-                parts.append(f"Always: {short_pin}")
+            if full_pin and full_pin.rstrip(".").casefold() not in joined_so_far:
+                parts.append(f"Always: {full_pin}")
     return " ".join(parts).strip()
 
 
@@ -4077,6 +4788,7 @@ def _look(
     *,
     framing: Framing | None = None,
     pin_details: bool = True,
+    hide_head_and_face: bool = False,
 ) -> str:
     """Appearance and costume, plus the details pinned for every still of this character.
 
@@ -4092,12 +4804,32 @@ def _look(
     resolved = state_id
     if resolved and character.state(resolved) is None and character.wardrobe:
         resolved = character.wardrobe[0].id
+    include_waist = framing is Framing.CLOSE_UP and not hide_head_and_face
+    if hide_head_and_face:
+        app_part = scrub_head_and_facial_details(character.appearance.strip(), allow_empty=True)
+        parts: list[str] = [_sentence(app_part)] if app_part else []
+        state = character.state(resolved) if resolved else None
+        if state is not None and state.description.strip():
+            wear = state.description.strip()
+            if framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+                wear = scrub_lower_body_wardrobe(wear, include_waist=False, allow_empty=True)
+            if wear:
+                wear = scrub_head_and_facial_details(wear, allow_empty=True)
+            if wear:
+                parts.append(f"Wearing: {_sentence(wear)}")
+        if pin_details:
+            pinned = character.pinned()
+            if pinned and framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+                pinned = scrub_lower_body_wardrobe(pinned, include_waist=False, allow_empty=True)
+            if pinned:
+                pinned = scrub_head_and_facial_details(pinned, allow_empty=True)
+            if pinned:
+                parts.append(f"Always: {_sentence(pinned)}")
+        return " ".join(parts).strip()
     described = character.describe(resolved)
     if framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) and " Wearing: " in described:
         app_part, wear_part = described.split(" Wearing: ", 1)
-        trimmed_wear = scrub_lower_body_wardrobe(
-            wear_part, include_waist=(framing is Framing.CLOSE_UP)
-        )
+        trimmed_wear = scrub_lower_body_wardrobe(wear_part, include_waist=include_waist)
         described = f"{app_part} Wearing: {trimmed_wear}".strip()
     if not pin_details:
         return described
@@ -4630,6 +5362,7 @@ def _compose_unified_prose_ref_block(
     effective_wide: bool,
     adapt_plate_fidelity: bool,
     face_hidden: bool | None = None,
+    non_facial_detail: bool = False,
 ) -> str | None:
     """Build ONE concise ``Picture N defines ...`` mapping block (no duplicated ordinal prose)."""
     plate_fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
@@ -4651,19 +5384,32 @@ def _compose_unified_prose_ref_block(
         return None
     slot_notes: list[str] = []
     p_label = (
-        (visible[0][1].name or visible[0][0] or "the primary singer") if visible else "the singer"
+        _prompt_character_label(visible[0][1], visible[0][0] or "the primary singer")
+        if visible
+        else "the singer"
     )
     for slot_idx, param in enumerate(bound_references, start=1):
         if param == "reference_image":
             if fallback_wardrobe:
-                slot_notes.append(
-                    f"Picture {slot_idx} defines ONLY {p_label}'s face and hair "
-                    "(replace their outfit with the wardrobe below)"
-                )
+                if non_facial_detail:
+                    slot_notes.append(
+                        f"Picture {slot_idx} defines {p_label}'s skin tone and proportions "
+                        "(replace their outfit with the wardrobe below)"
+                    )
+                else:
+                    slot_notes.append(
+                        f"Picture {slot_idx} defines ONLY {p_label}'s face and hair "
+                        "(replace their outfit with the wardrobe below)"
+                    )
             elif silhouette:
                 slot_notes.append(
                     f"Picture {slot_idx} defines ONLY {p_label}'s silhouette outline "
                     "and hair shape (ignore its bright studio lighting)"
+                )
+            elif non_facial_detail:
+                slot_notes.append(
+                    f"Picture {slot_idx} defines {p_label}'s skin tone, hands, and sleeve/wardrobe "
+                    "details"
                 )
             elif distant_wide:
                 slot_notes.append(
@@ -4692,11 +5438,15 @@ def _compose_unified_prose_ref_block(
             slot_notes.append(f"Picture {slot_idx} defines {p_label}'s three-quarter view")
         elif (char_idx := _extra_reference_index(param)) is not None and char_idx < len(visible):
             default_label = "the second performer" if char_idx == 1 else f"performer {char_idx + 1}"
-            s_label = visible[char_idx][1].name or visible[char_idx][0] or default_label
+            s_label = _prompt_character_label(
+                visible[char_idx][1], visible[char_idx][0] or default_label
+            )
             slot_notes.append(f"Picture {slot_idx} defines {s_label}'s appearance")
         elif (face_idx := _extra_face_index(param)) is not None and face_idx < len(visible):
             default_label = "the second performer" if face_idx == 1 else f"performer {face_idx + 1}"
-            s_label = visible[face_idx][1].name or visible[face_idx][0] or default_label
+            s_label = _prompt_character_label(
+                visible[face_idx][1], visible[face_idx][0] or default_label
+            )
             if hide_face_ref:
                 slot_notes.append(f"Picture {slot_idx} defines {s_label}'s head shape and hair")
             else:
@@ -4727,35 +5477,6 @@ def _compose_unified_prose_ref_block(
     return "; ".join(slot_notes) + "."
 
 
-_TRAILING_DANGLING_WORDS = frozenset(
-    {
-        "a",
-        "an",
-        "and",
-        "as",
-        "at",
-        "beside",
-        "by",
-        "for",
-        "from",
-        "in",
-        "into",
-        "near",
-        "of",
-        "on",
-        "or",
-        "over",
-        "the",
-        "through",
-        "to",
-        "toward",
-        "under",
-        "while",
-        "with",
-    }
-)
-
-
 def _pose_prop_continuity_echo(
     raw_still: str,
     camera_angle: str,
@@ -4769,18 +5490,10 @@ def _pose_prop_continuity_echo(
     first_sent = re.split(r"(?<=[.!?])\s+", raw_still.strip(), maxsplit=1)[0].strip().rstrip(".!?")
     snippet = ""
     if len(first_sent.split()) >= 3:
-        if len(first_sent) <= 68:
+        if len(first_sent) <= 72:
             snippet = first_sent
         else:
-            chunk = first_sent[:68].rsplit(" ", 1)[0].rstrip(" ,;:-")
-            if chunk.count('"') % 2 == 1:
-                chunk = chunk[: chunk.rfind('"')].rstrip(" ,;:-")
-            if chunk.count("(") > chunk.count(")"):
-                chunk = chunk[: chunk.rfind("(")].rstrip(" ,;:-")
-            words = chunk.split()
-            while len(words) > 3 and words[-1].lower() in _TRAILING_DANGLING_WORDS:
-                words.pop()
-            snippet = " ".join(words).rstrip(" ,;:-")
+            snippet = _trim_sentence_to_budget(first_sent, 72).rstrip(" .!?,;:-")
     angle_clean = camera_angle.strip()
     angle_tag = (
         f" ({angle_clean})"
@@ -4840,8 +5553,9 @@ def resolve_still_intent(manifest: Manifest, shot: Shot) -> StillIntent:
     lipsync = shot.type is ShotType.LIPSYNC
     silhouette = shot.type.shows_singer and is_silhouette_prompt(raw_still)
     rear_view = shot.type.shows_singer and not lipsync and is_rear_view_prompt(raw_still)
+    non_facial_detail = shot.type is ShotType.PERFORMANCE and is_non_facial_detail_prompt(raw_still)
     non_portrait_performance = shot.type is ShotType.PERFORMANCE and (
-        rear_view or silhouette or is_hands_detail_prompt(raw_still)
+        rear_view or silhouette or non_facial_detail
     )
     framing = effective_shot_framing(
         shot, raw_still, non_portrait_performance=non_portrait_performance
@@ -4853,7 +5567,7 @@ def resolve_still_intent(manifest: Manifest, shot: Shot) -> StillIntent:
         face = FaceVisibility.HIDDEN
     elif lipsync:
         face = FaceVisibility.SHOWN
-    elif shot.type.shows_singer and (rear_view or distant_wide):
+    elif shot.type.shows_singer and (rear_view or distant_wide or non_facial_detail):
         face = FaceVisibility.HIDDEN
     else:
         face = FaceVisibility.UNCONSTRAINED
@@ -4871,6 +5585,7 @@ def resolve_still_intent(manifest: Manifest, shot: Shot) -> StillIntent:
         rear_view=rear_view,
         distant_wide=distant_wide,
         non_portrait_performance=non_portrait_performance,
+        non_facial_detail=non_facial_detail,
         dance_full_body=dance_full_body,
         stylized=stylized,
         wants_headroom=wants_headroom,
@@ -4950,7 +5665,7 @@ def compose_still_clauses(
             "dance_anchor",
             framing=effective_framing,
         )
-    angle_text = shot.camera_angle.strip()
+    angle_text = _sanitize_camera_angle_for_framing(shot.camera_angle, effective_framing)
     if (
         angle_text
         and not _EYE_LEVEL_ONLY_RE.match(angle_text)
@@ -4966,33 +5681,61 @@ def compose_still_clauses(
         for prop in bible.resolve_props(shot.props)
         if not is_prop_excluded_or_destroyed(prop.name, prop.id, raw_still)
     ]
+    human_bound_prop_names = (
+        {
+            role: _humanize_prop_label(raw_name, bible.props)
+            for role, raw_name in bound_prop_names.items()
+        }
+        if bound_prop_names is not None
+        else None
+    )
+    singular_props = [
+        prop
+        for prop in resolved_props
+        if not _is_plural_or_paired_prop(prop.name, prop.description)
+    ]
     macro_broll_cu = (
         shot.type is ShotType.BROLL
         and effective_framing is Framing.CLOSE_UP
         and is_macro_detail_prompt(raw_still)
     )
 
-    def _hero_prop_clause(prop_name: str, prop_desc: str) -> str:
+    def _hero_prop_clause(
+        prop_name: str, prop_desc: str, *, include_singularity: bool = True
+    ) -> str:
         if macro_broll_cu and _is_large_scale_prop(prop_desc):
             return (
                 f"Hero prop detail ({prop_name}): keep the camera tightly cropped on the macro "
                 "surface/detail described above rather than pulling back to show the full object."
             )
         short_desc = _first_sentences_summary(prop_desc, max_sentences=1, max_chars=110)
-        return f"Hero prop ({prop_name}): {short_desc} Render a single instance of this prop."
+        if include_singularity and not _is_plural_or_paired_prop(prop_name, prop_desc):
+            return f"Hero prop ({prop_name}): {short_desc} Render a single instance of this prop."
+        return f"Hero prop ({prop_name}): {short_desc}"
 
     if resolved_props:
         if props_attached:
-            if bound_prop_names is not None:
-                attached_names = list(dict.fromkeys(bound_prop_names.values()))
+            if human_bound_prop_names is not None:
+                attached_names = list(dict.fromkeys(human_bound_prop_names.values()))
             else:
                 attached_names = [p.name for p in resolved_props]
             if attached_names:
-                add(
-                    f"Match prop reference ({', '.join(attached_names)}). "
-                    "Render strictly one single instance of each referenced hero prop.",
-                    "prop_reference",
+                attached_plural = any(
+                    _is_plural_or_paired_prop(p.name, p.description)
+                    for p in resolved_props
+                    if p.name in attached_names
                 )
+                if attached_plural:
+                    add(
+                        f"Match prop reference ({', '.join(attached_names)}).",
+                        "prop_reference",
+                    )
+                else:
+                    add(
+                        f"Match prop reference ({', '.join(attached_names)}). "
+                        "Render strictly one single instance of each referenced hero prop.",
+                        "prop_reference",
+                    )
             attached_set = {name.casefold() for name in attached_names}
             for prop in resolved_props:
                 if prop.name.casefold() not in attached_set and prop.description:
@@ -5016,31 +5759,41 @@ def compose_still_clauses(
         ref_note = _compose_unified_prose_ref_block(
             bound_references,
             visible=visible,
-            prop_names=bound_prop_names,
+            prop_names=human_bound_prop_names,
             fallback_wardrobe=fallback_wardrobe,
             silhouette=silhouette,
             distant_wide=distant_wide,
             effective_wide=effective_wide,
             adapt_plate_fidelity=adapt_plate,
             face_hidden=face_hidden,
+            non_facial_detail=intent.non_facial_detail,
         )
     else:
         ref_note = _still_reference_note(
             plate_attached,
             reference_notation,
             bound_references,
-            prop_names=bound_prop_names,
+            prop_names=human_bound_prop_names,
             fallback_wardrobe=fallback_wardrobe,
             adapt_plate_fidelity=adapt_plate,
+            shows_performers=shot.type.shows_singer or bool(visible),
         )
     if ref_note is not None:
         add(ref_note, "reference_note")
     elif fallback_wardrobe:
-        add(
-            "Wardrobe change: keep ONLY the character's face and hair from the reference image "
-            "and replace their outfit completely with the wardrobe described below.",
-            "fallback_wardrobe",
-        )
+        if intent.non_facial_detail:
+            add(
+                "Wardrobe change: match the character's skin tone and proportions from the "
+                "reference image and replace their outfit completely with the wardrobe described "
+                "below.",
+                "fallback_wardrobe",
+            )
+        else:
+            add(
+                "Wardrobe change: keep ONLY the character's face and hair from the reference image "
+                "and replace their outfit completely with the wardrobe described below.",
+                "fallback_wardrobe",
+            )
     has_char_ref = bool(
         shot.type.shows_singer
         and (
@@ -5110,7 +5863,9 @@ def compose_still_clauses(
     singing_ids = {cid for cid, _, _ in singing if cid is not None}
     if intent.face is FaceVisibility.SHOWN:
         if len(singing) >= 2:
-            names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
+            names = join_names(
+                [_prompt_character_label(c, cid or "performer") for cid, c, _ in singing]
+            )
             prefix = "Both" if len(singing) == 2 else "All singers (" + names + ")"
             face_line = (
                 f"Both {names} singing together, both faces clearly visible and "
@@ -5120,8 +5875,12 @@ def compose_still_clauses(
             )
         elif len(visible) > 1 and len(singing) == 1:
             solo_id, solo_char, _ = singing[0]
-            solo_label = solo_char.name or solo_id or "lead"
-            listeners = [c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id]
+            solo_label = _prompt_character_label(solo_char, solo_id or "lead")
+            listeners = [
+                _prompt_character_label(c, cid or "performer")
+                for cid, c, _ in visible
+                if cid != solo_id
+            ]
             listener_text = join_names(listeners)
             verb = "listen" if len(listeners) > 1 else "listens"
             mouth_noun = "mouths" if len(listeners) > 1 else "mouth"
@@ -5149,16 +5908,23 @@ def compose_still_clauses(
             scale_note = _STYLIZED_FRAMING_SCALE_NOTE.get(effective_framing)
         if scale_note is None:
             scale_note = _FRAMING_SCALE_NOTE.get(effective_framing, CAMERA_PLACEMENT_NOTE)
+        symmetrical_framing = bool(_SYMMETRICAL_FRAMING_CUE_RE.search(f"{angle_text} {raw_still}"))
         if non_portrait_performance and not effective_wide:
             add(
                 _format_framing_scale_note(
-                    CAMERA_PLACEMENT_NOTE, non_eye_level=intent.non_eye_level
+                    CAMERA_PLACEMENT_NOTE,
+                    non_eye_level=intent.non_eye_level,
+                    symmetrical=symmetrical_framing,
                 ),
                 "camera_placement",
             )
         else:
             add(
-                _format_framing_scale_note(scale_note, non_eye_level=intent.non_eye_level),
+                _format_framing_scale_note(
+                    scale_note,
+                    non_eye_level=intent.non_eye_level,
+                    symmetrical=symmetrical_framing,
+                ),
                 "framing_scale_note",
                 framing=effective_framing,
             )
@@ -5191,8 +5957,9 @@ def compose_still_clauses(
                 "rear_view",
                 face=FaceVisibility.HIDDEN,
             )
-        hide_facial = intent.rear_view or silhouette or effective_wide
-        preserve_facial_accessories = not (intent.rear_view or silhouette)
+        hide_head_and_face = intent.non_facial_detail
+        hide_facial = intent.rear_view or silhouette or effective_wide or hide_head_and_face
+        preserve_facial_accessories = not (intent.rear_view or silhouette or hide_head_and_face)
         has_lipsync = any(s.type is ShotType.LIPSYNC for s in manifest.shots)
         lead_noun = "The singer" if has_lipsync else "The character"
 
@@ -5212,6 +5979,7 @@ def compose_still_clauses(
                         else uses_fallback_wardrobe_sheet(character, state_id)
                     ),
                     hide_facial=hide_facial,
+                    hide_head_and_face=hide_head_and_face,
                     preserve_accessories=preserve_facial_accessories,
                 )
             look = _look(
@@ -5219,8 +5987,9 @@ def compose_still_clauses(
                 state_id,
                 framing=effective_framing,
                 pin_details=pin_character_details,
+                hide_head_and_face=hide_head_and_face,
             )
-            if look and hide_facial:
+            if look and hide_facial and not hide_head_and_face:
                 look = scrub_frontal_facial_details(
                     look, preserve_accessories=preserve_facial_accessories
                 )
@@ -5233,18 +6002,18 @@ def compose_still_clauses(
                 if len(manifest.characters) <= 1 or char_id is None:
                     add(f"{lead_noun}: {look}", "character_look")
                 else:
-                    label = character.name or char_id
+                    label = _prompt_character_label(character, char_id)
                     add(f"{lead_noun} ({label}): {look}", "character_look")
         elif not silhouette and len(visible) > 1:
             primary_id, primary_char, primary_state = visible[0]
             lead_look = _character_look(0, primary_char, primary_state)
             if lead_look:
-                label = primary_char.name or primary_id or "lead"
+                label = _prompt_character_label(primary_char, primary_id or "lead")
                 add(f"{lead_noun} ({label}): {lead_look}", "character_look")
             for sec_idx, (sec_id, sec_char, sec_state) in enumerate(visible[1:], start=1):
                 sec_look = _character_look(sec_idx, sec_char, sec_state)
                 if sec_look:
-                    sec_label = sec_char.name or sec_id or "performer"
+                    sec_label = _prompt_character_label(sec_char, sec_id or "performer")
                     role_prefix = (
                         f"Co-singer in frame ({sec_label})"
                         if sec_id in singing_ids
@@ -5259,7 +6028,13 @@ def compose_still_clauses(
         scene.name if scene is not None else shot.setting,
         scene.description if scene is not None else "",
     )
-    shot_style = _scoped_style(manifest, [shot])
+    shot_style = _scoped_style(
+        manifest,
+        [shot],
+        framing=effective_framing,
+        strip_transitions=True,
+        strip_camera_motion=True,
+    )
     if bible.world_facts:
         ledger = build_ledger_from_facts(
             (f.entity, f.attribute, f.value, f.start_shot, f.irreversible)
@@ -5310,8 +6085,8 @@ def compose_still_clauses(
         add(text, "bible_constraint")
     echo = _pose_prop_continuity_echo(
         raw_still,
-        shot.camera_angle,
-        [p.name for p in resolved_props if p.name],
+        angle_text,
+        [p.name for p in singular_props if p.name],
         has_subject=bool(visible),
     )
     if echo:
@@ -5373,13 +6148,18 @@ def _video_reference_note(
     bound_references: list[str] | None,
     *,
     prop_names: Mapping[str, str] | None = None,
+    shows_performers: bool = True,
 ) -> str | None:
     """Reference-image role cue for R2V video models (``@image1`` is the starting still frame)."""
     if not bound_references:
         return None
     active: list[tuple[str, str]] = []
     for name in bound_references:
-        role = _still_ref_role(name, prop_name=(prop_names or {}).get(name))
+        role = _still_ref_role(
+            name,
+            prop_name=(prop_names or {}).get(name),
+            shows_performers=shows_performers,
+        )
         if role is not None:
             active.append((name, role))
     if not active:
@@ -5405,8 +6185,15 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
     raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
     raw_motion = (shot.video.prompt_override or shot.motion_prompt).strip()
     rear_view = shot.type is not ShotType.LIPSYNC and is_rear_view_prompt(raw_still)
-    effective_framing = effective_shot_framing(shot, raw_motion, secondary_text=raw_still)
-    hide_facial = rear_view or effective_framing is Framing.WIDE
+    non_facial_detail = shot.type is ShotType.PERFORMANCE and is_non_facial_detail_prompt(raw_still)
+    effective_framing = effective_shot_framing(
+        shot,
+        raw_motion,
+        secondary_text=raw_still,
+        non_portrait_performance=rear_view or non_facial_detail,
+    )
+    hide_facial = rear_view or effective_framing is Framing.WIDE or non_facial_detail
+    include_waist = effective_framing is Framing.CLOSE_UP and not non_facial_detail
     multi = len(visible) > 1 or len(manifest.characters) > 1
     clauses: list[str] = []
     for cid, char, _ in visible:
@@ -5417,15 +6204,17 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
             continue
         if effective_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
             pinned = scrub_lower_body_wardrobe(
-                pinned, include_waist=(effective_framing is Framing.CLOSE_UP), allow_empty=True
+                pinned, include_waist=include_waist, allow_empty=True
             )
-        if pinned and hide_facial:
+        if pinned and non_facial_detail:
+            pinned = scrub_head_and_facial_details(pinned, allow_empty=True)
+        elif pinned and hide_facial:
             pinned = scrub_frontal_facial_details(pinned, preserve_accessories=not rear_view)
         pinned = pinned.strip()
         if not pinned:
             continue
         if multi:
-            label = char.name or cid or "performer"
+            label = _prompt_character_label(char, cid or "performer")
             clauses.append(f"Always ({label}): {_sentence(pinned)}")
         else:
             clauses.append(f"Always: {_sentence(pinned)}")
@@ -5437,7 +6226,7 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
         if asym_clauses:
             asym_text = ", ".join(asym_clauses)
             if multi:
-                label = char.name or cid or "performer"
+                label = _prompt_character_label(char, cid or "performer")
                 clauses.append(
                     f"Preserve exact left/right placement: {label} — {_sentence(asym_text)}"
                 )
@@ -6009,6 +6798,12 @@ def resolve_motion_intent(
     never independently reach opposite conclusions (e.g. hard cuts vs a locked single take).
     """
     raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
+    motion_src = shot.video.prompt_override or shot.motion_prompt
+    empty_lyrics_closed_mouth = (
+        shot.type is ShotType.LIPSYNC
+        and not (shot.lyrics or "").strip()
+        and (is_closed_mouth_hum_motion(motion_src) or is_closed_mouth_hum_motion(raw_still))
+    )
     if shot.video.prompt_override:
         raw_motion = scrub_freeze_words(strip_still_words(shot.video.prompt_override))
     else:
@@ -6023,7 +6818,7 @@ def resolve_motion_intent(
         sanitized = scrub_emissive_eye_glitches(
             sanitized, visual_context=visual_context, style=manifest.visual_bible.style
         )
-        if shot.type is ShotType.LIPSYNC:
+        if shot.type is ShotType.LIPSYNC and not empty_lyrics_closed_mouth:
             sanitized = scrub_lipsync_mouth_conflicts(sanitized)
         raw_motion = sanitized
 
@@ -6062,9 +6857,12 @@ def resolve_motion_intent(
     else:
         camera = CameraMotion.UNSPECIFIED
 
-    if shot.type is ShotType.LIPSYNC:
+    non_facial_detail = shot.type is ShotType.PERFORMANCE and is_non_facial_detail_prompt(raw_still)
+    if shot.type is ShotType.LIPSYNC and not empty_lyrics_closed_mouth:
         mouth = MouthState.SINGING
-    elif shot.lock_mouth and shot.type.shows_singer:
+    elif empty_lyrics_closed_mouth or (
+        shot.lock_mouth and shot.type.shows_singer and not non_facial_detail
+    ):
         mouth = MouthState.CLOSED
     else:
         mouth = MouthState.FREE
@@ -6146,8 +6944,19 @@ def compose_motion_clauses(
         add(raw_motion, "planner_motion")
     if reference_notation == "tags":
         add("Animate starting from @image1.", "tag_anchor")
+    human_vid_prop_names = (
+        {
+            role: _humanize_prop_label(raw_name, manifest.visual_bible.props)
+            for role, raw_name in bound_prop_names.items()
+        }
+        if bound_prop_names is not None
+        else None
+    )
     video_ref_note = _video_reference_note(
-        reference_notation, bound_references, prop_names=bound_prop_names
+        reference_notation,
+        bound_references,
+        prop_names=human_vid_prop_names,
+        shows_performers=shot.type.shows_singer or bool(shot.characters),
     )
     if video_ref_note is not None:
         add(video_ref_note, "video_reference_note")
@@ -6167,13 +6976,19 @@ def compose_motion_clauses(
         singing = manifest.singing_characters(shot)
         visible = manifest.visible_characters(shot)
         if len(singing) >= 2:
-            names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
+            names = join_names(
+                [_prompt_character_label(c, cid or "performer") for cid, c, _ in singing]
+            )
             lead = f"Both {names}" if len(singing) == 2 else names
             sing_line = f"{lead} sing together with clear, natural mouth movement {target_audio}."
         elif len(singing) == 1 and len(visible) > 1:
             solo_id, solo_char, _ = singing[0]
-            solo_label = solo_char.name or solo_id or "The singer"
-            listeners = [c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id]
+            solo_label = _prompt_character_label(solo_char, solo_id or "The singer")
+            listeners = [
+                _prompt_character_label(c, cid or "performer")
+                for cid, c, _ in visible
+                if cid != solo_id
+            ]
             listener_text = join_names(listeners)
             keep_verb = "keep" if len(listeners) > 1 else "keeps"
             react_verb = "react" if len(listeners) > 1 else "reacts"
@@ -6186,7 +7001,7 @@ def compose_motion_clauses(
             )
         elif len(singing) == 1 and len(manifest.characters) > 1 and singing[0][0] is not None:
             solo_id, solo_char, _ = singing[0]
-            solo_label = solo_char.name or solo_id or "The singer"
+            solo_label = _prompt_character_label(solo_char, solo_id or "The singer")
             sing_line = f"{solo_label} sings with clear, natural mouth movement {target_audio}."
         else:
             sing_line = f"The singer sings with clear, natural mouth movement {target_audio}."
@@ -6295,7 +7110,13 @@ def compose_motion_clauses(
     if pin_character_details:
         for text in _pinned_motion_clauses(manifest, shot):
             add(text, "pinned_character")
-    shot_style = _scoped_style(manifest, [shot])
+    shot_style = _scoped_style(
+        manifest,
+        [shot],
+        framing=intent.framing,
+        strip_transitions=(single_take and not cuts),
+        strip_camera_motion=(intent.camera is CameraMotion.LOCKED),
+    )
     if shot_style:
         add(f"Style: {shot_style}.", "style")
     if shot.palette_mode is not None:

@@ -4125,6 +4125,14 @@ def _direct_shots(
             shot.is_flashback = shot_flashback
             if shot_flashback:
                 nonlinear_timeline = True
+            if shot.type is ShotType.LIPSYNC:
+                reconcile_lyricless_lipsync_shot(
+                    shot,
+                    analysis=analysis,
+                    has_other_lipsync=any(
+                        s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                    ),
+                )
             if not shot.type.shows_singer:
                 shot.character = None
                 shot.characters = []
@@ -4412,6 +4420,14 @@ def _direct_shots(
                 _reconcile_shot_framing_prompts(shot)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
+        if shot.type is ShotType.LIPSYNC:
+            reconcile_lyricless_lipsync_shot(
+                shot,
+                analysis=analysis,
+                has_other_lipsync=any(
+                    s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                ),
+            )
         shot_has_vocals: bool | None = None
         if analysis is not None:
             shot_has_vocals = (
@@ -5506,6 +5522,88 @@ def reconcile_lipsync_non_face_shot(shot: Shot, *, has_other_lipsync: bool) -> b
     shot.singers = []
     shot.lock_mouth = True
     shot.requires_audio_input = False
+    if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
+        shot.video_role = None
+    reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
+    return True
+
+
+def _shot_overlaps_any_vocals(shot: Shot, analysis: Analysis | None) -> bool:
+    """True when ``shot`` overlaps any vocal window, vocal turn, or aligned lyric line."""
+    if analysis is None or shot.end <= shot.start:
+        return False
+    if _shot_overlaps_vocals(shot, analysis, min_overlap=0.1):
+        return True
+    return any(
+        min(shot.end, turn.end) - max(shot.start, turn.start) >= 0.1
+        for turn in analysis.vocal_turns
+        if turn.end > turn.start
+    )
+
+
+def reconcile_lyricless_lipsync_shot(
+    shot: Shot,
+    *,
+    analysis: Analysis | None = None,
+    has_other_lipsync: bool = True,
+) -> bool:
+    """Demote a lyric-less ``LIPSYNC`` shot to mouth-locked ``PERFORMANCE``.
+
+    Demotes when ``shot.lyrics`` is empty and either:
+    (a) ``analysis`` carries aligned lyrics or vocal windows/turns AND the shot has valid timing
+        with no overlap against any vocal window, vocal turn, or aligned lyric line; or
+    (b) the shot's motion prompt explicitly stages a closed mouth or vocal hum.
+
+    Preserves ``LIPSYNC`` when ``has_other_lipsync`` is False so a vocal track is never reduced
+    to zero lip-sync shots.
+    """
+    if shot.type is not ShotType.LIPSYNC or not has_other_lipsync:
+        return False
+    if (shot.lyrics or "").strip():
+        return False
+    motion_text = (shot.video.prompt_override or shot.motion_prompt or "").strip()
+    still_text = (shot.still.prompt_override or shot.still_prompt or "").strip()
+    explicit_closed_hum = prompts.is_closed_mouth_hum_motion(
+        motion_text
+    ) or prompts.is_closed_mouth_hum_motion(still_text)
+    explicit_breath_pause = bool(
+        re.search(
+            r"\b(?:between\s+phrases|catches?\s+(?:his|her|their)\s+breath)\b",
+            motion_text,
+            re.IGNORECASE,
+        )
+        and not re.search(
+            r"\b(?:sings?|singing|belts?|belting|raps?|rapping)\b", motion_text, re.IGNORECASE
+        )
+    )
+    has_vocal_or_lyric_data = analysis is not None and (
+        bool(analysis.vocal_windows)
+        or bool(analysis.vocal_turns)
+        or any(ln.text.strip() and ln.timing_source == "aligned" for ln in analysis.lyric_lines)
+    )
+    no_vocal_overlap = (
+        has_vocal_or_lyric_data
+        and shot.end > shot.start
+        and not _shot_overlaps_any_vocals(shot, analysis)
+    )
+    if not (explicit_closed_hum or explicit_breath_pause or no_vocal_overlap):
+        return False
+    reason = (
+        "closed-mouth/hum motion"
+        if explicit_closed_hum
+        else ("between-phrase breath pause" if explicit_breath_pause else "no vocal/lyric overlap")
+    )
+    log.info(
+        "%s: converting lyric-less lipsync shot (%s) to mouth-locked performance",
+        shot.id,
+        reason,
+    )
+    shot.type = ShotType.PERFORMANCE
+    shot.singers = []
+    shot.lock_mouth = True
+    shot.requires_audio_input = False
+    if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
+        shot.video_role = None
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 

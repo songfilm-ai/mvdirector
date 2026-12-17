@@ -121,6 +121,7 @@ class StillIntent:
     rear_view: bool = False
     distant_wide: bool = False
     non_portrait_performance: bool = False
+    non_facial_detail: bool = False
     dance_full_body: bool = False
     stylized: bool = False
     wants_headroom: bool = False
