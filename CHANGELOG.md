@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-17
+
+Planner, composer, and cutaway-rescue quality release. It is backwards compatible with `1.x`: the new workflow capability defaults on, and the manifest schema only gains optional `is_flashback` fields on `SectionBeat` and `Shot`.
+
+### Added
+
+- **Stationary lip-sync capability (`comfy/profiles.ProfileCapabilities.supports_camera_motion`, `planning/prompts.constrain_stationary_lipsync_motion`, `generation/runner.py`, `qc/vision.py`, `qc/video.py`, `#184`):** workflows can declare `profile.capabilities.supports_camera_motion: false` (default `true`). `LIPSYNC` shots routed to such a workflow are planned and composed as held-frame delivery (camera travel and locomotion clauses are rewritten grammatically, explicit negations are preserved), and Vision/Video QC waive `camera_move` and stripped locomotion checks for them.
+- **Flashback-aware wardrobe continuity (`models.SectionBeat.is_flashback`, `models.Shot.is_flashback`, `planning/planner.py`, `#184`):** explicit `is_flashback`, `PaletteMode.MEMORY`, and flashback/memory cues allow monotonic wardrobe backtracking without resetting the present-day high-water mark.
+- **Per-character wardrobe states (`ShotCreative.character_wardrobes`, `#184`):** every visible character advances its own wardrobe state, with a conservative prompt-text fallback.
+- **Deterministic treatment rule-conflict repair (`planning/planner.find_treatment_rule_conflicts`, `planning/glitch_guard.py`, `#184`):** conflicting section beats are repaired without extra LLM calls on clean treatments; new glitch guards for subject dissolves, non-lip-sync singing/whispering, and phantom mirror reflections.
+
+### Changed
+
+- **Framing overrides (`planning/prompts.infer_opening_framing`, `planning/planner._reconcile_tight_framing_prompt`, `#184`):** modifier-wide forms (`one-point wide`, `low-angle wide`, `overhead wide`, ...) are recognized and rewritten with correct articles; hands-only/macro and distant/overhead/rear/silhouette staging is never overridden.
+- **Prompt composer clarity (`planning/prompts.py`, `#182`):** clause-aware sentence trimming, larger identity-anchor budgets with untruncated pinned details, indefinite-article and dangling-word repair after scrubbing, per-shot style scoping (contradicting wide/tight, transition, and camera-motion style clauses are dropped for the shot), human-readable prop and character labels, plural/paired prop handling, and location-only reference roles on people-free shots.
+- **Lyric-less lip-sync reconciliation (`planning/planner.reconcile_lyricless_lipsync_shot`, `#182`):** lyric-less `LIPSYNC` shots with no vocal overlap, closed-mouth/hum staging, or between-phrase breath pauses become mouth-locked `PERFORMANCE` shots (never reducing a track to zero lip-sync shots).
+- **Hands-only and macro inserts (`planning/prompt_intent.py`, `generation/runner.py`, `#182`):** marked face-hidden, scrubbed of head/face details, and never bound to face/profile reference panels.
+- **Cutaway rescue grounding (`planning/planner.apply_rule_based_cutaway`, `generation/runner.py`, `#183`):** rule-based and rescue b-roll cutaways are grounded in bible set dressing, section/recurring hero props, visual motifs, and section emotion with people/cast screening, cutaway-appropriate framing, and a typed, lossless rollback snapshot.
+- **Vision QC wardrobe alignment (`qc/vision.py`, `#183`):** character, wardrobe, and pinned specifications follow the same framing and rear-view/hands-only scrubs as the render prompt.
+- **Texture-only genre hints (`audio/genre.py`, `#183`):** texture words such as `cinematic`, `piano`, `808s`, or `riser` are a soft prior instead of forcing a genre at confidence `1.0`; non-finite tempos are ignored.
+
+### Fixed
+
+- **Lyric parsing (`audio/lyrics.py`, `#182`):** section tags wrapped across lines and chained tag-only lines (`[Drop] [Heavy Bass]`, `[whispered] [Bridge]`) parse correctly.
+- **Beat words read as props (`planning/prompts.scrub_audio_arrangement_cues`, `#182`):** bare `on the snare/kick/hi-hat` becomes `on the beat` unless drums are visible.
+- **Backing call-and-response is not a duet (`tuning._detect_vocal_mode`, `#182`):** `call-and-response backing/background/crowd vocals` beside a single-gender lead no longer switches the track into two-singer duet mode.
+
 ## [1.16.1] - 2026-12-16
 
 Video QC parity and exposure-waiver patch release. It is backwards compatible with `1.x`, with no `project.yaml`, CLI, or manifest schema changes.
