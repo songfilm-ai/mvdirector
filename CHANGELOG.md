@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-16
+
+Multi-take coverage and exact pre-upscale trimming release. It is backwards compatible with `1.x`: new `project.yaml` options default off, and the manifest schema only gains optional `Shot` fields.
+
+### Added
+
+- **Multi-take coverage (`planning/coverage.py`, `video.multi_take_coverage`, `#178`):** consolidates rapid-cut non-lipsync bursts (shots shorter than `video.multi_take_burst_threshold_seconds`, default `1.8`) in high-energy sections into 2-3 shared A/B/C coverage takes (wide / medium / close-up) capped at `video.multi_take_max_seconds` (defaults to `max_clip_seconds`), then intercuts them at assembly on the original beat-locked cut points with exact frame conservation. Narrative beats at or above `video.multi_take_solo_floor_seconds` (default `2.2`) and lip-sync shots stay 1:1. New optional `Shot.coverage_group` and `Shot.coverage_cut_times` fields record each group; explicit coverage groups are intercut even with `assembly_intercut` off or no analysis.
+
+### Fixed
+
+- **Exact pre-upscale trim windows (`assemble.plan_upscale_windows`, `#176`):** `upscale.trim_handles` now simulates the exact assembly edit (intercut sub-clips, mix-tail extension, beat-preserving xfade tail borrowing and cross-FPS sources) and keeps every played frame plus `trim_margin_frames`, instead of disabling trimming for intercut, non-cut transitions and `i2v_fps` projects. Assembly rebases intercut sub-clips onto the upscaled window and falls back to the untrimmed source only when a recorded window cannot cover the played span. Assembly and window planning share one intercut predicate, so coverage-group sub-clips never fall back to raw footage.
+- **QC scoring (`qc/scoring.py`, `#177`):** a hard failure now caps the reported score just below `qc.pass_score` (including zero-weight hard checks such as `color_exposure_drift`), so failed clips never show a misleading 100%. Exposure-drift thresholds are tuned to stop flagging smooth low-key pans, and `best_attempt` ranks vision-verified attempts above `vision_fast_failed` ones.
+- **LLM truncation recovery (`llm/base.py`, `#177`):** a reply cut off at a per-call `max_tokens` is retried once with a widened budget (4x, at least 8192, capped at the backend limit) before the single schema-correction retry. Vision QC calls now request 4096 tokens.
+- **Video rewrite invariants (`retry.py`, `#177`):** rewrites carry hero-prop and opening-frame context, and add wardrobe, single-action and steady-framing invariants only for word-bounded wardrobe, extra-action and frame-clipping failures (the "mid-clip" wording of exposure issues no longer forces a locked camera).
+- **Lip-sync recall (`#177`):** sparse Whisper word recall or mostly estimated lyric timing falls back to the raw vocal windows, the planner never converts the last lip-sync shot to an empty-scene B-roll, and the instrumental style cue is ignored when the track has sung lyrics.
+
 ## [1.15.0] - 2026-12-15
 
 Remote local-QC release. It is backwards compatible with `1.x`, with no `project.yaml`, CLI, manifest schema or scoring changes. Without a bound executor, QC runs exactly as in `1.14.1`.
