@@ -26,9 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from mvdirector import media
 from mvdirector.assemble import (
-    effective_frame_rate,
-    frame_counts,
-    played_window,
+    plan_upscale_windows,
     validate_override_size,
 )
 from mvdirector.comfy.client import ComfyClient, call_comfy_run, linked_cancel_event
@@ -574,21 +572,21 @@ def upscale_videos(
             source_infos[candidate.id] = info
             source_sizes[candidate.id] = _info_size(info)
     reference_size = _reference_size(s for s in source_sizes.values() if s is not None)
-    timeline_rate = effective_frame_rate(manifest, video)
-    timeline_frames_by_shot = dict(
-        zip(
-            (s.id for s in manifest.shots),
-            frame_counts(manifest.shots, timeline_rate),
-        )
-    )
     can_trim_project = (
-        project.config.upscale.trim_handles
-        and project.config.mode is ProjectMode.STANDARD
-        and not video.assembly_intercut
-        and video.transition == "cut"
-        and video.i2v_fps is None
+        project.config.upscale.trim_handles and project.config.mode is ProjectMode.STANDARD
     )
     trim_margin_frames = project.config.upscale.trim_margin_frames
+    planned_windows: dict[str, UpscaleWindow | None] = (
+        plan_upscale_windows(
+            project,
+            manifest,
+            source_infos,
+            force=force,
+            margin_frames=trim_margin_frames,
+        )
+        if can_trim_project
+        else {}
+    )
 
     state_lock = threading.Lock()  # guards the manifest, its saves, the counter and callbacks
     abort = threading.Event()
@@ -1017,26 +1015,7 @@ def upscale_videos(
         source_fps = _effective_upscale_fps(source_info, video.fps)
         fit = _fit_size(source_size, reference_size)
         planned_scale = _compute_scale_multiplier(fit or source_size, target_w, target_h)
-        window: UpscaleWindow | None = None
-        if can_trim_project and shot.transition_in in (None, "cut"):
-            clip_frames = _info_frames(source_info)
-            src_fps = (
-                source_info.fps
-                if (source_info is not None and source_info.fps is not None and source_info.fps > 0)
-                else 0.0
-            )
-            still_sel = shot.still.selected or shot.still.best_attempt()
-            window = played_window(
-                shot,
-                selected,
-                still_sel,
-                fps=timeline_rate,
-                source_fps=src_fps,
-                clip_frames=clip_frames,
-                frames=timeline_frames_by_shot.get(shot.id, 0),
-                margin_frames=trim_margin_frames,
-                sync_delay_compensation=video.sync_delay_compensation,
-            )
+        window: UpscaleWindow | None = planned_windows.get(shot.id) if can_trim_project else None
         key = _upscale_key(
             template_digest=template_digest,
             attempt=selected.number,

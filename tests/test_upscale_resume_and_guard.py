@@ -359,7 +359,8 @@ def test_played_window_matches_clip_timing_across_grid_and_enforces_guards() -> 
     from fractions import Fraction
 
     from mvdirector.assemble import (
-        _truncate_seek_seconds,
+        _MIN_TRIMMED_UPSCALE_FRAMES,
+        _rebase_seek_seconds,
         clip_timing,
         played_window,
         source_frame_index,
@@ -373,71 +374,81 @@ def test_played_window_matches_clip_timing_across_grid_and_enforces_guards() -> 
         ShotType,
     )
 
-    fps = Fraction(24, 1)
-    src_fps = 24.0
-    for head in (0.0, 0.25, 0.5):
-        for delay in (-0.2, 0.0, 0.15):
-            for drop_handoff in (False, True):
-                actual_head = 0.0 if drop_handoff else head
-                actual_delay = 0.0 if drop_handoff else delay
-                shot = Shot(
-                    id="s002",
-                    index=1,
-                    start=2.0,
-                    end=4.0,
-                    num_frames=97,
-                    type=ShotType.LIPSYNC,
-                    continuity=ContinuityMode.CONTINUE if drop_handoff else ContinuityMode.CUT,
-                    audio_slice=AudioSlice(
-                        path="assets/audio/s002.wav",
-                        start=max(0.0, 2.0 - actual_head),
-                        end=4.5,
-                        head_handle=actual_head,
-                    ),
-                )
-                video = Attempt(
-                    number=1,
-                    strategy=RetryStrategy.INITIAL,
-                    prompt="p",
-                    seed=1,
-                    sync_delay_seconds=actual_delay,
-                )
-                still = Attempt(
-                    number=1,
-                    prompt="p",
-                    seed=1,
-                    strategy=RetryStrategy.HANDOFF if drop_handoff else RetryStrategy.INITIAL,
-                )
-                clip_frames = 97
-                frames = 48
-                timing = clip_timing(shot, video, still, sync_delay_compensation=True)
-                for margin in (0, 1, 2, 3, 4):
-                    win = played_window(
-                        shot,
-                        video,
-                        still,
-                        fps=fps,
-                        source_fps=src_fps,
-                        clip_frames=clip_frames,
-                        frames=frames,
-                        margin_frames=margin,
-                        sync_delay_compensation=True,
-                    )
-                    assert win is not None
-                    rewritten_ss = _truncate_seek_seconds(win.margin_head / win.source_fps)
-                    for played in (0, 1, frames // 2, frames - 1):
-                        orig_idx = source_frame_index(
-                            timing.in_point, timing.drop_first_frame, played, fps, src_fps
+    for fps in (Fraction(24, 1), Fraction(24000, 1001)):
+        for src_fps in (12.0, 16.0, 24.0, 25.0, 30.0):
+            for head in (0.0, 0.25, 0.5):
+                for delay in (-0.2, 0.0, 0.15):
+                    for drop_handoff in (False, True):
+                        actual_head = 0.0 if drop_handoff else head
+                        actual_delay = 0.0 if drop_handoff else delay
+                        shot = Shot(
+                            id="s002",
+                            index=1,
+                            start=2.0,
+                            end=4.0,
+                            num_frames=120,
+                            type=ShotType.LIPSYNC,
+                            continuity=(
+                                ContinuityMode.CONTINUE if drop_handoff else ContinuityMode.CUT
+                            ),
+                            audio_slice=AudioSlice(
+                                path="assets/audio/s002.wav",
+                                start=max(0.0, 2.0 - actual_head),
+                                end=4.5,
+                                head_handle=actual_head,
+                            ),
                         )
-                        trim_idx = (
-                            source_frame_index(
-                                rewritten_ss, timing.drop_first_frame, played, fps, src_fps
+                        video = Attempt(
+                            number=1,
+                            strategy=RetryStrategy.INITIAL,
+                            prompt="p",
+                            seed=1,
+                            sync_delay_seconds=actual_delay,
+                        )
+                        still = Attempt(
+                            number=1,
+                            prompt="p",
+                            seed=1,
+                            strategy=(
+                                RetryStrategy.HANDOFF if drop_handoff else RetryStrategy.INITIAL
+                            ),
+                        )
+                        clip_frames = round(5.0 * src_fps)
+                        frames = 48
+                        timing = clip_timing(shot, video, still, sync_delay_compensation=True)
+                        for margin in (0, 1, 2, 3, 4):
+                            win = played_window(
+                                shot,
+                                video,
+                                still,
+                                fps=fps,
+                                source_fps=src_fps,
+                                clip_frames=clip_frames,
+                                frames=frames,
+                                margin_frames=margin,
+                                sync_delay_compensation=True,
                             )
-                            + win.start_frame
-                        )
-                        assert trim_idx == orig_idx
+                            assert win is not None
+                            assert win.frames >= _MIN_TRIMMED_UPSCALE_FRAMES
+                            rewritten_ss = _rebase_seek_seconds(
+                                timing.in_point, win.start_frame, win.source_fps, fps
+                            )
+                            for played in (0, 1, frames // 2, frames - 1):
+                                orig_idx = source_frame_index(
+                                    timing.in_point, timing.drop_first_frame, played, fps, src_fps
+                                )
+                                trim_idx = (
+                                    source_frame_index(
+                                        rewritten_ss, timing.drop_first_frame, played, fps, src_fps
+                                    )
+                                    + win.start_frame
+                                )
+                                assert trim_idx == orig_idx
+                                assert win.start_frame <= trim_idx < win.start_frame + win.frames
 
-    # Guards: FPS mismatch, too-short window (<21 frames), and tiny savings (<4 frames) return None.
+    # Short windows inside longer clips expand symmetrically to the temporal floor (21 frames)
+    # rather than falling back to the full untrimmed clip.
+    fps = Fraction(24, 1)
     base_shot = Shot(
         id="s001",
         index=0,
@@ -453,20 +464,23 @@ def test_played_window_matches_clip_timing_across_grid_and_enforces_guards() -> 
         ),
     )
     base_vid = Attempt(number=1, strategy=RetryStrategy.INITIAL, prompt="p", seed=1)
-    assert (
-        played_window(
-            base_shot,
-            base_vid,
-            None,
-            fps=fps,
-            source_fps=16.0,
-            clip_frames=80,
-            frames=48,
-            margin_frames=3,
-            sync_delay_compensation=False,
-        )
-        is None
+    short_expanded = played_window(
+        base_shot,
+        base_vid,
+        None,
+        fps=fps,
+        source_fps=24.0,
+        clip_frames=80,
+        frames=12,
+        margin_frames=2,
+        sync_delay_compensation=False,
     )
+    assert short_expanded is not None
+    assert short_expanded.frames == _MIN_TRIMMED_UPSCALE_FRAMES
+    assert short_expanded.start_frame <= 6
+    assert short_expanded.start_frame + short_expanded.frames >= 18
+
+    # Guards: source shorter than floor, insane/bool FPS, and tiny savings (<4 frames) return None.
     assert (
         played_window(
             base_shot,
@@ -474,13 +488,28 @@ def test_played_window_matches_clip_timing_across_grid_and_enforces_guards() -> 
             None,
             fps=fps,
             source_fps=24.0,
-            clip_frames=40,
+            clip_frames=18,
             frames=12,
             margin_frames=2,
             sync_delay_compensation=False,
         )
         is None
     )
+    for bad_fps in (0.0, -24.0, 0.5, 500.0, float("nan"), float("inf")):
+        assert (
+            played_window(
+                base_shot,
+                base_vid,
+                None,
+                fps=fps,
+                source_fps=bad_fps,
+                clip_frames=80,
+                frames=48,
+                margin_frames=3,
+                sync_delay_compensation=False,
+            )
+            is None
+        )
     assert (
         played_window(
             base_shot,
@@ -642,7 +671,8 @@ def test_trim_before_upscale_golden_assembly_frame_exact_and_guards(
     )
     assert probe3.started == 1
 
-    # 4. Guards (intercut / non-cut transition / reset) disable trimming cleanly.
+    # 4. Guards: reset clears window; intercut without saved analysis safely skips trimming;
+    # once analysis is saved, intercut trims cleanly.
     shot.video.reset(2, note="redo")
     assert shot.video.upscaled_window is None
 
@@ -660,3 +690,846 @@ def test_trim_before_upscale_golden_assembly_frame_exact_and_guards(
         max_concurrency=1,
     )
     assert shot.video.upscaled_window is None
+
+    project.save_analysis(analysis)
+    probe5 = _Probe()
+    upscale.upscale_videos(
+        project,
+        manifest,
+        _EchoClient(probe5, sample_mp4),  # type: ignore[arg-type]
+        tpl,
+        shot_ids=[shot.id],
+        force=True,
+        max_concurrency=1,
+    )
+    assert shot.video.upscaled_window is not None
+    assert shot.video.upscaled_window.frames == 54
+
+
+def _make_encoded_counter_clip(
+    path: Path,
+    *,
+    fps: int,
+    num_frames: int,
+    base_rgb: tuple[int, int, int],
+    width: int = 128,
+    height: int = 128,
+) -> None:
+    """Encode a real H.264 clip with distinct color per shot and binary frame-number bars."""
+    import numpy as np
+
+    r, g, b = base_rgb
+    raw = bytearray()
+    for f_idx in range(num_frames):
+        frame = np.zeros((height, width, 3), dtype=np.uint8)
+        frame[:, :, 0] = r
+        frame[:, :, 1] = g
+        frame[:, :, 2] = b
+        for bit in range(8):
+            val = 240 if ((f_idx >> bit) & 1) else 15
+            frame[80:112, bit * 16 + 2 : bit * 16 + 14, :] = val
+        raw.extend(frame.tobytes())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(fps),
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "10",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        input=bytes(raw),
+        check=True,
+    )
+
+
+def _decode_rgb_frames(path: Path, width: int = 128, height: int = 128) -> Any:
+    import numpy as np
+
+    raw = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ]
+    )
+    arr = np.frombuffer(raw, dtype=np.uint8)
+    n = len(arr) // (width * height * 3)
+    return arr[: n * width * height * 3].reshape(n, height, width, 3)
+
+
+def _write_silent_wav(path: Path, duration: float, sample_rate: int = 16000) -> None:
+    import numpy as np
+    import soundfile as sf
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(path, np.zeros(int(round(duration * sample_rate)), dtype=np.float32), sample_rate)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(
+    ("transition", "transition_seconds", "source_fps"),
+    [
+        ("cut", 0.0, 24),
+        ("blend", 0.25, 24),
+        ("cut", 0.0, 16),
+        ("blend", 0.25, 16),
+    ],
+    ids=[
+        "intercut-cut-24fps",
+        "intercut-blend-24fps",
+        "intercut-cut-16fps",
+        "intercut-blend-16fps",
+    ],
+)
+def test_trim_before_upscale_intercut_and_transitions_frame_exact(
+    tmp_path: Path,
+    transition: str,
+    transition_seconds: float,
+    source_fps: int,
+) -> None:
+    """Pre-upscale slicing with intercut, xfade, and cross-FPS matches draft frame-exact."""
+    import numpy as np
+
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.models import (
+        Analysis,
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        VisualBible,
+    )
+    from mvdirector.project import Project
+
+    root = tmp_path / f"proj_{transition}_{source_fps}"
+    mix_path = root / "inputs" / "mix.wav"
+    _write_silent_wav(mix_path, duration=14.0)
+
+    cfg = ProjectConfig(
+        title="Intercut Trim Test",
+        inputs={"mix": "inputs/mix.wav"},
+        video=VideoConfig(
+            width=128,
+            height=128,
+            fps=24,
+            transition=transition,  # type: ignore[arg-type]
+            transition_seconds=transition_seconds,
+            assembly_intercut=True,
+            assembly_intercut_min_intensity=0.70,
+            assembly_intercut_anticipation_frames=1,
+        ),
+    )
+    cfg.upscale.trim_handles = True
+    cfg.upscale.trim_margin_frames = 3
+    proj = Project(root, cfg)
+    (root / "workflows").mkdir(parents=True, exist_ok=True)
+    write_upscale_workflow(proj)
+    cfg.comfy.workflows["upscale"] = "upscale.bindings.json"
+    tpl = load_templates(proj, ["upscale"])["upscale"]
+
+    # 120 BPM beats every 0.5s across 14.0s.
+    analysis = Analysis(
+        duration=14.0,
+        tempo_bpm=120.0,
+        beats=[0.5 * k for k in range(1, 28)],
+        bars=[2.0 * k for k in range(7)],
+        bar_intensity=[0.5, 0.92, 0.92, 0.92, 0.92, 0.4, 0.4],
+        vocal_windows=[],
+    )
+    proj.save_analysis(analysis)
+
+    # 4 shots: s001 lipsync (3s), s002+s003 high-intensity performance intercut run (4s+4s with
+    # uneven beat slices so one shot consumes > nominal frames and the other < nominal frames),
+    # s004 closing outro (3s). Each raw clip is 5.5s so there are ample unused handles/coverage.
+    shot_specs = [
+        ("s001", 0, 0.0, 3.0, ShotType.LIPSYNC, "verse", "studio", 0.5, (200, 40, 40)),
+        ("s002", 1, 3.0, 7.0, ShotType.PERFORMANCE, "chorus", "stage", 0.92, (40, 190, 60)),
+        ("s003", 2, 7.0, 11.0, ShotType.PERFORMANCE, "chorus", "stage", 0.92, (50, 80, 210)),
+        ("s004", 3, 11.0, 14.0, ShotType.PERFORMANCE, "outro", "stage", 0.4, (200, 170, 40)),
+    ]
+    raw_frames = round(5.5 * source_fps)
+    shots: list[Shot] = []
+    for sid, idx, start, end, stype, sec, setting, intensity, rgb in shot_specs:
+        vid_rel = f"assets/videos/{sid}_v01.mp4"
+        _make_encoded_counter_clip(
+            proj.path(vid_rel),
+            fps=source_fps,
+            num_frames=raw_frames,
+            base_rgb=rgb,
+        )
+        shots.append(
+            Shot(
+                id=sid,
+                index=idx,
+                start=start,
+                end=end,
+                num_frames=round((end - start + 1.0) * 24),
+                type=stype,
+                section=sec,
+                setting=setting,
+                intensity=intensity,
+                audio_slice=AudioSlice(
+                    path=f"assets/audio/{sid}.wav",
+                    start=max(0.0, start - 0.5),
+                    end=end + 1.0,
+                    head_handle=0.5,
+                ),
+                video=AssetState(
+                    status=AssetStatus.PASSED,
+                    selected_attempt=1,
+                    attempts_allowed=2,
+                    attempts=[
+                        Attempt(
+                            number=1,
+                            strategy=RetryStrategy.INITIAL,
+                            seed=idx + 1,
+                            prompt=f"video {sid}",
+                            path=vid_rel,
+                            actual_fps=float(source_fps),
+                            qc=QCReport(passed=True, score=0.95),
+                        )
+                    ],
+                ),
+                review=Review(decision=ReviewDecision.APPROVED),
+            )
+        )
+    manifest = Manifest(
+        title="Intercut Trim Test",
+        duration=14.0,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=shots,
+    )
+    proj.save_manifest(manifest)
+
+    # Confirm intercut_plans actually splits s002+s003 into >2 sub-clips.
+    raw_plans = assemble.plan_clips(proj, manifest, force=True, draft=True)
+    ic_plans = assemble.intercut_plans(
+        raw_plans,
+        manifest,
+        analysis,
+        min_intensity=cfg.video.assembly_intercut_min_intensity,
+        anticipation_frames=cfg.video.assembly_intercut_anticipation_frames,
+        fps_rate=assemble.effective_frame_rate(manifest, cfg.video),
+    )
+    assert len(ic_plans) > len(shots)
+
+    # Echo upscaler writes back the exact trimmed clip uploaded to it.
+    last_uploaded: list[Path] = []
+
+    class _EchoUpscaleClient(_StubClient):
+        def upload(self, path: Path) -> str:
+            last_uploaded.append(Path(path))
+            return super().upload(path)
+
+        def run(self, graph: dict[str, Any], output: Any, destination: Path) -> Path:
+            self._probe.enter(self.name)
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(last_uploaded[-1].read_bytes())
+                return destination
+            finally:
+                self._probe.leave()
+
+    probe = _Probe()
+    upscale.upscale_videos(
+        proj,
+        manifest,
+        _EchoUpscaleClient(probe, b""),  # type: ignore[arg-type]
+        tpl,
+        width=128,
+        height=128,
+        max_concurrency=1,
+    )
+
+    # Every shot must have been trimmed to strictly fewer frames than raw_frames before VSR.
+    total_raw = raw_frames * len(shots)
+    total_upscaled = 0
+    for s in manifest.shots:
+        assert s.video.upscaled_window is not None, f"{s.id} was not trimmed before upscale"
+        up_frames = media.probe(proj.path(s.video.upscaled_path)).nb_frames
+        assert up_frames == s.video.upscaled_window.frames
+        assert up_frames < raw_frames, f"{s.id} did not save frames ({up_frames} vs {raw_frames})"
+        total_upscaled += up_frames
+    assert total_upscaled < total_raw * 0.85
+
+    # Compare assembled outputs: draft=True (raw clips) vs draft=False (trimmed upscaled clips).
+    draft_mp4 = root / "output" / "draft.mp4"
+    final_mp4 = root / "output" / "final.mp4"
+    assemble.assemble(proj, manifest, draft_mp4, force=True, draft=True, width=128, height=128)
+    assemble.assemble(proj, manifest, final_mp4, force=True, draft=False, width=128, height=128)
+
+    draft_frames = _decode_rgb_frames(draft_mp4)
+    final_frames = _decode_rgb_frames(final_mp4)
+    assert len(draft_frames) == len(final_frames) == 14 * 24
+    # Compare every single frame (including intercut sub-cuts and xfade crossfades).
+    per_frame_mad = np.abs(draft_frames.astype(np.int16) - final_frames.astype(np.int16)).mean(
+        axis=(1, 2, 3)
+    )
+    max_mad = float(per_frame_mad.max())
+    worst_idx = int(np.argmax(per_frame_mad))
+    assert max_mad < 2.5, f"Max per-frame MAD={max_mad:.2f} at frame {worst_idx}"
+
+
+@needs_ffmpeg
+def test_trim_before_upscale_per_shot_transition_in_and_i2v_fps(tmp_path: Path) -> None:
+    """Per-shot transition_in preserves predecessor's xfade tail and i2v_fps trims cleanly."""
+    import numpy as np
+
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.models import (
+        Analysis,
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        VisualBible,
+    )
+    from mvdirector.project import Project
+
+    root = tmp_path / "proj_per_shot_trans"
+    mix_path = root / "inputs" / "mix.wav"
+    _write_silent_wav(mix_path, duration=4.0)
+
+    cfg = ProjectConfig(
+        title="Per-shot transition & i2v_fps",
+        inputs={"mix": "inputs/mix.wav"},
+        video=VideoConfig(
+            width=128,
+            height=128,
+            fps=24,
+            i2v_fps=12,
+            transition="cut",
+            transition_seconds=0.25,
+            assembly_intercut=False,
+        ),
+    )
+    cfg.upscale.trim_handles = True
+    cfg.upscale.trim_margin_frames = 2
+    proj = Project(root, cfg)
+    (root / "workflows").mkdir(parents=True, exist_ok=True)
+    write_upscale_workflow(proj)
+    cfg.comfy.workflows["upscale"] = "upscale.bindings.json"
+    tpl = load_templates(proj, ["upscale"])["upscale"]
+
+    analysis = Analysis(
+        duration=4.0,
+        tempo_bpm=100.0,
+        beats=[0.6 * k for k in range(1, 7)],
+        bars=[0.0, 2.4],
+        bar_intensity=[0.5, 0.5],
+        vocal_windows=[],
+    )
+    proj.save_analysis(analysis)
+
+    # Shot 0 is 12 fps (i2v_fps) followed by Shot 1 with per-shot transition_in="blend" (24 fps).
+    # Shot 0 must keep Shot 1's outgoing dissolve tail while still trimming unused handles;
+    # Shot 1 must ALSO be trimmed instead of skipped by transition_in != "cut".
+    s0_rel = "assets/videos/s001_v01.mp4"
+    s1_rel = "assets/videos/s002_v01.mp4"
+    _make_encoded_counter_clip(proj.path(s0_rel), fps=12, num_frames=60, base_rgb=(210, 50, 50))
+    _make_encoded_counter_clip(proj.path(s1_rel), fps=24, num_frames=120, base_rgb=(40, 90, 220))
+
+    manifest = Manifest(
+        title="Per-shot transition & i2v_fps",
+        duration=4.0,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=[
+            Shot(
+                id="s001",
+                index=0,
+                start=0.0,
+                end=2.0,
+                num_frames=96,
+                type=ShotType.PERFORMANCE,
+                transition_in="cut",
+                audio_slice=AudioSlice(
+                    path="assets/audio/s001.wav", start=0.0, end=3.5, head_handle=0.5
+                ),
+                video=AssetState(
+                    status=AssetStatus.PASSED,
+                    selected_attempt=1,
+                    attempts_allowed=2,
+                    attempts=[
+                        Attempt(
+                            number=1,
+                            strategy=RetryStrategy.INITIAL,
+                            seed=1,
+                            prompt="s001",
+                            path=s0_rel,
+                            actual_fps=12.0,
+                            qc=QCReport(passed=True, score=0.9),
+                        )
+                    ],
+                ),
+                review=Review(decision=ReviewDecision.APPROVED),
+            ),
+            Shot(
+                id="s002",
+                index=1,
+                start=2.0,
+                end=4.0,
+                num_frames=96,
+                type=ShotType.LIPSYNC,
+                transition_in="blend",
+                audio_slice=AudioSlice(
+                    path="assets/audio/s002.wav", start=1.5, end=5.0, head_handle=0.5
+                ),
+                video=AssetState(
+                    status=AssetStatus.PASSED,
+                    selected_attempt=1,
+                    attempts_allowed=2,
+                    attempts=[
+                        Attempt(
+                            number=1,
+                            strategy=RetryStrategy.INITIAL,
+                            seed=2,
+                            prompt="s002",
+                            path=s1_rel,
+                            actual_fps=24.0,
+                            qc=QCReport(passed=True, score=0.9),
+                        )
+                    ],
+                ),
+                review=Review(decision=ReviewDecision.APPROVED),
+            ),
+        ],
+    )
+    proj.save_manifest(manifest)
+
+    last_uploaded: list[Path] = []
+
+    class _EchoClient(_StubClient):
+        def upload(self, path: Path) -> str:
+            last_uploaded.append(Path(path))
+            return super().upload(path)
+
+        def run(self, graph: dict[str, Any], output: Any, destination: Path) -> Path:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(last_uploaded[-1].read_bytes())
+            return destination
+
+    upscale.upscale_videos(
+        proj,
+        manifest,
+        _EchoClient(_Probe(), b""),  # type: ignore[arg-type]
+        tpl,
+        width=128,
+        height=128,
+        max_concurrency=1,
+    )
+
+    w0 = manifest.shots[0].video.upscaled_window
+    w1 = manifest.shots[1].video.upscaled_window
+    assert w0 is not None and w0.source_fps == pytest.approx(12.0) and w0.frames < 60
+    assert w1 is not None and w1.source_fps == pytest.approx(24.0) and w1.frames == 52  # 48 + 2 + 2
+
+    # Ensure s001's trimmed tail kept enough room for s002's auto blend dissolve.
+    draft_mp4 = root / "output" / "draft.mp4"
+    final_mp4 = root / "output" / "final.mp4"
+    assemble.assemble(proj, manifest, draft_mp4, force=True, draft=True, width=128, height=128)
+    assemble.assemble(proj, manifest, final_mp4, force=True, draft=False, width=128, height=128)
+
+    draft_frames = _decode_rgb_frames(draft_mp4)
+    final_frames = _decode_rgb_frames(final_mp4)
+    assert len(draft_frames) == len(final_frames) == 96
+    max_mad = float(
+        np.abs(draft_frames.astype(np.int16) - final_frames.astype(np.int16))
+        .mean(axis=(1, 2, 3))
+        .max()
+    )
+    assert max_mad < 2.5
+
+
+@needs_ffmpeg
+def test_upscaled_window_stale_containment_fallback_and_mix_tail_extension(
+    tmp_path: Path,
+) -> None:
+    """Stale windows fall back safely to untrimmed source; mix tail extension is reserved."""
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.models import (
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        UpscaleWindow,
+        VisualBible,
+    )
+    from mvdirector.project import Project
+
+    root = tmp_path / "proj_stale_and_mix"
+    mix_path = root / "inputs" / "mix.wav"
+    # 2.15s mix vs 2.0s shot -> 0.15s shortfall triggers +4 extra_tail_frames on the last shot.
+    _write_silent_wav(mix_path, duration=2.15)
+
+    cfg = ProjectConfig(
+        title="Mix Tail & Stale Window",
+        inputs={"mix": "inputs/mix.wav"},
+        video=VideoConfig(width=128, height=128, fps=24),
+    )
+    cfg.upscale.trim_handles = True
+    cfg.upscale.trim_margin_frames = 2
+    proj = Project(root, cfg)
+
+    vid_rel = "assets/videos/s001_v01.mp4"
+    up_rel = "assets/videos/s001_v01_upscaled.mp4"
+    _make_encoded_counter_clip(proj.path(vid_rel), fps=24, num_frames=96, base_rgb=(180, 90, 90))
+    _make_encoded_counter_clip(proj.path(up_rel), fps=24, num_frames=40, base_rgb=(180, 90, 90))
+
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=2.0,
+        num_frames=96,
+        type=ShotType.PERFORMANCE,
+        audio_slice=AudioSlice(path="assets/audio/s001.wav", start=0.0, end=3.0, head_handle=0.5),
+        video=AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            attempts_allowed=2,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="s001",
+                    path=vid_rel,
+                    qc=QCReport(passed=True, score=0.9),
+                )
+            ],
+            upscaled_path=up_rel,
+            upscaled_from_attempt=1,
+            # Stale window starts at frame 20 (after needed frame 12) and ends at 60.
+            upscaled_window=UpscaleWindow(
+                start_frame=20, frames=40, margin_head=0, margin_tail=0, source_fps=24.0
+            ),
+        ),
+        review=Review(decision=ReviewDecision.APPROVED),
+    )
+    manifest = Manifest(
+        title="Mix Tail & Stale Window",
+        duration=2.0,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=[shot],
+    )
+
+    # 1. plan_upscale_windows must reserve the +4 mix tail frames (48 + 4 = 52 played + 2 + 2 = 56).
+    source_infos = {"s001": media.probe(proj.path(vid_rel))}
+    windows = assemble.plan_upscale_windows(proj, manifest, source_infos, force=True)
+    win = windows["s001"]
+    assert win is not None
+    assert win.start_frame == 10  # 12 - 2
+    assert win.frames == 56  # (48 + 4 mix tail) + 2 head + 2 tail
+
+    # 2. Stale upscaled_window starting after needed_start falls back to untrimmed raw source.
+    plan = assemble.plan_clips(proj, manifest, force=True, draft=False)[0]
+    assert plan.source == proj.path(vid_rel)
+
+    # 3. Stale upscaled_window ending before needed_end also falls back to untrimmed raw source.
+    shot.video.upscaled_window = UpscaleWindow(
+        start_frame=10, frames=40, margin_head=2, margin_tail=0, source_fps=24.0
+    )
+    plan2 = assemble.plan_clips(proj, manifest, force=True, draft=False)[0]
+    assert plan2.source == proj.path(vid_rel)
+
+
+def test_qa_audit_adversarial_windows_ntsc_and_120_shot_stress(tmp_path: Path) -> None:
+    """Adversarial window checks, NTSC cross-rate precision, path traversal, and 120-shot load."""
+    import time
+    from fractions import Fraction
+
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.errors import ConfigError
+    from mvdirector.models import (
+        Analysis,
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        ContinuityMode,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        UpscaleWindow,
+        VisualBible,
+    )
+    from mvdirector.project import Project
+
+    # 1. Malformed / model_construct UpscaleWindow values fall back safely to untrimmed source.
+    raw_src = tmp_path / "raw.mp4"
+    up_src = tmp_path / "up.mp4"
+    raw_src.write_bytes(b"0" * 128)
+    up_src.write_bytes(b"1" * 128)
+    base_plan = assemble.ClipPlan(
+        shot_id="s001",
+        frames=48,
+        source=raw_src,
+        is_video=True,
+        head_handle=0.5,
+        tail_handle=0.5,
+    )
+    bad_windows = [
+        UpscaleWindow.model_construct(
+            start_frame=-5, frames=60, margin_head=0, margin_tail=0, source_fps=24.0
+        ),
+        UpscaleWindow.model_construct(
+            start_frame=0, frames=0, margin_head=0, margin_tail=0, source_fps=24.0
+        ),
+        UpscaleWindow.model_construct(
+            start_frame=True, frames=60, margin_head=0, margin_tail=0, source_fps=24.0
+        ),
+        UpscaleWindow.model_construct(
+            start_frame=0, frames=60, margin_head=0, margin_tail=0, source_fps=float("nan")
+        ),
+    ]
+    for bad_win in bad_windows:
+        out_plan = assemble._apply_upscaled_window_to_plan(
+            base_plan, up_src, bad_win, Fraction(24, 1)
+        )
+        assert out_plan is base_plan
+
+    # 2. Non-contiguous multi-span window and NTSC 23.976 on integer 24 fps timeline.
+    multi = assemble._window_from_frame_spans(
+        [(0.5, False, 24), (2.5, False, 24)],
+        fps=Fraction(24, 1),
+        source_fps=23.976,
+        clip_frames=140,
+        margin_frames=2,
+    )
+    assert multi is not None
+    assert multi.start_frame <= 10
+    assert multi.start_frame + multi.frames >= 86
+    # Verify boolean / NaN span inputs are ignored safely.
+    assert (
+        assemble._window_from_frame_spans(
+            [(float("nan"), False, True), (0.5, False, 0)],  # type: ignore[list-item]
+            fps=Fraction(24, 1),
+            source_fps=24.0,
+            clip_frames=100,
+            margin_frames=2,
+        )
+        is None
+    )
+
+    # 3. Path traversal in upscaled_path is rejected by project confinement.
+    root = tmp_path / "proj_sec"
+    cfg = ProjectConfig(
+        title="Security",
+        video=VideoConfig(width=128, height=128, fps=24, assembly_intercut=True),
+    )
+    proj = Project(root, cfg)
+    evil_shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=2.0,
+        num_frames=72,
+        type=ShotType.PERFORMANCE,
+        audio_slice=AudioSlice(path="assets/audio/s001.wav", start=0.0, end=2.5, head_handle=0.25),
+        video=AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            attempts_allowed=1,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="p",
+                    path="assets/videos/s001_v01.mp4",
+                    qc=QCReport(passed=True, score=0.9),
+                )
+            ],
+            upscaled_path="../../etc/passwd",
+            upscaled_from_attempt=1,
+        ),
+        review=Review(decision=ReviewDecision.APPROVED),
+    )
+    evil_manifest = Manifest(
+        title="Security",
+        duration=2.0,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=[evil_shot],
+    )
+    with pytest.raises(ConfigError):
+        assemble.plan_clips(proj, evil_manifest, force=True, draft=False)
+    with pytest.raises(ConfigError):
+        assemble._apply_upscaled_sources(
+            assemble.plan_clips(proj, evil_manifest, force=True, draft=True),
+            proj,
+            evil_manifest,
+            Fraction(24, 1),
+        )
+
+    # 4. 120-shot stress test: mixed 12/16/24/30 fps, intercut runs, xfade transitions, CONTINUE.
+    stress_root = tmp_path / "proj_stress"
+    stress_cfg = ProjectConfig(
+        title="Stress120",
+        video=VideoConfig(
+            width=128,
+            height=128,
+            fps=24,
+            transition="blend",
+            transition_seconds=0.25,
+            assembly_intercut=True,
+            assembly_intercut_min_intensity=0.70,
+            assembly_intercut_anticipation_frames=1,
+        ),
+    )
+    stress_cfg.upscale.trim_handles = True
+    stress_cfg.upscale.trim_margin_frames = 3
+    stress_proj = Project(stress_root, stress_cfg)
+    fps_cycle = (12.0, 16.0, 24.0, 30.0)
+    trans_cycle = ("cut", "blend", "whip", "flash")
+    shots: list[Shot] = []
+    source_infos: dict[str, media.MediaInfo | None] = {}
+    t = 0.0
+    for idx in range(120):
+        dur = 2.0 if idx % 3 else 3.0
+        src_fps = fps_cycle[idx % len(fps_cycle)]
+        clip_frames = round(5.5 * src_fps)
+        sid = f"s{idx + 1:03d}"
+        is_lipsync = idx % 7 == 0
+        is_continue = idx > 0 and idx % 11 == 0 and not is_lipsync
+        shots.append(
+            Shot(
+                id=sid,
+                index=idx,
+                start=t,
+                end=t + dur,
+                num_frames=round((dur + 1.5) * 24),
+                type=ShotType.LIPSYNC if is_lipsync else ShotType.PERFORMANCE,
+                section=f"sec_{idx // 12}",
+                setting=f"set_{idx // 6}",
+                intensity=0.90 if (idx // 6) % 2 == 0 else 0.45,
+                continuity=ContinuityMode.CONTINUE if is_continue else ContinuityMode.CUT,
+                transition_in=trans_cycle[idx % len(trans_cycle)],
+                audio_slice=AudioSlice(
+                    path=f"assets/audio/{sid}.wav",
+                    start=max(0.0, t - 0.5),
+                    end=t + dur + 1.0,
+                    head_handle=0.0 if is_continue else 0.5,
+                ),
+                video=AssetState(
+                    status=AssetStatus.PASSED,
+                    selected_attempt=1,
+                    attempts_allowed=1,
+                    attempts=[
+                        Attempt(
+                            number=1,
+                            strategy=RetryStrategy.INITIAL,
+                            seed=idx + 1,
+                            prompt="p",
+                            path=f"assets/videos/{sid}_v01.mp4",
+                            actual_fps=src_fps,
+                            qc=QCReport(passed=True, score=0.9),
+                        )
+                    ],
+                ),
+                review=Review(decision=ReviewDecision.APPROVED),
+            )
+        )
+        source_infos[sid] = media.MediaInfo(
+            duration=clip_frames / src_fps,
+            width=128,
+            height=128,
+            fps=src_fps,
+            nb_frames=clip_frames,
+            has_audio=False,
+        )
+        t += dur
+
+    stress_analysis = Analysis(
+        duration=t,
+        tempo_bpm=120.0,
+        beats=[0.5 * k for k in range(1, int(t * 2))],
+        bars=[2.0 * k for k in range(int(t // 2))],
+        bar_intensity=[0.85] * int(t // 2),
+        vocal_windows=[],
+    )
+    stress_proj.save_analysis(stress_analysis)
+    stress_manifest = Manifest(
+        title="Stress120",
+        duration=t,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=shots,
+    )
+
+    t0 = time.monotonic()
+    windows = assemble.plan_upscale_windows(
+        stress_proj, stress_manifest, source_infos, force=True, margin_frames=3
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0, f"120-shot plan_upscale_windows took too long: {elapsed:.2f}s"
+    assert len(windows) == 120
+    trimmed_count = 0
+    for s in shots:
+        win = windows[s.id]
+        info = source_infos[s.id]
+        assert info is not None and info.nb_frames is not None
+        if win is not None:
+            trimmed_count += 1
+            assert 0 <= win.start_frame < win.start_frame + win.frames <= info.nb_frames
+            assert win.frames >= assemble._MIN_TRIMMED_UPSCALE_FRAMES
+            assert info.nb_frames - win.frames >= assemble._MIN_TRIM_SAVED_FRAMES
+    assert trimmed_count == 120, f"Expected all 120 shots trimmed, got {trimmed_count}"

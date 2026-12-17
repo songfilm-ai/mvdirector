@@ -14,7 +14,7 @@ import logging
 import math
 import os
 import tempfile
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -205,6 +205,7 @@ class ClipPlan:
     post_recolor_mask: Path | None = None
     post_recolor_hex: str | None = None
     is_live_action: bool = False
+    source_shot_id: str | None = None
 
 
 def effective_frame_rate(manifest: Manifest, video_cfg: VideoConfig | None = None) -> Fraction:
@@ -464,6 +465,158 @@ def clip_timing(
 
 _MIN_TRIMMED_UPSCALE_FRAMES = 21
 _MIN_TRIM_SAVED_FRAMES = 4
+_MIN_SANE_TRIM_FPS = 1.0
+_MAX_SANE_TRIM_FPS = 240.0
+# Distinguish NTSC pull-down mismatches (e.g. 23.976 vs 24.0, diff ~0.024) from container jitter
+# around a rational rate (e.g. 23.976 vs 24000/1001, diff ~0.000024).
+_SAME_FPS_TOLERANCE = 0.005
+
+
+def _is_sane_trim_fps(fps: float | None) -> bool:
+    return (
+        fps is not None
+        and not isinstance(fps, bool)
+        and math.isfinite(fps)
+        and _MIN_SANE_TRIM_FPS <= fps <= _MAX_SANE_TRIM_FPS
+    )
+
+
+def _info_frame_count(info: media.MediaInfo | None) -> int:
+    if info is None:
+        return 0
+    if info.nb_frames is not None and info.nb_frames > 0:
+        return info.nb_frames
+    if _is_sane_trim_fps(info.fps) and info.duration > 0.0 and math.isfinite(info.duration):
+        assert info.fps is not None
+        return max(0, round(info.duration * info.fps))
+    return 0
+
+
+def _probe_raw_frame_count(path: Path | None) -> int | None:
+    if path is None or not path_is_file(path):
+        return None
+    try:
+        if path.stat().st_size < 64:
+            return None
+        count = _info_frame_count(media.probe(path))
+        return count if count > 0 else None
+    except (MVDError, OSError, AttributeError):
+        return None
+
+
+def _rebase_seek_seconds(
+    orig_in_point: float,
+    start_frame: int,
+    source_fps: float,
+    timeline_rate: Fraction,
+) -> float:
+    """Rebase a raw-clip seek timestamp into a clip trimmed starting at ``start_frame``."""
+    orig_in_exec = _truncate_seek_seconds(max(0.0, orig_in_point))
+    orig_first = source_frame_index(orig_in_exec, False, 0, timeline_rate, source_fps)
+    rel_frame = max(0, orig_first - start_frame)
+    if abs(source_fps - float(timeline_rate)) <= _SAME_FPS_TOLERANCE:
+        return _truncate_seek_seconds(rel_frame / source_fps)
+    raw_rebased = max(0.0, orig_in_exec - start_frame / source_fps)
+    rebased = _truncate_seek_seconds(raw_rebased)
+    got = source_frame_index(rebased, False, 0, timeline_rate, source_fps)
+    if got < rel_frame:
+        bumped = round(rebased + 0.0001, 4)
+        if source_frame_index(bumped, False, 0, timeline_rate, source_fps) == rel_frame:
+            return bumped
+        return _truncate_seek_seconds(rel_frame / source_fps)
+    if got > rel_frame:
+        return _truncate_seek_seconds(rel_frame / source_fps)
+    return rebased
+
+
+def _window_from_frame_spans(
+    spans: Sequence[tuple[float, bool, int]],
+    *,
+    fps: int | Fraction,
+    source_fps: float,
+    clip_frames: int,
+    margin_frames: int,
+) -> UpscaleWindow | None:
+    """Compute a minimal contiguous ``UpscaleWindow`` covering all played ``spans``.
+
+    Each span is ``(in_point_seconds, drop_first_frame, total_timeline_frames)`` in raw-clip
+    coordinates. Supports both equal-FPS and cross-FPS clips (for example 12 or 16 fps sources
+    conformed to a 24 fps timeline), expanding short windows up to
+    ``_MIN_TRIMMED_UPSCALE_FRAMES`` when the source is long enough so temporal upscalers always
+    receive enough frames without falling back to the full untrimmed clip.
+    """
+    fps_val = float(fps)
+    if (
+        not spans
+        or isinstance(clip_frames, bool)
+        or isinstance(margin_frames, bool)
+        or clip_frames < _MIN_TRIMMED_UPSCALE_FRAMES
+        or not _is_sane_trim_fps(source_fps)
+        or not _is_sane_trim_fps(fps_val)
+    ):
+        return None
+    same_rate = abs(source_fps - fps_val) <= _SAME_FPS_TOLERANCE
+    needed_start: int | None = None
+    needed_end: int | None = None
+    earliest_in: float | None = None
+    for raw_in, drop_first, span_frames in spans:
+        if isinstance(span_frames, bool) or span_frames <= 0 or isinstance(raw_in, bool):
+            continue
+        in_exec = _truncate_seek_seconds(raw_in if math.isfinite(raw_in) and raw_in > 0.0 else 0.0)
+        first_src = source_frame_index(in_exec, False, 0, fps, source_fps)
+        last_src = source_frame_index(
+            in_exec,
+            drop_first,
+            max(1, span_frames) - 1,
+            fps,
+            source_fps,
+        )
+        # Keep 1 extra tail frame on cross-FPS sources to absorb exact half-tick ties.
+        end_src = last_src + 1 + (0 if same_rate else 1)
+        if needed_start is None or first_src < needed_start:
+            needed_start = first_src
+        if needed_end is None or end_src > needed_end:
+            needed_end = end_src
+        if earliest_in is None or in_exec < earliest_in:
+            earliest_in = in_exec
+    if needed_start is None or needed_end is None or earliest_in is None:
+        return None
+    if needed_start >= clip_frames:
+        return None
+    clamped_end = min(clip_frames, max(needed_start + 1, needed_end))
+    pad = max(0, margin_frames)
+    win_start = max(0, needed_start - pad)
+    if not same_rate:
+        # Keep win_start <= floor(earliest_in * source_fps) so rebased -ss stays >= 0 and
+        # preserves the exact cross-FPS resampling phase even when margin_frames == 0.
+        phase_anchor = max(0, math.floor(earliest_in * source_fps + 1e-9))
+        win_start = min(win_start, phase_anchor)
+    win_end = min(clip_frames, clamped_end + pad)
+    win_frames = win_end - win_start
+    if win_frames < _MIN_TRIMMED_UPSCALE_FRAMES:
+        deficit = _MIN_TRIMMED_UPSCALE_FRAMES - win_frames
+        add_head = min(win_start, deficit // 2)
+        win_start -= add_head
+        deficit -= add_head
+        add_tail = min(clip_frames - win_end, deficit)
+        win_end += add_tail
+        deficit -= add_tail
+        if deficit > 0:
+            extra_head = min(win_start, deficit)
+            win_start -= extra_head
+            deficit -= extra_head
+        win_frames = win_end - win_start
+        if win_frames < _MIN_TRIMMED_UPSCALE_FRAMES:
+            return None
+    if clip_frames - win_frames < _MIN_TRIM_SAVED_FRAMES:
+        return None
+    return UpscaleWindow(
+        start_frame=win_start,
+        frames=win_frames,
+        margin_head=needed_start - win_start,
+        margin_tail=max(0, win_end - clamped_end),
+        source_fps=source_fps,
+    )
 
 
 def played_window(
@@ -477,43 +630,364 @@ def played_window(
     frames: int,
     margin_frames: int,
     sync_delay_compensation: bool,
+    extra_frames: int = 0,
 ) -> UpscaleWindow | None:
     """Source-frame slice played by assembly plus ``margin_frames`` safety padding per side.
 
-    Returns ``None`` when trimming is unsafe or saves too few frames (rate mismatch, too few
-    frames for temporal upscalers, or fewer than ``_MIN_TRIM_SAVED_FRAMES`` saved).
+    Returns ``None`` when trimming is unsafe or saves too few frames (insane frame rates, clip
+    shorter than ``_MIN_TRIMMED_UPSCALE_FRAMES``, or fewer than ``_MIN_TRIM_SAVED_FRAMES`` saved).
     """
-    fps_val = float(fps)
     if (
-        frames <= 0
-        or clip_frames <= 0
-        or not math.isfinite(source_fps)
-        or source_fps <= 0.0
-        or not math.isfinite(fps_val)
-        or fps_val <= 0.0
-        or abs(source_fps - fps_val) > 0.05
+        isinstance(frames, bool)
+        or isinstance(extra_frames, bool)
+        or frames <= 0
+        or extra_frames < 0
     ):
         return None
     timing = clip_timing(shot, video, still, sync_delay_compensation=sync_delay_compensation)
-    needed_start = source_frame_index(timing.in_point, False, 0, fps, source_fps)
-    needed_end = needed_start + frames + (1 if timing.drop_first_frame else 0)
-    if needed_start >= clip_frames:
-        return None
-    pad = max(0, margin_frames)
-    win_start = max(0, needed_start - pad)
-    win_end = min(clip_frames, needed_end + pad)
-    win_frames = win_end - win_start
-    if win_frames < _MIN_TRIMMED_UPSCALE_FRAMES:
-        return None
-    if clip_frames - win_frames < _MIN_TRIM_SAVED_FRAMES:
-        return None
-    return UpscaleWindow(
-        start_frame=win_start,
-        frames=win_frames,
-        margin_head=needed_start - win_start,
-        margin_tail=max(0, win_end - needed_end),
+    return _window_from_frame_spans(
+        [(timing.in_point, timing.drop_first_frame, frames + extra_frames)],
+        fps=fps,
         source_fps=source_fps,
+        clip_frames=clip_frames,
+        margin_frames=margin_frames,
     )
+
+
+def _apply_upscaled_window_to_plan(
+    plan: ClipPlan,
+    upscaled_path: Path,
+    win: UpscaleWindow | None,
+    timeline_rate: Fraction,
+) -> ClipPlan:
+    """Swap ``plan`` onto ``upscaled_path``, rebasing seek and tail handles for ``win``."""
+    if win is None:
+        return replace(plan, source=upscaled_path, actual_fps=None)
+    if (
+        isinstance(win.start_frame, bool)
+        or isinstance(win.frames, bool)
+        or win.start_frame < 0
+        or win.frames < 1
+        or not _is_sane_trim_fps(win.source_fps)
+    ):
+        log.warning(
+            "%s: invalid upscaled window (%r); using untrimmed source",
+            plan.shot_id,
+            win,
+        )
+        return plan
+    orig_in = max(0.0, plan.head_handle + plan.sync_delay)
+    orig_in_exec = _truncate_seek_seconds(orig_in)
+    orig_first = source_frame_index(orig_in_exec, False, 0, timeline_rate, win.source_fps)
+    orig_last = source_frame_index(
+        orig_in_exec,
+        plan.drop_first_frame,
+        max(1, plan.frames) - 1,
+        timeline_rate,
+        win.source_fps,
+    )
+    win_end = win.start_frame + win.frames
+    if orig_first < win.start_frame:
+        log.warning(
+            "%s: upscaled window [%d..%d) starts after needed frame %d; using untrimmed source",
+            plan.shot_id,
+            win.start_frame,
+            win_end,
+            orig_first,
+        )
+        return plan
+    if orig_last >= win_end:
+        raw_frames = _probe_raw_frame_count(plan.source) if plan.source is not None else None
+        if raw_frames is None or win_end < raw_frames:
+            log.warning(
+                "%s: upscaled window [%d..%d) ends before needed frame %d; using untrimmed source",
+                plan.shot_id,
+                win.start_frame,
+                win_end,
+                orig_last,
+            )
+            return plan
+    new_head_handle = _rebase_seek_seconds(
+        orig_in_exec, win.start_frame, win.source_fps, timeline_rate
+    )
+    rem_src_frames = max(0, win_end - (orig_last + 1))
+    eff_tail = max(0.0, plan.tail_handle - max(0.0, plan.sync_delay))
+    new_tail_handle = round(min(eff_tail, rem_src_frames / win.source_fps), 4)
+    return replace(
+        plan,
+        source=upscaled_path,
+        head_handle=new_head_handle,
+        sync_delay=0.0,
+        tail_handle=new_tail_handle,
+        actual_fps=None,
+    )
+
+
+def _apply_upscaled_sources(
+    plans: Sequence[ClipPlan],
+    project: Project,
+    manifest: Manifest,
+    timeline_rate: Fraction,
+) -> list[ClipPlan]:
+    """Rebase raw-source ``ClipPlan`` entries (including intercut sub-clips) onto upscaled clips."""
+    shots_by_id = {s.id: s for s in manifest.shots}
+    resolved: list[ClipPlan] = []
+    for plan in plans:
+        if not plan.is_video or plan.source is None:
+            resolved.append(plan)
+            continue
+        parent_id = plan.source_shot_id or plan.shot_id
+        shot = shots_by_id.get(parent_id)
+        if shot is None:
+            resolved.append(plan)
+            continue
+        video = shot.video.selected or shot.video.best_attempt()
+        if (
+            video is None
+            or not shot.video.upscaled_path
+            or shot.video.upscaled_from_attempt != video.number
+        ):
+            resolved.append(plan)
+            continue
+        upscaled_path = project.path(shot.video.upscaled_path)
+        if not path_is_file(upscaled_path):
+            resolved.append(plan)
+            continue
+        resolved.append(
+            _apply_upscaled_window_to_plan(
+                plan,
+                upscaled_path,
+                shot.video.upscaled_window,
+                timeline_rate,
+            )
+        )
+    return resolved
+
+
+def _apply_mix_tail_extension(
+    active_plans: Sequence[ClipPlan],
+    mix: Path | None,
+    timeline_rate: Fraction,
+) -> tuple[list[ClipPlan], int, float | None]:
+    """Extend the last clip when ``mix`` exceeds the planned frame grid by 20-250 ms."""
+    plans = list(active_plans)
+    if not plans or mix is None:
+        return plans, 0, None
+    timeline_fps_f = float(timeline_rate)
+    total_planned_frames = sum(p.frames for p in plans)
+    planned_dur = float(Fraction(total_planned_frames, 1) / timeline_rate)
+    extra_tail_frames = 0
+    mix_duration: float | None = None
+    try:
+        mix_info = media.probe(mix) if mix.is_file() and mix.stat().st_size >= 64 else None
+        if mix_info is not None and mix_info.duration > 0.0 and math.isfinite(mix_info.duration):
+            mix_duration = mix_info.duration
+            shortfall = mix_info.duration - planned_dur
+            if 0.02 <= shortfall <= 0.25:
+                target_total_frames = max(
+                    total_planned_frames,
+                    math.ceil(mix_info.duration * timeline_fps_f - 1e-6),
+                )
+                extra_tail_frames = target_total_frames - total_planned_frames
+                if extra_tail_frames > 0:
+                    last_plan = plans[-1]
+                    plans[-1] = replace(last_plan, frames=last_plan.frames + extra_tail_frames)
+    except (MVDError, OSError, AttributeError) as exc:
+        # An unreadable/unprobeable mix only disables the optional tail extension; assembly
+        # (and pre-upscale planning) proceed on the planned frame grid.
+        log.debug("Skipping mix tail extension: could not probe mix %s (%s)", mix, exc)
+    return plans, extra_tail_frames, mix_duration
+
+
+def _compute_xfade_overlaps(
+    active_plans: Sequence[ClipPlan],
+    video_cfg: VideoConfig,
+    timeline_rate: Fraction,
+    *,
+    assembly_tempo: float | None,
+    assembly_genre: str | None,
+) -> list[tuple[int, str | None]]:
+    """Compute beat-preserving xfade tail overlap frames and transition name for each clip."""
+    timeline_fps_f = float(timeline_rate)
+
+    def _pair_transition(plan: ClipPlan) -> str | None:
+        return _XFADE_MAP.get(plan.transition_in or video_cfg.transition)
+
+    def _pair_seconds(plan: ClipPlan) -> float:
+        if plan.transition_in is not None:
+            return auto_transition_seconds(
+                video_cfg,
+                transition=plan.transition_in,
+                tempo_bpm=assembly_tempo,
+                genre=assembly_genre,
+            )
+        return video_cfg.transition_seconds
+
+    overlaps: list[tuple[int, str | None]] = []
+    for idx, plan in enumerate(active_plans):
+        is_last = idx == len(active_plans) - 1
+        next_plan = active_plans[idx + 1] if not is_last else None
+        next_frames = next_plan.frames if next_plan is not None else 0
+        next_is_continue = next_plan is not None and next_plan.continuity is ContinuityMode.CONTINUE
+        pair_name = _pair_transition(next_plan) if next_plan is not None else None
+        pair_seconds = _pair_seconds(next_plan) if next_plan is not None else 0.0
+        if (
+            pair_name is not None
+            and pair_seconds > 0.0
+            and not is_last
+            and not next_is_continue
+            and plan.frames >= 3
+            and next_frames >= 3
+        ):
+            xfade_frames = max(1, round(pair_seconds * timeline_fps_f))
+            overlap = min(xfade_frames, plan.frames // 3, next_frames // 3)
+            if plan.is_video:
+                avail_tail = max(
+                    0, round((plan.tail_handle - max(0.0, plan.sync_delay)) * timeline_fps_f)
+                )
+                probed_total = _probe_source_timeline_frames(plan, timeline_rate)
+                if probed_total is not None:
+                    c_frame = source_frame_index(
+                        max(0.0, plan.head_handle + plan.sync_delay),
+                        plan.drop_first_frame,
+                        0,
+                        timeline_rate,
+                        timeline_fps_f,
+                    )
+                    avail_tail = min(avail_tail, max(0, probed_total - c_frame - plan.frames))
+                overlap = min(overlap, avail_tail)
+            if overlap < _MIN_XFADE_FRAMES:
+                overlap = 0
+        else:
+            overlap = 0
+        overlaps.append((overlap, pair_name if overlap > 0 else None))
+    return overlaps
+
+
+def plan_upscale_windows(
+    project: Project,
+    manifest: Manifest,
+    source_infos: Mapping[str, media.MediaInfo | None],
+    *,
+    force: bool = False,
+    margin_frames: int | None = None,
+) -> dict[str, UpscaleWindow | None]:
+    """Compute exact pre-upscale trim windows matching assembly (including intercut and xfade).
+
+    Simulates the exact raw-source edit plan ``assemble()`` will execute — including
+    ``intercut_plans`` sub-clip slicing, mix-tail extension, and beat-preserving xfade tail
+    borrowing — so every shot in ``source_infos`` keeps all frames played on screen plus safety
+    margins while dropping unused handles and unused coverage frames before upscaling.
+    """
+    video_cfg = project.config.video
+    timeline_rate = effective_frame_rate(manifest, video_cfg)
+    pad = (
+        project.config.upscale.trim_margin_frames
+        if margin_frames is None
+        else max(0, margin_frames)
+    )
+    analysis: Analysis | None = None
+    try:
+        analysis = project.load_analysis()
+    except Exception as exc:  # noqa: BLE001
+        if video_cfg.assembly_intercut:
+            log.warning(
+                "Skipping pre-upscale trimming: assembly_intercut requires analysis (%s)", exc
+            )
+            return {}
+    if video_cfg.assembly_intercut and analysis is None:
+        return {}
+
+    assembly_tempo = (
+        analysis.tempo_bpm
+        if analysis is not None and math.isfinite(analysis.tempo_bpm) and analysis.tempo_bpm > 0.0
+        else None
+    )
+    assembly_genre = (
+        genre_mod.resolve_genre_name(analysis, project.config.music.genre)
+        if analysis is not None or project.config.music.genre != "auto"
+        else None
+    )
+
+    plans = plan_clips(project, manifest, force=True, draft=True)
+    if video_cfg.assembly_intercut and analysis is not None:
+        plans = intercut_plans(
+            plans,
+            manifest,
+            analysis,
+            min_intensity=video_cfg.assembly_intercut_min_intensity,
+            anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
+            fps_rate=timeline_rate,
+        )
+    active_plans = [p for p in plans if p.frames > 0]
+    mix_path: Path | None = None
+    with suppress(ConfigError, OSError):
+        candidate_mix = project.input_path(project.config.inputs.mix, "mix")
+        if candidate_mix.is_file():
+            mix_path = candidate_mix
+    active_plans, _, _ = _apply_mix_tail_extension(active_plans, mix_path, timeline_rate)
+    overlaps = _compute_xfade_overlaps(
+        active_plans,
+        video_cfg,
+        timeline_rate,
+        assembly_tempo=assembly_tempo,
+        assembly_genre=assembly_genre,
+    )
+
+    spans_by_shot: dict[str, list[tuple[float, bool, int]]] = {}
+    for plan, (overlap, _) in zip(active_plans, overlaps):
+        if not plan.is_video or plan.source is None:
+            continue
+        parent_id = plan.source_shot_id or plan.shot_id
+        spans_by_shot.setdefault(parent_id, []).append(
+            (
+                max(0.0, plan.head_handle + plan.sync_delay),
+                plan.drop_first_frame,
+                plan.frames + overlap,
+            )
+        )
+
+    timeline_frames_by_shot = dict(
+        zip(
+            (s.id for s in manifest.shots),
+            frame_counts(manifest.shots, timeline_rate),
+        )
+    )
+    windows: dict[str, UpscaleWindow | None] = {}
+    for shot in manifest.shots:
+        if shot.id not in source_infos:
+            continue
+        info = source_infos.get(shot.id)
+        clip_frames = _info_frame_count(info)
+        src_fps = info.fps if (info is not None and _is_sane_trim_fps(info.fps)) else 0.0
+        assert src_fps is not None
+        spans = spans_by_shot.get(shot.id)
+        if spans:
+            windows[shot.id] = _window_from_frame_spans(
+                spans,
+                fps=timeline_rate,
+                source_fps=src_fps,
+                clip_frames=clip_frames,
+                margin_frames=pad,
+            )
+            continue
+        chosen = shot.video.selected or (shot.video.best_attempt() if force else None)
+        if chosen is None:
+            windows[shot.id] = None
+            continue
+        still_sel = shot.still.selected or shot.still.best_attempt()
+        windows[shot.id] = played_window(
+            shot,
+            chosen,
+            still_sel,
+            fps=timeline_rate,
+            source_fps=src_fps,
+            clip_frames=clip_frames,
+            frames=timeline_frames_by_shot.get(shot.id, 0),
+            margin_frames=pad,
+            sync_delay_compensation=video_cfg.sync_delay_compensation,
+        )
+    return windows
 
 
 def plan_clips(
@@ -558,25 +1032,10 @@ def plan_clips(
         still = shot.still.selected or shot.still.best_attempt()
         tail_handle = max(0.0, shot.audio_slice.end - shot.end)
         if video is not None and video.path:
-            source_rel = video.path
-            used_upscaled = False
-            if (
-                not draft
-                and shot.video.upscaled_path
-                and shot.video.upscaled_from_attempt == video.number
-                and project.path(shot.video.upscaled_path).is_file()
-            ):
-                source_rel = shot.video.upscaled_path
-                used_upscaled = True
             timing = clip_timing(shot, video, still, sync_delay_compensation=use_sync_delay)
             plan_head_handle = round(max(0.0, timing.in_point - timing.sync_delay), 4)
             plan_sync_delay = timing.sync_delay
             plan_tail_handle = tail_handle
-            if used_upscaled and shot.video.upscaled_window is not None:
-                win = shot.video.upscaled_window
-                plan_head_handle = _truncate_seek_seconds(win.margin_head / win.source_fps)
-                plan_sync_delay = 0.0
-                plan_tail_handle = round(win.margin_tail / win.source_fps, 4)
             actual_fps = (
                 float(video.actual_fps)
                 if (
@@ -587,25 +1046,36 @@ def plan_clips(
                 )
                 else None
             )
-            plans.append(
-                ClipPlan(
-                    shot_id,
-                    frames,
-                    project.path(source_rel),
-                    True,
-                    plan_head_handle,
-                    sync_delay=plan_sync_delay,
-                    drop_first_frame=timing.drop_first_frame,
-                    continuity=timing.continuity,
-                    tail_handle=plan_tail_handle,
-                    transition_in=shot.transition_in,
-                    actual_fps=actual_fps,
-                    step_down_fps=step_down_fps,
-                    post_recolor_mask=recolor_mask,
-                    post_recolor_hex=recolor_hex,
-                    is_live_action=is_live_action_attempt(video),
-                )
+            plan = ClipPlan(
+                shot_id,
+                frames,
+                project.path(video.path),
+                True,
+                plan_head_handle,
+                sync_delay=plan_sync_delay,
+                drop_first_frame=timing.drop_first_frame,
+                continuity=timing.continuity,
+                tail_handle=plan_tail_handle,
+                transition_in=shot.transition_in,
+                actual_fps=actual_fps,
+                step_down_fps=step_down_fps,
+                post_recolor_mask=recolor_mask,
+                post_recolor_hex=recolor_hex,
+                is_live_action=is_live_action_attempt(video),
             )
+            if (
+                not draft
+                and shot.video.upscaled_path
+                and shot.video.upscaled_from_attempt == video.number
+                and path_is_file(project.path(shot.video.upscaled_path))
+            ):
+                plan = _apply_upscaled_window_to_plan(
+                    plan,
+                    project.path(shot.video.upscaled_path),
+                    shot.video.upscaled_window,
+                    rate,
+                )
+            plans.append(plan)
         elif still is not None and still.path:  # draft: hold the still
             plans.append(
                 ClipPlan(
@@ -851,6 +1321,7 @@ def _intercut_window(
                 post_recolor_mask=src_plan.post_recolor_mask,
                 post_recolor_hex=src_plan.post_recolor_hex,
                 is_live_action=src_plan.is_live_action,
+                source_shot_id=src_plan.source_shot_id or src_plan.shot_id,
             )
         )
         sub_sources.append(src_idx)
@@ -1618,13 +2089,14 @@ def assemble(
     if width is not None and height is not None:
         validate_override_size(width, height, "Assembly")
     refresh_reviews(manifest, project.config)
-    plans = plan_clips(project, manifest, force, draft=draft)
+    # Build raw-source plans first so intercut_plans always sees identical clip geometry between
+    # draft preview, pre-upscale window planning, and final upscaled assembly.
+    plans = plan_clips(project, manifest, force, draft=True)
     out_w, out_h = _resolve_output_size(
         project, draft=draft, width=width, height=height, plans=plans
     )
     video_cfg = project.config.video
     timeline_rate = effective_frame_rate(manifest, video_cfg)
-    timeline_fps_f = float(timeline_rate)
     timescale = mp4_video_track_timescale(timeline_rate)
     analysis: Analysis | None = None
     try:
@@ -1664,102 +2136,35 @@ def assemble(
     grade_vf = color_grade_filter(video_cfg.color_grade, video_cfg.film_grain)
     letterbox_vf = letterbox_filter(out_w, out_h, video_cfg.letterbox_aspect)
 
-    def _pair_transition(plan: ClipPlan) -> str | None:
-        """xfade name for the cut into ``plan``, or None for a hard cut."""
-        return _XFADE_MAP.get(plan.transition_in or video_cfg.transition)
-
-    def _pair_seconds(plan: ClipPlan) -> float:
-        if plan.transition_in is not None:  # typed per cut by the scored cutter
-            return auto_transition_seconds(
-                video_cfg,
-                transition=plan.transition_in,
-                tempo_bpm=assembly_tempo,
-                genre=assembly_genre,
-            )
-        return video_cfg.transition_seconds
-
     with tempfile.TemporaryDirectory(prefix="mvd_assemble_") as tmp:
         work = Path(tmp)
         active_plans = [p for p in plans if p.frames > 0]
         if not active_plans:
             raise MVDError("No shots with frames to assemble.")
-        extra_tail_frames = 0
-        mix_duration: float | None = None
-        total_planned_frames = sum(p.frames for p in active_plans)
-        planned_dur = float(Fraction(total_planned_frames, 1) / timeline_rate)
-        try:
-            mix_info = media.probe(mix) if mix.stat().st_size >= 64 else None
-            if (
-                mix_info is not None
-                and mix_info.duration > 0.0
-                and math.isfinite(mix_info.duration)
-            ):
-                mix_duration = mix_info.duration
-                shortfall = mix_info.duration - planned_dur
-                if 0.02 <= shortfall <= 0.25:
-                    target_total_frames = max(
-                        total_planned_frames,
-                        math.ceil(mix_info.duration * timeline_fps_f - 1e-6),
-                    )
-                    extra_tail_frames = target_total_frames - total_planned_frames
-                    if extra_tail_frames > 0:
-                        last_plan = active_plans[-1]
-                        active_plans[-1] = replace(
-                            last_plan, frames=last_plan.frames + extra_tail_frames
-                        )
-        except (MVDError, OSError, AttributeError):
-            pass
+        active_plans, extra_tail_frames, mix_duration = _apply_mix_tail_extension(
+            active_plans, mix, timeline_rate
+        )
+        if not draft:
+            active_plans = _apply_upscaled_sources(active_plans, project, manifest, timeline_rate)
 
         encoder = media.resolve_video_encoder(video_cfg.encoder)
         encode_args = media.encode_args_for(encoder)
         workers = max(1, min(8, video_cfg.assembly_workers))
 
+        overlaps = _compute_xfade_overlaps(
+            active_plans,
+            video_cfg,
+            timeline_rate,
+            assembly_tempo=assembly_tempo,
+            assembly_genre=assembly_genre,
+        )
         clips: list[tuple[ClipPlan, Path, int]] = []
         pair_names: list[str | None] = []
-        for idx, plan in enumerate(active_plans):
+        for idx, (plan, (overlap, pair_name)) in enumerate(zip(active_plans, overlaps)):
             safe_id = require_safe_id(plan.shot_id, "shot id")
             clip = work / f"{idx:04d}_{safe_id}.mp4"
-            is_last = idx == len(active_plans) - 1
-            # Beat-preserving xfade tail borrowing (inspired by thefullnacho/on-the-one conform.py):
-            # borrow extra tail frames on shot i so shot i+1 still starts at its exact musical beat.
-            next_plan = active_plans[idx + 1] if not is_last else None
-            next_frames = next_plan.frames if next_plan is not None else 0
-            next_is_continue = (
-                next_plan is not None and next_plan.continuity is ContinuityMode.CONTINUE
-            )
-            pair_name = _pair_transition(next_plan) if next_plan is not None else None
-            pair_seconds = _pair_seconds(next_plan) if next_plan is not None else 0.0
-            if (
-                pair_name is not None
-                and pair_seconds > 0.0
-                and not is_last
-                and not next_is_continue
-                and plan.frames >= 3
-                and next_frames >= 3
-            ):
-                xfade_frames = max(1, round(pair_seconds * timeline_fps_f))
-                overlap = min(xfade_frames, plan.frames // 3, next_frames // 3)
-                if plan.is_video:
-                    avail_tail = max(
-                        0, round((plan.tail_handle - max(0.0, plan.sync_delay)) * timeline_fps_f)
-                    )
-                    probed_total = _probe_source_timeline_frames(plan, timeline_rate)
-                    if probed_total is not None:
-                        c_frame = source_frame_index(
-                            max(0.0, plan.head_handle + plan.sync_delay),
-                            plan.drop_first_frame,
-                            0,
-                            timeline_rate,
-                            timeline_fps_f,
-                        )
-                        avail_tail = min(avail_tail, max(0, probed_total - c_frame - plan.frames))
-                    overlap = min(overlap, avail_tail)
-                if overlap < _MIN_XFADE_FRAMES:
-                    overlap = 0
-            else:
-                overlap = 0
             clips.append((plan, clip, overlap))
-            pair_names.append(pair_name if overlap > 0 else None)
+            pair_names.append(pair_name)
 
         has_any_xfade = len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
         defer_letterbox = bool(letterbox_vf) and (video_cfg.color_drift_correction or has_any_xfade)
