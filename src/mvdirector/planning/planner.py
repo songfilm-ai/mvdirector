@@ -5135,13 +5135,22 @@ def _apply_rule_based_with_set(
     *,
     raw_props: Sequence[str] = (),
     raw_framing: Framing | None = None,
+    characters: dict[str, Character] | None = None,
 ) -> None:
     """Apply rule-based direction while keeping a valid set (and b-roll props) from the bible."""
+    if shot.type is ShotType.BROLL:
+        apply_rule_based_cutaway(
+            shot,
+            bible,
+            raw_setting=raw_setting,
+            raw_props=raw_props,
+            preferred_framing=raw_framing,
+            characters=characters,
+        )
+        return
     shot.setting = _resolve_set(bible, raw_setting, shot.id)
     shot.allow_cuts = False
-    shot.props = (
-        _resolve_props(bible, list(raw_props), shot.id) if shot.type is ShotType.BROLL else []
-    )
+    shot.props = []
     _apply_rule_based(shot, bible=bible, preferred_framing=raw_framing)
 
 
@@ -5815,7 +5824,12 @@ def _apply_creative(
             creative.type.value,
         )
         _apply_rule_based_with_set(
-            shot, bible, creative.setting, raw_props=creative.props, raw_framing=creative.framing
+            shot,
+            bible,
+            creative.setting,
+            raw_props=creative.props,
+            raw_framing=creative.framing,
+            characters=characters,
         )
         return
     if shot.type is ShotType.BROLL and _broll_mentions_people(
@@ -5826,7 +5840,12 @@ def _apply_creative(
             shot.id,
         )
         _apply_rule_based_with_set(
-            shot, bible, creative.setting, raw_props=creative.props, raw_framing=creative.framing
+            shot,
+            bible,
+            creative.setting,
+            raw_props=creative.props,
+            raw_framing=creative.framing,
+            characters=characters,
         )
         return
     if shot.type is ShotType.BROLL:
@@ -5843,6 +5862,7 @@ def _apply_creative(
                 creative.setting,
                 raw_props=creative.props,
                 raw_framing=creative.framing,
+                characters=characters,
             )
             return
     if shot.type is ShotType.PERFORMANCE and creative.type is not ShotType.LIPSYNC:
@@ -5982,12 +6002,267 @@ def _default_framing(shot: Shot) -> Framing:
     return _PACE_FRAMING[pace]
 
 
+_CUTAWAY_UNSAFE_FRAGMENT_RE = re.compile(
+    r"\b(?:"
+    r"he|she|him|her|his|hers|they|them|their|theirs|himself|herself|themselves|"
+    r"someone|somebody|anyone|anybody|nobody|everyone|everybody|"
+    r"people|person|human|humans|face|faces|eyes?|hands?|fingers?|voice|voices|"
+    r"singer|singers|performer|performers|character|characters|protagonist|"
+    r"dancer|dancers|crowd|audience|vocalist|musician|musicians|figure|figures|"
+    r"silhouette|silhouettes|couple|lovers?|stranger|strangers|"
+    r"no|never|without|not|avoid|zero"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _lowercase_lead(text: str) -> str:
+    """Lowercase an initial capital letter mid-sentence unless it looks like an acronym."""
+    if len(text) >= 2 and text[0].isupper() and not text[1].isupper():
+        return text[0].lower() + text[1:]
+    return text
+
+
+def _sanitize_cutaway_fragment(
+    text: str,
+    characters: dict[str, Character] | None = None,
+    *,
+    max_chars: int = 88,
+) -> str:
+    """Return a short, people-free, affirmative fragment safe for a b-roll cutaway prompt."""
+    if not text:
+        return ""
+    cleaned = " ".join(sanitize_prompt_text(text).split()).strip()
+    if not cleaned:
+        return ""
+    # Take the first sentence so multi-sentence bible prose stays concise.
+    first_sentence = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0].strip()
+    candidate = first_sentence.rstrip(" .!?,;:-")
+    if len(candidate) > max_chars:
+        cut = candidate[:max_chars]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        candidate = cut.rstrip(" .!?,;:-")
+    if not candidate:
+        return ""
+    if _CUTAWAY_UNSAFE_FRAGMENT_RE.search(candidate):
+        return ""
+    if _broll_mentions_people(candidate, characters, framing=Framing.CLOSE_UP):
+        return ""
+    if _broll_mentions_cast(candidate, characters):
+        return ""
+    if prompts.extract_negative_exclusions(candidate):
+        return ""
+    return candidate
+
+
+def _prop_matches_section(prop: PropDesign, section: str | None) -> bool:
+    """True when ``prop.sections`` explicitly lists ``section`` (exact or base without singer)."""
+    if not section or not prop.sections:
+        return False
+    wanted = unicodedata.normalize("NFKC", section).strip().casefold()
+    if not wanted:
+        return False
+    wanted_base = wanted.split(":", 1)[0].strip()
+    for raw_sec in prop.sections:
+        norm = unicodedata.normalize("NFKC", raw_sec).strip().casefold()
+        if norm == wanted or (wanted_base and norm.split(":", 1)[0].strip() == wanted_base):
+            return True
+    return False
+
+
+def _select_cutaway_prop(
+    shot: Shot,
+    bible: VisualBible | None,
+    *,
+    raw_props: Sequence[str] | None,
+    characters: dict[str, Character] | None,
+    allow_bible_prop_lookup: bool,
+) -> PropDesign | None:
+    """Pick one cutaway-safe hero prop from explicit shot props or section-matched bible props."""
+    if bible is None or not bible.props:
+        return None
+    explicit_source = list(raw_props) if raw_props is not None else list(shot.props)
+    for prop_id in _resolve_props(bible, explicit_source, shot.id):
+        prop = bible.find_prop(prop_id)
+        if prop is not None and _sanitize_cutaway_fragment(prop.name, characters):
+            return prop
+    if not allow_bible_prop_lookup:
+        return None
+    # Prefer props explicitly scoped to this shot's section before general recurring props.
+    section_matches = [p for p in bible.props if _prop_matches_section(p, shot.section)]
+    general_props = [p for p in bible.props if not p.sections]
+    for prop in (*section_matches, *general_props):
+        if _sanitize_cutaway_fragment(prop.name, characters):
+            return prop
+    return None
+
+
+def _build_cutaway_motion(
+    pace: str,
+    *,
+    prop_ref: str | None,
+    section_mood: str,
+) -> str:
+    """Grounded, people-free b-roll motion matching pace, focal prop, and section mood."""
+    if prop_ref is None and not section_mood:
+        return _BROLL_PACE_MOTION[pace]
+    mood_tail = f", evoking {section_mood}" if section_mood else ""
+    if pace == "calm":
+        loc = (
+            f"around {prop_ref} in the uninhabited space"
+            if prop_ref
+            else "through the uninhabited space"
+        )
+        return f"Light, dust and shadow drift slowly {loc}{mood_tail}. Steady camera."
+    if pace == "high":
+        loc = (
+            f"around {prop_ref} in the empty, uninhabited space"
+            if prop_ref
+            else "across the empty, uninhabited space"
+        )
+        return (
+            f"Brisk movement of light and environmental elements {loc}{mood_tail}. "
+            "Firm, smooth push-in. Camera stays stable."
+        )
+    loc = (
+        f"around {prop_ref} in the empty, uninhabited space"
+        if prop_ref
+        else "across the empty, uninhabited space"
+    )
+    return (
+        f"Light and shadow shift steadily {loc} with natural movement{mood_tail}. Gentle push-in."
+    )
+
+
+def apply_rule_based_cutaway(
+    shot: Shot,
+    bible: VisualBible | None = None,
+    *,
+    raw_setting: str | None = None,
+    raw_props: Sequence[str] | None = None,
+    preferred_framing: Framing | None = None,
+    characters: dict[str, Character] | None = None,
+    allow_bible_prop_lookup: bool = False,
+) -> None:
+    """Populate a people-free ``BROLL`` cutaway grounded in ``bible`` sets, props, and mood.
+
+    Shared by planner fallbacks and runner cutaway rescues so rescued shots never inherit
+    stale lip-sync framing, camera angle, mouth lock, or generic placeholder prose.
+    """
+    pace = pace_label(shot.intensity)
+    energy = "high-energy" if pace == "high" else "restrained"
+    target_setting = raw_setting if raw_setting is not None else shot.setting
+    if bible is not None and bible.settings:
+        shot.setting = _resolve_set(bible, target_setting, shot.id)
+    else:
+        shot.setting = target_setting or "performance stage"
+    shot.allow_cuts = False
+    shot.camera_angle = ""
+    shot.lock_mouth = False
+    shot.look_direction = ""
+    shot.ots_shoulder = ""
+
+    prop = _select_cutaway_prop(
+        shot,
+        bible,
+        raw_props=raw_props,
+        characters=characters,
+        allow_bible_prop_lookup=allow_bible_prop_lookup,
+    )
+    shot.props = [prop.id] if prop is not None else []
+
+    beat = bible.find_section_beat(shot.section) if bible is not None else None
+    raw_section_mood = (
+        _sanitize_cutaway_fragment(beat.emotion, characters, max_chars=55)
+        if beat is not None and beat.emotion
+        else ""
+    )
+    section_mood = _lowercase_lead(
+        re.sub(r"\s+mood$", "", raw_section_mood, flags=re.IGNORECASE).strip()
+    )
+    mood_clause = f"{section_mood}, {energy} mood" if section_mood else f"{energy} mood"
+    setting_clean = shot.setting.strip()
+    setting_bare = (
+        setting_clean[4:].strip() if setting_clean.lower().startswith("the ") else setting_clean
+    ) or "room"
+
+    if prop is not None:
+        shot.framing = (
+            preferred_framing
+            if preferred_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            else Framing.CLOSE_UP
+        )
+        prop_clean = prop.name.strip()
+        prop_bare = (
+            re.sub(r"^(?:the|an?)\s+", "", prop_clean, flags=re.IGNORECASE).strip() or prop_clean
+        )
+        prop_ref = f"the {prop_bare}"
+        shot.still_prompt = (
+            f"{_FRAMING_PHRASE[shot.framing]} of {prop_ref} resting inside the uninhabited "
+            f"{setting_bare}, empty architectural space, {mood_clause}."
+        )
+        shot.motion_prompt = _build_cutaway_motion(
+            pace, prop_ref=prop_ref, section_mood=section_mood
+        )
+        return
+
+    shot.framing = _default_framing(shot)
+    scene = bible.find_set(shot.setting) if bible is not None else None
+    dressing: list[str] = []
+    if scene is not None and scene.set_dressing:
+        for item in scene.set_dressing:
+            safe_item = _sanitize_cutaway_fragment(item, characters, max_chars=55)
+            if safe_item:
+                dressing.append(_lowercase_lead(safe_item))
+            if len(dressing) >= 2:
+                break
+    motif = ""
+    if not dressing and bible is not None and bible.interpretation is not None:
+        for raw_motif in bible.interpretation.visual_motifs:
+            safe_motif = _sanitize_cutaway_fragment(raw_motif, characters, max_chars=75)
+            if safe_motif:
+                motif = _lowercase_lead(safe_motif)
+                break
+    scene_desc = ""
+    if not dressing and not motif and scene is not None and scene.description:
+        safe_desc = _sanitize_cutaway_fragment(scene.description, characters, max_chars=88)
+        if safe_desc:
+            scene_desc = _lowercase_lead(safe_desc)
+
+    if dressing:
+        subject = " and ".join(dressing)
+        shot.still_prompt = (
+            f"{_FRAMING_PHRASE[shot.framing]} of {subject} inside the uninhabited "
+            f"{setting_bare}, empty space, {mood_clause}."
+        )
+    elif motif:
+        shot.still_prompt = (
+            f"{_FRAMING_PHRASE[shot.framing]} of {motif} inside the uninhabited "
+            f"{setting_bare}, empty space, {mood_clause}."
+        )
+    elif scene_desc:
+        shot.still_prompt = (
+            f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail inside "
+            f"the uninhabited {setting_bare}, featuring {scene_desc}, empty space, {mood_clause}."
+        )
+    else:
+        shot.still_prompt = (
+            f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail inside "
+            f"the uninhabited {setting_bare}, empty space, {mood_clause}."
+        )
+    shot.motion_prompt = _build_cutaway_motion(pace, prop_ref=None, section_mood=section_mood)
+
+
 def _apply_rule_based(
     shot: Shot,
     *,
     bible: VisualBible | None = None,
     preferred_framing: Framing | None = None,
 ) -> None:
+    if shot.type is ShotType.BROLL:
+        apply_rule_based_cutaway(shot, bible=bible, preferred_framing=preferred_framing)
+        return
     pace = pace_label(shot.intensity)
     energy = "high-energy" if pace == "high" else "restrained"
     shot.setting = shot.setting or "performance stage"
@@ -6000,31 +6275,6 @@ def _apply_rule_based(
         shot.motion_prompt = (
             "The singer performs the line to camera with natural head movement. Slow push-in."
         )
-        return
-    if shot.type is ShotType.BROLL:
-        setting_clean = shot.setting.strip()
-        setting_bare = (
-            setting_clean[4:].strip() if setting_clean.lower().startswith("the ") else setting_clean
-        ) or "room"
-        prop = bible.find_prop(shot.props[0]) if (bible is not None and shot.props) else None
-        if prop is not None:
-            shot.framing = (
-                preferred_framing
-                if preferred_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
-                else Framing.CLOSE_UP
-            )
-            prop_clean = prop.name.strip()
-            prop_ref = prop_clean if prop_clean.lower().startswith("the ") else f"the {prop_clean}"
-            shot.still_prompt = (
-                f"{_FRAMING_PHRASE[shot.framing]} of {prop_ref} resting inside the uninhabited "
-                f"{setting_bare}, empty architectural space, {energy} mood."
-            )
-        else:
-            shot.still_prompt = (
-                f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail inside "
-                f"the uninhabited {setting_bare}, empty space, {energy} mood."
-            )
-        shot.motion_prompt = _BROLL_PACE_MOTION[pace]
         return
     shot.still_prompt = (
         f"{_FRAMING_PHRASE[shot.framing]} of the singer moving to the music, not singing, "

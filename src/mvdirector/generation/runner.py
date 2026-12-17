@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 from mvdirector import assemble, media, plugins
 from mvdirector.comfy.cache import ComfyRenderCache, canonical_graph_key, file_sha256
@@ -80,6 +80,7 @@ from mvdirector.models import (
     VideoRole,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.planner import apply_rule_based_cutaway
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.faces import IdentityReference
@@ -563,13 +564,70 @@ class _PreparedAttempt:
     profile: ResolvedProfile | None = None
 
 
+class _CutawayShotSnapshot(NamedTuple):
+    """Complete mutable shot snapshot captured before cutaway rescue for lossless rollback."""
+
+    fallback_from: ShotType | None
+    type: ShotType
+    continuity: ContinuityMode
+    setting: str
+    framing: Framing
+    camera_angle: str
+    look_direction: Literal["", "screen_left", "screen_right", "camera"]
+    ots_shoulder: Literal["", "left", "right"]
+    props: list[str]
+    allow_cuts: bool
+    lock_mouth: bool
+    character: str | None
+    characters: list[str]
+    singers: list[str]
+    wardrobe: str | None
+    character_wardrobes: dict[str, str]
+    still_prompt: str
+    motion_prompt: str
+    still: AssetState
+    image_role: ImageRole | None
+    video_role: VideoRole | None
+    requires_audio_input: bool
+    image_profile: str | None
+    video_profile: str | None
+
+
+def _apply_cutaway_snapshot(shot: Shot, snap: _CutawayShotSnapshot) -> None:
+    """Restore every mutable field captured in ``snap`` onto ``shot``."""
+    shot.fallback_from = snap.fallback_from
+    shot.type = snap.type
+    shot.continuity = snap.continuity
+    shot.setting = snap.setting
+    shot.framing = snap.framing
+    shot.camera_angle = snap.camera_angle
+    shot.look_direction = snap.look_direction
+    shot.ots_shoulder = snap.ots_shoulder
+    shot.props = list(snap.props)
+    shot.allow_cuts = snap.allow_cuts
+    shot.lock_mouth = snap.lock_mouth
+    shot.character = snap.character
+    shot.characters = list(snap.characters)
+    shot.singers = list(snap.singers)
+    shot.wardrobe = snap.wardrobe
+    shot.character_wardrobes = dict(snap.character_wardrobes)
+    shot.still_prompt = snap.still_prompt
+    shot.motion_prompt = snap.motion_prompt
+    shot.still = snap.still.model_copy(deep=True)
+    shot.image_role = snap.image_role
+    shot.video_role = snap.video_role
+    shot.requires_audio_input = snap.requires_audio_input
+    shot.image_profile = snap.image_profile
+    shot.video_profile = snap.video_profile
+
+
 @dataclass
 class _CutawayRescueContext:
     """Rollback state while a lip-sync shot generates its rescue b-roll still."""
 
     shot: Shot
     video_state: AssetState
-    snapshot: tuple[Any, ...]
+    snapshot: _CutawayShotSnapshot
     on_fail: str  # "keep_passed_video" or "fallback_to_performance"
     passed_attempt: Attempt | None = None
     restored: bool = False
@@ -5985,47 +6043,63 @@ class ShotRunner:
             # Snapshot mutable shot fields so a failed cutaway still or exception rolls back
             # cleanly. Mutating shot.type to BROLL under _manifest_lock also reserves this
             # slot against adjacent parallel workers checking the 2-cutaway run cap.
-            snapshot = (
-                shot.fallback_from,
-                shot.type,
-                shot.continuity,
-                shot.character,
-                list(shot.characters),
-                list(shot.singers),
-                shot.wardrobe,
-                dict(shot.character_wardrobes),
-                shot.still_prompt,
-                shot.motion_prompt,
-                shot.still.model_copy(deep=True),
-                shot.image_role,
-                shot.video_role,
-                shot.requires_audio_input,
-                shot.image_profile,
-                shot.video_profile,
+            snapshot = _CutawayShotSnapshot(
+                fallback_from=shot.fallback_from,
+                type=shot.type,
+                continuity=shot.continuity,
+                setting=shot.setting,
+                framing=shot.framing,
+                camera_angle=shot.camera_angle,
+                look_direction=shot.look_direction,
+                ots_shoulder=shot.ots_shoulder,
+                props=list(shot.props),
+                allow_cuts=shot.allow_cuts,
+                lock_mouth=shot.lock_mouth,
+                character=shot.character,
+                characters=list(shot.characters),
+                singers=list(shot.singers),
+                wardrobe=shot.wardrobe,
+                character_wardrobes=dict(shot.character_wardrobes),
+                still_prompt=shot.still_prompt,
+                motion_prompt=shot.motion_prompt,
+                still=shot.still.model_copy(deep=True),
+                image_role=shot.image_role,
+                video_role=shot.video_role,
+                requires_audio_input=shot.requires_audio_input,
+                image_profile=shot.image_profile,
+                video_profile=shot.video_profile,
             )
-            shot.fallback_from, shot.type = shot.type, ShotType.BROLL
-            shot.continuity = ContinuityMode.CUT
-            shot.character = None
-            shot.characters = []
-            shot.singers = []
-            shot.wardrobe = None
-            shot.character_wardrobes = {}
-            shot.image_role = ImageRole.SCENE_STILL
-            shot.video_role = VideoRole.ATMOSPHERIC_CUTAWAY
-            shot.requires_audio_input = False
-            shot.image_profile = None
-            shot.video_profile = None
-            shot.still_prompt = (
-                f"Empty atmospheric cutaway in {shot.setting or 'the scene'}, "
-                "evoking the mood of the song with dramatic light and texture. No people."
-            )
-            shot.motion_prompt = (
-                "Light and shadow shift steadily across the frame with natural movement. "
-                "No people. Gentle push-in."
-            )
-            shot.still.reset(self._project.config.attempt_budget(shot.start))
-            shot.still.prompt_override = None
-            shot.still.param_overrides = {}
+            try:
+                shot.fallback_from, shot.type = shot.type, ShotType.BROLL
+                shot.continuity = ContinuityMode.CUT
+                shot.character = None
+                shot.characters = []
+                shot.singers = []
+                shot.wardrobe = None
+                shot.character_wardrobes = {}
+                shot.image_role = ImageRole.SCENE_STILL
+                shot.video_role = VideoRole.ATMOSPHERIC_CUTAWAY
+                shot.requires_audio_input = False
+                shot.image_profile = None
+                shot.video_profile = None
+                cast = dict(self._manifest.characters)
+                if not cast and (
+                    self._manifest.character.name.strip()
+                    or self._manifest.character.appearance.strip()
+                ):
+                    cast = {"lead": self._manifest.character}
+                apply_rule_based_cutaway(
+                    shot,
+                    self._manifest.visual_bible,
+                    characters=cast or None,
+                    allow_bible_prop_lookup=True,
+                )
+                shot.still.reset(self._project.config.attempt_budget(shot.start))
+                shot.still.prompt_override = None
+                shot.still.param_overrides = {}
+            except BaseException:
+                _apply_cutaway_snapshot(shot, snapshot)
+                raise
             return _CutawayRescueContext(
                 shot=shot,
                 video_state=state,
@@ -6046,25 +6120,7 @@ class ShotRunner:
             if ctx.restored:
                 return
             ctx.restored = True
-            shot = ctx.shot
-            (
-                shot.fallback_from,
-                shot.type,
-                shot.continuity,
-                shot.character,
-                shot.characters,
-                shot.singers,
-                shot.wardrobe,
-                shot.character_wardrobes,
-                shot.still_prompt,
-                shot.motion_prompt,
-                shot.still,
-                shot.image_role,
-                shot.video_role,
-                shot.requires_audio_input,
-                shot.image_profile,
-                shot.video_profile,
-            ) = ctx.snapshot
+            _apply_cutaway_snapshot(ctx.shot, ctx.snapshot)
             should_complete = (
                 preserve_passed_video_on_abort
                 and ctx.on_fail == "keep_passed_video"

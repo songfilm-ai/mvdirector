@@ -14,6 +14,7 @@ ballad in its acoustic verse and like rock once the drums come in.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field, fields, replace
@@ -385,10 +386,17 @@ def strip_negated_style_clauses(style_text: str) -> str:
     return ", ".join(kept)
 
 
-def _style_scores(style_text: str) -> dict[str, float]:
+@dataclass(frozen=True)
+class _StyleMatch:
+    scores: dict[str, float]
+    has_primary: bool
+    texture_terms: dict[str, list[str]]
+
+
+def _match_style(style_text: str) -> _StyleMatch:
     positive_style = strip_negated_style_clauses(style_text)
     if not positive_style:
-        return {}
+        return _StyleMatch(scores={}, has_primary=False, texture_terms={})
     scores: dict[str, float] = {}
     primary_genres: set[str] = set()
     for genre, pattern in _STYLE_KEYWORDS.items():
@@ -396,9 +404,18 @@ def _style_scores(style_text: str) -> dict[str, float]:
         if hits:
             scores[genre] = scores.get(genre, 0.0) + hits
             primary_genres.add(genre)
+    texture_terms: dict[str, list[str]] = {}
     for genre, pattern in _STYLE_TEXTURE_KEYWORDS.items():
-        if pattern.search(positive_style):
+        matched: list[str] = []
+        seen: set[str] = set()
+        for match in pattern.finditer(positive_style):
+            term = match.group(0).strip().lower()
+            if term and term not in seen:
+                seen.add(term)
+                matched.append(term)
+        if matched:
             scores[genre] = scores.get(genre, 0.0) + _TEXTURE_BONUS
+            texture_terms[genre] = matched
     # A plain "pop" mention is weaker than any specific primary genre named next to it.
     if scores.get("pop") and len(primary_genres) > 1:
         scores["pop"] = min(scores["pop"], 0.5)
@@ -410,7 +427,16 @@ def _style_scores(style_text: str) -> dict[str, float]:
         re.IGNORECASE,
     ):
         scores["ballad"] = scores.get("ballad", 0.0) + 2
-    return scores
+        primary_genres.add("ballad")
+    return _StyleMatch(
+        scores=scores,
+        has_primary=bool(primary_genres),
+        texture_terms=texture_terms,
+    )
+
+
+def _style_scores(style_text: str) -> dict[str, float]:
+    return _match_style(style_text).scores
 
 
 def _lyric_repetition(lyrics_text: str) -> float:
@@ -444,9 +470,9 @@ def infer_genre(
             confidence=1.0,
             reasons=["music.genre"],
         )
-    style_scores = _style_scores(style_text)
-    if style_scores:
-        ranked = sorted(style_scores.items(), key=lambda kv: -kv[1])
+    style_match = _match_style(style_text)
+    if style_match.has_primary:
+        ranked = sorted(style_match.scores.items(), key=lambda kv: -kv[1])
         style_best, style_score = ranked[0]
         runner_up = ranked[1][1] if len(ranked) > 1 else 0.0
         named = ", ".join(g for g, _ in ranked)
@@ -457,15 +483,23 @@ def infer_genre(
             reasons=[f"style text names: {named}"],
         )
 
+    bpm = tempo_bpm if tempo_bpm and math.isfinite(tempo_bpm) and tempo_bpm > 0 else None
+    has_audio_evidence = any(item is not None for item in (bpm, mode, profile, features))
+
     scores: dict[str, float] = dict.fromkeys(GENRES, 0.0)
-    scores["pop"] = 1.0
+    # Use a softer pop baseline when ONLY style texture hints were given without audio analysis,
+    # so style-only texture descriptions still resolve to the hinted genre without claiming 1.0
+    # confidence or overriding real audio/lyric evidence.
+    scores["pop"] = 0.2 if (style_match.texture_terms and not has_audio_evidence) else 1.0
     reasons: dict[str, list[str]] = {g: [] for g in GENRES}
 
     def _add(genre: str, amount: float, why: str) -> None:
         scores[genre] += amount
         reasons[genre].append(why)
 
-    bpm = tempo_bpm if tempo_bpm and tempo_bpm > 0 else None
+    for genre, terms in style_match.texture_terms.items():
+        _add(genre, _TEXTURE_BONUS, f"style texture hint: {', '.join(terms)}")
+
     perc = features.percussiveness if features else None
     dynamics = features.dynamic_range if features else None
     syllables = profile.syllables_per_second if profile else None

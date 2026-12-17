@@ -36,6 +36,8 @@ from mvdirector.planning.prompts import (
     is_silhouette_prompt,
     join_names,
     merged_learned_rules,
+    scrub_frontal_facial_details,
+    scrub_lower_body_wardrobe,
     uses_fallback_wardrobe_sheet,
 )
 from mvdirector.planning.prompts import (
@@ -864,6 +866,29 @@ def _build_project_static_spec(
     return "PROJECT BIBLE & RULES\n" + "\n".join(lines)
 
 
+def _qc_character_text(
+    text: str,
+    *,
+    effective_framing: Framing,
+    hide_frontal_facial: bool,
+    scrub_lower_body: bool = False,
+    allow_empty_lower_body: bool = False,
+) -> str:
+    """Align character appearance, wardrobe, and pinned text with framing/angle scrubs."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    if scrub_lower_body and effective_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        cleaned = scrub_lower_body_wardrobe(
+            cleaned,
+            include_waist=(effective_framing is Framing.CLOSE_UP),
+            allow_empty=allow_empty_lower_body,
+        )
+    if cleaned and hide_frontal_facial:
+        cleaned = scrub_frontal_facial_details(cleaned, preserve_accessories=False)
+    return cleaned.strip()
+
+
 def _build_shot_dynamic_spec(
     shot: Shot,
     manifest: Manifest,
@@ -878,10 +903,11 @@ def _build_shot_dynamic_spec(
     active_motion = (shot.video.prompt_override or "").strip() or shot.motion_prompt
     if not supports_camera_motion and shot.type is ShotType.LIPSYNC:
         active_motion = constrain_stationary_lipsync_motion(active_motion)
+    rear_view = shot.type is ShotType.PERFORMANCE and is_rear_view_prompt(active_still)
+    hands_detail = shot.type is ShotType.PERFORMANCE and is_hands_detail_prompt(active_still)
+    hide_frontal_facial = rear_view or hands_detail
     non_portrait = shot.type is ShotType.PERFORMANCE and (
-        is_rear_view_prompt(active_still)
-        or is_silhouette_prompt(active_still)
-        or is_hands_detail_prompt(active_still)
+        rear_view or is_silhouette_prompt(active_still) or hands_detail
     )
     effective_framing = effective_shot_framing(
         shot,
@@ -963,15 +989,44 @@ def _build_shot_dynamic_spec(
                 "shape, posture, and signature costume shape/accessories; NEVER penalize shadowed "
                 "or darkened facial tone."
             )
+        if rear_view:
+            lines.append(
+                "Rear-view staging: this shot intentionally shows the character from behind — "
+                "judge character_match on hair, posture, silhouette, and visible back-of-garment "
+                "details; NEVER penalize unseen frontal facial features."
+            )
+        if hands_detail:
+            lines.append(
+                "Hands-only detail insert: this shot intentionally frames only the hands/forearms "
+                "and focal object — NEVER penalize absent face, hair, or out-of-frame upper-body "
+                "or lower-body garments."
+            )
         if character.appearance:
-            lines.append(f"Singer (must match exactly): {character.appearance}")
-        if pinned := character.pinned():
+            appearance = _qc_character_text(
+                character.appearance,
+                effective_framing=effective_framing,
+                hide_frontal_facial=hide_frontal_facial,
+            )
+            lines.append(f"Singer (must match exactly): {appearance}")
+        if pinned := _qc_character_text(
+            character.pinned(),
+            effective_framing=effective_framing,
+            hide_frontal_facial=hide_frontal_facial,
+            scrub_lower_body=True,
+            allow_empty_lower_body=True,
+        ):
             lines.append(
                 f"Pinned details (expected wherever the framing and angle show them): {pinned}"
             )
         state = character.state(shot.wardrobe)
         if state is not None:
-            lines.append(f"Wardrobe state '{state.id}' for this shot: {state.description}")
+            wardrobe_desc = _qc_character_text(
+                state.description,
+                effective_framing=effective_framing,
+                hide_frontal_facial=hide_frontal_facial,
+                scrub_lower_body=True,
+            )
+            lines.append(f"Wardrobe state '{state.id}' for this shot: {wardrobe_desc}")
             if uses_fallback_wardrobe_sheet(character, shot.wardrobe):
                 lines.append(
                     "Reference wardrobe note: the attached reference sheet shows an earlier "
@@ -982,12 +1037,31 @@ def _build_shot_dynamic_spec(
         for sec_id, sec_char, sec_state in visible[1:]:
             if sec_char.appearance:
                 label = sec_char.name or sec_id or "performer"
-                sec_w = sec_char.state(sec_state)
-                w_text = f" Wardrobe: {sec_w.description}" if sec_w else ""
-                lines.append(
-                    f"Additional character in shot ({label}): {sec_char.appearance}{w_text}"
+                sec_appearance = _qc_character_text(
+                    sec_char.appearance,
+                    effective_framing=effective_framing,
+                    hide_frontal_facial=hide_frontal_facial,
                 )
-                if sec_pinned := sec_char.pinned():
+                sec_w = sec_char.state(sec_state)
+                sec_w_desc = (
+                    _qc_character_text(
+                        sec_w.description,
+                        effective_framing=effective_framing,
+                        hide_frontal_facial=hide_frontal_facial,
+                        scrub_lower_body=True,
+                    )
+                    if sec_w is not None
+                    else ""
+                )
+                w_text = f" Wardrobe: {sec_w_desc}" if sec_w_desc else ""
+                lines.append(f"Additional character in shot ({label}): {sec_appearance}{w_text}")
+                if sec_pinned := _qc_character_text(
+                    sec_char.pinned(),
+                    effective_framing=effective_framing,
+                    hide_frontal_facial=hide_frontal_facial,
+                    scrub_lower_body=True,
+                    allow_empty_lower_body=True,
+                ):
                     lines.append(f"Pinned details for {label}: {sec_pinned}")
     else:
         lines.append(
