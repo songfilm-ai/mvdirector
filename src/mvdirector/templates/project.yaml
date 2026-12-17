@@ -67,6 +67,10 @@ video:
   assembly_intercut: false       # true = beat-lock intercut high-intensity non-lipsync runs at assembly
   assembly_intercut_min_intensity: 0.7  # minimum section intensity (0-1) to trigger assembly_intercut
   assembly_intercut_anticipation_frames: 1  # frames before beat for assembly_intercut cuts (0-3)
+  multi_take_coverage: false     # true = consolidate rapid-cut bursts into 2-3 A/B/C coverage takes, intercut at assembly
+  multi_take_max_seconds: null   # max seconds per coverage take (null = max_clip_seconds)
+  multi_take_burst_threshold_seconds: 1.8  # shots shorter than this can join a coverage burst
+  multi_take_solo_floor_seconds: 2.2       # shots at or above this always stay 1:1 (>= burst threshold)
   color_grade: none              # none | kodak_2383 | teal_amber | neon_noir | warm_35mm | bleach_bypass | portra_dusk | cinestill_night | faded_pastel | neutral_film
   live_action_color_match: true  # non-destructively match AI cutaways to adjacent live-action clips
 
