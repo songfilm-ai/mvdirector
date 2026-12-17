@@ -1018,6 +1018,13 @@ def _exposure_clip(scale_end: float, n: int = 24) -> list[np.ndarray]:
         # Strobes are bright spikes: they waive blowout, never a sustained crush to black.
         ("Strobe lights pulse to the beat.", 3.5, CheckStatus.PASSED),
         ("Strobe lights pulse to the beat.", 0.05, CheckStatus.FAILED),
+        # A light source that swings moves its pool away and back: both directions are expected.
+        ("The bare bulb swings in one slow arc on its cord.", 0.05, CheckStatus.PASSED),
+        ("The bare bulb sways in a gentle pendulum arc.", 3.5, CheckStatus.PASSED),
+        ("A lantern rocks on its hook as the boat rolls.", 0.05, CheckStatus.PASSED),
+        # ...but a fixed bulb, or a subject swinging past one, waives nothing (UAT Round 7 s003).
+        ("The warm bulb pool stays fixed and evenly bright.", 0.05, CheckStatus.FAILED),
+        ("She swings around. The lamp stays steady.", 0.05, CheckStatus.FAILED),
     ],
 )
 def test_exposure_waivers_are_directional_and_ignore_scene_adjectives(
@@ -1031,3 +1038,41 @@ def test_exposure_waivers_are_directional_and_ignore_scene_adjectives(
     result = gate._color_exposure_drift_check(_exposure_clip(scale_end), shot)
     assert result is not None
     assert result.status is expected
+
+
+@pytest.mark.parametrize(
+    ("video_role", "graded"),
+    [
+        (VideoRole.VOCAL_LIPSYNC_CLOSEUP, True),
+        (VideoRole.MULTI_REF_PERFORMANCE, True),
+        # The router renders these silent, so lip-sync is ungradeable (UAT Round 7 s053).
+        (VideoRole.HIGH_ENERGY_CUT, False),
+        (VideoRole.ATMOSPHERIC_CUTAWAY, False),
+        (VideoRole.DANCE_SEQUENCE, False),
+    ],
+)
+def test_lipsync_is_only_graded_when_the_router_conditions_on_vocals(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, video_role: VideoRole, graded: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from mvdirector.comfy.router import _MOUTH_HIDDEN_VIDEO_ROLES
+    from mvdirector.models import MOUTH_HIDDEN_VIDEO_ROLES
+
+    assert _MOUTH_HIDDEN_VIDEO_ROLES is MOUTH_HIDDEN_VIDEO_ROLES
+
+    cfg = ProjectConfig()
+    cfg.qc.video.motion_jitter_enabled = False
+    cfg.qc.video.color_drift_enabled = False
+    gate = VideoQC(cfg.qc, cfg.video, None, None, None)
+    shot = _make_shot(shot_type=ShotType.LIPSYNC, video_role=video_role, lock_mouth=False)
+    calls: list[str] = []
+    monkeypatch.setattr(media, "probe", lambda _p: SimpleNamespace(fps=24.0))
+    monkeypatch.setattr(media, "extract_frames", lambda _p, _w: _exposure_clip(1.0))
+    monkeypatch.setattr(gate, "_technical_checks", lambda *a, **k: [])
+    monkeypatch.setattr(gate, "_lipsync_checks", lambda *a, **k: calls.append("lipsync") or [])
+    monkeypatch.setattr(gate, "_plugin_checks", lambda *a, **k: [])
+    gate.evaluate_local_checks(
+        tmp_path / "clip.mp4", shot, _make_manifest(shot), tmp_path / "a.wav", None
+    )
+    assert calls == (["lipsync"] if graded else [])

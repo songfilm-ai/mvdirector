@@ -1312,6 +1312,21 @@ class VideoRole(str, Enum):
     DANCE_SEQUENCE = "dance_sequence"
 
 
+# Roles the router renders without vocal audio conditioning (``skip_lipsync_when_mouth_hidden``):
+# the mouth is off-camera, cut too fast to read, or driven by pose/first-last frames. Video QC must
+# not grade lip-sync on these, or every take of a shot the router deliberately rendered silent fails
+# a check it could never pass (UAT Round 7: a LIPSYNC shot on ``high_energy_cut`` burned 5 takes).
+MOUTH_HIDDEN_VIDEO_ROLES: frozenset[VideoRole] = frozenset(
+    {
+        VideoRole.HIGH_ENERGY_CUT,
+        VideoRole.ATMOSPHERIC_CUTAWAY,
+        VideoRole.FIRST_LAST_HERO,
+        VideoRole.POSE_CONTROLLED_ACTION,
+        VideoRole.DANCE_SEQUENCE,
+    }
+)
+
+
 class PaletteMode(str, Enum):
     GRAY = "gray"
     BLUE = "blue"

@@ -31,6 +31,7 @@ from mvdirector.config import (
 from mvdirector.errors import ConfigError
 from mvdirector.models import (
     DEFAULT_OPENING_SECONDS,
+    MOUTH_HIDDEN_VIDEO_ROLES,
     AssetKind,
     Framing,
     Manifest,
@@ -44,15 +45,7 @@ from mvdirector.project import Project
 
 log = logging.getLogger(__name__)
 
-_MOUTH_HIDDEN_VIDEO_ROLES = frozenset(
-    {
-        VideoRole.HIGH_ENERGY_CUT,
-        VideoRole.ATMOSPHERIC_CUTAWAY,
-        VideoRole.FIRST_LAST_HERO,
-        VideoRole.POSE_CONTROLLED_ACTION,
-        VideoRole.DANCE_SEQUENCE,
-    }
-)
+_MOUTH_HIDDEN_VIDEO_ROLES = MOUTH_HIDDEN_VIDEO_ROLES
 
 
 class PolicyFilter:

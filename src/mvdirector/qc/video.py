@@ -22,6 +22,7 @@ from mvdirector.config import QCConfig, VideoConfig, VideoQCConfig
 from mvdirector.errors import MediaToolError
 from mvdirector.models import (
     DEFAULT_OPENING_SECONDS,
+    MOUTH_HIDDEN_VIDEO_ROLES,
     AssetKind,
     CheckResult,
     CheckStatus,
@@ -79,6 +80,16 @@ _INTENTIONAL_BRIGHTENING_RE = re.compile(
     # Strobes, flicker and lightning are brief bright spikes: they waive blowout only, never a
     # sustained crush to black.
     r"strobe|strobing|strobes|lightning|flicker(?:s|ing)?|neon\s+pulse|pulsing\s+lights?)\b",
+    re.IGNORECASE,
+)
+# A light source that itself moves (a bulb swinging on its cord, a swaying lantern) sweeps its pool
+# away and back, so exposure legitimately rises *and* falls across the clip. The source noun must
+# own the motion verb within one clause: "the bulb pool stays fixed" or "she swings past the lamp"
+# never match.
+_MOVING_LIGHT_RE = re.compile(
+    r"\b(?:(?:light\s*)?bulbs?|lamps?|lanterns?|chandeliers?|lightbulbs?|pendant\s+lights?|"
+    r"hanging\s+lights?)\b[^.,;]{0,40}?\b(?:swing(?:s|ing)?|sway(?:s|ing)?|pendulum|"
+    r"rock(?:s|ing)?|oscillat(?:e|es|ing)|bob(?:s|bing)?)\b",
     re.IGNORECASE,
 )
 _INTENTIONAL_OPEN_MOUTH_RE = re.compile(
@@ -326,7 +337,7 @@ class VideoQC:
             checks.append(self._join_continuity_check(prev_tail_frames, frames))
         if beat_times and len(beat_times) >= 2:
             checks.append(self._beat_motion_check(frames, fps, beat_times, tempo_bpm=tempo_bpm))
-        if shot.type is ShotType.LIPSYNC:
+        if shot.type is ShotType.LIPSYNC and shot.video_role not in MOUTH_HIDDEN_VIDEO_ROLES:
             checks += self._lipsync_checks(
                 frames,
                 fps,
@@ -601,6 +612,8 @@ class VideoQC:
         motion_text = shot.video.prompt_override or shot.motion_prompt or ""
         intentional_darkening = bool(_INTENTIONAL_DARKENING_RE.search(motion_text))
         intentional_brightening = bool(_INTENTIONAL_BRIGHTENING_RE.search(motion_text))
+        if _MOVING_LIGHT_RE.search(motion_text):
+            intentional_darkening = intentional_brightening = True
         report = continuity_mod.measure_color_exposure_drift(
             frames,
             luma_shift_max=self._cfg.color_drift_luma_max,
