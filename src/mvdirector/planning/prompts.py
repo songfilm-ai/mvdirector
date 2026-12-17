@@ -5722,7 +5722,13 @@ _STATIONARY_RESIDUAL_WORDS = frozenset(
 _STATIONARY_TRAILING_CAM_CLAUSE_RE = re.compile(
     r"(?:,\s*|\s+)(?:while|as)\s+"
     r"(?:(?:the|a)\s+)?(?:(?:slow|gentle|smooth|handheld|tracking|gimbal|steadicam)\s+)?"
-    r"(?:camera|lens)\b[^.!?;]*$",
+    r"(?:camera|lens)\b[^.!?;]*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+# A stripped camera phrase that ended in a directional preposition ("pan across", "glides
+# along") leaves its object behind ("the crowd"); keep it attached as "held frame on <object>".
+_STATIONARY_DIRECTIONAL_TAIL_RE = re.compile(
+    r"\b(?:across|along|around|over|through|past)$",
     re.IGNORECASE,
 )
 _STATIONARY_LEADING_CAM_CONNECTOR_RE = re.compile(
@@ -5823,7 +5829,11 @@ def _strip_camera_travel_from_segment(segment: str) -> str:
     def _sub_camera(match: re.Match[str]) -> str:
         if _is_negated_travel_span(seg, match.start()):
             return match.group(0)
-        return "Held frame" if match.group(0)[0].isupper() else "held frame"
+        held = "Held frame" if match.group(0)[0].isupper() else "held frame"
+        following = seg[match.end() :].lstrip()
+        if _STATIONARY_DIRECTIONAL_TAIL_RE.search(match.group(0)) and following[:1].isalpha():
+            return f"{held} on"
+        return held
 
     replaced = _STATIONARY_CAMERA_TRAVEL_RE.sub(_sub_camera, seg)
     if _is_pure_camera_fragment(replaced):
@@ -5869,9 +5879,20 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
             if is_participle
             else "remains poised in place with subtle breathing and natural head movement"
         )
+        # "walks toward the camera singing" -> "... head movement, singing".
+        if re.match(r"\s+[A-Za-z]+ing\b", updated[match.end() :]):
+            repl += ","
         return repl.capitalize() if raw_tok[0].isupper() else repl
 
     updated = _STATIONARY_LOCOMOTION_RE.sub(_sub_locomotion, updated)
+    # Drop manner adverbs orphaned by the locomotion swap ("... head movement slowly, she sings").
+    updated = re.sub(
+        r"(natural head movement)\s+(?:slowly|gently|quickly|briskly|steadily|confidently|"
+        r"purposefully|casually|forward|away|ahead)\b",
+        r"\1",
+        updated,
+        flags=re.IGNORECASE,
+    )
     # Collapse redundant held-frame repetitions and tidy punctuation.
     updated = re.sub(
         r"\b(?:(?:a|an|the)\s+)?held\s+frame"

@@ -1537,3 +1537,33 @@ def test_stationary_lipsync_strips_standalone_camera_sentences_grammatically() -
             assert banned not in low, f"Residual camera/broken phrase {banned!r} in: {out!r}"
         assert "held frame" in low
         assert not prompts.has_camera_or_subject_travel(out)
+
+
+def test_stationary_lipsync_rewrites_stay_grammatical_for_trailing_directional_and_locomotion() -> (
+    None
+):
+    """Trailing camera clauses ending in punctuation, directional pans, and locomotion swaps."""
+    f = prompts.constrain_stationary_lipsync_motion
+    # Trailing "while the camera ..." clause is dropped even when the sentence ends with a period.
+    out = f("Maya sings to camera while the camera slowly orbits around her.")
+    assert out.startswith("Maya sings to camera.")
+    assert "held frame her" not in out.lower()
+    assert "orbits" not in out.lower()
+    out = f("She sings warmly while the camera slowly glides left across the stage.")
+    assert out.startswith("She sings warmly.")
+    assert "held frame the" not in out.lower()
+    # Directional camera phrases keep their object attached with "on".
+    out = f("A slow pan across the crowd as Maya sings.")
+    assert out == "Held frame on the crowd as Maya sings."
+    # Locomotion swaps followed by a participle or orphaned adverb stay grammatical.
+    out = f("Maya walks toward the camera singing, camera tracks back.")
+    assert "head movement, singing" in out
+    out = f("Walking slowly, she sings.")
+    assert "movement slowly" not in out
+    assert "head movement, she sings." in out
+    for text in (
+        "Maya sings to camera while the camera slowly orbits around her.",
+        "A slow pan across the crowd as Maya sings.",
+        "Walking slowly, she sings.",
+    ):
+        assert not prompts.has_camera_or_subject_travel(f(text))
