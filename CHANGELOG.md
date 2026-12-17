@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-16
+
+Video QC parity and exposure-waiver patch release. It is backwards compatible with `1.x`, with no `project.yaml`, CLI, or manifest schema changes.
+
+### Fixed
+
+- **Silent-render lip-sync QC parity (`models.MOUTH_HIDDEN_VIDEO_ROLES`, `planning/prompts.shot_prompt_hides_mouth`, `comfy/router.py`, `qc/video.py`, `#180`):** `ProfileRouter` and `VideoQC` now share the same mouth-hidden role set (`MOUTH_HIDDEN_VIDEO_ROLES`) and active-prompt rear-view/silhouette check (`shot_prompt_hides_mouth`), so `LIPSYNC` shots deliberately rendered without vocal audio conditioning are no longer graded on lip-sync.
+- **Moving-light exposure drift waiver (`qc/video.py`, `#180`):** `color_exposure_drift` now waives both darkening and brightening when the motion prompt describes a moving light fixture (both pre-nominal participles such as `"a swinging bare bulb"` and post-nominal subject verbs such as `"the lantern sways"`), while continuing to enforce exposure stability on fixed fixtures and subjects moving past or beneath stationary lights.
+
 ## [1.16.0] - 2026-12-16
 
 Multi-take coverage and exact pre-upscale trimming release. It is backwards compatible with `1.x`: new `project.yaml` options default off, and the manifest schema only gains optional `Shot` fields.
