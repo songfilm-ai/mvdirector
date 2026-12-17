@@ -5737,8 +5737,9 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
     updated = _STATIONARY_LOCOMOTION_RE.sub(_sub_locomotion, updated)
     # Collapse redundant held-frame repetitions and tidy punctuation.
     updated = re.sub(
-        r"\b(?:a\s+|an\s+|the\s+)?held\s+frame(?:\s*(?:,|and|with)?\s*held\s+frame)+\b",
-        "held frame",
+        r"\b(?:(?:a|an|the)\s+)?held\s+frame"
+        r"(?:(?:\s*,\s*|\s+(?:(?:and|with)\s+)?)held\s+frame)+\b",
+        lambda m: "Held frame" if m.group(0)[0].isupper() else "held frame",
         updated,
         flags=re.IGNORECASE,
     )

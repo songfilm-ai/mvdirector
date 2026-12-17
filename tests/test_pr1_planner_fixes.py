@@ -1484,6 +1484,7 @@ def test_pr1_stress_large_manifest_and_redos_safety() -> None:
         "lips slightly parted " + "quiet breathing " * 1000 + "in awe",
         "reflection of " + "a distant candle " * 1000 + "on oak",
         "camera slowly " * 1000 + "holds steady",
+        "camera tracks left " + " held frame" * 2000 + "!",
         "from just above the " + "soft-spun " * 1000 + "collar",
     ]
     t1 = time.monotonic()
