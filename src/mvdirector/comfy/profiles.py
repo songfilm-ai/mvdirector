@@ -104,6 +104,7 @@ class ProfileCapabilities(StrictModel):
     requires_latent_size: bool = False
     audio_source: Literal["default", "vocals", "mix"] = "default"
     supports_internal_cuts: bool = False
+    supports_camera_motion: bool = True
     max_internal_cuts_per_sec: float = Field(
         default=0.5,
         gt=0.0,

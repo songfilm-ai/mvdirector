@@ -23,9 +23,11 @@ from mvdirector.planning.prompts import (
     _QUOTED_DIEGETIC_TEXT_RE as _QUOTED_DIEGETIC_TEXT_RE,
 )
 from mvdirector.planning.prompts import (
+    constrain_stationary_lipsync_motion,
     effective_shot_framing,
     exclusion_core,
     extract_negative_exclusions,
+    has_camera_or_subject_travel,
     has_quoted_diegetic_text,
     has_stylized_proportions,
     is_hands_detail_prompt,
@@ -657,6 +659,7 @@ def evaluate_direction_beats(
     *,
     kind: AssetKind,
     spec_hard_min: float,
+    supports_camera_motion: bool = True,
 ) -> tuple[float, list[str], dict[str, float]]:
     """Enforce structured per-beat direction adherence on ``verdict.spec_match``.
 
@@ -664,11 +667,23 @@ def evaluate_direction_beats(
     A ``missed`` or ``reversed`` explicit direction beat deterministically caps ``spec_match``
     below ``spec_hard_min`` so static cameras on dolly shots or opposite actions cannot pass.
     ``partial`` and ``matched`` beats never trigger a hard failure.
+
+    When ``supports_camera_motion`` is ``False`` on a video clip (for example a stationary
+    talking-head lip-sync profile), ``camera_move`` beats and missed locomotion/camera-travel
+    ``primary_action`` beats are waived so unrenderable camera travel never triggers futile retries.
     """
+    waive_camera_motion = kind is AssetKind.VIDEO and not supports_camera_motion
     relevant = [
         beat
         for beat in verdict.direction_beats
         if not (kind is AssetKind.STILL and beat.aspect == "camera_move")
+        and not (waive_camera_motion and beat.aspect == "camera_move")
+        and not (
+            waive_camera_motion
+            and beat.aspect == "primary_action"
+            and beat.status == "missed"
+            and has_camera_or_subject_travel(beat.requested)
+        )
     ]
     if not relevant:
         return verdict.spec_match, list(verdict.issues), {}
@@ -784,6 +799,7 @@ class _SpecificationCallable(Protocol):
         manifest: Manifest,
         *,
         extra_learned_rules: Sequence[str] | None = None,
+        supports_camera_motion: bool = True,
     ) -> str:
         """Build a vision QC specification for ``shot``."""
 
@@ -802,13 +818,19 @@ class _SpecificationDescriptor:
             manifest: Manifest,
             *,
             extra_learned_rules: Sequence[str] | None = None,
+            supports_camera_motion: bool = True,
         ) -> str:
             combined: tuple[str, ...] = (
                 (*instance._extra_learned_rules, *extra_learned_rules)
                 if extra_learned_rules
                 else instance._extra_learned_rules
             )
-            return _build_specification(shot, manifest, extra_learned_rules=combined)
+            return _build_specification(
+                shot,
+                manifest,
+                extra_learned_rules=combined,
+                supports_camera_motion=supports_camera_motion,
+            )
 
         return _bound
 
@@ -867,13 +889,20 @@ def _qc_character_text(
     return cleaned.strip()
 
 
-def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
+def _build_shot_dynamic_spec(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    supports_camera_motion: bool = True,
+) -> str:
     """Per-shot specification placed after static project rules and media."""
     bible = manifest.visual_bible
     character = manifest.shot_character(shot)
     scene = bible.find_set(shot.setting)
     active_still = (shot.still.prompt_override or "").strip() or shot.still_prompt
     active_motion = (shot.video.prompt_override or "").strip() or shot.motion_prompt
+    if not supports_camera_motion and shot.type is ShotType.LIPSYNC:
+        active_motion = constrain_stationary_lipsync_motion(active_motion)
     rear_view = shot.type is ShotType.PERFORMANCE and is_rear_view_prompt(active_still)
     hands_detail = shot.type is ShotType.PERFORMANCE and is_hands_detail_prompt(active_still)
     hide_frontal_facial = rear_view or hands_detail
@@ -906,6 +935,14 @@ def _build_shot_dynamic_spec(shot: Shot, manifest: Manifest) -> str:
             f"Action: {active_motion}",
         ]
     )
+    if not supports_camera_motion:
+        lines.append(
+            "Profile capability note: the active video workflow holds a stationary camera "
+            "(supports_camera_motion=false). Do NOT require or penalize camera travel "
+            "('camera_move') or subject walking/locomotion; omit 'camera_move' from "
+            "direction_beats and judge temporal quality on facial singing/acting, lip-sync, "
+            "natural head/shoulder poise, identity, and artifact freedom."
+        )
     if shot.type.shows_singer and len(manifest.characters) > 1:
         singing = manifest.singing_characters(shot)
         visible = manifest.visible_characters(shot)
@@ -1075,9 +1112,12 @@ def _build_specification(
     manifest: Manifest,
     *,
     extra_learned_rules: Sequence[str] | None = None,
+    supports_camera_motion: bool = True,
 ) -> str:
     static = _build_project_static_spec(manifest, extra_learned_rules=extra_learned_rules)
-    dynamic = _build_shot_dynamic_spec(shot, manifest)
+    dynamic = _build_shot_dynamic_spec(
+        shot, manifest, supports_camera_motion=supports_camera_motion
+    )
     return f"{static}\n\n{dynamic}" if static else dynamic
 
 
@@ -1218,8 +1258,10 @@ class VisionJudge:
         extra_references: list[tuple[str, Path]] | None = None,
         *,
         thresholds: Mapping[str, float] | None = None,
+        supports_camera_motion: bool = True,
     ) -> VisionVerdict:
         is_video = kind is AssetKind.VIDEO
+        effective_cam_motion = supports_camera_motion if is_video else True
         if self._blind_observer:
             return self._judge_blind(
                 images,
@@ -1229,6 +1271,7 @@ class VisionJudge:
                 reference_image=reference_image,
                 extra_references=extra_references,
                 thresholds=thresholds,
+                supports_camera_motion=effective_cam_motion,
             )
         system = _SYSTEM.format(
             subject=(
@@ -1247,7 +1290,9 @@ class VisionJudge:
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
         )
-        dynamic_spec = _build_shot_dynamic_spec(shot, manifest)
+        dynamic_spec = _build_shot_dynamic_spec(
+            shot, manifest, supports_camera_motion=effective_cam_motion
+        )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
         frame_detail: Literal["auto", "low"] = "low" if (is_video and len(images) > 1) else "auto"
@@ -1303,6 +1348,7 @@ class VisionJudge:
         reference_image: Path | None = None,
         extra_references: list[tuple[str, Path]] | None = None,
         thresholds: Mapping[str, float] | None = None,
+        supports_camera_motion: bool = True,
     ) -> VisionVerdict:
         """Two-pass blind-observer / split-auditor VLM check eliminating confirmation bias."""
         subject = (
@@ -1374,7 +1420,9 @@ class VisionJudge:
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
         )
-        dynamic_spec = _build_shot_dynamic_spec(shot, manifest)
+        dynamic_spec = _build_shot_dynamic_spec(
+            shot, manifest, supports_camera_motion=supports_camera_motion
+        )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
         auditor_content = [

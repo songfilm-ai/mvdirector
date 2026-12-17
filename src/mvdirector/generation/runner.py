@@ -3708,6 +3708,9 @@ class ShotRunner:
             profile_supports_cuts = (
                 profile.capabilities.supports_internal_cuts if profile is not None else False
             )
+            profile_supports_camera_motion = (
+                profile.capabilities.supports_camera_motion if profile is not None else True
+            )
             profile_max_cuts_rate = (
                 profile.capabilities.max_internal_cuts_per_sec if profile is not None else 0.5
             )
@@ -3733,6 +3736,7 @@ class ShotRunner:
                 dialect=profile.prompt_dialect if profile is not None else None,
                 supports_internal_cuts=profile_supports_cuts,
                 max_internal_cuts_per_sec=profile_max_cuts_rate,
+                supports_camera_motion=profile_supports_camera_motion,
             )
             extra_cues: list[str] = []
             recognized_vid_img_refs = sum(
@@ -5764,6 +5768,9 @@ class ShotRunner:
                 expected_size=expected_size,
             )
         tempo_bpm, genre_name = self._analysis_tempo_and_genre()
+        profile_supports_camera_motion = (
+            profile.capabilities.supports_camera_motion if profile is not None else True
+        )
         return self._gates.video.evaluate(
             path,
             shot,
@@ -5778,6 +5785,7 @@ class ShotRunner:
             preroll_seconds=preroll_seconds,
             tempo_bpm=tempo_bpm,
             genre=genre_name,
+            supports_camera_motion=profile_supports_camera_motion,
         )
 
     def _previous_tail_frames(self, shot: Shot) -> list[Any] | None:

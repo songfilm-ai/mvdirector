@@ -456,6 +456,7 @@ class VideoQC:
         preroll_seconds: float = 0.0,
         tempo_bpm: float | None = None,
         genre: str | None = None,
+        supports_camera_motion: bool = True,
     ) -> QCReport:
         margin = self._opening_margin(shot)
         effective_pass = min(1.0, self._qc.pass_score + margin)
@@ -544,6 +545,7 @@ class VideoQC:
             reference_image,
             extra_references=extra_references,
             spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
+            supports_camera_motion=supports_camera_motion,
         )
         return aggregate(checks, self._qc.weights, effective_pass)
 
