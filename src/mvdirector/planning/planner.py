@@ -4547,7 +4547,20 @@ def reconcile_lyricless_lipsync_shot(
     if (shot.lyrics or "").strip():
         return False
     motion_text = (shot.video.prompt_override or shot.motion_prompt or "").strip()
-    explicit_closed_hum = prompts.is_closed_mouth_hum_motion(motion_text)
+    still_text = (shot.still.prompt_override or shot.still_prompt or "").strip()
+    explicit_closed_hum = prompts.is_closed_mouth_hum_motion(
+        motion_text
+    ) or prompts.is_closed_mouth_hum_motion(still_text)
+    explicit_breath_pause = bool(
+        re.search(
+            r"\b(?:between\s+phrases|catches?\s+(?:his|her|their)\s+breath)\b",
+            motion_text,
+            re.IGNORECASE,
+        )
+        and not re.search(
+            r"\b(?:sings?|singing|belts?|belting|raps?|rapping)\b", motion_text, re.IGNORECASE
+        )
+    )
     has_vocal_or_lyric_data = analysis is not None and (
         bool(analysis.vocal_windows)
         or bool(analysis.vocal_turns)
@@ -4558,9 +4571,13 @@ def reconcile_lyricless_lipsync_shot(
         and shot.end > shot.start
         and not _shot_overlaps_any_vocals(shot, analysis)
     )
-    if not (explicit_closed_hum or no_vocal_overlap):
+    if not (explicit_closed_hum or explicit_breath_pause or no_vocal_overlap):
         return False
-    reason = "closed-mouth/hum motion" if explicit_closed_hum else "no vocal/lyric overlap"
+    reason = (
+        "closed-mouth/hum motion"
+        if explicit_closed_hum
+        else ("between-phrase breath pause" if explicit_breath_pause else "no vocal/lyric overlap")
+    )
     log.info(
         "%s: converting lyric-less lipsync shot (%s) to mouth-locked performance",
         shot.id,

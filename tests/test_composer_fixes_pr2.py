@@ -823,3 +823,307 @@ def test_qa_audit_adversarial_edge_cases_and_linear_regex_time() -> None:
         prompts._trim_sentence_to_budget(payload, 160)
         prompts.scrub_head_and_facial_details(payload)
         assert (time.perf_counter() - t0) < 1.0
+
+
+# ---------------------------------------------------------------------------
+# Song-sheet composer & parser hardening (style scoping, B-roll set refs,
+# rear-view/silhouette precision, locked holds, symmetry/angle conflicts,
+# prop humanization/plurals, CJK/annotation name sanitization, lyrics & tuning)
+# ---------------------------------------------------------------------------
+
+
+def test_scoped_style_filters_transitions_camera_moves_and_conflicting_framing() -> None:
+    manifest = _make_manifest(
+        style=(
+            "35mm color film look, handheld camera with organic bounce, "
+            "anamorphic-feel wide frames for performance shots, "
+            "warm amber color grade, slow measured camera moves, slow dissolves"
+        ),
+        shots=[],
+    )
+    cu_shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Tight close-up of the vocalist in a warm rehearsal room.",
+        motion_prompt="A locked-off hold as the vocalist sings softly into the light.",
+        lyrics="hold on to the night",
+    )
+    manifest.shots = [cu_shot]
+
+    still = prompts.compose_still_prompt(manifest, cu_shot)
+    motion = prompts.compose_motion_prompt(manifest, cu_shot)
+
+    # Stills and locked single-take close-ups drop transitions, camera moves, and wide frames.
+    for composed in (still, motion):
+        low = composed.lower()
+        assert "35mm color film look" in low
+        assert "warm amber color grade" in low
+        assert "slow dissolves" not in low
+        assert "wide frames" not in low
+        assert "handheld camera" not in low
+        assert "slow measured camera moves" not in low
+
+    # Moving wide shot keeps wide-frame/camera cues, still drops dissolves on single-take.
+    wide_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt="Wide establishing frame of the vocalist crossing the stone courtyard.",
+        motion_prompt="Camera slowly tracks sideways as the vocalist steps forward.",
+    )
+    manifest.shots = [wide_shot]
+    wide_motion = prompts.compose_motion_prompt(manifest, wide_shot)
+    assert "wide frames" in wide_motion.lower()
+    assert "handheld camera" in wide_motion.lower()
+    assert "slow dissolves" not in wide_motion.lower()
+
+
+def test_broll_motion_set_reference_omits_place_the_performers() -> None:
+    broll_shot = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="Steam rising from a ceramic teacup on a weathered cedar table.",
+        motion_prompt="A locked-off hold as steam curls gently upward in morning light.",
+    )
+    manifest = _make_manifest(shots=[broll_shot])
+
+    motion = prompts.compose_motion_prompt(
+        manifest,
+        broll_shot,
+        bound_references=["set_image"],
+    )
+    assert "place the performers" not in motion.lower()
+    assert "the first attached reference image shows the location:" in motion.lower()
+    # "A locked-off hold" must lock camera instead of injecting continuous camera drift.
+    assert "continuous camera drift" not in motion.lower()
+    assert "locked identically to the opening frame" in motion.lower()
+
+    # Performer shots still keep "place the performers in that location".
+    perf_shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        still_prompt="Medium view of the guitarist tuning beside the cedar table.",
+        motion_prompt="Slow dolly push-in as fingers adjust the tuning pegs.",
+    )
+    manifest.shots = [perf_shot]
+    perf_motion = prompts.compose_motion_prompt(
+        manifest,
+        perf_shot,
+        bound_references=["reference_image", "set_image"],
+    )
+    assert "place the performers in that location" in perf_motion.lower()
+
+
+def test_is_rear_view_and_is_silhouette_ignore_ots_props_glances_and_bg_figures() -> None:
+    # Over-the-shoulder shot looking at a visible facing subject is NOT face-hidden rear view.
+    assert not prompts.is_rear_view_prompt(
+        "Over-shoulder view from behind Daniel's left shoulder at frame edge. "
+        "Across the table Claire leans forward, eyes locked on him, lips pressed."
+    )
+    # Instrument/hair rising over a shoulder on a profile shot is NOT rear view.
+    assert not prompts.is_rear_view_prompt(
+        "Close-up side angle: Omar in profile facing screen right, jaw set, "
+        "the neck of a mandolin rising over his shoulder from the strap on his back."
+    )
+    # Glancing toward the lens over a shoulder is NOT face-hidden rear view.
+    assert not prompts.is_rear_view_prompt(
+        "Medium shot of Hana turning and glancing up toward the lens over her shoulder."
+    )
+    # Genuine back-of-head / rear-view shots MUST still return True.
+    assert prompts.is_rear_view_prompt(
+        "Wide shot from behind as the singer walks away down the hallway, back to camera."
+    )
+    assert prompts.is_rear_view_prompt(
+        "Rear three-quarter angle showing the back of her head as she faces the empty auditorium."
+    )
+
+    # Secondary figures silhouetted behind a front-lit lead must NOT trigger full-shot silhouette.
+    assert not prompts.is_silhouette_prompt(
+        "Slightly low medium shot: Nori stands front-center grinning toward the lens. "
+        "Two bandmates stand as soft silhouettes behind her shoulders."
+    )
+    assert not prompts.is_silhouette_prompt(
+        "The singer stands in warm spotlight while dancers appear as dark silhouettes "
+        "in the background."
+    )
+    # Genuine primary-subject silhouettes MUST still return True.
+    assert prompts.is_silhouette_prompt(
+        "Close-up symmetrical frame on two figures in stark silhouette profile against glass."
+    )
+    assert prompts.is_silhouette_prompt(
+        "The violinist stands silhouetted against the tall cathedral window."
+    )
+
+
+def test_static_camera_locked_holds_and_symmetrical_angle_sanitization() -> None:
+    assert prompts.is_static_camera_motion_prompt("A locked-off hold as ripples fade on glass.")
+    assert prompts.is_static_camera_motion_prompt("A locked overhead hold. Shadows drift slowly.")
+    assert prompts.is_static_camera_motion_prompt("Locked hold on the sunlit doorway.")
+    # Active camera moves must still return False.
+    assert not prompts.is_static_camera_motion_prompt(
+        "A locked hold that breaks into a slow dolly push-in."
+    )
+
+    shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt=(
+            "High-angle symmetrical close-up of the conductor centered under the chandelier, "
+            "brows furrowed, baton poised."
+        ),
+        motion_prompt="Locked hold as the baton lifts slowly.",
+    )
+    shot.camera_angle = "high wide symmetrical"
+    manifest = _make_manifest(shots=[shot])
+    composed = prompts.compose_still_prompt(manifest, shot)
+    assert "Camera angle: high wide symmetrical" not in composed
+    assert "candid off-center" not in composed.lower()
+    assert "wide symmetrical)" not in composed.lower()
+
+
+def test_prop_humanization_plural_props_clean_recap_and_character_label_sanitization() -> None:
+    from mvdirector.models import PropDesign
+
+    shot = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt=(
+            "Side three-quarter view from chest height of Mei-Lin holding a brass lantern, "
+            "which sits beside a pair of stoneware mugs on the timber counter."
+        ),
+        motion_prompt="She sets the lantern down gently.",
+    )
+    shot.camera_angle = "side three-quarter"
+    shot.props = ["stoneware_mugs", "brass_lantern"]
+    char = Character(
+        name="Mei-Lin (梅琳), lead vocalist",
+        appearance="A woman in her late 20s with short dark hair.",
+        invariants="small silver hoop earrings",
+    )
+    manifest = _make_manifest(
+        shots=[shot],
+        characters={"lead": char},
+    )
+    manifest.visual_bible.props = [
+        PropDesign(
+            id="stoneware_mugs",
+            name="Pair of stoneware mugs",
+            description="Two identical speckled stoneware mugs, 9 cm tall.",
+        ),
+        PropDesign(
+            id="brass_lantern",
+            name="Brass storm lantern",
+            description="A weathered brass storm lantern, 22 cm tall.",
+        ),
+    ]
+    shot.character = "lead"
+    shot.characters = ["lead"]
+
+    still = prompts.compose_still_prompt(
+        manifest,
+        shot,
+        plate_attached=True,
+        props_attached=True,
+        bound_references=["reference_image", "set_image", "prop_image", "prop_image_2"],
+        bound_prop_names={"prop_image": "stoneware_mugs", "prop_image_2": "brass_lantern"},
+    )
+    motion = prompts.compose_motion_prompt(
+        manifest,
+        shot,
+        bound_references=["reference_image", "set_image", "prop_image"],
+        bound_prop_names={"prop_image": "stoneware_mugs"},
+    )
+
+    # Snake-case prop IDs must be humanized; paired props must not be forced singular.
+    assert "stoneware_mugs" not in still
+    assert "brass_lantern" not in still
+    assert "stoneware_mugs" not in motion
+    assert "Pair of stoneware mugs" in still
+    assert "Render a single instance" not in still
+    assert "Pair of stoneware mugs singular" not in still
+    # Clean display name drops parenthetical CJK & role gloss from visual prompts.
+    assert "梅琳" not in still
+    assert "梅琳" not in motion
+    assert "lead vocalist" not in still
+    assert "Mei-Lin" in still
+    # Recap tail must not end on dangling "which sits;" or similar mid-clause fragments.
+    assert "which sits;" not in still
+    assert "which sits." not in still
+
+
+def test_closed_lips_adjective_first_and_between_phrase_breath_demotion() -> None:
+    assert prompts.is_closed_mouth_hum_motion("She hums with closed lips as rain hits glass.")
+    assert prompts.is_closed_mouth_hum_motion("He holds sealed lips while nodding to the pulse.")
+    assert (
+        prompts.scrub_lipsync_mouth_conflicts("She hums with closed lips under warm lamp light.")
+        == "She sings under warm lamp light."
+    )
+
+    # Lyric-less lipsync shot with adjective-first closed lips in motion or still is demoted.
+    shot_hum = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="Chest-up view of the singer with lips softly closed in a hum.",
+        motion_prompt="Slow lateral glide. She hums with closed lips, eyes steady.",
+        lyrics="",
+    )
+    shot_hum.id = "s002"
+    assert planner.reconcile_lyricless_lipsync_shot(shot_hum, has_other_lipsync=True) is True
+    assert shot_hum.type is ShotType.PERFORMANCE
+    assert shot_hum.lock_mouth is True
+
+    # Lyric-less lipsync shot explicitly catching breath between phrases is also demoted.
+    shot_breath = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="Low frontal chest-up view of the vocalist on stage.",
+        motion_prompt="His chest heaves as he catches his breath between phrases.",
+        lyrics="",
+    )
+    shot_breath.id = "s003"
+    assert planner.reconcile_lyricless_lipsync_shot(shot_breath, has_other_lipsync=True) is True
+    assert shot_breath.type is ShotType.PERFORMANCE
+    assert shot_breath.lock_mouth is True
+
+
+def test_lyrics_chained_and_multiline_bracket_tags_and_solo_backing_call_response() -> None:
+    from mvdirector import tuning
+    from mvdirector.audio.lyrics import extract_section_tags, parse_lyrics
+
+    raw_lyrics = (
+        "[Intro: jangly electric guitar, fast acoustic strumming,\n"
+        "electronic texture fading in]\n"
+        "[Drop] [Heavy Bass]\n"
+        "[Snap] [Snap]\n"
+        "[Verse 1]\n"
+        "Walking down the quiet avenue\n"
+        "[Post-Chorus] [Call & Response]\n"
+        "Every shadow fades to blue\n"
+        "[Fade out] [End]\n"
+    )
+    parsed = parse_lyrics(raw_lyrics)
+    texts = [line.text for line in parsed]
+    assert texts == ["Walking down the quiet avenue", "Every shadow fades to blue"]
+    assert all("[" not in t and "]" not in t for t in texts)
+    tags = extract_section_tags(raw_lyrics)
+    assert any("Intro: jangly electric guitar" in t and "fading in" in t for t in tags)
+    assert "Drop" in tags and "Heavy Bass" in tags
+
+    # Single-gender pop track with call-and-response backing/crowd vocals stays solo (not duet).
+    solo_pop = tuning.profile_track(
+        style_text=(
+            "late-90s dance-pop, 98 BPM groove, bright synth hooks, "
+            "female lead vocal, stacked harmonies, call and response backing vocals"
+        ),
+        lyrics_text="[Verse 1]\nMeet me on the avenue tonight\n[Chorus]\nUnder neon city light",
+    )
+    assert solo_pop.vocal_mode == "solo"
+
+    # True male/female call-and-response duet still detects duet.
+    true_duet = tuning.profile_track(
+        style_text=(
+            "90s eurodance, 134 BPM, female lead vocal, deep male hype vocal, "
+            "call-and-response chorus"
+        ),
+        lyrics_text="[Verse 1]\nStep onto the floor\n[Chorus]\nGive me more",
+    )
+    assert true_duet.vocal_mode == "duet"

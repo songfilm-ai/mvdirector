@@ -208,8 +208,27 @@ _OVER_SHOULDER_NON_CAMERA_PREFIX_RE = re.compile(
     r"sling|straps?|slung|draped?|draping|tossed|thrown|carried|carrying|"
     r"hangs?|hanging|hung|resting|rests?|looped|across|wears?|wearing|"
     r"holds?|holding|glanc(?:e|es|ed|ing)|peeks?|peeking|peers?|peering|"
-    r"looks?\s+back|looking\s+back"
-    r")\s+(?:(?:loosely|casually|diagonally|tightly|back)\s+)*$",
+    r"looks?\s+back|looking\s+back|turning\s+back|turns?\s+back|"
+    r"ris(?:e|es|ing)|protrud(?:e|es|ing)|extend(?:s|ing)?|stick(?:s|ing)?|"
+    r"fall(?:s|ing)?|spill(?:s|ing)?|cascad(?:e|es|ing)|drift(?:s|ing)?|"
+    r"sweep(?:s|ing)?|float(?:s|ing)?|flick(?:s|ing)?|toss(?:es|ing)?"
+    r")\b",
+    re.IGNORECASE,
+)
+_OTS_VISIBLE_SUBJECT_RE = re.compile(
+    r"\b(?:"
+    r"in\s+profile|"
+    r"facing\s+(?:screen\s+(?:left|right)|the\s+(?:camera|lens)|forward|him|her|them)|"
+    r"eyes\s+(?:locked|fixed|meet(?:ing)?|glanc(?:e|ing)|lift(?:s|ing)?|wide|soft|gazing)|"
+    r"(?:her|his|their)\s+(?:face|gaze|eyes|lips|smile|grin|chin|jaw)\b|"
+    r"toward\s+the\s+(?:camera|lens)|"
+    r"across\s+the\s+(?:table|room|desk|counter|bar|booth)\b"
+    r")",
+    re.IGNORECASE,
+)
+_OTS_BEHIND_SHOULDER_RE = re.compile(
+    r"\bfrom\s+behind\s+(?:(?:the|a|an|his|her|their)\s+)?(?:[a-z]+'s\s+)?"
+    r"(?:(?:left|right)\s+)?shoulder\b",
     re.IGNORECASE,
 )
 _FRONTAL_FACIAL_CLAUSE_RE = re.compile(
@@ -299,7 +318,15 @@ _BACKGROUND_CROWD_SILHOUETTE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _PLURAL_DISTANT_SILHOUETTE_PREFIX_RE = re.compile(
-    r"\b(?:distant|background|far[\s-]+off|anonymous|blurred)\b",
+    r"\b(?:distant|background|far[\s-]+off|anonymous|blurred|soft|secondary|dim)\b",
+    re.IGNORECASE,
+)
+_BACKGROUND_SILHOUETTE_SUFFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"behind\s+(?:her|him|them|the\s+(?:singer|lead|performer|vocalist|subject)|[A-Z][a-z]+)"
+    r"|in\s+the\s+(?:far\s+)?(?:background|distance)"
+    r"|at\s+the\s+(?:back|rear|far\s+edge)"
+    r")\b",
     re.IGNORECASE,
 )
 _OVERHEAD_WIDE_RE = re.compile(
@@ -330,7 +357,7 @@ _STATIC_CAMERA_MOTION_RE = re.compile(
     r"\b(?:"
     r"(?:static|locked[\s-]?off|locked|fixed|stationary|immobile|unmoving)\s+"
     r"(?:(?:wide|medium(?:[\s-]?close)?|close[\s-]?up|full|establishing|two|tight|overhead|low|high)\s+)?"
-    r"(?:camera|tripod|shot|frame|framing|lens|view|angle)|"
+    r"(?:camera|tripod|shot|frame|framing|lens|view|angle|hold)|"
     r"tripod[\s-]?locked|"
     r"on\s+a\s+(?:locked|static|fixed|stationary)\s+tripod|"
     r"camera\s+(?:stays?|remains?|holds?)\s+(?:still|static|locked|fixed|steady|stationary|motionless)|"
@@ -1020,9 +1047,13 @@ _ARRANGEMENT_RULE_HINTS: tuple[tuple[str, ...], ...] = (
 _CLOSED_MOUTH_HUM_VERB_RE = re.compile(
     r"\b(hums?|humming)\s+"
     r"(?:(?:softly|gently|quietly|low|along|to\s+(?:himself|herself|themselves))\s+){0,2}"
-    r"(?:with\s+)?(?:(?:her|his|their)\s+)?(?:mouth|lips?)\s+"
-    r"(?:(?:gently|softly|firmly|tightly|quietly)\s+)?"
-    r"(?:closed|shut|sealed|pressed\s+(?:shut|closed|together))\b",
+    r"(?:with\s+)?(?:(?:her|his|their)\s+)?"
+    r"(?:"
+    r"(?:mouth|lips?)\s+(?:(?:gently|softly|firmly|tightly|quietly)\s+)?"
+    r"(?:closed|shut|sealed|pressed\s+(?:shut|closed|together))"
+    r"|(?:gently\s+|softly\s+|firmly\s+|tightly\s+|quietly\s+)?"
+    r"(?:closed|shut|sealed|pressed)\s+(?:mouth|lips?)"
+    r")\b",
     re.IGNORECASE,
 )
 _VOCAL_HUM_VERB_RE = re.compile(
@@ -1043,6 +1074,9 @@ _CLOSED_MOUTH_STATIC_RE = re.compile(
     r"(?:keeping|holding)\s+(?:(?:her|his|their)\s+)?)?"
     r"(?:"
     r"closed[\s-]+mouth(?:\s+(?:hum(?:ming|s)?|melody|tune|smile|expression))?|"
+    r"(?:(?:gently|softly|firmly|tightly|quietly)\s+)?"
+    r"(?:closed|shut|sealed|pressed)\s+(?:lips?|mouth)"
+    r"(?:\s+in\s+(?:a\s+)?(?:(?:soft|gentle|quiet|low|subtle)\s+)?hum)?|"
     r"(?:(?:her|his|their)\s+)?mouth\s+(?:(?:is|stays?|remains?|kept|held)\s+)?"
     r"(?:(?:gently|softly|firmly|tightly|quietly|relaxed\s+and|still|kept|held)\s+){0,2}"
     r"(?:closed|shut|sealed|pressed\s+(?:shut|closed|together))"
@@ -1402,21 +1436,33 @@ def rewrite_sheet_asymmetry_for_viewer(description: str, layout: str) -> str:
 
 
 def is_rear_view_prompt(text: str) -> bool:
-    """True when ``text`` specifies over-the-shoulder or back-of-head staging."""
+    """True when ``text`` stages the primary subject facing away with face out of view."""
     for match in _REAR_VIEW_RE.finditer(text):
-        if _OVER_SHOULDER_MATCH_RE.match(match.group(0)):
-            prefix = text[max(0, match.start() - 48) : match.start()]
-            if _OVER_SHOULDER_NON_CAMERA_PREFIX_RE.search(prefix):
+        matched_text = match.group(0)
+        is_ots = bool(_OVER_SHOULDER_MATCH_RE.match(matched_text)) or bool(
+            _OTS_BEHIND_SHOULDER_RE.search(text[max(0, match.start() - 12) : match.end() + 40])
+        )
+        if is_ots:
+            clause_prefix = re.split(r"[.!?;:\n]", text[: match.start()])[-1]
+            if _OVER_SHOULDER_NON_CAMERA_PREFIX_RE.search(clause_prefix):
+                continue
+            # Classic over-the-shoulder (OTS) framing looks past a foreground shoulder toward a
+            # facing or profile primary subject; never hide the primary subject's face when the
+            # prompt explicitly describes their visible face, eyes, gaze, or profile.
+            if _OTS_VISIBLE_SUBJECT_RE.search(text):
                 continue
         return True
     return False
 
 
 def is_silhouette_prompt(text: str) -> bool:
-    """True when ``text`` explicitly stages the subject as a backlit/dark silhouette."""
+    """True when ``text`` explicitly stages the primary subject as a backlit/dark silhouette."""
     for match in _SILHOUETTE_RE.finditer(text):
         clause_prefix = re.split(r"[,.;:!?()]", text[: match.start()])[-1]
+        clause_suffix = re.split(r"[,.;:!?()]", text[match.end() :])[0]
         if _BACKGROUND_CROWD_SILHOUETTE_PREFIX_RE.search(clause_prefix):
+            continue
+        if _BACKGROUND_SILHOUETTE_SUFFIX_RE.search(clause_suffix):
             continue
         if match.group(0).lower().endswith("s") and _PLURAL_DISTANT_SILHOUETTE_PREFIX_RE.search(
             clause_prefix
@@ -1926,6 +1972,7 @@ _TRAILING_DANGLING_WORDS = frozenset(
         "draped",
         "each",
         "every",
+        "facing",
         "fastened",
         "featuring",
         "firmly",
@@ -1939,8 +1986,10 @@ _TRAILING_DANGLING_WORDS = frozenset(
         "inside",
         "into",
         "its",
+        "leaning",
         "lightly",
         "lined",
+        "looking",
         "my",
         "near",
         "nor",
@@ -1959,10 +2008,14 @@ _TRAILING_DANGLING_WORDS = frozenset(
         "quite",
         "rather",
         "revealing",
+        "rising",
         "showing",
+        "sits",
+        "sitting",
         "slightly",
         "so",
         "softly",
+        "standing",
         "some",
         "such",
         "that",
@@ -3327,18 +3380,31 @@ _AXIAL_CORRIDOR_SPACE_RE = re.compile(
 )
 
 
-def _format_framing_scale_note(note: str, *, non_eye_level: bool) -> str:
-    """Strip eye-height placement claims when the shot uses a non-eye-level elevation."""
+_SYMMETRICAL_FRAMING_CUE_RE = re.compile(
+    r"\b(?:symmetrical|symmetry|centered|central|one[\s-]+point(?:\s+perspective)?)\b",
+    re.IGNORECASE,
+)
+_CANDID_OFFCENTER_CLAUSE_RE = re.compile(
+    r",\s*candid\s+off[\s-]+center\s+(?:framing|blocking)",
+    re.IGNORECASE,
+)
+
+
+def _format_framing_scale_note(note: str, *, non_eye_level: bool, symmetrical: bool = False) -> str:
+    """Strip eye-height claims on non-eye-level shots and off-center cues on symmetrical shots."""
+    result = note
+    if symmetrical:
+        result = _CANDID_OFFCENTER_CLAUSE_RE.sub("", result)
     if not non_eye_level:
-        return note
-    if note == CAMERA_PLACEMENT_NOTE:
+        return result
+    if result == CAMERA_PLACEMENT_NOTE:
         return (
             "Camera positioned in open floor space at the shot's angle; "
             "no solid furniture occluding the subject."
         )
-    stripped = _EYE_HEIGHT_PREFIX_RE.sub("", note).strip()
+    stripped = _EYE_HEIGHT_PREFIX_RE.sub("", result).strip()
     if not stripped:
-        return note
+        return result
     return stripped[0].upper() + stripped[1:]
 
 
@@ -3502,6 +3568,7 @@ def _still_ref_role(
     prop_name: str | None = None,
     fallback_wardrobe: bool = False,
     adapt_plate_fidelity: bool = False,
+    shows_performers: bool = True,
 ) -> str | None:
     if name == "reference_image" and fallback_wardrobe:
         return (
@@ -3510,7 +3577,9 @@ def _still_ref_role(
         )
     if name == "set_image":
         fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
-        return f"the location: place the performers in that location and {fidelity}"
+        if shows_performers:
+            return f"the location: place the performers in that location and {fidelity}"
+        return f"the location: {fidelity}"
     role = _STILL_REF_ROLES.get(name)
     if role is not None:
         return role
@@ -3546,11 +3615,16 @@ def _still_reference_note(
     prop_names: Mapping[str, str] | None = None,
     fallback_wardrobe: bool = False,
     adapt_plate_fidelity: bool = False,
+    shows_performers: bool = True,
 ) -> str | None:
     plate_fidelity = _PLATE_FIDELITY_ADAPTED if adapt_plate_fidelity else _PLATE_FIDELITY_EXACT
     if bound_references is None:
         if not plate_attached:
             return None
+        if not shows_performers:
+            if reference_notation == "tags":
+                return f"References: @image1 shows the location ({plate_fidelity})."
+            return f"The attached reference image shows the location: {plate_fidelity}."
         if fallback_wardrobe:
             if reference_notation == "tags":
                 return (
@@ -3584,6 +3658,7 @@ def _still_reference_note(
             prop_name=(prop_names or {}).get(name),
             fallback_wardrobe=fallback_wardrobe,
             adapt_plate_fidelity=adapt_plate_fidelity,
+            shows_performers=shows_performers,
         )
         if role is not None:
             active.append((name, role))
@@ -4126,8 +4201,144 @@ def filter_style_particulates(style: str, context: str) -> str:
     return ", ".join(p for p in kept if p)
 
 
-def _scoped_style(manifest: Manifest, shots: Sequence[Shot]) -> str:
-    """Global style scoped to the given shots' own prompts and set descriptions."""
+_STYLE_TRANSITION_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:slow|soft|gentle|cross[\s-]?|lap[\s-]?|dreamy\s+)?dissolves?"
+    r"|cross[\s-]?fades?|fade(?:s|\s+to\s+black)?"
+    r"|(?:hard|quick|rapid|fast|jump|match|whip|montage)\s+cuts?"
+    r")\b",
+    re.IGNORECASE,
+)
+_STYLE_CAMERA_MOTION_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:slow|measured|gentle|smooth|sweeping|kinetic|floating|fluid|dynamic|steady)\s+"
+    r"(?:(?:measured|smooth|slow|gentle)\s+)?camera\s+(?:moves?|movements?|motion|drifts?|glides?)"
+    r"|camera\s+(?:moves?|movements?|motion)"
+    r"|handheld\s+(?:camera|sway|bounce|drift|motion|movement|feel)"
+    r"|(?:dolly|tracking|crane|gimbal|steadicam)\s+(?:moves?|movements?|shots?|glides?)"
+    r"|whip[\s-]?pans?|snap[\s-]?zooms?"
+    r")\b",
+    re.IGNORECASE,
+)
+_STYLE_WIDE_FRAME_CLAUSE_RE = re.compile(
+    r"\b(?:wide\s+(?:frames?|shots?|framing)|wide[\s-]shot\s+framing|expansive\s+wide\s+frames?)\b",
+    re.IGNORECASE,
+)
+_STYLE_TIGHT_FRAME_CLAUSE_RE = re.compile(
+    r"\b(?:tight\s+close[\s-]?ups?|intimate\s+close[\s-]?up\s+framing)\b",
+    re.IGNORECASE,
+)
+_NON_LATIN_SCRIPT_RUN_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]+"
+)
+_PAREN_ANNOTATION_RE = re.compile(r"\s*\([^)]{1,80}\)")
+_PLURAL_PROP_CUE_RE = re.compile(
+    r"\b(?:pair\s+of|pairs\s+of|set\s+of|twin|couple\s+of|"
+    r"two\s+(?:identical|matching|worn|small|large|wooden|ceramic|metal|glass|silver|gold|plain)?\s*[a-z]+|"
+    r"claves|earrings|boots|shoes|gloves|mugs|keys|dice|drumsticks|sticks|headphones|glasses|spectacles)\b",
+    re.IGNORECASE,
+)
+_TIGHT_ANGLE_CONFLICT_WORD_RE = re.compile(
+    r"\b(?:wide|establishing|panoramic|full[\s-]+body)\b",
+    re.IGNORECASE,
+)
+
+
+def _prompt_character_label(character: Character, fallback: str = "performer") -> str:
+    """Clean character display name for visual prompts (drops parenthetical notes & mixed CJK)."""
+    raw = (character.name or "").strip()
+    if not raw:
+        return fallback
+    cleaned = _PAREN_ANNOTATION_RE.sub("", raw).strip()
+    # Drop trailing role glosses after a comma (e.g. "Alex Park, lead guitarist" -> "Alex Park").
+    if "," in cleaned:
+        head = cleaned.split(",", 1)[0].strip()
+        if head:
+            cleaned = head
+    # When Latin text is present alongside CJK/Hangul/Kana, drop the non-Latin script run so
+    # image/video text encoders do not hallucinate floating script glyphs on screen.
+    if re.search(r"[A-Za-z]", cleaned) and _NON_LATIN_SCRIPT_RUN_RE.search(cleaned):
+        cleaned = _NON_LATIN_SCRIPT_RUN_RE.sub("", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;:-/()")
+    return cleaned or raw or fallback
+
+
+def _humanize_prop_label(raw_label: str, bible_props: Sequence[object] = ()) -> str:
+    """Resolve snake_case prop IDs to human display names from ``bible_props``."""
+    cleaned = (raw_label or "").strip()
+    if not cleaned:
+        return ""
+    low = cleaned.casefold()
+    for prop in bible_props:
+        pid = (getattr(prop, "id", None) or "").strip()
+        pname = (getattr(prop, "name", None) or "").strip()
+        if pid and pid.casefold() == low and pname:
+            return pname
+        if pname and pname.casefold() == low:
+            return pname
+    if "_" in cleaned and " " not in cleaned:
+        return cleaned.replace("_", " ").strip()
+    return cleaned
+
+
+def _is_plural_or_paired_prop(name: str, description: str = "") -> bool:
+    """True when a hero prop inherently represents a pair or set rather than a single object."""
+    return bool(_PLURAL_PROP_CUE_RE.search(f"{name} {description[:120]}"))
+
+
+def _sanitize_camera_angle_for_framing(angle_text: str, framing: Framing) -> str:
+    """Strip conflicting wide/establishing tokens from ``camera_angle`` on tight shots."""
+    cleaned = (angle_text or "").strip()
+    if not cleaned or framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        return cleaned
+    if not _TIGHT_ANGLE_CONFLICT_WORD_RE.search(cleaned):
+        return cleaned
+    stripped = _TIGHT_ANGLE_CONFLICT_WORD_RE.sub("", cleaned)
+    stripped = re.sub(r"\s*,\s*,+", ", ", stripped)
+    stripped = re.sub(r"\s{2,}", " ", stripped).strip(" ,;:-")
+    return stripped
+
+
+def _filter_style_for_shot(
+    style: str,
+    *,
+    framing: Framing | None = None,
+    strip_transitions: bool = False,
+    strip_camera_motion: bool = False,
+) -> str:
+    """Remove global style clauses that contradict a specific shot's framing, lock, or take mode."""
+    cleaned = (style or "").strip()
+    if not cleaned or not (framing is not None or strip_transitions or strip_camera_motion):
+        return cleaned
+    kept: list[str] = []
+    for part in re.split(r"[,;]+|(?<=[.!?])\s+", cleaned):
+        clause = part.strip().rstrip(".!?")
+        if not clause:
+            continue
+        if strip_transitions and _STYLE_TRANSITION_CLAUSE_RE.search(clause):
+            continue
+        if strip_camera_motion and _STYLE_CAMERA_MOTION_CLAUSE_RE.search(clause):
+            continue
+        if framing in (
+            Framing.CLOSE_UP,
+            Framing.MEDIUM_CLOSE,
+        ) and _STYLE_WIDE_FRAME_CLAUSE_RE.search(clause):
+            continue
+        if framing is Framing.WIDE and _STYLE_TIGHT_FRAME_CLAUSE_RE.search(clause):
+            continue
+        kept.append(clause)
+    return ", ".join(kept)
+
+
+def _scoped_style(
+    manifest: Manifest,
+    shots: Sequence[Shot],
+    *,
+    framing: Framing | None = None,
+    strip_transitions: bool = False,
+    strip_camera_motion: bool = False,
+) -> str:
+    """Global style scoped to the given shots' prompts, set descriptions, and shot constraints."""
     bible = manifest.visual_bible
     texts: list[str] = []
     for shot in shots:
@@ -4139,7 +4350,13 @@ def _scoped_style(manifest: Manifest, shots: Sequence[Shot]) -> str:
             shot.video.prompt_override or "",
             scene.description if scene is not None else "",
         ]
-    return filter_style_particulates(bible.style, " ".join(t for t in texts if t))
+    scoped = filter_style_particulates(bible.style, " ".join(t for t in texts if t))
+    return _filter_style_for_shot(
+        scoped,
+        framing=framing,
+        strip_transitions=strip_transitions,
+        strip_camera_motion=strip_camera_motion,
+    )
 
 
 def _format_plate_prompt(manifest: Manifest, set_name: str, template: str, **extra: str) -> str:
@@ -5145,7 +5362,9 @@ def _compose_unified_prose_ref_block(
         return None
     slot_notes: list[str] = []
     p_label = (
-        (visible[0][1].name or visible[0][0] or "the primary singer") if visible else "the singer"
+        _prompt_character_label(visible[0][1], visible[0][0] or "the primary singer")
+        if visible
+        else "the singer"
     )
     for slot_idx, param in enumerate(bound_references, start=1):
         if param == "reference_image":
@@ -5197,11 +5416,15 @@ def _compose_unified_prose_ref_block(
             slot_notes.append(f"Picture {slot_idx} defines {p_label}'s three-quarter view")
         elif (char_idx := _extra_reference_index(param)) is not None and char_idx < len(visible):
             default_label = "the second performer" if char_idx == 1 else f"performer {char_idx + 1}"
-            s_label = visible[char_idx][1].name or visible[char_idx][0] or default_label
+            s_label = _prompt_character_label(
+                visible[char_idx][1], visible[char_idx][0] or default_label
+            )
             slot_notes.append(f"Picture {slot_idx} defines {s_label}'s appearance")
         elif (face_idx := _extra_face_index(param)) is not None and face_idx < len(visible):
             default_label = "the second performer" if face_idx == 1 else f"performer {face_idx + 1}"
-            s_label = visible[face_idx][1].name or visible[face_idx][0] or default_label
+            s_label = _prompt_character_label(
+                visible[face_idx][1], visible[face_idx][0] or default_label
+            )
             if hide_face_ref:
                 slot_notes.append(f"Picture {slot_idx} defines {s_label}'s head shape and hair")
             else:
@@ -5245,18 +5468,10 @@ def _pose_prop_continuity_echo(
     first_sent = re.split(r"(?<=[.!?])\s+", raw_still.strip(), maxsplit=1)[0].strip().rstrip(".!?")
     snippet = ""
     if len(first_sent.split()) >= 3:
-        if len(first_sent) <= 68:
+        if len(first_sent) <= 72:
             snippet = first_sent
         else:
-            chunk = first_sent[:68].rsplit(" ", 1)[0].rstrip(" ,;:-")
-            if chunk.count('"') % 2 == 1:
-                chunk = chunk[: chunk.rfind('"')].rstrip(" ,;:-")
-            if chunk.count("(") > chunk.count(")"):
-                chunk = chunk[: chunk.rfind("(")].rstrip(" ,;:-")
-            words = chunk.split()
-            while len(words) > 3 and words[-1].lower() in _TRAILING_DANGLING_WORDS:
-                words.pop()
-            snippet = " ".join(words).rstrip(" ,;:-")
+            snippet = _trim_sentence_to_budget(first_sent, 72).rstrip(" .!?,;:-")
     angle_clean = camera_angle.strip()
     angle_tag = (
         f" ({angle_clean})"
@@ -5428,7 +5643,7 @@ def compose_still_clauses(
             "dance_anchor",
             framing=effective_framing,
         )
-    angle_text = shot.camera_angle.strip()
+    angle_text = _sanitize_camera_angle_for_framing(shot.camera_angle, effective_framing)
     if (
         angle_text
         and not _EYE_LEVEL_ONLY_RE.match(angle_text)
@@ -5444,33 +5659,61 @@ def compose_still_clauses(
         for prop in bible.resolve_props(shot.props)
         if not is_prop_excluded_or_destroyed(prop.name, prop.id, raw_still)
     ]
+    human_bound_prop_names = (
+        {
+            role: _humanize_prop_label(raw_name, bible.props)
+            for role, raw_name in bound_prop_names.items()
+        }
+        if bound_prop_names is not None
+        else None
+    )
+    singular_props = [
+        prop
+        for prop in resolved_props
+        if not _is_plural_or_paired_prop(prop.name, prop.description)
+    ]
     macro_broll_cu = (
         shot.type is ShotType.BROLL
         and effective_framing is Framing.CLOSE_UP
         and is_macro_detail_prompt(raw_still)
     )
 
-    def _hero_prop_clause(prop_name: str, prop_desc: str) -> str:
+    def _hero_prop_clause(
+        prop_name: str, prop_desc: str, *, include_singularity: bool = True
+    ) -> str:
         if macro_broll_cu and _is_large_scale_prop(prop_desc):
             return (
                 f"Hero prop detail ({prop_name}): keep the camera tightly cropped on the macro "
                 "surface/detail described above rather than pulling back to show the full object."
             )
         short_desc = _first_sentences_summary(prop_desc, max_sentences=1, max_chars=110)
-        return f"Hero prop ({prop_name}): {short_desc} Render a single instance of this prop."
+        if include_singularity and not _is_plural_or_paired_prop(prop_name, prop_desc):
+            return f"Hero prop ({prop_name}): {short_desc} Render a single instance of this prop."
+        return f"Hero prop ({prop_name}): {short_desc}"
 
     if resolved_props:
         if props_attached:
-            if bound_prop_names is not None:
-                attached_names = list(dict.fromkeys(bound_prop_names.values()))
+            if human_bound_prop_names is not None:
+                attached_names = list(dict.fromkeys(human_bound_prop_names.values()))
             else:
                 attached_names = [p.name for p in resolved_props]
             if attached_names:
-                add(
-                    f"Match prop reference ({', '.join(attached_names)}). "
-                    "Render strictly one single instance of each referenced hero prop.",
-                    "prop_reference",
+                attached_plural = any(
+                    _is_plural_or_paired_prop(p.name, p.description)
+                    for p in resolved_props
+                    if p.name in attached_names
                 )
+                if attached_plural:
+                    add(
+                        f"Match prop reference ({', '.join(attached_names)}).",
+                        "prop_reference",
+                    )
+                else:
+                    add(
+                        f"Match prop reference ({', '.join(attached_names)}). "
+                        "Render strictly one single instance of each referenced hero prop.",
+                        "prop_reference",
+                    )
             attached_set = {name.casefold() for name in attached_names}
             for prop in resolved_props:
                 if prop.name.casefold() not in attached_set and prop.description:
@@ -5494,7 +5737,7 @@ def compose_still_clauses(
         ref_note = _compose_unified_prose_ref_block(
             bound_references,
             visible=visible,
-            prop_names=bound_prop_names,
+            prop_names=human_bound_prop_names,
             fallback_wardrobe=fallback_wardrobe,
             silhouette=silhouette,
             distant_wide=distant_wide,
@@ -5508,9 +5751,10 @@ def compose_still_clauses(
             plate_attached,
             reference_notation,
             bound_references,
-            prop_names=bound_prop_names,
+            prop_names=human_bound_prop_names,
             fallback_wardrobe=fallback_wardrobe,
             adapt_plate_fidelity=adapt_plate,
+            shows_performers=shot.type.shows_singer or bool(visible),
         )
     if ref_note is not None:
         add(ref_note, "reference_note")
@@ -5597,7 +5841,9 @@ def compose_still_clauses(
     singing_ids = {cid for cid, _, _ in singing if cid is not None}
     if intent.face is FaceVisibility.SHOWN:
         if len(singing) >= 2:
-            names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
+            names = join_names(
+                [_prompt_character_label(c, cid or "performer") for cid, c, _ in singing]
+            )
             prefix = "Both" if len(singing) == 2 else "All singers (" + names + ")"
             face_line = (
                 f"Both {names} singing together, both faces clearly visible and "
@@ -5607,8 +5853,12 @@ def compose_still_clauses(
             )
         elif len(visible) > 1 and len(singing) == 1:
             solo_id, solo_char, _ = singing[0]
-            solo_label = solo_char.name or solo_id or "lead"
-            listeners = [c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id]
+            solo_label = _prompt_character_label(solo_char, solo_id or "lead")
+            listeners = [
+                _prompt_character_label(c, cid or "performer")
+                for cid, c, _ in visible
+                if cid != solo_id
+            ]
             listener_text = join_names(listeners)
             verb = "listen" if len(listeners) > 1 else "listens"
             mouth_noun = "mouths" if len(listeners) > 1 else "mouth"
@@ -5636,16 +5886,23 @@ def compose_still_clauses(
             scale_note = _STYLIZED_FRAMING_SCALE_NOTE.get(effective_framing)
         if scale_note is None:
             scale_note = _FRAMING_SCALE_NOTE.get(effective_framing, CAMERA_PLACEMENT_NOTE)
+        symmetrical_framing = bool(_SYMMETRICAL_FRAMING_CUE_RE.search(f"{angle_text} {raw_still}"))
         if non_portrait_performance and not effective_wide:
             add(
                 _format_framing_scale_note(
-                    CAMERA_PLACEMENT_NOTE, non_eye_level=intent.non_eye_level
+                    CAMERA_PLACEMENT_NOTE,
+                    non_eye_level=intent.non_eye_level,
+                    symmetrical=symmetrical_framing,
                 ),
                 "camera_placement",
             )
         else:
             add(
-                _format_framing_scale_note(scale_note, non_eye_level=intent.non_eye_level),
+                _format_framing_scale_note(
+                    scale_note,
+                    non_eye_level=intent.non_eye_level,
+                    symmetrical=symmetrical_framing,
+                ),
                 "framing_scale_note",
                 framing=effective_framing,
             )
@@ -5723,18 +5980,18 @@ def compose_still_clauses(
                 if len(manifest.characters) <= 1 or char_id is None:
                     add(f"{lead_noun}: {look}", "character_look")
                 else:
-                    label = character.name or char_id
+                    label = _prompt_character_label(character, char_id)
                     add(f"{lead_noun} ({label}): {look}", "character_look")
         elif not silhouette and len(visible) > 1:
             primary_id, primary_char, primary_state = visible[0]
             lead_look = _character_look(0, primary_char, primary_state)
             if lead_look:
-                label = primary_char.name or primary_id or "lead"
+                label = _prompt_character_label(primary_char, primary_id or "lead")
                 add(f"{lead_noun} ({label}): {lead_look}", "character_look")
             for sec_idx, (sec_id, sec_char, sec_state) in enumerate(visible[1:], start=1):
                 sec_look = _character_look(sec_idx, sec_char, sec_state)
                 if sec_look:
-                    sec_label = sec_char.name or sec_id or "performer"
+                    sec_label = _prompt_character_label(sec_char, sec_id or "performer")
                     role_prefix = (
                         f"Co-singer in frame ({sec_label})"
                         if sec_id in singing_ids
@@ -5749,7 +6006,13 @@ def compose_still_clauses(
         scene.name if scene is not None else shot.setting,
         scene.description if scene is not None else "",
     )
-    shot_style = _scoped_style(manifest, [shot])
+    shot_style = _scoped_style(
+        manifest,
+        [shot],
+        framing=effective_framing,
+        strip_transitions=True,
+        strip_camera_motion=True,
+    )
     if bible.world_facts:
         ledger = build_ledger_from_facts(
             (f.entity, f.attribute, f.value, f.start_shot, f.irreversible)
@@ -5800,8 +6063,8 @@ def compose_still_clauses(
         add(text, "bible_constraint")
     echo = _pose_prop_continuity_echo(
         raw_still,
-        shot.camera_angle,
-        [p.name for p in resolved_props if p.name],
+        angle_text,
+        [p.name for p in singular_props if p.name],
         has_subject=bool(visible),
     )
     if echo:
@@ -5863,13 +6126,18 @@ def _video_reference_note(
     bound_references: list[str] | None,
     *,
     prop_names: Mapping[str, str] | None = None,
+    shows_performers: bool = True,
 ) -> str | None:
     """Reference-image role cue for R2V video models (``@image1`` is the starting still frame)."""
     if not bound_references:
         return None
     active: list[tuple[str, str]] = []
     for name in bound_references:
-        role = _still_ref_role(name, prop_name=(prop_names or {}).get(name))
+        role = _still_ref_role(
+            name,
+            prop_name=(prop_names or {}).get(name),
+            shows_performers=shows_performers,
+        )
         if role is not None:
             active.append((name, role))
     if not active:
@@ -5924,7 +6192,7 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
         if not pinned:
             continue
         if multi:
-            label = char.name or cid or "performer"
+            label = _prompt_character_label(char, cid or "performer")
             clauses.append(f"Always ({label}): {_sentence(pinned)}")
         else:
             clauses.append(f"Always: {_sentence(pinned)}")
@@ -5936,7 +6204,7 @@ def _pinned_motion_clauses(manifest: Manifest, shot: Shot) -> list[str]:
         if asym_clauses:
             asym_text = ", ".join(asym_clauses)
             if multi:
-                label = char.name or cid or "performer"
+                label = _prompt_character_label(char, cid or "performer")
                 clauses.append(
                     f"Preserve exact left/right placement: {label} — {_sentence(asym_text)}"
                 )
@@ -6213,10 +6481,11 @@ def resolve_motion_intent(
     never independently reach opposite conclusions (e.g. hard cuts vs a locked single take).
     """
     raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
+    motion_src = shot.video.prompt_override or shot.motion_prompt
     empty_lyrics_closed_mouth = (
         shot.type is ShotType.LIPSYNC
         and not (shot.lyrics or "").strip()
-        and is_closed_mouth_hum_motion(shot.video.prompt_override or shot.motion_prompt)
+        and (is_closed_mouth_hum_motion(motion_src) or is_closed_mouth_hum_motion(raw_still))
     )
     if shot.video.prompt_override:
         raw_motion = scrub_freeze_words(strip_still_words(shot.video.prompt_override))
@@ -6352,8 +6621,19 @@ def compose_motion_clauses(
         add(raw_motion, "planner_motion")
     if reference_notation == "tags":
         add("Animate starting from @image1.", "tag_anchor")
+    human_vid_prop_names = (
+        {
+            role: _humanize_prop_label(raw_name, manifest.visual_bible.props)
+            for role, raw_name in bound_prop_names.items()
+        }
+        if bound_prop_names is not None
+        else None
+    )
     video_ref_note = _video_reference_note(
-        reference_notation, bound_references, prop_names=bound_prop_names
+        reference_notation,
+        bound_references,
+        prop_names=human_vid_prop_names,
+        shows_performers=shot.type.shows_singer or bool(shot.characters),
     )
     if video_ref_note is not None:
         add(video_ref_note, "video_reference_note")
@@ -6373,13 +6653,19 @@ def compose_motion_clauses(
         singing = manifest.singing_characters(shot)
         visible = manifest.visible_characters(shot)
         if len(singing) >= 2:
-            names = join_names([c.name or cid or "performer" for cid, c, _ in singing])
+            names = join_names(
+                [_prompt_character_label(c, cid or "performer") for cid, c, _ in singing]
+            )
             lead = f"Both {names}" if len(singing) == 2 else names
             sing_line = f"{lead} sing together with clear, natural mouth movement {target_audio}."
         elif len(singing) == 1 and len(visible) > 1:
             solo_id, solo_char, _ = singing[0]
-            solo_label = solo_char.name or solo_id or "The singer"
-            listeners = [c.name or cid or "performer" for cid, c, _ in visible if cid != solo_id]
+            solo_label = _prompt_character_label(solo_char, solo_id or "The singer")
+            listeners = [
+                _prompt_character_label(c, cid or "performer")
+                for cid, c, _ in visible
+                if cid != solo_id
+            ]
             listener_text = join_names(listeners)
             keep_verb = "keep" if len(listeners) > 1 else "keeps"
             react_verb = "react" if len(listeners) > 1 else "reacts"
@@ -6392,7 +6678,7 @@ def compose_motion_clauses(
             )
         elif len(singing) == 1 and len(manifest.characters) > 1 and singing[0][0] is not None:
             solo_id, solo_char, _ = singing[0]
-            solo_label = solo_char.name or solo_id or "The singer"
+            solo_label = _prompt_character_label(solo_char, solo_id or "The singer")
             sing_line = f"{solo_label} sings with clear, natural mouth movement {target_audio}."
         else:
             sing_line = f"The singer sings with clear, natural mouth movement {target_audio}."
@@ -6501,7 +6787,13 @@ def compose_motion_clauses(
     if pin_character_details:
         for text in _pinned_motion_clauses(manifest, shot):
             add(text, "pinned_character")
-    shot_style = _scoped_style(manifest, [shot])
+    shot_style = _scoped_style(
+        manifest,
+        [shot],
+        framing=intent.framing,
+        strip_transitions=(single_take and not cuts),
+        strip_camera_motion=(intent.camera is CameraMotion.LOCKED),
+    )
     if shot_style:
         add(f"Style: {shot_style}.", "style")
     if shot.palette_mode is not None:

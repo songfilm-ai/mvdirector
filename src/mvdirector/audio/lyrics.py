@@ -1231,10 +1231,46 @@ def section_singers(label: str | None) -> set[str] | None:
     )
 
 
+_OPEN_TO_CLOSE_BRACKET = {"[": "]", "［": "］", "【": "】"}
+
+
+def _split_lyric_lines_joining_tags(text: str) -> list[str]:
+    """Split lyric text into lines, rejoining bracketed section tags wrapped across lines."""
+    raw_lines = text.lstrip("\ufeff").splitlines()
+    joined: list[str] = []
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        stripped = raw_lines[i].strip()
+        cleaned = stripped.strip(_BIDI_AND_BOM).strip()
+        if cleaned and cleaned[0] in _OPEN_TO_CLOSE_BRACKET:
+            closer = _OPEN_TO_CLOSE_BRACKET[cleaned[0]]
+            if closer not in cleaned:
+                buf = [cleaned]
+                k = i + 1
+                closed = False
+                while k < n and len(buf) < 5:
+                    nxt = raw_lines[k].strip().strip(_BIDI_AND_BOM).strip()
+                    if not nxt:
+                        break
+                    buf.append(nxt)
+                    if closer in nxt:
+                        closed = True
+                        break
+                    k += 1
+                if closed:
+                    joined.append(" ".join(buf))
+                    i = k + 1
+                    continue
+        joined.append(raw_lines[i])
+        i += 1
+    return joined
+
+
 def extract_section_tags(text: str) -> list[str]:
     """Return every ``[Section]`` header in ``text`` in order, including empty/instrumental ones."""
     tags: list[str] = []
-    for raw in text.lstrip("\ufeff").splitlines():
+    for raw in _split_lyric_lines_joining_tags(text):
         cleaned = raw.strip().strip(_BIDI_AND_BOM).strip()
         if not cleaned:
             continue
@@ -1244,6 +1280,27 @@ def extract_section_tags(text: str) -> list[str]:
             tag = tag.strip(_BIDI_AND_BOM).strip()
             if tag:
                 tags.append(tag)
+            continue
+        # Handle tag-only lines with chained bracket tags (e.g. "[Drop] [Heavy Bass]").
+        rem = cleaned
+        chained: list[str] = []
+        for _ in range(8):
+            m_inline = _INLINE_CUE_TAG.match(rem)
+            if not m_inline:
+                break
+            cue = next((g for g in m_inline.groups()[:3] if g is not None), "").strip()
+            cue = cue.strip(_BIDI_AND_BOM).strip()
+            if cue:
+                chained.append(cue)
+            rem = m_inline.group(4).strip().strip(_BIDI_AND_BOM).strip()
+            m_tail = _SECTION_TAG.match(rem)
+            if m_tail:
+                tail_cue = next((g for g in m_tail.groups() if g is not None), "").strip()
+                tail_cue = tail_cue.strip(_BIDI_AND_BOM).strip()
+                if tail_cue:
+                    chained.append(tail_cue)
+                tags.extend(chained)
+                break
     return tags
 
 
@@ -1500,7 +1557,23 @@ def parse_lyrics(text: str) -> list[LyricLine]:
     lines: list[LyricLine] = []
     section: str | None = None
     base_section: str | None = None
-    for raw in text.lstrip("\ufeff").splitlines():
+
+    def _apply_standalone_tag(candidate: str) -> None:
+        nonlocal section, base_section
+        if _opens_section(candidate):
+            section = candidate
+            base_section = candidate.split(":", 1)[0].strip() or candidate
+        elif section is not None and _is_arrangement_note(candidate):
+            pass
+        elif base_section is not None and section_singers(candidate) != set():
+            # Standalone speaker cue inside an active section (e.g. "[Chorus]\n[Both]\n...")
+            # qualifies the section rather than discarding "Chorus".
+            section = f"{base_section}: {candidate}"
+        else:
+            section = candidate
+            base_section = None
+
+    for raw in _split_lyric_lines_joining_tags(text):
         stripped = raw.strip()
         if not stripped:
             continue
@@ -1511,40 +1584,45 @@ def parse_lyrics(text: str) -> list[LyricLine]:
         if tag:
             matched = next((g for g in tag.groups() if g is not None), "")
             candidate = matched.strip().strip(_BIDI_AND_BOM).strip() or None
-            if candidate is None:
-                continue
-            if _opens_section(candidate):
-                section = candidate
-                base_section = candidate.split(":", 1)[0].strip() or candidate
-            elif section is not None and _is_arrangement_note(candidate):
-                pass
-            elif base_section is not None and section_singers(candidate) != set():
-                # Standalone speaker cue inside an active section (e.g. "[Chorus]\n[Both]\n...")
-                # qualifies the section rather than discarding "Chorus".
-                section = f"{base_section}: {candidate}"
-            else:
-                section = candidate
-                base_section = None
+            if candidate is not None:
+                _apply_standalone_tag(candidate)
             continue
         line_section = section
         line_text = stripped.strip("\ufeff")
-        inline = _INLINE_CUE_TAG.match(cleaned_tag_line)
-        if inline:
+        cur = cleaned_tag_line
+        tag_only_line = False
+        for _ in range(8):
+            inline = _INLINE_CUE_TAG.match(cur)
+            if not inline:
+                break
             cue = next((g for g in inline.groups()[:3] if g is not None), "")
             cue = cue.strip().strip(_BIDI_AND_BOM).strip()
             rest = inline.group(4).strip()
-            if cue and rest:
-                line_text = rest
-                if _opens_section(cue):  # "[Verse 2] ..." or "[Verse 2: Singer 1] ..."
-                    section = cue
-                    base_section = cue.split(":", 1)[0].strip() or cue
-                    line_section = cue
-                elif section_singers(cue) != set():
-                    # Swap any singer qualifier on the header ("Verse 1: Singer 1") for this one.
-                    base = base_section or (section.split(":", 1)[0].strip() if section else "")
-                    line_section = f"{base}: {cue}" if base else cue
-                # Otherwise a delivery/production cue ("[whispered] ...", "[laughs] ..."):
-                # drop it from the sung text without renaming the surrounding section.
+            if not (cue and rest):
+                break
+            if _opens_section(cue):  # "[Verse 2] ..." or "[Verse 2: Singer 1] ..."
+                section = cue
+                base_section = cue.split(":", 1)[0].strip() or cue
+                line_section = cue
+            elif section_singers(cue) != set():
+                # Swap any singer qualifier on the header ("Verse 1: Singer 1") for this one.
+                base = base_section or (section.split(":", 1)[0].strip() if section else "")
+                line_section = f"{base}: {cue}" if base else cue
+            # Otherwise a delivery/production cue ("[whispered] ...", "[laughs] ..."):
+            # drop it from the sung text without renaming the surrounding section.
+            line_text = rest
+            cur = rest.strip(_BIDI_AND_BOM).strip()
+            tail_tag = _SECTION_TAG.match(cur)
+            if tail_tag:
+                # Chained tag-only line (e.g. "[Drop] [Heavy Bass]", "[Fade out] [End]").
+                tail_cand = next((g for g in tail_tag.groups() if g is not None), "")
+                tail_cand = tail_cand.strip().strip(_BIDI_AND_BOM).strip()
+                if tail_cand:
+                    _apply_standalone_tag(tail_cand)
+                tag_only_line = True
+                break
+        if tag_only_line:
+            continue
         line_text = _strip_production_parens(line_text)
         if not line_text or re.fullmatch(r"[\W_]+", line_text):
             continue
