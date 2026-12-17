@@ -622,7 +622,29 @@ def filter_vocal_windows_by_words(
         trimmed_end = round(min(win.end, max(float(w.end) for w in hits) + safe_pad), 3)
         if trimmed_end > trimmed_start:
             kept.append(TimeSpan(start=trimmed_start, end=trimmed_end))
-    return kept if kept else list(windows)
+    if not kept:
+        return list(windows)
+    # Guard against sparse transcription recall: if word filtering dropped most windows and
+    # retained under 30% of the raw vocal duration on a multi-window song, preserve the raw
+    # vocal windows rather than erasing lip-sync across the rest of the track.
+    raw_dur = sum(w.duration for w in windows)
+    kept_dur = sum(w.duration for w in kept)
+    if (
+        len(windows) >= 2
+        and len(kept) < len(windows) / 2
+        and raw_dur > 0.0
+        and (kept_dur / raw_dur) < 0.30
+    ):
+        log.warning(
+            "Word-based vocal window filter kept only %d/%d windows (%.1fs/%.1fs); "
+            "retaining unfiltered vocal windows to avoid lip-sync recall collapse",
+            len(kept),
+            len(windows),
+            kept_dur,
+            raw_dur,
+        )
+        return list(windows)
+    return kept
 
 
 def detect_vocal_windows_heuristic(

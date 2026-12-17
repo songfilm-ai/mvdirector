@@ -1017,13 +1017,30 @@ def direct_manifest_shots(
         style_text=style_text,
         solo_vocals=solo_vocals,
     )
+    lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
+    lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
+    if (
+        config.planning.video_style is VideoStyle.LIPSYNC
+        and lipsync_count == 0
+        and lyric_shot_count > 0
+    ):
+        log.warning(
+            "Planned 0/%d lipsync shots despite %d lyric-bearing shots "
+            "(vocal_windows=%d, lyric_lines=%d, max_lipsync_share=%s, min_vocal_fraction=%.2f)",
+            len(manifest.shots),
+            lyric_shot_count,
+            len(analysis.vocal_windows),
+            len(analysis.lyric_lines),
+            config.planning.max_lipsync_share,
+            config.video.lipsync_min_vocal_fraction,
+        )
     if on_milestone is not None:
         _emit_milestone(
             on_milestone,
             "shot_planning",
             {
                 "total_shots": len(manifest.shots),
-                "lipsync_shots": sum(1 for s in manifest.shots if s.type == ShotType.LIPSYNC),
+                "lipsync_shots": lipsync_count,
                 "broll_shots": sum(1 for s in manifest.shots if s.type != ShotType.LIPSYNC),
             },
         )
@@ -3317,6 +3334,9 @@ def _direct_shots(
                 lipsync_widest=config.planning.lipsync_widest_framing,
                 allow_broll_conversion=can_cutaway,
                 characters=cast_for_guards,
+                has_other_lipsync=any(
+                    s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                ),
             )
             if not shot.type.shows_singer:
                 shot.character = None
@@ -4408,13 +4428,16 @@ def reconcile_empty_scene_lipsync_shot(
     shot: Shot,
     *,
     characters: dict[str, Character] | None = None,
+    has_other_lipsync: bool = True,
 ) -> bool:
     """Convert an explicitly empty/unoccupied ``LIPSYNC`` shot to uninhabited ``BROLL``.
 
     Prevents forcing a singing figure into an empty room, hallway, or aisle shot when the
     visual prompts explicitly depict an unoccupied environment with no human subject present.
+    Preserves ``LIPSYNC`` when ``has_other_lipsync`` is False so a vocal track is never reduced
+    to zero lip-sync shots.
     """
-    if shot.type is not ShotType.LIPSYNC:
+    if shot.type is not ShotType.LIPSYNC or not has_other_lipsync:
         return False
     if not is_empty_unoccupied_scene(shot.still_prompt, shot.motion_prompt, characters):
         return False
@@ -4757,6 +4780,7 @@ def _apply_creative(
     lipsync_widest: Framing = Framing.MEDIUM_CLOSE,
     allow_broll_conversion: bool = True,
     characters: dict[str, Character] | None = None,
+    has_other_lipsync: bool = True,
 ) -> None:
     """Copy the model's choices onto a shot, enforcing the rules it must not break."""
     if creative is None:
@@ -4882,7 +4906,11 @@ def _apply_creative(
         shot.motion_prompt = _BROLL_PACE_MOTION[pace_label(shot.intensity)]
     else:
         shot.motion_prompt = creative.motion_prompt
-    if not reconcile_empty_scene_lipsync_shot(shot, characters=characters):
+    if not reconcile_empty_scene_lipsync_shot(
+        shot,
+        characters=characters,
+        has_other_lipsync=has_other_lipsync,
+    ):
         reconcile_shot_framing_from_prompt(
             shot,
             lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,

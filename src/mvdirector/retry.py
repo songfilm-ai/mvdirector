@@ -228,6 +228,22 @@ _BACKGROUND_DRIFT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Word-bounded issue cues for targeted video rewrite invariants. Bare substrings are unsafe: every
+# continuity issue says "mid-clip" (not framing clipping) and "address" contains "dress".
+_WARDROBE_DRIFT_RE = re.compile(
+    r"\b(?:wardrobe|outfits?|clothing|clothes|jackets?|shirts?|dress(?:es)?|garments?)\b",
+    re.IGNORECASE,
+)
+_EXTRA_ACTION_RE = re.compile(
+    r"\b(?:unrequested (?:actions?|gestures?|movements?|motion|business)|"
+    r"extra (?:actions?|gestures?)|unexpected movements?|wandering)\b",
+    re.IGNORECASE,
+)
+_FRAME_CLIPPING_RE = re.compile(
+    r"\b(?:clipp(?:ed|ing)|clips (?:the|her|his|their|its)|crop(?:ped|ping|s)?|headroom|"
+    r"camera drift|out of frame|cut off)\b",
+    re.IGNORECASE,
+)
 _LIPSYNC_TRACKING_RE = re.compile(
     r"\b(?:lip[\s-]?sync|mouth\s+(?:did\s+not\s+open|remained\s+closed|closed|movement|"
     r"tracking|sync)|jaw\s+(?:did\s+not|remained)|sync\s+correlation|audio[\s-]+mouth|"
@@ -897,11 +913,17 @@ class RetryPolicy:
                 prompts.REWRITE_CLEAN_SLATE_SYSTEM if clean_slate else prompts.REWRITE_SYSTEM
             )
             extra_sections: list[str] = []
-            if kind is AssetKind.STILL and prop_context:
+            if prop_context:
                 extra_sections.append(
-                    "HERO PROPS (preserve exact physical scale and design):\n"
+                    "HERO PROPS (preserve exact physical scale, visibility, and design):\n"
                     + "\n".join(f"- {item}" for item in prop_context)
                 )
+            if kind is AssetKind.VIDEO:
+                still_ctx = (shot.still.prompt_override or shot.still_prompt or "").strip()
+                if still_ctx:
+                    extra_sections.append(
+                        f"OPENING FRAME CONTEXT (do not re-describe):\n{still_ctx[:400]}"
+                    )
             if (
                 kind is AssetKind.STILL
                 and shot.type.shows_singer
@@ -912,10 +934,10 @@ class RetryPolicy:
                     "- Keep the character staged as a dark/rim-lit silhouette (do not brighten "
                     "the front face)."
                 )
-            if kind is AssetKind.VIDEO and is_background_drift_failure(last_report):
-                extra_sections.append(
-                    "INVARIANTS:\n"
-                    + (
+            if kind is AssetKind.VIDEO:
+                video_invariants: list[str] = []
+                if is_background_drift_failure(last_report):
+                    video_invariants.append(
                         "- Keep the environment, architecture, and props consistent with zero "
                         "newly entering people, pedestrians, vehicles, or stray background "
                         "objects, while preserving the requested camera or subject travel."
@@ -925,7 +947,24 @@ class RetryPolicy:
                         "vehicles, or moving background objects; confine motion strictly to "
                         "facial singing and subtle upper-body delivery."
                     )
-                )
+                issue_blob = " ".join([*issues, *hints])
+                if _WARDROBE_DRIFT_RE.search(issue_blob):
+                    video_invariants.append(
+                        "- Keep the opening frame's exact wardrobe, colors, and accessories "
+                        "unchanged across the entire clip."
+                    )
+                if _EXTRA_ACTION_RE.search(issue_blob):
+                    video_invariants.append(
+                        "- Simplify to one calm, concrete primary movement with grounded posture "
+                        "and steady hands; omit secondary gestures."
+                    )
+                if _FRAME_CLIPPING_RE.search(issue_blob):
+                    video_invariants.append(
+                        "- Use a locked or minimal steady camera framing that keeps subject "
+                        "headroom and focal props comfortably inside frame margins."
+                    )
+                if video_invariants:
+                    extra_sections.append("INVARIANTS:\n" + "\n".join(video_invariants))
             extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
             effective_framing = prompts.effective_shot_framing(
                 shot,

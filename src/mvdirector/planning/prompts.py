@@ -2409,7 +2409,12 @@ the shot's intent, framing and setting.
   motion; strip any re-described locked wardrobe, facial features, or static room details. If the
   rejection cites wooden, frozen, or blank acting, replace passive stillness with one concrete
   micro-action or below-the-chin physical business (keeping the mouth unobstructed on lipsync
-  shots).
+  shots). If the rejection cites wardrobe or appearance drift, add a brief instruction to keep
+  the opening frame's clothing, colors, and accessories unchanged throughout. If the rejection
+  cites unrequested action or extra gestures, strip secondary verbs to one calm primary movement
+  with grounded posture and steady hands. If the rejection cites camera drift clipping headroom
+  or focal props, replace or dampen the camera travel with a locked or minimal steady hold that
+  keeps subject headroom and key props comfortably inside frame.
 Return the new prompt only, in the 'prompt' field."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You rewrite a prompt from a CLEAN SLATE after earlier patched
@@ -2427,7 +2432,9 @@ problems found. Do NOT patch or stack negative clauses onto a previous failed pr
 - Top-load one clear visual beat or physical micro-action per clause and simplify busy staging so
   the model renders cleanly on the first pass.
 - When rewriting a video motion_prompt, describe ONLY movement, acting micro-actions, and camera
-  motion—never re-describe static wardrobe, facial features, or room decor.
+  motion—never re-describe static wardrobe, facial features, or room decor. Preserve the opening
+  frame's wardrobe and hero props unchanged, commit to at most one calm concrete action, and keep
+  camera framing steady enough that headroom and key props remain comfortably inside frame.
 Return the fresh affirmative prompt only, in the 'prompt' field."""
 
 BRIEF_SYSTEM = """You are a music video writer and Suno song producer. Given a short video
@@ -5896,7 +5903,8 @@ def compose_motion_clauses(
     if single_take and not cuts:
         framing = _FRAMING_LABEL[intent.framing]
         add(
-            f"Maintain {framing} framing throughout. Single continuous shot, no cuts.",
+            f"Maintain {framing} framing throughout. Single continuous shot, no cuts. "
+            "Keep the opening frame's wardrobe, appearance, and focal props intact inside frame.",
             "single_take_framing",
             cut_mode=CutMode.SINGLE_TAKE,
             framing=intent.framing,
@@ -5911,6 +5919,7 @@ def compose_motion_clauses(
         not cuts
         and shot.duration > 1.6
         and shot.video_role is not VideoRole.DANCE_SEQUENCE
+        and intent.camera is not CameraMotion.LOCKED
         and (shot.type.shows_singer or bool(shot.characters))
     ):
         add(

@@ -616,10 +616,11 @@ class ChatBackend(ABC):
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
         )
+        truncation_widened = False
         try:
-            for attempt_idx in range(2):
+            for attempt_idx in range(3):
                 attempts = attempt_idx + 1
-                if attempt_idx > 0:
+                if attempt_idx > 0 and not (attempt_idx == 1 and truncation_widened):
                     schema_retries += 1
                     current_include_schema = not self._enforces_schema_natively()
                     if current_include_schema != include_schema:
@@ -670,22 +671,26 @@ class ChatBackend(ABC):
                         raise err from exc
                     if reply.truncated:
                         if (
-                            attempt_idx == 0
+                            not truncation_widened
                             and hints.max_tokens is not None
                             and hints.max_tokens < self._max_tokens
                         ):
+                            widened_tokens = min(self._max_tokens, max(hints.max_tokens * 4, 8192))
                             log.warning(
                                 "Model reply cut off at per-call max_tokens (%d); retrying with "
-                                "backend max_tokens (%d)",
+                                "widened max_tokens (%d)",
                                 hints.max_tokens,
-                                self._max_tokens,
+                                widened_tokens,
                             )
+                            truncation_widened = True
                             hints = _RequestHints(
                                 cache_system=hints.cache_system,
-                                max_tokens=None,
+                                max_tokens=(
+                                    None if widened_tokens >= self._max_tokens else widened_tokens
+                                ),
                                 reasoning_effort=hints.reasoning_effort,
                             )
-                            effective_max_tokens = self._max_tokens
+                            effective_max_tokens = widened_tokens
                             continue
                         truncated = True
                         # A correction cannot help: the reply needs more room, not different words.
@@ -696,6 +701,8 @@ class ChatBackend(ABC):
                         )
                         error_text = str(err)
                         raise err from exc
+                    if schema_retries >= 1:
+                        break
                     log.warning("Model reply failed validation; asking for a correction")
                     detail = str(exc)[:_MAX_CORRECTION_CHARS]
                     assistant_reply = reply.text if reply.text.strip() else "(empty response)"

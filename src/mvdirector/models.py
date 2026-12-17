@@ -1659,7 +1659,7 @@ class AssetState(StrictModel):
             else 0.0
         )
 
-        def _rank(attempt: Attempt) -> tuple[bool, float]:
+        def _rank(attempt: Attempt) -> tuple[bool, bool, float]:
             qc = attempt.qc
             assert qc is not None
             bonus = 0.0
@@ -1669,7 +1669,11 @@ class AssetState(StrictModel):
                     z_val = bm.metrics.get("z_score", 0.0)
                     if math.isfinite(z_val) and z_val > 0.0:
                         bonus = min(max_bonus, z_val * (max_bonus / 3.0))
-            return (not qc.has_hard_failure, qc.score + bonus)
+            vision_fast_failed = any(
+                c.name == "vision_fast_failed" and c.status is CheckStatus.SKIPPED
+                for c in qc.checks
+            )
+            return (not qc.has_hard_failure, not vision_fast_failed, qc.score + bonus)
 
         return max(usable, key=_rank)
 
