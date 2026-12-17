@@ -36,6 +36,7 @@ from mvdirector.planning.prompts import (
     is_hands_detail_prompt,
     is_rear_view_prompt,
     is_silhouette_prompt,
+    shot_prompt_hides_mouth,
 )
 from mvdirector.qc import continuity as continuity_mod
 from mvdirector.qc import lipsync
@@ -83,15 +84,60 @@ _INTENTIONAL_BRIGHTENING_RE = re.compile(
     re.IGNORECASE,
 )
 # A light source that itself moves (a bulb swinging on its cord, a swaying lantern) sweeps its pool
-# away and back, so exposure legitimately rises *and* falls across the clip. The source noun must
-# own the motion verb within one clause: "the bulb pool stays fixed" or "she swings past the lamp"
-# never match.
-_MOVING_LIGHT_RE = re.compile(
-    r"\b(?:(?:light\s*)?bulbs?|lamps?|lanterns?|chandeliers?|lightbulbs?|pendant\s+lights?|"
-    r"hanging\s+lights?)\b[^.,;]{0,40}?\b(?:swing(?:s|ing)?|sway(?:s|ing)?|pendulum|"
-    r"rock(?:s|ing)?|oscillat(?:e|es|ing)|bob(?:s|bing)?)\b",
+# away and back, so exposure legitimately rises *and* falls across the clip. Both pre-nominal
+# participles ("a swinging bare bulb") and post-nominal subject verbs ("the lamp sways") match,
+# while fixed fixtures ("the bulb stays fixed") and subjects moving beneath/past a fixture
+# ("beneath the bare bulb she swings", "the lamp stays steady while she sways") do not.
+_LIGHT_SOURCE_NOUN = (
+    r"(?:(?:light\s*)?bulbs?|lamps?|lanterns?|chandeliers?|lightbulbs?|"
+    r"pendant\s+lights?|hanging\s+lights?|overhead\s+lights?|ceiling\s+lights?)"
+)
+_MOVING_LIGHT_PRE_RE = re.compile(
+    r"\b(?:swinging|swaying|rocking|oscillating|bobbing|pendulum)\s+"
+    r"(?:(?!(?:the|a|an|this|that|these|those|my|his|her|their|our|its|"
+    r"past|under|underneath|beneath|below|beside|near|behind|around|by|"
+    r"toward|towards|into|from|at|to|on|in|with|over|through|across|against)\b)"
+    r"[a-z]+(?:-[a-z]+)?\s+){0,2}" + _LIGHT_SOURCE_NOUN + r"\b",
     re.IGNORECASE,
 )
+_LIGHT_SOURCE_NOUN_RE = re.compile(r"\b" + _LIGHT_SOURCE_NOUN + r"\b", re.IGNORECASE)
+_LOCATIVE_PREP_PREFIX_RE = re.compile(
+    r"\b(?:under|underneath|beneath|below|beside|near|past|behind|around|by|"
+    r"against|in\s+front\s+of)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,4}$",
+    re.IGNORECASE,
+)
+_MOVING_LIGHT_VERB_RE = re.compile(
+    r"\b(?:swing(?:s|ing)?|sway(?:s|ing)?|pendulum|rock(?:s|ing)?|"
+    r"oscillat(?:e|es|ing)|bob(?:s|bing)?)\b",
+    re.IGNORECASE,
+)
+_MOVING_LIGHT_CLAUSE_SWITCH_RE = re.compile(
+    r"\b(?:while|as|when|where|until|and|but|or|she|he|they|we|i|"
+    r"stays?|remains?|fixed|steady|still|unmoving|motionless)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_BREAK_RE = re.compile(r"[.,;:!?]")
+
+
+def _has_moving_light_source(text: str) -> bool:
+    """True when ``text`` describes a moving light fixture that shifts exposure both ways."""
+    if _MOVING_LIGHT_PRE_RE.search(text):
+        return True
+    for match in _LIGHT_SOURCE_NOUN_RE.finditer(text):
+        prefix_window = text[max(0, match.start() - 64) : match.start()]
+        prefix = _CLAUSE_BREAK_RE.split(prefix_window)[-1]
+        if _LOCATIVE_PREP_PREFIX_RE.search(prefix):
+            continue
+        tail = _CLAUSE_BREAK_RE.split(text[match.end() : match.end() + 48], maxsplit=1)[0]
+        verb_match = _MOVING_LIGHT_VERB_RE.search(tail)
+        if verb_match is None:
+            continue
+        if _MOVING_LIGHT_CLAUSE_SWITCH_RE.search(tail[: verb_match.start()]):
+            continue
+        return True
+    return False
+
+
 _INTENTIONAL_OPEN_MOUTH_RE = re.compile(
     r"\b(?:laugh(?:s|ing)?|gasp(?:s|ing)?|scream(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|"
     r"yawn(?:s|ing)?|sigh(?:s|ing)?|speak(?:s|ing)?|talk(?:s|ing)?|whisper(?:s|ing)?|"
@@ -337,7 +383,11 @@ class VideoQC:
             checks.append(self._join_continuity_check(prev_tail_frames, frames))
         if beat_times and len(beat_times) >= 2:
             checks.append(self._beat_motion_check(frames, fps, beat_times, tempo_bpm=tempo_bpm))
-        if shot.type is ShotType.LIPSYNC and shot.video_role not in MOUTH_HIDDEN_VIDEO_ROLES:
+        if (
+            shot.type is ShotType.LIPSYNC
+            and shot.video_role not in MOUTH_HIDDEN_VIDEO_ROLES
+            and not shot_prompt_hides_mouth(shot)
+        ):
             checks += self._lipsync_checks(
                 frames,
                 fps,
@@ -612,7 +662,7 @@ class VideoQC:
         motion_text = shot.video.prompt_override or shot.motion_prompt or ""
         intentional_darkening = bool(_INTENTIONAL_DARKENING_RE.search(motion_text))
         intentional_brightening = bool(_INTENTIONAL_BRIGHTENING_RE.search(motion_text))
-        if _MOVING_LIGHT_RE.search(motion_text):
+        if _has_moving_light_source(motion_text):
             intentional_darkening = intentional_brightening = True
         report = continuity_mod.measure_color_exposure_drift(
             frames,

@@ -1315,7 +1315,7 @@ class VideoRole(str, Enum):
 # Roles the router renders without vocal audio conditioning (``skip_lipsync_when_mouth_hidden``):
 # the mouth is off-camera, cut too fast to read, or driven by pose/first-last frames. Video QC must
 # not grade lip-sync on these, or every take of a shot the router deliberately rendered silent fails
-# a check it could never pass (UAT Round 7: a LIPSYNC shot on ``high_energy_cut`` burned 5 takes).
+# a check it could never pass.
 MOUTH_HIDDEN_VIDEO_ROLES: frozenset[VideoRole] = frozenset(
     {
         VideoRole.HIGH_ENERGY_CUT,

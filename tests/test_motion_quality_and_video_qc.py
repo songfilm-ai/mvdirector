@@ -1022,9 +1022,16 @@ def _exposure_clip(scale_end: float, n: int = 24) -> list[np.ndarray]:
         ("The bare bulb swings in one slow arc on its cord.", 0.05, CheckStatus.PASSED),
         ("The bare bulb sways in a gentle pendulum arc.", 3.5, CheckStatus.PASSED),
         ("A lantern rocks on its hook as the boat rolls.", 0.05, CheckStatus.PASSED),
-        # ...but a fixed bulb, or a subject swinging past one, waives nothing (UAT Round 7 s003).
+        ("A swinging bare bulb casts shifting shadows across the room.", 0.05, CheckStatus.PASSED),
+        ("The swaying chandelier throws arcs of light across the hall.", 3.5, CheckStatus.PASSED),
+        ("Under a swinging bare bulb she dances slowly.", 0.05, CheckStatus.PASSED),
+        # ...but a fixed fixture, or a subject moving past/under one, waives nothing.
         ("The warm bulb pool stays fixed and evenly bright.", 0.05, CheckStatus.FAILED),
         ("She swings around. The lamp stays steady.", 0.05, CheckStatus.FAILED),
+        ("The lamp stays steady while she sways to the beat.", 0.05, CheckStatus.FAILED),
+        ("Beneath the bare bulb she swings her guitar.", 0.05, CheckStatus.FAILED),
+        ("Under the chandelier the dancers rock slowly.", 3.5, CheckStatus.FAILED),
+        ("She is swinging past the lamp in the corridor.", 0.05, CheckStatus.FAILED),
     ],
 )
 def test_exposure_waivers_are_directional_and_ignore_scene_adjectives(
@@ -1041,31 +1048,59 @@ def test_exposure_waivers_are_directional_and_ignore_scene_adjectives(
 
 
 @pytest.mark.parametrize(
-    ("video_role", "graded"),
+    ("video_role", "still_prompt", "motion_prompt", "graded"),
     [
-        (VideoRole.VOCAL_LIPSYNC_CLOSEUP, True),
-        (VideoRole.MULTI_REF_PERFORMANCE, True),
-        # The router renders these silent, so lip-sync is ungradeable (UAT Round 7 s053).
-        (VideoRole.HIGH_ENERGY_CUT, False),
-        (VideoRole.ATMOSPHERIC_CUTAWAY, False),
-        (VideoRole.DANCE_SEQUENCE, False),
+        (VideoRole.VOCAL_LIPSYNC_CLOSEUP, "Front close portrait.", "Singing steadily.", True),
+        (VideoRole.MULTI_REF_PERFORMANCE, "Front medium portrait.", "Singing steadily.", True),
+        # Mouth-hidden roles are rendered silent by the router, so lip-sync is ungradeable.
+        (VideoRole.HIGH_ENERGY_CUT, "Front close portrait.", "Rapid movement.", False),
+        (VideoRole.ATMOSPHERIC_CUTAWAY, "Front close portrait.", "Drifting mist.", False),
+        (VideoRole.FIRST_LAST_HERO, "Front close portrait.", "Steady move.", False),
+        (VideoRole.POSE_CONTROLLED_ACTION, "Front close portrait.", "Choreography.", False),
+        (VideoRole.DANCE_SEQUENCE, "Front close portrait.", "Dance groove.", False),
+        # Rear-view and silhouette prompts also route silent even on a vocal role.
+        (
+            VideoRole.VOCAL_LIPSYNC_CLOSEUP,
+            "Over-the-shoulder view from behind the singer.",
+            "Camera drifts gently.",
+            False,
+        ),
+        (
+            VideoRole.VOCAL_LIPSYNC_CLOSEUP,
+            "Backlit silhouette of the singer in a doorway.",
+            "Sways gently.",
+            False,
+        ),
     ],
 )
 def test_lipsync_is_only_graded_when_the_router_conditions_on_vocals(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, video_role: VideoRole, graded: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    video_role: VideoRole,
+    still_prompt: str,
+    motion_prompt: str,
+    graded: bool,
 ) -> None:
     from types import SimpleNamespace
 
-    from mvdirector.comfy.router import _MOUTH_HIDDEN_VIDEO_ROLES
-    from mvdirector.models import MOUTH_HIDDEN_VIDEO_ROLES
+    from mvdirector.comfy.router import _MOUTH_HIDDEN_VIDEO_ROLES, ProfileRouter
+    from mvdirector.models import MOUTH_HIDDEN_VIDEO_ROLES, AssetKind
 
     assert _MOUTH_HIDDEN_VIDEO_ROLES is MOUTH_HIDDEN_VIDEO_ROLES
 
     cfg = ProjectConfig()
     cfg.qc.video.motion_jitter_enabled = False
     cfg.qc.video.color_drift_enabled = False
+    router = ProfileRouter({}, cfg.routing, has_explicit_profiles=True)
     gate = VideoQC(cfg.qc, cfg.video, None, None, None)
-    shot = _make_shot(shot_type=ShotType.LIPSYNC, video_role=video_role, lock_mouth=False)
+    shot = _make_shot(
+        shot_type=ShotType.LIPSYNC,
+        video_role=video_role,
+        lock_mouth=False,
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+    )
+    assert router.effective_requires_audio(shot, AssetKind.VIDEO) is graded
     calls: list[str] = []
     monkeypatch.setattr(media, "probe", lambda _p: SimpleNamespace(fps=24.0))
     monkeypatch.setattr(media, "extract_frames", lambda _p, _w: _exposure_clip(1.0))

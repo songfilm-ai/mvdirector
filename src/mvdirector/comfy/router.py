@@ -267,14 +267,9 @@ class ProfileRouter:
         )
         if not skip_active:
             return base_requires_audio
-        prompt_text = (
-            f"{shot.still.prompt_override or shot.still_prompt} "
-            f"{shot.video.prompt_override or shot.motion_prompt}"
-        ).strip()
         if (
             shot.framing is Framing.WIDE
-            or prompts.is_rear_view_prompt(prompt_text)
-            or prompts.is_silhouette_prompt(prompt_text)
+            or prompts.shot_prompt_hides_mouth(shot)
             or (shot.type is not ShotType.LIPSYNC and not shot.requires_audio_input)
             or shot.video_role in _MOUTH_HIDDEN_VIDEO_ROLES
         ):
