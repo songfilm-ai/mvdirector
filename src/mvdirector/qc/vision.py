@@ -1213,7 +1213,7 @@ class VisionJudge:
             content=content,
             schema=VisionVerdict,
             cache_system=True,
-            max_tokens=1536,
+            max_tokens=4096,
             reasoning_effort="low",
         )
         self.record_success()
@@ -1277,7 +1277,7 @@ class VisionJudge:
             content=obs_content,
             schema=_BlindObservation,
             cache_system=True,
-            max_tokens=1536,
+            max_tokens=4096,
             reasoning_effort="low",
         )
         obs_summary = (
@@ -1314,7 +1314,7 @@ class VisionJudge:
             content=auditor_content,
             schema=VisionVerdict,
             cache_system=True,
-            max_tokens=1536,
+            max_tokens=4096,
             reasoning_effort="low",
         )
         self.record_success()
@@ -1378,7 +1378,7 @@ class VisionJudge:
             content=content,
             schema=VisionVerdict,
             cache_system=True,
-            max_tokens=1536,
+            max_tokens=4096,
             reasoning_effort="low",
         )
         self.record_success()
@@ -1428,7 +1428,7 @@ class VisionJudge:
             content=content,
             schema=VisionVerdict,
             cache_system=True,
-            max_tokens=1536,
+            max_tokens=4096,
             reasoning_effort="low",
         )
         self.record_success()
