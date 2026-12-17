@@ -1127,6 +1127,15 @@ def is_silhouette_prompt(text: str) -> bool:
     return False
 
 
+def shot_prompt_hides_mouth(shot: Shot) -> bool:
+    """True when ``shot``'s active still or motion prompts stage a rear-view or silhouette."""
+    prompt_text = (
+        f"{shot.still.prompt_override or shot.still_prompt} "
+        f"{shot.video.prompt_override or shot.motion_prompt}"
+    ).strip()
+    return is_rear_view_prompt(prompt_text) or is_silhouette_prompt(prompt_text)
+
+
 def is_overhead_wide_prompt(text: str) -> bool:
     """True when ``text`` stages a high overhead / bird's-eye / top-down camera angle."""
     return bool(_OVERHEAD_WIDE_RE.search(text))
