@@ -1127,3 +1127,30 @@ def test_lyrics_chained_and_multiline_bracket_tags_and_solo_backing_call_respons
         lyrics_text="[Verse 1]\nStep onto the floor\n[Chorus]\nGive me more",
     )
     assert true_duet.vocal_mode == "duet"
+
+
+def test_tight_camera_angle_sanitizer_keeps_wide_angle_lens_and_drops_degree_adverbs() -> None:
+    """Close-up angle cleanup strips framing-scale words without mangling lens terms."""
+    from mvdirector.models import Framing
+    from mvdirector.planning import prompts as _p
+
+    sanitize = _p._sanitize_camera_angle_for_framing
+    assert sanitize("low wide-angle", Framing.CLOSE_UP) == "low wide-angle"
+    assert sanitize("wide-angle lens, low", Framing.MEDIUM_CLOSE) == "wide-angle lens, low"
+    assert sanitize("eye-level, slightly wide", Framing.CLOSE_UP) == "eye-level"
+    assert sanitize("wide establishing low angle", Framing.CLOSE_UP) == "low angle"
+    # Wide shots keep the angle text untouched.
+    assert sanitize("slightly wide, low", Framing.WIDE) == "slightly wide, low"
+
+
+def test_style_transition_filter_only_strips_editorial_fades() -> None:
+    """Locked single takes drop editorial fades but keep descriptive 'fade' verbs."""
+    from mvdirector.planning import prompts as _p
+
+    style = (
+        "warm film grain, slow dissolves between scenes, colors that fade into shadow, "
+        "fade to black between sections, slow fades, fade-outs on every chorus, "
+        "lights fade out of the frame, hard cuts"
+    )
+    out = _p._filter_style_for_shot(style, strip_transitions=True)
+    assert out == "warm film grain, colors that fade into shadow, lights fade out of the frame"

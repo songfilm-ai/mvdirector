@@ -4204,7 +4204,11 @@ def filter_style_particulates(style: str, context: str) -> str:
 _STYLE_TRANSITION_CLAUSE_RE = re.compile(
     r"\b(?:"
     r"(?:slow|soft|gentle|cross[\s-]?|lap[\s-]?|dreamy\s+)?dissolves?"
-    r"|cross[\s-]?fades?|fade(?:s|\s+to\s+black)?"
+    r"|cross[\s-]?fades?"
+    # Only editorial fades: "fade to black", "fade-in/out", "slow fades between scenes" -
+    # never a plain verb such as "colors that fade into shadow".
+    r"|fades?\s+to\s+(?:black|white)|fade[\s-]?(?:ins?|outs?)\b(?!\s+(?:of|from|into))"
+    r"|(?:slow|soft|gentle|quick|long)\s+fades?|fades?\s+between"
     r"|(?:hard|quick|rapid|fast|jump|match|whip|montage)\s+cuts?"
     r")\b",
     re.IGNORECASE,
@@ -4239,7 +4243,10 @@ _PLURAL_PROP_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _TIGHT_ANGLE_CONFLICT_WORD_RE = re.compile(
-    r"\b(?:wide|establishing|panoramic|full[\s-]+body)\b",
+    # "wide-angle" names a lens, not a framing scale: keep it ("low wide-angle" must not
+    # become "low -angle"). Drop a degree adverb with the word so no "slightly" dangles.
+    r"\b(?:(?:slightly|very|extra|ultra|super|fairly|quite)\s+)?"
+    r"(?:wide(?![\s-]*angle)|establishing|panoramic|full[\s-]+body)\b",
     re.IGNORECASE,
 )
 
