@@ -167,18 +167,7 @@ def _dedup_repair_phrases(items: Iterable[str]) -> list[str]:
 
 def _has_unnegated_face_focus(text: str) -> bool:
     """True when ``text`` contains a non-negated, in-frame face/portrait focus cue."""
-    if not text:
-        return False
-    for match in prompts._HANDS_DETAIL_EXCLUDE_RE.finditer(text):
-        clause_prefix = re.split(r"[,.;:!?()]", text[: match.start()])[-1]
-        if prompts._HANDS_EXCLUDE_NEG_PREFIX_RE.search(clause_prefix):
-            continue
-        tail = prompts._HANDS_EXCLUDE_INLINE_PAREN_RE.sub("", text[match.end() :], count=1)
-        clause_suffix = re.split(r"[,.;:!?()]", tail, maxsplit=1)[0]
-        if prompts._HANDS_EXCLUDE_OUT_SUFFIX_RE.match(clause_suffix):
-            continue
-        return True
-    return False
+    return prompts.has_unnegated_face_focus(text)
 
 
 _WIDE_ACTION_POSE_RE = re.compile(
@@ -4110,7 +4099,7 @@ class ShotRunner:
         )
         is_hands_detail = (
             shot.type.shows_singer
-            and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            and shot.type is not ShotType.LIPSYNC
             and prompts.is_hands_detail_prompt(singer_text)
         )
         is_silhouette = shot.type.shows_singer and prompts.is_silhouette_prompt(singer_text)
@@ -4264,6 +4253,7 @@ class ShotRunner:
                 # wash out silhouette contrast.
                 if (
                     is_silhouette
+                    or is_hands_detail
                     or is_tight_insert
                     or is_overhead_wide
                     or is_face_obscured
