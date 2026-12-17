@@ -82,8 +82,11 @@ offers `8n+1`, `4n+1`, and `exact` grid presets.
 
 Other per-workflow capabilities live under `profile.capabilities`: `supports_nag` (whether
 ComfySwitchNode-gated NAG may be enabled), `requires_latent_size` (bind mod-16
-`latent_width`/`latent_height`), `outputs_audio`, and `audio_source` (`vocals` or `mix` to override
-`video.lipsync_audio_source` for that workflow, e.g. full-mix driven choreography).
+`latent_width`/`latent_height`), `outputs_audio`, `audio_source` (`vocals` or `mix` to override
+`video.lipsync_audio_source` for that workflow, e.g. full-mix driven choreography), and
+`supports_camera_motion` (default `true`; set `false` on talking-head lip-sync workflows that can
+only hold a fixed frame, so `LIPSYNC` shots routed there are planned as held-frame delivery and QC
+waives camera-move and locomotion checks).
 
 ---
 
