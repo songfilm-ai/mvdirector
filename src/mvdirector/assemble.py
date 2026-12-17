@@ -864,6 +864,18 @@ def _compute_xfade_overlaps(
     return overlaps
 
 
+def _will_intercut(video_cfg: VideoConfig, manifest: Manifest, analysis: Analysis | None) -> bool:
+    """Whether ``assemble()`` will run ``intercut_plans`` for this manifest.
+
+    Shared by assembly and pre-upscale window planning so both always slice identical
+    sub-clips: explicit multi-take coverage groups are intercut even without analysis or with
+    ``assembly_intercut`` off; beat-driven intercutting otherwise needs the analysis.
+    """
+    has_coverage_groups = any((s.coverage_group or "").strip() for s in manifest.shots)
+    wants = video_cfg.assembly_intercut or video_cfg.multi_take_coverage or has_coverage_groups
+    return bool(wants and (analysis is not None or has_coverage_groups))
+
+
 def plan_upscale_windows(
     project: Project,
     manifest: Manifest,
@@ -890,12 +902,16 @@ def plan_upscale_windows(
     try:
         analysis = project.load_analysis()
     except Exception as exc:  # noqa: BLE001
-        if video_cfg.assembly_intercut:
+        if video_cfg.assembly_intercut and not _will_intercut(video_cfg, manifest, None):
             log.warning(
                 "Skipping pre-upscale trimming: assembly_intercut requires analysis (%s)", exc
             )
             return {}
-    if video_cfg.assembly_intercut and analysis is None:
+    if (
+        video_cfg.assembly_intercut
+        and analysis is None
+        and not _will_intercut(video_cfg, manifest, None)
+    ):
         return {}
 
     assembly_tempo = (
@@ -910,7 +926,7 @@ def plan_upscale_windows(
     )
 
     plans = plan_clips(project, manifest, force=True, draft=True)
-    if video_cfg.assembly_intercut and analysis is not None:
+    if _will_intercut(video_cfg, manifest, analysis):
         plans = intercut_plans(
             plans,
             manifest,
@@ -2176,10 +2192,7 @@ def assemble(
         if analysis is not None or project.config.music.genre != "auto"
         else None
     )
-    has_coverage_groups = any((s.coverage_group or "").strip() for s in manifest.shots)
-    if (video_cfg.assembly_intercut or video_cfg.multi_take_coverage or has_coverage_groups) and (
-        analysis is not None or has_coverage_groups
-    ):
+    if _will_intercut(video_cfg, manifest, analysis):
         before_count = len(plans)
         plans = intercut_plans(
             plans,

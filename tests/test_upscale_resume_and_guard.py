@@ -1533,3 +1533,127 @@ def test_qa_audit_adversarial_windows_ntsc_and_120_shot_stress(tmp_path: Path) -
             assert win.frames >= assemble._MIN_TRIMMED_UPSCALE_FRAMES
             assert info.nb_frames - win.frames >= assemble._MIN_TRIM_SAVED_FRAMES
     assert trimmed_count == 120, f"Expected all 120 shots trimmed, got {trimmed_count}"
+
+
+def test_pre_upscale_windows_cover_coverage_group_intercuts_without_assembly_intercut(
+    tmp_path: Path,
+) -> None:
+    """Coverage groups intercut at assembly even with assembly_intercut off and no analysis.
+
+    Regression: pre-upscale planning only simulated intercutting when ``assembly_intercut`` was
+    on, so coverage sub-clips fell outside the trimmed windows and assembled from the raw,
+    non-upscaled source.
+    """
+    from mvdirector import assemble
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.models import (
+        AssetState,
+        AssetStatus,
+        Attempt,
+        AudioSlice,
+        Manifest,
+        QCReport,
+        RetryStrategy,
+        Review,
+        ReviewDecision,
+        Shot,
+        ShotType,
+        VisualBible,
+    )
+    from mvdirector.project import Project
+
+    root = tmp_path / "proj_coverage_windows"
+    cfg = ProjectConfig(
+        title="Coverage Windows",
+        video=VideoConfig(width=128, height=128, fps=24, transition="cut"),
+    )
+    assert cfg.video.assembly_intercut is False
+    cfg.upscale.trim_handles = True
+    cfg.upscale.trim_margin_frames = 0
+    proj = Project(root, cfg)
+    assert not (root / "analysis.json").exists()
+
+    shots: list[Shot] = []
+    for idx in range(3):
+        sid = f"s{idx + 1:03d}"
+        start = 2.0 * idx
+        vid_rel = f"assets/videos/{sid}_v01.mp4"
+        _make_encoded_counter_clip(
+            proj.path(vid_rel), fps=24, num_frames=72, base_rgb=(60 + 60 * idx, 90, 90)
+        )
+        shots.append(
+            Shot(
+                id=sid,
+                index=idx,
+                start=start,
+                end=start + 2.0,
+                num_frames=72,
+                type=ShotType.BROLL,
+                section="Chorus 1",
+                intensity=0.95,
+                coverage_group="cov_001",
+                coverage_cut_times=[1.0, 2.0, 3.0, 4.0, 5.0] if idx == 0 else [],
+                audio_slice=AudioSlice(
+                    path=f"assets/audio/{sid}.wav",
+                    start=max(0.0, start - 0.5),
+                    end=start + 2.5,
+                    head_handle=min(0.5, start),
+                ),
+                video=AssetState(
+                    status=AssetStatus.PASSED,
+                    selected_attempt=1,
+                    attempts_allowed=2,
+                    attempts=[
+                        Attempt(
+                            number=1,
+                            strategy=RetryStrategy.INITIAL,
+                            seed=idx + 1,
+                            prompt=sid,
+                            path=vid_rel,
+                            qc=QCReport(passed=True, score=0.9),
+                        )
+                    ],
+                ),
+                review=Review(decision=ReviewDecision.APPROVED),
+            )
+        )
+    # A trailing non-coverage shot so the group is not the closing finale.
+    shots.append(
+        shots[0].model_copy(
+            update={
+                "id": "s004",
+                "index": 3,
+                "start": 6.0,
+                "end": 8.0,
+                "coverage_group": None,
+                "coverage_cut_times": [],
+                "audio_slice": AudioSlice(
+                    path="assets/audio/s004.wav", start=5.5, end=8.5, head_handle=0.5
+                ),
+            }
+        )
+    )
+    manifest = Manifest(
+        title="Coverage Windows",
+        duration=8.0,
+        fps=24,
+        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
+        shots=shots,
+    )
+    rate = assemble.effective_frame_rate(manifest, cfg.video)
+    raw_plans = assemble.plan_clips(proj, manifest, force=True, draft=True)
+    sub_plans = assemble.intercut_plans(raw_plans, manifest, None, fps_rate=rate)
+    assert len(sub_plans) > len(raw_plans), "coverage group should intercut without analysis"
+    borrowed = [p for p in sub_plans if (p.source_shot_id or p.shot_id) != p.shot_id]
+    assert borrowed, "expected sub-clips sourced from another coverage take"
+
+    source_infos = {s.id: media.probe(proj.path(s.video.attempts[0].path)) for s in shots}
+    windows = assemble.plan_upscale_windows(proj, manifest, source_infos, force=True)
+    upscaled = Path("upscaled.mp4")
+    for plan in sub_plans:
+        parent = plan.source_shot_id or plan.shot_id
+        win = windows.get(parent)
+        rebased = assemble._apply_upscaled_window_to_plan(plan, upscaled, win, rate)
+        assert rebased.source == upscaled, (
+            f"{plan.shot_id} (from {parent}) falls outside its upscale window {win}"
+        )
