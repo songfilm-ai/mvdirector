@@ -1496,3 +1496,44 @@ def test_pr1_stress_large_manifest_and_redos_safety() -> None:
         _ = glitch_guard.lint_shot_glitches(s, character_names=["Maya", "Elena"])
     elapsed_redos = time.monotonic() - t1
     assert elapsed_redos < 0.5, f"Adversarial ReDoS check too slow: {elapsed_redos:.2f}s"
+
+
+def test_stationary_lipsync_strips_standalone_camera_sentences_grammatically() -> None:
+    """Standalone camera sentences and camera-subject clauses drop cleanly with valid grammar."""
+    cases = [
+        (
+            "She sings with bright energy, brows arching, shoulders swaying. "
+            "Slow lateral dolly glide right.",
+            "sings with bright energy",
+            ("glide", "dolly", "slow held frame"),
+        ),
+        (
+            "He sings conversationally, thumb tracing his palm. The handheld camera drifts gently.",
+            "sings conversationally",
+            ("handheld", "drifts", "the held frame"),
+        ),
+        (
+            "She belts the chorus with a grin; camera pushes in low and slow.",
+            "belts the chorus",
+            ("pushes in", "low and slow", "held frame low"),
+        ),
+        (
+            "He sings straight into the lens, nodding on the beat. "
+            "The handheld camera bounces subtly.",
+            "sings straight into the lens",
+            ("bounces", "handheld", "the held frame"),
+        ),
+        (
+            "She sings warmly while the camera slowly glides left across the stage.",
+            "sings warmly",
+            ("glides", "camera slowly"),
+        ),
+    ]
+    for raw, must_keep, must_drop in cases:
+        out = prompts.constrain_stationary_lipsync_motion(raw)
+        low = out.lower()
+        assert must_keep in low, f"Lost performer action in: {out!r}"
+        for banned in must_drop:
+            assert banned not in low, f"Residual camera/broken phrase {banned!r} in: {out!r}"
+        assert "held frame" in low
+        assert not prompts.has_camera_or_subject_travel(out)

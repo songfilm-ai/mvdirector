@@ -5622,8 +5622,9 @@ def has_camera_or_subject_travel(motion_text: str) -> bool:
 
 _STATIONARY_CAMERA_TRAVEL_RE = re.compile(
     r"\b(?:"
+    r"(?:(?:the|a|an)\s+)?"
     r"(?:(?:tracking|handheld|gimbal|steadicam|crane|dolly|orbiting|panning|tilting|"
-    r"moving|gliding|sweeping)\s+)?"
+    r"moving|gliding|sweeping|slow|gentle|smooth|low[\s-]+angle|high[\s-]+angle)\s+){0,2}"
     r"(?:camera|lens)\s+(?:(?:slowly|gently|smoothly|gradually|steadily|slightly|briskly|"
     r"energetically|dynamically)\s+)?"
     r"(?:zooms?(?:\s+(?:in|out))?|pushes?\s+in|pulls?\s+(?:back|out)|"
@@ -5636,20 +5637,26 @@ _STATIONARY_CAMERA_TRAVEL_RE = re.compile(
     r"drifts?(?:\s+(?:left|right|forward|back|in|out))?|"
     r"moves?(?:\s+(?:in|out|forward|back|left|right|around))?|"
     r"rises?|descends?|swoops?|sweeps?|follows?|circles?)"
-    r"(?:\s+(?:left|right|around|in|out|back|forward|along|up|down|across))?|"
-    r"(?:slow|gentle|subtle|smooth|gradual|steady|rapid|fast|tight|slight|creeping|"
+    r"(?:\s+(?:left|right|around|in|out|back|forward|along|up|down|across|"
+    r"slowly|gently|smoothly|steadily|gradually|low\s+and\s+slow|"
+    r"toward\s+(?:him|her|them|the\s+singer|the\s+subject))){0,2}|"
+    r"(?:(?:the|a|an)\s+)?"
+    r"(?:(?:slow|gentle|subtle|smooth|gradual|steady|rapid|fast|quick|tight|slight|creeping|"
     r"dramatic|sweeping|continuous|energetic|kinetic|lateral|forward|backward|"
-    r"low[\s-]+angle|high[\s-]+angle|lifting)\s+"
+    r"low[\s-]+angle|high[\s-]+angle|hero|lifting)\s+){1,3}"
     r"(?:push[\s-]?in|pull[\s-]?(?:back|out)|zoom(?:[\s-]?(?:in|out))?|"
-    r"dolly(?:[\s-]?(?:in|out|back|forward|shot|move))?|"
+    r"dolly(?:\s+(?:in|out|back|forward|shot|move|glide|push|pull))?|"
     r"pan(?:ning)?(?:\s+(?:left|right|across))?|tilt(?:ing)?(?:\s+(?:up|down))?|"
     r"orbit(?:ing)?(?:\s+(?:left|right|around))?|arc(?:ing)?|"
-    r"crane(?:\s+(?:up|down|rise|rises|rising|tilt|tilts|shot|move))?|"
+    r"crane(?:\s+(?:up|down|rise|rises|rising|tilt|tilts|shot|move|glide))?|"
     r"track(?:ing)?(?:\s+(?:shot|glide|move|along))?|trucking|glide|retreat|approach|"
     r"gimbal(?:\s+(?:shot|move|glide))?|"
-    r"handheld(?:\s+(?:follow|track|walk|drift|sway|bounce|camera|shot))?)|"
+    r"handheld(?:\s+(?:follow|track|walk|drift|sway|bounce|camera|shot))?)"
+    r"(?:\s+(?:left|right|around|in|out|back|forward|along|up|down|across|"
+    r"slowly|gently|smoothly|steadily|gradually|low\s+and\s+slow|"
+    r"toward\s+(?:him|her|them|the\s+singer|the\s+subject))){0,2}|"
     r"push[\s-]?in|pull[\s-]?(?:back|out)|pullback|zoom[\s-]?(?:in|out)|"
-    r"doll(?:y|ies|ying)(?:\s+(?:in|out|back|forward|shot|move))?|"
+    r"doll(?:y|ies|ying)(?:\s+(?:in|out|back|forward|shot|move|glide))?|"
     r"tracking\s+(?:shot|camera|move|glide|along)|"
     r"panning\s+(?:shot|camera)|tilting\s+(?:shot|camera)|orbiting\s+(?:camera|shot)|"
     r"crane\s+(?:shot|up|down|rise|rises|rising|tilt|tilts|arc|move|moves|back|forward)|"
@@ -5657,6 +5664,69 @@ _STATIONARY_CAMERA_TRAVEL_RE = re.compile(
     r"steadicam(?:\s+(?:follow|track|shot|glide))?|"
     r"handheld\s+(?:follow|track|walk|drift|sway|camera|shot)"
     r")\b",
+    re.IGNORECASE,
+)
+_STATIONARY_RESIDUAL_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "slow",
+        "slowly",
+        "gentle",
+        "gently",
+        "smooth",
+        "smoothly",
+        "quick",
+        "quickly",
+        "low",
+        "high",
+        "and",
+        "with",
+        "left",
+        "right",
+        "up",
+        "down",
+        "in",
+        "out",
+        "forward",
+        "back",
+        "backward",
+        "across",
+        "around",
+        "toward",
+        "towards",
+        "him",
+        "her",
+        "them",
+        "lateral",
+        "hero",
+        "angle",
+        "glide",
+        "glides",
+        "gliding",
+        "drift",
+        "drifts",
+        "drifting",
+        "pan",
+        "pans",
+        "panning",
+        "tilt",
+        "tilts",
+        "tilting",
+        "frame",
+        "held",
+        "camera",
+    }
+)
+_STATIONARY_TRAILING_CAM_CLAUSE_RE = re.compile(
+    r"(?:,\s*|\s+)(?:while|as)\s+"
+    r"(?:(?:the|a)\s+)?(?:(?:slow|gentle|smooth|handheld|tracking|gimbal|steadicam)\s+)?"
+    r"(?:camera|lens)\b[^.!?;]*$",
+    re.IGNORECASE,
+)
+_STATIONARY_LEADING_CAM_CONNECTOR_RE = re.compile(
+    r"^(?P<cam>[^.!?;]{1,120}?)\s+(?P<conn>as|while)\s+(?P<rest>.+)$",
     re.IGNORECASE,
 )
 _STATIONARY_LOCOMOTION_RE = re.compile(
@@ -5697,6 +5767,70 @@ def _has_active_unnegated_camera_move(text: str) -> bool:
     return False
 
 
+def _is_pure_camera_fragment(text: str) -> bool:
+    """True when ``text`` contains only camera-travel and modifier words once travel is stripped."""
+    stripped = _STATIONARY_CAMERA_TRAVEL_RE.sub("", text)
+    tokens = [tok.lower() for tok in re.findall(r"[A-Za-z]+", stripped)]
+    content = [tok for tok in tokens if tok not in _STATIONARY_RESIDUAL_WORDS]
+    return len(content) == 0
+
+
+_STATIONARY_CAMERA_SUBJECT_SENTENCE_RE = re.compile(
+    r"^(?:(?:the|a|an)\s+)?"
+    r"(?:(?:tracking|handheld|gimbal|steadicam|crane|dolly|orbiting|panning|tilting|"
+    r"moving|gliding|sweeping|slow|gentle|smooth|low[\s-]+angle|high[\s-]+angle)\s+){0,2}"
+    r"(?:camera|lens)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_camera_travel_from_segment(segment: str) -> str:
+    """Cleanly strip camera-travel phrases from one sentence/semicolon segment."""
+    seg = segment.strip()
+    if not seg:
+        return ""
+    if not _STATIONARY_CAMERA_TRAVEL_RE.search(seg) and not _has_active_unnegated_camera_move(seg):
+        return seg
+    # Preserve explicitly negated camera phrasing ("no camera movement", "without dolly move").
+    matches = list(_STATIONARY_CAMERA_TRAVEL_RE.finditer(seg))
+    if matches and all(_is_negated_travel_span(seg, m.start()) for m in matches):
+        return seg
+    # 1. Whole segment is purely a camera move ("Slow lateral dolly glide right.")
+    #    or a camera-subject sentence without an "as/while" performer clause
+    #    ("The handheld camera bounces subtly.").
+    if _is_pure_camera_fragment(seg):
+        return ""
+    # 2. Leading camera move connected via "as/while" to performer action:
+    #    "Slow dolly push-in as Maya strides..." -> "Held frame as Maya strides..."
+    lead_m = _STATIONARY_LEADING_CAM_CONNECTOR_RE.match(seg)
+    if lead_m and (
+        _is_pure_camera_fragment(lead_m.group("cam"))
+        or _STATIONARY_CAMERA_SUBJECT_SENTENCE_RE.match(lead_m.group("cam").strip())
+    ):
+        return f"Held frame {lead_m.group('conn').lower()} {lead_m.group('rest').strip()}"
+    if _STATIONARY_CAMERA_SUBJECT_SENTENCE_RE.match(seg):
+        return ""
+    # 3. Trailing "while/as the camera ..." sub-clause: drop cleanly.
+    seg_no_trail = _STATIONARY_TRAILING_CAM_CLAUSE_RE.sub("", seg).strip(" ,;:-")
+    if (
+        seg_no_trail
+        and seg_no_trail != seg
+        and not _STATIONARY_CAMERA_TRAVEL_RE.search(seg_no_trail)
+    ):
+        return seg_no_trail + ("." if seg.endswith(".") and not seg_no_trail.endswith(".") else "")
+
+    # 4. Fallback inline substitution for any remaining unnegated camera phrase.
+    def _sub_camera(match: re.Match[str]) -> str:
+        if _is_negated_travel_span(seg, match.start()):
+            return match.group(0)
+        return "Held frame" if match.group(0)[0].isupper() else "held frame"
+
+    replaced = _STATIONARY_CAMERA_TRAVEL_RE.sub(_sub_camera, seg)
+    if _is_pure_camera_fragment(replaced):
+        return ""
+    return replaced
+
+
 def constrain_stationary_lipsync_motion(motion_text: str) -> str:
     """Constrain a lip-sync motion prompt for profiles with ``supports_camera_motion=False``.
 
@@ -5710,12 +5844,15 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
     if not has_camera_or_subject_travel(cleaned) and not _has_active_unnegated_camera_move(cleaned):
         return cleaned
 
-    def _sub_camera(match: re.Match[str]) -> str:
-        if _is_negated_travel_span(cleaned, match.start()):
-            return match.group(0)
-        return "Held frame" if match.group(0)[0].isupper() else "held frame"
-
-    updated = _STATIONARY_CAMERA_TRAVEL_RE.sub(_sub_camera, cleaned)
+    # Process sentence and semicolon clauses independently so pure camera sentences drop cleanly
+    # instead of leaving fragments like "Slow held frame glide right" or "The held frame gently".
+    raw_segments = re.split(r"(?<=[.!?])\s+|;\s*", cleaned)
+    kept_segments: list[str] = []
+    for seg in raw_segments:
+        processed = _strip_camera_travel_from_segment(seg)
+        if processed:
+            kept_segments.append(processed.rstrip(" ;"))
+    updated = " ".join(s if s.endswith((".", "!", "?")) else f"{s}." for s in kept_segments).strip()
 
     def _sub_locomotion(match: re.Match[str]) -> str:
         if _is_negated_travel_span(updated, match.start()):
