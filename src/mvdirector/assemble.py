@@ -792,8 +792,10 @@ def _apply_mix_tail_extension(
                 if extra_tail_frames > 0:
                     last_plan = plans[-1]
                     plans[-1] = replace(last_plan, frames=last_plan.frames + extra_tail_frames)
-    except (MVDError, OSError, AttributeError):
-        pass
+    except (MVDError, OSError, AttributeError) as exc:
+        # An unreadable/unprobeable mix only disables the optional tail extension; assembly
+        # (and pre-upscale planning) proceed on the planned frame grid.
+        log.debug("Skipping mix tail extension: could not probe mix %s (%s)", mix, exc)
     return plans, extra_tail_frames, mix_duration
 
 
