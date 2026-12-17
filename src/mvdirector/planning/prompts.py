@@ -357,11 +357,13 @@ _THREE_QUARTER_VIEW_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_WIDE_FRAMING_RE = re.compile(
-    r"^\s*(?:an?\s+)?(?:(?:extreme|monumental|symmetrical|static|elevated|distant|"
-    r"high(?:[\s-]+(?:angle|level))?|low(?:[\s-]+(?:angle|level))?|"
+    r"^\s*(?:an?\s+)?(?:(?:extreme|monumental|symmetrical|static|locked(?:[\s-]+off)?|elevated|"
+    r"distant|high(?:[\s-]+(?:angle|level))?|low(?:[\s-]+(?:angle|level))?|"
     r"(?:eye|ground|street|waist|chest)[\s-]+level|"
+    r"one[\s-]+point(?:\s+perspective)?|two[\s-]+point(?:\s+perspective)?|"
+    r"centered|central|frontal|side|lateral|tracking|handheld|crane|dolly|master|"
     r"oblique|aerial|overhead|top[\s-]+down|bird'?s[\s-]+eye|sweeping|panoramic|"
-    r"grand|vast|full|deep|broad|architectural|long)\s+){0,3}"
+    r"grand|vast|full|deep|broad|architectural|long|establishing)\s+){0,3}"
     r"(?:"
     # "Wide-angle" names a focal length, not framing, when paired with a tight/medium cue
     # (even across a lens qualifier or comma, e.g. "Wide-angle 24mm lens, tight portrait").
@@ -1771,6 +1773,11 @@ as id='sakura' with name='さくら').
     - shot_scale_progression: ordered list of framings from wide, medium, medium_close, close_up
       charting the section's scale arc.
     - visual_setup: Step 6 Setup tier ('A'-'E') active in this section.
+    - is_flashback: true when this section depicts a flashback, memory, or earlier timeline (so
+      characters may wear earlier wardrobe states without breaking present-day continuity); false
+      otherwise.
+    Every section_beats entry MUST strictly obey all 'rules', 'exclusions', 'camera_bans', and
+    'lighting_bans'—never write a section beat that contradicts a production rule or exclusion.
 - concept: two to four sentences on the visual idea that ties the video together, grounded directly
   in 'interpretation' (meaning, tone, music_feel, and visual_motifs). Weave three threads through
   the video rather than illustrating it lyric by lyric: a grounded performance anchor (the
@@ -1954,8 +1961,16 @@ Rules:
   portrait.
 - wardrobe: use the id of one wardrobe state for the shot's primary character. It is what that
   character wears in the shot's FIRST frame. A costume change may happen during a shot; the next
-  shot then uses the new state. Each character's wardrobe only moves forward through their list.
-  Never return to an earlier state. Use null on 'broll'.
+  shot then uses the new state. Each character's present-timeline wardrobe only moves forward
+  through their list (never return to an earlier state in present-timeline shots). Use null on
+  'broll'.
+- character_wardrobes: for multi-character shots, map each visible character id to their wardrobe
+  state id in the shot's FIRST frame (e.g. {"lead_vocal": "coat_off", "partner": "rain_jacket"}) so
+  secondary characters advance their outfits cleanly alongside the primary character. Empty {} on
+  single-character or 'broll' shots.
+- is_flashback: true when this shot depicts a flashback, memory, or earlier timeline (allows
+  returning to an earlier wardrobe state without resetting present-day wardrobe continuity); false
+  otherwise.
 - 'lipsync' shots show the active singer performing the given lyrics as a musician—NEVER as a
   news anchor reading a script or speaking into a teleprompter. Use framing close_up or
   medium_close (never medium or wide) so the singer's mouth is clearly visible and unobstructed
@@ -5605,6 +5620,141 @@ def has_camera_or_subject_travel(motion_text: str) -> bool:
     return False
 
 
+_STATIONARY_CAMERA_TRAVEL_RE = re.compile(
+    r"\b(?:"
+    r"(?:(?:tracking|handheld|gimbal|steadicam|crane|dolly|orbiting|panning|tilting|"
+    r"moving|gliding|sweeping)\s+)?"
+    r"(?:camera|lens)\s+(?:(?:slowly|gently|smoothly|gradually|steadily|slightly|briskly|"
+    r"energetically|dynamically)\s+)?"
+    r"(?:zooms?(?:\s+(?:in|out))?|pushes?\s+in|pulls?\s+(?:back|out)|"
+    r"dollies(?:\s+(?:in|out|back|forward))?|dolly(?:\s+(?:in|out|back|forward))?|"
+    r"pans?(?:\s+(?:left|right|across))?|tilts?(?:\s+(?:up|down))?|"
+    r"orbits?(?:\s+(?:left|right|around))?|arcs?(?:\s+(?:left|right|around))?|"
+    r"tracks?(?:\s+(?:along|with|forward|backward|left|right))?|"
+    r"glides?(?:\s+(?:forward|backward|left|right|across))?|"
+    r"creeps?(?:\s+(?:in|inward|forward|back))?|"
+    r"drifts?(?:\s+(?:left|right|forward|back|in|out))?|"
+    r"moves?(?:\s+(?:in|out|forward|back|left|right|around))?|"
+    r"rises?|descends?|swoops?|sweeps?|follows?|circles?)"
+    r"(?:\s+(?:left|right|around|in|out|back|forward|along|up|down|across))?|"
+    r"(?:slow|gentle|subtle|smooth|gradual|steady|rapid|fast|tight|slight|creeping|"
+    r"dramatic|sweeping|continuous|energetic|kinetic|lateral|forward|backward|"
+    r"low[\s-]+angle|high[\s-]+angle|lifting)\s+"
+    r"(?:push[\s-]?in|pull[\s-]?(?:back|out)|zoom(?:[\s-]?(?:in|out))?|"
+    r"dolly(?:[\s-]?(?:in|out|back|forward|shot|move))?|"
+    r"pan(?:ning)?(?:\s+(?:left|right|across))?|tilt(?:ing)?(?:\s+(?:up|down))?|"
+    r"orbit(?:ing)?(?:\s+(?:left|right|around))?|arc(?:ing)?|"
+    r"crane(?:\s+(?:up|down|rise|rises|rising|tilt|tilts|shot|move))?|"
+    r"track(?:ing)?(?:\s+(?:shot|glide|move|along))?|trucking|glide|retreat|approach|"
+    r"gimbal(?:\s+(?:shot|move|glide))?|"
+    r"handheld(?:\s+(?:follow|track|walk|drift|sway|bounce|camera|shot))?)|"
+    r"push[\s-]?in|pull[\s-]?(?:back|out)|pullback|zoom[\s-]?(?:in|out)|"
+    r"doll(?:y|ies|ying)(?:\s+(?:in|out|back|forward|shot|move))?|"
+    r"tracking\s+(?:shot|camera|move|glide|along)|"
+    r"panning\s+(?:shot|camera)|tilting\s+(?:shot|camera)|orbiting\s+(?:camera|shot)|"
+    r"crane\s+(?:shot|up|down|rise|rises|rising|tilt|tilts|arc|move|moves|back|forward)|"
+    r"whip[\s-]?pan|rack[\s-]?zoom|crash[\s-]?zoom|"
+    r"steadicam(?:\s+(?:follow|track|shot|glide))?|"
+    r"handheld\s+(?:follow|track|walk|drift|sway|camera|shot)"
+    r")\b",
+    re.IGNORECASE,
+)
+_STATIONARY_LOCOMOTION_RE = re.compile(
+    r"\b(?:"
+    r"walks?|walking|strides?|striding|mid[\s-]+stride|runs?|running|jogs?|jogging|"
+    r"strolls?|strolling|marches?|marching|paces?|pacing|descends?|descending|"
+    r"ascends?|ascending|rounds?\s+(?:the\s+)?corner|"
+    r"steps?\s+(?:forward|backward|back|down|up|onto|off|across|through|into|out)|"
+    r"stepping\s+(?:forward|backward|back|down|up|onto|off|across|through|into|out)|"
+    r"(?:crosses?|crossing)\s+(?:the\s+)?"
+    r"(?:room|street|hall|hallway|corridor|stage|floor|bridge|plaza|alley|courtyard)"
+    r")(?:\s+(?:forward|backward|back|ahead|away|along|down|up|across|through|"
+    r"toward|towards|into|out\s+of|around|past)"
+    r"(?:\s+(?:the|a|an|his|her|their)\s+[a-z]+(?:-[a-z]+)?)?)?\b",
+    re.IGNORECASE,
+)
+_STATIONARY_DEFAULT_MOTION = (
+    "Held frame on the singer performing with natural head movement, expressive brows, "
+    "and subtle breathing."
+)
+
+
+def _is_negated_travel_span(text: str, start: int) -> bool:
+    prefix = text[max(0, start - 48) : start]
+    clause = re.split(r"[.!?;:\n]", prefix)[-1]
+    scope: list[str] = []
+    for word in reversed(re.findall(r"[a-z]+", clause.lower())[-3:]):
+        if word in _TRAVEL_SCOPE_BREAK_WORDS:
+            break
+        scope.append(word)
+    return any(w in _TRAVEL_NEGATION_WORDS for w in scope)
+
+
+def _has_active_unnegated_camera_move(text: str) -> bool:
+    for match in _ACTIVE_CAMERA_MOVE_RE.finditer(text):
+        if not _is_negated_travel_span(text, match.start()):
+            return True
+    return False
+
+
+def constrain_stationary_lipsync_motion(motion_text: str) -> str:
+    """Constrain a lip-sync motion prompt for profiles with ``supports_camera_motion=False``.
+
+    Strips active camera travel (pan, dolly, crane, tracking, orbit, zoom, push/pull) and
+    subject locomotion (walking, striding, running, stepping, crossing) while preserving
+    expressive vocal performance, breathing, gaze, and non-subject ambient cues.
+    """
+    cleaned = (motion_text or "").strip()
+    if not cleaned:
+        return _STATIONARY_DEFAULT_MOTION
+    if not has_camera_or_subject_travel(cleaned) and not _has_active_unnegated_camera_move(cleaned):
+        return cleaned
+
+    def _sub_camera(match: re.Match[str]) -> str:
+        if _is_negated_travel_span(cleaned, match.start()):
+            return match.group(0)
+        return "Held frame" if match.group(0)[0].isupper() else "held frame"
+
+    updated = _STATIONARY_CAMERA_TRAVEL_RE.sub(_sub_camera, cleaned)
+
+    def _sub_locomotion(match: re.Match[str]) -> str:
+        if _is_negated_travel_span(updated, match.start()):
+            return match.group(0)
+        prefix = updated[max(0, match.start() - 48) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        if _NON_SUBJECT_TRAVEL_RE.search(clause):
+            return match.group(0)
+        raw_tok = match.group(0)
+        first_word = raw_tok.split()[0].lower()
+        is_participle = first_word.endswith("ing") or first_word.startswith("mid")
+        repl = (
+            "remaining poised in place with subtle breathing and natural head movement"
+            if is_participle
+            else "remains poised in place with subtle breathing and natural head movement"
+        )
+        return repl.capitalize() if raw_tok[0].isupper() else repl
+
+    updated = _STATIONARY_LOCOMOTION_RE.sub(_sub_locomotion, updated)
+    # Collapse redundant held-frame repetitions and tidy punctuation.
+    updated = re.sub(
+        r"\b(?:a\s+|an\s+|the\s+)?held\s+frame(?:\s*(?:,|and|with)?\s*held\s+frame)+\b",
+        "held frame",
+        updated,
+        flags=re.IGNORECASE,
+    )
+    updated = re.sub(r"\s*,\s*,+", ", ", updated)
+    updated = re.sub(r"\s+([,;:!?]|\.(?!\.\.))", r"\1", updated)
+    updated = re.sub(r"\s{2,}", " ", updated).strip()
+    if not updated or len(updated) < 12:
+        return _STATIONARY_DEFAULT_MOTION
+    if not is_static_camera_motion_prompt(updated) and "held frame" not in updated.lower():
+        sep = "" if updated.endswith((".", "!", "?")) else "."
+        updated = f"{updated}{sep} Held frame with natural head movement and subtle breathing."
+    if has_camera_or_subject_travel(updated) or _has_active_unnegated_camera_move(updated):
+        return _STATIONARY_DEFAULT_MOTION
+    return updated
+
+
 def strict_background_lock_for(motion_text: str) -> str:
     """Strict drift-retry lock that never freezes a shot that requests camera/subject travel."""
     if has_camera_or_subject_travel(motion_text):
@@ -5692,6 +5842,7 @@ def resolve_motion_intent(
     previz_attached: bool = False,
     supports_internal_cuts: bool = False,
     max_internal_cuts_per_sec: float = 0.5,
+    supports_camera_motion: bool = True,
 ) -> MotionIntent:
     """Resolve every axis the motion prompt asserts, once, with explicit precedence.
 
@@ -5717,6 +5868,10 @@ def resolve_motion_intent(
             sanitized = scrub_lipsync_mouth_conflicts(sanitized)
         raw_motion = sanitized
 
+    stationary_lipsync = not supports_camera_motion and shot.type is ShotType.LIPSYNC
+    if stationary_lipsync:
+        raw_motion = constrain_stationary_lipsync_motion(raw_motion)
+
     internal_cuts: tuple[SubCutBlock, ...] = ()
     if (
         supports_internal_cuts
@@ -5737,7 +5892,7 @@ def resolve_motion_intent(
 
     if cut_mode is CutMode.CUTS:
         camera = CameraMotion.CUTS
-    elif is_static_camera_motion_prompt(raw_motion):
+    elif stationary_lipsync or is_static_camera_motion_prompt(raw_motion):
         camera = CameraMotion.LOCKED
     elif _ACTIVE_CAMERA_MOVE_RE.search(raw_motion):
         camera = CameraMotion.MOVING
@@ -5780,6 +5935,7 @@ def compose_motion_clauses(
     extra_learned_rules: Sequence[str] | None = None,
     supports_internal_cuts: bool = False,
     max_internal_cuts_per_sec: float = 0.5,
+    supports_camera_motion: bool = True,
 ) -> tuple[MotionIntent, list[Clause]]:
     """Resolve the shot's motion intent and build its tagged prompt clauses (pre-finalize)."""
     intent = resolve_motion_intent(
@@ -5788,6 +5944,7 @@ def compose_motion_clauses(
         previz_attached=previz_attached,
         supports_internal_cuts=supports_internal_cuts,
         max_internal_cuts_per_sec=max_internal_cuts_per_sec,
+        supports_camera_motion=supports_camera_motion,
     )
     single_take = video_config.motion_single_take if video_config is not None else True
     no_subtitles = video_config.motion_no_subtitles if video_config is not None else True
@@ -6010,6 +6167,7 @@ def compose_motion_prompt(
     dialect: PromptDialectSpec | None = None,
     supports_internal_cuts: bool = False,
     max_internal_cuts_per_sec: float = 0.5,
+    supports_camera_motion: bool = True,
 ) -> str:
     """Assemble the full motion prompt for video generation."""
     prompt_cue = _legacy_compat.composer_prompt_cue(prompt_cue, prompt_profile, is_motion=True)
@@ -6029,6 +6187,7 @@ def compose_motion_prompt(
         extra_learned_rules=extra_learned_rules,
         supports_internal_cuts=supports_internal_cuts,
         max_internal_cuts_per_sec=max_internal_cuts_per_sec,
+        supports_camera_motion=supports_camera_motion,
     )
     for conflict in find_clause_conflicts(intent, clauses):
         log.warning("Motion prompt clause conflict on shot %s: %s", shot.id, conflict.describe())

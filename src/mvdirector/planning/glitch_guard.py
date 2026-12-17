@@ -35,7 +35,9 @@ from mvdirector.planning.prompt_intent import CameraMotion, PromptLabels
 
 log = logging.getLogger(__name__)
 
-_NEGATION_WORDS = frozenset({"no", "not", "never", "without", "avoid", "avoiding", "zero"})
+_NEGATION_WORDS = frozenset(
+    {"no", "not", "never", "without", "avoid", "avoiding", "zero", "non", "nobody"}
+)
 _REWRITE_BATCH_SIZE = 8
 _SHORT_CLIP_MAX_SECONDS = 4.0
 
@@ -101,6 +103,7 @@ class GlitchRule:
     reason: str
     rewrite_guidance: str
     lipsync_only: bool = False
+    non_lipsync_only: bool = False
     single_take_only: bool = False
     skip_if_mirror_motif: bool = False
 
@@ -158,8 +161,25 @@ GLITCH_RULES: tuple[GlitchRule, ...] = (
             r"\b(?:"
             r"(?:hard|smash|match|jump|flash|quick|rapid)\s+cuts?|"
             r"cuts?\s+(?:to|between|away\s+to|back\s+to)|"
-            r"dissolves?\s+(?:to|into)|"
+            r"(?:cross[\s-]*)?dissolves?\s+to\b|"
             r"fades?\s+to\s+(?:black|white|another)|"
+            r"(?:scene|frame|shot|image|clip|picture|view)\s+"
+            r"(?:(?:slowly|gradually|softly|gently|smoothly)\s+)?"
+            r"(?:dissolv(?:es?|ing)|fad(?:es?|ing))\s+(?:to|into|away|out)|"
+            r"(?:she|he|they|singer|performer|vocalist|character|subject|figure|person|"
+            r"man|woman|girl|boy|dancer|couple|duo|pair|body|silhouette|reflection)\s+"
+            r"(?:(?:is|are|begins?\s+to|starts?\s+to|seems?\s+to)\s+)?"
+            r"(?:(?:slowly|gradually|softly|gently|suddenly|completely|ghostly)\s+)?"
+            r"(?:dissolv(?:es?|ing)|fad(?:es?|ing))\s+"
+            r"(?:to|into|away|out\s+of\s+(?:view|sight|frame|existence)|"
+            r"from\s+(?:view|sight|frame))|"
+            r"(?:dissolv(?:es?|ing)|fad(?:es?|ing))\s+"
+            r"(?:into\s+(?:thin\s+air|nothing(?:ness)?|emptiness|"
+            r"another\s+(?:scene|shot|room|frame|location)|"
+            r"the\s+next\s+(?:scene|shot|frame))|"
+            r"away\s+(?:into\s+(?:thin\s+air|nothing(?:ness)?|emptiness)|"
+            r"from\s+(?:the\s+)?(?:frame|camera|view|scene))|"
+            r"out\s+of\s+(?:existence|the\s+frame|frame|sight))|"
             r"split[\s-]*screen|"
             r"montage|"
             r"time[\s-]*lapse"
@@ -167,12 +187,13 @@ GLITCH_RULES: tuple[GlitchRule, ...] = (
             re.IGNORECASE,
         ),
         reason=(
-            "Cut, dissolve, split-screen, montage, or time-lapse wording inside a single-take "
-            "clip causes video models to insert abrupt mid-clip scene changes."
+            "Cut, dissolve, fade-away, split-screen, montage, or time-lapse wording inside a "
+            "single-take clip causes video models to insert abrupt mid-clip scene changes or "
+            "supernatural vanishing artifacts."
         ),
         rewrite_guidance=(
-            "Rewrite as one continuous unbroken real-time shot with smooth subject and camera "
-            "motion and zero cuts, dissolves, or time jumps."
+            "Rewrite as one continuous unbroken real-time shot with physically grounded subject "
+            "and camera motion and zero cuts, dissolves, fade-aways, or time jumps."
         ),
         single_take_only=True,
     ),
@@ -277,6 +298,104 @@ GLITCH_RULES: tuple[GlitchRule, ...] = (
         ),
     ),
     GlitchRule(
+        rule_id="phantom_mirror_reflection",
+        fields=("still_prompt", "motion_prompt"),
+        pattern=re.compile(
+            r"\b(?:"
+            r"(?:appears?|visible|seen|exists?|present|shows?\s+up|standing|watching|"
+            r"lingering|smiling|staring)\s+(?:only|solely|exclusively)\s+in\s+"
+            r"(?:the|a)\s+(?:mirror|reflection|glass)|"
+            r"(?:only|solely|exclusively)\s+(?:visible|seen|present|appears?|reflected)\s+"
+            r"in\s+(?:the|a)\s+(?:mirror|reflection|glass)|"
+            r"(?:mirror|reflection|glass)\s+(?:shows?|reveals?|reflects?|holds?|contains?)"
+            r"[^.;\n]{0,60}\b(?:who\s+is\s+(?:not|no\s+longer)\s+"
+            r"(?:there|here|in\s+the\s+room|physically\s+present|present)|"
+            r"absent\s+from\s+the\s+room|"
+            r"not\s+(?:physically\s+)?(?:in\s+the\s+room|present|there|standing\s+there)|"
+            r"missing\s+from\s+the\s+(?:room|foreground|frame))|"
+            r"reflection\s+of[^.;\n]{0,50}\b(?:who\s+is\s+(?:not|no\s+longer)\s+"
+            r"(?:there|here|in\s+the\s+room|physically\s+present|present)|"
+            r"not\s+(?:physically\s+)?(?:there|here|in\s+the\s+room|present)|"
+            r"absent\s+from\s+the\s+room)|"
+            r"(?:empty|unoccupied|vacant|deserted)\s+"
+            r"(?:room|hallway|corridor|bathroom|bedroom|space|frame|foreground)[^.;\n]{0,60}"
+            r"\b(?:figure|person|man|woman|girl|boy|singer|performer|character|subject|"
+            r"silhouette|face|someone|somebody|ghost|stranger|her|him|them|his|their)"
+            r"[^.;\n]{0,40}\b(?:reflected\s+in\s+(?:the|a)\s+(?:mirror|glass)|"
+            r"in\s+(?:the|a)\s+mirror(?:'s)?\s+reflection)|"
+            r"(?:empty|unoccupied|vacant|deserted)\s+"
+            r"(?:room|hallway|corridor|bathroom|bedroom|space|frame|foreground)[^.;\n]{0,60}"
+            r"\bmirror\s+(?:shows?|reflects?|reveals?)\s+(?:a\s+|the\s+)?"
+            r"(?:figure|person|man|woman|girl|boy|singer|performer|character|subject|"
+            r"silhouette|face|someone|somebody|ghost|stranger|her|him|them)|"
+            r"(?:phantom|ghostly|spectral|impossible|unembodied|disembodied)\s+"
+            r"(?:mirror\s+)?reflection|"
+            r"(?:mirror|reflection)[^.;\n]{0,50}\b(?:phantom|ghostly|spectral|impossible|"
+            r"unembodied|disembodied)\s+(?:figure|person|image|silhouette|presence|face)|"
+            r"(?:nobody|no\s+one)\s+(?:is\s+)?(?:standing\s+)?(?:in\s+front\s+of|before)\s+"
+            r"(?:the\s+)?mirror[^.;\n]{0,60}\b(?:reflect(?:s|ed|ing)|reflection|shows?|"
+            r"figure|face|person|silhouette)|"
+            r"reflected\s+in\s+(?:the|a)\s+mirror[^.;\n]{0,50}\b(?:though|although|while|"
+            r"yet|but)\s+(?:the\s+room\s+is\s+empty|"
+            r"(?:nobody|no\s+one)\s+is\s+(?:there|here|present|in\s+the\s+room)|"
+            r"(?:she|he|they)\s+(?:is|are)\s+(?:not|no\s+longer)\s+"
+            r"(?:there|here|in\s+the\s+room|present))"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "A reflection of someone who is not physically present in the room violates physical "
+            "mirror optics and reliably fails mirror-consistency QC or triggers phantom-figure "
+            "artifacts."
+        ),
+        rewrite_guidance=(
+            "Stage a physically consistent frame: either show the person physically present in "
+            "the room before the glass, or keep the empty mirror reflecting only the room's "
+            "actual architecture and light."
+        ),
+        skip_if_mirror_motif=False,
+    ),
+    GlitchRule(
+        rule_id="non_lipsync_singing_or_whispering",
+        fields=("still_prompt", "motion_prompt"),
+        pattern=re.compile(
+            r"\b(?:"
+            r"whispers?(?!\s+(?:of\s+(?:wind|smoke|mist|fog|rain|light|steam|dust)|"
+            r"wind|breeze|leaves|pines?|trees?|grass|reeds?)\b)|"
+            r"whispering(?!\s+(?:wind|breeze|leaves|pines?|trees?|grass|reeds?|branches?|"
+            r"rain|waves?|water)\b)|"
+            r"(?:mouths?|mouthing)\s+"
+            r"(?:(?:the|a|an|each|every|silent|soft|quiet|unheard|unspoken)\s+){0,2}"
+            r"(?:lyrics?|words?|lines?|song|chorus|verse|hook|melody|phrase|refrain|"
+            r"syllables?|notes?)|"
+            r"(?:silently|softly|quietly|faintly|gently)\s+"
+            r"(?:mouths?|mouthing|sings?|singing|murmurs?|murmuring)|"
+            r"(?:sings?|singing)\s+"
+            r"(?:the|a|along|softly|quietly|loudly|directly|to|into|out|with|"
+            r"lyrics?|lines?|chorus|verse|hook|words?)\b|"
+            r"lip[\s-]?sync(?:s|ing)?|"
+            r"(?:parted\s+lips|lips\s+(?:(?:slightly|softly|barely|gently|just)\s+)?"
+            r"part(?:ed|ing)?)[^.;\n]{0,40}\b(?:sing(?:s|ing)?|whisper(?:s|ing)?|"
+            r"mouth(?:s|ing)?|murmur(?:s|ing)?|speak(?:s|ing)?|lyric(?:s)?|words?|"
+            r"lines?|chorus|verse|song|syllables?|refrain)\b|"
+            r"(?:sing(?:s|ing)?|whisper(?:s|ing)?|mouth(?:s|ing)?|murmur(?:s|ing)?)"
+            r"[^.;\n]{0,40}\b(?:parted\s+lips|lips\s+"
+            r"(?:(?:slightly|softly|barely|gently|just)\s+)?part(?:ed|ing)?)\b"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        reason=(
+            "Singing, whispering, or mouthing lyrics inside a non-lipsync shot causes unrequested "
+            "mouth flaps that fail silent-mouth Vision QC and clash with the vocal track."
+        ),
+        rewrite_guidance=(
+            "Keep the subject's lips softly closed and silent; convey the emotion through eyes, "
+            "posture, breathing, and physical action instead of singing, whispering, or mouthing "
+            "lyrics."
+        ),
+        non_lipsync_only=True,
+    ),
+    GlitchRule(
         rule_id="lipsync_mouth_obstruction",
         fields=("still_prompt", "motion_prompt"),
         pattern=re.compile(
@@ -370,15 +489,35 @@ def _find_unnegated_match(pattern: re.Pattern[str], text: str) -> str | None:
     return None
 
 
+def _manifest_character_names(manifest: Manifest) -> tuple[str, ...]:
+    names: list[str] = []
+    seen: set[str] = set()
+    chars = list(manifest.characters.values()) if manifest.characters else [manifest.character]
+    for char in chars:
+        raw = (char.name or "").strip()
+        if not raw:
+            continue
+        base = re.split(r"\s*[(\[,]", raw, maxsplit=1)[0].strip()
+        for cand in (raw, base):
+            if len(cand) >= 2 and any(ch.isalpha() for ch in cand) and cand.casefold() not in seen:
+                seen.add(cand.casefold())
+                names.append(cand)
+    return tuple(names)
+
+
 def lint_shot_glitches(
     shot: Shot,
     *,
     mirror_motif_allowed: bool = False,
+    character_names: Sequence[str] = (),
 ) -> list[GlitchFinding]:
     """Deterministically detect known AI video/image glitch triggers on a single shot."""
     findings: list[GlitchFinding] = []
+    found_keys: set[tuple[str, str]] = set()
     for rule in GLITCH_RULES:
         if rule.lipsync_only and shot.type is not ShotType.LIPSYNC:
+            continue
+        if rule.non_lipsync_only and shot.type is ShotType.LIPSYNC:
             continue
         if rule.single_take_only and shot.allow_cuts:
             continue
@@ -388,6 +527,7 @@ def lint_shot_glitches(
             text = shot.still_prompt if field_name == "still_prompt" else shot.motion_prompt
             matched = _find_unnegated_match(rule.pattern, text)
             if matched is not None:
+                found_keys.add((field_name, rule.rule_id))
                 findings.append(
                     GlitchFinding(
                         shot_id=shot.id,
@@ -398,6 +538,63 @@ def lint_shot_glitches(
                         rewrite_guidance=rule.rewrite_guidance,
                     )
                 )
+
+    if character_names:
+        escaped_names = "|".join(
+            re.escape(n) for n in sorted(character_names, key=len, reverse=True) if n.strip()
+        )
+        if escaped_names:
+            if not shot.allow_cuts and ("motion_prompt", "single_take_cut_cue") not in found_keys:
+                char_fade_re = re.compile(
+                    rf"\b(?:{escaped_names})\s+"
+                    r"(?:(?:is|are|begins?\s+to|starts?\s+to|seems?\s+to)\s+)?"
+                    r"(?:(?:slowly|gradually|softly|gently|suddenly|completely|ghostly)\s+)?"
+                    r"(?:dissolv(?:es?|ing)|fad(?:es?|ing))\s+"
+                    r"(?:to|into|away|out\s+of\s+(?:view|sight|frame|existence)|"
+                    r"from\s+(?:view|sight|frame))\b",
+                    re.IGNORECASE,
+                )
+                matched = _find_unnegated_match(char_fade_re, shot.motion_prompt)
+                if matched is not None:
+                    cut_rule = next(r for r in GLITCH_RULES if r.rule_id == "single_take_cut_cue")
+                    findings.append(
+                        GlitchFinding(
+                            shot_id=shot.id,
+                            field="motion_prompt",
+                            rule_id=cut_rule.rule_id,
+                            matched=matched,
+                            reason=cut_rule.reason,
+                            rewrite_guidance=cut_rule.rewrite_guidance,
+                        )
+                    )
+            char_phantom_re = re.compile(
+                r"\b(?:empty|unoccupied|vacant|deserted)\s+"
+                r"(?:room|hallway|corridor|bathroom|bedroom|space|frame|foreground)[^.;\n]{0,60}"
+                rf"\b(?:{escaped_names})[^.;\n]{{0,40}}\b"
+                r"(?:reflected\s+in\s+(?:the|a)\s+(?:mirror|glass)|"
+                r"in\s+(?:the|a)\s+mirror(?:'s)?\s+reflection)\b"
+                r"|\b(?:empty|unoccupied|vacant|deserted)\s+"
+                r"(?:room|hallway|corridor|bathroom|bedroom|space|frame|foreground)[^.;\n]{0,60}"
+                rf"\bmirror\s+(?:shows?|reflects?|reveals?)\s+(?:{escaped_names})\b",
+                re.IGNORECASE,
+            )
+            phantom_rule = next(r for r in GLITCH_RULES if r.rule_id == "phantom_mirror_reflection")
+            for field_name in ("still_prompt", "motion_prompt"):
+                if (field_name, "phantom_mirror_reflection") in found_keys:
+                    continue
+                text = shot.still_prompt if field_name == "still_prompt" else shot.motion_prompt
+                matched = _find_unnegated_match(char_phantom_re, text)
+                if matched is not None:
+                    findings.append(
+                        GlitchFinding(
+                            shot_id=shot.id,
+                            field=field_name,
+                            rule_id=phantom_rule.rule_id,
+                            matched=matched,
+                            reason=phantom_rule.reason,
+                            rewrite_guidance=phantom_rule.rewrite_guidance,
+                        )
+                    )
 
     if not shot.allow_cuts and shot.duration <= _SHORT_CLIP_MAX_SECONDS and shot.motion_prompt:
         motion_text = shot.motion_prompt
@@ -564,10 +761,15 @@ def lint_manifest_glitches(
 ) -> list[GlitchFinding]:
     """Scan every shot in ``manifest`` for known glitch triggers and prose/intent mismatches."""
     mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
+    char_names = _manifest_character_names(manifest)
     labels_by_id = prompt_labels or {}
     findings: list[GlitchFinding] = []
     for shot in manifest.shots:
-        findings.extend(lint_shot_glitches(shot, mirror_motif_allowed=mirror_allowed))
+        findings.extend(
+            lint_shot_glitches(
+                shot, mirror_motif_allowed=mirror_allowed, character_names=char_names
+            )
+        )
         findings.extend(lint_shot_intent(manifest, shot, labels_by_id.get(shot.id)))
     return findings
 
@@ -650,11 +852,14 @@ def guard_manifest_glitches(
     the findings are logged and returned without aborting planning.
     """
     mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
+    char_names = _manifest_character_names(manifest)
     labels_by_id = prompt_labels or {}
     findings_by_shot: list[tuple[Shot, list[GlitchFinding]]] = []
     all_findings: list[GlitchFinding] = []
     for shot in manifest.shots:
-        shot_findings = lint_shot_glitches(shot, mirror_motif_allowed=mirror_allowed)
+        shot_findings = lint_shot_glitches(
+            shot, mirror_motif_allowed=mirror_allowed, character_names=char_names
+        )
         shot_findings += lint_shot_intent(manifest, shot, labels_by_id.get(shot.id))
         if shot_findings:
             findings_by_shot.append((shot, shot_findings))

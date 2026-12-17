@@ -2080,6 +2080,13 @@ class Shot(StrictModel):
         default=None,
         description="Optional color mood directive ('gray', 'blue', 'warm', or 'memory').",
     )
+    is_flashback: bool = Field(
+        default=False,
+        description=(
+            "True when this shot depicts a flashback, memory, or earlier timeline "
+            "(permits backtracking to an earlier wardrobe state without resetting continuity)."
+        ),
+    )
     anchor_asset_ids: list[str] = Field(
         default_factory=list,
         description="Approved anchor asset identifiers or relative paths pinned to this shot.",
@@ -2670,6 +2677,13 @@ class SectionBeat(StrictModel):
     visual_setup: str = Field(
         default="",
         description="Step 6 Setup A-E tier assigned to this section.",
+    )
+    is_flashback: bool = Field(
+        default=False,
+        description=(
+            "True when this section depicts a flashback, memory, or earlier timeline "
+            "(permits earlier wardrobe states without breaking present-day continuity)."
+        ),
     )
 
     @field_validator("target_asl_sec", mode="before")
