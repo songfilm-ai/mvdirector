@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **`latest` tag is now CI-gated.** The "Update latest tag" workflow runs when CI completes for a push to `main` and moves `latest` to that commit only if the run passed, and only forward (a slower run for an older commit never rolls it back). songfilm and songfilm-enterprise install mvdirector from `latest`, so they only pick up green builds; new changes no longer need a release tag to reach them.
+
 ## [1.17.1] - 2026-12-18
 
 Stationary lip-sync, narrative-fidelity, and video-QC speed patch. It is backwards compatible with `1.17.0`: no API, `project.yaml`, or manifest schema changes.
