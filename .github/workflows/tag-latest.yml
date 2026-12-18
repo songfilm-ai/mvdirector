@@ -1,7 +1,12 @@
 name: Update latest tag
 
+# Move the `latest` tag only to `main` commits whose CI run passed. Downstream builds
+# (songfilm, songfilm-enterprise) follow `latest`, so they only ever install a green build
+# and never a commit whose CI is still running or failed.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
 
 permissions: {}
@@ -12,15 +17,45 @@ concurrency:
 
 jobs:
   tag-latest:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          ref: main
+          fetch-depth: 0
 
-      - name: Move latest tag to main HEAD
+      - name: Move latest tag to the CI-verified commit
+        env:
+          GREEN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          git tag -f latest "$GITHUB_SHA"
+          set -euo pipefail
+          if [[ ! "${GREEN_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Unexpected head SHA: ${GREEN_SHA}" >&2
+            exit 1
+          fi
+          git fetch --force origin main 'refs/tags/latest:refs/tags/latest' 2>/dev/null \
+            || git fetch --force origin main
+          if ! git merge-base --is-ancestor "${GREEN_SHA}" origin/main; then
+            echo "Skipping: ${GREEN_SHA} is no longer on main."
+            exit 0
+          fi
+          # Only move forward: a slower CI run for an older commit must not roll latest back.
+          if current="$(git rev-parse -q --verify 'refs/tags/latest^{commit}')"; then
+            if [ "${current}" = "${GREEN_SHA}" ]; then
+              echo "latest already points at ${GREEN_SHA}."
+              exit 0
+            fi
+            if ! git merge-base --is-ancestor "${current}" "${GREEN_SHA}"; then
+              echo "Skipping: ${GREEN_SHA} is not newer than latest (${current})."
+              exit 0
+            fi
+          fi
+          git tag -f latest "${GREEN_SHA}"
           git push -f origin refs/tags/latest
+          echo "latest -> ${GREEN_SHA}"
