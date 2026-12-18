@@ -74,6 +74,41 @@ def sanitize_prompt_text(value: str, *, max_chars: int = _MAX_RULE_CHARS) -> str
     return cleaned
 
 
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+_DANGLING_TAIL_WORDS = frozenset(
+    {
+        "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "with", "from", "into",
+        "onto", "and", "or", "but", "as", "his", "her", "their", "its", "our", "my", "your",
+        "while", "that", "which", "who",
+    }
+)  # fmt: skip
+
+
+def bound_prose(text: str, max_chars: int) -> str:
+    """Sanitize ``text`` and bound it to ``max_chars`` without cutting mid-word or mid-clause.
+
+    Prefers the last complete sentence that fits (when it keeps at least half the budget);
+    otherwise cuts at a word boundary, drops dangling function words, and closes the sentence.
+    """
+    cleaned = sanitize_prompt_text(text or "", max_chars=0)
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[: max_chars + 1]
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(window) if m.end() <= max_chars]
+    if ends and ends[-1] >= max_chars // 2:
+        return cleaned[: ends[-1]].rstrip()
+    cut = max_chars - 1  # leave room for the closing period
+    words = cleaned[:cut].split(" ")
+    if cleaned[cut] != " ":
+        words = words[:-1]  # drop the partially cut word
+    while words and words[-1].strip(",;:—–-").lower() in _DANGLING_TAIL_WORDS:
+        words.pop()
+    out = " ".join(words).rstrip(" ,;:—–-")
+    if not out:
+        return ""
+    return out if out.endswith((".", "!", "?")) else f"{out}."
+
+
 def validate_prompt_cue(value: str | None) -> str | None:
     """Sanitize an optional free-text prompt cue; blank cues become ``None``."""
     if value is None:
@@ -1391,7 +1426,7 @@ class ShotSpec(StrictModel):
     def _clean_prose(cls, value: Any) -> str:
         if value is None:
             return ""
-        return sanitize_prompt_text(str(value), max_chars=480)
+        return bound_prose(str(value), 480)
 
     @field_validator("diegetic_text", mode="before")
     @classmethod

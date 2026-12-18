@@ -35,6 +35,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     StrictModel,
+    bound_prose,
     sanitize_prompt_text,
 )
 
@@ -593,17 +594,24 @@ def _infer_is_realistic(manifest: Manifest) -> bool:
     return not any(m in style_l for m in stylized_markers)
 
 
-def _merge_prose(base: str, append: str | None) -> str:
-    clean_base = sanitize_prompt_text(base, max_chars=480)
-    if not append:
-        return clean_base
-    clean_add = sanitize_prompt_text(append, max_chars=240)
+STILL_SCENE_MAX_CHARS = 480
+MOTION_ACTION_MAX_CHARS = 360
+_OVERLAY_APPEND_MAX_CHARS = 240
+
+
+def _merge_prose(base: str, append: str | None, max_chars: int = STILL_SCENE_MAX_CHARS) -> str:
+    clean_add = bound_prose(append or "", _OVERLAY_APPEND_MAX_CHARS)
+    clean_base = sanitize_prompt_text(base or "", max_chars=0)
     if not clean_add:
-        return clean_base
+        return bound_prose(clean_base, max_chars)
     if clean_add.lower() in clean_base.lower():
-        return clean_base
+        return bound_prose(clean_base, max_chars)
     if not clean_base:
-        return clean_add
+        return bound_prose(clean_add, max_chars)
+    # Reserve room for the overlay so the final bound never silently drops appended overlays.
+    clean_base = bound_prose(clean_base, max(max_chars - len(clean_add) - 2, 0))
+    if not clean_base:
+        return bound_prose(clean_add, max_chars)
     sep = " " if clean_base.endswith((".", "!", "?")) else ". "
     return f"{clean_base}{sep}{clean_add}"
 
@@ -933,7 +941,9 @@ def resolve_shot_intent(
         motion_base = str(ov_motion_replace[0])
     for ov in all_overlays:
         if ov.motion_action_append:
-            motion_base = _merge_prose(motion_base, ov.motion_action_append)
+            motion_base = _merge_prose(
+                motion_base, ov.motion_action_append, MOTION_ACTION_MAX_CHARS
+            )
 
     # --- 8. Diegetic text, style, demeanor, preservation, beat rest, negatives ---
     ov_diegetic = _pick_highest_priority(
@@ -1108,7 +1118,30 @@ def resolve_shot_intent(
                 # Renderer appends CameraMove.STATIC phrase separately; avoid duplicating it.
                 motion_base = constrained.removesuffix(" Steady locked-off camera.").strip()
 
-    # 3. Content safety policy (NEVER bypassed by raw_override or overlays!).
+    # Rendered identity, set and reference text (computed before Tier 0 so it is screened too).
+    set_description = (
+        set_design.description.strip()
+        if set_design and set_design.description.strip()
+        else (chapter.environment.strip() if chapter and chapter.environment.strip() else "")
+    )
+    palette = (
+        chapter.palette.strip()
+        if chapter and chapter.palette.strip()
+        else (manifest.visual_bible.palette or "").strip()
+    )
+    characters = _resolve_characters(
+        manifest,
+        shot,
+        demeanor,
+        framing=framing,
+        pin_character_details=ctx.pin_character_details,
+    )
+    props = _resolve_props(manifest, shot)
+    lyrics = sanitize_prompt_text(shot.lyrics or "", max_chars=240)
+    previz_mapping = (shot.previz_mapping or "").strip()
+
+    # 3. Content safety policy (NEVER bypassed by raw_override or overlays!). Screens every
+    # text field the renderer can emit into a still, motion, end-frame or negative prompt.
     atmosphere_cue = spec.atmosphere_cue if spec is not None else ""
     if ctx.content_safety_checker is not None:
         for text_field in (
@@ -1123,7 +1156,18 @@ def resolve_shot_intent(
             lighting_text,
             atmosphere_cue,
             beat_rest_note,
+            set_description,
+            palette,
+            lyrics,
+            previz_mapping,
+            *(
+                piece
+                for char in characters
+                for piece in (char.name, char.appearance, char.wardrobe, char.invariants)
+            ),
+            *(piece for prop in props for piece in (prop.name, prop.description)),
             *active_rules,
+            *negative_terms,
         ):
             if text_field:
                 ctx.content_safety_checker(text_field)
@@ -1146,41 +1190,27 @@ def resolve_shot_intent(
         is_realistic_style=is_realistic,
         plate_attached=ctx.plate_attached,
         set_name=set_design.name if set_design else (shot.setting or ""),
-        set_description=(
-            set_design.description.strip()
-            if set_design and set_design.description.strip()
-            else (chapter.environment.strip() if chapter and chapter.environment.strip() else "")
-        ),
+        set_description=set_description,
         style=style,
-        palette=(
-            chapter.palette.strip()
-            if chapter and chapter.palette.strip()
-            else (manifest.visual_bible.palette or "").strip()
-        ),
+        palette=palette,
         palette_mode_cue=(
             _PALETTE_MODE_CUES.get(shot.palette_mode, "") if shot.palette_mode is not None else ""
         ),
-        still_scene=sanitize_prompt_text(still_base, max_chars=480),
-        motion_action=sanitize_prompt_text(motion_base, max_chars=360),
-        lyrics=sanitize_prompt_text(shot.lyrics or "", max_chars=240),
+        still_scene=bound_prose(still_base, STILL_SCENE_MAX_CHARS),
+        motion_action=bound_prose(motion_base, MOTION_ACTION_MAX_CHARS),
+        lyrics=lyrics,
         diegetic_text=diegetic_text,
         atmosphere_cue=atmosphere_cue,
         preservation_clause=preservation_clause,
         beat_rest_note=beat_rest_note if mouth_state is MouthStateMode.SINGING else "",
         identity_anchor_mode=identity_mode,
-        characters=_resolve_characters(
-            manifest,
-            shot,
-            demeanor,
-            framing=framing,
-            pin_character_details=ctx.pin_character_details,
-        ),
-        props=_resolve_props(manifest, shot),
+        characters=characters,
+        props=props,
         active_rules=active_rules[:8],
         negative_terms=negative_terms,
         raw_still_override=raw_still_override,
         raw_motion_override=raw_motion_override,
-        previz_mapping=(shot.previz_mapping or "").strip(),
+        previz_mapping=previz_mapping,
         allow_cuts=shot.allow_cuts,
         lyric_safe_motion=lyric_safe,
         clamps=clamps,

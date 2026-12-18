@@ -86,6 +86,50 @@ _CAMERA_MOVE_PHRASES: dict[CameraMove, str] = {
     CameraMove.CRANE_DROP: "Fluid descending crane move.",
 }
 
+# Unnegated camera-travel language in bounded motion prose. When the resolved move is only an
+# inferred/default STATIC (no typed spec, overlay or capability clamp), prose that already moves
+# the camera owns that axis, so the governed "locked-off" clause must not contradict it.
+_PROSE_CAMERA_TRAVEL_RE = re.compile(
+    r"\b(?:camera|lens)\s+(?:slowly\s+|gently\s+|smoothly\s+|steadily\s+)?"
+    r"(?:pan(?:s|ning)?|track(?:s|ing)?|dolly|dollies|dollying|glide(?:s)?|gliding|"
+    r"drift(?:s|ing)?|crane(?:s)?|craning|tilt(?:s|ing)?|orbit(?:s|ing)?|circle(?:s)?|circling|"
+    r"arc(?:s|ing)?|sweep(?:s|ing)?|push(?:es)?\s+in|pull(?:s)?\s+back|follow(?:s|ing)?|"
+    r"rise(?:s)?|rising|descend(?:s|ing)?|move(?:s)?|moving|travel(?:s|ing)?)\b"
+    r"|\b(?:camera|tracking|dolly|crane)\s+(?:pan|shot|move|glide|push(?:-|\s)?in)\b"
+    r"|\b(?:whip|swish)(?:-|\s)?pans?\b|\b(?:crash|dolly)\s+zoom\b|\bhandheld\b|\bsteadicam\b"
+    r"|\b(?:slow|subtle|gentle|smooth)\s+(?:push(?:-|\s)in|pull(?:-|\s)back)\b",
+    re.IGNORECASE,
+)
+_CAMERA_NEGATION_RE = re.compile(
+    r"\b(?:no|without|never|avoid(?:ing)?)\s+(?:any\s+)?(?:camera\s+)?(?:\w+\s+){0,2}$",
+    re.IGNORECASE,
+)
+_INFERRED_CAMERA_SOURCES = frozenset({"inferred_motion", "default"})
+_PROSE_STATIC_CAMERA_RE = re.compile(
+    r"\b(?:steady|static|locked[- ]off|stationary|still|fixed|tripod[- ]locked)\s+camera\b"
+    r"|\bcamera\s+(?:holds?|stays?|remains?)\s+(?:steady|still|static|locked)\b",
+    re.IGNORECASE,
+)
+
+
+def _prose_moves_camera(action: str) -> bool:
+    """True when ``action`` contains unnegated camera-travel wording."""
+    for match in _PROSE_CAMERA_TRAVEL_RE.finditer(action or ""):
+        if not _CAMERA_NEGATION_RE.search(action[max(0, match.start() - 40) : match.start()]):
+            return True
+    return False
+
+
+def _camera_move_is_soft_static(resolved: ResolvedShotIntent) -> bool:
+    """True when STATIC was only inferred/defaulted, never typed, overlaid or capability-clamped."""
+    if resolved.camera_move is not CameraMove.STATIC:
+        return False
+    if any(c.axis == "camera_move" for c in resolved.clamps):
+        return False
+    source = next((t.source for t in resolved.trace if t.axis == "camera_move"), "default")
+    return source in _INFERRED_CAMERA_SOURCES
+
+
 # Tiny permanent prose-hygiene regex floor (strictly bounded, never a patchwork of contradictions).
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _DOUBLE_PUNCT_RE = re.compile(r"(?<!\.)([,;!?])\s*[,;!?]+|(?<!\.)\.\.(?!\.)")
@@ -101,6 +145,48 @@ _DUPLICATE_FRAMING_LEAD_RE = re.compile(
     r"medium\s+close[- ]up|medium\s+shot|close[- ]up)(?:\s+shot)?(?:\s+of)?[,:\s-]+",
     re.IGNORECASE,
 )
+_SENTENCE_START = r"(?:^|(?<=[.!?])\s+)"
+_FRAMING_LABEL = (
+    r"(?:(?:extreme|tight|macro)\s+close[- ]up(?:\s+shot)?|medium\s+close[- ]up(?:\s+shot)?|"
+    r"close[- ]up(?:\s+shot)?|extreme\s+wide(?:\s+shot)?|(?:establishing\s+)?wide\s+"
+    r"(?:(?:establishing|static|locked|still|steady|slow|cinematic|aerial)\s+){0,2}shot|"
+    r"establishing\s+shot|full[- ]body\s+shot|long\s+shot|medium\s+(?:wide\s+)?shot)"
+)
+# Legacy prose often restates (or contradicts) the governed framing: "Framing is close_up.",
+# "A wide shot of the chamber...". The typed axis owns framing, so these labels are removed.
+_PROSE_FRAMING_SENTENCE_RE = re.compile(
+    _SENTENCE_START + r"(?:the\s+)?framing\s+is\s+[^.!?]{0,40}[.!?]", re.IGNORECASE
+)
+_PROSE_FRAMING_LEAD_RE = re.compile(
+    _SENTENCE_START
+    + r"(?:(?:a|an|the)\s+)?(?:(?:slow|static|steady|tight|intimate|sweeping|dramatic)\s+)?"
+    + _FRAMING_LABEL
+    + r"(?:\s+(?:of|showing|featuring|on|capturing))?[,:\s-]+",
+    re.IGNORECASE,
+)
+
+
+_PROSE_FRAMING_INLINE_RE = re.compile(
+    r"\b(?:(?:a|an|the)\s+)?" + _FRAMING_LABEL + r"\s+framing\b[,]?\s*", re.IGNORECASE
+)
+
+
+def _scrub_prose_framing(text: str) -> str:
+    """Drop prose framing labels so the governed framing clause is the single source of truth."""
+    if not text:
+        return text
+    out = _PROSE_FRAMING_SENTENCE_RE.sub(" ", humanize_schema_enums(text))
+
+    def _lead(match: re.Match[str]) -> str:
+        return " " if match.start() > 0 else ""
+
+    out = _PROSE_FRAMING_LEAD_RE.sub(_lead, out)
+    out = _PROSE_FRAMING_INLINE_RE.sub("", out)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    # Re-capitalize sentence starts exposed by the removal.
+    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
+
+
 _DANGLING_TAIL_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?:a|an|the|with|of|and|or|to)\s*\Z", re.IGNORECASE
 )
@@ -118,8 +204,51 @@ def _ensure_period(clause: str) -> str:
     return f"{text}."
 
 
+_ENUM_HUMAN_OVERRIDES: dict[str, str] = {
+    "close_up": "close-up",
+    "medium_close": "medium close-up",
+    "extreme_close_up": "extreme close-up",
+    "over_the_shoulder": "over-the-shoulder",
+    "slow_push_in": "slow push-in",
+    "slow_pull_back": "slow pull-back",
+    "eye_level": "eye-level",
+    "worms_eye": "worm's-eye",
+}
+_SCHEMA_ENUM_WORDS: dict[str, str] = {
+    member.value: _ENUM_HUMAN_OVERRIDES.get(member.value, member.value.replace("_", " "))
+    for enum_cls in (
+        Framing,
+        CameraMove,
+        CameraAnglePreset,
+        FaceVisibilityMode,
+        MouthStateMode,
+        ShotType,
+    )
+    for member in enum_cls
+    if "_" in member.value
+}
+_SCHEMA_ENUM_WORDS.update({k: v for k, v in _ENUM_HUMAN_OVERRIDES.items()})
+_SCHEMA_ENUM_RE = re.compile(
+    r"\b("
+    + "|".join(sorted((re.escape(k) for k in _SCHEMA_ENUM_WORDS), key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
+
+
+def humanize_schema_enums(text: str) -> str:
+    """Rewrite raw snake_case schema values (``medium_close``) leaked by prose into plain words."""
+
+    def _sub(match: re.Match[str]) -> str:
+        word = _SCHEMA_ENUM_WORDS[match.group(1).lower()]
+        return word[:1].upper() + word[1:] if match.group(1)[:1].isupper() else word
+
+    return _SCHEMA_ENUM_RE.sub(_sub, text)
+
+
 def _polish_hygiene(text: str) -> str:
     cleaned = _CTRL_CHARS_RE.sub(" ", text)
+    cleaned = humanize_schema_enums(cleaned)
     cleaned = _BRACKET_TAG_RE.sub("", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
     cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
@@ -138,9 +267,35 @@ def trim_prompt_cleanly(text: str, max_chars: int) -> str:
         idx = window.rfind(sep)
         if idx >= int(max_chars * 0.55):
             return window[: idx + 1].strip()
-    cut = window.rsplit(" ", 1)[0].rstrip(" ,;:-")
-    cut = _DANGLING_TAIL_RE.sub("", cut).rstrip(" ,;:-")
-    return _ensure_period(cut) if cut else cleaned[:max_chars].strip()
+    raw_cut = window[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    cut = _strip_dangling_tail(raw_cut) or raw_cut
+    return _ensure_period(cut) if cut else _ensure_period(cleaned[: max_chars - 1].strip())
+
+
+def _strip_dangling_tail(text: str) -> str:
+    """Repeatedly drop trailing function words/punctuation left by a hard cut."""
+    prev = None
+    out = text.rstrip(" ,;:-")
+    while out != prev:
+        prev = out
+        out = _DANGLING_TAIL_RE.sub("", out).rstrip(" ,;:-")
+    return out
+
+
+def _trim_words_cleanly(text: str, max_words: int) -> str:
+    """Bound ``text`` to ``max_words``, preferring the last complete sentence that fits."""
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    head = " ".join(words[:max_words])
+    for sep in (". ", "! ", "? "):
+        idx = head.rfind(sep)
+        if idx >= 0 and len(head[: idx + 1].split()) >= max(1, int(max_words * 0.55)):
+            return head[: idx + 1].strip()
+    if head.endswith((".", "!", "?")) and len(words) > max_words:
+        return head
+    trimmed = _strip_dangling_tail(head)
+    return _ensure_period(trimmed) if trimmed else _ensure_period(head)
 
 
 def fit_prompt_budget(
@@ -164,9 +319,7 @@ def fit_prompt_budget(
         word_total += words
     joined = _polish_hygiene(" ".join(kept))
     if word_total > max_words:
-        words_list = joined.split()[:max_words]
-        trimmed = _DANGLING_TAIL_RE.sub("", " ".join(words_list).rstrip(" ,;:-"))
-        joined = _ensure_period(trimmed)
+        joined = _trim_words_cleanly(joined, max_words)
     if max_chars is not None and len(joined) > max_chars:
         joined = trim_prompt_cleanly(joined, max_chars)
     return joined
@@ -412,14 +565,31 @@ def _render_character_clause(resolved: ResolvedShotIntent) -> str:
     return "; ".join(segments)
 
 
+_DETERMINER_RE = re.compile(
+    r"^(?:a|an|the|this|that|these|those|his|her|their|its|my|our|your|some|one|two|three|"
+    r"four|five|several|many|a\s+pair\s+of|\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def _prop_with_article(name: str, is_plural: bool) -> str:
+    """Prefix a prop name with a grammatical article unless it already carries a determiner."""
+    clean = name.strip()
+    if not clean or _DETERMINER_RE.match(clean):
+        return clean
+    if is_plural:
+        return f"the {clean}"
+    article = "an" if clean[0].lower() in "aeiou" else "a"
+    return f"{article} {clean}"
+
+
 def _render_props_clause(resolved: ResolvedShotIntent) -> str:
     if not resolved.props:
         return ""
     items: list[str] = []
     for prop in resolved.props:
         if prop.description:
-            article = "the" if prop.is_plural else "a"
-            items.append(f"{article} {prop.name} ({prop.description})")
+            items.append(f"{_prop_with_article(prop.name, prop.is_plural)} ({prop.description})")
         else:
             items.append(prop.name)
     return "Featured props: " + "; ".join(items)
@@ -473,7 +643,9 @@ def render_still_prompt(
     framing_clause = ", ".join(framing_parts)
 
     # 2. Scene prose (strip redundant leading framing label so framing appears once).
-    scene_text = _DUPLICATE_FRAMING_LEAD_RE.sub("", resolved.still_scene).strip()
+    scene_text = _scrub_prose_framing(
+        _DUPLICATE_FRAMING_LEAD_RE.sub("", resolved.still_scene).strip()
+    )
     if scene_text and scene_text[0].islower():
         scene_text = scene_text[0].upper() + scene_text[1:]
     scene_text = _apply_weak_at_degradation(scene_text, weak_at)
@@ -627,6 +799,13 @@ def render_motion_prompt(
 
     # 3. Single governed camera move clause (never contradicts static/dynamic).
     cam_clause = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
+    if (
+        cam_clause
+        and _camera_move_is_soft_static(resolved)
+        and (_prose_moves_camera(action) or _PROSE_STATIC_CAMERA_RE.search(action or ""))
+    ):
+        # Prose already owns the camera axis: never contradict it or repeat it.
+        cam_clause = ""
     if cam_clause:
         clauses.append(cam_clause)
 
