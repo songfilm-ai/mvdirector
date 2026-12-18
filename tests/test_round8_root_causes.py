@@ -548,7 +548,10 @@ def test_syncnet_visual_features_encoded_once_across_real_and_decoy_shifts(tmp_p
 
     class _CountingSyncNet(syncnet_mod.StableSyncNetScorer):
         def __init__(self) -> None:
-            super().__init__(face_analyzer=_FakeFaces())
+            # Pass a stub _encoder during init so the test does not require optional PyTorch in CI,
+            # then clear _encoder to exercise the real cached visual-embedding production branch.
+            super().__init__(face_analyzer=_FakeFaces(), _encoder=lambda v, a: (v, a))
+            self._encoder = None
 
         def _encode_visual_from_crops(self, crops: list[np.ndarray], n_windows: int) -> np.ndarray:
             nonlocal visual_calls
