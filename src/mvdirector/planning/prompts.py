@@ -6551,11 +6551,28 @@ _NON_SUBJECT_TRAVEL_RE = re.compile(
 )
 
 
+_TRANSITIVE_RUN_FOLLOW_RE = re.compile(
+    r"^\s+(?:his|her|their|its|a|an|the|one(?:'s)?|both)?\s*"
+    r"(?:hands?|fingers?|fingertips?|thumb|thumbs|palm|palms|eyes?|gaze|"
+    r"bow|pick|brush|chalk|pen|pencil|comb|blade|tongue)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_transitive_run_gesture(text: str, match: re.Match[str]) -> bool:
+    """True for idiomatic gestures like 'runs his fingers along the neck' (not locomotion)."""
+    first_word = match.group(0).split()[0].lower()
+    if first_word not in {"run", "runs", "running"}:
+        return False
+    return bool(_TRANSITIVE_RUN_FOLLOW_RE.match(text[match.end() :]))
+
+
 def has_camera_or_subject_travel(motion_text: str) -> bool:
     """True when ``motion_text`` requests camera travel or subject locomotion.
 
-    Negated requests ("no dolly", "never walking", "without stepping forward") and non-subject
-    motion ("mascara runs", "darkness descends") do not count as travel.
+    Negated requests ("no dolly", "never walking", "without stepping forward"), idiomatic hand
+    gestures ("runs his fingers along the fretboard"), and non-subject motion ("mascara runs",
+    "darkness descends") do not count as travel.
     """
     if not motion_text:
         return False
@@ -6572,6 +6589,8 @@ def has_camera_or_subject_travel(motion_text: str) -> bool:
         if any(w in _TRAVEL_NEGATION_WORDS for w in scope):
             continue
         if _NON_SUBJECT_TRAVEL_RE.search(clause):
+            continue
+        if _is_transitive_run_gesture(motion_text, match):
             continue
         return True
     return False
@@ -6851,6 +6870,8 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
         clause = re.split(r"[.!?;:\n]", prefix)[-1]
         if _NON_SUBJECT_TRAVEL_RE.search(clause):
             return match.group(0)
+        if _is_transitive_run_gesture(updated, match):
+            return match.group(0)
         raw_tok = match.group(0)
         first_word = raw_tok.split()[0].lower()
         is_participle = first_word.endswith("ing") or first_word.startswith("mid")
@@ -6962,27 +6983,41 @@ _EXPLICIT_SMILE_REQUEST_RE = re.compile(
 SOMBER_LIPSYNC_NEGATIVE_TERMS = "smiling, toothy grin, cheerful grin, laughing"
 
 
+_MOOD_NEGATION_WORDS = frozenset({"no", "not", "without", "never", "avoid", "zero", "non"})
+
+
+def _has_unnegated_mood_match(pattern: re.Pattern[str], text: str) -> bool:
+    """True when ``pattern`` matches ``text`` outside a short local negation ("no smiling")."""
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - 36) : match.start()]
+        clause = re.split(r"[.,!?;:\n]", prefix)[-1]
+        prev_words = re.findall(r"[a-z]+", clause.lower())[-3:]
+        if not any(w in _MOOD_NEGATION_WORDS for w in prev_words):
+            return True
+    return False
+
+
 def is_somber_vocal_mood(manifest: Manifest, shot: Shot) -> bool:
     """True when the shot's active section or song tone is unambiguously solemn, grave, or defiant.
 
     Checks the section's own emotion first so songs that shift from dark verses to euphoric
     choruses keep genuine joy in upbeat sections, and always yields when the shot explicitly asks
-    for a smile or grin.
+    for a smile or grin (while ignoring negated phrasing like "no smiling" or "without joy").
     """
     shot_text = f"{shot.still_prompt or ''} {shot.motion_prompt or ''}"
-    if _EXPLICIT_SMILE_REQUEST_RE.search(shot_text):
+    if _has_unnegated_mood_match(_EXPLICIT_SMILE_REQUEST_RE, shot_text):
         return False
     bible = manifest.visual_bible
     beat = bible.find_section_beat(shot.section)
     section_emotion = (beat.emotion if beat is not None else "") or ""
     if section_emotion.strip():
-        if _UPBEAT_VOCAL_MOOD_RE.search(section_emotion):
+        if _has_unnegated_mood_match(_UPBEAT_VOCAL_MOOD_RE, section_emotion):
             return False
         if _SOMBER_VOCAL_MOOD_RE.search(section_emotion):
             return True
     tone = (bible.interpretation.tone if bible.interpretation is not None else "") or ""
     if tone.strip():
-        if _UPBEAT_VOCAL_MOOD_RE.search(tone):
+        if _has_unnegated_mood_match(_UPBEAT_VOCAL_MOOD_RE, tone):
             return False
         if _SOMBER_VOCAL_MOOD_RE.search(tone):
             return True

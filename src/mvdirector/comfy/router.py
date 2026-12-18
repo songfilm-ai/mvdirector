@@ -171,6 +171,9 @@ def load_profile_registry(
     return registry
 
 
+_MAX_BINDING_JSON_BYTES = 2_000_000
+
+
 def hydrate_workflow_profile_capabilities(
     config: ProjectConfig,
     project_root: Path | None,
@@ -184,30 +187,41 @@ def hydrate_workflow_profile_capabilities(
     """
     if project_root is None:
         return config
-    root_resolved = project_root.resolve(strict=False)
-    wf_dir = (project_root / config.comfy.workflows_dir).resolve(strict=False)
-    try:
-        wf_dir.relative_to(root_resolved)
-    except ValueError:
+    raw_wf_dir = str(config.comfy.workflows_dir or "").strip()
+    if not raw_wf_dir or "\x00" in raw_wf_dir or any(ord(ch) < 32 for ch in raw_wf_dir):
         return config
-    if not wf_dir.is_dir():
+    try:
+        root_resolved = project_root.resolve(strict=False)
+        wf_dir = (project_root / raw_wf_dir).resolve(strict=False)
+        wf_dir.relative_to(root_resolved)
+        if not wf_dir.is_dir():
+            return config
+    except (OSError, ValueError):
         return config
 
     def _load_binding_capabilities(raw_ref: str) -> Any:
         ref = (raw_ref or "").strip()
-        if not ref:
+        if not ref or "\x00" in ref or any(ord(ch) < 32 for ch in ref) or "\\" in ref:
             return None
-        candidate = wf_dir / ref
-        if ref in config.comfy.workflows and not candidate.is_file():
-            candidate = wf_dir / config.comfy.workflows[ref]
-        if candidate.is_symlink():
-            return None
-        resolved = candidate.resolve(strict=False)
         try:
+            candidate = wf_dir / ref
+            if ref in config.comfy.workflows and not candidate.is_file():
+                mapped = str(config.comfy.workflows[ref] or "").strip()
+                if (
+                    not mapped
+                    or "\x00" in mapped
+                    or any(ord(ch) < 32 for ch in mapped)
+                    or "\\" in mapped
+                ):
+                    return None
+                candidate = wf_dir / mapped
+            if candidate.is_symlink():
+                return None
+            resolved = candidate.resolve(strict=False)
             resolved.relative_to(wf_dir)
-        except ValueError:
-            return None
-        if not resolved.is_file():
+            if not resolved.is_file() or resolved.stat().st_size > _MAX_BINDING_JSON_BYTES:
+                return None
+        except (OSError, ValueError):
             return None
         try:
             bindings = WorkflowBindings.model_validate_json(resolved.read_text(encoding="utf-8"))

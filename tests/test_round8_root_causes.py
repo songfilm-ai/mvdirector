@@ -166,6 +166,11 @@ def test_hydrate_workflow_profile_capabilities_rejects_path_traversal(tmp_path: 
         cfg_sym = ProjectConfig()
         cfg_sym.comfy.workflows["lipsync"] = "link.bindings.json"
         assert "lipsync" not in hydrate_workflow_profile_capabilities(cfg_sym, proj).profiles
+
+        # Null-byte and control-char paths must be rejected without raising.
+        cfg_nul = ProjectConfig()
+        cfg_nul.comfy.workflows["lipsync"] = "bad\x00.bindings.json"
+        assert "lipsync" not in hydrate_workflow_profile_capabilities(cfg_nul, proj).profiles
     finally:
         outside.unlink(missing_ok=True)
 
@@ -255,6 +260,9 @@ def test_constrain_stationary_lipsync_preserves_negated_and_non_subject_motion()
         "Static tripod shot, no camera retreat or dolly; rain runs down the window as she sings."
     )
     assert prompts.constrain_stationary_lipsync_motion(negated) == negated
+    gesture = "Held frame as he runs his fingers along the guitar neck while singing."
+    assert prompts.has_camera_or_subject_travel(gesture) is False
+    assert prompts.constrain_stationary_lipsync_motion(gesture) == gesture
 
 
 # ---------------------------------------------------------------------------
@@ -479,10 +487,28 @@ def test_somber_vocal_mood_protects_upbeat_pop_while_suppressing_smiles_on_grave
     explicit_smile_shot = _make_shot(
         "s003", section="Verse 1", motion_prompt="He gives a bittersweet smile while singing."
     )
+    negated_smile_shot = _make_shot(
+        "s003b",
+        section="Verse 1",
+        still_prompt="No smiling, fierce gaze.",
+        motion_prompt="Singing intensely without smiling.",
+    )
 
     assert prompts.is_somber_vocal_mood(mixed_manifest, grave_shot) is True
     assert prompts.is_somber_vocal_mood(mixed_manifest, euphoric_shot) is False
     assert prompts.is_somber_vocal_mood(mixed_manifest, explicit_smile_shot) is False
+    assert prompts.is_somber_vocal_mood(mixed_manifest, negated_smile_shot) is True
+
+    negated_upbeat_manifest = _make_manifest(
+        visual_bible=VisualBible(
+            interpretation=SongInterpretation(
+                tone="Somber and resolute",
+                section_beats=[SectionBeat(section="Verse 1", emotion="Quiet grief without joy.")],
+            )
+        ),
+        shots=[],
+    )
+    assert prompts.is_somber_vocal_mood(negated_upbeat_manifest, grave_shot) is True
 
     grave_cue = prompts._vocal_performance_cue(mixed_manifest, grave_shot)
     euphoric_cue = prompts._vocal_performance_cue(mixed_manifest, euphoric_shot)
