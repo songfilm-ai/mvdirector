@@ -5361,6 +5361,32 @@ def _reconcile_opening_wide_or_insert(text: str, framing: Framing, target_label:
     return text
 
 
+_POSSESSIVE_ANATOMICAL_PREFIX_RE = re.compile(
+    r"(?:\b(?:his|her|their|its|my|our|your)|['\u2019]s|s['\u2019])\s+$",
+    re.IGNORECASE,
+)
+_HEAD_AND_SHOULDERS_RE = re.compile(r"^head[\s-]+and[\s-]+shoulders$", re.IGNORECASE)
+
+
+def _sub_crop_phrase(text: str, pattern: re.Pattern[str], label: str) -> str:
+    """Replace framing crop phrases while leaving possessive anatomical noun phrases intact.
+
+    ``"rims his head and shoulders"`` refers to body parts rather than a camera crop; substituting
+    an adverbial crop label such as ``"from the chest up"`` would corrupt it into
+    ``"rims his from the chest up"``.
+    """
+
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        if _HEAD_AND_SHOULDERS_RE.match(raw):
+            prefix = text[max(0, match.start() - 16) : match.start()]
+            if _POSSESSIVE_ANATOMICAL_PREFIX_RE.search(prefix):
+                return raw
+        return label.capitalize() if raw[0].isupper() else label
+
+    return pattern.sub(_repl, text)
+
+
 def _reconcile_tight_framing_prompt(
     text: str, framing: Framing, *, shows_singer: bool = True
 ) -> str:
@@ -5376,13 +5402,6 @@ def _reconcile_tight_framing_prompt(
             return raw
         return target_label.capitalize() if raw[0].isupper() else target_label
 
-    def _sub_preserving_case(label: str):
-        def _repl(match: re.Match[str]) -> str:
-            raw = match.group(0)
-            return label.capitalize() if raw[0].isupper() else label
-
-        return _repl
-
     updated = _reconcile_opening_wide_or_insert(text, framing, target_label)
     updated = _ANY_SHOT_LABEL_RE.sub(_sub_shot_label, updated)
     # Normalize any leading "An <consonant>" produced when an earlier label changed.
@@ -5397,24 +5416,22 @@ def _reconcile_tight_framing_prompt(
 
     if framing in (Framing.MEDIUM, Framing.WIDE):
         crop_label = "from the waist up" if framing is Framing.MEDIUM else "full-body"
-        repl = _sub_preserving_case(crop_label)
-        updated = _CLOSEUP_CROP_PHRASE_RE.sub(repl, updated)
-        updated = _TIGHT_CROP_PHRASE_RE.sub(repl, updated)
+        updated = _sub_crop_phrase(updated, _CLOSEUP_CROP_PHRASE_RE, crop_label)
+        updated = _sub_crop_phrase(updated, _TIGHT_CROP_PHRASE_RE, crop_label)
         if framing is Framing.WIDE:
-            updated = _LOWER_CROP_PHRASE_RE.sub(repl, updated)
+            updated = _sub_crop_phrase(updated, _LOWER_CROP_PHRASE_RE, crop_label)
         else:
-            updated = _WIDE_CROP_PHRASE_RE.sub(repl, updated)
+            updated = _sub_crop_phrase(updated, _WIDE_CROP_PHRASE_RE, crop_label)
         return updated
 
     if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
         return updated
     crop_label = "head-and-shoulders" if framing is Framing.CLOSE_UP else "from the chest up"
-    repl = _sub_preserving_case(crop_label)
-    updated = _WIDE_CROP_PHRASE_RE.sub(repl, updated)
-    updated = _LOWER_CROP_PHRASE_RE.sub(repl, updated)
-    updated = _TIGHT_CROP_PHRASE_RE.sub(repl, updated)
+    updated = _sub_crop_phrase(updated, _WIDE_CROP_PHRASE_RE, crop_label)
+    updated = _sub_crop_phrase(updated, _LOWER_CROP_PHRASE_RE, crop_label)
+    updated = _sub_crop_phrase(updated, _TIGHT_CROP_PHRASE_RE, crop_label)
     if framing is Framing.MEDIUM_CLOSE:
-        updated = _CLOSEUP_CROP_PHRASE_RE.sub(repl, updated)
+        updated = _sub_crop_phrase(updated, _CLOSEUP_CROP_PHRASE_RE, crop_label)
     kept_sentences = [
         s
         for s in re.split(r"(?<=[.!?])\s+", updated.strip())
