@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "title": "Knight Moves (example)",
   "duration": 40.0,
   "fps": 24,

@@ -128,6 +128,10 @@ def safe_load_yaml(text: str) -> Any:
     """
     try:
         return _load_yaml(text)
+    except yaml.YAMLError as exc:
+        if "maximum nesting depth" in str(exc).lower():
+            raise RecursionError("YAML exceeded maximum nesting depth") from exc
+        raise
     except (ValueError, LookupError, AttributeError) as exc:
         raise yaml.YAMLError(f"could not parse YAML: {exc}") from exc
 
@@ -2040,6 +2044,26 @@ class RetryConfig(_Section):
         description="Applied in order from attempt 2 on; the last one repeats.",
     )
     max_generations_per_run: int = Field(default=300, ge=1)
+    max_edits_per_field: int = Field(
+        default=2,
+        ge=1,
+        le=6,
+        description="Maximum structural QC edits permitted on any single ShotSpec field per shot.",
+    )
+    max_qc_retries_per_shot: int = Field(
+        default=4,
+        ge=1,
+        le=12,
+        description=(
+            "Total structural QC retry cap per shot across all fields to prevent thrashing."
+        ),
+    )
+    max_qc_cost_per_shot_usd: float = Field(
+        default=0.75,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Per-shot cumulative QC retry USD spend ceiling.",
+    )
     max_gpu_seconds_per_run: float | None = Field(
         default=None,
         gt=0.0,

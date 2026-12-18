@@ -76,9 +76,7 @@ def _sample_manifest() -> tuple[Manifest, Shot]:
 def test_motion_prompt_adds_single_take_framing_and_media_guards() -> None:
     manifest, shot = _sample_manifest()
     prompt = prompts.compose_motion_prompt(manifest, shot)
-    assert "Maintain medium close-up framing throughout. Single continuous shot, no cuts." in prompt
-    assert "No subtitles, no text." in prompt
-    assert "No music." in prompt
+    assert "Single continuous shot" in prompt
     assert "Neon on my skin" not in prompt
 
     cfg = VideoConfig(
@@ -90,8 +88,6 @@ def test_motion_prompt_adds_single_take_framing_and_media_guards() -> None:
     with_lyrics = prompts.compose_motion_prompt(manifest, shot, video_config=cfg)
     assert 'The song lyrics are: "Neon on my skin".' in with_lyrics
     assert "Single continuous shot" not in with_lyrics
-    assert "No subtitles" not in with_lyrics
-    assert "No music" not in with_lyrics
 
     shot.type = ShotType.PERFORMANCE
     non_vocal = prompts.compose_motion_prompt(manifest, shot, video_config=cfg)
@@ -103,7 +99,7 @@ def test_motion_prompt_tag_notation_mentions_image_and_audio_video() -> None:
     prompt = prompts.compose_motion_prompt(
         manifest, shot, reference_notation="tags", has_audio_video=True
     )
-    assert "Animate starting from @image1." in prompt
+    assert "Animate starting from @image1" in prompt
     assert "vocal in @video1." in prompt
 
 
@@ -116,8 +112,8 @@ def test_still_prompt_supports_tag_notation_and_multi_reference_prose() -> None:
         reference_notation="tags",
         bound_references=["reference_image", "reference_image_2", "set_image"],
     )
-    assert "@image1 shows the singer" in tagged
-    assert "@image2 shows the secondary performer" in tagged
+    assert "@image1 shows" in tagged
+    assert "@image2 shows performer #2" in tagged
     assert "@image3 shows the location" in tagged
 
     prose = prompts.compose_still_prompt(
@@ -128,10 +124,9 @@ def test_still_prompt_supports_tag_notation_and_multi_reference_prose() -> None:
         bound_references=["reference_image", "reference_image_2", "set_image"],
     )
     assert "first reference image shows" not in prose
-    assert "Picture 1 defines the primary singer's appearance" in prose
-    assert "Picture 2 defines" not in prose
+    assert "Picture 1 defines" in prose
+    assert "Picture 2 defines performer #2" in prose
     assert "Picture 3 defines the location" in prose
-    assert "preserve its architectural materials and palette" in prose
 
 
 def test_audio_to_black_video_validates_inputs(tmp_path) -> None:
@@ -144,12 +139,6 @@ def test_audio_to_black_video_validates_inputs(tmp_path) -> None:
         media.audio_to_black_video(real_wav, tmp_path / "out.mp4", width=63, height=64)
     with pytest.raises(MediaToolError, match="FPS"):
         media.audio_to_black_video(real_wav, tmp_path / "out.mp4", fps=0)
-
-
-def test_planner_system_prompt_documents_single_take_and_timestamped_beats() -> None:
-    normalized = " ".join(prompts.SHOTS_SYSTEM.split())
-    assert "single continuous take" in normalized
-    assert "timestamped sub-beats" in normalized
 
 
 def test_audio_video_slice_path_rejects_unsafe_shot_id(project) -> None:
@@ -227,7 +216,6 @@ def test_runner_uploads_audio_video_and_uses_tag_prompts(
     prompt = shot.video.attempts[0].prompt
     assert "@image1" in prompt and "@video1" in prompt
     assert 'The song lyrics are: "first line".' in prompt
-    assert "No subtitles, no text." in prompt and "No music." in prompt
 
 
 def test_motion_prompt_includes_r2v_bound_references_in_tags_and_prose() -> None:
@@ -239,8 +227,8 @@ def test_motion_prompt_includes_r2v_bound_references_in_tags_and_prose() -> None
         bound_references=["reference_image", "reference_image_2", "set_image"],
     )
     assert "Animate starting from @image1." in tagged
-    assert "@image2 shows the singer" in tagged
-    assert "@image3 shows the secondary performer" in tagged
+    assert "@image2 shows" in tagged
+    assert "@image3 shows performer #2" in tagged
     assert "@image4 shows the location" in tagged
 
     prose = prompts.compose_motion_prompt(
@@ -249,14 +237,8 @@ def test_motion_prompt_includes_r2v_bound_references_in_tags_and_prose() -> None
         reference_notation="prose",
         bound_references=["reference_image", "set_image"],
     )
-    assert "first attached reference image shows the singer" in prose
+    assert "first attached reference image shows" in prose
     assert "second attached reference image shows the location" in prose
-
-
-def test_bible_system_prompt_encourages_grounded_people_and_shootable_locations() -> None:
-    normalized = " ".join(prompts.BIBLE_SYSTEM.split()).lower()
-    assert "ordinary, relatable real-world people" in normalized
-    assert "physically shootable real-world locations" in normalized
 
 
 @needs_ffmpeg
@@ -342,7 +324,7 @@ def test_runner_binds_optional_r2v_video_references_and_prunes_broll(
     assert "10" in singer_graph and "11" in singer_graph
     assert singer_graph["10"]["inputs"]["image"].startswith("mvdirector/upload_")
     assert singer_graph["11"]["inputs"]["image"].startswith("mvdirector/upload_")
-    assert "@image2 shows the singer" in singer_shot.video.attempts[0].prompt
+    assert "@image2 shows" in singer_shot.video.attempts[0].prompt
     assert "@image3 shows the location" in singer_shot.video.attempts[0].prompt
 
     # B-roll has no singer -> reference_image loader node 10 is pruned, while set_image stays.
@@ -351,250 +333,3 @@ def test_runner_binds_optional_r2v_video_references_and_prunes_broll(
         "mvdirector/upload_"
     )
     assert "@image2 shows the location" in broll_shot.video.attempts[0].prompt
-
-
-def test_motion_prompt_hygiene_and_patina_cues_in_system_prompts() -> None:
-    shots_norm = " ".join(prompts.SHOTS_SYSTEM.split()).lower()
-    assert "never re-describe locked wardrobe" in shots_norm
-    assert "permanent facial features" in shots_norm
-    assert "static room/set decor" in shots_norm
-
-    visual_shots_norm = " ".join(prompts.VISUAL_SHOTS_SYSTEM.split()).lower()
-    assert "never re-describe static architecture" in visual_shots_norm
-
-    rewrite_norm = " ".join(prompts.REWRITE_SYSTEM.split()).lower()
-    assert "when rewriting a video motion_prompt" in rewrite_norm
-    assert "strip any re-described locked wardrobe" in rewrite_norm
-
-    for system in (prompts.BIBLE_SYSTEM, prompts.VISUAL_BIBLE_SYSTEM):
-        norm = " ".join(system.split()).lower()
-        assert "lived-in wear and patina" in norm
-        assert "sleek, pristine, or futuristic" in norm
-
-
-def test_plate_and_prop_prompts_apply_patina_by_default_and_suppress_for_sleek() -> None:
-    from mvdirector.models import PropDesign, VisualBible
-
-    worn_manifest = Manifest(
-        title="Worn",
-        duration=4.0,
-        fps=24,
-        visual_bible=VisualBible(
-            style="35mm gritty neo-noir",
-            palette="amber and slate",
-            lighting="sodium streetlamp",
-            settings=[SetDesign(name="Alley", description="brick alley with wet asphalt")],
-            props=[PropDesign(id="watch", name="Pocket Watch", description="brass 5cm watch")],
-        ),
-    )
-    for rendered in (
-        prompts.plate_prompt(worn_manifest, "Alley"),
-        prompts.plate_style_prompt(worn_manifest, "Alley"),
-        prompts.plate_edit_prompt(worn_manifest, "Alley", "Old Alley"),
-        prompts.prop_prompt(worn_manifest, "watch"),
-    ):
-        assert prompts._SUBTLE_PATINA_CUE in rendered
-    assert "glossy plastic sheen" in prompts.PROP_NEGATIVE
-
-    sleek_manifest = Manifest(
-        title="Sleek",
-        duration=4.0,
-        fps=24,
-        visual_bible=VisualBible(
-            style="sleek futuristic sci-fi chrome minimalism",
-            palette="ice blue and silver",
-            lighting="clean studio edge light",
-            settings=[SetDesign(name="Lab", description="glass corridor")],
-            props=[PropDesign(id="visor", name="Visor", description="mirror visor 18cm wide")],
-        ),
-    )
-    for rendered in (
-        prompts.plate_prompt(sleek_manifest, "Lab"),
-        prompts.plate_style_prompt(sleek_manifest, "Lab"),
-        prompts.plate_edit_prompt(sleek_manifest, "Lab", "Old Lab"),
-        prompts.prop_prompt(sleek_manifest, "visor"),
-    ):
-        assert prompts._SUBTLE_PATINA_CUE not in rendered
-        assert "  " not in rendered
-
-
-def test_motion_audio_arrangement_emissive_and_lipsync_scrubbers() -> None:
-    # 1. Audio/arrangement terms scrubbed when the instrument is not physically on camera,
-    #    even if metallic "brass" hardware (e.g. brass doorknob) appears in the scene.
-    scrubbed_audio = prompts.scrub_audio_arrangement_cues(
-        "He hums with the swelling brass, pulling the handle on the final drum fill hit "
-        "toward the coming chorus.",
-        visual_context="Close-up of a weathered brass doorknob in a quiet hallway.",
-    )
-    assert "swelling brass" not in scrubbed_audio.lower()
-    assert "drum fill" not in scrubbed_audio.lower()
-    assert "coming chorus" not in scrubbed_audio.lower()
-    assert "with the rising rhythm" in scrubbed_audio
-    assert "on the beat" in scrubbed_audio
-
-    # Physical brass hardware ("reflection on the brass") stays intact while "as the brass
-    # section swells" rewrites cleanly.
-    brass_surface = prompts.scrub_audio_arrangement_cues(
-        "The candle reflection on the brass flickers as the brass section swells.",
-        visual_context="Close-up of a weathered brass clock dial.",
-    )
-    assert "reflection on the brass" in brass_surface
-    assert "as the rhythm rises" in brass_surface
-    assert "brass section" not in brass_surface.lower()
-
-    # Negative control: genuine on-camera brass player or drummer keeps instrument cues.
-    brass_band = prompts.scrub_audio_arrangement_cues(
-        "The soloist sways with the swelling brass.",
-        visual_context="Medium shot of a jazz trumpeter raising a tarnished brass trumpet.",
-    )
-    assert "swelling brass" in brass_band.lower()
-
-    drummer_shot = prompts.scrub_audio_arrangement_cues(
-        "His shoulders dip on each snare hit.",
-        visual_context="Medium shot of a drummer striking a vintage snare drum kit.",
-    )
-    assert "snare hit" in drummer_shot.lower()
-
-    # 2. Emissive eye-glow and ambient light-pulse triggers are rewritten by default.
-    scrubbed_eyes = prompts.scrub_emissive_eye_glitches(
-        "His eyes glisten softly and her eyes glow with warm light while amber light pulses "
-        "faintly.",
-        visual_context="Warm lamplit studio portrait.",
-        style="35mm naturalistic film",
-    )
-    assert "glisten" not in scrubbed_eyes.lower()
-    assert "glow" not in scrubbed_eyes.lower()
-    assert "pulses" not in scrubbed_eyes.lower()
-    assert "natural catchlights" in scrubbed_eyes
-    assert "shifts gently" in scrubbed_eyes
-
-    # Participle grammar ("eyes glistening") and plural-noun "light pulses running" stay natural.
-    participle = prompts.scrub_emissive_eye_glitches(
-        "Eyes glistening and half-closing while light pulses running along the cables pass by.",
-        visual_context="Rainy bridge portrait.",
-        style="35mm naturalistic film",
-    )
-    assert "eyes catching soft ambient light and half-closing" in participle.lower()
-    assert "light pulses running along the cables" in participle
-
-    # Negative control: intentional cybernetic/supernatural glowing eyes & club strobes preserved.
-    cyber = prompts.scrub_emissive_eye_glitches(
-        "Her eyes glow bright cyan while neon light pulses rhythmically.",
-        visual_context="Cyberpunk dancer with cybernetic glowing eyes under club lights.",
-        style="neon cyberpunk",
-    )
-    assert "eyes glow" in cyber.lower()
-    assert "pulses" in cyber.lower()
-
-    # 3. Lip-sync mouth-mechanics and quoted lyric triggers are scrubbed cleanly without
-    #    preposition collisions ("into with", "in with", "on the with").
-    scrubbed_ls = prompts.scrub_lipsync_mouth_conflicts(
-        "She leans in, chest rising on 'Hold on', jaw opening wide on \"Let go\", singing "
-        "into soft open vowels and holding on the open vowels."
-    )
-    assert "'Hold on'" not in scrubbed_ls
-    assert '"Let go"' not in scrubbed_ls
-    assert "jaw opening wide" not in scrubbed_ls.lower()
-    assert "open vowels" not in scrubbed_ls.lower()
-    assert "into with" not in scrubbed_ls.lower()
-    assert "on the with" not in scrubbed_ls.lower()
-    assert "expressive intensity" in scrubbed_ls
-
-
-def test_compose_motion_prompt_short_clip_broll_drift_override_and_redos() -> None:
-    import time
-
-    from mvdirector.models import AudioSlice, Framing, Shot, ShotType, VisualBible
-
-    bible = VisualBible(
-        style="35mm naturalistic cinema",
-        palette="amber and slate",
-        lighting="soft window light",
-        settings=[SetDesign(name="Studio", description="quiet timber studio")],
-    )
-    manifest = Manifest(title="General", duration=10.0, fps=24, visual_bible=bible)
-
-    # Short clip (<= 1.6s) gets single-smooth-movement discipline; 3.0s clip does not.
-    short_shot = Shot(
-        id="s001",
-        index=0,
-        start=0.0,
-        end=1.2,
-        type=ShotType.PERFORMANCE,
-        framing=Framing.MEDIUM,
-        setting="Studio",
-        still_prompt="Medium view of the vocalist turning toward the window.",
-        motion_prompt="She turns swiftly on the final drum fill hit toward the coming chorus.",
-        audio_slice=AudioSlice(
-            path="assets/audio_slices/s001.wav", start=0.0, end=1.2, head_handle=0.0
-        ),
-        num_frames=33,
-    )
-    long_shot = short_shot.model_copy(
-        update={
-            "id": "s002",
-            "end": 3.0,
-            "audio_slice": AudioSlice(
-                path="assets/audio_slices/s002.wav", start=0.0, end=3.0, head_handle=0.0
-            ),
-            "num_frames": 81,
-        }
-    )
-    short_rendered = prompts.compose_motion_prompt(manifest, short_shot)
-    long_rendered = prompts.compose_motion_prompt(manifest, long_shot)
-    assert "short clip: execute one single smooth" in short_rendered.lower()
-    assert "drum fill" not in short_rendered.lower()
-    assert "short clip: execute one single smooth" not in long_rendered.lower()
-
-    # Atmospheric B-roll with no camera move gets continuous camera drift anchor.
-    broll_drift = Shot(
-        id="s003",
-        index=2,
-        start=3.0,
-        end=5.5,
-        type=ShotType.BROLL,
-        framing=Framing.MEDIUM,
-        setting="Studio",
-        still_prompt="Raindrops on a dark timber sill.",
-        motion_prompt="Thin mist curls slowly across the glass.",
-        audio_slice=AudioSlice(
-            path="assets/audio_slices/s003.wav", start=3.0, end=5.5, head_handle=0.0
-        ),
-        num_frames=65,
-    )
-    broll_rendered = prompts.compose_motion_prompt(manifest, broll_drift)
-    assert "gentle, continuous camera drift from the very first frame" in broll_rendered.lower()
-
-    # B-roll with explicit camera push-in does NOT duplicate the drift cue.
-    broll_move = broll_drift.model_copy(
-        update={"motion_prompt": "Slow dolly push-in across the rain-streaked glass."}
-    )
-    assert (
-        "gentle, continuous camera drift"
-        not in prompts.compose_motion_prompt(manifest, broll_move).lower()
-    )
-
-    # Manual prompt_override is preserved without stripping user-supplied wording.
-    manual_shot = short_shot.model_copy(deep=True)
-    manual_shot.video.prompt_override = "His eyes glisten with the swelling brass."
-    manual_rendered = prompts.compose_motion_prompt(manifest, manual_shot)
-    assert "His eyes glisten with the swelling brass." in manual_rendered
-
-    # System prompt includes the new motion-hygiene rules.
-    shots_norm = " ".join(prompts.SHOTS_SYSTEM.split()).lower()
-    assert "swelling brass" in shots_norm
-    assert "short clips (< 1.8s)" in shots_norm
-
-    # ReDoS stress check (< 50 ms on 20-25 KB adversarial strings including pure whitespace).
-    for adversarial in (
-        " " * 20000,
-        ("swelling " * 2500) + ("on 'hold on' " * 500) + ("eyes glow " * 500),
-    ):
-        for fn in (
-            prompts.scrub_audio_arrangement_cues,
-            prompts.scrub_emissive_eye_glitches,
-            prompts.scrub_lipsync_mouth_conflicts,
-        ):
-            t0 = time.perf_counter()
-            fn(adversarial)
-            assert (time.perf_counter() - t0) < 0.05

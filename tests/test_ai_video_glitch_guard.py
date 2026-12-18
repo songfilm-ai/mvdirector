@@ -328,14 +328,6 @@ def test_guard_manifest_glitches_batches_and_handles_offline_or_llm_errors() -> 
 # ---------------------------------------------------------------------------
 
 
-def test_shots_system_includes_ai_video_glitch_prevention_rules() -> None:
-    shots_norm = " ".join(prompts.SHOTS_SYSTEM.split()).lower()
-    assert "ai video glitch prevention" in shots_norm
-    assert "whip pans" in shots_norm
-    assert "pouring liquids" in shots_norm
-    assert "mid-clip wardrobe/identity morphs" in shots_norm
-
-
 def test_direct_shots_invokes_glitch_guard_and_reconciles_rewritten_prompts() -> None:
     shot = _shot("s001", shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP)
     manifest = _manifest([shot])
@@ -506,7 +498,6 @@ def test_short_clip_beat_budget_avoids_false_positives(
 
 
 def test_planner_system_prompts_state_one_camera_move_and_one_action_budget() -> None:
-    assert "AT MOST ONE" in prompts.SHOTS_SYSTEM
-    assert "ONE primary subject action" in prompts.SHOTS_SYSTEM
-    assert "4.5 seconds" in prompts.SHOTS_SYSTEM
-    assert "ONE continuous camera move" in prompts.VISUAL_SHOTS_SYSTEM
+    assert "ONE clean typed move" in prompts.SHOTS_SYSTEM
+    assert "ONE continuous physical action" in prompts.SHOTS_SYSTEM
+    assert "motion_action <= 25 words" in prompts.VISUAL_SHOTS_SYSTEM

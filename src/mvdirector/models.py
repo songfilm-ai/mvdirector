@@ -41,7 +41,8 @@ from mvdirector.timebase import (
 )
 
 ANALYSIS_SCHEMA_VERSION = 1
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
+SUPPORTED_MANIFEST_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
 DEFAULT_OPENING_SECONDS = 8.0
 DEFAULT_MAX_SIMULTANEOUS_MEMBERS = 5
 MAX_SIMULTANEOUS_MEMBERS = 7
@@ -1269,6 +1270,192 @@ class Framing(str, Enum):
     WIDE = "wide"
 
 
+class CameraMove(str, Enum):
+    """Typed camera movement vocabulary for v2.0 hybrid ShotSpec."""
+
+    STATIC = "static"
+    SLOW_PUSH_IN = "slow_push_in"
+    SLOW_PULL_BACK = "slow_pull_back"
+    PAN_LEFT = "pan_left"
+    PAN_RIGHT = "pan_right"
+    TILT_UP = "tilt_up"
+    TILT_DOWN = "tilt_down"
+    TRACK_LATERAL = "track_lateral"
+    ORBIT = "orbit"
+    HANDHELD_SUBTLE = "handheld_subtle"
+    CRANE_RISE = "crane_rise"
+    CRANE_DROP = "crane_drop"
+
+
+class CameraAnglePreset(str, Enum):
+    """Typed camera elevation/angle preset for v2.0 hybrid ShotSpec."""
+
+    EYE_LEVEL = "eye_level"
+    LOW_ANGLE = "low_angle"
+    HIGH_ANGLE = "high_angle"
+    OVER_THE_SHOULDER = "over_the_shoulder"
+    DUTCH_TILT = "dutch_tilt"
+    OVERHEAD = "overhead"
+    WORMS_EYE = "worms_eye"
+
+
+class FaceVisibilityMode(str, Enum):
+    """Typed subject face visibility for v2.0 hybrid ShotSpec."""
+
+    FRONTAL = "frontal"
+    THREE_QUARTER = "three_quarter"
+    PROFILE = "profile"
+    REAR = "rear"
+    SILHOUETTE = "silhouette"
+    OBSCURED = "obscured"
+    HANDS_DETAIL = "hands_detail"
+    NONE = "none"
+
+
+class MouthStateMode(str, Enum):
+    """Typed performer mouth state for v2.0 hybrid ShotSpec."""
+
+    SINGING = "singing"
+    CLOSED = "closed"
+    SUBTLE_HUM = "subtle_hum"
+    NONE = "none"
+
+
+class LightingPolarity(str, Enum):
+    """Typed lighting polarity so interior/exterior/mood cues never collide."""
+
+    NATURAL_DAYLIGHT = "natural_daylight"
+    GOLDEN_HOUR = "golden_hour"
+    OVERCAST_SOFT = "overcast_soft"
+    HIGH_KEY_STUDIO = "high_key_studio"
+    NEON_PRACTICAL = "neon_practical"
+    LOW_KEY_MOODY = "low_key_moody"
+    MOONLIT_NIGHT = "moonlit_night"
+    CANDLELIT_WARM = "candlelit_warm"
+    SILHOUETTE_BACKLIT = "silhouette_backlit"
+
+
+class IdentityAnchorMode(str, Enum):
+    """How strongly character identity text is repeated alongside visual references."""
+
+    FULL = "full"
+    MINIMAL = "minimal"
+    NONE = "none"
+
+
+class ShotSpec(StrictModel):
+    """Hybrid v2.0 shot specification: governed typed axes + bounded creative prose.
+
+    Typed axes own framing, camera angle/motion, face visibility, mouth state,
+    lighting polarity, and diegetic text so downstream rendering is contradiction-free
+    by construction. ``still_scene`` (<=40w target) and ``motion_action`` (<=25w target)
+    hold bounded subject action/composition prose checked by ``prose_axis_trespass``.
+    """
+
+    framing: Framing | None = None
+    camera_angle: CameraAnglePreset | None = None
+    camera_move: CameraMove | None = None
+    face_visibility: FaceVisibilityMode | None = None
+    mouth_state: MouthStateMode | None = None
+    lighting_override: LightingPolarity | None = None
+    identity_anchor_mode: IdentityAnchorMode | None = None
+    still_scene: str = Field(
+        default="",
+        description=(
+            "Bounded creative scene/pose prose (<=40w target, no framing/lighting overrides)."
+        ),
+    )
+    motion_action: str = Field(
+        default="",
+        description="Bounded subject motion prose (<=25w target, no camera-move/mouth overrides).",
+    )
+    diegetic_text: str | None = Field(
+        default=None,
+        description="Optional in-world quoted text physically rendered inside the scene.",
+    )
+    prop_focus: list[str] = Field(
+        default_factory=list,
+        description="Optional subset of shot prop IDs emphasized as primary visual focus.",
+    )
+    atmosphere_cue: str = Field(
+        default="",
+        description="Optional single-clause environmental atmosphere accent.",
+    )
+    negative_additions: list[str] = Field(
+        default_factory=list,
+        description="Optional shot-scoped negative prompt terms.",
+    )
+
+    @field_validator("still_scene", "motion_action", "atmosphere_cue", mode="before")
+    @classmethod
+    def _clean_prose(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return sanitize_prompt_text(str(value), max_chars=480)
+
+    @field_validator("diegetic_text", mode="before")
+    @classmethod
+    def _clean_diegetic(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = sanitize_prompt_text(str(value), max_chars=160)
+        return cleaned or None
+
+    @field_validator("negative_additions", mode="before")
+    @classmethod
+    def _clean_negatives(cls, value: Any) -> list[str]:
+        return sanitize_rule_list(
+            value, field_name="negative_additions", max_items=16, max_chars=80
+        )
+
+
+class RawPromptOverride(StrictModel):
+    """Explicit raw-prompt escape hatch for power users.
+
+    Bypasses structured re-synthesis for the populated modality, while ALWAYS remaining
+    subject to Tier 0 Hard Constraints (content safety, physical model capabilities,
+    and lipsync renderability floors).
+    """
+
+    still: str | None = None
+    motion: str | None = None
+    bypass_structured_render: bool = True
+
+    @field_validator("still", "motion", mode="before")
+    @classmethod
+    def _clean_raw(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = sanitize_prompt_text(str(value), max_chars=4000)
+        return cleaned or None
+
+
+class RuleProposal(StrictModel):
+    """Structured, validated production rule proposal replacing raw verbatim learned-rule dumps."""
+
+    id: str = ""
+    scope: Literal["global", "section", "set", "shot_type"] = "global"
+    target: str = Field(
+        default="",
+        description="Section name, set name, or shot_type value when scope != 'global'.",
+    )
+    category: Literal["framing", "lighting", "camera", "wardrobe", "composition", "negative"] = (
+        "composition"
+    )
+    directive: str = Field(
+        description="Concise, song-agnostic rule statement (<=200 chars).",
+    )
+    approved: bool = False
+
+    @field_validator("directive", mode="before")
+    @classmethod
+    def _clean_directive(cls, value: Any) -> str:
+        cleaned = sanitize_prompt_text(str(value or ""), max_chars=200)
+        if not cleaned:
+            raise ValueError("RuleProposal.directive must be non-empty.")
+        return cleaned
+
+
 class AssetKind(str, Enum):
     STILL = "still"
     VIDEO = "video"
@@ -2153,10 +2340,36 @@ class Shot(StrictModel):
             "(retry.keep_still_on_video_fail false), capped by retry.max_still_restarts."
         ),
     )
+    spec: ShotSpec | None = Field(
+        default=None,
+        description="Hybrid v2.0 structured shot specification (typed axes + bounded prose).",
+    )
+    raw_override: RawPromptOverride | None = Field(
+        default=None,
+        description=(
+            "Optional raw-prompt escape hatch; bypasses structured rendering while still "
+            "enforcing Tier 0 Hard Constraints."
+        ),
+    )
+    field_edit_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Per-field structural QC edit counter for budget enforcement (<=2/field).",
+    )
+    applied_edit_fingerprints: list[str] = Field(
+        default_factory=list,
+        description="History of applied structural QC field-edit fingerprints to prevent cycles.",
+    )
+    qc_retry_cost_usd: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Cumulative estimated QC retry cost (USD) spent on this shot.",
+    )
 
     @field_validator(
         "rejection_count",
         "still_restarts",
+        "qc_retry_cost_usd",
         "motion_speed",
         "driving_video_bpm",
         "driving_video_beat_offset",
@@ -2292,9 +2505,17 @@ class Shot(StrictModel):
             "driving_video_bpm",
             "driving_video_beat_offset",
             "driving_video_retime",
+            "spec",
+            "raw_override",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
+        if not data.get("field_edit_counts"):
+            data.pop("field_edit_counts", None)
+        if not data.get("applied_edit_fingerprints"):
+            data.pop("applied_edit_fingerprints", None)
+        if not data.get("qc_retry_cost_usd"):
+            data.pop("qc_retry_cost_usd", None)
         if not data.get("anchor_asset_ids"):
             data.pop("anchor_asset_ids", None)
         for key in (
@@ -2531,6 +2752,18 @@ class SetDesign(StrictModel):
         default_factory=list, description="Parts of the song this set is used for."
     )
     description: str = Field(default="", description="What the set looks like.")
+    is_exterior: bool | None = Field(
+        default=None,
+        description="Typed exterior/interior flag so exterior sets never inherit indoor lighting.",
+    )
+    lighting: str = Field(
+        default="",
+        description="Set-specific lighting description overriding global bible lighting.",
+    )
+    lighting_polarity: LightingPolarity | None = Field(
+        default=None,
+        description="Typed lighting polarity for this set.",
+    )
     set_dressing: list[str] = Field(
         default_factory=list,
         description=(
@@ -2601,6 +2834,10 @@ class PropDesign(StrictModel):
     description: str = Field(
         default="",
         description="Physical design, materials, scale in cm, and negative exclusions.",
+    )
+    is_plural: bool = Field(
+        default=False,
+        description="Whether this prop is naturally plural (e.g. gloves, boots) for clean grammar.",
     )
     sections: list[str] = Field(
         default_factory=list, description="Parts of the song where this prop appears."
@@ -2822,8 +3059,22 @@ class VisualBible(StrictModel):
     )
     concept: str = ""
     style: str = ""
+    is_realistic_style: bool | None = Field(
+        default=None,
+        description="Typed photographic/live-action vs stylized/animated flag.",
+    )
     palette: str = ""
     lighting: str = ""
+    lighting_polarity: LightingPolarity | None = Field(
+        default=None,
+        description="Typed default lighting polarity for the visual bible.",
+    )
+    section_rules: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Section-scoped production rules keyed by section name (never leaked across sections)."
+        ),
+    )
     dominant_hues: list[str] = Field(
         default_factory=list,
         description="Mute Test deliberate color restraint: 2 to 3 dominant color hues.",
@@ -3102,10 +3353,10 @@ class Manifest(StrictModel):
     @field_validator("schema_version")
     @classmethod
     def _check_schema_version(cls, version: int) -> int:
-        if version != MANIFEST_SCHEMA_VERSION:
+        if version not in SUPPORTED_MANIFEST_SCHEMA_VERSIONS:
             raise ValueError(
                 f"Unsupported manifest schema_version {version}; "
-                f"this build reads version {MANIFEST_SCHEMA_VERSION}."
+                f"this build reads versions {SUPPORTED_MANIFEST_SCHEMA_VERSIONS}."
             )
         return version
 

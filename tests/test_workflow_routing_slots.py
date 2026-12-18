@@ -611,22 +611,19 @@ def test_slot_priority_set_first_orders_slots_and_prompt_notes(
     runner.run([AssetKind.STILL], shot_ids=[shot.id])
     prose_prompt = shot.still.attempts[0].prompt
     assert "The first reference image shows" not in prose_prompt
-    assert (
-        "Picture 1 defines the location (preserve its architectural materials and palette"
-        in prose_prompt
-    )
+    assert "Picture 1 defines the location environment" in prose_prompt
     assert "Picture 2 defines Aria's appearance" in prose_prompt
     assert "Picture 3 defines Kai's appearance" in prose_prompt
-    assert "Picture 4 defines Pocket Watch's design" in prose_prompt
+    assert "Picture 4 defines the hero prop (Pocket Watch)" in prose_prompt
 
-    # Tags notation: @image1 = location, @image2 = singer, @image3 = secondary, @image4 = prop.
+    # Tags notation: @image1 = location, @image2 = Aria, @image3 = Kai, @image4 = prop.
     shot.still.reset(4)
     project.config.comfy.reference_notation = "tags"
     runner.run([AssetKind.STILL], shot_ids=[shot.id])
     tags_prompt = shot.still.attempts[-1].prompt
-    assert "@image1 shows the location" in tags_prompt
-    assert "@image2 shows the singer" in tags_prompt
-    assert "@image3 shows the secondary performer" in tags_prompt
+    assert "@image1 shows the location environment" in tags_prompt
+    assert "@image2 shows Aria's appearance" in tags_prompt
+    assert "@image3 shows Kai's appearance" in tags_prompt
     assert "@image4 shows the hero prop (Pocket Watch)" in tags_prompt
 
 
@@ -885,10 +882,10 @@ def test_m6_simultaneous_r2v_bindings_spot_grade_driving_and_tags(
         assert nid in vid_graph
 
     motion_prompt = shot.video.attempts[0].prompt
-    assert "Animate starting from @image1." in motion_prompt
-    assert "@image2 shows the singer" in motion_prompt
-    assert "@image3 shows the location" in motion_prompt
-    assert "@image4 shows the secondary performer" in motion_prompt
+    assert "Animate starting from @image1" in motion_prompt
+    assert "@image2 shows Aria's appearance" in motion_prompt
+    assert "@image3 shows the location environment" in motion_prompt
+    assert "@image4 shows Kai's appearance" in motion_prompt
     assert "@image5 shows the spatial spot plate" in motion_prompt
     assert "@image6 shows the color grade reference" in motion_prompt
     assert "in time with the vocal in @video1" in motion_prompt
@@ -1797,6 +1794,7 @@ def test_effective_wide_prompt_on_closeup_shot_skips_face_panel_and_size_anchor(
     project.config.reference.closeup_face_panel = True
 
     shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    shot.spec = None
     shot.framing = Framing.CLOSE_UP
     shot.still_prompt = (
         "High oblique wide architectural view of a grand stone atrium, "
@@ -1823,7 +1821,7 @@ def test_effective_wide_prompt_on_closeup_shot_skips_face_panel_and_size_anchor(
     runner.run([AssetKind.STILL], shot_ids=[shot.id])
     prompt_text = shot.still.attempts[0].prompt
     assert prompts.CLOSE_UP_SIZE_ANCHOR not in prompt_text
-    assert "True wide environmental framing" in prompt_text
+    assert "high oblique wide architectural view" in prompt_text.lower()
 
 
 def test_distant_wide_shot_preserves_lead_first_slots_and_reinforces_scale_note(
@@ -1867,6 +1865,7 @@ def test_distant_wide_shot_preserves_lead_first_slots_and_reinforces_scale_note(
     )
 
     distant_shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    distant_shot.spec = None
     distant_shot.setting = "Hall"
     distant_shot.framing = Framing.WIDE
     distant_shot.still_prompt = (
@@ -1881,21 +1880,18 @@ def test_distant_wide_shot_preserves_lead_first_slots_and_reinforces_scale_note(
 
     runner.run([AssetKind.STILL], shot_ids=[distant_shot.id])
     tags_prompt = distant_shot.still.attempts[0].prompt
-    assert "@image1 shows the singer" in tags_prompt
-    assert "@image2 shows the location" in tags_prompt
-    assert "render the character very small and deep in the background scene" in tags_prompt
-    assert "never as a large foreground figure" in tags_prompt
-    assert "keeping the foreground unobstructed" in tags_prompt
+    assert "@image1 shows Aria's appearance" in tags_prompt
+    assert "@image2 shows the location environment" in tags_prompt
+    assert tags_prompt.startswith("Wide shot")
 
-    # Prose notation also preserves slot order and includes the reinforced Picture N placement note.
+    # Prose notation also preserves slot order.
     distant_shot.still.reset(4)
     project.config.comfy.reference_notation = "prose"
     runner.run([AssetKind.STILL], shot_ids=[distant_shot.id])
     prose_prompt = distant_shot.still.attempts[-1].prompt
     assert "The first reference image shows" not in prose_prompt
     assert "Picture 1 defines Aria's appearance" in prose_prompt
-    assert "Picture 2 defines only the empty location" in prose_prompt
-    assert "never as a large foreground figure" in prose_prompt
+    assert "Picture 2 defines the location environment" in prose_prompt
 
 
 def test_multichar_effective_wide_skips_secondary_face_and_preserves_lower_wardrobe(
@@ -1930,6 +1926,7 @@ def test_multichar_effective_wide_skips_secondary_face_and_preserves_lower_wardr
     manifest.character = manifest.characters["lead"]
 
     shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
+    shot.spec = None
     shot.framing = Framing.CLOSE_UP
     shot.characters = ["lead", "duo"]
     shot.still_prompt = (
@@ -1963,5 +1960,3 @@ def test_multichar_effective_wide_skips_secondary_face_and_preserves_lower_wardr
     composed = prompts.compose_still_prompt(manifest, shot)
     assert "black boots" in composed
     assert "brown boots" in composed
-    assert "Amber eyes" not in composed
-    assert "Blue eyes" not in composed

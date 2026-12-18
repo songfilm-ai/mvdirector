@@ -363,26 +363,13 @@ def test_doc2_models_strict_validation_and_defaults() -> None:
 
 
 def test_prompts_preserve_invariants_and_surface_doc2_fields() -> None:
-    assert "0 to 3 recurring hero objects" in prompts.BIBLE_SYSTEM
-    assert "0 to 3 recurring hero objects" in prompts.VISUAL_BIBLE_SYSTEM
-    assert "0 to 5 recurring hero objects" in prompts.bible_system_prompt(prompts.BIBLE_SYSTEM, 5)
-    for field in (
-        "literal_traps",
-        "lyric_music_friction",
-        "anchor_lines",
-        "napkin_motif",
-        "target_asl_sec",
-        "shot_scale_progression",
-        "dominant_hues",
-        "camera_physics",
-        "deliberate_subversion",
-        "setup_blueprint",
-        "escalation_anchor_sec",
-    ):
+    assert "up to 3" in prompts.bible_system_prompt(prompts.BIBLE_SYSTEM, 3)
+    assert "up to 5" in prompts.bible_system_prompt(prompts.BIBLE_SYSTEM, 5)
+    for field in ("is_realistic_style", "lighting_polarity", "is_exterior", "dominant_hues"):
         assert field in prompts.BIBLE_SYSTEM
-        assert field in prompts.VISUAL_BIBLE_SYSTEM
-    assert "anchor_line" in prompts.SHOTS_SYSTEM
-    assert "shot_scale_progression" in prompts.VISUAL_SHOTS_SYSTEM
+    assert "is_realistic_style" in prompts.VISUAL_BIBLE_SYSTEM
+    assert "ShotSpec" in prompts.SHOTS_SYSTEM
+    assert "ShotSpec" in prompts.VISUAL_SHOTS_SYSTEM
 
     analysis = _make_analysis(duration=112.0)
     lyrics = "[Verse 1]\nHold the static\n[Chorus 1]\nNeon shadow\n"

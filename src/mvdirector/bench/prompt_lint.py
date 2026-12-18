@@ -28,8 +28,8 @@ MOTION_MIN_WORDS = 6
 MOTION_MAX_WORDS = 70
 
 _FRAMING_WIDE_RE = re.compile(
-    r"\b(?:wide\s+shot|establishing\s+wide|full[- ]body\s+shot|long\s+shot|"
-    r"extreme\s+wide|distant\s+wide)\b",
+    r"\b(?:wide\s+(?:establishing\s+)?shot|wide\s+establishing|establishing\s+wide|"
+    r"full[- ]body\s+shot|long\s+shot|extreme\s+wide|distant\s+wide)\b",
     re.IGNORECASE,
 )
 _FRAMING_CLOSE_RE = re.compile(
@@ -38,9 +38,10 @@ _FRAMING_CLOSE_RE = re.compile(
     re.IGNORECASE,
 )
 _FRAMING_ANY_RE = re.compile(
-    r"\b(?:extreme\s+wide|establishing\s+wide|wide\s+shot|full[- ]body(?:\s+shot)?|"
-    r"medium\s+wide|medium\s+shot|waist[- ]up|medium\s+close[- ]up|chest[- ]up|"
-    r"head[- ]and[- ]shoulders|extreme\s+close[- ]up|tight\s+close[- ]up|close[- ]up)\b",
+    r"\b(?:extreme\s+wide|establishing\s+wide|wide\s+(?:establishing\s+)?shot|"
+    r"wide\s+establishing|full[- ]body(?:\s+shot)?|medium\s+wide|medium\s+shot|"
+    r"waist[- ]up|medium\s+close[- ]up|chest[- ]up|head[- ]and[- ]shoulders|"
+    r"extreme\s+close[- ]up|tight\s+close[- ]up|close[- ]up)\b",
     re.IGNORECASE,
 )
 
@@ -115,7 +116,10 @@ _BRACKET_META_TAG_RE = re.compile(
 _BROKEN_GRAMMAR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("doubled_hyphen_suffix", re.compile(r"\b[a-z]+-(?:in-in|out-out|up-up|back-back)\b", re.I)),
     ("double_period", re.compile(r"(?<!\.)\.\.(?!\.)")),
-    ("dangling_article", re.compile(r"\b(?:a|an|the|with|in|of|at)\s*[.,;]", re.IGNORECASE)),
+    (
+        "dangling_article",
+        re.compile(r"(?<![A-Za-z0-9-])(?:a|an|the|with|of)\s*[.,;]", re.IGNORECASE),
+    ),
     ("period_lowercase_join", re.compile(r"(?<![A-Za-z]\.)\.\s+[a-z]{2,}\b")),
     ("orphan_punctuation", re.compile(r"(?:^|\s)[,;:]\s|\s+[,;.]")),
 )

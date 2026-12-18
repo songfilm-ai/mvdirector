@@ -227,7 +227,9 @@ def test_non_latin_lyric_fidelity_catches_translation_or_hallucination() -> None
     class _LLM:
         def complete_json(self, *, system, content, schema):
             seen["system"] = system
-            seen["request"] = content[0]["text"]
+            seen["request"] = "\n\n".join(
+                b["text"] for b in content if isinstance(b, dict) and "text" in b
+            )
             return faithful
 
     jp_multilingual = jp_transcript.model_copy(update={"multilingual": True})

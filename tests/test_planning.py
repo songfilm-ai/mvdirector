@@ -484,39 +484,6 @@ def test_broll_allows_inanimate_figurines_and_anonymous_hands_only_inserts():
         assert _broll_mentions_people(prompt, chars, framing=framing), prompt
 
 
-def test_close_and_medium_close_framing_notes_discourage_stiff_mugshot_pose():
-    from mvdirector.models import AudioSlice, Manifest, Shot, VisualBible
-    from mvdirector.planning.prompts import compose_still_prompt
-
-    manifest = Manifest(
-        title="Test",
-        duration=10.0,
-        fps=24,
-        visual_bible=VisualBible(concept="c", style="s", palette="p", lighting="l"),
-    )
-    for framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
-        shot = Shot(
-            id="s001",
-            index=0,
-            start=0.0,
-            end=4.0,
-            type=ShotType.LIPSYNC,
-            framing=framing,
-            still_prompt="Singer in alley.",
-            motion_prompt="Sings.",
-            audio_slice=AudioSlice(
-                path="assets/audio_slices/s001.wav", start=0.0, end=4.0, head_handle=0.0
-            ),
-            num_frames=97,
-        )
-        composed = compose_still_prompt(manifest, shot)
-        assert "do not copy the stiff" not in composed.lower()
-        assert (
-            "captured mid-action with natural weight shift and body turned per the shot direction"
-            in composed
-        )
-
-
 def test_broll_min_clip_seconds_keeps_sung_shots_long_and_lets_drops_cut_faster():
     # 136 BPM-ish 1.75s bars: bars 0-3 sung (vocal_windows + aligned lyrics),
     # bars 4-7 calm instrumental, bars 8-11 high-intensity instrumental drop.

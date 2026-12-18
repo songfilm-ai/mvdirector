@@ -26,6 +26,7 @@ from pydantic import (
 from mvdirector.compat import legacy as _legacy_compat
 from mvdirector.errors import ConfigError
 from mvdirector.models import (
+    IdentityAnchorMode,
     StrictModel,
     _reject_bool_number,
     apply_legacy_prompt_profile,
@@ -236,10 +237,10 @@ class ResolutionSpec(StrictModel):
 
 
 class PromptDialectSpec(StrictModel):
-    """Prompt formatting preferences declared by a workflow profile.
+    """Vendor-agnostic prompt formatting preferences declared by a workflow profile.
 
-    ``still_cue`` / ``motion_cue`` are free-text sentences appended to composed still and motion
-    prompts for this workflow; they override the project-wide ``comfy`` cues.
+    Controls clause ordering, adaptive word/char budgets, negative formatting,
+    optional frame suffixes, and render-time ``weak_at`` degradation rules.
     """
 
     still_cue: str | None = None
@@ -248,6 +249,56 @@ class PromptDialectSpec(StrictModel):
     negative_style: Literal["keywords", "sentences", "none"] = "keywords"
     disable_negative_when_distilled: bool = False
     max_prompt_chars: int | None = Field(default=None, ge=120, le=8000)
+    max_negative_chars: int | None = Field(default=None, ge=0, le=4000)
+    field_order: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional clause ordering for still rendering "
+            "(e.g. framing, scene, character, setting, lighting, style, refs, cue)."
+        ),
+    )
+    still_word_budget: int = Field(
+        default=135,
+        ge=30,
+        le=300,
+        description="Target soft word budget for rendered still prompts.",
+    )
+    motion_word_budget: int = Field(
+        default=60,
+        ge=15,
+        le=180,
+        description="Target soft word budget for rendered motion prompts.",
+    )
+    frame_suffix: str | None = Field(
+        default=None,
+        description="Optional framing suffix template (supports '{aspect}' placeholder).",
+    )
+    suppress_no_text_when_diegetic: bool = Field(
+        default=True,
+        description=(
+            "Omit 'no text overlays' phrases from frame_suffix/negatives when diegetic_text is set."
+        ),
+    )
+    identity_anchor_mode: IdentityAnchorMode | None = Field(
+        default=None,
+        description="Optional default identity anchor density when a reference sheet is attached.",
+    )
+    weak_at: list[str] = Field(
+        default_factory=list,
+        description="Capability weaknesses triggering clean render-time prompt degradation.",
+    )
+    prompt_expansion_mode: str | None = Field(
+        default=None,
+        description="Optional generic prompt-expansion mode passed through by workflow adapters.",
+    )
+    drop_prompt_on_audio_lipsync: bool = Field(
+        default=False,
+        description="When True, audio-driven lipsync adapters omit text prompt payloads.",
+    )
+    append_av_lyrics_tag: bool = Field(
+        default=False,
+        description="When True, audio-video adapters append aligned lyric context outside prose.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -258,15 +309,21 @@ class PromptDialectSpec(StrictModel):
 
     @property
     def prompt_profile(self) -> str:
-        """Deprecated read-only view of the removed field (removed in 2.0)."""
+        """Deprecated read-only view of the removed field."""
         return _legacy_compat.prompt_profile_for_cues(self.still_cue, self.motion_cue)
 
-    @field_validator("still_cue", "motion_cue")
+    @field_validator("still_cue", "motion_cue", "frame_suffix")
     @classmethod
     def _check_cue(cls, value: str | None) -> str | None:
         return validate_prompt_cue(value)
 
-    @field_validator("max_prompt_chars", mode="before")
+    @field_validator(
+        "max_prompt_chars",
+        "max_negative_chars",
+        "still_word_budget",
+        "motion_word_budget",
+        mode="before",
+    )
     @classmethod
     def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_number(value, info)

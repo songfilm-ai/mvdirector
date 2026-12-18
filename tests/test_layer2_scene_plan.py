@@ -25,7 +25,6 @@ from mvdirector.models import (
     VideoStyle,
     VisualBible,
 )
-from mvdirector.planning import prompts
 from mvdirector.planning.planner import (
     BibleReply,
     SectionBeatReply,
@@ -359,7 +358,7 @@ def test_build_manifest_visual_style_carries_layer2_scene_handoffs_and_prompts()
                     ),
                     settings=[SetReply(name="Cove", description="Dark basalt coastal cove")],
                 )
-            text = content[0]["text"]
+            text = "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             batch_texts.append(text)
             ids = re.findall(r"- id=(s\d+)", text)
             return ShotBatchReply(
@@ -391,18 +390,6 @@ def test_build_manifest_visual_style_carries_layer2_scene_handoffs_and_prompts()
     assert "[PREV SCENE] Intro" in batch_texts[1]
     assert "exit_state: Wind gathers across the dark surface." in batch_texts[1]
     assert "visual='Dark basalt cove under silver moonlight.'" in batch_texts[1]
-
-    # Verify all four system prompts encode Layer 2 scene progression.
-    for sys_prompt in (prompts.BIBLE_SYSTEM, prompts.VISUAL_BIBLE_SYSTEM):
-        norm = " ".join(sys_prompt.split()).lower()
-        assert "story_function" in norm
-        assert "entry_state" in norm
-        assert "beat_progression" in norm
-        assert "exit_state" in norm
-    for sys_prompt in (prompts.SHOTS_SYSTEM, prompts.VISUAL_SHOTS_SYSTEM):
-        norm = " ".join(sys_prompt.split()).lower()
-        assert "[prev scene]" in norm
-        assert "scene_beat" in norm
 
 
 def test_layer2_sanitizes_adversarial_payloads_and_handles_repeated_section_names() -> None:

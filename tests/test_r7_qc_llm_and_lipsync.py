@@ -184,7 +184,9 @@ def test_video_rewrite_includes_frame1_and_prop_context_and_routes_actionable_ar
 
     class _FakeLLM:
         def complete_json(self, system, content, schema, **kwargs):
-            captured_requests.append(content[0]["text"])
+            captured_requests.append(
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
             return schema(
                 prompt="Keep opening wardrobe steady; subtle head turn with locked framing."
             )
@@ -316,7 +318,9 @@ def test_video_rewrite_invariants_ignore_mid_clip_exposure_wording() -> None:
 
     class _FakeLLM:
         def complete_json(self, system, content, schema, **kwargs):
-            captured_requests.append(content[0]["text"])
+            captured_requests.append(
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
             return schema(prompt="Slow dolly left as the performer turns toward the balcony.")
 
     shot = Shot(

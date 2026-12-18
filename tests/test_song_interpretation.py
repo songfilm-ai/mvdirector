@@ -410,7 +410,9 @@ def test_planner_falls_back_cleanly_when_interpretation_omitted(analysis: Analys
                     negative_prompt="blurry",
                     settings=[SetReply(name="rooftop", description="a rain-slick rooftop")],
                 )
-            batch_texts.append(content[0]["text"])
+            batch_texts.append(
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
             shot_ids = [
                 line.split("id=", 1)[1].split()[0]
                 for line in batch_texts[-1].splitlines()
@@ -655,7 +657,7 @@ def test_planner_scales_cleanly_to_large_shot_and_section_counts() -> None:
                     negative_prompt="blur",
                     settings=[SetReply(name="stage", description="open stage")],
                 )
-            text = content[0]["text"]
+            text = "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             batch_texts.append(text)
             shot_ids = [
                 line.split("id=", 1)[1].split()[0]

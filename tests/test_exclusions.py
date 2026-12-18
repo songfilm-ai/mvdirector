@@ -145,7 +145,9 @@ def test_brief_flows_exclusions_to_llm_and_style_md(tmp_path: Path, monkeypatch)
 
         def complete_json(self, *, system, content, schema):
             assert schema is BriefReply
-            self.seen_prompt = content[0]["text"]
+            self.seen_prompt = "\n\n".join(
+                b["text"] for b in content if isinstance(b, dict) and "text" in b
+            )
             return BriefReply(
                 lyrics="[Verse]\nShadows fall",
                 suno_style="indie rock",
@@ -216,7 +218,7 @@ def test_planner_propagates_exclusions_for_both_llm_and_fallback(
             self.shots_prompt = ""
 
         def complete_json(self, *, system, content, schema):
-            text = content[0]["text"]
+            text = "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             if schema is BibleReply:
                 self.bible_prompt = text
                 return BibleReply(
@@ -294,7 +296,9 @@ def test_mix_planner_propagates_exclusions_for_both_llm_and_fallback() -> None:
             self.prompt = ""
 
         def complete_json(self, *, system, content, schema):
-            self.prompt = content[0]["text"]
+            self.prompt = "\n\n".join(
+                b["text"] for b in content if isinstance(b, dict) and "text" in b
+            )
             return _MixThemesBatchReply(
                 style="atmospheric photography",
                 negative_prompt="people, cars",

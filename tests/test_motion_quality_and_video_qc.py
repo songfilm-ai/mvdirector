@@ -383,43 +383,7 @@ def test_video_qc_mouth_leak_catches_silent_jaw_flap_and_skips_intentional_laugh
 
 
 # ---------------------------------------------------------------------------
-# 4. Grounded single-arc motion prompting & calibrated vocal cues
-# ---------------------------------------------------------------------------
-
-
-def test_compose_motion_prompt_adds_single_arc_for_longer_clips_and_calibrates_vocal_cue() -> None:
-    # 3.5s non-dance performance clip gets single unbroken physical arc cue.
-    walk_shot = _make_shot(duration=3.5, video_role=VideoRole.MULTI_REF_PERFORMANCE)
-    composed = prompts.compose_motion_prompt(_make_manifest(walk_shot), walk_shot)
-    assert "Single unbroken physical arc:" in composed
-
-    # Dance & multi-cut montage shots do NOT get the single-arc restraint.
-    dance_shot = _make_shot(duration=3.5, video_role=VideoRole.DANCE_SEQUENCE)
-    assert "Single unbroken physical arc:" not in prompts.compose_motion_prompt(
-        _make_manifest(dance_shot), dance_shot
-    )
-    cut_shot = _make_shot(duration=3.5, allow_cuts=True)
-    assert "Single unbroken physical arc:" not in prompts.compose_motion_prompt(
-        _make_manifest(cut_shot), cut_shot
-    )
-
-    # Close-up / calm lip-sync omits bobblehead head/shoulder sway wording.
-    cu_vocal = _make_shot(shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP, intensity=0.4)
-    cu_text = prompts.compose_motion_prompt(_make_manifest(cu_vocal), cu_vocal)
-    assert "Vocal performance:" in cu_text
-    assert "head sway" not in cu_text.lower()
-    assert "shoulder bounce" not in cu_text.lower()
-    assert "grounded" in cu_text.lower()
-
-    # Static camera cue is strictly affirmative (no negated zoom phrasing).
-    static_shot = _make_shot(motion_prompt="Locked-off tripod shot as rain drifts past the glass.")
-    static_text = prompts.compose_motion_prompt(_make_manifest(static_shot), static_shot)
-    assert "keeping camera distance and lens framing steady" in static_text
-    assert "zero unintended zoom-in" not in static_text
-
-
-# ---------------------------------------------------------------------------
-# 5. Selective high-drift FLF2V candidacy & broadened Frame-1 defect detection
+# 4. Selective high-drift FLF2V candidacy & broadened Frame-1 defect detection
 # ---------------------------------------------------------------------------
 
 
@@ -493,7 +457,8 @@ def test_compose_end_frame_prompt_locks_rear_orientation_and_wide_scale() -> Non
         motion_prompt="Alex walks straight ahead down the alley.",
     )
     rear_end = prompts.compose_end_frame_prompt(_make_manifest(rear), rear)
-    assert "facing away from the camera" in rear_end
+    assert "seen from behind" in rear_end
+    assert "Alex walks straight ahead down the alley" in rear_end
 
     wide = _make_shot(
         framing=Framing.WIDE,
@@ -501,7 +466,8 @@ def test_compose_end_frame_prompt_locks_rear_orientation_and_wide_scale() -> Non
         motion_prompt="Alex strolls steadily toward the pier.",
     )
     wide_end = prompts.compose_end_frame_prompt(_make_manifest(wide), wide)
-    assert "wide environmental framing" in wide_end
+    assert wide_end.startswith("Wide shot")
+    assert "Alex strolls steadily toward the pier" in wide_end
 
 
 def test_find_frame1_defect_check_catches_glare_hotspot_and_skips_temporal_contrast() -> None:

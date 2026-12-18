@@ -1,0 +1,1203 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Single-source-of-truth prompt intent resolver (Stage 2: Resolve).
+
+Applies Tier 1 soft priority resolution (1 User -> 8 Global defaults) over
+typed ``ShotSpec`` fields and external ``PromptOverlay`` hooks, then enforces
+non-overridable Tier 0 Hard Constraints (content safety, model capabilities,
+and lip-sync renderability floors) with full clamp explanations for UIs and
+downstream auditors.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from pydantic import Field
+
+from mvdirector.models import (
+    CameraAnglePreset,
+    CameraMove,
+    FaceVisibilityMode,
+    Framing,
+    IdentityAnchorMode,
+    LightingPolarity,
+    Manifest,
+    MouthStateMode,
+    PaletteMode,
+    RuleProposal,
+    SetDesign,
+    Shot,
+    ShotType,
+    StrictModel,
+    sanitize_prompt_text,
+)
+
+if TYPE_CHECKING:
+    from mvdirector.comfy.profiles import ProfileCapabilities, PromptDialectSpec
+
+# Soft priority tiers (1 highest -> 8 lowest).
+PRIORITY_USER = 1
+PRIORITY_QC_OR_REVIEW = 2
+PRIORITY_SHOT_SPEC = 3
+PRIORITY_SECTION_ARC = 4
+PRIORITY_SET = 5
+PRIORITY_PROJECT_RULE = 6
+PRIORITY_GENRE_DEFAULT = 7
+PRIORITY_GLOBAL_DEFAULT = 8
+
+_FRAMING_ORDER: tuple[Framing, ...] = (
+    Framing.CLOSE_UP,
+    Framing.MEDIUM_CLOSE,
+    Framing.MEDIUM,
+    Framing.WIDE,
+)
+
+_EXTERIOR_SET_RE = re.compile(
+    r"\b(?:exterior|outdoors?|street|rooftop|beach|desert|forest|meadow|highway|"
+    r"plaza|courtyard|alley|pier|boardwalk|hillside|cliff|park|mountain|shoreline|"
+    r"skybridge|viaduct|promenade|terrace|steps|observatory\s+platform)\b",
+    re.IGNORECASE,
+)
+_INDOOR_LIGHTING_RE = re.compile(
+    r"\b(?:chandeliers?|candelabras?|candlelight|candlelit|sconces?|parlor\s+lamps?|"
+    r"table\s+lamps?|ceiling\s+lamps?|indoor\s+tungsten|footlights|beeswax\s+tapers?|"
+    r"fireplaces?|hearth\s+glow)\b",
+    re.IGNORECASE,
+)
+_NIGHT_HINT_RE = re.compile(
+    r"\b(?:night|moonlit|midnight|starlit|twilight|nocturnal|dusk)\b", re.IGNORECASE
+)
+_CAMERA_ANGLE_MAP: dict[str, CameraAnglePreset] = {
+    "eye_level": CameraAnglePreset.EYE_LEVEL,
+    "eye level": CameraAnglePreset.EYE_LEVEL,
+    "low_angle": CameraAnglePreset.LOW_ANGLE,
+    "low angle": CameraAnglePreset.LOW_ANGLE,
+    "low": CameraAnglePreset.LOW_ANGLE,
+    "high_angle": CameraAnglePreset.HIGH_ANGLE,
+    "high angle": CameraAnglePreset.HIGH_ANGLE,
+    "high": CameraAnglePreset.HIGH_ANGLE,
+    "over_the_shoulder": CameraAnglePreset.OVER_THE_SHOULDER,
+    "over the shoulder": CameraAnglePreset.OVER_THE_SHOULDER,
+    "ots": CameraAnglePreset.OVER_THE_SHOULDER,
+    "dutch_tilt": CameraAnglePreset.DUTCH_TILT,
+    "dutch tilt": CameraAnglePreset.DUTCH_TILT,
+    "dutch": CameraAnglePreset.DUTCH_TILT,
+    "overhead": CameraAnglePreset.OVERHEAD,
+    "top_down": CameraAnglePreset.OVERHEAD,
+    "worms_eye": CameraAnglePreset.WORMS_EYE,
+}
+_CAMERA_MOVE_MAP: dict[str, CameraMove] = {
+    "static": CameraMove.STATIC,
+    "locked": CameraMove.STATIC,
+    "locked_off": CameraMove.STATIC,
+    "slow_push_in": CameraMove.SLOW_PUSH_IN,
+    "push_in": CameraMove.SLOW_PUSH_IN,
+    "slow_pull_back": CameraMove.SLOW_PULL_BACK,
+    "pull_back": CameraMove.SLOW_PULL_BACK,
+    "pan_left": CameraMove.PAN_LEFT,
+    "pan_right": CameraMove.PAN_RIGHT,
+    "tilt_up": CameraMove.TILT_UP,
+    "tilt_down": CameraMove.TILT_DOWN,
+    "track_lateral": CameraMove.TRACK_LATERAL,
+    "tracking": CameraMove.TRACK_LATERAL,
+    "orbit": CameraMove.ORBIT,
+    "handheld_subtle": CameraMove.HANDHELD_SUBTLE,
+    "handheld": CameraMove.HANDHELD_SUBTLE,
+    "crane_rise": CameraMove.CRANE_RISE,
+    "crane_drop": CameraMove.CRANE_DROP,
+}
+_KINETIC_MOVES: frozenset[CameraMove] = frozenset(
+    {
+        CameraMove.ORBIT,
+        CameraMove.TRACK_LATERAL,
+        CameraMove.HANDHELD_SUBTLE,
+        CameraMove.CRANE_RISE,
+        CameraMove.CRANE_DROP,
+    }
+)
+_MOUTH_HIDING_VISIBILITY: frozenset[FaceVisibilityMode] = frozenset(
+    {
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.NONE,
+    }
+)
+_BRACKET_TAG_RE = re.compile(r"\[[A-Z_]+(?::[^\]]*)?\]")
+_PALETTE_MODE_CUES: dict[PaletteMode, str] = {
+    PaletteMode.GRAY: "desaturated monochrome gray color grading",
+    PaletteMode.BLUE: "cool blue color grading",
+    PaletteMode.WARM: "warm amber-golden color grading",
+    PaletteMode.MEMORY: "soft nostalgic memory color grading",
+}
+
+
+class PromptOverlay(StrictModel):
+    """Typed overlay emitted by external hooks, Studio edits, or QC structural edits."""
+
+    source: str
+    priority: int = Field(default=PRIORITY_SECTION_ARC, ge=1, le=8)
+    framing: Framing | None = None
+    camera_angle: CameraAnglePreset | None = None
+    camera_move: CameraMove | None = None
+    face_visibility: FaceVisibilityMode | None = None
+    mouth_state: MouthStateMode | None = None
+    lighting_override: LightingPolarity | None = None
+    lighting_note: str | None = None
+    still_scene_append: str | None = None
+    still_scene_replace: str | None = None
+    motion_action_append: str | None = None
+    motion_action_replace: str | None = None
+    diegetic_text: str | None = None
+    character_demeanor: str | None = None
+    style_override: str | None = None
+    preservation_clause: str | None = None
+    negative_additions: list[str] = Field(default_factory=list)
+    lyric_safe_motion: bool = False
+    beat_rest_note: str | None = None
+
+
+class ClampRecord(StrictModel):
+    """Records when a Tier 0 Hard Constraint overrides a lower-tier or user edit."""
+
+    axis: str
+    requested: str
+    clamped_to: str
+    constraint: Literal["content_safety", "model_capabilities", "lipsync_framing_floor"]
+    reason: str
+
+
+class TraceEntry(StrictModel):
+    """Resolution trace entry explaining which priority tier won an axis."""
+
+    axis: str
+    value: str
+    source: str
+    priority: int
+
+
+class CharacterRenderInfo(StrictModel):
+    """Resolved character identity and wardrobe snippet for rendering."""
+
+    id: str
+    name: str
+    appearance: str = ""
+    wardrobe: str = ""
+    invariants: str = ""
+    demeanor: str = ""
+
+
+class PropRenderInfo(StrictModel):
+    """Resolved prop snippet for rendering."""
+
+    id: str
+    name: str
+    description: str = ""
+    is_plural: bool = False
+
+
+class ResolvedShotIntent(StrictModel):
+    """Canonical resolved prompt specification shared by runner, Studio UI, linter, and audit."""
+
+    shot_id: str
+    shot_type: ShotType
+    section: str = ""
+    framing: Framing
+    camera_angle: CameraAnglePreset = CameraAnglePreset.EYE_LEVEL
+    camera_move: CameraMove = CameraMove.STATIC
+    camera_side: str = ""
+    look_direction: str = ""
+    ots_shoulder: str = ""
+    face_visibility: FaceVisibilityMode = FaceVisibilityMode.FRONTAL
+    mouth_state: MouthStateMode = MouthStateMode.NONE
+    lighting_polarity: LightingPolarity | None = None
+    lighting_text: str = ""
+    is_exterior: bool = False
+    is_realistic_style: bool = True
+    plate_attached: bool = False
+    set_name: str = ""
+    set_description: str = ""
+    style: str = ""
+    palette: str = ""
+    palette_mode_cue: str = ""
+    still_scene: str = ""
+    motion_action: str = ""
+    lyrics: str = ""
+    diegetic_text: str | None = None
+    atmosphere_cue: str = ""
+    preservation_clause: str = ""
+    beat_rest_note: str = ""
+    identity_anchor_mode: IdentityAnchorMode = IdentityAnchorMode.MINIMAL
+    characters: list[CharacterRenderInfo] = Field(default_factory=list)
+    props: list[PropRenderInfo] = Field(default_factory=list)
+    active_rules: list[str] = Field(default_factory=list)
+    negative_terms: list[str] = Field(default_factory=list)
+    raw_still_override: str | None = None
+    raw_motion_override: str | None = None
+    previz_mapping: str = ""
+    allow_cuts: bool = False
+    lyric_safe_motion: bool = False
+    clamps: list[ClampRecord] = Field(default_factory=list)
+    trace: list[TraceEntry] = Field(default_factory=list)
+
+
+@dataclass
+class ResolveContext:
+    """Execution context supplied to ``resolve_shot_intent`` and overlay hooks."""
+
+    capabilities: ProfileCapabilities | None = None
+    dialect: PromptDialectSpec | None = None
+    plate_attached: bool = False
+    props_attached: bool = False
+    reference_attached: bool = False
+    pin_character_details: bool = False
+    lipsync_widest_framing: Framing = Framing.MEDIUM_CLOSE
+    extra_learned_rules: Sequence[str] = field(default_factory=tuple)
+    content_safety_checker: Callable[[str], None] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class PromptOverlayHook(Protocol):
+    """Extension hook allowing external layers to inject typed ``PromptOverlay`` objects."""
+
+    def resolve_overlays(
+        self,
+        manifest: Manifest,
+        shot: Shot,
+        context: ResolveContext,
+    ) -> Sequence[PromptOverlay]: ...
+
+
+def parse_camera_angle_preset(raw: str | CameraAnglePreset | None) -> CameraAnglePreset | None:
+    """Normalize a string or enum camera angle to ``CameraAnglePreset``."""
+    if isinstance(raw, CameraAnglePreset):
+        return raw
+    if not raw:
+        return None
+    norm = raw.strip().lower().replace("-", "_")
+    if norm in _CAMERA_ANGLE_MAP:
+        return _CAMERA_ANGLE_MAP[norm]
+    for key, preset in _CAMERA_ANGLE_MAP.items():
+        if key in norm:
+            return preset
+    return None
+
+
+def parse_camera_move(raw: str | CameraMove | None) -> CameraMove | None:
+    """Normalize a string or enum camera move to ``CameraMove``."""
+    if isinstance(raw, CameraMove):
+        return raw
+    if not raw:
+        return None
+    norm = raw.strip().lower().replace("-", "_")
+    if norm in _CAMERA_MOVE_MAP:
+        return _CAMERA_MOVE_MAP[norm]
+    if "push" in norm or "dolly in" in norm:
+        return CameraMove.SLOW_PUSH_IN
+    if "pull" in norm or "dolly out" in norm:
+        return CameraMove.SLOW_PULL_BACK
+    if "orbit" in norm:
+        return CameraMove.ORBIT
+    if "track" in norm or "lateral" in norm:
+        return CameraMove.TRACK_LATERAL
+    if "pan left" in norm:
+        return CameraMove.PAN_LEFT
+    if "pan right" in norm or "pan" in norm:
+        return CameraMove.PAN_RIGHT
+    if "tilt up" in norm:
+        return CameraMove.TILT_UP
+    if "tilt down" in norm:
+        return CameraMove.TILT_DOWN
+    if "crane" in norm or "jib" in norm:
+        return CameraMove.CRANE_RISE
+    if "handheld" in norm:
+        return CameraMove.HANDHELD_SUBTLE
+    if "static" in norm or "locked" in norm or "still" in norm:
+        return CameraMove.STATIC
+    return None
+
+
+def _infer_is_exterior(set_design: SetDesign | None) -> bool:
+    if set_design is None:
+        return False
+    if set_design.is_exterior is not None:
+        return set_design.is_exterior
+    return bool(_EXTERIOR_SET_RE.search(f"{set_design.name} {set_design.description}"))
+
+
+_REAR_VIEW_TEXT_RE = re.compile(
+    r"(?:"
+    r"\brear\s+(?:view|angle|shot|three[- ]quarter|3/4)\b|"
+    r"\b(?:rear|back)[- ]seat\s+(?:view|angle|shot|perspective|camera)\b|"
+    r"\bbacks?\s+(?:turned(?:\s+to(?:\s+the)?\s+camera)?|to\s+(?:the\s+)?camera|facing\s+(?:the\s+)?camera|of\s+(?:their|his|her)\s+heads?)\b|"
+    r"\bfacing\s+away(?:\s+from\s+(?:the\s+)?camera)?\b|"
+    r"\b(?:seen|viewed|shot|filmed|framed|captured|view|frame|angle)\s+from\s+behind\b|"
+    r"(?:^|[.,;:]\s*|\bthe\s+)camera\s+(?:(?:is|positioned|placed|mounted|angled|tracking|following)\s+)?"
+    r"(?:(?:just|directly|slightly|low|high)\s+)?behind\b|"
+    r"(?:^|[.,;:]\s*|\b(?:camera|framed|shot|filmed|viewed|seen|positioned|angled|mounted|"
+    r"close[- ]?up|medium|wide)\s+(?:(?:just|directly|slightly)\s+)?)"
+    r"(?:from\s+)?behind\s+(?:her|his|their)\s+(?:head|shoulders?|back)\b|"
+    r"(?:^|[.,;:]\s*|\b(?:camera|framed|shot|filmed)\s+)over[- ]the[- ]shoulder\b|"
+    r"\bover[- ]the[- ]shoulder(?:\s+\w+){0,2}\s+from\s+behind\b|"
+    r"(?:^|[.,;:]\s*|\b(?:shot|framed|filmed|camera|looking|gazing|view)\s+)"
+    r"over\s+(?:(?:her|his|their)|(?:the\s+)?[\w-]+['’]s)\s+(?:left\s+|right\s+)?shoulder\b"
+    r")",
+    re.IGNORECASE,
+)
+_OTS_TEXT_RE = re.compile(r"\bover[- ]?(?:the[- ]?)?shoulder\b", re.IGNORECASE)
+_OTS_FRONTAL_TEXT_RE = re.compile(
+    r"\b(?:eyes\s+locked|lips\s+pressed|glancing(?:\s+up)?\s+toward\s+(?:the\s+)?lens|"
+    r"facing\s+(?:the\s+)?(?:camera|lens))\b",
+    re.IGNORECASE,
+)
+_BG_SILHOUETTE_TEXT_RE = re.compile(
+    r"(?:"
+    r"\b(?:doorway|archway|window|skyline|cityscape|building|buildings|tree|trees|treeline|"
+    r"forest|mountain|mountains|hill|hills|ridge|bridge|tower|church|roof|rooftop|castle|"
+    r"fence|gate)\s+silhouettes?\b|"
+    r"\bsurrounded\s+by\s+(?:[\w-]+\s+){0,6}silhouettes?\b|"
+    r"\b(?:crowd|audience|background|rows\s+of|sea\s+of)\s+(?:[\w-]+\s+){0,5}silhouettes?\b|"
+    r"\bdistant\s+(?:[\w-]+\s+){0,2}silhouettes\b|"
+    r"\bsilhouettes?\s+(?:[\w-]+\s+){0,3}(?:stand|standing|sit|sitting|move|moving|sway|swaying|"
+    r"stretch\s+far\s+behind|surround\s+(?:her|him|them)|behind\s+(?:her|him|them|the)|"
+    r"in\s+the\s+background|in\s+the\s+distance)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+_HANDS_DETAIL_RE = re.compile(
+    r"\b(?:hands[- ]only|hands\s+close[- ]?up|focused\s+on\s+hands|gloved\s+fingers|"
+    r"(?:close[- ]?up|macro|tight\s+detail|tight\s+view|close\s+view|tight\s+framing|"
+    r"close\s+framing|detail\s+(?:shot|insert))\s+"
+    r"(?:(?:macro|shot|insert)\s+)?(?:of|on)\s+(?:[\w'-]+\s+){0,3}"
+    r"(?:hands?|fingers?|fingertips?|knuckles?))\b",
+    re.IGNORECASE,
+)
+_FACE_EXCLUDED_RE = re.compile(
+    r"\b(?:no\s+face(?:\s+visible)?|face\s+(?:out\s+of\s+frame|not\s+visible|unseen|hidden)|"
+    r"eyes?\s+(?:unseen|out\s+of\s+frame|not\s+visible))\b",
+    re.IGNORECASE,
+)
+_FACE_PRIMARY_RE = re.compile(
+    r"\b(?:close[- ]?up|tight\s+view|close\s+view|tight\s+framing|close\s+framing)\s+(?:of|on)\s+"
+    r"(?:the\s+)?(?:[\w'-]+\s+){0,2}(?:face|eyes?|torso|chest|shoulders?)\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_face_visibility_from_text(shot: Shot) -> FaceVisibilityMode:
+    if not shot.type.shows_singer:
+        return FaceVisibilityMode.NONE
+    raw = shot.still_prompt or ""
+    text = raw.lower()
+    if _REAR_VIEW_TEXT_RE.search(text) and not (
+        _OTS_TEXT_RE.search(text) and _OTS_FRONTAL_TEXT_RE.search(text)
+    ):
+        return FaceVisibilityMode.REAR
+    if "silhouette" in text and "silhouette" in _BG_SILHOUETTE_TEXT_RE.sub("", raw).lower():
+        return FaceVisibilityMode.SILHOUETTE
+    if not _FACE_PRIMARY_RE.search(raw) and (
+        _HANDS_DETAIL_RE.search(raw)
+        or (re.search(r"\b(?:hands?|fingers?)\b", raw, re.I) and _FACE_EXCLUDED_RE.search(raw))
+    ):
+        return FaceVisibilityMode.HANDS_DETAIL
+    if "side profile" in text or "in profile" in text:
+        return FaceVisibilityMode.PROFILE
+    if "three-quarter" in text or "3/4" in text:
+        return FaceVisibilityMode.THREE_QUARTER
+    return FaceVisibilityMode.FRONTAL
+
+
+def _infer_camera_move_from_text(shot: Shot) -> CameraMove:
+    text = (shot.motion_prompt or "").lower()
+    if any(
+        k in text
+        for k in ("locked-off", "static camera", "stationary camera", "camera remains still")
+    ):
+        return CameraMove.STATIC
+    if any(
+        k in text for k in ("push-in", "push in", "dolly in", "forward glide", "creeping forward")
+    ):
+        return CameraMove.SLOW_PUSH_IN
+    if any(k in text for k in ("pull-back", "pull back", "dolly out", "pulls away")):
+        return CameraMove.SLOW_PULL_BACK
+    if "orbit" in text:
+        return CameraMove.ORBIT
+    if any(
+        k in text
+        for k in ("lateral tracking", "tracking move", "tracks alongside", "tracking shot")
+    ):
+        return CameraMove.TRACK_LATERAL
+    if "pan left" in text:
+        return CameraMove.PAN_LEFT
+    if "pan right" in text or "slow pan" in text:
+        return CameraMove.PAN_RIGHT
+    if "tilt up" in text:
+        return CameraMove.TILT_UP
+    if "tilt down" in text:
+        return CameraMove.TILT_DOWN
+    if "crane" in text:
+        return CameraMove.CRANE_RISE
+    if "handheld" in text:
+        return CameraMove.HANDHELD_SUBTLE
+    return CameraMove.STATIC
+
+
+def filter_lighting_for_set(
+    lighting: str,
+    set_name: str = "",
+    set_description: str = "",
+    *,
+    is_exterior: bool | None = None,
+) -> str:
+    """Strip indoor lighting fixtures from exterior set lighting unless the set names them."""
+    raw = (lighting or "").strip()
+    if not raw:
+        return ""
+    set_text = f"{set_name} {set_description}".strip()
+    exterior = is_exterior if is_exterior is not None else bool(_EXTERIOR_SET_RE.search(set_text))
+    if not exterior or not _INDOOR_LIGHTING_RE.search(raw):
+        return raw
+
+    set_low = set_text.lower()
+
+    def _has_unrequested_indoor(clause: str) -> bool:
+        for match in _INDOOR_LIGHTING_RE.finditer(clause):
+            fixture = match.group(0).lower()
+            if fixture not in set_low:
+                return True
+        return False
+
+    kept_sentences: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", raw):
+        s_clean = sentence.strip()
+        if not s_clean:
+            continue
+        if not _has_unrequested_indoor(s_clean):
+            kept_sentences.append(s_clean)
+            continue
+        # Filter comma-separated phrases inside the sentence while keeping outdoor clauses.
+        had_period = s_clean.endswith(".")
+        body = s_clean[:-1] if had_period else s_clean
+        parts = [p.strip() for p in body.split(",") if p.strip()]
+        kept_parts: list[str] = []
+        for part in parts:
+            sub = re.sub(r"^(?:and|with)\s+", "", part, flags=re.IGNORECASE).strip()
+            if sub and not _has_unrequested_indoor(sub):
+                kept_parts.append(part)
+        if kept_parts:
+            rebuilt = ", ".join(kept_parts)
+            rebuilt = re.sub(r"^(?:and|with)\s+", "", rebuilt, flags=re.IGNORECASE).strip()
+            if rebuilt and rebuilt[0].islower() and s_clean[0].isupper():
+                rebuilt = rebuilt[0].upper() + rebuilt[1:]
+            if had_period and not rebuilt.endswith("."):
+                rebuilt += "."
+            kept_sentences.append(rebuilt)
+    return " ".join(kept_sentences).strip()
+
+
+def _resolve_lighting(
+    manifest: Manifest,
+    set_design: SetDesign | None,
+    *,
+    is_exterior: bool,
+    override_polarity: LightingPolarity | None,
+    override_note: str | None,
+) -> tuple[LightingPolarity | None, str, str, int]:
+    """Resolve lighting with exterior isolation (outdoor sets never inherit indoor fixtures)."""
+    if override_note:
+        return override_polarity, override_note.strip(), "overlay_lighting", PRIORITY_SHOT_SPEC
+    if override_polarity is not None:
+        return (
+            override_polarity,
+            override_polarity.value.replace("_", " "),
+            "shot_spec_lighting",
+            PRIORITY_SHOT_SPEC,
+        )
+    if set_design is not None and (set_design.lighting or set_design.lighting_polarity is not None):
+        text = set_design.lighting.strip()
+        if not text and set_design.lighting_polarity is not None:
+            text = set_design.lighting_polarity.value.replace("_", " ")
+        return set_design.lighting_polarity, text, "set_design", PRIORITY_SET
+
+    bible_lighting = (manifest.visual_bible.lighting or "").strip()
+    bible_polarity = manifest.visual_bible.lighting_polarity
+    if is_exterior and bible_lighting and _INDOOR_LIGHTING_RE.search(bible_lighting):
+        set_name = set_design.name if set_design else ""
+        set_desc = set_design.description if set_design else ""
+        filtered = filter_lighting_for_set(bible_lighting, set_name, set_desc, is_exterior=True)
+        if filtered:
+            return bible_polarity, filtered, "exterior_guard", PRIORITY_SET
+        # Never leak indoor chandelier/candle/lamp lighting onto an exterior set.
+        set_text = f"{set_name} {set_desc}"
+        if _NIGHT_HINT_RE.search(set_text) or _NIGHT_HINT_RE.search(bible_lighting):
+            return (
+                LightingPolarity.MOONLIT_NIGHT,
+                "crisp ambient night skylight across the open exterior",
+                "exterior_guard",
+                PRIORITY_SET,
+            )
+        return (
+            LightingPolarity.NATURAL_DAYLIGHT,
+            "natural open-sky daylight matching the exterior location",
+            "exterior_guard",
+            PRIORITY_SET,
+        )
+    return bible_polarity, bible_lighting, "visual_bible", PRIORITY_PROJECT_RULE
+
+
+def _section_scoped_rules(manifest: Manifest, shot: Shot) -> list[str]:
+    """Collect ONLY rules scoped to the current shot's section (preventing cross-section leaks)."""
+    sec = (shot.section or "").strip().lower()
+    if not sec or not manifest.visual_bible.section_rules:
+        return []
+    matched: list[str] = []
+    for key, rules in manifest.visual_bible.section_rules.items():
+        k = key.strip().lower()
+        if k and (k == sec or k in sec or sec in k):
+            for rule in rules:
+                clean = sanitize_prompt_text(rule, max_chars=200)
+                if clean and clean not in matched:
+                    matched.append(clean)
+    return matched
+
+
+def _infer_is_realistic(manifest: Manifest) -> bool:
+    if manifest.visual_bible.is_realistic_style is not None:
+        return manifest.visual_bible.is_realistic_style
+    style_l = (manifest.visual_bible.style or "").lower()
+    stylized_markers = (
+        "anime",
+        "cel animation",
+        "2d animation",
+        "hand-painted",
+        "cartoon",
+        "stop-motion",
+        "claymation",
+        "puppet",
+        "pixel art",
+        "watercolor",
+        "comic book",
+        "manga",
+        "3d render",
+        "stylized illustration",
+    )
+    return not any(m in style_l for m in stylized_markers)
+
+
+def _merge_prose(base: str, append: str | None) -> str:
+    clean_base = sanitize_prompt_text(base, max_chars=480)
+    if not append:
+        return clean_base
+    clean_add = sanitize_prompt_text(append, max_chars=240)
+    if not clean_add:
+        return clean_base
+    if clean_add.lower() in clean_base.lower():
+        return clean_base
+    if not clean_base:
+        return clean_add
+    sep = " " if clean_base.endswith((".", "!", "?")) else ". "
+    return f"{clean_base}{sep}{clean_add}"
+
+
+_LOWER_BODY_INVARIANT_RE = re.compile(
+    r"\b(?:shoes?|boots?|sneakers?|heels?|sandals?|socks?|ankles?|feet|foot|"
+    r"trousers?|pants?|jeans?|shorts?|skirt|leggings?|knees?|thighs?|calves?|belts?)\b",
+    re.IGNORECASE,
+)
+
+
+def _filter_invariants_for_framing(invariants: str, framing: Framing) -> str:
+    clean = invariants.strip()
+    if not clean:
+        return ""
+    if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        return clean
+    if not _LOWER_BODY_INVARIANT_RE.search(clean):
+        return clean
+    parts = [p.strip() for p in re.split(r"[,;.]+", clean) if p.strip()]
+    kept = [p for p in parts if not _LOWER_BODY_INVARIANT_RE.search(p)]
+    return ", ".join(kept)
+
+
+_CHAR_PAREN_GLOSS_RE = re.compile(r"\s*\([^)]*\)")
+
+
+def _clean_character_name(raw: str, fallback: str) -> str:
+    cleaned = _CHAR_PAREN_GLOSS_RE.sub("", raw or "").strip()
+    if "," in cleaned:
+        cleaned = cleaned.split(",", 1)[0].strip()
+    return cleaned or fallback
+
+
+def _resolve_characters(
+    manifest: Manifest,
+    shot: Shot,
+    demeanor_override: str | None,
+    *,
+    framing: Framing,
+    pin_character_details: bool = False,
+) -> list[CharacterRenderInfo]:
+    if not shot.type.shows_singer:
+        return []
+    visible = manifest.visible_characters(shot)
+    out: list[CharacterRenderInfo] = []
+    for cid, char, wid in visible:
+        wardrobe_obj = char.state(wid) or (char.wardrobe[0] if char.wardrobe else None)
+        wardrobe_desc = wardrobe_obj.description.strip() if wardrobe_obj else ""
+        if wardrobe_desc and framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+            from mvdirector.planning.prompts import scrub_lower_body_wardrobe
+
+            wardrobe_desc = scrub_lower_body_wardrobe(
+                wardrobe_desc, include_waist=(framing is Framing.CLOSE_UP)
+            )
+        cid_str = cid or "lead"
+        appearance = char.appearance.strip()
+        invariants = (
+            _filter_invariants_for_framing(char.invariants, framing)
+            if (pin_character_details and appearance)
+            else ""
+        )
+        out.append(
+            CharacterRenderInfo(
+                id=cid_str,
+                name=_clean_character_name(char.name, cid_str),
+                appearance=appearance,
+                wardrobe=wardrobe_desc,
+                invariants=invariants,
+                demeanor=(demeanor_override or "").strip(),
+            )
+        )
+    return out
+
+
+def _resolve_props(manifest: Manifest, shot: Shot) -> list[PropRenderInfo]:
+    from mvdirector.planning.prompts import is_prop_excluded_or_destroyed
+
+    still_text = (shot.still.prompt_override or shot.still_prompt or "").strip()
+    out: list[PropRenderInfo] = []
+    for prop in manifest.visual_bible.resolve_props(shot.props):
+        if still_text and is_prop_excluded_or_destroyed(prop.name, prop.id, still_text):
+            continue
+        out.append(
+            PropRenderInfo(
+                id=prop.id,
+                name=prop.name.strip(),
+                description=prop.description.strip(),
+                is_plural=prop.is_plural,
+            )
+        )
+    return out
+
+
+def _pick_highest_priority(
+    candidates: Sequence[tuple[int, str, Any]],
+) -> tuple[Any, str, int] | None:
+    valid = [(prio, src, val) for prio, src, val in candidates if val is not None]
+    if not valid:
+        return None
+    # Stable sort by priority ascending (1 highest -> 8 lowest); ties keep earlier entry.
+    valid.sort(key=lambda item: item[0])
+    prio, src, val = valid[0]
+    return val, src, prio
+
+
+def resolve_shot_intent(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    overlays: Sequence[PromptOverlay] = (),
+    overlay_hook: PromptOverlayHook | None = None,
+    context: ResolveContext | None = None,
+) -> ResolvedShotIntent:
+    """Resolve one shot into a single contradiction-free ``ResolvedShotIntent``.
+
+    Resolution order:
+    1. Gather Tier 1 soft inputs (User -> QC -> ShotSpec -> Section -> Set -> Project -> Global).
+    2. Merge overlays cleanly by priority (1 highest -> 8 lowest).
+    3. Enforce Tier 0 Hard Constraints (content safety, model capabilities, lipsync framing floor).
+    """
+    ctx = context or ResolveContext()
+    all_overlays: list[PromptOverlay] = list(overlays)
+    if overlay_hook is not None:
+        all_overlays.extend(overlay_hook.resolve_overlays(manifest, shot, ctx))
+    # Deterministic order: lowest priority number (highest precedence) first.
+    all_overlays.sort(key=lambda ov: ov.priority)
+
+    spec = shot.spec
+    set_design = manifest.visual_bible.find_set(shot.setting)
+    chapter = manifest.find_chapter(shot.chapter_id) if shot.chapter_id else None
+    is_exterior = _infer_is_exterior(set_design)
+    is_realistic = _infer_is_realistic(manifest)
+    trace: list[TraceEntry] = []
+    clamps: list[ClampRecord] = []
+
+    # --- 1. Framing ---
+    framing_candidates: list[tuple[int, str, Framing | None]] = [
+        (ov.priority, ov.source, ov.framing) for ov in all_overlays if ov.framing is not None
+    ]
+    if spec is not None and spec.framing is not None:
+        framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.framing))
+    framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.framing", shot.framing))
+    picked_framing = _pick_highest_priority(framing_candidates)
+    framing: Framing = picked_framing[0] if picked_framing else Framing.MEDIUM
+    trace.append(
+        TraceEntry(
+            axis="framing",
+            value=framing.value,
+            source=picked_framing[1] if picked_framing else "default",
+            priority=picked_framing[2] if picked_framing else PRIORITY_GLOBAL_DEFAULT,
+        )
+    )
+
+    # --- 2. Camera angle ---
+    angle_candidates: list[tuple[int, str, CameraAnglePreset | None]] = [
+        (ov.priority, ov.source, ov.camera_angle)
+        for ov in all_overlays
+        if ov.camera_angle is not None
+    ]
+    if spec is not None and spec.camera_angle is not None:
+        angle_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.camera_angle))
+    parsed_shot_angle = parse_camera_angle_preset(shot.camera_angle)
+    if parsed_shot_angle is not None:
+        angle_candidates.append((PRIORITY_SHOT_SPEC, "shot.camera_angle", parsed_shot_angle))
+    angle_candidates.append((PRIORITY_GLOBAL_DEFAULT, "default", CameraAnglePreset.EYE_LEVEL))
+    picked_angle = _pick_highest_priority(angle_candidates)
+    assert picked_angle is not None
+    camera_angle: CameraAnglePreset = picked_angle[0]
+    trace.append(
+        TraceEntry(
+            axis="camera_angle",
+            value=camera_angle.value,
+            source=picked_angle[1],
+            priority=picked_angle[2],
+        )
+    )
+
+    # --- 3. Camera move ---
+    move_candidates: list[tuple[int, str, CameraMove | None]] = [
+        (ov.priority, ov.source, ov.camera_move)
+        for ov in all_overlays
+        if ov.camera_move is not None
+    ]
+    if spec is not None and spec.camera_move is not None:
+        move_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.camera_move))
+    else:
+        inferred_mv = _infer_camera_move_from_text(shot)
+        if inferred_mv is not CameraMove.STATIC or not any(
+            ov.camera_move is not None for ov in all_overlays
+        ):
+            move_candidates.append((PRIORITY_GLOBAL_DEFAULT, "inferred_motion", inferred_mv))
+    move_candidates.append((PRIORITY_GLOBAL_DEFAULT, "default", CameraMove.STATIC))
+    picked_move = _pick_highest_priority(move_candidates)
+    assert picked_move is not None
+    camera_move: CameraMove = picked_move[0]
+    lyric_safe = any(ov.lyric_safe_motion for ov in all_overlays)
+    if lyric_safe and camera_move in _KINETIC_MOVES:
+        camera_move = CameraMove.SLOW_PUSH_IN
+        trace.append(
+            TraceEntry(
+                axis="camera_move",
+                value=camera_move.value,
+                source="lyric_safe_motion",
+                priority=PRIORITY_PROJECT_RULE,
+            )
+        )
+    else:
+        trace.append(
+            TraceEntry(
+                axis="camera_move",
+                value=camera_move.value,
+                source=picked_move[1],
+                priority=picked_move[2],
+            )
+        )
+
+    # --- 4. Face visibility ---
+    face_candidates: list[tuple[int, str, FaceVisibilityMode | None]] = [
+        (ov.priority, ov.source, ov.face_visibility)
+        for ov in all_overlays
+        if ov.face_visibility is not None
+    ]
+    if spec is not None and spec.face_visibility is not None:
+        face_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.face_visibility))
+    else:
+        face_candidates.append(
+            (PRIORITY_GLOBAL_DEFAULT, "inferred_still", _infer_face_visibility_from_text(shot))
+        )
+    picked_face = _pick_highest_priority(face_candidates)
+    face_visibility: FaceVisibilityMode = (
+        picked_face[0]
+        if picked_face is not None
+        else (FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE)
+    )
+    trace.append(
+        TraceEntry(
+            axis="face_visibility",
+            value=face_visibility.value,
+            source=picked_face[1] if picked_face else "default",
+            priority=picked_face[2] if picked_face else PRIORITY_GLOBAL_DEFAULT,
+        )
+    )
+
+    # --- 5. Mouth state ---
+    mouth_candidates: list[tuple[int, str, MouthStateMode | None]] = [
+        (ov.priority, ov.source, ov.mouth_state)
+        for ov in all_overlays
+        if ov.mouth_state is not None
+    ]
+    if spec is not None and spec.mouth_state is not None:
+        mouth_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.mouth_state))
+    if shot.type is ShotType.LIPSYNC:
+        default_mouth = MouthStateMode.CLOSED if shot.lock_mouth else MouthStateMode.SINGING
+    elif shot.type is ShotType.PERFORMANCE:
+        default_mouth = MouthStateMode.CLOSED if shot.lock_mouth else MouthStateMode.CLOSED
+    else:
+        default_mouth = MouthStateMode.NONE
+    mouth_candidates.append((PRIORITY_GLOBAL_DEFAULT, "shot_type_default", default_mouth))
+    picked_mouth = _pick_highest_priority(mouth_candidates)
+    assert picked_mouth is not None
+    mouth_state: MouthStateMode = picked_mouth[0]
+
+    # --- 6. Lighting ---
+    ov_light_pol = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.lighting_override) for ov in all_overlays]
+    )
+    ov_light_note = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.lighting_note) for ov in all_overlays]
+    )
+    lighting_override = (
+        ov_light_pol[0]
+        if ov_light_pol is not None
+        else (spec.lighting_override if spec is not None else None)
+    )
+    lighting_polarity, lighting_text, light_src, light_prio = _resolve_lighting(
+        manifest,
+        set_design,
+        is_exterior=is_exterior,
+        override_polarity=lighting_override,
+        override_note=(
+            ov_light_note[0]
+            if ov_light_note
+            else (chapter.lighting.strip() if chapter and chapter.lighting.strip() else None)
+        ),
+    )
+    trace.append(
+        TraceEntry(
+            axis="lighting",
+            value=lighting_text or (lighting_polarity.value if lighting_polarity else ""),
+            source=light_src,
+            priority=light_prio,
+        )
+    )
+
+    # --- 7. Bounded still_scene & motion_action prose + raw overrides ---
+    raw_still_override: str | None = None
+    raw_motion_override: str | None = None
+    if shot.raw_override is not None and shot.raw_override.bypass_structured_render:
+        raw_still_override = shot.raw_override.still
+        raw_motion_override = shot.raw_override.motion
+
+    still_base = (
+        (shot.still.prompt_override or "")
+        or (spec.still_scene if spec is not None and spec.still_scene else "")
+        or (shot.still_prompt or "")
+    )
+    motion_base = (
+        (shot.video.prompt_override or "")
+        or (spec.motion_action if spec is not None and spec.motion_action else "")
+        or (shot.motion_prompt or "")
+    )
+
+    ov_still_replace = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.still_scene_replace) for ov in all_overlays]
+    )
+    if ov_still_replace is not None:
+        still_base = str(ov_still_replace[0])
+    for ov in all_overlays:
+        if ov.still_scene_append:
+            still_base = _merge_prose(still_base, ov.still_scene_append)
+
+    ov_motion_replace = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.motion_action_replace) for ov in all_overlays]
+    )
+    if ov_motion_replace is not None:
+        motion_base = str(ov_motion_replace[0])
+    for ov in all_overlays:
+        if ov.motion_action_append:
+            motion_base = _merge_prose(motion_base, ov.motion_action_append)
+
+    # --- 8. Diegetic text, style, demeanor, preservation, beat rest, negatives ---
+    ov_diegetic = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.diegetic_text) for ov in all_overlays]
+    )
+    diegetic_text: str | None = (
+        str(ov_diegetic[0])
+        if ov_diegetic is not None
+        else (spec.diegetic_text if spec is not None else None)
+    )
+
+    ov_style = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.style_override) for ov in all_overlays]
+    )
+    style = (
+        str(ov_style[0]) if ov_style is not None else (manifest.visual_bible.style or "").strip()
+    )
+    if ov_style is None and style:
+        from mvdirector.planning.prompts import filter_style_particulates
+
+        local_ctx = " ".join(
+            p
+            for p in (
+                still_base,
+                motion_base,
+                set_design.name if set_design else (shot.setting or ""),
+                set_design.description if set_design else "",
+            )
+            if p
+        )
+        style = filter_style_particulates(style, local_ctx)
+
+    ov_demeanor = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.character_demeanor) for ov in all_overlays]
+    )
+    demeanor = str(ov_demeanor[0]) if ov_demeanor is not None else None
+
+    ov_preservation = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.preservation_clause) for ov in all_overlays]
+    )
+    preservation_clause = str(ov_preservation[0]) if ov_preservation is not None else ""
+
+    ov_beat_rest = _pick_highest_priority(
+        [(ov.priority, ov.source, ov.beat_rest_note) for ov in all_overlays]
+    )
+    beat_rest_note = str(ov_beat_rest[0]) if ov_beat_rest is not None else ""
+
+    # Identity anchor mode: full when unreferenced or pinned, minimal when reference attached.
+    if spec is not None and spec.identity_anchor_mode is not None:
+        identity_mode = spec.identity_anchor_mode
+    elif ctx.dialect is not None and ctx.dialect.identity_anchor_mode is not None:
+        identity_mode = ctx.dialect.identity_anchor_mode
+    elif face_visibility in (
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.NONE,
+    ):
+        identity_mode = IdentityAnchorMode.NONE
+    elif ctx.reference_attached and not ctx.pin_character_details:
+        identity_mode = IdentityAnchorMode.MINIMAL
+    else:
+        identity_mode = IdentityAnchorMode.FULL
+
+    # Active rules: section-scoped rules + filtered global learned rules (case-insensitive dedup).
+    from mvdirector.planning.prompts import filter_learned_rules
+
+    active_rules = _section_scoped_rules(manifest, shot)
+    seen_rules = {r.lower() for r in active_rules}
+    raw_learned = [
+        sanitize_prompt_text(r, max_chars=200)
+        for r in (*manifest.visual_bible.learned_rules, *ctx.extra_learned_rules)
+    ]
+    for clean_rule in filter_learned_rules(
+        [r for r in raw_learned if r], is_broll=(not shot.type.shows_singer)
+    ):
+        if clean_rule.lower() not in seen_rules:
+            seen_rules.add(clean_rule.lower())
+            active_rules.append(clean_rule)
+
+    # Negative terms: bible negative + exclusions + shot spec + overlays.
+    negative_terms: list[str] = []
+
+    def _add_neg(term: str) -> None:
+        cleaned = sanitize_prompt_text(term, max_chars=120).strip(" ,;")
+        if cleaned and cleaned.lower() not in {t.lower() for t in negative_terms}:
+            negative_terms.append(cleaned)
+
+    if manifest.visual_bible.negative_prompt:
+        for chunk in manifest.visual_bible.negative_prompt.split(","):
+            _add_neg(chunk)
+    for excl in manifest.visual_bible.exclusions:
+        _add_neg(excl)
+    if spec is not None:
+        for term in spec.negative_additions:
+            _add_neg(term)
+    for ov in all_overlays:
+        for term in ov.negative_additions:
+            _add_neg(term)
+
+    # =========================================================================
+    # TIER 0 HARD CONSTRAINTS (NEVER overridable by Tier 1 or raw_override!)
+    # =========================================================================
+
+    # 1. Lipsync renderability floor (framing <= lipsync_widest, mouth visible & singing).
+    if shot.type is ShotType.LIPSYNC:
+        if _FRAMING_ORDER.index(framing) > _FRAMING_ORDER.index(ctx.lipsync_widest_framing):
+            clamps.append(
+                ClampRecord(
+                    axis="framing",
+                    requested=framing.value,
+                    clamped_to=ctx.lipsync_widest_framing.value,
+                    constraint="lipsync_framing_floor",
+                    reason=(
+                        f"Clamped to {ctx.lipsync_widest_framing.value.replace('_', ' ')} because "
+                        "this shot is Lip-Sync — switch shot type to Performance for wider framing."
+                    ),
+                )
+            )
+            framing = ctx.lipsync_widest_framing
+        if face_visibility in _MOUTH_HIDING_VISIBILITY:
+            clamps.append(
+                ClampRecord(
+                    axis="face_visibility",
+                    requested=face_visibility.value,
+                    clamped_to=FaceVisibilityMode.FRONTAL.value,
+                    constraint="lipsync_framing_floor",
+                    reason=(
+                        "Clamped to frontal face visibility because Lip-Sync requires an "
+                        "unobstructed mouth."
+                    ),
+                )
+            )
+            face_visibility = FaceVisibilityMode.FRONTAL
+        if not shot.lock_mouth and mouth_state is not MouthStateMode.SINGING:
+            clamps.append(
+                ClampRecord(
+                    axis="mouth_state",
+                    requested=mouth_state.value,
+                    clamped_to=MouthStateMode.SINGING.value,
+                    constraint="lipsync_framing_floor",
+                    reason="Clamped mouth state to singing for Lip-Sync shot.",
+                )
+            )
+            mouth_state = MouthStateMode.SINGING
+    elif shot.type is ShotType.PERFORMANCE and shot.lock_mouth:
+        mouth_state = MouthStateMode.CLOSED
+
+    # 2. Workflow / model physical capability constraints.
+    if ctx.capabilities is not None and not ctx.capabilities.supports_camera_motion:
+        if camera_move is not CameraMove.STATIC:
+            clamps.append(
+                ClampRecord(
+                    axis="camera_move",
+                    requested=camera_move.value,
+                    clamped_to=CameraMove.STATIC.value,
+                    constraint="model_capabilities",
+                    reason=(
+                        "Clamped camera motion to static because the selected workflow profile "
+                        "declares supports_camera_motion=false."
+                    ),
+                )
+            )
+            camera_move = CameraMove.STATIC
+        if motion_base:
+            from mvdirector.planning.prompts import (
+                constrain_stationary_lipsync_motion,
+                has_camera_or_subject_travel,
+            )
+
+            if has_camera_or_subject_travel(motion_base):
+                constrained = constrain_stationary_lipsync_motion(motion_base)
+                # Renderer appends CameraMove.STATIC phrase separately; avoid duplicating it.
+                motion_base = constrained.removesuffix(" Steady locked-off camera.").strip()
+
+    # 3. Content safety policy (NEVER bypassed by raw_override or overlays!).
+    atmosphere_cue = spec.atmosphere_cue if spec is not None else ""
+    if ctx.content_safety_checker is not None:
+        for text_field in (
+            raw_still_override,
+            raw_motion_override,
+            still_base,
+            motion_base,
+            diegetic_text,
+            preservation_clause,
+            style,
+            demeanor,
+            lighting_text,
+            atmosphere_cue,
+            beat_rest_note,
+            *active_rules,
+        ):
+            if text_field:
+                ctx.content_safety_checker(text_field)
+
+    return ResolvedShotIntent(
+        shot_id=shot.id,
+        shot_type=shot.type,
+        section=shot.section or "",
+        framing=framing,
+        camera_angle=camera_angle,
+        camera_move=camera_move,
+        camera_side=shot.camera_side or "",
+        look_direction=shot.look_direction or "",
+        ots_shoulder=shot.ots_shoulder or "",
+        face_visibility=face_visibility,
+        mouth_state=mouth_state,
+        lighting_polarity=lighting_polarity,
+        lighting_text=lighting_text,
+        is_exterior=is_exterior,
+        is_realistic_style=is_realistic,
+        plate_attached=ctx.plate_attached,
+        set_name=set_design.name if set_design else (shot.setting or ""),
+        set_description=(
+            set_design.description.strip()
+            if set_design and set_design.description.strip()
+            else (chapter.environment.strip() if chapter and chapter.environment.strip() else "")
+        ),
+        style=style,
+        palette=(
+            chapter.palette.strip()
+            if chapter and chapter.palette.strip()
+            else (manifest.visual_bible.palette or "").strip()
+        ),
+        palette_mode_cue=(
+            _PALETTE_MODE_CUES.get(shot.palette_mode, "") if shot.palette_mode is not None else ""
+        ),
+        still_scene=sanitize_prompt_text(still_base, max_chars=480),
+        motion_action=sanitize_prompt_text(motion_base, max_chars=360),
+        lyrics=sanitize_prompt_text(shot.lyrics or "", max_chars=240),
+        diegetic_text=diegetic_text,
+        atmosphere_cue=atmosphere_cue,
+        preservation_clause=preservation_clause,
+        beat_rest_note=beat_rest_note if mouth_state is MouthStateMode.SINGING else "",
+        identity_anchor_mode=identity_mode,
+        characters=_resolve_characters(
+            manifest,
+            shot,
+            demeanor,
+            framing=framing,
+            pin_character_details=ctx.pin_character_details,
+        ),
+        props=_resolve_props(manifest, shot),
+        active_rules=active_rules[:8],
+        negative_terms=negative_terms,
+        raw_still_override=raw_still_override,
+        raw_motion_override=raw_motion_override,
+        previz_mapping=(shot.previz_mapping or "").strip(),
+        allow_cuts=shot.allow_cuts,
+        lyric_safe_motion=lyric_safe,
+        clamps=clamps,
+        trace=trace,
+    )
+
+
+def validate_rule_proposal(proposal: RuleProposal) -> tuple[bool, list[str]]:
+    """Lint and gate an organization/project ``RuleProposal`` before approval."""
+    errors: list[str] = []
+    text = proposal.directive.strip()
+    if len(text) < 8:
+        errors.append("Rule directive is too short to be actionable (>= 8 chars required).")
+    if len(text.split()) > 35:
+        errors.append("Rule directive is too long (must be <= 35 words, not a raw prompt dump).")
+    if _BRACKET_TAG_RE.search(text):
+        errors.append("Rule directive must not contain bracketed control tags.")
+    if proposal.scope != "global" and not proposal.target.strip():
+        errors.append(f"Rule with scope={proposal.scope!r} requires a non-empty target.")
+    return (not errors, errors)

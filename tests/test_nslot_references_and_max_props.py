@@ -93,14 +93,12 @@ def test_max_props_config_validation_and_bible_system_prompt() -> None:
         with pytest.raises(ValidationError):
             PlanningConfig(max_props=bad)  # type: ignore[arg-type]
 
-    assert prompts.bible_system_prompt(prompts.BIBLE_SYSTEM, 3) is prompts.BIBLE_SYSTEM
-    assert (
-        prompts.bible_system_prompt(prompts.VISUAL_BIBLE_SYSTEM, 3) is prompts.VISUAL_BIBLE_SYSTEM
-    )
+    assert "up to 3" in prompts.bible_system_prompt(prompts.BIBLE_SYSTEM, 3)
+    assert "up to 3" in prompts.bible_system_prompt(prompts.VISUAL_BIBLE_SYSTEM, 3)
     zero = prompts.bible_system_prompt(prompts.BIBLE_SYSTEM, 0)
     assert "0 recurring hero objects (always return an empty props list [])" in zero
     eight = prompts.bible_system_prompt(prompts.VISUAL_BIBLE_SYSTEM, 8)
-    assert "0 to 8 recurring hero objects" in eight
+    assert "up to 8" in eight
 
 
 def test_planner_enforces_max_props_in_system_prompt_and_output_slice(analysis) -> None:
@@ -135,7 +133,7 @@ def test_planner_enforces_max_props_in_system_prompt_and_output_slice(analysis) 
         "style",
         llm_cap2,
     )
-    assert "0 to 2 recurring hero objects" in llm_cap2.systems[0]
+    assert "up to 2" in llm_cap2.systems[0]
     assert [p.id for p in manifest_2.visual_bible.props] == ["prop_1", "prop_2"]
 
     # Raise to 5 props
@@ -147,7 +145,7 @@ def test_planner_enforces_max_props_in_system_prompt_and_output_slice(analysis) 
         "style",
         llm_5,
     )
-    assert "0 to 5 recurring hero objects" in llm_5.systems[0]
+    assert "up to 5" in llm_5.systems[0]
     assert len(manifest_5.visual_bible.props) == 5
 
 
@@ -345,18 +343,14 @@ def test_nslot_binding_priority_order_secondary_faces_and_prompt_tags(
     # 4. End-to-end still + video run binds all 3 props and tags every reference
     runner.run([AssetKind.STILL], shot_ids=[shot.id])
     still_prompt = shot.still.attempts[0].prompt
-    assert "@image1 shows the singer" in still_prompt
-    assert "@image2 shows a close-up of the singer's face" in still_prompt
-    assert "@image3 shows the location" in still_prompt
-    assert "@image4 shows the secondary performer" in still_prompt
-    assert "@image5 shows a close-up of the secondary performer's face" in still_prompt
+    assert "@image1 shows Aria's appearance" in still_prompt
+    assert "@image2 shows Aria's close-up facial features" in still_prompt
+    assert "@image3 shows the location environment" in still_prompt
+    assert "@image4 shows Kai's appearance" in still_prompt
+    assert "@image5 shows Kai's close-up facial features" in still_prompt
     assert "@image6 shows the hero prop (Brass Compass)" in still_prompt
     assert "@image7 shows the hero prop (Brass Lantern)" in still_prompt
     assert "@image8 shows the hero prop (Pocket Watch)" in still_prompt
-    assert (
-        "Match prop reference (Brass Compass, Brass Lantern, Pocket Watch). "
-        "Render strictly one single instance of each referenced hero prop."
-    ) in still_prompt
     # Verify all 3 prop files were uploaded to ComfyUI in priority order
     assert fake.upload_files[-3:] == ["compass.png", "lantern.png", "watch.png"]
 
@@ -382,10 +376,10 @@ def test_nslot_binding_priority_order_secondary_faces_and_prompt_tags(
         },
     )
     assert "Animate starting from @image1." in motion_prompt
-    assert "@image2 shows the singer" in motion_prompt
-    assert "@image3 shows the location" in motion_prompt
-    assert "@image4 shows the secondary performer" in motion_prompt
-    assert "@image5 shows a close-up of the secondary performer's face" in motion_prompt
+    assert "@image2 shows Aria's appearance" in motion_prompt
+    assert "@image3 shows the location environment" in motion_prompt
+    assert "@image4 shows Kai's appearance" in motion_prompt
+    assert "@image5 shows Kai's close-up facial features" in motion_prompt
     assert "@image6 shows the hero prop (Brass Compass)" in motion_prompt
     assert "@image7 shows the hero prop (Brass Lantern)" in motion_prompt
     assert "@image8 shows the hero prop (Pocket Watch)" in motion_prompt
@@ -424,13 +418,8 @@ def test_compose_still_prompt_prose_disambiguates_secondary_face_and_overflow_pr
         bound_prop_names={"prop_image": "Brass Compass"},
     )
     assert "Picture 4 defines Kai's close-up facial features" in prose
-    assert "Picture 5 defines Brass Compass's design" in prose
-    assert (
-        "Match prop reference (Brass Compass). "
-        "Render strictly one single instance of each referenced hero prop."
-    ) in prose
-    # Unattached overflow prop retains text description
-    assert "Hero prop (Brass Lantern): Dented copper lantern" in prose
+    assert "Picture 5 defines the hero prop (Brass Compass)" in prose
+    assert "Brass Lantern (Dented copper lantern)" in prose
 
 
 def test_colliding_set_and_prop_slot_preserves_set_image_and_tags(
@@ -516,8 +505,8 @@ def test_colliding_set_and_prop_slot_preserves_set_image_and_tags(
     assert "13" not in still_graph  # single prop is not duplicated into prop_image_3
 
     still_prompt = shot.still.attempts[0].prompt
-    assert "@image1 shows the singer" in still_prompt
-    assert "@image2 shows the location" in still_prompt
+    assert "@image1 shows Aria's appearance" in still_prompt
+    assert "@image2 shows the location environment" in still_prompt
     assert "@image3 shows the hero prop (Brass Compass)" in still_prompt
     assert "@image4" not in still_prompt
 
@@ -530,8 +519,8 @@ def test_colliding_set_and_prop_slot_preserves_set_image_and_tags(
     assert "13" not in video_graph
 
     motion_prompt = shot.video.attempts[0].prompt
-    assert "Animate starting from @image1." in motion_prompt
-    assert "@image2 shows the singer" in motion_prompt
-    assert "@image3 shows the location" in motion_prompt
+    assert "Animate starting from @image1" in motion_prompt
+    assert "@image2 shows Aria's appearance" in motion_prompt
+    assert "@image3 shows the location environment" in motion_prompt
     assert "@image4 shows the hero prop (Brass Compass)" in motion_prompt
     assert "@image5" not in motion_prompt

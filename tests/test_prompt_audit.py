@@ -25,7 +25,7 @@ from mvdirector.models import (
 )
 from mvdirector.planning import prompt_audit
 
-_COMPOSER_SING = "sings with clear, natural mouth movement"
+_COMPOSER_SING = "Performer sings naturally in sync with the vocal phrasing"
 _PROSE_SHUT = "lips pressed tightly shut"
 
 
@@ -181,8 +181,12 @@ def test_audit_log_mode_and_composer_only_conflicts_never_rewrite(
     llm = _ScriptedLLM(
         claims={
             ("s001", "motion"): [
-                {"axis": "cut_mode", "value": "single_take", "quote": "no cuts"},
-                {"axis": "cut_mode", "value": "cuts", "quote": "Single continuous shot"},
+                {"axis": "cut_mode", "value": "single_take", "quote": "Single continuous shot"},
+                {
+                    "axis": "cut_mode",
+                    "value": "cuts",
+                    "quote": "preserving opening frame identity",
+                },
             ]
         }
     )

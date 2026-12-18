@@ -109,8 +109,8 @@ def test_grey_background_and_invariants_flow_from_bible_to_state_sheets(analysis
     assert manifest.character.invariants == "glowing cyan hoop earrings in both ears"
 
     base_prompt = prompts.sheet_prompt(manifest, "columns", background="grey")
-    assert "neutral gray studio background" in base_prompt
-    assert "FULL-BODY BACK" in base_prompt
+    assert "neutral 18% mid-gray studio background" in base_prompt
+    assert "full-body rear view" in base_prompt
 
     edit_prompt = prompts.state_sheet_prompt(manifest, "arcade", "columns", background="grey")
     assert "Keep glowing cyan hoop earrings in both ears." in edit_prompt
@@ -189,7 +189,7 @@ def test_reference_video_chaining_locking_and_runner_upload(
     assert len(arcade_videos) == 1
     assert fake_chain.upload_files == ["arcade_sheet.png", "scifi_video.mp4"]
     assert (
-        "Preserve the exact face, body proportions" in fake_chain.queued[0]["1"]["inputs"]["text"]
+        "Silent character turnaround reference video" in fake_chain.queued[0]["1"]["inputs"]["text"]
     )
 
     # Runner forwards locked reference_video into downstream lipsync video jobs.

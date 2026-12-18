@@ -57,7 +57,7 @@ def test_plate_style_ref_and_embed_set(project, analysis, tmp_path, sample_png) 
     assert len(styled["Neon City"]) == 1
     assert fake_style.upload_files == ["moodboard.png"]
     assert (
-        "matching the visual style, color palette, and mood"
+        "Match the visual style and palette of the reference plate"
         in fake_style.queued[0]["1"]["inputs"]["text"]
     )
 
@@ -108,8 +108,8 @@ def test_plate_style_ref_and_embed_set(project, analysis, tmp_path, sample_png) 
     assert len(embedded["Retro Arcade"]) == 1
     assert fake_embed.upload_files == ["neon_city.png"]
     prompt = fake_embed.queued[0]["1"]["inputs"]["text"]
-    assert "in its own room layout, camera angle, and lighting" in prompt
-    assert "incorporating the scene from the reference image ('Neon City')" in prompt
+    assert "Using Neon City as spatial context" in prompt
+    assert "Retro Arcade" in prompt
 
 
 def test_plates_generate_cli_rejects_both_style_ref_and_embed_set(

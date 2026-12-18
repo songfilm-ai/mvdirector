@@ -199,17 +199,25 @@ class SetReply(_Reply):
     set_dressing: list[str] = Field(default_factory=list)
     movement: str = ""
     parent_set: str | None = None
+    is_exterior: bool | None = None
+    lighting: str = ""
 
     @field_validator("set_dressing", mode="before")
     @classmethod
     def _coerce_set_dressing(cls, value: object) -> object:
         return _none_to_list(value)
 
+    @field_validator("lighting", mode="before")
+    @classmethod
+    def _coerce_set_lighting(cls, value: object) -> object:
+        return _coerce_text(value)
+
 
 class PropReply(_Reply):
     id: str
     name: str
     description: str = ""
+    is_plural: bool = False
     sections: list[str] = Field(default_factory=list)
 
     @field_validator("id", mode="before")
@@ -493,6 +501,7 @@ class BibleReply(_Reply):
     appearance: str = ""
     invariants: str = ""
     style: str
+    is_realistic_style: bool | None = None
     palette: str
     lighting: str
     dominant_hues: list[str] = Field(default_factory=list)
@@ -583,6 +592,11 @@ class ShotCreative(_Reply):
     setting: str
     still_prompt: str
     motion_prompt: str
+    still_scene: str = ""
+    motion_action: str = ""
+    camera_move: str = ""
+    face_visibility: str = ""
+    diegetic_text: str | None = None
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
     character: str | None = None
@@ -1808,6 +1822,7 @@ def _write_bible(
             id=_unique_id(p.id, seen_prop_ids),
             name=p.name,
             description=p.description,
+            is_plural=bool(p.is_plural),
             sections=p.sections,
         )
         for p in bible.props[:max_props]
@@ -1836,6 +1851,7 @@ def _write_bible(
             interpretation=_build_interpretation(bible.interpretation),
             concept=bible.concept,
             style=bible.style,
+            is_realistic_style=bible.is_realistic_style,
             palette=bible.palette,
             lighting=bible.lighting,
             dominant_hues=[h.strip() for h in bible.dominant_hues if h.strip()],
@@ -3046,6 +3062,15 @@ def _fix_mismatched_singer_prompt(
     shot.motion_prompt = _replace_character_mentions(
         shot.motion_prompt, wrong_ids, target, characters
     )
+    if shot.spec is not None:
+        if shot.spec.still_scene:
+            shot.spec.still_scene = _replace_character_mentions(
+                shot.spec.still_scene, wrong_ids, target, characters
+            )
+        if shot.spec.motion_action:
+            shot.spec.motion_action = _replace_character_mentions(
+                shot.spec.motion_action, wrong_ids, target, characters
+            )
 
 
 _LOW_REGISTER_RE = re.compile(
@@ -5147,9 +5172,21 @@ def _ask_for_batch(
         shots_system = f"{prompts.SHOTS_SYSTEM}\n\n{prompts.NARRATIVE_SHOTS_ADDENDUM}"
     else:
         shots_system = prompts.SHOTS_SYSTEM
+    # Emit structured cache boundaries: static Bible/cast/sets/props prefix is cacheable,
+    # while per-batch shot details remain dynamic (immune to system prompt or text-anchor changes).
+    split_idx = next(
+        (i for i, chunk in enumerate(lines) if chunk.startswith("SHOTS\n")),
+        len(lines),
+    )
+    static_prefix = "\n\n".join(lines[:split_idx])
+    dynamic_suffix = "\n\n".join(lines[split_idx:])
+    batch_blocks = [
+        *([] if not static_prefix else [text_block(static_prefix, cacheable=True)]),
+        *([] if not dynamic_suffix else [text_block(dynamic_suffix, cacheable=False)]),
+    ]
     reply = llm.complete_json(
         system=shots_system,
-        content=[text_block("\n\n".join(lines))],
+        content=batch_blocks or [text_block("\n\n".join(lines))],
         schema=ShotBatchReply,
     )
     return {item.id: item for item in reply.shots}
@@ -5924,6 +5961,82 @@ def _reconcile_shot_framing_prompts(shot: Shot) -> None:
     shot.motion_prompt = _reconcile_tight_framing_prompt(
         shot.motion_prompt, shot.framing, shows_singer=shows_singer
     )
+    if shot.spec is not None and shot.spec.framing is not shot.framing:
+        shot.spec = shot.spec.model_copy(update={"framing": shot.framing})
+
+
+_SPEC_FRAMING_CLAUSE_RE = re.compile(
+    r"(?:\b(?:an?|the)\s+)?\b(?:extreme\s+wide|establishing\s+wide|wide\s+(?:establishing\s+)?shot|"
+    r"wide\s+establishing|full[- ]body(?:\s+shot)?|medium\s+wide|medium\s+shot|"
+    r"waist[- ]up|medium\s+close[- ]up|chest[- ]up|head[- ]and[- ]shoulders|"
+    r"extreme\s+close[- ]up|tight\s+close[- ]up|close[- ]up)\b(?:\s+of\b)?",
+    re.IGNORECASE,
+)
+_SPEC_CAMERA_CLAUSE_RE = re.compile(
+    r"(?:\b(?:as|while)\s+)?(?:\bthe\s+)?\b(?:"
+    r"locked[- ]off\s+camera|static\s+camera|tripod[- ]locked|stationary\s+camera|"
+    r"camera\s+remains\s+still|no\s+camera\s+movement|steady\s+camera|camera\s+stays\s+stable|"
+    r"(?:gentle|slow|firm,\s+smooth|smooth)\s+push[- ]in|"
+    r"whip[- ]?pan|crash[- ]?zoom|rapid\s+(?:pan|dolly|orbit|tracking|zoom)|"
+    r"camera\s+(?:orbits?|tracks?|dollies|pans?|sweeps?|pushes?\s+in|pulls?\s+back)|"
+    r"handheld\s+(?:tracking|shake|chase)|sweeping\s+crane"
+    r")\b[^,.;!?]*",
+    re.IGNORECASE,
+)
+_SPEC_MOUTH_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"lips?\s+(?:sealed|closed|pressed\s+shut)|mouth\s+(?:closed|shut)|"
+    r"keep\s+lips?\s+(?:naturally\s+)?closed|silent\s+closed\s+mouth|"
+    r"singing\s+(?:open[- ]mouthed|expressively|lyrics|the\s+chorus|aloud)|"
+    r"mouth\s+wide\s+open|open[- ]vowel\s+singing|belting\s+lyrics"
+    r")\b[^,.;!?]*",
+    re.IGNORECASE,
+)
+
+
+def _tidy_spec_prose(text: str) -> str:
+    cleaned = re.sub(r"\s+([,.;!?])", r"\1", text)
+    cleaned = re.sub(r"([,;:]){2,}", r"\1", cleaned)
+    cleaned = re.sub(r"(?:^|\.\s+)[,;:]\s*", lambda m: ". " if "." in m.group(0) else "", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;:-")
+    if cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    if cleaned and cleaned[-1] not in ".!?":
+        cleaned += "."
+    return cleaned
+
+
+def _clean_spec_still_scene(text: str) -> str:
+    """Strip framing labels owned by typed ``ShotSpec.framing`` from ``still_scene`` prose."""
+    raw = (text or "").strip()
+    if not raw or not _SPEC_FRAMING_CLAUSE_RE.search(raw):
+        return raw
+    stripped = _SPEC_FRAMING_CLAUSE_RE.sub(" ", raw)
+    cleaned = _tidy_spec_prose(stripped)
+    return cleaned or raw
+
+
+def _clean_spec_motion_action(text: str) -> str:
+    """Strip camera-move and mouth-state clauses owned by typed ``ShotSpec`` fields."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    if not (_SPEC_CAMERA_CLAUSE_RE.search(raw) or _SPEC_MOUTH_CLAUSE_RE.search(raw)):
+        return raw
+    kept: list[str] = []
+    for sent in re.split(r"(?<=[.!?])\s+", raw):
+        part = _SPEC_CAMERA_CLAUSE_RE.sub("", sent)
+        part = _SPEC_MOUTH_CLAUSE_RE.sub("", part)
+        part = re.sub(
+            r"\b(?:with|as|while|and)\s*(?=[,.;!?]|$)",
+            "",
+            part,
+            flags=re.IGNORECASE,
+        )
+        part = _tidy_spec_prose(part)
+        if part and len(part.rstrip(".!?").split()) >= 2:
+            kept.append(part)
+    return " ".join(kept) if kept else "Natural, subtle movement in frame."
 
 
 def _apply_creative(
@@ -6049,6 +6162,41 @@ def _apply_creative(
     shot.look_direction = creative.look_direction
     shot.ots_shoulder = creative.ots_shoulder
     shot.still_prompt = creative.still_prompt
+    # Populate hybrid v2.0 ShotSpec directly from planner reply.
+    from mvdirector.models import (
+        CameraAnglePreset,
+        CameraMove,
+        FaceVisibilityMode,
+        ShotSpec,
+    )
+    from mvdirector.planning.resolver import parse_camera_angle_preset, parse_camera_move
+
+    parsed_angle = parse_camera_angle_preset(creative.camera_angle) or CameraAnglePreset.EYE_LEVEL
+    parsed_move = (
+        parse_camera_move(creative.camera_move or creative.motion_prompt) or CameraMove.STATIC
+    )
+    raw_vis = (creative.face_visibility or "").strip().lower().replace("-", "_")
+    try:
+        parsed_vis = (
+            FaceVisibilityMode(raw_vis)
+            if raw_vis
+            else (FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE)
+        )
+    except ValueError:
+        parsed_vis = (
+            FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE
+        )
+    raw_still_scene = (creative.still_scene or creative.still_prompt or "").strip()
+    raw_motion_action = (creative.motion_action or creative.motion_prompt or "").strip()
+    shot.spec = ShotSpec(
+        framing=shot.framing,
+        camera_angle=parsed_angle,
+        camera_move=parsed_move,
+        face_visibility=parsed_vis,
+        still_scene=_clean_spec_still_scene(raw_still_scene),
+        motion_action=_clean_spec_motion_action(raw_motion_action),
+        diegetic_text=creative.diegetic_text,
+    )
     if shot.props:
         kept_props: list[str] = []
         for pid in shot.props:
@@ -6073,7 +6221,18 @@ def _apply_creative(
             or bool(characters and _characters_in_text(creative.motion_prompt, characters))
         )
     ):
-        shot.motion_prompt = _BROLL_PACE_MOTION[pace_label(shot.intensity)]
+        broll_pace = pace_label(shot.intensity)
+        shot.motion_prompt = _BROLL_PACE_MOTION[broll_pace]
+        if shot.spec is not None:
+            shot.spec = shot.spec.model_copy(
+                update={
+                    "face_visibility": FaceVisibilityMode.NONE,
+                    "camera_move": (
+                        CameraMove.STATIC if broll_pace == "calm" else CameraMove.SLOW_PUSH_IN
+                    ),
+                    "motion_action": _clean_spec_motion_action(shot.motion_prompt),
+                }
+            )
     else:
         shot.motion_prompt = creative.motion_prompt
     if not reconcile_empty_scene_lipsync_shot(
@@ -6410,6 +6569,15 @@ def apply_rule_based_cutaway(
         else f"inside the uninhabited {setting_bare}, empty space"
     )
 
+    from mvdirector.models import (
+        CameraAnglePreset,
+        CameraMove,
+        FaceVisibilityMode,
+        ShotSpec,
+    )
+
+    cutaway_move = CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN
+
     if prop is not None:
         shot.framing = (
             preferred_framing
@@ -6422,15 +6590,21 @@ def apply_rule_based_cutaway(
         )
         prop_ref = f"the {prop_bare}"
         prop_action = "in motion" if collective_atmosphere else "resting"
-        shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of {prop_ref} {prop_action} {space_phrase}, "
-            f"{mood_clause}."
-        )
+        scene_body = f"{prop_ref} {prop_action} {space_phrase}, {mood_clause}."
+        shot.still_prompt = f"{_FRAMING_PHRASE[shot.framing]} of {scene_body}"
         shot.motion_prompt = _build_cutaway_motion(
             pace,
             prop_ref=prop_ref,
             section_mood=section_mood,
             collective_atmosphere=collective_atmosphere,
+        )
+        shot.spec = ShotSpec(
+            framing=shot.framing,
+            camera_angle=CameraAnglePreset.EYE_LEVEL,
+            camera_move=cutaway_move,
+            face_visibility=FaceVisibilityMode.NONE,
+            still_scene=scene_body[0].upper() + scene_body[1:],
+            motion_action=_clean_spec_motion_action(shot.motion_prompt),
         )
         return
 
@@ -6458,28 +6632,30 @@ def apply_rule_based_cutaway(
 
     if dressing:
         subject = " and ".join(dressing)
-        shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of {subject} {ambient_space_phrase}, {mood_clause}."
-        )
+        scene_body = f"{subject} {ambient_space_phrase}, {mood_clause}."
     elif motif:
-        shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of {motif} {ambient_space_phrase}, {mood_clause}."
-        )
+        scene_body = f"{motif} {ambient_space_phrase}, {mood_clause}."
     elif scene_desc:
-        shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail "
-            f"{ambient_space_phrase}, featuring {scene_desc}, {mood_clause}."
+        scene_body = (
+            f"an atmospheric architectural detail {ambient_space_phrase}, "
+            f"featuring {scene_desc}, {mood_clause}."
         )
     else:
-        shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail "
-            f"{ambient_space_phrase}, {mood_clause}."
-        )
+        scene_body = f"an atmospheric architectural detail {ambient_space_phrase}, {mood_clause}."
+    shot.still_prompt = f"{_FRAMING_PHRASE[shot.framing]} of {scene_body}"
     shot.motion_prompt = _build_cutaway_motion(
         pace,
         prop_ref=None,
         section_mood=section_mood,
         collective_atmosphere=collective_atmosphere,
+    )
+    shot.spec = ShotSpec(
+        framing=shot.framing,
+        camera_angle=CameraAnglePreset.EYE_LEVEL,
+        camera_move=cutaway_move,
+        face_visibility=FaceVisibilityMode.NONE,
+        still_scene=scene_body[0].upper() + scene_body[1:],
+        motion_action=_clean_spec_motion_action(shot.motion_prompt),
     )
 
 
@@ -6492,6 +6668,13 @@ def _apply_rule_based(
     if shot.type is ShotType.BROLL:
         apply_rule_based_cutaway(shot, bible=bible, preferred_framing=preferred_framing)
         return
+    from mvdirector.models import (
+        CameraAnglePreset,
+        CameraMove,
+        FaceVisibilityMode,
+        ShotSpec,
+    )
+
     pace = pace_label(shot.intensity)
     energy = "high-energy" if pace == "high" else "restrained"
     shot.setting = shot.setting or "performance stage"
@@ -6505,6 +6688,14 @@ def _apply_rule_based(
         shot.motion_prompt = (
             "The singer performs the line to camera with natural head movement. Slow push-in."
         )
+        shot.spec = ShotSpec(
+            framing=shot.framing,
+            camera_angle=CameraAnglePreset.EYE_LEVEL,
+            camera_move=CameraMove.SLOW_PUSH_IN,
+            face_visibility=FaceVisibilityMode.FRONTAL,
+            still_scene=(f"The singer singing directly to camera, {energy} mood, {shot.setting}."),
+            motion_action="The singer performs the line to camera with natural head movement.",
+        )
         return
     shot.still_prompt = (
         f"{_FRAMING_PHRASE[shot.framing]} of the singer moving to the music, not singing, "
@@ -6512,6 +6703,14 @@ def _apply_rule_based(
     )
     shot.motion_prompt = (
         f"The singer moves with the music, mouth closed, not singing. {_PACE_MOTION[pace]}"
+    )
+    shot.spec = ShotSpec(
+        framing=shot.framing,
+        camera_angle=CameraAnglePreset.EYE_LEVEL,
+        camera_move=CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+        still_scene=f"The singer moving to the music, {energy} mood, {shot.setting}.",
+        motion_action="The singer moves naturally with the music.",
     )
 
 
@@ -6589,7 +6788,7 @@ def _normalize_dominant_hues(
     palette_candidates: list[str] = []
     if any(w in style_low for w in ("neon", "cyber", "synth", "noir")):
         palette_candidates.extend(["cobalt blue", "sodium amber"])
-    if any(w in style_low for w in ("pastel", "dream", "pop")):
+    if re.search(r"\b(?:pastel|dream|pop)\b", style_low):
         palette_candidates.extend(["warm rose", "sky blue"])
     if analysis.blind_gut is not None:
         temp = analysis.blind_gut.physical_temperature.sensory_coordinates.temperature_warm_to_cold
@@ -7835,6 +8034,17 @@ def _apply_doc2_guards(
             shot.motion_prompt = _scrub_literal_traps(
                 shot.motion_prompt, interp.literal_traps, replacement
             )
+            if shot.spec is not None:
+                shot.spec = shot.spec.model_copy(
+                    update={
+                        "still_scene": _scrub_literal_traps(
+                            shot.spec.still_scene, interp.literal_traps, replacement
+                        ),
+                        "motion_action": _scrub_literal_traps(
+                            shot.spec.motion_action, interp.literal_traps, replacement
+                        ),
+                    }
+                )
         shot.visual_setup = _resolve_initial_setup(shot, creative, bible, duration)
 
     # 2. Setup A-E <= 45s early-burn rationing guard

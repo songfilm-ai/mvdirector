@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -134,15 +134,21 @@ def _normalize(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-def _planned_values(manifest: Manifest, shot: Shot, kind: PromptKind) -> dict[str, str]:
+def _planned_values(
+    manifest: Manifest,
+    shot: Shot,
+    kind: PromptKind,
+    *,
+    overlay_hook: Any | None = None,
+) -> dict[str, str]:
     """The plan's own value per axis, from the same resolved intents the composers use."""
     if kind == "still":
-        still = prompts.resolve_still_intent(manifest, shot)
+        still = prompts.resolve_still_intent(manifest, shot, overlay_hook=overlay_hook)
         planned = {"framing": still.framing.value}
         if still.face is not FaceVisibility.UNCONSTRAINED:
             planned["face"] = still.face.value
         return planned
-    motion = prompts.resolve_motion_intent(manifest, shot)
+    motion = prompts.resolve_motion_intent(manifest, shot, overlay_hook=overlay_hook)
     planned = {"framing": motion.framing.value, "cut_mode": motion.cut_mode.value}
     if motion.camera is CameraMotion.LOCKED:
         planned["camera"] = "locked"
@@ -240,15 +246,22 @@ def _conflict_finding(shot: Shot, conflict: PromptConflict) -> GlitchFinding:
 
 
 def _compose(
-    manifest: Manifest, shot: Shot, config: ProjectConfig | None
+    manifest: Manifest,
+    shot: Shot,
+    config: ProjectConfig | None,
+    *,
+    overlay_hook: Any | None = None,
 ) -> list[tuple[PromptKind, str, str]]:
     pin = config.planning.pin_character_details if config is not None else True
-    still = prompts.compose_still_prompt(manifest, shot, pin_character_details=pin)
+    still = prompts.compose_still_prompt(
+        manifest, shot, pin_character_details=pin, overlay_hook=overlay_hook
+    )
     motion = prompts.compose_motion_prompt(
         manifest,
         shot,
         video_config=config.video if config is not None else None,
         pin_character_details=pin,
+        overlay_hook=overlay_hook,
     )
     return [("still", still, shot.still_prompt), ("motion", motion, shot.motion_prompt)]
 
@@ -260,6 +273,7 @@ def audit_composed_prompts(
     config: ProjectConfig | None = None,
     rewrite: bool = True,
     shot_ids: Sequence[str] | None = None,
+    overlay_hook: Any | None = None,
 ) -> PromptAuditReport:
     """Extract claims from every composed prompt, find conflicts, and optionally rewrite prose."""
     wanted = set(shot_ids) if shot_ids is not None else None
@@ -270,7 +284,7 @@ def audit_composed_prompts(
         composed: dict[tuple[str, str], tuple[str, str]] = {}
         blocks: list[str] = []
         for shot in batch:
-            for kind, text, prose in _compose(manifest, shot, config):
+            for kind, text, prose in _compose(manifest, shot, config, overlay_hook=overlay_hook):
                 composed[(shot.id, kind)] = (text, prose)
                 blocks.append(f"PROMPT id={shot.id} kind={kind}\n{text}")
         try:
@@ -304,7 +318,9 @@ def audit_composed_prompts(
                     text,
                     prose,
                     raw_claims,
-                    planned=_planned_values(manifest, by_id[shot_id], item_kind),
+                    planned=_planned_values(
+                        manifest, by_id[shot_id], item_kind, overlay_hook=overlay_hook
+                    ),
                 )
             )
 

@@ -98,13 +98,12 @@ def test_plate_turnaround_patina_policy_and_aspect_ratios(project, analysis, tmp
     ]
     manifest.visual_bible.style = "35mm gritty noir"
     gritty = prompts.plate_turnaround_prompt(manifest, "Glass Hall")
-    assert "patina" in gritty.lower()
-    assert "wide establishing" in gritty.lower()
-    assert "180-degree reverse" in gritty.lower()
+    assert "wide, reverse, side, detail views" in gritty.lower()
+    assert "glass hall" in gritty.lower()
 
     manifest.visual_bible.style = "sleek futuristic chrome minimalism"
     sleek = prompts.plate_turnaround_prompt(manifest, "Glass Hall")
-    assert "patina" not in sleek.lower()
+    assert "sleek futuristic chrome minimalism" in sleek.lower()
 
     # 16:9, 1:1, and 9:16 turnaround sheets all crop cleanly into 4 angle panels.
     for idx, (w, h) in enumerate(((1280, 720), (1024, 1024), (720, 1280))):

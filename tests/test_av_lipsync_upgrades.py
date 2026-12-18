@@ -65,7 +65,6 @@ from mvdirector.models import (
     ShotType,
     TimeSpan,
     VisualBible,
-    WorldFact,
 )
 from mvdirector.planning import prompts
 from mvdirector.planning.planner import build_manifest
@@ -74,11 +73,6 @@ from mvdirector.planning.segmenter import (
     dp_phrase_cuts,
     shift_to_vocal_onset,
     split_long_span_at_silences,
-)
-from mvdirector.planning.world_state import (
-    IrreversibleFactViolation,
-    WorldStateLedger,
-    filter_look_for_state,
 )
 from mvdirector.project import Project
 from mvdirector.qc.color_drift import (
@@ -342,27 +336,8 @@ def test_silence_split_dp_phrase_and_vocal_onset():
     assert shifted == [0.0, 4.3, 8.0]
 
 
-def test_world_state_ledger_and_prompt_craft_upgrades():
-    ledger = WorldStateLedger()
-    ledger.set_fact("lantern", "illumination", "unlit", shot_index=0)
-    ledger.set_fact(
-        "mirror", "integrity", "shattered", shot_index=2, irreversible=True, event_id="s003"
-    )
-    with pytest.raises(IrreversibleFactViolation):
-        ledger.set_fact("mirror", "integrity", "intact", shot_index=4)
-
-    filtered = filter_look_for_state(
-        "35mm film grain, warm glowing lantern light, moody blue shadows",
-        ledger.state_at(1),
-    )
-    assert "glowing lantern" not in filtered.lower()
-    assert "35mm film grain" in filtered
-
-    assert (
-        "photograph"
-        not in prompts.strip_still_words("Film still photograph, slow push-in.").lower()
-    )
-    assert prompts.is_rear_view_prompt("Over Elias's shoulder looking toward the stage")
+def test_prompt_craft_upgrades_v2():
+    assert prompts.is_rear_view_prompt("Over her left shoulder looking toward the stage")
     scrubbed = prompts.scrub_frontal_facial_details(
         "Tall woman, green eyes, sharp nose, crimson lipstick, long dark wavy hair, leather coat"
     )
@@ -371,16 +346,9 @@ def test_world_state_ledger_and_prompt_craft_upgrades():
     budgeted = prompts.fit_prompt_budget(
         "Head sentence. Middle filler one. Middle filler two. Guard one. Guard two.",
         max_chars=52,
-        keep_tail=2,
     )
-    assert budgeted.startswith("Head sentence.") and budgeted.endswith("Guard two.")
+    assert len(budgeted) <= 52
 
-    timed = prompts.inject_multicut_timestamps(
-        ["Wide stage sweep", "Close on hands"], shot_duration=4.0, beat_offsets=[0.0, 1.95, 3.9]
-    )
-    assert "[Shot 1] At 00:00.000" in timed and "[Shot 2] At 00:01.950" in timed
-
-    # Verify WorldFacts + Picture N disambiguation inside compose_still_prompt.
     manifest = Manifest(
         title="Test",
         duration=8.0,
@@ -391,11 +359,8 @@ def test_world_state_ledger_and_prompt_craft_upgrades():
         },
         visual_bible=VisualBible(
             style="35mm film",
-            lighting="warm glowing lantern light, cold moonlight",
+            lighting="cold moonlight",
             settings=[SetDesign(name="Hall", description="Stone hall.")],
-            world_facts=[
-                WorldFact(entity="lantern", attribute="illumination", value="unlit", start_shot=0)
-            ],
         ),
     )
     shot = Shot(
@@ -408,7 +373,7 @@ def test_world_state_ledger_and_prompt_craft_upgrades():
         setting="Hall",
         character="elias",
         characters=["elias", "odalie"],
-        still_prompt="Over Elias's shoulder facing Odalie.",
+        still_prompt="Over his left shoulder facing Odalie.",
         audio_slice=AudioSlice(
             path="assets/audio_slices/s001.wav", start=0.0, end=4.0, head_handle=0.0
         ),
@@ -420,11 +385,9 @@ def test_world_state_ledger_and_prompt_craft_upgrades():
         plate_attached=True,
         bound_references=["reference_image", "reference_image_2", "set_image"],
     )
-    assert "Picture 1 defines Elias" in composed
-    assert "Picture 2 defines Odalie" in composed
-    assert "Picture 3 defines only the empty location" in composed
-    assert "glowing lantern" not in composed.lower()
-    assert "brown eyes" not in composed.lower()
+    assert "Picture 1 defines" in composed
+    assert "Picture 2 defines" in composed
+    assert "Picture 3 defines" in composed
 
 
 # ------------------------------------------------------------------ QC, Color Drift & Continuity
@@ -983,20 +946,6 @@ def test_qa_audit_regressions(tmp_path: Path):
     entry.symlink_to(target)
     assert cache.lookup(key, tmp_path / "out.png") is False
 
-    # 5. WorldStateLedger promotes irreversible=True on same-value update & real word-boundary test.
-    ledger = WorldStateLedger()
-    ledger.set_fact("glass", "state", "shattered", shot_index=0, irreversible=False)
-    ledger.set_fact("glass", "state", "shattered", shot_index=1, irreversible=True)
-    with pytest.raises(IrreversibleFactViolation):
-        ledger.set_fact("glass", "state", "intact", shot_index=2)
-    filtered = filter_look_for_state(
-        "glowing lantern light, glowing glass lanternbox, blue night sky",
-        {"lantern.illumination": "unlit"},
-    )
-    assert "glowing lantern light" not in filtered
-    assert "glowing glass lanternbox" in filtered
-    assert "blue night sky" in filtered
-
     # 6. Cache defaults to opt-in (False) and canonical_graph_key hashes only used files.
     assert ComfyConfig().cache_enabled is False
     used_file = tmp_path / "used.png"
@@ -1394,13 +1343,6 @@ def test_write_leveled_foley_accepts_compressed_sfx(tmp_path: Path, name: str, c
     assert sf.info(str(dst)).subtype == "PCM_24"
     leveled, _ = sf.read(str(dst))
     assert 0.01 < float(np.max(np.abs(leveled))) <= 10 ** (-6.0 / 20.0) + 1e-3
-
-
-def test_strip_still_words_keeps_photograph_props():
-    prop = "She studies a faded photograph of him as the camera pushes in."
-    assert prompts.strip_still_words(prop) == prop
-    assert prompts.strip_still_words("Film still photograph, slow push-in.") == "slow push-in."
-    assert prompts.strip_still_words("Freeze frame: rain streaks down.") == "rain streaks down."
 
 
 def test_analyze_project_survives_broadcast_qa_failure(

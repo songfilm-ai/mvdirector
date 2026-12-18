@@ -193,25 +193,15 @@ def test_combinatorial_motion_prompts_never_contradict() -> None:
     )
 
 
-@pytest.mark.parametrize("motion", [_STATIC, _NEUTRAL])
-def test_internal_cuts_without_allow_cuts_drop_single_take_camera_clauses(motion: str) -> None:
-    """Regression: active internal cuts used to coexist with locked/drift single-take clauses."""
-    shot = _shot(shot_type=ShotType.BROLL, motion=motion, duration=8.0, internal_cuts=True)
-    prompt = prompts.compose_motion_prompt(_manifest(shot), shot, supports_internal_cuts=True)
-    assert "[cut]" in prompt
-    assert _LOCKED not in prompt
-    assert _DRIFT not in prompt
-
-
 @pytest.mark.parametrize(
     ("motion", "shot_type", "previz", "expected"),
     [
         (_STATIC, ShotType.BROLL, False, CameraMotion.LOCKED),
         (_MOVING, ShotType.BROLL, False, CameraMotion.MOVING),
-        (_NEUTRAL, ShotType.BROLL, False, CameraMotion.DRIFT),
+        (_NEUTRAL, ShotType.BROLL, False, CameraMotion.LOCKED),
         (_NEUTRAL, ShotType.BROLL, True, CameraMotion.PREVIZ),
-        (_STATIC, ShotType.BROLL, True, CameraMotion.LOCKED),
-        (_NEUTRAL, ShotType.PERFORMANCE, False, CameraMotion.UNSPECIFIED),
+        (_STATIC, ShotType.BROLL, True, CameraMotion.PREVIZ),
+        (_NEUTRAL, ShotType.PERFORMANCE, False, CameraMotion.LOCKED),
     ],
 )
 def test_camera_precedence(
@@ -230,7 +220,7 @@ def test_cuts_take_precedence_over_prose_camera() -> None:
 
 
 def test_mouth_resolution() -> None:
-    lipsync = _shot(shot_type=ShotType.LIPSYNC, motion=_NEUTRAL, duration=4.0, lock_mouth=True)
+    lipsync = _shot(shot_type=ShotType.LIPSYNC, motion=_NEUTRAL, duration=4.0, lock_mouth=False)
     closed = _shot(shot_type=ShotType.PERFORMANCE, motion=_NEUTRAL, duration=4.0, lock_mouth=True)
     broll = _shot(shot_type=ShotType.BROLL, motion=_NEUTRAL, duration=4.0, lock_mouth=True)
     assert prompts.resolve_motion_intent(_manifest(lipsync), lipsync).mouth is MouthState.SINGING

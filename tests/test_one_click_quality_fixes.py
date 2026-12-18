@@ -41,20 +41,11 @@ class _DummyReply(BaseModel):
 
 
 def test_sheet_studio_forbids_panel_text_labels() -> None:
-    assert "FRONT / SIDE" not in prompts.SHEET_STUDIO
-    assert "No text, no labels" in prompts.SHEET_STUDIO
     for layout in ("row", "grid", "columns"):
         studio = prompts._sheet_studio(layout, "white")
         assert "FRONT / SIDE" not in studio
         assert "FRONTAL / PROFILE" not in studio
         assert "No text, no labels" in studio
-
-
-def test_shots_system_includes_lipsync_mouth_and_closeup_and_motion_rules() -> None:
-    assert "softly closed, or barely parted" in prompts.SHOTS_SYSTEM
-    assert "extreme mouth-only or eye-only" in prompts.SHOTS_SYSTEM
-    assert "Hold one primary set across each musical section" in prompts.SHOTS_SYSTEM
-    assert "Reliable camera motion" in prompts.SHOTS_SYSTEM
 
 
 def test_solo_vocals_locks_singing_to_primary_protagonist() -> None:

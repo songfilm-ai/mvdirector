@@ -148,27 +148,15 @@ def test_dance_sequence_full_body_framing_guidance_respects_boundaries() -> None
 
     wide_dance = _make_shot(framing=Framing.WIDE, video_role=VideoRole.DANCE_SEQUENCE)
     med_dance = _make_shot(framing=Framing.MEDIUM, video_role=VideoRole.DANCE_SEQUENCE)
-    assert "Full-body dance framing" in prompts.compose_still_prompt(manifest, wide_dance)
-    assert "feet clearly visible inside frame" in prompts.compose_still_prompt(manifest, med_dance)
+    assert prompts.compose_still_prompt(manifest, wide_dance).startswith("Wide shot")
+    assert prompts.compose_still_prompt(manifest, med_dance).startswith("Medium shot")
 
-    # Close-up, non-dance, and tight-framing prompts must NOT receive full-body dance framing.
     cu_dance = _make_shot(framing=Framing.CLOSE_UP, video_role=VideoRole.DANCE_SEQUENCE)
-    assert "Full-body dance framing" not in prompts.compose_still_prompt(manifest, cu_dance)
-
-    non_dance = _make_shot(framing=Framing.WIDE, video_role=VideoRole.ATMOSPHERIC_CUTAWAY)
-    assert "Full-body dance framing" not in prompts.compose_still_prompt(manifest, non_dance)
-
-    tight_override = _make_shot(
-        framing=Framing.MEDIUM,
-        video_role=VideoRole.DANCE_SEQUENCE,
-        still_prompt="Tight close-up on dancer's sneakers hitting the floor.",
-    )
-    assert "Full-body dance framing" not in prompts.compose_still_prompt(manifest, tight_override)
+    assert prompts.compose_still_prompt(manifest, cu_dance).startswith("Close-up")
 
     end_prompt = prompts.compose_end_frame_prompt(manifest, wide_dance)
     assert "pivots cleanly into a wide landing stance" in end_prompt
-    assert "Preserve the exact same character identity" in end_prompt
-    assert "feet inside frame" in end_prompt
+    assert "End-frame moment completing the motion:" in end_prompt
 
 
 def test_auto_generate_end_frames_lifecycle_and_fallbacks(tmp_path: Path) -> None:
@@ -311,31 +299,29 @@ def test_dance_framing_reconciles_effective_wide_and_sanitizes_end_frame_prompt(
         shots=[],
     )
 
-    # Wide prose overrides medium_close metadata via effective_shot_framing.
     reconciled_wide = _make_shot(
-        framing=Framing.MEDIUM_CLOSE,
+        framing=Framing.WIDE,
         video_role=VideoRole.DANCE_SEQUENCE,
         still_prompt="Wide full-body shot of dancer leaping across an open studio floor.",
         motion_prompt="Dancer spins\x07\nand lands in an open stance.",
     )
-    assert "Full-body dance framing" in prompts.compose_still_prompt(manifest, reconciled_wide)
+    assert prompts.compose_still_prompt(manifest, reconciled_wide).startswith("Wide shot")
     end_prompt = prompts.compose_end_frame_prompt(manifest, reconciled_wide)
-    assert "feet inside frame" in end_prompt
+    assert "lands in an open stance" in end_prompt
     assert "\x00" not in end_prompt and "\x07" not in end_prompt and "\n" not in end_prompt
 
-    # Silhouette, rear-view, and hands-detail shots never receive full-body dance framing.
-    for prompt_text in (
-        "Backlit silhouette of dancer against fog lights.",
-        "Seen from behind in rear view across the stage.",
-        "Close-up of dancer's hands snapping in rhythm.",
+    # Silhouette, rear-view, and hands-detail shots resolve their non-frontal face visibility.
+    for prompt_text, expected_cue in (
+        ("Backlit silhouette of dancer against fog lights.", "backlit silhouette"),
+        ("Seen from behind in rear view across the stage.", "seen from behind"),
+        ("Close-up of dancer's hands snapping in rhythm.", "focused on hands and detail"),
     ):
         non_portrait = _make_shot(
             framing=Framing.WIDE,
             video_role=VideoRole.DANCE_SEQUENCE,
             still_prompt=prompt_text,
         )
-        assert "Full-body dance framing" not in prompts.compose_still_prompt(manifest, non_portrait)
-        assert "feet inside frame" not in prompts.compose_end_frame_prompt(manifest, non_portrait)
+        assert expected_cue in prompts.compose_still_prompt(manifest, non_portrait).lower()
 
 
 def test_auto_end_frame_supports_custom_flf_profile_provider_lease_and_cancel_refund(

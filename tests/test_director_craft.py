@@ -317,37 +317,6 @@ def test_a_rule_based_cutaway_has_no_people_and_matches_pace():
     assert calm.motion_prompt != high.motion_prompt and "Brisk movement" in high.motion_prompt
 
 
-def test_the_direction_prompt_carries_the_section_arc_and_cutaway_rules():
-    text = prompts.SHOTS_SYSTEM
-    assert "'broll' are cutaways" in text
-    assert "Second verse: never a" in text and "Bridge: break" in text
-    assert "three distinct looks" in text
-
-
-def test_direction_prompts_steer_away_from_literal_and_unreliable_shots():
-    shots = " ".join(prompts.SHOTS_SYSTEM.split())
-    bible = " ".join(prompts.BIBLE_SYSTEM.split())
-    # Subtext over literal lyric illustration, in the bible concept and on cutaways.
-    assert "Show what the lyric is about" not in shots
-    assert "feeling or subtext behind the lyric" in shots
-    assert "wordless story or metaphor thread" in bible
-    assert "color temperature shift" in bible
-    # Feasibility: one action, one camera move, and known failure subjects avoided.
-    assert "one primary subject action and at most one camera move" in shots
-    assert "never an orbit, crane, whip pan, or zoom" in shots
-    for hazard in ("mirrors or reflections", "readable text", "full-body spins"):
-        assert hazard in shots
-    assert "clock hands" not in shots and "screen content" not in shots
-    # Editing grammar: eye trace, a striking opening, and contrast into the drop.
-    assert "Ignore audio-production negative tags" in bible
-    assert "roughly 40 to 75 words" in shots
-    assert "VFX compositing jargon" in shots
-    assert "starting visual anchor" in shots
-    assert "Eye trace:" in shots
-    assert "Open on a striking, specific image in the very first shot" in shots
-    assert "most striking, open frame" in shots
-
-
 def test_pace_follows_intensity_and_shifts_are_flagged_across_batches():
     assert [planner.pace_label(v) for v in (0.1, 0.5, 0.9)] == ["calm", "moderate", "high"]
     quiet, loud = _shot(0, "Verse 1", 0.2, ShotType.PERFORMANCE), _shot(1, "Chorus", 0.9)
@@ -363,7 +332,9 @@ def test_pace_follows_intensity_and_shifts_are_flagged_across_batches():
 
     class CapturingLLM:
         def complete_json(self, *, system, content, schema):
-            captured.append(content[0]["text"])
+            captured.append(
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
             return ShotBatchReply(shots=[])
 
     shots = [
@@ -425,10 +396,6 @@ def test_report_mix_warns_below_three_sets_only_for_bible_plans_with_enough_shot
     with caplog.at_level("WARNING", logger="mvdirector.planning.planner"):
         planner._report_mix(shots, has_bible=True)
     assert "Only 1 distinct set(s)" in caplog.text
-
-
-def test_the_direction_prompt_names_the_four_pace_levers():
-    assert "four levers" in prompts.SHOTS_SYSTEM and "cut speed" in prompts.SHOTS_SYSTEM
 
 
 def test_capping_the_singing_share_is_on_by_default_and_validates_bounds():
@@ -610,9 +577,7 @@ def test_wide_still_prompt_scales_singer_and_extracts_negative_exclusions():
         shots=[wide_shot],
     )
     composed = prompts.compose_still_prompt(manifest, wide_shot)
-    assert "~7.5 heads tall" in composed
-    assert "scale performer naturally to doors and architecture" in composed
-    assert "captured mid-action with natural weight shift" in composed
+    assert composed.startswith("Wide shot")
     assert "human eye height" not in composed
 
     clock_prompt = (

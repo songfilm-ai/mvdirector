@@ -129,7 +129,9 @@ class RewritingLLM:
         self.fail, self.requests = fail, []
 
     def complete_json(self, *, system, content, schema):
-        self.requests.append(content[0]["text"])
+        self.requests.append(
+            "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+        )
         if self.fail:
             raise LLMError("api down")
         return schema(prompt="Rewritten: singer faces camera, hands out of frame.")

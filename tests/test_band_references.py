@@ -173,10 +173,10 @@ def test_compose_still_prompt_numbers_three_plus_band_refs_and_plate(project, an
     tagged = prompts.compose_still_prompt(
         manifest, shot, plate_attached=True, reference_notation="tags", bound_references=bound
     )
-    assert "@image1 shows the singer" in tagged
-    assert "@image2 shows the secondary performer" in tagged
-    assert "@image3 shows performer #3" in tagged
-    assert "@image4 shows the location" in tagged
+    assert "@image1 shows Lead Singer's appearance" in tagged
+    assert "@image2 shows Guitarist's appearance" in tagged
+    assert "@image3 shows Alto's appearance" in tagged
+    assert "@image4 shows the location environment" in tagged
 
     prose = prompts.compose_still_prompt(
         manifest, shot, plate_attached=True, reference_notation="prose", bound_references=bound
@@ -185,9 +185,7 @@ def test_compose_still_prompt_numbers_three_plus_band_refs_and_plate(project, an
     assert "Picture 1 defines Lead Singer's appearance" in prose
     assert "Picture 2 defines Guitarist's appearance" in prose
     assert "Picture 3 defines Alto's appearance" in prose
-    assert (
-        "Picture 4 defines the location (preserve its architectural materials and palette" in prose
-    )
+    assert "Picture 4 defines the location environment" in prose
 
     # Sparse binding (member 2 has no ref, member 3 has ref): still labels Alto correctly.
     sparse = prompts.compose_still_prompt(
@@ -204,7 +202,6 @@ def test_compose_still_prompt_numbers_three_plus_band_refs_and_plate(project, an
 
 def test_extra_reference_param_rejects_trailing_newline_and_unicode_digits() -> None:
     from mvdirector.comfy.workflow import is_optional_file_param
-    from mvdirector.planning.prompts import _extra_reference_index
 
     for invalid in (
         "reference_image_0",
@@ -213,9 +210,7 @@ def test_extra_reference_param_rejects_trailing_newline_and_unicode_digits() -> 
         "reference_image_٢",
     ):
         assert is_optional_file_param(invalid) is False
-        assert _extra_reference_index(invalid) is None
     assert is_optional_file_param("reference_image_2") is True
-    assert _extra_reference_index("reference_image_2") == 1
 
 
 def _populate_band(project, manifest, count: int) -> list[str]:

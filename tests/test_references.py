@@ -265,7 +265,7 @@ def test_later_sheets_are_edits_of_the_base_sheet(project, staged, tmp_path, sam
     graph = fake.queued[0]
     assert graph["3"]["inputs"]["image"] == "mvdirector/upload_0"
     prompt = graph["1"]["inputs"]["text"]
-    assert "Only the wardrobe changes" in prompt and "No cape." in prompt
+    assert "changing outfit to:" in prompt and "No cape." in prompt
     # The face is not described again next to a reference image.
     assert "beauty mark" not in prompt
     assert fake.queued[0]["2"]["inputs"]["seed"] != fake.queued[1]["2"]["inputs"]["seed"]
@@ -309,7 +309,7 @@ def test_plates_are_generated_for_every_set(project, staged, sample_png):
     video = project.config.video
     for queued_graph in fake.queued:
         prompt = queued_graph["1"]["inputs"]["text"]
-        assert "completely empty of people" in prompt
+        assert "Completely empty space with no people" in prompt
         assert "glossy" in prompt
         assert "people" in queued_graph["1"]["inputs"]["negative"]
         assert (
@@ -476,9 +476,7 @@ def test_a_plate_replaces_the_text_description_in_the_prompt(project, staged, tm
     plates.lock_plate(project, staged, image, "Corridor")
     run_still(project, staged, FakeComfy(png=sample_png), "s002")
     prompt = staged.shot("s002").still.attempts[0].prompt
-    assert (
-        "Picture 5 defines the location (preserve its architectural materials and palette" in prompt
-    )
+    assert "Picture 5 defines the location environment" in prompt
     assert "fifth reference image shows" not in prompt
     assert "a narrow black corridor" not in prompt
     # A set without a plate keeps its text description.
@@ -572,8 +570,7 @@ def test_no_detail_line_for_shots_without_a_singer(staged):
 
 
 def test_the_planner_is_told_to_keep_small_details_for_close_ups():
-    assert "Match detail to shot size" in prompts.SHOTS_SYSTEM
-    assert "close_up or medium_close" in prompts.SHOTS_SYSTEM
+    assert "close_up or medium_close" in " ".join(prompts.SHOTS_SYSTEM.split())
 
 
 # ---------------------------------------------------- multi-character references and runner

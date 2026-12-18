@@ -63,7 +63,7 @@ def test_derived_plate_edits_locked_parent_plate(project, analysis, tmp_path, sa
     assert len(derived["Empty Grid"]) == 1
     assert fake.upload_files == ["neon_city.png"]
     prompt = fake.queued[0]["1"]["inputs"]["text"]
-    assert "Edit the existing empty location photograph (Neon City)" in prompt
+    assert "Edit the locked Neon City location plate into Empty Grid" in prompt
     assert "remove the buildings and stage" in prompt
 
     # Missing parent plate file on disk raises ConfigError rather than FileNotFoundError.
@@ -206,10 +206,8 @@ def test_props_preflight_runner_vision_and_cli(project, analysis, tmp_path, samp
     runner.run([AssetKind.STILL], shot_ids=["s002"])
     assert "light_disc.png" in fake_still.upload_files
     assert "visor.png" in fake_still.upload_files
-    assert (
-        "Match prop reference (Light Disc, Visor). "
-        "Render strictly one single instance of each referenced hero prop."
-    ) in shot.still.attempts[0].prompt
+    assert "the hero prop (Light Disc)" in shot.still.attempts[0].prompt
+    assert "the hero prop (Visor)" in shot.still.attempts[0].prompt
     assert ("Prop: Light Disc", project.path("assets/props/light_disc.png")) in gate.kwargs[
         "extra_references"
     ]
@@ -226,7 +224,7 @@ def test_props_preflight_runner_vision_and_cli(project, analysis, tmp_path, samp
     warn_result = check_assets(project, manifest, plain_templates)
     assert any("no 'prop_image' binding" in w for w in warn_result.warnings)
     text_prompt = prompts.compose_still_prompt(manifest, shot, props_attached=False)
-    assert "Hero prop (Light Disc):" in text_prompt
+    assert "Featured props: a Light Disc (" in text_prompt
 
     # Duplicate prop references (id + display name) resolve once everywhere.
     shot.props = ["light_disc", "Light Disc", "visor"]

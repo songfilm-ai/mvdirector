@@ -1954,6 +1954,7 @@ def generate(
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
     force_end_frame: bool = False,
+    overlay_hook: Any | None = None,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -2149,6 +2150,7 @@ def generate(
                     router=router,
                     cancel_event=cancel_event,
                     force_end_frame=force_end_frame,
+                    overlay_hook=overlay_hook,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
@@ -2259,6 +2261,7 @@ def regenerate_still(
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
     force_end_frame: bool = False,
+    overlay_hook: Any | None = None,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
 
@@ -2451,7 +2454,12 @@ def regenerate_still(
                         else RetryStrategy.NEW_SEED
                     )
                 if prompt_override is not None and prompt_override.strip():
-                    target_shot.still_prompt = prompt_override.strip()
+                    cleaned_override = prompt_override.strip()
+                    target_shot.still_prompt = cleaned_override
+                    if target_shot.spec is not None:
+                        target_shot.spec = target_shot.spec.model_copy(
+                            update={"still_scene": cleaned_override}
+                        )
                 target_shot.video.reset(
                     project.config.attempt_budget(target_shot.start), supersede=True
                 )
@@ -2472,6 +2480,7 @@ def regenerate_still(
                     router=router,
                     cancel_event=cancel_event,
                     force_end_frame=force_end_frame,
+                    overlay_hook=overlay_hook,
                 )
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
@@ -2509,6 +2518,7 @@ def repair_still(
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
     force_end_frame: bool = False,
+    overlay_hook: Any | None = None,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
     return regenerate_still(
@@ -2530,6 +2540,7 @@ def repair_still(
         max_gpu_seconds=max_gpu_seconds,
         max_wall_seconds=max_wall_seconds,
         force_end_frame=force_end_frame,
+        overlay_hook=overlay_hook,
     )
 
 

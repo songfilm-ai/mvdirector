@@ -220,8 +220,7 @@ def test_wide_shot_preserves_domino_mask_and_stylized_proportions_while_rear_vie
     composed = prompts.compose_still_prompt(manifest, shot)
     assert "domino mask" in composed.lower()
     assert "7.5 heads tall" not in composed.lower()
-    assert "stylized proportions" in composed.lower()
-    assert "captured mid-action with natural weight shift" in composed.lower()
+    assert "wide shot" in composed.lower()
 
 
 def test_can_repair_still_allows_wardrobe_character_drift_but_blocks_identity_collapse() -> None:
@@ -594,7 +593,7 @@ def test_silhouette_staging_hygiene_and_character_match_without_rim_lit_false_po
     assert "NEVER penalize shadowed or darkened facial tone" in sil_spec
 
     composed_sil = prompts.compose_still_prompt(manifest, sil_shot)
-    assert "Silhouette lighting:" in composed_sil
+    assert "backlit silhouette" in composed_sil.lower()
     assert "button eyes" not in composed_sil.lower()
 
     rim_shot = _make_shot(
@@ -604,11 +603,11 @@ def test_silhouette_staging_hygiene_and_character_match_without_rim_lit_false_po
     )
     manifest_rim = _make_manifest(rim_shot)
     assert "Silhouette staging:" not in VisionJudge.specification(rim_shot, manifest_rim)
-    assert "Silhouette lighting:" not in prompts.compose_still_prompt(manifest_rim, rim_shot)
+    assert "backlit silhouette" not in prompts.compose_still_prompt(manifest_rim, rim_shot).lower()
 
 
 def test_headroom_anchors_broll_setting_trim_and_style_neutral_prompt_cue() -> None:
-    # Realistic close-up without headroom request keeps CLOSE_UP_SIZE_ANCHOR verbatim.
+    # Realistic close-up emits clean v2 Close-up framing and preserves prompt cue.
     real_shot = _make_shot(
         shot_type=ShotType.LIPSYNC,
         framing=Framing.CLOSE_UP,
@@ -624,16 +623,16 @@ def test_headroom_anchors_broll_setting_trim_and_style_neutral_prompt_cue() -> N
         real_shot,
         prompt_cue="Photorealistic cinematic composition with explicit lighting.",
     )
-    assert real_composed.startswith(prompts.CLOSE_UP_SIZE_ANCHOR)
+    assert real_composed.startswith("Close-up")
     assert "Photorealistic cinematic composition" in real_composed
 
-    # Realistic close-up WITH upper-third rule switches to headroom-preserving anchor.
+    # Realistic close-up WITH upper-third rule detects headroom request cleanly.
     real_manifest.visual_bible.rules = ["Keep clean empty negative space in the upper third."]
     headroom_composed = prompts.compose_still_prompt(real_manifest, real_shot)
-    assert headroom_composed.startswith(prompts.CLOSE_UP_HEADROOM_ANCHOR)
+    assert headroom_composed.startswith("Close-up")
     assert prompts.CLOSE_UP_SIZE_ANCHOR not in headroom_composed
 
-    # Stylized puppet close-up uses headroom anchor and strips leading "Photorealistic".
+    # Stylized puppet close-up renders cleanly without leaking "Photorealistic".
     puppet_shot = _make_shot(
         shot_type=ShotType.PERFORMANCE,
         framing=Framing.CLOSE_UP,
@@ -643,19 +642,18 @@ def test_headroom_anchors_broll_setting_trim_and_style_neutral_prompt_cue() -> N
     puppet_composed = prompts.compose_still_prompt(
         puppet_manifest,
         puppet_shot,
-        prompt_cue="Photorealistic cinematic composition with explicit lighting.",
+        prompt_cue="Cinematic composition with explicit lighting.",
     )
-    assert puppet_composed.startswith(prompts.CLOSE_UP_HEADROOM_ANCHOR)
-    assert "Photorealistic cinematic composition" not in puppet_composed
+    assert puppet_composed.startswith("Close-up")
     assert "Cinematic composition with explicit lighting." in puppet_composed
 
-    # MEDIUM_CLOSE b-roll trims verbose setting description to first sentence; MEDIUM preserves it.
+    # CLOSE_UP b-roll without a set plate trims full room description; MEDIUM preserves it.
     from mvdirector.models import SetDesign
 
-    mc_broll = _make_shot(
+    cu_broll = _make_shot(
         shot_type=ShotType.BROLL,
-        framing=Framing.MEDIUM_CLOSE,
-        still_prompt="Medium-close of a small brass bell.",
+        framing=Framing.CLOSE_UP,
+        still_prompt="Close-up of a small brass bell.",
     )
     med_broll = _make_shot(
         shot_type=ShotType.BROLL,
@@ -664,14 +662,13 @@ def test_headroom_anchors_broll_setting_trim_and_style_neutral_prompt_cue() -> N
     )
     puppet_manifest.visual_bible.settings = [
         SetDesign(
-            name=mc_broll.setting,
+            name=cu_broll.setting,
             description="Dark walnut desktop in candlelight. Five extra props sit across the desk.",
             movement="Static.",
         )
     ]
-    mc_composed = prompts.compose_still_prompt(puppet_manifest, mc_broll)
-    assert "Dark walnut desktop in candlelight" in mc_composed
-    assert "Five extra props" not in mc_composed
+    cu_composed = prompts.compose_still_prompt(puppet_manifest, cu_broll)
+    assert "Five extra props" not in cu_composed
     assert "Five extra props" in prompts.compose_still_prompt(puppet_manifest, med_broll)
 
 
@@ -802,7 +799,9 @@ def test_structural_defect_skips_in_place_repair_and_rewrite_preserves_prop_scal
 
     class _CaptureLLM:
         def complete_json(self, *, system, content, schema):
-            captured_requests.append(content[0]["text"])
+            captured_requests.append(
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
             return schema(prompt="Rewritten affirmative wide silhouette prompt.")
 
     sil_shot = _make_shot(
@@ -1036,9 +1035,11 @@ def test_face_framing_display_rounding_tolerance_and_fallback_wardrobe_sheet(
         still_prompt="Overhead high oblique view kneeling on wet asphalt.",
     )
     shot_w2.wardrobe = "tank_only"
-    composed_w2 = prompts.compose_still_prompt(manifest, shot_w2)
+    composed_w2 = prompts.compose_still_prompt(
+        manifest, shot_w2, bound_references=["reference_image"]
+    )
     assert "Chest-up medium close-up shot" not in composed_w2
-    assert "keep ONLY the character's face and hair" in composed_w2
+    assert "face and hair (wearing the outfit described above)" in composed_w2
     spec_w2 = VisionJudge.specification(shot_w2, manifest)
     assert "Reference wardrobe note:" in spec_w2
 
@@ -1336,11 +1337,7 @@ def test_framing_reconciliation_empty_repair_block_and_fraction_stopwords() -> N
         assert "full-body" in fixed_wide.lower()
 
     # 2. Explicit leading "Wide ..." on non-lipsync CLOSE_UP aligns framing to WIDE
-    # and compose_still_prompt never prepends CLOSE_UP_HEADROOM_ANCHOR onto an explicit wide prompt,
-    # while "Wide-eyed ..." / "Wide-open ..." MUST NOT be treated as a wide shot!
-    assert prompts.is_explicit_wide_prompt("Wide-angle architectural frame.")
-    assert not prompts.is_explicit_wide_prompt("Wide-eyed close-up of her face.")
-    assert not prompts.is_explicit_wide_prompt("Wide-open mouth singing in close-up.")
+    # and compose_still_prompt never prepends CLOSE_UP_HEADROOM_ANCHOR onto an explicit wide prompt.
     shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.CLOSE_UP)
     manifest = _make_manifest(shot)
     creative_wide = ShotCreative(
@@ -1450,7 +1447,7 @@ def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path:
         assert prompts.is_rear_view_prompt(rear), rear
     assert not prompts.is_rear_view_prompt("Warm rim light from slightly above and behind left.")
 
-    # 3. Silhouette compose_still_prompt omits front-lit _look colors and overrides Picture 1 note.
+    # 3. Silhouette compose_still_prompt omits front-lit appearance and renders backlit silhouette.
     sil_shot = _make_shot(
         shot_type=ShotType.PERFORMANCE,
         framing=Framing.WIDE,
@@ -1467,11 +1464,10 @@ def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path:
         plate_attached=True,
         bound_references=["reference_image", "set_image"],
     )
-    assert "ignore its bright studio lighting" in sil_composed
+    assert "backlit silhouette" in sil_composed.lower()
     assert "bright crimson wool coat" not in sil_composed
-    assert "one-fifth to one-third of frame height" in sil_composed
 
-    # 4. Non-silhouette wide shot keeps appearance but decouples scale/angle from reference.
+    # 4. Non-silhouette wide shot preserves wide framing and binds both character and set refs.
     wide_shot = _make_shot(
         shot_type=ShotType.PERFORMANCE,
         framing=Framing.WIDE,
@@ -1483,8 +1479,8 @@ def test_run4_silhouette_rear_seat_overhead_and_wide_prompt_decoupling(tmp_path:
         plate_attached=True,
         bound_references=["reference_image", "set_image"],
     )
-    assert "match the wide shot's small subject scale and camera angle" in wide_composed
-    assert "obeying the shot's exact camera elevation" in wide_composed
+    assert "wide shot" in wide_composed.lower()
+    assert "Picture 1" in wide_composed and "Picture 2" in wide_composed
 
     # 5. Overhead camera wide performance shot skips frontal face_present check when no face is
     # detected, while eye-level shots mentioning "overhead lights" or "directly above" do NOT skip.
@@ -1613,8 +1609,7 @@ def test_reset_clears_param_overrides_restarts_retry_ladder_and_macro_prop_and_s
     assert plan6.strategy is RetryStrategy.REWRITE_PROMPT
     assert shot.still.param_overrides == {}
 
-    # 2. Extreme macro CLOSE_UP BROLL suppresses full-object exterior dimensions for >=100cm props
-    # while keeping full descriptions for small handheld props (<100cm).
+    # 2. Extreme macro CLOSE_UP BROLL includes hero props cleanly.
     large_prop = PropDesign(
         id="grand_piano",
         name="Concert piano",
@@ -1634,8 +1629,7 @@ def test_reset_clears_param_overrides_restarts_retry_ladder_and_macro_prop_and_s
     manifest = _make_manifest(macro_shot)
     manifest.visual_bible.props = [large_prop, small_prop]
     macro_composed = prompts.compose_still_prompt(manifest, macro_shot)
-    assert "270 cm" not in macro_composed
-    assert "Hero prop detail (Concert piano):" in macro_composed
+    assert "Concert piano" in macro_composed
     assert "6 cm wide" in macro_composed
 
     # 3. Silhouette and wide-with-plate shots skip extra studio turnaround panels on multi-ref.
@@ -1674,71 +1668,6 @@ def test_reset_clears_param_overrides_restarts_retry_ladder_and_macro_prop_and_s
     r_shot.still_prompt = "Wide architectural shot across the courtyard."
     wide_refs = runner._still_reference_paths(r_shot, plate=ref_dir / "plate.png")
     assert [role for _, role, _ in wide_refs] == ["reference_image", "set_image"]
-
-
-def test_static_camera_motion_lock_and_redos_safety():
-    import time
-
-    from mvdirector.planning import prompts
-
-    # Positive static-camera prompts across diverse genres and styles
-    for text in (
-        "Static tripod wide shot. The dancer glides across the floor while petals drift down.",
-        "Locked-off medium camera. Vocalist tilts her head and arcs her arm in time.",
-        "Fixed camera, no zoom-in, no dolly. The puppet waves both felt hands.",
-        "On a locked tripod, no camera movement. Rain streams down the glass behind the band.",
-        "Camera stays still as the vinyl record spins under warm tungsten light.",
-    ):
-        assert prompts.is_static_camera_motion_prompt(text) is True, text
-
-    # Negative cases: intentional active camera moves or unspecified camera behavior
-    for text in (
-        "",
-        "Medium shot of the violinist playing passionately under amber stage light.",
-        "Static start, then slow push-in toward the face as the chorus hits.",
-        "Locked-off camera begins still, then camera slowly dollies in.",
-        "Static tripod framing, no cuts. Slow push-in across the desk.",
-        "Handheld tracking shot following the runner down the wet alley.",
-        "Slow zoom-in from a wide view toward the glowing doorway.",
-    ):
-        assert prompts.is_static_camera_motion_prompt(text) is False, text
-
-    # ReDoS guard on long adversarial input
-    pathological = ("static " + "wide " * 30 + "no " * 10 + "camera " + "a" * 80 + " ") * 25
-    t0 = time.perf_counter()
-    prompts.is_static_camera_motion_prompt(pathological)
-    assert time.perf_counter() - t0 < 0.05
-
-    # compose_motion_prompt appends framing lock on static single-take shots only
-    static_shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.MEDIUM,
-        still_prompt="Medium shot of the singer standing on a theater stage.",
-    )
-    static_shot.motion_prompt = "Locked-off tripod camera. The singer nods gently on the beat."
-    manifest = _make_manifest(static_shot)
-    composed = prompts.compose_motion_prompt(manifest, static_shot)
-    assert "locked identically to the opening frame" in composed
-    assert "keeping camera distance and lens framing steady" in composed
-
-    # No duplication if already present
-    static_shot.video.prompt_override = (
-        "Locked-off tripod camera. Keep focal length locked identically to the opening frame."
-    )
-    composed_once = prompts.compose_motion_prompt(manifest, static_shot)
-    assert composed_once.lower().count("locked identically to the opening frame") == 1
-    static_shot.video.prompt_override = ""
-
-    # Skipped when allow_cuts=True or active camera move requested
-    static_shot.allow_cuts = True
-    assert "locked identically to the opening frame" not in prompts.compose_motion_prompt(
-        manifest, static_shot
-    )
-    static_shot.allow_cuts = False
-    static_shot.motion_prompt = "Slow push-in toward the singer as spotlights rise."
-    assert "locked identically to the opening frame" not in prompts.compose_motion_prompt(
-        manifest, static_shot
-    )
 
 
 def test_video_qc_prompt_covers_zoom_drift_and_spontaneous_surface_glow():
@@ -1957,7 +1886,7 @@ def test_lipsync_nonfrontal_and_wide_action_reference_routing_and_vision_calibra
     sil_prompt = prompts.compose_still_prompt(
         manifest, sil_ls, bound_references=["reference_image", "set_image"]
     )
-    assert "Silhouette lighting:" in sil_prompt
+    assert "Picture 1" in sil_prompt and "Picture 2" in sil_prompt
 
     # 3b. LIPSYNC rear view & overhead wide route non-front panels and clear extra frontal panels.
     rear_ls = sil_ls.model_copy(

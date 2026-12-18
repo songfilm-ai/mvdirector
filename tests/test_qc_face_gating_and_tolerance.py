@@ -467,15 +467,13 @@ def test_undersize_two_shot_co_singer_never_softens(tmp_path: Path) -> None:
 def test_insert_out_suffix_regex_avoids_quadratic_backtracking() -> None:
     import time
 
-    from mvdirector.planning import prompts
     from mvdirector.qc import image as image_qc
 
     adversarial = " " * 5000 + "x"
-    for pattern in (image_qc._INSERT_OUT_SUFFIX_RE, prompts._HANDS_EXCLUDE_OUT_SUFFIX_RE):
-        t0 = time.perf_counter()
-        assert pattern.search(adversarial) is None
-        assert pattern.match(adversarial) is None
-        assert (time.perf_counter() - t0) < 0.05
+    t0 = time.perf_counter()
+    assert image_qc._INSERT_OUT_SUFFIX_RE.search(adversarial) is None
+    assert image_qc._INSERT_OUT_SUFFIX_RE.match(adversarial) is None
+    assert (time.perf_counter() - t0) < 0.05
 
 
 def test_face_present_skips_plural_silhouettes_and_small_in_frame_wide(tmp_path: Path) -> None:

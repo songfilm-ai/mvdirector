@@ -164,16 +164,6 @@ def test_guard_rewrites_label_mismatch_and_clears_it() -> None:
     assert prompts.resolve_motion_intent(manifest, drifted).camera.value == "moving"
 
 
-def test_shot_system_prompts_document_labels_and_gate_single_take_on_allow_cuts() -> None:
-    for system in (prompts.SHOTS_SYSTEM, prompts.VISUAL_SHOTS_SYSTEM):
-        assert "prompt_labels" in system
-        assert (
-            "Unless you set\n  allow_cuts=true" in system
-            or "Unless you set allow_cuts=true" in (system)
-        )
-        assert "Every shot MUST remain a single continuous take" not in system
-
-
 def test_rewritten_shots_are_not_relinted_against_stale_labels() -> None:
     """Labels describe the pre-rewrite prose; a fixed shot must not stay in remaining_findings."""
     shot = _shot(framing=Framing.CLOSE_UP)

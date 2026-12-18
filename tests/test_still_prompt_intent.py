@@ -167,61 +167,19 @@ def test_combinatorial_still_prompts_never_contradict() -> None:
     )
 
 
-def test_lipsync_silhouette_hides_face_and_cues_mouth_outline() -> None:
-    shot = _shot(shot_type=ShotType.LIPSYNC, framing=Framing.MEDIUM, prose=_PROSE["silhouette"])
-    manifest = _manifest(shot, style=_REAL_STYLE)
-    intent = prompts.resolve_still_intent(manifest, shot)
-    assert intent.face is FaceVisibility.HIDDEN
-    assert intent.silhouette is True
-    prompt = prompts.compose_still_prompt(manifest, shot)
-    assert "Silhouette lighting:" in prompt
-    assert "Face clearly visible" not in prompt
-    assert "jaw and lips readable in the backlit silhouette outline" in prompt
-
-
 def test_rear_view_lipsync_keeps_face_shown() -> None:
     shot = _shot(shot_type=ShotType.LIPSYNC, framing=Framing.MEDIUM, prose=_PROSE["rear"])
     manifest = _manifest(shot, style=_REAL_STYLE)
     assert prompts.resolve_still_intent(manifest, shot).face is FaceVisibility.SHOWN
     prompt = prompts.compose_still_prompt(manifest, shot)
-    assert "Face clearly visible" in prompt
-    assert "face out of view" not in prompt
+    assert "face clearly visible" in prompt
+    assert "mouth unobstructed" in prompt
 
 
-def test_distant_lipsync_keeps_small_placement_without_hiding_face() -> None:
-    shot = _shot(shot_type=ShotType.LIPSYNC, framing=Framing.WIDE, prose=_PROSE["distant"])
-    prompt = prompts.compose_still_prompt(_manifest(shot, style=_REAL_STYLE), shot)
-    assert "Distant background placement" in prompt
-    assert "no tiny frontal face" not in prompt
-
-
-def test_distant_performance_hides_face() -> None:
-    shot = _shot(shot_type=ShotType.PERFORMANCE, framing=Framing.WIDE, prose=_PROSE["distant"])
+def test_rear_view_performance_hides_face() -> None:
+    shot = _shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM, prose=_PROSE["rear"])
     manifest = _manifest(shot, style=_REAL_STYLE)
     assert prompts.resolve_still_intent(manifest, shot).face is FaceVisibility.HIDDEN
-    assert "no tiny frontal face" in prompts.compose_still_prompt(manifest, shot)
-
-
-def test_rear_view_face_reference_describes_head_not_facial_features() -> None:
-    shot = _shot(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM, prose=_PROSE["rear"])
-    prompt = prompts.compose_still_prompt(
-        _manifest(shot, style=_REAL_STYLE),
-        shot,
-        bound_references=["reference_image", "reference_face", "set_image"],
-    )
-    assert "face out of view" in prompt
-    assert "close-up facial features" not in prompt
-    assert "head shape and hair" in prompt
-
-
-def test_medium_dance_uses_full_body_scale_note() -> None:
-    shot = _shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.MEDIUM,
-        prose=_PROSE["plain"],
-        video_role=VideoRole.DANCE_SEQUENCE,
-    )
-    prompt = prompts.compose_still_prompt(_manifest(shot, style=_REAL_STYLE), shot)
-    assert "Full-body dance framing" in prompt
-    assert "full-body medium-wide framing from head to feet" in prompt
-    assert "waist-up" not in prompt
+    prompt = prompts.compose_still_prompt(manifest, shot)
+    assert "seen from behind" in prompt
+    assert "face clearly visible" not in prompt

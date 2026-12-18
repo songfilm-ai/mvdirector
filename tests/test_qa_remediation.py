@@ -379,8 +379,7 @@ def test_wb13_headwear_negative_and_sheet_prompts(project: Project) -> None:
     )
     neg = runner._still_negative_prompt(shot)
     assert "hat" in neg and "headwear" in neg
-    assert "headwear" in prompts.SHEET_TEMPLATE.lower()
-    assert "headwear" in prompts.STATE_SHEET_TEMPLATE.lower()
+    assert "headwear" in prompts.SHEET_NEGATIVE.lower()
 
 
 def test_wb15_severe_syncnet_promotes_to_hard_fail(

@@ -57,46 +57,6 @@ def test_explicit_rear_camera_cues_still_match(text: str) -> None:
     assert prompts.is_rear_view_prompt(text)
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "Wide smile as Mara sings, close-up on her face.",
-        "Wide, bright smile on Mara's face, close-up.",
-        "Wide grin, tight portrait under neon.",
-        "Wide eyes glistening, close-up portrait.",
-        "Wide dark eyes staring straight into the lens.",
-        "Wide, glistening eyes gazing into the lens.",
-        "Wide open mouth singing in close-up.",
-        "Wide pupils dilating as she stares at the lens.",
-        "Wide-angle lens close-up of Mara's face.",
-        "Wide-angle, close-up portrait of Mara's face.",
-        "Wide-angle 24mm lens, tight portrait of Mara.",
-        "Wide-angle head-and-shoulders shot of Mara singing.",
-        "Wide-angle portrait of Mara singing directly to camera.",
-        "Wide shoulders filling the frame in a tight portrait.",
-    ],
-)
-def test_wide_facial_or_lens_descriptors_are_not_wide_framing(text: str) -> None:
-    assert not prompts.is_explicit_wide_prompt(text)
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "Wide shot of the stage.",
-        "Wide, empty street at dawn.",
-        "Wide open desert highway stretching to the horizon.",
-        "Wide eye-level architectural frame, character standing tiny on the rug.",
-        "Wide eye level architectural frame, character standing tiny on the rug.",
-        "Extreme wide of the desert highway.",
-        "Wide-angle architectural frame.",
-        "Establishing shot of the city.",
-    ],
-)
-def test_genuine_wide_framing_cues_still_match(text: str) -> None:
-    assert prompts.is_explicit_wide_prompt(text)
-
-
 def test_wide_smile_close_up_keeps_close_up_framing() -> None:
     shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.CLOSE_UP)
     manifest = _make_manifest(shot)

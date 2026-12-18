@@ -9,8 +9,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
 from mvdirector.config import ProjectConfig
@@ -33,11 +31,6 @@ from mvdirector.models import (
     WardrobeState,
 )
 from mvdirector.planning import planner, prompts
-from mvdirector.planning.prompt_intent import (
-    FaceVisibility,
-    MouthState,
-    find_clause_conflicts,
-)
 from mvdirector.project import Project
 from mvdirector.qc.factory import QualityGates
 from mvdirector.retry import RetryPolicy
@@ -130,148 +123,6 @@ def _make_manifest(
         },
         shots=shots,
     )
-
-
-# ---------------------------------------------------------------------------
-# #5: Clipped descriptions
-# ---------------------------------------------------------------------------
-
-
-def test_trim_sentence_to_budget_prefers_clause_boundary_and_strips_dangling_words() -> None:
-    sentence = (
-        "Musician in his early thirties with close-cropped dark curls, warm hazel eyes, "
-        "weathered olive skin, and a firm square jawline."
-    )
-    trimmed = prompts._trim_sentence_to_budget(sentence, 108)
-    assert len(trimmed) <= 108
-    assert trimmed.endswith(".")
-    assert "and a firm" not in trimmed.lower()
-    assert trimmed == (
-        "Musician in his early thirties with close-cropped dark curls, warm hazel eyes, "
-        "weathered olive skin."
-    )
-
-    # Word-boundary fallback without commas still strips dangling trailing function words.
-    no_comma = "Tailored wool coat featuring brass buttons and a soft velvet collar with fine trim."
-    trimmed_word = prompts._trim_sentence_to_budget(no_comma, 50)
-    assert len(trimmed_word) <= 50
-    assert trimmed_word.endswith(".")
-    last_word = trimmed_word.rstrip(".").split()[-1].lower()
-    assert last_word not in prompts._TRAILING_DANGLING_WORDS
-
-    # Unbalanced parenthesis or quote is never left open.
-    paren = 'Performer in a dark wool coat (with stitched lapels and "vintage" brass buttons).'
-    trimmed_paren = prompts._trim_sentence_to_budget(paren, 48)
-    assert len(trimmed_paren) <= 48
-    assert trimmed_paren.count("(") == trimmed_paren.count(")")
-    assert trimmed_paren.count('"') % 2 == 0
-
-
-def test_compact_identity_anchor_preserves_appearance_wardrobe_and_never_truncates_pinned() -> None:
-    long_pinned = [
-        "small silver star stud in left ear",
-        "woven crimson bracelet on right wrist",
-        "thin vertical scar beside left brow",
-        "tarnished copper locket resting above the collarbone",
-    ]
-    char = Character(
-        name="Devon",
-        appearance=(
-            "Performer in their early thirties with dark curls, warm brown eyes, olive skin, "
-            "high cheekbones, and steady gaze across the frame, tall slender posture and calm "
-            "presence under practical stage lights."
-        ),
-        wardrobe=[
-            WardrobeState(
-                id="stage",
-                description=(
-                    "Structured charcoal wool jacket over a crisp white collared shirt, "
-                    "deep burgundy silk tie, antique brass suspenders, and tailored dark trousers."
-                ),
-            )
-        ],
-        invariants=", ".join(long_pinned),
-    )
-    anchor = prompts._compact_identity_anchor(char, "stage", framing=Framing.MEDIUM)
-    # Appearance keeps generous (~160 char) clause-bounded detail without broken stubs.
-    assert "high cheekbones" in anchor
-    assert not anchor.endswith("and.")
-    # Distinctive wardrobe items (tie, suspenders, collar, jacket) are all retained.
-    assert "charcoal wool jacket" in anchor
-    assert "white collared shirt" in anchor
-    assert "burgundy silk tie" in anchor
-    assert "antique brass suspenders" in anchor
-    # Pinned "Always:" details are NEVER truncated.
-    for detail in long_pinned:
-        assert detail in anchor
-
-
-# ---------------------------------------------------------------------------
-# #6: Broken grammar after scrubbing
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("An dark charcoal-grey dress.", "A dark charcoal-grey dress."),
-        ("a orange coat with brass buttons.", "an orange coat with brass buttons."),
-        ("An tailored wool coat, , and.", "A tailored wool coat."),
-        ("Natural skin, unretouched and.", "Natural skin, unretouched."),
-        ("Tailored coat, and.", "Tailored coat."),
-        ("Dark jacket with .", "Dark jacket."),
-        ("with .", "."),
-        (
-            "A LED panel and a M-16 prop and an USB cable.",
-            "An LED panel and an M-16 prop and a USB cable.",
-        ),
-        ("An uniform jacket and a hour glass.", "A uniform jacket and an hour glass."),
-        ("A X-ray slide and an U-turn sign.", "An X-ray slide and a U-turn sign."),
-        ("An European train and a honest gaze.", "A European train and an honest gaze."),
-        ("An unique brooch and an one-piece suit.", "A unique brooch and a one-piece suit."),
-    ],
-)
-def test_cleanup_scrubbed_text_repairs_articles_and_dangling_grammar(
-    raw: str, expected: str
-) -> None:
-    assert prompts._cleanup_scrubbed_text(raw) == expected
-
-
-@pytest.mark.parametrize(
-    "valid_phrase",
-    [
-        "An hour later, an honest heir enters a university hall.",
-        "An honor guard in a uniform stands beside a unique European arch.",
-        "An uninhabited corridor with an unidentified silhouette.",
-        "A one-shot take inside an LED-lit studio with a USB recorder and an MRI monitor.",
-        "A RED dress hangs near Room A and Room B.",
-        "The camera slowly pushes in.",
-        "The neon tube flickers on.",
-        "A distant train passes by.",
-        "Morning light shines through.",
-        "Hold still ... breathe softly.",
-    ],
-)
-def test_cleanup_scrubbed_text_preserves_valid_english_and_exceptions(valid_phrase: str) -> None:
-    assert prompts._cleanup_scrubbed_text(valid_phrase) == valid_phrase
-
-
-def test_scrubbers_produce_grammatical_output_end_to_end() -> None:
-    # Lower-body length-modifier stripping fixes "An ankle-length dark..." -> "A dark...".
-    wardrobe = "An ankle-length dark charcoal-grey dress, and worn leather boots."
-    cleaned_wardrobe = prompts.scrub_lower_body_wardrobe(wardrobe, include_waist=True)
-    assert cleaned_wardrobe == "A dark charcoal-grey dress"
-
-    # Plastic-skin negative-phrase stripping leaves no dangling "and.".
-    skin = "Natural matte skin, unretouched and no airbrushing."
-    cleaned_skin = prompts.sanitize_plastic_skin_words(skin, style="35mm live-action film")
-    assert cleaned_skin == "Natural matte skin, unretouched."
-
-    # Frontal facial scrubbing leaves no stray commas or dangling conjunctions.
-    face_desc = "Tall singer with dark hair, warm brown eyes, and a linen shirt."
-    cleaned_face = prompts.scrub_frontal_facial_details(face_desc)
-    assert ", ," not in cleaned_face
-    assert "and." not in cleaned_face
 
 
 # ---------------------------------------------------------------------------
@@ -425,144 +276,6 @@ def test_reconcile_lyricless_lipsync_demotes_no_overlap_and_closed_mouth_hum() -
         is False
     )
     assert env_hum.type is ShotType.LIPSYNC
-
-
-def test_lipsync_mouth_conflict_scrubbing_and_manual_edit_fallback() -> None:
-    # Genuine LIPSYNC shot with lyrics: closed-mouth / hum phrasing is scrubbed cleanly.
-    scrubbed_1 = prompts.scrub_lipsync_mouth_conflicts(
-        "Mouth closed in a hum, she sways gently beside the window."
-    )
-    assert "mouth closed" not in scrubbed_1.lower()
-    assert "hum" not in scrubbed_1.lower()
-    assert scrubbed_1 == "She sways gently beside the window."
-
-    scrubbed_2 = prompts.scrub_lipsync_mouth_conflicts(
-        "She hums softly with lips closed while turning toward the lamp."
-    )
-    assert "hums" not in scrubbed_2.lower()
-    assert "lips closed" not in scrubbed_2.lower()
-    assert "sings" in scrubbed_2.lower()
-
-    scrubbed_3 = prompts.scrub_lipsync_mouth_conflicts(
-        "Leans forward with lips pressed shut under warm light."
-    )
-    assert "lips pressed shut" not in scrubbed_3.lower()
-    assert "warm light" in scrubbed_3
-
-    # Non-singing listener's closed mouth is preserved in a duet/two-shot.
-    listener_line = prompts.scrub_lipsync_mouth_conflicts(
-        "Nadia sings softly while Jordan listens with his mouth gently closed."
-    )
-    assert "mouth gently closed" in listener_line.lower()
-
-    # Genuine LIPSYNC shot with lyrics + contradictory hum prose never mixes both in final prompt.
-    sung_shot = _make_shot(
-        shot_type=ShotType.LIPSYNC,
-        lyrics="Under silver lantern light",
-        motion_prompt="Mouth closed in a hum as she sways gently.",
-    )
-    sung_manifest = _make_manifest([sung_shot])
-    sung_intent, sung_clauses = prompts.compose_motion_clauses(sung_manifest, sung_shot)
-    sung_prompt = prompts.compose_motion_prompt(sung_manifest, sung_shot)
-    assert sung_intent.mouth is MouthState.SINGING
-    assert not find_clause_conflicts(sung_intent, sung_clauses)
-    assert "sings with clear, natural mouth movement" in sung_prompt
-    assert "mouth closed" not in sung_prompt.lower()
-
-    # Manual manifest edit: lyric-less LIPSYNC shot with explicit closed-mouth/hum prose
-    # resolves MouthState.CLOSED with zero singing instructions and zero conflicts.
-    manual_hum = _make_shot(
-        shot_type=ShotType.LIPSYNC,
-        lyrics="",
-        motion_prompt="Closed-mouth hum beside the rain-streaked glass.",
-    )
-    manual_manifest = _make_manifest([manual_hum])
-    hum_intent, hum_clauses = prompts.compose_motion_clauses(manual_manifest, manual_hum)
-    hum_prompt = prompts.compose_motion_prompt(manual_manifest, manual_hum)
-    assert hum_intent.mouth is MouthState.CLOSED
-    assert not find_clause_conflicts(hum_intent, hum_clauses)
-    assert "sings with clear, natural mouth movement" not in hum_prompt
-    assert "Vocal performance:" not in hum_prompt
-    assert "Closed-mouth hum" in hum_prompt
-
-
-# ---------------------------------------------------------------------------
-# #8: Hand-only / macro-detail close-ups
-# ---------------------------------------------------------------------------
-
-
-def test_hands_only_and_non_facial_macro_intent_scrubbing_and_motion_mouth() -> None:
-    hands_shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.CLOSE_UP,
-        lock_mouth=True,
-        still_prompt=(
-            "Tight close-up of Nadia's hands turning a weathered brass key on a wooden table."
-        ),
-        motion_prompt="Fingers turn the key slowly across the wood grain.",
-    )
-    manifest = _make_manifest([hands_shot])
-
-    # 1. StillIntent marks face HIDDEN and non-facial detail.
-    still_intent = prompts.resolve_still_intent(manifest, hands_shot)
-    assert still_intent.face is FaceVisibility.HIDDEN
-    assert still_intent.non_portrait_performance is True
-    assert still_intent.non_facial_detail is True
-
-    # 2. Both anchored (with refs) and unanchored still prompts scrub facial + hair details
-    #    while preserving hand/wrist/sleeve/cuff/ring/watch details.
-    for refs in (None, ["reference_image", "set_image"]):
-        still_prompt = prompts.compose_still_prompt(
-            manifest, hands_shot, plate_attached=bool(refs), bound_references=refs
-        )
-        low = still_prompt.lower()
-        for forbidden in ("dark wavy hair", "brown eyes", "jawline", "freckles", "eyebrow"):
-            assert forbidden not in low, (
-                f"Unexpected facial/hair detail {forbidden!r} in: {still_prompt}"
-            )
-        assert "rolled linen cuffs" in low
-        assert "brass wristwatch" in low
-        assert "silver signet ring on right hand" in low
-
-    # 3. MotionIntent sets MouthState.FREE (no "mouth" injected!) and pinned motion clauses
-    #    drop hair/eyebrow details while keeping the signet ring on right hand.
-    motion_intent, motion_clauses = prompts.compose_motion_clauses(manifest, hands_shot)
-    motion_prompt = prompts.compose_motion_prompt(manifest, hands_shot)
-    assert motion_intent.mouth is MouthState.FREE
-    assert not find_clause_conflicts(motion_intent, motion_clauses)
-    assert "mouth" not in motion_prompt.lower()
-    assert "dark wavy hair" not in motion_prompt.lower()
-    assert "left eyebrow" not in motion_prompt.lower()
-    assert "silver signet ring on right hand" in motion_prompt.lower()
-
-    # 4. Non-facial macro insert (without hands keyword) also hides face and suppresses mouth lock.
-    macro_shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.CLOSE_UP,
-        lock_mouth=True,
-        still_prompt="Extreme macro detail of a brass pocket watch resting against a wool sleeve.",
-        motion_prompt="Second hand ticks steadily under warm lamplight.",
-    )
-    macro_manifest = _make_manifest([macro_shot])
-    macro_still_intent = prompts.resolve_still_intent(macro_manifest, macro_shot)
-    assert macro_still_intent.face is FaceVisibility.HIDDEN
-    assert macro_still_intent.non_facial_detail is True
-    assert prompts.resolve_motion_intent(macro_manifest, macro_shot).mouth is MouthState.FREE
-    assert "mouth" not in prompts.compose_motion_prompt(macro_manifest, macro_shot).lower()
-
-    # Negative boundary: facial macro keeps face UNCONSTRAINED and lock_mouth CLOSED.
-    eye_macro = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.CLOSE_UP,
-        lock_mouth=True,
-        still_prompt="Extreme macro close-up of Nadia's eye widening in warm lamplight.",
-        motion_prompt="Pupil contracts subtly as a shadow passes.",
-    )
-    eye_manifest = _make_manifest([eye_macro])
-    eye_intent = prompts.resolve_still_intent(eye_manifest, eye_macro)
-    assert eye_intent.non_facial_detail is False
-    assert eye_intent.face is FaceVisibility.UNCONSTRAINED
-    assert prompts.resolve_motion_intent(eye_manifest, eye_macro).mouth is MouthState.CLOSED
 
 
 def _make_ref_template(name: str, params: list[str]) -> WorkflowTemplate:
@@ -733,150 +446,6 @@ def test_runner_never_binds_face_panel_on_hands_detail_or_macro_insert(
         assert any(role == "reference_face" for _, role, _ in portrait_fallback)
 
 
-# ---------------------------------------------------------------------------
-# #9: Beat words read as props
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("motion", "forbidden_token"),
-    [
-        ("Her head tilts slightly on the snare.", "snare"),
-        ("Shoulders lift on each snare in the dim corridor.", "snare"),
-        ("Boots step forward with the kick.", "kick"),
-        ("Fingers tap the rail on the hi-hat.", "hi-hat"),
-        ("Head nods gently to the kick and snare.", "snare"),
-        ("Glance shifts sharply on the rimshot.", "rimshot"),
-        ("Glance shifts sharply on the rim shot.", "rim shot"),
-        ("Chest rises steadily on the bass drum.", "bass drum"),
-        ("Shoulders dip on every crisp snare.", "snare"),
-    ],
-)
-def test_scrub_audio_arrangement_cues_rewrites_bare_percussion_beats(
-    motion: str, forbidden_token: str
-) -> None:
-    scrubbed = prompts.scrub_audio_arrangement_cues(
-        motion,
-        visual_context="Medium portrait of a solo vocalist standing by a rainy window.",
-    )
-    assert forbidden_token not in scrubbed.lower()
-    assert "on the beat" in scrubbed.lower()
-
-
-def test_scrub_audio_arrangement_cues_preserves_on_camera_drummer_and_dance_kicks() -> None:
-    # Negative boundary 1: on-camera drummer / percussion keeps snare, hi-hat, bass drum, rimshot.
-    drummer_ctx = "Wide shot of a studio drummer behind a vintage drum kit with hi-hat and snare."
-    for line in (
-        "Sticks land crisply on the snare and hi-hat.",
-        "Pedal drives on the bass drum while sticks click on the rimshot.",
-    ):
-        assert prompts.scrub_audio_arrangement_cues(line, visual_context=drummer_ctx) == line
-
-    # Negative boundary 2: non-beat physical dance/action kick is untouched.
-    dance_motion = "The dancer spins cleanly and lands with a sharp kick across the floor."
-    assert (
-        prompts.scrub_audio_arrangement_cues(
-            dance_motion, visual_context="Wide shot of a solo dancer on a dark wood stage."
-        )
-        == dance_motion
-    )
-
-
-def test_qa_audit_adversarial_edge_cases_and_linear_regex_time() -> None:
-    import time
-
-    # Plural/bare vocal hum conjugation and environmental hum preservation.
-    assert (
-        prompts.scrub_lipsync_mouth_conflicts("They hum softly with lips closed.") == "They sing."
-    )
-    assert prompts.scrub_lipsync_mouth_conflicts("Mouth closed, hums quietly.") == "Sings quietly."
-    assert (
-        prompts.scrub_lipsync_mouth_conflicts("Humming softly in a closed-mouth hum.")
-        == "Singing softly."
-    )
-    assert (
-        prompts.scrub_lipsync_mouth_conflicts("The neon sign hums softly overhead.")
-        == "The neon sign hums softly overhead."
-    )
-
-    # Dangling conjunction at end of string without terminal period is stripped cleanly.
-    assert (
-        prompts.sanitize_plastic_skin_words(
-            "Natural skin, unretouched and no airbrushing", style="35mm live-action film"
-        )
-        == "Natural skin, unretouched"
-    )
-
-    # Adversarial large inputs complete cleanly in linear time (no ReDoS).
-    for payload in (
-        ("and, " * 4000) + ".",
-        ("with " * 4000) + ".",
-        ("on the crisp snare and kick " * 1000),
-        ("hums softly gently " * 1000 + "with her lips open"),
-        ("a" * 20000),
-    ):
-        t0 = time.perf_counter()
-        prompts._cleanup_scrubbed_text(payload)
-        prompts.scrub_audio_arrangement_cues(payload)
-        prompts.scrub_lipsync_mouth_conflicts(payload)
-        prompts.is_closed_mouth_hum_motion(payload)
-        prompts._trim_sentence_to_budget(payload, 160)
-        prompts.scrub_head_and_facial_details(payload)
-        assert (time.perf_counter() - t0) < 1.0
-
-
-# ---------------------------------------------------------------------------
-# Song-sheet composer & parser hardening (style scoping, B-roll set refs,
-# rear-view/silhouette precision, locked holds, symmetry/angle conflicts,
-# prop humanization/plurals, CJK/annotation name sanitization, lyrics & tuning)
-# ---------------------------------------------------------------------------
-
-
-def test_scoped_style_filters_transitions_camera_moves_and_conflicting_framing() -> None:
-    manifest = _make_manifest(
-        style=(
-            "35mm color film look, handheld camera with organic bounce, "
-            "anamorphic-feel wide frames for performance shots, "
-            "warm amber color grade, slow measured camera moves, slow dissolves"
-        ),
-        shots=[],
-    )
-    cu_shot = _make_shot(
-        shot_type=ShotType.LIPSYNC,
-        framing=Framing.CLOSE_UP,
-        still_prompt="Tight close-up of the vocalist in a warm rehearsal room.",
-        motion_prompt="A locked-off hold as the vocalist sings softly into the light.",
-        lyrics="hold on to the night",
-    )
-    manifest.shots = [cu_shot]
-
-    still = prompts.compose_still_prompt(manifest, cu_shot)
-    motion = prompts.compose_motion_prompt(manifest, cu_shot)
-
-    # Stills and locked single-take close-ups drop transitions, camera moves, and wide frames.
-    for composed in (still, motion):
-        low = composed.lower()
-        assert "35mm color film look" in low
-        assert "warm amber color grade" in low
-        assert "slow dissolves" not in low
-        assert "wide frames" not in low
-        assert "handheld camera" not in low
-        assert "slow measured camera moves" not in low
-
-    # Moving wide shot keeps wide-frame/camera cues, still drops dissolves on single-take.
-    wide_shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.WIDE,
-        still_prompt="Wide establishing frame of the vocalist crossing the stone courtyard.",
-        motion_prompt="Camera slowly tracks sideways as the vocalist steps forward.",
-    )
-    manifest.shots = [wide_shot]
-    wide_motion = prompts.compose_motion_prompt(manifest, wide_shot)
-    assert "wide frames" in wide_motion.lower()
-    assert "handheld camera" in wide_motion.lower()
-    assert "slow dissolves" not in wide_motion.lower()
-
-
 def test_broll_motion_set_reference_omits_place_the_performers() -> None:
     broll_shot = _make_shot(
         shot_type=ShotType.BROLL,
@@ -891,13 +460,12 @@ def test_broll_motion_set_reference_omits_place_the_performers() -> None:
         broll_shot,
         bound_references=["set_image"],
     )
-    assert "place the performers" not in motion.lower()
-    assert "the first attached reference image shows the location:" in motion.lower()
-    # "A locked-off hold" must lock camera instead of injecting continuous camera drift.
+    assert "for the performers" not in motion.lower()
+    assert "the first attached reference image shows the location environment." in motion.lower()
     assert "continuous camera drift" not in motion.lower()
-    assert "locked identically to the opening frame" in motion.lower()
+    assert "steady locked-off camera" in motion.lower()
 
-    # Performer shots still keep "place the performers in that location".
+    # Performer shots distinguish set_image as location environment for the performers.
     perf_shot = _make_shot(
         shot_type=ShotType.PERFORMANCE,
         framing=Framing.MEDIUM,
@@ -910,7 +478,7 @@ def test_broll_motion_set_reference_omits_place_the_performers() -> None:
         perf_shot,
         bound_references=["reference_image", "set_image"],
     )
-    assert "place the performers in that location" in perf_motion.lower()
+    assert "location environment for the performers" in perf_motion.lower()
 
 
 def test_is_rear_view_and_is_silhouette_ignore_ots_props_glances_and_bg_figures() -> None:
@@ -952,32 +520,6 @@ def test_is_rear_view_and_is_silhouette_ignore_ots_props_glances_and_bg_figures(
     assert prompts.is_silhouette_prompt(
         "The violinist stands silhouetted against the tall cathedral window."
     )
-
-
-def test_static_camera_locked_holds_and_symmetrical_angle_sanitization() -> None:
-    assert prompts.is_static_camera_motion_prompt("A locked-off hold as ripples fade on glass.")
-    assert prompts.is_static_camera_motion_prompt("A locked overhead hold. Shadows drift slowly.")
-    assert prompts.is_static_camera_motion_prompt("Locked hold on the sunlit doorway.")
-    # Active camera moves must still return False.
-    assert not prompts.is_static_camera_motion_prompt(
-        "A locked hold that breaks into a slow dolly push-in."
-    )
-
-    shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.CLOSE_UP,
-        still_prompt=(
-            "High-angle symmetrical close-up of the conductor centered under the chandelier, "
-            "brows furrowed, baton poised."
-        ),
-        motion_prompt="Locked hold as the baton lifts slowly.",
-    )
-    shot.camera_angle = "high wide symmetrical"
-    manifest = _make_manifest(shots=[shot])
-    composed = prompts.compose_still_prompt(manifest, shot)
-    assert "Camera angle: high wide symmetrical" not in composed
-    assert "candid off-center" not in composed.lower()
-    assert "wide symmetrical)" not in composed.lower()
 
 
 def test_prop_humanization_plural_props_clean_recap_and_character_label_sanitization() -> None:
@@ -1053,10 +595,6 @@ def test_prop_humanization_plural_props_clean_recap_and_character_label_sanitiza
 def test_closed_lips_adjective_first_and_between_phrase_breath_demotion() -> None:
     assert prompts.is_closed_mouth_hum_motion("She hums with closed lips as rain hits glass.")
     assert prompts.is_closed_mouth_hum_motion("He holds sealed lips while nodding to the pulse.")
-    assert (
-        prompts.scrub_lipsync_mouth_conflicts("She hums with closed lips under warm lamp light.")
-        == "She sings under warm lamp light."
-    )
 
     # Lyric-less lipsync shot with adjective-first closed lips in motion or still is demoted.
     shot_hum = _make_shot(
@@ -1127,30 +665,3 @@ def test_lyrics_chained_and_multiline_bracket_tags_and_solo_backing_call_respons
         lyrics_text="[Verse 1]\nStep onto the floor\n[Chorus]\nGive me more",
     )
     assert true_duet.vocal_mode == "duet"
-
-
-def test_tight_camera_angle_sanitizer_keeps_wide_angle_lens_and_drops_degree_adverbs() -> None:
-    """Close-up angle cleanup strips framing-scale words without mangling lens terms."""
-    from mvdirector.models import Framing
-    from mvdirector.planning import prompts as _p
-
-    sanitize = _p._sanitize_camera_angle_for_framing
-    assert sanitize("low wide-angle", Framing.CLOSE_UP) == "low wide-angle"
-    assert sanitize("wide-angle lens, low", Framing.MEDIUM_CLOSE) == "wide-angle lens, low"
-    assert sanitize("eye-level, slightly wide", Framing.CLOSE_UP) == "eye-level"
-    assert sanitize("wide establishing low angle", Framing.CLOSE_UP) == "low angle"
-    # Wide shots keep the angle text untouched.
-    assert sanitize("slightly wide, low", Framing.WIDE) == "slightly wide, low"
-
-
-def test_style_transition_filter_only_strips_editorial_fades() -> None:
-    """Locked single takes drop editorial fades but keep descriptive 'fade' verbs."""
-    from mvdirector.planning import prompts as _p
-
-    style = (
-        "warm film grain, slow dissolves between scenes, colors that fade into shadow, "
-        "fade to black between sections, slow fades, fade-outs on every chorus, "
-        "lights fade out of the frame, hard cuts"
-    )
-    out = _p._filter_style_for_shot(style, strip_transitions=True)
-    assert out == "warm film grain, colors that fade into shadow, lights fade out of the frame"

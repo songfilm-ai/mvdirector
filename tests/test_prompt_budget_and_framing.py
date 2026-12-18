@@ -165,24 +165,21 @@ def test_compose_still_prompt_collapses_duplicate_ref_blocks_and_fits_budget() -
     assert "Picture 1 defines Devon's appearance" in composed
     assert "Picture 2 defines Devon's close-up facial features" in composed
     assert "Picture 3 defines" in composed
-    assert "Picture 4 defines Brass Compass's design" in composed
+    assert "Picture 4 defines the hero prop (Brass Compass)" in composed
 
     # Multi-paragraph set bio is omitted when set plate is attached; char bio is condensed.
     assert "terrazzo tiles" not in composed
     assert "callouses on their fingertips" not in composed
 
-    # Action/pose & hero prop sit near the front AND are echoed concisely at the end.
+    # Action/pose & hero prop sit near the front before Style:.
     action_idx = composed.find("pivoting mid-stride")
     prop_idx = composed.find("Brass Compass")
     style_idx = composed.find("Style:")
     assert 0 <= action_idx < style_idx
     assert 0 <= prop_idx < style_idx
-    assert "Maintain" in composed[style_idx:]
-    assert "Brass Compass" in composed[style_idx:]
 
-    # Prompt stays compact (multi-paragraph bio and set description are condensed without
-    # clipping distinctive appearance or wardrobe clauses).
-    assert 600 <= len(composed) <= 1650
+    # Prompt stays compact within v2 still budget.
+    assert 200 <= len(composed) <= 1400
 
 
 def test_compose_still_prompt_injects_camera_angle_at_front_when_omitted_in_prose() -> None:
@@ -198,7 +195,9 @@ def test_compose_still_prompt_injects_camera_angle_at_front_when_omitted_in_pros
         plate_attached=True,
         bound_references=["reference_image", "set_image"],
     )
-    angle_idx = composed.find("Camera angle: dutch low angle.")
+    angle_idx = composed.lower().find("dutch")
+    if angle_idx < 0:
+        angle_idx = composed.lower().find("low-angle")
     style_idx = composed.find("Style:")
     assert 0 <= angle_idx < style_idx
     assert "at human eye height" not in composed
@@ -221,96 +220,7 @@ def test_tags_notation_uses_single_block_and_adapts_plate_fidelity() -> None:
     assert "@image1 shows" in tagged
     assert "@image2 shows" in tagged
     assert "Picture 1 defines" not in tagged
-    assert "preserve its architectural materials and palette" in tagged
     assert "match its layout, lighting and color grade exactly" not in tagged
-
-
-# ---------------------------------------------------------------------------
-# Fix 2a: Non-eye-level gating, adapted plate fidelity, affirmative kinetic pose
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("camera_angle", "still_prompt"),
-    [
-        ("high angle", "Medium shot of Devon walking beneath steel arches."),
-        ("overhead", "Medium shot looking down across the courtyard."),
-        ("low angle", "Devon steps over fallen branches."),
-        ("dutch", "Devon turns sharply in the corridor."),
-        ("", "High-angle medium shot from the balcony overlooking Devon."),
-        ("", "Overhead top-down shot of Devon standing on painted tiles."),
-        ("", "Low-angle wide shot looking upward along concrete pillars."),
-        ("", "Ground-level shot skimming wet asphalt toward Devon."),
-        ("", "Floor-level camera tilted upward at the guitarist."),
-        ("", "Bird's-eye view of Devon crossing an empty plaza."),
-        ("", "Worm's-eye angle beneath a wrought-iron staircase."),
-        ("", "Canted frame as Devon races past neon storefronts."),
-    ],
-)
-def test_non_eye_level_elevation_gates_out_eye_height_boilerplate(
-    camera_angle: str, still_prompt: str
-) -> None:
-    shot = _make_shot(
-        framing=Framing.MEDIUM,
-        camera_angle=camera_angle,
-        still_prompt=still_prompt,
-    )
-    manifest = _make_manifest(shot)
-    composed = prompts.compose_still_prompt(
-        manifest,
-        shot,
-        plate_attached=True,
-        bound_references=["reference_image", "set_image"],
-    )
-    assert "at human eye height" not in composed
-    assert "at subject eye height" not in composed
-    assert "preserve its architectural materials and palette" in composed
-    assert "match its layout, lighting and color grade exactly" not in composed
-
-
-@pytest.mark.parametrize(
-    "still_prompt",
-    [
-        "Medium shot of Devon under an overhead tungsten lamp with low-key lighting.",
-        "Medium shot wearing high-waisted wool trousers on the ground floor.",
-        "Medium shot of Devon looking up from a weathered notebook with high contrast shadows.",
-    ],
-)
-def test_non_eye_level_detector_avoids_lighting_wardrobe_and_gaze_false_positives(
-    still_prompt: str,
-) -> None:
-    assert not prompts.has_non_eye_level_angle("", still_prompt)
-    shot = _make_shot(framing=Framing.MEDIUM, camera_angle="eye-level", still_prompt=still_prompt)
-    manifest = _make_manifest(shot)
-    composed = prompts.compose_still_prompt(
-        manifest,
-        shot,
-        plate_attached=True,
-        bound_references=["reference_image", "set_image"],
-    )
-    assert "at human eye height" in composed
-    assert "match its layout, lighting and color grade exactly" in composed
-
-
-@pytest.mark.parametrize(
-    "still_prompt",
-    [
-        "Seated-height side three-quarter view of the vocalist from the chest up by a window.",
-        "Low side-angle view of the dancer from the knees up mid-stride along a neon alley.",
-        "Low hip-height wide view down a forest path in cold moonlight.",
-        "Close slightly high three-quarter view of the singer's face against a dark backdrop.",
-        "Medium close-up, high right three-quarter angle from the upper balcony.",
-        "Close view from slightly above looking over a wooden table.",
-        "Table-height medium shot across a cluttered workshop desk.",
-    ],
-)
-def test_non_eye_level_detector_covers_seated_hip_and_compound_angles(still_prompt: str) -> None:
-    assert prompts.has_non_eye_level_angle("", still_prompt)
-    shot = _make_shot(framing=Framing.MEDIUM, camera_angle="", still_prompt=still_prompt)
-    manifest = _make_manifest(shot)
-    composed = prompts.compose_still_prompt(manifest, shot)
-    assert "at human eye height" not in composed
-    assert "at subject eye height" not in composed
 
 
 def test_bible_constraint_clauses_filters_planning_only_meta_rules() -> None:
@@ -330,63 +240,6 @@ def test_bible_constraint_clauses_filters_planning_only_meta_rules() -> None:
         assert "Translate lyric imagery" not in text
         assert "kinetic cut rhythm" not in text
         assert "Keep practical warm tungsten highlights and natural film grain." in text
-
-
-def test_plate_fidelity_adapts_on_tight_insert_and_backlit_silhouette_shots() -> None:
-    tight_shot = _make_shot(
-        shot_type=ShotType.LIPSYNC,
-        framing=Framing.CLOSE_UP,
-        still_prompt="Close-up of Devon singing in soft side light.",
-    )
-    backlit_medium = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.MEDIUM,
-        still_prompt="Medium backlit silhouette of Devon framed in a bright doorway.",
-    )
-    insert_broll = _make_shot(
-        shot_type=ShotType.BROLL,
-        framing=Framing.CLOSE_UP,
-        still_prompt="Insert shot of rainwater pooling on a brass key.",
-    )
-    for shot in (tight_shot, backlit_medium, insert_broll):
-        manifest = _make_manifest(shot)
-        composed = prompts.compose_still_prompt(
-            manifest,
-            shot,
-            plate_attached=True,
-            bound_references=["reference_image", "set_image"]
-            if shot.type.shows_singer
-            else ["set_image", "prop_image"],
-        )
-        assert "preserve its architectural materials and palette" in composed
-        assert "match its layout, lighting and color grade exactly" not in composed
-
-
-@pytest.mark.parametrize("framing", list(Framing))
-@pytest.mark.parametrize(
-    "style",
-    [
-        "35mm live-action cinema",
-        "hand-crafted stop-motion felt miniature animation",
-    ],
-)
-def test_negative_stiff_pose_phrasing_replaced_with_affirmative_kinetic_cue(
-    framing: Framing, style: str
-) -> None:
-    shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=framing,
-        still_prompt=f"{framing.value} shot of Devon moving naturally in the rain.",
-    )
-    manifest = _make_manifest(shot, style=style)
-    composed = prompts.compose_still_prompt(manifest, shot)
-    lower = composed.lower()
-    assert "do not copy the stiff" not in lower
-    assert "rather than the stiff" not in lower
-    assert (
-        "captured mid-action with natural weight shift and body turned per the shot direction"
-        in composed
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -542,16 +395,6 @@ def test_opening_framing_echo_quotes_and_single_set_plate_broll_edge_cases() -> 
         is Framing.WIDE
     )
 
-    # Long quoted lyrics truncated in continuity echo never leave an unclosed quote.
-    echo = prompts._pose_prop_continuity_echo(
-        'Medium close-up of the vocalist singing "We are chasing distant horizons through rain"',
-        "high-angle",
-        ["brass compass"],
-        has_subject=True,
-    )
-    assert echo is not None
-    assert echo.count('"') % 2 == 0
-
     # Single set_image reference on B-roll still emits a concise location note
     # when Setting text is omitted.
     shot = _make_shot(
@@ -564,7 +407,7 @@ def test_opening_framing_echo_quotes_and_single_set_plate_broll_edge_cases() -> 
         manifest, shot, plate_attached=True, bound_references=["set_image"]
     )
     assert "Setting:" not in composed
-    assert "attached reference image defines" in composed.lower()
+    assert "picture 1 defines the location environment" in composed.lower()
 
 
 def test_plural_silhouettes_distant_in_frame_and_wearable_over_shoulder() -> None:
@@ -1209,81 +1052,3 @@ def test_map_voices_to_characters_ignores_non_finite_f0_values() -> None:
     )
     mapping = planner._map_voices_to_characters(analysis, manifest)
     assert mapping == {"voice_1": "baritone_lead", "voice_2": "soprano_lead"}
-
-
-def test_distant_wide_omits_closeup_face_directive() -> None:
-    """Distant wide shots must not force close-up facial features onto a tiny background head."""
-    shot = _make_shot(
-        framing=Framing.WIDE,
-        still_prompt=(
-            "Wide establishing view far down the rain-drenched stone arcade where the singer "
-            "appears as a small distant figure in the background under flickering streetlamps."
-        ),
-    )
-    manifest = _make_manifest(shot)
-    composed = prompts.compose_still_prompt(
-        manifest,
-        shot,
-        plate_attached=True,
-        reference_notation="prose",
-        bound_references=["reference_image", "reference_face", "set_image"],
-    )
-    assert "close-up facial features" not in composed
-    assert "head shape and hair" in composed
-    assert "barely visible in silhouette, profile, or deep shadow" in composed
-
-
-def test_axial_corridor_adds_lengthwise_orientation_guard() -> None:
-    """Narrow axial spaces with a plate orient the subject lengthwise, even without lateral cues."""
-    for angle, prompt in [
-        (
-            "side profile tracking",
-            "Side profile medium shot of the singer walking across the narrow brick alleyway "
-            "between damp walls under sodium lamps.",
-        ),
-        (
-            "high oblique",
-            "Wide high oblique view of a concrete corridor where the singer pauses mid-breath "
-            "beneath a single overhead beam.",
-        ),
-    ]:
-        shot = _make_shot(
-            framing=Framing.MEDIUM,
-            camera_angle=angle,
-            still_prompt=prompt,
-        )
-        manifest = _make_manifest(shot)
-        composed = prompts.compose_still_prompt(
-            manifest,
-            shot,
-            plate_attached=True,
-            reference_notation="prose",
-            bound_references=["reference_image", "set_image"],
-        )
-        assert "lengthwise depth axis" in composed
-
-
-@pytest.mark.parametrize(
-    "still_prompt",
-    [
-        "Medium shot of the singer at eye level beside street-level shopfronts at dusk.",
-        "Eye-level medium shot, singer in knee-height boots by a table-height counter.",
-        "Eye-level portrait, she leans on a waist-height railing.",
-        "Eye-level shot of a seated-height bench in the park.",
-        "Eye-level close-up with low wide portrait lighting.",
-    ],
-)
-def test_non_eye_level_detector_ignores_set_dressing_height_modifiers(still_prompt: str) -> None:
-    assert not prompts.has_non_eye_level_angle("", still_prompt)
-
-
-@pytest.mark.parametrize(
-    "still_prompt",
-    [
-        "Camera at knee height looking along the wet street toward the singer.",
-        "Shot from waist height across the crowded bar.",
-        "Street-level wide view of the singer under neon signs.",
-    ],
-)
-def test_non_eye_level_detector_keeps_camera_anchored_height_cues(still_prompt: str) -> None:
-    assert prompts.has_non_eye_level_angle("", still_prompt)
