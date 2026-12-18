@@ -31,7 +31,6 @@ from pydantic import (
 )
 
 from mvdirector.comfy.profiles import (
-    LicenseSpec,
     ProfileCapabilities,
     PromptDialectSpec,
     ResolutionSpec,
@@ -83,7 +82,6 @@ from mvdirector.timebase import (
 
 CONFIG_FILENAME = "project.yaml"
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
-_TERRITORY_RE = re.compile(r"^[A-Z]{2}\Z")
 
 try:
     from yaml._yaml import CParser as _CParser
@@ -1844,7 +1842,7 @@ class ProfileEntryConfig(_Section):
     resolution: ResolutionSpec | None = None
     prompt_dialect: PromptDialectSpec | None = None
     resources: ResourceSpec | None = None
-    license: LicenseSpec | None = None
+    extensions: dict[str, Any] | None = None
 
     @field_validator("workflow")
     @classmethod
@@ -1914,27 +1912,15 @@ class RoutingConfig(_Section):
 
 
 class PolicyConfig(_Section):
-    """Permissive-by-default licensing, territory, hardware, and allow/block filters."""
+    """Permissive-by-default hardware VRAM and explicit allow/block profile filters.
 
-    commercial_only: bool = False
-    allow_non_commercial: bool = True
-    territory: str | None = None
+    Commercial, territory, revenue, and cost-tier gating belong in external callers via
+    :data:`mvdirector.comfy.router.ProfileFilterHook` / ``use_profile_filter``.
+    """
+
     max_vram_class: Literal["24gb", "48gb", "80gb"] | None = None
-    max_cost_tier: Literal["draft", "standard", "hero", "burst"] | None = None
     blocked_profiles: list[str] = Field(default_factory=list)
     allowed_profiles: list[str] = Field(default_factory=list)
-
-    @field_validator("territory")
-    @classmethod
-    def _check_territory(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value) or not _TERRITORY_RE.match(value):
-            raise ValueError(
-                f"Invalid policy.territory {value!r}: "
-                "expected two uppercase ASCII letters (e.g. 'US')."
-            )
-        return value
 
     @field_validator("blocked_profiles", "allowed_profiles")
     @classmethod

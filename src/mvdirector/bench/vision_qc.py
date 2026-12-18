@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Track 2 benchmark: Vision QC replay, threshold calibration, and Net Effective Cost."""
+"""Track 2 benchmark: Vision QC replay and threshold calibration."""
 
 from __future__ import annotations
 
@@ -26,11 +26,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mvdirector.bench.config import (
     BenchmarkConfig,
-    GPUCostConfig,
     ModelArm,
     open_bench_project,
     resolve_bench_environ,
-    validate_budget_usd,
 )
 from mvdirector.bench.dataset import (
     FailureTag,
@@ -42,6 +40,7 @@ from mvdirector.bench.telemetry import (
     CallRecord,
     InstrumentedLLM,
     TelemetrySummary,
+    TokenCostEstimator,
     summarize_records,
 )
 from mvdirector.calibrate import _best_cut
@@ -90,7 +89,7 @@ class CheckCalibrationMetrics(BaseModel):
 
 
 class GateOutcomeMetrics(BaseModel):
-    """Combined hard-gate classification performance and Net Effective Cost / 90-shot Video."""
+    """Combined hard-gate classification performance (TP/TN/FP/FN and balanced accuracy)."""
 
     model_config = ConfigDict(allow_inf_nan=False)
 
@@ -99,19 +98,11 @@ class GateOutcomeMetrics(BaseModel):
     character_threshold: float
     tp: int = 0
     tn: int = 0
-    fp: int = 0  # Good still wrongly rejected -> wasted still GPU retry
-    fn: int = 0  # Bad still wrongly approved -> wasted video GPU render
+    fp: int = 0  # Good still wrongly rejected
+    fn: int = 0  # Bad still wrongly approved
     balanced_accuracy: float = 0.0
     fp_rate: float = 0.0
     fn_rate: float = 0.0
-    # Scaled to gpu_costs.shots_per_video (default 90)
-    shots_per_video: int = 90
-    llm_qc_spend_usd: float = 0.0
-    expected_fp_count: float = 0.0
-    expected_fn_count: float = 0.0
-    fp_still_gpu_cost_usd: float = 0.0
-    fn_video_gpu_cost_usd: float = 0.0
-    net_effective_cost_usd: float = 0.0
 
 
 class QCItemVerdict(BaseModel):
@@ -140,7 +131,7 @@ class QCItemVerdict(BaseModel):
     refused: bool = False
     error: str | None = None
     latency_seconds: float = 0.0
-    estimated_usd: float = 0.0
+    estimated_cost: float | None = None
     cache_fingerprint: str = ""
     # Digest of the still, reference images and shot specification that were judged.
     input_digest: str = ""
@@ -164,13 +155,20 @@ class VisionQCArmResult(BaseModel):
     errors: int = 0
     refusal_rate: float = 0.0
     wall_seconds: float = 0.0
-    # USD spent on live (uncached) judge calls during the run that produced this result.
-    live_usd: float = 0.0
     telemetry: TelemetrySummary = Field(default_factory=TelemetrySummary)
     per_check: dict[str, CheckCalibrationMetrics] = Field(default_factory=dict)
     default_gate: GateOutcomeMetrics | None = None
     calibrated_gate: GateOutcomeMetrics | None = None
+    extra_metrics: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional caller-computed metrics populated via a VisionQCCostHook.",
+    )
     verdicts: list[QCItemVerdict] = Field(default_factory=list)
+
+
+# Optional post-evaluation hook allowing external callers to attach their own cost/economics
+# metrics without storing pricing or GPU cost assumptions inside mvdirector.
+VisionQCCostHook = Callable[[VisionQCArmResult], Mapping[str, Any] | None]
 
 
 def _calibrate_check(
@@ -352,10 +350,8 @@ def evaluate_hard_gate(
     spec_min: float,
     artifacts_min: float,
     character_min: float,
-    mean_llm_usd_per_still: float,
-    gpu_costs: GPUCostConfig,
 ) -> GateOutcomeMetrics:
-    """Compute combined hard-gate FP/FN rates, balanced accuracy, and Net Effective Cost.
+    """Compute combined hard-gate FP/FN rates and balanced accuracy.
 
     Matches ``mvdirector.qc.common.vision_checks``: a still passes the vision hard gate when
     no active vision check drops below its hard minimum (note that refused/errored vision calls
@@ -365,14 +361,9 @@ def evaluate_hard_gate(
         ("spec_min", spec_min),
         ("artifacts_min", artifacts_min),
         ("character_min", character_min),
-        ("mean_llm_usd_per_still", mean_llm_usd_per_still),
     ):
         if isinstance(val, bool) or not math.isfinite(float(val)):
             raise ConfigError(f"{name} must be a finite number, got {val!r}.")
-    if mean_llm_usd_per_still < 0.0:
-        raise ConfigError(
-            f"mean_llm_usd_per_still must be non-negative, got {mean_llm_usd_per_still!r}."
-        )
     tp = tn = fp = fn = 0
     for v in verdicts:
         predicted_pass = _verdict_passes_gate(
@@ -394,21 +385,11 @@ def evaluate_hard_gate(
 
     good_total = tp + fp
     bad_total = tn + fn
-    total = good_total + bad_total
     tpr = tp / good_total if good_total > 0 else 0.0
     tnr = tn / bad_total if bad_total > 0 else 0.0
     fp_rate = fp / good_total if good_total > 0 else 0.0
     fn_rate = fn / bad_total if bad_total > 0 else 0.0
     bal_acc = (tpr + tnr) / 2.0 if (good_total > 0 and bad_total > 0) else (tpr or tnr)
-
-    shots = gpu_costs.shots_per_video
-    scale = (shots / total) if total > 0 else 0.0
-    expected_fp = fp * scale
-    expected_fn = fn * scale
-    llm_spend = mean_llm_usd_per_still * shots
-    fp_gpu = expected_fp * gpu_costs.still_usd
-    fn_gpu = expected_fn * gpu_costs.video_usd
-    net_cost = llm_spend + fp_gpu + fn_gpu
 
     return GateOutcomeMetrics(
         spec_threshold=round(spec_min, 4),
@@ -421,13 +402,6 @@ def evaluate_hard_gate(
         balanced_accuracy=round(bal_acc, 4),
         fp_rate=round(fp_rate, 4),
         fn_rate=round(fn_rate, 4),
-        shots_per_video=shots,
-        llm_qc_spend_usd=round(llm_spend, 4),
-        expected_fp_count=round(expected_fp, 2),
-        expected_fn_count=round(expected_fn, 2),
-        fp_still_gpu_cost_usd=round(fp_gpu, 4),
-        fn_video_gpu_cost_usd=round(fn_gpu, 4),
-        net_effective_cost_usd=round(net_cost, 4),
     )
 
 
@@ -435,12 +409,12 @@ def summarize_vision_qc_arm(
     arm: ModelArm,
     verdicts: list[QCItemVerdict],
     *,
-    gpu_costs: GPUCostConfig,
     wall_seconds: float,
     blind_observer: bool = False,
     cache_fingerprint: str = "",
+    cost_hook: VisionQCCostHook | None = None,
 ) -> VisionQCArmResult:
-    """Compute per-check calibration, combined gate accuracy, and Net Effective Cost for an arm."""
+    """Compute per-check calibration and combined gate accuracy for an arm."""
     calls = [v.call for v in verdicts if v.call is not None]
     telemetry = summarize_records(calls)
     total = len(verdicts)
@@ -454,15 +428,12 @@ def summarize_vision_qc_arm(
         name: _calibrate_check(name, verdicts)
         for name in ("vision_spec", "vision_artifacts", "vision_character")
     }
-    mean_usd_per_still = (sum(v.estimated_usd for v in verdicts) / total) if total > 0 else 0.0
 
     default_gate = evaluate_hard_gate(
         verdicts,
         spec_min=_DEFAULT_THRESHOLDS["vision_spec"],
         artifacts_min=_DEFAULT_THRESHOLDS["vision_artifacts"],
         character_min=_DEFAULT_THRESHOLDS["vision_character"],
-        mean_llm_usd_per_still=mean_usd_per_still,
-        gpu_costs=gpu_costs,
     )
 
     def _pick_opt(name: str) -> float:
@@ -478,11 +449,9 @@ def summarize_vision_qc_arm(
         spec_min=_pick_opt("vision_spec"),
         artifacts_min=_pick_opt("vision_artifacts"),
         character_min=_pick_opt("vision_character"),
-        mean_llm_usd_per_still=mean_usd_per_still,
-        gpu_costs=gpu_costs,
     )
 
-    return VisionQCArmResult(
+    result = VisionQCArmResult(
         arm_id=arm.id,
         arm_label=arm.label,
         provider=arm.provider,
@@ -501,6 +470,11 @@ def summarize_vision_qc_arm(
         calibrated_gate=calibrated_gate,
         verdicts=verdicts,
     )
+    if cost_hook is not None:
+        extra = cost_hook(result)
+        if extra is not None:
+            result.extra_metrics = dict(extra)
+    return result
 
 
 def run_vision_qc_arm(
@@ -508,17 +482,16 @@ def run_vision_qc_arm(
     arm: ModelArm,
     out_root: Path,
     *,
-    gpu_costs: GPUCostConfig,
     blind_observer: bool = False,
     include_plates: bool = False,
     overwrite: bool = False,
-    max_budget_usd: float | None = None,
     environ: Mapping[str, str] | None = None,
     llm_factory: Callable[[ModelArm, Mapping[str, str] | None], Any] | None = None,
+    cost_estimator: TokenCostEstimator | None = None,
+    cost_hook: VisionQCCostHook | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> VisionQCArmResult:
     """Replay all labeled stills in ``dataset`` through ``arm`` using ``VisionJudge``."""
-    budget_cap = validate_budget_usd(max_budget_usd)
     arm_dir = out_root / "vision_qc" / arm.id
     arm_dir.mkdir(parents=True, exist_ok=True)
     verdicts_file = arm_dir / "verdicts.json"
@@ -542,7 +515,7 @@ def run_vision_qc_arm(
             project_cache[proj_str] = (proj, proj.load_manifest())
         return project_cache[proj_str]
 
-    # Resolve all items upfront so missing files fail fast before spending API tokens.
+    # Resolve all items upfront so missing files fail fast before calling the model.
     resolved_items = []
     for item in dataset:
         proj, manifest = _open_cached(item.project)
@@ -563,15 +536,11 @@ def run_vision_qc_arm(
     }
 
     started = time.monotonic()
-    need_live = any(item.id not in cached_by_id for item, *_ in resolved_items) and (
-        budget_cap is None or budget_cap > 0.0
-    )
+    need_live = any(item.id not in cached_by_id for item, *_ in resolved_items)
 
     raw_llm = None
     instrumented: InstrumentedLLM | None = None
     verdicts: list[QCItemVerdict] = []
-    live_spent_usd = 0.0
-    budget_hit = False
 
     try:
         if need_live:
@@ -584,7 +553,7 @@ def run_vision_qc_arm(
             )
             if raw_llm is None:
                 raise ConfigError(f"Arm {arm.id} produced no LLM client.")
-            instrumented = InstrumentedLLM(raw_llm, arm)
+            instrumented = InstrumentedLLM(raw_llm, arm, cost_estimator=cost_estimator)
             judge = VisionJudge(instrumented, blind_observer=blind_observer)
         else:
             judge = None
@@ -594,7 +563,7 @@ def run_vision_qc_arm(
         ):
             if item.id in cached_by_id:
                 cached = cached_by_id[item.id]
-                # Refresh ground-truth label/tags from CSV so manual label edits rescore for $0.
+                # Refresh ground-truth label/tags from CSV so manual label edits rescore locally.
                 verdicts.append(
                     cached.model_copy(
                         update={
@@ -604,15 +573,6 @@ def run_vision_qc_arm(
                         }
                     )
                 )
-                continue
-            if budget_cap is not None and live_spent_usd >= budget_cap:
-                if on_progress and not budget_hit:
-                    on_progress(
-                        f"Budget cap reached during Arm {arm.id} "
-                        f"(${live_spent_usd:.4f} >= ${budget_cap:.2f}); "
-                        "skipping remaining uncached stills."
-                    )
-                budget_hit = True
                 continue
             assert instrumented is not None and judge is not None
             if on_progress:
@@ -668,7 +628,8 @@ def run_vision_qc_arm(
             new_calls = instrumented.records[before_count:]
             if any(c.refused for c in new_calls):
                 refused = True
-            item_usd = round(sum(c.estimated_usd for c in new_calls), 6)
+            call_costs = [c.estimated_cost for c in new_calls if c.estimated_cost is not None]
+            item_cost = round(sum(call_costs), 6) if call_costs else None
             item_lat = round(max(0.0, time.monotonic() - item_started), 4)
             primary_call = new_calls[-1] if new_calls else None
             if len(new_calls) > 1:
@@ -690,7 +651,7 @@ def run_vision_qc_arm(
                     output_tokens=sum(c.output_tokens for c in new_calls),
                     thoughts_tokens=sum(c.thoughts_tokens for c in new_calls),
                     cached_tokens=sum(c.cached_tokens for c in new_calls),
-                    estimated_usd=item_usd,
+                    estimated_cost=item_cost,
                     error=error_text,
                 )
 
@@ -716,12 +677,11 @@ def run_vision_qc_arm(
                 refused=refused,
                 error=error_text,
                 latency_seconds=item_lat,
-                estimated_usd=item_usd,
+                estimated_cost=item_cost,
                 cache_fingerprint=cache_fp,
                 input_digest=input_digests[item.id],
                 call=primary_call,
             )
-            live_spent_usd += item_usd
             verdicts.append(item_verdict)
             if item_verdict.error is None or item_verdict.refused:
                 cached_by_id[item.id] = item_verdict
@@ -744,12 +704,11 @@ def run_vision_qc_arm(
     result = summarize_vision_qc_arm(
         arm,
         verdicts,
-        gpu_costs=gpu_costs,
         wall_seconds=wall,
         blind_observer=blind_observer,
         cache_fingerprint=cache_fp,
+        cost_hook=cost_hook,
     )
-    result.live_usd = round(live_spent_usd, 6)
     atomic_write(arm_dir / "metrics.json", result.model_dump_json(indent=2) + "\n")
     return result
 
@@ -779,57 +738,33 @@ def run_vision_qc_benchmark(
     blind_observer: bool = False,
     include_plates: bool = False,
     overwrite: bool = False,
-    max_budget_usd: float | None = None,
     environ: Mapping[str, str] | None = None,
     llm_factory: Callable[[ModelArm, Mapping[str, str] | None], Any] | None = None,
+    cost_estimator: TokenCostEstimator | None = None,
+    cost_hook: VisionQCCostHook | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> list[VisionQCArmResult]:
     """Run Track 2 Vision QC across selected arms and write merged summary + error reports."""
     if not dataset:
         raise ConfigError("Vision QC dataset is empty.")
-    budget_cap = validate_budget_usd(max_budget_usd)
     arms = config.select_arms(arm_ids, include_controls=include_controls)
-    dataset_ids = {item.id for item in dataset}
     results: list[VisionQCArmResult] = []
-    spent_usd = 0.0
-    budget_hit = False
     for arm in arms:
-        arm_dir = out_root / "vision_qc" / arm.id
-        prior_cached = (
-            {}
-            if overwrite
-            else _load_compatible_cached_verdicts(
-                arm_dir, arm, blind_observer=blind_observer, include_plates=include_plates
-            )
-        )
-        fully_cached = dataset_ids.issubset(prior_cached)
-        if budget_cap is not None and not fully_cached and spent_usd >= budget_cap:
-            if on_progress and not budget_hit:
-                on_progress(
-                    f"Budget cap reached (${spent_usd:.4f} >= ${budget_cap:.2f}); "
-                    "skipping remaining uncached arms."
-                )
-            budget_hit = True
-            continue
         if on_progress:
             on_progress(f"Starting Track 2 Vision QC for Arm {arm.id} ({arm.model})...")
-        remaining_budget = max(0.0, budget_cap - spent_usd) if budget_cap is not None else None
         res = run_vision_qc_arm(
             dataset,
             arm,
             out_root,
-            gpu_costs=config.gpu_costs,
             blind_observer=blind_observer,
             include_plates=include_plates,
             overwrite=overwrite,
-            max_budget_usd=remaining_budget,
             environ=environ,
             llm_factory=llm_factory,
+            cost_estimator=cost_estimator,
+            cost_hook=cost_hook,
             on_progress=on_progress,
         )
-        # Count what this arm actually spent: an id in prior_cached is still re-judged live when
-        # its still, references or spec changed since the cached verdict.
-        spent_usd += res.live_usd
         results.append(res)
     merged = load_vision_qc_results(out_root / "vision_qc")
     write_vision_qc_reports(merged or results, out_root / "vision_qc")
@@ -847,15 +782,14 @@ def _format_check_cell(result: VisionQCArmResult, name: str) -> str:
 
 
 def render_vision_qc_markdown(results: Sequence[VisionQCArmResult]) -> str:
-    """Render Track 2 Vision QC results including balanced accuracy, FP/FN, and effective cost."""
+    """Render Track 2 Vision QC results including balanced accuracy, FP/FN, and tokens."""
     header = (
         "| Arm | Model | Spec Bal.Acc (cut) | Art. Bal.Acc (cut) | Char. Bal.Acc (cut) | "
         "Gate Bal.Acc (def / cal) | FP Rate (def / cal) | FN Rate (def / cal) | "
-        "Refusal | Mean Lat (s) | QC API / 90s | **Net Eff. Cost / 90s (def / cal)** |"
+        "Refusal | Mean Lat (s) | Tokens (in/out) |"
     )
     separator = (
-        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | "
-        ":---: | :---: | :---: | :---: |"
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
     )
     lines = [
         "# Track 2: Vision QC Benchmark Summary",
@@ -871,19 +805,14 @@ def render_vision_qc_markdown(results: Sequence[VisionQCArmResult]) -> str:
         )
         fp = f"{dg.fp_rate:.1%} / {cg.fp_rate:.1%}" if (dg and cg) else "n/a"
         fn = f"{dg.fn_rate:.1%} / {cg.fn_rate:.1%}" if (dg and cg) else "n/a"
-        api_90 = f"${dg.llm_qc_spend_usd:.2f}" if dg else "n/a"
-        net_90 = (
-            f"**${dg.net_effective_cost_usd:.2f}** / **${cg.net_effective_cost_usd:.2f}**"
-            if (dg and cg)
-            else "n/a"
-        )
         lines.append(
             f"| **{md_cell(r.arm_id)}** | `{md_cell(r.model)}` | "
             f"{_format_check_cell(r, 'vision_spec')} | "
             f"{_format_check_cell(r, 'vision_artifacts')} | "
             f"{_format_check_cell(r, 'vision_character')} | "
             f"{gate_acc} | {fp} | {fn} | {r.refusal_rate:.1%} ({r.refusals}) | "
-            f"{r.telemetry.mean_latency_seconds:.2f} | {api_90} | {net_90} |"
+            f"{r.telemetry.mean_latency_seconds:.2f} | "
+            f"{r.telemetry.input_tokens}/{r.telemetry.output_tokens} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -901,7 +830,11 @@ def render_vision_qc_csv(results: Sequence[VisionQCArmResult]) -> str:
         "refusal_rate",
         "errors",
         "mean_latency_seconds",
-        "total_api_usd",
+        "input_tokens",
+        "output_tokens",
+        "thoughts_tokens",
+        "cached_tokens",
+        "estimated_cost",
         "spec_bal_acc",
         "spec_opt_cut",
         "artifacts_bal_acc",
@@ -911,11 +844,9 @@ def render_vision_qc_csv(results: Sequence[VisionQCArmResult]) -> str:
         "default_gate_bal_acc",
         "default_fp_rate",
         "default_fn_rate",
-        "default_net_effective_cost_usd",
         "calibrated_gate_bal_acc",
         "calibrated_fp_rate",
         "calibrated_fn_rate",
-        "calibrated_net_effective_cost_usd",
     ]
     writer = csv.DictWriter(buf, fieldnames=fields)
     writer.writeheader()
@@ -937,7 +868,11 @@ def render_vision_qc_csv(results: Sequence[VisionQCArmResult]) -> str:
                 "refusal_rate": r.refusal_rate,
                 "errors": r.errors,
                 "mean_latency_seconds": r.telemetry.mean_latency_seconds,
-                "total_api_usd": r.telemetry.estimated_usd,
+                "input_tokens": r.telemetry.input_tokens,
+                "output_tokens": r.telemetry.output_tokens,
+                "thoughts_tokens": r.telemetry.thoughts_tokens,
+                "cached_tokens": r.telemetry.cached_tokens,
+                "estimated_cost": r.telemetry.estimated_cost,
                 "spec_bal_acc": sp.balanced_accuracy if sp else None,
                 "spec_opt_cut": sp.optimal_threshold if sp else None,
                 "artifacts_bal_acc": ar.balanced_accuracy if ar else None,
@@ -947,11 +882,9 @@ def render_vision_qc_csv(results: Sequence[VisionQCArmResult]) -> str:
                 "default_gate_bal_acc": dg.balanced_accuracy if dg else None,
                 "default_fp_rate": dg.fp_rate if dg else None,
                 "default_fn_rate": dg.fn_rate if dg else None,
-                "default_net_effective_cost_usd": dg.net_effective_cost_usd if dg else None,
                 "calibrated_gate_bal_acc": cg.balanced_accuracy if cg else None,
                 "calibrated_fp_rate": cg.fp_rate if cg else None,
                 "calibrated_fn_rate": cg.fn_rate if cg else None,
-                "calibrated_net_effective_cost_usd": cg.net_effective_cost_usd if cg else None,
             }
         )
     return buf.getvalue()
@@ -1020,7 +953,7 @@ def render_vision_qc_errors_html(results: Sequence[VisionQCArmResult]) -> str:
         summary_line = (
             f"Balanced Acc: {dg.balanced_accuracy:.3f} · FP: {dg.fp_rate:.1%} · "
             f"FN: {dg.fn_rate:.1%} · Refusals: {r.refusals} · "
-            f"Net Effective Cost / {dg.shots_per_video} shots: ${dg.net_effective_cost_usd:.2f}"
+            f"Tokens (in/out): {r.telemetry.input_tokens}/{r.telemetry.output_tokens}"
         )
         body = "".join(cards) if cards else "<p class='muted'>No errors or refusals.</p>"
         sections.append(

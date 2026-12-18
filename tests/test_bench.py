@@ -23,13 +23,10 @@ from typer.testing import CliRunner
 
 from mvdirector.bench import (
     BenchmarkConfig,
-    GPUCostConfig,
     InstrumentedLLM,
     ModelArm,
-    ModelPricing,
     QCItemVerdict,
     default_arms,
-    estimate_cost_usd,
     evaluate_hard_gate,
     evaluate_planning_quality,
     generate_blind_viewer,
@@ -44,7 +41,7 @@ from mvdirector.bench import (
 from mvdirector.calibrate import _best_cut
 from mvdirector.cli import app
 from mvdirector.errors import ConfigError, LLMError
-from mvdirector.llm import TokenUsage, build_llm, text_block
+from mvdirector.llm import build_llm, text_block
 from mvdirector.llm.anthropic_backend import AnthropicChat
 from mvdirector.models import (
     Analysis,
@@ -356,9 +353,7 @@ def test_default_benchmark_matrix_includes_six_arms_plus_b2_control(tmp_path: Pa
     assert b_arm.model == "gemini-4-neon" and b_arm.attach_audio is True
     assert b2_arm.model == "gemini-4-neon" and b2_arm.attach_audio is False
     assert c_arm.model == "claude-sonnet-5-5"
-    assert c_arm.effective_pricing() == ModelPricing(input_per_million=2.0, output_per_million=10.0)
     assert d_arm.model == "claude-opus-5-5"
-    assert d_arm.effective_pricing() == ModelPricing(input_per_million=4.0, output_per_million=20.0)
     assert e_arm.model == "gpt-6.2-sol"
     assert f_arm.model == "gpt-6.2-astra"
     assert g_arm.model == "gemini-4-carbon" and g_arm.attach_audio is True and g_arm.optional
@@ -371,30 +366,61 @@ def test_default_benchmark_matrix_includes_six_arms_plus_b2_control(tmp_path: Pa
     assert [a.id for a in reloaded.arms] == [a.id for a in default_arms()]
 
 
-def test_cost_estimation_respects_provider_token_accounting():
-    pricing = ModelPricing(
-        input_per_million=2.0,
-        output_per_million=10.0,
-        cached_input_per_million=0.5,
+def test_optional_cost_estimator_hook_on_instrumented_llm():
+    # Without a cost_estimator hook, estimated_cost stays None (no hardcoded vendor pricing).
+    arm = ModelArm(id="A", label="Test", provider="gemini", model="gemini-4-neon")
+    gem_server = _MockTransport(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"parts": [{"text": '{"ok": true}'}]}, "finishReason": "STOP"}
+                    ],
+                    "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 500},
+                },
+            )
+        ]
     )
-    usage = TokenUsage(
-        input_tokens=1_000_000,
-        output_tokens=500_000,
-        thoughts_tokens=200_000,
-        cached_tokens=400_000,
+    raw = build_llm(
+        arm.to_llm_config(),
+        environ={"GEMINI_API_KEY": "g-key"},
+        transport=gem_server.transport(),
+        sleep=lambda _: None,
     )
+    assert raw is not None
+    with InstrumentedLLM(raw, arm) as client:
+        client.complete_json(system="test", content=[text_block("hi")], schema=_DummyReply)
+        assert client.summary().estimated_cost is None
 
-    # Gemini: promptTokenCount includes cached; thoughts billed separately.
-    gemini_usd = estimate_cost_usd(usage, pricing, provider="gemini")
-    assert gemini_usd == pytest.approx(0.6 * 2.0 + 0.4 * 0.5 + 0.5 * 10.0 + 0.2 * 10.0)
-
-    # OpenAI: completion_tokens ALREADY includes reasoning_tokens (no double counting).
-    openai_usd = estimate_cost_usd(usage, pricing, provider="openai")
-    assert openai_usd == pytest.approx(0.6 * 2.0 + 0.4 * 0.5 + 0.5 * 10.0)
-
-    # Anthropic: cache_read_input_tokens reported separately from input_tokens.
-    anthropic_usd = estimate_cost_usd(usage, pricing, provider="anthropic")
-    assert anthropic_usd == pytest.approx(1.0 * 2.0 + 0.4 * 0.5 + 0.5 * 10.0 + 0.2 * 10.0)
+    # With an external cost_estimator hook, caller-computed cost is recorded.
+    gem_server2 = _MockTransport(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"parts": [{"text": '{"ok": true}'}]}, "finishReason": "STOP"}
+                    ],
+                    "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 500},
+                },
+            )
+        ]
+    )
+    raw2 = build_llm(
+        arm.to_llm_config(),
+        environ={"GEMINI_API_KEY": "g-key"},
+        transport=gem_server2.transport(),
+        sleep=lambda _: None,
+    )
+    assert raw2 is not None
+    with InstrumentedLLM(
+        raw2,
+        arm,
+        cost_estimator=lambda u, _m, _p: (u.input_tokens * 1.0 + u.output_tokens * 2.0) / 1_000_000,
+    ) as client2:
+        client2.complete_json(system="test", content=[text_block("hi")], schema=_DummyReply)
+        assert client2.summary().estimated_cost == pytest.approx(0.002)
 
 
 # ============================================================ LLM Telemetry & Refusals
@@ -450,7 +476,7 @@ def test_gemini_and_openai_usage_schema_retry_and_refusal_telemetry():
         assert summary.input_tokens == 240
         assert summary.output_tokens == 30
         assert summary.thoughts_tokens == 80
-        assert summary.estimated_usd > 0
+        assert summary.estimated_cost is None
 
     oai_server = _MockTransport(
         [
@@ -617,14 +643,13 @@ def test_track1_planning_benchmark_and_blind_viewer(tmp_path: Path):
     encoded_str = html_text.split('const ENCODED_KEY = "')[1].split('";')[0]
     assert json.loads(base64.b64decode(encoded_str).decode("utf-8")) == key_data
 
-    # Verify budget cap stops before starting additional uncached arms, and staged runs merge.
-    budget_dir = tmp_path / "budget_out"
+    # Verify staged runs merge cleanly without re-running prior arms.
+    staged_dir = tmp_path / "staged_out"
     stage1 = run_planning_benchmark(
         [proj_dir],
         cfg,
-        budget_dir,
-        arm_ids=["A", "B", "G"],
-        max_budget_usd=0.0001,  # stops right after Arm A finishes
+        staged_dir,
+        arm_ids=["A"],
         llm_factory=_fake_factory,
     )
     assert [r.arm_id for r in stage1] == ["A"]
@@ -632,12 +657,12 @@ def test_track1_planning_benchmark_and_blind_viewer(tmp_path: Path):
     stage2 = run_planning_benchmark(
         [proj_dir],
         cfg,
-        budget_dir,
+        staged_dir,
         arm_ids=["G"],
         llm_factory=_fake_factory,
     )
     assert [r.arm_id for r in stage2] == ["G"]
-    merged_summary = json.loads((budget_dir / "planning" / "summary.json").read_text("utf-8"))
+    merged_summary = json.loads((staged_dir / "planning" / "summary.json").read_text("utf-8"))
     assert {entry["arm_id"] for entry in merged_summary} == {"A", "G"}
 
     # Verify CLI `mvd bench viewer` regenerates from saved outputs
@@ -851,14 +876,14 @@ def test_track2_vision_qc_dataset_scaffolding_replay_calibration_and_effective_c
         )
 
     out_dir = tmp_path / "qc_out"
-    gpu_costs = GPUCostConfig(still_usd=0.02, video_usd=0.35, shots_per_video=90)
-    cfg = BenchmarkConfig(gpu_costs=gpu_costs)
+    cfg = BenchmarkConfig()
     results = run_vision_qc_benchmark(
         reloaded,
         cfg,
         out_dir,
         arm_ids=["A", "B"],
         llm_factory=_qc_factory,
+        cost_hook=lambda r: {"custom_fn_rate": r.default_gate.fn_rate if r.default_gate else None},
     )
     arm_a, arm_b = results[0], results[1]
 
@@ -873,14 +898,14 @@ def test_track2_vision_qc_dataset_scaffolding_replay_calibration_and_effective_c
     assert arm_a.default_gate.fn == 1 and arm_a.default_gate.fn_rate == 0.5
     assert arm_b.default_gate.fn == 0 and arm_b.default_gate.fp == 0
     assert arm_b.default_gate.balanced_accuracy == 1.0
-    # Pricier Arm B wins on Net Effective Cost / 90-shot video by preventing wasted video renders.
-    assert arm_b.default_gate.net_effective_cost_usd < arm_a.default_gate.net_effective_cost_usd
+    assert arm_a.extra_metrics == {"custom_fn_rate": 0.5}
+    assert arm_b.extra_metrics == {"custom_fn_rate": 0.0}
     assert (out_dir / "vision_qc" / "qc_summary.md").is_file()
     assert (out_dir / "vision_qc" / "qc_summary.csv").is_file()
     assert (out_dir / "vision_qc" / "qc_errors.html").is_file()
 
 
-def test_net_effective_cost_formula_exact_values():
+def test_hard_gate_fp_fn_rates_exact_values():
     verdicts = [
         QCItemVerdict(
             item_id="p:s1:a1",
@@ -891,7 +916,6 @@ def test_net_effective_cost_formula_exact_values():
             vision_spec=0.4,  # FP (good rejected)
             vision_artifacts=0.9,
             vision_character=0.9,
-            estimated_usd=0.01,
         ),
         QCItemVerdict(
             item_id="p:s2:a1",
@@ -902,7 +926,6 @@ def test_net_effective_cost_formula_exact_values():
             vision_spec=0.9,  # FN (bad approved)
             vision_artifacts=0.9,
             vision_character=0.9,
-            estimated_usd=0.01,
         ),
     ]
     gate = evaluate_hard_gate(
@@ -910,14 +933,11 @@ def test_net_effective_cost_formula_exact_values():
         spec_min=0.60,
         artifacts_min=0.50,
         character_min=0.40,
-        mean_llm_usd_per_still=0.01,
-        gpu_costs=GPUCostConfig(still_usd=0.02, video_usd=0.35, shots_per_video=90),
     )
-    # 1 FP and 1 FN out of 2 -> scaled to 90 shots = 45 FP and 45 FN
-    assert gate.llm_qc_spend_usd == pytest.approx(0.90)
-    assert gate.fp_still_gpu_cost_usd == pytest.approx(45 * 0.02)
-    assert gate.fn_video_gpu_cost_usd == pytest.approx(45 * 0.35)
-    assert gate.net_effective_cost_usd == pytest.approx(0.90 + 45 * 0.02 + 45 * 0.35)
+    assert gate.fp == 1 and gate.fn == 1
+    assert gate.fp_rate == pytest.approx(1.0)
+    assert gate.fn_rate == pytest.approx(1.0)
+    assert gate.balanced_accuracy == pytest.approx(0.0)
 
 
 def test_cli_bench_init_config_and_validation(tmp_path: Path):
@@ -986,7 +1006,6 @@ def test_vision_qc_benchmark_enforces_direction_beats_in_replay_and_gate(tmp_pat
 
     # 1. evaluate_hard_gate enforces missed/reversed beats regardless of numeric spec_min sweep,
     #    while ignoring camera_move beats on stills and passing matched/partial beats.
-    gpu_costs = GPUCostConfig(still_usd=0.02, video_usd=0.35, shots_per_video=90)
     gate_verdicts = [
         QCItemVerdict(
             item_id="p:s1:a1",
@@ -1039,8 +1058,6 @@ def test_vision_qc_benchmark_enforces_direction_beats_in_replay_and_gate(tmp_pat
         spec_min=0.40,  # Below 0.76, yet s2 must still fail due to missed beat
         artifacts_min=0.70,
         character_min=0.65,
-        mean_llm_usd_per_still=0.001,
-        gpu_costs=gpu_costs,
     )
     assert gate.tp == 1 and gate.tn == 1 and gate.fp == 0 and gate.fn == 0
     assert gate.balanced_accuracy == 1.0
@@ -1134,7 +1151,7 @@ def test_vision_qc_benchmark_enforces_direction_beats_in_replay_and_gate(tmp_pat
     out_dir = tmp_path / "beat_out"
     (arm_res,) = run_vision_qc_benchmark(
         dataset,
-        BenchmarkConfig(gpu_costs=gpu_costs),
+        BenchmarkConfig(),
         out_dir,
         arm_ids=["A"],
         llm_factory=_beat_factory,

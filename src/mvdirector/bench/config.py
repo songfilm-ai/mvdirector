@@ -2,11 +2,10 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Benchmark matrix configuration, default model arms, and token pricing."""
+"""Benchmark matrix configuration and default model arms."""
 
 from __future__ import annotations
 
-import math
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -31,117 +30,12 @@ from mvdirector.project import Project
 from mvdirector.store import atomic_write
 
 _SAFE_ARM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
-_SNAPSHOT_SUFFIX_RE = re.compile(
-    r"^-(?:latest|\d{4}(?:-?\d{2}(?:-?\d{2})?)?|v\d+(?:\.\d+)*|preview(?:-[\w.-]+)?|exp(?:-[\w.-]+)?)\Z"
-)
 
 
 def _reject_bool_number(value: object, info: ValidationInfo) -> object:
     if isinstance(value, bool):
         raise ValueError(f"{info.field_name} must be a number, not a boolean.")
     return value
-
-
-def validate_budget_usd(max_budget_usd: float | None) -> float | None:
-    """Validate an optional USD spend cap, rejecting booleans, negatives, and NaN/Inf."""
-    if max_budget_usd is None:
-        return None
-    if isinstance(max_budget_usd, bool) or not isinstance(max_budget_usd, (int, float)):
-        raise ConfigError(f"max_budget_usd must be a non-negative number, got {max_budget_usd!r}.")
-    val = float(max_budget_usd)
-    if not math.isfinite(val) or val < 0.0:
-        raise ConfigError(
-            f"max_budget_usd must be finite and non-negative, got {max_budget_usd!r}."
-        )
-    return val
-
-
-class ModelPricing(BaseModel):
-    """Estimated USD per 1M tokens for cost comparison across benchmark arms."""
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    input_per_million: float = Field(ge=0.0)
-    output_per_million: float = Field(ge=0.0)
-    thoughts_per_million: float | None = Field(default=None, ge=0.0)
-    cached_input_per_million: float | None = Field(default=None, ge=0.0)
-
-    @field_validator(
-        "input_per_million",
-        "output_per_million",
-        "thoughts_per_million",
-        "cached_input_per_million",
-        mode="before",
-    )
-    @classmethod
-    def _no_bool(cls, value: object, info: ValidationInfo) -> object:
-        return _reject_bool_number(value, info)
-
-
-# Default USD / 1M token pricing estimates; override per arm in bench.yaml as rates change.
-DEFAULT_PRICING: dict[str, ModelPricing] = {
-    # Google Gemini (3.8 Flash baseline + Gemini 4 family)
-    "gemini-3.8-flash": ModelPricing(input_per_million=0.30, output_per_million=2.50),
-    "gemini-2.5-flash": ModelPricing(input_per_million=0.30, output_per_million=2.50),
-    "gemini-4-neon": ModelPricing(input_per_million=1.25, output_per_million=10.00),
-    "gemini-4-carbon": ModelPricing(input_per_million=0.50, output_per_million=3.00),
-    "gemini-4-hydrogen": ModelPricing(input_per_million=0.15, output_per_million=0.60),
-    "gemini-4-argon": ModelPricing(input_per_million=2.50, output_per_million=15.00),
-    # Anthropic Claude (official base token rates)
-    "claude-fable-5-2": ModelPricing(input_per_million=8.00, output_per_million=40.00),
-    "claude-mythos-5-2": ModelPricing(input_per_million=8.00, output_per_million=40.00),
-    "claude-fable-5-1": ModelPricing(input_per_million=10.00, output_per_million=50.00),
-    "claude-mythos-5-1": ModelPricing(input_per_million=10.00, output_per_million=50.00),
-    "claude-fable-5": ModelPricing(input_per_million=10.00, output_per_million=50.00),
-    "claude-mythos-5": ModelPricing(input_per_million=10.00, output_per_million=50.00),
-    "claude-opus-5-5": ModelPricing(input_per_million=4.00, output_per_million=20.00),
-    "claude-sonnet-5-5": ModelPricing(input_per_million=2.00, output_per_million=10.00),
-    "claude-haiku-5-5": ModelPricing(input_per_million=0.10, output_per_million=0.50),
-    "claude-opus-5": ModelPricing(input_per_million=5.00, output_per_million=25.00),
-    "claude-sonnet-5": ModelPricing(input_per_million=2.00, output_per_million=10.00),
-    "claude-opus-4-8": ModelPricing(input_per_million=5.00, output_per_million=25.00),
-    "claude-opus-4-7": ModelPricing(input_per_million=5.00, output_per_million=25.00),
-    "claude-opus-4-6": ModelPricing(input_per_million=5.00, output_per_million=25.00),
-    "claude-opus-4-5": ModelPricing(input_per_million=5.00, output_per_million=25.00),
-    "claude-opus-4-1": ModelPricing(input_per_million=15.00, output_per_million=75.00),
-    "claude-opus-4": ModelPricing(input_per_million=15.00, output_per_million=75.00),
-    "claude-sonnet-4-6": ModelPricing(input_per_million=3.00, output_per_million=15.00),
-    "claude-sonnet-4-5": ModelPricing(input_per_million=3.00, output_per_million=15.00),
-    "claude-sonnet-4": ModelPricing(input_per_million=3.00, output_per_million=15.00),
-    "claude-haiku-4-5": ModelPricing(input_per_million=1.00, output_per_million=5.00),
-    # OpenAI GPT-6.x, GPT-5.x, and GPT-4.x (estimates; override in bench.yaml)
-    "gpt-6.2-astra": ModelPricing(input_per_million=5.00, output_per_million=25.00),
-    "gpt-6.2-sol": ModelPricing(input_per_million=2.00, output_per_million=10.00),
-    "gpt-6.1-terra": ModelPricing(input_per_million=1.00, output_per_million=4.00),
-    "gpt-6.1-sol": ModelPricing(input_per_million=1.75, output_per_million=8.75),
-    "gpt-6-astra": ModelPricing(input_per_million=5.00, output_per_million=25.00),
-    "gpt-6-sol": ModelPricing(input_per_million=1.75, output_per_million=8.75),
-    "gpt-6-luna": ModelPricing(input_per_million=0.25, output_per_million=1.50),
-    "gpt-5.6-sol": ModelPricing(input_per_million=1.75, output_per_million=10.00),
-    "gpt-5.6-terra": ModelPricing(input_per_million=0.80, output_per_million=3.20),
-    "gpt-5.6-luna": ModelPricing(input_per_million=0.25, output_per_million=1.50),
-    "gpt-5.5": ModelPricing(input_per_million=1.75, output_per_million=14.00),
-    "gpt-5.4": ModelPricing(input_per_million=1.25, output_per_million=10.00),
-    "gpt-5.4-mini": ModelPricing(input_per_million=0.25, output_per_million=2.00),
-    "gpt-5.2": ModelPricing(input_per_million=1.75, output_per_million=14.00),
-    "gpt-5.1": ModelPricing(input_per_million=1.25, output_per_million=10.00),
-    "gpt-5": ModelPricing(input_per_million=1.25, output_per_million=10.00),
-    "gpt-4.1": ModelPricing(input_per_million=2.00, output_per_million=8.00),
-    "gpt-4o": ModelPricing(input_per_million=2.50, output_per_million=10.00),
-}
-
-
-def lookup_pricing(model: str) -> ModelPricing:
-    """Return exact or snapshot-suffix matched default pricing, or zeroed fallback."""
-    cleaned = model.strip().lower().removeprefix("models/")
-    if cleaned in DEFAULT_PRICING:
-        return DEFAULT_PRICING[cleaned]
-    for prefix in sorted(DEFAULT_PRICING, key=len, reverse=True):
-        if cleaned.startswith(prefix):
-            suffix = cleaned[len(prefix) :]
-            if _SNAPSHOT_SUFFIX_RE.match(suffix):
-                return DEFAULT_PRICING[prefix]
-    return ModelPricing(input_per_million=0.0, output_per_million=0.0)
 
 
 class ModelArm(BaseModel):
@@ -168,7 +62,6 @@ class ModelArm(BaseModel):
     base_url: str | None = None
     api_key_env: str | None = None
     stream: bool = False
-    pricing: ModelPricing | None = None
     notes: str = ""
 
     @field_validator("max_tokens", "shots_per_request", "timeout_seconds", mode="before")
@@ -210,9 +103,6 @@ class ModelArm(BaseModel):
             )
         return cleaned
 
-    def effective_pricing(self) -> ModelPricing:
-        return self.pricing if self.pricing is not None else lookup_pricing(self.model)
-
     def to_llm_config(self, *, environ: Mapping[str, str] | None = None) -> LLMConfig:
         payload = {
             "enabled": True,
@@ -233,33 +123,6 @@ class ModelArm(BaseModel):
             raise ConfigError(
                 f"Invalid LLM settings for benchmark arm {self.id!r}:\n{exc}"
             ) from exc
-
-
-class GPUCostConfig(BaseModel):
-    """GPU render costs used to compute Net Effective Cost / 90-shot Video in Track 2."""
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    still_usd: float = Field(
-        default=0.02,
-        ge=0.0,
-        description="Estimated GPU cost of one rejected still retry (FP penalty).",
-    )
-    video_usd: float = Field(
-        default=0.35,
-        ge=0.0,
-        description="Estimated GPU cost of one wasted video render from an escaped bad still (FN).",
-    )
-    shots_per_video: int = Field(
-        default=90,
-        ge=1,
-        description="Reference shot count per full music video for net effective cost scaling.",
-    )
-
-    @field_validator("still_usd", "video_usd", "shots_per_video", mode="before")
-    @classmethod
-    def _no_bool(cls, value: object, info: ValidationInfo) -> object:
-        return _reject_bool_number(value, info)
 
 
 def default_arms() -> list[ModelArm]:
@@ -333,7 +196,7 @@ def default_arms() -> list[ModelArm]:
             model="gemini-4-carbon",
             attach_audio=True,
             optional=True,
-            notes="Optional mid-tier Gemini 4 with native MP3 listening (cost/quality sweet spot)",
+            notes="Optional mid-tier Gemini 4 with native MP3 listening",
         ),
         ModelArm(
             id="H",
@@ -343,7 +206,7 @@ def default_arms() -> list[ModelArm]:
             attach_audio=False,
             optional=True,
             max_tokens=32768,
-            notes="Optional Track 1 creative ceiling ($8/$40 per MTok; skip for bulk QC)",
+            notes="Optional Track 1 creative ceiling",
         ),
         ModelArm(
             id="I",
@@ -353,7 +216,7 @@ def default_arms() -> list[ModelArm]:
             attach_audio=False,
             optional=True,
             max_tokens=16384,
-            notes="Optional ultra-low-cost Track 2 Vision QC floor ($0.10/$0.50 per MTok)",
+            notes="Optional lightweight Track 2 Vision QC baseline",
         ),
         ModelArm(
             id="J",
@@ -374,7 +237,6 @@ class BenchmarkConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     arms: list[ModelArm] = Field(default_factory=default_arms, min_length=1)
-    gpu_costs: GPUCostConfig = Field(default_factory=GPUCostConfig)
 
     @field_validator("arms")
     @classmethod
@@ -470,15 +332,9 @@ def write_default_benchmark_config(path: Path, *, overwrite: bool = False) -> Pa
         raise ConfigError(f"{path} already exists. Pass --overwrite to replace it.")
     cfg = BenchmarkConfig()
     payload = cfg.model_dump(mode="json")
-    for arm_dict, arm in zip(payload["arms"], cfg.arms):
-        arm_dict["pricing"] = arm.effective_pricing().model_dump(mode="json")
     header = (
         "# mvdirector multi-model benchmark matrix.\n"
-        "# Edit model IDs, pricing (USD per 1M tokens), or GPU retry costs before running.\n"
-        "# Gemini 4 endpoints: gemini-4-carbon, gemini-4-neon, gemini-4-hydrogen, gemini-4-argon.\n"
-        "# Claude 5.5/5.2 aliases: claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, "
-        "claude-haiku-5-5.\n"
-        "# OpenAI GPT-6 endpoints: gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna.\n"
+        "# Edit model IDs or arms before running.\n"
         "# Optional control arms (optional: true) run with --include-controls or --arm B2.\n\n"
     )
     path.parent.mkdir(parents=True, exist_ok=True)

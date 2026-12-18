@@ -20,10 +20,10 @@ from typer.testing import CliRunner
 
 from mvdirector import api
 from mvdirector.assemble import ClipPlan, ClipTiming, clip_command, source_frame_index
-from mvdirector.bench.config import BenchmarkConfig, GPUCostConfig, ModelArm
+from mvdirector.bench.config import ModelArm
 from mvdirector.bench.dataset import QCLabelItem
 from mvdirector.bench.planning import run_planning_arm
-from mvdirector.bench.vision_qc import run_vision_qc_arm, run_vision_qc_benchmark
+from mvdirector.bench.vision_qc import run_vision_qc_arm
 from mvdirector.cli import app
 from mvdirector.dotenv import write_project_dotenv_var
 from mvdirector.errors import ConfigError, MVDError, UnknownIdError
@@ -225,7 +225,7 @@ def test_vision_qc_cache_rejudges_changed_still_or_spec(tmp_path: Path) -> None:
 
     def run() -> int:
         llm = _MockJudge()
-        run_vision_qc_arm(items, arm, out, gpu_costs=GPUCostConfig(), llm_factory=lambda *_: llm)
+        run_vision_qc_arm(items, arm, out, llm_factory=lambda *_: llm)
         return llm.calls
 
     assert run() == 2
@@ -251,27 +251,6 @@ def test_vision_qc_cache_rejudges_changed_still_or_spec(tmp_path: Path) -> None:
     assert run() == 2
 
 
-def test_vision_qc_budget_counts_rejudged_stale_items_across_arms(tmp_path: Path) -> None:
-    """Re-judging a stale cached id costs money and must count against max_budget_usd."""
-    proj, items = _qc_project(tmp_path / "vc", n=1)
-    arm_a = ModelArm(id="A", label="Opus", provider="anthropic", model="claude-opus-5-5")
-    arm_b = ModelArm(id="B", label="Opus2", provider="anthropic", model="claude-opus-5-5")
-    out = tmp_path / "out"
-    cfg = BenchmarkConfig(arms=[arm_a, arm_b])
-    first = _MockJudge(tokens=100_000)
-    run_vision_qc_benchmark(items, cfg, out, arm_ids=["A"], llm_factory=lambda *_: first)
-    assert first.calls == 1
-
-    # The still changes, so arm A's cached id is stale and re-judged live (~$0.50 on Opus).
-    Image.new("RGB", (8, 8), (10, 200, 10)).save(proj / "assets/stills/s01_a1.png")
-    second = _MockJudge(tokens=100_000)
-    results = run_vision_qc_benchmark(
-        items, cfg, out, max_budget_usd=0.10, llm_factory=lambda *_: second
-    )
-    assert second.calls == 1, "arm B must be skipped once arm A's live re-judge used the budget"
-    assert results[0].live_usd > 0.10
-
-
 # --------------------------------------------------------------------------- bench plan exit code
 
 
@@ -288,13 +267,6 @@ def test_bench_plan_exits_nonzero_when_every_arm_fails(
     failed = runner.invoke(app, ["bench", "plan", "-p", str(proj), "--out", str(out), "--arm", "A"])
     assert failed.exit_code == 1
     assert "planning arm(s) failed" in failed.output
-
-    # A zero budget skips the arm: nothing ran, so nothing failed.
-    skipped = runner.invoke(
-        app,
-        ["bench", "plan", "-p", str(proj), "--out", str(out), "--arm", "A", "--budget-usd", "0"],
-    )
-    assert skipped.exit_code == 0, skipped.output
 
 
 # --------------------------------------------------------------------------- dotenv FIFO

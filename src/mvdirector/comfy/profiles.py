@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import copy
 import math
-import re
-import unicodedata
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -39,8 +37,6 @@ if TYPE_CHECKING:
     from mvdirector.config import VideoConfig
 
 _SNAP_ASPECT_TOLERANCE = 0.03
-_TERRITORY_RE = re.compile(r"^[A-Z]{2}\Z")
-_MAX_LICENSE_NAME_CHARS = 240
 
 QuantizerName = Literal["exact", "4n+1", "8n+1", "17k+5", "fixed", "linear"]
 
@@ -330,55 +326,10 @@ class PromptDialectSpec(StrictModel):
 
 
 class ResourceSpec(StrictModel):
-    """Hardware and cost tier metadata for endpoint affinity and policy filtering."""
+    """Hardware metadata for endpoint affinity and VRAM filtering."""
 
     vram_class: Literal["24gb", "48gb", "80gb"] = "48gb"
     gpu_families: list[str] = Field(default_factory=list)
-    cost_tier: Literal["draft", "standard", "hero", "burst"] = "standard"
-
-
-class LicenseSpec(StrictModel):
-    """Model/workflow licensing metadata enforced by PolicyFilter."""
-
-    name: str = "unspecified"
-    tier: Literal["permissive", "community", "non_commercial", "research", "gpl"] = "permissive"
-    commercial_safe: bool = True
-    blocked_by_default: bool = False
-    blocked_territories: list[str] = Field(default_factory=list)
-    requires_attribution: bool = False
-    max_annual_revenue_usd: int | None = Field(default=None, ge=0)
-
-    @field_validator("max_annual_revenue_usd", mode="before")
-    @classmethod
-    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
-        return _reject_bool_number(value, info)
-
-    @field_validator("name")
-    @classmethod
-    def _check_name(cls, value: str) -> str:
-        # The name is echoed into policy rejection reasons and the `mvd profiles` table; a
-        # bindings file from an untrusted folder must not smuggle terminal escape sequences,
-        # bidi/format overrides, Unicode line breaks, or huge table-flooding payloads.
-        if any(unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} for ch in value):
-            raise ValueError(
-                "license.name must not contain control, format, or line-separator characters."
-            )
-        if not value.strip():
-            raise ValueError("license.name must not be empty.")
-        if len(value) > _MAX_LICENSE_NAME_CHARS:
-            raise ValueError(f"license.name must be at most {_MAX_LICENSE_NAME_CHARS} characters.")
-        return value
-
-    @field_validator("blocked_territories")
-    @classmethod
-    def _check_blocked_territories(cls, value: list[str]) -> list[str]:
-        for code in value:
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in code) or not _TERRITORY_RE.match(code):
-                raise ValueError(
-                    f"Invalid blocked territory code {code!r}: "
-                    "expected two uppercase ASCII letters (e.g. 'US')."
-                )
-        return value
 
 
 _SubModelT = TypeVar("_SubModelT", bound=BaseModel)
@@ -402,7 +353,13 @@ class ProfileMetadata(StrictModel):
     resolution: ResolutionSpec = Field(default_factory=ResolutionSpec)
     prompt_dialect: PromptDialectSpec = Field(default_factory=PromptDialectSpec)
     resources: ResourceSpec = Field(default_factory=ResourceSpec)
-    license: LicenseSpec = Field(default_factory=LicenseSpec)
+    extensions: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Opaque caller-defined metadata bag passed through untouched to external "
+            "profile_filter hooks."
+        ),
+    )
 
     @field_validator("id")
     @classmethod
@@ -429,11 +386,14 @@ class ProfileMetadata(StrictModel):
                 "resolution",
                 "prompt_dialect",
                 "resources",
-                "license",
             ):
                 updates[field_name] = _merge_submodel(
                     getattr(self, field_name), getattr(override, field_name)
                 )
+            elif field_name == "extensions":
+                merged_ext = copy.deepcopy(self.extensions)
+                merged_ext.update(copy.deepcopy(override.extensions))
+                updates["extensions"] = merged_ext
         return self.model_copy(update=updates, deep=True)
 
 
@@ -635,8 +595,8 @@ class ResolvedProfile:
         return self.metadata.resources
 
     @property
-    def license(self) -> LicenseSpec:
-        return self.metadata.license
+    def extensions(self) -> dict[str, Any]:
+        return self.metadata.extensions
 
     def effective_fps(
         self, fallback_video_cfg: VideoConfig | None = None, *, is_lipsync: bool = False

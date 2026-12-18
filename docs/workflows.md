@@ -149,10 +149,11 @@ These patterns run through ComfyUI without Python changes. Pair them with `mvd v
 Instead of editing Python code or sending every shot through one video workflow, declare named
 `profiles`, ordered `routing.rules`, `policy` constraints, and cross-profile
 `retry.profile_escalations` in `project.yaml`. Each profile points at a bindings file whose
-`profile` block declares its capabilities, grids, resources, and license; routing and policy use
-only that metadata. Run `mvd profiles --dir workflows` to list every bindings file in a folder
-with its declared limits and policy status (`--commercial-only`, `--territory US`,
-`--max-vram 48gb`, `--modality video`, `--json`).
+`profile` block declares its capabilities, grids, hardware resources, and optional `extensions`
+metadata; routing and policy use only that metadata (and external callers can attach custom
+filtering via `mvdirector.api.use_profile_filter`). Run `mvd profiles --dir workflows` to list
+every bindings file in a folder with its declared limits and hardware policy status
+(`--max-vram 48gb`, `--modality video`, `--json`).
 
 ### Example Multi-Profile `project.yaml` Snippet
 
@@ -172,8 +173,7 @@ profiles:
     workflow: lipsync_b.bindings.json
 
 policy:
-  commercial_only: true
-  territory: US
+  max_vram_class: 48gb
 
 routing:
   skip_lipsync_when_mouth_hidden: true

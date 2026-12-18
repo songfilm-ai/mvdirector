@@ -24,10 +24,8 @@ from mvdirector import api
 from mvdirector.bench.blind_viewer import generate_blind_viewer
 from mvdirector.bench.config import (
     BenchmarkConfig,
-    GPUCostConfig,
     ModelArm,
     load_benchmark_config,
-    lookup_pricing,
 )
 from mvdirector.bench.dataset import QCLabelItem, load_qc_dataset, scaffold_qc_dataset
 from mvdirector.bench.planning import run_planning_arm, run_planning_benchmark
@@ -37,7 +35,6 @@ from mvdirector.bench.vision_qc import (
     evaluate_hard_gate,
     render_vision_qc_errors_html,
     run_vision_qc_arm,
-    run_vision_qc_benchmark,
 )
 from mvdirector.cli import app
 from mvdirector.config import ProjectConfig, QCConfig
@@ -284,7 +281,7 @@ def test_h3_planning_cache_invalidation_and_budget_guard(tmp_path: Path):
     r2 = run_planning_arm(proj, arm_v2, tmp_path / "out", llm_factory=factory)
     assert r2.model == "claude-opus-5-5" and calls[0] == 2
 
-    # A failed overwrite leaving an older manifest.json must NOT bypass max_budget_usd=0.0.
+    # A failed overwrite leaves no usable cached manifest; subsequent run re-executes cleanly.
     class _FailLLM:
         def complete_json(self, **kw):
             raise LLMError("outage")
@@ -293,20 +290,19 @@ def test_h3_planning_cache_invalidation_and_budget_guard(tmp_path: Path):
         proj, arm_v2, tmp_path / "out", overwrite=True, llm_factory=lambda _a, _e: _FailLLM()
     )
     assert err_res.status == "error"
-    budget_calls = [0]
+    rerun_calls = [0]
 
-    def budget_factory(_a, _e):
-        budget_calls[0] += 1
+    def rerun_factory(_a, _e):
+        rerun_calls[0] += 1
         return _StubPlannerLLM()
 
-    run_planning_benchmark(
+    rerun_res = run_planning_benchmark(
         [proj],
         BenchmarkConfig(arms=[arm_v2]),
         tmp_path / "out",
-        max_budget_usd=0.0,
-        llm_factory=budget_factory,
+        llm_factory=rerun_factory,
     )
-    assert budget_calls[0] == 0
+    assert rerun_calls[0] == 1 and rerun_res[0].status == "ok"
 
 
 def test_h3_vision_qc_cache_invalidation_preservation_error_retry_and_budget(tmp_path: Path):
@@ -384,7 +380,6 @@ def test_h3_vision_qc_cache_invalidation_preservation_error_retry_and_budget(tmp
         items[:3],
         arm1,
         tmp_path / "out",
-        gpu_costs=GPUCostConfig(),
         llm_factory=lambda _a, _e: llm1,
     )
     assert llm1.calls == 3
@@ -395,7 +390,6 @@ def test_h3_vision_qc_cache_invalidation_preservation_error_retry_and_budget(tmp
         items[3:4],
         arm1,
         tmp_path / "out",
-        gpu_costs=GPUCostConfig(),
         llm_factory=lambda _a, _e: llm_sub,
     )
     assert llm_sub.calls == 1
@@ -409,7 +403,6 @@ def test_h3_vision_qc_cache_invalidation_preservation_error_retry_and_budget(tmp
         items[:2],
         arm2,
         tmp_path / "out",
-        gpu_costs=GPUCostConfig(),
         blind_observer=True,
         llm_factory=lambda _a, _e: llm2,
     )
@@ -421,7 +414,6 @@ def test_h3_vision_qc_cache_invalidation_preservation_error_retry_and_budget(tmp
         items[:2],
         arm_err,
         tmp_path / "out_err",
-        gpu_costs=GPUCostConfig(),
         llm_factory=lambda _a, _e: _MockJudgeLLM(fail_on=2),
     )
     retry_llm = _MockJudgeLLM()
@@ -429,23 +421,9 @@ def test_h3_vision_qc_cache_invalidation_preservation_error_retry_and_budget(tmp
         items[:2],
         arm_err,
         tmp_path / "out_err",
-        gpu_costs=GPUCostConfig(),
         llm_factory=lambda _a, _e: retry_llm,
     )
     assert retry_llm.calls == 1 and r_retry.errors == 0
-
-    # 4. Budget cap stops mid-arm instead of evaluating all remaining uncached stills.
-    arm_cost = ModelArm(id="D", label="Opus", provider="anthropic", model="claude-opus-5-5")
-    cost_llm = _MockJudgeLLM(tokens=100_000)  # ~$0.40 per item on Opus 5.5
-    res_budget = run_vision_qc_benchmark(
-        items,
-        BenchmarkConfig(arms=[arm_cost]),
-        tmp_path / "out_budget",
-        max_budget_usd=0.10,
-        llm_factory=lambda _a, _e: cost_llm,
-    )
-    assert cost_llm.calls == 1
-    assert res_budget[0].evaluated_items == 1
 
 
 # -------------------------------------------------------------------- M1–M6
@@ -550,8 +528,6 @@ def test_m3_decompression_bomb_handled_safely_in_error_html(tmp_path: Path):
         spec_min=0.6,
         artifacts_min=0.5,
         character_min=0.4,
-        mean_llm_usd_per_still=0.0,
-        gpu_costs=GPUCostConfig(),
     )
     arm_res = VisionQCArmResult(
         arm_id="A", arm_label="A", provider="gemini", model="m", default_gate=gate, verdicts=[v]
@@ -742,20 +718,6 @@ def test_l1_planner_warning_collector_captures_info_repairs_at_warning_level(tmp
         plog.setLevel(prev)
 
 
-def test_l2_lookup_pricing_avoids_tier_and_numeric_overcharging():
-    assert lookup_pricing("claude-opus-4-20250514").input_per_million == 15.0
-    assert lookup_pricing("gemini-3.8-flash-preview").input_per_million == 0.30
-    assert lookup_pricing("gpt-4o-2024-08-06").input_per_million == 2.50
-    for other_tier in (
-        "gpt-4o-mini",
-        "gpt-5-mini",
-        "gemini-2.5-flash-lite",
-        "gpt-50",
-        "claude-opus-40",
-    ):
-        assert lookup_pricing(other_tier).input_per_million == 0.0
-
-
 def test_l3_broll_guardrail_blocks_live_actions_while_keeping_inanimate_and_hands():
     assert _broll_mentions_people(
         "A painted woman stands alone in the hallway, singing softly.", framing=Framing.WIDE
@@ -806,8 +768,6 @@ def test_l4_bool_rejection_and_none_score_gate_consistency():
         spec_min=0.6,
         artifacts_min=0.5,
         character_min=0.4,
-        mean_llm_usd_per_still=0.0,
-        gpu_costs=GPUCostConfig(),
     )
     assert gate.fp == 0 and gate.tp == 1
     html_out = render_vision_qc_errors_html(
@@ -834,12 +794,6 @@ def test_r2_bench_config_recursion_and_bool_rejection(tmp_path: Path):
     with pytest.raises(ConfigError, match="Could not read benchmark config"):
         load_benchmark_config(deep)
 
-    with pytest.raises(ValidationError, match="boolean"):
-        from mvdirector.bench.config import ModelPricing
-
-        ModelPricing(input_per_million=True, output_per_million=0.0)
-    with pytest.raises(ValidationError, match="boolean"):
-        GPUCostConfig(still_usd=True)
     with pytest.raises(ValidationError, match="boolean"):
         ModelArm(id="A", label="A", provider="openai", model="m", shots_per_request=True)
 

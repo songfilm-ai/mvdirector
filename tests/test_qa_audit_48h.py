@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-from mvdirector.comfy.profiles import LicenseSpec
 from mvdirector.comfy.router import list_bundled_profiles
 from mvdirector.generation import reference
 from mvdirector.models import Framing, ReferenceSet, ShotType, WardrobeState
@@ -125,36 +124,6 @@ def test_list_profiles_skips_filenames_that_are_not_safe_ids(
         entries = list_bundled_profiles(directory=tmp_path)
     assert [e.profile_id for e in entries] == ["good_one"]
     assert "\x1b" not in caplog.text
-
-
-def test_license_name_rejects_control_characters(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    for bad in (
-        "evil\x1b]0;pwned\x07",
-        "evil\x9b31m",
-        "evil\u2028spoof",
-        "evil\u2029spoof",
-        "evil\u202edewnp",
-        "",
-        "   ",
-        "A" * 241,
-    ):
-        with pytest.raises(ValueError):
-            LicenseSpec(name=bad)
-    assert LicenseSpec(name="Apache-2.0 (Example Vendor) — OpenRAIL").name.startswith("Apache")
-
-    data = _starter_bindings()
-    data["profile"] = {"license": {"name": "x\x1b[2J", "blocked_by_default": True}}
-    (tmp_path / "lic.bindings.json").write_text(json.dumps(data), encoding="utf-8")
-    bidi = _starter_bindings()
-    bidi["profile"] = {"license": {"name": "Safe\u202edewnp\u2028row", "blocked_by_default": True}}
-    (tmp_path / "bidi.bindings.json").write_text(json.dumps(bidi), encoding="utf-8")
-    with caplog.at_level(logging.WARNING, logger="mvdirector.comfy.router"):
-        assert list_bundled_profiles(directory=tmp_path) == []
-    assert "\x1b" not in caplog.text
-    assert "\u202e" not in caplog.text
-    assert "\u2028" not in caplog.text
 
 
 def test_bundled_profiles_all_still_load() -> None:

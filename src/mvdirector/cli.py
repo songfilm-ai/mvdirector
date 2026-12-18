@@ -2288,7 +2288,7 @@ def bench_init_config(
     ),
     overwrite: bool = typer.Option(False, "--overwrite", help="Replace an existing config file."),
 ) -> None:
-    """Write a starter bench.yaml with the default multi-model matrix and token pricing."""
+    """Write a starter bench.yaml with the default multi-model matrix."""
     from mvdirector.bench import write_default_benchmark_config
 
     try:
@@ -2313,7 +2313,7 @@ def bench_plan(
         help="Output folder for isolated per-arm plans, metrics, and blind HTML viewer.",
     ),
     config_path: Path | None = typer.Option(
-        None, "--config", "-c", help="Optional bench.yaml overriding arms/models/pricing."
+        None, "--config", "-c", help="Optional bench.yaml overriding arms and models."
     ),
     arm: list[str] | None = typer.Option(
         None, "--arm", "-a", help="Limit to specific arm ids (repeatable, e.g. -a A -a B -a B2)."
@@ -2323,12 +2323,6 @@ def bench_plan(
     ),
     overwrite: bool = typer.Option(
         False, "--overwrite", help="Re-run arms even if cached outputs already exist."
-    ),
-    budget_usd: float | None = typer.Option(
-        None,
-        "--budget-usd",
-        min=0.0,
-        help="Optional spend ceiling ($); stop before starting another uncached arm once reached.",
     ),
     seed: int | None = typer.Option(
         None, "--seed", help="Optional RNG seed for blind viewer director ordering."
@@ -2352,7 +2346,6 @@ def bench_plan(
             arm_ids=arm,
             include_controls=include_controls,
             overwrite=overwrite,
-            max_budget_usd=budget_usd,
             on_progress=typer.echo,
         )
         all_results = load_planning_results(out_dir / "planning")
@@ -2450,7 +2443,7 @@ def bench_qc(
         None, "--project", "-p", help="Default project folder when rows omit 'project'."
     ),
     config_path: Path | None = typer.Option(
-        None, "--config", "-c", help="Optional bench.yaml overriding arms/models/pricing/GPU costs."
+        None, "--config", "-c", help="Optional bench.yaml overriding arms and models."
     ),
     arm: list[str] | None = typer.Option(
         None, "--arm", "-a", help="Limit to specific arm ids (repeatable, e.g. -a A -a B -a C)."
@@ -2464,26 +2457,11 @@ def bench_qc(
     include_plates: bool = typer.Option(
         False, "--include-plates", help="Also attach locked set plates alongside character sheets."
     ),
-    still_gpu_cost: float | None = typer.Option(
-        None, "--still-gpu-cost", min=0.0, help="Override GPU cost ($) per wasted still retry (FP)."
-    ),
-    video_gpu_cost: float | None = typer.Option(
-        None,
-        "--video-gpu-cost",
-        min=0.0,
-        help="Override GPU cost ($) per wasted video render (FN).",
-    ),
     overwrite: bool = typer.Option(
         False, "--overwrite", help="Re-evaluate stills even if cached verdicts exist."
     ),
-    budget_usd: float | None = typer.Option(
-        None,
-        "--budget-usd",
-        min=0.0,
-        help="Optional spend ceiling ($); stop before starting another uncached arm once reached.",
-    ),
 ) -> None:
-    """Track 2: Replay labeled stills through Vision QC across models and compute effective cost."""
+    """Track 2: Replay labeled stills through Vision QC across models and calibrate thresholds."""
     from mvdirector.bench import (
         load_benchmark_config,
         load_qc_dataset,
@@ -2494,10 +2472,6 @@ def bench_qc(
 
     try:
         cfg = load_benchmark_config(config_path)
-        if still_gpu_cost is not None:
-            cfg.gpu_costs.still_usd = still_gpu_cost
-        if video_gpu_cost is not None:
-            cfg.gpu_costs.video_usd = video_gpu_cost
         dataset = load_qc_dataset(labels, default_project=default_project)
         run_vision_qc_benchmark(
             dataset,
@@ -2508,7 +2482,6 @@ def bench_qc(
             blind_observer=blind_observer,
             include_plates=include_plates,
             overwrite=overwrite,
-            max_budget_usd=budget_usd,
             on_progress=typer.echo,
         )
         all_results = load_vision_qc_results(out_dir / "vision_qc")
@@ -2755,16 +2728,6 @@ def mcp(
 
 @app.command("profiles")
 def profiles(
-    commercial_only: bool = typer.Option(
-        False,
-        "--commercial-only",
-        help="Evaluate profiles under commercial-only license policy.",
-    ),
-    territory: str | None = typer.Option(
-        None,
-        "--territory",
-        help="Evaluate profiles for an ISO-2 territory code (e.g. US, EU, GB, KR).",
-    ),
     modality: str | None = typer.Option(
         None,
         "--modality",
@@ -2786,7 +2749,7 @@ def profiles(
         help="Folder of *.bindings.json files to list (default: the packaged starter bindings).",
     ),
 ) -> None:
-    """List workflow profiles, technical specs, licenses, and policy status."""
+    """List workflow profiles, technical specs, and hardware policy status."""
     import json
 
     from pydantic import ValidationError
@@ -2805,9 +2768,7 @@ def profiles(
                 ConfigError(f"Invalid --modality {modality!r}: expected 'image' or 'video'.")
             )
 
-    policy_kwargs: dict[str, Any] = {"commercial_only": commercial_only}
-    if territory is not None:
-        policy_kwargs["territory"] = territory.strip().upper()
+    policy_kwargs: dict[str, Any] = {}
     if max_vram is not None:
         policy_kwargs["max_vram_class"] = max_vram.strip().lower()
 
@@ -2824,9 +2785,7 @@ def profiles(
         typer.echo(json.dumps([entry.to_dict() for entry in entries], indent=2))
         return
 
-    header = (
-        f"{'PROFILE':<28} {'MODALITY':<7} {'GRID/FPS':<14} {'VRAM/COST':<13} {'LICENSE':<14} STATUS"
-    )
+    header = f"{'PROFILE':<28} {'MODALITY':<7} {'GRID/FPS':<14} {'VRAM':<6} STATUS"
     typer.echo(header)
     typer.echo("-" * len(header))
     for entry in entries:
@@ -2838,14 +2797,9 @@ def profiles(
             if mod == "video" and temp.native_fps
             else temp.quantizer
         )
-        res = entry.metadata.resources
-        vram_cost = f"{res.vram_class}/{res.cost_tier}"
-        lic = entry.metadata.license
-        lic_label = f"{lic.tier}{'' if lic.commercial_safe else '*'}"
+        vram = entry.metadata.resources.vram_class
         status = "allowed" if entry.allowed else f"blocked ({entry.rejection_reason})"
-        typer.echo(
-            f"{entry.profile_id:<28} {mod:<7} {grid:<14} {vram_cost:<13} {lic_label:<14} {status}"
-        )
+        typer.echo(f"{entry.profile_id:<28} {mod:<7} {grid:<14} {vram:<6} {status}")
 
 
 if __name__ == "__main__":
