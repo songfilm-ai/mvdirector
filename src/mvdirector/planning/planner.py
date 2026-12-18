@@ -3145,7 +3145,8 @@ _NEGATED_PEOPLE_RE = re.compile(
     re.IGNORECASE,
 )
 _INANIMATE_MATERIAL = (
-    r"(?:carved|painted|porcelain|ceramic|wooden|brass|bronze|stone|marble|glass|"
+    r"(?:carved|painted|porcelain|ceramic|wooden|brass|bronze|stone|marble|glass|iron|steel|"
+    r"silver|gold|ivory|jade|terracotta|resin|paper|origami|wire|clockwork|chess|action|"
     r"spun[\s-]sugar|sugar[\s-]glass|crystal|mechanical|miniature|tin|wax|plaster|clay|"
     r"sculpted|etched|engraved|inanimate|toy|stained[\s-]glass|woodcut|gilded)"
 )
@@ -6334,7 +6335,13 @@ def _sanitize_cutaway_fragment(
         candidate = cut.rstrip(" .!?,;:-")
     if not candidate:
         return ""
-    if _CUTAWAY_UNSAFE_FRAGMENT_RE.search(candidate):
+    # Mask inanimate figures and non-anatomical body-part compounds (e.g. "clock hands",
+    # "watch face", "porcelain figurine") before scanning for live-person cues, while still
+    # screening pronouns, cast names, and negations on the full candidate.
+    unsafe_check_text = prompts.strip_inanimate_body_part_compounds(
+        _INANIMATE_FIGURE_RE.sub(" ", candidate)
+    )
+    if _CUTAWAY_UNSAFE_FRAGMENT_RE.search(unsafe_check_text):
         return ""
     if _broll_mentions_people(candidate, characters, framing=Framing.CLOSE_UP):
         return ""

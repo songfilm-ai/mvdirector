@@ -849,6 +849,50 @@ def is_three_quarter_view_prompt(text: str) -> bool:
     return bool(_THREE_QUARTER_RE.search(text or ""))
 
 
+_INANIMATE_HAND_COMPOUND_RE = re.compile(
+    r"\b(?:"
+    r"(?:clock|watch|pocket[\s-]+watch|wristwatch|hour|minute|second|sweep|chronograph|"
+    r"clockwork|metronome|sundial|dial|gauge|meter|compass)(?:['\u2019]s)?\s+hands?"
+    r"|hands?\s+of\s+(?:a|an|the)\s+(?:clock|watch|timepiece|chronograph|dial|metronome|sundial)"
+    r"|(?:porcelain|ceramic|wooden|wood|stone|marble|bronze|brass|iron|steel|silver|gold|gilt|"
+    r"glass|crystal|wax|clay|plaster|mannequin|statue|doll|puppet|clockwork|mechanical|robotic)"
+    r"\s+(?:hands?|fingers?|knuckles?)"
+    r"|(?:second|first)[\s-]+hand"
+    r"|hand[\s-]+(?:carved|crafted|painted|woven|stitched|sewn|lettered|written|blown|forged|"
+    r"hammered|tooled|knitted|made|turned|held|bell|mirror|drum|fan|crank|loom|saw|mill|lamp|"
+    r"lantern|cart|bag|rail|wheel)"
+    r"|(?:lady|butter|fish|chocolate|sponge|glove)\s+fingers?"
+    r"|finger[\s-]+(?:board|cymbals?|picks?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_INANIMATE_FACE_EYE_COMPOUND_RE = re.compile(
+    r"\b(?:"
+    r"(?:clock|watch|pocket[\s-]+watch|wristwatch|dial|gauge|meter|compass|instrument|"
+    r"cliff|rock|stone|mountain|building|coin|card|cube|type|porcelain|ceramic|wooden|marble|"
+    r"bronze|brass|glass|wax|plaster|carved|painted|mannequin|statue|doll|puppet|clockwork)"
+    r"(?:['\u2019]s)?\s+faces?"
+    r"|faces?\s+of\s+(?:a|an|the)\s+(?:clock|watch|dial|gauge|compass|cliff|rock|mountain|"
+    r"building|coin|card|cube|statue|doll)"
+    r"|(?:needle(?:['\u2019]s)?|cat(?:['\u2019]s)?|tiger(?:['\u2019]s)?|bull(?:['\u2019]s)?|"
+    r"bird(?:['\u2019]s)?|eagle(?:['\u2019]s)?|hawk(?:['\u2019]s)?|peacock(?:['\u2019]s)?|"
+    r"evil|glass|button|camera|electric|porcelain|ceramic|painted|carved|marble|bronze|brass|"
+    r"doll|statue)[\s-]+eyes?"
+    r"|hook[\s-]+and[\s-]+eye"
+    r"|eyes?\s+of\s+(?:a|an|the)\s+(?:needle|storm|hurricane|cyclone|tornado|whirlwind|camera|lens)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def strip_inanimate_body_part_compounds(text: str) -> str:
+    """Mask non-anatomical compound nouns using body-part words (e.g. 'watch face')."""
+    if not text:
+        return ""
+    masked = _INANIMATE_HAND_COMPOUND_RE.sub(" ", text)
+    return _INANIMATE_FACE_EYE_COMPOUND_RE.sub(" ", masked)
+
+
 _HANDS_DETAIL_PROMPT_RE = re.compile(
     r"\b(?:hands[- ]only|hands\s+close[- ]?up|focused\s+on\s+hands|gloved\s+fingers|"
     r"(?:close[- ]?up|macro|tight\s+detail|tight\s+view|close\s+view|tight\s+framing|"
@@ -874,9 +918,10 @@ def is_hands_detail_prompt(text: str) -> bool:
     raw = text or ""
     if _FACE_PRIMARY_RE.search(raw):
         return False
-    if _HANDS_DETAIL_PROMPT_RE.search(raw):
+    masked = _INANIMATE_HAND_COMPOUND_RE.sub(" ", raw)
+    if _HANDS_DETAIL_PROMPT_RE.search(masked):
         return True
-    return bool(_HANDS_SUBJECT_RE.search(raw) and _FACE_EXCLUDED_RE.search(raw))
+    return bool(_HANDS_SUBJECT_RE.search(masked) and _FACE_EXCLUDED_RE.search(raw))
 
 
 def is_face_obscured_prompt(text: str) -> bool:
