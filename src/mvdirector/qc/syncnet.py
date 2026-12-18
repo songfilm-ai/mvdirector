@@ -830,6 +830,51 @@ class StableSyncNetScorer:
             return self._encoder(visual_windows, audio_windows)
         return self._encode_visual(visual_windows), self._encode_audio(audio_windows)
 
+    def prepare_visual_features(
+        self,
+        frames: list[np.ndarray],
+        fps: float,
+        max_faces: int = 1,
+    ) -> dict[str, Any]:
+        """Extract face tracks and visual embeddings once for reuse across real + decoy audio.
+
+        Video resampling, face detection, lower-face cropping, and the 2D/3D SyncNet visual CNN
+        depend only on the clip frames — never on the audio shift. Caching them cuts CPU SyncNet
+        latency by ~4-5x when scoring decoy shifts while keeping measurements numerically identical.
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("StableSyncNetScorer has been closed")
+        frames_25 = resample_frames_to_25fps(frames, fps)
+        if not frames_25:
+            return {"n_visual_windows": 0, "tracks": [], "encoded": []}
+        tracks = extract_face_tracks(frames_25, self._faces, max_faces=max_faces)
+        if not tracks:
+            return {"n_visual_windows": 0, "tracks": [], "encoded": []}
+        n_visual_windows = len(frames_25) - SYNCNET_NUM_FRAMES + 1
+        if n_visual_windows <= 0:
+            return {"n_visual_windows": n_visual_windows, "tracks": tracks, "encoded": []}
+        encoded: list[tuple[float, np.ndarray]] = []
+        for presence, boxes in tracks:
+            crops = [crop_lower_face(frame, box) for frame, box in zip(frames_25, boxes)]
+            if self._encoder is None:
+                encoded.append((presence, self._encode_visual_from_crops(crops, n_visual_windows)))
+            else:
+                visual_windows = np.stack(
+                    [
+                        np.concatenate(crops[i : i + SYNCNET_NUM_FRAMES], axis=0)
+                        for i in range(n_visual_windows)
+                    ],
+                    axis=0,
+                ).astype(np.float32)
+                encoded.append((presence, visual_windows))
+        return {
+            "n_visual_windows": n_visual_windows,
+            "tracks": tracks,
+            "encoded": encoded,
+            "custom_encoder": self._encoder is not None,
+        }
+
     def score_all(
         self,
         frames: list[np.ndarray],
@@ -838,20 +883,20 @@ class StableSyncNetScorer:
         sample_rate: int,
         max_lag_seconds: float,
         max_faces: int = 1,
+        *,
+        prepared_visual: dict[str, Any] | None = None,
     ) -> list[SyncMeasurement]:
         """Score every tracked face in ``frames`` (up to ``max_faces``)."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("StableSyncNetScorer has been closed")
-        frames_25 = resample_frames_to_25fps(frames, fps)
-        if not frames_25:
-            return []
-        tracks = extract_face_tracks(frames_25, self._faces, max_faces=max_faces)
+        if prepared_visual is None:
+            prepared_visual = self.prepare_visual_features(frames, fps, max_faces=max_faces)
+        tracks = prepared_visual["tracks"]
         if not tracks:
             return []
 
-        n_frames = len(frames_25)
-        n_visual_windows = n_frames - SYNCNET_NUM_FRAMES + 1
+        n_visual_windows = int(prepared_visual["n_visual_windows"])
         if n_visual_windows <= 0:
             return [
                 SyncMeasurement(
@@ -884,25 +929,17 @@ class StableSyncNetScorer:
             ]
 
         audio_windows = np.stack(audio_list, axis=0).astype(np.float32)
-        cached_audio_embeds = self._encode_audio(audio_windows) if self._encoder is None else None
+        uses_custom_encoder = bool(prepared_visual.get("custom_encoder"))
+        cached_audio_embeds = self._encode_audio(audio_windows) if not uses_custom_encoder else None
         max_lag_frames = max(1, round(max_lag_seconds * SYNCNET_FPS))
 
         measurements: list[SyncMeasurement] = []
-        for presence, boxes in tracks:
-            crops = [crop_lower_face(frame, box) for frame, box in zip(frames_25, boxes)]
+        for presence, payload in prepared_visual["encoded"]:
             if cached_audio_embeds is not None:
-                v_embeds = self._encode_visual_from_crops(crops, n_visual_windows)
+                v_embeds = payload
                 a_embeds = cached_audio_embeds
             else:
-                # Stack 16 (3, 128, 256) crops -> (48, 128, 256) per window (b f c h w).
-                visual_windows = np.stack(
-                    [
-                        np.concatenate(crops[i : i + SYNCNET_NUM_FRAMES], axis=0)
-                        for i in range(n_visual_windows)
-                    ],
-                    axis=0,
-                ).astype(np.float32)
-                v_embeds, a_embeds = self._encode_batches(visual_windows, audio_windows)
+                v_embeds, a_embeds = self._encode_batches(payload, audio_windows)
             measurements.append(
                 score_embedding_sequences(v_embeds, a_embeds, max_lag_frames, presence)
             )
@@ -916,9 +953,17 @@ class StableSyncNetScorer:
         sample_rate: int,
         max_lag_seconds: float,
         max_faces: int = 1,
+        *,
+        prepared_visual: dict[str, Any] | None = None,
     ) -> SyncMeasurement:
         measurements = self.score_all(
-            frames, fps, samples, sample_rate, max_lag_seconds, max_faces=max_faces
+            frames,
+            fps,
+            samples,
+            sample_rate,
+            max_lag_seconds,
+            max_faces=max_faces,
+            prepared_visual=prepared_visual,
         )
         if not measurements:
             return SyncMeasurement(

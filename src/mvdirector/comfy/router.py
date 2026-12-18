@@ -171,6 +171,77 @@ def load_profile_registry(
     return registry
 
 
+def hydrate_workflow_profile_capabilities(
+    config: ProjectConfig,
+    project_root: Path | None,
+) -> ProjectConfig:
+    """Hydrate ``config.profiles`` capabilities from referenced workflow ``.bindings.json`` files.
+
+    Planning stages (``build_manifest`` / ``direct_manifest_shots``) inspect ``config.profiles`` to
+    learn profile capabilities such as ``supports_camera_motion`` without loading full workflow
+    graphs. Callers that configure workflows via ``config.comfy.workflows`` or leave
+    ``ProfileEntryConfig.capabilities`` unset would otherwise miss binding-level capability flags.
+    """
+    if project_root is None:
+        return config
+    root_resolved = project_root.resolve(strict=False)
+    wf_dir = (project_root / config.comfy.workflows_dir).resolve(strict=False)
+    try:
+        wf_dir.relative_to(root_resolved)
+    except ValueError:
+        return config
+    if not wf_dir.is_dir():
+        return config
+
+    def _load_binding_capabilities(raw_ref: str) -> Any:
+        ref = (raw_ref or "").strip()
+        if not ref:
+            return None
+        candidate = wf_dir / ref
+        if ref in config.comfy.workflows and not candidate.is_file():
+            candidate = wf_dir / config.comfy.workflows[ref]
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve(strict=False)
+        try:
+            resolved.relative_to(wf_dir)
+        except ValueError:
+            return None
+        if not resolved.is_file():
+            return None
+        try:
+            bindings = WorkflowBindings.model_validate_json(resolved.read_text(encoding="utf-8"))
+        except Exception as exc:
+            log.debug("Skipping capability hydration for %s: %s", resolved.name, exc)
+            return None
+        if bindings.profile is None or bindings.profile.capabilities is None:
+            return None
+        return bindings.profile.capabilities.model_copy(deep=True)
+
+    updated_profiles: dict[str, ProfileEntryConfig] = dict(config.profiles)
+    changed = False
+
+    for pid, entry in list(updated_profiles.items()):
+        if entry.capabilities is not None:
+            continue
+        caps = _load_binding_capabilities(entry.workflow)
+        if caps is not None:
+            updated_profiles[pid] = entry.model_copy(update={"capabilities": caps})
+            changed = True
+
+    for slot, wf_name in config.comfy.workflows.items():
+        if slot in updated_profiles:
+            continue
+        caps = _load_binding_capabilities(wf_name)
+        if caps is not None:
+            updated_profiles[slot] = ProfileEntryConfig(workflow=wf_name, capabilities=caps)
+            changed = True
+
+    if not changed:
+        return config
+    return config.model_copy(update={"profiles": updated_profiles})
+
+
 def _style_tags_match(tags: list[str], context: str) -> bool:
     if not tags:
         return True

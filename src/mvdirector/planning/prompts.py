@@ -372,10 +372,11 @@ _ACTIVE_CAMERA_MOVE_RE = re.compile(
     r"dramatic|sweeping|continuous)\s+"
     r"(?:push[\s-]?in|pull[\s-]?(?:back|out)|zoom(?:[\s-]?(?:in|out))?|"
     r"dolly(?:[\s-]?(?:in|out|back|forward))?|pan|tilt|orbit|arc|crane|tracking|trucking|"
-    r"gimbal|handheld)|"
+    r"retreat|pedestal|strafe|gimbal|handheld)|"
     r"camera\s+(?:(?:slowly|gently|smoothly|gradually|steadily|slightly)\s+)?"
     r"(?:zooms?|pushes?\s+in|pulls?\s+(?:back|out)|dollies|dolly|pans?|tilts?|orbits?|"
-    r"arcs?|tracks?|glides?|creeps?|drifts?|moves?|rises?|descends?|swoops?|sweeps?|"
+    r"arcs?|tracks?|trucks?|pedestals?|strafes?|retreats?|backs?\s+(?:away|up|out)|"
+    r"glides?|creeps?|drifts?|moves?|rises?|descends?|swoops?|sweeps?|"
     r"follows?|circles?)|"
     r"push[\s-]?in|pull[\s-]?(?:back|out)|zoom[\s-]?(?:in|out)|"
     r"dolly[\s-]?(?:in|out|back|forward|shot|move)|"
@@ -2267,8 +2268,10 @@ as id='sakura' with name='さくら').
     never melodramatic', 'defiant and ironic', 'haunted and intimate').
   - music_feel: one to two sentences on how the musical style, key/mood, instrumentation, dynamics,
     and vocal delivery translate into visual rhythm, lighting contrast, and movement.
-  - visual_motifs: 2 to 5 short recurring visual metaphors or symbols grounded in the song's
-    meaning (not merely literal objects named once in a lyric).
+  - visual_motifs: 2 to 5 short recurring visual motifs, chapter artifacts, or symbols grounded in
+    the song's meaning (for abstract/atmospheric songs, choose cohesive thematic motifs rather than
+    throwaway single-line nouns; for chronological, biographical, or narrative-chapter songs, anchor
+    concrete tactile artifacts and milestone props that carry each chapter forward).
   - literal_traps: 2 to 5 abstract or metaphorical lyric cliches to cross out and avoid depicting
     as literal symbols (for example, never stage literal 'driving through the rain' or a giant
     hourglass for 'time'; translate abstract metaphors into visual subtext; never cross out
@@ -2309,11 +2312,13 @@ as id='sakura' with name='さくら').
     'lighting_bans'—never write a section beat that contradicts a production rule or exclusion.
 - concept: two to four sentences on the visual idea that ties the video together, grounded directly
   in 'interpretation' (meaning, tone, music_feel, and visual_motifs). Weave three threads through
-  the video rather than illustrating it lyric by lyric: a grounded performance anchor (the
-  performers in one or two primary performance spaces alongside the remaining story/cutaway sets),
-  a wordless story or metaphor thread with its own physical cause and effect that carries the
-  song's emotional subtext, and tactile sensory cutaways (texture, light, hands, weather) used as
-  rhythmic punctuation.
+  the video rather than illustrating abstract metaphors as literal cliches: a grounded performance
+  anchor (the performers in one or two primary performance spaces alongside the remaining
+  story/cutaway sets), a wordless story or metaphor thread with its own physical cause and effect
+  (or, on chronological, biographical, or story-driven songs, a concrete chapter-by-chapter visual
+  arc preserving the song's specific period, civic, or real-world environments and tactile
+  artifacts rather than flattening the story into an abstract lone narrator in generic rooms), and
+  tactile sensory cutaways (texture, light, hands, artifacts, weather) used as rhythmic punctuation.
 - characters: every distinct singer, vocalist, or on-camera band/group member indicated by the
   style brief, section headers, or lyrics (one entry for a solo track; two for a duet; one per
   member or named character for a band, group, or theatrical piece — larger collectives of 6+
@@ -2371,7 +2376,11 @@ as id='sakura' with name='さくら').
     and worn/carried personal accessories on a standing figure—NEVER include beds, furniture,
     blankets, sheets, quilts, pillows, chairs, desks, vehicles, room staging, or lying/seated
     posture inside wardrobe descriptions (put furniture, bedding, and posture in shot descriptions
-    instead). Use one state if their costume never changes.
+    instead). Keep garments physically coherent and naturally layered (never combine mutually
+    exclusive fastenings such as wearing both a belt and suspenders at once, and ensure any
+    'invariants' jewelry sits naturally with the neckline rather than floating awkwardly over a
+    buttoned dress necktie unless intentionally styled that way). Use one state if their costume
+    never changes.
   - invariants: optional short phrase listing signature accessories or visual details that must
     survive across every costume change (e.g. symmetric earrings or a distinctive pendant). Prefer
     symmetric accessories over tiny single-sided jewelry pinned to anatomical left or right unless
@@ -2422,10 +2431,19 @@ as id='sakura' with name='さくら').
   plate so they stay identical across shots without separate prop sheets—distinct from interactive
   hero objects in 'props'), how the performers move and the camera works there (movement), and
   an optional parent_set naming an earlier set when this location is a stripped, altered, or
-  nested variant of it. Unless the style brief explicitly calls for fantasy, sci-fi, or surreal
-  worlds, ground sets in physically shootable real-world locations (everyday streets,
-  apartments, transit, cafés, rooftops) that an indie crew could film on location. Unless
-  the style brief explicitly asks for sleek, pristine, or futuristic looks, give sets subtle
+  nested variant of it. Single lighting-state invariant: every set's 'description' MUST depict ONE
+  fixed time of day and ONE lighting state (never describe both daytime and nighttime, or bright
+  sunlight and dark night/siren lighting, inside one set description; if the song visits the same
+  place at two different times of day or lighting states, define a second set linked via
+  'parent_set'). Accumulating-motif invariant: if a rule or concept describes a visual element that
+  accumulates over the song (such as wall marks, debris, notes, or crowd artifacts), the base set's
+  'description' and 'set_dressing' MUST depict its initial/entry state (clean or sparse) rather than
+  the endgame filled state, using derived 'parent_set' variants or per-shot prompts to show later
+  accumulation. Unless the style brief explicitly calls for fantasy, sci-fi, cyberpunk, pop-art, or
+  surreal worlds, ground sets in physically shootable real-world locations faithfully matching the
+  song's world and era (contemporary streets, apartments, transit, cafés, rooftops, clubs, or
+  period, civic, institutional, sanctuary, stage, and rural/natural spaces as the lyrics demand).
+  Unless the style brief explicitly asks for sleek, pristine, or futuristic looks, give sets subtle
   lived-in wear and patina (light floor scuffs, weathered paint, handling marks, natural surface
   imperfections) rather than brand-new CGI perfection.
 - props: 0 to 3 recurring hero objects grounded specifically in this song's lyrics or concept (use
@@ -2482,7 +2500,12 @@ Rules:
   snake_case character ids (such as 'lead_vocal' or 'vocalist_1') inside still_prompt or
   motion_prompt; always use the character's display name.
 - setting: use the exact name of one set from the visual bible, chosen for the shot's song
-  section. Follow each set's sections and movement notes.
+  section. Follow each set's sections, surface colors/materials, and movement notes faithfully
+  (never describe conflicting architectural materials or surface colors that contradict the chosen
+  set). Whenever a shot's lyrics explicitly name a distinct physical location or confined space
+  that matches one of the visual bible's sets (for example shifting from an exterior street into
+  an interior hall, room, sanctuary, stage, or cell), transition to that matching set on that shot
+  rather than holding the prior set out of inertia.
 - props: list of hero prop ids from PROPS visible in this shot (empty list when none appear). On
   tight close_up or medium_close 'lipsync' shots, only include a prop when the character physically
   holds or wears it in upper-torso frame; keep large environmental or moving action props in
@@ -2511,12 +2534,14 @@ Rules:
   reading a page, or rigid motionless stares); instead describe genuine musical vocal physicality
   matched to the song's genre and intensity—visible breath intake lifting chest and shoulders,
   expressive open-vowel jaw movement on sustained notes, emotional engagement in brows, cheeks,
-  and eyes (eyes briefly softening or half-closing on heartfelt or belted peaks, chin tilting on
-  high notes), rhythmic head/shoulder sway or snare-synced head nods, and expressive below-chin
-  hand cadence in hip-hop/rock/pop hooks. Vary framing (alternate close_up and medium_close),
-  off-center rule-of-thirds placement, head angle (slight three-quarter vs frontal), posture, and
-  lighting depth across consecutive lipsync shots—never repeat the same dead-center symmetrical
-  passport mugshot.
+  and eyes faithfully matched to the section's emotion and song tone (solemn, resolute, unsmiling
+  intensity on grave, urgent, defiant, angry, or melancholic lines; genuine warmth or joy on
+  upbeat, playful, or celebratory lines; eyes briefly softening or half-closing on heartfelt or
+  belted peaks, chin tilting on high notes), rhythmic head/shoulder sway or snare-synced head nods,
+  and expressive below-chin hand cadence in hip-hop/rock/pop hooks. Vary framing (alternate close_up
+  and medium_close), off-center rule-of-thirds placement, head angle (slight three-quarter vs
+  frontal), posture, and lighting depth across consecutive lipsync shots—never repeat the same
+  dead-center symmetrical passport mugshot.
 - Character close_up framing: frame from just above the head to the collarbone so the face fills
   at least a third of the frame height, with both eyes and mouth clearly inside the frame (leave a
   clear empty margin above the top of the head whenever the style or production rules ask for upper
@@ -2541,9 +2566,10 @@ Rules:
   prominent person MUST be 'performance', not 'broll'). Show the feeling or subtext behind the
   lyric rather than its literal nouns (a lyric about time running out becomes a half-packed
   suitcase by the door, not a giant hourglass), using objects, architecture, light, weather, props,
-  inanimate figurines, or—when the setting genuinely calls
-  for atmosphere (such as a club or concert)—anonymous distant backlit silhouettes, blurred
-  background crowd motion, or hands-only detail inserts with no recognizable faces. Vary b-roll
+  inanimate figurines, or—when the setting or narrative genuinely calls for collective presence or
+  atmosphere (such as a club, concert, festival, bustling street, civic gathering, congregation,
+  march, or group choreography)—anonymous distant backlit silhouettes, blurred background crowd
+  motion, cropped feet/backs, or hands-only detail inserts with no recognizable faces. Vary b-roll
   subjects across architecture, weather, light, reflections, and hands/footsteps—never reuse the
   same hero prop in more than two cutaways unless the lyrics explicitly return to it. Keep the main
   subject sharply in focus (never ask for a completely out-of-focus or blurry whole frame). Still
@@ -2636,10 +2662,14 @@ Rules:
   moderate/high-energy hip-hop, rock, pop-punk, dance-pop, pop, and EDM sections MUST feature
   active physical movement (striding, gesturing on the beat, energetic body motion, kinetic
   handheld/tracking push-ins) rather than passive standing, sitting, or locked static tripods.
-  A change of pace must follow the song (a section change or a rise or fall in intensity), never
-  come from nowhere, and the bridge should strip back so the next lift is felt. On 'lipsync' shots
-  keep the singer's face stably tracked—steady on calm ballads, and allowing subtle rhythmic
-  handheld sway, musical bounce, or slow motivated push-ins on energetic hooks and rap bars.
+  Reserve full-body walking/striding and retreating-camera tracking shots for 'performance' shots
+  rather than 'lipsync' shots, so singing close-ups stay stably framed and executable by lip-sync
+  models. A change of pace must follow the song (a section change or a rise or fall in intensity),
+  never come from nowhere, and the bridge should strip back so the next lift is felt. On 'lipsync'
+  shots keep the singer's face stably tracked—steady on calm ballads, and allowing subtle rhythmic
+  handheld sway, musical bounce, or slow motivated push-ins on energetic hooks and rap bars (or a
+  held frame with varied framing, angle, and placement whenever STATIONARY LIP-SYNC PROFILE
+  GUIDANCE is active).
 - Eye contact: in verses let the singer perform naturally with expressive musical gaze (slight
   three-quarter engagement, glancing toward the horizon or light—avoid 'eyes lowered' staring down
   like reading a script) while keeping their face and mouth clearly visible to the lens. Save bold
@@ -3012,7 +3042,11 @@ brightness, percussiveness, dynamic range, vocal coverage, energy arc), and opti
 track itself, return:
 
 - lyrics: the transcribed words organized under English [Section] headers ([Intro], [Verse 1],
-  [Pre-Chorus], [Chorus], [Verse 2], [Bridge], [Outro]). Listen carefully to the audio (when
+  [Pre-Chorus], [Chorus], [Verse 2], [Bridge], [Outro]). Distinguish [Bridge] cleanly from
+  [Verse 3]: whenever a late-song section (typically after Chorus 2 and before the Final Chorus)
+  introduces a clear dynamic strip-back, sparse instrumentation, harmonic shift, or lyrical
+  perspective/resolution change that contrasts with the verse cadence, tag it as [Bridge] rather
+  than folding it into the adjacent verse. Listen carefully to the audio (when
   provided) to determine the true vocal arrangement:
   * Solo vocalist: use plain headers like [Verse 1] and [Chorus]—do NOT invent multiple singers or
     [...: Both] tags just because one singer shifts between whisper, chest voice, belt, falsetto,
@@ -3100,7 +3134,8 @@ PANEL_LAYOUT = {
 PANEL_LIST = (
     "Panel 1, FULL BODY, straight-on frontal, arms at sides, feet in frame, eyes to camera. "
     "Panel 2, FULL BODY, 90-degree profile facing frame-right, feet in frame. "
-    "Panel 3, FULL BODY, 3/4 turn toward frame-left, feet in frame. "
+    "Panel 3, FULL BODY, 3/4 turn toward frame-left, feet in frame, wearing the exact same "
+    "garments and layers as Panels 1 and 2 with no added outer layers. "
     "Panel 4, MACRO CLOSE-UP of the face, forehead to chin filling the panel, tack-sharp, "
     "showing maximum pore detail, natural skin texture, and iris texture."
 )
@@ -3216,8 +3251,10 @@ STATE_SHEET_TEMPLATE = (
     "makeup, instantly recognizable. Only the wardrobe changes.{invariants_note} Apply any "
     "headwear or hood change strictly across every panel (if the new wardrobe removes a hat or "
     "lowers a hood, show the hair completely uncovered with no hat or raised hood in any panel; "
-    "if it adds a hat or raises a hood, show it worn consistently in every panel). {layout} "
-    "{panels} Wardrobe, identical in all panels: {wardrobe} {studio}"
+    "if it adds a hat or raises a hood, show it worn consistently in every panel). Any visible "
+    "neck, collar, tie, or shoulders at the bottom edge of Panel 4 MUST match ONLY the new "
+    "wardrobe below—never copy outer coats, lapels, or collars from the reference sheet. "
+    "{layout} {panels} Wardrobe, identical in all panels: {wardrobe} {studio}"
 )
 SEED_SHEET_TEMPLATE = (
     "The reference image provides {source_desc} of a single real person. Create a clean "
@@ -3271,8 +3308,9 @@ PLATE_EMBED_TEMPLATE = (
 )
 PLATE_EDIT_TEMPLATE = (
     "Edit the existing empty location photograph ({source_name}) to depict '{target_name}', "
-    "keeping no people and matching the camera perspective, architecture, and film stock where "
-    f"unchanged. Required changes: {{description}} {_SUBTLE_PATINA_CUE} {{style}} "
+    "keeping no people and matching the camera perspective, architecture, film stock, and "
+    "existing persistent set dressing or surface marks where unchanged.{preserve_note} "
+    f"Required changes: {{description}} {_SUBTLE_PATINA_CUE} {{style}} "
     "No people, no figures, no faces, no readable text or logos."
 )
 PLATE_INPLACE_EDIT_TEMPLATE = (
@@ -3761,6 +3799,44 @@ def sanitize_wardrobe_description(text: str) -> str:
     return cleaned if re.search(r"[A-Za-z0-9]", cleaned) else raw
 
 
+_SHEET_HEADWEAR_CUE_RE = re.compile(
+    r"\b(?:hat|hats|cap|caps|beanie|hood|hoods|hooded|hoodie|helmet|crown|tiara|veil|"
+    r"beret|fedora|turban|hijab|headscarf|bandana|bonnet|headband|visor|ushanka|"
+    r"sombrero|cowboy\s+hat|baseball\s+cap|bucket\s+hat|headwear|headgear)\b",
+    re.IGNORECASE,
+)
+
+
+def _character_uses_headwear(character: Character) -> bool:
+    parts = [
+        character.appearance,
+        character.invariants,
+        *(w.description for w in character.wardrobe),
+    ]
+    return any(_SHEET_HEADWEAR_CUE_RE.search(part) for part in parts if part)
+
+
+def _strip_unused_hood_priming(prompt: str, *, has_headwear: bool) -> str:
+    """Replace hood/headwear wording when bareheaded so image models do not invent hoods."""
+    if has_headwear:
+        return prompt
+    prompt = prompt.replace(
+        "Render headwear and hoods strictly as stated in the outfit across every panel "
+        "(if bareheaded, hat off, or hood down, keep the hair fully uncovered; if wearing a hat or "
+        "raised hood, show it worn identically in every panel).",
+        "Keep the head bare and hair styled identically across every panel with no added "
+        "headwear or extra outer layers.",
+    )
+    prompt = prompt.replace(
+        "Apply any headwear or hood change strictly across every panel (if the new wardrobe "
+        "removes a hat or lowers a hood, show the hair completely uncovered with no hat or raised "
+        "hood in any panel; if it adds a hat or raises a hood, show it worn consistently in every "
+        "panel).",
+        "Keep the head bare and hair uncovered identically across every panel.",
+    )
+    return prompt
+
+
 def _format_character_sheet(
     manifest: Manifest,
     template: str,
@@ -3800,12 +3876,13 @@ def _format_character_sheet(
         description = _with_pinned(character, description)
     description = rewrite_sheet_asymmetry_for_viewer(description, layout)
     band = character_age_band(character)
-    return template.format(
+    formatted = template.format(
         layout=PANEL_LAYOUT[layout],
         panels=_sheet_panels(layout, band),
         studio=_sheet_studio(layout, background, band),
         description=description,
     )
+    return _strip_unused_hood_priming(formatted, has_headwear=_character_uses_headwear(character))
 
 
 def sheet_prompt(
@@ -3863,13 +3940,14 @@ def state_sheet_prompt(
         if state
         else ""
     )
-    return STATE_SHEET_TEMPLATE.format(
+    formatted = STATE_SHEET_TEMPLATE.format(
         invariants_note=invariants_note,
         layout=PANEL_LAYOUT[layout],
         panels=_sheet_panels(layout, character_age_band(character)),
         wardrobe=wardrobe_text,
         studio=_sheet_studio(layout, background, character_age_band(character)),
     )
+    return _strip_unused_hood_priming(formatted, has_headwear=_character_uses_headwear(character))
 
 
 def seed_sheet_prompt(
@@ -4420,7 +4498,34 @@ def plate_embed_prompt(manifest: Manifest, set_name: str, source_name: str) -> s
 
 
 def plate_edit_prompt(manifest: Manifest, set_name: str, source_name: str) -> str:
-    return _format_plate_prompt(manifest, set_name, PLATE_EDIT_TEMPLATE, source_name=source_name)
+    bible = manifest.visual_bible
+    source_scene = bible.find_set(source_name)
+    target_scene = bible.find_set(set_name)
+    preserve_note = ""
+    if source_scene and source_scene.set_dressing:
+        target_corpus = " ".join(
+            [
+                target_scene.description if target_scene else "",
+                *(target_scene.set_dressing if target_scene else ()),
+            ]
+        ).casefold()
+        carry_over = [
+            item.strip()
+            for item in source_scene.set_dressing
+            if item.strip() and item.strip().casefold() not in target_corpus
+        ]
+        if carry_over:
+            preserve_note = (
+                f" Preserve persistent details from {source_name} unless explicitly altered "
+                f"below: {', '.join(carry_over)}."
+            )
+    return _format_plate_prompt(
+        manifest,
+        set_name,
+        PLATE_EDIT_TEMPLATE,
+        source_name=source_name,
+        preserve_note=preserve_note,
+    )
 
 
 def plate_inplace_edit_prompt(
@@ -4473,19 +4578,21 @@ _PLATE_CANDIDATE_VARIATIONS: tuple[str, ...] = (
 _LOCKED_LAYOUT_PLATE_VARIATIONS: tuple[str, ...] = (
     (
         "Alternate atmospheric lighting take: keep the exact camera perspective and room "
-        "architecture locked to the reference while heightening directional key-and-rim contrast "
-        "and deeper practical light pools, keeping the space completely empty."
+        "architecture locked to the reference (preserving persistent surface details) while "
+        "heightening directional key-and-rim contrast and deeper practical light pools, keeping "
+        "the space completely empty."
     ),
     (
         "Alternate atmospheric lighting take: keep the exact camera perspective and room "
-        "architecture locked to the reference while shifting to softer diffused ambient light "
-        "and heightened surface texture clarity, keeping the space completely empty."
+        "architecture locked to the reference (preserving persistent surface details) while "
+        "shifting to softer diffused ambient light and heightened surface texture clarity, "
+        "keeping the space completely empty."
     ),
     (
         "Alternate atmospheric lighting take: keep the exact camera perspective and room "
-        "architecture locked to the reference while enriching atmospheric depth and subtle "
-        "warm-to-cool tonal contrast within the scene's palette, keeping the space "
-        "completely empty."
+        "architecture locked to the reference (preserving persistent surface details) while "
+        "enriching atmospheric depth and subtle warm-to-cool tonal contrast within the scene's "
+        "palette, keeping the space completely empty."
     ),
 )
 
@@ -4512,34 +4619,38 @@ _REFERENCE_MATCHED_SPOT_VARIATIONS: tuple[str, ...] = (
 _BASE_CHARACTER_CANDIDATE_VARIATIONS: tuple[str, ...] = (
     (
         "Alternate casting and styling take: explore a distinctly different facial bone structure "
-        "and expression poise, a different hairstyle cut or drape, and an alternate garment "
-        "silhouette, layering, and material finish that fits the same brief and turnaround layout."
+        "and expression poise, a different hairstyle cut or drape, and a subtle variation in "
+        "fabric weave and tailoring fit that stays faithful to the exact described garments and "
+        "turnaround layout without adding extra layers or headwear."
     ),
     (
         "Alternate casting and styling take: explore a fresh facial archetype and presence, "
-        "alternative hair texture or styling, and a sharper tailored or sculptural variation on "
-        "the outfit's cut, trim, and accessories while keeping the same turnaround layout."
+        "alternative hair texture or styling, and a sharper tailored variation in cut and fabric "
+        "finish that stays faithful to the exact described outfit without adding unrequested "
+        "garments or accessories."
     ),
     (
         "Alternate casting and styling take: explore a bolder editorial casting look with "
-        "distinct facial proportions, fresh hair styling, and a contrasting textured variation of "
-        "the wardrobe pieces and footwear while keeping the same turnaround layout."
+        "distinct facial proportions, fresh hair styling, and a subtly textured variation of the "
+        "exact described wardrobe pieces and footwear while keeping the same turnaround layout."
     ),
 )
 
 _LOCKED_IDENTITY_CANDIDATE_VARIATIONS: tuple[str, ...] = (
     (
         "Alternate wardrobe styling take: keep the exact same face and identity locked from the "
-        "reference while varying the garment silhouette, layering structure, and material finish."
+        "reference while varying fabric weave, drape, and tailoring fit without adding or removing "
+        "garments, collars, or accessories."
     ),
     (
         "Alternate wardrobe styling take: keep the exact same face and identity locked from the "
-        "reference while exploring a cleaner tailored cut and contrasting subtle trim or "
-        "accessory accents."
+        "reference while exploring a cleaner tailored fit and subtle fabric texture finish that "
+        "preserves every described garment and collar state exactly."
     ),
     (
         "Alternate wardrobe styling take: keep the exact same face and identity locked from the "
-        "reference while exploring a more relaxed, textured draping and layered styling variation."
+        "reference while exploring a more relaxed natural drape and tactile fabric patina without "
+        "adding extra layers or accessories."
     ),
 )
 
@@ -4547,17 +4658,18 @@ _LOCKED_IDENTITY_CANDIDATE_VARIATIONS: tuple[str, ...] = (
 _HEADLESS_SHEET_CANDIDATE_VARIATIONS: tuple[str, ...] = (
     # Neck-down sheets crop the head, so a take must never ask for a face or hair change.
     (
-        "Alternate wardrobe styling take: vary the garment silhouette, layering structure, and "
-        "material finish while keeping every panel cropped neck-down with no head visible."
-    ),
-    (
-        "Alternate wardrobe styling take: explore a cleaner tailored cut and contrasting subtle "
-        "trim or accessory accents while keeping every panel cropped neck-down with no head "
+        "Alternate wardrobe styling take: vary fabric weave, drape, and tailoring fit without "
+        "adding or removing garments while keeping every panel cropped neck-down with no head "
         "visible."
     ),
     (
-        "Alternate wardrobe styling take: explore a more relaxed, textured draping and layered "
-        "styling variation while keeping every panel cropped neck-down with no head visible."
+        "Alternate wardrobe styling take: explore a cleaner tailored fit and subtle fabric "
+        "texture finish while keeping every panel cropped neck-down with no head visible."
+    ),
+    (
+        "Alternate wardrobe styling take: explore a more relaxed natural drape and tactile fabric "
+        "patina without adding extra layers while keeping every panel cropped neck-down with no "
+        "head visible."
     ),
 )
 
@@ -5708,7 +5820,7 @@ def compose_still_clauses(
                 f"Hero prop detail ({prop_name}): keep the camera tightly cropped on the macro "
                 "surface/detail described above rather than pulling back to show the full object."
             )
-        short_desc = _first_sentences_summary(prop_desc, max_sentences=1, max_chars=110)
+        short_desc = _first_sentences_summary(prop_desc, max_sentences=2, max_chars=220)
         if include_singularity and not _is_plural_or_paired_prop(prop_name, prop_desc):
             return f"Hero prop ({prop_name}): {short_desc} Render a single instance of this prop."
         return f"Hero prop ({prop_name}): {short_desc}"
@@ -5859,6 +5971,18 @@ def compose_still_clauses(
             short_set = _first_sentences_summary(scene.description, max_sentences=2, max_chars=220)
             injected_setting_text = f"Setting: {short_set or scene.description}"
         add(injected_setting_text, "setting")
+    if (
+        shot.type is ShotType.BROLL
+        and _BROLL_HANDS_DETAIL_RE.search(raw_still)
+        and not _EXPLICIT_SKIN_TONE_RE.search(raw_still)
+    ):
+        cast_skin_tone = _infer_cast_skin_tone(manifest)
+        if cast_skin_tone:
+            add(
+                f"Hands/skin continuity: natural {cast_skin_tone} matching the cast's skin tone; "
+                "no face visible.",
+                "broll_skin_continuity",
+            )
     singing = manifest.singing_characters(shot)
     singing_ids = {cid for cid, _, _ in singing if cid is not None}
     if intent.face is FaceVisibility.SHOWN:
@@ -6342,6 +6466,47 @@ LIPSYNC_STRICT_MOVING_BACKGROUND_LOCK = (
     "consistent while preserving only the requested camera or subject travel and its natural "
     "perspective shift."
 )
+_BROLL_HANDS_DETAIL_RE = re.compile(
+    r"\b(?:hands?|fingers?|fingertips?|palms?|wrists?|knuckles?|forearms?)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_SKIN_TONE_RE = re.compile(
+    r"\b(?:(?:pale|fair|light|ivory|olive|tan|tanned|warm|golden|amber|caramel|brown|"
+    r"deep\s+brown|dark\s+brown|rich\s+brown|mahogany|ebony|black|bronze|copper|medium|"
+    r"porcelain|freckled|sun[\s-]?kissed|weathered|dark)\s+(?:skin|skinned|complexion|hands?|"
+    r"fingers?|arms?|palms?))\b",
+    re.IGNORECASE,
+)
+_APPEARANCE_SKIN_TONE_RE = re.compile(
+    r"\b((?:very\s+)?(?:pale|fair|light|ivory|porcelain|olive|tan|tanned|warm(?:\s+golden)?|"
+    r"golden|amber|caramel|medium(?:\s+brown)?|light\s+brown|warm\s+brown|deep\s+brown|"
+    r"dark\s+brown|rich\s+brown|rich\s+dark|mahogany|ebony|bronze|copper|dark)\s+"
+    r"(?:skin|complexion))\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_cast_skin_tone(manifest: Manifest) -> str | None:
+    """Return a consistent skin-tone phrase when a solo lead or uniform cast defines one."""
+    chars = (
+        list(manifest.characters.values())
+        if manifest.characters
+        else ([manifest.character] if manifest.character.appearance else [])
+    )
+    if not chars:
+        return None
+    extracted: list[str] = []
+    for char in chars:
+        match = _APPEARANCE_SKIN_TONE_RE.search(char.appearance or "")
+        if match:
+            extracted.append(" ".join(match.group(1).lower().split()))
+    if not extracted:
+        return None
+    if len(chars) == 1 or len(set(extracted)) == 1:
+        return extracted[0]
+    return None
+
+
 _EXPLICIT_BG_ACTIVITY_RE = re.compile(
     r"\b(?:traffic|cars?|vehicles?|crowd|pedestrians?|passers?by|dancers?|onlookers?)\b"
     r"[^.;\n]{0,40}\b(?:passing|walking|moving|driving|dancing|streaming|cheering|behind)\b"
@@ -6355,13 +6520,16 @@ _LIPSYNC_TRAVEL_MOTION_RE = re.compile(
     r"crane\s+(?:up|down|rise|rises|rising|tilt|tilts|arc|move|moves|back|forward)|"
     r"tracking\s+(?:shot|camera|move|glide|along)|"
     r"(?:smooth|slow|steady|gentle|lifting|lateral|backward|forward)\s+"
-    r"(?:track|glide|retreat|arc|orbit|pan|creep|push|pull)|"
-    r"(?:camera|lens)\s+(?:[a-z]+ly\s+)?(?:tracks?|glides?|drifts?|creeps?|lifts?|rises?|pans?|"
-    r"arcs?|orbits?|moves?|follows?|retreats?|pulls?\s+back|pushes?\s+in|swings?|sweeps?)|"
+    r"(?:track|glide|retreat|arc|orbit|pan|creep|push|pull|truck|pedestal|strafe)|"
+    r"(?:camera|lens)\s+(?:[a-z]+ly\s+)?(?:tracks?|trucks?|pedestals?|strafes?|glides?|drifts?|"
+    r"creeps?|lifts?|rises?|pans?|arcs?|orbits?|moves?|follows?|retreats?|"
+    r"backs?\s+(?:away|up|out)|pulls?\s+back|pushes?\s+in|swings?|sweeps?)|"
     r"steadicam|handheld\s+(?:follow|track|walk|drift)|"
     r"walks?|walking|strides?|striding|mid[\s-]+stride|runs?|running|jogs?|jogging|"
-    r"strolls?|strolling|marches?|marching|descends?|descending|ascends?|ascending|"
-    r"rounds?\s+(?:the\s+)?corner|"
+    r"strolls?|strolling|marches?|marching|paces?|pacing|descends?|descending|"
+    r"ascends?|ascending|retreats?|retreating|backs?\s+(?:away|up|out)|"
+    r"backing\s+(?:away|up|out)|advances?|advancing|approaches?|approaching|"
+    r"strafes?|strafing|rounds?\s+(?:the\s+)?corner|"
     r"steps?\s+(?:forward|backward|back|down|up|onto|off|across|through|into|out)|"
     r"stepping\s+(?:forward|backward|back|down|up|onto|off|across|through|into|out)"
     r")\b",
@@ -6394,10 +6562,10 @@ def has_camera_or_subject_travel(motion_text: str) -> bool:
     for match in _LIPSYNC_TRAVEL_MOTION_RE.finditer(motion_text):
         prefix = motion_text[max(0, match.start() - 48) : match.start()]
         clause = re.split(r"[.!?;:\n]", prefix)[-1]
-        # Negation scope: at most 3 words back, never across a clause connector ("with no
-        # hesitation as she walks" still walks; "no dolly or push-in" negates both moves).
+        # Negation scope: at most 4 words back, never across a clause connector ("with no
+        # hesitation as she walks" still walks; "no camera retreat or dolly" negates both moves).
         scope: list[str] = []
-        for word in reversed(re.findall(r"[a-z]+", clause.lower())[-3:]):
+        for word in reversed(re.findall(r"[a-z]+", clause.lower())[-4:]):
             if word in _TRAVEL_SCOPE_BREAK_WORDS:
                 break
             scope.append(word)
@@ -6417,18 +6585,21 @@ _STATIONARY_CAMERA_TRAVEL_RE = re.compile(
     r"(?:camera|lens)\s+(?:(?:slowly|gently|smoothly|gradually|steadily|slightly|briskly|"
     r"energetically|dynamically)\s+)?"
     r"(?:zooms?(?:\s+(?:in|out))?|pushes?\s+in|pulls?\s+(?:back|out)|"
+    r"retreats?|backs?\s+(?:away|up|out)|"
+    r"trucks?(?:\s+(?:left|right))?|pedestals?(?:\s+(?:up|down))?|strafes?(?:\s+(?:left|right))?|"
     r"dollies(?:\s+(?:in|out|back|forward))?|dolly(?:\s+(?:in|out|back|forward))?|"
     r"pans?(?:\s+(?:left|right|across))?|tilts?(?:\s+(?:up|down))?|"
     r"orbits?(?:\s+(?:left|right|around))?|arcs?(?:\s+(?:left|right|around))?|"
     r"tracks?(?:\s+(?:along|with|forward|backward|left|right))?|"
     r"glides?(?:\s+(?:forward|backward|left|right|across))?|"
     r"creeps?(?:\s+(?:in|inward|forward|back))?|"
-    r"drifts?(?:\s+(?:left|right|forward|back|in|out))?|"
+    r"drifts?(?:\s+(?:left|right|forward|back|in|out|upward|downward|inward|outward))?|"
     r"moves?(?:\s+(?:in|out|forward|back|left|right|around))?|"
     r"rises?|descends?|swoops?|sweeps?|follows?|circles?)"
-    r"(?:\s+(?:left|right|around|in|out|back|forward|along|up|down|across|"
+    r"(?:\s+(?:left|right|around|in|out|back|backward|forward|along|up|down|across|away|"
     r"slowly|gently|smoothly|steadily|gradually|low\s+and\s+slow|"
-    r"toward\s+(?:him|her|them|the\s+singer|the\s+subject))){0,2}|"
+    r"ahead\s+of\s+(?:him|her|them|the\s+singer|the\s+subject)|"
+    r"toward\s+(?:him|her|them|the\s+singer|the\s+subject|the\s+lens|the\s+camera))){0,2}|"
     r"(?:(?:the|a|an)\s+)?"
     r"(?:(?:slow|gentle|subtle|smooth|gradual|steady|rapid|fast|quick|tight|slight|creeping|"
     r"dramatic|sweeping|continuous|energetic|kinetic|lateral|forward|backward|"
@@ -6438,12 +6609,14 @@ _STATIONARY_CAMERA_TRAVEL_RE = re.compile(
     r"pan(?:ning)?(?:\s+(?:left|right|across))?|tilt(?:ing)?(?:\s+(?:up|down))?|"
     r"orbit(?:ing)?(?:\s+(?:left|right|around))?|arc(?:ing)?|"
     r"crane(?:\s+(?:up|down|rise|rises|rising|tilt|tilts|shot|move|glide))?|"
-    r"track(?:ing)?(?:\s+(?:shot|glide|move|along))?|trucking|glide|retreat|approach|"
+    r"track(?:ing)?(?:\s+(?:shot|glide|move|along))?|truck(?:ing)?|pedestal(?:ing)?|"
+    r"straf(?:e|ing)|glide|retreat|approach|"
     r"gimbal(?:\s+(?:shot|move|glide))?|"
     r"handheld(?:\s+(?:follow|track|walk|drift|sway|bounce|camera|shot))?)"
-    r"(?:\s+(?:left|right|around|in|out|back|forward|along|up|down|across|"
+    r"(?:\s+(?:left|right|around|in|out|back|backward|forward|along|up|down|across|away|"
     r"slowly|gently|smoothly|steadily|gradually|low\s+and\s+slow|"
-    r"toward\s+(?:him|her|them|the\s+singer|the\s+subject))){0,2}|"
+    r"ahead\s+of\s+(?:him|her|them|the\s+singer|the\s+subject)|"
+    r"toward\s+(?:him|her|them|the\s+singer|the\s+subject|the\s+lens|the\s+camera))){0,2}|"
     r"push[\s-]?in|pull[\s-]?(?:back|out)|pullback|zoom[\s-]?(?:in|out)|"
     r"doll(?:y|ies|ying)(?:\s+(?:in|out|back|forward|shot|move|glide))?|"
     r"tracking\s+(?:shot|camera|move|glide|along)|"
@@ -6524,23 +6697,38 @@ _STATIONARY_LEADING_CAM_CONNECTOR_RE = re.compile(
     r"^(?P<cam>[^.!?;]{1,120}?)\s+(?P<conn>as|while)\s+(?P<rest>.+)$",
     re.IGNORECASE,
 )
+_LOCOMOTION_STOP_FOLLOW = (
+    r"and|or|but|as|while|with|without|singing|rapping|delivering|looking|holding|nodding|"
+    r"leaning|breathing|tilting|glancing|smiling|frowning|gazing|keeping|carrying|gripping|"
+    r"lifting|dropping|turning|moving|swaying|belting|whispering|shouting|staring|blinking|"
+    r"pressing|raising|lowering|opening|closing|tapping|snapping|clapping|playing"
+)
+_LOCOMOTION_DIR_TAIL = (
+    r"(?:\s+(?:slowly|gently|briskly|steadily|quickly|confidently|purposefully|casually))?"
+    r"(?:\s+(?:forward|backward|back|ahead|away|along|down|up|across|through|"
+    r"toward|towards|into|onto|out\s+of|around|past|between)"
+    r"(?:\s+(?:(?:the|a|an|his|her|their)\s+"
+    r"(?:(?!(?:" + _LOCOMOTION_STOP_FOLLOW + r")\b)[a-z]+(?:-[a-z]+)?"
+    r"(?:\s+(?!(?:" + _LOCOMOTION_STOP_FOLLOW + r")\b)[a-z]+(?:-[a-z]+)?){0,2})"
+    r"|him|her|them|camera|lens))?){0,2}"
+)
 _STATIONARY_LOCOMOTION_RE = re.compile(
     r"\b(?:"
     r"walks?|walking|strides?|striding|mid[\s-]+stride|runs?|running|jogs?|jogging|"
     r"strolls?|strolling|marches?|marching|paces?|pacing|descends?|descending|"
-    r"ascends?|ascending|rounds?\s+(?:the\s+)?corner|"
+    r"ascends?|ascending|retreats?|retreating|backs?\s+(?:away|up|out)|"
+    r"backing\s+(?:away|up|out)|advances?|advancing|approaches?|approaching|"
+    r"strafes?|strafing|rounds?\s+(?:the\s+)?corner|"
     r"steps?\s+(?:forward|backward|back|down|up|onto|off|across|through|into|out)|"
     r"stepping\s+(?:forward|backward|back|down|up|onto|off|across|through|into|out)|"
     r"(?:crosses?|crossing)\s+(?:the\s+)?"
     r"(?:room|street|hall|hallway|corridor|stage|floor|bridge|plaza|alley|courtyard)"
-    r")(?:\s+(?:forward|backward|back|ahead|away|along|down|up|across|through|"
-    r"toward|towards|into|out\s+of|around|past)"
-    r"(?:\s+(?:the|a|an|his|her|their)\s+[a-z]+(?:-[a-z]+)?)?)?\b",
+    r")" + _LOCOMOTION_DIR_TAIL + r"\b",
     re.IGNORECASE,
 )
 _STATIONARY_DEFAULT_MOTION = (
-    "Held frame on the singer performing with natural head movement, expressive brows, "
-    "and subtle breathing."
+    "Held frame on the singer performing with natural head movement, engaged eyes matching "
+    "the song's mood, and subtle breathing."
 )
 
 
@@ -6548,7 +6736,7 @@ def _is_negated_travel_span(text: str, start: int) -> bool:
     prefix = text[max(0, start - 48) : start]
     clause = re.split(r"[.!?;:\n]", prefix)[-1]
     scope: list[str] = []
-    for word in reversed(re.findall(r"[a-z]+", clause.lower())[-3:]):
+    for word in reversed(re.findall(r"[a-z]+", clause.lower())[-4:]):
         if word in _TRAVEL_SCOPE_BREAK_WORDS:
             break
         scope.append(word)
@@ -6653,7 +6841,10 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
             kept_segments.append(processed.rstrip(" ;"))
     updated = " ".join(s if s.endswith((".", "!", "?")) else f"{s}." for s in kept_segments).strip()
 
+    inserted_poise_detail = False
+
     def _sub_locomotion(match: re.Match[str]) -> str:
+        nonlocal inserted_poise_detail
         if _is_negated_travel_span(updated, match.start()):
             return match.group(0)
         prefix = updated[max(0, match.start() - 48) : match.start()]
@@ -6663,11 +6854,20 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
         raw_tok = match.group(0)
         first_word = raw_tok.split()[0].lower()
         is_participle = first_word.endswith("ing") or first_word.startswith("mid")
-        repl = (
-            "remaining poised in place with subtle breathing and natural head movement"
-            if is_participle
-            else "remains poised in place with subtle breathing and natural head movement"
+        already_has_detail = (
+            inserted_poise_detail
+            or "subtle breathing" in updated.lower()
+            or "natural head movement" in updated.lower()
         )
+        if already_has_detail:
+            repl = "remaining poised in place" if is_participle else "remains poised in place"
+        else:
+            inserted_poise_detail = True
+            repl = (
+                "remaining poised in place with subtle breathing and natural head movement"
+                if is_participle
+                else "remains poised in place with subtle breathing and natural head movement"
+            )
         # "walks toward the camera singing" -> "... head movement, singing".
         if re.match(r"\s+[A-Za-z]+ing\b", updated[match.end() :]):
             repl += ","
@@ -6676,8 +6876,8 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
     updated = _STATIONARY_LOCOMOTION_RE.sub(_sub_locomotion, updated)
     # Drop manner adverbs orphaned by the locomotion swap ("... head movement slowly, she sings").
     updated = re.sub(
-        r"(natural head movement)\s+(?:slowly|gently|quickly|briskly|steadily|confidently|"
-        r"purposefully|casually|forward|away|ahead)\b",
+        r"(natural head movement|poised in place)\s+(?:slowly|gently|quickly|briskly|steadily|"
+        r"confidently|purposefully|casually|forward|away|ahead)\b",
         r"\1",
         updated,
         flags=re.IGNORECASE,
@@ -6697,7 +6897,11 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
         return _STATIONARY_DEFAULT_MOTION
     if not is_static_camera_motion_prompt(updated) and "held frame" not in updated.lower():
         sep = "" if updated.endswith((".", "!", "?")) else "."
-        updated = f"{updated}{sep} Held frame with natural head movement and subtle breathing."
+        low_updated = updated.lower()
+        if "subtle breathing" in low_updated or "natural head movement" in low_updated:
+            updated = f"{updated}{sep} Held frame."
+        else:
+            updated = f"{updated}{sep} Held frame with natural head movement and subtle breathing."
     if has_camera_or_subject_travel(updated) or _has_active_unnegated_camera_move(updated):
         return _STATIONARY_DEFAULT_MOTION
     return updated
@@ -6735,12 +6939,63 @@ def format_lyrics_for_motion_prompt(raw_lyrics: str) -> str:
     return out
 
 
+_SOMBER_VOCAL_MOOD_RE = re.compile(
+    r"\b(?:somber|sombre|grave|solemn|grief|grieving|mournful|mourning|tragic|tragedy|"
+    r"melanchol(?:y|ic)|sorrow(?:ful)?|bleak|grim|haunt(?:ed|ing)|despair|desolate|"
+    r"anguish(?:ed)?|heartbreak|heartbroken|funeral|dirge|doom|urgent|urgency|siege|"
+    r"defiant|defiance|furious|fury|angry|anger|rage|bitter|stern|resolute|stoic|"
+    r"restrained|restraint|weariness|weary|pressurized|interrogative|foreboding|"
+    r"menacing|ominous|brooding|tense|tension)\b",
+    re.IGNORECASE,
+)
+_UPBEAT_VOCAL_MOOD_RE = re.compile(
+    r"\b(?:joy(?:ful|ous)?|happy|happiness|cheerful|playful|euphoric|euphoria|"
+    r"celebrat(?:ory|ing|ion)|upbeat|comedic|comedy|funny|humorous|tongue[\s-]in[\s-]cheek|"
+    r"whimsical|bubblegum|giddy|bubbly|radiant|sunny|bliss(?:ful)?|flirtatious|cheeky|"
+    r"mischievous|elated|ecstatic|festive|jubilant|carefree|laughing|smiling|smile|grin)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_SMILE_REQUEST_RE = re.compile(
+    r"\b(?:smiles?|smiling|grins?|grinning|smirks?|smirking|laughs?|laughing|chuckles?|beaming)\b",
+    re.IGNORECASE,
+)
+SOMBER_LIPSYNC_NEGATIVE_TERMS = "smiling, toothy grin, cheerful grin, laughing"
+
+
+def is_somber_vocal_mood(manifest: Manifest, shot: Shot) -> bool:
+    """True when the shot's active section or song tone is unambiguously solemn, grave, or defiant.
+
+    Checks the section's own emotion first so songs that shift from dark verses to euphoric
+    choruses keep genuine joy in upbeat sections, and always yields when the shot explicitly asks
+    for a smile or grin.
+    """
+    shot_text = f"{shot.still_prompt or ''} {shot.motion_prompt or ''}"
+    if _EXPLICIT_SMILE_REQUEST_RE.search(shot_text):
+        return False
+    bible = manifest.visual_bible
+    beat = bible.find_section_beat(shot.section)
+    section_emotion = (beat.emotion if beat is not None else "") or ""
+    if section_emotion.strip():
+        if _UPBEAT_VOCAL_MOOD_RE.search(section_emotion):
+            return False
+        if _SOMBER_VOCAL_MOOD_RE.search(section_emotion):
+            return True
+    tone = (bible.interpretation.tone if bible.interpretation is not None else "") or ""
+    if tone.strip():
+        if _UPBEAT_VOCAL_MOOD_RE.search(tone):
+            return False
+        if _SOMBER_VOCAL_MOOD_RE.search(tone):
+            return True
+    return False
+
+
 def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
     """Expressive musical singing/rapping physicality cue calibrated to prevent nervous jitter."""
     bible = manifest.visual_bible
     genre_context = f"{bible.style} {bible.camera_physics}"
     tight_or_calm = shot.framing is Framing.CLOSE_UP or shot.intensity < 0.55
     sustained_body = shot.duration >= 3.0 and shot.framing is not Framing.CLOSE_UP
+    somber = is_somber_vocal_mood(manifest, shot)
     body_tail = (
         ", with natural breath pauses between phrases and subtle, grounded posture and hand life "
         "below the chin"
@@ -6748,6 +7003,18 @@ def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
         else ""
     )
     if _RAP_DELIVERY_STYLE_RE.search(genre_context):
+        if somber:
+            if tight_or_calm:
+                return (
+                    "Vocal performance: deliver each bar with solemn, unsmiling focus, steady "
+                    "eyes, crisp jaw articulation, and grounded, resolute shoulder poise"
+                    f"{body_tail}."
+                )
+            return (
+                "Vocal performance: deliver each bar with urgent, unsmiling rhythmic conviction, "
+                "crisp head nods on the beat, focused brows, and grounded shoulder poise"
+                f"{body_tail}."
+            )
         if tight_or_calm:
             return (
                 "Vocal performance: deliver each bar with focused rhythmic cadence, engaged brows "
@@ -6755,7 +7022,7 @@ def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
             )
         return (
             "Vocal performance: deliver each bar with expressive rhythmic energy, crisp head "
-            f"nods on the beat, engaged brows and cheeks, and grounded subtle shoulder rhythm"
+            f"nods on the beat, engaged brows and eyes, and grounded subtle shoulder rhythm"
             f"{body_tail}."
         )
     if _OPERATIC_DELIVERY_STYLE_RE.search(genre_context):
@@ -6763,6 +7030,24 @@ def _vocal_performance_cue(manifest: Manifest, shot: Shot) -> str:
             "Vocal performance: sing with commanding operatic breath support, wide open-vowel "
             "jaw projection on sustained phrases, lifted chest and chin, and dramatic brow and "
             f"eye intensity with composed posture{body_tail}."
+        )
+    if somber:
+        if shot.intensity >= 0.65 and shot.framing is not Framing.CLOSE_UP:
+            return (
+                "Vocal performance: sing with earnest, unsmiling emotional weight—visible breath "
+                "lift, natural open-vowel jaw movement, steady intense eyes, and grounded "
+                f"upper-body poise on the beat{body_tail}."
+            )
+        if shot.intensity >= 0.65:
+            return (
+                "Vocal performance: sing with earnest, unsmiling emotional weight—visible breath "
+                "lift, natural open-vowel jaw movement, steady intense eyes, and composed, "
+                "grounded head poise."
+            )
+        return (
+            "Vocal performance: sing with quiet, unsmiling emotional restraint—visible breath "
+            "intake, natural open-vowel phrasing, steady earnest eyes, and calm, grounded head "
+            f"and shoulder poise{body_tail}."
         )
     if shot.intensity >= 0.65 and shot.framing is not Framing.CLOSE_UP:
         return (

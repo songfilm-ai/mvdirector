@@ -11,6 +11,7 @@ import math
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -984,6 +985,14 @@ class VideoQC:
             base_decoy_shifts=self._cfg.lipsync_decoy_shifts,
         )
         mouth_tracks: list[list[np.ndarray]] = []  # MediaPipe tracks, reused for decoy audio
+        prepare_visual = (
+            getattr(self._lipsync_scorer, "prepare_visual_features", None)
+            if self._lipsync_scorer is not None
+            else None
+        )
+        prepared_visual = (
+            prepare_visual(frames, fps, max_faces=max_faces) if callable(prepare_visual) else None
+        )
         measurements, multi_capable = self._sync_measurements(
             frames,
             fps,
@@ -994,6 +1003,7 @@ class VideoQC:
             mouth_tracks,
             max_lag_seconds=eff_max_lag,
             smooth_width=smooth_width,
+            prepared_visual=prepared_visual,
         )
         result = self._select_sync_result(measurements, needed_singers, multi_capable)
         decoy_best = self._decoy_best_correlation(
@@ -1008,6 +1018,7 @@ class VideoQC:
             max_lag_seconds=eff_max_lag,
             smooth_width=smooth_width,
             decoy_shifts=decoy_shifts,
+            prepared_visual=prepared_visual,
         )
 
         presence_ok = result.face_presence >= self._cfg.face_presence_min
@@ -1148,22 +1159,26 @@ class VideoQC:
         *,
         max_lag_seconds: float | None = None,
         smooth_width: int = 3,
+        prepared_visual: Any = None,
     ) -> tuple[list[lipsync.SyncMeasurement], bool]:
         """Per-face sync of ``frames`` against ``mono``, and whether faces were scored separately.
 
-        MediaPipe mouth tracks only depend on the frames, so the first call stores them in
-        ``mouth_tracks`` and later calls (decoy audio) reuse them.
+        MediaPipe mouth tracks and SyncNet visual embeddings only depend on the frames, so the
+        first call computes them once and later calls (decoy audio) reuse them.
         """
         eff_max_lag = (
             self._cfg.lipsync_max_lag_seconds if max_lag_seconds is None else max_lag_seconds
         )
         if self._lipsync_scorer is not None:
+            extra = {"prepared_visual": prepared_visual} if prepared_visual is not None else {}
             score_all = getattr(self._lipsync_scorer, "score_all", None)
             if visible_count > 1 and callable(score_all):
-                found = score_all(frames, fps, mono, sample_rate, eff_max_lag, max_faces=max_faces)
+                found = score_all(
+                    frames, fps, mono, sample_rate, eff_max_lag, max_faces=max_faces, **extra
+                )
                 return list(found), True
             single = self._lipsync_scorer.score(
-                frames, fps, mono, sample_rate, eff_max_lag, max_faces=max_faces
+                frames, fps, mono, sample_rate, eff_max_lag, max_faces=max_faces, **extra
             )
             return [single], False
         assert self._mouth is not None
@@ -1223,6 +1238,7 @@ class VideoQC:
         max_lag_seconds: float | None = None,
         smooth_width: int = 3,
         decoy_shifts: Sequence[float] | None = None,
+        prepared_visual: Any = None,
     ) -> float | None:
         """Best sync against the vocal circularly shifted by each ``lipsync_decoy_shifts`` value.
 
@@ -1249,6 +1265,7 @@ class VideoQC:
                 mouth_tracks,
                 max_lag_seconds=window,
                 smooth_width=smooth_width,
+                prepared_visual=prepared_visual,
             )
             correlation = self._select_sync_result(found, needed_singers, multi).correlation
             best = correlation if best is None else max(best, correlation)
