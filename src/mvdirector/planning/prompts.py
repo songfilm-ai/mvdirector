@@ -3648,6 +3648,11 @@ def _still_ref_role(
         if shows_performers:
             return f"the location: place the performers in that location and {fidelity}"
         return f"the location: {fidelity}"
+    if name == "previous_frame":
+        return (
+            "the previous shot's ending frame: preserve lighting, wardrobe, and environment "
+            "continuity while reframing to the new composition"
+        )
     role = _STILL_REF_ROLES.get(name)
     if role is not None:
         return role

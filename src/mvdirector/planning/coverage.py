@@ -196,29 +196,34 @@ def _consolidate_burst(
                 if p not in props:
                     props.append(p)
 
-        takes.append(
-            rep.model_copy(
-                update={
-                    "start": t_start,
-                    "end": t_end,
-                    "audio_slice": AudioSlice(
-                        path=rep.audio_slice.path,
-                        start=round(slice_start, 3),
-                        end=round(slice_end, 3),
-                        head_handle=round(t_start - slice_start, 3),
-                    ),
-                    "num_frames": max(num_frames, int(round(t_dur * fps_f))),
-                    "framing": take_framing,
-                    "continuity": ContinuityMode.CUT,
-                    "intensity": round(min(1.0, max(0.0, mean_intensity)), 4),
-                    "lyrics": " / ".join(span_lyrics) if span_lyrics else rep.lyrics,
-                    "characters": chars or list(rep.characters),
-                    "props": props or list(rep.props),
-                    "coverage_group": group_id,
-                    "coverage_cut_times": list(interior_cuts) if k == 0 else [],
-                }
-            )
-        )
+        # Clear stale camera_angle if consolidating already-directed shots onto a new framing.
+        angle = rep.camera_angle
+        if angle and rep.framing is not take_framing:
+            angle = ""
+        update_fields: dict[str, object] = {
+            "start": t_start,
+            "end": t_end,
+            "audio_slice": AudioSlice(
+                path=rep.audio_slice.path,
+                start=round(slice_start, 3),
+                end=round(slice_end, 3),
+                head_handle=round(t_start - slice_start, 3),
+            ),
+            "num_frames": max(num_frames, int(round(t_dur * fps_f))),
+            "framing": take_framing,
+            "camera_angle": angle,
+            "continuity": ContinuityMode.CUT,
+            "intensity": round(min(1.0, max(0.0, mean_intensity)), 4),
+            "lyrics": " / ".join(span_lyrics) if span_lyrics else rep.lyrics,
+            "characters": chars or list(rep.characters),
+            "props": props or list(rep.props),
+            "coverage_group": group_id,
+            "coverage_cut_times": list(interior_cuts) if k == 0 else [],
+        }
+        rep_spec = getattr(rep, "spec", None)
+        if rep_spec is not None and hasattr(rep_spec, "model_copy"):
+            update_fields["spec"] = rep_spec.model_copy(update={"framing": take_framing})
+        takes.append(rep.model_copy(update=update_fields))
     return takes
 
 

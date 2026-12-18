@@ -5085,6 +5085,8 @@ def _ask_for_batch(
             extra_tail += " cues=[" + "; ".join(cue_bundle.cues[:4]) + "]"
         if cue_bundle.editorial_lock:
             extra_tail += " editorial_lock=true"
+        if s.coverage_group:
+            extra_tail += f" coverage_group={s.coverage_group} required_framing={s.framing.value}"
         shot_lines.append(
             f"- id={s.id} {opening_flag}section={s.section or '(instrumental lead-in)'!r} "
             f"{scene_hint}{singer_hint}at={_clock(s.start)} "
@@ -6030,7 +6032,11 @@ def _apply_creative(
         shot.type = effective_type
     if shot.type is ShotType.PERFORMANCE and (shot.lyrics or "").strip():
         shot.lock_mouth = True
-    shot.framing = creative.framing or _default_framing(shot)
+    if shot.coverage_group:
+        # Preserve the distinct A/B/C coverage take framing assigned by coverage.py.
+        shot.framing = shot.framing or creative.framing or _default_framing(shot)
+    else:
+        shot.framing = creative.framing or _default_framing(shot)
     if shot.type is ShotType.LIPSYNC and _TIGHT_TO_WIDE.index(shot.framing) > _TIGHT_TO_WIDE.index(
         lipsync_widest
     ):
@@ -6489,7 +6495,8 @@ def _apply_rule_based(
     pace = pace_label(shot.intensity)
     energy = "high-energy" if pace == "high" else "restrained"
     shot.setting = shot.setting or "performance stage"
-    shot.framing = _default_framing(shot)
+    if not shot.coverage_group:
+        shot.framing = _default_framing(shot)
     if shot.type is ShotType.LIPSYNC:
         shot.still_prompt = (
             f"{_FRAMING_PHRASE[shot.framing]} of the singer singing directly to camera, "

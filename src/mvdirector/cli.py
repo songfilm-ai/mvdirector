@@ -2565,6 +2565,118 @@ def bench_lipsync(
     typer.echo(f"Per-take results written to {output}")
 
 
+@bench_app.command("lint-prompts")
+def bench_lint_prompts(
+    project: Path | None = typer.Option(
+        None,
+        "--project",
+        "-p",
+        help="Project folder to lint; omit to lint the built-in 15-song canary corpus.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON lint report."),
+) -> None:
+    """Run the zero-GPU static prompt linter on a project manifest or canary corpus."""
+    import json
+
+    from mvdirector.bench.canary_corpus import build_canary_corpus
+    from mvdirector.bench.prompt_lint import lint_manifest_prompts, summarize_reports
+
+    if project is not None:
+        proj = Project.open(project)
+        manifest = proj.load_manifest()
+        if manifest is None:
+            raise _fail(ConfigError(f"No manifest.json found in {project}."))
+        report = lint_manifest_prompts(manifest)
+        payload: dict[str, Any] = report.to_dict()
+        passed = report.passed
+    else:
+        reports = [lint_manifest_prompts(m) for _, m in build_canary_corpus()]
+        payload = summarize_reports(reports)
+        passed = bool(payload["passed"])
+
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            f"Prompt lint: {'PASS' if passed else 'FAIL'} "
+            f"(errors={payload['error_count']}, warnings={payload['warning_count']}, "
+            f"still_mean={payload['still_words_mean']}w, "
+            f"motion_mean={payload['motion_words_mean']}w)"
+        )
+        by_rule = payload.get("by_rule", {})
+        if isinstance(by_rule, dict) and by_rule:
+            for rule, count in sorted(by_rule.items()):
+                typer.echo(f"  {rule}: {count}")
+    if not passed:
+        raise typer.Exit(code=1)
+
+
+@bench_app.command("snapshot-prompts")
+def bench_snapshot_prompts(
+    output: Path = typer.Option(
+        Path("benchmarks/prompt_snapshot.json"),
+        "--output",
+        "-o",
+        help="Where to write the deterministic canary prompt snapshot JSON.",
+    ),
+    version: str = typer.Option("candidate", "--version", help="Snapshot version label."),
+    baseline: Path | None = typer.Option(
+        None,
+        "--baseline",
+        "-b",
+        help="Optional frozen baseline snapshot JSON to diff against.",
+    ),
+) -> None:
+    """Capture a deterministic prompt snapshot across the 15-song canary corpus."""
+    import json
+
+    from mvdirector.bench.prompt_snapshots import (
+        CorpusPromptSnapshot,
+        compare_snapshots,
+        snapshot_corpus,
+    )
+
+    snap = snapshot_corpus(version=version)
+    snap.save(output)
+    typer.echo(f"Wrote canary snapshot ({version}) to {output}")
+    if baseline is not None:
+        base = CorpusPromptSnapshot.load(baseline)
+        diff = compare_snapshots(base, snap)
+        typer.echo(json.dumps(diff, indent=2))
+
+
+@bench_app.command("eval-gate")
+def bench_eval_gate(
+    samples_file: Path = typer.Argument(..., help="JSON file of multi-seed evaluation samples."),
+    min_seeds: int = typer.Option(3, "--min-seeds", help="Minimum seeds required per shot."),
+    blind_wins: int | None = typer.Option(None, "--blind-wins", help="Blind A/B candidate wins."),
+    blind_total: int | None = typer.Option(None, "--blind-total", help="Total blind A/B pairs."),
+    no_lift_required: bool = typer.Option(
+        False, "--no-lift-required", help="Check non-regression only (do not require target lift)."
+    ),
+) -> None:
+    """Evaluate multi-seed canary metrics against noise-aware ship gates."""
+    import json
+
+    from mvdirector.bench.prompt_snapshots import (
+        EvalGateThresholds,
+        evaluate_canary_gate,
+        load_gate_samples,
+    )
+
+    samples = load_gate_samples(samples_file)
+    decision = evaluate_canary_gate(
+        samples,
+        thresholds=EvalGateThresholds(min_seeds_per_shot=min_seeds),
+        blind_ab_wins=blind_wins,
+        blind_ab_total=blind_total,
+        require_target_lift=not no_lift_required,
+    )
+    typer.echo(json.dumps(decision.to_dict(), indent=2))
+    if not decision.passed:
+        raise typer.Exit(code=1)
+
+
 @app.command()
 def schema(
     directory: Path = typer.Argument(Path("schemas"), help="Where to write schemas."),
