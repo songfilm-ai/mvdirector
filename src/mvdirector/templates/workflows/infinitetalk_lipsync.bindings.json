@@ -21,6 +21,7 @@
       "inputs": ["single_still", "audio_stem"],
       "outputs_audio": true,
       "supports_nag": true,
+      "supports_camera_motion": false,
       "requires_latent_size": true
     },
     "temporal": {

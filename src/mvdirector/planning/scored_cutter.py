@@ -337,11 +337,17 @@ def _hard_anchors(
         if 0.0 < t < duration:
             ranked[t] = max(priority, ranked.get(t, 0))
 
-    # User-written section tags are hard anchors; tags `mvd prepare` derived compete like any
-    # audio structure signal (they may be dropped near stronger anchors and become hints).
+    # User-written section tags are hard anchors; tags `mvd prepare` derived compete with audio
+    # structure cues, but inferred section boundaries still win over earlier raw audio cues so a
+    # distinct section (such as a Bridge) is never deleted just because an audio spike occurred
+    # 1-2 bars earlier.
     section_priority = 1 if analysis.lyric_tags_inferred else 2
+    inferred_section_times: set[float] = set()
     for t, _ in section_timeline(analysis):
-        _put(_snap_anchor(t, bars, beats), section_priority)
+        snapped_t = _snap_anchor(t, bars, beats)
+        _put(snapped_t, section_priority)
+        if analysis.lyric_tags_inferred and 0.0 < snapped_t < duration:
+            inferred_section_times.add(snapped_t)
     kept_handoffs = _spaced_handoffs(ctx, handoff_cuts)
     handoff_set = {round(t, 3) for t in kept_handoffs}
     for t in kept_handoffs:
@@ -392,11 +398,23 @@ def _hard_anchors(
                 del ranked[t]
 
     # Audio-only anchors need two bars of room from any other anchor, or they chop one section
-    # into slivers; the stronger anchor (lyric tags, handoffs, tail) wins.
+    # into slivers; the stronger anchor (lyric tags, handoffs, tail) wins. Inferred lyric section
+    # starts (e.g. an inferred [Bridge]) also win over raw audio cues so an earlier audio spike
+    # never deletes a section boundary.
     clearance = 2.0 * bar_s
     for t in sorted(t for t, p in ranked.items() if p == 1):
         neighbors = [o for o in ranked if o != t and abs(o - t) < clearance]
-        if any(ranked[o] > 1 for o in neighbors) or any(o < t for o in neighbors):
+        if t in inferred_section_times:
+            drop_t = any(ranked[o] > 1 for o in neighbors) or any(
+                o < t and o in inferred_section_times for o in neighbors
+            )
+        else:
+            drop_t = (
+                any(ranked[o] > 1 for o in neighbors)
+                or any(o in inferred_section_times for o in neighbors)
+                or any(o < t for o in neighbors)
+            )
+        if drop_t:
             hints.setdefault(t, "structure")
             del ranked[t]
 

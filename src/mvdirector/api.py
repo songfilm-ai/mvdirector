@@ -46,6 +46,7 @@ from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
 from mvdirector.comfy.router import (
     BundledProfileInfo,
     ProfileRouter,
+    hydrate_workflow_profile_capabilities,
     load_profile_registry,
 )
 from mvdirector.comfy.router import (
@@ -852,9 +853,9 @@ def plan(
                 raise ConfigError(
                     "--tracklist requires mix mode (--mode mix or mode: mix in project.yaml)."
                 )
-            plan_config = project.config
+            plan_config = hydrate_workflow_profile_capabilities(project.config, project.root)
             if video_style is not None:
-                plan_config = project.config.model_copy(deep=True)
+                plan_config = plan_config.model_copy(deep=True)
                 plan_config.planning.video_style = video_style
             mix_candidate = project.path(inputs.mix) if inputs.mix else None
             mix_path = mix_candidate if (mix_candidate and mix_candidate.is_file()) else None

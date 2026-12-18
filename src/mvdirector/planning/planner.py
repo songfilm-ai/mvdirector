@@ -2759,7 +2759,8 @@ def _shot_profile_supports_camera_motion(
         if entry is not None and entry.capabilities is not None:
             return entry.capabilities.supports_camera_motion
         return True
-    entry = config.profiles.get("lipsync")
+    fallback_slot = "lipsync_duet" if is_duet else "lipsync"
+    entry = config.profiles.get(fallback_slot) or config.profiles.get("lipsync")
     if entry is not None and entry.capabilities is not None:
         return entry.capabilities.supports_camera_motion
     return True
@@ -5104,10 +5105,18 @@ def _ask_for_batch(
     if stationary_lipsync:
         lines.append(
             "STATIONARY LIP-SYNC PROFILE GUIDANCE: For lipsync shots routed to a stationary "
-            "camera profile (supports_camera_motion=false), keep motion_prompt anchored to a held "
-            "frame with natural singing, expressive brows, subtle breathing, and grounded head "
-            "movement—avoid walking, striding, or active camera travel (pan, dolly, crane, "
-            "tracking, or orbit)."
+            "camera profile (supports_camera_motion=false), stage still_prompt in a poised, "
+            "planted upper-torso stance (never 'mid-stride' walking toward the lens on chest-up "
+            "portraits) and keep motion_prompt anchored to a held frame with natural singing, "
+            "expressive eyes/brows matching the section's emotion, subtle breathing, and grounded "
+            "head/shoulder poise—avoid walking, striding, or active camera travel (pan, dolly, "
+            "crane, tracking, retreating, or orbit). Reserve walking, striding, and "
+            "retreating-camera tracking shots for 'performance' shots instead. Compensate for "
+            "the held camera across consecutive stationary lipsync shots by deliberately varying "
+            "framing (close_up vs. medium_close), camera angle (>=30 degrees), off-center "
+            "placement (left vs. right third), head angle (frontal vs. slight three-quarter), "
+            "and background/lighting depth so back-to-back singing shots never repeat the same "
+            "static portrait."
         )
     if opening_seconds > 0.0 and any(s.is_opening_at(opening_seconds) for s in batch):
         if video_style is VideoStyle.VISUAL:
@@ -6196,16 +6205,93 @@ def _select_cutaway_prop(
     return None
 
 
+_COLLECTIVE_ATMOSPHERE_RE = re.compile(
+    r"\b(?:"
+    r"(?:anonymous|distant|backlit|blurred|background|passing|marching|dancing|cheering|swaying|"
+    r"packed|bustling|crowded)\s+"
+    r"(?:crowd|crowds|marchers?|dancers?|audience|congregation|onlookers?|pedestrians?|"
+    r"silhouettes?|figures?|procession|festival(?:goers)?)|"
+    r"(?:crowd|marchers?|dancers?|congregation|procession)\s+"
+    r"(?:seen\s+only\s+as|in\s+the\s+background|fills?|stepping|moving|swaying|cheering)|"
+    r"(?:feet|shoes|boots|legs)\s+(?:stepping|marching|moving|walking)\s+(?:in\s+unison|together|past)"
+    r")\b",
+    re.IGNORECASE,
+)
+_COLLECTIVE_NEGATION_RE = re.compile(
+    r"\b(?:no|without|avoid|never|zero|empty\s+of)\s+(?:[a-z]+\s+){0,2}$",
+    re.IGNORECASE,
+)
+
+
+def _section_allows_anonymous_collective(
+    beat: SectionBeat | None,
+    scene: SetDesign | None,
+    bible: VisualBible | None,
+) -> bool:
+    """True when the section beat or set movement explicitly depicts anonymous background crowds."""
+    # Respect explicit exclusions forbidding any people/crowds at all (allow "visible crowd faces").
+    if bible is not None:
+        for excl in bible.exclusions:
+            low = excl.casefold().strip()
+            if re.search(
+                r"\b(?:all\s+)?(?:crowds?|people|human\s+figures?)\b", low
+            ) and not re.search(r"\b(?:faces?|identifiable|recognizable)\b", low):
+                return False
+    texts = [
+        beat.blocking if beat is not None else "",
+        beat.visual_beat if beat is not None else "",
+        scene.movement if scene is not None else "",
+    ]
+    for text in texts:
+        if not text:
+            continue
+        for match in _COLLECTIVE_ATMOSPHERE_RE.finditer(text):
+            prefix = text[max(0, match.start() - 32) : match.start()]
+            if not _COLLECTIVE_NEGATION_RE.search(prefix):
+                return True
+    return False
+
+
 def _build_cutaway_motion(
     pace: str,
     *,
     prop_ref: str | None,
     section_mood: str,
+    collective_atmosphere: bool = False,
 ) -> str:
-    """Grounded, people-free b-roll motion matching pace, focal prop, and section mood."""
-    if prop_ref is None and not section_mood:
+    """Grounded b-roll motion matching pace, focal prop, section mood, and crowd atmosphere."""
+    if prop_ref is None and not section_mood and not collective_atmosphere:
         return _BROLL_PACE_MOTION[pace]
     mood_tail = f", evoking {section_mood}" if section_mood else ""
+    if collective_atmosphere:
+        if pace == "calm":
+            loc = (
+                f"around {prop_ref} with distant anonymous silhouettes moving softly in the "
+                "background, no recognizable faces"
+                if prop_ref
+                else "through the scene as distant anonymous silhouettes drift softly in the "
+                "background, no recognizable faces"
+            )
+            return f"Light and shadow drift slowly {loc}{mood_tail}. Steady camera."
+        if pace == "high":
+            loc = (
+                f"around {prop_ref} amid rhythmic anonymous background movement and silhouettes "
+                "with no recognizable faces"
+                if prop_ref
+                else "across the scene amid rhythmic anonymous background movement and "
+                "silhouettes with no recognizable faces"
+            )
+            return (
+                f"Brisk movement of light and environmental energy {loc}{mood_tail}. "
+                "Firm, smooth push-in. Camera stays stable."
+            )
+        loc = (
+            f"around {prop_ref} with anonymous distant background motion and no recognizable faces"
+            if prop_ref
+            else "across the scene with anonymous distant background motion and no "
+            "recognizable faces"
+        )
+        return f"Light and shadow shift steadily {loc}{mood_tail}. Gentle push-in."
     if pace == "calm":
         loc = (
             f"around {prop_ref} in the uninhabited space"
@@ -6243,10 +6329,12 @@ def apply_rule_based_cutaway(
     characters: dict[str, Character] | None = None,
     allow_bible_prop_lookup: bool = False,
 ) -> None:
-    """Populate a people-free ``BROLL`` cutaway grounded in ``bible`` sets, props, and mood.
+    """Populate a face-free ``BROLL`` cutaway grounded in ``bible`` sets, props, and mood.
 
     Shared by planner fallbacks and runner cutaway rescues so rescued shots never inherit
-    stale lip-sync framing, camera angle, mouth lock, or generic placeholder prose.
+    stale lip-sync framing, camera angle, mouth lock, or generic placeholder prose. Preserves
+    anonymous distant/cropped crowd atmosphere when the section beat calls for collective scale,
+    while defaulting to uninhabited architectural/object cutaways for solitary scenes.
     """
     pace = pace_label(shot.intensity)
     energy = "high-energy" if pace == "high" else "restrained"
@@ -6271,6 +6359,8 @@ def apply_rule_based_cutaway(
     shot.props = [prop.id] if prop is not None else []
 
     beat = bible.find_section_beat(shot.section) if bible is not None else None
+    scene = bible.find_set(shot.setting) if bible is not None else None
+    collective_atmosphere = _section_allows_anonymous_collective(beat, scene, bible)
     raw_section_mood = (
         _sanitize_cutaway_fragment(beat.emotion, characters, max_chars=55)
         if beat is not None and beat.emotion
@@ -6284,6 +6374,18 @@ def apply_rule_based_cutaway(
     setting_bare = (
         setting_clean[4:].strip() if setting_clean.lower().startswith("the ") else setting_clean
     ) or "room"
+    space_phrase = (
+        f"in {setting_bare} with anonymous distant silhouettes and cropped background motion, "
+        "no recognizable faces"
+        if collective_atmosphere
+        else f"inside the uninhabited {setting_bare}, empty architectural space"
+    )
+    ambient_space_phrase = (
+        f"in {setting_bare} with anonymous distant silhouettes in the background, "
+        "no recognizable faces"
+        if collective_atmosphere
+        else f"inside the uninhabited {setting_bare}, empty space"
+    )
 
     if prop is not None:
         shot.framing = (
@@ -6296,17 +6398,20 @@ def apply_rule_based_cutaway(
             re.sub(r"^(?:the|an?)\s+", "", prop_clean, flags=re.IGNORECASE).strip() or prop_clean
         )
         prop_ref = f"the {prop_bare}"
+        prop_action = "in motion" if collective_atmosphere else "resting"
         shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of {prop_ref} resting inside the uninhabited "
-            f"{setting_bare}, empty architectural space, {mood_clause}."
+            f"{_FRAMING_PHRASE[shot.framing]} of {prop_ref} {prop_action} {space_phrase}, "
+            f"{mood_clause}."
         )
         shot.motion_prompt = _build_cutaway_motion(
-            pace, prop_ref=prop_ref, section_mood=section_mood
+            pace,
+            prop_ref=prop_ref,
+            section_mood=section_mood,
+            collective_atmosphere=collective_atmosphere,
         )
         return
 
     shot.framing = _default_framing(shot)
-    scene = bible.find_set(shot.setting) if bible is not None else None
     dressing: list[str] = []
     if scene is not None and scene.set_dressing:
         for item in scene.set_dressing:
@@ -6331,25 +6436,28 @@ def apply_rule_based_cutaway(
     if dressing:
         subject = " and ".join(dressing)
         shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of {subject} inside the uninhabited "
-            f"{setting_bare}, empty space, {mood_clause}."
+            f"{_FRAMING_PHRASE[shot.framing]} of {subject} {ambient_space_phrase}, {mood_clause}."
         )
     elif motif:
         shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of {motif} inside the uninhabited "
-            f"{setting_bare}, empty space, {mood_clause}."
+            f"{_FRAMING_PHRASE[shot.framing]} of {motif} {ambient_space_phrase}, {mood_clause}."
         )
     elif scene_desc:
         shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail inside "
-            f"the uninhabited {setting_bare}, featuring {scene_desc}, empty space, {mood_clause}."
+            f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail "
+            f"{ambient_space_phrase}, featuring {scene_desc}, {mood_clause}."
         )
     else:
         shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail inside "
-            f"the uninhabited {setting_bare}, empty space, {mood_clause}."
+            f"{_FRAMING_PHRASE[shot.framing]} of an atmospheric architectural detail "
+            f"{ambient_space_phrase}, {mood_clause}."
         )
-    shot.motion_prompt = _build_cutaway_motion(pace, prop_ref=None, section_mood=section_mood)
+    shot.motion_prompt = _build_cutaway_motion(
+        pace,
+        prop_ref=None,
+        section_mood=section_mood,
+        collective_atmosphere=collective_atmosphere,
+    )
 
 
 def _apply_rule_based(

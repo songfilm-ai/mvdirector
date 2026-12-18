@@ -603,6 +603,7 @@ _COVERAGE_STOPWORDS = frozenset(
         "frames",
         "framing",
         "front",
+        "frontal",
         "full",
         "gentle",
         "glare",
@@ -643,8 +644,11 @@ _COVERAGE_STOPWORDS = frozenset(
         # Hyphenated shot jargon that reads as a noun phrase ("at eye-level", "a two-shot")
         "deep-focus",
         "eye-level",
+        "head-on",
         "high-angle",
         "low-angle",
+        "oblique",
+        "straight-on",
         "three-quarter",
         "two-shot",
         "midground",
@@ -1444,6 +1448,32 @@ def _extract_inputs(
             for part in desc_parts:
                 if part:
                     tokens.update(_entity_tokens(part))
+            # Expand common compound garment words ("overcoat" -> "coat", "sweatshirt" -> "shirt")
+            # so shorter wardrobe references in shot prompts are recognized as declared wardrobe.
+            _GARMENT_SUFFIXES = (
+                "coat",
+                "jacket",
+                "shirt",
+                "dress",
+                "pants",
+                "trousers",
+                "jeans",
+                "skirt",
+                "shoes",
+                "boots",
+                "suit",
+                "vest",
+                "tie",
+                "hat",
+                "cap",
+                "hood",
+                "scarf",
+                "gloves",
+            )
+            for tok in list(tokens):
+                for suffix in _GARMENT_SUFFIXES:
+                    if len(tok) > len(suffix) and tok.endswith(suffix):
+                        tokens.add(suffix)
             cmd = (
                 "mvd reference generate"
                 if single_unnamed
@@ -1463,7 +1493,8 @@ def _extract_inputs(
         for scene in manifest.visual_bible.settings:
             locked = bool(scene.plate or scene.panels)
             aliases = {_normalize_phrase(scene.name)} - {""}
-            tokens = set(aliases) | _entity_tokens(f"{scene.name} {scene.description}")
+            set_text = " ".join([scene.name, scene.description, *(scene.set_dressing or ())])
+            tokens = set(aliases) | _entity_tokens(set_text)
             entities.append(
                 _DeclaredEntity(
                     kind="set",
@@ -1712,12 +1743,15 @@ def lint_reference_coverage(
         return []
 
     locked_tokens: set[str] = set()
+    declared_wardrobe_tokens: set[str] = set()
     unlocked_entities: list[_DeclaredEntity] = []
     for entity in entities:
         if entity.locked:
             locked_tokens.update(entity.tokens)
         else:
             unlocked_entities.append(entity)
+            if entity.kind == "character":
+                declared_wardrobe_tokens.update(entity.tokens)
 
     # Track occurrences per unlocked declared entity and per undeclared noun phrase.
     entity_shots: dict[tuple[str, str], list[str]] = {}
@@ -1776,10 +1810,10 @@ def lint_reference_coverage(
                 matched_unlocked_tokens.update(entity.tokens & cands)
 
         for cand in cands:
-            if cand in locked_tokens:
+            if cand in locked_tokens or cand in declared_wardrobe_tokens:
                 continue
             head = head_map.get(cand, cand)
-            if head in locked_tokens:
+            if head in locked_tokens or head in declared_wardrobe_tokens:
                 continue
             if cand in matched_unlocked_tokens:
                 continue

@@ -5435,6 +5435,11 @@ class ShotRunner:
             self._manifest.visual_bible.negative_prompt,
             self._manifest.visual_bible.exclusions,
         )
+        if shot.type is ShotType.LIPSYNC and prompts.is_somber_vocal_mood(self._manifest, shot):
+            raw_neg_prompt = prompts.merge_negative_prompt(
+                raw_neg_prompt,
+                [prompts.SOMBER_LIPSYNC_NEGATIVE_TERMS],
+            )
         if active_profile is not None:
             allow_nag = active_profile.capabilities.supports_nag
             neg_prompt = prompts.format_negative_prompt(

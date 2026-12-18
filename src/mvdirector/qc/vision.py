@@ -34,6 +34,7 @@ from mvdirector.planning.prompts import (
     is_prop_excluded_or_destroyed,
     is_rear_view_prompt,
     is_silhouette_prompt,
+    is_somber_vocal_mood,
     join_names,
     merged_learned_rules,
     scrub_frontal_facial_details,
@@ -164,12 +165,13 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
        facing, clothing, or identity (ignore normal optical left-right mirror reversal).
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
-    hovering, shadow pop, extra handheld prop, prop-to-prop fusion, unrequested duplication of a
-    singular focal prop, wrong/severely malformed focal prop geometry, implausible prop scale,
-    extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or impossible
-    physical containment, impossible vehicle light/steering or backward neck/joint orientation,
-    or mirror-reflection pose/identity mismatch) or a cluster of 2+ simultaneous tells MUST be
-    named in 'issues' and penalized clearly in artifact_free (<= 0.40) or character_match."""
+    hovering, shadow pop, extra or vanishing handheld prop, prop-to-prop fusion, unrequested
+    duplication of a singular focal prop, wrong/severely malformed focal prop geometry, implausible
+    prop scale, extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or
+    impossible physical containment, impossible vehicle light/steering or backward neck/joint
+    orientation, or mirror-reflection pose/identity mismatch) or a cluster of 2+ simultaneous tells
+    MUST be named in 'issues' and penalized clearly in artifact_free (<= 0.40) or
+    character_match."""
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
@@ -181,7 +183,10 @@ _VIDEO_SCOPE_NOTE = """
   frames 1 -> N: motion adherence, natural grounded human acting and locomotion (penalize nervous
   jitter, erratic head/shoulder twitching, aimless back-and-forth pacing or direction reversals,
   or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
-  (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots), unintended
+  (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots, and on singing
+  shots with an explicitly solemn, grave, urgent, defiant, angry, or melancholic emotional tone
+  penalize a jarring cheerful toothy smile/grin as an emotional-tone mismatch; score spec_match
+  <= 0.50), unintended
   camera-path dolly/zoom overshoot or severe unintended zoom-in/scale drift (>~25% tighter framing
   or cropping the subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1
   when a static/locked camera was requested; score spec_match <= 0.40), spontaneous mid-clip
@@ -444,8 +449,8 @@ Score from 0 to 1:
   (<= 0.40) when the observer reports any severe tell or cluster of 2+ tells among teeth collapse,
   broken eyelines/blinks, hovering/clipping contact physics, frozen mid-air levitation lacking
   active jump biomechanics, lockstep crowds, shadow pops, waxy or plastic skin (in realistic
-  styles), extra/morphing handheld props, prop-to-prop fusion, unrequested duplication of a
-  singular focal prop, wrong/severely malformed focal prop geometry, grossly implausible prop
+  styles), extra/vanishing/morphing handheld props, prop-to-prop fusion, unrequested duplication
+  of a singular focal prop, wrong/severely malformed focal prop geometry, grossly implausible prop
   scale, extra deformed figures in b-roll, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors, wheels, or halves
   unless explicitly requested; detached/floating seats outside a cabin), or mirror-reflection
@@ -935,6 +940,22 @@ def _build_shot_dynamic_spec(
             f"Action: {active_motion}",
         ]
     )
+    beat = bible.find_section_beat(shot.section)
+    tone_bits = [
+        part.strip()
+        for part in (
+            beat.emotion if beat is not None else "",
+            bible.interpretation.tone if bible.interpretation is not None else "",
+        )
+        if part and part.strip()
+    ]
+    if tone_bits:
+        lines.append(f"Emotional tone: {' / '.join(dict.fromkeys(tone_bits))}")
+        if shot.type is ShotType.LIPSYNC and is_somber_vocal_mood(manifest, shot):
+            lines.append(
+                "Expression register: grave/solemn vocal delivery — avoid cheerful toothy smiles "
+                "or grins that contradict the emotional tone."
+            )
     if not supports_camera_motion:
         lines.append(
             "Profile capability note: the active video workflow holds a stationary camera "
