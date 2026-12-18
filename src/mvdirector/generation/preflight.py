@@ -758,6 +758,8 @@ _COVERAGE_STOPWORDS = frozenset(
         "acting",
         "arms",
         "audience",
+        "backlit",
+        "beard",
         "body",
         "breath",
         "breathing",
@@ -775,6 +777,8 @@ _COVERAGE_STOPWORDS = frozenset(
         "dance",
         "dancer",
         "dancing",
+        "elbow",
+        "elbows",
         "expression",
         "eyes",
         "face",
@@ -785,6 +789,8 @@ _COVERAGE_STOPWORDS = frozenset(
         "fingers",
         "foot",
         "feet",
+        "forearm",
+        "forearms",
         "gaze",
         "gesture",
         "hair",
@@ -794,6 +800,8 @@ _COVERAGE_STOPWORDS = frozenset(
         "heads",
         "human",
         "jaw",
+        "knee",
+        "knees",
         "lean",
         "leaning",
         "legs",
@@ -807,6 +815,8 @@ _COVERAGE_STOPWORDS = frozenset(
         "musician",
         "neck",
         "nose",
+        "palm",
+        "palms",
         "people",
         "perform",
         "performance",
@@ -854,6 +864,8 @@ _COVERAGE_STOPWORDS = frozenset(
         "wear",
         "wearing",
         "wears",
+        "wrist",
+        "wrists",
         # Colors, materials/qualities that shouldn't stand alone as props, common verbs
         "amber",
         "appear",
@@ -917,6 +929,7 @@ _COVERAGE_STOPWORDS = frozenset(
         "hangs",
         "hard",
         "have",
+        "heavy",
         "held",
         "hold",
         "holding",
@@ -930,6 +943,8 @@ _COVERAGE_STOPWORDS = frozenset(
         "leads",
         "leaves",
         "leaving",
+        "lie",
+        "lies",
         "lift",
         "lifting",
         "lifts",
@@ -943,12 +958,15 @@ _COVERAGE_STOPWORDS = frozenset(
         "match",
         "middle",
         "moonlight",
+        "narrow",
         "orange",
         "pale",
         "pass",
         "passes",
         "passing",
         "pink",
+        "pool",
+        "pools",
         "purple",
         "quiet",
         "raise",
@@ -963,6 +981,8 @@ _COVERAGE_STOPWORDS = frozenset(
         "rise",
         "rises",
         "rising",
+        "row",
+        "rows",
         "ruby",
         "runs",
         "running",
@@ -1166,6 +1186,7 @@ _COVERAGE_STOPWORDS = frozenset(
         "vignette",
         "wash",
         "wedge",
+        "weight",
         "widen",
         "widens",
         "width",
@@ -1295,6 +1316,50 @@ _NEXT_WORD_RE = re.compile(r"[ \t]*([a-z]+)?")
 _DETERMINER_WORD_RE = re.compile(_DETERMINER_PREFIX)
 
 
+def _is_stopword_token(word: str) -> bool:
+    """True for non-prop stopwords, ``mid-*`` pose states, and hyphenated descriptors."""
+    if word in _COVERAGE_STOPWORDS:
+        return True
+    if word.startswith("mid-"):
+        return True
+    if "-" in word:
+        tail = _singularize(word.rsplit("-", 1)[1])
+        if tail in _COVERAGE_STOPWORDS:
+            return True
+    return False
+
+
+_GARMENT_SUFFIXES = (
+    "coat",
+    "jacket",
+    "shirt",
+    "sleeve",
+    "dress",
+    "pants",
+    "trousers",
+    "jeans",
+    "skirt",
+    "shoes",
+    "boots",
+    "suit",
+    "vest",
+    "tie",
+    "hat",
+    "cap",
+    "hood",
+    "scarf",
+    "gloves",
+)
+
+
+def _expand_garment_tokens(tokens: set[str]) -> None:
+    """Expand compound wardrobe words (e.g. ``overcoat`` -> ``coat``)."""
+    for tok in list(tokens):
+        for suffix in _GARMENT_SUFFIXES:
+            if len(tok) > len(suffix) and tok.endswith(suffix):
+                tokens.add(suffix)
+
+
 def _extract_noun_candidates(text: str) -> tuple[set[str], dict[str, str], set[str]]:
     """Return ``(noun_phrases, phrase_to_head, loose_words)`` normalized from ``text``.
 
@@ -1327,23 +1392,21 @@ def _extract_noun_candidates(text: str) -> tuple[set[str], dict[str, str], set[s
             )
         stripped = False
         while raw_words and (
-            raw_words[0] in _COVERAGE_STOPWORDS
-            or raw_words[0].endswith("ly")
-            or len(raw_words[0]) < 3
+            _is_stopword_token(raw_words[0]) or raw_words[0].endswith("ly") or len(raw_words[0]) < 3
         ):
             stripped = stripped or raw_words[0] in _CLAUSE_SUBJECTS
             raw_words.pop(0)
         if not raw_words:
             continue
         head = _singularize(raw_words[-1])
-        if len(head) < 3 or head in _COVERAGE_STOPWORDS or head.endswith(("ly", "ing", "ed")):
+        if len(head) < 3 or _is_stopword_token(head) or head.endswith(("ly", "ing", "ed")):
             continue
         # "the camera remains rooted": once a subject noun is dropped as a stopword, the word
         # left over is the clause's verb, not a noun.
         bucket = candidates if closed and not stripped else loose
         if len(raw_words) == 2:
             mod = _singularize(raw_words[0])
-            if len(mod) >= 3 and mod not in _COVERAGE_STOPWORDS and not mod.endswith("ly"):
+            if len(mod) >= 3 and not _is_stopword_token(mod) and not mod.endswith(("ly", "ed")):
                 phrase = f"{mod} {head}"
                 bucket.add(phrase)
                 phrase_to_head[phrase] = head
@@ -1357,7 +1420,7 @@ def _extract_noun_candidates(text: str) -> tuple[set[str], dict[str, str], set[s
         lemma = _singularize(token)
         if (
             len(lemma) < 3
-            or lemma in _COVERAGE_STOPWORDS
+            or _is_stopword_token(lemma)
             or lemma in _MATERIAL_MODIFIERS
             or lemma.endswith("ed")
         ):
@@ -1369,13 +1432,27 @@ def _extract_noun_candidates(text: str) -> tuple[set[str], dict[str, str], set[s
 
 def _entity_tokens(text: str) -> set[str]:
     """Extract normalized tokens and phrases from an entity name/id/description."""
-    norm = _normalize_phrase(text.replace("_", " "))
+    cleaned = text.replace("_", " ")
+    norm = _normalize_phrase(cleaned)
     out: set[str] = set()
     if norm:
         out.add(norm)
-    cands, _, bare = _extract_noun_candidates(text.replace("_", " "))
+    cands, _, bare = _extract_noun_candidates(cleaned)
     out.update(cands)
     out.update(bare)
+    # Also capture adjacent non-stopword bigrams in determiner-free descriptions / set_dressing
+    # lists (e.g. "carved oak balcony rail" -> "balcony rail").
+    words = [_singularize(w) for w in _WORD_RE.findall(ascii_fold(cleaned).lower())]
+    for prev, curr in zip(words, words[1:], strict=False):
+        if (
+            len(prev) >= 3
+            and len(curr) >= 3
+            and not _is_stopword_token(prev)
+            and not _is_stopword_token(curr)
+            and not prev.endswith(("ly", "ed"))
+            and not curr.endswith(("ly", "ing", "ed"))
+        ):
+            out.add(f"{prev} {curr}")
     return out
 
 
@@ -1442,38 +1519,13 @@ def _extract_inputs(
                 char.name,
                 char.appearance,
                 char.invariants,
-                *(w.description for w in char.wardrobe),
+                *(part for w in char.wardrobe for part in (w.id, w.description) if part),
             ]
             tokens = set(aliases)
             for part in desc_parts:
                 if part:
                     tokens.update(_entity_tokens(part))
-            # Expand common compound garment words ("overcoat" -> "coat", "sweatshirt" -> "shirt")
-            # so shorter wardrobe references in shot prompts are recognized as declared wardrobe.
-            _GARMENT_SUFFIXES = (
-                "coat",
-                "jacket",
-                "shirt",
-                "dress",
-                "pants",
-                "trousers",
-                "jeans",
-                "skirt",
-                "shoes",
-                "boots",
-                "suit",
-                "vest",
-                "tie",
-                "hat",
-                "cap",
-                "hood",
-                "scarf",
-                "gloves",
-            )
-            for tok in list(tokens):
-                for suffix in _GARMENT_SUFFIXES:
-                    if len(tok) > len(suffix) and tok.endswith(suffix):
-                        tokens.add(suffix)
+            _expand_garment_tokens(tokens)
             cmd = (
                 "mvd reference generate"
                 if single_unnamed
@@ -1585,7 +1637,10 @@ def _extract_inputs(
             if v and _normalize_phrase(v)
         }
         wardrobe_parts = [
-            str(w.get("description", "")) for w in _as_dict_list(cdata.get("wardrobe"))
+            val
+            for w in _as_dict_list(cdata.get("wardrobe"))
+            for field in ("id", "name", "description")
+            if isinstance((val := w.get(field)), str) and val
         ]
         desc_parts = [
             cname,
@@ -1597,6 +1652,7 @@ def _extract_inputs(
         for part in desc_parts:
             if part:
                 tokens.update(_entity_tokens(part))
+        _expand_garment_tokens(tokens)
         cmd = (
             "mvd reference generate"
             if single_unnamed
@@ -1622,7 +1678,14 @@ def _extract_inputs(
             continue
         locked = bool(sdata.get("plate") or sdata.get("panels"))
         aliases = {_normalize_phrase(sname)} - {""}
-        tokens = set(aliases) | _entity_tokens(f"{sname} {sdata.get('description') or ''}")
+        raw_dressing = sdata.get("set_dressing")
+        dressing_items = (
+            [item for item in raw_dressing if isinstance(item, str) and item]
+            if isinstance(raw_dressing, Sequence) and not isinstance(raw_dressing, (str, bytes))
+            else []
+        )
+        set_text = " ".join([sname, str(sdata.get("description") or ""), *dressing_items])
+        tokens = set(aliases) | _entity_tokens(set_text)
         entities.append(
             _DeclaredEntity(
                 kind="set",
@@ -1807,7 +1870,7 @@ def lint_reference_coverage(
             if explicitly_referenced or mentioned_in_text:
                 _record(entity_shots, entity_sections, ekey, shot.shot_id, shot.section)
                 matched_unlocked_tokens.update(entity.aliases)
-                matched_unlocked_tokens.update(entity.tokens & cands)
+                matched_unlocked_tokens.update(entity.tokens)
 
         for cand in cands:
             if cand in locked_tokens or cand in declared_wardrobe_tokens:
@@ -1815,7 +1878,7 @@ def lint_reference_coverage(
             head = head_map.get(cand, cand)
             if head in locked_tokens or head in declared_wardrobe_tokens:
                 continue
-            if cand in matched_unlocked_tokens:
+            if cand in matched_unlocked_tokens or head in matched_unlocked_tokens:
                 continue
             _record(noun_shots, noun_sections, cand, shot.shot_id, shot.section)
 

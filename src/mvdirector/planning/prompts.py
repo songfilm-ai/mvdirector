@@ -368,11 +368,12 @@ _STATIC_CAMERA_MOTION_RE = re.compile(
 )
 _ACTIVE_CAMERA_MOVE_RE = re.compile(
     r"\b(?:"
-    r"(?:slow|gentle|subtle|smooth|gradual|steady|rapid|fast|tight|slight|creeping|"
-    r"dramatic|sweeping|continuous)\s+"
+    r"(?:(?:slow|gentle|subtle|smooth|gradual|steady|rapid|fast|tight|slight|creeping|"
+    r"dramatic|sweeping|continuous|weighted|elastic|fluid|delicate|faint|minimal|small|"
+    r"lateral|forward|backward|upward|downward|lifting)\s+){1,3}"
     r"(?:push[\s-]?in|pull[\s-]?(?:back|out)|zoom(?:[\s-]?(?:in|out))?|"
     r"dolly(?:[\s-]?(?:in|out|back|forward))?|pan|tilt|orbit|arc|crane|tracking|trucking|"
-    r"retreat|pedestal|strafe|gimbal|handheld)|"
+    r"retreat|pedestal|strafe|glide|drift(?!\s+of\b)|gimbal|handheld)|"
     r"camera\s+(?:(?:slowly|gently|smoothly|gradually|steadily|slightly)\s+)?"
     r"(?:zooms?|pushes?\s+in|pulls?\s+(?:back|out)|dollies|dolly|pans?|tilts?|orbits?|"
     r"arcs?|tracks?|trucks?|pedestals?|strafes?|retreats?|backs?\s+(?:away|up|out)|"
@@ -665,10 +666,12 @@ def is_static_camera_motion_prompt(text: str) -> bool:
     if not text or not _STATIC_CAMERA_MOTION_RE.search(text):
         return False
     for match in _ACTIVE_CAMERA_MOVE_RE.finditer(text):
-        prefix = text[max(0, match.start() - 32) : match.start()]
+        prefix = text[max(0, match.start() - 48) : match.start()]
         # Stop negation lookback at clause boundaries so an earlier "no ..." doesn't negate
         # a later active camera move ("no cuts. Slow push-in").
         clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        if _NON_SUBJECT_TRAVEL_RE.search(clause):
+            continue
         preceding_words = re.findall(r"[a-z]+", clause.lower())[-3:]
         if not any(w in _MOTION_NEGATION_WORDS for w in preceding_words):
             return False
@@ -2435,7 +2438,13 @@ as id='sakura' with name='さくら').
   fixed time of day and ONE lighting state (never describe both daytime and nighttime, or bright
   sunlight and dark night/siren lighting, inside one set description; if the song visits the same
   place at two different times of day or lighting states, define a second set linked via
-  'parent_set'). Accumulating-motif invariant: if a rule or concept describes a visual element that
+  'parent_set'). Single-vantage invariant: every set's 'description' MUST commit to ONE physically
+  shootable camera vantage—either an interior OR an exterior (never describe both the outer
+  facade/curbside hull of an enclosed vehicle or building AND its full interior seating/rooms in
+  one set description, because an establishing plate cannot show both without ripping away an
+  exterior wall into an impossible cutaway; if the story needs both exterior and interior views of
+  a vehicle or structure, define two separate sets). Accumulating-motif invariant: if a rule or
+  concept describes a visual element that
   accumulates over the song (such as wall marks, debris, notes, or crowd artifacts), the base set's
   'description' and 'set_dressing' MUST depict its initial/entry state (clean or sparse) rather than
   the endgame filled state, using derived 'parent_set' variants or per-shot prompts to show later
@@ -2505,7 +2514,10 @@ Rules:
   set). Whenever a shot's lyrics explicitly name a distinct physical location or confined space
   that matches one of the visual bible's sets (for example shifting from an exterior street into
   an interior hall, room, sanctuary, stage, or cell), transition to that matching set on that shot
-  rather than holding the prior set out of inertia.
+  rather than holding the prior set out of inertia. Similarly, never keep a shot whose lyrics
+  explicitly shift time of day or architectural state (such as nighttime, darkness, sirens, or
+  enclosed walls) on a contradicting bright daytime or open-air set when a matching set is
+  available for that section.
 - props: list of hero prop ids from PROPS visible in this shot (empty list when none appear). On
   tight close_up or medium_close 'lipsync' shots, only include a prop when the character physically
   holds or wears it in upper-torso frame; keep large environmental or moving action props in
@@ -3277,7 +3289,9 @@ PLATE_CAMERA_LIMITATIONS = (
     "Brightest practical lights roll off and bloom softly; deep corner shadows crush naturally. "
     "Restrained texture: do not render uniform etched micro-detail across every surface; "
     "off-focus surfaces resolve as soft shape and tone only. Subtle 35mm film grain and natural "
-    "lens vignette. For wet or winter weather, show wet surfaces, puddles, and reflections only "
+    "lens vignette. Physically complete, intact architecture and enclosed vehicles with solid "
+    "exterior walls, roofs, and doors photographed from a single real-world interior or exterior "
+    "camera vantage. For wet or winter weather, show wet surfaces, puddles, and reflections only "
     "without frozen mid-air rain or snow streaks."
 )
 _SUBTLE_PATINA_CUE = (
@@ -3339,10 +3353,11 @@ PLATE_TURNAROUND_NEGATIVE = (
     "different locations between panels, CGI, 3D-render, video-game look"
 )
 PLATE_NEGATIVE = (
-    "people, figures, faces, readable text, logos, CGI, 3D-render, video-game look, glossy "
-    "plastic sheen, uniform sharpness across the whole frame, everything-in-focus deep focus, "
-    "hyper-detailed micro-texture on every surface, crisp resolution in frame corners, HDR look, "
-    "lifted flat shadows, flat sterile lighting, watermark"
+    "people, figures, faces, readable text, logos, cutaway view, cross-section, dollhouse cutaway, "
+    "missing exterior wall, gutted vehicle, open-sided vehicle hull, CGI, 3D-render, video-game "
+    "look, glossy plastic sheen, uniform sharpness across the whole frame, everything-in-focus "
+    "deep focus, hyper-detailed micro-texture on every surface, crisp resolution in frame corners, "
+    "HDR look, lifted flat shadows, flat sterile lighting, watermark"
 )
 PROP_TEMPLATE = (
     "Generate a set of two real photographs of the same hero prop side by side, split down the "
@@ -6519,8 +6534,11 @@ _LIPSYNC_TRAVEL_MOTION_RE = re.compile(
     r"doll(?:y|ies|ying)|push[\s-]+in|pull[\s-]+back|pullback|"
     r"crane\s+(?:up|down|rise|rises|rising|tilt|tilts|arc|move|moves|back|forward)|"
     r"tracking\s+(?:shot|camera|move|glide|along)|"
-    r"(?:smooth|slow|steady|gentle|lifting|lateral|backward|forward)\s+"
-    r"(?:track|glide|retreat|arc|orbit|pan|creep|push|pull|truck|pedestal|strafe)|"
+    r"(?:(?:smooth|slow|steady|gentle|subtle|gradual|slight|creeping|continuous|weighted|"
+    r"elastic|fluid|delicate|faint|minimal|small|lifting|lateral|backward|forward|"
+    r"upward|downward)\s+){1,3}"
+    r"(?:track|glide|drift(?!\s+of\b)|retreat|arc|orbit|pan|creep|push|pull|truck|pedestal|"
+    r"strafe)|"
     r"(?:camera|lens)\s+(?:[a-z]+ly\s+)?(?:tracks?|trucks?|pedestals?|strafes?|glides?|drifts?|"
     r"creeps?|lifts?|rises?|pans?|arcs?|orbits?|moves?|follows?|retreats?|"
     r"backs?\s+(?:away|up|out)|pulls?\s+back|pushes?\s+in|swings?|sweeps?)|"
@@ -6543,10 +6561,14 @@ _TRAVEL_NEGATION_WORDS = frozenset(
 _TRAVEL_SCOPE_BREAK_WORDS = frozenset(
     {"as", "while", "when", "but", "then", "and", "until", "before", "after", "once", "so"}
 )
-# Non-subject motion such as "mascara runs", "rain runs down the glass" or "darkness descends".
+# Non-subject motion such as "mascara runs", "rain gently runs down the glass", "dust slowly
+# drifts", or "darkness descends". Only optional adverbs (never pronouns like "he"/"she") may
+# stand between the non-subject noun and the verb so "through the mist he walks" still counts as
+# subject locomotion.
 _NON_SUBJECT_TRAVEL_RE = re.compile(
     r"\b(?:rain|raindrops?|tears?|mascara|water|sweat|wax|paint|ink|darkness|night|dusk|"
-    r"fog|mist|smoke|haze|snow|light|shadows?|silence|curtains?)\s+(?:[a-z]+\s+)?$",
+    r"fog|mist|smoke|haze|snow|dust|clouds?|ash|sparks?|embers?|petals?|leaves|light|"
+    r"shadows?|silence|curtains?|gaze|eyes?)\s+(?:(?:[a-z]+ly|still|just)\s+){0,2}$",
     re.IGNORECASE,
 )
 
@@ -6555,6 +6577,13 @@ _TRANSITIVE_RUN_FOLLOW_RE = re.compile(
     r"^\s+(?:his|her|their|its|a|an|the|one(?:'s)?|both)?\s*"
     r"(?:hands?|fingers?|fingertips?|thumb|thumbs|palm|palms|eyes?|gaze|"
     r"bow|pick|brush|chalk|pen|pencil|comb|blade|tongue)\b",
+    re.IGNORECASE,
+)
+# Attributive "-ing" modifiers describing a musical/ambient quality rather than subject
+# locomotion ("in steady marching rhythm", "to a walking bassline", "beside running water").
+_ATTRIBUTIVE_PARTICIPLE_NOUN_RE = re.compile(
+    r"^\s+(?:rhythm|beat|beats|tempo|cadence|groove|pulse|bass|bassline|snare|drum|drums|"
+    r"band|tune|melody|meter|pace|order|light|lights|water|commentary|mascara|makeup)\b",
     re.IGNORECASE,
 )
 
@@ -6567,11 +6596,20 @@ def _is_transitive_run_gesture(text: str, match: re.Match[str]) -> bool:
     return bool(_TRANSITIVE_RUN_FOLLOW_RE.match(text[match.end() :]))
 
 
+def _is_attributive_participle_modifier(text: str, match: re.Match[str]) -> bool:
+    """True for attributive '-ing' modifiers like 'marching rhythm' or 'walking bassline'."""
+    tok = match.group(0).strip().lower()
+    if " " in tok or not tok.endswith("ing"):
+        return False
+    return bool(_ATTRIBUTIVE_PARTICIPLE_NOUN_RE.match(text[match.end() :]))
+
+
 def has_camera_or_subject_travel(motion_text: str) -> bool:
     """True when ``motion_text`` requests camera travel or subject locomotion.
 
     Negated requests ("no dolly", "never walking", "without stepping forward"), idiomatic hand
-    gestures ("runs his fingers along the fretboard"), and non-subject motion ("mascara runs",
+    gestures ("runs his fingers along the fretboard"), attributive musical/ambient modifiers
+    ("marching rhythm", "walking bassline"), and non-subject motion ("mascara runs",
     "darkness descends") do not count as travel.
     """
     if not motion_text:
@@ -6591,6 +6629,8 @@ def has_camera_or_subject_travel(motion_text: str) -> bool:
         if _NON_SUBJECT_TRAVEL_RE.search(clause):
             continue
         if _is_transitive_run_gesture(motion_text, match):
+            continue
+        if _is_attributive_participle_modifier(motion_text, match):
             continue
         return True
     return False
@@ -6621,7 +6661,8 @@ _STATIONARY_CAMERA_TRAVEL_RE = re.compile(
     r"toward\s+(?:him|her|them|the\s+singer|the\s+subject|the\s+lens|the\s+camera))){0,2}|"
     r"(?:(?:the|a|an)\s+)?"
     r"(?:(?:slow|gentle|subtle|smooth|gradual|steady|rapid|fast|quick|tight|slight|creeping|"
-    r"dramatic|sweeping|continuous|energetic|kinetic|lateral|forward|backward|"
+    r"dramatic|sweeping|continuous|energetic|kinetic|weighted|elastic|fluid|delicate|faint|"
+    r"minimal|small|lateral|forward|backward|upward|downward|"
     r"low[\s-]+angle|high[\s-]+angle|hero|lifting)\s+){1,3}"
     r"(?:push[\s-]?in|pull[\s-]?(?:back|out)|zoom(?:[\s-]?(?:in|out))?|"
     r"dolly(?:\s+(?:in|out|back|forward|shot|move|glide|push|pull))?|"
@@ -6629,10 +6670,11 @@ _STATIONARY_CAMERA_TRAVEL_RE = re.compile(
     r"orbit(?:ing)?(?:\s+(?:left|right|around))?|arc(?:ing)?|"
     r"crane(?:\s+(?:up|down|rise|rises|rising|tilt|tilts|shot|move|glide))?|"
     r"track(?:ing)?(?:\s+(?:shot|glide|move|along))?|truck(?:ing)?|pedestal(?:ing)?|"
-    r"straf(?:e|ing)|glide|retreat|approach|"
+    r"straf(?:e|ing)|glide|drift(?!\s+of\b)|retreat|approach|"
     r"gimbal(?:\s+(?:shot|move|glide))?|"
     r"handheld(?:\s+(?:follow|track|walk|drift|sway|bounce|camera|shot))?)"
-    r"(?:\s+(?:left|right|around|in|out|back|backward|forward|along|up|down|across|away|"
+    r"(?:\s+(?:left|right|around|in|out|back|backward|forward|along|up|down|upward|downward|"
+    r"inward|outward|sideways|across|away|"
     r"slowly|gently|smoothly|steadily|gradually|low\s+and\s+slow|"
     r"ahead\s+of\s+(?:him|her|them|the\s+singer|the\s+subject)|"
     r"toward\s+(?:him|her|them|the\s+singer|the\s+subject|the\s+lens|the\s+camera))){0,2}|"
@@ -6698,6 +6740,28 @@ _STATIONARY_RESIDUAL_WORDS = frozenset(
         "frame",
         "held",
         "camera",
+        "near",
+        "nearly",
+        "weighted",
+        "subtle",
+        "subtly",
+        "gradual",
+        "gradually",
+        "steady",
+        "steadily",
+        "slight",
+        "slightly",
+        "faint",
+        "faintly",
+        "barely",
+        "elastic",
+        "fluid",
+        "continuous",
+        "upward",
+        "downward",
+        "inward",
+        "outward",
+        "sideways",
     }
 )
 _STATIONARY_TRAILING_CAM_CLAUSE_RE = re.compile(
@@ -6764,8 +6828,13 @@ def _is_negated_travel_span(text: str, start: int) -> bool:
 
 def _has_active_unnegated_camera_move(text: str) -> bool:
     for match in _ACTIVE_CAMERA_MOVE_RE.finditer(text):
-        if not _is_negated_travel_span(text, match.start()):
-            return True
+        if _is_negated_travel_span(text, match.start()):
+            continue
+        prefix = text[max(0, match.start() - 48) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        if _NON_SUBJECT_TRAVEL_RE.search(clause):
+            continue
+        return True
     return False
 
 
@@ -6871,6 +6940,8 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
         if _NON_SUBJECT_TRAVEL_RE.search(clause):
             return match.group(0)
         if _is_transitive_run_gesture(updated, match):
+            return match.group(0)
+        if _is_attributive_participle_modifier(updated, match):
             return match.group(0)
         raw_tok = match.group(0)
         first_word = raw_tok.split()[0].lower()
