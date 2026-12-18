@@ -2,50 +2,17 @@
   "description": "Krea 2 Turbo / Raw Stylized Key Art: filmic portraits, art direction, and world-building. Node ids below are examples: replace them with the ids from your exported workflow.",
   "workflow": "krea2_look.api.json",
   "inputs": {
-    "positive_prompt": [
-      {
-        "node": "6",
-        "field": "text"
-      }
-    ],
-    "seed": [
-      {
-        "node": "3",
-        "field": "seed"
-      }
-    ],
-    "width": [
-      {
-        "node": "5",
-        "field": "width"
-      }
-    ],
-    "height": [
-      {
-        "node": "5",
-        "field": "height"
-      }
-    ],
-    "steps": [
-      {
-        "node": "3",
-        "field": "steps"
-      }
-    ]
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "seed": [{"node": "3", "field": "seed"}],
+    "width": [{"node": "5", "field": "width"}],
+    "height": [{"node": "5", "field": "height"}],
+    "steps": [{"node": "3", "field": "steps"}]
   },
-  "required": [
-    "positive_prompt",
-    "seed"
-  ],
+  "required": ["positive_prompt", "seed"],
   "defaults": {
     "steps": 8
   },
-  "output": {
-    "node": "9",
-    "extensions": [
-      ".png"
-    ]
-  },
+  "output": {"node": "9", "extensions": [".png"]},
   "profile": {
     "id": "krea2_look",
     "capabilities": {

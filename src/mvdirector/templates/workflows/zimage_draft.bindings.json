@@ -2,56 +2,18 @@
   "description": "Z-Image / Z-Image-Turbo Draft Stills (Apache-2.0, 24GB VRAM): fast storyboard, contact sheet, and --draft preview image generation. Node ids below are examples: replace them with the ids from your exported workflow.",
   "workflow": "zimage_draft.api.json",
   "inputs": {
-    "positive_prompt": [
-      {
-        "node": "6",
-        "field": "text"
-      }
-    ],
-    "negative_prompt": [
-      {
-        "node": "7",
-        "field": "text"
-      }
-    ],
-    "seed": [
-      {
-        "node": "3",
-        "field": "seed"
-      }
-    ],
-    "width": [
-      {
-        "node": "5",
-        "field": "width"
-      }
-    ],
-    "height": [
-      {
-        "node": "5",
-        "field": "height"
-      }
-    ],
-    "steps": [
-      {
-        "node": "3",
-        "field": "steps"
-      }
-    ]
+    "positive_prompt": [{"node": "6", "field": "text"}],
+    "negative_prompt": [{"node": "7", "field": "text"}],
+    "seed": [{"node": "3", "field": "seed"}],
+    "width": [{"node": "5", "field": "width"}],
+    "height": [{"node": "5", "field": "height"}],
+    "steps": [{"node": "3", "field": "steps"}]
   },
-  "required": [
-    "positive_prompt",
-    "seed"
-  ],
+  "required": ["positive_prompt", "seed"],
   "defaults": {
     "steps": 8
   },
-  "output": {
-    "node": "9",
-    "extensions": [
-      ".png"
-    ]
-  },
+  "output": {"node": "9", "extensions": [".png"]},
   "profile": {
     "id": "zimage_draft",
     "capabilities": {
