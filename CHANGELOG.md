@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.17.1] - 2026-12-18
+
+Stationary lip-sync, narrative-fidelity, and video-QC speed patch. It is backwards compatible with `1.17.0`: no API, `project.yaml`, or manifest schema changes.
+
+### Added
+
+- **Capability hydration at plan time (`comfy/router.hydrate_workflow_profile_capabilities`, `api.plan`, `#186`):** `mvd plan` loads `profile.capabilities` from the `.bindings.json` files referenced by `profiles` and `comfy.workflows`, so binding-level flags such as `supports_camera_motion: false` reach the planner without inline `project.yaml` capabilities. Loading is confined to `comfy.workflows_dir` (symlinks, control characters, and files over 2 MB are rejected).
+- **Somber-vocal tone guard (`planning/prompts.is_somber_vocal_mood`, `generation/runner.py`, `qc/vision.py`, `#186`):** lip-sync shots on somber vocal sections get somber negative terms and a Vision QC tone check; locally negated smile/upbeat phrases are ignored and upbeat sections keep their joy.
+
+### Changed
+
+- **Bundled stationary lip-sync templates (`templates/workflows/{infinitetalk,latentsync,longcat_avatar,wan21_infinitetalk}_lipsync.bindings.json`, `#186`):** declare `supports_camera_motion: false`; `lipsync_duet` shots fall back to the `lipsync` profile capability.
+- **Stationary lip-sync motion (`planning/prompts.constrain_stationary_lipsync_motion`, `#186`):** also rewrites camera retreats, trucking, pedestaling, strafing, and trailing locomotion path nouns; deduplicates breathing/head-movement clauses; keeps idiomatic gestures (`runs his fingers`) and negations within four words. Planner guidance moves walking/retreating tracking to `PERFORMANCE` shots and varies framing across consecutive stationary lip-sync shots.
+- **Narrative and continuity fidelity (`planning/prompts.py`, `planning/planner.py`, `#186`):** concrete chronological/biographical environments and tactile artifacts are preserved; single lighting-state and accumulating-motif invariants; coherent wardrobe fastenings and jewelry; no hood priming on bareheaded cast sheets; derived plates keep parent `set_dressing`; cutaway rescues keep anonymous, face-free crowds when the beat calls for them; hands-only inserts inherit solo/uniform cast skin tone.
+- **Video QC speed (`qc/syncnet.StableSyncNetScorer.prepare_visual_features`, `qc/video.py`, `#186`):** SyncNet face tracks and visual embeddings are computed once and reused across real and decoy audio shifts (about 4-5x faster CPU `qc_video`, identical scores).
+
+### Fixed
+
+- **Bridge anchors (`planning/scored_cutter.py`, `#186`):** inferred `[Bridge]` anchors are no longer cut.
+- **Reference-coverage false positives (`generation/preflight.py`, `#186`):** camera-angle words (`frontal`, `head-on`, `oblique`, `straight-on`), compound garments (`overcoat` -> `coat`), and set-dressing items are recognized as declared.
+- **Vanishing handheld props (`qc/vision.py`, `#186`):** Vision QC flags a handheld prop that disappears mid-shot.
+
 ## [1.17.0] - 2026-12-17
 
 Planner, composer, and cutaway-rescue quality release. It is backwards compatible with `1.x`: the new workflow capability defaults on, and the manifest schema only gains optional `is_flashback` fields on `SectionBeat` and `Shot`.

@@ -86,7 +86,11 @@ ComfySwitchNode-gated NAG may be enabled), `requires_latent_size` (bind mod-16
 `video.lipsync_audio_source` for that workflow, e.g. full-mix driven choreography), and
 `supports_camera_motion` (default `true`; set `false` on talking-head lip-sync workflows that can
 only hold a fixed frame, so `LIPSYNC` shots routed there are planned as held-frame delivery and QC
-waives camera-move and locomotion checks).
+waives camera-move and locomotion checks). `mvd plan` reads these capabilities straight from the
+`.bindings.json` files referenced by `profiles` and `comfy.workflows` (inside `comfy.workflows_dir`
+only; symlinks and files over 2 MB are skipped), so you do not have to repeat them inline in
+`project.yaml`. The bundled InfiniteTalk, LatentSync, and LongCat lip-sync templates declare
+`supports_camera_motion: false`.
 
 ---
 
