@@ -6,13 +6,15 @@
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import logging
 import os
 import re
 import stat
 import unicodedata
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -48,18 +50,55 @@ log = logging.getLogger(__name__)
 _MOUTH_HIDDEN_VIDEO_ROLES = MOUTH_HIDDEN_VIDEO_ROLES
 
 
+ProfileFilterHook = Callable[[ResolvedProfile], str | None]
+
+_ACTIVE_PROFILE_FILTER: contextvars.ContextVar[ProfileFilterHook | None] = contextvars.ContextVar(
+    "mvdirector_profile_filter",
+    default=None,
+)
+
+
+def current_profile_filter() -> ProfileFilterHook | None:
+    """Return the active context-scoped :data:`ProfileFilterHook`, or ``None``."""
+    return _ACTIVE_PROFILE_FILTER.get()
+
+
+@contextmanager
+def use_profile_filter(profile_filter: ProfileFilterHook | None) -> Iterator[None]:
+    """Bind an external :data:`ProfileFilterHook` for the duration of a block.
+
+    External callers (such as commercial or multi-tenant hosts) can use this hook to enforce
+    their own licensing, territory, revenue, or cost-tier rules against ``profile.extensions``
+    without storing gating or pricing logic inside ``mvdirector``.
+    """
+    token = _ACTIVE_PROFILE_FILTER.set(profile_filter)
+    try:
+        yield
+    finally:
+        _ACTIVE_PROFILE_FILTER.reset(token)
+
+
 class PolicyFilter:
-    """Enforces licensing, territory, VRAM, cost-tier, and allow/block rules on profiles."""
+    """Enforces hardware VRAM, allow/block lists, and an optional external ``profile_filter``."""
 
     VRAM_RANK: dict[str, int] = {"24gb": 1, "48gb": 2, "80gb": 3}
-    COST_RANK: dict[str, int] = {"draft": 1, "standard": 2, "hero": 3, "burst": 4}
 
-    def __init__(self, policy: PolicyConfig | None = None) -> None:
+    def __init__(
+        self,
+        policy: PolicyConfig | None = None,
+        *,
+        profile_filter: ProfileFilterHook | None = None,
+    ) -> None:
         self._policy = policy or PolicyConfig()
+        self._profile_filter = profile_filter
 
     @property
     def policy(self) -> PolicyConfig:
         return self._policy
+
+    @property
+    def profile_filter(self) -> ProfileFilterHook | None:
+        return self._profile_filter
 
     def rejection_reason(self, profile: ResolvedProfile) -> str | None:
         """Return a rejection reason if ``profile`` violates policy, else ``None``."""
@@ -69,31 +108,6 @@ class PolicyFilter:
         if pid in self._policy.blocked_profiles:
             return f"profile {pid!r} is blocked by policy.blocked_profiles"
 
-        lic = profile.license
-        if lic.blocked_by_default and pid not in self._policy.allowed_profiles:
-            return (
-                f"profile {pid!r} is blocked by default ({lic.name}); authorize it via "
-                "policy.allowed_profiles or override license.blocked_by_default=False"
-            )
-        if self._policy.commercial_only and (
-            not lic.commercial_safe or lic.tier in {"non_commercial", "research", "gpl"}
-        ):
-            return (
-                f"commercial_only requires commercial_safe=True and a commercial-compatible tier "
-                f"(got commercial_safe={lic.commercial_safe}, tier={lic.tier!r})"
-            )
-        if not self._policy.allow_non_commercial and (
-            not lic.commercial_safe or lic.tier in {"non_commercial", "research"}
-        ):
-            return (
-                f"allow_non_commercial=False rejects license tier={lic.tier!r}, "
-                f"commercial_safe={lic.commercial_safe}"
-            )
-        if self._policy.territory is not None and self._policy.territory in lic.blocked_territories:
-            return (
-                f"territory {self._policy.territory!r} is in license.blocked_territories "
-                f"({lic.blocked_territories})"
-            )
         if self._policy.max_vram_class is not None:
             prof_vram = profile.resources.vram_class
             if self.VRAM_RANK[prof_vram] > self.VRAM_RANK[self._policy.max_vram_class]:
@@ -101,13 +115,14 @@ class PolicyFilter:
                     f"vram_class {prof_vram!r} exceeds policy.max_vram_class "
                     f"{self._policy.max_vram_class!r}"
                 )
-        if self._policy.max_cost_tier is not None:
-            prof_cost = profile.resources.cost_tier
-            if self.COST_RANK[prof_cost] > self.COST_RANK[self._policy.max_cost_tier]:
-                return (
-                    f"cost_tier {prof_cost!r} exceeds policy.max_cost_tier "
-                    f"{self._policy.max_cost_tier!r}"
-                )
+
+        hook = (
+            self._profile_filter if self._profile_filter is not None else current_profile_filter()
+        )
+        if hook is not None:
+            reason = hook(profile)
+            if reason is not None:
+                return reason
         return None
 
     def allows(self, profile: ResolvedProfile) -> bool:
@@ -125,7 +140,7 @@ def _merge_entry_override(
         "resolution",
         "prompt_dialect",
         "resources",
-        "license",
+        "extensions",
     ):
         value = getattr(entry, section)
         if value is not None:
@@ -284,20 +299,25 @@ class ProfileRouter:
         routing: RoutingConfig | None = None,
         policy: PolicyConfig | None = None,
         *,
+        profile_filter: ProfileFilterHook | None = None,
         video_config: VideoConfig | None = None,
         opening_seconds: float = DEFAULT_OPENING_SECONDS,
         has_explicit_profiles: bool = False,
     ) -> None:
         self._profiles: dict[str, ResolvedProfile] = dict(profiles)
         self._routing: RoutingConfig = routing or RoutingConfig()
-        self._policy_filter: PolicyFilter = PolicyFilter(policy)
+        self._policy_filter: PolicyFilter = PolicyFilter(policy, profile_filter=profile_filter)
         self._video_config: VideoConfig | None = video_config
         self._opening_seconds: float = opening_seconds
         self._has_explicit_profiles: bool = has_explicit_profiles
 
     @classmethod
     def from_templates(
-        cls, templates: Mapping[str, WorkflowTemplate], config: ProjectConfig
+        cls,
+        templates: Mapping[str, WorkflowTemplate],
+        config: ProjectConfig,
+        *,
+        profile_filter: ProfileFilterHook | None = None,
     ) -> ProfileRouter:
         """Synthesize a ``ProfileRouter`` from templates and ``ProjectConfig``."""
         profiles: dict[str, ResolvedProfile] = {}
@@ -310,6 +330,7 @@ class ProfileRouter:
             profiles,
             routing=config.routing,
             policy=config.policy,
+            profile_filter=profile_filter,
             video_config=config.video,
             opening_seconds=config.planning.opening_seconds,
             has_explicit_profiles=bool(config.profiles),
@@ -1116,6 +1137,7 @@ def _read_bindings_entry(entry: Any) -> str | None:
 def list_bundled_profiles(
     policy: PolicyConfig | None = None,
     *,
+    profile_filter: ProfileFilterHook | None = None,
     modality: Literal["image", "video"] | None = None,
     directory: Path | None = None,
 ) -> list[BundledProfileInfo]:
@@ -1127,7 +1149,7 @@ def list_bundled_profiles(
     oversized, or invalid bindings files are logged as warnings and skipped so remaining
     valid profiles are still returned.
     """
-    policy_filter = PolicyFilter(policy)
+    policy_filter = PolicyFilter(policy, profile_filter=profile_filter)
     wf_dir: Any
     if directory is None:
         wf_dir = resources.files("mvdirector") / "templates" / "workflows"

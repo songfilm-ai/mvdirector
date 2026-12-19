@@ -273,7 +273,7 @@ function renderLeaderboardTab(track) {
   if (bRow && b2Row && bRow.avg !== null && b2Row.avg !== null) {
     const deltaNum = bRow.avg - b2Row.avg;
     const delta = deltaNum.toFixed(2);
-    audioCallout = `<div class="callout"><b>Native Audio Lift (Arm B vs. Arm B2 Text-Only Control):</b> Human avg ${bRow.avg.toFixed(2)} vs. ${b2Row.avg.toFixed(2)} (<b>${deltaNum >= 0 ? "+" : ""}${delta}</b>), cost $${bRow.info.telemetry.estimated_usd.toFixed(4)} vs. $${b2Row.info.telemetry.estimated_usd.toFixed(4)}.</div>`;
+    audioCallout = `<div class="callout"><b>Native Audio Lift (Arm B vs. Arm B2 Text-Only Control):</b> Human avg ${bRow.avg.toFixed(2)} vs. ${b2Row.avg.toFixed(2)} (<b>${deltaNum >= 0 ? "+" : ""}${delta}</b>), tokens ${bRow.info.telemetry.input_tokens}/${bRow.info.telemetry.output_tokens} vs. ${b2Row.info.telemetry.input_tokens}/${b2Row.info.telemetry.output_tokens}.</div>`;
   }
 
   return `
@@ -286,7 +286,7 @@ function renderLeaderboardTab(track) {
             <th>Rank</th><th>Blind Label</th><th>Arm</th><th>Model</th><th>Audio</th>
             <th>Human Avg</th><th>Orig / Audio / Cont / Craft</th>
             <th>1st-Pass JSON</th><th>Fallback</th><th>Framing / Affirm.</th>
-            <th>Latency</th><th>Est. USD</th>
+            <th>Latency</th><th>Tokens (in/out)</th>
           </tr>
         </thead>
         <tbody>
@@ -305,7 +305,7 @@ function renderLeaderboardTab(track) {
               <td>${q.fallback_shots}/${q.total_shots}</td>
               <td>${Math.round((q.framing_detail_compliance || 0) * 100)}% / ${Math.round((q.affirmative_phrasing_compliance || 0) * 100)}%</td>
               <td>${Number(r.info.wall_seconds).toFixed(1)}s</td>
-              <td>$${Number(t.estimated_usd).toFixed(4)}</td>
+              <td>${t.input_tokens ?? 0}/${t.output_tokens ?? 0}</td>
             </tr>`;
           }).join("")}
         </tbody>

@@ -45,9 +45,11 @@ from mvdirector.comfy.profiles import ProfileMetadata, ResolvedProfile
 from mvdirector.comfy.provider import ComfyEndpointProvider, StaticComfyProvider
 from mvdirector.comfy.router import (
     BundledProfileInfo,
+    ProfileFilterHook,
     ProfileRouter,
     hydrate_workflow_profile_capabilities,
     load_profile_registry,
+    use_profile_filter,
 )
 from mvdirector.comfy.router import (
     list_bundled_profiles as _list_bundled_profiles,
@@ -166,6 +168,8 @@ __all__ = [
     "inspect_environment",
     "lint_assets",
     "list_bundled_profiles",
+    "ProfileFilterHook",
+    "use_profile_filter",
     "load_status",
     "lock_dual_plates",
     "lock_plate",
@@ -2992,12 +2996,15 @@ def status_counts(manifest: Manifest) -> dict[str, Counter[str]]:
 def list_bundled_profiles(
     policy: PolicyConfig | None = None,
     *,
+    profile_filter: ProfileFilterHook | None = None,
     modality: Literal["image", "video"] | None = None,
     directory: Path | None = None,
 ) -> list[BundledProfileInfo]:
-    """List workflow profiles with policy status (commercial safety, territory, VRAM).
+    """List workflow profiles with policy status (VRAM, allow/block lists, and external filter).
 
     Uses the packaged starter bindings, or every regular, non-symlinked ``*.bindings.json``
     in ``directory``, skipping invalid or oversized files with a warning.
     """
-    return _list_bundled_profiles(policy, modality=modality, directory=directory)
+    return _list_bundled_profiles(
+        policy, profile_filter=profile_filter, modality=modality, directory=directory
+    )

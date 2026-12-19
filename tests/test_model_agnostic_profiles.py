@@ -26,12 +26,11 @@ from typer.testing import CliRunner
 from mvdirector import api
 from mvdirector.cli import app as cli_app
 from mvdirector.comfy.profiles import (
-    LicenseSpec,
     ProfileMetadata,
     PromptDialectSpec,
     ResolvedProfile,
 )
-from mvdirector.comfy.router import ProfileRouter, list_bundled_profiles
+from mvdirector.comfy.router import ProfileRouter, list_bundled_profiles, use_profile_filter
 from mvdirector.comfy.workflow import WorkflowBindings, WorkflowTemplate
 from mvdirector.compat.legacy import LEGACY_TEMPLATE_FILES
 from mvdirector.config import (
@@ -184,22 +183,16 @@ def test_generic_prompt_profile_maps_to_no_cues_and_unknown_names_are_rejected()
         PromptDialectSpec.model_validate({"prompt_profile": "any_family"})
 
 
-# ------------------------------------------------------------------ policy & license gating
+# ------------------------------------------------------------------ external profile filter hook
 
 
-def test_blocked_by_default_requires_authorization_and_still_honors_territory() -> None:
+def test_external_profile_filter_hook_and_extensions_metadata() -> None:
     gated = _profile_from_starter(
         "lipsync",
         "gated_lipsync",
         {
             "capabilities": _LIPSYNC_CAPS,
-            "license": {
-                "name": "Restricted Community",
-                "tier": "community",
-                "commercial_safe": False,
-                "blocked_by_default": True,
-                "blocked_territories": ["US"],
-            },
+            "extensions": {"restricted": True, "region": "EU"},
         },
     )
     fallback = _profile_from_starter("lipsync", "open_lipsync", {"capabilities": _LIPSYNC_CAPS})
@@ -214,45 +207,52 @@ def test_blocked_by_default_requires_authorization_and_still_honors_territory() 
             ),
         ]
     )
-    router = ProfileRouter(
+
+    def _external_gate(prof: ResolvedProfile) -> str | None:
+        if prof.extensions.get("restricted"):
+            return "blocked by external caller"
+        return None
+
+    # Without an external hook, mvdirector does not gate on extensions metadata.
+    open_router = ProfileRouter(
         {"gated_lipsync": gated, "open_lipsync": fallback},
         routing=rules,
         policy=PolicyConfig(),
         has_explicit_profiles=True,
     )
-    assert router.resolve(shot, AssetKind.VIDEO).profile_id == "open_lipsync"
+    assert open_router.resolve(shot, AssetKind.VIDEO).profile_id == "gated_lipsync"
 
-    # Allow-listing alone does not bypass a territory block.
-    us_router = ProfileRouter(
-        {"gated_lipsync": gated},
-        policy=PolicyConfig(allowed_profiles=["gated_lipsync"], territory="US"),
+    # Explicit profile_filter hook enforces caller rules and falls back cleanly.
+    gated_router = ProfileRouter(
+        {"gated_lipsync": gated, "open_lipsync": fallback},
+        routing=rules,
+        policy=PolicyConfig(),
+        profile_filter=_external_gate,
         has_explicit_profiles=True,
     )
-    assert us_router.allows("gated_lipsync") is False
+    assert gated_router.resolve(shot, AssetKind.VIDEO).profile_id == "open_lipsync"
 
-    # An operator license override (e.g. after a written agreement) unlocks routing.
+    # Context-scoped use_profile_filter applies to routers without an explicit hook.
+    with use_profile_filter(_external_gate):
+        assert open_router.allows("gated_lipsync") is False
+        assert open_router.resolve(shot, AssetKind.VIDEO).profile_id == "open_lipsync"
+    assert open_router.allows("gated_lipsync") is True
+
+    # Merging an extensions override unlocks routing under the external hook.
     authorized = ResolvedProfile(
         profile_id="gated_lipsync",
         template=gated.template,
-        metadata=gated.metadata.merge_override(
-            ProfileMetadata(
-                license=LicenseSpec(
-                    name="Written commercial authorization",
-                    tier="community",
-                    commercial_safe=True,
-                    blocked_by_default=False,
-                    blocked_territories=[],
-                )
-            )
-        ),
+        metadata=gated.metadata.merge_override(ProfileMetadata(extensions={"restricted": False})),
     )
-    commercial_router = ProfileRouter(
+    assert authorized.extensions == {"restricted": False, "region": "EU"}
+    unlocked_router = ProfileRouter(
         {"gated_lipsync": authorized},
         routing=rules,
-        policy=PolicyConfig(commercial_only=True, territory="US"),
+        policy=PolicyConfig(),
+        profile_filter=_external_gate,
         has_explicit_profiles=True,
     )
-    assert commercial_router.resolve(shot, AssetKind.VIDEO).profile_id == "gated_lipsync"
+    assert unlocked_router.resolve(shot, AssetKind.VIDEO).profile_id == "gated_lipsync"
 
 
 def test_17k_plus_5_grid_duration_clamp_and_resolution_caps() -> None:
@@ -317,7 +317,7 @@ def test_mix_audio_profile_skips_vocal_mutes_and_uses_declared_grid_and_vram(
         {
             "capabilities": {**_LIPSYNC_CAPS, "audio_source": "mix"},
             "temporal": {"native_fps": 30, "quantizer": "4n+1"},
-            "resources": {"vram_class": "80gb", "cost_tier": "burst"},
+            "resources": {"vram_class": "80gb"},
         },
     )
     cfg = ProjectConfig(
@@ -436,10 +436,10 @@ def _write_catalog(directory: Path) -> None:
         ),
         (
             "t2i",
-            "noncommercial_image",
+            "tagged_image",
             {
                 "capabilities": {"modality": "image"},
-                "license": {"name": "NC", "tier": "non_commercial", "commercial_safe": False},
+                "extensions": {"tier": "custom_tag"},
             },
         ),
         (
@@ -449,8 +449,8 @@ def _write_catalog(directory: Path) -> None:
         ),
         (
             "lipsync",
-            "gated_video",
-            {"capabilities": _LIPSYNC_CAPS, "license": {"name": "R", "blocked_by_default": True}},
+            "standard_video",
+            {"capabilities": _LIPSYNC_CAPS, "resources": {"vram_class": "48gb"}},
         ),
     ):
         raw = json.loads((STARTERS / f"{starter}.bindings.json").read_text(encoding="utf-8"))
@@ -463,17 +463,21 @@ def test_list_profiles_from_directory_evaluates_policy(tmp_path: Path) -> None:
     _write_catalog(catalog)
 
     default = {e.profile_id: e for e in list_bundled_profiles(directory=catalog)}
-    assert set(default) == {"open_image", "noncommercial_image", "big_video", "gated_video"}
-    assert default["gated_video"].allowed is False
-    assert "blocked by default" in (default["gated_video"].rejection_reason or "")
-    assert default["noncommercial_image"].allowed is True
+    assert set(default) == {"open_image", "tagged_image", "big_video", "standard_video"}
+    assert all(e.allowed for e in default.values())
 
-    commercial = {
+    ext_filtered = {
         e.profile_id: e
-        for e in list_bundled_profiles(PolicyConfig(commercial_only=True), directory=catalog)
+        for e in list_bundled_profiles(
+            profile_filter=lambda p: (
+                "tag blocked" if p.extensions.get("tier") == "custom_tag" else None
+            ),
+            directory=catalog,
+        )
     }
-    assert commercial["noncommercial_image"].allowed is False
-    assert commercial["open_image"].allowed is True
+    assert ext_filtered["tagged_image"].allowed is False
+    assert ext_filtered["tagged_image"].rejection_reason == "tag blocked"
+    assert ext_filtered["open_image"].allowed is True
 
     capped = {
         e.profile_id: e
@@ -481,8 +485,9 @@ def test_list_profiles_from_directory_evaluates_policy(tmp_path: Path) -> None:
             PolicyConfig(max_vram_class="48gb"), modality="video", directory=catalog
         )
     }
-    assert set(capped) == {"big_video", "gated_video"}
+    assert set(capped) == {"big_video", "standard_video"}
     assert capped["big_video"].allowed is False
+    assert capped["standard_video"].allowed is True
 
     packaged = {e.profile_id for e in list_bundled_profiles()}
     assert {"t2i", "still", "lipsync", "i2v"} <= packaged
@@ -495,22 +500,22 @@ def test_cli_profiles_dir_table_json_and_validation(
     _write_catalog(catalog)
     runner = CliRunner()
 
-    table = runner.invoke(cli_app, ["profiles", "--dir", str(catalog)])
+    table = runner.invoke(cli_app, ["profiles", "--dir", str(catalog), "--max-vram", "48gb"])
     assert table.exit_code == 0, table.output
     assert "big_video" in table.output and "blocked" in table.output
 
     res = runner.invoke(
         cli_app,
-        ["profiles", "--dir", str(catalog), "--commercial-only", "--modality", "image", "--json"],
+        ["profiles", "--dir", str(catalog), "--modality", "image", "--json"],
     )
     assert res.exit_code == 0, res.output
     by_id = {item["profile_id"]: item for item in json.loads(res.output)}
-    assert set(by_id) == {"open_image", "noncommercial_image"}
+    assert set(by_id) == {"open_image", "tagged_image"}
     assert by_id["open_image"]["allowed"] is True
-    assert by_id["noncommercial_image"]["allowed"] is False
+    assert by_id["tagged_image"]["allowed"] is True
 
     assert runner.invoke(cli_app, ["profiles", "--modality", "audio"]).exit_code != 0
-    assert runner.invoke(cli_app, ["profiles", "--territory", "USA"]).exit_code != 0
+    assert runner.invoke(cli_app, ["profiles", "--max-vram", "99gb"]).exit_code != 0
     missing = runner.invoke(cli_app, ["profiles", "--dir", str(tmp_path / "nope")])
     assert missing.exit_code != 0
 
@@ -521,7 +526,7 @@ def test_cli_profiles_dir_table_json_and_validation(
         mixed = runner.invoke(cli_app, ["profiles", "--dir", str(mixed_dir), "--json"])
     assert mixed.exit_code == 0, mixed.output
     mixed_ids = {item["profile_id"] for item in json.loads(mixed.output)}
-    assert mixed_ids == {"open_image", "noncommercial_image", "big_video", "gated_video"}
+    assert mixed_ids == {"open_image", "tagged_image", "big_video", "standard_video"}
     assert any("00_broken.bindings.json" in rec.message for rec in caplog.records)
 
 
@@ -566,7 +571,7 @@ def test_list_profiles_skips_bad_files_and_continues(
     with caplog.at_level("WARNING", logger="mvdirector.comfy.router"):
         ids = {e.profile_id for e in list_bundled_profiles(directory=catalog)}
 
-    assert ids == {"open_image", "noncommercial_image", "big_video", "gated_video"}
+    assert ids == {"open_image", "tagged_image", "big_video", "standard_video"}
     for rec in caplog.records:
         assert "\n" not in rec.message
         assert "\x1b" not in rec.message
@@ -616,9 +621,9 @@ def test_list_profiles_never_follows_symlinks(
 
     assert {e.profile_id for e in entries} == {
         "open_image",
-        "noncommercial_image",
+        "tagged_image",
         "big_video",
-        "gated_video",
+        "standard_video",
     }
     assert "escaped_secret" not in {e.profile_id for e in entries}
     assert len(entries) == 4
@@ -646,7 +651,7 @@ def test_list_profiles_never_follows_symlinks(
     caplog.clear()
     with caplog.at_level("WARNING", logger="mvdirector.comfy.router"):
         raced_ids = {e.profile_id for e in list_bundled_profiles(directory=catalog)}
-    assert raced_ids == {"noncommercial_image", "big_video", "gated_video"}
+    assert raced_ids == {"tagged_image", "big_video", "standard_video"}
     assert any("open_image.bindings.json" in rec.message for rec in caplog.records)
 
 

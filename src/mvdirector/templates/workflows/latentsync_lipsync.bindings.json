@@ -38,13 +38,7 @@
       "prompt_profile": "generic"
     },
     "resources": {
-      "vram_class": "24gb",
-      "cost_tier": "standard"
-    },
-    "license": {
-      "name": "OpenRAIL++",
-      "tier": "community",
-      "commercial_safe": true
+      "vram_class": "24gb"
     }
   }
 }

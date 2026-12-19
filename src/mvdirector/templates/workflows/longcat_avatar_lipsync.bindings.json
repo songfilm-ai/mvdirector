@@ -47,13 +47,7 @@
       "disable_negative_when_distilled": true
     },
     "resources": {
-      "vram_class": "48gb",
-      "cost_tier": "hero"
-    },
-    "license": {
-      "name": "MIT",
-      "tier": "permissive",
-      "commercial_safe": true
+      "vram_class": "48gb"
     }
   }
 }

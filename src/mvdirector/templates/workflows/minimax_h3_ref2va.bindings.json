@@ -52,17 +52,7 @@
     },
     "resources": {
       "vram_class": "48gb",
-      "gpu_families": ["ada", "ampere", "hopper", "blackwell"],
-      "cost_tier": "hero"
-    },
-    "license": {
-      "name": "MiniMax H3 Community License",
-      "tier": "community",
-      "commercial_safe": false,
-      "blocked_by_default": true,
-      "blocked_territories": ["US", "EU", "GB", "KR"],
-      "requires_attribution": true,
-      "max_annual_revenue_usd": 20000000
+      "gpu_families": ["ada", "ampere", "hopper", "blackwell"]
     }
   }
 }

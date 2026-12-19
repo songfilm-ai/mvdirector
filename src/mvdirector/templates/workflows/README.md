@@ -67,8 +67,8 @@ to the `video:` settings in `project.yaml`.
   "temporal": {"native_fps": 24, "quantizer": "8n+1", "max_duration_sec": 10.0},
   "resolution": {"size_multiple": 64, "max_long_edge": 1920},
   "prompt_dialect": {"still_cue": "...", "motion_cue": "...", "reference_notation": "tags"},
-  "resources": {"vram_class": "48gb", "cost_tier": "standard"},
-  "license": {"name": "...", "tier": "permissive", "commercial_safe": true}
+  "resources": {"vram_class": "48gb"},
+  "extensions": {}
 }
 ```
 
@@ -76,9 +76,9 @@ to the `video:` settings in `project.yaml`.
   (with `fixed_frames`), or `linear` (`frame_multiple * n + frame_offset`).
 - `prompt_dialect.still_cue` / `motion_cue` are sentences appended to composed prompts for this
   workflow; `comfy.still_prompt_cue` / `comfy.motion_prompt_cue` set project-wide defaults.
-- `license` and `resources` feed the `policy:` filter (`commercial_only`, `territory`,
-  `max_vram_class`, `allowed_profiles`, `blocked_profiles`); `blocked_by_default: true` keeps a
-  profile out until it is listed in `policy.allowed_profiles`.
+- `resources` feeds the `policy:` filter (`max_vram_class`, `allowed_profiles`, `blocked_profiles`).
+- `extensions` is an opaque caller-defined metadata bag passed through untouched to external
+  `ProfileFilterHook` / `use_profile_filter` hooks for downstream policy or billing layers.
 
 Run `mvd profiles --dir workflows` to see every bindings file in a folder with its declared
 limits and its policy status.

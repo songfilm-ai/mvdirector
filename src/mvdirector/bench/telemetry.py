@@ -2,19 +2,19 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Instrumented LLM wrapper capturing latency, tokens, cost, retries, and refusals."""
+"""Instrumented LLM wrapper capturing latency, tokens, retries, and refusals."""
 
 from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TypeVar
 
 from pydantic import BaseModel, ConfigDict
 
-from mvdirector.bench.config import ModelArm, ModelPricing
+from mvdirector.bench.config import ModelArm
 from mvdirector.llm.base import (
     CallTelemetry,
     ContentBlock,
@@ -26,6 +26,10 @@ from mvdirector.llm.base import (
 )
 
 T = TypeVar("T", bound=BaseModel)
+
+# Optional external cost-estimation hook: (usage, model, provider) -> cost or None.
+# mvdirector does not store or maintain vendor pricing tables internally.
+TokenCostEstimator = Callable[[TokenUsage, str, str], float | None]
 
 
 class CallRecord(BaseModel):
@@ -50,7 +54,7 @@ class CallRecord(BaseModel):
     thoughts_tokens: int
     cached_tokens: int
     cache_creation_tokens: int = 0
-    estimated_usd: float
+    estimated_cost: float | None = None
     error: str | None = None
 
 
@@ -76,63 +80,7 @@ class TelemetrySummary(BaseModel):
     thoughts_tokens: int = 0
     cached_tokens: int = 0
     cache_creation_tokens: int = 0
-    estimated_usd: float = 0.0
-
-
-def estimate_cost_usd(
-    usage: TokenUsage,
-    pricing: ModelPricing,
-    *,
-    provider: str,
-) -> float:
-    """Estimate USD cost for ``usage`` accounting for provider-specific token reporting.
-
-    - Gemini reports ``thoughtsTokenCount`` separately from ``candidatesTokenCount`` and
-      includes ``cachedContentTokenCount`` inside ``promptTokenCount``.
-    - OpenAI includes ``reasoning_tokens`` inside ``completion_tokens`` and ``cached_tokens``
-      inside ``prompt_tokens``.
-    - Anthropic reports ``cache_read_input_tokens`` separately from ``input_tokens``.
-    """
-    cached_rate = (
-        pricing.cached_input_per_million
-        if pricing.cached_input_per_million is not None
-        else pricing.input_per_million * 0.25
-    )
-    thoughts_rate = (
-        pricing.thoughts_per_million
-        if pricing.thoughts_per_million is not None
-        else pricing.output_per_million
-    )
-    if provider == "anthropic":
-        non_cached_input = max(0, usage.input_tokens)
-        cached_input = max(0, usage.cached_tokens)
-        cache_creation_input = max(0, usage.cache_creation_tokens)
-        billable_output = max(0, usage.output_tokens)
-        extra_thoughts = max(0, usage.thoughts_tokens)
-    elif provider in ("openai", "openai_compatible"):
-        cached_input = min(max(0, usage.cached_tokens), max(0, usage.input_tokens))
-        non_cached_input = max(0, usage.input_tokens - cached_input)
-        cache_creation_input = 0
-        # OpenAI completion_tokens already includes reasoning_tokens.
-        billable_output = max(0, usage.output_tokens)
-        extra_thoughts = 0
-    else:
-        # Gemini / Ollama: promptTokenCount includes cachedContentTokenCount;
-        # thoughtsTokenCount is billed alongside candidatesTokenCount.
-        cached_input = min(max(0, usage.cached_tokens), max(0, usage.input_tokens))
-        non_cached_input = max(0, usage.input_tokens - cached_input)
-        cache_creation_input = 0
-        billable_output = max(0, usage.output_tokens)
-        extra_thoughts = max(0, usage.thoughts_tokens)
-
-    usd = (
-        (non_cached_input * pricing.input_per_million)
-        + (cached_input * cached_rate)
-        + (cache_creation_input * pricing.input_per_million * 1.25)
-        + (billable_output * pricing.output_per_million)
-        + (extra_thoughts * thoughts_rate)
-    ) / 1_000_000.0
-    return round(usd, 6)
+    estimated_cost: float | None = None
 
 
 def summarize_records(records: list[CallRecord]) -> TelemetrySummary:
@@ -143,6 +91,8 @@ def summarize_records(records: list[CallRecord]) -> TelemetrySummary:
     succeeded = sum(1 for r in records if r.succeeded)
     first_pass = sum(1 for r in records if r.first_pass_ok)
     total_latency = sum(r.latency_seconds for r in records)
+    costs = [r.estimated_cost for r in records if r.estimated_cost is not None]
+    total_cost = round(sum(costs), 6) if costs else None
     return TelemetrySummary(
         calls=total,
         succeeded=succeeded,
@@ -150,10 +100,10 @@ def summarize_records(records: list[CallRecord]) -> TelemetrySummary:
         first_pass_ok=first_pass,
         first_pass_rate=round(first_pass / total, 4),
         schema_retries=sum(r.schema_retries for r in records),
-        truncations=sum(1 for r in records if r.truncated),
-        refusals=sum(1 for r in records if r.refused),
-        audio_calls=sum(1 for r in records if r.has_audio),
-        image_calls=sum(1 for r in records if r.has_images),
+        truncations=sum(r.truncated for r in records),
+        refusals=sum(r.refused for r in records),
+        audio_calls=sum(r.has_audio for r in records),
+        image_calls=sum(r.has_images for r in records),
         latency_seconds=round(total_latency, 3),
         mean_latency_seconds=round(total_latency / total, 3),
         input_tokens=sum(r.input_tokens for r in records),
@@ -161,17 +111,23 @@ def summarize_records(records: list[CallRecord]) -> TelemetrySummary:
         thoughts_tokens=sum(r.thoughts_tokens for r in records),
         cached_tokens=sum(r.cached_tokens for r in records),
         cache_creation_tokens=sum(r.cache_creation_tokens for r in records),
-        estimated_usd=round(sum(r.estimated_usd for r in records), 6),
+        estimated_cost=total_cost,
     )
 
 
 class InstrumentedLLM:
     """Wraps any real ``LLMClient`` to record telemetry and gate audio attachment per arm."""
 
-    def __init__(self, inner: LLMClient, arm: ModelArm) -> None:
+    def __init__(
+        self,
+        inner: LLMClient,
+        arm: ModelArm,
+        *,
+        cost_estimator: TokenCostEstimator | None = None,
+    ) -> None:
         self._inner = inner
         self._arm = arm
-        self._pricing = arm.effective_pricing()
+        self._cost_estimator = cost_estimator
         self._lock = threading.Lock()
         self._records: list[CallRecord] = []
         self._stage_local = threading.local()
@@ -210,7 +166,12 @@ class InstrumentedLLM:
         return str(getattr(self._stage_local, "stage", ""))
 
     def _on_backend_call(self, event: CallTelemetry) -> None:
-        usd = estimate_cost_usd(event.usage, self._pricing, provider=self._arm.provider)
+        raw_cost = (
+            self._cost_estimator(event.usage, event.model, self._arm.provider)
+            if self._cost_estimator is not None
+            else None
+        )
+        cost = round(float(raw_cost), 6) if raw_cost is not None else None
         record = CallRecord(
             stage=self._current_stage(),
             schema_name=event.schema,
@@ -229,7 +190,7 @@ class InstrumentedLLM:
             thoughts_tokens=event.usage.thoughts_tokens,
             cached_tokens=event.usage.cached_tokens,
             cache_creation_tokens=event.usage.cache_creation_tokens,
-            estimated_usd=usd,
+            estimated_cost=cost,
             error=event.error,
         )
         with self._lock:
@@ -298,7 +259,7 @@ class InstrumentedLLM:
                 output_tokens=0,
                 thoughts_tokens=0,
                 cached_tokens=0,
-                estimated_usd=0.0,
+                estimated_cost=None,
                 error=err_text,
             )
             with self._lock:

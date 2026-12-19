@@ -43,13 +43,7 @@
       "prompt_profile": "wan"
     },
     "resources": {
-      "vram_class": "80gb",
-      "cost_tier": "burst"
-    },
-    "license": {
-      "name": "Apache-2.0",
-      "tier": "permissive",
-      "commercial_safe": true
+      "vram_class": "80gb"
     }
   }
 }

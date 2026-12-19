@@ -22,8 +22,8 @@ from PIL import Image
 from pydantic import BaseModel
 
 from mvdirector import api as mvd_api
-from mvdirector.bench.config import ModelArm, ModelPricing
-from mvdirector.bench.telemetry import InstrumentedLLM, estimate_cost_usd
+from mvdirector.bench.config import ModelArm
+from mvdirector.bench.telemetry import InstrumentedLLM
 from mvdirector.config import LLMConfig
 from mvdirector.errors import LLMError
 from mvdirector.llm.anthropic_backend import AnthropicChat
@@ -514,13 +514,37 @@ def test_anthropic_wire_cache_control_breakpoints_max_tokens_and_usage() -> None
         cached_tokens=40,
         cache_creation_tokens=80,
     )
-    pricing = ModelPricing(
-        input_per_million=4.0,
-        output_per_million=20.0,
-        cached_input_per_million=0.4,
+    # Caller-supplied cost_estimator hook computes external cost from raw token usage.
+    arm = ModelArm(id="A", label="Test", provider="anthropic", model="test-model")
+    recorded = []
+
+    class _FakeInner:
+        def set_telemetry_hook(self, cb):
+            self._cb = cb
+
+        def emit(self):
+            self._cb(tel[0])
+
+    inner = _FakeInner()
+    inst = InstrumentedLLM(
+        inner,  # type: ignore[arg-type]
+        arm,
+        cost_estimator=lambda u, _m, _p: (
+            (
+                u.input_tokens * 4.0
+                + u.cached_tokens * 0.4
+                + u.cache_creation_tokens * 5.0
+                + u.output_tokens * 20.0
+            )
+            / 1_000_000.0
+        ),
     )
-    usd = estimate_cost_usd(tel[0].usage, pricing, provider="anthropic")
-    assert usd == pytest.approx((100 * 4.0 + 40 * 0.4 + 80 * 4.0 * 1.25 + 20 * 20.0) / 1_000_000.0)
+    inner.emit()
+    recorded = inst.records
+    assert len(recorded) == 1
+    assert recorded[0].estimated_cost == pytest.approx(
+        (100 * 4.0 + 40 * 0.4 + 80 * 5.0 + 20 * 20.0) / 1_000_000.0
+    )
 
 
 def test_openai_wire_detail_strips_hints_and_overrides_max_tokens() -> None:

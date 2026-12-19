@@ -41,13 +41,7 @@
       "disable_negative_when_distilled": true
     },
     "resources": {
-      "vram_class": "48gb",
-      "cost_tier": "standard"
-    },
-    "license": {
-      "name": "LTX-2 Community",
-      "tier": "community",
-      "commercial_safe": true
+      "vram_class": "48gb"
     }
   }
 }

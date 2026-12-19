@@ -14,7 +14,6 @@ from pydantic import ValidationError
 
 from mvdirector.comfy.profiles import (
     QUANTIZERS,
-    LicenseSpec,
     ProfileCapabilities,
     ProfileMetadata,
     PromptDialectSpec,
@@ -114,7 +113,7 @@ def _make_resolved(
     resolution: ResolutionSpec | None = None,
     prompt_dialect: PromptDialectSpec | None = None,
     resources: ResourceSpec | None = None,
-    license_spec: LicenseSpec | None = None,
+    extensions: dict[str, Any] | None = None,
 ) -> ResolvedProfile:
     cap_inputs = set(inputs or set())
     if outputs_audio is None:
@@ -132,7 +131,7 @@ def _make_resolved(
         resolution=resolution or ResolutionSpec(),
         prompt_dialect=prompt_dialect or PromptDialectSpec(),
         resources=resources or ResourceSpec(),
-        license=license_spec or LicenseSpec(),
+        extensions=extensions or {},
     )
     ext = ".png" if modality == "image" else ".mp4"
     return ResolvedProfile(
@@ -303,8 +302,6 @@ def test_profile_and_routing_models_forbid_extra_fields() -> None:
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         ResourceSpec(extra_res=1)  # type: ignore[call-arg]
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        LicenseSpec(extra_lic=1)  # type: ignore[call-arg]
-    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         ProfileEntryConfig(workflow="a.bindings.json", unknown=1)  # type: ignore[call-arg]
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         RoutingRuleConfig(profile="p1", unknown=1)  # type: ignore[call-arg]
@@ -317,14 +314,6 @@ def test_profile_and_routing_models_forbid_extra_fields() -> None:
             to_profiles=["p2"],
             unknown=1,  # type: ignore[call-arg]
         )
-
-
-@pytest.mark.parametrize("bad_code", ["", "us", "USA", "12", "U\n", "U\x00", "uS"])
-def test_invalid_iso2_territory_codes_rejected(bad_code: str) -> None:
-    with pytest.raises(ValidationError):
-        LicenseSpec(blocked_territories=[bad_code])
-    with pytest.raises(ValidationError):
-        PolicyConfig(territory=bad_code)
 
 
 @pytest.mark.parametrize(
@@ -395,8 +384,6 @@ def test_bool_and_bounds_validations_across_specs() -> None:
     with pytest.raises(ValidationError):
         PromptDialectSpec(max_prompt_chars=True)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
-        LicenseSpec(max_annual_revenue_usd=False)  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
         RoutingRuleConfig(profile="p1", min_intensity=True)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         RoutingRuleConfig(profile="p1", min_intensity=0.8, max_intensity=0.3)
@@ -436,12 +423,13 @@ def test_profile_metadata_merge_override_preserves_unset_fields() -> None:
         prompt_dialect=PromptDialectSpec(
             motion_cue="Continuous physical motion.", disable_negative_when_distilled=True
         ),
-        resources=ResourceSpec(vram_class="48gb", cost_tier="standard"),
-        license=LicenseSpec(name="Example Community", tier="community", commercial_safe=True),
+        resources=ResourceSpec(vram_class="48gb"),
+        extensions={"custom_flag": True, "keep_me": "yes"},
     )
     override = ProfileMetadata(
         temporal=TemporalSpec(max_duration_sec=12.0),
         resources=ResourceSpec(vram_class="80gb"),
+        extensions={"custom_flag": False},
     )
     merged = base.merge_override(override)
     assert merged.id == "base_video"
@@ -451,8 +439,7 @@ def test_profile_metadata_merge_override_preserves_unset_fields() -> None:
     assert merged.resolution.size_multiple == 64
     assert merged.prompt_dialect.motion_cue == "Continuous physical motion."
     assert merged.resources.vram_class == "80gb"
-    assert merged.resources.cost_tier == "standard"
-    assert merged.license.name == "Example Community"
+    assert merged.extensions == {"custom_flag": False, "keep_me": "yes"}
 
 
 # ------------------------------------------------------------------ effective_profile
@@ -585,10 +572,10 @@ def test_starter_bindings_are_model_neutral(filename: str, modality: str, inputs
     assert meta.capabilities is not None
     assert meta.capabilities.modality == modality
     assert meta.capabilities.inputs == inputs
-    # Starters defer grids and prompt wording to project.yaml and declare no vendor license.
+    # Starters defer grids and prompt wording to project.yaml and declare no extension metadata.
     assert meta.resolution.size_multiple is None
     assert meta.prompt_dialect.still_cue is None and meta.prompt_dialect.motion_cue is None
-    assert meta.license.name == "unspecified"
+    assert meta.extensions == {}
 
 
 def test_bundled_workflow_folder_ships_starters_plus_listed_legacy_files() -> None:
@@ -608,49 +595,41 @@ def test_bundled_workflow_folder_ships_starters_plus_listed_legacy_files() -> No
 # ------------------------------------------------------------------ PolicyFilter & ProfileRouter
 
 
-def test_policy_filter_enforces_license_territory_hardware_cost_and_lists() -> None:
-    p_comm = _make_resolved(
-        "p_comm",
-        resources=ResourceSpec(vram_class="24gb", cost_tier="standard"),
-        license_spec=LicenseSpec(tier="permissive", commercial_safe=True),
+def test_policy_filter_enforces_hardware_lists_and_external_hook() -> None:
+    p_small = _make_resolved(
+        "p_small",
+        resources=ResourceSpec(vram_class="24gb"),
+        extensions={"group": "alpha"},
     )
-    p_nc = _make_resolved(
-        "p_nc",
-        resources=ResourceSpec(vram_class="48gb", cost_tier="hero"),
-        license_spec=LicenseSpec(
-            tier="non_commercial", commercial_safe=False, blocked_territories=["CN"]
-        ),
+    p_mid = _make_resolved(
+        "p_mid",
+        resources=ResourceSpec(vram_class="48gb"),
+        extensions={"group": "beta"},
     )
-    p_gpl = _make_resolved(
-        "p_gpl",
-        resources=ResourceSpec(vram_class="80gb", cost_tier="burst"),
-        license_spec=LicenseSpec(tier="gpl", commercial_safe=True),
+    p_large = _make_resolved(
+        "p_large",
+        resources=ResourceSpec(vram_class="80gb"),
+        extensions={"group": "gamma"},
     )
 
     # Permissive defaults allow all three.
     default_filter = PolicyFilter()
-    assert all(default_filter.allows(p) for p in (p_comm, p_nc, p_gpl))
+    assert all(default_filter.allows(p) for p in (p_small, p_mid, p_large))
 
-    assert not PolicyFilter(PolicyConfig(commercial_only=True)).allows(p_nc)
-    assert not PolicyFilter(PolicyConfig(commercial_only=True)).allows(p_gpl)
-    assert PolicyFilter(PolicyConfig(commercial_only=True)).allows(p_comm)
+    assert not PolicyFilter(PolicyConfig(max_vram_class="48gb")).allows(p_large)
+    assert PolicyFilter(PolicyConfig(max_vram_class="48gb")).allows(p_mid)
 
-    assert not PolicyFilter(PolicyConfig(allow_non_commercial=False)).allows(p_nc)
-    assert PolicyFilter(PolicyConfig(allow_non_commercial=False)).allows(p_gpl)
+    assert not PolicyFilter(PolicyConfig(blocked_profiles=["p_small"])).allows(p_small)
+    allow_only = PolicyFilter(PolicyConfig(allowed_profiles=["p_small"]))
+    assert allow_only.allows(p_small)
+    assert not allow_only.allows(p_mid)
 
-    assert not PolicyFilter(PolicyConfig(territory="CN")).allows(p_nc)
-    assert PolicyFilter(PolicyConfig(territory="US")).allows(p_nc)
-
-    assert not PolicyFilter(PolicyConfig(max_vram_class="48gb")).allows(p_gpl)
-    assert PolicyFilter(PolicyConfig(max_vram_class="48gb")).allows(p_nc)
-
-    assert not PolicyFilter(PolicyConfig(max_cost_tier="standard")).allows(p_nc)
-    assert PolicyFilter(PolicyConfig(max_cost_tier="standard")).allows(p_comm)
-
-    assert not PolicyFilter(PolicyConfig(blocked_profiles=["p_comm"])).allows(p_comm)
-    allow_only = PolicyFilter(PolicyConfig(allowed_profiles=["p_comm"]))
-    assert allow_only.allows(p_comm)
-    assert not allow_only.allows(p_nc)
+    hook_filter = PolicyFilter(
+        profile_filter=lambda p: "beta excluded" if p.extensions.get("group") == "beta" else None
+    )
+    assert hook_filter.allows(p_small)
+    assert not hook_filter.allows(p_mid)
+    assert hook_filter.rejection_reason(p_mid) == "beta excluded"
 
 
 def test_router_ordered_rules_precedence_and_still_only_multi_ref_check() -> None:
@@ -775,11 +754,14 @@ def test_router_per_shot_override_validation_and_exclusion() -> None:
             "blocked_still",
             modality="image",
             inputs={"single_still"},
-            license_spec=LicenseSpec(tier="non_commercial", commercial_safe=False),
+            extensions={"blocked": True},
         ),
         "i2v": _make_resolved("i2v", modality="video", inputs={"single_still"}),
     }
-    router = ProfileRouter(profiles, policy=PolicyConfig(commercial_only=True))
+    router = ProfileRouter(
+        profiles,
+        profile_filter=lambda p: "blocked externally" if p.extensions.get("blocked") else None,
+    )
 
     with pytest.raises(ConfigError, match="not defined"):
         router.resolve(_make_shot(image_profile_override="missing"), AssetKind.STILL)
@@ -853,12 +835,13 @@ def test_router_legacy_slot_precedence_matches_historic_order() -> None:
 def test_load_profile_registry_merges_config_overrides(project: Project) -> None:
     project.config.profiles["custom_ls"] = ProfileEntryConfig(
         workflow="lipsync",
-        resources=ResourceSpec(vram_class="80gb", cost_tier="hero"),
+        resources=ResourceSpec(vram_class="80gb"),
+        extensions={"custom_key": "custom_val"},
     )
     registry = load_profile_registry(project)
     assert "custom_ls" in registry
     assert registry["custom_ls"].resources.vram_class == "80gb"
-    assert registry["custom_ls"].resources.cost_tier == "hero"
+    assert registry["custom_ls"].extensions == {"custom_key": "custom_val"}
     assert "audio_stem" in registry["custom_ls"].capabilities.inputs
 
 
@@ -1091,3 +1074,54 @@ def test_explicit_lipsync_shot_with_stale_multi_ref_role_routes_to_lipsync() -> 
     )
     assert router.effective_requires_audio(wide_ls, AssetKind.VIDEO) is False
     assert router.resolve(wide_ls, AssetKind.VIDEO).profile_id == "choreo_mix"
+
+
+def test_pre_2_0_gating_keys_migrate_or_drop_instead_of_bricking_old_files(caplog) -> None:  # type: ignore[no-untyped-def]
+    meta = ProfileMetadata.model_validate(
+        {
+            "id": "ltx_i2v",
+            "resources": {"vram_class": "48gb", "cost_tier": "hero"},
+            "license": {"name": "LTX-2 Community License", "commercial_safe": True},
+        }
+    )
+    assert meta.extensions["cost_tier"] == "hero"
+    assert meta.extensions["license"]["name"] == "LTX-2 Community License"
+    assert meta.resources.vram_class == "48gb"
+    # Explicit extensions win over migrated legacy values.
+    meta2 = ProfileMetadata.model_validate(
+        {"id": "x", "license": {"name": "old"}, "extensions": {"license": {"name": "new"}}}
+    )
+    assert meta2.extensions["license"] == {"name": "new"}
+
+    policy = PolicyConfig.model_validate(
+        {
+            "commercial_only": True,
+            "territory": "US",
+            "max_cost_tier": "draft",
+            "max_vram_class": "48gb",
+        }
+    )
+    assert policy.max_vram_class == "48gb"
+    assert "commercial_only" not in policy.model_dump()
+
+    entry = ProfileEntryConfig.model_validate(
+        {
+            "workflow": "x.bindings.json",
+            "license": {"name": "a"},
+            "resources": {"cost_tier": "hero"},
+        }
+    )
+    assert entry.extensions is not None and entry.extensions["license"] == {"name": "a"}
+    assert any("pre-2.0" in r.message or "removed policy keys" in r.message for r in caplog.records)
+
+    # Unknown keys are still rejected (strictness preserved).
+    with pytest.raises(ValidationError):
+        PolicyConfig.model_validate({"commercial_onlyy": True})
+
+
+def test_bootstrap_guide_does_not_tell_agents_to_write_removed_license_block() -> None:
+    from importlib import resources as _res
+
+    text = (_res.files("mvdirector") / "mcp" / "BOOTSTRAP.md").read_text(encoding="utf-8")
+    assert "profile.license" not in text
+    assert "profile.extensions" in text

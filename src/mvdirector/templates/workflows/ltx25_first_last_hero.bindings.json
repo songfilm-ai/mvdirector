@@ -45,14 +45,7 @@
     },
     "resources": {
       "vram_class": "48gb",
-      "gpu_families": ["ada", "ampere", "hopper", "blackwell"],
-      "cost_tier": "hero"
-    },
-    "license": {
-      "name": "LTX-2 Community License",
-      "tier": "community",
-      "commercial_safe": true,
-      "max_annual_revenue_usd": 10000000
+      "gpu_families": ["ada", "ampere", "hopper", "blackwell"]
     }
   }
 }

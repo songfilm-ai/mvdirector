@@ -1,5 +1,5 @@
 {
-  "description": "MOSS-Image + Community Edit LoRA (Apache-2.0 base + GPLv3 community Edit LoRA; NOT commercial-safe by default for SongFilm): stylized key art, text rendering, and structured layout edits from approved sheets or plates. Node ids below are examples: replace them with the ids from your exported workflow.",
+  "description": "MOSS-Image + Community Edit LoRA: stylized key art, text rendering, and structured layout edits from approved sheets or plates. Node ids below are examples: replace them with the ids from your exported workflow.",
   "workflow": "moss_image_edit.api.json",
   "inputs": {
     "positive_prompt": [{"node": "6", "field": "text"}],
@@ -42,13 +42,7 @@
       "negative_style": "sentences"
     },
     "resources": {
-      "vram_class": "24gb",
-      "cost_tier": "standard"
-    },
-    "license": {
-      "name": "Apache-2.0 (base) + GPLv3 (community Edit LoRA)",
-      "tier": "gpl",
-      "commercial_safe": false
+      "vram_class": "24gb"
     }
   }
 }

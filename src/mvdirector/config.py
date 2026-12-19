@@ -11,6 +11,7 @@ Connection and workflow-default strings may reference allowed environment variab
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -31,7 +32,6 @@ from pydantic import (
 )
 
 from mvdirector.comfy.profiles import (
-    LicenseSpec,
     ProfileCapabilities,
     PromptDialectSpec,
     ResolutionSpec,
@@ -82,8 +82,8 @@ from mvdirector.timebase import (
 )
 
 CONFIG_FILENAME = "project.yaml"
+log = logging.getLogger(__name__)
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
-_TERRITORY_RE = re.compile(r"^[A-Z]{2}\Z")
 
 try:
     from yaml._yaml import CParser as _CParser
@@ -1844,7 +1844,14 @@ class ProfileEntryConfig(_Section):
     resolution: ResolutionSpec | None = None
     prompt_dialect: PromptDialectSpec | None = None
     resources: ResourceSpec | None = None
-    license: LicenseSpec | None = None
+    extensions: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_removed_license(cls, value: Any) -> Any:
+        from mvdirector.comfy.profiles import _migrate_legacy_gating
+
+        return _migrate_legacy_gating(value)
 
     @field_validator("workflow")
     @classmethod
@@ -1914,27 +1921,34 @@ class RoutingConfig(_Section):
 
 
 class PolicyConfig(_Section):
-    """Permissive-by-default licensing, territory, hardware, and allow/block filters."""
+    """Permissive-by-default hardware VRAM and explicit allow/block profile filters.
 
-    commercial_only: bool = False
-    allow_non_commercial: bool = True
-    territory: str | None = None
+    Commercial, territory, revenue, and cost-tier gating belong in external callers via
+    :data:`mvdirector.comfy.router.ProfileFilterHook` / ``use_profile_filter``.
+    """
+
     max_vram_class: Literal["24gb", "48gb", "80gb"] | None = None
-    max_cost_tier: Literal["draft", "standard", "hero", "burst"] | None = None
     blocked_profiles: list[str] = Field(default_factory=list)
     allowed_profiles: list[str] = Field(default_factory=list)
 
-    @field_validator("territory")
+    @model_validator(mode="before")
     @classmethod
-    def _check_territory(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value) or not _TERRITORY_RE.match(value):
-            raise ValueError(
-                f"Invalid policy.territory {value!r}: "
-                "expected two uppercase ASCII letters (e.g. 'US')."
-            )
-        return value
+    def _drop_removed_gating_keys(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        removed = [
+            k
+            for k in ("commercial_only", "allow_non_commercial", "territory", "max_cost_tier")
+            if k in value
+        ]
+        if not removed:
+            return value
+        log.warning(
+            "Ignoring removed policy keys %s: mvdirector 2.0 no longer enforces commercial, "
+            "territory, or cost-tier gating (hosts enforce it via use_profile_filter).",
+            ", ".join(removed),
+        )
+        return {k: v for k, v in value.items() if k not in removed}
 
     @field_validator("blocked_profiles", "allowed_profiles")
     @classmethod

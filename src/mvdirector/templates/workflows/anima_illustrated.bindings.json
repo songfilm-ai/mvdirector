@@ -37,13 +37,7 @@
       "negative_style": "keywords"
     },
     "resources": {
-      "vram_class": "24gb",
-      "cost_tier": "standard"
-    },
-    "license": {
-      "name": "CircleStone Labs Non-Commercial License (NVIDIA Open Model License derivative)",
-      "tier": "non_commercial",
-      "commercial_safe": false
+      "vram_class": "24gb"
     }
   }
 }

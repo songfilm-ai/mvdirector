@@ -26,12 +26,10 @@ from mvdirector.audio.lyrics import Word
 from mvdirector.bench.blind_viewer import generate_blind_viewer
 from mvdirector.bench.config import (
     BenchmarkConfig,
-    GPUCostConfig,
     ModelArm,
     open_bench_project,
     write_default_benchmark_config,
 )
-from mvdirector.bench.dataset import QCLabelItem
 from mvdirector.bench.planning import (
     PlanningArmResult,
     PlanningQualityMetrics,
@@ -44,8 +42,6 @@ from mvdirector.bench.vision_qc import (
     VisionQCArmResult,
     _format_check_cell,
     evaluate_hard_gate,
-    run_vision_qc_arm,
-    run_vision_qc_benchmark,
 )
 from mvdirector.config import (
     ImageQCConfig,
@@ -605,33 +601,13 @@ def test_boundary_hardening_intercut_words_gaps_and_benchmark_budgets(tmp_path: 
         (2.2, 5.0),
     ]
 
-    # Benchmark budgets reject NaN, negative, and booleans.
-    arm = ModelArm(id="A", label="A", provider="gemini", model="gemini-3.8-flash")
-    bcfg = BenchmarkConfig(arms=[arm])
-    dummy_item = QCLabelItem(id="p:s1:a1", project=str(tmp_path), shot_id="s001", good=True)
-    for bad_budget in (float("nan"), -1.0, True):
-        with pytest.raises(ConfigError, match="max_budget_usd"):
-            run_planning_benchmark([tmp_path], bcfg, tmp_path / "o", max_budget_usd=bad_budget)  # type: ignore[arg-type]
-        with pytest.raises(ConfigError, match="max_budget_usd"):
-            run_vision_qc_arm(
-                [dummy_item],
-                arm,
-                tmp_path / "o",
-                gpu_costs=GPUCostConfig(),
-                max_budget_usd=bad_budget,  # type: ignore[arg-type]
-            )
-        with pytest.raises(ConfigError, match="max_budget_usd"):
-            run_vision_qc_benchmark([dummy_item], bcfg, tmp_path / "o", max_budget_usd=bad_budget)  # type: ignore[arg-type]
-
-    # evaluate_hard_gate rejects NaN / negative spend; _format_check_cell guards None threshold.
+    # evaluate_hard_gate rejects NaN thresholds; _format_check_cell guards None threshold.
     with pytest.raises(ConfigError):
         evaluate_hard_gate(
             [],
             spec_min=float("nan"),
             artifacts_min=0.5,
             character_min=0.5,
-            mean_llm_usd_per_still=0.01,
-            gpu_costs=GPUCostConfig(),
         )
     res_null_cut = VisionQCArmResult(
         arm_id="A",
@@ -662,7 +638,7 @@ def test_boundary_hardening_intercut_words_gaps_and_benchmark_budgets(tmp_path: 
             output_tokens=0,
             thoughts_tokens=0,
             cached_tokens=0,
-            estimated_usd=0.0,
+            estimated_cost=None,
         )
     with pytest.raises(ValidationError):
         PlanningQualityMetrics(fallback_rate=float("inf"))

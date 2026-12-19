@@ -27,9 +27,13 @@ from mvdirector.bench.config import (
     ModelArm,
     open_bench_project,
     resolve_bench_environ,
-    validate_budget_usd,
 )
-from mvdirector.bench.telemetry import CallRecord, InstrumentedLLM, TelemetrySummary
+from mvdirector.bench.telemetry import (
+    CallRecord,
+    InstrumentedLLM,
+    TelemetrySummary,
+    TokenCostEstimator,
+)
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig, safe_load_yaml
 from mvdirector.errors import ConfigError, MVDError
 from mvdirector.llm.factory import build_llm
@@ -523,6 +527,7 @@ def run_planning_arm(
     overwrite: bool = False,
     environ: Mapping[str, str] | None = None,
     llm_factory: Callable[[ModelArm, Mapping[str, str] | None], Any] | None = None,
+    cost_estimator: TokenCostEstimator | None = None,
 ) -> PlanningArmResult:
     """Run ``mvd plan`` for one (track, arm) pair in an isolated directory."""
     source_project = open_bench_project(source_dir)
@@ -565,7 +570,7 @@ def run_planning_arm(
         )
         if raw_llm is None:
             raise ConfigError(f"Arm {arm.id} produced no LLM client.")
-        instrumented = InstrumentedLLM(raw_llm, arm)
+        instrumented = InstrumentedLLM(raw_llm, arm, cost_estimator=cost_estimator)
         with instrumented.stage("planning"):
             manifest = build_manifest(
                 cfg,
@@ -635,22 +640,19 @@ def run_planning_benchmark(
     arm_ids: Sequence[str] | None = None,
     include_controls: bool = False,
     overwrite: bool = False,
-    max_budget_usd: float | None = None,
     environ: Mapping[str, str] | None = None,
     llm_factory: Callable[[ModelArm, Mapping[str, str] | None], Any] | None = None,
+    cost_estimator: TokenCostEstimator | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> list[PlanningArmResult]:
     """Run Track 1 planning across selected ``projects`` and ``arms`` and write merged summaries."""
     if not projects:
         raise ConfigError("Provide at least one project directory for Track 1 planning benchmark.")
-    budget_cap = validate_budget_usd(max_budget_usd)
     arms = config.select_arms(arm_ids, include_controls=include_controls)
     results: list[PlanningArmResult] = []
-    spent_usd = 0.0
-    budget_hit = False
     used_tracks: set[str] = set()
     for project_dir in projects:
-        source_project = open_bench_project(project_dir)
+        open_bench_project(project_dir)
         base_track = _safe_track_slug(project_dir.resolve().name)
         track = base_track
         suffix = 2
@@ -659,22 +661,6 @@ def run_planning_benchmark(
             suffix += 1
         used_tracks.add(track.casefold())
         for arm in arms:
-            arm_dir = out_root / "planning" / track / arm.id
-            already_cached = (
-                not overwrite
-                and _load_valid_cached_planning(
-                    arm_dir / "metrics.json", arm_dir / "manifest.json", arm, source_project
-                )
-                is not None
-            )
-            if budget_cap is not None and not already_cached and spent_usd >= budget_cap:
-                if on_progress and not budget_hit:
-                    on_progress(
-                        f"Budget cap reached (${spent_usd:.4f} >= ${budget_cap:.2f}); "
-                        "skipping remaining uncached arms."
-                    )
-                budget_hit = True
-                continue
             if on_progress:
                 audio_tag = "audio" if arm.attach_audio else "text"
                 on_progress(f"Planning [{track}] Arm {arm.id} ({arm.model}, {audio_tag})...")
@@ -686,9 +672,8 @@ def run_planning_benchmark(
                 overwrite=overwrite,
                 environ=environ,
                 llm_factory=llm_factory,
+                cost_estimator=cost_estimator,
             )
-            if not already_cached:
-                spent_usd += res.telemetry.estimated_usd
             results.append(res)
     merged = load_planning_results(out_root / "planning")
     write_planning_reports(merged or results, out_root / "planning")
@@ -705,7 +690,7 @@ def render_planning_markdown(results: Sequence[PlanningArmResult]) -> str:
     header = (
         "| Track | Arm | Model | Audio | Status | 1st-Pass JSON | Retries | Trunc | Refusals | "
         "Fallback Shots | Invariants (`Always:`) | Framing OK | Affirm. OK | Sets | "
-        "Latency (s) | Est. USD |"
+        "Latency (s) | Tokens (in/out) |"
     )
     separator = (
         "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | "
@@ -734,7 +719,7 @@ def render_planning_markdown(results: Sequence[PlanningArmResult]) -> str:
             f"{t.truncations} | {t.refusals} | {q.fallback_shots}/{q.total_shots} | {inv} | "
             f"{q.framing_detail_compliance:.0%} | {q.affirmative_phrasing_compliance:.0%} | "
             f"{q.distinct_sets_used}/{q.bible_sets_defined} | {r.wall_seconds:.1f} | "
-            f"${t.estimated_usd:.4f} |"
+            f"{t.input_tokens}/{t.output_tokens} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -758,7 +743,8 @@ def render_planning_csv(results: Sequence[PlanningArmResult]) -> str:
         "input_tokens",
         "output_tokens",
         "thoughts_tokens",
-        "estimated_usd",
+        "cached_tokens",
+        "estimated_cost",
         "total_shots",
         "fallback_shots",
         "code_fixed_shots",
@@ -794,7 +780,8 @@ def render_planning_csv(results: Sequence[PlanningArmResult]) -> str:
                 "input_tokens": r.telemetry.input_tokens,
                 "output_tokens": r.telemetry.output_tokens,
                 "thoughts_tokens": r.telemetry.thoughts_tokens,
-                "estimated_usd": r.telemetry.estimated_usd,
+                "cached_tokens": r.telemetry.cached_tokens,
+                "estimated_cost": r.telemetry.estimated_cost,
                 "total_shots": r.quality.total_shots,
                 "fallback_shots": r.quality.fallback_shots,
                 "code_fixed_shots": r.quality.code_fixed_shots,

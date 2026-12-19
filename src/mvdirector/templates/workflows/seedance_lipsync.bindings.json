@@ -38,13 +38,7 @@
       "negative_style": "none"
     },
     "resources": {
-      "vram_class": "24gb",
-      "cost_tier": "burst"
-    },
-    "license": {
-      "name": "Commercial API",
-      "tier": "community",
-      "commercial_safe": true
+      "vram_class": "24gb"
     }
   }
 }
