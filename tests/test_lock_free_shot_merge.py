@@ -92,6 +92,7 @@ def test_lock_free_generate_preserves_concurrent_edits_and_avoids_project_locked
 ) -> None:
     project.config.llm.enabled = False
     project.config.qc.vision_enabled = False
+    project.config.qc.on_missing_dependency = "skip"
     manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
     assert len(manifest.shots) >= 2
     for s in manifest.shots:
@@ -150,6 +151,7 @@ def test_parallel_disjoint_shot_generates_merge_cleanly(
 ) -> None:
     project.config.llm.enabled = False
     project.config.qc.vision_enabled = False
+    project.config.qc.on_missing_dependency = "skip"
     manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
     assert len(manifest.shots) >= 2
     for s in manifest.shots:
@@ -209,6 +211,7 @@ def test_lock_free_regenerate_still_rollback_preserves_other_shot_edits(
 ) -> None:
     project.config.llm.enabled = False
     project.config.qc.vision_enabled = False
+    project.config.qc.on_missing_dependency = "skip"
     manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
     assert len(manifest.shots) >= 2
     for s in manifest.shots:
@@ -324,6 +327,7 @@ def test_default_hold_project_lock_remains_backwards_compatible(
     state = MemoryState()
     project.config.llm.enabled = False
     project.config.qc.vision_enabled = False
+    project.config.qc.on_missing_dependency = "skip"
     manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
     for s in manifest.shots:
         s.type = ShotType.BROLL
