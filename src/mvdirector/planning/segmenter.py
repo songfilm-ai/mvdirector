@@ -1354,15 +1354,28 @@ def segment(
     for k, (start, end) in enumerate(zip(points[:-1], points[1:])):
         if end <= start:
             continue
+        lyrics = _lyrics_between(analysis, start, end)
         is_lipsync = _is_sung_span(
             analysis, start, end, video.lipsync_min_vocal_fraction, lyric_spans
         )
+        # When reliable aligned lyrics exist and no lyric line centers in this shot, only keep
+        # lip-sync if a sustained sung line spans a substantial portion of the window (avoiding
+        # empty-lyric lip-sync shots triggered by brief edge tails or vocal-stem bleed).
+        if is_lipsync and lyric_spans and not lyrics.strip():
+            duration = end - start
+            lyric_overlap = _span_overlap_total(lyric_spans, start, end)
+            min_sustained_overlap = max(
+                min(0.5, duration * 0.5),
+                duration * max(video.lipsync_min_vocal_fraction, 0.45),
+            )
+            if lyric_overlap < min_sustained_overlap:
+                is_lipsync = False
         segments.append(
             Segment(
                 start=start,
                 end=end,
                 type=ShotType.LIPSYNC if is_lipsync else ShotType.PERFORMANCE,
-                lyrics=_lyrics_between(analysis, start, end),
+                lyrics=lyrics,
                 intensity=_intensity_between(analysis, start, end),
                 section=section_lines.between(timeline, start, end),
                 voice=dominant_voice(analysis.vocal_turns, start, end),

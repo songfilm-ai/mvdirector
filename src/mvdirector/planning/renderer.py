@@ -86,6 +86,48 @@ _CAMERA_MOVE_PHRASES: dict[CameraMove, str] = {
     CameraMove.CRANE_DROP: "Fluid descending crane move.",
 }
 
+# Lower-body or full-height staging cues that can pull an image generator out to medium/wide
+# framing when paired with a tight close-up framing directive.
+_CLOSEUP_LOWER_BODY_STAGING_RE = re.compile(
+    r"\b(?:"
+    r"stand(?:s|ing)?\s+tall"
+    r"|full[- ]body"
+    r"|head[- ]to[- ]toe"
+    r"|(?:at|by|on|near|across|around|over)\s+(?:his|her|their|the)\s+"
+    r"(?:waist|hip|hips|knees?|thighs?|ankles?|feet)"
+    r"|(?:crossed|poised|held|resting|slung|strapped|hanging)\s+low\b"
+    r"|kneel(?:s|ing)?"
+    r"|crouch(?:es|ing)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# General background crowd / ensemble references where multi-reference image models tend to
+# clone the foreground performer's outfit or accessories onto background extras.
+_BACKGROUND_CROWD_RE = re.compile(
+    r"\b(?:"
+    r"crowds?"
+    r"|bystanders?"
+    r"|passersby"
+    r"|onlookers?"
+    r"|spectators?"
+    r"|audience"
+    r"|congregations?"
+    r"|neighbors?"
+    r"|workers?"
+    r"|commuters?"
+    r"|marchers?"
+    r"|dancers?"
+    r"|guests?"
+    r"|villagers?"
+    r"|pedestrians?"
+    r"|extras"
+    r"|background\s+(?:figures?|people|silhouettes?)"
+    r"|column\s+of\s+(?:people|figures?|neighbors?|workers?|marchers?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Unnegated camera-travel language in bounded motion prose. When the resolved move is only an
 # inferred/default STATIC (no typed spec, overlay or capability clamp), prose that already moves
 # the camera owns that axis, so the governed "locked-off" clause must not contradict it.
@@ -652,9 +694,30 @@ def render_still_prompt(
     if resolved.atmosphere_cue:
         scene_text = f"{_ensure_period(scene_text)} {resolved.atmosphere_cue}".strip()
 
+    closeup_lower_body_conflict = (
+        resolved.framing is Framing.CLOSE_UP
+        and resolved.shot_type.shows_singer
+        and bool(_CLOSEUP_LOWER_BODY_STAGING_RE.search(scene_text))
+    )
+    if closeup_lower_body_conflict:
+        framing_clause = (
+            f"{framing_clause}, tight head-and-shoulders portrait cropped at the upper chest "
+            "with the face prominent in the upper frame"
+        )
+
     # 3. Character, props, setting, lighting, style/palette, references, diegetic, suffix, cue.
     character_clause = _render_character_clause(resolved)
-    props_clause = _render_props_clause(resolved)
+    props_unbound_on_closeup = (
+        resolved.framing is Framing.CLOSE_UP
+        and resolved.shot_type.shows_singer
+        and bound_references is not None
+        and not any(r.startswith("prop_image") for r in bound_references)
+    )
+    props_clause = (
+        ""
+        if (closeup_lower_body_conflict and props_unbound_on_closeup)
+        else _render_props_clause(resolved)
+    )
 
     has_set_plate = resolved.plate_attached or bool(
         bound_references and "set_image" in bound_references
@@ -691,6 +754,21 @@ def render_still_prompt(
         for_motion=False,
         plate_attached=resolved.plate_attached,
     )
+    has_character_ref = bool(
+        bound_references
+        and any(r == "reference_image" or r.startswith("reference_") for r in bound_references)
+    )
+    if (
+        resolved.shot_type.shows_singer
+        and has_character_ref
+        and _BACKGROUND_CROWD_RE.search(scene_text)
+    ):
+        anti_clone = (
+            "Background figures wear varied everyday attire distinct from the foreground subject."
+        )
+        refs_clause = (
+            f"{_ensure_period(refs_clause)} {anti_clone}".strip() if refs_clause else anti_clone
+        )
 
     diegetic_clause = ""
     if resolved.diegetic_text:

@@ -533,6 +533,8 @@ class ProfileRouter:
             return None
         if not self._policy_filter.allows(profile):
             return None
+        if kind is AssetKind.STILL and not self._required_still_inputs_available(profile, shot):
+            return None
         if not self.satisfies_shot(
             profile,
             shot,
@@ -573,6 +575,14 @@ class ProfileRouter:
             if rescue_prof is not None and "duet_audio_masks" in rescue_prof.capabilities.inputs:
                 return rescue_prof
         return lipsync_prof
+
+    @staticmethod
+    def _required_still_inputs_available(profile: ResolvedProfile, shot: Shot) -> bool:
+        """True if shot-supplied still inputs required by ``profile`` are available."""
+        required = set(profile.template.bindings.required)
+        if "reference_image" in required and not shot.type.shows_singer:
+            return bool((shot.sketch_image or "").strip())
+        return True
 
     @staticmethod
     def _required_inputs_available(
@@ -774,6 +784,8 @@ class ProfileRouter:
         for idx, (pid, profile) in enumerate(self._profiles.items()):
             if pid in excluded or not self._policy_filter.allows(profile):
                 continue
+            if kind is AssetKind.STILL and not self._required_still_inputs_available(profile, shot):
+                continue
             if kind is AssetKind.VIDEO and not self._required_inputs_available(
                 profile,
                 has_driving_video=has_driving_video,
@@ -831,6 +843,10 @@ class ProfileRouter:
                 details.append(
                     f"{pid}: modality {profile.capabilities.modality!r} != {expected_modality!r}"
                 )
+            elif kind is AssetKind.STILL and not self._required_still_inputs_available(
+                profile, shot
+            ):
+                details.append(f"{pid}: requires reference_image (unavailable for non-singer shot)")
             elif effective_requires_audio and not (
                 {"audio_stem", "audio_video"} & profile.capabilities.inputs
             ):
