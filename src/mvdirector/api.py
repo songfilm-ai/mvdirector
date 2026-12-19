@@ -1989,6 +1989,7 @@ def generate(
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
     attempt_cost_estimator: Callable[..., float] | None = None,
+    hold_project_lock: bool = True,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -2160,8 +2161,13 @@ def generate(
                 project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
             )
             effective_provider: ComfyEndpointProvider = comfy_provider or StaticComfyProvider()
-            with project.run_lock(), effective_provider.lease(project) as comfy:
-                manifest = result.manifest = project.load_manifest()
+            lock_cm = project.run_lock() if hold_project_lock else nullcontext()
+            with lock_cm, effective_provider.lease(project) as comfy:
+                if hold_project_lock:
+                    manifest = result.manifest = project.load_manifest()
+                else:
+                    with project.acquire_run_lock(wait_seconds=15.0):
+                        manifest = result.manifest = project.load_manifest()
                 locked_shots = (
                     [select_canary_shot(manifest)]
                     if canary
@@ -2186,13 +2192,17 @@ def generate(
                     overlay_hook=overlay_hook,
                     prompt_event_sink=prompt_event_sink,
                     attempt_cost_estimator=attempt_cost_estimator,
+                    merge_on_save=not hold_project_lock,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
                 except BudgetExceeded as exc:
                     result.budget_message = str(exc)
                 finally:
-                    _save_after_run(project, manifest)
+                    if hold_project_lock:
+                        _save_after_run(project, manifest)
+                    else:
+                        _flush_merged_after_run(runner, result, shot_ids=locked_shots)
         finally:
             gates.close()
         return result
@@ -2299,6 +2309,7 @@ def regenerate_still(
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
     attempt_cost_estimator: Callable[..., float] | None = None,
+    hold_project_lock: bool = True,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
 
@@ -2436,72 +2447,92 @@ def regenerate_still(
                 project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
             )
             effective_provider: ComfyEndpointProvider = comfy_provider or StaticComfyProvider()
-            with project.run_lock(), effective_provider.lease(project) as comfy:
-                manifest = result.manifest = project.load_manifest()
-                target_shot = manifest.shot(shot_id)
-                if strategy == "repair":
-                    _resolve_still_repair_template(
-                        router, templates, target_shot, manifest, draft=draft
-                    )
-                else:
-                    router.resolve(target_shot, AssetKind.STILL, draft=draft, manifest=manifest)
-                shot_index = next(i for i, item in enumerate(manifest.shots) if item.id == shot_id)
-                shot_snapshot = target_shot.model_copy(deep=True)
-                attempts_before = len(target_shot.still.attempts)
-                if strategy == "repair":
-                    locked_source = _resolve_repair_still_source(project, target_shot)
-                    source_number = locked_source.number
-                    target_shot.still.reset(attempts if attempts is not None else 1)
-                    target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
-                    target_shot.still.repair_instruction = cleaned_instruction or None
-                    target_shot.still.repair_source_attempt = source_number
-                    if resolved_mask is not None:
-                        target_shot.still.param_overrides["repair_mask"] = _stage_repair_artifact(
-                            project,
-                            shot_id,
-                            resolved_mask[0],
-                            inside_project=resolved_mask[1],
-                            suffix="mask",
-                        )
-                    else:
-                        target_shot.still.param_overrides.pop("repair_mask", None)
-                    if resolved_markup is not None:
-                        target_shot.still.param_overrides["repair_markup"] = _stage_repair_artifact(
-                            project,
-                            shot_id,
-                            resolved_markup[0],
-                            inside_project=resolved_markup[1],
-                            suffix="markup",
-                        )
-                    else:
-                        target_shot.still.param_overrides.pop("repair_markup", None)
-                else:
-                    extra = (
-                        attempts
-                        if attempts is not None
-                        else project.config.attempt_budget(target_shot.start)
-                    )
-                    target_shot.still_restarts = 0
-                    target_shot.still.reset(extra, note=cleaned_instruction or None, supersede=True)
-                    target_shot.still.prompt_override = None
-                    target_shot.still.param_overrides = {}
-                    target_shot.still.pending_strategy = (
-                        RetryStrategy.REWRITE_PROMPT
-                        if cleaned_instruction
-                        else RetryStrategy.NEW_SEED
-                    )
-                if prompt_override is not None and prompt_override.strip():
-                    cleaned_override = prompt_override.strip()
-                    target_shot.still_prompt = cleaned_override
-                    if target_shot.spec is not None:
-                        target_shot.spec = target_shot.spec.model_copy(
-                            update={"still_scene": cleaned_override}
-                        )
-                target_shot.video.reset(
-                    project.config.attempt_budget(target_shot.start), supersede=True
+            lock_cm = project.run_lock() if hold_project_lock else nullcontext()
+            with lock_cm, effective_provider.lease(project) as comfy:
+                if not hold_project_lock:
+                    comfy.ping()
+                prep_lock = (
+                    nullcontext()
+                    if hold_project_lock
+                    else project.acquire_run_lock(wait_seconds=15.0)
                 )
-                target_shot.review = Review()
-                comfy.ping()
+                with prep_lock:
+                    manifest = result.manifest = project.load_manifest()
+                    target_shot = manifest.shot(shot_id)
+                    if strategy == "repair":
+                        _resolve_still_repair_template(
+                            router, templates, target_shot, manifest, draft=draft
+                        )
+                    else:
+                        router.resolve(target_shot, AssetKind.STILL, draft=draft, manifest=manifest)
+                    shot_index = next(
+                        i for i, item in enumerate(manifest.shots) if item.id == shot_id
+                    )
+                    shot_snapshot = target_shot.model_copy(deep=True)
+                    attempts_before = len(target_shot.still.attempts)
+                    if strategy == "repair":
+                        locked_source = _resolve_repair_still_source(project, target_shot)
+                        source_number = locked_source.number
+                        target_shot.still.reset(attempts if attempts is not None else 1)
+                        target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
+                        target_shot.still.repair_instruction = cleaned_instruction or None
+                        target_shot.still.repair_source_attempt = source_number
+                        if resolved_mask is not None:
+                            target_shot.still.param_overrides["repair_mask"] = (
+                                _stage_repair_artifact(
+                                    project,
+                                    shot_id,
+                                    resolved_mask[0],
+                                    inside_project=resolved_mask[1],
+                                    suffix="mask",
+                                )
+                            )
+                        else:
+                            target_shot.still.param_overrides.pop("repair_mask", None)
+                        if resolved_markup is not None:
+                            target_shot.still.param_overrides["repair_markup"] = (
+                                _stage_repair_artifact(
+                                    project,
+                                    shot_id,
+                                    resolved_markup[0],
+                                    inside_project=resolved_markup[1],
+                                    suffix="markup",
+                                )
+                            )
+                        else:
+                            target_shot.still.param_overrides.pop("repair_markup", None)
+                    else:
+                        extra = (
+                            attempts
+                            if attempts is not None
+                            else project.config.attempt_budget(target_shot.start)
+                        )
+                        target_shot.still_restarts = 0
+                        target_shot.still.reset(
+                            extra, note=cleaned_instruction or None, supersede=True
+                        )
+                        target_shot.still.prompt_override = None
+                        target_shot.still.param_overrides = {}
+                        target_shot.still.pending_strategy = (
+                            RetryStrategy.REWRITE_PROMPT
+                            if cleaned_instruction
+                            else RetryStrategy.NEW_SEED
+                        )
+                    if prompt_override is not None and prompt_override.strip():
+                        cleaned_override = prompt_override.strip()
+                        target_shot.still_prompt = cleaned_override
+                        if target_shot.spec is not None:
+                            target_shot.spec = target_shot.spec.model_copy(
+                                update={"still_scene": cleaned_override}
+                            )
+                    target_shot.video.reset(
+                        project.config.attempt_budget(target_shot.start), supersede=True
+                    )
+                    target_shot.review = Review()
+                    if not hold_project_lock:
+                        project.save_manifest(manifest)
+                if hold_project_lock:
+                    comfy.ping()
                 runner = ShotRunner(
                     project,
                     manifest,
@@ -2520,19 +2551,28 @@ def regenerate_still(
                     overlay_hook=overlay_hook,
                     prompt_event_sink=prompt_event_sink,
                     attempt_cost_estimator=attempt_cost_estimator,
+                    merge_on_save=not hold_project_lock,
                 )
+                rolled_back = False
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
                 except BudgetExceeded as exc:
                     result.budget_message = str(exc)
                     if len(target_shot.still.attempts) == attempts_before:
                         manifest.shots[shot_index] = shot_snapshot
+                        rolled_back = True
                 except BaseException:
                     if len(target_shot.still.attempts) == attempts_before:
                         manifest.shots[shot_index] = shot_snapshot
+                        rolled_back = True
                     raise
                 finally:
-                    _save_after_run(project, manifest)
+                    if hold_project_lock:
+                        _save_after_run(project, manifest)
+                    elif rolled_back:
+                        _restore_shot_after_failed_run(project, result, shot_id, shot_snapshot)
+                    else:
+                        _flush_merged_after_run(runner, result, shot_ids=[shot_id])
         finally:
             gates.close()
         return result
@@ -2560,6 +2600,7 @@ def repair_still(
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
     attempt_cost_estimator: Callable[..., float] | None = None,
+    hold_project_lock: bool = True,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
     return regenerate_still(
@@ -2584,6 +2625,7 @@ def repair_still(
         overlay_hook=overlay_hook,
         prompt_event_sink=prompt_event_sink,
         attempt_cost_estimator=attempt_cost_estimator,
+        hold_project_lock=hold_project_lock,
     )
 
 
@@ -2673,6 +2715,42 @@ def _save_after_run(project: Project, manifest: Manifest) -> None:
         log.exception("Could not save the manifest after a failed run")
 
 
+def _flush_merged_after_run(
+    runner: ShotRunner,
+    result: GenerateResult,
+    *,
+    shot_ids: list[str] | None = None,
+) -> None:
+    """Merge only touched shots after a lock-free run without hiding an in-flight error."""
+    in_flight = sys.exc_info()[1]
+    try:
+        result.manifest = runner.flush_final(refresh_reviews=True, shot_ids=shot_ids)
+    except Exception:
+        if in_flight is None:
+            raise
+        log.exception("Could not merge shot updates into manifest after a failed run")
+
+
+def _restore_shot_after_failed_run(
+    project: Project,
+    result: GenerateResult,
+    shot_id: str,
+    shot_snapshot: Shot,
+) -> None:
+    """Restore only ``shot_id`` via merge when a lock-free regeneration fails before any attempt."""
+    in_flight = sys.exc_info()[1]
+    try:
+        result.manifest = project.merge_shot_updates(
+            {shot_id: shot_snapshot.model_dump(mode="json")},
+            refresh_reviews_for=[shot_id],
+            push_assets=False,
+        )
+    except Exception:
+        if in_flight is None:
+            raise
+        log.exception("Could not restore shot %s after a failed run", shot_id)
+
+
 def upscale(
     project_dir: ProjectRef,
     shots: list[str] | None = None,
@@ -2687,6 +2765,7 @@ def upscale(
     cancel_event: threading.Event | None = None,
     max_gpu_seconds: float | None = None,
     max_wall_seconds: float | None = None,
+    hold_project_lock: bool = True,
 ) -> list[Path]:
     """Upscale winning/approved draft clips through the optional 'upscale' workflow.
 
@@ -2702,8 +2781,13 @@ def upscale(
     budget = _build_run_budget(
         project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
     )
-    with project.run_lock():
-        manifest = project.load_manifest()
+    lock_cm = project.run_lock() if hold_project_lock else nullcontext()
+    with lock_cm:
+        if hold_project_lock:
+            manifest = project.load_manifest()
+        else:
+            with project.acquire_run_lock(wait_seconds=15.0):
+                manifest = project.load_manifest()
         if shots is not None:
             _require_known_shots(manifest, shots)
         return upscale_mod.upscale_videos(
@@ -2722,6 +2806,7 @@ def upscale(
             cancel_event=cancel_event,
             budget=budget,
             ping_primary=True,
+            merge_on_save=not hold_project_lock,
         )
 
 
