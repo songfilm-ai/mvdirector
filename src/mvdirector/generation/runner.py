@@ -739,7 +739,14 @@ class ShotRunner:
         )
         self._unflushed_generations = 0
         self._touched_shot_ids: set[str] = set()
-        self._emitted_qc_cost_by_shot: dict[str, float] = {}
+        self._emitted_qc_cost_by_shot: dict[str, float] = {
+            s.id: round(float(s.qc_retry_cost_usd), 6)
+            for s in manifest.shots
+            if not isinstance(getattr(s, "qc_retry_cost_usd", 0.0), bool)
+            and isinstance(getattr(s, "qc_retry_cost_usd", 0.0), (int, float))
+            and math.isfinite(float(s.qc_retry_cost_usd))
+            and float(s.qc_retry_cost_usd) > 0.0
+        }
         self._router = (
             router
             if router is not None
@@ -1376,10 +1383,17 @@ class ShotRunner:
             cutaway_rescue: _CutawayRescueContext | None,
             *,
             model_limit: ModelLimitInfo | None = None,
+            qc_cost_limit: bool = False,
         ) -> tuple[_WorkItem | None, str | None]:
             if cutaway_rescue is not None:
                 # Cutaway rescue still exhausted -> mark still exhausted, then roll back snapshot.
-                self._mark_exhausted(shot, item_kind, state, model_limit=model_limit)
+                self._mark_exhausted(
+                    shot,
+                    item_kind,
+                    state,
+                    model_limit=model_limit,
+                    qc_cost_limit=qc_cost_limit,
+                )
                 return _finish_cutaway_rescue_still(cutaway_rescue)
             if model_limit is not None:
                 # Customer-Choice Model Limit: stop immediately without background workarounds.
@@ -1393,6 +1407,17 @@ class ShotRunner:
                     return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
                 return None, shot.id
             if item_kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(shot, state):
+                return None, shot.id
+            if qc_cost_limit:
+                # Per-shot QC retry spend cap reached: stop immediately without paid fallbacks.
+                self._mark_exhausted(shot, item_kind, state, qc_cost_limit=True)
+                if (
+                    item_kind is AssetKind.STILL
+                    and kind is AssetKind.VIDEO
+                    and shot.still.status is AssetStatus.PASSED
+                    and not self._abort_event.is_set()
+                ):
+                    return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
                 return None, shot.id
             if (
                 item_kind is AssetKind.VIDEO
@@ -1564,29 +1589,72 @@ class ShotRunner:
                     )
                 return None, None, None
 
-            generations_used = self._budget.consume()
             can_repair = (
                 item_kind is AssetKind.STILL and self._still_repair_template(shot) is not None
             )
+            current_profile: ResolvedProfile | None = None
             try:
                 current_profile = self._resolve_profile(
                     shot, item_kind, apply_legacy_lipsync_rescue=False
                 )
                 available_escalation = self._available_escalation(shot, item_kind, current_profile)
-                plan = self._prepare_plan(
+                preview_plan = self._preview_plan(
                     shot,
                     item_kind,
                     can_repair=can_repair,
                     available_escalation=available_escalation,
                 )
-                if plan.strategy is RetryStrategy.REPAIR_STILL:
-                    attempt_profile = self._still_repair_profile(shot) or current_profile
-                elif plan.target_profile_id is not None:
-                    attempt_profile = self._resolve_profile(
-                        shot, item_kind, target_profile_override=plan.target_profile_id
+                attempt_profile = self._profile_for_plan(
+                    shot, item_kind, preview_plan, current_profile
+                )
+            except (ConfigError, WorkflowBindingError) as exc:
+                self._emit_routing_error(
+                    shot,
+                    item_kind,
+                    exc,
+                    action_taken="rolled_back" if item.cutaway_rescue is not None else "blocked",
+                    profile_id=current_profile.profile_id if current_profile is not None else "",
+                )
+                if item.cutaway_rescue is not None:
+                    log.warning(
+                        "%s: cutaway rescue still cannot resolve workflow (%s); rolling back.",
+                        shot.id,
+                        exc,
                     )
-                else:
-                    attempt_profile = current_profile
+                    next_item, done_id = _finish_cutaway_rescue_still(item.cutaway_rescue)
+                    return None, next_item, done_id
+                raise
+            estimated_cost, cost_block = self._qc_cost_budget_check(
+                shot, item_kind, state, preview_plan, attempt_profile
+            )
+            if cost_block is not None:
+                log.warning(
+                    "%s %s: %s; stopping retries and keeping best attempt",
+                    shot.id,
+                    item_kind.value,
+                    cost_block,
+                )
+                with self._manifest_lock:
+                    run_attempts.pop((shot.id, item_kind), None)
+                next_item, done_id = _handle_exhausted_shot(
+                    shot,
+                    item_kind,
+                    state,
+                    item.cutaway_rescue,
+                    qc_cost_limit=True,
+                )
+                return None, next_item, done_id
+
+            generations_used = self._budget.consume()
+            try:
+                plan = self._prepare_plan(
+                    shot,
+                    item_kind,
+                    can_repair=can_repair,
+                    available_escalation=available_escalation,
+                    estimated_cost_usd=estimated_cost,
+                )
+                attempt_profile = self._profile_for_plan(shot, item_kind, plan, current_profile)
             except (ConfigError, WorkflowBindingError) as exc:
                 self._budget.refund()
                 self._emit_routing_error(
@@ -3089,6 +3157,7 @@ class ShotRunner:
                     len(attempt.qc.issues),
                 )
         with self._manifest_lock:
+            had_prior_evaluated = any(a.error is None for a in state.attempts)
             if attempt.error is None or plan.strategy is not RetryStrategy.REPAIR_STILL:
                 state.clear_pending_overrides()
             state.attempts.append(attempt)
@@ -3096,6 +3165,11 @@ class ShotRunner:
             if self._merge_on_save:
                 self._unflushed_generations += 1
                 self._touched_shot_ids.add(shot.id)
+        if attempt.error is None and had_prior_evaluated:
+            retry_cost = self._estimate_attempt_cost(shot, kind, attempt, prepared.profile)
+            if retry_cost > 0.0:
+                with self._manifest_lock:
+                    self._record_qc_retry_cost(shot, retry_cost)
         self._emit(
             RunEvent(
                 "attempt_finished",
@@ -3111,6 +3185,232 @@ class ShotRunner:
             )
         )
         self._emit_qc_retry_telemetry(shot, kind, attempt, profile=prepared.profile)
+
+    def _estimate_attempt_cost(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        attempt: Attempt,
+        profile: ResolvedProfile | None,
+    ) -> float:
+        """Estimate USD cost for one attempt via ``attempt_cost_estimator``, fail-open to 0.0."""
+        cost_estimator = getattr(self, "_attempt_cost_estimator", None)
+        if cost_estimator is None:
+            return 0.0
+        try:
+            est = cost_estimator(shot, kind, attempt, profile)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("attempt_cost_estimator failed on %s: %s", shot.id, exc)
+            return 0.0
+        if (
+            isinstance(est, (int, float))
+            and not isinstance(est, bool)
+            and math.isfinite(float(est))
+            and float(est) > 0.0
+        ):
+            return round(float(est), 6)
+        return 0.0
+
+    def _estimate_projected_kind_cost(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        *,
+        strategy: RetryStrategy = RetryStrategy.NEW_SEED,
+        profile: ResolvedProfile | None = None,
+    ) -> float:
+        if getattr(self, "_attempt_cost_estimator", None) is None:
+            return 0.0
+        resolved_profile = profile
+        if resolved_profile is None:
+            with suppress(ConfigError):
+                resolved_profile = self._resolve_profile(
+                    shot, kind, apply_legacy_lipsync_rescue=False
+                )
+        state = shot.asset(kind)
+        provisional = Attempt(
+            number=len(state.attempts) + 1,
+            strategy=strategy,
+            seed=0,
+            prompt="",
+            profile_id=resolved_profile.profile_id if resolved_profile is not None else None,
+        )
+        return self._estimate_attempt_cost(shot, kind, provisional, resolved_profile)
+
+    def _profile_for_plan(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        plan: AttemptPlan,
+        current_profile: ResolvedProfile | None,
+    ) -> ResolvedProfile | None:
+        if plan.strategy is RetryStrategy.REPAIR_STILL:
+            return self._still_repair_profile(shot) or current_profile
+        if plan.target_profile_id is not None:
+            return self._resolve_profile(shot, kind, target_profile_override=plan.target_profile_id)
+        return current_profile
+
+    @staticmethod
+    def _is_autonomous_qc_retry(
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        plan: AttemptPlan,
+    ) -> bool:
+        """True when ``plan`` is an automatic QC retry (not an initial render or human redo)."""
+        if state.pending_strategy is not None:
+            return False
+        after_fallback = shot.fallback_from is not None and (
+            kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
+        )
+        live = state.pass_attempts(after_fallback=after_fallback)
+        if shot.review.decision is ReviewDecision.REJECTED and not any(
+            a.error is None and a.number > state.strategy_reset_through for a in live
+        ):
+            return False
+        if plan.strategy is RetryStrategy.HANDOFF:
+            return False
+        if plan.strategy is RetryStrategy.INITIAL:
+            is_auto_reset = (
+                kind is AssetKind.VIDEO and shot.still_restarts > 0
+            ) or shot.fallback_from is not None
+            return is_auto_reset and any(a.error is None for a in state.attempts)
+        return any(a.error is None for a in live)
+
+    def _preview_plan(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        *,
+        can_repair: bool,
+        available_escalation: str | None,
+    ) -> AttemptPlan:
+        if isinstance(self._policy, RetryPolicy):
+            return self._policy.preview_plan(
+                shot,
+                kind,
+                can_repair=can_repair,
+                available_escalation=available_escalation,
+            )
+        preview_fn = getattr(self._policy, "preview_plan", None)
+        if callable(preview_fn):
+            res = preview_fn(
+                shot,
+                kind,
+                can_repair=can_repair,
+                available_escalation=available_escalation,
+            )
+            if isinstance(res, AttemptPlan):
+                return res
+        return RetryPolicy(
+            self._project.config.retry, self._project.config.seed, llm=None
+        ).preview_plan(
+            shot,
+            kind,
+            can_repair=can_repair,
+            available_escalation=available_escalation,
+        )
+
+    def _can_afford_qc_retry(
+        self,
+        shot: Shot,
+        *,
+        estimated_cost_usd: float = 0.0,
+    ) -> tuple[bool, str]:
+        if isinstance(self._policy, RetryPolicy):
+            return self._policy.can_afford_qc_retry(shot, estimated_cost_usd=estimated_cost_usd)
+        check_fn = getattr(self._policy, "can_afford_qc_retry", None)
+        if callable(check_fn):
+            res = check_fn(shot, estimated_cost_usd=estimated_cost_usd)
+            if (
+                isinstance(res, tuple)
+                and len(res) == 2
+                and isinstance(res[0], bool)
+                and isinstance(res[1], str)
+            ):
+                return res
+        return RetryPolicy(
+            self._project.config.retry, self._project.config.seed, llm=None
+        ).can_afford_qc_retry(shot, estimated_cost_usd=estimated_cost_usd)
+
+    def _record_qc_retry_cost(self, shot: Shot, cost_usd: float) -> float:
+        if isinstance(self._policy, RetryPolicy):
+            return self._policy.record_qc_retry_cost(shot, cost_usd)
+        return RetryPolicy(
+            self._project.config.retry, self._project.config.seed, llm=None
+        ).record_qc_retry_cost(shot, cost_usd)
+
+    def _qc_cost_budget_check(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        plan: AttemptPlan,
+        attempt_profile: ResolvedProfile | None,
+    ) -> tuple[float, str | None]:
+        """Return ``(estimated_cost_usd, block_reason)`` for a planned attempt."""
+        if not self._is_autonomous_qc_retry(shot, kind, state, plan):
+            return 0.0, None
+        provisional = Attempt(
+            number=plan.number,
+            strategy=plan.strategy,
+            seed=plan.seed,
+            prompt="",
+            profile_id=attempt_profile.profile_id if attempt_profile is not None else None,
+        )
+        estimated = self._estimate_attempt_cost(shot, kind, provisional, attempt_profile)
+        ok, reason = self._can_afford_qc_retry(shot, estimated_cost_usd=estimated)
+        return estimated, (None if ok else reason)
+
+    def _can_afford_still_restart(self, shot: Shot) -> bool:
+        still_est = self._estimate_projected_kind_cost(shot, AssetKind.STILL)
+        video_est = self._estimate_projected_kind_cost(shot, AssetKind.VIDEO)
+        ok, reason = self._can_afford_qc_retry(
+            shot, estimated_cost_usd=round(still_est + video_est, 6)
+        )
+        if not ok:
+            log.warning("%s: skipping automatic still restart (%s)", shot.id, reason)
+        return ok
+
+    def _can_afford_fallback_conversion(self, shot: Shot, *, prefer_broll: bool) -> bool:
+        if prefer_broll:
+            probe_shot = shot.model_copy(
+                update={
+                    "fallback_from": shot.type,
+                    "type": ShotType.BROLL,
+                    "character": None,
+                    "characters": [],
+                    "singers": [],
+                    "wardrobe": None,
+                    "character_wardrobes": {},
+                    "requires_audio_input": False,
+                    "image_role": ImageRole.SCENE_STILL,
+                    "video_role": VideoRole.ATMOSPHERIC_CUTAWAY,
+                    "image_profile": None,
+                    "video_profile": None,
+                    "still": AssetState(),
+                    "video": AssetState(),
+                }
+            )
+            still_est = self._estimate_projected_kind_cost(probe_shot, AssetKind.STILL)
+            video_est = self._estimate_projected_kind_cost(probe_shot, AssetKind.VIDEO)
+            total_est = round(still_est + video_est, 6)
+        else:
+            probe_shot = shot.model_copy(
+                update={
+                    "fallback_from": shot.type,
+                    "type": ShotType.PERFORMANCE,
+                    "singers": [],
+                    "requires_audio_input": False,
+                    "video_role": VideoRole.MULTI_REF_PERFORMANCE,
+                    "video": AssetState(),
+                }
+            )
+            total_est = self._estimate_projected_kind_cost(probe_shot, AssetKind.VIDEO)
+        ok, reason = self._can_afford_qc_retry(shot, estimated_cost_usd=total_est)
+        if not ok:
+            log.warning("%s: skipping lip-sync fallback (%s)", shot.id, reason)
+        return ok
 
     def _profile_telemetry_tags(
         self, profile: ResolvedProfile | None, profile_id: str = ""
@@ -3195,25 +3495,10 @@ class ShotRunner:
         else:
             cost_delta = current_cum
         is_first_pass_ok = qc is not None and qc.passed and attempt.number <= 1
-        cost_estimator = getattr(self, "_attempt_cost_estimator", None)
-        if (
-            cost_delta <= 0.0
-            and cost_estimator is not None
-            and not exhausted
-            and not is_first_pass_ok
-        ):
-            try:
-                est = cost_estimator(shot, kind, attempt, profile)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("attempt_cost_estimator failed on %s: %s", shot.id, exc)
-                est = 0.0
-            if (
-                isinstance(est, (int, float))
-                and not isinstance(est, bool)
-                and math.isfinite(float(est))
-                and float(est) > 0.0
-            ):
-                cost_delta = round(float(est), 6)
+        if cost_delta <= 0.0 and not exhausted and not is_first_pass_ok:
+            est = self._estimate_attempt_cost(shot, kind, attempt, profile)
+            if est > 0.0:
+                cost_delta = est
         if exhausted:
             failed = list(qc.failed_checks) if qc is not None else []
             checks = [sanitize_rule_slug(c.name) for c in failed] or ["qc_exhausted"]
@@ -3600,29 +3885,46 @@ class ShotRunner:
                     inferred_limit = self._infer_exhausted_model_limit(shot, kind, state)
                     self._mark_exhausted(shot, kind, state, model_limit=inferred_limit)
                     break
-                generations_used = self._budget.consume()
                 can_repair = (
                     kind is AssetKind.STILL and self._still_repair_template(shot) is not None
                 )
-                try:
-                    current_profile = self._resolve_profile(
-                        shot, kind, apply_legacy_lipsync_rescue=False
+                current_profile = self._resolve_profile(
+                    shot, kind, apply_legacy_lipsync_rescue=False
+                )
+                available_escalation = self._available_escalation(shot, kind, current_profile)
+                preview_plan = self._preview_plan(
+                    shot,
+                    kind,
+                    can_repair=can_repair,
+                    available_escalation=available_escalation,
+                )
+                attempt_profile = self._profile_for_plan(shot, kind, preview_plan, current_profile)
+                estimated_cost, cost_block = self._qc_cost_budget_check(
+                    shot, kind, state, preview_plan, attempt_profile
+                )
+                if cost_block is not None:
+                    log.warning(
+                        "%s %s: %s; stopping retries and keeping best attempt",
+                        shot.id,
+                        kind.value,
+                        cost_block,
                     )
-                    available_escalation = self._available_escalation(shot, kind, current_profile)
+                    if kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(
+                        shot, state
+                    ):
+                        break
+                    self._mark_exhausted(shot, kind, state, qc_cost_limit=True)
+                    break
+                generations_used = self._budget.consume()
+                try:
                     plan = self._prepare_plan(
                         shot,
                         kind,
                         can_repair=can_repair,
                         available_escalation=available_escalation,
+                        estimated_cost_usd=estimated_cost,
                     )
-                    if plan.strategy is RetryStrategy.REPAIR_STILL:
-                        attempt_profile = self._still_repair_profile(shot) or current_profile
-                    elif plan.target_profile_id is not None:
-                        attempt_profile = self._resolve_profile(
-                            shot, kind, target_profile_override=plan.target_profile_id
-                        )
-                    else:
-                        attempt_profile = current_profile
+                    attempt_profile = self._profile_for_plan(shot, kind, plan, current_profile)
                 except BaseException:
                     self._budget.refund()
                     raise
@@ -5029,6 +5331,7 @@ class ShotRunner:
         *,
         can_repair: bool,
         available_escalation: str | None,
+        estimated_cost_usd: float = 0.0,
     ) -> Any:
         prop_context: tuple[str, ...] = ()
         if kind is AssetKind.STILL and shot.props:
@@ -5041,6 +5344,8 @@ class ShotRunner:
             kwargs["available_escalation"] = available_escalation
         if prop_context:
             kwargs["prop_context"] = prop_context
+        if estimated_cost_usd > 0.0:
+            kwargs["estimated_cost_usd"] = estimated_cost_usd
         return self._policy.prepare(shot, kind, **kwargs)
 
     def _available_escalation(
@@ -5079,23 +5384,35 @@ class ShotRunner:
         if not rules:
             return None
         req_audio = router.effective_requires_audio(shot, kind)
+        state = shot.asset(kind)
+
+        def _escalation_eligible(pid: str) -> bool:
+            prof = router.profiles.get(pid)
+            if prof is None or not router.satisfies_shot(
+                prof,
+                shot,
+                kind,
+                effective_requires_audio=req_audio,
+                allow_audio_only=req_audio,
+            ):
+                return False
+            if state.pending_strategy is None:
+                est = self._estimate_projected_kind_cost(
+                    shot, kind, strategy=RetryStrategy.ESCALATE_PROFILE, profile=prof
+                )
+                ok, _ = self._can_afford_qc_retry(shot, estimated_cost_usd=est)
+                if not ok:
+                    return False
+            return True
+
         return select_escalation_profile(
-            shot.asset(kind),
+            state,
             rules,
             current_profile.profile_id,
             router.profiles.keys(),
             after_fallback=after_fallback,
             policy_allows=router.allows,
-            capability_check=lambda pid: (
-                (prof := router.profiles.get(pid)) is not None
-                and router.satisfies_shot(
-                    prof,
-                    shot,
-                    kind,
-                    effective_requires_audio=req_audio,
-                    allow_audio_only=req_audio,
-                )
-            ),
+            capability_check=_escalation_eligible,
         )
 
     def _escalation_chain_exhausted(
@@ -6404,8 +6721,14 @@ class ShotRunner:
             self._project.config.retry.lipsync_fallback_mode == "broll"
             or self._is_lead_vocal_lipsync_shot(shot)
         ):
-            return self._can_become_cutaway(shot) and self._can_fall_back_to_broll(shot)
-        return self._can_fall_back_to_performance(shot)
+            return (
+                self._can_become_cutaway(shot)
+                and self._can_fall_back_to_broll(shot)
+                and self._can_afford_fallback_conversion(shot, prefer_broll=True)
+            )
+        return self._can_fall_back_to_performance(shot) and self._can_afford_fallback_conversion(
+            shot, prefer_broll=False
+        )
 
     def _can_restart_still(self, shot: Shot) -> bool:
         router = self._get_router()
@@ -6433,6 +6756,8 @@ class ShotRunner:
         passed_attempt: Attempt | None = None,
     ) -> _CutawayRescueContext | None:
         """Reserve a cutaway slot under ``_manifest_lock`` and snapshot ``shot`` for rollback."""
+        if not self._can_afford_fallback_conversion(shot, prefer_broll=True):
+            return None
         with self._manifest_lock:
             if not self._can_become_cutaway(shot) or not self._can_fall_back_to_broll(shot):
                 return None
@@ -6671,6 +6996,7 @@ class ShotRunner:
             not self._project.config.retry.lipsync_fallback
             or shot.type is not ShotType.LIPSYNC
             or not self._can_fall_back_to_performance(shot)
+            or not self._can_afford_fallback_conversion(shot, prefer_broll=False)
         ):
             return False
         with self._manifest_lock:
@@ -6747,6 +7073,8 @@ class ShotRunner:
         if trigger_check is None:
             return False
         is_char_restart = char_fail is not None
+        if not self._can_afford_still_restart(shot):
+            return False
         with self._manifest_lock:
             # A reviewer-accepted still is a human decision: never wipe it automatically, even
             # when the video fails on character/identity checks.
@@ -6970,6 +7298,7 @@ class ShotRunner:
         *,
         model_limit: ModelLimitInfo | None = None,
         vision_unverified: bool = False,
+        qc_cost_limit: bool = False,
     ) -> None:
         if kind is AssetKind.STILL and self._restore_prior_passing_still(shot):
             return
@@ -6983,6 +7312,19 @@ class ShotRunner:
             )
             else 0.0
         )
+        retry = self._project.config.retry
+        pre_wants_restart = (
+            model_limit is None
+            and not vision_unverified
+            and not qc_cost_limit
+            and kind is AssetKind.VIDEO
+            and not retry.keep_still_on_video_fail
+        )
+        can_afford_restart = (
+            self._can_afford_still_restart(shot)
+            if pre_wants_restart and shot.still_restarts < retry.max_still_restarts
+            else False
+        )
         with self._manifest_lock:
             best = state.best_attempt(beat_motion_bonus=bm_bonus)
             state.status = AssetStatus.EXHAUSTED
@@ -6992,18 +7334,18 @@ class ShotRunner:
                 if model_limit is not None
                 else "vision_unverified"
                 if vision_unverified
+                else "qc_cost_limit"
+                if qc_cost_limit
                 else None
             )
             state.model_limit = model_limit
             state.clear_pending_overrides()
-            retry = self._project.config.retry
-            wants_restart = (
-                model_limit is None
-                and not vision_unverified
-                and kind is AssetKind.VIDEO
-                and not retry.keep_still_on_video_fail
+            wants_restart = pre_wants_restart
+            restart_from_still = (
+                wants_restart
+                and shot.still_restarts < retry.max_still_restarts
+                and can_afford_restart
             )
-            restart_from_still = wants_restart and shot.still_restarts < retry.max_still_restarts
             if restart_from_still:
                 # Re-render the still from scratch. The clips made from the old still no longer
                 # match it, so the video goes back to pending as well and follows once the new
@@ -7028,6 +7370,21 @@ class ShotRunner:
             self._emit_qc_retry_telemetry(shot, kind, best, exhausted=True)
         if restart_from_still:
             outcome = "regenerating the still, then the video (retry.keep_still_on_video_fail)"
+        elif qc_cost_limit and best:
+            outcome = (
+                f"retry.max_qc_cost_per_shot_usd ({retry.max_qc_cost_per_shot_usd:.2f}) reached; "
+                f"keeping attempt {best.number} for review"
+            )
+        elif (
+            wants_restart
+            and not can_afford_restart
+            and shot.still_restarts < retry.max_still_restarts
+            and best
+        ):
+            outcome = (
+                f"still restart skipped (retry.max_qc_cost_per_shot_usd="
+                f"{retry.max_qc_cost_per_shot_usd:.2f}); keeping attempt {best.number} for review"
+            )
         elif wants_restart and best:
             outcome = (
                 f"retry.max_still_restarts ({retry.max_still_restarts}) reached; "
