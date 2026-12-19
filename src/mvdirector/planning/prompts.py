@@ -686,7 +686,7 @@ def _humanize_bound_prop_names(
     return out
 
 
-def compose_still_prompt(
+def compose_still_prompt_with_intent(
     manifest: Manifest,
     shot: Shot,
     plate_attached: bool = False,
@@ -706,8 +706,8 @@ def compose_still_prompt(
     overlay_hook: PromptOverlayHook | None = None,
     capabilities: ProfileCapabilities | None = None,
     aspect: str = "16:9",
-) -> str:
-    """Compile a shot's still prompt via ``Resolve -> Render``."""
+) -> tuple[str, ResolvedShotIntent]:
+    """Compile a shot's still prompt and return ``(rendered_prompt, resolved_intent)``."""
     eff_cue = prompt_cue
     if eff_cue is None and prompt_profile:
         from mvdirector.compat import legacy as _legacy
@@ -737,7 +737,7 @@ def compose_still_prompt(
     fallback_w = (
         uses_fallback_wardrobe_sheet(lead_char, shot.wardrobe) if lead_char is not None else False
     )
-    return render_still_prompt(
+    rendered = render_still_prompt(
         resolved,
         dialect=dialect,
         bound_references=eff_refs or None,
@@ -748,6 +748,52 @@ def compose_still_prompt(
         prompt_cue=eff_cue,
         aspect=aspect,
     )
+    return rendered, resolved
+
+
+def compose_still_prompt(
+    manifest: Manifest,
+    shot: Shot,
+    plate_attached: bool = False,
+    *,
+    props_attached: bool = False,
+    reference_notation: str = "prose",
+    bound_references: list[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    sketch_attached: bool = False,
+    sketch_guidance: str | None = None,
+    pin_character_details: bool = True,
+    prompt_cue: str | None = None,
+    prompt_profile: str | None = None,
+    extra_learned_rules: Sequence[str] | None = None,
+    dialect: PromptDialectSpec | None = None,
+    overlays: Sequence[PromptOverlay] = (),
+    overlay_hook: PromptOverlayHook | None = None,
+    capabilities: ProfileCapabilities | None = None,
+    aspect: str = "16:9",
+) -> str:
+    """Compile a shot's still prompt via ``Resolve -> Render``."""
+    rendered, _ = compose_still_prompt_with_intent(
+        manifest,
+        shot,
+        plate_attached=plate_attached,
+        props_attached=props_attached,
+        reference_notation=reference_notation,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        sketch_attached=sketch_attached,
+        sketch_guidance=sketch_guidance,
+        pin_character_details=pin_character_details,
+        prompt_cue=prompt_cue,
+        prompt_profile=prompt_profile,
+        extra_learned_rules=extra_learned_rules,
+        dialect=dialect,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        capabilities=capabilities,
+        aspect=aspect,
+    )
+    return rendered
 
 
 def compose_motion_clauses(
@@ -823,7 +869,7 @@ def compose_motion_clauses(
     return intent, clauses
 
 
-def compose_motion_prompt(
+def compose_motion_prompt_with_intent(
     manifest: Manifest,
     shot: Shot,
     *,
@@ -844,8 +890,8 @@ def compose_motion_prompt(
     overlays: Sequence[PromptOverlay] = (),
     overlay_hook: PromptOverlayHook | None = None,
     capabilities: ProfileCapabilities | None = None,
-) -> str:
-    """Compile a shot's motion prompt via ``Resolve -> Render``."""
+) -> tuple[str, ResolvedShotIntent]:
+    """Compile a shot's motion prompt and return ``(rendered_prompt, resolved_intent)``."""
     del max_internal_cuts_per_sec
     from mvdirector.comfy.profiles import ProfileCapabilities
 
@@ -875,7 +921,7 @@ def compose_motion_prompt(
     resolved = resolve_shot_intent(
         manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
     )
-    return render_motion_prompt(
+    rendered = render_motion_prompt(
         resolved,
         dialect=dialect,
         bound_references=eff_refs or None,
@@ -886,6 +932,54 @@ def compose_motion_prompt(
         single_take=True if video_config is None else bool(video_config.motion_single_take),
         prompt_cue=eff_cue,
     )
+    return rendered, resolved
+
+
+def compose_motion_prompt(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    video_config: VideoConfig | None = None,
+    reference_notation: str = "prose",
+    has_audio_video: bool = False,
+    previz_attached: bool = False,
+    bound_references: list[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    pin_character_details: bool = True,
+    prompt_cue: str | None = None,
+    prompt_profile: str | None = None,
+    extra_learned_rules: Sequence[str] | None = None,
+    dialect: PromptDialectSpec | None = None,
+    supports_internal_cuts: bool = False,
+    max_internal_cuts_per_sec: float = 0.5,
+    supports_camera_motion: bool = True,
+    overlays: Sequence[PromptOverlay] = (),
+    overlay_hook: PromptOverlayHook | None = None,
+    capabilities: ProfileCapabilities | None = None,
+) -> str:
+    """Compile a shot's motion prompt via ``Resolve -> Render``."""
+    rendered, _ = compose_motion_prompt_with_intent(
+        manifest,
+        shot,
+        video_config=video_config,
+        reference_notation=reference_notation,
+        has_audio_video=has_audio_video,
+        previz_attached=previz_attached,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        pin_character_details=pin_character_details,
+        prompt_cue=prompt_cue,
+        prompt_profile=prompt_profile,
+        extra_learned_rules=extra_learned_rules,
+        dialect=dialect,
+        supports_internal_cuts=supports_internal_cuts,
+        max_internal_cuts_per_sec=max_internal_cuts_per_sec,
+        supports_camera_motion=supports_camera_motion,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        capabilities=capabilities,
+    )
+    return rendered
 
 
 def compose_end_frame_prompt(
@@ -1954,11 +2048,10 @@ def _character_sheet_desc(character: Character, state_id: str | None, *, pin_det
         else (character.wardrobe[0] if character.wardrobe else None)
     )
     wear = sanitize_wardrobe_description(state.description).rstrip(".") if state else ""
-    parts = [
-        p
-        for p in (character.appearance.strip().rstrip("."), f"Wearing {wear}" if wear else "")
-        if p
-    ]
+    appearance = character.appearance.strip().rstrip(".")
+    if appearance and appearance[0].islower():
+        appearance = appearance[0].upper() + appearance[1:]
+    parts = [p for p in (appearance, f"Wearing {wear}" if wear else "") if p]
     if pin_details and character.invariants.strip():
         parts.append(f"Keep {character.invariants.strip().rstrip('.')}")
     return ". ".join(parts)

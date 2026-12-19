@@ -1,0 +1,22 @@
+{
+  "baseline_version": "v2.0.0",
+  "description": "Per-genre seed-to-seed baseline rubric score standard deviations for noise-aware canary ship gates.",
+  "sigma_multiplier": 2.0,
+  "buckets": {
+    "pop": 0.025,
+    "hip_hop": 0.028,
+    "rock": 0.026,
+    "country_folk": 0.024,
+    "latin": 0.026,
+    "electronic": 0.028,
+    "rnb_soul": 0.025,
+    "stylized_animation": 0.030,
+    "gothic": 0.028,
+    "gothic_industrial": 0.028,
+    "kpop": 0.027,
+    "jazz_disco": 0.025,
+    "afrobeats": 0.026,
+    "instrumental": 0.024,
+    "held_out": 0.028
+  }
+}

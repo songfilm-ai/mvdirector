@@ -1,0 +1,1057 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Zero-GPU static prompt linter for manifests, visual bibles, assets, and shots.
+
+Prefers typed ``ShotSpec`` / ``VisualBible`` invariants first, and scans compiled
+prompts for structural contradictions, raw enum/ID leaks, duplicate framing
+anchors, scrubber/sanitizer grammar defects, bracketed meta-tags, cross-section
+rule leaks, budget overruns, and prose-vs-typed-field axis trespass.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, Literal
+
+from mvdirector.models import (
+    FaceVisibilityMode,
+    Framing,
+    Manifest,
+    MouthStateMode,
+    Shot,
+    ShotType,
+)
+from mvdirector.planning.age import AgeBand, age_band_from_text
+from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE
+from mvdirector.planning.telemetry import compute_vocal_coverage
+
+if TYPE_CHECKING:
+    from mvdirector.models import Analysis
+
+LintSeverity = Literal["error", "warning"]
+LintModality = Literal["still", "motion", "manifest", "bible", "asset"]
+
+# Word-count budgets for composed prompts (still adaptive window, motion window).
+STILL_MIN_WORDS = 12
+STILL_MAX_WORDS = 150
+MOTION_MIN_WORDS = 6
+MOTION_MAX_WORDS = 70
+
+_MOUTH_HIDING_VISIBILITY: frozenset[FaceVisibilityMode] = frozenset(
+    {
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.NONE,
+    }
+)
+
+_FRAMING_WIDE_RE = re.compile(
+    r"\b(?:wide\s+(?:establishing\s+)?shot|wide\s+establishing|establishing\s+wide|"
+    r"full[- ]body\s+shot|long\s+shot|extreme\s+wide|distant\s+wide)\b",
+    re.IGNORECASE,
+)
+_FRAMING_CLOSE_RE = re.compile(
+    r"\b(?:close[- ]up|extreme\s+close[- ]up|macro\s+close[- ]up|head[- ]and[- ]shoulders|"
+    r"tight\s+close[- ]up|tight\s+portrait)\b",
+    re.IGNORECASE,
+)
+_FRAMING_ANY_RE = re.compile(
+    r"\b(?:extreme\s+wide|establishing\s+wide|wide\s+(?:establishing\s+)?shot|"
+    r"wide\s+establishing|full[- ]body(?:\s+shot)?|medium\s+wide|medium\s+shot|"
+    r"waist[- ]up|medium\s+close[- ]up|chest[- ]up|head[- ]and[- ]shoulders|"
+    r"extreme\s+close[- ]up|tight\s+close[- ]up|close[- ]up)\b",
+    re.IGNORECASE,
+)
+
+_CAMERA_STATIC_RE = re.compile(
+    r"\b(?:locked[- ]off\s+camera|static\s+camera|tripod[- ]locked|stationary\s+camera|"
+    r"camera\s+remains\s+still|no\s+camera\s+movement)\b",
+    re.IGNORECASE,
+)
+_CAMERA_DYNAMIC_RE = re.compile(
+    r"\b(?:whip[- ]?pan|crash[- ]?zoom|rapid\s+(?:pan|dolly|orbit|tracking|zoom)|"
+    r"camera\s+(?:orbits?|tracks?|dollies|pans?|sweeps?|pushes?\s+in|pulls?\s+back)|"
+    r"handheld\s+(?:tracking|shake|chase)|sweeping\s+crane)\b",
+    re.IGNORECASE,
+)
+
+_MOUTH_CLOSED_RE = re.compile(
+    r"\b(?:lips?\s+(?:sealed|closed|pressed\s+shut)|mouth\s+(?:closed|shut)|"
+    r"keep\s+lips?\s+(?:naturally\s+)?closed|silent\s+closed\s+mouth)\b",
+    re.IGNORECASE,
+)
+_MOUTH_SINGING_RE = re.compile(
+    r"\b(?:singing\s+(?:open[- ]mouthed|expressively|lyrics|the\s+chorus|aloud)|"
+    r"mouth\s+wide\s+open|open[- ]vowel\s+singing|belting\s+lyrics)\b",
+    re.IGNORECASE,
+)
+
+_DIEGETIC_TEXT_RE = re.compile(
+    r"\b(?:diegetic\s+(?:environmental\s+)?typography|physically\s+render\s+the\s+exact\s+quoted\s+text|"
+    r"neon\s+sign\s+reading|handwritten\s+note\s+reading|marquee\s+reading)\b",
+    re.IGNORECASE,
+)
+_NO_TEXT_OVERLAY_RE = re.compile(
+    r"\b(?:no\s+text\s+overlays?|no\s+readable\s+text|zero\s+text|without\s+any\s+text)\b",
+    re.IGNORECASE,
+)
+
+_DAY_BRIGHT_RE = re.compile(
+    r"\b(?:bright\s+(?:midday|noon|daylight|sunlight)|harsh\s+midday\s+sun|"
+    r"sunlit\s+afternoon|overexposed\s+daylight|golden\s+morning\s+sunlight)\b",
+    re.IGNORECASE,
+)
+_NIGHT_DARK_RE = re.compile(
+    r"\b(?:pitch[- ]black\s+night|midnight\s+darkness|moonlit\s+midnight|"
+    r"deep\s+nocturnal\s+blackness|candlelit\s+darkness)\b",
+    re.IGNORECASE,
+)
+
+_EXTERIOR_HINT_RE = re.compile(
+    r"\b(?:exterior|outdoors?|street|rooftop|beach|desert|forest|meadow|highway|"
+    r"plaza|courtyard|alley|pier|boardwalk|hillside|cliff|park|mountain)\b",
+    re.IGNORECASE,
+)
+_INDOOR_FIXTURE_RE = re.compile(
+    r"\b(?:chandelier|ceiling\s+sconce|wall\s+sconce|indoor\s+candlelight|"
+    r"flickering\s+candelabra|parlor\s+lamp)\b",
+    re.IGNORECASE,
+)
+
+_RAW_SNAKE_ENUM_RE = re.compile(
+    r"\b(?:medium_close|close_up|camera_angle|camera_move|set_id|shot_type|"
+    r"slow_push_in|slow_pull_back|static_locked|audio_listen|lipsync_closeup|"
+    r"face_visible|mouth_state|still_scene|motion_action|raw_override|"
+    r"identity_anchor_mode|prompt_override|draft_grid_image|set_spot_image)\b"
+)
+
+_BRACKET_META_TAG_RE = re.compile(
+    r"\[(?:PIN:[^\]]+|BOOKEND:[^\]]+|Diegetic\s+Typography|Lyrics:[^\]]+|"
+    r"SECTION:[^\]]+|RULE:[^\]]+)\]",
+    re.IGNORECASE,
+)
+
+_BROKEN_GRAMMAR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("doubled_hyphen_suffix", re.compile(r"\b[a-z]+-(?:in-in|out-out|up-up|back-back)\b", re.I)),
+    ("double_period", re.compile(r"(?<!\.)\.\.(?!\.)")),
+    (
+        "dangling_article",
+        re.compile(r"(?<![A-Za-z0-9-])(?:a|an|the|with|of|An|The|With|Of)\s*[.,;]"),
+    ),
+    ("period_lowercase_join", re.compile(r"(?<![A-Za-z]\.)\.\s+[a-z]{2,}\b")),
+    ("orphan_punctuation", re.compile(r"(?:^|\s)[,;:]\s|\s+[,;.]")),
+)
+
+_ORPHAN_PREP_FRAGMENT_RE = re.compile(
+    r"(?:,\s*(?:in|on|at|with|from|into|onto|under|beneath|beside|across|through)\s*[.,;]"
+    r"|\b(?:in|on|at|with|from|into|onto|under|beneath|beside|across|through)\s+"
+    r"(?:a|an|the|his|her|their)\s*[.,;])",
+    re.IGNORECASE,
+)
+_MID_WORD_TRUNCATION_RE = re.compile(r"(?:[A-Za-z]{2,}-\s*\Z)")
+
+_SECTION_TAG_PREFIX_RE = re.compile(
+    r"\b(?:section\s+style\s+override\s*\[([^\]]+)\]|for\s+(verse\s*\d*|chorus\s*\d*|"
+    r"bridge|intro|outro|pre[- ]?chorus)\s+only\s*:)",
+    re.IGNORECASE,
+)
+
+# Prose-axis trespass patterns: flag when free prose asserts an axis owned by a typed field.
+_PROSE_LIGHTING_POLARITY_RE = re.compile(
+    r"\b(?:high[- ]key\s+lighting|low[- ]key\s+lighting|chiaroscuro\s+lighting|"
+    r"flat\s+studio\s+lighting|rim[- ]lit\s+silhouette\s+lighting)\b",
+    re.IGNORECASE,
+)
+
+# VisualBible / Asset-prompt invariant helpers.
+_AGE_SPAN_RE = re.compile(r"\b(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\b", re.IGNORECASE)
+_CUTAWAY_VANTAGE_RE = re.compile(
+    r"\b(?:cutaway\s+(?:view|cross[- ]?section)|dollhouse\s+(?:view|cutaway)|"
+    r"simultaneously\s+showing\s+(?:both\s+)?(?:the\s+)?(?:exterior|outside)\s+and\s+"
+    r"(?:the\s+)?(?:interior|inside))\b",
+    re.IGNORECASE,
+)
+_PROP_NEGATIVE_LEAD_RE = re.compile(
+    r"^\s*(?:no|not|never|without|zero|avoid)\b",
+    re.IGNORECASE,
+)
+_SHEET_FULL_BODY_RE = re.compile(
+    r"\b(?:full[- ]body|head[- ]to[- ]toe|neck[- ]down|full[- ]height)\b",
+    re.IGNORECASE,
+)
+_PLATE_ENCLOSURE_RE = re.compile(
+    r"\b(?:enclosed|intact\s+(?:building|architecture|facade)|solid\s+walls|"
+    r"real[- ]world\s+camera\s+vantage)\b",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+@dataclass(frozen=True)
+class LintIssue:
+    """One static lint finding on a shot, bible, asset, or manifest prompt."""
+
+    rule: str
+    severity: LintSeverity
+    shot_id: str
+    modality: LintModality
+    message: str
+    snippet: str = ""
+
+
+@dataclass
+class LintReport:
+    """Aggregated static lint report over a manifest or corpus."""
+
+    manifest_title: str
+    total_shots: int
+    issues: list[LintIssue] = field(default_factory=list)
+    still_word_counts: list[int] = field(default_factory=list)
+    motion_word_counts: list[int] = field(default_factory=list)
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for item in self.issues if item.severity == "error")
+
+    @property
+    def warning_count(self) -> int:
+        return sum(1 for item in self.issues if item.severity == "warning")
+
+    @property
+    def by_rule(self) -> dict[str, int]:
+        return dict(Counter(item.rule for item in self.issues))
+
+    @property
+    def passed(self) -> bool:
+        return self.error_count == 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "manifest_title": self.manifest_title,
+            "total_shots": self.total_shots,
+            "error_count": self.error_count,
+            "warning_count": self.warning_count,
+            "passed": self.passed,
+            "by_rule": self.by_rule,
+            "still_words_mean": (
+                round(sum(self.still_word_counts) / len(self.still_word_counts), 1)
+                if self.still_word_counts
+                else 0.0
+            ),
+            "motion_words_mean": (
+                round(sum(self.motion_word_counts) / len(self.motion_word_counts), 1)
+                if self.motion_word_counts
+                else 0.0
+            ),
+            "still_words_max": max(self.still_word_counts, default=0),
+            "motion_words_max": max(self.motion_word_counts, default=0),
+            "issues": [asdict(item) for item in self.issues],
+        }
+
+
+def _word_count(text: str) -> int:
+    return len(re.findall(r"\S+", text))
+
+
+def _excerpt(text: str, match: re.Match[str], radius: int = 36) -> str:
+    start = max(0, match.start() - radius)
+    end = min(len(text), match.end() + radius)
+    return text[start:end].strip()
+
+
+def _set_is_exterior(manifest: Manifest, shot: Shot) -> bool:
+    """Use typed SetDesign.is_exterior when set, else infer conservatively from description."""
+    set_design = manifest.visual_bible.find_set(shot.setting)
+    if set_design is None:
+        return False
+    typed_flag = getattr(set_design, "is_exterior", None)
+    if isinstance(typed_flag, bool):
+        return typed_flag
+    combined = f"{set_design.name} {set_design.description}"
+    return bool(_EXTERIOR_HINT_RE.search(combined))
+
+
+def _find_duplicate_sentence(text: str) -> str | None:
+    """Return the first repeated normalized sentence (>=16 chars) in ``text``, if any."""
+    seen: set[str] = set()
+    for sentence in _SENTENCE_SPLIT_RE.split(text.strip()):
+        cleaned = " ".join(sentence.strip().rstrip(".!?").split())
+        key = cleaned.casefold()
+        if len(key) < 16:
+            continue
+        if key in seen:
+            return cleaned[:80]
+        seen.add(key)
+    return None
+
+
+def _check_common_hygiene(
+    text: str,
+    *,
+    shot_id: str,
+    modality: LintModality,
+    issues: list[LintIssue],
+) -> None:
+    if m := _RAW_SNAKE_ENUM_RE.search(text):
+        issues.append(
+            LintIssue(
+                rule="raw_enum_leak",
+                severity="error",
+                shot_id=shot_id,
+                modality=modality,
+                message=f"Raw internal identifier/enum leaked into prompt: {m.group(0)!r}",
+                snippet=_excerpt(text, m),
+            )
+        )
+    if m := _BRACKET_META_TAG_RE.search(text):
+        issues.append(
+            LintIssue(
+                rule="bracket_meta_tag_leak",
+                severity="error",
+                shot_id=shot_id,
+                modality=modality,
+                message=f"Bracketed control meta-tag leaked into prompt: {m.group(0)!r}",
+                snippet=_excerpt(text, m),
+            )
+        )
+    for label, pattern in _BROKEN_GRAMMAR_PATTERNS:
+        if m := pattern.search(text):
+            issues.append(
+                LintIssue(
+                    rule="broken_scrubber_grammar",
+                    severity="error",
+                    shot_id=shot_id,
+                    modality=modality,
+                    message=f"Broken prompt grammar ({label}): {m.group(0)!r}",
+                    snippet=_excerpt(text, m),
+                )
+            )
+    if m := _ORPHAN_PREP_FRAGMENT_RE.search(text):
+        issues.append(
+            LintIssue(
+                rule="orphaned_prepositional_fragment",
+                severity="error",
+                shot_id=shot_id,
+                modality=modality,
+                message=f"Orphaned prepositional fragment: {m.group(0)!r}",
+                snippet=_excerpt(text, m),
+            )
+        )
+    if m := _MID_WORD_TRUNCATION_RE.search(text):
+        issues.append(
+            LintIssue(
+                rule="mid_word_truncation",
+                severity="error",
+                shot_id=shot_id,
+                modality=modality,
+                message=f"Mid-word token truncation at end of prompt: {m.group(0)!r}",
+                snippet=_excerpt(text, m),
+            )
+        )
+    if dup := _find_duplicate_sentence(text):
+        issues.append(
+            LintIssue(
+                rule="duplicate_compiled_sentence",
+                severity="error",
+                shot_id=shot_id,
+                modality=modality,
+                message=f"Duplicate compiled sentence repeated in prompt: {dup!r}",
+                snippet=dup,
+            )
+        )
+
+
+def _check_cross_section_leak(
+    text: str,
+    *,
+    shot: Shot,
+    modality: Literal["still", "motion"],
+    issues: list[LintIssue],
+) -> None:
+    shot_sec = (shot.section or "").strip().lower()
+    if not shot_sec:
+        return
+    for m in _SECTION_TAG_PREFIX_RE.finditer(text):
+        target = (m.group(1) or m.group(2) or "").strip().lower()
+        if target and target not in shot_sec and shot_sec not in target:
+            issues.append(
+                LintIssue(
+                    rule="cross_section_rule_leak",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=(
+                        f"Rule scoped to section {target!r} leaked into "
+                        f"shot in section {shot.section!r}"
+                    ),
+                    snippet=_excerpt(text, m),
+                )
+            )
+
+
+def _check_typed_shot_spec(
+    shot: Shot,
+    issues: list[LintIssue],
+) -> None:
+    """Typed-field-first invariant checks on ``Shot`` and ``ShotSpec``."""
+    spec = getattr(shot, "spec", None)
+    eff_framing = spec.framing if spec is not None and spec.framing is not None else shot.framing
+
+    if shot.type is ShotType.LIPSYNC and eff_framing is Framing.WIDE:
+        issues.append(
+            LintIssue(
+                rule="lipsync_framing_violation",
+                severity="error",
+                shot_id=shot.id,
+                modality="still",
+                message="Lip-sync shot uses WIDE framing (must be <= medium_close)",
+            )
+        )
+
+    if spec is None:
+        return
+
+    if (
+        shot.type is ShotType.LIPSYNC
+        and spec.face_visibility is not None
+        and spec.face_visibility in _MOUTH_HIDING_VISIBILITY
+    ):
+        issues.append(
+            LintIssue(
+                rule="spec_lipsync_face_visibility_conflict",
+                severity="error",
+                shot_id=shot.id,
+                modality="still",
+                message=(
+                    f"Lip-sync ShotSpec requests mouth-hiding face_visibility="
+                    f"{spec.face_visibility.value!r}"
+                ),
+            )
+        )
+
+    if (
+        shot.type is ShotType.LIPSYNC
+        and not shot.lock_mouth
+        and spec.mouth_state is MouthStateMode.CLOSED
+    ):
+        issues.append(
+            LintIssue(
+                rule="spec_lipsync_mouth_state_conflict",
+                severity="error",
+                shot_id=shot.id,
+                modality="motion",
+                message="Lip-sync ShotSpec sets mouth_state='closed' while lock_mouth is False",
+            )
+        )
+
+    still_scene = str(spec.still_scene or "")
+    if (
+        eff_framing is Framing.CLOSE_UP
+        and shot.type.shows_singer
+        and still_scene
+        and (m := _CLOSEUP_LOWER_BODY_STAGING_RE.search(still_scene))
+    ):
+        issues.append(
+            LintIssue(
+                rule="prose_axis_trespass",
+                severity="error",
+                shot_id=shot.id,
+                modality="still",
+                message=(
+                    f"still_scene on CLOSE_UP singer shot asserts lower-body/full-height "
+                    f"staging ({m.group(0)!r})"
+                ),
+                snippet=_excerpt(still_scene, m),
+            )
+        )
+
+
+def _check_prose_axis_trespass(
+    shot: Shot,
+    issues: list[LintIssue],
+) -> None:
+    """Flag bounded free-prose fields that assert an axis owned by a typed ShotSpec field."""
+    spec = getattr(shot, "spec", None)
+    if spec is None:
+        return
+    still_scene = str(getattr(spec, "still_scene", "") or "")
+    motion_action = str(getattr(spec, "motion_action", "") or "")
+
+    if still_scene:
+        if m := _FRAMING_ANY_RE.search(still_scene):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"still_scene prose asserts framing ({m.group(0)!r}), "
+                        "which is owned by typed framing"
+                    ),
+                    snippet=_excerpt(still_scene, m),
+                )
+            )
+        if m := _PROSE_LIGHTING_POLARITY_RE.search(still_scene):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"still_scene prose asserts lighting polarity ({m.group(0)!r}), "
+                        "which is owned by typed lighting"
+                    ),
+                    snippet=_excerpt(still_scene, m),
+                )
+            )
+
+    if motion_action:
+        if m := _CAMERA_DYNAMIC_RE.search(motion_action):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"motion_action prose asserts camera motion ({m.group(0)!r}), "
+                        "which is owned by typed camera_move"
+                    ),
+                    snippet=_excerpt(motion_action, m),
+                )
+            )
+        if m := _CAMERA_STATIC_RE.search(motion_action):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"motion_action prose asserts static camera ({m.group(0)!r}), "
+                        "which is owned by typed camera_move"
+                    ),
+                    snippet=_excerpt(motion_action, m),
+                )
+            )
+        if (m := _MOUTH_CLOSED_RE.search(motion_action)) or (
+            m := _MOUTH_SINGING_RE.search(motion_action)
+        ):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"motion_action prose asserts mouth state ({m.group(0)!r}), "
+                        "which is owned by typed mouth_state"
+                    ),
+                    snippet=_excerpt(motion_action, m),
+                )
+            )
+
+
+def lint_visual_bible(manifest: Manifest) -> list[LintIssue]:
+    """Check typed ``VisualBible`` invariants before asset or shot generation.
+
+    Verifies single locked apparent age per character, single lighting state and
+    single interior/exterior vantage per set (including vantage-only dressing),
+    and affirmative prop descriptions.
+    """
+    issues: list[LintIssue] = []
+
+    # 1. Character apparent-age consistency.
+    characters = (
+        list(manifest.characters.items())
+        if manifest.characters
+        else ([("lead", manifest.character)] if manifest.character.appearance.strip() else [])
+    )
+    for cid, char in characters:
+        age_text = (char.age or "").strip()
+        if age_text:
+            span_m = _AGE_SPAN_RE.search(age_text)
+            if span_m is not None:
+                lo, hi = int(span_m.group(1)), int(span_m.group(2))
+                if hi - lo > 12:
+                    issues.append(
+                        LintIssue(
+                            rule="bible_conflicting_character_age",
+                            severity="error",
+                            shot_id=f"char_{cid}",
+                            modality="bible",
+                            message=(
+                                f"Character {cid!r} specifies multi-decade age span {age_text!r}; "
+                                "lock one apparent age per character sheet."
+                            ),
+                            snippet=age_text,
+                        )
+                    )
+            explicit_band = age_band_from_text(age_text)
+            appearance_band = age_band_from_text(char.appearance or "")
+            if (
+                explicit_band not in (AgeBand.UNKNOWN,)
+                and appearance_band not in (AgeBand.UNKNOWN,)
+                and {explicit_band, appearance_band} == {AgeBand.YOUTH, AgeBand.MATURE}
+            ):
+                issues.append(
+                    LintIssue(
+                        rule="bible_conflicting_character_age",
+                        severity="error",
+                        shot_id=f"char_{cid}",
+                        modality="bible",
+                        message=(
+                            f"Character {cid!r} age={age_text!r} ({explicit_band.value}) "
+                            f"conflicts with appearance age cue ({appearance_band.value})."
+                        ),
+                        snippet=age_text,
+                    )
+                )
+
+    # 2. Set lighting, single interior/exterior vantage, and vantage-only dressing.
+    for idx, s in enumerate(manifest.visual_bible.settings):
+        set_key = f"set_{idx}"
+        lighting_text = (s.lighting or "").strip()
+        if (
+            lighting_text
+            and _DAY_BRIGHT_RE.search(lighting_text)
+            and _NIGHT_DARK_RE.search(lighting_text)
+        ):
+            issues.append(
+                LintIssue(
+                    rule="bible_set_lighting_conflict",
+                    severity="error",
+                    shot_id=set_key,
+                    modality="bible",
+                    message=(
+                        f"Set {s.name!r} lighting mixes bright daylight and dark night states."
+                    ),
+                    snippet=lighting_text[:80],
+                )
+            )
+        if m := _CUTAWAY_VANTAGE_RE.search(s.description or ""):
+            issues.append(
+                LintIssue(
+                    rule="bible_set_vantage_conflict",
+                    severity="error",
+                    shot_id=set_key,
+                    modality="bible",
+                    message=(
+                        f"Set {s.name!r} mixes exterior and interior cutaway vantage: "
+                        f"{m.group(0)!r}"
+                    ),
+                    snippet=_excerpt(s.description, m),
+                )
+            )
+        if s.is_exterior is True:
+            if m := _INDOOR_FIXTURE_RE.search(s.description or ""):
+                issues.append(
+                    LintIssue(
+                        rule="bible_set_vantage_conflict",
+                        severity="error",
+                        shot_id=set_key,
+                        modality="bible",
+                        message=(
+                            f"Exterior set {s.name!r} description includes indoor fixture "
+                            f"{m.group(0)!r}"
+                        ),
+                        snippet=_excerpt(s.description, m),
+                    )
+                )
+            for item in s.set_dressing:
+                if m := _INDOOR_FIXTURE_RE.search(item):
+                    issues.append(
+                        LintIssue(
+                            rule="bible_set_dressing_vantage_conflict",
+                            severity="error",
+                            shot_id=set_key,
+                            modality="bible",
+                            message=(
+                                f"Exterior set {s.name!r} set_dressing includes indoor fixture "
+                                f"{m.group(0)!r}"
+                            ),
+                            snippet=item[:80],
+                        )
+                    )
+
+    # 3. Affirmative prop descriptions.
+    for prop in manifest.visual_bible.props:
+        desc = (prop.description or "").strip()
+        if not desc or _PROP_NEGATIVE_LEAD_RE.search(desc):
+            issues.append(
+                LintIssue(
+                    rule="bible_prop_negative_description",
+                    severity="warning",
+                    shot_id=f"prop_{prop.id}",
+                    modality="bible",
+                    message=(
+                        f"Prop {prop.id!r} description should affirmatively state physical form "
+                        "and materials."
+                    ),
+                    snippet=desc[:80],
+                )
+            )
+
+    return issues
+
+
+def lint_asset_prompts(
+    manifest: Manifest,
+    *,
+    sheet_layout: str = "grid",
+) -> list[LintIssue]:
+    """Lint generated character-sheet and set-plate prompts before asset generation."""
+    from mvdirector.planning import prompts as _prompts
+
+    issues: list[LintIssue] = []
+
+    char_ids = (
+        list(manifest.characters.keys())
+        if manifest.characters
+        else ([None] if manifest.character.appearance.strip() else [])
+    )
+    for cid in char_ids:
+        label = f"sheet_{cid or 'lead'}"
+        try:
+            sp = _prompts.sheet_prompt(manifest, sheet_layout, character_id=cid)
+        except Exception:  # noqa: BLE001
+            continue
+        _check_common_hygiene(sp, shot_id=label, modality="asset", issues=issues)
+        if not _SHEET_FULL_BODY_RE.search(sp):
+            issues.append(
+                LintIssue(
+                    rule="sheet_missing_full_body_cue",
+                    severity="warning",
+                    shot_id=label,
+                    modality="asset",
+                    message="Character sheet prompt lacks an explicit full-body framing cue.",
+                    snippet=sp[:80],
+                )
+            )
+
+    for idx, s in enumerate(manifest.visual_bible.settings):
+        label = f"plate_{idx}"
+        try:
+            pp = _prompts.plate_prompt(manifest, s.name)
+        except Exception:  # noqa: BLE001
+            continue
+        _check_common_hygiene(pp, shot_id=label, modality="asset", issues=issues)
+        if s.is_exterior is True and (m := _INDOOR_FIXTURE_RE.search(pp)):
+            issues.append(
+                LintIssue(
+                    rule="exterior_indoor_fixture_conflict",
+                    severity="error",
+                    shot_id=label,
+                    modality="asset",
+                    message=(
+                        f"Exterior set plate {s.name!r} contains indoor fixture cue {m.group(0)!r}"
+                    ),
+                    snippet=_excerpt(pp, m),
+                )
+            )
+        if not _PLATE_ENCLOSURE_RE.search(pp):
+            issues.append(
+                LintIssue(
+                    rule="plate_missing_enclosure_guardrail",
+                    severity="warning",
+                    shot_id=label,
+                    modality="asset",
+                    message=f"Set plate prompt for {s.name!r} lacks enclosure/vantage guardrail.",
+                    snippet=pp[:80],
+                )
+            )
+
+    return issues
+
+
+def lint_shot_prompts(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    still_prompt: str,
+    motion_prompt: str,
+    max_still_words: int = STILL_MAX_WORDS,
+    max_motion_words: int = MOTION_MAX_WORDS,
+    max_prompt_chars: int | None = None,
+) -> list[LintIssue]:
+    """Run all static prompt lint checks on one shot's typed spec and composed prompts."""
+    issues: list[LintIssue] = []
+
+    # Typed-field checks first.
+    _check_typed_shot_spec(shot, issues)
+
+    # --- Still prompt checks ---
+    if still_prompt:
+        _check_common_hygiene(still_prompt, shot_id=shot.id, modality="still", issues=issues)
+        _check_cross_section_leak(still_prompt, shot=shot, modality="still", issues=issues)
+
+        if (w_m := _FRAMING_WIDE_RE.search(still_prompt)) and (
+            c_m := _FRAMING_CLOSE_RE.search(still_prompt)
+        ):
+            issues.append(
+                LintIssue(
+                    rule="contradictory_framing",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"Still prompt mixes wide ({w_m.group(0)!r}) and close-up "
+                        f"({c_m.group(0)!r}) framing"
+                    ),
+                    snippet=f"{w_m.group(0)} ... {c_m.group(0)}",
+                )
+            )
+
+        framing_hits = _FRAMING_ANY_RE.findall(still_prompt)
+        if len(framing_hits) >= 3:
+            issues.append(
+                LintIssue(
+                    rule="duplicate_framing",
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=f"Still prompt repeats framing language {len(framing_hits)} times",
+                    snippet=", ".join(framing_hits[:4]),
+                )
+            )
+
+        if (d_m := _DAY_BRIGHT_RE.search(still_prompt)) and (
+            n_m := _NIGHT_DARK_RE.search(still_prompt)
+        ):
+            issues.append(
+                LintIssue(
+                    rule="contradictory_lighting",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"Still prompt mixes bright daylight ({d_m.group(0)!r}) and "
+                        f"dark night ({n_m.group(0)!r}) lighting"
+                    ),
+                    snippet=f"{d_m.group(0)} ... {n_m.group(0)}",
+                )
+            )
+
+        if _set_is_exterior(manifest, shot) and (f_m := _INDOOR_FIXTURE_RE.search(still_prompt)):
+            issues.append(
+                LintIssue(
+                    rule="exterior_indoor_fixture_conflict",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"Exterior set {shot.setting!r} contains indoor fixture cue "
+                        f"{f_m.group(0)!r}"
+                    ),
+                    snippet=_excerpt(still_prompt, f_m),
+                )
+            )
+
+        if (t_m := _DIEGETIC_TEXT_RE.search(still_prompt)) and (
+            nt_m := _NO_TEXT_OVERLAY_RE.search(still_prompt)
+        ):
+            issues.append(
+                LintIssue(
+                    rule="diegetic_text_clash",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"Diegetic text cue ({t_m.group(0)!r}) conflicts with {nt_m.group(0)!r}"
+                    ),
+                    snippet=f"{t_m.group(0)} ... {nt_m.group(0)}",
+                )
+            )
+
+        still_words = _word_count(still_prompt)
+        if still_words > max_still_words:
+            issues.append(
+                LintIssue(
+                    rule="still_word_budget_overrun",
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=f"Still prompt has {still_words} words (budget <= {max_still_words})",
+                )
+            )
+        if max_prompt_chars is not None and len(still_prompt) > max_prompt_chars:
+            issues.append(
+                LintIssue(
+                    rule="prompt_char_budget_overrun",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"Still prompt is {len(still_prompt)} chars (limit <= {max_prompt_chars})"
+                    ),
+                )
+            )
+
+    # --- Motion prompt checks ---
+    if motion_prompt:
+        _check_common_hygiene(motion_prompt, shot_id=shot.id, modality="motion", issues=issues)
+        _check_cross_section_leak(motion_prompt, shot=shot, modality="motion", issues=issues)
+
+        if (s_m := _CAMERA_STATIC_RE.search(motion_prompt)) and (
+            d_m := _CAMERA_DYNAMIC_RE.search(motion_prompt)
+        ):
+            issues.append(
+                LintIssue(
+                    rule="contradictory_camera_motion",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"Motion prompt mixes static camera ({s_m.group(0)!r}) and "
+                        f"dynamic motion ({d_m.group(0)!r})"
+                    ),
+                    snippet=f"{s_m.group(0)} ... {d_m.group(0)}",
+                )
+            )
+
+        if (mc_m := _MOUTH_CLOSED_RE.search(motion_prompt)) and (
+            ms_m := _MOUTH_SINGING_RE.search(motion_prompt)
+        ):
+            issues.append(
+                LintIssue(
+                    rule="contradictory_mouth_state",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"Motion prompt mixes closed mouth ({mc_m.group(0)!r}) and "
+                        f"open-mouth singing ({ms_m.group(0)!r})"
+                    ),
+                    snippet=f"{mc_m.group(0)} ... {ms_m.group(0)}",
+                )
+            )
+
+        motion_words = _word_count(motion_prompt)
+        if motion_words > max_motion_words:
+            issues.append(
+                LintIssue(
+                    rule="motion_word_budget_overrun",
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"Motion prompt has {motion_words} words (budget <= {max_motion_words})"
+                    ),
+                )
+            )
+        if max_prompt_chars is not None and len(motion_prompt) > max_prompt_chars:
+            issues.append(
+                LintIssue(
+                    rule="prompt_char_budget_overrun",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"Motion prompt is {len(motion_prompt)} chars (limit <= {max_prompt_chars})"
+                    ),
+                )
+            )
+
+    _check_prose_axis_trespass(shot, issues)
+    return issues
+
+
+def lint_manifest_prompts(
+    manifest: Manifest,
+    *,
+    compose_still: Callable[[Manifest, Shot], str] | None = None,
+    compose_motion: Callable[[Manifest, Shot], str] | None = None,
+    composed_by_shot: Mapping[str, tuple[str, str]] | None = None,
+    max_still_words: int = STILL_MAX_WORDS,
+    max_motion_words: int = MOTION_MAX_WORDS,
+    max_prompt_chars: int | None = None,
+    analysis: Analysis | None = None,
+    include_bible: bool = False,
+    include_asset_prompts: bool = False,
+) -> LintReport:
+    """Lint every shot's prompts plus optional visual-bible, asset, and vocal-coverage surfaces."""
+    if composed_by_shot is None and (compose_still is None or compose_motion is None):
+        from mvdirector.planning import prompts as _prompts
+
+        compose_still = compose_still or (lambda m, s: _prompts.compose_still_prompt(m, s))
+        compose_motion = compose_motion or (lambda m, s: _prompts.compose_motion_prompt(m, s))
+
+    report = LintReport(
+        manifest_title=manifest.title or "untitled",
+        total_shots=len(manifest.shots),
+    )
+
+    if include_bible:
+        report.issues.extend(lint_visual_bible(manifest))
+    if include_asset_prompts:
+        report.issues.extend(lint_asset_prompts(manifest))
+
+    lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
+
+    for shot in manifest.shots:
+        if composed_by_shot is not None and shot.id in composed_by_shot:
+            still_p, motion_p = composed_by_shot[shot.id]
+        else:
+            assert compose_still is not None and compose_motion is not None
+            still_p = compose_still(manifest, shot)
+            motion_p = compose_motion(manifest, shot)
+
+        report.still_word_counts.append(_word_count(still_p))
+        report.motion_word_counts.append(_word_count(motion_p))
+        report.issues.extend(
+            lint_shot_prompts(
+                manifest,
+                shot,
+                still_prompt=still_p,
+                motion_prompt=motion_p,
+                max_still_words=max_still_words,
+                max_motion_words=max_motion_words,
+                max_prompt_chars=max_prompt_chars,
+            )
+        )
+
+        if analysis is not None and shot.type is ShotType.LIPSYNC and lipsync_count > 1:
+            has_lyrics, ratio, bucket = compute_vocal_coverage(shot, analysis)
+            if not has_lyrics and bucket in ("none", "low"):
+                report.issues.append(
+                    LintIssue(
+                        rule="lipsync_low_vocal_coverage",
+                        severity="error" if bucket == "none" else "warning",
+                        shot_id=shot.id,
+                        modality="motion",
+                        message=(
+                            f"Lip-sync shot has empty lyrics and {bucket} vocal coverage "
+                            f"({ratio:.0%})"
+                        ),
+                    )
+                )
+
+    return report
+
+
+def summarize_reports(reports: Sequence[LintReport]) -> dict[str, object]:
+    """Aggregate multiple manifest lint reports into one corpus summary."""
+    all_issues = [issue for r in reports for issue in r.issues]
+    still_wc = [w for r in reports for w in r.still_word_counts]
+    motion_wc = [w for r in reports for w in r.motion_word_counts]
+    return {
+        "manifests": len(reports),
+        "total_shots": sum(r.total_shots for r in reports),
+        "error_count": sum(1 for i in all_issues if i.severity == "error"),
+        "warning_count": sum(1 for i in all_issues if i.severity == "warning"),
+        "passed": all(r.passed for r in reports),
+        "by_rule": dict(Counter(i.rule for i in all_issues)),
+        "still_words_mean": round(sum(still_wc) / len(still_wc), 1) if still_wc else 0.0,
+        "still_words_max": max(still_wc, default=0),
+        "motion_words_mean": round(sum(motion_wc) / len(motion_wc), 1) if motion_wc else 0.0,
+        "motion_words_max": max(motion_wc, default=0),
+    }

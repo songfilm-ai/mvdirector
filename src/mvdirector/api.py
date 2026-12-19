@@ -108,6 +108,8 @@ from mvdirector.planning.planner import (
     build_treatment,
     direct_manifest_shots,
 )
+from mvdirector.planning.prompt_repair import repair_manifest_prompts
+from mvdirector.planning.telemetry import PromptEventSink
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.factory import build_quality_gates
 from mvdirector.qc.vision import VisionJudge, VisionVerdict
@@ -810,6 +812,7 @@ def plan(
     do_not_show: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
     phase: PlanPhase = "full",
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> tuple[Project, Manifest]:
     """Create the shot manifest (or just the pre-shot treatment / shots from treatment)."""
     if phase not in ("full", "treatment", "shots"):
@@ -851,6 +854,12 @@ def plan(
                     style_text,
                     llm,
                     exclusions=merged_exclusions,
+                )
+                repair_manifest_prompts(
+                    manifest,
+                    config=project.config,
+                    llm=llm,
+                    prompt_event_sink=prompt_event_sink,
                 )
         else:
             if tracklist is not None:
@@ -899,6 +908,7 @@ def plan(
                         llm,
                         exclusions=merged_exclusions,
                         on_milestone=on_milestone,
+                        prompt_event_sink=prompt_event_sink,
                     )
                 else:
                     wants_audio_listen = (
@@ -942,6 +952,7 @@ def plan(
                                 audio_llm=audio_llm,
                                 exclusions=merged_exclusions,
                                 on_milestone=on_milestone,
+                                prompt_event_sink=prompt_event_sink,
                             )
         project.save_manifest(manifest)
     return project, manifest
@@ -975,6 +986,7 @@ def plan_shots_from_treatment(
     exclusions: Sequence[str] | None = None,
     do_not_show: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> tuple[Project, Manifest]:
     """Direct beat-locked shots using the project's existing approved treatment manifest."""
     return plan(
@@ -985,6 +997,7 @@ def plan_shots_from_treatment(
         do_not_show=do_not_show,
         on_milestone=on_milestone,
         phase="shots",
+        prompt_event_sink=prompt_event_sink,
     )
 
 
@@ -1974,6 +1987,7 @@ def generate(
     max_wall_seconds: float | None = None,
     force_end_frame: bool = False,
     overlay_hook: Any | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -2169,6 +2183,7 @@ def generate(
                     cancel_event=cancel_event,
                     force_end_frame=force_end_frame,
                     overlay_hook=overlay_hook,
+                    prompt_event_sink=prompt_event_sink,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
@@ -2280,6 +2295,7 @@ def regenerate_still(
     max_wall_seconds: float | None = None,
     force_end_frame: bool = False,
     overlay_hook: Any | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
 
@@ -2499,6 +2515,7 @@ def regenerate_still(
                     cancel_event=cancel_event,
                     force_end_frame=force_end_frame,
                     overlay_hook=overlay_hook,
+                    prompt_event_sink=prompt_event_sink,
                 )
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
@@ -2537,6 +2554,7 @@ def repair_still(
     max_wall_seconds: float | None = None,
     force_end_frame: bool = False,
     overlay_hook: Any | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
     return regenerate_still(
@@ -2559,6 +2577,7 @@ def repair_still(
         max_wall_seconds=max_wall_seconds,
         force_end_frame=force_end_frame,
         overlay_hook=overlay_hook,
+        prompt_event_sink=prompt_event_sink,
     )
 
 

@@ -1252,6 +1252,35 @@ class LLMConfig(_Section):
         return self
 
 
+class LLMRepairBudget(_Section):
+    """Shared budget for consolidated Pass B LLM prompt repair during planning."""
+
+    max_rounds: int = Field(
+        default=1,
+        ge=0,
+        le=3,
+        description=(
+            "Maximum consolidated LLM prompt-repair rounds per plan() across glitch, audit, "
+            "and lint error findings combined (0 disables LLM prompt repair)."
+        ),
+    )
+    max_shots: int = Field(
+        default=12,
+        ge=0,
+        le=100,
+        description="Maximum error-severity shots sent to consolidated LLM prompt repair per song.",
+    )
+
+    @field_validator("max_rounds", "max_shots", mode="before")
+    @classmethod
+    def _reject_bool_for_budget_number(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                f"planning.llm_repair_budget.{info.field_name} must be an integer, not a boolean."
+            )
+        return value
+
+
 class PlanningConfig(_Section):
     video_style: VideoStyle = Field(
         default=VideoStyle.LIPSYNC,
@@ -1286,8 +1315,21 @@ class PlanningConfig(_Section):
             "LLM backstop after deterministic prompt checks: compose every shot's final still "
             "and motion prompt, have the planner LLM extract each framing/face/camera/cut/mouth "
             "claim verbatim, and flag axes that carry two values. 'log' reports conflicts; "
-            "'rewrite' also sends prose-caused conflicts to the targeted prompt rewrite. Costs "
-            "about one LLM call per 6 shots (plus rewrites)."
+            "'rewrite' routes prose-caused conflicts into the consolidated Pass B repair batch "
+            "under planning.llm_repair_budget."
+        ),
+    )
+    auto_repair_prompts: bool = Field(
+        default=True,
+        description=(
+            "Run deterministic Pass A and consolidated Pass B prompt repair at the end of plan()."
+        ),
+    )
+    llm_repair_budget: LLMRepairBudget = Field(
+        default_factory=LLMRepairBudget,
+        description=(
+            "Shared budget for consolidated Pass B LLM prompt repair across glitch, audit, "
+            "and error-severity lint findings."
         ),
     )
     lipsync_widest_framing: Framing = Field(

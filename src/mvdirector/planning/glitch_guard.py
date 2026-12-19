@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
+from mvdirector.llm.base import call_complete_json
 from mvdirector.models import Framing, Manifest, Shot, ShotType, VisualBible
 from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import CameraMotion, PromptLabels
@@ -797,6 +798,9 @@ def _format_rewrite_batch_request(
 def rewrite_flagged_shots(
     findings_by_shot: Sequence[tuple[Shot, list[GlitchFinding]]],
     llm: LLMClient,
+    *,
+    max_batch_size: int = _REWRITE_BATCH_SIZE,
+    cache_system: bool = True,
 ) -> list[str]:
     """Ask ``llm`` to rewrite only the flagged fields of each flagged shot, in batches.
 
@@ -804,15 +808,18 @@ def rewrite_flagged_shots(
     original prompts, so a flaky provider never aborts planning.
     """
     rewritten_ids: list[str] = []
-    for start in range(0, len(findings_by_shot), _REWRITE_BATCH_SIZE):
-        chunk = findings_by_shot[start : start + _REWRITE_BATCH_SIZE]
+    batch_size = max(1, int(max_batch_size))
+    for start in range(0, len(findings_by_shot), batch_size):
+        chunk = findings_by_shot[start : start + batch_size]
         by_id = {shot.id: (shot, fs) for shot, fs in chunk}
         request_text = _format_rewrite_batch_request(chunk)
         try:
-            reply = llm.complete_json(
+            reply = call_complete_json(
+                llm,
                 system=_GLITCH_REWRITE_SYSTEM,
                 content=[text_block(request_text)],
                 schema=_GlitchRewriteReply,
+                cache_system=cache_system,
             )
         except (LLMUnavailableError, LLMError) as exc:
             log.warning(

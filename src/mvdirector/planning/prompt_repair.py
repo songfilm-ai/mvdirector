@@ -1,0 +1,939 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Consolidated plan-time prompt linting and two-pass self-healing orchestrator.
+
+Pass A (deterministic, zero LLM tokens):
+- Enforces typed ``ShotSpec`` lip-sync invariants without relaxing Tier 0 rules.
+- Reuses shipped lip-sync vocal-coverage and stationary-motion helpers.
+- Strips prose-axis trespass and post-sanitizer grammar defects cleanly.
+- Deduplicates repeated negative tokens and compiled clauses, enforcing budgets
+  on sentence boundaries.
+- Diversifies runs of identical framing on consecutive stationary lip-sync shots.
+
+Pass B (consolidated LLM repair under one shared budget):
+- Merges remaining error-severity lint findings, glitch-guard findings, and
+  prose-caused composed-prompt audit conflicts into a single ``rewrite_flagged_shots``
+  batch capped by ``config.planning.llm_repair_budget`` (default 1 round, <=12 shots).
+- Re-lints every rewritten shot and rolls back atomically if its error count does
+  not strictly decrease or if a Tier 0-owned field was altered.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
+
+from mvdirector.generation.preflight import CoverageFinding, lint_reference_coverage
+from mvdirector.llm import LLMClient
+from mvdirector.models import (
+    CameraMove,
+    FaceVisibilityMode,
+    Framing,
+    Manifest,
+    MouthStateMode,
+    Shot,
+    ShotSpec,
+    ShotType,
+    VideoRole,
+)
+from mvdirector.planning import prompts
+from mvdirector.planning.glitch_guard import (
+    GlitchFinding,
+    lint_manifest_glitches,
+    lint_shot_glitches,
+    lint_shot_intent,
+    rewrite_flagged_shots,
+)
+from mvdirector.planning.prompt_audit import (
+    PromptConflict,
+    audit_composed_prompts,
+    conflict_to_glitch_finding,
+)
+from mvdirector.planning.prompt_intent import PromptLabels
+from mvdirector.planning.prompt_lint import (
+    _BRACKET_META_TAG_RE,
+    _CAMERA_DYNAMIC_RE,
+    _CAMERA_STATIC_RE,
+    _FRAMING_ANY_RE,
+    _MID_WORD_TRUNCATION_RE,
+    _MOUTH_CLOSED_RE,
+    _MOUTH_HIDING_VISIBILITY,
+    _MOUTH_SINGING_RE,
+    _ORPHAN_PREP_FRAGMENT_RE,
+    _PROSE_LIGHTING_POLARITY_RE,
+    _RAW_SNAKE_ENUM_RE,
+    _SENTENCE_SPLIT_RE,
+    MOTION_MAX_WORDS,
+    STILL_MAX_WORDS,
+    LintIssue,
+    LintReport,
+    lint_manifest_prompts,
+    lint_shot_prompts,
+)
+from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE
+from mvdirector.planning.telemetry import (
+    PromptEventModality,
+    PromptEventSink,
+    PromptQualityEvent,
+    compute_vocal_coverage,
+    emit_prompt_event,
+    sanitize_enum_token,
+    sanitize_rule_slug,
+)
+
+if TYPE_CHECKING:
+    from mvdirector.config import ProjectConfig
+    from mvdirector.models import Analysis
+
+log = logging.getLogger(__name__)
+
+_FRAMING_ORDER: tuple[Framing, ...] = (
+    Framing.CLOSE_UP,
+    Framing.MEDIUM_CLOSE,
+    Framing.MEDIUM,
+    Framing.WIDE,
+)
+
+_DOUBLED_HYPHEN_RE = re.compile(r"\b([a-z]+)-(in|out|up|back)-\2\b", re.IGNORECASE)
+_SPACE_PUNCT_RE = re.compile(r"\s+([,.;!?])")
+_MULTI_PUNCT_RE = re.compile(r"([,;!?])\s*[,;!?]+|(?<!\.)\.\.(?!\.)")
+_DANGLING_ARTICLE_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:a|an|the|with|of|An|The|With|Of)\s*([.,;])",
+)
+_PERIOD_LOWER_RE = re.compile(r"(?<![A-Za-z]\.)(\.\s+)([a-z])")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+
+_REWRITABLE_LINT_RULES: frozenset[str] = frozenset(
+    {
+        "contradictory_framing",
+        "contradictory_lighting",
+        "exterior_indoor_fixture_conflict",
+        "diegetic_text_clash",
+        "contradictory_camera_motion",
+        "contradictory_mouth_state",
+        "cross_section_rule_leak",
+        "prose_axis_trespass",
+        "raw_enum_leak",
+        "bracket_meta_tag_leak",
+        "broken_scrubber_grammar",
+        "orphaned_prepositional_fragment",
+        "mid_word_truncation",
+        "duplicate_compiled_sentence",
+    }
+)
+
+
+@dataclass
+class _ShotSnapshot:
+    """Immutable pre-Pass-B shot state used for atomic rollback."""
+
+    still_prompt: str
+    motion_prompt: str
+    spec: ShotSpec | None
+    framing: Framing
+    shot_type: ShotType
+    lock_mouth: bool
+
+
+@dataclass
+class PromptRepairReport:
+    """Structured report from consolidated Pass A + Pass B plan-time prompt repair."""
+
+    initial_lint: LintReport
+    final_lint: LintReport
+    pass_a_repaired_shot_ids: list[str] = field(default_factory=list)
+    pass_b_repaired_shot_ids: list[str] = field(default_factory=list)
+    pass_b_rolled_back_shot_ids: list[str] = field(default_factory=list)
+    llm_rounds_used: int = 0
+    glitch_findings: list[GlitchFinding] = field(default_factory=list)
+    remaining_glitch_findings: list[GlitchFinding] = field(default_factory=list)
+    audit_conflicts: list[PromptConflict] = field(default_factory=list)
+    coverage_findings: list[CoverageFinding] = field(default_factory=list)
+    events: list[PromptQualityEvent] = field(default_factory=list)
+
+    @property
+    def rewritten_shot_ids(self) -> list[str]:
+        return list(dict.fromkeys([*self.pass_a_repaired_shot_ids, *self.pass_b_repaired_shot_ids]))
+
+
+def _clean_grammar(text: str) -> str:
+    """Normalize punctuation, deduplicate sentences, and remove sanitizer artifacts."""
+    if not text or not text.strip():
+        return ""
+    cleaned = _BRACKET_META_TAG_RE.sub("", text)
+    cleaned = _RAW_SNAKE_ENUM_RE.sub(lambda m: m.group(0).replace("_", " "), cleaned)
+    cleaned = _DOUBLED_HYPHEN_RE.sub(r"\1-\2", cleaned)
+    cleaned = _ORPHAN_PREP_FRAGMENT_RE.sub(".", cleaned)
+    cleaned = _DANGLING_ARTICLE_RE.sub(r"\1", cleaned)
+    cleaned = _MID_WORD_TRUNCATION_RE.sub("", cleaned)
+    cleaned = _SPACE_PUNCT_RE.sub(r"\1", cleaned)
+    cleaned = _MULTI_PUNCT_RE.sub(lambda m: m.group(1) or ".", cleaned)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip(" ,;:")
+    cleaned = _PERIOD_LOWER_RE.sub(lambda m: f"{m.group(1)}{m.group(2).upper()}", cleaned)
+
+    # Deduplicate repeated sentences (order-preserving, case-insensitive).
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for sent in _SENTENCE_SPLIT_RE.split(cleaned):
+        s = sent.strip(" ,;:")
+        if not s:
+            continue
+        key = " ".join(s.rstrip(".!?").split()).casefold()
+        if len(key) >= 16:
+            if key in seen:
+                continue
+            seen.add(key)
+        deduped.append(s)
+
+    joined = " ".join(deduped).strip()
+    joined = _SPACE_PUNCT_RE.sub(r"\1", joined)
+    joined = _MULTI_PUNCT_RE.sub(lambda m: m.group(1) or ".", joined)
+    return _MULTI_SPACE_RE.sub(" ", joined).strip()
+
+
+def _trim_to_sentence_budget(
+    text: str,
+    *,
+    max_words: int,
+    max_chars: int | None = None,
+) -> str:
+    """Trim ``text`` cleanly on sentence boundaries to stay within word/char budgets."""
+    if not text:
+        return ""
+    words = text.split()
+    if len(words) <= max_words and (max_chars is None or len(text) <= max_chars):
+        return text
+
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    kept: list[str] = []
+    for sent in sentences:
+        candidate = " ".join([*kept, sent]).strip()
+        if len(candidate.split()) <= max_words and (
+            max_chars is None or len(candidate) <= max_chars
+        ):
+            kept.append(sent)
+        elif not kept:
+            # First sentence alone exceeds budget: trim on word boundary and finish cleanly.
+            clipped_words = sent.split()[:max_words]
+            clipped = " ".join(clipped_words).rstrip(" ,;:-")
+            if max_chars is not None and len(clipped) > max_chars:
+                clipped = clipped[: max(1, max_chars - 1)].rsplit(" ", 1)[0].rstrip(" ,;:-")
+            if clipped and clipped[-1] not in ".!?":
+                clipped += "."
+            return _clean_grammar(clipped)
+        else:
+            break
+    result = " ".join(kept).strip()
+    return _clean_grammar(result)
+
+
+def _strip_still_trespass(text: str, *, is_closeup_singer: bool) -> str:
+    """Remove framing, lighting-polarity, and close-up lower-body trespass from ``still_scene``."""
+    if not text:
+        return ""
+    updated = _FRAMING_ANY_RE.sub("", text)
+    updated = _PROSE_LIGHTING_POLARITY_RE.sub("", updated)
+    if is_closeup_singer:
+        updated = _CLOSEUP_LOWER_BODY_STAGING_RE.sub("", updated)
+    return _clean_grammar(updated)
+
+
+def _strip_motion_trespass(text: str) -> str:
+    """Remove camera-move and mouth-state trespass from ``motion_action``."""
+    if not text:
+        return ""
+    updated = _CAMERA_DYNAMIC_RE.sub("", text)
+    updated = _CAMERA_STATIC_RE.sub("", updated)
+    updated = _MOUTH_CLOSED_RE.sub("", updated)
+    updated = _MOUTH_SINGING_RE.sub("", updated)
+    return _clean_grammar(updated)
+
+
+def _dedup_tokens(items: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        cleaned = " ".join(str(raw).split()).strip(" ,;")
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
+def _apply_stationary_lipsync_constraint(shot: Shot) -> bool:
+    """Apply stationary lip-sync motion constraint and sync ``shot.spec``."""
+    changed = False
+    constrained_motion = prompts.constrain_stationary_lipsync_motion(shot.motion_prompt)
+    if constrained_motion != shot.motion_prompt:
+        shot.motion_prompt = constrained_motion
+        changed = True
+    if shot.spec is not None:
+        spec_updates: dict[str, Any] = {}
+        if shot.spec.camera_move not in (None, CameraMove.STATIC):
+            spec_updates["camera_move"] = CameraMove.STATIC
+        if shot.spec.motion_action and prompts.has_camera_or_subject_travel(
+            shot.spec.motion_action
+        ):
+            clean_action = prompts.constrain_stationary_lipsync_motion(shot.spec.motion_action)
+            clean_action = _strip_motion_trespass(clean_action)
+            if clean_action != shot.spec.motion_action:
+                spec_updates["motion_action"] = clean_action
+        if spec_updates:
+            shot.spec = shot.spec.model_copy(update=spec_updates)
+            changed = True
+    return changed
+
+
+def _sync_demoted_performance_spec(shot: Shot) -> None:
+    """Keep ``shot.spec`` consistent after demoting a lyric-less lip-sync shot to performance."""
+    if shot.spec is None:
+        return
+    updates: dict[str, Any] = {}
+    if shot.lock_mouth and shot.spec.mouth_state is not MouthStateMode.CLOSED:
+        updates["mouth_state"] = MouthStateMode.CLOSED
+    if shot.spec.motion_action:
+        cleaned = _MOUTH_SINGING_RE.sub("", shot.spec.motion_action)
+        cleaned = _clean_grammar(cleaned)
+        if cleaned != shot.spec.motion_action:
+            updates["motion_action"] = cleaned
+    if updates:
+        shot.spec = shot.spec.model_copy(update=updates)
+
+
+def _snapshot_shot(shot: Shot) -> _ShotSnapshot:
+    return _ShotSnapshot(
+        still_prompt=shot.still_prompt,
+        motion_prompt=shot.motion_prompt,
+        spec=shot.spec.model_copy(deep=True) if shot.spec is not None else None,
+        framing=shot.framing,
+        shot_type=shot.type,
+        lock_mouth=shot.lock_mouth,
+    )
+
+
+def _restore_shot(shot: Shot, snap: _ShotSnapshot) -> None:
+    shot.still_prompt = snap.still_prompt
+    shot.motion_prompt = snap.motion_prompt
+    shot.spec = snap.spec.model_copy(deep=True) if snap.spec is not None else None
+    shot.framing = snap.framing
+    shot.type = snap.shot_type
+    shot.lock_mouth = snap.lock_mouth
+
+
+def _tier0_fields_mutated(before: _ShotSnapshot, after: Shot) -> bool:
+    """True if Pass B altered any Tier 0-owned structural field on ``after``."""
+    if (
+        after.type is not before.shot_type
+        or after.framing is not before.framing
+        or after.lock_mouth != before.lock_mouth
+    ):
+        return True
+    b_spec = before.spec
+    a_spec = after.spec
+    if b_spec is not None and a_spec is not None:
+        for attr in ("framing", "face_visibility", "mouth_state", "camera_move"):
+            if getattr(a_spec, attr) != getattr(b_spec, attr):
+                return True
+    return False
+
+
+def _run_pass_a_deterministic_repair(
+    manifest: Manifest,
+    *,
+    config: ProjectConfig | None = None,
+    analysis: Analysis | None = None,
+    max_still_words: int = STILL_MAX_WORDS,
+    max_motion_words: int = MOTION_MAX_WORDS,
+    max_prompt_chars: int | None = None,
+) -> list[str]:
+    """Pass A deterministic repair (zero LLM tokens). Returns repaired shot IDs."""
+    from mvdirector.planning import planner as _planner
+
+    lipsync_widest = (
+        config.planning.lipsync_widest_framing if config is not None else Framing.MEDIUM_CLOSE
+    )
+    cfg_min_vocal = (
+        config.video.lipsync_min_vocal_fraction
+        if config is not None and config.video.lipsync_min_vocal_fraction is not None
+        else 0.0
+    )
+    min_vocal_frac = max(cfg_min_vocal, 0.45)
+    has_aligned_lyrics = bool(
+        analysis is not None
+        and any(
+            ln.text.strip()
+            and ln.timing_source == "aligned"
+            and ln.start is not None
+            and ln.end is not None
+            and ln.end > ln.start
+            for ln in analysis.lyric_lines
+        )
+    )
+
+    repaired: list[str] = []
+    repaired_set: set[str] = set()
+
+    def _mark(shot_id: str) -> None:
+        if shot_id not in repaired_set:
+            repaired_set.add(shot_id)
+            repaired.append(shot_id)
+
+    stationary_lipsync_ids: set[str] = set()
+
+    for shot in manifest.shots:
+        # 1. Reuse shipped lyricless lip-sync demotion + low aligned-coverage sliver downgrade.
+        if shot.type is ShotType.LIPSYNC:
+            has_other_lipsync = any(
+                s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+            )
+            if _planner.reconcile_lyricless_lipsync_shot(
+                shot, analysis=analysis, has_other_lipsync=has_other_lipsync
+            ):
+                _sync_demoted_performance_spec(shot)
+                _mark(shot.id)
+            elif has_aligned_lyrics and has_other_lipsync and not (shot.lyrics or "").strip():
+                _, ratio, bucket = compute_vocal_coverage(shot, analysis)
+                if bucket in ("none", "low") or ratio < min_vocal_frac:
+                    log.info(
+                        "%s: Pass A downgrading low-coverage lyric-less lipsync sliver "
+                        "(coverage=%.0f%%) to mouth-locked performance",
+                        shot.id,
+                        ratio * 100.0,
+                    )
+                    shot.type = ShotType.PERFORMANCE
+                    shot.singers = []
+                    shot.lock_mouth = True
+                    shot.requires_audio_input = False
+                    if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
+                        shot.video_role = None
+                    _sync_demoted_performance_spec(shot)
+                    _mark(shot.id)
+
+        # 2. Typed ShotSpec lip-sync Tier 0 consistency (never relaxes Tier 0).
+        if shot.type is ShotType.LIPSYNC:
+            if _FRAMING_ORDER.index(shot.framing) > _FRAMING_ORDER.index(lipsync_widest):
+                shot.framing = lipsync_widest
+                if shot.spec is not None:
+                    shot.spec = shot.spec.model_copy(update={"framing": lipsync_widest})
+                _mark(shot.id)
+            if shot.spec is not None:
+                spec_updates: dict[str, Any] = {}
+                if shot.spec.framing is not None and _FRAMING_ORDER.index(
+                    shot.spec.framing
+                ) > _FRAMING_ORDER.index(lipsync_widest):
+                    spec_updates["framing"] = lipsync_widest
+                    shot.framing = lipsync_widest
+                if (
+                    shot.spec.face_visibility is not None
+                    and shot.spec.face_visibility in _MOUTH_HIDING_VISIBILITY
+                ):
+                    spec_updates["face_visibility"] = FaceVisibilityMode.FRONTAL
+                if not shot.lock_mouth and shot.spec.mouth_state is MouthStateMode.CLOSED:
+                    spec_updates["mouth_state"] = MouthStateMode.SINGING
+                if spec_updates:
+                    shot.spec = shot.spec.model_copy(update=spec_updates)
+                    _mark(shot.id)
+
+        # 3. Stationary lip-sync motion sync (reusing shipped constrain_stationary_lipsync_motion).
+        if (
+            shot.type is ShotType.LIPSYNC
+            and config is not None
+            and not _planner._shot_profile_supports_camera_motion(shot, config, manifest)
+        ):
+            stationary_lipsync_ids.add(shot.id)
+            if _apply_stationary_lipsync_constraint(shot):
+                _mark(shot.id)
+
+        # 4. Strip prose-axis trespass, fix grammar hygiene, dedup negatives, trim budgets.
+        eff_framing = (
+            shot.spec.framing
+            if shot.spec is not None and shot.spec.framing is not None
+            else shot.framing
+        )
+        is_closeup_singer = eff_framing is Framing.CLOSE_UP and shot.type.shows_singer
+
+        if shot.spec is not None:
+            spec_updates = {}
+            if shot.spec.still_scene:
+                new_scene = _strip_still_trespass(
+                    shot.spec.still_scene, is_closeup_singer=is_closeup_singer
+                )
+                new_scene = _trim_to_sentence_budget(
+                    new_scene, max_words=max_still_words, max_chars=max_prompt_chars
+                )
+                if new_scene != shot.spec.still_scene:
+                    spec_updates["still_scene"] = new_scene
+            if shot.spec.motion_action:
+                new_action = _strip_motion_trespass(shot.spec.motion_action)
+                new_action = _trim_to_sentence_budget(
+                    new_action, max_words=max_motion_words, max_chars=max_prompt_chars
+                )
+                if new_action != shot.spec.motion_action:
+                    spec_updates["motion_action"] = new_action
+            if shot.spec.negative_additions:
+                deduped_neg = _dedup_tokens(shot.spec.negative_additions)
+                if deduped_neg != shot.spec.negative_additions:
+                    spec_updates["negative_additions"] = deduped_neg
+            if spec_updates:
+                shot.spec = shot.spec.model_copy(update=spec_updates)
+                _mark(shot.id)
+
+        # Clean legacy prose fields as well when they contain hygiene/budget issues.
+        if shot.still_prompt:
+            cleaned_still = _clean_grammar(shot.still_prompt)
+            cleaned_still = _trim_to_sentence_budget(
+                cleaned_still, max_words=max_still_words, max_chars=max_prompt_chars
+            )
+            if cleaned_still != shot.still_prompt:
+                shot.still_prompt = cleaned_still
+                _mark(shot.id)
+        if shot.motion_prompt:
+            cleaned_motion = _clean_grammar(shot.motion_prompt)
+            cleaned_motion = _trim_to_sentence_budget(
+                cleaned_motion, max_words=max_motion_words, max_chars=max_prompt_chars
+            )
+            if cleaned_motion != shot.motion_prompt:
+                shot.motion_prompt = cleaned_motion
+                _mark(shot.id)
+
+    # 5. Diversify runs of >3 consecutive identical-framing stationary lip-sync shots when safe.
+    if lipsync_widest is not Framing.CLOSE_UP and len(stationary_lipsync_ids) > 3:
+        run_count = 0
+        prev_framing: Framing | None = None
+        for shot in manifest.shots:
+            is_stationary_solo = (
+                shot.type is ShotType.LIPSYNC
+                and shot.id in stationary_lipsync_ids
+                and len(shot.singers) <= 1
+                and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+            )
+            if not is_stationary_solo:
+                run_count = 0
+                prev_framing = None
+                continue
+            if shot.framing is prev_framing:
+                run_count += 1
+                if run_count > 3:
+                    alt = (
+                        Framing.MEDIUM_CLOSE
+                        if shot.framing is Framing.CLOSE_UP
+                        else Framing.CLOSE_UP
+                    )
+                    shot.framing = alt
+                    if shot.spec is not None:
+                        shot.spec = shot.spec.model_copy(update={"framing": alt})
+                    _planner._reconcile_shot_framing_prompts(shot)
+                    _mark(shot.id)
+                    prev_framing = alt
+                    run_count = 1
+            else:
+                prev_framing = shot.framing
+                run_count = 1
+
+    return repaired
+
+
+def _lint_issue_to_glitch_finding(issue: LintIssue) -> GlitchFinding | None:
+    """Convert an error-severity shot ``LintIssue`` into a ``GlitchFinding`` for Pass B."""
+    if issue.severity != "error" or issue.rule not in _REWRITABLE_LINT_RULES:
+        return None
+    if issue.modality == "still":
+        field_name: Literal["still_prompt", "motion_prompt"] = "still_prompt"
+    elif issue.modality == "motion":
+        field_name = "motion_prompt"
+    else:
+        return None
+    return GlitchFinding(
+        shot_id=issue.shot_id,
+        field=field_name,
+        rule_id=issue.rule,
+        matched=issue.snippet or issue.rule,
+        reason=issue.message,
+        rewrite_guidance=(
+            f"Fix the {issue.rule.replace('_', ' ')} defect in {field_name} while preserving "
+            "the shot's story beat and keeping all typed framing/camera/mouth axes intact."
+        ),
+    )
+
+
+def _shot_error_count(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    mirror_allowed: bool,
+    char_names: Sequence[str],
+    labels: PromptLabels | None,
+    max_still_words: int,
+    max_motion_words: int,
+    max_prompt_chars: int | None,
+) -> int:
+    still_p = prompts.compose_still_prompt(manifest, shot)
+    motion_p = prompts.compose_motion_prompt(manifest, shot)
+    lint_errs = sum(
+        1
+        for i in lint_shot_prompts(
+            manifest,
+            shot,
+            still_prompt=still_p,
+            motion_prompt=motion_p,
+            max_still_words=max_still_words,
+            max_motion_words=max_motion_words,
+            max_prompt_chars=max_prompt_chars,
+        )
+        if i.severity == "error"
+    )
+    glitch_errs = len(
+        lint_shot_glitches(shot, mirror_motif_allowed=mirror_allowed, character_names=char_names)
+    )
+    intent_errs = len(lint_shot_intent(manifest, shot, labels))
+    return lint_errs + glitch_errs + intent_errs
+
+
+def _issue_key(issue: LintIssue) -> tuple[str, str, str]:
+    return (issue.shot_id, issue.modality, issue.rule)
+
+
+def _modality_for_event(modality: str) -> PromptEventModality:
+    if modality == "still":
+        return "still"
+    if modality == "motion":
+        return "motion"
+    return "both"
+
+
+def repair_manifest_prompts(
+    manifest: Manifest,
+    *,
+    config: ProjectConfig | None = None,
+    analysis: Analysis | None = None,
+    llm: LLMClient | None = None,
+    prompt_labels: Mapping[str, PromptLabels] | None = None,
+    overlay_hook: Any | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
+    include_bible: bool = True,
+    include_asset_prompts: bool = True,
+    max_still_words: int = STILL_MAX_WORDS,
+    max_motion_words: int = MOTION_MAX_WORDS,
+    max_prompt_chars: int | None = None,
+) -> PromptRepairReport:
+    """Run unified static lint + Pass A deterministic repair + consolidated Pass B LLM repair.
+
+    Replaces the separate glitch-guard and composed-prompt-audit rewrite passes with one
+    orchestrator sharing ``config.planning.llm_repair_budget`` (default 1 round, <=12 shots,
+    error-severity only) and atomic per-shot rollback.
+    """
+    from mvdirector.planning import glitch_guard as _gg
+    from mvdirector.planning import planner as _planner
+
+    shots_by_id = {s.id: s for s in manifest.shots}
+
+    # 1. Initial unified lint (fast deterministic scan).
+    initial_lint = lint_manifest_prompts(
+        manifest,
+        analysis=analysis,
+        include_bible=include_bible,
+        include_asset_prompts=include_asset_prompts,
+        max_still_words=max_still_words,
+        max_motion_words=max_motion_words,
+        max_prompt_chars=max_prompt_chars,
+    )
+    initial_glitches = lint_manifest_glitches(manifest, prompt_labels=prompt_labels)
+    coverage_findings = lint_reference_coverage(manifest)
+
+    auto_repair_enabled = True if config is None else bool(config.planning.auto_repair_prompts)
+    pass_a_ids: list[str] = []
+    if auto_repair_enabled:
+        pass_a_ids = _run_pass_a_deterministic_repair(
+            manifest,
+            config=config,
+            analysis=analysis,
+            max_still_words=max_still_words,
+            max_motion_words=max_motion_words,
+            max_prompt_chars=max_prompt_chars,
+        )
+
+    # Skip redundant re-compose/re-lint on clean plans where Pass A made zero changes.
+    if pass_a_ids:
+        post_a_lint = lint_manifest_prompts(
+            manifest,
+            analysis=analysis,
+            include_bible=include_bible,
+            include_asset_prompts=include_asset_prompts,
+            max_still_words=max_still_words,
+            max_motion_words=max_motion_words,
+            max_prompt_chars=max_prompt_chars,
+        )
+        post_a_glitches = lint_manifest_glitches(manifest, prompt_labels=prompt_labels)
+    else:
+        post_a_lint = initial_lint
+        post_a_glitches = initial_glitches
+
+    # Optional composed-prompt audit extraction (never runs its own separate rewrite pass).
+    audit_mode = config.planning.audit_composed_prompts if config is not None else "off"
+    audit_conflicts: list[PromptConflict] = []
+    if audit_mode != "off" and llm is not None:
+        audit_report = audit_composed_prompts(
+            manifest,
+            llm,
+            config=config,
+            rewrite=False,
+            overlay_hook=overlay_hook,
+        )
+        audit_conflicts = list(audit_report.conflicts)
+
+    # 2. Merge remaining error-severity lint findings + glitches + audit conflicts for Pass B.
+    findings_by_shot: dict[str, list[GlitchFinding]] = {}
+    seen_finding_keys: dict[str, set[tuple[str, str]]] = {}
+
+    def _add_finding(finding: GlitchFinding) -> None:
+        if finding.shot_id not in shots_by_id:
+            return
+        fkey = (finding.field, finding.rule_id)
+        seen = seen_finding_keys.setdefault(finding.shot_id, set())
+        if fkey in seen:
+            return
+        seen.add(fkey)
+        findings_by_shot.setdefault(finding.shot_id, []).append(finding)
+
+    for gf in post_a_glitches:
+        _add_finding(gf)
+    for issue in post_a_lint.issues:
+        converted = _lint_issue_to_glitch_finding(issue)
+        if converted is not None:
+            _add_finding(converted)
+    if audit_mode == "rewrite":
+        for conflict in audit_conflicts:
+            if conflict.composer_only:
+                continue
+            shot = shots_by_id.get(conflict.shot_id)
+            if shot is not None:
+                _add_finding(conflict_to_glitch_finding(shot, conflict))
+
+    # 3. Consolidated Pass B LLM repair under shared budget with atomic rollback.
+    max_rounds = config.planning.llm_repair_budget.max_rounds if config is not None else 1
+    max_shots = config.planning.llm_repair_budget.max_shots if config is not None else 12
+
+    pass_b_repaired: list[str] = []
+    pass_b_rolled_back: list[str] = []
+    llm_rounds_used = 0
+
+    if (
+        auto_repair_enabled
+        and llm is not None
+        and max_rounds > 0
+        and max_shots > 0
+        and findings_by_shot
+    ):
+        mirror_allowed = _gg._bible_centers_on_mirror(manifest.visual_bible)
+        char_names = _gg._manifest_character_names(manifest)
+
+        # Rank by finding count descending, tie-breaking by manifest order.
+        order_index = {s.id: idx for idx, s in enumerate(manifest.shots)}
+        ranked_ids = sorted(
+            findings_by_shot.keys(),
+            key=lambda sid: (-len(findings_by_shot[sid]), order_index.get(sid, 0)),
+        )[:max_shots]
+
+        for _round_idx in range(max_rounds):
+            targets = [
+                (shots_by_id[sid], findings_by_shot[sid])
+                for sid in ranked_ids
+                if sid in findings_by_shot and findings_by_shot[sid]
+            ]
+            if not targets:
+                break
+
+            snapshots = {shot.id: _snapshot_shot(shot) for shot, _ in targets}
+            labels_by_id = prompt_labels or {}
+            pre_counts = {
+                shot.id: max(
+                    _shot_error_count(
+                        manifest,
+                        shot,
+                        mirror_allowed=mirror_allowed,
+                        char_names=char_names,
+                        labels=labels_by_id.get(shot.id),
+                        max_still_words=max_still_words,
+                        max_motion_words=max_motion_words,
+                        max_prompt_chars=max_prompt_chars,
+                    ),
+                    len(fs),
+                )
+                for shot, fs in targets
+            }
+
+            llm_rounds_used += 1
+            rewritten_ids = rewrite_flagged_shots(
+                targets,
+                llm,
+                max_batch_size=max(len(targets), max_shots),
+                cache_system=True,
+            )
+            if not rewritten_ids:
+                break
+
+            next_findings: dict[str, list[GlitchFinding]] = {}
+            for sid in rewritten_ids:
+                shot = shots_by_id[sid]
+                snap = snapshots[sid]
+                if _tier0_fields_mutated(snap, shot):
+                    log.warning(
+                        "%s: Pass B attempted to mutate Tier 0 field; rolling back atomically.",
+                        sid,
+                    )
+                    _restore_shot(shot, snap)
+                    if sid not in pass_b_rolled_back:
+                        pass_b_rolled_back.append(sid)
+                    continue
+
+                # Re-apply stationary lip-sync constraint if Pass B reintroduced travel.
+                if (
+                    shot.type is ShotType.LIPSYNC
+                    and config is not None
+                    and not _planner._shot_profile_supports_camera_motion(shot, config, manifest)
+                ):
+                    _apply_stationary_lipsync_constraint(shot)
+
+                post_err = _shot_error_count(
+                    manifest,
+                    shot,
+                    mirror_allowed=mirror_allowed,
+                    char_names=char_names,
+                    labels=None,
+                    max_still_words=max_still_words,
+                    max_motion_words=max_motion_words,
+                    max_prompt_chars=max_prompt_chars,
+                )
+                if post_err >= pre_counts[sid]:
+                    log.info(
+                        "%s: Pass B did not strictly lower error count (%d -> %d); "
+                        "rolling back atomically.",
+                        sid,
+                        pre_counts[sid],
+                        post_err,
+                    )
+                    _restore_shot(shot, snap)
+                    if sid not in pass_b_rolled_back:
+                        pass_b_rolled_back.append(sid)
+                    continue
+
+                _planner._reconcile_shot_framing_prompts(shot)
+                if sid not in pass_b_repaired:
+                    pass_b_repaired.append(sid)
+                if post_err > 0:
+                    rem = lint_shot_glitches(
+                        shot, mirror_motif_allowed=mirror_allowed, character_names=char_names
+                    )
+                    if rem:
+                        next_findings[sid] = rem
+
+            findings_by_shot = next_findings
+            if not findings_by_shot:
+                break
+
+    # 4. Final lint + telemetry emission (only re-lint if Pass B accepted any changes).
+    if pass_b_repaired:
+        final_lint = lint_manifest_prompts(
+            manifest,
+            analysis=analysis,
+            include_bible=include_bible,
+            include_asset_prompts=include_asset_prompts,
+            max_still_words=max_still_words,
+            max_motion_words=max_motion_words,
+            max_prompt_chars=max_prompt_chars,
+        )
+        rewritten_set = set(pass_b_repaired)
+        cur_labels = (
+            {sid: lab for sid, lab in prompt_labels.items() if sid not in rewritten_set}
+            if prompt_labels
+            else None
+        )
+        remaining_glitches = lint_manifest_glitches(manifest, prompt_labels=cur_labels)
+    else:
+        final_lint = post_a_lint
+        remaining_glitches = post_a_glitches
+
+    # Emit structured plan_lint telemetry events (fail-open).
+    post_a_issue_keys = {_issue_key(i) for i in post_a_lint.issues}
+    final_issue_keys = {_issue_key(i) for i in final_lint.issues}
+    events: list[PromptQualityEvent] = []
+
+    for issue in initial_lint.issues:
+        key = _issue_key(issue)
+        if key not in post_a_issue_keys:
+            action = "auto_repaired"
+        elif key not in final_issue_keys:
+            action = "llm_repaired"
+        else:
+            action = "unresolved"
+        shot_obj = shots_by_id.get(issue.shot_id)
+        ev = PromptQualityEvent(
+            stage="plan_lint",
+            modality=_modality_for_event(issue.modality),
+            shot_id=sanitize_enum_token(issue.shot_id) or "manifest",
+            shot_type=shot_obj.type.value if shot_obj is not None else "",
+            rule_or_check=sanitize_rule_slug(issue.rule),
+            severity=issue.severity,
+            action_taken=action,
+        )
+        events.append(ev)
+        emit_prompt_event(prompt_event_sink, ev)
+
+    post_a_glitch_keys = {(g.shot_id, g.field, g.rule_id) for g in post_a_glitches}
+    final_glitch_keys = {(g.shot_id, g.field, g.rule_id) for g in remaining_glitches}
+    for gf in initial_glitches:
+        gkey = (gf.shot_id, gf.field, gf.rule_id)
+        if gkey not in post_a_glitch_keys:
+            action = "auto_repaired"
+        elif gkey not in final_glitch_keys:
+            action = "llm_repaired"
+        else:
+            action = "unresolved"
+        shot_obj = shots_by_id.get(gf.shot_id)
+        ev = PromptQualityEvent(
+            stage="plan_lint",
+            modality="still" if gf.field == "still_prompt" else "motion",
+            shot_id=sanitize_enum_token(gf.shot_id) or "manifest",
+            shot_type=shot_obj.type.value if shot_obj is not None else "",
+            rule_or_check=sanitize_rule_slug(gf.rule_id),
+            severity="error",
+            action_taken=action,
+        )
+        events.append(ev)
+        emit_prompt_event(prompt_event_sink, ev)
+
+    for cov in coverage_findings:
+        first_shot = cov.shot_ids[0] if cov.shot_ids else "manifest"
+        ev = PromptQualityEvent(
+            stage="plan_lint",
+            modality="still",
+            shot_id=sanitize_enum_token(first_shot) or "manifest",
+            rule_or_check="reference_coverage_gap",
+            severity="warning",
+            action_taken="reported",
+            metadata={"entity_kind": sanitize_enum_token(cov.entity_kind) or "unknown"},
+        )
+        events.append(ev)
+        emit_prompt_event(prompt_event_sink, ev)
+
+    return PromptRepairReport(
+        initial_lint=initial_lint,
+        final_lint=final_lint,
+        pass_a_repaired_shot_ids=pass_a_ids,
+        pass_b_repaired_shot_ids=pass_b_repaired,
+        pass_b_rolled_back_shot_ids=pass_b_rolled_back,
+        llm_rounds_used=llm_rounds_used,
+        glitch_findings=initial_glitches,
+        remaining_glitch_findings=remaining_glitches,
+        audit_conflicts=audit_conflicts,
+        coverage_findings=coverage_findings,
+        events=events,
+    )

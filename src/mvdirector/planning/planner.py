@@ -50,10 +50,12 @@ from mvdirector.models import (
     Analysis,
     AssetState,
     AudioSlice,
+    CameraMove,
     Character,
     Framing,
     ImageRole,
     Manifest,
+    MouthStateMode,
     PaletteMode,
     PropDesign,
     SectionBeat,
@@ -74,9 +76,8 @@ from mvdirector.models import (
 )
 from mvdirector.planning import coverage as coverage_mod
 from mvdirector.planning import prompts
-from mvdirector.planning.glitch_guard import guard_manifest_glitches
-from mvdirector.planning.prompt_audit import audit_composed_prompts
 from mvdirector.planning.prompt_intent import PromptLabels
+from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.segmenter import (
     dominant_voice,
     editorial_lock_spans,
@@ -85,6 +86,7 @@ from mvdirector.planning.segmenter import (
     segment,
     voice_activity_in_span,
 )
+from mvdirector.planning.telemetry import PromptEventSink
 
 log = logging.getLogger(__name__)
 
@@ -1386,6 +1388,7 @@ def direct_manifest_shots(
     exclusions: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
     explicit_asl_sections: set[str] | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> Manifest:
     """Direct beat-locked shots using an existing (possibly user-edited) treatment manifest."""
     config, lyrics_text, style_text, merged_exclusions, solo_vocals = _prepare_planning_inputs(
@@ -1471,6 +1474,7 @@ def direct_manifest_shots(
         voice_map=voice_map,
         style_text=style_text,
         solo_vocals=solo_vocals,
+        prompt_event_sink=prompt_event_sink,
     )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
     lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
@@ -1527,6 +1531,7 @@ def build_manifest(
     audio_llm: LLMClient | None = None,
     exclusions: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> Manifest:
     manifest, explicit_asl_sections = _build_treatment_internal(
         config,
@@ -1549,6 +1554,7 @@ def build_manifest(
         exclusions=exclusions,
         on_milestone=on_milestone,
         explicit_asl_sections=explicit_asl_sections,
+        prompt_event_sink=prompt_event_sink,
     )
 
 
@@ -4085,6 +4091,7 @@ def _direct_shots(
     voice_map: dict[str, str] | None = None,
     style_text: str = "",
     solo_vocals: bool | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> None:
     effective_solo_vocals = (
         solo_vocals
@@ -4453,29 +4460,6 @@ def _direct_shots(
             f"{unavailable_fallback_shots}/{len(manifest.shots)} shots ({unavailable_exc})."
         ) from unavailable_exc
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
-    glitch_report = guard_manifest_glitches(
-        manifest,
-        llm=llm,
-        prompt_labels={
-            sid: creative.prompt_labels
-            for sid, creative in creative_by_id.items()
-            if creative.prompt_labels is not None
-        },
-    )
-    if glitch_report.rewritten_shot_ids:
-        rewritten_set = set(glitch_report.rewritten_shot_ids)
-        for shot in manifest.shots:
-            if shot.id in rewritten_set:
-                _reconcile_shot_framing_prompts(shot)
-    audit_mode = config.planning.audit_composed_prompts
-    if audit_mode != "off" and llm is not None:
-        audit = audit_composed_prompts(
-            manifest, llm, config=config, rewrite=audit_mode == "rewrite"
-        )
-        audit_rewritten = set(audit.rewritten_shot_ids)
-        for shot in manifest.shots:
-            if shot.id in audit_rewritten:
-                _reconcile_shot_framing_prompts(shot)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
         if shot.type is ShotType.LIPSYNC:
@@ -4498,6 +4482,32 @@ def _direct_shots(
             shot, config, manifest
         ):
             shot.motion_prompt = prompts.constrain_stationary_lipsync_motion(shot.motion_prompt)
+            if shot.spec is not None:
+                shot.spec = shot.spec.model_copy(
+                    update={
+                        "camera_move": CameraMove.STATIC,
+                        "motion_action": shot.motion_prompt.removesuffix(
+                            " Steady locked-off camera."
+                        ).strip(),
+                    }
+                )
+    repair_report = repair_manifest_prompts(
+        manifest,
+        config=config,
+        analysis=analysis,
+        llm=llm,
+        prompt_labels={
+            sid: creative.prompt_labels
+            for sid, creative in creative_by_id.items()
+            if creative.prompt_labels is not None
+        },
+        prompt_event_sink=prompt_event_sink,
+    )
+    if repair_report.rewritten_shot_ids:
+        rewritten_set = set(repair_report.rewritten_shot_ids)
+        for shot in manifest.shots:
+            if shot.id in rewritten_set:
+                _reconcile_shot_framing_prompts(shot)
     for warning in check_consecutive_camera_repetition(manifest.shots):
         log.warning("Camera anti-repetition: %s", warning)
     for repair_note in repair_axis_continuity(manifest.shots):
@@ -5621,6 +5631,8 @@ def reconcile_lipsync_non_face_shot(shot: Shot, *, has_other_lipsync: bool) -> b
     shot.requires_audio_input = False
     if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
         shot.video_role = None
+    if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
+        shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 
@@ -5701,6 +5713,8 @@ def reconcile_lyricless_lipsync_shot(
     shot.requires_audio_input = False
     if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
         shot.video_role = None
+    if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
+        shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 
