@@ -36,11 +36,12 @@ progress.
 
 ## Public surface
 
-Semver applies (`v1.0.0+`). Breaking changes to these public names require a major release, and the changelog lists every change. These names are public:
+Semver applies (`v2.0.0+`; manifests are written at `MANIFEST_SCHEMA_VERSION = 2` while `SUPPORTED_MANIFEST_SCHEMA_VERSIONS = (1, 2)` keeps v1 manifests readable via the fallback path). Breaking changes to these public names require a major release, and the changelog lists every change. These names are public:
 
 | Name | Purpose |
 | --- | --- |
-| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails. |
+| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails; `generate`, `regenerate_still`, and `repair_still` also accept `overlay_hook`, `prompt_event_sink`, and `attempt_cost_estimator` (`plan` and `plan_shots_from_treatment` accept `prompt_event_sink`). |
+| `use_profile_filter` / `ProfileFilterHook` | `ContextVar`-scoped workflow profile eligibility filter (`mvdirector.api.use_profile_filter`) letting host applications enforce custom routing or policy checks without embedding host-specific gating in OSS core. |
 | `Project` | A workspace folder plus its config, state store and asset storage. |
 | `StateStore` | Where `analysis` and `manifest` live, plus the single-writer lock. |
 | `AssetStorage` | Hook for synchronizing the local workspace with external storage. |
@@ -99,6 +100,32 @@ api.generate(project, kinds, comfy_provider=MyComfyProvider())
 
 Every `api` function accepts a `Project` in place of a folder path. A `review_mode=` override
 applies to that call only; the `Project` you pass in is never modified.
+
+### Host hooks (profile filtering, prompt overlays, telemetry, cost, and remote QC)
+
+Host applications embedding `mvdirector` can plug in additional runtime hooks without modifying OSS
+core internals:
+
+- **Profile filtering (`mvdirector.api.use_profile_filter`):** Bind a `ProfileFilterHook` in a
+  `ContextVar` scope to approve or exclude workflow profiles based on host-level policies or
+  `profile.extensions` metadata.
+- **Prompt overlays & validated rules (`overlay_hook`, `RuleProposal`):** Pass a
+  `PromptOverlayHook` to `api.generate`, `api.regenerate_still`, or `api.repair_still` to inject
+  scoped directives (section styles, co-director cues, diegetic text) into Stage 2 resolution
+  (`resolver.py`) while respecting Tier 0 hard constraints. Validate persisted org/project learned
+  rules with `validate_rule_proposal(RuleProposal(...))` before activating them.
+- **Privacy-safe prompt telemetry (`prompt_event_sink`):** Pass a `PromptEventSink` to `api.plan`,
+  `api.plan_shots_from_treatment`, `api.generate`, `api.regenerate_still`, or `api.repair_still` to
+  receive strictly typed `PromptQualityEvent` records containing bounded enum/slug tokens only (no
+  raw prose, lyrics, or secrets).
+- **Per-attempt cost estimation (`attempt_cost_estimator`):** Pass a callable to `api.generate`,
+  `api.regenerate_still`, or `api.repair_still` so budgeted structural QC retries
+  (`retry.max_qc_cost_per_shot_usd`) can enforce real host-side per-attempt cost ceilings.
+- **Remote deterministic QC (`mvdirector.qc.remote.use_remote_local_qc`):** Bind a
+  `RemoteLocalQCExecutor` so deterministic `ImageQC`/`VideoQC` checks (dimensions, sharpness, face
+  presence/framing, lip-sync, temporal, continuity) run on an out-of-process worker without loading
+  face or lip-sync models in the host process (falling back lazily in-process if the executor
+  returns `None`).
 
 ### Entry-point plugins (`plugins`)
 
