@@ -353,9 +353,20 @@ def _run_pass_a_deterministic_repair(
     max_still_words: int = STILL_MAX_WORDS,
     max_motion_words: int = MOTION_MAX_WORDS,
     max_prompt_chars: int | None = None,
+    initial_lint_issues: Sequence[LintIssue] | None = None,
 ) -> list[str]:
     """Pass A deterministic repair (zero LLM tokens). Returns repaired shot IDs."""
     from mvdirector.planning import planner as _planner
+
+    flagged_shot_ids: set[str] | None = None
+    broll_cast_flagged_ids: set[str] | None = None
+    if initial_lint_issues is not None:
+        flagged_shot_ids = {issue.shot_id for issue in initial_lint_issues}
+        broll_cast_flagged_ids = {
+            issue.shot_id
+            for issue in initial_lint_issues
+            if issue.rule == "broll_names_unbound_character"
+        }
 
     lipsync_widest = (
         config.planning.lipsync_widest_framing if config is not None else Framing.MEDIUM_CLOSE
@@ -424,6 +435,7 @@ def _run_pass_a_deterministic_repair(
             and manifest.characters
             and not shot.characters
             and not shot.character
+            and (broll_cast_flagged_ids is None or shot.id in broll_cast_flagged_ids)
         ):
             text_parts = [shot.still_prompt, shot.motion_prompt]
             if shot.spec is not None:
@@ -482,6 +494,8 @@ def _run_pass_a_deterministic_repair(
                 _mark(shot.id)
 
         # 4. Strip prose-axis trespass, fix grammar hygiene, dedup negatives, trim budgets.
+        # Skip expensive regex scrubbing on shots that passed initial static lint cleanly.
+        needs_prose_scrub = flagged_shot_ids is None or shot.id in flagged_shot_ids
         eff_framing = (
             shot.spec.framing
             if shot.spec is not None and shot.spec.framing is not None
@@ -491,7 +505,7 @@ def _run_pass_a_deterministic_repair(
 
         if shot.spec is not None:
             spec_updates = {}
-            if shot.spec.still_scene:
+            if needs_prose_scrub and shot.spec.still_scene:
                 new_scene = _strip_still_trespass(
                     shot.spec.still_scene, is_closeup_singer=is_closeup_singer
                 )
@@ -500,7 +514,7 @@ def _run_pass_a_deterministic_repair(
                 )
                 if new_scene != shot.spec.still_scene:
                     spec_updates["still_scene"] = new_scene
-            if shot.spec.motion_action:
+            if needs_prose_scrub and shot.spec.motion_action:
                 new_action = _strip_motion_trespass(shot.spec.motion_action)
                 new_action = _trim_to_sentence_budget(
                     new_action, max_words=max_motion_words, max_chars=max_prompt_chars
@@ -516,7 +530,7 @@ def _run_pass_a_deterministic_repair(
                 _mark(shot.id)
 
         # Clean legacy prose fields as well when they contain hygiene/budget issues.
-        if shot.still_prompt:
+        if needs_prose_scrub and shot.still_prompt:
             cleaned_still = _clean_grammar(shot.still_prompt)
             cleaned_still = _trim_to_sentence_budget(
                 cleaned_still, max_words=max_still_words, max_chars=max_prompt_chars
@@ -524,7 +538,7 @@ def _run_pass_a_deterministic_repair(
             if cleaned_still != shot.still_prompt:
                 shot.still_prompt = cleaned_still
                 _mark(shot.id)
-        if shot.motion_prompt:
+        if needs_prose_scrub and shot.motion_prompt:
             cleaned_motion = _clean_grammar(shot.motion_prompt)
             cleaned_motion = _trim_to_sentence_budget(
                 cleaned_motion, max_words=max_motion_words, max_chars=max_prompt_chars
@@ -687,6 +701,7 @@ def repair_manifest_prompts(
             max_still_words=max_still_words,
             max_motion_words=max_motion_words,
             max_prompt_chars=max_prompt_chars,
+            initial_lint_issues=initial_lint.issues,
         )
 
     # Skip redundant re-compose/re-lint on clean plans where Pass A made zero changes.
