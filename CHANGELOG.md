@@ -6,8 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-18
+
+Major release introducing the typed **Prompt Pipeline v2.0** compiler (`Decide -> Resolve -> Render`, Manifest Schema v2) and removing commercial pricing, licensing, and cost-tier policy gating from the OSS core.
+
+### Breaking Changes
+
+- **Prompt Pipeline v2.0 & Manifest Schema v2 (`MANIFEST_SCHEMA_VERSION = 2`, `#190`):** replaced legacy regex-stacked prompt assembly with the structured `ShotSpec` -> `resolver.py` -> `renderer.py` compiler. Manifests are written as `schema_version = 2` (v1 manifests remain readable via `SUPPORTED_MANIFEST_SCHEMA_VERSIONS = (1, 2)` and the legacy fallback path). Removed dead modules `planning/world_state.py` and `planning/multicut.py` and superseded legacy prompt sanitizer helpers.
+- **Removed commercial licensing and cost-tier gating from OSS core (`comfy/profiles.py`, `comfy/router.py`, `config.py`, `bench/`, `cli.py`, `#191`):** removed `LicenseSpec`, `cost_tier`, commercial-use / territory / revenue-cap policy fields, and cost-tier routing flags from OSS models, CLI, and `mvd bench`. Pre-2.0 `.bindings.json` / profile metadata containing `profile.license` or `resources.cost_tier` is automatically migrated into `profile.extensions` with a deprecation warning (and removed `policy` gating keys are dropped with a warning) so host applications can evaluate them via `ProfileFilterHook`.
+
+### Added
+
+- **Typed Prompt Compiler (`planning/resolver.py`, `planning/renderer.py`, `models.py`, `#190`):** introduced hybrid `ShotSpec`, `RawPromptOverride`, `RuleProposal`, `ClampRecord`, per-set `is_exterior`/`lighting`, `VisualBible.{is_realistic_style, lighting_polarity, section_rules}`, Tier 0 non-overridable hard constraints (content safety across all resolved fields, model capability clamps, and lip-sync framing/mouth floors), budgeted structural QC retries (per-field, per-shot, and anti-oscillation guards), `cacheable=True` LLM prefix blocks, and regenerated `schemas/manifest.schema.json` + `examples/manifest.example.json`.
+- **Static prompt linter and canary corpus (`bench/`, `#190`):** added the static prompt contradiction linter and a 15-song canary corpus for verifying prompt hygiene and regressions across genres.
+- **Host profile filtering hook (`comfy/router.ProfileFilterHook`, `use_profile_filter`, `#191`):** added a `ContextVar`-scoped extension hook allowing host applications to inject custom profile eligibility filters without embedding commercial gating in OSS core.
+
 ### Changed
-- **`latest` tag is now CI-gated.** The "Update latest tag" workflow runs when CI completes for a push to `main` and moves `latest` to that commit only if the run passed, and only forward (a slower run for an older commit never rolls it back). songfilm and songfilm-enterprise install mvdirector from `latest`, so they only pick up green builds; new changes no longer need a release tag to reach them.
+
+- **`latest` tag is now CI-gated (`#189`):** the "Update latest tag" workflow runs when CI completes for a push to `main` and moves `latest` to that commit only if the run passed, and only forward (a slower run for an older commit never rolls it back). `songfilm` and `songfilm-enterprise` install `mvdirector` from `latest`, so they only pick up green builds; new changes no longer need a release tag to reach them.
+- **Bundled workflow templates (`templates/workflows/*.bindings.json`, `#190`, `#191`):** added declarative `prompt_dialect` metadata and removed commercial licensing/cost-tier fields from OSS templates.
+
+### Fixed
+
+- **Single-vantage sets, intact plates, and preflight coverage (`planning/planner.py`, `planning/prompts.py`, `generation/preflight.py`, `#188`):** enforced single-vantage sets and intact set plates, hardened stationary lip-sync and framing sanitizers, and refined preflight reference coverage.
+- **Legacy manifest hardening and inanimate compound props (`planning/resolver.py`, `planning/renderer.py`, `planning/prompts.py`, `#190`):** preserved inanimate body-part compound props in cutaways, prevented appending locked-off camera clauses when legacy prose already specifies camera motion, kept sentence/word-boundary truncation intact, humanized raw schema enums, fixed prop articles, and expanded Tier 0 content safety screening across set, cast, prop, lyric, rule, and negative fields.
+- **YAML recursion depth guard (`config.py`, `#191`):** preserved `safe_load_yaml`'s recursion depth guard for deeply nested YAML inputs.
 
 ## [1.17.1] - 2026-12-18
 
