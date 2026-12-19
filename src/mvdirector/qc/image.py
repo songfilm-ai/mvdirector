@@ -21,6 +21,7 @@ from mvdirector.models import (
     AssetKind,
     CheckResult,
     CheckStatus,
+    FaceVisibilityMode,
     Framing,
     Manifest,
     QCReport,
@@ -111,10 +112,13 @@ _WIDE_CONTEXT_CUE_RE = re.compile(
 )
 # Narrow soft-tolerance band on undersize face_framing (up to 2 percentage points below
 # min_face_fraction, capped at 35% of the framing minimum so WIDE's 3% floor doesn't collapse).
-# When Vision QC runs and returns a high overall score without failing spec/artifacts/character,
-# near-miss undersize framing softens from hard=True to hard=False instead of triggering retries.
+# For MEDIUM_CLOSE shots carrying declared props (e.g. a waist/chest-held instrument), widen the
+# Vision-verified softenable floor slightly so well-composed prop shots aren't exhausted while
+# keeping the strict Vision QC gate (>= _UNDERSIZE_VISION_MIN_SCORE, spec/artifacts/character pass).
 _UNDERSIZE_SOFTENABLE_BAND = 0.02
 _UNDERSIZE_SOFTENABLE_MAX_RATIO = 0.35
+_UNDERSIZE_PROP_MEDIUM_CLOSE_BAND = 0.06
+_UNDERSIZE_PROP_MEDIUM_CLOSE_FLOOR = 0.11
 _UNDERSIZE_VISION_MIN_SCORE = 0.75
 
 _ANGLE_REAR_RE = re.compile(
@@ -278,6 +282,13 @@ def _is_occluded_shot(angle: str, raw_prompt: str) -> bool:
     )
 
 
+_LOWER_BODY_DETAIL_RE = re.compile(
+    r"\b(?:boots?|shoes?|sneakers?|footwear|heels?|ankles?|footsteps?|feet|legs?|knees?|"
+    r"coat\s+hem|dress\s+hem|trouser\s+hem|skirt\s+hem)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_non_face_insert_shot(angle: str, raw_prompt: str) -> bool:
     if is_hands_detail_prompt(raw_prompt):
         return True
@@ -287,6 +298,36 @@ def _is_non_face_insert_shot(angle: str, raw_prompt: str) -> bool:
         or (angle and _ANGLE_INSERT_RE.search(angle))
     )
     return has_insert_cue and not _has_unnegated_face_cue(raw_prompt)
+
+
+_LOWER_BODY_SUBJECT_LEAD_RE = re.compile(
+    r"^\s*(?:(?:close[- ]?up|low[- ]?angle|tight|ground[- ]?level)\s+(?:shot\s+)?of\s+)?"
+    r"(?:(?:rows?|dozens?|lines?|pairs?)\s+of\s+|"
+    r"(?:the\s+)?[A-Za-z]+(?:\s+[A-Za-z]+)?'s\s+)?"
+    r"(?:(?:dark|light|worn|scuffed|wet|muddy|dusty|leather|white|black|brown|red|heavy)\s+){0,3}"
+    r"(?:boots?|shoes?|sneakers?|footwear|heels?|ankles?|footsteps?|feet|legs?|knees?|"
+    r"coat\s+hem|dress\s+hem|trouser\s+hem|skirt\s+hem)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_lower_body_detail_shot(shot: Shot, angle: str, raw_prompt: str) -> bool:
+    """True for intentional non-lipsync footwear/lower-body detail shots with no frontal face."""
+    if not raw_prompt or not _LOWER_BODY_DETAIL_RE.search(raw_prompt):
+        return False
+    if _has_unnegated_face_cue(raw_prompt):
+        return False
+    face_vis = shot.spec.face_visibility if shot.spec is not None else None
+    if face_vis in (
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.NONE,
+    ):
+        return True
+    if _is_occluded_shot(angle, raw_prompt):
+        return True
+    return bool(_LOWER_BODY_SUBJECT_LEAD_RE.search(raw_prompt))
 
 
 def _is_distant_wide_shot(angle: str, raw_prompt: str, effective_framing: Framing) -> bool:
@@ -469,8 +510,14 @@ class ImageQC:
         lo = self._cfg.min_face_fraction.get(effective_framing, 0.0)
         if lo <= 0.0:
             return False
-        band = min(_UNDERSIZE_SOFTENABLE_BAND, lo * _UNDERSIZE_SOFTENABLE_MAX_RATIO)
-        soft_floor = max(0.0, lo - band)
+        if effective_framing is Framing.MEDIUM_CLOSE and bool(shot.props):
+            soft_floor = max(
+                _UNDERSIZE_PROP_MEDIUM_CLOSE_FLOOR,
+                lo - _UNDERSIZE_PROP_MEDIUM_CLOSE_BAND,
+            )
+        else:
+            band = min(_UNDERSIZE_SOFTENABLE_BAND, lo * _UNDERSIZE_SOFTENABLE_MAX_RATIO)
+            soft_floor = max(0.0, lo - band)
         frac = check.metrics.get("face_height_fraction")
         return frac is not None and soft_floor <= frac < lo
 
@@ -817,6 +864,15 @@ class ImageQC:
         ):
             return [
                 skipped(name, "non-face insert/detail shot; face intentionally out of frame")
+                for name in ("face_present", "face_framing", "identity")
+            ], None
+        if (
+            is_non_lipsync
+            and effective_framing in (Framing.CLOSE_UP, Framing.MEDIUM)
+            and _is_lower_body_detail_shot(shot, angle, raw_prompt)
+        ):
+            return [
+                skipped(name, "lower-body detail shot; face intentionally out of frame")
                 for name in ("face_present", "face_framing", "identity")
             ], None
         if (

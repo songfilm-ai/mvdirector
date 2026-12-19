@@ -176,10 +176,13 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
   generation cannot change static framing distance, baseline lighting polarity (such as front-lit
-  vs. backlit silhouette), baseline costume exposure/colors, set layout, or minor left/right
-  accessory placement inherited from frame 1. NEVER hard-fail spec_match, artifact_free, or
-  character_match for static framing, lighting polarity, or costume exposure already present in
-  frame 1. Instead, judge spec_match and artifact_free strictly on temporal execution across
+  vs. backlit silhouette), baseline costume exposure/colors, starting garment collar/lapel/button
+  closure state, starting resting hand/arm placement (such as a hand already positioned near the
+  jaw/chin in frame 1), set layout, background crowd presence or absence in frame 1, or minor
+  left/right accessory placement inherited from frame 1. NEVER hard-fail spec_match, artifact_free,
+  or character_match for static framing, lighting polarity, costume exposure/closure, starting hand
+  placement, or background crowd presence already present in frame 1. Instead, judge spec_match and
+  artifact_free strictly on temporal execution across
   frames 1 -> N: motion adherence, natural grounded human acting and locomotion (penalize nervous
   jitter, erratic head/shoulder twitching, aimless back-and-forth pacing or direction reversals,
   or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
@@ -214,7 +217,8 @@ _VIDEO_FRAME1_DEFECT_NOTE = (
 _VIDEO_OBSERVER_NOTE = """
 - temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
   (initial framing/crop, baseline front-lit vs. silhouette lighting polarity, baseline costume
-  colors, baseline practical light sources) from changes introduced across frames 2 -> N: note any
+  colors/collar closure, starting hand placement, baseline background crowd presence or absence,
+  baseline practical light sources) from changes introduced across frames 2 -> N: note any
   nervous jitter, erratic head/body twitching, aimless back-and-forth pacing or direction
   reversals, abrupt unintended 180-degree orientation flips, or unwanted mouth opening on silent
   shots; any unintended camera zoom-in, scale drift (>~25% tighter framing), or dolly overshoot

@@ -711,6 +711,8 @@ class ShotRunner:
         force_end_frame: bool = False,
         overlay_hook: Any | None = None,
         prompt_event_sink: PromptEventSink | None = None,
+        attempt_cost_estimator: Callable[[Shot, AssetKind, Attempt, ResolvedProfile | None], float]
+        | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -729,6 +731,7 @@ class ShotRunner:
         self._force_end_frame = bool(force_end_frame)
         self._overlay_hook = overlay_hook
         self._prompt_event_sink = prompt_event_sink
+        self._attempt_cost_estimator = attempt_cost_estimator
         self._emitted_qc_cost_by_shot: dict[str, float] = {}
         self._router = (
             router
@@ -3119,6 +3122,26 @@ class ShotRunner:
                     emitted_map[shot.id] = current_cum
         else:
             cost_delta = current_cum
+        is_first_pass_ok = qc is not None and qc.passed and attempt.number <= 1
+        cost_estimator = getattr(self, "_attempt_cost_estimator", None)
+        if (
+            cost_delta <= 0.0
+            and cost_estimator is not None
+            and not exhausted
+            and not is_first_pass_ok
+        ):
+            try:
+                est = cost_estimator(shot, kind, attempt, profile)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("attempt_cost_estimator failed on %s: %s", shot.id, exc)
+                est = 0.0
+            if (
+                isinstance(est, (int, float))
+                and not isinstance(est, bool)
+                and math.isfinite(float(est))
+                and float(est) > 0.0
+            ):
+                cost_delta = round(float(est), 6)
         if exhausted:
             failed = list(qc.failed_checks) if qc is not None else []
             checks = [sanitize_rule_slug(c.name) for c in failed] or ["qc_exhausted"]

@@ -186,6 +186,32 @@ _SHEET_FULL_BODY_RE = re.compile(
     r"\b(?:full[- ]body|head[- ]to[- ]toe|neck[- ]down|full[- ]height)\b",
     re.IGNORECASE,
 )
+_SHEET_HANDS_FREE_CLOSEUP_RE = re.compile(
+    r"\b(?:hands[- ]free|no\s+hands\s+near\s+(?:the\s+)?face)\b",
+    re.IGNORECASE,
+)
+_WARDROBE_GARMENT_RE = re.compile(
+    r"\b(?:overcoat|trench\s*coat|raincoat|peacoat|greatcoat|coat|jacket|blazer|parka|"
+    r"hoodie|sweater|cardigan|turtleneck|vest|waistcoat|suit|tuxedo|gown|dress|"
+    r"jumpsuit|robe|cape|cloak|poncho|kimono|flannel|jersey|blouse|shirt|t[- ]?shirt|"
+    r"tee|corset|apron|uniform|fedora|beanie|beret|helmet|crown|scarf|shawl|necktie|"
+    r"bowtie|tie)\b",
+    re.IGNORECASE,
+)
+_WARDROBE_TRANSITION_RE = re.compile(
+    r"\b(?:lifts?|lifting|puts?\s+on|putting\s+on|slips?\s+(?:on|into|off)|"
+    r"slipping\s+(?:on|into|off)|shrugs?(?:\s+(?:on|into|off))?|"
+    r"shrugging(?:\s+(?:on|into|off))?|takes?\s+off|taking\s+off|"
+    r"pulls?\s+(?:on|off)|pulling\s+(?:on|off)|removes?|removing|sheds?|shedding|"
+    r"dons?|donning|changes?\s+into|changing\s+into|unbuttons?|unbuttoning|"
+    r"unzips?|unzipping|(?:drapes?|draping)\s+(?:a|an|the|his|her|their))\b",
+    re.IGNORECASE,
+)
+_CLOSEUP_WAIST_PROP_RE = re.compile(
+    r"\b(?:(?:slung|hanging|resting|strapped|held|worn|clipped|tucked)\s+at|"
+    r"at)\s+(?:his|her|their|the)?\s*(?:hip|hips|waist|knee|knees|feet)\b",
+    re.IGNORECASE,
+)
 _PLATE_ENCLOSURE_RE = re.compile(
     r"\b(?:enclosed|intact\s+(?:building|architecture|facade)|solid\s+walls|"
     r"real[- ]world\s+camera\s+vantage)\b",
@@ -624,9 +650,26 @@ def lint_visual_bible(manifest: Manifest) -> list[LintIssue]:
                 )
 
     # 2. Set lighting, single interior/exterior vantage, and vantage-only dressing.
+    from mvdirector.planning import prompts as _prompts
+
     for idx, s in enumerate(manifest.visual_bible.settings):
         set_key = f"set_{idx}"
         lighting_text = (s.lighting or "").strip()
+        desc_text_for_people = (s.description or "").strip()
+        if _prompts.has_people_clause_in_set_desc(desc_text_for_people):
+            issues.append(
+                LintIssue(
+                    rule="bible_set_description_contains_people",
+                    severity="warning",
+                    shot_id=set_key,
+                    modality="bible",
+                    message=(
+                        f"Set {s.name!r} description stages people or a crowd; location "
+                        "descriptions should describe only empty physical space."
+                    ),
+                    snippet=desc_text_for_people[:80],
+                )
+            )
         if (
             lighting_text
             and _DAY_BRIGHT_RE.search(lighting_text)
@@ -777,6 +820,20 @@ def lint_asset_prompts(
                     snippet=sp[:80],
                 )
             )
+        if sheet_layout in ("grid", "row") and not _SHEET_HANDS_FREE_CLOSEUP_RE.search(sp):
+            issues.append(
+                LintIssue(
+                    rule="sheet_missing_hands_free_closeup_cue",
+                    severity="warning",
+                    shot_id=label,
+                    modality="asset",
+                    message=(
+                        "Character sheet prompt with close-up portrait lacks a hands-free "
+                        "face-portrait guardrail."
+                    ),
+                    snippet=sp[:80],
+                )
+            )
 
     for idx, s in enumerate(manifest.visual_bible.settings):
         label = f"plate_{idx}"
@@ -827,6 +884,128 @@ def lint_asset_prompts(
             )
 
     return issues
+
+
+# Garment words that are also common non-garment words in scene prose ("uniform light",
+# "crown of her head", "kneels to tie", "Cape Town"). Pass A rewrites wardrobe tags from these
+# tokens, so a homograph must never count as a garment.
+_GARMENT_NON_WEAR_SUFFIX_RE = re.compile(r"^\s+(?:of|molding|moulding)\b", re.IGNORECASE)
+_GARMENT_INFINITIVE_PREFIX_RE = re.compile(r"\bto\s+$", re.IGNORECASE)
+_GARMENT_NEXT_WORD_RE = re.compile(r"^\s+([A-Za-z]+)")
+_UNIFORM_NOUN_FOLLOWERS = frozenset(
+    {"and", "with", "as", "while", "or", "that", "which", "in", "on", "at", "is", "was"}
+)
+
+
+def _is_non_garment_use(text: str, match: re.Match[str]) -> bool:
+    word = match.group(0)
+    after = text[match.end() :]
+    if _GARMENT_NON_WEAR_SUFFIX_RE.match(after):
+        return True
+    if _GARMENT_INFINITIVE_PREFIX_RE.search(text[max(0, match.start() - 8) : match.start()]):
+        return True
+    before = text[: match.start()].rstrip()
+    if word[:1].isupper() and before and before[-1] not in ".!?:;\"'(":
+        return True  # mid-sentence proper noun (Cape Town, New Jersey)
+    if word.casefold() == "uniform":
+        nxt = _GARMENT_NEXT_WORD_RE.match(after)
+        if (
+            nxt
+            and nxt.group(1).casefold() not in _UNIFORM_NOUN_FOLLOWERS
+            and not _WARDROBE_GARMENT_RE.fullmatch(nxt.group(1))
+        ):
+            return True  # adjective use ("uniform light", "uniform grey haze")
+    return False
+
+
+def _garment_tokens(text: str) -> set[str]:
+    """Extract normalized garment nouns from wardrobe descriptions or shot prose."""
+    out: set[str] = set()
+    for match in _WARDROBE_GARMENT_RE.finditer(text or ""):
+        prefix = (text or "")[max(0, match.start() - 28) : match.start()]
+        if _NEGATED_PROP_PREFIX_RE.search(prefix):
+            continue
+        if _is_non_garment_use(text, match):
+            continue
+        tok = re.sub(r"[\s-]+", "", match.group(0).casefold())
+        if tok in ("overcoat", "trenchcoat", "raincoat", "peacoat", "greatcoat"):
+            out.add(tok)
+            out.add("coat")
+        elif tok == "tshirt":
+            out.add("tee")
+        elif tok in ("necktie", "bowtie"):
+            out.add(tok)
+            out.add("tie")
+        else:
+            out.add(tok)
+    return out
+
+
+def detect_wardrobe_look_mismatch(
+    manifest: Manifest,
+    shot: Shot,
+) -> tuple[str | None, str, str, str] | None:
+    """Detect when a shot's still prose unmistakably depicts a different declared wardrobe state.
+
+    Returns ``(character_id, current_state_id, target_state_id, matched_garment)`` or ``None``.
+    Skips explicit dressing/undressing transition beats and ambiguous garment overlaps.
+    """
+    if not shot.type.shows_singer:
+        return None
+    if manifest.characters:
+        cid = shot.character
+        if not cid or cid not in manifest.characters:
+            return None
+        char = manifest.characters[cid]
+        current_id = (
+            shot.character_wardrobes.get(cid)
+            or shot.wardrobe
+            or (char.wardrobe[0].id if char.wardrobe else None)
+        )
+    else:
+        cid = None
+        char = manifest.character
+        current_id = shot.wardrobe or (char.wardrobe[0].id if char.wardrobe else None)
+
+    if not current_id or len(char.wardrobe) < 2:
+        return None
+
+    shot_text = (
+        shot.spec.still_scene
+        if shot.spec is not None and shot.spec.still_scene.strip()
+        else shot.still_prompt
+    )
+    if not shot_text or _WARDROBE_TRANSITION_RE.search(shot_text):
+        return None
+
+    state_tokens: dict[str, set[str]] = {
+        ws.id: _garment_tokens(f"{ws.id}. {ws.description}") for ws in char.wardrobe
+    }
+    if current_id not in state_tokens:
+        return None
+
+    exclusive: dict[str, set[str]] = {}
+    for sid, toks in state_tokens.items():
+        others = set().union(*(t for k, t in state_tokens.items() if k != sid))
+        exclusive[sid] = toks - others
+
+    prose_tokens = _garment_tokens(shot_text)
+    if not prose_tokens:
+        return None
+    if prose_tokens & exclusive[current_id]:
+        return None
+
+    matched_targets: list[tuple[str, str]] = []
+    for sid, excl in exclusive.items():
+        if sid == current_id or not excl:
+            continue
+        overlap = sorted(prose_tokens & excl)
+        if overlap:
+            matched_targets.append((sid, overlap[0]))
+    if len(matched_targets) != 1:
+        return None
+    target_id, matched_garment = matched_targets[0]
+    return cid, current_id, target_id, matched_garment
 
 
 def lint_shot_prompts(
@@ -1045,6 +1224,53 @@ def lint_shot_prompts(
                         "character reference bindings."
                     ),
                     snippet=", ".join(leaked),
+                )
+            )
+
+    mismatch = detect_wardrobe_look_mismatch(manifest, shot)
+    if mismatch is not None:
+        _, cur_wardrobe, target_wardrobe, garment = mismatch
+        issues.append(
+            LintIssue(
+                rule="wardrobe_look_mismatch",
+                severity="warning",
+                shot_id=shot.id,
+                modality="still",
+                message=(
+                    f"Shot wardrobe state is {cur_wardrobe!r}, but still prose explicitly "
+                    f"depicts {garment!r} exclusive to wardrobe state {target_wardrobe!r}."
+                ),
+                snippet=f"{cur_wardrobe}->{target_wardrobe} ({garment})",
+            )
+        )
+
+    eff_framing = (
+        shot.spec.framing
+        if shot.spec is not None and shot.spec.framing is not None
+        else shot.framing
+    )
+    if (
+        shot.type is ShotType.LIPSYNC
+        and eff_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and shot.props
+    ):
+        scene_text = (
+            shot.spec.still_scene
+            if shot.spec is not None and shot.spec.still_scene.strip()
+            else still_prompt
+        )
+        if wm := _CLOSEUP_WAIST_PROP_RE.search(scene_text or ""):
+            issues.append(
+                LintIssue(
+                    rule="closeup_waist_prop_clash",
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"{eff_framing.value} lip-sync shot stages declared prop(s) at waist/hip "
+                        "level, risking cropped props or undersize face framing."
+                    ),
+                    snippet=_excerpt(scene_text, wm),
                 )
             )
 
