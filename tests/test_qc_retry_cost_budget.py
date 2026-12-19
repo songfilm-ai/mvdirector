@@ -1025,13 +1025,19 @@ def test_smart_cutaway_rescue_respects_cost_cap_and_zero_cost_vision_keep_still_
 # Stress & Adversarial Tests
 
 
+@pytest.mark.parametrize("hold_project_lock", [True, False])
 def test_blackbox_api_generate_enforces_cost_cap_end_to_end(
     project: Project,
     sample_png: bytes,
     sample_mp4: bytes,
     monkeypatch: pytest.MonkeyPatch,
+    hold_project_lock: bool,
 ) -> None:
-    """Black-box public api.generate(..., attempt_cost_estimator=...) enforces cost cap."""
+    """Black-box public api.generate(..., attempt_cost_estimator=...) enforces cost cap.
+
+    Runs both with the project lock held and in lock-free mode, where retry spend reaches the
+    manifest through field-level merges instead of whole-manifest saves.
+    """
     from contextlib import contextmanager
 
     import yaml
@@ -1069,6 +1075,7 @@ def test_blackbox_api_generate_enforces_cost_cap_end_to_end(
         comfy_provider=_FakeProvider(),  # type: ignore[arg-type]
         attempt_cost_estimator=lambda shot, kind, attempt, profile: 0.40,
         prompt_event_sink=events.append,
+        hold_project_lock=hold_project_lock,
     )
     assert result.budget_message is None
     reloaded = project.load_manifest()
