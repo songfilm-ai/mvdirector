@@ -3222,11 +3222,13 @@ _ANIMATE_ROLE_NOUNS = frozenset(
         "youth",
     }
 )
+# Determiner phrases consume only same-case words (``the old violinist`` or ``the Masked
+# Stranger``) so a following proper name (``without the umbrella Rose stands``) is kept.
 _NEGATED_SUBJECT_RE = re.compile(
-    r"\b(?:no\s+(?:sign|trace)\s+of|without)\s+"
-    r"(?:(?:the|a|an|this|that)\s+(?:[A-Za-z]+\s+)?[A-Za-z]+(?:['\u2019]s)?|"
+    r"\b(?i:no\s+(?:sign|trace)\s+of|without)\s+"
+    r"(?:(?i:the|a|an|this|that)\s+"
+    r"(?:(?:[a-z]+\s+)?[a-z]+|(?:[A-Z][A-Za-z]*\s+)?[A-Z][A-Za-z]*)(?:['\u2019]s)?|"
     r"[A-Za-z]+(?:['\u2019]s)?)\b",
-    re.IGNORECASE,
 )
 _MALE_IDENTITY_RE = re.compile(
     r"\b(?:man|male|boy|gentleman|guy|father|husband|brother|king|prince|groom)\b",
@@ -3689,20 +3691,72 @@ _BROLL_TIGHT_FIGURE_RE = re.compile(
     r"\b(?:figures?|silhouettes?|humans?|persons?|angels?|man|woman|girl|boy|couple)\b",
     re.IGNORECASE,
 )
-_PLURAL_CAST_CUE_RE = re.compile(
-    r"\b(?:"
-    r"they|their|them|themselves|both|each\s+other|one\s+another|"
-    r"together|unison|harmony|side[\s-]+by[\s-]+side|flanking|flanked\s+by|"
-    r"duet|trio|quartet|quintet|ensemble|group|band|crew|"
+_PLURAL_PEOPLE_CUE = (
+    r"they|their|them|themselves|each\s+other|one\s+another|"
     r"bandmates?|roommates?|teammates?|co-stars?|"
     r"everyone|all\s+of\s+them|"
-    r"all\s+(?:two|three|four|five)|"
-    r"the\s+(?:two|three|four|five)\s+of\s+them|"
-    r"the\s+other\s+(?:two|three|four)|the\s+others|"
-    r"(?:two|three|four|five)[\s-]+shot"
+    r"the\s+(?:two|three|four|five)\s+of\s+them|the\s+others|"
+    r"(?:two|three|four|five)[\s-]+shot|"
+    # ``all three lean`` (plural verb) is people; ``all three candles`` (plural noun) is not.
+    r"(?:all|the\s+other)\s+(?:two|three|four|five)\b(?!\s+[a-z]+s\b)"
+)
+# Cues that only ever refer to people; safe for empty-scene detection without cast context.
+_PLURAL_PEOPLE_CUE_RE = re.compile(rf"\b(?:{_PLURAL_PEOPLE_CUE})\b", re.IGNORECASE)
+# Broader cues (``together``, ``side by side``, ``all three``) that can also describe objects;
+# only meaningful when the LLM already listed the cast members for the shot.
+_PLURAL_CAST_CUE_RE = re.compile(
+    rf"\b(?:{_PLURAL_PEOPLE_CUE}|"
+    r"both|together|unison|harmony|side[\s-]+by[\s-]+side|flanking|flanked\s+by|"
+    r"duet|trio|quartet|quintet|ensemble|group|band|crew|"
+    r"all\s+(?:two|three|four|five)|the\s+other\s+(?:two|three|four)"
     r")\b",
     re.IGNORECASE,
 )
+_POSSESSIVE_BODY_PART_WORDS = frozenset(
+    {
+        "hand",
+        "hands",
+        "finger",
+        "fingers",
+        "arm",
+        "arms",
+        "shoulder",
+        "shoulders",
+        "face",
+        "eyes",
+        "eye",
+        "lips",
+        "mouth",
+        "hair",
+        "head",
+        "neck",
+        "back",
+        "cheek",
+        "profile",
+        "silhouette",
+        "figure",
+        "body",
+        "gaze",
+    }
+)
+_POSSESSIVE_OWNER_RE = re.compile(
+    r"\b[A-Za-z]+['\u2019]s\s+((?:[A-Za-z]+(?:-[A-Za-z]+)?\s+){0,2}[A-Za-z]+(?:-[A-Za-z]+)?)"
+)
+
+
+def _strip_possessive_object_owners(text: str) -> str:
+    """Drop possessive owners of inanimate objects (``the driver's seat`` -> ``the seat``) so
+    empty-scene checks do not read them as people; body-part possessives
+    (``the stranger's hand``) are kept because they place a person in frame.
+    """
+
+    def _replace(match: re.Match[str]) -> str:
+        tail = match.group(1)
+        if any(w.casefold() in _POSSESSIVE_BODY_PART_WORDS for w in re.split(r"[\s-]+", tail)):
+            return match.group(0)
+        return tail
+
+    return _POSSESSIVE_OWNER_RE.sub(_replace, text)
 
 
 def _broll_mentions_people(
@@ -3744,11 +3798,11 @@ def _is_empty_scene_prompt(
         _characters_in_text(cleaned, characters) or _descriptive_role_mentions(cleaned, characters)
     ):
         return False
-    positive_text = _strip_negated_cast_phrases(cleaned)
+    positive_text = _strip_possessive_object_owners(_strip_negated_cast_phrases(cleaned))
     return not bool(
         _PERFORMER_CUE_RE.search(positive_text)
         or _OCCUPIED_VENUE_CUE_RE.search(positive_text)
-        or _PLURAL_CAST_CUE_RE.search(positive_text)
+        or _PLURAL_PEOPLE_CUE_RE.search(positive_text)
     )
 
 
@@ -3775,10 +3829,11 @@ def is_empty_unoccupied_scene(
             or _descriptive_role_mentions(cleaned, characters)
         ):
             return False
+        cue_text = _strip_possessive_object_owners(cleaned)
         if (
-            _PERFORMER_CUE_RE.search(cleaned)
-            or _OCCUPIED_VENUE_CUE_RE.search(cleaned)
-            or _BROLL_PEOPLE_RE.search(cleaned)
+            _PERFORMER_CUE_RE.search(cue_text)
+            or _OCCUPIED_VENUE_CUE_RE.search(cue_text)
+            or _BROLL_PEOPLE_RE.search(cue_text)
         ):
             return False
     return True

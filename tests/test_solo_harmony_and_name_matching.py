@@ -691,3 +691,67 @@ def test_direct_manifest_shots_retains_descriptive_roles_gender_cues_and_group_c
     assert trio_by_id["s003"].characters == ["lead"]
     # Shortened role reference ("the bassist") keeps the secondary bandmate.
     assert set(trio_by_id["s004"].characters) == {"lead", "bass"}
+
+
+def test_negated_subject_strip_keeps_following_proper_names() -> None:
+    cast = {
+        "lead": Character(name="Nadia", appearance="Woman in a raincoat."),
+        "drifter": Character(name="The Lonely Drifter", appearance="Man in a worn poncho."),
+    }
+    for prompt in (
+        "Without the umbrella Nadia stands in the downpour.",
+        "without a coat Nadia walks the frozen pier at dawn",
+        "No trace of the drifter Nadia searches the dunes.",
+        "Without the Lonely Drifter Nadia dances alone in the neon arcade.",
+    ):
+        positive = planner._strip_negated_cast_phrases(prompt)
+        assert planner._characters_in_text(positive, cast, proper_noun_only=True) == ["lead"]
+        assert planner._descriptive_role_mentions(prompt, cast) == []
+    # Bare negated names are still treated as absent.
+    assert "Nadia" not in planner._strip_negated_cast_phrases("An empty stage without Nadia.")
+
+
+def test_empty_scene_ignores_object_possessives_and_object_plural_cues() -> None:
+    cast = {"lead": Character(name="Kai", appearance="Young man with a denim jacket.")}
+    empty_plates = (
+        "Empty car interior at night, the driver's seat vacant, rain streaking the windshield",
+        "Abandoned throne room, the king's throne covered in dust and cobwebs",
+        "Two empty chairs side by side on a deserted porch at sunset, nobody around",
+        "Deserted chapel, rows of empty pews flanking the aisle, candles flickering",
+    )
+    for prompt in empty_plates:
+        assert planner.is_empty_unoccupied_scene(prompt, "", cast)
+        assert planner._is_empty_scene_prompt(prompt, cast)
+    for prompt in (
+        "Two wooden chairs placed side by side on a porch at sunset, warm light",
+        "A group of tall pines sway together under a violet storm sky",
+        "The driver's seat of a vintage car, rain streaking across the windshield glass",
+    ):
+        assert planner._is_empty_scene_prompt(prompt, cast)
+
+    # Negative boundaries: body-part possessives and people-only plural cues stay occupied.
+    for prompt in (
+        "Empty corridor at night, the stranger's gloved hand resting on the rail",
+        "The three of them lean against the rusted fence under sodium lights",
+        "Rain falls on the quiet rooftop as the bandmates trade glances at each other",
+        "A wide three-shot on the rooftop at dusk with neon reflections",
+        "All three lean into the spotlight on the rain-slick rooftop at night",
+        "The other two clap in rhythm on the dim warehouse floor at dusk",
+    ):
+        assert not planner._is_empty_scene_prompt(prompt, cast)
+    for prompt in (
+        "All three candles gutter on the windowsill of the quiet cabin",
+        "The other two lanterns sway above the deserted dock at midnight",
+    ):
+        assert planner._is_empty_scene_prompt(prompt, cast)
+    assert not planner.is_empty_unoccupied_scene(
+        "Empty corridor at night, the stranger's gloved hand resting on the rail", "", cast
+    )
+
+
+def test_strip_possessive_object_owners_keeps_body_parts() -> None:
+    strip = planner._strip_possessive_object_owners
+    assert strip("the driver's seat vacant") == "the seat vacant"
+    assert strip("a child's red swing sways") == "a red swing sways"
+    assert strip("the dancer's bare shoulder glows") == "the dancer's bare shoulder glows"
+    assert strip("the guard's face in shadow") == "the guard's face in shadow"
