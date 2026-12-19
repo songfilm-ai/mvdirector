@@ -465,7 +465,7 @@
         },
         "age": {
           "default": "",
-          "description": "Apparent age or short range (e.g. '19', 'early 20s', 'mid 40s'). Overrides age cues in 'appearance' when choosing age-appropriate skin-realism wording.",
+          "description": "Single locked apparent age or narrow range (e.g. '19', 'early 20s', 'mid 40s'; never a multi-decade span on one character sheet). Overrides age cues in 'appearance' when choosing age-appropriate skin-realism wording.",
           "title": "Age",
           "type": "string"
         },
@@ -913,7 +913,7 @@
         },
         "description": {
           "default": "",
-          "description": "Physical design, materials, scale in cm, and negative exclusions.",
+          "description": "Purely affirmative physical form, materials, and scale in cm; describe paper, books, or placards as unmarked or abstract marks unless readable text is strictly essential.",
           "title": "Description",
           "type": "string"
         },
@@ -1263,7 +1263,7 @@
         },
         "description": {
           "default": "",
-          "description": "What the set looks like.",
+          "description": "Single-vantage visual description of the set (either interior OR exterior, never mixing both outer hull and full interior of an enclosed vehicle or building).",
           "title": "Description",
           "type": "string"
         },
@@ -1282,7 +1282,7 @@
         },
         "lighting": {
           "default": "",
-          "description": "Set-specific lighting description overriding global bible lighting.",
+          "description": "ONE fixed time of day and lighting state overriding global bible lighting (never mix two times of day such as dusk and night in one set).",
           "title": "Lighting",
           "type": "string"
         },
@@ -1299,7 +1299,7 @@
           "description": "Typed lighting polarity for this set."
         },
         "set_dressing": {
-          "description": "Static environmental or tabletop set-dressing items baked into the location plate (distinct from movable/interactive hero props).",
+          "description": "Static environmental or tabletop set-dressing items physically inside this exact camera vantage only (never indoor inserts in an exterior set or movable hero props).",
           "items": {
             "type": "string"
           },
@@ -2858,6 +2858,19 @@
       "description": "Named characters/performers (for duets, bands, or ensembles), keyed by id.",
       "title": "Characters",
       "type": "object"
+    },
+    "primary_character": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Canonical id of the lead/primary character in 'characters', persisted explicitly so key-reordering serializers (such as JSONB or sort_keys) never shift the lead vocalist.",
+      "title": "Primary Character"
     },
     "visual_bible": {
       "$ref": "#/$defs/VisualBible"

@@ -170,8 +170,14 @@ class WardrobeReply(_Reply):
 
 class CharacterReply(_Reply):
     id: str
-    name: str = ""
-    age: str = ""
+    name: str = Field(
+        default="",
+        description="Original fictional persona name or role (never a real person's name).",
+    )
+    age: str = Field(
+        default="",
+        description="Single locked apparent age or narrow range (never a multi-decade span).",
+    )
     appearance: str
     invariants: str = ""
     wardrobe: list[WardrobeReply] = Field(default_factory=list)
@@ -194,13 +200,27 @@ class CharacterReply(_Reply):
 
 class SetReply(_Reply):
     name: str
-    sections: list[str] = Field(default_factory=list)
-    description: str = ""
-    set_dressing: list[str] = Field(default_factory=list)
+    sections: list[str] = Field(
+        default_factory=list,
+        description="Exact song sections whose lyrics take place in this set.",
+    )
+    description: str = Field(
+        default="",
+        description="Single camera vantage (interior OR exterior) and ONE fixed time of day.",
+    )
+    set_dressing: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Static items physically inside this vantage only (no indoor inserts in exteriors)."
+        ),
+    )
     movement: str = ""
     parent_set: str | None = None
     is_exterior: bool | None = None
-    lighting: str = ""
+    lighting: str = Field(
+        default="",
+        description="ONE fixed lighting state and time of day (never mix day/dusk/night).",
+    )
 
     @field_validator("set_dressing", mode="before")
     @classmethod
@@ -216,7 +236,12 @@ class SetReply(_Reply):
 class PropReply(_Reply):
     id: str
     name: str
-    description: str = ""
+    description: str = Field(
+        default="",
+        description=(
+            "Affirmative physical form, materials, and scale; unmarked unless text is essential."
+        ),
+    )
     is_plural: bool = False
     sections: list[str] = Field(default_factory=list)
 
@@ -1762,6 +1787,7 @@ def _write_bible(
         ) from exc
     if video_style is VideoStyle.VISUAL:
         manifest.characters = {}
+        manifest.primary_character = None
         manifest.character = Character()
     else:
 
@@ -1801,6 +1827,7 @@ def _write_bible(
             if not primary.invariants and bible.invariants:
                 primary.invariants = bible.invariants
             manifest.characters = characters
+            manifest.primary_character = next(iter(characters))
             manifest.character = primary
         elif len(characters) == 1:
             single = next(iter(characters.values()))
@@ -1808,8 +1835,12 @@ def _write_bible(
                 single.wardrobe = _dedup_wardrobe(bible.wardrobe)
             if not single.invariants and bible.invariants:
                 single.invariants = bible.invariants
+            manifest.characters = {}
+            manifest.primary_character = None
             manifest.character = single
         else:
+            manifest.characters = {}
+            manifest.primary_character = None
             manifest.character = Character(
                 age=bible.age.strip(),
                 appearance=bible.appearance,

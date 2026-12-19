@@ -2691,8 +2691,9 @@ class Character(StrictModel):
     age: str = Field(
         default="",
         description=(
-            "Apparent age or short range (e.g. '19', 'early 20s', 'mid 40s'). Overrides age "
-            "cues in 'appearance' when choosing age-appropriate skin-realism wording."
+            "Single locked apparent age or narrow range (e.g. '19', 'early 20s', 'mid 40s'; "
+            "never a multi-decade span on one character sheet). Overrides age cues in 'appearance' "
+            "when choosing age-appropriate skin-realism wording."
         ),
     )
     invariants: str = Field(
@@ -2786,14 +2787,23 @@ class SetDesign(StrictModel):
     sections: list[str] = Field(
         default_factory=list, description="Parts of the song this set is used for."
     )
-    description: str = Field(default="", description="What the set looks like.")
+    description: str = Field(
+        default="",
+        description=(
+            "Single-vantage visual description of the set (either interior OR exterior, never "
+            "mixing both outer hull and full interior of an enclosed vehicle or building)."
+        ),
+    )
     is_exterior: bool | None = Field(
         default=None,
         description="Typed exterior/interior flag so exterior sets never inherit indoor lighting.",
     )
     lighting: str = Field(
         default="",
-        description="Set-specific lighting description overriding global bible lighting.",
+        description=(
+            "ONE fixed time of day and lighting state overriding global bible lighting "
+            "(never mix two times of day such as dusk and night in one set)."
+        ),
     )
     lighting_polarity: LightingPolarity | None = Field(
         default=None,
@@ -2802,8 +2812,8 @@ class SetDesign(StrictModel):
     set_dressing: list[str] = Field(
         default_factory=list,
         description=(
-            "Static environmental or tabletop set-dressing items baked into the location plate "
-            "(distinct from movable/interactive hero props)."
+            "Static environmental or tabletop set-dressing items physically inside this exact "
+            "camera vantage only (never indoor inserts in an exterior set or movable hero props)."
         ),
     )
     movement: str = Field(default="", description="How the singer moves and the camera works here.")
@@ -2868,7 +2878,10 @@ class PropDesign(StrictModel):
     name: str
     description: str = Field(
         default="",
-        description="Physical design, materials, scale in cm, and negative exclusions.",
+        description=(
+            "Purely affirmative physical form, materials, and scale in cm; describe paper, books, "
+            "or placards as unmarked or abstract marks unless readable text is strictly essential."
+        ),
     )
     is_plural: bool = Field(
         default=False,
@@ -3369,6 +3382,13 @@ class Manifest(StrictModel):
         default_factory=dict,
         description="Named characters/performers (for duets, bands, or ensembles), keyed by id.",
     )
+    primary_character: str | None = Field(
+        default=None,
+        description=(
+            "Canonical id of the lead/primary character in 'characters', persisted explicitly so "
+            "key-reordering serializers (such as JSONB or sort_keys) never shift the lead vocalist."
+        ),
+    )
     visual_bible: VisualBible = Field(default_factory=VisualBible)
     chapters: list[MixChapter] = Field(
         default_factory=list,
@@ -3430,6 +3450,18 @@ class Manifest(StrictModel):
             validate_safe_id(key, "character id")
         return value
 
+    @field_validator("primary_character", mode="before")
+    @classmethod
+    def _check_primary_character(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("primary_character must be a string or null")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_safe_id(cleaned, "primary character id")
+
     @model_validator(mode="after")
     def _sync_primary_character(self) -> Manifest:
         if self.fps_rational is not None:
@@ -3441,9 +3473,21 @@ class Manifest(StrictModel):
                     f"({self.fps_rational!r}, nominal {expected_nominal} fps)."
                 )
         if self.characters:
+            if self.primary_character and self.primary_character in self.characters:
+                lead_id = self.primary_character
+                if next(iter(self.characters)) != lead_id:
+                    lead_char = self.characters[lead_id]
+                    self.characters = {
+                        lead_id: lead_char,
+                        **{k: v for k, v in self.characters.items() if k != lead_id},
+                    }
+            else:
+                self.primary_character = next(iter(self.characters))
             # Keep `character` an in-memory alias to the canonical primary entry in `characters`
             # so legacy callers always see updates without maintaining two diverging copies.
-            self.character = next(iter(self.characters.values()))
+            self.character = self.characters[self.primary_character]
+        else:
+            self.primary_character = None
         return self
 
     @model_serializer(mode="wrap")
@@ -3452,10 +3496,19 @@ class Manifest(StrictModel):
         if self.characters:
             # Persist multi-character casts in `characters` only; `character` is an in-memory alias.
             data.pop("character", None)
+            primary_id = data.get("primary_character")
+            if not primary_id or primary_id not in self.characters:
+                data["primary_character"] = next(iter(self.characters))
+        else:
+            data["primary_character"] = None
         return data
 
     def primary_character_id(self) -> str | None:
-        return next(iter(self.characters)) if self.characters else None
+        if not self.characters:
+            return None
+        if self.primary_character and self.primary_character in self.characters:
+            return self.primary_character
+        return next(iter(self.characters))
 
     @staticmethod
     def _norm_slug(value: str) -> str:
@@ -3510,6 +3563,9 @@ class Manifest(StrictModel):
             resolved = self.resolve_character_id(char_id)
             if resolved and resolved in self.characters:
                 return self.characters[resolved]
+            primary = self.primary_character_id()
+            if primary is not None:
+                return self.characters[primary]
             return next(iter(self.characters.values()))
         return self.character
 
