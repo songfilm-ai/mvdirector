@@ -294,6 +294,65 @@ class TestWardrobeReconciliationAndPropFramingLint:
         assert m.shots[2].wardrobe == "shirt"
         assert m.shots[3].wardrobe == "shirt"
 
+    @pytest.mark.parametrize(
+        ("target_desc", "prose"),
+        [
+            ("Navy school uniform with brass buttons.", "Lead Singer under soft uniform light."),
+            (
+                "Velvet gown and a silver crown.",
+                "Lead Singer presses a palm to the crown of her head.",
+            ),
+            ("White shirt and a slim black tie.", "Lead Singer kneels to tie her bootlaces."),
+            ("Red cape over armor.", "Lead Singer gazes over Cape Town harbor at dusk."),
+        ],
+    )
+    def test_pass_a_ignores_non_garment_homographs(self, target_desc: str, prose: str) -> None:
+        lead = Character(
+            name="Lead Singer",
+            appearance="Woman with short hair",
+            wardrobe=[
+                WardrobeState(id="street", description="Hoodie and jeans."),
+                WardrobeState(id="alt", description=target_desc),
+            ],
+        )
+        shot = _make_shot(
+            "s001",
+            index=1,
+            wardrobe="street",
+            lyrics="Hold on",
+            still_prompt=prose,
+            motion_prompt="Sings.",
+        )
+        m = _base_manifest(character=lead, shots=[shot])
+        assert prompt_lint.detect_wardrobe_look_mismatch(m, m.shots[0]) is None
+        prompt_repair.repair_manifest_prompts(m)
+        assert m.shots[0].wardrobe == "street"
+
+    def test_pass_a_still_reconciles_real_garment_noun_uses(self) -> None:
+        lead = Character(
+            name="Lead Singer",
+            appearance="Woman with short hair",
+            wardrobe=[
+                WardrobeState(id="street", description="Hoodie and jeans."),
+                WardrobeState(id="cadet", description="Navy school uniform with brass buttons."),
+            ],
+        )
+        shot = _make_shot(
+            "s001",
+            index=1,
+            wardrobe="street",
+            lyrics="Hold on",
+            still_prompt="Lead Singer in her navy school uniform, chin raised.",
+            motion_prompt="Sings.",
+        )
+        m = _base_manifest(character=lead, shots=[shot])
+        assert prompt_lint.detect_wardrobe_look_mismatch(m, m.shots[0]) == (
+            None,
+            "street",
+            "cadet",
+            "uniform",
+        )
+
     def test_pass_a_reconciles_multi_character_wardrobe_independently(self) -> None:
         chars = {
             "vocalist": Character(

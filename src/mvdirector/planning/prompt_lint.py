@@ -886,12 +886,46 @@ def lint_asset_prompts(
     return issues
 
 
+# Garment words that are also common non-garment words in scene prose ("uniform light",
+# "crown of her head", "kneels to tie", "Cape Town"). Pass A rewrites wardrobe tags from these
+# tokens, so a homograph must never count as a garment.
+_GARMENT_NON_WEAR_SUFFIX_RE = re.compile(r"^\s+(?:of|molding|moulding)\b", re.IGNORECASE)
+_GARMENT_INFINITIVE_PREFIX_RE = re.compile(r"\bto\s+$", re.IGNORECASE)
+_GARMENT_NEXT_WORD_RE = re.compile(r"^\s+([A-Za-z]+)")
+_UNIFORM_NOUN_FOLLOWERS = frozenset(
+    {"and", "with", "as", "while", "or", "that", "which", "in", "on", "at", "is", "was"}
+)
+
+
+def _is_non_garment_use(text: str, match: re.Match[str]) -> bool:
+    word = match.group(0)
+    after = text[match.end() :]
+    if _GARMENT_NON_WEAR_SUFFIX_RE.match(after):
+        return True
+    if _GARMENT_INFINITIVE_PREFIX_RE.search(text[max(0, match.start() - 8) : match.start()]):
+        return True
+    before = text[: match.start()].rstrip()
+    if word[:1].isupper() and before and before[-1] not in ".!?:;\"'(":
+        return True  # mid-sentence proper noun (Cape Town, New Jersey)
+    if word.casefold() == "uniform":
+        nxt = _GARMENT_NEXT_WORD_RE.match(after)
+        if (
+            nxt
+            and nxt.group(1).casefold() not in _UNIFORM_NOUN_FOLLOWERS
+            and not _WARDROBE_GARMENT_RE.fullmatch(nxt.group(1))
+        ):
+            return True  # adjective use ("uniform light", "uniform grey haze")
+    return False
+
+
 def _garment_tokens(text: str) -> set[str]:
     """Extract normalized garment nouns from wardrobe descriptions or shot prose."""
     out: set[str] = set()
     for match in _WARDROBE_GARMENT_RE.finditer(text or ""):
         prefix = (text or "")[max(0, match.start() - 28) : match.start()]
         if _NEGATED_PROP_PREFIX_RE.search(prefix):
+            continue
+        if _is_non_garment_use(text, match):
             continue
         tok = re.sub(r"[\s-]+", "", match.group(0).casefold())
         if tok in ("overcoat", "trenchcoat", "raincoat", "peacoat", "greatcoat"):
@@ -945,7 +979,7 @@ def detect_wardrobe_look_mismatch(
         return None
 
     state_tokens: dict[str, set[str]] = {
-        ws.id: _garment_tokens(f"{ws.id} {ws.description}") for ws in char.wardrobe
+        ws.id: _garment_tokens(f"{ws.id}. {ws.description}") for ws in char.wardrobe
     }
     if current_id not in state_tokens:
         return None
