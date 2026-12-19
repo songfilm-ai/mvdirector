@@ -49,6 +49,7 @@ from mvdirector.errors import (
     ComfyJobError,
     ConfigError,
     MediaToolError,
+    WorkflowBindingError,
 )
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
@@ -1501,6 +1502,17 @@ class ShotRunner:
                     )
                 else:
                     attempt_profile = current_profile
+            except (ConfigError, WorkflowBindingError) as exc:
+                self._budget.refund()
+                if item.cutaway_rescue is not None:
+                    log.warning(
+                        "%s: cutaway rescue still cannot resolve workflow (%s); rolling back.",
+                        shot.id,
+                        exc,
+                    )
+                    next_item, done_id = _finish_cutaway_rescue_still(item.cutaway_rescue)
+                    return None, next_item, done_id
+                raise
             except BaseException:
                 self._budget.refund()
                 raise
@@ -1543,6 +1555,16 @@ class ShotRunner:
                     self._render_prepared_attempt(prepared, client=active_client)
                 except ComfyCancelledError:
                     self._budget.refund()
+                    raise
+                except (ConfigError, WorkflowBindingError) as exc:
+                    if item.cutaway_rescue is not None:
+                        log.warning(
+                            "%s: cutaway rescue still failed binding (%s); rolling back.",
+                            shot.id,
+                            exc,
+                        )
+                        next_item, done_id = _finish_cutaway_rescue_still(item.cutaway_rescue)
+                        return None, next_item, done_id
                     raise
             except BaseException:
                 exc_info = sys.exc_info()
@@ -2249,6 +2271,22 @@ class ShotRunner:
             and a.qc is not None
             and not a.qc.passed
         ]
+        if not prior:
+            return set()
+        # On tight close-ups where a prior still failed face_framing for being pulled too wide
+        # ("needs at least ..."), drop prop references on subsequent retries so waist/body-scale
+        # props do not pull the camera back out of close-up framing.
+        if (
+            shot.framing is Framing.CLOSE_UP
+            and shot.type.shows_singer
+            and any(
+                c.name == "face_framing" and "needs at least" in (c.detail or "").lower()
+                for attempt in prior
+                if attempt.qc is not None
+                for c in attempt.qc.failed_checks
+            )
+        ):
+            return {prop.id for prop in resolved_props}
         if len(prior) < 2:
             return set()
         single_prop = len(resolved_props) == 1
@@ -4512,6 +4550,21 @@ class ShotRunner:
                             break
         return refs
 
+    def _missing_required_still_asset(self, shot: Shot, template: WorkflowTemplate) -> str | None:
+        """Return the required shot-specific still asset name missing on disk, if any."""
+        required = set(template.bindings.required)
+        if "reference_image" in required and not shot.type.shows_singer:
+            sketch = (shot.sketch_image or "").strip()
+            has_sketch_fallback = False
+            if sketch and not template.accepts("sketch_image"):
+                try:
+                    has_sketch_fallback = self._project.path(sketch).is_file()
+                except (ConfigError, OSError):
+                    has_sketch_fallback = False
+            if not has_sketch_fallback:
+                return "reference_image"
+        return None
+
     def _missing_required_video_asset(self, shot: Shot, template: WorkflowTemplate) -> str | None:
         """Return the required shot-specific video asset name missing on disk, if any."""
         required = set(template.bindings.required)
@@ -4586,6 +4639,33 @@ class ShotRunner:
             target_profile_override=effective_override,
             manifest=self._manifest,
         )
+        if (
+            kind is AssetKind.STILL
+            and effective_override is None
+            and shot.image_profile_override is None
+        ):
+            excluded_still: set[str] = set()
+            while (
+                missing_still := self._missing_required_still_asset(shot, primary.template)
+            ) is not None:
+                log.warning(
+                    "Shot %s: profile %r requires %s but input is unavailable; falling back.",
+                    shot.id,
+                    primary.profile_id,
+                    missing_still,
+                )
+                excluded_still.add(primary.profile_id)
+                try:
+                    primary = router.resolve(
+                        shot,
+                        kind,
+                        draft=draft,
+                        exclude_profiles=excluded_still,
+                        style_tags_context=style_ctx,
+                        manifest=self._manifest,
+                    )
+                except ConfigError:
+                    break
         if (
             kind is AssetKind.VIDEO
             and effective_override is None
@@ -5935,13 +6015,15 @@ class ShotRunner:
         draft = getattr(self, "_draft", False)
         style_ctx = self._style_tags_context()
         try:
-            router.resolve(
+            still_prof = router.resolve(
                 probe_shot,
                 AssetKind.STILL,
                 draft=draft,
                 style_tags_context=style_ctx,
                 manifest=self._manifest,
             )
+            if self._missing_required_still_asset(probe_shot, still_prof.template) is not None:
+                return False
             router.resolve(
                 probe_shot,
                 AssetKind.VIDEO,
@@ -6181,6 +6263,14 @@ class ShotRunner:
             return False
         try:
             self._run_asset(shot, AssetKind.STILL, client=client)
+        except (ConfigError, WorkflowBindingError) as exc:
+            log.warning(
+                "%s: cutaway rescue still failed workflow resolution (%s); rolling back.",
+                shot.id,
+                exc,
+            )
+            self._restore_cutaway_rescue(ctx)
+            return False
         except BaseException:
             self._restore_cutaway_rescue(ctx, preserve_passed_video_on_abort=True)
             raise

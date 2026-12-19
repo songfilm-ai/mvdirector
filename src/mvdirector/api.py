@@ -1208,6 +1208,21 @@ def _workflow_bindings_exist(project: Project, name: str) -> bool:
         return False
 
 
+def _optional_workflow_loadable(project: Project, name: str) -> bool:
+    """True when optional workflow ``name`` has loadable bindings and its referenced graph file."""
+    rel = project.config.comfy.workflows.get(name)
+    if not rel:
+        return False
+    try:
+        bindings_path = project.path(Path(project.config.comfy.workflows_dir) / rel)
+        if not bindings_path.is_file():
+            return False
+        WorkflowTemplate.load(name, bindings_path, root=project.root, environ=project.environ())
+        return True
+    except (MVDError, OSError):
+        return False
+
+
 def generate_reference_videos(
     project_dir: ProjectRef,
     state: str | None = None,
@@ -2045,13 +2060,12 @@ def generate(
                     names.append("i2v")
                 retry_cfg = project.config.retry
                 wants_broll_rescue = has_lipsync and (
-                    retry_cfg.smart_cutaway_rescue
-                    or (retry_cfg.lipsync_fallback and retry_cfg.lipsync_fallback_mode == "broll")
+                    retry_cfg.smart_cutaway_rescue or retry_cfg.lipsync_fallback
                 )
                 if (
                     wants_broll_rescue
                     and "t2i" not in names
-                    and _workflow_bindings_exist(project, "t2i")
+                    and _optional_workflow_loadable(project, "t2i")
                 ):
                     names.append("t2i")
         _append_profile_workflow_names(project, names, active_shots, effective_kinds)
