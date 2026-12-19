@@ -360,3 +360,34 @@ def test_default_hold_project_lock_remains_backwards_compatible(
         t.join(15.0)
 
     assert not errors, errors
+
+
+def test_acquire_run_lock_and_merge_shot_updates_boundary_validation(
+    project: Project, analysis
+) -> None:
+    """Non-finite/bool wait_seconds fail cleanly and unknown shot IDs are harmless no-ops."""
+    state = MemoryState()
+    project.config.llm.enabled = False
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    state.save_manifest(manifest)
+    custom = Project(project.root, project.config, state=state)
+
+    for bad_wait in (float("nan"), float("inf"), float("-inf"), True, False):
+        with (
+            pytest.raises(ValueError, match="wait_seconds must be a finite number"),
+            custom.acquire_run_lock(wait_seconds=bad_wait),  # type: ignore[arg-type]
+        ):
+            pass
+        with pytest.raises(ValueError, match="lock_wait_seconds must be a finite number"):
+            custom.merge_shot_updates(
+                {manifest.shots[0].id: {"still_prompt": "x"}},
+                lock_wait_seconds=bad_wait,  # type: ignore[arg-type]
+            )
+
+    before_prompts = [s.still_prompt for s in custom.load_manifest().shots]
+    # Updating a deleted/non-existent shot ID must not crash or corrupt surviving shots.
+    merged = custom.merge_shot_updates(
+        {"s_deleted_999": {"still_prompt": "ghost"}},
+        push_assets=False,
+    )
+    assert [s.still_prompt for s in merged.shots] == before_prompts

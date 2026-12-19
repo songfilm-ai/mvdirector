@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 import os
 import random
 import re
@@ -274,6 +275,8 @@ class Project:
         When ``wait_seconds <= 0``, behaves identically to ``run_lock()``. When positive,
         retries ``ProjectLocked`` with short jittered sleeps until ``wait_seconds`` elapses.
         """
+        if isinstance(wait_seconds, bool) or not math.isfinite(float(wait_seconds)):
+            raise ValueError("wait_seconds must be a finite number.")
         if wait_seconds <= 0.0:
             with self.run_lock():
                 yield
@@ -320,6 +323,8 @@ class Project:
         persist. Unrelated shots and untouched fields (such as concurrent user prompt edits or
         approvals) are preserved without lost updates.
         """
+        if isinstance(lock_wait_seconds, bool) or not math.isfinite(float(lock_wait_seconds)):
+            raise ValueError("lock_wait_seconds must be a finite number.")
         if push_assets:
             self.storage.push()
         with self.acquire_run_lock(wait_seconds=lock_wait_seconds):
