@@ -89,7 +89,8 @@ Structured fields you MUST populate accurately:
     outdoor sets MUST use outdoor sky/sun/moon/street light, never indoor fixtures).
   * description & set_dressing: commit to ONE camera vantage (interior OR exterior, never mixing
     outer hull and full interior of an enclosed vehicle/building), map sections to the exact
-    song sections staged there, and list only static items physically inside that vantage.
+    song sections staged there, and describe ONLY empty physical architecture, terrain, and fixed
+    set dressing inside that vantage — never people, crowds, performers, or character blocking.
 - props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe
   paper, books, or placards affirmatively as unmarked or abstract shapes (avoid readable text
   or handwriting) unless readable text is strictly central. Set is_plural=true for pairs/sets
@@ -134,7 +135,10 @@ concise creative scene/action detail.
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
    consecutive shots (avoid back-to-back identical framings on the same character). Lip-sync shots
-   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed. If a
+   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed.
+   Reserve bulky waist-, hip-, or floor-level carried props for medium or wide shots rather than
+   close_up/medium_close lip-sync frames, and keep each shot's wardrobe tag aligned with the
+   garments described in still_scene. If a
    shot lists required_framing (coverage take), keep that exact framing. Match each shot's setting
    to its lyric's location and time of day.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
@@ -243,7 +247,8 @@ _PANEL_DESCRIPTIONS: dict[str, str] = {
         "top-left full-body head-to-toe front view with footwear visible, "
         "top-right full-body head-to-toe three-quarter view with footwear visible, "
         "bottom-left full-body head-to-toe side profile view with footwear visible, "
-        "bottom-right close-up portrait"
+        "bottom-right neutral hands-free head-and-shoulders close-up portrait "
+        "(arms down, no hands near face or chin)"
     ),
     "columns": (
         "left-to-right: full-body head-to-toe front view, full-body three-quarter view, "
@@ -252,7 +257,8 @@ _PANEL_DESCRIPTIONS: dict[str, str] = {
     "row": (
         "left-to-right: full-body head-to-toe front view, full-body head-to-toe 3/4 view, "
         "full-body head-to-toe side profile view (footwear visible in Panels 1-3), "
-        "and close-up portrait"
+        "and neutral hands-free head-and-shoulders close-up portrait "
+        "(arms down, no hands near face or chin)"
     ),
     "headless_3panel": (
         "left-to-right: collar-to-feet front wardrobe view, side profile wardrobe view, "
@@ -2041,19 +2047,40 @@ def _sheet_studio(layout: str, background: str, band: AgeBand = AgeBand.UNKNOWN)
     return f"{bg} Natural skin texture. No text, no labels, no captions, no watermarks."
 
 
+_SHEET_GESTURE_INVARIANT_RE = re.compile(
+    r"\b(?:gestures?|hand\s+movements?|arm\s+movements?|hand\s+signals?)\b",
+    re.IGNORECASE,
+)
+
+
+def _sheet_invariants(invariants: str) -> str:
+    """Keep physical/accessory invariants on turnaround sheets while dropping acting gestures."""
+    raw = (invariants or "").strip().rstrip(".")
+    if not raw or not _SHEET_GESTURE_INVARIANT_RE.search(raw):
+        return raw
+    kept = [
+        part.strip(" ,;.")
+        for part in re.split(r"[,;.]+", raw)
+        if part.strip(" ,;.") and not _SHEET_GESTURE_INVARIANT_RE.search(part)
+    ]
+    return ", ".join(kept)
+
+
 def _character_sheet_desc(character: Character, state_id: str | None, *, pin_details: bool) -> str:
     state = (
         character.state(state_id)
         if state_id
         else (character.wardrobe[0] if character.wardrobe else None)
     )
-    wear = sanitize_wardrobe_description(state.description).rstrip(".") if state else ""
+    wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
     appearance = character.appearance.strip().rstrip(".")
     if appearance and appearance[0].islower():
         appearance = appearance[0].upper() + appearance[1:]
     parts = [p for p in (appearance, f"Wearing {wear}" if wear else "") if p]
-    if pin_details and character.invariants.strip():
-        parts.append(f"Keep {character.invariants.strip().rstrip('.')}")
+    if pin_details:
+        sheet_inv = _sheet_invariants(character.invariants)
+        if sheet_inv:
+            parts.append(f"Keep {sheet_inv}")
     return ". ".join(parts)
 
 
@@ -2070,9 +2097,8 @@ def sheet_prompt(
     studio = _sheet_studio(layout, background, character_age_band(character))
     layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
     panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
-    return (
-        f"{layout_label} ({panel_desc}). {desc}. Style: {manifest.visual_bible.style}. {studio}"
-    ).strip()
+    style = manifest.visual_bible.style.strip().rstrip(".")
+    return f"{layout_label} ({panel_desc}). {desc}. Style: {style}. {studio}".strip()
 
 
 def derived_sheet_prompt(
@@ -2103,11 +2129,10 @@ def state_sheet_prompt(
 ) -> str:
     character = manifest.character_for(character_id)
     state = character.state(state_id)
-    wear = sanitize_wardrobe_description(state.description) if state else ""
+    wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
     studio = _sheet_studio(layout, background, character_age_band(character))
-    invariants = (
-        f" Keep {character.invariants.strip().rstrip('.')}." if character.invariants.strip() else ""
-    )
+    sheet_inv = _sheet_invariants(character.invariants)
+    invariants = f" Keep {sheet_inv}." if sheet_inv else ""
     layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
     panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
     return (
@@ -2139,7 +2164,10 @@ def seed_sheet_prompt(
     elif has_back_panel:
         views = "full-body front view, 3/4 turn, side profile, and rear/back view"
     else:
-        views = "full-body front view, 3/4 turn, side profile, and close-up portrait"
+        views = (
+            "full-body front view, 3/4 turn, side profile, and neutral hands-free "
+            "head-and-shoulders close-up portrait (arms down, no hands near face or chin)"
+        )
     return (
         f"Synthesize {PANEL_LAYOUT.get(layout, PANEL_LAYOUT['grid'])} "
         f"({views}) from {src}, matching exact identity. "
@@ -2263,18 +2291,93 @@ def set_mentions_vehicle(
     return bool(_VEHICLE_SET_RE.search(haystack))
 
 
+_SET_PEOPLE_SUBJECT_RE = re.compile(
+    r"\b(?:crowds?|marchers?|walkers?|dancers?|audience|spectators?|pedestrians?|"
+    r"passersby|bystanders?|onlookers?|performers?|singers?|vocalists?|musicians?|"
+    r"commuters?|passengers?|patrons?|shoppers?|worshippers?|congregation|"
+    r"students?|workers?|protesters?|demonstrators?|people|figures?)\b",
+    re.IGNORECASE,
+)
+_SET_PEOPLE_ARCH_NOUN_RE = re.compile(
+    r"\b(?:crowds?|audience|spectators?|pedestrians?|commuters?|passengers?|students?|"
+    r"workers?|performers?|congregation)\s+"
+    r"(?:seating|seats?|benches?|chairs?|bridge|crosswalk|walkway|stands?|bleachers?|"
+    r"area|section|gallery|lane|path|barrier|barriers|railings?|pews?)\b",
+    re.IGNORECASE,
+)
+_SET_PEOPLE_NEG_RE = re.compile(
+    r"\b(?:no|without|zero|empty\s+of|free\s+of|devoid\s+of|unoccupied|vacant|deserted)\s+"
+    r"(?:(?:any|visible|active)\s+)?$",
+    re.IGNORECASE,
+)
+_SET_PEOPLE_ACTION_RE = re.compile(
+    r"\b(?:march(?:es|ing)?|walk(?:s|ing)?|ascend(?:s|ing)?|descend(?:s|ing)?|"
+    r"climb(?:s|ing)?|strid(?:es?|ing)|stand(?:s|ing)?|sit(?:s|ting)?|danc(?:es?|ing)|"
+    r"fill(?:s|ing)?|gather(?:s|ing|ed)?|mov(?:es?|ing)|stream(?:s|ing)?|"
+    r"pass(?:es|ing)?|watch(?:es|ing)?|cheer(?:s|ing)?|clap(?:s|ping)?|wait(?:s|ing)?|"
+    r"lin(?:es?|ing)|pack(?:s|ed|ing)?|mill(?:s|ing)?|stroll(?:s|ing)?|run(?:s|ning)?|"
+    r"rush(?:es|ing)?|kneel(?:s|ing)?|bow(?:s|ing)?|sing(?:s|ing)?|play(?:s|ing)?|"
+    r"perform(?:s|ing)?|toward\s+(?:the\s+)?(?:camera|lens|crest|horizon|stage))\b",
+    re.IGNORECASE,
+)
+
+
+def _clause_has_active_people(clause: str) -> bool:
+    """True when a set-description clause depicts active people/crowds rather than architecture."""
+    cleaned = _SET_PEOPLE_ARCH_NOUN_RE.sub("", clause)
+    has_unnegated_subject = False
+    for match in _SET_PEOPLE_SUBJECT_RE.finditer(cleaned):
+        prefix = cleaned[max(0, match.start() - 28) : match.start()]
+        if _SET_PEOPLE_NEG_RE.search(prefix):
+            continue
+        has_unnegated_subject = True
+        break
+    if not has_unnegated_subject:
+        return False
+    return bool(_SET_PEOPLE_ACTION_RE.search(cleaned))
+
+
+def has_people_clause_in_set_desc(desc: str) -> bool:
+    """True when ``desc`` includes a clause staging people/crowds inside an empty location."""
+    if not desc or not desc.strip():
+        return False
+    return any(
+        _clause_has_active_people(seg.strip()) for seg in re.split(r"[;.]+", desc) if seg.strip()
+    )
+
+
+def strip_people_clauses_from_plate_desc(desc: str) -> str:
+    """Drop active crowd/performer clauses when compiling empty location plate prompts."""
+    raw = (desc or "").strip().rstrip(".")
+    if not raw or not has_people_clause_in_set_desc(raw):
+        return raw
+    kept_sentences: list[str] = []
+    for sent in re.split(r"(?<=[.!?])\s+", raw):
+        kept_clauses = [
+            clause.strip(" ;.")
+            for clause in sent.split(";")
+            if clause.strip(" ;.") and not _clause_has_active_people(clause)
+        ]
+        if kept_clauses:
+            kept_sentences.append("; ".join(kept_clauses))
+    stripped = ". ".join(kept_sentences).strip().rstrip(".")
+    return stripped or raw
+
+
 def plate_prompt(manifest: Manifest, set_name: str) -> str:
     bible = manifest.visual_bible
     scene = bible.find_set(set_name)
-    desc = (scene.description if scene else set_name).strip().rstrip(".")
+    raw_desc = (scene.description if scene else set_name).strip().rstrip(".")
+    desc = strip_people_clauses_from_plate_desc(raw_desc)
     extra_dressing = [
         item for item in (scene.set_dressing if scene else ()) if item.lower() not in desc.lower()
     ]
     dressing = (
         f" Persistent set dressing in place: {', '.join(extra_dressing)}." if extra_dressing else ""
     )
-    lighting = _plate_lighting_for(manifest, set_name)
-    style_text = filter_style_particulates(bible.style, f"{set_name} {desc}")
+    lighting = _plate_lighting_for(manifest, set_name).strip().rstrip(".")
+    style_text = filter_style_particulates(bible.style, f"{set_name} {desc}").strip().rstrip(".")
+    palette = bible.palette.strip().rstrip(".")
     has_vehicle = set_mentions_vehicle(
         set_name,
         desc,
@@ -2300,7 +2403,7 @@ def plate_prompt(manifest: Manifest, set_name: str) -> str:
     return (
         f"Empty wide establishing location plate of {set_name}: {desc}.{dressing}{vantage} "
         f"Completely empty space with no people or performers. "
-        f"Style: {style_text}. Palette: {bible.palette}. Lighting: {lighting}."
+        f"Style: {style_text}. Palette: {palette}. Lighting: {lighting}."
     ).strip()
 
 

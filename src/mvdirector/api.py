@@ -1988,6 +1988,7 @@ def generate(
     force_end_frame: bool = False,
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
+    attempt_cost_estimator: Callable[..., float] | None = None,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -2184,6 +2185,7 @@ def generate(
                     force_end_frame=force_end_frame,
                     overlay_hook=overlay_hook,
                     prompt_event_sink=prompt_event_sink,
+                    attempt_cost_estimator=attempt_cost_estimator,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
@@ -2296,6 +2298,7 @@ def regenerate_still(
     force_end_frame: bool = False,
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
+    attempt_cost_estimator: Callable[..., float] | None = None,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
 
@@ -2516,6 +2519,7 @@ def regenerate_still(
                     force_end_frame=force_end_frame,
                     overlay_hook=overlay_hook,
                     prompt_event_sink=prompt_event_sink,
+                    attempt_cost_estimator=attempt_cost_estimator,
                 )
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
@@ -2555,6 +2559,7 @@ def repair_still(
     force_end_frame: bool = False,
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
+    attempt_cost_estimator: Callable[..., float] | None = None,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
     return regenerate_still(
@@ -2578,6 +2583,7 @@ def repair_still(
         force_end_frame=force_end_frame,
         overlay_hook=overlay_hook,
         prompt_event_sink=prompt_event_sink,
+        attempt_cost_estimator=attempt_cost_estimator,
     )
 
 

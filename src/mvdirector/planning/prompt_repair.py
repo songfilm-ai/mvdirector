@@ -72,6 +72,7 @@ from mvdirector.planning.prompt_lint import (
     STILL_MAX_WORDS,
     LintIssue,
     LintReport,
+    detect_wardrobe_look_mismatch,
     lint_manifest_prompts,
     lint_shot_prompts,
 )
@@ -457,6 +458,25 @@ def _run_pass_a_deterministic_repair(
                 if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
                     shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
                 _mark(shot.id)
+
+        # 1c. Reconcile unambiguous wardrobe look-tag drift against still prose.
+        wardrobe_mismatch = detect_wardrobe_look_mismatch(manifest, shot)
+        if wardrobe_mismatch is not None:
+            w_cid, w_cur, w_target, w_garment = wardrobe_mismatch
+            log.info(
+                "%s: Pass A reconciling wardrobe state %r -> %r (matched garment %r)",
+                shot.id,
+                w_cur,
+                w_target,
+                w_garment,
+            )
+            if w_cid is not None:
+                shot.character_wardrobes[w_cid] = w_target
+                if shot.wardrobe == w_cur:
+                    shot.wardrobe = w_target
+            else:
+                shot.wardrobe = w_target
+            _mark(shot.id)
 
         # 2. Typed ShotSpec lip-sync Tier 0 consistency (never relaxes Tier 0).
         if shot.type is ShotType.LIPSYNC:
