@@ -6,16 +6,22 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import math
 import os
+import random
 import re
-from collections.abc import Iterator, Mapping
+import sys
+import time
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+from typing import Any
 
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig, load_config
 from mvdirector.dotenv import read_project_dotenv
-from mvdirector.errors import ConfigError
+from mvdirector.errors import ConfigError, ProjectLocked
 from mvdirector.models import Analysis, AssetKind, Manifest, Shot, utc_now, validate_safe_id
 from mvdirector.store import (
     AssetStorage,
@@ -263,9 +269,145 @@ class Project:
         return self.state.lock()
 
     @contextmanager
+    def acquire_run_lock(self, *, wait_seconds: float = 0.0) -> Iterator[None]:
+        """Acquire ``run_lock()``, optionally retrying brief micro-lock contention.
+
+        When ``wait_seconds <= 0``, behaves identically to ``run_lock()``. When positive,
+        retries ``ProjectLocked`` with short jittered sleeps until ``wait_seconds`` elapses.
+        """
+        if isinstance(wait_seconds, bool) or not math.isfinite(wait := float(wait_seconds)):
+            raise ValueError("wait_seconds must be a finite number.")
+        if wait <= 0.0:
+            with self.run_lock():
+                yield
+            return
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                cm = self.run_lock()
+                cm.__enter__()
+                break
+            except ProjectLocked:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(random.uniform(0.02, 0.06))
+        try:
+            yield
+        except BaseException:
+            if not cm.__exit__(*sys.exc_info()):
+                raise
+        else:
+            cm.__exit__(None, None, None)
+
+    @contextmanager
     def edit_manifest(self) -> Iterator[Manifest]:
         """Acquire the run lock, load the manifest, and atomically save it on clean exit."""
         with self.run_lock():
             manifest = self.load_manifest()
             yield manifest
             self.save_manifest(manifest)
+
+    def merge_shot_updates(
+        self,
+        shot_field_updates: Mapping[str, Mapping[str, Any]],
+        *,
+        total_generations_delta: int = 0,
+        refresh_reviews_for: Collection[str] | None = None,
+        push_assets: bool = True,
+        lock_wait_seconds: float = 15.0,
+    ) -> Manifest:
+        """Atomically merge field-level updates for specific shots onto the latest manifest.
+
+        Pushes media assets outside the lock, then holds ``run_lock()`` only long enough to
+        reload the freshest manifest, patch only the changed fields on the named shots, and
+        persist. Unrelated shots and untouched fields (such as concurrent user prompt edits or
+        approvals) are preserved without lost updates.
+        """
+        if isinstance(lock_wait_seconds, bool) or not math.isfinite(float(lock_wait_seconds)):
+            raise ValueError("lock_wait_seconds must be a finite number.")
+        for sid, updates in shot_field_updates.items():
+            if "id" in updates and updates["id"] != sid:
+                raise ValueError(f"Shot id is immutable; refusing to rename {sid!r}.")
+        if push_assets:
+            self.storage.push()
+        with self.acquire_run_lock(wait_seconds=lock_wait_seconds):
+            fresh = self.load_manifest()
+            by_id = {s.id: idx for idx, s in enumerate(fresh.shots)}
+            mutated = False
+            for sid, updates in shot_field_updates.items():
+                idx = by_id.get(sid)
+                if idx is None or not updates:
+                    continue
+                merged_dict = fresh.shots[idx].model_dump(mode="json")
+                for key, val in updates.items():
+                    if (
+                        key in ("still", "video")
+                        and isinstance(val, Mapping)
+                        and isinstance(merged_dict.get(key), dict)
+                    ):
+                        asset_dict = dict(merged_dict[key])
+                        for sub_k, sub_v in val.items():
+                            asset_dict[sub_k] = copy.deepcopy(sub_v)
+                        merged_dict[key] = asset_dict
+                    else:
+                        merged_dict[key] = copy.deepcopy(val)
+                fresh.shots[idx] = Shot.model_validate(merged_dict)
+                mutated = True
+
+            if total_generations_delta:
+                fresh.total_generations = max(
+                    0, int(fresh.total_generations) + int(total_generations_delta)
+                )
+                mutated = True
+
+            if refresh_reviews_for:
+                from mvdirector.models import Review
+                from mvdirector.review import policy as review_policy
+
+                for sid in refresh_reviews_for:
+                    idx = by_id.get(sid)
+                    if idx is None:
+                        continue
+                    shot = fresh.shots[idx]
+                    if shot.review.decision is not None:
+                        continue
+                    reasons = review_policy.review_reasons(shot, fresh, self.config)
+                    new_review = Review(required=bool(reasons), reasons=reasons)
+                    if shot.review != new_review:
+                        shot.review = new_review
+                        mutated = True
+
+            if mutated:
+                fresh.updated_at = utc_now()
+                self.state.save_manifest(fresh)
+            return fresh
+
+
+def compute_shot_field_diff(
+    baseline: Mapping[str, Any], current: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Compute a minimal field diff between two serialized ``Shot`` dicts.
+
+    For ``still`` and ``video`` asset dicts, returns only the sub-keys that actually changed so
+    concurrent edits to untouched subfields or the opposite asset are never clobbered.
+    """
+    diff: dict[str, Any] = {}
+    for key, cur_val in current.items():
+        base_val = baseline.get(key)
+        if cur_val == base_val:
+            continue
+        if (
+            key in ("still", "video")
+            and isinstance(cur_val, Mapping)
+            and isinstance(base_val, Mapping)
+        ):
+            sub_diff = {
+                sub_k: copy.deepcopy(sub_v)
+                for sub_k, sub_v in cur_val.items()
+                if base_val.get(sub_k) != sub_v
+            }
+            if sub_diff:
+                diff[key] = sub_diff
+        else:
+            diff[key] = copy.deepcopy(cur_val)
+    return diff

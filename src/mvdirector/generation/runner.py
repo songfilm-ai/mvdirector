@@ -94,7 +94,7 @@ from mvdirector.planning.telemetry import (
     sanitize_enum_token,
     sanitize_rule_slug,
 )
-from mvdirector.project import Project, require_safe_id
+from mvdirector.project import Project, compute_shot_field_diff, require_safe_id
 from mvdirector.qc.faces import IdentityReference
 from mvdirector.qc.factory import QualityGates
 from mvdirector.retry import (
@@ -713,6 +713,7 @@ class ShotRunner:
         prompt_event_sink: PromptEventSink | None = None,
         attempt_cost_estimator: Callable[[Shot, AssetKind, Attempt, ResolvedProfile | None], float]
         | None = None,
+        merge_on_save: bool = False,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -732,6 +733,12 @@ class ShotRunner:
         self._overlay_hook = overlay_hook
         self._prompt_event_sink = prompt_event_sink
         self._attempt_cost_estimator = attempt_cost_estimator
+        self._merge_on_save = bool(merge_on_save)
+        self._shot_baselines: dict[str, dict[str, Any]] = (
+            {s.id: s.model_dump(mode="json") for s in manifest.shots} if self._merge_on_save else {}
+        )
+        self._unflushed_generations = 0
+        self._touched_shot_ids: set[str] = set()
         self._emitted_qc_cost_by_shot: dict[str, float] = {}
         self._router = (
             router
@@ -1057,8 +1064,70 @@ class ShotRunner:
             with self._upload_lock:
                 self._unweakref_upload_tables.clear()
             with self._manifest_lock:
-                self._project.save_manifest(self._manifest)
+                self._persist_manifest()
             self._emit(RunEvent("run_finished", generations_used=self._budget.used))
+
+    def _persist_manifest(
+        self,
+        shot_id: str | None = None,
+        *,
+        refresh_reviews_for: Sequence[str] | None = None,
+    ) -> Manifest | None:
+        """Persist runner state; uses field-level shot merge when ``merge_on_save=True``."""
+        with self._manifest_lock:
+            if not self._merge_on_save:
+                self._project.save_manifest(self._manifest)
+                return self._manifest
+
+            if shot_id is not None:
+                self._touched_shot_ids.add(shot_id)
+                candidates = [s for s in self._manifest.shots if s.id == shot_id]
+            else:
+                candidates = list(self._manifest.shots)
+
+            updates: dict[str, dict[str, Any]] = {}
+            new_dumps: dict[str, dict[str, Any]] = {}
+            for s in candidates:
+                cur_dump = s.model_dump(mode="json")
+                base_dump = self._shot_baselines.get(s.id)
+                if base_dump is None:
+                    diff = cur_dump
+                else:
+                    diff = compute_shot_field_diff(base_dump, cur_dump)
+                if diff:
+                    updates[s.id] = diff
+                    new_dumps[s.id] = cur_dump
+
+            gen_delta = self._unflushed_generations
+            if not updates and not gen_delta and not refresh_reviews_for:
+                return None
+
+            fresh = self._project.merge_shot_updates(
+                updates,
+                total_generations_delta=gen_delta,
+                refresh_reviews_for=refresh_reviews_for,
+            )
+            for sid, dump in new_dumps.items():
+                self._shot_baselines[sid] = dump
+                self._touched_shot_ids.add(sid)
+            self._unflushed_generations -= gen_delta
+            return fresh
+
+    def flush_final(
+        self,
+        *,
+        refresh_reviews: bool = True,
+        shot_ids: Sequence[str] | None = None,
+    ) -> Manifest:
+        """Persist any remaining merged shot updates and return the freshest manifest."""
+        with self._manifest_lock:
+            targets = list(shot_ids) if shot_ids is not None else sorted(self._touched_shot_ids)
+            fresh = self._persist_manifest(
+                refresh_reviews_for=(targets if refresh_reviews and targets else None)
+            )
+            if fresh is None:
+                fresh = self._project.load_manifest()
+            return fresh
 
     def _run_continue_fallback_passes(
         self,
@@ -1681,7 +1750,7 @@ class ShotRunner:
                 return None, shot.id
 
             with self._manifest_lock:
-                self._project.save_manifest(self._manifest)
+                self._persist_manifest(shot.id)
 
             if (
                 qc_job.cutaway_rescue is None
@@ -2884,7 +2953,7 @@ class ShotRunner:
             state.attempts.append(attempt)
             state.status = AssetStatus.PASSED
             state.selected_attempt = number
-            self._project.save_manifest(self._manifest)
+            self._persist_manifest(shot.id)
         self._emit(
             RunEvent("asset_passed", asset=AssetKind.STILL.value, shot_id=shot.id, attempt=number)
         )
@@ -3024,6 +3093,9 @@ class ShotRunner:
                 state.clear_pending_overrides()
             state.attempts.append(attempt)
             self._manifest.total_generations += 1
+            if self._merge_on_save:
+                self._unflushed_generations += 1
+                self._touched_shot_ids.add(shot.id)
         self._emit(
             RunEvent(
                 "attempt_finished",
@@ -3267,7 +3339,7 @@ class ShotRunner:
         )
         if end_path is not None:
             with self._manifest_lock:
-                self._project.save_manifest(self._manifest)
+                self._persist_manifest(shot.id)
         return end_path
 
     def _maybe_generate_end_frame(
@@ -3408,7 +3480,7 @@ class ShotRunner:
         with self._manifest_lock:
             state.status = AssetStatus.PASSED
             state.selected_attempt = attempt.number
-            self._project.save_manifest(self._manifest)
+            self._persist_manifest(shot.id)
         if kind is AssetKind.STILL:
             end_path = self._maybe_generate_end_frame(
                 shot,
@@ -3418,7 +3490,7 @@ class ShotRunner:
             )
             if end_path is not None:
                 with self._manifest_lock:
-                    self._project.save_manifest(self._manifest)
+                    self._persist_manifest(shot.id)
         self._emit(
             RunEvent(
                 "asset_passed",
@@ -3675,7 +3747,7 @@ class ShotRunner:
                     )
                 else:
                     with self._manifest_lock:
-                        self._project.save_manifest(self._manifest)
+                        self._persist_manifest(shot.id)
                     if (
                         kind is AssetKind.VIDEO
                         and not self._abort_event.is_set()
@@ -6468,7 +6540,7 @@ class ShotRunner:
             state.prompt_override = None
             state.param_overrides = {}
             shot.review = Review()
-            self._project.save_manifest(self._manifest)
+            self._persist_manifest(shot.id)
         log.warning(
             "%s: weak/exhausted lip-sync rescued as a b-roll cutaway (within 2-cutaway limit)",
             shot.id,
@@ -6548,7 +6620,7 @@ class ShotRunner:
             state.status = AssetStatus.EXHAUSTED
             state.selected_attempt = take.number
             state.clear_pending_overrides()
-            self._project.save_manifest(self._manifest)
+            self._persist_manifest(shot.id)
         log.warning(
             "%s: lip-sync QC rejected every take, but attempt %d passed Vision QC, so it is kept "
             "as a singing take for review instead of falling back to a non-singing shot",
@@ -6623,7 +6695,7 @@ class ShotRunner:
             state.prompt_override = None
             state.param_overrides = {}
             shot.review = Review()
-            self._project.save_manifest(self._manifest)
+            self._persist_manifest(shot.id)
         log.warning(
             "%s: no usable lip-sync video, so it is now a performance shot (the singer on "
             "camera, not singing)",
@@ -6699,7 +6771,7 @@ class ShotRunner:
                 )
                 shot.still.director_note = prefix + " ".join(note_parts)
             state.reset(budget, supersede=True)
-            self._project.save_manifest(self._manifest)
+            self._persist_manifest(shot.id)
         self._emit(
             RunEvent(
                 "asset_restarted",
@@ -6834,7 +6906,7 @@ class ShotRunner:
             shot.still_restarts = max(
                 shot.still_restarts, self._project.config.retry.max_still_restarts
             )
-            self._project.save_manifest(self._manifest)
+            self._persist_manifest(shot.id)
         log.warning(
             "%s still restart failed; restoring prior QC-passed still attempt %d (%s) "
             "so video can proceed",
@@ -6941,7 +7013,7 @@ class ShotRunner:
                 budget = self._project.config.attempt_budget(shot.start)
                 shot.still.reset(budget)
                 state.reset(budget, supersede=True)
-            self._project.save_manifest(self._manifest)
+            self._persist_manifest(shot.id)
         # A restart is not an exhaustion: the shot is pending again, not queued for review.
         self._emit(
             RunEvent(
