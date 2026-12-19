@@ -50,10 +50,12 @@ from mvdirector.models import (
     Analysis,
     AssetState,
     AudioSlice,
+    CameraMove,
     Character,
     Framing,
     ImageRole,
     Manifest,
+    MouthStateMode,
     PaletteMode,
     PropDesign,
     SectionBeat,
@@ -74,9 +76,8 @@ from mvdirector.models import (
 )
 from mvdirector.planning import coverage as coverage_mod
 from mvdirector.planning import prompts
-from mvdirector.planning.glitch_guard import guard_manifest_glitches
-from mvdirector.planning.prompt_audit import audit_composed_prompts
 from mvdirector.planning.prompt_intent import PromptLabels
+from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.segmenter import (
     dominant_voice,
     editorial_lock_spans,
@@ -85,6 +86,7 @@ from mvdirector.planning.segmenter import (
     segment,
     voice_activity_in_span,
 )
+from mvdirector.planning.telemetry import PromptEventSink
 
 log = logging.getLogger(__name__)
 
@@ -1386,6 +1388,7 @@ def direct_manifest_shots(
     exclusions: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
     explicit_asl_sections: set[str] | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> Manifest:
     """Direct beat-locked shots using an existing (possibly user-edited) treatment manifest."""
     config, lyrics_text, style_text, merged_exclusions, solo_vocals = _prepare_planning_inputs(
@@ -1471,6 +1474,7 @@ def direct_manifest_shots(
         voice_map=voice_map,
         style_text=style_text,
         solo_vocals=solo_vocals,
+        prompt_event_sink=prompt_event_sink,
     )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
     lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
@@ -1527,6 +1531,7 @@ def build_manifest(
     audio_llm: LLMClient | None = None,
     exclusions: Sequence[str] | None = None,
     on_milestone: Callable[[str, dict[str, Any]], None] | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> Manifest:
     manifest, explicit_asl_sections = _build_treatment_internal(
         config,
@@ -1549,6 +1554,7 @@ def build_manifest(
         exclusions=exclusions,
         on_milestone=on_milestone,
         explicit_asl_sections=explicit_asl_sections,
+        prompt_event_sink=prompt_event_sink,
     )
 
 
@@ -4085,6 +4091,7 @@ def _direct_shots(
     voice_map: dict[str, str] | None = None,
     style_text: str = "",
     solo_vocals: bool | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> None:
     effective_solo_vocals = (
         solo_vocals
@@ -4453,29 +4460,6 @@ def _direct_shots(
             f"{unavailable_fallback_shots}/{len(manifest.shots)} shots ({unavailable_exc})."
         ) from unavailable_exc
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
-    glitch_report = guard_manifest_glitches(
-        manifest,
-        llm=llm,
-        prompt_labels={
-            sid: creative.prompt_labels
-            for sid, creative in creative_by_id.items()
-            if creative.prompt_labels is not None
-        },
-    )
-    if glitch_report.rewritten_shot_ids:
-        rewritten_set = set(glitch_report.rewritten_shot_ids)
-        for shot in manifest.shots:
-            if shot.id in rewritten_set:
-                _reconcile_shot_framing_prompts(shot)
-    audit_mode = config.planning.audit_composed_prompts
-    if audit_mode != "off" and llm is not None:
-        audit = audit_composed_prompts(
-            manifest, llm, config=config, rewrite=audit_mode == "rewrite"
-        )
-        audit_rewritten = set(audit.rewritten_shot_ids)
-        for shot in manifest.shots:
-            if shot.id in audit_rewritten:
-                _reconcile_shot_framing_prompts(shot)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
         if shot.type is ShotType.LIPSYNC:
@@ -4498,6 +4482,32 @@ def _direct_shots(
             shot, config, manifest
         ):
             shot.motion_prompt = prompts.constrain_stationary_lipsync_motion(shot.motion_prompt)
+            if shot.spec is not None:
+                shot.spec = shot.spec.model_copy(
+                    update={
+                        "camera_move": CameraMove.STATIC,
+                        "motion_action": shot.motion_prompt.removesuffix(
+                            " Steady locked-off camera."
+                        ).strip(),
+                    }
+                )
+    repair_report = repair_manifest_prompts(
+        manifest,
+        config=config,
+        analysis=analysis,
+        llm=llm,
+        prompt_labels={
+            sid: creative.prompt_labels
+            for sid, creative in creative_by_id.items()
+            if creative.prompt_labels is not None
+        },
+        prompt_event_sink=prompt_event_sink,
+    )
+    if repair_report.rewritten_shot_ids:
+        rewritten_set = set(repair_report.rewritten_shot_ids)
+        for shot in manifest.shots:
+            if shot.id in rewritten_set:
+                _reconcile_shot_framing_prompts(shot)
     for warning in check_consecutive_camera_repetition(manifest.shots):
         log.warning("Camera anti-repetition: %s", warning)
     for repair_note in repair_axis_continuity(manifest.shots):
@@ -5250,14 +5260,57 @@ def _apply_rule_based_with_set(
     _apply_rule_based(shot, bible=bible, preferred_framing=raw_framing)
 
 
+_AGENT_ROLE_SUFFIX_RE = re.compile(
+    r"^[a-z]{3,}(?:er|or|ist|ant|ent|eer|ian|man|woman)$",
+    re.IGNORECASE,
+)
+
+
 def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> list[str]:
-    """Cast ids explicitly placed in a b-roll prompt by proper name or snake_case id."""
+    """Cast ids explicitly placed in a b-roll prompt by name, role phrase, or snake_case id."""
     if not text or not characters:
         return []
-    found = _characters_in_text(text, characters, proper_noun_only=True)
-    for cid in characters:
-        if "_" in cid and cid not in found and re.search(rf"\b{re.escape(cid)}\b", text):
+    cleaned = _NEGATED_PEOPLE_RE.sub("", text.strip())
+    if not cleaned:
+        return []
+    found = _characters_in_text(cleaned, characters, proper_noun_only=True)
+    for cid, char in characters.items():
+        if cid in found:
+            continue
+        if "_" in cid and re.search(rf"\b{re.escape(cid)}\b", cleaned):
             found.append(cid)
+            continue
+        full_name = (char.name or "").strip()
+        words = full_name.split()
+        # Multi-word declared character names (e.g. "young drummer", "lead guitarist") can be
+        # matched case-insensitively with negligible false-positive risk.
+        if len(words) >= 2 and re.search(
+            rf"\b{re.escape(full_name)}\b", cleaned, flags=re.IGNORECASE
+        ):
+            found.append(cid)
+            continue
+        # Single-word agent/role names/IDs (e.g. "the narrator", "drummer's") matched when
+        # anchored by a determiner or possessive so common words like "dawn" or "grace" stay safe.
+        # Capitalized single-word declared names are proper names (already matched above by
+        # proper-noun casing), so their lowercase homonyms ("the river", "the amber glow")
+        # never count as cast mentions.
+        if len(words) == 1 and full_name[:1].isupper():
+            continue
+        for token in (full_name, cid):
+            if (
+                token
+                and " " not in token
+                and "_" not in token
+                and _AGENT_ROLE_SUFFIX_RE.match(token)
+                and re.search(
+                    rf"(?:\b(?:the|a|an|this|that)\s+{re.escape(token)}\b"
+                    rf"|\b{re.escape(token)}(?:'s|’s)\b)",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                )
+            ):
+                found.append(cid)
+                break
     return found
 
 
@@ -5621,6 +5674,8 @@ def reconcile_lipsync_non_face_shot(shot: Shot, *, has_other_lipsync: bool) -> b
     shot.requires_audio_input = False
     if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
         shot.video_role = None
+    if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
+        shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 
@@ -5701,6 +5756,8 @@ def reconcile_lyricless_lipsync_shot(
     shot.requires_audio_input = False
     if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
         shot.video_role = None
+    if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
+        shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 
@@ -6120,7 +6177,9 @@ def _apply_creative(
         )
         return
     if shot.type is ShotType.BROLL:
-        leaked_cast = _broll_mentions_cast(creative.still_prompt, characters)
+        leaked_cast = _broll_mentions_cast(
+            f"{creative.still_prompt} {creative.motion_prompt}", characters
+        )
         if leaked_cast:
             log.warning(
                 "%s: broll still_prompt puts cast member(s) %s on camera; using rule-based cutaway",
@@ -6158,7 +6217,7 @@ def _apply_creative(
                 _apply_rule_based_with_set(shot, bible, creative.setting)
                 return
         if effective_type is ShotType.BROLL and _broll_mentions_cast(
-            creative.still_prompt, characters
+            f"{creative.still_prompt} {creative.motion_prompt}", characters
         ):
             log.info(
                 "%s: keeping performance type because still_prompt names a cast member",

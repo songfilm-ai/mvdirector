@@ -584,10 +584,15 @@ def _render_character_clause(resolved: ResolvedShotIntent) -> str:
         return ""
     segments: list[str] = []
     for char in resolved.characters:
+        label = (
+            char.name[0].upper() + char.name[1:]
+            if char.name and char.name[0].islower()
+            else char.name
+        )
         pieces: list[str] = []
         if resolved.identity_anchor_mode is IdentityAnchorMode.FULL:
             if char.appearance:
-                pieces.append(f"{char.name}: {char.appearance}")
+                pieces.append(f"{label}: {char.appearance}")
             if char.wardrobe:
                 pieces.append(f"wearing {char.wardrobe}")
             if char.invariants:
@@ -595,9 +600,9 @@ def _render_character_clause(resolved: ResolvedShotIntent) -> str:
         else:
             # Minimal mode avoids fighting attached reference images while keeping wardrobe locked.
             if char.wardrobe:
-                pieces.append(f"{char.name} wearing {char.wardrobe}")
+                pieces.append(f"{label} wearing {char.wardrobe}")
             elif char.appearance:
-                pieces.append(f"{char.name}: {char.appearance}")
+                pieces.append(f"{label}: {char.appearance}")
             if char.invariants:
                 pieces.append(f"Always: {char.invariants}")
         if char.demeanor:

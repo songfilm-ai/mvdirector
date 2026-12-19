@@ -83,7 +83,17 @@ from mvdirector.models import (
 )
 from mvdirector.planning import prompts
 from mvdirector.planning.planner import apply_rule_based_cutaway
+from mvdirector.planning.resolver import ResolvedShotIntent
 from mvdirector.planning.segmenter import frames_for
+from mvdirector.planning.telemetry import (
+    PromptEventSink,
+    PromptQualityEvent,
+    classify_routing_error,
+    compute_vocal_coverage,
+    emit_prompt_event,
+    sanitize_enum_token,
+    sanitize_rule_slug,
+)
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.faces import IdentityReference
 from mvdirector.qc.factory import QualityGates
@@ -700,6 +710,7 @@ class ShotRunner:
         cancel_event: threading.Event | None = None,
         force_end_frame: bool = False,
         overlay_hook: Any | None = None,
+        prompt_event_sink: PromptEventSink | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -717,6 +728,8 @@ class ShotRunner:
         self._draft = draft
         self._force_end_frame = bool(force_end_frame)
         self._overlay_hook = overlay_hook
+        self._prompt_event_sink = prompt_event_sink
+        self._emitted_qc_cost_by_shot: dict[str, float] = {}
         self._router = (
             router
             if router is not None
@@ -1504,6 +1517,13 @@ class ShotRunner:
                     attempt_profile = current_profile
             except (ConfigError, WorkflowBindingError) as exc:
                 self._budget.refund()
+                self._emit_routing_error(
+                    shot,
+                    item_kind,
+                    exc,
+                    action_taken="rolled_back" if item.cutaway_rescue is not None else "blocked",
+                    profile_id=current_profile.profile_id if current_profile is not None else "",
+                )
                 if item.cutaway_rescue is not None:
                     log.warning(
                         "%s: cutaway rescue still cannot resolve workflow (%s); rolling back.",
@@ -1557,6 +1577,17 @@ class ShotRunner:
                     self._budget.refund()
                     raise
                 except (ConfigError, WorkflowBindingError) as exc:
+                    self._emit_routing_error(
+                        shot,
+                        item_kind,
+                        exc,
+                        action_taken=(
+                            "rolled_back" if item.cutaway_rescue is not None else "blocked"
+                        ),
+                        profile_id=attempt_profile.profile_id
+                        if attempt_profile is not None
+                        else "",
+                    )
                     if item.cutaway_rescue is not None:
                         log.warning(
                             "%s: cutaway rescue still failed binding (%s); rolling back.",
@@ -3004,6 +3035,175 @@ class ShotRunner:
                 generations_used=self._budget.used,
             )
         )
+        self._emit_qc_retry_telemetry(shot, kind, attempt, profile=prepared.profile)
+
+    def _profile_telemetry_tags(
+        self, profile: ResolvedProfile | None, profile_id: str = ""
+    ) -> tuple[str, str, str]:
+        pid = sanitize_enum_token(profile.profile_id if profile is not None else profile_id)
+        dialect_id = ""
+        model_family = ""
+        if profile is not None:
+            exts = profile.metadata.extensions or {}
+            dialect_id = sanitize_enum_token(
+                exts.get("dialect_id") or getattr(profile.metadata, "id", None) or pid
+            )
+            model_family = sanitize_enum_token(exts.get("model_family") or exts.get("family") or "")
+        return pid, dialect_id, model_family
+
+    def _emit_clamps_telemetry(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        resolved: ResolvedShotIntent,
+        *,
+        profile: ResolvedProfile | None,
+        attempt_n: int,
+    ) -> None:
+        if self._prompt_event_sink is None or not resolved.clamps:
+            return
+        pid, dialect_id, model_family = self._profile_telemetry_tags(profile)
+        modality: Literal["still", "motion"] = "still" if kind is AssetKind.STILL else "motion"
+        for clamp in resolved.clamps:
+            ev = PromptQualityEvent(
+                stage="clamp",
+                modality=modality,
+                shot_id=sanitize_enum_token(shot.id) or "shot",
+                shot_type=shot.type.value,
+                profile_id=pid,
+                dialect_id=dialect_id,
+                model_family=model_family,
+                rule_or_check=sanitize_rule_slug(f"{clamp.constraint}:{clamp.axis}"),
+                severity="info",
+                action_taken="clamped",
+                before_value=sanitize_enum_token(clamp.requested),
+                after_value=sanitize_enum_token(clamp.clamped_to),
+                attempt_n=max(0, attempt_n),
+                metadata={"axis": sanitize_enum_token(clamp.axis)},
+            )
+            emit_prompt_event(self._prompt_event_sink, ev)
+
+    def _emit_qc_retry_telemetry(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        attempt: Attempt,
+        *,
+        profile: ResolvedProfile | None = None,
+        exhausted: bool = False,
+    ) -> None:
+        if self._prompt_event_sink is None:
+            return
+        qc = attempt.qc
+        if not exhausted and qc is None:
+            return
+        pid, dialect_id, model_family = self._profile_telemetry_tags(
+            profile, profile_id=attempt.profile_id or ""
+        )
+        modality: Literal["still", "motion"] = "still" if kind is AssetKind.STILL else "motion"
+        meta: dict[str, str | int | float | bool] = {
+            "strategy": sanitize_enum_token(attempt.strategy.value),
+        }
+        if shot.type is ShotType.LIPSYNC:
+            has_lyrics, _, bucket = compute_vocal_coverage(shot, self._load_analysis_cached())
+            meta["has_lyrics"] = has_lyrics
+            meta["vocal_coverage_bucket"] = bucket
+        current_cum = max(0.0, float(getattr(shot, "qc_retry_cost_usd", 0.0) or 0.0))
+        state_lock = getattr(self, "_state_lock", None)
+        emitted_map = getattr(self, "_emitted_qc_cost_by_shot", None)
+        if state_lock is not None and emitted_map is not None:
+            with state_lock:
+                prev_cum = emitted_map.get(shot.id, 0.0)
+                cost_delta = max(0.0, current_cum - prev_cum)
+                if current_cum > prev_cum:
+                    emitted_map[shot.id] = current_cum
+        else:
+            cost_delta = current_cum
+        if exhausted:
+            failed = list(qc.failed_checks) if qc is not None else []
+            checks = [sanitize_rule_slug(c.name) for c in failed] or ["qc_exhausted"]
+            per_check_cost = round(cost_delta / len(checks), 6) if cost_delta > 0.0 else 0.0
+            for check_name in checks:
+                ev = PromptQualityEvent(
+                    stage="qc_retry",
+                    modality=modality,
+                    shot_id=sanitize_enum_token(shot.id) or "shot",
+                    shot_type=shot.type.value,
+                    profile_id=pid,
+                    dialect_id=dialect_id,
+                    model_family=model_family,
+                    rule_or_check=check_name,
+                    severity="error",
+                    action_taken="exhausted",
+                    attempt_n=max(0, attempt.number),
+                    cost_delta_usd=per_check_cost,
+                    metadata=meta,
+                )
+                emit_prompt_event(self._prompt_event_sink, ev)
+            return
+        assert qc is not None
+        if qc.passed:
+            is_first_pass = attempt.number <= 1
+            ev = PromptQualityEvent(
+                stage="qc_retry",
+                modality=modality,
+                shot_id=sanitize_enum_token(shot.id) or "shot",
+                shot_type=shot.type.value,
+                profile_id=pid,
+                dialect_id=dialect_id,
+                model_family=model_family,
+                rule_or_check="first_pass_qc_passed" if is_first_pass else "qc_passed",
+                severity="info",
+                action_taken="reported" if is_first_pass else "retried_passed",
+                attempt_n=max(0, attempt.number),
+                cost_delta_usd=0.0 if is_first_pass else round(cost_delta, 6),
+                metadata=meta,
+            )
+            emit_prompt_event(self._prompt_event_sink, ev)
+        else:
+            checks = [sanitize_rule_slug(c.name) for c in qc.failed_checks] or ["qc_failed"]
+            per_check_cost = round(cost_delta / len(checks), 6) if cost_delta > 0.0 else 0.0
+            for check_name in checks:
+                ev = PromptQualityEvent(
+                    stage="qc_retry",
+                    modality=modality,
+                    shot_id=sanitize_enum_token(shot.id) or "shot",
+                    shot_type=shot.type.value,
+                    profile_id=pid,
+                    dialect_id=dialect_id,
+                    model_family=model_family,
+                    rule_or_check=check_name,
+                    severity="warning",
+                    action_taken="retried_failed",
+                    attempt_n=max(0, attempt.number),
+                    cost_delta_usd=per_check_cost,
+                    metadata=meta,
+                )
+                emit_prompt_event(self._prompt_event_sink, ev)
+
+    def _emit_routing_error(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        exc: BaseException,
+        *,
+        action_taken: Literal["blocked", "rolled_back"] = "blocked",
+        profile_id: str = "",
+    ) -> None:
+        if self._prompt_event_sink is None:
+            return
+        code = classify_routing_error(exc)
+        ev = PromptQualityEvent(
+            stage="routing_error",
+            modality="still" if kind is AssetKind.STILL else "motion",
+            shot_id=sanitize_enum_token(shot.id) or "shot",
+            shot_type=shot.type.value,
+            profile_id=sanitize_enum_token(profile_id),
+            rule_or_check=code,
+            severity="error",
+            action_taken=action_taken,
+        )
+        emit_prompt_event(self._prompt_event_sink, ev)
 
     def _has_usable_flf2v_workflow(self, shot: Shot) -> bool:
         """True when a policy-allowed video profile supports ``first_last_frame``."""
@@ -3661,7 +3861,7 @@ class ShotRunner:
                     still_targets.update(self._targets_for_params(still_tpl, ("set_spot_image",)))
                 bound_ref_roles = [role for _, role, _ in still_refs] if still_refs else None
                 plate_attached = any(role == "set_image" for _, role, _ in still_refs)
-                prompt = prompts.compose_still_prompt(
+                prompt, resolved_still = prompts.compose_still_prompt_with_intent(
                     self._manifest,
                     shot,
                     plate_attached=plate_attached,
@@ -3677,6 +3877,13 @@ class ShotRunner:
                     dialect=profile.prompt_dialect if profile is not None else None,
                     capabilities=profile.capabilities if profile is not None else None,
                     overlay_hook=self._overlay_hook,
+                )
+                self._emit_clamps_telemetry(
+                    shot,
+                    AssetKind.STILL,
+                    resolved_still,
+                    profile=profile,
+                    attempt_n=plan.number,
                 )
                 if still_spot_plate is not None:
                     spot_idx = recognized_still_refs + 1
@@ -3766,7 +3973,7 @@ class ShotRunner:
                 and not shot.singers
             ):
                 shot.allow_cuts = True
-            prompt = prompts.compose_motion_prompt(
+            prompt, resolved_motion = prompts.compose_motion_prompt_with_intent(
                 self._manifest,
                 shot,
                 video_config=self._project.config.video,
@@ -3784,6 +3991,13 @@ class ShotRunner:
                 supports_camera_motion=profile_supports_camera_motion,
                 capabilities=profile.capabilities if profile is not None else None,
                 overlay_hook=self._overlay_hook,
+            )
+            self._emit_clamps_telemetry(
+                shot,
+                AssetKind.VIDEO,
+                resolved_motion,
+                profile=profile,
+                attempt_n=plan.number,
             )
             extra_cues: list[str] = []
             recognized_vid_img_refs = sum(
@@ -6264,6 +6478,7 @@ class ShotRunner:
         try:
             self._run_asset(shot, AssetKind.STILL, client=client)
         except (ConfigError, WorkflowBindingError) as exc:
+            self._emit_routing_error(shot, AssetKind.STILL, exc, action_taken="rolled_back")
             log.warning(
                 "%s: cutaway rescue still failed workflow resolution (%s); rolling back.",
                 shot.id,
@@ -6714,6 +6929,8 @@ class ShotRunner:
                 generations_used=self._budget.used,
             )
         )
+        if not restart_from_still and best is not None:
+            self._emit_qc_retry_telemetry(shot, kind, best, exhausted=True)
         if restart_from_still:
             outcome = "regenerating the still, then the video (retry.keep_still_on_video_fail)"
         elif wants_restart and best:

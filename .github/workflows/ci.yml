@@ -58,6 +58,9 @@ jobs:
           .venv/bin/ruff check .
           .venv/bin/ruff format --check .
 
+      - name: Enforce OSS model-agnostic boundary
+        run: .venv/bin/python scripts/check_oss_model_agnostic.py
+
       - name: Cache mypy
         uses: actions/cache@v6
         with:

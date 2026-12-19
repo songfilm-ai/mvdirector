@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
+from mvdirector.llm.base import call_complete_json
 from mvdirector.models import Manifest, Shot
 from mvdirector.planning import prompts
 from mvdirector.planning.glitch_guard import GlitchFinding, rewrite_flagged_shots
@@ -245,6 +246,10 @@ def _conflict_finding(shot: Shot, conflict: PromptConflict) -> GlitchFinding:
     )
 
 
+def conflict_to_glitch_finding(shot: Shot, conflict: PromptConflict) -> GlitchFinding:
+    return _conflict_finding(shot, conflict)
+
+
 def _compose(
     manifest: Manifest,
     shot: Shot,
@@ -288,10 +293,12 @@ def audit_composed_prompts(
                 composed[(shot.id, kind)] = (text, prose)
                 blocks.append(f"PROMPT id={shot.id} kind={kind}\n{text}")
         try:
-            reply = llm.complete_json(
+            reply = call_complete_json(
+                llm,
                 system=_EXTRACT_SYSTEM,
                 content=[text_block("\n\n".join(blocks))],
                 schema=_AuditReply,
+                cache_system=True,
             )
         except (LLMUnavailableError, LLMError) as exc:
             log.warning("Composed-prompt audit skipped for %d shot(s) (%s)", len(batch), exc)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -285,6 +286,7 @@ class SeedMetricSample:
     candidate_passed: bool = True
     baseline_framing_err: float = 0.0
     candidate_framing_err: float = 0.0
+    cluster_tag: str = ""
 
 
 @dataclass(frozen=True)
@@ -299,6 +301,7 @@ class EvalGateThresholds:
     max_bucket_error_rate_rise: float = 0.04
     min_blind_ab_pairs: int = 30
     min_blind_ab_win_rate: float = 0.60
+    target_lift_sigma_multiplier: float = 2.0
 
 
 @dataclass
@@ -314,9 +317,33 @@ class EvalGateDecision:
     bucket_regressions: dict[str, dict[str, Any]] = field(default_factory=dict)
     held_out_regression: bool = False
     blind_ab_win_rate: float | None = None
+    target_cluster_lift: float | None = None
+    target_cluster_required_lift: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _noise_band(bands: Mapping[str, float], key: str, default: float) -> float:
+    """Return a positive finite noise band for ``key``, else ``default`` (never fail open)."""
+    raw = bands.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return default
+    value = float(raw)
+    return value if math.isfinite(value) and value > 0.0 else default
+
+
+def _baseline_seed_std(samples: Sequence[SeedMetricSample]) -> float:
+    """Estimate seed-to-seed baseline score standard deviation across seeds."""
+    per_seed: dict[int, list[float]] = defaultdict(list)
+    for item in samples:
+        per_seed[item.seed].append(item.baseline_score)
+    seed_means = [sum(vals) / len(vals) for vals in per_seed.values() if vals]
+    if len(seed_means) < 2:
+        return 0.0
+    mean = sum(seed_means) / len(seed_means)
+    variance = sum((x - mean) ** 2 for x in seed_means) / (len(seed_means) - 1)
+    return variance**0.5
 
 
 def evaluate_canary_gate(
@@ -326,15 +353,33 @@ def evaluate_canary_gate(
     blind_ab_wins: int | None = None,
     blind_ab_total: int | None = None,
     require_target_lift: bool = True,
+    baseline_seed_std_by_bucket: Mapping[str, float] | None = None,
+    target_cluster: str | None = None,
 ) -> EvalGateDecision:
     """Evaluate paired multi-seed canary metrics with noise-aware tolerance bands.
 
-    A genre bucket or held-out split fails only when regression exceeds the noise band
-    (``> max_bucket_score_drop`` or ``> max_bucket_error_rate_rise``) reproduced across
-    at least ``min_reproducible_seeds`` seeds.
+    A genre bucket or held-out split fails only when regression exceeds its measured
+    noise band (or ``max_bucket_score_drop`` / ``max_bucket_error_rate_rise``)
+    reproduced across at least ``min_reproducible_seeds`` seeds. When ``target_cluster``
+    is supplied, the targeted cluster's rubric lift must exceed
+    ``target_lift_sigma_multiplier * baseline_seed_sigma`` (default ``2.0x``).
     """
     if not samples:
         return EvalGateDecision(passed=False, reasons=["No evaluation samples provided."])
+    if not all(
+        math.isfinite(value)
+        for s in samples
+        for value in (
+            s.baseline_score,
+            s.candidate_score,
+            s.baseline_framing_err,
+            s.candidate_framing_err,
+        )
+    ):
+        # NaN/inf comparisons are always False, which would silently skip regression checks.
+        return EvalGateDecision(
+            passed=False, reasons=["Evaluation samples contain non-finite metric values."]
+        )
 
     # Verify minimum seeds per shot.
     seeds_by_shot: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -393,7 +438,11 @@ def evaluate_canary_gate(
         )
 
     # Check genre-bucket and held-out split non-regression (reproduced on >=2 seeds).
-    def _check_group(group_samples: Sequence[SeedMetricSample]) -> tuple[bool, int, float, float]:
+    def _check_group(
+        group_samples: Sequence[SeedMetricSample],
+        *,
+        max_drop_limit: float,
+    ) -> tuple[bool, int, float, float]:
         per_seed: dict[int, list[SeedMetricSample]] = defaultdict(list)
         for item in group_samples:
             per_seed[item.seed].append(item)
@@ -407,10 +456,7 @@ def evaluate_canary_gate(
             ) / len(seed_items)
             worst_drop = max(worst_drop, drop)
             worst_err_rise = max(worst_err_rise, err_rise)
-            if (
-                drop > thresholds.max_bucket_score_drop
-                or err_rise > thresholds.max_bucket_error_rate_rise
-            ):
+            if drop > max_drop_limit or err_rise > thresholds.max_bucket_error_rate_rise:
                 regressed_seeds += 1
         return (
             regressed_seeds >= thresholds.min_reproducible_seeds,
@@ -426,29 +472,63 @@ def evaluate_canary_gate(
         if s.split == "held_out":
             held_out_items.append(s)
 
+    noise_bands = baseline_seed_std_by_bucket or {}
     bucket_regressions: dict[str, dict[str, Any]] = {}
     for bucket, items in sorted(by_bucket.items()):
-        failed, reg_seeds, worst_drop, worst_err = _check_group(items)
+        bucket_limit = _noise_band(noise_bands, bucket, thresholds.max_bucket_score_drop)
+        failed, reg_seeds, worst_drop, worst_err = _check_group(items, max_drop_limit=bucket_limit)
         if failed:
             bucket_regressions[bucket] = {
                 "regressed_seeds": reg_seeds,
                 "worst_score_drop": worst_drop,
                 "worst_error_rate_rise": worst_err,
+                "noise_band": round(bucket_limit, 4),
             }
             reasons.append(
                 f"Genre bucket {bucket!r} regressed on {reg_seeds} seeds "
-                f"(drop={worst_drop:.3f}, err_rise={worst_err:.3f})."
+                f"(drop={worst_drop:.3f} > band={bucket_limit:.3f}, err_rise={worst_err:.3f})."
             )
 
     held_out_regression = False
     if held_out_items:
-        ho_failed, ho_seeds, ho_drop, ho_err = _check_group(held_out_items)
+        ho_limit = _noise_band(noise_bands, "held_out", thresholds.max_bucket_score_drop)
+        ho_failed, ho_seeds, ho_drop, ho_err = _check_group(held_out_items, max_drop_limit=ho_limit)
         if ho_failed:
             held_out_regression = True
             reasons.append(
                 f"Held-out split regressed on {ho_seeds} seeds "
                 f"(drop={ho_drop:.3f}, err_rise={ho_err:.3f})."
             )
+
+    target_cluster_lift: float | None = None
+    target_cluster_required: float | None = None
+    if target_cluster:
+        targeted = [
+            s
+            for s in samples
+            if s.cluster_tag == target_cluster
+            or s.genre_bucket == target_cluster
+            or s.track_id == target_cluster
+        ]
+        if not targeted:
+            reasons.append(f"No evaluation samples matched target_cluster={target_cluster!r}.")
+        else:
+            lift = sum(s.candidate_score - s.baseline_score for s in targeted) / len(targeted)
+            sigma = _noise_band(noise_bands, target_cluster, 0.0)
+            if sigma <= 0.0:
+                sigma = _baseline_seed_std(targeted)
+            required = max(
+                thresholds.target_lift_sigma_multiplier * sigma,
+                thresholds.min_score_lift if sigma <= 0.0 else 0.0,
+            )
+            target_cluster_lift = round(lift, 4)
+            target_cluster_required = round(required, 4)
+            if lift <= required:
+                reasons.append(
+                    f"Targeted cluster {target_cluster!r} lift {lift:+.4f} did not exceed "
+                    f"{thresholds.target_lift_sigma_multiplier:.1f}x baseline seed std-dev "
+                    f"(required > {required:.4f}, sigma={sigma:.4f})."
+                )
 
     return EvalGateDecision(
         passed=not reasons,
@@ -460,6 +540,8 @@ def evaluate_canary_gate(
         bucket_regressions=bucket_regressions,
         held_out_regression=held_out_regression,
         blind_ab_win_rate=round(blind_rate, 4) if blind_rate is not None else None,
+        target_cluster_lift=target_cluster_lift,
+        target_cluster_required_lift=target_cluster_required,
     )
 
 
