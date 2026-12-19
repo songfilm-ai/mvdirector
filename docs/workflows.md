@@ -92,6 +92,29 @@ only; symlinks and files over 2 MB are skipped), so you do not have to repeat th
 `project.yaml`. The bundled InfiniteTalk, LatentSync, and LongCat lip-sync templates declare
 `supports_camera_motion: false`.
 
+### Declarative Prompt Dialects (`profile.prompt_dialect`)
+
+Workflow bindings can also declare a vendor-agnostic `profile.prompt_dialect` block
+(`PromptDialectSpec`) so the v2.0 prompt renderer (`planning/renderer.py`) formats compiled
+prompts to fit that workflow without hardcoding model quirks in core code:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `still_cue` / `motion_cue` | `null` | Optional concise style/delivery cue appended to rendered still or motion prompts |
+| `reference_notation` | `null` | Per-workflow override for `prose` vs. `tags` (`@image1`, `@video1`) reference handles |
+| `negative_style` | `"keywords"` | Negative prompt formatting: `keywords`, `sentences`, or `none` |
+| `disable_negative_when_distilled` | `false` | Omit negative prompts automatically on distilled workflows |
+| `max_prompt_chars` / `max_negative_chars` | `null` | Hard character caps for compiled positive and negative prompts |
+| `still_word_budget` / `motion_word_budget` | `135` / `60` | Soft word-count targets enforced cleanly on sentence boundaries |
+| `field_order` | `[]` | Optional still clause order (e.g. `framing`, `scene`, `character`, `setting`, `lighting`, `style`, `refs`, `cue`) |
+| `frame_suffix` | `null` | Optional framing suffix template supporting `{aspect}` |
+| `suppress_no_text_when_diegetic` | `true` | Omits `"no text overlays"` clauses when a shot specifies `diegetic_text` |
+| `identity_anchor_mode` | `null` | Default identity-anchor density when a character reference sheet is attached |
+| `weak_at` | `[]` | Declared capability weaknesses triggering clean render-time prompt degradation |
+| `prompt_expansion_mode` | `null` | Optional generic prompt-expansion mode forwarded by workflow adapters |
+| `drop_prompt_on_audio_lipsync` | `false` | Omit text prompt payloads on purely audio-driven lip-sync workflows |
+| `append_av_lyrics_tag` | `false` | Append aligned lyric context outside prose on joint audio-video workflows |
+
 ---
 
 ## Generic Workflow Techniques

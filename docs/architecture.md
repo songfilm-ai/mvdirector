@@ -23,12 +23,12 @@ flowchart TB
 
     subgraph Core["Pipeline Stages"]
         Audio["audio/ (prepare, analyze, stems, lyrics, diarization, cues, broadcast_qa)"]
-        Plan["planning/ (segmenter, planner, mix_planner, prompts, brief, previz, world_state)"]
+        Plan["planning/ (segmenter, planner, mix_planner, prompts, resolver, renderer, prompt_lint, prompt_repair, prompt_audit, glitch_guard, telemetry, coverage, brief, previz)"]
         Gen["generation/ (runner, preflight, reference, plates, props, previz, draft_grid, upscale)"]
-        QC["qc/ (ImageQC, VideoQC, VisionJudge, faces, lipsync, syncnet, color_drift, continuity)"]
+        QC["qc/ (ImageQC, VideoQC, VisionJudge, faces, lipsync, syncnet, color_drift, continuity, remote)"]
         Rev["review/policy.py + report.py + calibrate.py + cleanup.py + tuning.py"]
         Asm["assemble.py / mix_assemble.py (FFmpeg conform, intercut, grade, loops, mux)"]
-        Bench["bench/ (planning & vision QC benchmark runner + blind HTML viewer)"]
+        Bench["bench/ (planning, vision QC, lipsync, prompt lint & canary ship gate)"]
     end
 
     subgraph Adapters["Service Adapters & Protocols"]
@@ -92,7 +92,7 @@ flowchart LR
 ### 3.1 State, Persistence, Locking & Security (`models.py`, `project.py`, `store.py`, `dotenv.py`)
 
 - **Two persisted state files:** `analysis.json` (`Analysis`) stores deterministic audio measurements (tempo, beats, bars, loudness, `musical_features`, `vocal_windows`, `vocal_turns`, aligned lyrics, `track_profile`, `broadcast_qa`, `stem_autopsy`), with a `blind_gut_profile.json` sidecar written beside it. `manifest.json` (`Manifest`) stores the `VisualBible`, `characters`, locked reference sheets/plates/props, and the ordered `shots` list with every `Attempt`, `QCReport`, and `Review` decision.
-- **Strict Pydantic models & schema migrations:** Every model uses `extra="forbid"` and `allow_inf_nan=False`. `MANIFEST_SCHEMA_VERSION` guards compatibility; breaking changes add `mode="before"` migration validators so existing projects upgrade in memory.
+- **Strict Pydantic models & schema migrations:** Every model uses `extra="forbid"` and `allow_inf_nan=False`. `MANIFEST_SCHEMA_VERSION = 2` (Manifest Schema v2, with `SUPPORTED_MANIFEST_SCHEMA_VERSIONS = (1, 2)` keeping v1 manifests readable through the legacy fallback path) guards compatibility; breaking changes add `mode="before"` migration validators so existing projects upgrade cleanly in memory.
 - **Single-writer lock & atomic writes:** `mvd analyze`, `Project.edit_manifest()`, and generation runs acquire a lock through `StateStore` (`LocalStateStore` uses `.run.lock` with PID-based stale-lock cleanup on dead local processes). Every write goes through `atomic_write()` (temp file + `os.replace`) so an interrupted run never corrupts `analysis.json` or `manifest.json`.
 - **Storage hooks:** `AssetStorage.pull()` runs before opening workspace files on read/write stages, and `AssetStorage.push()` runs before every manifest save so external storage never lags behind persisted state.
 - **Security boundaries:**
@@ -110,9 +110,16 @@ flowchart LR
 ### 3.3 Planning & Multi-LLM Architecture (`planning/`, `llm/`)
 
 - **Deterministic timing, creative LLM direction:** `planning/segmenter.py` computes bar-aligned (or phrase-aligned) shot boundaries, frame counts (`frame_multiple * n + frame_offset`), and initial `ShotType` (`lipsync` / `performance` / `broll`) purely from `analysis.json`. `planning/planner.py` then makes two kinds of LLM calls:
-  1. **Visual Bible (1 call):** Produces `SongInterpretation` (including Layer 2 `SectionBeat` fields `story_function`, `entry_state`, `blocking`, `beat_progression`, and `exit_state`), `concept`, `characters` (with `invariants` and `wardrobe`), `settings`, `props`, `style`, `palette`, `lighting`, `negative_prompt`, and `rules`.
-  2. **Batched Shot Direction (`llm.shots_per_request` shots per call):** Places static project context (Visual Bible, cast, sets, props, production rules) ahead of per-batch section arcs for byte-identical cross-batch prompt-cache prefixes; produces framing, set, wardrobe, `still_prompt`, and `motion_prompt` while carrying the last 4 directed shots across batch boundaries for continuity and budgeting ~1 clear physical beat per 2 seconds.
-- **Deterministic post-guards & prompt hygiene:** Code enforces `max_lipsync_share` cutaway budgeting (with extended `>= 15s` instrumental spans exempt from the cutaway run cap), `lipsync_widest_framing`, `wardrobe_monotonic`, solo-vocal `planning.vocals: auto` and solo two-shot `LIPSYNC` guards, simultaneous duet two-shot staging, `AudioSlice.mute_spans` (silencing foreign vocals and instrumental bleed), empty-scene `performance` → `broll` conversion, global exclusions (`visual_bible.exclusions`), unified `effective_shot_framing` reconciliation, full-body dance framing guidance (`VideoRole.DANCE_SEQUENCE`), exterior set lighting isolation, contradictory/destroyed prop dropping (`is_prop_excluded_or_destroyed`), anti-studio-backdrop environment integration, uninhabited B-roll performer-note filtering, prompt-budget action preservation (`fit_prompt_budget`), literal freeze-word scrubbing, active silent-listener reaction cues, static-camera framing locks, viewer-side asymmetric character sheets, and per-shot `World rule:` retention.
+  1. **Visual Bible (1 call):** Produces `SongInterpretation` (including Layer 2 `SectionBeat` fields `story_function`, `entry_state`, `blocking`, `beat_progression`, and `exit_state`), `concept`, `characters` (with `invariants` and `wardrobe`), `settings` (including per-set `is_exterior` and `lighting`), `props` (with `is_plural`), `style`, `is_realistic_style`, `palette`, `lighting`, `lighting_polarity`, `negative_prompt`, `rules`, and scoped `section_rules`.
+  2. **Batched Shot Direction (`llm.shots_per_request` shots per call):** Uses compact, genre-neutral system prompts with `cacheable=True` prefix blocks (placing static project context ahead of per-batch section arcs for byte-identical cross-batch prompt-cache prefixes); produces a hybrid typed `ShotSpec` (framing, camera angle, camera move, face visibility, mouth state, identity anchor mode, plus bounded scene/motion prose) alongside set, wardrobe, `still_prompt`, and `motion_prompt`, carrying the last 4 directed shots across batch boundaries for continuity and budgeting ~1 clear physical beat per 2 seconds.
+- **Prompt Pipeline v2.0 compiler (`prompts.py`, `resolver.py`, `renderer.py`):** Shot still, motion, end-frame, and negative prompt compilation follows a typed three-stage **`Decide (ShotSpec) -> Resolve (resolver.py) -> Render (renderer.py)`** pipeline:
+  1. **Resolve (`planning/resolver.py`):** Merges inputs into a single-source-of-truth `ResolvedShotIntent` using a Tier 1 soft priority ladder (`1 User -> 2 QC/Review -> 3 ShotSpec -> 4 Section Arc -> 5 Set -> 6 Project Rule -> 7 Genre Default -> 8 Global Default`), optional host `PromptOverlayHook` overlays, and clean `RawPromptOverride` precedence. Non-overridable **Tier 0 hard constraints** (content safety across all resolved fields, workflow capability clamps such as `supports_camera_motion: false`, and lip-sync framing/mouth floors) run last and emit structured `ClampRecord` traces for UIs and auditors. Learned org/project `RuleProposal` entries are linted via `validate_rule_proposal()` before activation.
+  2. **Render (`planning/renderer.py`):** Deterministically compiles `ResolvedShotIntent` plus declarative workflow `PromptDialectSpec` metadata (from `.bindings.json`) into clean, sentence/word-boundary budgeted, contradiction-free still, motion, end-frame, and negative prompts—stripping prose-axis trespass so prose never fights governed framing/camera axes.
+- **Automated Prompt Quality Feedback & Self-Improvement Loop (`prompt_lint.py`, `prompt_repair.py`, `prompt_audit.py`, `telemetry.py`):** At the end of `mvd plan` (when `planning.auto_repair_prompts: true`), `repair_manifest_prompts()` runs a unified two-pass self-healing loop:
+  - **Pass A (deterministic, zero LLM tokens):** Runs `planning/prompt_lint.py` (preferring typed `ShotSpec`/`VisualBible` invariants), enforces lip-sync vocal-coverage and stationary-motion invariants without relaxing Tier 0 rules, reconciles wardrobe mismatches, strips prose-axis trespass and grammar artifacts, deduplicates clauses/negatives on sentence boundaries, and diversifies runs of identical framing on consecutive stationary lip-sync shots.
+  - **Pass B (consolidated LLM repair under one shared budget):** Merges remaining error-severity lint findings, `glitch_guard.py` findings, and prose-caused `prompt_audit.py` LLM-as-parser conflicts (`planning.audit_composed_prompts: off | log | rewrite`) into a single `rewrite_flagged_shots` batch capped by `planning.llm_repair_budget`, re-lints every rewritten shot, and rolls back atomically if error count does not strictly decrease or if a Tier 0-owned field was altered.
+  - **Privacy-safe telemetry (`planning/telemetry.py`):** Emits strictly typed `PromptQualityEvent` records (bounded slug/enum tokens only—never raw customer prose, lyrics, or secrets) to an optional host `PromptEventSink`.
+- **Deterministic planning guards:** Code enforces `max_lipsync_share` cutaway budgeting (with extended `>= 15s` instrumental spans exempt from the cutaway run cap), `lipsync_widest_framing`, `wardrobe_monotonic` (with flashback backtracking), solo-vocal `planning.vocals: auto` and solo two-shot `LIPSYNC` guards, simultaneous duet two-shot staging, `AudioSlice.mute_spans` (silencing foreign vocals and instrumental bleed), empty-scene `performance` → `broll` conversion, global exclusions (`visual_bible.exclusions`), exterior set lighting isolation, destroyed/excluded prop dropping (`is_prop_excluded_or_destroyed`), and viewer-side asymmetric character sheets.
 - **Multi-LLM & Split-LLM routing (`llm/factory.py`, `llm/base.py`):**
   - `build_llm()` instantiates any of the 5 backends (`ollama`, `anthropic`, `openai`, `gemini`, `openai_compatible`) behind the `LLMClient` protocol (`ChatBackend`).
   - Three distinct LLM slots are supported: top-level `llm` (planning & prompt rewrites), optional `qc.llm` (Vision QC judge; defaults to `llm`), and optional `planning.audio_llm` (1-call native MP3 listen when the planner is text-only; defaults to `qc.llm` if audio-capable).
@@ -147,7 +154,7 @@ flowchart TD
   - Direction adherence (`qc/vision.py`): the judge also returns up to four `direction_beats` (`camera_move` on video only, `primary_action`, `gaze_or_pose`, `mouth_state`, `prop_or_framing`), each `matched` / `partial` / `missed` / `reversed`. `evaluate_direction_beats` caps `vision_spec` below its hard minimum on any `missed` or `reversed` beat and adds `beats_checked` / `beats_missed` / `beats_reversed` metrics.
   - Remote local QC (`qc/remote.py`): a host can bind a `RemoteLocalQCExecutor` with `use_remote_local_qc()` before `build_quality_gates`, which then skips loading face and lip-sync models in-process. `ImageQC`/`VideoQC` send each asset's deterministic checks, plus the live `qc_config`/`video_config`, to the executor, and still run Vision QC and retries locally. An executor that returns `None` triggers a one-time lazy load of the local backends, so the asset is graded in-process with the same checks.
   - Any hard-check failure rejects the attempt; otherwise the weighted average (`qc.weights`) must meet `qc.pass_score` (plus `qc.opening_threshold_margin` for shots in `planning.opening_seconds`).
-- **Retry ladder (`retry.py`):** Escalates `new_seed` → `rewrite_prompt` (LLM rewrites from QC failure reasons) → `adjust_params` (e.g. higher `steps`). Supports `keep_still_on_video_fail`, `restart_still_on_character_fail`, `restart_still_on_frame1_defect` (restarting Stage 3 with a targeted `director_note` when video attempt 1 fails due to a Frame-1 defect, with `AssetState.superseded_through` preventing old clips from being re-selected), automatic conflicting/duplicated prop unbinding after 2+ still failures, severe StableSyncNet gating (`qc.video.lipsync_severe_hard_min`), `defect_scope`-aware targeted `in_place_repair` (routing structural defects including studio backdrop bleed to fresh regeneration and skipping no-op score-only repairs), transient serverless/transport timeout classification, bounded interactive redos (`retry.interactive_redo_attempts` + `AssetState.strategy_reset_through` clearing stale `param_overrides`), plateau bailout (`is_plateaued`), `lipsync_fallback`, `keep_vision_passing_lipsync`, and `smart_cutaway_rescue`.
+- **Retry ladder & budgeted structural QC retries (`retry.py`):** Escalates `new_seed` → `rewrite_prompt` (LLM rewrites from QC failure reasons) → `adjust_params` (e.g. higher `steps`). Structural QC prompt edits are gated by `RetryPolicy.can_apply_structural_edit()` against per-field (`retry.max_edits_per_field`), per-shot retry (`retry.max_qc_retries_per_shot`), per-shot cost (`retry.max_qc_cost_per_shot_usd`, with optional host `attempt_cost_estimator` hook), and anti-oscillation cycle guards (`Shot.applied_edit_fingerprints`) instead of stacking ad-hoc prose appends. Supports `keep_still_on_video_fail`, `restart_still_on_character_fail`, `restart_still_on_frame1_defect` (restarting Stage 3 with a targeted `director_note` when video attempt 1 fails due to a Frame-1 defect, with `AssetState.superseded_through` preventing old clips from being re-selected), automatic conflicting/duplicated prop unbinding after 2+ still failures, severe StableSyncNet gating (`qc.video.lipsync_severe_hard_min`), `defect_scope`-aware targeted `in_place_repair` (routing structural defects including studio backdrop bleed to fresh regeneration and skipping no-op score-only repairs), transient serverless/transport timeout classification, bounded interactive redos (`retry.interactive_redo_attempts` + `AssetState.strategy_reset_through` clearing stale `param_overrides`), plateau bailout (`is_plateaued`), `lipsync_fallback`, `keep_vision_passing_lipsync`, and `smart_cutaway_rescue`.
 - **Event stream:** `ShotRunner` emits typed `RunEvent` objects (`warning`, `qc_summary`, `phase_started`, `attempt_started`, `attempt_finished`, `asset_passed`, `shot_converted`, `asset_exhausted`, `asset_restarted` (video exhausted with `retry.keep_still_on_video_fail: false`, so the still and video go back to pending), `run_finished`) to any `observer` callback (CLI printer, MCP async job tracker, or host service).
 
 ### 3.6 Review, Assembly & Mix Mode (`review/`, `assemble.py`, `mix_assemble.py`)
@@ -166,6 +173,9 @@ flowchart TD
   - `mvd bench viewer` — generate an anonymized blind HTML review sheet (`blind_review.html`)
   - `mvd bench init-qc-dataset` & `mvd bench qc` — evaluate Vision QC arms against labeled clips (`qc_labels.csv`)
   - `mvd bench lipsync` — label-free check of whether a lip-sync backend (and the optional decoy rule) tells each take's own vocal from other shots' vocals
+  - `mvd bench lint-prompts` — run the zero-GPU static prompt linter on a project manifest or across the 15-song canary corpus (`bench/canary_corpus.py`)
+  - `mvd bench snapshot-prompts` — capture deterministic compiled prompt snapshots across the canary corpus (`bench/prompt_snapshots.py`)
+  - `mvd bench eval-gate` & `scripts/verify_prompt_candidate.py` — multi-seed canary ship gate comparing candidate prompt changes against per-genre baseline noise bands (`bench/baselines/v2_0_noise_bands.json`) before merge
 - **Entry-Point Plugins (`plugins.py`):** Four allowlisted Python entry-point groups (`mvdirector.qc_checks`, `mvdirector.audio_conditioners`, `mvdirector.pacing`, `mvdirector.clip_selectors`) let external packages extend QC, vocal conditioning, cut pacing, and clip in-point selection without modifying core code.
 
 ---
@@ -199,12 +209,17 @@ src/mvdirector/
                       stem_pack.py, prepare.py (`mvd prepare`), tracklist.py, mix_analysis.py
   planning/           segmenter.py (timing, dynamic pacing, sections), scored_cutter.py (scored
                       DP cutting, genre profiles, L/J cuts), planner.py (Visual Bible & shot
-                      direction), mix_planner.py, prompts.py (prompt assembly), brief.py,
-                      previz.py (3D camera plans), world_state.py
+                      direction), mix_planner.py, prompts.py (v2.0 prompt facade & de-biased system
+                      prompts), resolver.py (Stage 2 Tier 0/1 intent resolver & RuleProposal gate),
+                      renderer.py (Stage 3 deterministic dialect-driven renderer), prompt_lint.py
+                      (zero-GPU static linter), prompt_repair.py (Pass A/B self-healing loop),
+                      prompt_audit.py (LLM-as-parser contradiction backstop), glitch_guard.py,
+                      prompt_intent.py, telemetry.py (privacy-safe PromptQualityEvent sink),
+                      coverage.py (multi-take coverage), age.py, brief.py, previz.py (3D camera)
   comfy/              workflow.py (templates, bindings, UI-to-API converter, optional-node & switch
-                      pruning), profiles.py (declarative workflow profile metadata), router.py
-                      (capability-based multi-model ProfileRouter), client.py (version-agnostic
-                      HTTP client), cache.py (content-addressed render cache),
+                      pruning), profiles.py (declarative workflow profile & PromptDialectSpec),
+                      router.py (capability-based ProfileRouter & ProfileFilterHook), client.py
+                      (version-agnostic HTTP client), cache.py (content-addressed render cache),
                       provider.py (ComfyEndpointProvider & ProfileAwareComfyProvider)
   generation/         runner.py (pipelined GPU/QC DAG generate -> QC -> retry loop, N-slot ref
                       binding, auto FLF2V end frames), driving_retiming.py (BPM/beat-aligned
@@ -213,14 +228,17 @@ src/mvdirector/
                       preflight.py (asset checks + zero-LLM lint_reference_coverage)
   qc/                 scoring.py, common.py, image.py, video.py, continuity.py, color_drift.py,
                       lipsync.py, syncnet.py (LatentSync StableSyncNet + MediaPipe), faces.py,
-                      vision.py (VisionJudge + prompts), factory.py
+                      vision.py (VisionJudge + prompts), remote.py (RemoteLocalQCExecutor),
+                      factory.py
   llm/                base.py (LLMClient protocol, ChatBackend loop, circuit breaker), http.py
                       (shared HTTP/retry/SSE), anthropic_backend.py, gemini_backend.py,
                       openai_backend.py, ollama_backend.py, factory.py (build_llm), check.py
   mcp/                zero-dependency MCP server (stdio + Streamable HTTP), jobs.py (async jobs),
                       tools.py, SKILL.md (`mvdirector://skill`), BOOTSTRAP.md (`mvdirector://bootstrap`)
   review/             policy.py (light/strict queue and decisions), app.py (Streamlit UI)
-  bench/              config.py, dataset.py, planning.py, vision_qc.py, blind_viewer.py, telemetry.py
+  bench/              config.py, dataset.py, planning.py, vision_qc.py, lipsync.py, blind_viewer.py,
+                      canary_corpus.py, prompt_lint.py, prompt_snapshots.py, telemetry.py,
+                      baselines/ (v1 prompt baseline & v2.0 per-genre noise bands)
   templates/          starter project.yaml, inputs/, and workflows/*.bindings.json copied by `mvd init`
 ```
 
@@ -232,7 +250,7 @@ src/mvdirector/
 - **Progress is an event stream.** `ShotRunner` emits `RunEvent` instances to an `observer` callback; UIs, CLIs, and MCP jobs subscribe to them instead of parsing logs.
 - **External systems sit behind protocols or injectable transports** (`LLMClient`, `FaceAnalyzer`, `MouthTracker`, `LipSyncScorer`, `StateStore`, `AssetStorage`, `ComfyEndpointProvider`, and `ComfyClient` via `httpx.BaseTransport`).
 - **Expected operational failures raise `MVDError` subclasses** (`errors.py`); the CLI prints actionable messages without a traceback. Unexpected exceptions surface tracebacks as bugs.
-- **Thresholds and prompt text are data:** `config.py`, `planning/prompts.py`, and `qc/vision.py`.
+- **Thresholds and prompt logic are cleanly separated:** `config.py`, `planning/{prompts,resolver,renderer}.py`, and `qc/vision.py`.
 
 ---
 
