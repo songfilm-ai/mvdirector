@@ -82,16 +82,29 @@ Structured fields you MUST populate accurately:
 - visual_bible.is_realistic_style: true for live-action/photographic styles, false for animation,
   illustration, puppetry, or stylized art.
 - visual_bible.lighting_polarity: choose the closest typed lighting polarity for the project.
-- settings[]: design 2-4 distinct, memorable locations. For EVERY set, explicitly set:
+- settings[]: design 2-6 distinct, memorable locations matching the song's chapters (use separate
+  sets rather than cramming indoor rooms into an exterior set). For EVERY set, explicitly set:
   * is_exterior: true for outdoor/open-sky locations, false for interiors.
-  * lighting: set-specific lighting (outdoor sets MUST use outdoor sky/sun/moon/street light,
-    never indoor chandeliers, candles, or lamps).
-- props[]: up to 3 concrete, physically grounded hero props with scale and material.
-  Set is_plural=true for pairs/sets (gloves, boots, earrings, drumsticks, glasses).
+  * lighting: ONE fixed time of day and lighting state (never mix day/dusk/night in one set;
+    outdoor sets MUST use outdoor sky/sun/moon/street light, never indoor fixtures).
+  * description & set_dressing: commit to ONE camera vantage (interior OR exterior, never mixing
+    outer hull and full interior of an enclosed vehicle/building), map sections to the exact
+    song sections staged there, and list only static items physically inside that vantage.
+- props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe
+  paper, books, or placards affirmatively as unmarked or abstract shapes (avoid readable text
+  or handwriting) unless readable text is strictly central. Set is_plural=true for pairs/sets
+  (gloves, boots, earrings, drumsticks, glasses).
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
-- rules & exclusions: short, concrete, song-grounded constraints (<= 20 words each).
-- characters: consistent appearance, age, invariants, and distinct wearable wardrobe states
-  (describe ONLY wearable clothing/accessories — never furniture, beds, or scene staging).
+- rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
+- exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
+  policy-trigger phrasing).
+- characters: create original fictional personas with consistent appearance, ONE locked apparent
+  age (never depict or label a character as a real living or historical person, and never span
+  decades on one sheet), invariants, and distinct wearable wardrobe states (describe ONLY
+  wearable clothing/accessories — never furniture, beds, or scene staging). List the primary
+  lead vocalist FIRST and match cast count to the song's vocalists (use anonymous background
+  crowds in shots rather than extra named characters unless distinct co-vocalists/co-stars are
+  needed).
 - section_beats: mark flashback or memory beats with is_flashback=true where appropriate.
 - Keep every description tight and concrete (1-2 sentences per field, 1-2 wardrobe states per
   character, concise section_beats) so the complete JSON stays compact.
@@ -119,9 +132,11 @@ camera move, face visibility, mouth state, and lighting polarity. Free-text pros
 concise creative scene/action detail.
 
 Hard ShotSpec rules:
-1. Framing: choose close_up, medium_close, medium, or wide. Lip-sync shots MUST be close_up or
-   medium_close with face_visibility=frontal so the mouth is unobstructed. If a shot lists
-   required_framing (coverage take), keep that exact framing.
+1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
+   consecutive shots (avoid back-to-back identical framings on the same character). Lip-sync shots
+   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed. If a
+   shot lists required_framing (coverage take), keep that exact framing. Match each shot's setting
+   to its lyric's location and time of day.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
    worms_eye.
 3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
@@ -193,7 +208,8 @@ Return strictly valid JSON matching the requested schema."""
 
 PLATE_NEGATIVE = (
     "people, person, performer, singer, crowd, silhouette, human figure, hands, face, "
-    "text, watermark, logo, split screen, border, blurry, distorted geometry"
+    "text, watermark, logo, split screen, border, blurry, distorted geometry, "
+    "cutaway view, cross-section, dollhouse cutaway, missing exterior wall, gutted vehicle"
 )
 PLATE_TURNAROUND_NEGATIVE = (
     f"{PLATE_NEGATIVE}, inconsistent architecture, mismatched lighting across panels"
@@ -205,7 +221,8 @@ PROP_NEGATIVE = (
 SHEET_NEGATIVE = (
     "text, labels, captions, watermark, signature, extra limbs, distorted face, "
     "mismatched clothing across panels, inconsistent headwear or hood across panels, "
-    "mismatched accessories across panels, cluttered background, crop cutoff"
+    "mismatched accessories across panels, cropped feet in full-body panels, "
+    "cluttered background, crop cutoff"
 )
 PERFORMANCE_MOTION = "Performer moves naturally to the music, mouth closed, not singing."
 SOMBER_LIPSYNC_NEGATIVE_TERMS = "big grin, wide smile, cheery laughing"
@@ -223,15 +240,18 @@ PANEL_LAYOUT: dict[str, str] = {
 }
 _PANEL_DESCRIPTIONS: dict[str, str] = {
     "grid": (
-        "top-left full-body front view, top-right three-quarter view, "
-        "bottom-left side profile view, bottom-right close-up portrait"
+        "top-left full-body head-to-toe front view with footwear visible, "
+        "top-right full-body head-to-toe three-quarter view with footwear visible, "
+        "bottom-left full-body head-to-toe side profile view with footwear visible, "
+        "bottom-right close-up portrait"
     ),
     "columns": (
-        "left-to-right: full-body front view, three-quarter view, side profile view, "
-        "and full-body rear view"
+        "left-to-right: full-body head-to-toe front view, full-body three-quarter view, "
+        "full-body side profile view, and full-body rear view (footwear visible in all panels)"
     ),
     "row": (
-        "left-to-right: full-body front view, three-quarter view, side profile view, "
+        "left-to-right: full-body head-to-toe front view, full-body head-to-toe 3/4 view, "
+        "full-body head-to-toe side profile view (footwear visible in Panels 1-3), "
         "and close-up portrait"
     ),
     "headless_3panel": (
@@ -301,10 +321,133 @@ _PROP_NEGATED_RE = re.compile(
     re.IGNORECASE,
 )
 _TRAVEL_MOTION_RE = re.compile(
-    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|stride(?:s|ing)?|dolly|"
-    r"track(?:s|ing)?|orbit(?:s|ing)?|pan(?:s|ning)?|crane|push[- ]?in|pull[- ]?back)\b",
+    r"\b(?:"
+    r"walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|"
+    r"stroll(?:s|ing)?|march(?:es|ing)?|pac(?:e|es|ed|ing)|"
+    r"dolly|track(?:s|ing)?|orbit(?:s|ing)?|pan(?:s|ning)?|crane|"
+    r"push[- ]?in|pull[- ]?back|pullback|truck(?:s|ing)?|pedestal(?:s|ing)?|straf(?:e|es|ing)|"
+    r"retreat(?:s|ing)?|backs?\s+(?:away|up|out)|backing\s+(?:away|up|out)|"
+    r"(?:(?:slow|gentle|smooth|subtle|steady|gradual|slight|creeping|continuous|weighted|"
+    r"elastic|fluid|delicate|faint|minimal|small|lateral|forward|backward|upward|"
+    r"downward|lifting)\s+){1,3}"
+    r"(?:glide|drift(?!\s+of\b)|track|arc|orbit|pan|tilt|retreat|push|pull)|"
+    r"(?:camera|lens)\s+(?:[a-z]+ly\s+)?(?:glides?|drifts?|retreats?|backs?\s+(?:away|up|out)|"
+    r"creeps?|moves?|follows?|rises?|descends?|swoops?|sweeps?)"
+    r")\b",
     re.IGNORECASE,
 )
+_NON_SUBJECT_TRAVEL_PREFIX_RE = re.compile(
+    r"\b(?:rain|raindrops?|droplets?|tears?|mascara|water|river|stream|creek|sweat|wax|"
+    r"paint|ink|darkness|night|dusk|fog|mist|smoke|haze|snow|dust|clouds?|ash|sparks?|"
+    r"embers?|petals?|leaves|light|shadows?|silence|curtains?|gaze|eyes?)\s+"
+    r"(?:(?:[a-z]+ly|still|just)\s+){0,2}$",
+    re.IGNORECASE,
+)
+_TRANSITIVE_RUN_FOLLOW_RE = re.compile(
+    r"^\s+(?:his|her|their|its|a|an|the|one(?:'s)?|both)?\s*"
+    r"(?:hands?|fingers?|fingertips?|thumb|thumbs|palm|palms|eyes?|gaze|"
+    r"bow|pick|brush|chalk|pen|pencil|comb|blade|tongue)\b",
+    re.IGNORECASE,
+)
+_ATTRIBUTIVE_PARTICIPLE_NOUN_RE = re.compile(
+    r"^\s+(?:rhythm|beat|beats|tempo|cadence|groove|pulse|bass|bassline|snare|drum|drums|"
+    r"band|tune|melody|meter|pace|order|light|lights|water|commentary|mascara|makeup)\b",
+    re.IGNORECASE,
+)
+_TRAVEL_NEGATION_WORDS = frozenset(
+    {"no", "not", "never", "without", "avoid", "avoiding", "zero", "nor", "instead"}
+)
+_TRAVEL_SCOPE_BREAK_WORDS = frozenset(
+    {"as", "while", "when", "but", "then", "and", "until", "before", "after", "once", "so"}
+)
+_PACE_NOUN_PRECEDERS = frozenset(
+    {
+        "a",
+        "the",
+        "this",
+        "that",
+        "its",
+        "his",
+        "her",
+        "their",
+        "own",
+        "in",
+        "at",
+        "on",
+        "to",
+        "with",
+        "of",
+        "for",
+        "slow",
+        "steady",
+        "brisk",
+        "measured",
+        "gentle",
+        "even",
+        "quick",
+        "rapid",
+        "fast",
+        "calm",
+        "easy",
+        "relaxed",
+        "deliberate",
+        "unhurried",
+        "walking",
+        "marching",
+        "running",
+        "natural",
+        "matching",
+        "keep",
+        "keeps",
+        "keeping",
+        "set",
+        "sets",
+        "setting",
+        "hold",
+        "holds",
+        "holding",
+        "match",
+        "matches",
+    }
+)
+
+
+def _is_negated_travel_span(text: str, start: int) -> bool:
+    prefix = text[max(0, start - 48) : start]
+    clause = re.split(r"[.!?;:\n]", prefix)[-1]
+    scope: list[str] = []
+    for word in reversed(re.findall(r"[a-z]+", clause.lower())[-4:]):
+        if word in _TRAVEL_SCOPE_BREAK_WORDS:
+            break
+        scope.append(word)
+    return any(w in _TRAVEL_NEGATION_WORDS for w in scope)
+
+
+def _is_non_locomotion_match(text: str, match: re.Match[str]) -> bool:
+    """True when a travel hit is negated, ambient/non-subject, transitive run, or attributive."""
+    if _is_negated_travel_span(text, match.start()):
+        return True
+    prefix = text[max(0, match.start() - 48) : match.start()]
+    clause = re.split(r"[.!?;:\n]", prefix)[-1]
+    if _NON_SUBJECT_TRAVEL_PREFIX_RE.search(clause):
+        return True
+    raw = match.group(0).strip()
+    first_word = raw.split()[0].lower()
+    if raw.lower() == "pace":
+        prev_words = re.findall(r"[a-z]+", clause.lower())
+        if prev_words and prev_words[-1] in _PACE_NOUN_PRECEDERS:
+            return True
+    if first_word in {"run", "runs", "running"} and _TRANSITIVE_RUN_FOLLOW_RE.match(
+        text[match.end() :]
+    ):
+        return True
+    return bool(
+        " " not in raw
+        and first_word.endswith("ing")
+        and _ATTRIBUTIVE_PARTICIPLE_NOUN_RE.match(text[match.end() :])
+    )
+
+
 _EXCLUSION_LINE_RE = re.compile(
     r"(?:^|\n)\s*(?:do\s+not\s+show|never\s+show|exclude|exclusions?)\s*:\s*([^\n]+)",
     re.IGNORECASE,
@@ -1122,19 +1265,18 @@ def is_closed_mouth_hum_motion(motion_text: str) -> bool:
     return bool(_CLOSED_MOUTH_HUM_RE.search(cleaned))
 
 
-_AMBIENT_LIQUID_RUN_RE = re.compile(
-    r"\b(?:rain|water|tears?|raindrops?|droplets?|sweat|ink|paint|river|stream|creek)\s+run(?:s|ning)?\b",
-    re.IGNORECASE,
-)
-
-
 def has_camera_or_subject_travel(motion_text: str) -> bool:
-    cleaned = _AMBIENT_LIQUID_RUN_RE.sub("", motion_text or "")
-    return bool(_TRAVEL_MOTION_RE.search(cleaned))
+    cleaned = motion_text or ""
+    if not cleaned:
+        return False
+    for match in _TRAVEL_MOTION_RE.finditer(cleaned):
+        if not _is_non_locomotion_match(cleaned, match):
+            return True
+    return False
 
 
 _HIGH_DRIFT_LOCOMOTION_RE = re.compile(
-    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|stride(?:s|ing)?|"
+    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|"
     r"climb(?:s|ing)?|descend(?:s|ing)?|ascend(?:s|ing)?|leap(?:s|ing)?|"
     r"jump(?:s|ing)?|stroll(?:s|ing)?|track(?:s|ing)?|orbit(?:s|ing)?|crane)\b",
     re.IGNORECASE,
@@ -1441,34 +1583,52 @@ def fit_prompt_budget(prompt: str, max_chars: int, *, keep_tail: int = 2) -> str
 
 
 _CAM_TRAVEL_PREFIX_RE = re.compile(
-    r"^(?:(?:a|the)\s+)?(?:(?:slow|gentle|smooth|subtle|steady|lateral|handheld|tracking|dolly)\s+){0,3}"
-    r"(?:dolly|tracking\s+(?:shot|camera|move)|camera|pan|crane|push[- ]?in|pull[- ]?back|orbit)"
-    r"[^,.;!?]{0,60}\b(?:as|while)\s+",
+    r"^(?:(?:a|the)\s+)?"
+    r"(?:"
+    r"(?:near[- ]?held|nearly\s+held|held)\s+frame\s+with\b|"
+    r"(?:(?:slow|gentle|smooth|subtle|steady|gradual|slight|creeping|continuous|weighted|"
+    r"elastic|fluid|delicate|faint|minimal|small|lateral|forward|backward|upward|downward|"
+    r"lifting|handheld|tracking|dolly)\s+){0,4}"
+    r"(?:dolly|tracking\s+(?:shot|camera|move)|camera|lens|pan|tilt|crane|push[- ]?in|"
+    r"pull[- ]?back|pullback|orbit|glide|drift(?!\s+of\b)|retreat)\b"
+    r")"
+    r"[^,.;!?]{0,80}\b(?:as|while)\s+",
     re.IGNORECASE,
 )
 _CAM_TRAVEL_TRAILING_RE = re.compile(
-    r"(?:,\s*|\s+while\s+|\s+as\s+)(?:the\s+)?(?:handheld\s+)?camera\s+"
-    r"(?:slowly\s+|gently\s+|smoothly\s+|subtly\s+)?"
-    r"(?:dolly\w*|track\w*|orbit\w*|pan\w*|crane\w*|push\w*|pull\w*|glide\w*|drift\w*|bounce\w*)"
+    r"(?:,\s*|\s+while\s+|\s+as\s+)(?:the\s+)?(?:handheld\s+)?(?:camera|lens)\s+"
+    r"(?:slowly\s+|gently\s+|smoothly\s+|subtly\s+|steadily\s+|gradually\s+)?"
+    r"(?:dolly\w*|track\w*|truck\w*|pedestal\w*|straf\w*|orbit\w*|pan\w*|tilt\w*|crane\w*|"
+    r"push\w*|pull\w*|glide\w*|drift\w*|retreat\w*|backs?\s+(?:away|up|out)|bounce\w*)"
     r"[^.;!?]{0,80}",
     re.IGNORECASE,
 )
 _CAM_ONLY_SENTENCE_RE = re.compile(
-    r"^(?:(?:a|the)\s+)?(?:(?:slow|gentle|smooth|subtle|steady|lateral|handheld|tracking|dolly)\s+){0,3}"
-    r"(?:dolly|camera|pan|crane|push[- ]?in|pull[- ]?back|orbit|tracking)\b",
+    r"^(?:(?:a|the)\s+)?"
+    r"(?:(?:near[- ]?held|nearly\s+held|held)\s+frame\s+with\s+(?:(?:a|an|the)\s+)?)?"
+    r"(?:(?:slow|gentle|smooth|subtle|steady|gradual|slight|creeping|continuous|weighted|"
+    r"elastic|fluid|delicate|faint|minimal|small|lateral|forward|backward|upward|downward|"
+    r"lifting|handheld|tracking|dolly)\s+){0,4}"
+    r"(?:dolly|camera|lens|pan|tilt|crane|push[- ]?in|pull[- ]?back|pullback|orbit|tracking|"
+    r"truck(?:ing)?|pedestal(?:ing)?|straf(?:e|ing)|glide|drift(?!\s+of\b)|retreat)\b",
     re.IGNORECASE,
 )
 _LOCOMOTION_PHRASE_RE = re.compile(
-    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|stride(?:s|ing)?|"
-    r"stroll(?:s|ing)?|march(?:es|ing)?)\s*"
-    r"(?:(?:forward|backward|slowly|briskly|down|along|across|toward|through)\s*"
-    r"(?:(?:the|a|an)\s+(?:corridor|hallway|street|stage|camera|room|alley|pier|path|floor)\b)?)?",
-    re.IGNORECASE,
-)
-
-
-_AMBIENT_LIQUID_PREFIX_RE = re.compile(
-    r"\b(?:rain|water|tears?|raindrops?|droplets?|sweat|ink|paint|river|stream|creek)\s+$",
+    r"\b(?:walk(?:s|ing)?|run(?:s|ning)?|sprint(?:s|ing)?|strid(?:e|es|ing)|"
+    r"stroll(?:s|ing)?|march(?:es|ing)?|"
+    r"pac(?:e|es|ed|ing)(?:\s+(?:the|a|an)\s+(?:stage|floor|room|hall|aisle|deck|"
+    r"corridor|hallway|balcony|porch|studio))?|"
+    r"retreat(?:s|ing)?|backs?\s+(?:away|up|out)|backing\s+(?:away|up|out))\b"
+    r"(?:\s+(?:"
+    r"back\s+and\s+forth\b|"
+    r"(?:slowly|gently|briskly|steadily|quickly|forward|backward|back|ahead|away)\b|"
+    r"(?:from|down|along|across|toward|towards|through|past|into|onto)\s+"
+    r"(?:(?:the|a|an|his|her|their)\s+"
+    r"(?:(?!(?:while|as|and|but|with|then|or|for|before|after|until)\b)"
+    r"[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?!(?:while|as|and|but|with|then|or|for|before|after|until|[a-z]+ing)\b)[a-z]+\b|"
+    r"(?:him|her|them|camera|lens)\b)"
+    r")){0,3}",
     re.IGNORECASE,
 )
 
@@ -1488,37 +1648,52 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
         clause = _CAM_TRAVEL_PREFIX_RE.sub("", clause).strip()
         # Strip trailing camera-move sub-clause.
         clause = _CAM_TRAVEL_TRAILING_RE.sub("", clause).strip(" ,;")
-        # Drop pure camera-movement sentences.
-        if not clause or _CAM_ONLY_SENTENCE_RE.match(clause):
+        # Drop pure camera-movement sentences unless they describe non-subject ambient drift.
+        if not clause:
             continue
+        if _CAM_ONLY_SENTENCE_RE.match(clause):
+            cam_m = _TRAVEL_MOTION_RE.search(clause)
+            if cam_m is None or not _is_non_locomotion_match(clause, cam_m):
+                continue
 
-        # Replace subject locomotion with upper-body/head motion (keep ambient liquid "runs").
+        # Replace subject locomotion with upper-body motion (keep ambient/attributive uses).
         def _replace_locomotion(match: re.Match[str], text: str = clause) -> str:
-            prefix = text[max(0, match.start() - 16) : match.start()]
-            if _AMBIENT_LIQUID_PREFIX_RE.search(prefix):
+            if _is_non_locomotion_match(text, match):
                 return match.group(0)
-            return "sways subtly in place "
+            raw_tok = match.group(0).strip()
+            first = raw_tok.split()[0].lower()
+            repl = "swaying subtly in place" if first.endswith("ing") else "sways subtly in place"
+            after = text[match.end() :]
+            if after[:1].isspace():
+                rest = after.lstrip()
+                if rest:
+                    next_tok = rest.split(None, 1)[0].rstrip(",.;!?")
+                    if next_tok.isalpha() and next_tok.lower().endswith("ing"):
+                        repl += ","
+            return repl.capitalize() if raw_tok[0].isupper() else repl
 
         if _LOCOMOTION_PHRASE_RE.search(clause):
             clause = _LOCOMOTION_PHRASE_RE.sub(_replace_locomotion, clause)
-        # Drop any lingering camera/locomotion travel tokens if still present.
+        # Drop any lingering unnegated camera/locomotion travel tokens if still present.
         if has_camera_or_subject_travel(clause):
 
             def _drop_travel(match: re.Match[str], text: str = clause) -> str:
-                prefix = text[max(0, match.start() - 16) : match.start()]
-                if _AMBIENT_LIQUID_PREFIX_RE.search(prefix):
+                if _is_non_locomotion_match(text, match):
                     return match.group(0)
                 return ""
 
             clause = _TRAVEL_MOTION_RE.sub(_drop_travel, clause)
+        clause = re.sub(r"\s*,\s*,+", ", ", clause)
         clause = re.sub(r"\s{2,}", " ", clause).strip(" ,;.")
         if clause:
             clause = clause[0].upper() + clause[1:]
-            kept_clauses.append(f"{clause}.")
+            kept_clauses.append(clause if clause[-1] in ".!?" else f"{clause}.")
 
     body = " ".join(kept_clauses).strip()
     if not body:
         return "Performer sings naturally toward lens. Steady locked-off camera."
+    if body.lower().endswith("steady locked-off camera."):
+        return body
     return f"{body} Steady locked-off camera."
 
 
@@ -1986,8 +2161,19 @@ def plate_prompt(manifest: Manifest, set_name: str) -> str:
     )
     lighting = _plate_lighting_for(manifest, set_name)
     style_text = filter_style_particulates(bible.style, f"{set_name} {desc}")
+    if scene is not None and scene.is_exterior is True:
+        vantage = (
+            " Exterior real-world camera vantage with intact building facades and complete "
+            "enclosed vehicle hulls."
+        )
+    elif scene is not None and scene.is_exterior is False:
+        vantage = " Interior real-world camera vantage enclosed by solid walls and ceiling."
+    else:
+        vantage = (
+            " Single real-world camera vantage with intact architecture and enclosed vehicles."
+        )
     return (
-        f"Empty wide establishing location plate of {set_name}: {desc}.{dressing} "
+        f"Empty wide establishing location plate of {set_name}: {desc}.{dressing}{vantage} "
         f"Completely empty space with no people or performers. "
         f"Style: {style_text}. Palette: {bible.palette}. Lighting: {lighting}."
     ).strip()
