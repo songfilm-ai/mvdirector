@@ -119,8 +119,12 @@ core internals:
   receive strictly typed `PromptQualityEvent` records containing bounded enum/slug tokens only (no
   raw prose, lyrics, or secrets).
 - **Per-attempt cost estimation (`attempt_cost_estimator`):** Pass a callable to `api.generate`,
-  `api.regenerate_still`, or `api.repair_still` so budgeted structural QC retries
-  (`retry.max_qc_cost_per_shot_usd`) can enforce real host-side per-attempt cost ceilings.
+  `api.regenerate_still`, or `api.repair_still` so `ShotRunner` accumulates completed retry spend
+  onto `Shot.qc_retry_cost_usd`, gates autonomous QC retries (including escalations, automatic
+  still restarts, and lip-sync fallbacks) against `retry.max_qc_cost_per_shot_usd` via
+  `RetryPolicy.can_afford_qc_retry()` (exhausting with `exhausted_reason="qc_cost_limit"` while
+  always allowing initial renders and explicit human redos), and attributes incremental
+  `cost_delta_usd` telemetry without double-counting.
 - **Remote deterministic QC (`mvdirector.qc.remote.use_remote_local_qc`):** Bind a
   `RemoteLocalQCExecutor` so deterministic `ImageQC`/`VideoQC` checks (dimensions, sharpness, face
   presence/framing, lip-sync, temporal, continuity) run on an out-of-process worker without loading

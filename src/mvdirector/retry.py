@@ -11,6 +11,7 @@ triggers a rewrite on the next attempt.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import random
@@ -680,6 +681,15 @@ def knuth_seed(base_seed: int, step: int) -> int:
     return (int(base_seed) + int(step) * _KNUTH_SEED_STRIDE) % _SEED_MODULUS
 
 
+def _edit_fingerprint(field_name: str, value: str) -> str:
+    """Stable, bounded fingerprint for anti-oscillation structural QC edit tracking."""
+    norm = " ".join(value.split()).lower()
+    if len(norm) <= 160:
+        return f"{field_name}={norm}"
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return f"{field_name}=sha256:{digest}"
+
+
 class RetryPolicy:
     def __init__(self, config: RetryConfig, project_seed: int, llm: LLMClient | None) -> None:
         self._config = config
@@ -687,16 +697,15 @@ class RetryPolicy:
         self._llm = llm
         self._lock = threading.Lock()
 
-    def prepare(
+    def preview_plan(
         self,
         shot: Shot,
         kind: AssetKind,
         *,
         can_repair: bool = True,
         available_escalation: str | None = None,
-        prop_context: Sequence[str] = (),
     ) -> AttemptPlan:
-        """Choose the next attempt's strategy and apply it to the asset's overrides."""
+        """Choose the next attempt's strategy and seed without mutating state or calling the LLM."""
         state = shot.asset(kind)
         number = len(state.attempts) + 1
         after_fallback = shot.fallback_from is not None and (
@@ -719,16 +728,6 @@ class RetryPolicy:
                 seed=self.seed_for(shot, kind, number),
             )
         if pending is not None:
-            if pending is RetryStrategy.REWRITE_PROMPT:
-                state.prompt_override = self._rewrite(
-                    shot, kind, state, after_fallback=after_fallback, prop_context=prop_context
-                )
-                state.director_note = None
-            elif pending is RetryStrategy.ADJUST_PARAMS:
-                state.param_overrides = {
-                    **state.param_overrides,
-                    **self._config.adjust_params.get(kind.value, {}),
-                }
             return AttemptPlan(
                 number=number,
                 strategy=pending,
@@ -757,29 +756,150 @@ class RetryPolicy:
                 target_profile_id=available_escalation,
             )
         strategy = self._strategy_for(state, after_fallback=after_fallback)
-        if strategy is RetryStrategy.REWRITE_PROMPT:
-            state.prompt_override = self._rewrite(
-                shot, kind, state, after_fallback=after_fallback, prop_context=prop_context
-            )
-            state.director_note = None
-        elif strategy is RetryStrategy.ADJUST_PARAMS:
+        return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
+
+    def prepare(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        *,
+        can_repair: bool = True,
+        available_escalation: str | None = None,
+        prop_context: Sequence[str] = (),
+        estimated_cost_usd: float = 0.0,
+    ) -> AttemptPlan:
+        """Choose the next attempt's strategy and apply it to the asset's overrides."""
+        plan = self.preview_plan(
+            shot,
+            kind,
+            can_repair=can_repair,
+            available_escalation=available_escalation,
+        )
+        state = shot.asset(kind)
+        after_fallback = shot.fallback_from is not None and (
+            kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
+        )
+        pending = state.pending_strategy
+        has_note = bool(state.director_note and state.director_note.strip())
+        if plan.strategy is RetryStrategy.REWRITE_PROMPT:
+            if pending is None and not has_note:
+                field_name = "still_scene" if kind is AssetKind.STILL else "motion_action"
+                budget_ok, budget_msg = self._check_structural_edit_budget(
+                    shot, field_name, estimated_cost_usd=estimated_cost_usd
+                )
+                if not budget_ok:
+                    log.info(
+                        "%s %s: skipping autonomous prompt rewrite (%s); falling back to new_seed",
+                        shot.id,
+                        kind.value,
+                        budget_msg,
+                    )
+                    return AttemptPlan(
+                        number=plan.number,
+                        strategy=RetryStrategy.NEW_SEED,
+                        seed=plan.seed,
+                    )
+                rewritten = self._rewrite(
+                    shot, kind, state, after_fallback=after_fallback, prop_context=prop_context
+                )
+                ok, msg = self.can_apply_structural_edit(
+                    shot,
+                    field_name,
+                    rewritten,
+                    estimated_cost_usd=estimated_cost_usd,
+                )
+                if not ok:
+                    log.info(
+                        "%s %s: structural edit guard blocked prompt rewrite (%s)",
+                        shot.id,
+                        kind.value,
+                        msg,
+                    )
+                else:
+                    shot.field_edit_counts[field_name] = (
+                        shot.field_edit_counts.get(field_name, 0) + 1
+                    )
+                    shot.applied_edit_fingerprints.append(_edit_fingerprint(field_name, rewritten))
+                    state.prompt_override = rewritten
+                state.director_note = None
+            else:
+                state.prompt_override = self._rewrite(
+                    shot, kind, state, after_fallback=after_fallback, prop_context=prop_context
+                )
+                state.director_note = None
+        elif plan.strategy is RetryStrategy.ADJUST_PARAMS:
             state.param_overrides = {
                 **state.param_overrides,
                 **self._config.adjust_params.get(kind.value, {}),
             }
-        return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
+        return plan
 
-    def can_apply_structural_edit(
+    @staticmethod
+    def _validate_estimated_cost(estimated_cost_usd: float) -> float | None:
+        if (
+            isinstance(estimated_cost_usd, bool)
+            or not isinstance(estimated_cost_usd, (int, float))
+            or not math.isfinite(float(estimated_cost_usd))
+            or float(estimated_cost_usd) < 0.0
+        ):
+            return None
+        return float(estimated_cost_usd)
+
+    @classmethod
+    def _current_qc_retry_cost(cls, shot: Shot) -> float:
+        validated = cls._validate_estimated_cost(getattr(shot, "qc_retry_cost_usd", 0.0))
+        return validated if validated is not None else 0.0
+
+    def can_afford_qc_retry(
         self,
         shot: Shot,
-        field_name: str,
-        new_value: str,
         *,
         estimated_cost_usd: float = 0.0,
     ) -> tuple[bool, str]:
-        """Gate a structural QC field edit against per-field, per-shot, cost, and cycle budgets."""
-        if estimated_cost_usd < 0.0:
-            return False, "estimated_cost_usd must be non-negative"
+        """Check whether a shot can afford another QC retry under ``max_qc_cost_per_shot_usd``."""
+        est = self._validate_estimated_cost(estimated_cost_usd)
+        if est is None:
+            return False, "estimated_cost_usd must be a finite non-negative number"
+        cap = float(self._config.max_qc_cost_per_shot_usd)
+        spent = self._current_qc_retry_cost(shot)
+        if spent >= cap - 1e-9:
+            return (
+                False,
+                f"Shot {shot.id} reached max_qc_cost_per_shot_usd={cap:.2f} (spent {spent:.2f})",
+            )
+        projected_cost = spent + est
+        if not math.isfinite(projected_cost) or projected_cost > cap + 1e-9:
+            return (
+                False,
+                f"Shot {shot.id} would exceed max_qc_cost_per_shot_usd="
+                f"{cap:.2f} (projected {projected_cost:.2f})",
+            )
+        return True, "allowed"
+
+    def record_qc_retry_cost(self, shot: Shot, cost_usd: float) -> float:
+        """Accrue a finite positive QC retry spend delta onto ``shot.qc_retry_cost_usd``."""
+        est = self._validate_estimated_cost(cost_usd)
+        if est is None or est <= 0.0:
+            return 0.0
+        delta = round(est, 6)
+        if delta <= 0.0:
+            return 0.0
+        current = self._current_qc_retry_cost(shot)
+        total = current + delta
+        if not math.isfinite(total):
+            return 0.0
+        shot.qc_retry_cost_usd = round(total, 6)
+        return delta
+
+    def _check_structural_edit_budget(
+        self,
+        shot: Shot,
+        field_name: str,
+        *,
+        estimated_cost_usd: float = 0.0,
+    ) -> tuple[bool, str]:
+        if self._validate_estimated_cost(estimated_cost_usd) is None:
+            return False, "estimated_cost_usd must be a finite non-negative number"
         field_edits = shot.field_edit_counts.get(field_name, 0)
         if field_edits >= self._config.max_edits_per_field:
             return (
@@ -794,14 +914,27 @@ class RetryPolicy:
                 f"Shot {shot.id} reached "
                 f"max_qc_retries_per_shot={self._config.max_qc_retries_per_shot}",
             )
-        projected_cost = shot.qc_retry_cost_usd + estimated_cost_usd
-        if projected_cost > self._config.max_qc_cost_per_shot_usd + 1e-9:
-            return (
-                False,
-                f"Shot {shot.id} would exceed max_qc_cost_per_shot_usd="
-                f"{self._config.max_qc_cost_per_shot_usd:.2f} (projected {projected_cost:.2f})",
-            )
-        fingerprint = f"{field_name}={new_value.strip().lower()}"
+        return self.can_afford_qc_retry(shot, estimated_cost_usd=estimated_cost_usd)
+
+    def can_apply_structural_edit(
+        self,
+        shot: Shot,
+        field_name: str,
+        new_value: str,
+        *,
+        estimated_cost_usd: float = 0.0,
+    ) -> tuple[bool, str]:
+        """Gate a structural QC field edit against per-field, per-shot, cost, and cycle budgets."""
+        if not isinstance(field_name, str) or not field_name.strip():
+            return False, "field_name must be a non-empty string"
+        if not isinstance(new_value, str) or not new_value.strip():
+            return False, "new_value must be a non-empty string"
+        ok, msg = self._check_structural_edit_budget(
+            shot, field_name, estimated_cost_usd=estimated_cost_usd
+        )
+        if not ok:
+            return False, msg
+        fingerprint = _edit_fingerprint(field_name, new_value)
         if fingerprint in shot.applied_edit_fingerprints:
             return (
                 False,
@@ -861,8 +994,8 @@ class RetryPolicy:
 
         # Record state ONLY after typed validation succeeds so invalid values never burn budget.
         shot.field_edit_counts[field_name] = shot.field_edit_counts.get(field_name, 0) + 1
-        shot.applied_edit_fingerprints.append(f"{field_name}={val.lower()}")
-        shot.qc_retry_cost_usd = round(shot.qc_retry_cost_usd + estimated_cost_usd, 6)
+        shot.applied_edit_fingerprints.append(_edit_fingerprint(field_name, val))
+        self.record_qc_retry_cost(shot, estimated_cost_usd)
         return PromptOverlay(**overlay_kwargs)
 
     def seed_for(self, shot: Shot, kind: AssetKind, number: int) -> int:
