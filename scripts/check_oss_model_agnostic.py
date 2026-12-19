@@ -36,11 +36,16 @@ DEFAULT_TARGET_PATHS: tuple[str, ...] = (
 
 
 def scan_paths(repo_root: Path, rel_paths: list[str]) -> list[tuple[str, int, str]]:
-    """Return ``(rel_path, line_number, matched_token)`` for any vendor/model violation."""
+    """Return ``(rel_path, line_number, matched_token)`` for any vendor/model violation.
+
+    A missing target is reported as a violation so a renamed or deleted file can never make
+    the gate pass vacuously.
+    """
     violations: list[tuple[str, int, str]] = []
     for rel in rel_paths:
         path = repo_root / rel
         if not path.is_file():
+            violations.append((rel, 0, "<missing file>"))
             continue
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             for match in VENDOR_AND_MODEL_RE.finditer(line):
@@ -66,11 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     violations = scan_paths(args.root, targets)
     if violations:
         for rel, lineno, token in violations:
-            print(
-                f"FAIL: OSS boundary violation in {rel}:{lineno}: forbidden vendor/model "
-                f"token {token!r}",
-                file=sys.stderr,
+            detail = (
+                "target file is missing"
+                if lineno == 0
+                else f"forbidden vendor/model token {token!r}"
             )
+            print(f"FAIL: OSS boundary violation in {rel}:{lineno}: {detail}", file=sys.stderr)
         return 1
     print(f"OK: checked {len(targets)} OSS file(s); zero vendor/model references found.")
     return 0

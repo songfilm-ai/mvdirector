@@ -113,11 +113,13 @@ def sanitize_enum_token(raw: Any) -> str:
         return ""
     if isinstance(raw, bool):
         return "true" if raw else "false"
-    text = _CTRL_CHARS_RE.sub("", str(raw)).strip()
-    if not text:
-        return ""
-    # Reject multi-word prose rather than silently leaking clipped words.
+    # Reject multi-word prose (including newline/tab-separated words) before stripping control
+    # characters, so words are never silently concatenated into a single leaked token.
+    text = str(raw).strip()
     if any(ch.isspace() for ch in text):
+        return ""
+    text = _CTRL_CHARS_RE.sub("", text)
+    if not text:
         return ""
     cleaned = _TOKEN_STRIP_RE.sub("", text)[:64]
     return cleaned if ENUM_TOKEN_RE.fullmatch(cleaned) else ""

@@ -147,12 +147,15 @@ def verify_prompt_candidate(
     vlm_passed = True
     if samples_path is not None:
         samples = load_gate_samples(samples_path)
+        if noise_bands_path is not None and not noise_bands_path.is_file():
+            # An explicitly requested baseline must exist; never silently drop noise bands.
+            raise FileNotFoundError(f"Noise bands file not found: {noise_bands_path}")
         bands_file = noise_bands_path or (
             DEFAULT_NOISE_BANDS_PATH if DEFAULT_NOISE_BANDS_PATH.is_file() else None
         )
         noise_bands: dict[str, float] = {}
         sigma_mult = 2.0
-        if bands_file is not None and bands_file.is_file():
+        if bands_file is not None:
             noise_bands, sigma_mult = load_noise_bands(bands_file)
         thresholds = EvalGateThresholds(
             min_seeds_per_shot=max(1, int(min_seeds)),
@@ -220,13 +223,17 @@ def main(argv: list[str] | None = None) -> int:
         print("verify_prompt_candidate: --max-warnings must be >= 0", file=sys.stderr)
         return 2
 
-    result = verify_prompt_candidate(
-        samples_path=args.samples,
-        noise_bands_path=args.noise_bands,
-        target_cluster=args.target_cluster,
-        min_seeds=args.min_seeds,
-        max_warnings=args.max_warnings,
-    )
+    try:
+        result = verify_prompt_candidate(
+            samples_path=args.samples,
+            noise_bands_path=args.noise_bands,
+            target_cluster=args.target_cluster,
+            min_seeds=args.min_seeds,
+            max_warnings=args.max_warnings,
+        )
+    except FileNotFoundError as exc:
+        print(f"verify_prompt_candidate: {exc}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(result.to_dict(), indent=2))
     else:

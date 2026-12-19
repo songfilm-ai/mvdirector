@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -323,6 +324,15 @@ class EvalGateDecision:
         return asdict(self)
 
 
+def _noise_band(bands: Mapping[str, float], key: str, default: float) -> float:
+    """Return a positive finite noise band for ``key``, else ``default`` (never fail open)."""
+    raw = bands.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return default
+    value = float(raw)
+    return value if math.isfinite(value) and value > 0.0 else default
+
+
 def _baseline_seed_std(samples: Sequence[SeedMetricSample]) -> float:
     """Estimate seed-to-seed baseline score standard deviation across seeds."""
     per_seed: dict[int, list[float]] = defaultdict(list)
@@ -356,6 +366,20 @@ def evaluate_canary_gate(
     """
     if not samples:
         return EvalGateDecision(passed=False, reasons=["No evaluation samples provided."])
+    if not all(
+        math.isfinite(value)
+        for s in samples
+        for value in (
+            s.baseline_score,
+            s.candidate_score,
+            s.baseline_framing_err,
+            s.candidate_framing_err,
+        )
+    ):
+        # NaN/inf comparisons are always False, which would silently skip regression checks.
+        return EvalGateDecision(
+            passed=False, reasons=["Evaluation samples contain non-finite metric values."]
+        )
 
     # Verify minimum seeds per shot.
     seeds_by_shot: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -451,9 +475,7 @@ def evaluate_canary_gate(
     noise_bands = baseline_seed_std_by_bucket or {}
     bucket_regressions: dict[str, dict[str, Any]] = {}
     for bucket, items in sorted(by_bucket.items()):
-        bucket_limit = float(noise_bands.get(bucket, thresholds.max_bucket_score_drop))
-        if bucket_limit <= 0.0:
-            bucket_limit = thresholds.max_bucket_score_drop
+        bucket_limit = _noise_band(noise_bands, bucket, thresholds.max_bucket_score_drop)
         failed, reg_seeds, worst_drop, worst_err = _check_group(items, max_drop_limit=bucket_limit)
         if failed:
             bucket_regressions[bucket] = {
@@ -469,9 +491,7 @@ def evaluate_canary_gate(
 
     held_out_regression = False
     if held_out_items:
-        ho_limit = float(noise_bands.get("held_out", thresholds.max_bucket_score_drop))
-        if ho_limit <= 0.0:
-            ho_limit = thresholds.max_bucket_score_drop
+        ho_limit = _noise_band(noise_bands, "held_out", thresholds.max_bucket_score_drop)
         ho_failed, ho_seeds, ho_drop, ho_err = _check_group(held_out_items, max_drop_limit=ho_limit)
         if ho_failed:
             held_out_regression = True
@@ -494,7 +514,7 @@ def evaluate_canary_gate(
             reasons.append(f"No evaluation samples matched target_cluster={target_cluster!r}.")
         else:
             lift = sum(s.candidate_score - s.baseline_score for s in targeted) / len(targeted)
-            sigma = float(noise_bands.get(target_cluster, 0.0))
+            sigma = _noise_band(noise_bands, target_cluster, 0.0)
             if sigma <= 0.0:
                 sigma = _baseline_seed_std(targeted)
             required = max(

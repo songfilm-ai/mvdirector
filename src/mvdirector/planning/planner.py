@@ -5291,6 +5291,11 @@ def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> 
             continue
         # Single-word agent/role names/IDs (e.g. "the narrator", "drummer's") matched when
         # anchored by a determiner or possessive so common words like "dawn" or "grace" stay safe.
+        # Capitalized single-word declared names are proper names (already matched above by
+        # proper-noun casing), so their lowercase homonyms ("the river", "the amber glow")
+        # never count as cast mentions.
+        if len(words) == 1 and full_name[:1].isupper():
+            continue
         for token in (full_name, cid):
             if (
                 token

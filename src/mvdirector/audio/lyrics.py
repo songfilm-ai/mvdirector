@@ -362,8 +362,8 @@ def find_untranscribed_vocal_gaps(
 ) -> list[tuple[float, float]]:
     """Find long uncovered gaps in ``segments`` where ``samples`` has sustained vocal RMS energy.
 
-    Detects dropped chunks (for example, aggressive VAD or Whisper 30s chunk skips during dense
-    vocals) while ignoring true silent/instrumental breaks.
+    Detects dropped chunks (for example, aggressive VAD or fixed-window decoder chunk skips
+    during dense vocals) while ignoring true silent/instrumental breaks.
     """
     if sample_rate <= 0 or min_gap_seconds <= 0.0 or max_gaps <= 0:
         return []
@@ -449,7 +449,7 @@ def find_untranscribed_vocal_gaps(
 def _filter_supported_transcribe_kwargs(
     transcribe_fn: Any, kwargs: dict[str, object]
 ) -> dict[str, object]:
-    """Filter optional Whisper transcribe kwargs against ``transcribe_fn``'s signature."""
+    """Filter optional transcriber kwargs against ``transcribe_fn``'s signature."""
     try:
         sig = inspect.signature(transcribe_fn)
     except (TypeError, ValueError):

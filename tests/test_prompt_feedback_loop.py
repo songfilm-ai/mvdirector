@@ -1113,7 +1113,7 @@ def test_broll_names_unbound_character_lint_and_pass_a_auto_promotion() -> None:
         duration=16.0,
         fps=24,
         characters={
-            "storyteller": Character(name="Storyteller", appearance="Tailored wool overcoat."),
+            "storyteller": Character(name="storyteller", appearance="Tailored wool overcoat."),
             "street_violinist": Character(
                 name="Street Violinist", appearance="Scuffed leather boots, plaid scarf."
             ),
@@ -1392,3 +1392,226 @@ def test_preflight_ignores_abstract_mood_and_attitude_terms() -> None:
     # Concrete physical props must remain non-stopwords.
     for prop in ("lantern", "compass", "megaphone", "violin"):
         assert _is_stopword_token(prop) is False
+
+
+# ---------------------------------------------------------------------------
+# 8. QA audit (PR review) regressions: privacy, fail-closed gates, cast precision
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["secret\nlyric", "two\twords", "line\r\nbreak", "a\x0bb", "a\x0cb", " lead\nsinger "],
+)
+def test_sanitize_enum_token_never_concatenates_whitespace_separated_prose(raw: str) -> None:
+    """Newline/tab-separated words must be rejected, never glued into one leaked token."""
+    assert sanitize_enum_token(raw) == ""
+
+
+def test_sanitize_enum_token_keeps_single_tokens_and_strips_non_space_controls() -> None:
+    assert sanitize_enum_token("  medium_close  ") == "medium_close"
+    assert sanitize_enum_token("still\x00main") == "stillmain"
+    assert sanitize_enum_token("profile/v2.1:still") == "profile/v2.1:still"
+
+
+def _gate_samples(
+    bucket: str, base: float, cand: float, *, tag: str = ""
+) -> list[SeedMetricSample]:
+    return [
+        SeedMetricSample(
+            track_id=f"track_{bucket}",
+            shot_id="s001",
+            genre_bucket=bucket,
+            split="tuning",
+            seed=seed,
+            baseline_score=base,
+            candidate_score=cand,
+            cluster_tag=tag,
+        )
+        for seed in (1, 2)
+    ]
+
+
+@pytest.mark.parametrize("bad_band", [float("nan"), float("inf"), -1.0, 0.0])
+def test_canary_gate_non_finite_noise_band_falls_back_to_default_limit(bad_band: float) -> None:
+    """A NaN/inf/non-positive band must never disable bucket regression detection."""
+    samples = _gate_samples("rock", 0.80, 0.50) + _gate_samples("jazz", 0.50, 0.90, tag="target")
+    decision = evaluate_canary_gate(
+        samples,
+        thresholds=EvalGateThresholds(min_seeds_per_shot=2),
+        baseline_seed_std_by_bucket={"rock": bad_band, "held_out": bad_band},
+        target_cluster="target",
+    )
+    assert decision.passed is False
+    assert "rock" in decision.bucket_regressions
+    assert decision.bucket_regressions["rock"]["noise_band"] == 0.03
+
+
+@pytest.mark.parametrize("bad_sigma", [float("nan"), float("inf")])
+def test_canary_gate_non_finite_target_sigma_still_requires_real_lift(bad_sigma: float) -> None:
+    """A NaN target sigma must not make the targeted-lift check vacuously pass."""
+    samples = _gate_samples("pop", 0.70, 0.705, tag="target")
+    decision = evaluate_canary_gate(
+        samples,
+        thresholds=EvalGateThresholds(min_seeds_per_shot=2),
+        baseline_seed_std_by_bucket={"target": bad_sigma},
+        target_cluster="target",
+    )
+    assert decision.passed is False
+    assert decision.target_cluster_required_lift is not None
+    assert decision.target_cluster_required_lift == decision.target_cluster_required_lift  # not NaN
+    assert any("did not exceed" in r for r in decision.reasons)
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ["baseline_score", "candidate_score", "baseline_framing_err", "candidate_framing_err"],
+)
+def test_canary_gate_rejects_non_finite_sample_metrics(field_name: str) -> None:
+    """NaN metrics compare False everywhere, so they must fail the gate outright."""
+    samples = [
+        SeedMetricSample(**{**s.__dict__, field_name: float("nan")}) if s.seed == 1 else s
+        for s in _gate_samples("pop", 0.50, 0.90)
+    ]
+    decision = evaluate_canary_gate(samples, thresholds=EvalGateThresholds(min_seeds_per_shot=2))
+    assert decision.passed is False
+    assert any("non-finite" in r for r in decision.reasons)
+
+
+def test_verify_prompt_candidate_fails_on_explicit_missing_noise_bands(tmp_path: Path) -> None:
+    """An explicitly requested noise-bands file that is missing must not be silently ignored."""
+    samples_file = tmp_path / "samples.json"
+    samples_file.write_text(
+        json.dumps({"samples": [s.__dict__ for s in _gate_samples("pop", 0.70, 0.80)]}),
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "verify_prompt_candidate.py"),
+            "--samples",
+            str(samples_file),
+            "--noise-bands",
+            str(tmp_path / "missing_bands.json"),
+            "--min-seeds",
+            "2",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "Noise bands file not found" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+    import importlib.util
+
+    script_path = repo_root / "scripts" / "verify_prompt_candidate.py"
+    spec = importlib.util.spec_from_file_location("verify_prompt_candidate", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["verify_prompt_candidate"] = mod
+    spec.loader.exec_module(mod)
+    with pytest.raises(FileNotFoundError):
+        mod.verify_prompt_candidate(
+            samples_path=samples_file,
+            noise_bands_path=tmp_path / "missing_bands.json",
+            min_seeds=2,
+        )
+
+
+def test_oss_boundary_gate_fails_closed_on_missing_target(tmp_path: Path) -> None:
+    """A renamed/deleted target must fail the gate instead of passing vacuously."""
+    repo_root = Path(__file__).resolve().parent.parent
+    (tmp_path / "clean.py").write_text("# generic provider-agnostic code\n", encoding="utf-8")
+    script = str(repo_root / "scripts" / "check_oss_model_agnostic.py")
+    ok = subprocess.run(
+        [sys.executable, script, "--root", str(tmp_path), "clean.py"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+    missing = subprocess.run(
+        [sys.executable, script, "--root", str(tmp_path), "clean.py", "renamed_module.py"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode == 1
+    assert "renamed_module.py" in missing.stderr
+    assert "missing" in missing.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "scenic_text"),
+    [
+        ("River", "Mist drifts over the river at dawn."),
+        ("Amber", "Sunlight through the amber glass of an empty bar."),
+        ("Summer", "Leaves fall at the end of the summer."),
+        ("Ember", "A single ember glows in the cold hearth."),
+        ("Silver", "Rain beads on the silver railing of a pier."),
+    ],
+)
+def test_broll_cast_ignores_lowercase_homonyms_of_proper_names(name: str, scenic_text: str) -> None:
+    """Capitalized single-word proper names never match their lowercase common-noun homonyms."""
+    from mvdirector.planning import planner
+
+    cid = name.lower()
+    chars = {cid: Character(name=name, appearance="Denim jacket.")}
+    assert planner._broll_mentions_cast(scenic_text, chars) == []
+    # The proper-noun spelling is still a cast mention.
+    assert planner._broll_mentions_cast(f"Close on {name} by the window.", chars) == [cid]
+
+
+@pytest.mark.parametrize(
+    ("cid", "name", "text"),
+    [
+        ("drummer", "drummer", "The drummer's sticks rest on the snare."),
+        ("narrator", "narrator", "Light falls on the narrator at the desk."),
+        ("lead_singer", "Lead Singer", "The lead singer waits backstage."),
+        ("pianist", "", "A pianist bows beside the bench."),
+    ],
+)
+def test_broll_cast_still_matches_role_names(cid: str, name: str, text: str) -> None:
+    """Lowercase/role, multi-word, and id-only role references remain cast mentions."""
+    from mvdirector.planning import planner
+
+    chars = {cid: Character(name=name, appearance="Black turtleneck.")}
+    assert planner._broll_mentions_cast(text, chars) == [cid]
+
+
+def test_pass_a_keeps_scenic_broll_when_cast_name_is_common_noun_homonym() -> None:
+    """Pass A must not promote scenic b-roll into a performance of a homonym-named character."""
+    manifest = Manifest(
+        title="Homonym Cast",
+        duration=8.0,
+        fps=24,
+        characters={"river": Character(name="River", appearance="Green raincoat.")},
+        visual_bible=VisualBible(
+            style="natural cinema",
+            palette="cool slate",
+            lighting="overcast daylight",
+            settings=[SetDesign(name="Valley", is_exterior=True, description="Misty valley.")],
+        ),
+        shots=[
+            _shot(
+                "s001",
+                0,
+                0.0,
+                4.0,
+                type=ShotType.BROLL,
+                framing=Framing.WIDE,
+                setting="Valley",
+                still_prompt="Mist drifts over the river beneath pine ridges.",
+                motion_prompt="Slow current ripples across the river surface.",
+            ),
+        ],
+    )
+    pre_lint = lint_manifest_prompts(manifest)
+    assert not any(i.rule == "broll_names_unbound_character" for i in pre_lint.issues)
+    repair_manifest_prompts(manifest, llm=None)
+    assert manifest.shots[0].type is ShotType.BROLL
+    assert manifest.shots[0].characters == []
