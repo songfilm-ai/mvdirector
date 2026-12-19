@@ -391,3 +391,367 @@ def test_characters_in_text_handles_leading_punctuation_and_large_prompt_stress(
         "young_maya",
         "maya",
     ]
+
+
+def test_descriptive_role_mentions_matches_unique_titles_and_guards_false_positives() -> None:
+    cast = {
+        "lead": Character(name="Elena, the night singer", appearance="Woman in dark coat."),
+        "stranger": Character(name="The Masked Stranger", appearance="Tall man in wool overcoat."),
+        "violinist": Character(name="The Old Violinist", appearance="Elderly man with spectacles."),
+        "guitar": Character(name="Lead Guitarist", appearance="Young woman with denim jacket."),
+        "scenic_name": Character(name="The Silver River", appearance="Stylized spirit figure."),
+        "honorific": Character(name="Mr. Turner", appearance="Man in tweed vest."),
+        "proper": Character(name="Rose Martin", appearance="Woman in linen shirt."),
+    }
+
+    # Definite-article and possessive shortened role references match unambiguously.
+    assert planner._descriptive_role_mentions(
+        "Past the stranger's shoulder, Elena turns toward the doorway.", cast
+    ) == ["stranger"]
+    assert planner._descriptive_role_mentions(
+        "The violinist bows slowly beside the guitarist under amber lamps.", cast
+    ) == ["violinist", "guitar"]
+    assert planner._descriptive_role_mentions(
+        "This stranger pauses as that violinist lowers the bow.", cast
+    ) == ["stranger", "violinist"]
+
+    # Indefinite background extras must NOT match cast members.
+    assert (
+        planner._descriptive_role_mentions(
+            "A stranger passes in the background; a stranger's shadow crosses the wall.", cast
+        )
+        == []
+    )
+    # Negated mentions must NOT trigger cast detection.
+    assert (
+        planner._descriptive_role_mentions(
+            "Empty hallway with no trace of the stranger and without the old violinist's case.",
+            cast,
+        )
+        == []
+    )
+    # Scenic/inanimate head nouns and honorific/proper surnames must never synthesize aliases.
+    assert (
+        planner._descriptive_role_mentions(
+            "Mist drifts above the river while the turner wheel and the martin bird rest.", cast
+        )
+        == []
+    )
+
+    # Shared head nouns across two cast members are ambiguous and must not synthesize aliases.
+    ambiguous = {
+        "young_w": Character(name="The Young Woman", appearance="Young woman."),
+        "old_w": Character(name="The Old Woman", appearance="Older woman."),
+    }
+    assert planner._descriptive_role_mentions("The woman glances down the stairs.", ambiguous) == []
+
+
+def test_empty_scene_and_broll_respect_descriptive_role_titles() -> None:
+    cast = {
+        "stranger": Character(name="The Masked Stranger", appearance="Tall man in dark coat."),
+        "violinist": Character(name="The Old Violinist", appearance="Man holding a violin."),
+    }
+    assert not planner._is_empty_scene_prompt(
+        "The stranger sprints down the wet corridor toward an open door.", cast
+    )
+    assert not planner._is_empty_scene_prompt(
+        "The violinist steps out of the archway into drifting rain.", cast
+    )
+    assert planner._is_empty_scene_prompt(
+        "Empty wet corridor glowing faintly under dim amber wall sconces.", cast
+    )
+    assert planner._broll_mentions_cast(
+        "Close on the violinist pausing beside the doorway.", cast
+    ) == ["violinist"]
+    assert (
+        planner._broll_mentions_cast("Rain beads down the empty glass archway at midnight.", cast)
+        == []
+    )
+
+
+def test_direct_manifest_shots_retains_descriptive_roles_gender_cues_and_group_cues() -> None:
+    from typing import Any
+
+    from mvdirector.config import ProjectConfig
+    from mvdirector.models import SetDesign, VideoStyle, VisualBible, WardrobeState
+
+    class _StubLLM:
+        def __init__(self, items: list[dict[str, object]]) -> None:
+            self._items = items
+
+        def complete_json(self, *args: Any, schema: Any, **_kw: Any) -> Any:
+            if schema.__name__ == "ShotBatchReply":
+                return schema.model_validate({"shots": self._items})
+            return schema.model_validate({})
+
+    duo_analysis = Analysis(
+        duration=10.0,
+        tempo_bpm=120.0,
+        beats=[float(i) * 0.5 for i in range(20)],
+        bars=[0.0, 2.0, 4.0, 6.0, 8.0],
+        bar_intensity=[0.5] * 5,
+        vocal_windows=[TimeSpan(start=0.0, end=10.0)],
+        lyric_lines=[
+            LyricLine(start=0.0, end=10.0, text="Walk through the midnight hall", section="Verse 1")
+        ],
+    )
+    cfg = ProjectConfig.model_validate(
+        {
+            "title": "Cast Consistency Regression",
+            "planning": {"video_style": VideoStyle.NARRATIVE.value},
+            "video": {
+                "cut_mode": "bars",
+                "min_clip_seconds": 2.0,
+                "max_clip_seconds": 2.0,
+            },
+        }
+    )
+
+    # 1. Narrative duo: descriptive role title, complementary-gender pronoun, solo drop,
+    #    solo role performance preservation, and negated-absence guard.
+    duo_manifest = Manifest(
+        title="Duo Test",
+        duration=10.0,
+        fps=24,
+        primary_character="elena",
+        characters={
+            "elena": Character(
+                name="Elena, the night singer",
+                appearance="Slender woman with dark hair in a wool coat.",
+                wardrobe=[WardrobeState(id="coat", description="Long wool coat.")],
+            ),
+            "stranger": Character(
+                name="The Masked Stranger",
+                appearance="Tall man with dark hair in a tailored suit.",
+                wardrobe=[WardrobeState(id="suit", description="Tailored black suit.")],
+            ),
+        },
+        visual_bible=VisualBible(
+            style="cinematic film",
+            palette="amber and slate",
+            lighting="warm practical lamps",
+            settings=[SetDesign(name="Corridor", is_exterior=False, description="Dim hallway.")],
+        ),
+    )
+    duo_items = [
+        {
+            "id": "s001",
+            "type": "performance",
+            "character": "elena",
+            "characters": ["elena", "stranger"],
+            "setting": "Corridor",
+            "still_prompt": "Over the stranger's shoulder, Elena turns away under warm lamps.",
+            "motion_prompt": "She glances back and steps into the corridor.",
+        },
+        {
+            "id": "s002",
+            "type": "performance",
+            "character": "elena",
+            "characters": ["elena", "stranger"],
+            "setting": "Corridor",
+            "still_prompt": (
+                "Close two-hand framing: his outstretched fingers hover beside her coat sleeve "
+                "as Elena watches him."
+            ),
+            "motion_prompt": "He reaches closer while she holds still.",
+        },
+        {
+            "id": "s003",
+            "type": "performance",
+            "character": "elena",
+            "characters": ["elena", "stranger"],
+            "setting": "Corridor",
+            "still_prompt": "Medium shot of Elena standing alone in the rain, her eyes closed.",
+            "motion_prompt": "She breathes in slowly under the streetlamp.",
+        },
+        {
+            "id": "s004",
+            "type": "performance",
+            "character": "stranger",
+            "characters": ["stranger"],
+            "setting": "Corridor",
+            "still_prompt": "The stranger sprints down the dark hallway toward an open door.",
+            "motion_prompt": "He pushes forward down the corridor.",
+        },
+        {
+            "id": "s005",
+            "type": "performance",
+            "character": "stranger",
+            "characters": ["stranger"],
+            "setting": "Corridor",
+            "still_prompt": (
+                "The stranger stands alone at the center of the hallway, no trace of Elena "
+                "anywhere in sight."
+            ),
+            "motion_prompt": "He turns slowly, scanning the empty corridor.",
+        },
+    ]
+
+    duo_out = planner.direct_manifest_shots(
+        duo_manifest,
+        cfg,
+        duo_analysis,
+        "[Verse 1]\nWalk through the midnight hall\n",
+        "Moody film style.",
+        _StubLLM(duo_items),  # type: ignore[arg-type]
+    )
+    by_id = {s.id: s for s in duo_out.shots}
+    assert set(by_id["s001"].characters) == {"elena", "stranger"}
+    assert set(by_id["s002"].characters) == {"elena", "stranger"}
+    # Unmentioned opposite-gender co-star is still properly dropped on a solo shot.
+    assert by_id["s003"].characters == ["elena"]
+    # Solo shot referring to "the stranger" stays PERFORMANCE and keeps his reference.
+    assert by_id["s004"].type is ShotType.PERFORMANCE
+    assert by_id["s004"].characters == ["stranger"]
+    # Negated mention ("no trace of Elena") must NOT falsely attach Elena's reference.
+    assert by_id["s005"].characters == ["stranger"]
+
+    # 2. Trio / group of singers: collective cues ("the other two", "all three", "the bassist")
+    #    retain bandmates while inanimate plurals ("the two stone columns") still drop them.
+    trio_analysis = Analysis(
+        duration=8.0,
+        tempo_bpm=120.0,
+        beats=[float(i) * 0.5 for i in range(16)],
+        bars=[0.0, 2.0, 4.0, 6.0],
+        bar_intensity=[0.5] * 4,
+        vocal_windows=[TimeSpan(start=0.0, end=8.0)],
+        lyric_lines=[
+            LyricLine(start=0.0, end=8.0, text="Walk through the midnight hall", section="Verse 1")
+        ],
+    )
+    trio_manifest = Manifest(
+        title="Trio Test",
+        duration=8.0,
+        fps=24,
+        primary_character="lead",
+        characters={
+            "lead": Character(name="Sam", appearance="Young man in a bomber jacket."),
+            "bass": Character(name="The Quiet Bassist", appearance="Tall man with sunglasses."),
+            "keys": Character(name="Marco", appearance="Man in a denim shirt."),
+        },
+        visual_bible=VisualBible(
+            style="live concert",
+            palette="cobalt and gold",
+            lighting="stage beams",
+            settings=[SetDesign(name="Stage", is_exterior=False, description="Club stage.")],
+        ),
+    )
+    trio_items = [
+        {
+            "id": "s001",
+            "type": "performance",
+            "character": "lead",
+            "characters": ["lead", "bass", "keys"],
+            "setting": "Stage",
+            "still_prompt": "Sam stands center stage while the other two clap in rhythm behind.",
+            "motion_prompt": "Sam nods forward as the others keep the beat.",
+        },
+        {
+            "id": "s002",
+            "type": "performance",
+            "character": "lead",
+            "characters": ["lead", "bass", "keys"],
+            "setting": "Stage",
+            "still_prompt": "All three lean into the spotlight in a tight three-shot on stage.",
+            "motion_prompt": "The trio moves forward on the beat.",
+        },
+        {
+            "id": "s003",
+            "type": "performance",
+            "character": "lead",
+            "characters": ["lead", "bass", "keys"],
+            "setting": "Stage",
+            "still_prompt": (
+                "Sam stands alone between the two stone columns, looking straight ahead."
+            ),
+            "motion_prompt": "Sam lifts his chin toward the lens.",
+        },
+        {
+            "id": "s004",
+            "type": "performance",
+            "character": "lead",
+            "characters": ["lead", "bass"],
+            "setting": "Stage",
+            "still_prompt": "Sam glances over at the bassist adjusting the strap by the amp.",
+            "motion_prompt": "Sam smiles toward the side of the stage.",
+        },
+    ]
+    trio_out = planner.direct_manifest_shots(
+        trio_manifest,
+        cfg,
+        trio_analysis,
+        "[Verse 1]\nWalk through the midnight hall\n",
+        "Concert visuals.",
+        _StubLLM(trio_items),  # type: ignore[arg-type]
+    )
+    trio_by_id = {s.id: s for s in trio_out.shots}
+    assert set(trio_by_id["s001"].characters) == {"lead", "bass", "keys"}
+    assert set(trio_by_id["s002"].characters) == {"lead", "bass", "keys"}
+    # Inanimate "the two stone columns" must NOT falsely keep unmentioned bandmates.
+    assert trio_by_id["s003"].characters == ["lead"]
+    # Shortened role reference ("the bassist") keeps the secondary bandmate.
+    assert set(trio_by_id["s004"].characters) == {"lead", "bass"}
+
+
+def test_negated_subject_strip_keeps_following_proper_names() -> None:
+    cast = {
+        "lead": Character(name="Nadia", appearance="Woman in a raincoat."),
+        "drifter": Character(name="The Lonely Drifter", appearance="Man in a worn poncho."),
+    }
+    for prompt in (
+        "Without the umbrella Nadia stands in the downpour.",
+        "without a coat Nadia walks the frozen pier at dawn",
+        "No trace of the drifter Nadia searches the dunes.",
+        "Without the Lonely Drifter Nadia dances alone in the neon arcade.",
+    ):
+        positive = planner._strip_negated_cast_phrases(prompt)
+        assert planner._characters_in_text(positive, cast, proper_noun_only=True) == ["lead"]
+        assert planner._descriptive_role_mentions(prompt, cast) == []
+    # Bare negated names are still treated as absent.
+    assert "Nadia" not in planner._strip_negated_cast_phrases("An empty stage without Nadia.")
+
+
+def test_empty_scene_ignores_object_possessives_and_object_plural_cues() -> None:
+    cast = {"lead": Character(name="Kai", appearance="Young man with a denim jacket.")}
+    empty_plates = (
+        "Empty car interior at night, the driver's seat vacant, rain streaking the windshield",
+        "Abandoned throne room, the king's throne covered in dust and cobwebs",
+        "Two empty chairs side by side on a deserted porch at sunset, nobody around",
+        "Deserted chapel, rows of empty pews flanking the aisle, candles flickering",
+    )
+    for prompt in empty_plates:
+        assert planner.is_empty_unoccupied_scene(prompt, "", cast)
+        assert planner._is_empty_scene_prompt(prompt, cast)
+    for prompt in (
+        "Two wooden chairs placed side by side on a porch at sunset, warm light",
+        "A group of tall pines sway together under a violet storm sky",
+        "The driver's seat of a vintage car, rain streaking across the windshield glass",
+    ):
+        assert planner._is_empty_scene_prompt(prompt, cast)
+
+    # Negative boundaries: body-part possessives and people-only plural cues stay occupied.
+    for prompt in (
+        "Empty corridor at night, the stranger's gloved hand resting on the rail",
+        "The three of them lean against the rusted fence under sodium lights",
+        "Rain falls on the quiet rooftop as the bandmates trade glances at each other",
+        "A wide three-shot on the rooftop at dusk with neon reflections",
+        "All three lean into the spotlight on the rain-slick rooftop at night",
+        "The other two clap in rhythm on the dim warehouse floor at dusk",
+    ):
+        assert not planner._is_empty_scene_prompt(prompt, cast)
+    for prompt in (
+        "All three candles gutter on the windowsill of the quiet cabin",
+        "The other two lanterns sway above the deserted dock at midnight",
+    ):
+        assert planner._is_empty_scene_prompt(prompt, cast)
+    assert not planner.is_empty_unoccupied_scene(
+        "Empty corridor at night, the stranger's gloved hand resting on the rail", "", cast
+    )
+
+
+def test_strip_possessive_object_owners_keeps_body_parts() -> None:
+    strip = planner._strip_possessive_object_owners
+    assert strip("the driver's seat vacant") == "the seat vacant"
+    assert strip("a child's red swing sways") == "a red swing sways"
+    assert strip("the dancer's bare shoulder glows") == "the dancer's bare shoulder glows"
+    assert strip("the guard's face in shadow") == "the guard's face in shadow"

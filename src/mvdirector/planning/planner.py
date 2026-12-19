@@ -19,7 +19,7 @@ import statistics
 import unicodedata
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -2912,6 +2912,471 @@ _GENERIC_NAME_PREFIXES = frozenset(
         "captain",
     }
 )
+_ROLE_MODIFIER_PREFIXES = frozenset(
+    {
+        "the",
+        "lead",
+        "backing",
+        "backup",
+        "rhythm",
+        "solo",
+        "featured",
+        "guest",
+        "main",
+        "young",
+        "old",
+        "older",
+        "elder",
+        "little",
+        "first",
+        "second",
+        "third",
+    }
+)
+_AGENT_ROLE_SUFFIX_RE = re.compile(
+    r"^[a-z]{3,}(?:er|or|ist|ant|ent|eer|ian|man|woman)$",
+    re.IGNORECASE,
+)
+_INANIMATE_ROLE_SUFFIX_WORDS = frozenset(
+    {
+        "accent",
+        "altar",
+        "amber",
+        "amethyst",
+        "anchor",
+        "armor",
+        "armour",
+        "ascent",
+        "banner",
+        "basement",
+        "beer",
+        "bent",
+        "bitter",
+        "blister",
+        "border",
+        "butter",
+        "caiman",
+        "career",
+        "casement",
+        "catalyst",
+        "cent",
+        "center",
+        "centre",
+        "chamber",
+        "chandelier",
+        "chant",
+        "chatter",
+        "cheer",
+        "cinder",
+        "clatter",
+        "clover",
+        "clutter",
+        "color",
+        "colour",
+        "corner",
+        "corridor",
+        "crater",
+        "crescent",
+        "current",
+        "dagger",
+        "deer",
+        "dent",
+        "descent",
+        "door",
+        "element",
+        "ember",
+        "error",
+        "exist",
+        "factor",
+        "favor",
+        "favour",
+        "feather",
+        "filament",
+        "fist",
+        "flavor",
+        "flavour",
+        "flicker",
+        "flint",
+        "floor",
+        "flower",
+        "flutter",
+        "fragment",
+        "frontier",
+        "garment",
+        "glacier",
+        "glimmer",
+        "glint",
+        "glitter",
+        "grant",
+        "gutter",
+        "hammer",
+        "harbor",
+        "harbour",
+        "horror",
+        "humor",
+        "humour",
+        "instrument",
+        "ladder",
+        "lantern",
+        "leather",
+        "letter",
+        "list",
+        "litter",
+        "manor",
+        "matter",
+        "meridian",
+        "meteor",
+        "mirror",
+        "mist",
+        "moment",
+        "monument",
+        "motor",
+        "mutter",
+        "obsidian",
+        "odor",
+        "odour",
+        "ornament",
+        "ottoman",
+        "paper",
+        "parlor",
+        "parlour",
+        "patter",
+        "pavement",
+        "pier",
+        "pillar",
+        "plant",
+        "plaster",
+        "platter",
+        "powder",
+        "present",
+        "print",
+        "rafter",
+        "razor",
+        "rent",
+        "river",
+        "rotor",
+        "rumor",
+        "scatter",
+        "scent",
+        "sector",
+        "sediment",
+        "serpent",
+        "shatter",
+        "sheer",
+        "shelter",
+        "shimmer",
+        "shower",
+        "shutter",
+        "silver",
+        "slant",
+        "sneer",
+        "spatter",
+        "splatter",
+        "splendor",
+        "splint",
+        "sprint",
+        "stagger",
+        "steer",
+        "stutter",
+        "summer",
+        "talisman",
+        "tent",
+        "terror",
+        "thunder",
+        "tier",
+        "timber",
+        "tint",
+        "torrent",
+        "tower",
+        "tremor",
+        "tryst",
+        "twist",
+        "vapor",
+        "vapour",
+        "vector",
+        "veneer",
+        "vent",
+        "visor",
+        "water",
+        "weather",
+        "whisper",
+        "winter",
+        "wrist",
+    }
+)
+_ANIMATE_ROLE_NOUNS = frozenset(
+    {
+        "adult",
+        "angel",
+        "apprentice",
+        "bard",
+        "baron",
+        "baroness",
+        "boss",
+        "boy",
+        "bride",
+        "brother",
+        "buddy",
+        "captain",
+        "champion",
+        "chef",
+        "chief",
+        "child",
+        "client",
+        "clown",
+        "coach",
+        "count",
+        "countess",
+        "daughter",
+        "demon",
+        "detective",
+        "diva",
+        "duchess",
+        "duke",
+        "empress",
+        "envoy",
+        "figure",
+        "friend",
+        "ghost",
+        "girl",
+        "groom",
+        "guard",
+        "guest",
+        "guide",
+        "herald",
+        "hero",
+        "heroine",
+        "host",
+        "human",
+        "husband",
+        "icon",
+        "judge",
+        "kid",
+        "king",
+        "knight",
+        "lady",
+        "legend",
+        "lord",
+        "maestro",
+        "mage",
+        "maid",
+        "maiden",
+        "man",
+        "marshal",
+        "mate",
+        "mentor",
+        "mime",
+        "monarch",
+        "monk",
+        "muse",
+        "nomad",
+        "nurse",
+        "oracle",
+        "orphan",
+        "outlaw",
+        "pal",
+        "partner",
+        "patron",
+        "person",
+        "phantom",
+        "pilot",
+        "pirate",
+        "poet",
+        "priest",
+        "prince",
+        "princess",
+        "prodigy",
+        "protege",
+        "queen",
+        "rebel",
+        "rival",
+        "rogue",
+        "rookie",
+        "sage",
+        "saint",
+        "scout",
+        "shaman",
+        "sheriff",
+        "silhouette",
+        "sister",
+        "son",
+        "spirit",
+        "spy",
+        "squire",
+        "suspect",
+        "teen",
+        "thief",
+        "twin",
+        "valet",
+        "veteran",
+        "victim",
+        "villain",
+        "virtuoso",
+        "warden",
+        "widow",
+        "wife",
+        "witch",
+        "witness",
+        "wizard",
+        "woman",
+        "youth",
+    }
+)
+# Determiner phrases consume only same-case words (``the old violinist`` or ``the Masked
+# Stranger``) so a following proper name (``without the umbrella Rose stands``) is kept.
+_NEGATED_SUBJECT_RE = re.compile(
+    r"\b(?i:no\s+(?:sign|trace)\s+of|without)\s+"
+    r"(?:(?i:the|a|an|this|that)\s+"
+    r"(?:(?:[a-z]+\s+)?[a-z]+|(?:[A-Z][A-Za-z]*\s+)?[A-Z][A-Za-z]*)(?:['\u2019]s)?|"
+    r"[A-Za-z]+(?:['\u2019]s)?)\b",
+)
+_MALE_IDENTITY_RE = re.compile(
+    r"\b(?:man|male|boy|gentleman|guy|father|husband|brother|king|prince|groom)\b",
+    re.IGNORECASE,
+)
+_FEMALE_IDENTITY_RE = re.compile(
+    r"\b(?:woman|female|girl|lady|mother|wife|sister|queen|princess|bride)\b",
+    re.IGNORECASE,
+)
+_MALE_PRONOUN_RE = re.compile(r"\b(?:he|him|his|himself)\b", re.IGNORECASE)
+_FEMALE_PRONOUN_RE = re.compile(r"\b(?:she|her|hers|herself)\b", re.IGNORECASE)
+
+
+def _is_animate_role_noun(word: str) -> bool:
+    """True when ``word`` is a person/character role noun rather than a scenic/inanimate noun."""
+    folded = ascii_fold(word).strip().casefold()
+    if len(folded) < 3 or not folded.isalpha():
+        return False
+    if folded in _INANIMATE_ROLE_SUFFIX_WORDS:
+        return False
+    return folded in _ANIMATE_ROLE_NOUNS or bool(_AGENT_ROLE_SUFFIX_RE.match(folded))
+
+
+def _unique_descriptive_role_heads(characters: Mapping[str, Character]) -> dict[str, str]:
+    """Map character ids with descriptive role titles (e.g. ``The Old Violinist``) to a unique
+    head role noun (``violinist``) that no other cast member shares.
+
+    Only definite-article titles (``The ... <role>``) and role-modifier phrases
+    (``Lead <role>``, ``Backing <role>``, ``Young <role>``) qualify; ordinary proper names
+    and honorific surnames (``Rose Martin``, ``Mr. Turner``) are excluded, and any head noun
+    appearing in more than one character's name or id is skipped to stay unambiguous.
+    """
+    word_owners: dict[str, set[str]] = {}
+    for cid, char in characters.items():
+        raw_parts = f"{cid.replace('_', ' ')} {char.name or ''}"
+        for tok in re.findall(r"[A-Za-z]+", ascii_fold(raw_parts)):
+            word_owners.setdefault(tok.casefold(), set()).add(cid)
+
+    heads: dict[str, str] = {}
+    for cid, char in characters.items():
+        clean_name = unicodedata.normalize("NFC", (char.name or "").strip())
+        if not clean_name:
+            continue
+        base_name = re.split(r"\s*[(\[,]", clean_name, maxsplit=1)[0].strip()
+        words = base_name.split()
+        if len(words) < 2:
+            continue
+        first_fold = ascii_fold(words[0].strip(".,:;'\"-")).casefold()
+        if first_fold not in _ROLE_MODIFIER_PREFIXES:
+            continue
+        head_raw = words[-1].strip(".,:;'\"-")
+        head_fold = ascii_fold(head_raw).casefold()
+        if not _is_animate_role_noun(head_fold):
+            continue
+        owners = word_owners.get(head_fold, set())
+        if len(owners) != 1 or cid not in owners:
+            continue
+        heads[cid] = head_fold
+    return heads
+
+
+def _strip_negated_cast_phrases(text: str) -> str:
+    """Remove negated people/subject clauses before checking positive cast mentions."""
+    return _NEGATED_SUBJECT_RE.sub("", _NEGATED_PEOPLE_RE.sub("", text))
+
+
+def _descriptive_role_mentions(
+    text: str | None,
+    characters: Mapping[str, Character] | None,
+) -> list[str]:
+    """Cast ids referenced via a unique definite-article or possessive role noun
+    (e.g. ``the violinist``, ``the stranger's shoulder``) derived from a descriptive title.
+    """
+    if not text or not characters:
+        return []
+    heads = _unique_descriptive_role_heads(characters)
+    if not heads:
+        return []
+    positive = _strip_negated_cast_phrases(text.strip())
+    if not positive:
+        return []
+    folded_positive = ascii_fold(positive)
+    matches: list[tuple[int, str]] = []
+    for cid, head in heads.items():
+        pat = re.compile(
+            rf"(?:\b(?:the|this|that)\s+{re.escape(head)}(?:['\u2019]s)?\b"
+            rf"|\b{re.escape(head)}['\u2019]s\b)",
+            flags=re.IGNORECASE,
+        )
+        for text_variant in (positive, folded_positive):
+            found_pos: int | None = None
+            for m in pat.finditer(text_variant):
+                matched = m.group(0)
+                if not matched.casefold().startswith(("the ", "this ", "that ")):
+                    before_words = re.findall(r"[A-Za-z]+", text_variant[: m.start()])
+                    if before_words and before_words[-1].casefold() in ("a", "an"):
+                        continue
+                found_pos = m.start()
+                break
+            if found_pos is not None:
+                matches.append((found_pos, cid))
+                break
+    matches.sort(key=lambda item: item[0])
+    return [cid for _, cid in matches]
+
+
+def _character_gender_cue(char: Character) -> Literal["male", "female"] | None:
+    """Return ``'male'`` or ``'female'`` when a character's name/appearance unambiguously signals
+    one gender, else ``None``.
+    """
+    desc = f"{char.name or ''} {char.appearance or ''}"
+    has_male = bool(_MALE_IDENTITY_RE.search(desc))
+    has_female = bool(_FEMALE_IDENTITY_RE.search(desc))
+    if has_male and not has_female:
+        return "male"
+    if has_female and not has_male:
+        return "female"
+    return None
+
+
+def _complementary_gender_mention(
+    text: str,
+    primary_id: str,
+    candidate_id: str,
+    visible_ids: Sequence[str],
+    characters: Mapping[str, Character],
+) -> bool:
+    """True when ``candidate_id`` has the opposite gender of ``primary_id``, no other visible
+    character already shares ``candidate_id``'s gender, and positive ``text`` contains a
+    corresponding gendered pronoun (e.g. ``his``/``him`` on a female-led two-character shot).
+    """
+    primary_char = characters.get(primary_id)
+    cand_char = characters.get(candidate_id)
+    if primary_char is None or cand_char is None:
+        return False
+    primary_gender = _character_gender_cue(primary_char)
+    cand_gender = _character_gender_cue(cand_char)
+    if primary_gender is None or cand_gender is None or primary_gender == cand_gender:
+        return False
+    for existing_id in visible_ids:
+        existing_char = characters.get(existing_id)
+        if existing_char is not None and _character_gender_cue(existing_char) == cand_gender:
+            return False
+    positive = _strip_negated_cast_phrases(text)
+    if not positive:
+        return False
+    pronoun_re = _MALE_PRONOUN_RE if cand_gender == "male" else _FEMALE_PRONOUN_RE
+    return bool(pronoun_re.search(positive))
 
 
 def _character_tokens(cid: str, char: Character) -> list[str]:
@@ -3158,7 +3623,10 @@ _PERFORMER_CUE_RE = re.compile(
     r"drummer|percussionist|saxophonist|trumpeter|trombonist|flutist|flautist|harpist|"
     r"accordionist|banjoist|"
     r"(?:piano|guitar|bass|violin|cello|drum|horn|flute|sax|keyboard|synth)\s+player|"
-    r"man|woman|boy|girl|person|people|figure|figures|crowd|dancer|protagonist|actor|actress|"
+    r"man|woman|boy|girl|gentleman|lady|stranger|lover|guest|host|friend|partner|"
+    r"child|kid|youth|elder|hero|heroine|rider|driver|traveler|wanderer|soldier|knight|"
+    r"prince|princess|king|queen|person|people|figure|figures|crowd|dancer|protagonist|"
+    r"actor|actress|"
     r"he|him|his|she|her|hers|they|them|their|"
     r"face|eyes|mouth|lips|hands|arms|shoulders|"
     r"sings?|singing|vocal(?:s|izing)?|rap(?:ping|s)?|perform(?:s|ing|ed)?|"
@@ -3223,10 +3691,72 @@ _BROLL_TIGHT_FIGURE_RE = re.compile(
     r"\b(?:figures?|silhouettes?|humans?|persons?|angels?|man|woman|girl|boy|couple)\b",
     re.IGNORECASE,
 )
+_PLURAL_PEOPLE_CUE = (
+    r"they|their|them|themselves|each\s+other|one\s+another|"
+    r"bandmates?|roommates?|teammates?|co-stars?|"
+    r"everyone|all\s+of\s+them|"
+    r"the\s+(?:two|three|four|five)\s+of\s+them|the\s+others|"
+    r"(?:two|three|four|five)[\s-]+shot|"
+    # ``all three lean`` (plural verb) is people; ``all three candles`` (plural noun) is not.
+    r"(?:all|the\s+other)\s+(?:two|three|four|five)\b(?!\s+[a-z]+s\b)"
+)
+# Cues that only ever refer to people; safe for empty-scene detection without cast context.
+_PLURAL_PEOPLE_CUE_RE = re.compile(rf"\b(?:{_PLURAL_PEOPLE_CUE})\b", re.IGNORECASE)
+# Broader cues (``together``, ``side by side``, ``all three``) that can also describe objects;
+# only meaningful when the LLM already listed the cast members for the shot.
 _PLURAL_CAST_CUE_RE = re.compile(
-    r"\b(?:they|their|them|both|together|unison|harmony|duet|trio|group|band|everyone|all\s+of\s+them|two-shot)\b",
+    rf"\b(?:{_PLURAL_PEOPLE_CUE}|"
+    r"both|together|unison|harmony|side[\s-]+by[\s-]+side|flanking|flanked\s+by|"
+    r"duet|trio|quartet|quintet|ensemble|group|band|crew|"
+    r"all\s+(?:two|three|four|five)|the\s+other\s+(?:two|three|four)"
+    r")\b",
     re.IGNORECASE,
 )
+_POSSESSIVE_BODY_PART_WORDS = frozenset(
+    {
+        "hand",
+        "hands",
+        "finger",
+        "fingers",
+        "arm",
+        "arms",
+        "shoulder",
+        "shoulders",
+        "face",
+        "eyes",
+        "eye",
+        "lips",
+        "mouth",
+        "hair",
+        "head",
+        "neck",
+        "back",
+        "cheek",
+        "profile",
+        "silhouette",
+        "figure",
+        "body",
+        "gaze",
+    }
+)
+_POSSESSIVE_OWNER_RE = re.compile(
+    r"\b[A-Za-z]+['\u2019]s\s+((?:[A-Za-z]+(?:-[A-Za-z]+)?\s+){0,2}[A-Za-z]+(?:-[A-Za-z]+)?)"
+)
+
+
+def _strip_possessive_object_owners(text: str) -> str:
+    """Drop possessive owners of inanimate objects (``the driver's seat`` -> ``the seat``) so
+    empty-scene checks do not read them as people; body-part possessives
+    (``the stranger's hand``) are kept because they place a person in frame.
+    """
+
+    def _replace(match: re.Match[str]) -> str:
+        tail = match.group(1)
+        if any(w.casefold() in _POSSESSIVE_BODY_PART_WORDS for w in re.split(r"[\s-]+", tail)):
+            return match.group(0)
+        return tail
+
+    return _POSSESSIVE_OWNER_RE.sub(_replace, text)
 
 
 def _broll_mentions_people(
@@ -3239,7 +3769,10 @@ def _broll_mentions_people(
     cleaned = _NEGATED_PEOPLE_RE.sub("", prompt_text.strip())
     if not cleaned:
         return False
-    if characters and _characters_in_text(cleaned, characters, proper_noun_only=True):
+    if characters and (
+        _characters_in_text(cleaned, characters, proper_noun_only=True)
+        or _descriptive_role_mentions(cleaned, characters)
+    ):
         return True
     subject_text = _ANONYMOUS_POSSESSIVE_DETAIL_RE.sub("", _INANIMATE_FIGURE_RE.sub("", cleaned))
     if _BROLL_PEOPLE_RE.search(subject_text):
@@ -3261,11 +3794,15 @@ def _is_empty_scene_prompt(
         return True
     if len(cleaned.split()) < 6:
         return False
-    if characters and _characters_in_text(cleaned, characters):
+    if characters and (
+        _characters_in_text(cleaned, characters) or _descriptive_role_mentions(cleaned, characters)
+    ):
         return False
-    positive_text = _NEGATED_PEOPLE_RE.sub("", cleaned)
+    positive_text = _strip_possessive_object_owners(_strip_negated_cast_phrases(cleaned))
     return not bool(
-        _PERFORMER_CUE_RE.search(positive_text) or _OCCUPIED_VENUE_CUE_RE.search(positive_text)
+        _PERFORMER_CUE_RE.search(positive_text)
+        or _OCCUPIED_VENUE_CUE_RE.search(positive_text)
+        or _PLURAL_PEOPLE_CUE_RE.search(positive_text)
     )
 
 
@@ -3287,12 +3824,16 @@ def is_empty_unoccupied_scene(
         cleaned = _INANIMATE_FIGURE_RE.sub("", _NEGATED_PEOPLE_RE.sub("", text)).strip()
         if not cleaned:
             continue
-        if characters and _characters_in_text(cleaned, characters):
+        if characters and (
+            _characters_in_text(cleaned, characters)
+            or _descriptive_role_mentions(cleaned, characters)
+        ):
             return False
+        cue_text = _strip_possessive_object_owners(cleaned)
         if (
-            _PERFORMER_CUE_RE.search(cleaned)
-            or _OCCUPIED_VENUE_CUE_RE.search(cleaned)
-            or _BROLL_PEOPLE_RE.search(cleaned)
+            _PERFORMER_CUE_RE.search(cue_text)
+            or _OCCUPIED_VENUE_CUE_RE.search(cue_text)
+            or _BROLL_PEOPLE_RE.search(cue_text)
         ):
             return False
     return True
@@ -4260,11 +4801,12 @@ def _direct_shots(
                 for cid in enforced_singers:
                     if cid not in visible_ids:
                         visible_ids.append(cid)
+            positive_still_prompt = _strip_negated_cast_phrases(shot.still_prompt)
             if item and item.characters:
                 mentioned_in_prompt = set(
-                    _characters_in_text(shot.still_prompt, manifest.characters)
-                )
-                has_plural_cue = bool(_PLURAL_CAST_CUE_RE.search(shot.still_prompt))
+                    _characters_in_text(positive_still_prompt, manifest.characters)
+                ) | set(_descriptive_role_mentions(shot.still_prompt, manifest.characters))
+                has_plural_cue = bool(_PLURAL_CAST_CUE_RE.search(positive_still_prompt))
                 for raw_cid in item.characters:
                     resolved = manifest.resolve_character_id(raw_cid)
                     if resolved is None:
@@ -4272,7 +4814,18 @@ def _direct_shots(
                             "%s: ignoring unknown character %r in characters list", shot.id, raw_cid
                         )
                     elif resolved not in visible_ids:
-                        if is_together or resolved in mentioned_in_prompt or has_plural_cue:
+                        if (
+                            is_together
+                            or resolved in mentioned_in_prompt
+                            or has_plural_cue
+                            or _complementary_gender_mention(
+                                shot.still_prompt,
+                                primary_id,
+                                resolved,
+                                visible_ids,
+                                manifest.characters,
+                            )
+                        ):
                             visible_ids.append(resolved)
                         else:
                             log.info(
@@ -4280,8 +4833,11 @@ def _direct_shots(
                                 shot.id,
                                 resolved,
                             )
-            for mentioned_id in _characters_in_text(
-                shot.still_prompt, manifest.characters, proper_noun_only=True
+            for mentioned_id in (
+                *_characters_in_text(
+                    positive_still_prompt, manifest.characters, proper_noun_only=True
+                ),
+                *_descriptive_role_mentions(shot.still_prompt, manifest.characters),
             ):
                 if mentioned_id not in visible_ids:
                     visible_ids.append(mentioned_id)
@@ -4313,11 +4869,13 @@ def _direct_shots(
                             _reconcile_shot_framing_prompts(shot)
                     mentioned_singers = set(
                         _characters_in_text(shot.still_prompt, manifest.characters)
-                    )
+                    ) | set(_descriptive_role_mentions(shot.still_prompt, manifest.characters))
                     missing_co_singer = (
                         len(shot.singers) >= 2
                         and len(mentioned_singers & set(shot.singers)) < 2
-                        and not _PLURAL_CAST_CUE_RE.search(shot.still_prompt)
+                        and not _PLURAL_CAST_CUE_RE.search(
+                            _strip_negated_cast_phrases(shot.still_prompt)
+                        )
                     )
                     if item is None or missing_co_singer:
                         if missing_co_singer:
@@ -5260,12 +5818,6 @@ def _apply_rule_based_with_set(
     _apply_rule_based(shot, bible=bible, preferred_framing=raw_framing)
 
 
-_AGENT_ROLE_SUFFIX_RE = re.compile(
-    r"^[a-z]{3,}(?:er|or|ist|ant|ent|eer|ian|man|woman)$",
-    re.IGNORECASE,
-)
-
-
 def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> list[str]:
     """Cast ids explicitly placed in a b-roll prompt by name, role phrase, or snake_case id."""
     if not text or not characters:
@@ -5274,6 +5826,9 @@ def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> 
     if not cleaned:
         return []
     found = _characters_in_text(cleaned, characters, proper_noun_only=True)
+    for role_cid in _descriptive_role_mentions(cleaned, characters):
+        if role_cid not in found:
+            found.append(role_cid)
     for cid, char in characters.items():
         if cid in found:
             continue
