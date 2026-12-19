@@ -191,6 +191,12 @@ _PLATE_ENCLOSURE_RE = re.compile(
     r"real[- ]world\s+camera\s+vantage)\b",
     re.IGNORECASE,
 )
+_PLATE_VEHICLE_CUE_RE = re.compile(r"\bvehicles?(?:\s+hulls?)?\b", re.IGNORECASE)
+_NEGATED_PROP_PREFIX_RE = re.compile(
+    r"\b(?:no|not|never|without|zero|avoid)\s+(?:(?:a|an|the|any|their|his|her)\s+)?$",
+    re.IGNORECASE,
+)
+_BRACKET_ONLY_LINE_RE = re.compile(r"^\s*\[[^\]]+\]\s*$")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
@@ -683,7 +689,7 @@ def lint_visual_bible(manifest: Manifest) -> list[LintIssue]:
                         )
                     )
 
-    # 3. Affirmative prop descriptions.
+    # 3. Affirmative prop descriptions + hero props kept out of character invariants.
     for prop in manifest.visual_bible.props:
         desc = (prop.description or "").strip()
         if not desc or _PROP_NEGATIVE_LEAD_RE.search(desc):
@@ -700,6 +706,40 @@ def lint_visual_bible(manifest: Manifest) -> list[LintIssue]:
                     snippet=desc[:80],
                 )
             )
+
+    declared_props = [
+        (prop.id, prop.name.strip())
+        for prop in manifest.visual_bible.props
+        if len(prop.name.strip()) >= 4
+    ]
+    if declared_props:
+        for cid, char in characters:
+            inv_text = (char.invariants or "").strip()
+            if not inv_text:
+                continue
+            for prop_id, prop_name in declared_props:
+                pat = re.compile(rf"\b{re.escape(prop_name)}\b", re.IGNORECASE)
+                match = pat.search(inv_text)
+                if match is None:
+                    continue
+                # Skip negated exclusions directly preceding the prop (e.g. "without <prop>").
+                prefix = inv_text[max(0, match.start() - 32) : match.start()]
+                if _NEGATED_PROP_PREFIX_RE.search(prefix):
+                    continue
+                issues.append(
+                    LintIssue(
+                        rule="bible_character_invariant_contains_hero_prop",
+                        severity="warning",
+                        shot_id=f"char_{cid}",
+                        modality="bible",
+                        message=(
+                            f"Character {cid!r} invariants reference declared hero prop "
+                            f"{prop_name!r} ({prop_id}); keep handheld hero props out of "
+                            "character invariants so turnaround sheets stay prop-free."
+                        ),
+                        snippet=_excerpt(inv_text, match),
+                    )
+                )
 
     return issues
 
@@ -767,6 +807,22 @@ def lint_asset_prompts(
                     modality="asset",
                     message=f"Set plate prompt for {s.name!r} lacks enclosure/vantage guardrail.",
                     snippet=pp[:80],
+                )
+            )
+        if not _prompts.set_mentions_vehicle(s.name, s.description or "", s.set_dressing) and (
+            vm := _PLATE_VEHICLE_CUE_RE.search(pp)
+        ):
+            issues.append(
+                LintIssue(
+                    rule="plate_unrequested_vehicle_injection",
+                    severity="error",
+                    shot_id=label,
+                    modality="asset",
+                    message=(
+                        f"Set plate prompt for non-vehicle set {s.name!r} injects vehicle cue "
+                        f"{vm.group(0)!r}."
+                    ),
+                    snippet=_excerpt(pp, vm),
                 )
             )
 
@@ -962,6 +1018,36 @@ def lint_shot_prompts(
             )
 
     _check_prose_axis_trespass(shot, issues)
+
+    if (
+        shot.type is ShotType.BROLL
+        and manifest.characters
+        and not shot.characters
+        and not shot.character
+    ):
+        from mvdirector.planning import planner as _planner
+
+        raw_parts = [still_prompt, motion_prompt]
+        if shot.spec is not None:
+            raw_parts.extend([shot.spec.still_scene, shot.spec.motion_action])
+        leaked = _planner._broll_mentions_cast(
+            " ".join(p for p in raw_parts if p), manifest.characters
+        )
+        if leaked:
+            issues.append(
+                LintIssue(
+                    rule="broll_names_unbound_character",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"B-roll shot names declared character(s) {', '.join(leaked)} without "
+                        "character reference bindings."
+                    ),
+                    snippet=", ".join(leaked),
+                )
+            )
+
     return issues
 
 
@@ -994,6 +1080,57 @@ def lint_manifest_prompts(
         report.issues.extend(lint_visual_bible(manifest))
     if include_asset_prompts:
         report.issues.extend(lint_asset_prompts(manifest))
+
+    if analysis is not None and analysis.vocal_windows and analysis.lyric_lines:
+        timed_lyrics = sorted(
+            (float(ln.start), float(ln.end))
+            for ln in analysis.lyric_lines
+            if ln.start is not None
+            and ln.end is not None
+            and ln.end > ln.start
+            and (ln.text or "").strip()
+            and not _BRACKET_ONLY_LINE_RE.match(ln.text or "")
+        )
+        if timed_lyrics:
+            for vw in analysis.vocal_windows:
+                cursor = float(vw.start)
+                vw_end = float(vw.end)
+                if vw_end - cursor < 8.0:
+                    continue
+                for ls, le in timed_lyrics:
+                    if le <= cursor:
+                        continue
+                    if ls >= vw_end:
+                        break
+                    if ls - cursor >= 8.0:
+                        report.issues.append(
+                            LintIssue(
+                                rule="analysis_untranscribed_vocal_gap",
+                                severity="warning",
+                                shot_id="analysis",
+                                modality="bible",
+                                message=(
+                                    f"Active vocal window {cursor:.1f}s-{ls:.1f}s "
+                                    f"({ls - cursor:.1f}s) has no overlapping timed lyrics."
+                                ),
+                                snippet=f"{cursor:.1f}s-{ls:.1f}s",
+                            )
+                        )
+                    cursor = max(cursor, min(le, vw_end))
+                if vw_end - cursor >= 8.0:
+                    report.issues.append(
+                        LintIssue(
+                            rule="analysis_untranscribed_vocal_gap",
+                            severity="warning",
+                            shot_id="analysis",
+                            modality="bible",
+                            message=(
+                                f"Active vocal window {cursor:.1f}s-{vw_end:.1f}s "
+                                f"({vw_end - cursor:.1f}s) has no overlapping timed lyrics."
+                            ),
+                            snippet=f"{cursor:.1f}s-{vw_end:.1f}s",
+                        )
+                    )
 
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
 

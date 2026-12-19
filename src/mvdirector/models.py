@@ -2699,8 +2699,10 @@ class Character(StrictModel):
     invariants: str = Field(
         default="",
         description=(
-            "Details written into every still of this character and kept across wardrobe changes "
-            "(accessories, hair). Nothing a costume change would alter."
+            "Permanent physical traits written into every still of this character and kept across "
+            "wardrobe changes (hair, scars, glasses, small jewelry). Never list handheld hero "
+            "props, instruments, or items declared in visual_bible.props so turnaround sheets "
+            "stay prop-free."
         ),
     )
     parent_character: str | None = Field(

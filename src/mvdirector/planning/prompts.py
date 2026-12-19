@@ -2242,6 +2242,27 @@ def _plate_lighting_for(manifest: Manifest, set_name: str) -> str:
     return bible_lighting
 
 
+_VEHICLE_SET_RE = re.compile(
+    r"\b(?:buses?|vans?|cars?|trucks?|taxis?|cabs?|trains?|trams?|subways?|metros?|"
+    r"coaches?|limousines?|sedans?|pickups?|suvs?|motorcycles?|scooters?|bicycles?|"
+    r"boats?|ships?|ferr(?:y|ies)|yachts?|airplanes?|aircraft|jets?|helicopters?|"
+    r"vehicles?|automobiles?|trolleys?|railcars?|boxcars?|trailers?|campers?|"
+    r"ambulances?|fire\s+trucks?|cruisers?|garages?|depots?|"
+    r"parking\s+(?:lots?|garages?|decks?)|carports?)\b",
+    re.IGNORECASE,
+)
+
+
+def set_mentions_vehicle(
+    set_name: str,
+    description: str = "",
+    set_dressing: Sequence[str] = (),
+) -> bool:
+    """True when a set's name, description, or dressing explicitly involves vehicles."""
+    haystack = " ".join((set_name, description, *set_dressing))
+    return bool(_VEHICLE_SET_RE.search(haystack))
+
+
 def plate_prompt(manifest: Manifest, set_name: str) -> str:
     bible = manifest.visual_bible
     scene = bible.find_set(set_name)
@@ -2254,16 +2275,27 @@ def plate_prompt(manifest: Manifest, set_name: str) -> str:
     )
     lighting = _plate_lighting_for(manifest, set_name)
     style_text = filter_style_particulates(bible.style, f"{set_name} {desc}")
+    has_vehicle = set_mentions_vehicle(
+        set_name,
+        desc,
+        scene.set_dressing if scene is not None else (),
+    )
     if scene is not None and scene.is_exterior is True:
         vantage = (
             " Exterior real-world camera vantage with intact building facades and complete "
             "enclosed vehicle hulls."
+            if has_vehicle
+            else " Exterior real-world camera vantage with intact building facades and "
+            "uninterrupted structures."
         )
     elif scene is not None and scene.is_exterior is False:
         vantage = " Interior real-world camera vantage enclosed by solid walls and ceiling."
     else:
         vantage = (
             " Single real-world camera vantage with intact architecture and enclosed vehicles."
+            if has_vehicle
+            else " Single real-world camera vantage with intact architecture and continuous "
+            "structural surfaces."
         )
     return (
         f"Empty wide establishing location plate of {set_name}: {desc}.{dressing}{vantage} "

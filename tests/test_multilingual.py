@@ -266,6 +266,8 @@ def test_prepare_config_and_whisper_transcriber_multilingual_settings(
 
         def transcribe(self, audio, **kwargs):
             captured_kwargs.update(kwargs)
+            if kwargs.get("vad_filter") is False:
+                return [], types.SimpleNamespace(language="es")
             seg = types.SimpleNamespace(
                 text="Hola mundo",
                 start=1.0,

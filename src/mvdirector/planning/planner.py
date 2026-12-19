@@ -5260,14 +5260,52 @@ def _apply_rule_based_with_set(
     _apply_rule_based(shot, bible=bible, preferred_framing=raw_framing)
 
 
+_AGENT_ROLE_SUFFIX_RE = re.compile(
+    r"^[a-z]{3,}(?:er|or|ist|ant|ent|eer|ian|man|woman)$",
+    re.IGNORECASE,
+)
+
+
 def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> list[str]:
-    """Cast ids explicitly placed in a b-roll prompt by proper name or snake_case id."""
+    """Cast ids explicitly placed in a b-roll prompt by name, role phrase, or snake_case id."""
     if not text or not characters:
         return []
-    found = _characters_in_text(text, characters, proper_noun_only=True)
-    for cid in characters:
-        if "_" in cid and cid not in found and re.search(rf"\b{re.escape(cid)}\b", text):
+    cleaned = _NEGATED_PEOPLE_RE.sub("", text.strip())
+    if not cleaned:
+        return []
+    found = _characters_in_text(cleaned, characters, proper_noun_only=True)
+    for cid, char in characters.items():
+        if cid in found:
+            continue
+        if "_" in cid and re.search(rf"\b{re.escape(cid)}\b", cleaned):
             found.append(cid)
+            continue
+        full_name = (char.name or "").strip()
+        words = full_name.split()
+        # Multi-word declared character names (e.g. "young drummer", "lead guitarist") can be
+        # matched case-insensitively with negligible false-positive risk.
+        if len(words) >= 2 and re.search(
+            rf"\b{re.escape(full_name)}\b", cleaned, flags=re.IGNORECASE
+        ):
+            found.append(cid)
+            continue
+        # Single-word agent/role names/IDs (e.g. "the narrator", "drummer's") matched when
+        # anchored by a determiner or possessive so common words like "dawn" or "grace" stay safe.
+        for token in (full_name, cid):
+            if (
+                token
+                and " " not in token
+                and "_" not in token
+                and _AGENT_ROLE_SUFFIX_RE.match(token)
+                and re.search(
+                    rf"(?:\b(?:the|a|an|this|that)\s+{re.escape(token)}\b"
+                    rf"|\b{re.escape(token)}(?:'s|’s)\b)",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                )
+            ):
+                found.append(cid)
+                break
     return found
 
 
@@ -6134,7 +6172,9 @@ def _apply_creative(
         )
         return
     if shot.type is ShotType.BROLL:
-        leaked_cast = _broll_mentions_cast(creative.still_prompt, characters)
+        leaked_cast = _broll_mentions_cast(
+            f"{creative.still_prompt} {creative.motion_prompt}", characters
+        )
         if leaked_cast:
             log.warning(
                 "%s: broll still_prompt puts cast member(s) %s on camera; using rule-based cutaway",
@@ -6172,7 +6212,7 @@ def _apply_creative(
                 _apply_rule_based_with_set(shot, bible, creative.setting)
                 return
         if effective_type is ShotType.BROLL and _broll_mentions_cast(
-            creative.still_prompt, characters
+            f"{creative.still_prompt} {creative.motion_prompt}", characters
         ):
             log.info(
                 "%s: keeping performance type because still_prompt names a cast member",

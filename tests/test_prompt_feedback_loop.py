@@ -53,6 +53,7 @@ from mvdirector.models import (
     Shot,
     ShotSpec,
     ShotType,
+    TimeSpan,
     VisualBible,
 )
 from mvdirector.planning.glitch_guard import _GlitchRewriteItem, _GlitchRewriteReply
@@ -1035,3 +1036,351 @@ def test_telemetry_event_rejects_adversarial_payloads() -> None:
             action_taken="retried_failed",
             metadata={f"k{i}": i for i in range(20)},
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Generalized plate-vehicle, vocal-gap recovery, broll-cast, & prop-invariant checks
+# ---------------------------------------------------------------------------
+
+
+def test_plate_prompt_conditional_vehicle_wording_and_lint_guardrail() -> None:
+    """Non-vehicle exterior/ambiguous sets never inject vehicles; vehicle sets keep hull guard."""
+    from mvdirector.planning import prompts
+
+    manifest = Manifest(
+        title="Diverse Sets",
+        duration=12.0,
+        fps=24,
+        visual_bible=VisualBible(
+            style="natural cinema",
+            palette="cool slate and amber",
+            lighting="overcast daylight",
+            settings=[
+                SetDesign(
+                    name="Alpine Terrace",
+                    is_exterior=True,
+                    description="Wet flagstone terrace overlooking pine ridges and mist.",
+                ),
+                SetDesign(
+                    name="Stone Courtyard",
+                    is_exterior=None,
+                    description="Arched limestone courtyard with mossy steps.",
+                ),
+                SetDesign(
+                    name="Ferry Terminal Depot",
+                    is_exterior=True,
+                    description="Concrete bay with parked commuter coaches beside steel doors.",
+                ),
+                SetDesign(
+                    name="Timber Cabin",
+                    is_exterior=False,
+                    description="Warm cedar studio with bookshelves and rugs.",
+                ),
+            ],
+        ),
+        shots=[],
+    )
+
+    terrace_p = prompts.plate_prompt(manifest, "Alpine Terrace")
+    courtyard_p = prompts.plate_prompt(manifest, "Stone Courtyard")
+    depot_p = prompts.plate_prompt(manifest, "Ferry Terminal Depot")
+    cabin_p = prompts.plate_prompt(manifest, "Timber Cabin")
+
+    assert "vehicle" not in terrace_p.lower()
+    assert "intact building facades and uninterrupted structures" in terrace_p
+    assert "vehicle" not in courtyard_p.lower()
+    assert "continuous structural surfaces" in courtyard_p
+    assert "complete enclosed vehicle hulls" in depot_p
+    assert "enclosed by solid walls and ceiling" in cabin_p
+
+    # Lint passes with zero vehicle-injection errors on the fixed plate_prompt.
+    asset_issues = lint_asset_prompts(manifest)
+    assert not any(i.rule == "plate_unrequested_vehicle_injection" for i in asset_issues)
+
+
+def test_broll_names_unbound_character_lint_and_pass_a_auto_promotion() -> None:
+    """B-roll naming declared cast without bindings is flagged and promoted to performance."""
+    manifest = Manifest(
+        title="Ensemble Story",
+        duration=16.0,
+        fps=24,
+        characters={
+            "storyteller": Character(name="Storyteller", appearance="Tailored wool overcoat."),
+            "street_violinist": Character(
+                name="Street Violinist", appearance="Scuffed leather boots, plaid scarf."
+            ),
+            "dawn": Character(name="Dawn", appearance="Silver cardigan."),
+        },
+        visual_bible=VisualBible(
+            style="natural cinema",
+            palette="warm ochre",
+            lighting="soft twilight",
+            settings=[SetDesign(name="Plaza", is_exterior=True, description="Brick town square.")],
+        ),
+        shots=[
+            _shot(
+                "s001",
+                0,
+                0.0,
+                4.0,
+                type=ShotType.BROLL,
+                framing=Framing.MEDIUM,
+                setting="Plaza",
+                still_prompt=(
+                    "The storyteller pauses beneath the archway looking across the square."
+                ),
+                motion_prompt="Subtle breeze moves coat hem.",
+                spec=ShotSpec(
+                    framing=Framing.MEDIUM,
+                    still_scene=(
+                        "The storyteller pauses beneath the archway looking across the square."
+                    ),
+                    motion_action="Subtle breeze moves coat hem.",
+                ),
+            ),
+            _shot(
+                "s002",
+                1,
+                4.0,
+                8.0,
+                type=ShotType.BROLL,
+                framing=Framing.MEDIUM,
+                setting="Plaza",
+                still_prompt="The street violinist leans near the wet brick wall.",
+                motion_prompt="Gentle rainfall.",
+                spec=ShotSpec(
+                    framing=Framing.MEDIUM,
+                    still_scene="The street violinist leans near the wet brick wall.",
+                    motion_action="Gentle rainfall.",
+                ),
+            ),
+            # Negative boundary 1: lowercase common word matching a character name ("dawn").
+            _shot(
+                "s003",
+                2,
+                8.0,
+                12.0,
+                type=ShotType.BROLL,
+                framing=Framing.WIDE,
+                setting="Plaza",
+                still_prompt="Early dawn light warms empty wet cobblestones.",
+                motion_prompt="Slow mist drifting across the empty square.",
+            ),
+            # Negative boundary 2: explicit negation ("without the storyteller").
+            _shot(
+                "s004",
+                3,
+                12.0,
+                16.0,
+                type=ShotType.BROLL,
+                framing=Framing.WIDE,
+                setting="Plaza",
+                still_prompt="Empty stone bench in twilight with no people.",
+                motion_prompt="Leaves scatter across stone.",
+            ),
+        ],
+    )
+
+    pre_lint = lint_manifest_prompts(manifest)
+    flagged_ids = {i.shot_id for i in pre_lint.issues if i.rule == "broll_names_unbound_character"}
+    assert flagged_ids == {"s001", "s002"}
+
+    report = repair_manifest_prompts(manifest, llm=None)
+    assert "s001" in report.pass_a_repaired_shot_ids
+    assert "s002" in report.pass_a_repaired_shot_ids
+    assert manifest.shots[0].type is ShotType.PERFORMANCE
+    assert manifest.shots[0].lock_mouth is True
+    assert manifest.shots[0].characters == ["storyteller"]
+    assert manifest.shots[0].spec is not None
+    assert manifest.shots[0].spec.mouth_state is MouthStateMode.CLOSED
+    assert manifest.shots[1].type is ShotType.PERFORMANCE
+    assert manifest.shots[1].characters == ["street_violinist"]
+    # Negative boundaries stay BROLL.
+    assert manifest.shots[2].type is ShotType.BROLL
+    assert manifest.shots[3].type is ShotType.BROLL
+    assert not any(i.rule == "broll_names_unbound_character" for i in report.final_lint.issues)
+
+
+def test_bible_character_invariant_hero_prop_and_analysis_vocal_gap_lint() -> None:
+    """Flag hero props baked into character invariants and >=8s untranscribed active vocal gaps."""
+    manifest = Manifest(
+        title="Prop & Gap Lint",
+        duration=40.0,
+        fps=24,
+        characters={
+            "lead": Character(
+                name="Lead",
+                appearance="Canvas jacket.",
+                invariants="Silver hoop earring; carries brass compass on leather cord.",
+            ),
+            "guest": Character(
+                name="Guest",
+                appearance="Denim coat.",
+                invariants="Short curls, without brass compass.",
+            ),
+        },
+        visual_bible=VisualBible(
+            style="film",
+            palette="amber",
+            lighting="daylight",
+            props=[
+                PropDesign(
+                    id="compass",
+                    name="brass compass",
+                    description="Weathered 6 cm hinged brass pocket compass on braided cord.",
+                )
+            ],
+        ),
+        shots=[],
+    )
+
+    bible_issues = lint_visual_bible(manifest)
+    prop_hits = [
+        i for i in bible_issues if i.rule == "bible_character_invariant_contains_hero_prop"
+    ]
+    assert [i.shot_id for i in prop_hits] == ["char_lead"]
+
+    # Active vocal window 0..38s with lyrics only at 0..8s and 30..38s -> 22s untranscribed gap.
+    analysis_with_gap = Analysis(
+        duration=40.0,
+        tempo_bpm=120.0,
+        beats=[i * 0.5 for i in range(80)],
+        bars=[i * 2.0 for i in range(20)],
+        bar_intensity=[0.5] * 20,
+        vocal_windows=[TimeSpan(start=0.0, end=38.0)],
+        lyric_lines=[
+            LyricLine(text="Opening verse line", start=0.0, end=8.0, timing_source="aligned"),
+            LyricLine(text="[Instrumental Break]", start=8.0, end=30.0, timing_source="aligned"),
+            LyricLine(text="Closing chorus line", start=30.0, end=38.0, timing_source="aligned"),
+        ],
+    )
+    rep_gap = lint_manifest_prompts(manifest, analysis=analysis_with_gap)
+    assert any(i.rule == "analysis_untranscribed_vocal_gap" for i in rep_gap.issues)
+
+    # Negative boundary: instrumental track (no lyric lines) must NOT trigger gap warning.
+    analysis_inst = Analysis(
+        duration=40.0,
+        tempo_bpm=120.0,
+        beats=[i * 0.5 for i in range(80)],
+        bars=[i * 2.0 for i in range(20)],
+        bar_intensity=[0.5] * 20,
+        vocal_windows=[TimeSpan(start=0.0, end=38.0)],
+        lyric_lines=[],
+    )
+    rep_inst = lint_manifest_prompts(manifest, analysis=analysis_inst)
+    assert not any(i.rule == "analysis_untranscribed_vocal_gap" for i in rep_inst.issues)
+
+
+def test_find_untranscribed_vocal_gaps_and_whisper_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Vocal-energy gap detector finds dropped chunks, skips silence, and recovers cleanly."""
+    import types
+
+    import numpy as np
+
+    from mvdirector.audio import lyrics as lyrics_mod
+
+    sr = lyrics_mod.WHISPER_SAMPLE_RATE
+    # 50s track: vocals 0..10s, dropped active vocals 10..30s, silence 30..42s, vocals 42..50s.
+    t = np.arange(50 * sr, dtype=np.float32) / float(sr)
+    tone = (0.12 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    samples = tone.copy()
+    samples[30 * sr : 42 * sr] = 0.0005  # silent instrumental break (below threshold)
+    # Inject adversarial NaN frames in the silent region to verify finite safety.
+    samples[35 * sr : 35 * sr + 100] = np.nan
+
+    pass1_segs = [
+        types.SimpleNamespace(start=0.0, end=10.0, text="Opening verse"),
+        types.SimpleNamespace(start=42.0, end=50.0, text="Final chorus"),
+    ]
+    gaps = lyrics_mod.find_untranscribed_vocal_gaps(samples, sr, pass1_segs)
+    assert len(gaps) == 1
+    assert 9.5 <= gaps[0][0] <= 11.0
+    assert 29.0 <= gaps[0][1] <= 31.0
+
+    # End-to-end WhisperTranscriber.transcribe recovery with boundary deduplication.
+    calls: list[dict[str, object]] = []
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, compute_type: str = "int8") -> None:
+            del model_size, compute_type
+
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[list[Any], Any]:
+            calls.append({"len": len(audio), **kwargs})
+            info = types.SimpleNamespace(language="en")
+            if kwargs.get("vad_filter", False):
+                segs = [
+                    types.SimpleNamespace(
+                        start=0.5,
+                        end=9.5,
+                        text="Opening verse",
+                        words=[
+                            types.SimpleNamespace(word="Opening", start=0.5, end=4.0),
+                            types.SimpleNamespace(word="verse", start=4.5, end=9.5),
+                        ],
+                    ),
+                    types.SimpleNamespace(
+                        start=42.5,
+                        end=49.5,
+                        text="Final chorus",
+                        words=[
+                            types.SimpleNamespace(word="Final", start=42.5, end=46.0),
+                            types.SimpleNamespace(word="chorus", start=46.5, end=49.5),
+                        ],
+                    ),
+                ]
+                return segs, info
+            # Recovery pass on padded slice (~9.5..30.5): includes a boundary bleed word at 0.1s
+            # (before g0) that must be clipped out, plus real dropped lyrics inside the gap.
+            segs = [
+                types.SimpleNamespace(
+                    start=0.05,
+                    end=0.25,
+                    text="bleed",
+                    words=[types.SimpleNamespace(word="bleed", start=0.05, end=0.25)],
+                ),
+                types.SimpleNamespace(
+                    start=2.0,
+                    end=10.0,
+                    text="Recovered verse two",
+                    words=[
+                        types.SimpleNamespace(word="Recovered", start=2.0, end=4.5),
+                        types.SimpleNamespace(word="verse", start=5.0, end=7.5),
+                        types.SimpleNamespace(word="two", start=8.0, end=10.0),
+                    ],
+                ),
+            ]
+            return segs, info
+
+    monkeypatch.setattr(lyrics_mod.librosa, "load", lambda *_a, **_kw: (samples, sr))
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        types.SimpleNamespace(WhisperModel=_FakeWhisperModel),
+    )
+
+    audio_file = tmp_path / "vocals.wav"
+    audio_file.write_bytes(b"RIFF")
+    transcript = lyrics_mod.WhisperTranscriber(
+        model_size="small", stall_timeout_seconds=0.0
+    ).transcribe(audio_file)
+
+    assert len(calls) == 2
+    assert calls[0].get("vad_filter") is True
+    assert calls[1].get("vad_filter") is False
+    assert calls[1].get("no_speech_threshold") == 0.9
+    texts = [s.text for s in transcript.segments]
+    assert texts == ["Opening verse", "Recovered verse two", "Final chorus"]
+    assert all(w.word != "bleed" for w in transcript.words)
+
+
+def test_preflight_ignores_abstract_mood_and_attitude_terms() -> None:
+    """Abstract thematic terms (e.g. resolve, anonymous, resilience) are not undeclared props."""
+    from mvdirector.generation.preflight import _is_stopword_token
+
+    for term in ("anonymous", "resolve", "resilience", "solitude", "determination", "stillness"):
+        assert _is_stopword_token(term) is True
+    # Concrete physical props must remain non-stopwords.
+    for prop in ("lantern", "compass", "megaphone", "violin"):
+        assert _is_stopword_token(prop) is False

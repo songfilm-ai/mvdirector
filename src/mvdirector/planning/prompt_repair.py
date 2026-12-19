@@ -417,6 +417,35 @@ def _run_pass_a_deterministic_repair(
                     _sync_demoted_performance_spec(shot)
                     _mark(shot.id)
 
+        # 1b. Promote B-roll shots that name declared cast members without bindings to
+        # mouth-locked performance so character reference sheets stay attached.
+        if (
+            shot.type is ShotType.BROLL
+            and manifest.characters
+            and not shot.characters
+            and not shot.character
+        ):
+            text_parts = [shot.still_prompt, shot.motion_prompt]
+            if shot.spec is not None:
+                text_parts.extend([shot.spec.still_scene, shot.spec.motion_action])
+            leaked_cast = _planner._broll_mentions_cast(
+                " ".join(p for p in text_parts if p),
+                manifest.characters,
+            )
+            if leaked_cast:
+                log.info(
+                    "%s: Pass A promoting broll naming unbound cast %s to mouth-locked performance",
+                    shot.id,
+                    ", ".join(leaked_cast),
+                )
+                shot.type = ShotType.PERFORMANCE
+                shot.lock_mouth = True
+                shot.characters = list(leaked_cast)
+                shot.character = leaked_cast[0]
+                if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
+                    shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
+                _mark(shot.id)
+
         # 2. Typed ShotSpec lip-sync Tier 0 consistency (never relaxes Tier 0).
         if shot.type is ShotType.LIPSYNC:
             if _FRAMING_ORDER.index(shot.framing) > _FRAMING_ORDER.index(lipsync_widest):

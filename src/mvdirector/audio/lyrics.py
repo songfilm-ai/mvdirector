@@ -17,6 +17,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import queue
 import re
 import stat
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import librosa
+import numpy as np
 from pydantic import BaseModel, Field, ValidationError
 
 from mvdirector.errors import ConfigError, MediaToolError
@@ -346,6 +348,117 @@ def filter_hallucinated_segments(raw_segments: Sequence[Any]) -> list[Any]:
     return kept
 
 
+def find_untranscribed_vocal_gaps(
+    samples: Any,
+    sample_rate: int,
+    segments: Sequence[Any],
+    *,
+    min_gap_seconds: float = 8.0,
+    rms_threshold: float = 0.012,
+    active_fraction: float = 0.30,
+    min_active_seconds: float = 3.0,
+    frame_seconds: float = 0.25,
+    max_gaps: int = 6,
+) -> list[tuple[float, float]]:
+    """Find long uncovered gaps in ``segments`` where ``samples`` has sustained vocal RMS energy.
+
+    Detects dropped chunks (for example, aggressive VAD or Whisper 30s chunk skips during dense
+    vocals) while ignoring true silent/instrumental breaks.
+    """
+    if sample_rate <= 0 or min_gap_seconds <= 0.0 or max_gaps <= 0:
+        return []
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=0)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    total_samples = int(arr.shape[0])
+    if total_samples == 0:
+        return []
+    duration = total_samples / float(sample_rate)
+    if duration < min_gap_seconds:
+        return []
+
+    raw_spans: list[tuple[float, float]] = []
+    for seg in segments:
+        raw_s = seg["start"] if isinstance(seg, dict) else getattr(seg, "start", None)
+        raw_e = seg["end"] if isinstance(seg, dict) else getattr(seg, "end", None)
+        if (
+            isinstance(raw_s, bool)
+            or isinstance(raw_e, bool)
+            or not isinstance(raw_s, (int, float))
+            or not isinstance(raw_e, (int, float))
+        ):
+            continue
+        fs, fe = float(raw_s), float(raw_e)
+        if not (math.isfinite(fs) and math.isfinite(fe)):
+            continue
+        s = max(0.0, min(duration, fs))
+        e = max(0.0, min(duration, fe))
+        if e > s:
+            raw_spans.append((s, e))
+    raw_spans.sort()
+
+    covered: list[tuple[float, float]] = []
+    for s, e in raw_spans:
+        if covered and s <= covered[-1][1] + 0.05:
+            covered[-1] = (covered[-1][0], max(covered[-1][1], e))
+        else:
+            covered.append((s, e))
+
+    candidates: list[tuple[float, float]] = []
+    cursor = 0.0
+    for s, e in covered:
+        if s - cursor >= min_gap_seconds:
+            candidates.append((cursor, s))
+        cursor = max(cursor, e)
+    if duration - cursor >= min_gap_seconds:
+        candidates.append((cursor, duration))
+
+    frame_len = max(1, int(round(frame_seconds * sample_rate)))
+    found: list[tuple[float, float, float]] = []
+    for g0, g1 in candidates:
+        i0 = max(0, int(g0 * sample_rate))
+        i1 = min(total_samples, int(g1 * sample_rate))
+        chunk = arr[i0:i1]
+        n_frames = int(chunk.shape[0]) // frame_len
+        if n_frames <= 0:
+            continue
+        frames = chunk[: n_frames * frame_len].reshape(n_frames, frame_len)
+        rms = np.sqrt(np.mean(frames * frames, axis=1))
+        active = rms >= rms_threshold
+        active_count = int(np.sum(active))
+        active_secs = active_count * frame_seconds
+        if active_secs < min_active_seconds:
+            continue
+        if (active_count / float(n_frames)) < active_fraction:
+            continue
+        # Tighten to active vocal bounds inside [g0, g1] so leading/trailing silence isn't decoded.
+        active_idx = np.flatnonzero(active)
+        t0 = max(g0, g0 + int(active_idx[0]) * frame_seconds - 0.5)
+        t1 = min(g1, g0 + (int(active_idx[-1]) + 1) * frame_seconds + 0.5)
+        if t1 - t0 >= min_active_seconds:
+            found.append((active_secs, round(t0, 3), round(t1, 3)))
+
+    if len(found) > max_gaps:
+        found.sort(key=lambda item: -item[0])
+        found = found[:max_gaps]
+    found.sort(key=lambda item: item[1])
+    return [(t0, t1) for _, t0, t1 in found]
+
+
+def _filter_supported_transcribe_kwargs(
+    transcribe_fn: Any, kwargs: dict[str, object]
+) -> dict[str, object]:
+    """Filter optional Whisper transcribe kwargs against ``transcribe_fn``'s signature."""
+    try:
+        sig = inspect.signature(transcribe_fn)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
 class WhisperTranscriber:
     """Local vocal transcription backed by faster-whisper.
 
@@ -463,8 +576,83 @@ class WhisperTranscriber:
                     )
                 )
             words.extend(seg_words)
-        words = collapse_word_repetitions(words)
+
         detected_lang = getattr(info, "language", None) or self.language
+        # Second-pass recovery for long vocal-energy gaps dropped by VAD or 30s chunk skips.
+        gaps = find_untranscribed_vocal_gaps(samples, WHISPER_SAMPLE_RATE, segments)
+        if gaps:
+            total_dur = len(samples) / float(WHISPER_SAMPLE_RATE)
+            recovery_base: dict[str, object] = {
+                "word_timestamps": True,
+                "language": detected_lang,
+                "condition_on_previous_text": False,
+                "vad_filter": False,
+                "no_speech_threshold": 0.9,
+                "log_prob_threshold": -1.5,
+                "compression_ratio_threshold": 2.8,
+            }
+            if self.multilingual:
+                recovery_base["multilingual"] = True
+            if self.initial_prompt and self.initial_prompt.strip():
+                recovery_base["initial_prompt"] = self.initial_prompt.strip()[:800]
+            recovery_kwargs = _filter_supported_transcribe_kwargs(model.transcribe, recovery_base)
+            recovered_segs = 0
+            for g0, g1 in gaps:
+                pad_s = max(0.0, g0 - 0.5)
+                pad_e = min(total_dur, g1 + 0.5)
+                slice_samples = samples[
+                    int(pad_s * WHISPER_SAMPLE_RATE) : int(pad_e * WHISPER_SAMPLE_RATE)
+                ]
+                if len(slice_samples) == 0:
+                    continue
+                try:
+                    gap_raw, _ = model.transcribe(slice_samples, **recovery_kwargs)  # type: ignore[arg-type]
+                    gap_drained = _drain_segments_with_timeout(
+                        gap_raw,
+                        self.stall_timeout_seconds,
+                        first_timeout_seconds=self.stall_timeout_seconds * 2,
+                    )
+                except Exception as exc:  # noqa: BLE001 - gap recovery must fail open
+                    log.warning(
+                        "Vocal gap recovery skipped for %.1fs-%.1fs (%s).",
+                        g0,
+                        g1,
+                        exc,
+                    )
+                    continue
+                for gseg in filter_hallucinated_segments(gap_drained):
+                    gs = round(pad_s + float(getattr(gseg, "start", 0.0)), 3)
+                    ge = round(pad_s + float(getattr(gseg, "end", 0.0)), 3)
+                    mid = 0.5 * (gs + ge)
+                    if mid < g0 or mid > g1:
+                        continue
+                    g_words = [
+                        Word(
+                            word=w.word,
+                            start=round(pad_s + float(w.start), 3),
+                            end=round(pad_s + float(w.end), 3),
+                        )
+                        for w in (getattr(gseg, "words", None) or [])
+                        if (getattr(w, "word", None) or "").strip()
+                        and g0 <= (pad_s + 0.5 * (float(w.start) + float(w.end))) <= g1
+                    ]
+                    g_text = (getattr(gseg, "text", None) or "").strip()
+                    if len(collapse_word_repetitions(g_words)) < len(g_words):
+                        g_text = collapse_repetitions(g_text)
+                    if g_text:
+                        segments.append(TranscriptSegment(text=g_text, start=gs, end=ge))
+                        recovered_segs += 1
+                    words.extend(g_words)
+            if recovered_segs:
+                log.info(
+                    "Recovered %d transcript segment(s) across %d dropped vocal gap(s).",
+                    recovered_segs,
+                    len(gaps),
+                )
+                segments.sort(key=lambda s: (s.start, s.end))
+                words.sort(key=lambda w: (w.start, w.end))
+
+        words = collapse_word_repetitions(words)
         return Transcript(
             segments=segments,
             words=words,
