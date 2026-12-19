@@ -42,6 +42,7 @@ from mvdirector.models import (
     ProjectMode,
     Shot,
     UpscaleWindow,
+    utc_now,
 )
 from mvdirector.project import Project
 from mvdirector.review import policy as review_policy
@@ -528,6 +529,7 @@ def upscale_videos(
     cancel_event: threading.Event | None = None,
     budget: RunBudget | None = None,
     ping_primary: bool = False,
+    merge_on_save: bool = False,
 ) -> list[Path]:
     """Run the ``upscale`` ComfyUI workflow on selected shots that are ready (or ``force``).
 
@@ -962,13 +964,54 @@ def upscale_videos(
             window=used_window,
             inputs=_bound_inputs(shot, scale_multiplier=scale_multiplier),
         )
-        with state_lock:
-            shot.video.upscaled_path = project.rel(job.destination)
-            shot.video.upscaled_from_attempt = selected.number
-            shot.video.upscaled_key = actual_key
-            shot.video.upscaled_window = used_window
-            project.save_manifest(manifest)
-            results[job.position] = job.destination
+        rel_dest = project.rel(job.destination)
+        if merge_on_save:
+            project.storage.push()
+            stale = False
+            still_referenced = False
+            with project.acquire_run_lock(wait_seconds=15.0):
+                fresh = project.load_manifest()
+                fresh_shot = next((s for s in fresh.shots if s.id == shot.id), None)
+                if (
+                    fresh_shot is None
+                    or fresh_shot.video.selected_attempt != selected.number
+                    or fresh_shot.video.status is AssetStatus.PENDING
+                ):
+                    stale = True
+                    still_referenced = (
+                        fresh_shot is not None and fresh_shot.video.upscaled_path == rel_dest
+                    )
+                else:
+                    fresh_shot.video.upscaled_path = rel_dest
+                    fresh_shot.video.upscaled_from_attempt = selected.number
+                    fresh_shot.video.upscaled_key = actual_key
+                    fresh_shot.video.upscaled_window = used_window
+                    fresh.updated_at = utc_now()
+                    project.state.save_manifest(fresh)
+            if stale:
+                if not still_referenced:
+                    job.destination.unlink(missing_ok=True)
+                log.info(
+                    "%s: discarded stale upscale for attempt %d (shot changed during upscale)",
+                    shot.id,
+                    selected.number,
+                )
+                _report(shot.id)
+                return
+            with state_lock:
+                shot.video.upscaled_path = rel_dest
+                shot.video.upscaled_from_attempt = selected.number
+                shot.video.upscaled_key = actual_key
+                shot.video.upscaled_window = used_window
+                results[job.position] = job.destination
+        else:
+            with state_lock:
+                shot.video.upscaled_path = rel_dest
+                shot.video.upscaled_from_attempt = selected.number
+                shot.video.upscaled_key = actual_key
+                shot.video.upscaled_window = used_window
+                project.save_manifest(manifest)
+                results[job.position] = job.destination
         log.info("%s: upscaled attempt %d -> %s", shot.id, selected.number, job.destination)
         _report(shot.id)
 
