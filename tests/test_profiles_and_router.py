@@ -1074,3 +1074,54 @@ def test_explicit_lipsync_shot_with_stale_multi_ref_role_routes_to_lipsync() -> 
     )
     assert router.effective_requires_audio(wide_ls, AssetKind.VIDEO) is False
     assert router.resolve(wide_ls, AssetKind.VIDEO).profile_id == "choreo_mix"
+
+
+def test_pre_2_0_gating_keys_migrate_or_drop_instead_of_bricking_old_files(caplog) -> None:  # type: ignore[no-untyped-def]
+    meta = ProfileMetadata.model_validate(
+        {
+            "id": "ltx_i2v",
+            "resources": {"vram_class": "48gb", "cost_tier": "hero"},
+            "license": {"name": "LTX-2 Community License", "commercial_safe": True},
+        }
+    )
+    assert meta.extensions["cost_tier"] == "hero"
+    assert meta.extensions["license"]["name"] == "LTX-2 Community License"
+    assert meta.resources.vram_class == "48gb"
+    # Explicit extensions win over migrated legacy values.
+    meta2 = ProfileMetadata.model_validate(
+        {"id": "x", "license": {"name": "old"}, "extensions": {"license": {"name": "new"}}}
+    )
+    assert meta2.extensions["license"] == {"name": "new"}
+
+    policy = PolicyConfig.model_validate(
+        {
+            "commercial_only": True,
+            "territory": "US",
+            "max_cost_tier": "draft",
+            "max_vram_class": "48gb",
+        }
+    )
+    assert policy.max_vram_class == "48gb"
+    assert "commercial_only" not in policy.model_dump()
+
+    entry = ProfileEntryConfig.model_validate(
+        {
+            "workflow": "x.bindings.json",
+            "license": {"name": "a"},
+            "resources": {"cost_tier": "hero"},
+        }
+    )
+    assert entry.extensions is not None and entry.extensions["license"] == {"name": "a"}
+    assert any("pre-2.0" in r.message or "removed policy keys" in r.message for r in caplog.records)
+
+    # Unknown keys are still rejected (strictness preserved).
+    with pytest.raises(ValidationError):
+        PolicyConfig.model_validate({"commercial_onlyy": True})
+
+
+def test_bootstrap_guide_does_not_tell_agents_to_write_removed_license_block() -> None:
+    from importlib import resources as _res
+
+    text = (_res.files("mvdirector") / "mcp" / "BOOTSTRAP.md").read_text(encoding="utf-8")
+    assert "profile.license" not in text
+    assert "profile.extensions" in text

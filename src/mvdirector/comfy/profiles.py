@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import math
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -325,11 +326,55 @@ class PromptDialectSpec(StrictModel):
         return _reject_bool_number(value, info)
 
 
+_legacy_log = logging.getLogger("mvdirector.comfy.profiles")
+
+
+def _migrate_legacy_gating(value: Any) -> Any:
+    """Move pre-2.0 ``license`` / ``resources.cost_tier`` metadata under ``extensions``.
+
+    mvdirector 2.0 no longer enforces licensing or cost tiers; hosts read them from
+    ``profile.extensions`` through a profile filter hook. Migrating (instead of rejecting) keeps
+    older or operator-customized bindings files loadable and keeps host gating effective.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    has_license = "license" in value
+    resources = value.get("resources")
+    has_cost = isinstance(resources, Mapping) and "cost_tier" in resources
+    if not has_license and not has_cost:
+        return value
+    data = dict(value)
+    ext_raw = data.get("extensions")
+    ext = dict(ext_raw) if isinstance(ext_raw, Mapping) else {}
+    if has_license:
+        legacy_license = data.pop("license")
+        ext.setdefault("license", legacy_license)
+    if has_cost:
+        res = dict(resources)  # type: ignore[arg-type]
+        ext.setdefault("cost_tier", res.pop("cost_tier"))
+        data["resources"] = res
+    data["extensions"] = ext
+    _legacy_log.warning(
+        "Profile %r uses pre-2.0 license/cost_tier fields; moved them under profile.extensions "
+        "(mvdirector no longer enforces them).",
+        data.get("id"),
+    )
+    return data
+
+
 class ResourceSpec(StrictModel):
     """Hardware metadata for endpoint affinity and VRAM filtering."""
 
     vram_class: Literal["24gb", "48gb", "80gb"] = "48gb"
     gpu_families: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_cost_tier(cls, value: Any) -> Any:
+        # Standalone ResourceSpec (no parent extensions to migrate into): ignore the removed key.
+        if isinstance(value, Mapping) and "cost_tier" in value:
+            return {k: v for k, v in value.items() if k != "cost_tier"}
+        return value
 
 
 _SubModelT = TypeVar("_SubModelT", bound=BaseModel)
@@ -346,6 +391,11 @@ def _merge_submodel(base: _SubModelT, override: _SubModelT) -> _SubModelT:
 
 class ProfileMetadata(StrictModel):
     """Declarative metadata envelope attached to workflow bindings or profile overrides."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_license(cls, value: Any) -> Any:
+        return _migrate_legacy_gating(value)
 
     id: str | None = None
     capabilities: ProfileCapabilities | None = None

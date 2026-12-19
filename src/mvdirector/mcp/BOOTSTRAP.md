@@ -36,8 +36,9 @@ each workflow's limits in its bindings `profile` block instead of relying on the
 | **Cloudless 24 GB+** | Workstation or datacenter GPU, 48 GB+ unified memory | Full-precision text-to-image (`t2i`) + reference edit (`still`) + optional `plates_image` & `skin_fix` | Dedicated lip-sync (`lipsync`), image-to-video (`i2v`), and super-resolution (`upscale`) workflows | Set `comfy.dedup_uploads: true`, `comfy.cache_enabled: true`, and `comfy.min_free_vram_gb` when sharing a GPU with Ollama. |
 | **Cloud Partner / API** | CPU-only ComfyUI (`--cpu`) | Partner/API image-edit nodes | Partner/API video nodes (bind `audio_video` and set `comfy.reference_notation: tags` when the node addresses inputs as `@image1`; `video.cut_mode: phrases` for long clips) | Set `comfy.api_key_comfy_org: ${COMFY_ORG_API_KEY}`, lower `retry.max_attempts: 2`, cap `retry.max_generations_per_run`, and always run `--canary` first. |
 
-Check each model's license before self-hosting or commercial use, and record it in the bindings
-`profile.license` block so `policy:` can enforce it.
+Check each model's license before self-hosting or commercial use. mvdirector does not enforce
+licensing: hosts that need gating can store their own metadata under `profile.extensions` and
+apply it through a profile filter hook (`mvdirector.api.use_profile_filter`).
 
 ## 3. Author Valid `<name>.api.json` + `<name>.bindings.json` Files
 

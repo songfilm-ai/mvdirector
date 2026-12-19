@@ -11,6 +11,7 @@ Connection and workflow-default strings may reference allowed environment variab
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -81,6 +82,7 @@ from mvdirector.timebase import (
 )
 
 CONFIG_FILENAME = "project.yaml"
+log = logging.getLogger(__name__)
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 try:
@@ -1844,6 +1846,13 @@ class ProfileEntryConfig(_Section):
     resources: ResourceSpec | None = None
     extensions: dict[str, Any] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_removed_license(cls, value: Any) -> Any:
+        from mvdirector.comfy.profiles import _migrate_legacy_gating
+
+        return _migrate_legacy_gating(value)
+
     @field_validator("workflow")
     @classmethod
     def _check_workflow(cls, value: str) -> str:
@@ -1921,6 +1930,25 @@ class PolicyConfig(_Section):
     max_vram_class: Literal["24gb", "48gb", "80gb"] | None = None
     blocked_profiles: list[str] = Field(default_factory=list)
     allowed_profiles: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_removed_gating_keys(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        removed = [
+            k
+            for k in ("commercial_only", "allow_non_commercial", "territory", "max_cost_tier")
+            if k in value
+        ]
+        if not removed:
+            return value
+        log.warning(
+            "Ignoring removed policy keys %s: mvdirector 2.0 no longer enforces commercial, "
+            "territory, or cost-tier gating (hosts enforce it via use_profile_filter).",
+            ", ".join(removed),
+        )
+        return {k: v for k, v in value.items() if k not in removed}
 
     @field_validator("blocked_profiles", "allowed_profiles")
     @classmethod
