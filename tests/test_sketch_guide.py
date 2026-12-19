@@ -148,7 +148,7 @@ def test_sketch_runner_forwarding_tiers_and_repair_skip(
     assert f"{shot.id}.png" in fake_t1.upload_files
     prompt_t1 = fake_t1.queued[0]["1"]["inputs"]["text"]
     assert "Framing and blocking guide (from rough sketch):" in prompt_t1
-    assert "rough composition sketch" in prompt_t1
+    assert "rough spatial composition layout sketch" in prompt_t1
 
     # REPAIR_STILL must NOT attach sketch_image or sketch_guidance (edits the rendered frame).
     shot.still.reset(1)
@@ -274,7 +274,7 @@ def test_broll_sketch_prose_prompt_includes_sketch_instruction_without_guidance(
     runner.run([AssetKind.STILL], [broll.id])
     assert f"{broll.id}.png" in fake.upload_files
     queued_prompt = fake.queued[0]["1"]["inputs"]["text"]
-    assert "rough framing and composition sketch" in queued_prompt
+    assert "rough composition sketch" in queued_prompt
     assert "camera angle" in queued_prompt
     assert "blocking" in queued_prompt
 
@@ -287,5 +287,5 @@ def test_broll_sketch_prose_prompt_includes_sketch_instruction_without_guidance(
         sketch_attached=True,
         sketch_guidance="",
     )
-    assert "rough framing and composition sketch" in direct_prose
-    assert "photorealistic scene details and textures" in direct_prose
+    assert "rough composition sketch" in direct_prose
+    assert "camera angle" in direct_prose

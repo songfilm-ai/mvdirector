@@ -71,7 +71,7 @@ def test_derived_character_edits_parent_sheet(project, analysis, tmp_path, sampl
     assert len(candidates) == 1
     assert fake.upload_files == ["kira_scifi_sheet.png"]
     prompt = fake.queued[0]["1"]["inputs"]["text"]
-    assert "Edit it to create a variant character sheet" in prompt
+    assert "Edit reference into" in prompt
     assert "glossy black full-face helmet" in prompt
 
 

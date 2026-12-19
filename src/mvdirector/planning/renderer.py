@@ -1,0 +1,975 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Deterministic, dialect-driven prompt renderer (Stage 3: Render).
+
+Compiles a ``ResolvedShotIntent`` and optional ``PromptDialectSpec`` into clean,
+budgeted, contradiction-free still, motion, end-frame, and negative prompts.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
+
+from mvdirector.models import (
+    CameraAnglePreset,
+    CameraMove,
+    FaceVisibilityMode,
+    Framing,
+    IdentityAnchorMode,
+    MouthStateMode,
+    ShotType,
+)
+from mvdirector.planning.resolver import ResolvedShotIntent
+
+if TYPE_CHECKING:
+    from mvdirector.comfy.profiles import PromptDialectSpec
+
+DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
+    "framing",
+    "scene",
+    "refs",
+    "character",
+    "props",
+    "setting",
+    "lighting",
+    "style",
+    "diegetic",
+    "preservation",
+    "rules",
+    "cue",
+)
+
+_FRAMING_PHRASES: dict[Framing, str] = {
+    Framing.CLOSE_UP: "Close-up",
+    Framing.MEDIUM_CLOSE: "Medium close-up",
+    Framing.MEDIUM: "Medium shot",
+    Framing.WIDE: "Wide shot",
+}
+
+_ANGLE_PHRASES: dict[CameraAnglePreset, str] = {
+    CameraAnglePreset.EYE_LEVEL: "",
+    CameraAnglePreset.LOW_ANGLE: "low-angle perspective",
+    CameraAnglePreset.HIGH_ANGLE: "high-angle perspective",
+    CameraAnglePreset.OVER_THE_SHOULDER: "over-the-shoulder perspective",
+    CameraAnglePreset.DUTCH_TILT: "subtle dutch tilt",
+    CameraAnglePreset.OVERHEAD: "overhead top-down perspective",
+    CameraAnglePreset.WORMS_EYE: "dramatic worm's-eye perspective",
+}
+
+_FACE_VISIBILITY_PHRASES: dict[FaceVisibilityMode, str] = {
+    FaceVisibilityMode.FRONTAL: "face clearly visible",
+    FaceVisibilityMode.THREE_QUARTER: "three-quarter view",
+    FaceVisibilityMode.PROFILE: "side profile view",
+    FaceVisibilityMode.REAR: "seen from behind",
+    FaceVisibilityMode.SILHOUETTE: "backlit silhouette",
+    FaceVisibilityMode.OBSCURED: "face partially obscured",
+    FaceVisibilityMode.HANDS_DETAIL: "focused on hands and detail",
+    FaceVisibilityMode.NONE: "",
+}
+
+_CAMERA_MOVE_PHRASES: dict[CameraMove, str] = {
+    CameraMove.STATIC: "Steady locked-off camera.",
+    CameraMove.SLOW_PUSH_IN: "Slow steady camera push-in.",
+    CameraMove.SLOW_PULL_BACK: "Slow steady camera pull-back.",
+    CameraMove.PAN_LEFT: "Smooth camera pan left.",
+    CameraMove.PAN_RIGHT: "Smooth camera pan right.",
+    CameraMove.TILT_UP: "Smooth camera tilt upward.",
+    CameraMove.TILT_DOWN: "Smooth camera tilt downward.",
+    CameraMove.TRACK_LATERAL: "Smooth lateral tracking camera move.",
+    CameraMove.ORBIT: "Measured arcing camera orbit around subject.",
+    CameraMove.HANDHELD_SUBTLE: "Subtle grounded handheld camera movement.",
+    CameraMove.CRANE_RISE: "Fluid rising crane move.",
+    CameraMove.CRANE_DROP: "Fluid descending crane move.",
+}
+
+# Unnegated camera-travel language in bounded motion prose. When the resolved move is only an
+# inferred/default STATIC (no typed spec, overlay or capability clamp), prose that already moves
+# the camera owns that axis, so the governed "locked-off" clause must not contradict it.
+_PROSE_CAMERA_TRAVEL_RE = re.compile(
+    r"\b(?:camera|lens)\s+(?:slowly\s+|gently\s+|smoothly\s+|steadily\s+)?"
+    r"(?:pan(?:s|ning)?|track(?:s|ing)?|dolly|dollies|dollying|glide(?:s)?|gliding|"
+    r"drift(?:s|ing)?|crane(?:s)?|craning|tilt(?:s|ing)?|orbit(?:s|ing)?|circle(?:s)?|circling|"
+    r"arc(?:s|ing)?|sweep(?:s|ing)?|push(?:es)?\s+in|pull(?:s)?\s+back|follow(?:s|ing)?|"
+    r"rise(?:s)?|rising|descend(?:s|ing)?|move(?:s)?|moving|travel(?:s|ing)?)\b"
+    r"|\b(?:camera|tracking|dolly|crane)\s+(?:pan|shot|move|glide|push(?:-|\s)?in)\b"
+    r"|\b(?:whip|swish)(?:-|\s)?pans?\b|\b(?:crash|dolly)\s+zoom\b|\bhandheld\b|\bsteadicam\b"
+    r"|\b(?:slow|subtle|gentle|smooth)\s+(?:push(?:-|\s)in|pull(?:-|\s)back)\b",
+    re.IGNORECASE,
+)
+_CAMERA_NEGATION_RE = re.compile(
+    r"\b(?:no|without|never|avoid(?:ing)?)\s+(?:any\s+)?(?:camera\s+)?(?:\w+\s+){0,2}$",
+    re.IGNORECASE,
+)
+_INFERRED_CAMERA_SOURCES = frozenset({"inferred_motion", "default"})
+_PROSE_STATIC_CAMERA_RE = re.compile(
+    r"\b(?:steady|static|locked[- ]off|stationary|still|fixed|tripod[- ]locked)\s+camera\b"
+    r"|\bcamera\s+(?:holds?|stays?|remains?)\s+(?:steady|still|static|locked)\b",
+    re.IGNORECASE,
+)
+
+
+def _prose_moves_camera(action: str) -> bool:
+    """True when ``action`` contains unnegated camera-travel wording."""
+    for match in _PROSE_CAMERA_TRAVEL_RE.finditer(action or ""):
+        if not _CAMERA_NEGATION_RE.search(action[max(0, match.start() - 40) : match.start()]):
+            return True
+    return False
+
+
+def _camera_move_is_soft_static(resolved: ResolvedShotIntent) -> bool:
+    """True when STATIC was only inferred/defaulted, never typed, overlaid or capability-clamped."""
+    if resolved.camera_move is not CameraMove.STATIC:
+        return False
+    if any(c.axis == "camera_move" for c in resolved.clamps):
+        return False
+    source = next((t.source for t in resolved.trace if t.axis == "camera_move"), "default")
+    return source in _INFERRED_CAMERA_SOURCES
+
+
+# Tiny permanent prose-hygiene regex floor (strictly bounded, never a patchwork of contradictions).
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_DOUBLE_PUNCT_RE = re.compile(r"(?<!\.)([,;!?])\s*[,;!?]+|(?<!\.)\.\.(?!\.)")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,;!?]|\.(?!\.\.))")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_BRACKET_TAG_RE = re.compile(r"\[(?:PIN:[^\]]+|BOOKEND:[^\]]+|Diegetic\s+Typography)\]", re.I)
+_NO_TEXT_CLAUSE_RE = re.compile(
+    r",?\s*\bno\s+(?:text\s+overlays?|readable\s+text|text|subtitles|signage)\b",
+    re.IGNORECASE,
+)
+_DUPLICATE_FRAMING_LEAD_RE = re.compile(
+    r"^(?:extreme\s+wide|establishing\s+wide|wide\s+shot|full[- ]body\s+shot|"
+    r"medium\s+close[- ]up|medium\s+shot|close[- ]up)(?:\s+shot)?(?:\s+of)?[,:\s-]+",
+    re.IGNORECASE,
+)
+_SENTENCE_START = r"(?:^|(?<=[.!?])\s+)"
+_FRAMING_LABEL = (
+    r"(?:(?:extreme|tight|macro)\s+close[- ]up(?:\s+shot)?|medium\s+close[- ]up(?:\s+shot)?|"
+    r"close[- ]up(?:\s+shot)?|extreme\s+wide(?:\s+shot)?|(?:establishing\s+)?wide\s+"
+    r"(?:(?:establishing|static|locked|still|steady|slow|cinematic|aerial)\s+){0,2}shot|"
+    r"establishing\s+shot|full[- ]body\s+shot|long\s+shot|medium\s+(?:wide\s+)?shot)"
+)
+# Legacy prose often restates (or contradicts) the governed framing: "Framing is close_up.",
+# "A wide shot of the chamber...". The typed axis owns framing, so these labels are removed.
+_PROSE_FRAMING_SENTENCE_RE = re.compile(
+    _SENTENCE_START + r"(?:the\s+)?framing\s+is\s+[^.!?]{0,40}[.!?]", re.IGNORECASE
+)
+_PROSE_FRAMING_LEAD_RE = re.compile(
+    _SENTENCE_START
+    + r"(?:(?:a|an|the)\s+)?(?:(?:slow|static|steady|tight|intimate|sweeping|dramatic)\s+)?"
+    + _FRAMING_LABEL
+    + r"(?:\s+(?:of|showing|featuring|on|capturing))?[,:\s-]+",
+    re.IGNORECASE,
+)
+
+
+_PROSE_FRAMING_INLINE_RE = re.compile(
+    r"\b(?:(?:a|an|the)\s+)?" + _FRAMING_LABEL + r"\s+framing\b[,]?\s*", re.IGNORECASE
+)
+
+
+def _scrub_prose_framing(text: str) -> str:
+    """Drop prose framing labels so the governed framing clause is the single source of truth."""
+    if not text:
+        return text
+    out = _PROSE_FRAMING_SENTENCE_RE.sub(" ", humanize_schema_enums(text))
+
+    def _lead(match: re.Match[str]) -> str:
+        return " " if match.start() > 0 else ""
+
+    out = _PROSE_FRAMING_LEAD_RE.sub(_lead, out)
+    out = _PROSE_FRAMING_INLINE_RE.sub("", out)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    # Re-capitalize sentence starts exposed by the removal.
+    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
+
+
+_DANGLING_TAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:a|an|the|with|of|and|or|to)\s*\Z", re.IGNORECASE
+)
+_WEAK_SPIN_RE = re.compile(r"\b(?:rapid|fast|full[- ]body)\s+spin(?:ning)?\b", re.IGNORECASE)
+_WEAK_HANDOFF_RE = re.compile(r"\b(?:passes?|hands?\s+over|tosses?)\b", re.IGNORECASE)
+_WEAK_MIRROR_RE = re.compile(r"\b(?:mirror\s+reflection|reflected\s+in\s+the\s+mirror)\b", re.I)
+
+
+def _ensure_period(clause: str) -> str:
+    text = clause.strip()
+    if not text:
+        return ""
+    if text[-1] in ".!?":
+        return text
+    return f"{text}."
+
+
+_ENUM_HUMAN_OVERRIDES: dict[str, str] = {
+    "close_up": "close-up",
+    "medium_close": "medium close-up",
+    "extreme_close_up": "extreme close-up",
+    "over_the_shoulder": "over-the-shoulder",
+    "slow_push_in": "slow push-in",
+    "slow_pull_back": "slow pull-back",
+    "eye_level": "eye-level",
+    "worms_eye": "worm's-eye",
+}
+_SCHEMA_ENUM_WORDS: dict[str, str] = {
+    member.value: _ENUM_HUMAN_OVERRIDES.get(member.value, member.value.replace("_", " "))
+    for enum_cls in (
+        Framing,
+        CameraMove,
+        CameraAnglePreset,
+        FaceVisibilityMode,
+        MouthStateMode,
+        ShotType,
+    )
+    for member in enum_cls
+    if "_" in member.value
+}
+_SCHEMA_ENUM_WORDS.update({k: v for k, v in _ENUM_HUMAN_OVERRIDES.items()})
+_SCHEMA_ENUM_RE = re.compile(
+    r"\b("
+    + "|".join(sorted((re.escape(k) for k in _SCHEMA_ENUM_WORDS), key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
+
+
+def humanize_schema_enums(text: str) -> str:
+    """Rewrite raw snake_case schema values (``medium_close``) leaked by prose into plain words."""
+
+    def _sub(match: re.Match[str]) -> str:
+        word = _SCHEMA_ENUM_WORDS[match.group(1).lower()]
+        return word[:1].upper() + word[1:] if match.group(1)[:1].isupper() else word
+
+    return _SCHEMA_ENUM_RE.sub(_sub, text)
+
+
+def _polish_hygiene(text: str) -> str:
+    cleaned = _CTRL_CHARS_RE.sub(" ", text)
+    cleaned = humanize_schema_enums(cleaned)
+    cleaned = _BRACKET_TAG_RE.sub("", cleaned)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    cleaned = _DOUBLE_PUNCT_RE.sub(lambda m: m.group(1) or ".", cleaned)
+    return cleaned.strip()
+
+
+def trim_prompt_cleanly(text: str, max_chars: int) -> str:
+    """Trim text cleanly at sentence or word boundaries without leaving dangling articles."""
+    cleaned = _polish_hygiene(text)
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[:max_chars]
+    # Prefer cutting at the last complete sentence boundary if it preserves >= 55% of budget.
+    for sep in (". ", "! ", "? "):
+        idx = window.rfind(sep)
+        if idx >= int(max_chars * 0.55):
+            return window[: idx + 1].strip()
+    raw_cut = window[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    cut = _strip_dangling_tail(raw_cut) or raw_cut
+    return _ensure_period(cut) if cut else _ensure_period(cleaned[: max_chars - 1].strip())
+
+
+def _strip_dangling_tail(text: str) -> str:
+    """Repeatedly drop trailing function words/punctuation left by a hard cut."""
+    prev = None
+    out = text.rstrip(" ,;:-")
+    while out != prev:
+        prev = out
+        out = _DANGLING_TAIL_RE.sub("", out).rstrip(" ,;:-")
+    return out
+
+
+def _trim_words_cleanly(text: str, max_words: int) -> str:
+    """Bound ``text`` to ``max_words``, preferring the last complete sentence that fits."""
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    head = " ".join(words[:max_words])
+    for sep in (". ", "! ", "? "):
+        idx = head.rfind(sep)
+        if idx >= 0 and len(head[: idx + 1].split()) >= max(1, int(max_words * 0.55)):
+            return head[: idx + 1].strip()
+    if head.endswith((".", "!", "?")) and len(words) > max_words:
+        return head
+    trimmed = _strip_dangling_tail(head)
+    return _ensure_period(trimmed) if trimmed else _ensure_period(head)
+
+
+def fit_prompt_budget(
+    clauses: Sequence[str],
+    *,
+    max_words: int,
+    max_chars: int | None = None,
+) -> str:
+    """Assemble priority-ordered clauses within word and character budgets cleanly."""
+    kept: list[str] = []
+    word_total = 0
+    for raw in clauses:
+        clause = _polish_hygiene(raw)
+        if not clause:
+            continue
+        clause = _ensure_period(clause)
+        words = len(clause.split())
+        if kept and word_total + words > max_words:
+            continue
+        kept.append(clause)
+        word_total += words
+    joined = _polish_hygiene(" ".join(kept))
+    if word_total > max_words:
+        joined = _trim_words_cleanly(joined, max_words)
+    if max_chars is not None and len(joined) > max_chars:
+        joined = trim_prompt_cleanly(joined, max_chars)
+    return joined
+
+
+_ORDINALS: tuple[str, ...] = (
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+    "tenth",
+)
+
+
+def still_ref_role_description(
+    role_name: str,
+    *,
+    prop_name: str | None = None,
+    fallback_wardrobe: bool = False,
+    shows_performers: bool = True,
+    characters: Sequence[object] = (),
+) -> str | None:
+    """Describe one attached reference slot using its exact bound workflow role name."""
+
+    def _char_name(slot_index: int) -> str | None:
+        if 0 <= slot_index < len(characters):
+            name = getattr(characters[slot_index], "name", "")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        return None
+
+    if role_name == "reference_image":
+        cname = _char_name(0)
+        if fallback_wardrobe:
+            label = f"{cname}'s" if cname else "the subject's"
+            return f"{label} face and hair (wearing the outfit described above)"
+        if cname:
+            return f"{cname}'s appearance and wardrobe"
+        return "the performer's identity and wardrobe"
+    if role_name == "reference_face":
+        cname = _char_name(0)
+        if cname:
+            return f"{cname}'s close-up facial features"
+        return "the performer's exact facial features"
+    if role_name == "reference_profile":
+        cname = _char_name(0)
+        if cname:
+            return f"{cname}'s side profile view"
+        return "the performer's side profile view"
+    if role_name == "reference_three_quarter":
+        cname = _char_name(0)
+        if cname:
+            return f"{cname}'s three-quarter view"
+        return "the performer's three-quarter view"
+    if role_name == "set_image":
+        return (
+            "the location environment for the performers"
+            if shows_performers
+            else "the location environment"
+        )
+    if role_name == "previous_frame":
+        return "the previous shot's ending frame for scene and lighting continuity"
+    if role_name == "sketch_image":
+        return "the rough spatial composition layout sketch"
+    if role_name == "set_spot_image":
+        return "the spatial spot plate"
+    if role_name == "grade_ref_image":
+        return "the color grade reference"
+    if role_name.startswith("reference_image_") and role_name.endswith("_face"):
+        idx_str = role_name.removeprefix("reference_image_").removesuffix("_face")
+        slot_num = int(idx_str) - 1 if idx_str.isdigit() else -1
+        cname = _char_name(slot_num)
+        if cname:
+            return f"{cname}'s close-up facial features"
+        return f"performer #{idx_str}'s close-up facial features"
+    if role_name.startswith("reference_image_"):
+        idx_str = role_name.removeprefix("reference_image_")
+        slot_num = int(idx_str) - 1 if idx_str.isdigit() else -1
+        cname = _char_name(slot_num)
+        if cname:
+            return f"{cname}'s appearance and wardrobe"
+        return f"performer #{idx_str}'s face, hair, and wardrobe"
+    if role_name.startswith("reference_face_"):
+        idx_str = role_name.removeprefix("reference_face_")
+        slot_num = int(idx_str) - 1 if idx_str.isdigit() else -1
+        cname = _char_name(slot_num)
+        if cname:
+            return f"{cname}'s close-up facial features"
+        return f"performer #{idx_str}'s close-up facial features"
+    if role_name == "prop_image" or role_name.startswith("prop_image_"):
+        if prop_name:
+            return f"the hero prop ({prop_name})"
+        return "the hero prop"
+    return None
+
+
+def _render_references(
+    bound_references: Sequence[str] | None,
+    *,
+    bound_prop_names: Mapping[str, str] | None,
+    notation: str,
+    shows_performers: bool,
+    fallback_wardrobe: bool = False,
+    sketch_guidance: str = "",
+    characters: Sequence[object] = (),
+    for_motion: bool = False,
+    plate_attached: bool = False,
+) -> str:
+    clean_sketch = sketch_guidance.strip()
+    active: list[tuple[str, str]] = []
+    has_previz = False
+    has_set_ref = False
+    for role in bound_references or ():
+        if role == "previz_video":
+            has_previz = True
+            continue
+        if role == "set_image":
+            has_set_ref = True
+        prop_name = (bound_prop_names or {}).get(role)
+        desc = still_ref_role_description(
+            role,
+            prop_name=prop_name,
+            fallback_wardrobe=fallback_wardrobe,
+            shows_performers=shows_performers,
+            characters=characters,
+        )
+        if desc is not None:
+            active.append((role, desc))
+
+    extra_notes: list[str] = []
+    if has_previz and for_motion:
+        extra_notes.append("Use the previz reference video to define the pacing and camera motion.")
+
+    if not active:
+        if not for_motion and plate_attached:
+            extra_notes.append("The attached location plate defines the location environment.")
+        if not for_motion and clean_sketch:
+            extra_notes.append(f"Framing and blocking guide (from rough sketch): {clean_sketch}.")
+        return " ".join(extra_notes)
+
+    if (
+        not for_motion
+        and notation == "prose"
+        and len(active) == 1
+        and active[0][0] == "sketch_image"
+    ):
+        if clean_sketch:
+            return f"Framing and blocking guide (from rough sketch): {clean_sketch}."
+        return (
+            "Match framing, camera angle, and subject blocking to the attached rough "
+            "composition sketch."
+        )
+
+    parts: list[str] = []
+    for slot_idx, (role, desc) in enumerate(active, start=1):
+        if for_motion and notation == "prose":
+            ord_label = _ORDINALS[slot_idx - 1] if slot_idx <= len(_ORDINALS) else f"#{slot_idx}"
+            tag = f"The {ord_label} attached reference image"
+            verb = "shows"
+        elif notation == "tags":
+            tag = f"@image{slot_idx}"
+            verb = "shows"
+        else:
+            tag = f"Picture {slot_idx}"
+            verb = "defines"
+        if role == "sketch_image" and clean_sketch:
+            parts.append(f"{tag} {verb} {desc}")
+            extra_notes.append(f"Framing and blocking guide (from rough sketch): {clean_sketch}.")
+        else:
+            parts.append(f"{tag} {verb} {desc}")
+
+    joined = "; ".join(parts)
+    if not for_motion and plate_attached and not has_set_ref:
+        extra_notes.append("The attached location plate defines the location environment.")
+    if not for_motion and clean_sketch and not any(r == "sketch_image" for r, _ in active):
+        extra_notes.append(f"Framing and blocking guide (from rough sketch): {clean_sketch}.")
+    if extra_notes:
+        return f"{_ensure_period(joined)} {' '.join(extra_notes)}".strip()
+    return joined
+
+
+def _render_frame_suffix(
+    dialect: PromptDialectSpec | None,
+    *,
+    aspect: str,
+    has_diegetic_text: bool,
+) -> str:
+    if dialect is None or not dialect.frame_suffix:
+        return ""
+    rendered = dialect.frame_suffix.replace("{aspect}", aspect)
+    if has_diegetic_text and dialect.suppress_no_text_when_diegetic:
+        rendered = _NO_TEXT_CLAUSE_RE.sub("", rendered)
+        rendered = re.sub(r"\(\s*,\s*", "(", rendered)
+        rendered = re.sub(r",\s*\)", ")", rendered)
+        rendered = re.sub(r"\(\s*\)", "", rendered)
+    return _polish_hygiene(rendered)
+
+
+def _apply_weak_at_degradation(text: str, weak_at: Sequence[str]) -> str:
+    if not text or not weak_at:
+        return text
+    weak_set = {w.strip().lower() for w in weak_at}
+    out = text
+    if "rapid_spin" in weak_set:
+        out = _WEAK_SPIN_RE.sub("controlled quarter-turn", out)
+    if "fine_hand_object_handoff" in weak_set:
+        out = _WEAK_HANDOFF_RE.sub("holds steadily", out)
+    if "mirror_reflection" in weak_set:
+        out = _WEAK_MIRROR_RE.sub("framed beside matte glass", out)
+    return _polish_hygiene(out)
+
+
+def _render_character_clause(resolved: ResolvedShotIntent) -> str:
+    if not resolved.characters or resolved.identity_anchor_mode is IdentityAnchorMode.NONE:
+        return ""
+    segments: list[str] = []
+    for char in resolved.characters:
+        pieces: list[str] = []
+        if resolved.identity_anchor_mode is IdentityAnchorMode.FULL:
+            if char.appearance:
+                pieces.append(f"{char.name}: {char.appearance}")
+            if char.wardrobe:
+                pieces.append(f"wearing {char.wardrobe}")
+            if char.invariants:
+                pieces.append(f"Always: {char.invariants}")
+        else:
+            # Minimal mode avoids fighting attached reference images while keeping wardrobe locked.
+            if char.wardrobe:
+                pieces.append(f"{char.name} wearing {char.wardrobe}")
+            elif char.appearance:
+                pieces.append(f"{char.name}: {char.appearance}")
+            if char.invariants:
+                pieces.append(f"Always: {char.invariants}")
+        if char.demeanor:
+            pieces.append(f"demeanor: {char.demeanor}")
+        if pieces:
+            segments.append(", ".join(pieces))
+    return "; ".join(segments)
+
+
+_DETERMINER_RE = re.compile(
+    r"^(?:a|an|the|this|that|these|those|his|her|their|its|my|our|your|some|one|two|three|"
+    r"four|five|several|many|a\s+pair\s+of|\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def _prop_with_article(name: str, is_plural: bool) -> str:
+    """Prefix a prop name with a grammatical article unless it already carries a determiner."""
+    clean = name.strip()
+    if not clean or _DETERMINER_RE.match(clean):
+        return clean
+    if is_plural:
+        return f"the {clean}"
+    article = "an" if clean[0].lower() in "aeiou" else "a"
+    return f"{article} {clean}"
+
+
+def _render_props_clause(resolved: ResolvedShotIntent) -> str:
+    if not resolved.props:
+        return ""
+    items: list[str] = []
+    for prop in resolved.props:
+        if prop.description:
+            items.append(f"{_prop_with_article(prop.name, prop.is_plural)} ({prop.description})")
+        else:
+            items.append(prop.name)
+    return "Featured props: " + "; ".join(items)
+
+
+def render_still_prompt(
+    resolved: ResolvedShotIntent,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
+    fallback_wardrobe: bool = False,
+    sketch_guidance: str = "",
+    prompt_cue: str | None = None,
+    aspect: str = "16:9",
+) -> str:
+    """Compile a ``ResolvedShotIntent`` into a budgeted, contradiction-free still prompt."""
+    max_words = dialect.still_word_budget if dialect is not None else 135
+    max_chars = dialect.max_prompt_chars if dialect is not None else None
+    weak_at = dialect.weak_at if dialect is not None else ()
+
+    # Explicit raw override bypasses structured re-synthesis (still sanitized & char-capped).
+    if resolved.raw_still_override:
+        raw_out = _polish_hygiene(resolved.raw_still_override)
+        return trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out
+
+    notation = (
+        (dialect.reference_notation if dialect is not None and dialect.reference_notation else None)
+        or reference_notation
+        or "prose"
+    )
+
+    # 1. Framing + angle + camera axis + face visibility (emitted ONCE, never duplicated).
+    framing_parts = [_FRAMING_PHRASES[resolved.framing]]
+    angle_phrase = _ANGLE_PHRASES.get(resolved.camera_angle, "")
+    if angle_phrase:
+        framing_parts.append(angle_phrase)
+    if resolved.ots_shoulder:
+        framing_parts.append(f"over-the-{resolved.ots_shoulder}-shoulder")
+    if resolved.camera_side:
+        framing_parts.append(f"camera on {resolved.camera_side} side")
+    if resolved.look_direction:
+        look_lbl = resolved.look_direction.replace("_", "-")
+        framing_parts.append(f"looking {look_lbl}")
+    face_phrase = _FACE_VISIBILITY_PHRASES.get(resolved.face_visibility, "")
+    if resolved.shot_type is ShotType.LIPSYNC and face_phrase:
+        framing_parts.append(f"{face_phrase}, mouth unobstructed")
+    elif face_phrase and resolved.shot_type.shows_singer:
+        framing_parts.append(face_phrase)
+    framing_clause = ", ".join(framing_parts)
+
+    # 2. Scene prose (strip redundant leading framing label so framing appears once).
+    scene_text = _scrub_prose_framing(
+        _DUPLICATE_FRAMING_LEAD_RE.sub("", resolved.still_scene).strip()
+    )
+    if scene_text and scene_text[0].islower():
+        scene_text = scene_text[0].upper() + scene_text[1:]
+    scene_text = _apply_weak_at_degradation(scene_text, weak_at)
+    if resolved.atmosphere_cue:
+        scene_text = f"{_ensure_period(scene_text)} {resolved.atmosphere_cue}".strip()
+
+    # 3. Character, props, setting, lighting, style/palette, references, diegetic, suffix, cue.
+    character_clause = _render_character_clause(resolved)
+    props_clause = _render_props_clause(resolved)
+
+    has_set_plate = resolved.plate_attached or bool(
+        bound_references and "set_image" in bound_references
+    )
+    setting_clause = ""
+    if not has_set_plate:
+        if resolved.framing is Framing.CLOSE_UP and resolved.shot_type is ShotType.BROLL:
+            if resolved.set_name:
+                setting_clause = f"Setting: {resolved.set_name}"
+        elif resolved.set_description:
+            setting_clause = f"Setting: {resolved.set_description}"
+        elif resolved.set_name:
+            setting_clause = f"Setting: {resolved.set_name}"
+
+    lighting_clause = f"Lighting: {resolved.lighting_text}" if resolved.lighting_text else ""
+
+    style_pieces: list[str] = []
+    if resolved.style:
+        style_pieces.append(f"Style: {resolved.style}")
+    if resolved.palette:
+        style_pieces.append(f"Palette: {resolved.palette}")
+    if resolved.palette_mode_cue:
+        style_pieces.append(f"Color tone: {resolved.palette_mode_cue}")
+    style_clause = ". ".join(style_pieces)
+
+    refs_clause = _render_references(
+        bound_references,
+        bound_prop_names=bound_prop_names,
+        notation=notation,
+        shows_performers=resolved.shot_type.shows_singer,
+        fallback_wardrobe=fallback_wardrobe,
+        sketch_guidance=sketch_guidance,
+        characters=resolved.characters,
+        for_motion=False,
+        plate_attached=resolved.plate_attached,
+    )
+
+    diegetic_clause = ""
+    if resolved.diegetic_text:
+        diegetic_clause = (
+            f"Diegetic environmental typography: physically render the exact quoted text "
+            f'"{resolved.diegetic_text}" integrated naturally into the physical set.'
+        )
+
+    effective_cue = (
+        prompt_cue
+        if prompt_cue is not None
+        else (dialect.still_cue if dialect is not None else None)
+    )
+    frame_suffix = _render_frame_suffix(
+        dialect, aspect=aspect, has_diegetic_text=bool(resolved.diegetic_text)
+    )
+    cue_clause = " ".join(p for p in (effective_cue, frame_suffix) if p)
+
+    rules_clause = (
+        "Production rules: " + "; ".join(resolved.active_rules[:3]) if resolved.active_rules else ""
+    )
+
+    sections: dict[str, str] = {
+        "framing": framing_clause,
+        "scene": scene_text,
+        "character": character_clause,
+        "props": props_clause,
+        "setting": setting_clause,
+        "lighting": lighting_clause,
+        "style": style_clause,
+        "rules": rules_clause,
+        "refs": refs_clause,
+        "diegetic": diegetic_clause,
+        "preservation": resolved.preservation_clause,
+        "cue": cue_clause,
+    }
+
+    order = (
+        tuple(dialect.field_order)
+        if (dialect and dialect.field_order)
+        else DEFAULT_STILL_FIELD_ORDER
+    )
+    ordered_clauses: list[str] = []
+    seen_keys: set[str] = set()
+    for key in (*order, *DEFAULT_STILL_FIELD_ORDER):
+        if key in seen_keys or key not in sections:
+            continue
+        seen_keys.add(key)
+        if sections[key]:
+            ordered_clauses.append(sections[key])
+
+    return fit_prompt_budget(ordered_clauses, max_words=max_words, max_chars=max_chars)
+
+
+def render_motion_prompt(
+    resolved: ResolvedShotIntent,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
+    has_audio_video: bool = False,
+    include_lyrics: bool = False,
+    single_take: bool = True,
+    prompt_cue: str | None = None,
+) -> str:
+    """Compile a ``ResolvedShotIntent`` into a tight, budgeted (35-70w) motion prompt."""
+    base_words = dialect.motion_word_budget if dialect is not None else 60
+    extra_ref_words = (
+        10 * len(bound_references) if (bound_references and len(bound_references) > 3) else 0
+    )
+    max_words = base_words + extra_ref_words
+    max_chars = dialect.max_prompt_chars if dialect is not None else None
+    weak_at = dialect.weak_at if dialect is not None else ()
+
+    if resolved.raw_motion_override:
+        raw_out = _polish_hygiene(resolved.raw_motion_override)
+        return trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out
+
+    clauses: list[str] = []
+
+    # 1. Bounded subject action prose (softened by weak_at capabilities if declared).
+    action = _apply_weak_at_degradation(resolved.motion_action, weak_at)
+    if action:
+        clauses.append(action)
+
+    # 2. Typed vocal/mouth clause (no open-vowel mandate, no forced calm pacing, no "No music.").
+    if resolved.mouth_state is MouthStateMode.SINGING:
+        clauses.append("Performer sings naturally in sync with the vocal phrasing.")
+        if resolved.lyrics and (
+            has_audio_video
+            or include_lyrics
+            or (dialect is not None and dialect.append_av_lyrics_tag)
+        ):
+            safe_lyrics = resolved.lyrics.replace('"', "'").replace(" / ", " ... ")
+            clauses.append(f'The song lyrics are: "{safe_lyrics}".')
+        if resolved.beat_rest_note:
+            clauses.append(resolved.beat_rest_note)
+    elif resolved.mouth_state is MouthStateMode.SUBTLE_HUM:
+        clauses.append("Performer moves gently with subtle relaxed lip phrasing.")
+    elif resolved.mouth_state is MouthStateMode.CLOSED and resolved.shot_type.shows_singer:
+        if len(resolved.characters) >= 2:
+            clauses.append("Keep all subjects' mouths relaxed and closed throughout.")
+        else:
+            clauses.append("Mouth remains closed; no singing.")
+
+    # 3. Single governed camera move clause (never contradicts static/dynamic).
+    cam_clause = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
+    if (
+        cam_clause
+        and _camera_move_is_soft_static(resolved)
+        and (_prose_moves_camera(action) or _PROSE_STATIC_CAMERA_RE.search(action or ""))
+    ):
+        # Prose already owns the camera axis: never contradict it or repeat it.
+        cam_clause = ""
+    if cam_clause:
+        clauses.append(cam_clause)
+
+    # 4. Reference bindings if provided (in video tags mode, @image1 is the starting still frame).
+    notation = (
+        (dialect.reference_notation if dialect is not None and dialect.reference_notation else None)
+        or reference_notation
+        or "prose"
+    )
+    _video_roles = ("previz_video", "driving_video", "reference_video")
+    if notation == "tags" and (bound_references or has_audio_video):
+        if has_audio_video:
+            clauses.append("Animate starting from @image1 in time with the vocal in @video1.")
+        else:
+            clauses.append("Animate starting from @image1.")
+        if bound_references:
+            img_parts: list[str] = []
+            vid_parts: list[str] = []
+            img_slot = 1
+            vid_slot = 1 if has_audio_video else 0
+            for role in bound_references:
+                if role == "previz_video":
+                    vid_slot += 1
+                    vid_parts.append(f"@video{vid_slot} is the previz blocking video")
+                    continue
+                if role == "driving_video":
+                    vid_slot += 1
+                    vid_parts.append(f"@video{vid_slot} is the driving motion video")
+                    continue
+                if role == "reference_video" or role.startswith("reference_video_"):
+                    vid_slot += 1
+                    idx_s = role.removeprefix("reference_video_") if "_" in role else "1"
+                    c_idx = int(idx_s) - 1 if idx_s.isdigit() else 0
+                    cname = (
+                        resolved.characters[c_idx].name
+                        if 0 <= c_idx < len(resolved.characters) and resolved.characters[c_idx].name
+                        else f"performer #{c_idx + 1}"
+                    )
+                    vid_parts.append(f"@video{vid_slot} shows {cname}'s turnaround reference video")
+                    continue
+                desc = still_ref_role_description(
+                    role,
+                    prop_name=(bound_prop_names or {}).get(role),
+                    shows_performers=resolved.shot_type.shows_singer,
+                    characters=resolved.characters,
+                )
+                if desc is None:
+                    continue
+                img_slot += 1
+                img_parts.append(f"@image{img_slot} shows {desc}")
+            if img_parts:
+                clauses.append("; ".join(img_parts))
+            if vid_parts:
+                clauses.append("; ".join(vid_parts))
+            if "previz_video" in bound_references and resolved.previz_mapping:
+                clauses.append(f"Stand-in mapping: {resolved.previz_mapping}")
+    elif bound_references:
+        refs_clause = _render_references(
+            bound_references,
+            bound_prop_names=bound_prop_names,
+            notation=notation,
+            shows_performers=resolved.shot_type.shows_singer,
+            characters=resolved.characters,
+            for_motion=True,
+        )
+        if refs_clause:
+            clauses.append(refs_clause)
+        if "previz_video" in bound_references and resolved.previz_mapping:
+            clauses.append(f"Stand-in mapping: {resolved.previz_mapping}")
+    del _video_roles
+
+    if resolved.palette_mode_cue:
+        clauses.append(f"Maintain {resolved.palette_mode_cue}.")
+
+    if resolved.shot_type.shows_singer:
+        pinned = [c.invariants.strip() for c in resolved.characters if c.invariants.strip()]
+        if pinned:
+            clauses.append(f"Always: {'; '.join(dict.fromkeys(pinned))}")
+
+    # 5. Optional active rules + continuity + dialect motion cue (compact, within 35-70w budget).
+    if resolved.active_rules:
+        clauses.append(" ".join(resolved.active_rules[:3]))
+    if resolved.allow_cuts:
+        clauses.append(
+            "Hard cuts between distinct camera angles preserving opening frame identity "
+            "and setting."
+        )
+    elif single_take:
+        clauses.append("Single continuous shot preserving opening frame identity and setting.")
+    effective_cue = (
+        prompt_cue
+        if prompt_cue is not None
+        else (dialect.motion_cue if dialect is not None else None)
+    )
+    if effective_cue:
+        clauses.append(effective_cue)
+
+    return fit_prompt_budget(clauses, max_words=max_words, max_chars=max_chars)
+
+
+def render_end_frame_prompt(
+    resolved: ResolvedShotIntent,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
+) -> str:
+    """Compile a coherent end-frame still prompt for first-last-frame video workflows."""
+    base = render_still_prompt(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        reference_notation=reference_notation,
+    )
+    ending_note = (
+        f"End-frame moment completing the motion: {resolved.motion_action}"
+        if resolved.motion_action
+        else "End-frame moment holding consistent wardrobe, lighting, and location."
+    )
+    max_words = (dialect.still_word_budget if dialect is not None else 135) + 15
+    max_chars = dialect.max_prompt_chars if dialect is not None else None
+    return fit_prompt_budget([base, ending_note], max_words=max_words, max_chars=max_chars)
+
+
+def render_negative_prompt(
+    resolved: ResolvedShotIntent,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    extra_terms: Sequence[str] = (),
+    is_distilled: bool = False,
+) -> str:
+    """Format negative prompt according to dialect rules and diegetic-text exemptions."""
+    if dialect is not None:
+        if dialect.negative_style == "none":
+            return ""
+        if is_distilled and dialect.disable_negative_when_distilled:
+            return ""
+
+    terms: list[str] = []
+    seen: set[str] = set()
+    suppress_text = bool(
+        resolved.diegetic_text and (dialect is None or dialect.suppress_no_text_when_diegetic)
+    )
+
+    for raw in (*resolved.negative_terms, *extra_terms):
+        cleaned = _polish_hygiene(raw).strip(" ,;.")
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if suppress_text and any(k in low for k in ("text", "subtitle", "lettering", "signage")):
+            continue
+        if low not in seen:
+            seen.add(low)
+            terms.append(cleaned)
+
+    if not terms:
+        return ""
+    if dialect is not None and dialect.negative_style == "sentences":
+        out = "Avoid: " + ", ".join(terms) + "."
+    else:
+        out = ", ".join(terms)
+    max_neg = dialect.max_negative_chars if dialect is not None else None
+    if max_neg is not None and max_neg > 0 and len(out) > max_neg:
+        out = trim_prompt_cleanly(out, max_neg)
+    return out

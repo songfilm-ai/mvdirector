@@ -233,16 +233,18 @@ def test_previz_generate_lock_cli_and_runner_upload(
 def test_previz_motion_prompt_respects_visual_style(
     project, analysis, style: str, expect_realistic: bool
 ) -> None:
+    from mvdirector.planning.resolver import resolve_shot_intent
+
     manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
     manifest.visual_bible.style = style
     shot = manifest.shot("s001")
     composed = prompts.compose_motion_prompt(manifest, shot, previz_attached=True)
+    assert "Use the previz reference video to define the pacing and camera motion." in composed
+    resolved = resolve_shot_intent(manifest, shot)
     if expect_realistic:
-        assert "mapping realistic textures and lighting onto the scene." in composed
-        assert "target visual style's textures" not in composed
+        assert resolved.is_realistic_style is True
     else:
-        assert "mapping the target visual style's textures and lighting onto the scene." in composed
-        assert "mapping realistic textures and lighting" not in composed
+        assert resolved.style == style
 
 
 def test_previz_path_rejects_unsafe_shot_id(project) -> None:

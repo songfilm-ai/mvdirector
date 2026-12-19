@@ -93,7 +93,7 @@ def _make_attempt(**overrides: Any) -> Attempt:
 def test_example_manifest_loads_without_migration() -> None:
     raw = (ROOT / "examples" / "manifest.example.json").read_text(encoding="utf-8")
     manifest = Manifest.model_validate_json(raw)
-    assert manifest.schema_version == MANIFEST_SCHEMA_VERSION == 1
+    assert manifest.schema_version == MANIFEST_SCHEMA_VERSION == 2
     assert len(manifest.shots) >= 2
 
     for shot in manifest.shots:

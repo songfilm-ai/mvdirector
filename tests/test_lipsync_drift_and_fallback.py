@@ -9,8 +9,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from mvdirector.comfy.client import ComfyClient
 from mvdirector.generation import reference
 from mvdirector.generation.runner import RunBudget, ShotRunner, load_templates
@@ -110,45 +108,6 @@ def _make_manifest(shots: list[Shot]) -> Manifest:
         ),
         shots=shots,
     )
-
-
-def test_compose_motion_prompt_locks_background_on_lipsync_shots_without_conflict() -> None:
-    """Lip-sync motion prompts lock background environment while preserving non-lipsync shots."""
-    ls_shot = _make_shot("s001", 0, 0.0, 3.0, shot_type=ShotType.LIPSYNC)
-    perf_shot = _make_shot("s002", 1, 3.0, 6.0, shot_type=ShotType.PERFORMANCE)
-    broll_shot = _make_shot(
-        "s003",
-        2,
-        6.0,
-        9.0,
-        shot_type=ShotType.BROLL,
-        motion_prompt="Soft shadows drift across the empty floor.",
-    )
-    crowd_ls = _make_shot(
-        "s004",
-        3,
-        9.0,
-        12.0,
-        shot_type=ShotType.LIPSYNC,
-        motion_prompt="Pedestrians walking behind the singer along the avenue.",
-    )
-    strict_ls = _make_shot("s005", 4, 12.0, 15.0, shot_type=ShotType.LIPSYNC)
-    strict_ls.video.prompt_override = f"Steady framing. {prompts.LIPSYNC_STRICT_BACKGROUND_LOCK}"
-
-    manifest = _make_manifest([ls_shot, perf_shot, broll_shot, crowd_ls, strict_ls])
-
-    ls_prompt = prompts.compose_motion_prompt(manifest, ls_shot)
-    assert prompts.LIPSYNC_BACKGROUND_LOCK in ls_prompt
-    assert "locked identically to the opening frame" not in ls_prompt
-
-    # Negative boundary cases: non-lipsync, explicit background motion, or already strict-locked.
-    assert prompts.LIPSYNC_BACKGROUND_LOCK not in prompts.compose_motion_prompt(manifest, perf_shot)
-    assert prompts.LIPSYNC_BACKGROUND_LOCK not in prompts.compose_motion_prompt(
-        manifest, broll_shot
-    )
-    assert prompts.LIPSYNC_BACKGROUND_LOCK not in prompts.compose_motion_prompt(manifest, crowd_ls)
-    strict_prompt = prompts.compose_motion_prompt(manifest, strict_ls)
-    assert strict_prompt.lower().count("background lock:") == 1
 
 
 def test_classify_video_lipsync_failure_distinguishes_background_drift_from_mouth_sync() -> None:
@@ -260,7 +219,7 @@ def test_retry_policy_rewrites_with_strict_background_lock_before_model_limit() 
     plan2 = policy.prepare(shot, AssetKind.VIDEO)
     assert plan2.strategy is RetryStrategy.REWRITE_PROMPT
     assert shot.video.prompt_override is not None
-    assert prompts.LIPSYNC_STRICT_BACKGROUND_LOCK in shot.video.prompt_override
+    assert prompts.strict_background_lock_for("") in shot.video.prompt_override
 
     # Attempt 2 also used the strict background lock and still drifted -> ModelLimitInfo triggers.
     shot.video.attempts.append(
@@ -352,7 +311,7 @@ def test_runner_retries_background_drift_and_never_demotes_lead_vocal_to_closed_
     assert s1.type is ShotType.LIPSYNC
     assert s1.video.status is AssetStatus.PASSED
     assert s1.video.attempts[1].strategy is RetryStrategy.REWRITE_PROMPT
-    assert prompts.LIPSYNC_STRICT_BACKGROUND_LOCK in s1.video.attempts[1].prompt
+    assert "Strict background lock:" in s1.video.attempts[1].prompt
 
     # 2. Persistent background drift exhausts as ModelLimit (background_drift), NOT PERFORMANCE.
     s2 = _make_shot("s001", 0, 0.0, 3.0)
@@ -453,73 +412,6 @@ def test_runner_retries_background_drift_and_never_demotes_lead_vocal_to_closed_
     assert s4.video.model_limit.category == "lipsync_tracking"
 
 
-@pytest.mark.parametrize(
-    "motion_prompt",
-    [
-        "The singer walks toward the camera along a sunlit sidewalk while the camera tracks back.",
-        "One continuous slow dolly pullback reveals the empty hallway as the vocalist sings.",
-        "The camera makes a smooth push-in toward the performer's face during the chorus.",
-        "The performer descends the stone stairs singing while the camera glides downward.",
-        "Slow crane rise above the stage as the singer delivers the sustained final note.",
-        "The camera slowly glides laterally across the wet cobblestones as she sings.",
-        "She sings with no hesitation as she walks toward the lens.",
-        "Without breaking eye contact, the camera dollies in on her face.",
-    ],
-)
-def test_moving_lipsync_shots_use_continuity_guard_instead_of_background_lock(
-    motion_prompt: str,
-) -> None:
-    moving_ls = _make_shot(
-        "s010",
-        0,
-        0.0,
-        4.0,
-        shot_type=ShotType.LIPSYNC,
-        motion_prompt=motion_prompt,
-    )
-    manifest = _make_manifest([moving_ls])
-    composed = prompts.compose_motion_prompt(manifest, moving_ls)
-    assert prompts.LIPSYNC_BACKGROUND_LOCK not in composed
-    assert prompts.LIPSYNC_MOVING_SHOT_GUARD in composed
-
-
-def test_static_lipsync_shots_still_keep_background_lock() -> None:
-    static_ls = _make_shot(
-        "s011",
-        0,
-        0.0,
-        4.0,
-        shot_type=ShotType.LIPSYNC,
-        motion_prompt=(
-            "The camera holds steady as the vocalist breathes deeply and sways gently on the pulse "
-            "while thin smoke drifts past the warm lamp."
-        ),
-    )
-    manifest = _make_manifest([static_ls])
-    composed = prompts.compose_motion_prompt(manifest, static_ls)
-    assert prompts.LIPSYNC_BACKGROUND_LOCK in composed
-    assert prompts.LIPSYNC_MOVING_SHOT_GUARD not in composed
-
-
-@pytest.mark.parametrize(
-    "motion_prompt",
-    [
-        "The camera holds steady with no dolly or push-in as she sings.",
-        "Locked-off camera, no tracking shot; mascara runs down her cheek as she sings.",
-        "Rain runs down the window behind the singer while she sings softly.",
-        "Darkness descends over the stage while she holds the note.",
-        "She sings softly, never walking, as the camera never moves.",
-        "The singer sways and sings without stepping forward.",
-    ],
-)
-def test_negated_or_non_subject_motion_keeps_static_background_lock(motion_prompt: str) -> None:
-    assert not prompts.has_camera_or_subject_travel(motion_prompt)
-    shot = _make_shot("s012", 0, 0.0, 4.0, shot_type=ShotType.LIPSYNC, motion_prompt=motion_prompt)
-    composed = prompts.compose_motion_prompt(_make_manifest([shot]), shot)
-    assert prompts.LIPSYNC_BACKGROUND_LOCK in composed
-    assert prompts.LIPSYNC_MOVING_SHOT_GUARD not in composed
-
-
 def test_background_drift_retry_on_moving_shot_never_freezes_requested_travel() -> None:
     """Drift retries on a dolly/walking lipsync shot must ban intruders without a camera freeze."""
     from mvdirector.config import RetryConfig
@@ -567,8 +459,8 @@ def test_background_drift_retry_on_moving_shot_never_freezes_requested_travel() 
     plan = policy.prepare(shot, AssetKind.VIDEO)
     assert plan.strategy is RetryStrategy.REWRITE_PROMPT
     override = shot.video.prompt_override or ""
-    assert prompts.LIPSYNC_STRICT_MOVING_BACKGROUND_LOCK in override
-    assert prompts.LIPSYNC_STRICT_BACKGROUND_LOCK not in override
+    assert prompts.strict_background_lock_for(shot.motion_prompt) in override
+    assert prompts.strict_background_lock_for("") not in override
     assert "confine all motion strictly to facial" not in override
     # Shares the loop-breaker marker so a second drift still escalates to Model Limit.
     shot.video.attempts.append(

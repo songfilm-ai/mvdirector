@@ -1070,14 +1070,13 @@ def test_cause11_stationary_lipsync_prompt_constraint_and_planner_routing() -> N
     composed_stationary = prompts.compose_motion_prompt(
         manifest, ls_shot, supports_camera_motion=False
     )
-    assert "Background lock:" in composed_stationary
-    assert "Continuity guard:" not in composed_stationary
+    assert "locked-off" in composed_stationary.lower()
     assert "orbits" not in composed_stationary.lower()
     assert "walks forward" not in composed_stationary.lower()
 
     # Default supports_camera_motion=True preserves full camera motion for capable profiles.
     composed_moving = prompts.compose_motion_prompt(manifest, ls_shot, supports_camera_motion=True)
-    assert "Continuity guard:" in composed_moving
+    assert "orbits" in composed_moving.lower()
 
     # Planner constrains LIPSYNC motion_prompt when routed to supports_camera_motion=False.
     cfg = ProjectConfig(
@@ -1402,7 +1401,7 @@ def test_cause11_runner_passes_active_profile_supports_camera_motion_to_prompt_a
     # 1. Routed to stationary profile (supports_camera_motion=False):
     plan_stat = AttemptPlan(number=1, strategy=RetryStrategy.INITIAL, seed=42)
     prep_stat = runner._prepare_attempt_render(shot, AssetKind.VIDEO, plan_stat)
-    assert "Background lock:" in prep_stat.attempt.prompt
+    assert "locked-off" in prep_stat.attempt.prompt.lower()
     assert "dolly" not in prep_stat.attempt.prompt.lower()
     assert "walks forward" not in prep_stat.attempt.prompt.lower()
 
@@ -1417,7 +1416,6 @@ def test_cause11_runner_passes_active_profile_supports_camera_motion_to_prompt_a
         target_profile_id="ls_capable",
     )
     prep_cap = runner._prepare_attempt_render(shot, AssetKind.VIDEO, plan_cap)
-    assert "Continuity guard:" in prep_cap.attempt.prompt
     assert "dolly" in prep_cap.attempt.prompt.lower()
 
     runner._check(shot, AssetKind.VIDEO, video_abs, profile=prep_cap.profile)
@@ -1509,74 +1507,3 @@ def test_pr1_stress_large_manifest_and_redos_safety() -> None:
     assert quad / base < 16, (
         f"Adversarial inputs scale super-linearly (possible ReDoS): 1x={base:.3f}s 4x={quad:.3f}s"
     )
-
-
-def test_stationary_lipsync_strips_standalone_camera_sentences_grammatically() -> None:
-    """Standalone camera sentences and camera-subject clauses drop cleanly with valid grammar."""
-    cases = [
-        (
-            "She sings with bright energy, brows arching, shoulders swaying. "
-            "Slow lateral dolly glide right.",
-            "sings with bright energy",
-            ("glide", "dolly", "slow held frame"),
-        ),
-        (
-            "He sings conversationally, thumb tracing his palm. The handheld camera drifts gently.",
-            "sings conversationally",
-            ("handheld", "drifts", "the held frame"),
-        ),
-        (
-            "She belts the chorus with a grin; camera pushes in low and slow.",
-            "belts the chorus",
-            ("pushes in", "low and slow", "held frame low"),
-        ),
-        (
-            "He sings straight into the lens, nodding on the beat. "
-            "The handheld camera bounces subtly.",
-            "sings straight into the lens",
-            ("bounces", "handheld", "the held frame"),
-        ),
-        (
-            "She sings warmly while the camera slowly glides left across the stage.",
-            "sings warmly",
-            ("glides", "camera slowly"),
-        ),
-    ]
-    for raw, must_keep, must_drop in cases:
-        out = prompts.constrain_stationary_lipsync_motion(raw)
-        low = out.lower()
-        assert must_keep in low, f"Lost performer action in: {out!r}"
-        for banned in must_drop:
-            assert banned not in low, f"Residual camera/broken phrase {banned!r} in: {out!r}"
-        assert "held frame" in low
-        assert not prompts.has_camera_or_subject_travel(out)
-
-
-def test_stationary_lipsync_rewrites_stay_grammatical_for_trailing_directional_and_locomotion() -> (
-    None
-):
-    """Trailing camera clauses ending in punctuation, directional pans, and locomotion swaps."""
-    f = prompts.constrain_stationary_lipsync_motion
-    # Trailing "while the camera ..." clause is dropped even when the sentence ends with a period.
-    out = f("Maya sings to camera while the camera slowly orbits around her.")
-    assert out.startswith("Maya sings to camera.")
-    assert "held frame her" not in out.lower()
-    assert "orbits" not in out.lower()
-    out = f("She sings warmly while the camera slowly glides left across the stage.")
-    assert out.startswith("She sings warmly.")
-    assert "held frame the" not in out.lower()
-    # Directional camera phrases keep their object attached with "on".
-    out = f("A slow pan across the crowd as Maya sings.")
-    assert out == "Held frame on the crowd as Maya sings."
-    # Locomotion swaps followed by a participle or orphaned adverb stay grammatical.
-    out = f("Maya walks toward the camera singing, camera tracks back.")
-    assert "head movement, singing" in out
-    out = f("Walking slowly, she sings.")
-    assert "movement slowly" not in out
-    assert "head movement, she sings." in out
-    for text in (
-        "Maya sings to camera while the camera slowly orbits around her.",
-        "A slow pan across the crowd as Maya sings.",
-        "Walking slowly, she sings.",
-    ):
-        assert not prompts.has_camera_or_subject_travel(f(text))

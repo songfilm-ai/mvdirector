@@ -830,10 +830,16 @@ def rewrite_flagged_shots(
             flagged_fields = {f.field for f in shot_findings}
             updated = False
             if "still_prompt" in flagged_fields and item.still_prompt.strip():
-                shot.still_prompt = item.still_prompt.strip()
+                cleaned_still = item.still_prompt.strip()
+                shot.still_prompt = cleaned_still
+                if shot.spec is not None:
+                    shot.spec = shot.spec.model_copy(update={"still_scene": cleaned_still})
                 updated = True
             if "motion_prompt" in flagged_fields and item.motion_prompt.strip():
-                shot.motion_prompt = item.motion_prompt.strip()
+                cleaned_motion = item.motion_prompt.strip()
+                shot.motion_prompt = cleaned_motion
+                if shot.spec is not None:
+                    shot.spec = shot.spec.model_copy(update={"motion_action": cleaned_motion})
                 updated = True
             if updated:
                 rewritten_ids.append(shot.id)

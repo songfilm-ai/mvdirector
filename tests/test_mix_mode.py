@@ -395,7 +395,7 @@ def test_mix_theme_request_defaults_to_non_cinematic_brief_and_text_free_rules(
     assert "cinematic" not in llm.prompts[0].lower()
     system = llm.calls[0]
     assert "never hex" in system and "avoid signage" in system
-    assert "not even to exclude them" in system
+    assert "readable text overlays" in system
 
 
 def test_mix_fallback_themes_follow_text_free_theme_rules() -> None:

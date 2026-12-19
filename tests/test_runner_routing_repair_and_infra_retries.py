@@ -305,7 +305,8 @@ def test_tight_object_insert_prioritizes_prop_plate_and_drops_wide_room_plate(
     project.config.comfy.reference_notation = "tags"
 
     # Case 1: PERFORMANCE tight prop insert drops wide room set_image & set_spot_image,
-    # drops face.png, and orders prop_image BEFORE character wardrobe reference_image.
+    # drops face.png, and keeps reference indices aligned with actual workflow slot order
+    # (reference_image -> slot 1 / @image1, prop_image -> slot 2 / @image2).
     perf_shot = manifest.shots[0]
     perf_shot.type = ShotType.PERFORMANCE
     perf_shot.framing = Framing.CLOSE_UP
@@ -351,8 +352,8 @@ def test_tight_object_insert_prioritizes_prop_plate_and_drops_wide_room_plate(
     assert "13" not in perf_graph
 
     perf_prompt = perf_shot.still.attempts[0].prompt
-    assert "@image1 shows the hero prop (Brass Watch)" in perf_prompt
-    assert "@image2 shows the singer" in perf_prompt
+    assert "@image1 shows Elena's appearance" in perf_prompt
+    assert "@image2 shows the hero prop (Brass Watch)" in perf_prompt
     assert "spatial spot plate" not in perf_prompt
 
     # Case 2: BROLL tight object insert drops wide room set_image so prop_image wins.
@@ -378,9 +379,8 @@ def test_tight_object_insert_prioritizes_prop_plate_and_drops_wide_room_plate(
     assert upload_map_broll[broll_graph["10"]["inputs"]["image"]] == "watch.png"
     assert "11" not in broll_graph  # set_spot_image dropped
     assert "@image1 shows the hero prop (Brass Watch)" in broll_insert.still.attempts[0].prompt
-    assert "Setting: Jazz Club (tight close-up; keep distant room elements out of frame)." in (
-        broll_insert.still.attempts[0].prompt
-    )
+    assert "Setting: Jazz Club." in broll_insert.still.attempts[0].prompt
+    assert "Dim brick cellar" not in broll_insert.still.attempts[0].prompt
 
 
 def test_reference_routing_negative_boundaries_preserve_face_and_set_plates(

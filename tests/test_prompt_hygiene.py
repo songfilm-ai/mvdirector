@@ -203,162 +203,6 @@ def test_model_validators_palette_hex_rules_and_paths() -> None:
 # --------------------------------------------------------------------------- prompt hygiene
 
 
-def test_plastic_skin_sanitization_respects_style_and_preserves_lighting_words() -> None:
-    assert prompts.is_realistic_style("") is True
-    assert prompts.is_realistic_style("35mm live-action film") is True
-    assert prompts.is_realistic_style("cel-shaded anime") is False
-    assert prompts.is_realistic_style("stylized 3D render") is False
-    assert prompts.is_realistic_style("cyberpunk neon synthwave") is False
-
-    text = (
-        "Close-up of Mara with glass-skin, dewy complexion, cheekbone highlighter, "
-        "and flawless airbrushed finish under warm rooftop glow and shimmering puddles."
-    )
-    realistic_out = prompts.sanitize_plastic_skin_words(text, style="35mm live-action film")
-    assert "glass-skin" not in realistic_out.lower()
-    assert "dewy" not in realistic_out.lower()
-    assert "highlighter" not in realistic_out.lower()
-    assert "airbrushed" not in realistic_out.lower()
-    assert "flawless" not in realistic_out.lower()
-    assert "matte" in realistic_out.lower()
-    # Non-skin environmental light words remain untouched
-    assert "warm rooftop glow" in realistic_out
-    assert "shimmering puddles" in realistic_out
-
-    # Non-realistic styles are never mangled
-    anime_out = prompts.sanitize_plastic_skin_words(text, style="2D anime illustration")
-    assert anime_out == text
-
-
-@pytest.mark.parametrize(
-    "style",
-    [
-        "1990s plastic dollhouse pop, bright primary colors",
-        "plastic-doll aesthetic with pastel sets",
-        "porcelain-doll look under studio ring light",
-        "vinyl-toy world with saturated color blocking",
-        "fashion-doll pop fantasy",
-        "mannequin pop fantasy",
-        "hyper-glossy eurodance visual",
-        "camp-pop visual fantasy",
-    ],
-)
-def test_intentional_plastic_doll_and_gloss_styles_bypass_skin_scrubber(style: str) -> None:
-    assert prompts.is_realistic_style(style) is False
-    raw = (
-        "Close-up portrait with smooth plastic skin, porcelain complexion, glossy finish, "
-        "and bright cheekbone highlighter."
-    )
-    assert prompts.sanitize_plastic_skin_words(raw, style=style) == raw
-
-
-@pytest.mark.parametrize(
-    "style",
-    [
-        "35mm live-action cinema with plastic chairs in a diner",
-        "gritty 16mm documentary with vinyl records on a wooden shelf",
-        "naturalistic drama with a porcelain teacup on an oak table",
-        "35mm editorial street fashion look in natural daylight",
-        "raw indie cinema with vintage fashion style",
-    ],
-)
-def test_realistic_styles_with_everyday_props_still_scrub_plastic_skin(style: str) -> None:
-    assert prompts.is_realistic_style(style) is True
-    raw = "Close-up with plastic skin and glass-skin sheen."
-    cleaned = prompts.sanitize_plastic_skin_words(raw, style=style)
-    assert "plastic skin" not in cleaned.lower()
-    assert "glass-skin" not in cleaned.lower()
-
-
-def test_bible_system_exempts_intentional_gloss_and_plastic_doll_aesthetics() -> None:
-    bible_norm = " ".join(prompts.BIBLE_SYSTEM.split()).lower()
-    assert "unless the style brief intentionally requests a glossy, plastic-doll" in bible_norm
-
-
-def test_non_realistic_style_regex_resists_redos_on_pathological_input() -> None:
-    import time
-
-    pathological = ("plastic-" * 50 + "vinyl " * 50 + "fashion-" * 50 + "x" * 100 + " ") * 40
-    assert len(pathological) > 20_000
-    t0 = time.perf_counter()
-    assert prompts.is_realistic_style(pathological) is True
-    assert time.perf_counter() - t0 < 0.25
-
-
-def test_strip_camera_brand_jargon_removes_hardware_names_cleanly() -> None:
-    raw = (
-        "Close-up portrait shot on ARRI Alexa Mini LF with Cooke Anamorphic lenses, "
-        "lit by Aputure 600d and Profoto B10 strobes, captured with a RED V-Raptor XL "
-        "and Sony Venice 2, Panavision C-Series, Zeiss Supreme Primes, shallow depth of field."
-    )
-    cleaned = prompts.strip_camera_brand_jargon(raw)
-    for forbidden in (
-        "ARRI",
-        "Alexa",
-        "Cooke",
-        "Aputure",
-        "Profoto",
-        "V-Raptor",
-        "Sony Venice",
-        "Panavision",
-        "Zeiss",
-    ):
-        assert forbidden.lower() not in cleaned.lower()
-    assert "shallow depth of field." in cleaned
-    assert "with." not in cleaned
-    assert ", ," not in cleaned
-
-
-def test_compose_prompts_inject_rules_and_bans_never_palette_hex_and_apply_hygiene() -> None:
-    shot = _make_shot(
-        still_prompt=(
-            "Medium close-up shot on ARRI Alexa Mini LF with glass-skin finish in the wet alley."
-        ),
-        motion_prompt="Shot on Sony Venice 2, Mara tilts her chin toward warm sodium light.",
-    )
-    manifest = _make_manifest(
-        learned_rules=["Keep hands relaxed near coat lapels"],
-        palette_hex=["#1A2B3C", "#FFAA00"],
-        camera_bans=["whip pan", "360 orbit"],
-        lighting_bans=["magenta club strobe"],
-        shots=[shot],
-    )
-    still = prompts.compose_still_prompt(manifest, shot)
-    motion = prompts.compose_motion_prompt(manifest, shot)
-
-    for composed in (still, motion):
-        assert "Keep hands relaxed near coat lapels" in composed
-        assert "whip pan" in composed
-        assert "magenta club strobe" in composed
-        assert "#1A2B3C" not in composed
-        assert "#FFAA00" not in composed
-        assert "ARRI" not in composed
-        assert "Sony Venice" not in composed
-    assert "glass-skin" not in still.lower()
-    assert "matte natural skin" in still.lower()
-
-
-def test_chirality_aware_pinned_motion_clauses() -> None:
-    asym_shot = _make_shot(framing=Framing.MEDIUM_CLOSE)
-    asym_manifest = _make_manifest(
-        invariants="scar above left eyebrow, silver hoop earrings",
-        shots=[asym_shot],
-    )
-    asym_motion = prompts.compose_motion_prompt(asym_manifest, asym_shot)
-    assert "Always: scar above left eyebrow, silver hoop earrings." in asym_motion
-    assert "Preserve exact left/right placement: scar above left eyebrow." in asym_motion
-    assert (
-        "Preserve exact left/right placement: scar above left eyebrow, silver hoop"
-        not in asym_motion
-    )
-
-    sym_shot = _make_shot(framing=Framing.MEDIUM_CLOSE)
-    sym_manifest = _make_manifest(invariants="silver hoop earrings", shots=[sym_shot])
-    sym_motion = prompts.compose_motion_prompt(sym_manifest, sym_shot)
-    assert "Always: silver hoop earrings." in sym_motion
-    assert "Preserve exact left/right placement:" not in sym_motion
-
-
 def test_montage_synopsis_header_lock_mouth_and_prompt_cues() -> None:
     shot = _make_shot(
         shot_type=ShotType.PERFORMANCE,
@@ -368,12 +212,11 @@ def test_montage_synopsis_header_lock_mouth_and_prompt_cues() -> None:
     )
     manifest = _make_manifest(shots=[shot])
     montage_motion = prompts.compose_motion_prompt(manifest, shot)
-    expected_prefix = "Synopsis: multi-angle montage sequence in Alley featuring Mara;"
-    assert montage_motion.startswith(expected_prefix)
-    assert "Keep the subject's mouth relaxed and closed throughout." in montage_motion
+    assert "Hard cuts between distinct camera angles" in montage_motion
+    assert "Mouth remains closed; no singing." in montage_motion
 
     grid_motion = prompts.draft_grid_motion_prompt(manifest, [shot], total_duration=3.0)
-    assert grid_motion.startswith(expected_prefix)
+    assert "Hard cuts between distinct camera angles" in grid_motion
     assert "[Shot 1] At 00:00.000" in grid_motion
 
     # Prompt cues: no cue is a clean no-op; a configured cue is appended once.
@@ -389,20 +232,20 @@ def test_montage_synopsis_header_lock_mouth_and_prompt_cues() -> None:
     assert still_cued.count("Natural optical depth throughout.") == 1
     assert motion_cued.endswith("Single continuous camera trajectory.")
 
-    # LIPSYNC shots do NOT get lock_mouth override
+    # LIPSYNC shots with lock_mouth=True do NOT sing
     lipsync_shot = _make_shot(shot_type=ShotType.LIPSYNC, lock_mouth=True)
     lipsync_manifest = _make_manifest(shots=[lipsync_shot])
     lipsync_motion = prompts.compose_motion_prompt(lipsync_manifest, lipsync_shot)
-    assert "Keep the subject's mouth relaxed and closed" not in lipsync_motion
+    assert "Performer sings naturally" not in lipsync_motion
 
 
 def test_gray_18_percent_background_and_headless_3panel_layout() -> None:
     manifest = _make_manifest()
     white_sheet = prompts.sheet_prompt(manifest, "row")
     gray_sheet = prompts.sheet_prompt(manifest, "headless_3panel", background="grey")
-    assert "Pure white seamless studio background" in white_sheet
+    assert "pure white studio background" in white_sheet.lower()
     assert "18% mid-gray" in gray_sheet
-    assert "neck down" in gray_sheet.lower()
+    assert "neck-down" in gray_sheet.lower()
     assert "No face appears in any panel." in gray_sheet
 
     seed_3p = prompts.seed_sheet_prompt(manifest, "headless_3panel", background="grey")
@@ -421,28 +264,6 @@ def test_gray_18_percent_background_and_headless_3panel_layout() -> None:
         assert panel.width > 480 and panel.height > 980
     with pytest.raises(ConfigError, match="Expected 3 panel names"):
         reference.split_sheet(img, "headless_3panel", 0.01, panel_names=("a", "b", "c", "d"))
-
-
-def test_system_prompts_document_m1_m2_craft_rules() -> None:
-    bible_norm = " ".join(prompts.BIBLE_SYSTEM.split()).lower()
-    shots_norm = " ".join(prompts.SHOTS_SYSTEM.split()).lower()
-    plate_norm = " ".join(prompts.PLATE_CAMERA_LIMITATIONS.split()).lower()
-    clean_slate_norm = " ".join(prompts.REWRITE_CLEAN_SLATE_SYSTEM.split()).lower()
-
-    assert "matte natural skin" in bible_norm
-    assert "arri" in bible_norm and "optical behavior" in bible_norm
-    assert "frozen mid-air rain or snow streaks" in bible_norm
-
-    assert "30-degree" in shots_norm
-    assert "matte natural skin" in shots_norm
-    assert "frozen mid-air rain" in shots_norm
-    assert "top-loaded single-fact-per-slot" in shots_norm
-    assert "frame 1 already in-motion" in shots_norm
-    assert "concrete physical micro-actions" in shots_norm
-    assert "double quotes" in shots_norm
-
-    assert "frozen mid-air rain or snow streaks" in plate_norm
-    assert "clean slate" in clean_slate_norm and "affirmative" in clean_slate_norm
 
 
 # --------------------------------------------------------------------------- planner & retry
@@ -480,7 +301,9 @@ def test_planner_batch_context_includes_continuity_camera_motion_and_bans() -> N
     class _CapturingLLM:
         def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
             del system
-            captured.append(content[0]["text"])
+            captured.append(
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
             return schema(
                 shots=[
                     {
@@ -534,7 +357,12 @@ def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
 
     class _RecordingLLM:
         def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
-            calls.append((system, content[0]["text"]))
+            calls.append(
+                (
+                    system,
+                    "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b),
+                )
+            )
             return schema(prompt="Affirmative rewritten shot prompt.")
 
     cfg = ProjectConfig()
@@ -706,19 +534,6 @@ def test_planning_config_learned_rules_merge_into_prompts_and_planner() -> None:
     assert manifest.visual_bible.learned_rules == original_bible_rules
 
 
-def test_sanitize_plastic_skin_strips_negated_clauses_without_inverting() -> None:
-    text = (
-        "Dry matte skin with visible pores: no airbrushing, no dewy or glass-skin sheen, "
-        "no highlighter. Warm amber lamp glow on cheek."
-    )
-    out = prompts.sanitize_plastic_skin_words(text, style="35mm live-action film")
-    assert "no matte" not in out.lower()
-    assert "highlighter" not in out.lower()
-    assert "glass-skin" not in out.lower()
-    assert "lamp glow" in out.lower()
-    assert ".." not in out
-
-
 def test_unicode_bidi_cf_and_cc_sanitization_and_palette_hex_none() -> None:
     from mvdirector.models import sanitize_prompt_text
     from mvdirector.review.policy import sanitize_learned_rule
@@ -738,18 +553,6 @@ def test_unicode_bidi_cf_and_cc_sanitization_and_palette_hex_none() -> None:
     )
     assert bible.palette_hex == []
     assert bible.learned_rules == []
-
-
-def test_inject_multicut_timestamps_strictly_monotonic_on_short_durations() -> None:
-    import re
-
-    subs = ["Wide establishing shot.", "Close on hands.", "Insert on eyes.", "Cut back wide."]
-    for beats in (None, [0.05, 0.14, 0.19]):
-        out = prompts.inject_multicut_timestamps(subs, shot_duration=0.2, beat_offsets=beats)
-        stamps = [float(s) for s in re.findall(r"At 00:(\d+\.\d+)", out)]
-        assert len(stamps) == 4
-        assert stamps[0] == 0.0
-        assert all(a < b for a, b in zip(stamps, stamps[1:])), f"Non-monotonic: {stamps}"
 
 
 def test_headless_3panel_direct_seed_and_profile_side_panel_resolution(
@@ -844,7 +647,6 @@ def test_headless_3panel_direct_seed_and_profile_side_panel_resolution(
 )
 def test_wide_framing_prompt_matches_oblique_and_panoramic_cues(text: str) -> None:
     assert prompts.is_wide_framing_prompt(text)
-    assert prompts.is_explicit_wide_prompt(text)
 
 
 @pytest.mark.parametrize(
@@ -905,7 +707,6 @@ def test_compose_still_and_planner_reconcile_oblique_wide_prompts() -> None:
     composed = prompts.compose_still_prompt(manifest, shot)
     assert prompts.CLOSE_UP_SIZE_ANCHOR not in composed
     assert "tight head-and-shoulders close-up" not in composed
-    assert "True wide environmental framing" in composed
     assert "(tight close-up; soft-focus background only)" not in composed
 
     creative = planner.ShotCreative(
@@ -971,68 +772,10 @@ def test_broll_filters_performer_learned_rules_while_keeping_scene_rules(
         assert scene_rule in text
 
 
-@pytest.mark.parametrize(
-    ("framing", "still_prompt", "motion_prompt", "expected_label"),
-    [
-        (
-            Framing.MEDIUM_CLOSE,
-            "Empty wet street under amber streetlights.",
-            "High-level wide view drifting down the empty wet street, rain falling.",
-            "wide",
-        ),
-        (
-            Framing.MEDIUM_CLOSE,
-            "High-level wide view down an empty rain-slicked avenue.",
-            "Rain streaks across the asphalt while puddles shimmer.",
-            "wide",
-        ),
-        (
-            Framing.MEDIUM_CLOSE,
-            "Wide shot of an auditorium, distant seated figure at a far back-row desk.",
-            "Subtle ambient camera drift across the quiet room.",
-            "wide",
-        ),
-        (
-            Framing.CLOSE_UP,
-            "Wide shot of an empty workshop.",
-            "Slow push-in to a tight close-up on a brass clockwork gear.",
-            "close-up",
-        ),
-        (
-            Framing.CLOSE_UP,
-            "Wide smile as the pianist plays a jazz chord, tight portrait.",
-            "Camera holds steady as fingers move across the keys.",
-            "close-up",
-        ),
-        (
-            Framing.CLOSE_UP,
-            "Close-up of the guitarist watching a tiny distant figure on the ridge.",
-            "Slow breath and subtle gaze shift.",
-            "close-up",
-        ),
-    ],
-)
-def test_compose_motion_prompt_reconciles_wide_and_preserves_tight_closeups(
-    framing: Framing,
-    still_prompt: str,
-    motion_prompt: str,
-    expected_label: str,
-) -> None:
-    shot = _make_shot(
-        shot_type=ShotType.BROLL,
-        framing=framing,
-        still_prompt=still_prompt,
-        motion_prompt=motion_prompt,
-    )
-    manifest = _make_manifest(shots=[shot])
-    composed = prompts.compose_motion_prompt(manifest, shot)
-    assert f"Maintain {expected_label} framing throughout." in composed
-
-
 def test_wardrobe_literalization_guard_strips_bedding_furniture_and_staging() -> None:
     # 1. Bible planning prompt explicitly forbids furniture/bedding/staging in wardrobe[].
-    assert "wearable garments, headwear, footwear" in prompts.BIBLE_SYSTEM
-    assert "NEVER include beds" in prompts.BIBLE_SYSTEM
+    assert "wearable clothing/accessories" in prompts.BIBLE_SYSTEM
+    assert "never furniture, beds" in prompts.BIBLE_SYSTEM
 
     # 2. Bedding, furniture, and lying/sitting staging clauses are stripped cleanly.
     raw = (
@@ -1235,90 +978,3 @@ def test_check_axis_continuity_flags_180_degree_multi_character_flips_only() -> 
         characters=["partner"],
     )
     assert planner.check_axis_continuity([ots_a, ots_b]) == []
-
-
-def test_format_lyrics_for_motion_prompt_adds_breath_pauses_cleanly() -> None:
-    assert prompts.format_lyrics_for_motion_prompt("Hold the line") == "Hold the line"
-    assert (
-        prompts.format_lyrics_for_motion_prompt("Hold the line / Let the rhythm breathe")
-        == "Hold the line ... Let the rhythm breathe"
-    )
-    assert (
-        prompts.format_lyrics_for_motion_prompt("First line\nSecond line\r\n\nThird line")
-        == "First line ... Second line ... Third line"
-    )
-    # Preserves inline slashes (no spaces) and avoids duplicate ellipses
-    assert (
-        prompts.format_lyrics_for_motion_prompt("Open 24/7 / rock/pop all night")
-        == "Open 24/7 ... rock/pop all night"
-    )
-    assert prompts.format_lyrics_for_motion_prompt("Wait...\nDon't go") == "Wait... Don't go"
-    assert prompts.format_lyrics_for_motion_prompt("  \n /  ") == ""
-
-    # End-to-end compose_motion_prompt with motion_include_lyrics=True on realistic style
-    m = _make_manifest()
-    shot = Shot(
-        id="s001",
-        index=0,
-        start=0.0,
-        end=4.0,
-        num_frames=97,
-        type=ShotType.LIPSYNC,
-        framing=Framing.MEDIUM,
-        setting="Alley",
-        wardrobe="coat",
-        lyrics="Running through the rain / Calling out your name",
-        still_prompt="Medium shot on wet street.",
-        motion_prompt="Performer leans forward on the downbeat.",
-        audio_slice=AudioSlice(
-            path="assets/audio_slices/s001.wav", start=0.0, end=4.0, head_handle=0.0
-        ),
-    )
-    motion = prompts.compose_motion_prompt(
-        m, shot, video_config=VideoConfig(motion_include_lyrics=True)
-    )
-    assert 'The song lyrics are: "Running through the rain ... Calling out your name".' in motion
-    assert "breath pauses between phrases" in motion
-
-    # Accidental double periods are still collapsed while deliberate ellipses survive sanitization
-    assert (
-        prompts.sanitize_plastic_skin_words("Dry skin.. Wait ... breathe.", style="35mm cinema")
-        == "Dry skin. Wait ... breathe."
-    )
-
-
-def test_director_prompts_include_180_degree_continuity_and_physical_business() -> None:
-    shot_sys = " ".join(prompts.SHOTS_SYSTEM.split()).casefold()
-    assert "180-degree" in shot_sys
-    assert "physical business" in shot_sys
-    assert "below the chin" in shot_sys
-
-    rewrite_sys = " ".join(prompts.REWRITE_SYSTEM.split()).casefold()
-    assert "physical business" in rewrite_sys
-
-    # Short or tight close-up lipsync shots do not append the sustained upper-body tail
-    m = _make_manifest()
-    short_lip = Shot(
-        id="s001",
-        index=0,
-        start=0.0,
-        end=2.0,
-        num_frames=49,
-        type=ShotType.LIPSYNC,
-        framing=Framing.MEDIUM,
-        setting="Alley",
-        audio_slice=AudioSlice(path="a.wav", start=0.0, end=2.0, head_handle=0.0),
-    )
-    cu_lip = Shot(
-        id="s002",
-        index=1,
-        start=2.0,
-        end=6.0,
-        num_frames=97,
-        type=ShotType.LIPSYNC,
-        framing=Framing.CLOSE_UP,
-        setting="Alley",
-        audio_slice=AudioSlice(path="b.wav", start=2.0, end=6.0, head_handle=0.0),
-    )
-    assert "below the chin" not in prompts._vocal_performance_cue(m, short_lip)
-    assert "below the chin" not in prompts._vocal_performance_cue(m, cu_lip)

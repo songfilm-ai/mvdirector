@@ -316,7 +316,7 @@ def test_build_manifest_solo_track_with_harmonies_and_costar_never_routes_duet()
                     ],
                     settings=[SetReply(name="Pier", description="Foggy wooden harbor pier")],
                 )
-            text = content[0]["text"]
+            text = "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             batch_prompts.append(text)
             ids = re.findall(r"- id=(s\d+) .*?type=(\w+)", text)
             return ShotBatchReply(

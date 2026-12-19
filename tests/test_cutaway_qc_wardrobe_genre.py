@@ -361,6 +361,64 @@ def test_cutaway_builder_screens_adversarial_people_cast_and_negative_fragments(
     assert "uninhabited Subway Platform" in shot.still_prompt
 
 
+@pytest.mark.parametrize(
+    ("prop_id", "prop_name"),
+    [
+        ("brass_clock_hands", "Brass clock hands"),
+        ("watch_face", "Gilded watch face"),
+        ("hour_minute_hands", "Hour and minute hands"),
+        ("carved_flute", "Hand-carved wooden flute"),
+        ("cats_eye_marble", "Cat's-eye glass marble"),
+        ("porcelain_figure", "Porcelain chess figure"),
+    ],
+)
+def test_cutaway_preserves_inanimate_body_part_compound_props(prop_id: str, prop_name: str) -> None:
+    shot = _make_shot(
+        "s003b",
+        0,
+        shot_type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        section="Bridge",
+        setting="Old Workshop",
+        intensity=0.45,
+        props=[prop_id],
+    )
+    bible = VisualBible(
+        settings=[SetDesign(name="Old Workshop", description="Dusty timber shelves")],
+        props=[PropDesign(id=prop_id, name=prop_name, sections=["Bridge"])],
+    )
+
+    planner.apply_rule_based_cutaway(
+        shot,
+        bible,
+        characters={"lead": Character(name="Ronan", appearance="Dark wool coat")},
+        allow_bible_prop_lookup=True,
+    )
+
+    assert shot.props == [prop_id]
+    assert prop_name.lower() in shot.still_prompt.lower()
+    assert not prompts.is_hands_detail_prompt(shot.still_prompt)
+
+
+@pytest.mark.parametrize(
+    "unsafe_fragment",
+    [
+        "her clock hands",
+        "Ronan's watch face",
+        "trembling hands on a counter",
+        "weary face in the window",
+        "wide eyes staring ahead",
+        "no clock hands",
+    ],
+)
+def test_cutaway_still_rejects_human_body_parts_cast_and_negations(
+    unsafe_fragment: str,
+) -> None:
+    chars = {"lead": Character(name="Ronan", appearance="Dark wool coat")}
+    assert planner._sanitize_cutaway_fragment(unsafe_fragment, chars) == ""
+    assert prompts.is_hands_detail_prompt("Close-up of trembling hands gripping a brass compass.")
+
+
 def test_cutaway_rescue_rolls_back_atomically_if_builder_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

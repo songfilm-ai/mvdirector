@@ -146,7 +146,7 @@ class _StubPlannerLLM:
                 rules=["Keep steady"],
             )
         assert schema is ShotBatchReply
-        text = content[0]["text"]
+        text = "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
         ids = list(dict.fromkeys(re.findall(r"\b(s\d+)\b", text)))
         return ShotBatchReply.model_validate(
             {

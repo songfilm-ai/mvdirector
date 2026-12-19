@@ -500,7 +500,7 @@ def test_axis_metadata_reaches_still_prompt_after_repair() -> None:
     assert "screen-right" not in prompt_b
 
     b.ots_shoulder = "right"
-    assert "right shoulder" in prompts.compose_still_prompt(manifest, b)
+    assert "over-the-right-shoulder" in prompts.compose_still_prompt(manifest, b)
 
     # Planner prose that already states the direction is not duplicated.
     b.still_prompt = "Bea glances toward screen left over the right shoulder of Alex."

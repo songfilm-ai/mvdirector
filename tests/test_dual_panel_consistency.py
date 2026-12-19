@@ -238,8 +238,8 @@ def test_compose_still_prompt_describes_dual_panel_face_and_body_in_prose_and_ta
         reference_notation="tags",
         bound_references=["reference_image", "reference_face"],
     )
-    assert "@image1 shows the singer" in tagged
-    assert "@image2 shows a close-up of the singer's face" in tagged
+    assert "@image1 shows The Architect's appearance" in tagged
+    assert "@image2 shows The Architect's close-up facial features" in tagged
 
 
 def test_compose_still_prompt_preserves_plate_note_for_single_ref_plus_set(
@@ -256,11 +256,9 @@ def test_compose_still_prompt_preserves_plate_note_for_single_ref_plus_set(
     )
     assert "The first reference image shows" not in prose
     assert "Picture 1 defines The Architect's appearance" in prose
-    assert (
-        "Picture 2 defines the location (preserve its architectural materials and palette" in prose
-    )
+    assert "Picture 2 defines the location environment" in prose
 
-    # Without bound_references on an eye-level medium shot, PLATE_NOTE is preserved verbatim.
+    # Without bound_references on an eye-level medium shot, attached plate note is emitted.
     medium_shot = shot.model_copy(
         update={
             "framing": Framing.MEDIUM,
@@ -274,7 +272,7 @@ def test_compose_still_prompt_preserves_plate_note_for_single_ref_plus_set(
         reference_notation="prose",
         bound_references=None,
     )
-    assert prompts.PLATE_NOTE in unbound_medium
+    assert "The attached location plate defines the location environment." in unbound_medium
 
 
 def test_vision_prompts_enforce_reference_sheet_garment_fidelity_and_priority() -> None:
@@ -301,9 +299,7 @@ def test_compose_still_prompt_numbers_dual_panel_plus_set_plate_without_contradi
     assert "The first reference image shows" not in prose
     assert "Picture 1 defines The Architect's appearance" in prose
     assert "Picture 2 defines The Architect's close-up facial features" in prose
-    assert (
-        "Picture 3 defines the location (preserve its architectural materials and palette" in prose
-    )
+    assert "Picture 3 defines the location environment" in prose
 
     medium_shot = shot.model_copy(
         update={
@@ -318,10 +314,7 @@ def test_compose_still_prompt_numbers_dual_panel_plus_set_plate_without_contradi
         reference_notation="prose",
         bound_references=["reference_image", "reference_face", "set_image"],
     )
-    assert (
-        "Picture 3 defines only the empty location "
-        "(match its layout, lighting and color grade exactly)" in prose_medium
-    )
+    assert "Picture 3 defines the location environment" in prose_medium
 
 
 def test_solo_face_fallback_skips_rear_view_shots_and_aliased_front_paths(tmp_path: Path) -> None:

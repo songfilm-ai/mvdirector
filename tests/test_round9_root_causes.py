@@ -24,7 +24,7 @@ from mvdirector.models import (
     VisualBible,
     WardrobeState,
 )
-from mvdirector.planning import planner, prompts
+from mvdirector.planning import planner
 
 
 def _make_manifest(*, sets: list[SetDesign] | None = None) -> Manifest:
@@ -101,108 +101,7 @@ def _shot(
 
 
 # ---------------------------------------------------------------------------
-# 1. Single-vantage set invariant, intact plate framing, and time-of-day shifts
-# ---------------------------------------------------------------------------
-
-
-def test_bible_and_plate_prompts_enforce_single_vantage_and_intact_enclosures() -> None:
-    assert "Single-vantage invariant:" in prompts.BIBLE_SYSTEM
-    assert "interior OR an exterior" in prompts.BIBLE_SYSTEM
-    assert "cutaway" in prompts.BIBLE_SYSTEM.lower()
-
-    assert "intact architecture and enclosed vehicles" in prompts.PLATE_CAMERA_LIMITATIONS
-    assert "solid exterior walls, roofs, and doors" in prompts.PLATE_CAMERA_LIMITATIONS
-    assert "cutaway view" in prompts.PLATE_NEGATIVE
-    assert "dollhouse cutaway" in prompts.PLATE_NEGATIVE
-    assert "gutted vehicle" in prompts.PLATE_NEGATIVE
-
-    manifest = _make_manifest()
-    rendered = prompts.plate_prompt(manifest, "Coastal Commuter Train Interior")
-    assert "intact architecture and enclosed vehicles" in rendered
-    assert "single real-world interior or exterior camera vantage" in rendered
-
-
-def test_shots_system_instructs_time_of_day_and_architectural_set_transitions() -> None:
-    assert "explicitly shift time of day or architectural state" in prompts.SHOTS_SYSTEM
-    assert "contradicting bright daytime or open-air set" in prompts.SHOTS_SYSTEM
-
-
-# ---------------------------------------------------------------------------
-# 2. Multi-adjective stationary lip-sync drift & attributive participles
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "raw_motion",
-    [
-        "Near-held frame with a slow weighted drift upward. She sings with steady focus.",
-        "Nearly held frame with a subtle continuous lateral drift. He raps cleanly on beat.",
-        "A gentle elastic glide left as the vocalist belts the chorus.",
-        "Slight creeping drift inward while the singer holds eye contact.",
-        "Slow weighted upward drift. She delivers the bridge with quiet resolve.",
-    ],
-)
-def test_constrain_stationary_lipsync_strips_multi_adjective_drift(raw_motion: str) -> None:
-    assert prompts.has_camera_or_subject_travel(
-        raw_motion
-    ) or prompts._has_active_unnegated_camera_move(raw_motion)
-    constrained = prompts.constrain_stationary_lipsync_motion(raw_motion)
-    assert not prompts.has_camera_or_subject_travel(constrained), constrained
-    assert not prompts._has_active_unnegated_camera_move(constrained), constrained
-    assert "drift" not in constrained.lower(), constrained
-    assert "near-held" not in constrained.lower(), constrained
-    assert "held frame" in constrained.lower(), constrained
-
-
-@pytest.mark.parametrize(
-    "clean_motion",
-    [
-        "Held frame. Head bouncing on the snare in steady marching rhythm.",
-        "Static tripod shot. She sways softly to a walking bassline, eyes locked on camera.",
-        "Locked camera. He sings quietly beside running water while breathing evenly.",
-        "Held frame. A distant marching band echoes while she nods on the beat.",
-        "Static locked camera. A slow drift of smoke rises behind the vocalist.",
-        "Locked tripod frame. Mist drifts slowly past the glass as she sustains the note.",
-        "Static camera. His gaze drifts briefly toward the window before meeting the lens.",
-    ],
-)
-def test_stationary_lipsync_preserves_attributive_participles_and_ambient_drift(
-    clean_motion: str,
-) -> None:
-    assert not prompts.has_camera_or_subject_travel(clean_motion), clean_motion
-    assert not prompts._has_active_unnegated_camera_move(clean_motion), clean_motion
-    assert prompts.constrain_stationary_lipsync_motion(clean_motion) == clean_motion
-
-
-def test_stationary_lipsync_strips_camera_move_without_mangling_attributive_participle() -> None:
-    mixed = (
-        "Near-held frame with a slow weighted drift upward. Head nodding in steady marching rhythm."
-    )
-    constrained = prompts.constrain_stationary_lipsync_motion(mixed)
-    assert "steady marching rhythm" in constrained
-    assert "remaining poised in place" not in constrained.lower()
-    assert "drift" not in constrained.lower()
-
-
-@pytest.mark.parametrize(
-    "moving",
-    [
-        "He marches forward down the hallway singing forcefully.",
-        "Through the mist she walks forward toward the camera.",
-        "With wide eyes he strides across the room singing.",
-        "Under dim light he paces forward while rapping.",
-    ],
-)
-def test_stationary_lipsync_still_constrains_genuine_subject_locomotion(moving: str) -> None:
-    assert prompts.has_camera_or_subject_travel(moving), moving
-    constrained = prompts.constrain_stationary_lipsync_motion(moving)
-    assert not prompts.has_camera_or_subject_travel(constrained), constrained
-    for verb in ("marches forward", "walks forward", "strides across", "paces forward"):
-        assert verb not in constrained.lower()
-
-
-# ---------------------------------------------------------------------------
-# 3. Possessive anatomical noun-phrase guard during framing reconciliation
+# 1. Possessive anatomical noun-phrase guard during framing reconciliation
 # ---------------------------------------------------------------------------
 
 

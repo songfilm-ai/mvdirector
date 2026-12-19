@@ -415,6 +415,39 @@
       "title": "AudioSlice",
       "type": "object"
     },
+    "CameraAnglePreset": {
+      "description": "Typed camera elevation/angle preset for v2.0 hybrid ShotSpec.",
+      "enum": [
+        "eye_level",
+        "low_angle",
+        "high_angle",
+        "over_the_shoulder",
+        "dutch_tilt",
+        "overhead",
+        "worms_eye"
+      ],
+      "title": "CameraAnglePreset",
+      "type": "string"
+    },
+    "CameraMove": {
+      "description": "Typed camera movement vocabulary for v2.0 hybrid ShotSpec.",
+      "enum": [
+        "static",
+        "slow_push_in",
+        "slow_pull_back",
+        "pan_left",
+        "pan_right",
+        "tilt_up",
+        "tilt_down",
+        "track_lateral",
+        "orbit",
+        "handheld_subtle",
+        "crane_rise",
+        "crane_drop"
+      ],
+      "title": "CameraMove",
+      "type": "string"
+    },
     "Character": {
       "additionalProperties": false,
       "properties": {
@@ -632,6 +665,21 @@
       "title": "DraftGridSheet",
       "type": "object"
     },
+    "FaceVisibilityMode": {
+      "description": "Typed subject face visibility for v2.0 hybrid ShotSpec.",
+      "enum": [
+        "frontal",
+        "three_quarter",
+        "profile",
+        "rear",
+        "silhouette",
+        "obscured",
+        "hands_detail",
+        "none"
+      ],
+      "title": "FaceVisibilityMode",
+      "type": "string"
+    },
     "Framing": {
       "enum": [
         "close_up",
@@ -640,6 +688,16 @@
         "wide"
       ],
       "title": "Framing",
+      "type": "string"
+    },
+    "IdentityAnchorMode": {
+      "description": "How strongly character identity text is repeated alongside visual references.",
+      "enum": [
+        "full",
+        "minimal",
+        "none"
+      ],
+      "title": "IdentityAnchorMode",
       "type": "string"
     },
     "ImageRole": {
@@ -653,6 +711,22 @@
         "illustrated_keyframe"
       ],
       "title": "ImageRole",
+      "type": "string"
+    },
+    "LightingPolarity": {
+      "description": "Typed lighting polarity so interior/exterior/mood cues never collide.",
+      "enum": [
+        "natural_daylight",
+        "golden_hour",
+        "overcast_soft",
+        "high_key_studio",
+        "neon_practical",
+        "low_key_moody",
+        "moonlit_night",
+        "candlelit_warm",
+        "silhouette_backlit"
+      ],
+      "title": "LightingPolarity",
       "type": "string"
     },
     "MixChapter": {
@@ -797,6 +871,17 @@
       "title": "ModelLimitInfo",
       "type": "object"
     },
+    "MouthStateMode": {
+      "description": "Typed performer mouth state for v2.0 hybrid ShotSpec.",
+      "enum": [
+        "singing",
+        "closed",
+        "subtle_hum",
+        "none"
+      ],
+      "title": "MouthStateMode",
+      "type": "string"
+    },
     "PaletteMode": {
       "enum": [
         "gray",
@@ -831,6 +916,12 @@
           "description": "Physical design, materials, scale in cm, and negative exclusions.",
           "title": "Description",
           "type": "string"
+        },
+        "is_plural": {
+          "default": false,
+          "description": "Whether this prop is naturally plural (e.g. gloves, boots) for clean grammar.",
+          "title": "Is Plural",
+          "type": "boolean"
         },
         "sections": {
           "description": "Parts of the song where this prop appears.",
@@ -885,6 +976,43 @@
         "score"
       ],
       "title": "QCReport",
+      "type": "object"
+    },
+    "RawPromptOverride": {
+      "additionalProperties": false,
+      "description": "Explicit raw-prompt escape hatch for power users.\n\nBypasses structured re-synthesis for the populated modality, while ALWAYS remaining\nsubject to Tier 0 Hard Constraints (content safety, physical model capabilities,\nand lipsync renderability floors).",
+      "properties": {
+        "still": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Still"
+        },
+        "motion": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Motion"
+        },
+        "bypass_structured_render": {
+          "default": true,
+          "title": "Bypass Structured Render",
+          "type": "boolean"
+        }
+      },
+      "title": "RawPromptOverride",
       "type": "object"
     },
     "ReferenceSet": {
@@ -1138,6 +1266,37 @@
           "description": "What the set looks like.",
           "title": "Description",
           "type": "string"
+        },
+        "is_exterior": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed exterior/interior flag so exterior sets never inherit indoor lighting.",
+          "title": "Is Exterior"
+        },
+        "lighting": {
+          "default": "",
+          "description": "Set-specific lighting description overriding global bible lighting.",
+          "title": "Lighting",
+          "type": "string"
+        },
+        "lighting_polarity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LightingPolarity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed lighting polarity for this set."
         },
         "set_dressing": {
           "description": "Static environmental or tabletop set-dressing items baked into the location plate (distinct from movable/interactive hero props).",
@@ -1996,6 +2155,53 @@
           "minimum": 0,
           "title": "Still Restarts",
           "type": "integer"
+        },
+        "spec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShotSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Hybrid v2.0 structured shot specification (typed axes + bounded prose)."
+        },
+        "raw_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawPromptOverride"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional raw-prompt escape hatch; bypasses structured rendering while still enforcing Tier 0 Hard Constraints."
+        },
+        "field_edit_counts": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "description": "Per-field structural QC edit counter for budget enforcement (<=2/field).",
+          "title": "Field Edit Counts",
+          "type": "object"
+        },
+        "applied_edit_fingerprints": {
+          "description": "History of applied structural QC field-edit fingerprints to prevent cycles.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Applied Edit Fingerprints",
+          "type": "array"
+        },
+        "qc_retry_cost_usd": {
+          "default": 0.0,
+          "description": "Cumulative estimated QC retry cost (USD) spent on this shot.",
+          "minimum": 0.0,
+          "title": "Qc Retry Cost Usd",
+          "type": "number"
         }
       },
       "required": [
@@ -2008,6 +2214,138 @@
         "num_frames"
       ],
       "title": "Shot",
+      "type": "object"
+    },
+    "ShotSpec": {
+      "additionalProperties": false,
+      "description": "Hybrid v2.0 shot specification: governed typed axes + bounded creative prose.\n\nTyped axes own framing, camera angle/motion, face visibility, mouth state,\nlighting polarity, and diegetic text so downstream rendering is contradiction-free\nby construction. ``still_scene`` (<=40w target) and ``motion_action`` (<=25w target)\nhold bounded subject action/composition prose checked by ``prose_axis_trespass``.",
+      "properties": {
+        "framing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Framing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "camera_angle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CameraAnglePreset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "camera_move": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CameraMove"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "face_visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FaceVisibilityMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "mouth_state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MouthStateMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "lighting_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LightingPolarity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "identity_anchor_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdentityAnchorMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "still_scene": {
+          "default": "",
+          "description": "Bounded creative scene/pose prose (<=40w target, no framing/lighting overrides).",
+          "title": "Still Scene",
+          "type": "string"
+        },
+        "motion_action": {
+          "default": "",
+          "description": "Bounded subject motion prose (<=25w target, no camera-move/mouth overrides).",
+          "title": "Motion Action",
+          "type": "string"
+        },
+        "diegetic_text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional in-world quoted text physically rendered inside the scene.",
+          "title": "Diegetic Text"
+        },
+        "prop_focus": {
+          "description": "Optional subset of shot prop IDs emphasized as primary visual focus.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Prop Focus",
+          "type": "array"
+        },
+        "atmosphere_cue": {
+          "default": "",
+          "description": "Optional single-clause environmental atmosphere accent.",
+          "title": "Atmosphere Cue",
+          "type": "string"
+        },
+        "negative_additions": {
+          "description": "Optional shot-scoped negative prompt terms.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Negative Additions",
+          "type": "array"
+        }
+      },
+      "title": "ShotSpec",
       "type": "object"
     },
     "ShotType": {
@@ -2236,6 +2574,19 @@
           "title": "Style",
           "type": "string"
         },
+        "is_realistic_style": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed photographic/live-action vs stylized/animated flag.",
+          "title": "Is Realistic Style"
+        },
         "palette": {
           "default": "",
           "title": "Palette",
@@ -2245,6 +2596,29 @@
           "default": "",
           "title": "Lighting",
           "type": "string"
+        },
+        "lighting_polarity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LightingPolarity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed default lighting polarity for the visual bible."
+        },
+        "section_rules": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Section-scoped production rules keyed by section name (never leaked across sections).",
+          "title": "Section Rules",
+          "type": "object"
         },
         "dominant_hues": {
           "description": "Mute Test deliberate color restraint: 2 to 3 dominant color hues.",
@@ -2430,7 +2804,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "default": 1,
+      "default": 2,
       "title": "Schema Version",
       "type": "integer"
     },

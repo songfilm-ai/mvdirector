@@ -256,12 +256,13 @@ def test_parallel_runner_high_concurrency_mixed_transient_and_deterministic_erro
     ],
 )
 def test_hands_detail_recognizes_negated_face_exclusions(raw_prompt: str) -> None:
-    """Explicitly excluding the face ('no face visible', 'face out of frame') must not force
-    CLOSE_UP_SIZE_ANCHOR onto a hands-detail insert shot."""
+    """Explicitly excluding the face ('no face visible', 'face out of frame') resolves hands-detail
+    visibility rather than frontal face visibility."""
     assert prompts.is_hands_detail_prompt(raw_prompt)
     manifest = _make_manifest(ShotType.PERFORMANCE, Framing.CLOSE_UP, raw_prompt)
     composed = prompts.compose_still_prompt(manifest, manifest.shots[0])
-    assert prompts.CLOSE_UP_SIZE_ANCHOR not in composed
+    assert "focused on hands and detail" in composed
+    assert "face clearly visible" not in composed
 
 
 @pytest.mark.parametrize(
@@ -291,4 +292,5 @@ def test_hands_detail_does_not_cancel_face_when_another_subject_is_out_of_frame(
     assert not prompts.is_hands_detail_prompt(raw_prompt)
     manifest = _make_manifest(ShotType.PERFORMANCE, Framing.CLOSE_UP, raw_prompt)
     composed = prompts.compose_still_prompt(manifest, manifest.shots[0])
-    assert prompts.CLOSE_UP_SIZE_ANCHOR in composed
+    assert "face clearly visible" in composed
+    assert "focused on hands and detail" not in composed

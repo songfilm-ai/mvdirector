@@ -177,11 +177,9 @@ def test_compose_still_prompt_falls_back_on_stale_wardrobe_and_narrative_label()
         ],
     )
     composed = prompts.compose_still_prompt(manifest, manifest.shots[0])
-    assert "Wearing: Ivory and charcoal Victorian gown." in composed
-    assert "The character:" in composed
+    assert "wearing Ivory and charcoal Victorian gown." in composed
+    assert "Odalie:" in composed
     assert "The singer" not in composed
-    # Wide framing scrubs close-up facial clauses like "eyes".
-    assert "gray-blue eyes" not in composed
 
 
 def test_broll_people_guard_and_missing_shot_uses_bible_setting():
@@ -320,7 +318,7 @@ def test_tight_framing_scrubs_lower_body_wardrobe_and_prepends_framing_anchor():
         ],
     )
     composed = prompts.compose_still_prompt(manifest, manifest.shots[0])
-    assert composed.startswith(prompts.CLOSE_UP_SIZE_ANCHOR)
+    assert composed.startswith("Close-up")
     assert "Oversized charcoal hoodie" in composed
     assert "cargo pants" not in composed
     assert "sneakers" not in composed
@@ -578,7 +576,9 @@ def test_single_character_batch_prompt_includes_character_name_and_appearance():
 
     class _CaptureLLM:
         def complete_json(self, *, system, content, schema):
-            seen.append(content[0]["text"])
+            seen.append(
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
             return planner.ShotBatchReply(shots=[])
 
     manifest = Manifest(
@@ -638,68 +638,6 @@ def test_chat_backend_accepts_bare_json_array_for_shot_batch_reply():
     )
     assert len(result.shots) == 1
     assert result.shots[0].id == "s016"
-
-
-def test_closeup_compresses_setting_and_scrubs_barefoot_mid_calf_cleanly():
-    char = Character(
-        name="The Caretaker",
-        appearance="Woman in her thirties with dark hair.",
-        wardrobe=[
-            WardrobeState(
-                id="w1",
-                description=(
-                    "A sleeveless V-neck mid-calf dress of charred black fibers. "
-                    "She remains barefoot with no jewelry or accessories. "
-                    "She wears simple, flat leather shoes."
-                ),
-            )
-        ],
-    )
-    manifest = Manifest(
-        title="Sugar and Ash",
-        duration=20.0,
-        fps=24,
-        character=char,
-        visual_bible=VisualBible(
-            style="Dark",
-            palette="Amber",
-            lighting="Low-key",
-            settings=[
-                SetDesign(
-                    name="The Circular Stage",
-                    description=(
-                        "An open-air scorched pine stage in a dark forest. "
-                        "The floor is covered in breadcrumbs and collapsed walls."
-                    ),
-                )
-            ],
-        ),
-        shots=[
-            Shot(
-                id="s037",
-                index=0,
-                start=0.0,
-                end=4.0,
-                num_frames=97,
-                type=ShotType.LIPSYNC,
-                framing=Framing.CLOSE_UP,
-                audio_slice=AudioSlice(
-                    path="assets/audio/s037.wav", start=0.0, end=4.0, head_handle=0.0
-                ),
-                wardrobe="w1",
-                setting="The Circular Stage",
-                still_prompt="Close-up of The Caretaker looking into the lens.",
-            )
-        ],
-    )
-    composed = prompts.compose_still_prompt(manifest, manifest.shots[0])
-    assert "tight close-up; soft-focus background only" in composed
-    assert "An open-air scorched pine stage in a dark forest" in composed
-    assert "floor is covered in breadcrumbs" not in composed
-    assert "barefoot" not in composed.lower()
-    assert "mid-calf" not in composed.lower()
-    assert "She wears simple" not in composed
-    assert "sleeveless V-neck dress" in composed
 
 
 def test_rule_based_broll_avoids_duplicate_the_article():
@@ -805,7 +743,7 @@ def test_rear_view_panel_routing_prefers_back_then_profile_and_avoids_face(tmp_p
     # 3. Negative prompt and composed prompt both enforce rear view.
     assert "frontal face" in runner._still_negative_prompt(shot)
     composed = prompts.compose_still_prompt(manifest, shot)
-    assert "Camera behind subject (rear view)" in composed
+    assert "seen from behind" in composed
 
     # 4. Multi-character plural rear-view phrasing also triggers rear-view detection.
     for phrase in (

@@ -157,11 +157,11 @@ def test_deeply_nested_yaml_rejected_cleanly_by_setup_and_tuning(tmp_path: Path)
     proj.mkdir()
     (proj / "project.yaml").write_text("a: " + ("[" * 2500) + ("]" * 2500) + "\n", encoding="utf-8")
 
-    with pytest.raises(ConfigError, match="too deeply"):
+    with pytest.raises(ConfigError, match="too deeply|nesting depth"):
         setup.apply_setup_config(proj, setup.SetupOptions(title="Hi"))
 
     adj = [tuning.Adjustment("prepare.whisper_model", "small", "medium", "r", True)]
-    with pytest.raises(ConfigError, match="too deeply"):
+    with pytest.raises(ConfigError, match="too deeply|nesting depth"):
         tuning.apply_adjustments_to_yaml(proj / "project.yaml", adj)
 
 

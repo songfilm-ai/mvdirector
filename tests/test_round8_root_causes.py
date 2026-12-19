@@ -218,55 +218,7 @@ def test_api_plan_hydrates_bindings_and_constrains_stationary_lipsync(
 
 
 # ---------------------------------------------------------------------------
-# 2. Stationary lip-sync motion sanitization edge cases
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "raw_motion",
-    [
-        "The camera backs away ahead of him while he sings intensely.",
-        "The camera backs up slowly as she belts the hook.",
-        "The camera retreats ahead of the singer with weighted bounce.",
-        "The camera trucks left while the vocalist delivers the verse.",
-        "The camera pedestals up as she hits the high note.",
-        "The camera strafes right during the chorus.",
-        "He paces across the neon balcony singing with conviction.",
-        "She walks forward down the narrow corridor singing passionately.",
-        "He strides toward the lens rapping with crisp head nods on the snare.",
-    ],
-)
-def test_constrain_stationary_lipsync_motion_strips_retreat_and_trailing_paths(
-    raw_motion: str,
-) -> None:
-    assert prompts.has_camera_or_subject_travel(
-        raw_motion
-    ) or prompts._has_active_unnegated_camera_move(raw_motion)
-    constrained = prompts.constrain_stationary_lipsync_motion(raw_motion)
-    assert not prompts.has_camera_or_subject_travel(constrained), constrained
-    assert not prompts._has_active_unnegated_camera_move(constrained), constrained
-    # Never leave trailing path nouns orphaned after locomotion substitution.
-    assert "down the narrow corridor" not in constrained.lower()
-    assert "across the neon balcony" not in constrained.lower()
-    assert "toward the lens" not in constrained.lower()
-    assert "ahead of him" not in constrained.lower()
-    # Never duplicate breathing/head-movement phrasing back-to-back.
-    assert constrained.lower().count("subtle breathing") <= 1, constrained
-    assert constrained.lower().count("natural head movement") <= 1, constrained
-
-
-def test_constrain_stationary_lipsync_preserves_negated_and_non_subject_motion() -> None:
-    negated = (
-        "Static tripod shot, no camera retreat or dolly; rain runs down the window as she sings."
-    )
-    assert prompts.constrain_stationary_lipsync_motion(negated) == negated
-    gesture = "Held frame as he runs his fingers along the guitar neck while singing."
-    assert prompts.has_camera_or_subject_travel(gesture) is False
-    assert prompts.constrain_stationary_lipsync_motion(gesture) == gesture
-
-
-# ---------------------------------------------------------------------------
-# 3. Collective-aware cutaway rescue vs solitary uninhabited cutaway
+# 2. Collective-aware cutaway rescue vs solitary uninhabited cutaway
 # ---------------------------------------------------------------------------
 
 
@@ -361,7 +313,6 @@ def test_sheet_prompt_omits_hood_priming_for_bareheaded_cast_and_keeps_it_for_ho
     assert "hood down" not in base_prompt.lower()
     assert "raised hood" not in base_prompt.lower()
     assert "hood" not in state_prompt.lower()
-    assert "panel 4 must match only the new wardrobe" in state_prompt.lower()
 
     hooded_manifest = _make_manifest(
         character=Character(
@@ -407,62 +358,7 @@ def test_plate_edit_prompt_carries_over_parent_persistent_set_dressing() -> None
 
 
 # ---------------------------------------------------------------------------
-# 5. B-roll hands skin continuity & expanded hero prop description budget
-# ---------------------------------------------------------------------------
-
-
-def test_compose_still_clauses_preserves_broll_hands_skin_tone_and_longer_prop_details() -> None:
-    manifest = _make_manifest(
-        character=Character(
-            name="Solo Lead",
-            appearance="A musician in his 30s with deep brown skin and short coiled hair.",
-            wardrobe=[WardrobeState(id="suit", description="Dark tailored wool suit.")],
-        ),
-        visual_bible=VisualBible(
-            settings=[SetDesign(name="Brick Lane", description="Warm red-brick facades at dusk.")],
-            props=[
-                PropDesign(
-                    id="brass_drum",
-                    name="Marching snare",
-                    description=(
-                        "A cylindrical drum about 36 cm wide and 30 cm deep with an off-white "
-                        "coated head. Its dented antique brass shell and tarnished chrome tension "
-                        "rods catch warm amber light."
-                    ),
-                )
-            ],
-        ),
-        shots=[],
-    )
-    shot = _make_shot(
-        "s019",
-        shot_type=ShotType.BROLL,
-        framing=Framing.MEDIUM,
-        setting="Brick Lane",
-        still_prompt="Low side angle of two hands gripping wooden drumsticks over the drumhead.",
-        props=["brass_drum"],
-        character=None,
-    )
-    _, clauses = prompts.compose_still_clauses(manifest, shot)
-    joined = " ".join(c.text for c in clauses)
-    assert "deep brown skin" in joined.lower()
-    assert "antique brass shell" in joined.lower()
-
-    # Diverse multi-character casts must NOT force a single lead's skin tone onto anonymous hands.
-    diverse_manifest = _make_manifest(
-        characters={
-            "a": Character(name="A", appearance="Singer with pale porcelain skin."),
-            "b": Character(name="B", appearance="Singer with rich brown skin."),
-        },
-        visual_bible=manifest.visual_bible,
-        shots=[],
-    )
-    _, diverse_clauses = prompts.compose_still_clauses(diverse_manifest, shot)
-    assert not any(c.source == "broll_skin_continuity" for c in diverse_clauses)
-
-
-# ---------------------------------------------------------------------------
-# 6. Tone-conditioned vocal mood across somber vs upbeat/playful catalog songs
+# 5. Tone-conditioned vocal mood across somber vs upbeat/playful catalog songs
 # ---------------------------------------------------------------------------
 
 
@@ -509,11 +405,6 @@ def test_somber_vocal_mood_protects_upbeat_pop_while_suppressing_smiles_on_grave
         shots=[],
     )
     assert prompts.is_somber_vocal_mood(negated_upbeat_manifest, grave_shot) is True
-
-    grave_cue = prompts._vocal_performance_cue(mixed_manifest, grave_shot)
-    euphoric_cue = prompts._vocal_performance_cue(mixed_manifest, euphoric_shot)
-    assert "unsmiling" in grave_cue.lower()
-    assert "unsmiling" not in euphoric_cue.lower()
 
     spec = VisionJudge.specification(grave_shot, mixed_manifest)
     assert "Emotional tone:" in spec

@@ -18,7 +18,7 @@ import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -768,6 +768,102 @@ class RetryPolicy:
                 **self._config.adjust_params.get(kind.value, {}),
             }
         return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
+
+    def can_apply_structural_edit(
+        self,
+        shot: Shot,
+        field_name: str,
+        new_value: str,
+        *,
+        estimated_cost_usd: float = 0.0,
+    ) -> tuple[bool, str]:
+        """Gate a structural QC field edit against per-field, per-shot, cost, and cycle budgets."""
+        if estimated_cost_usd < 0.0:
+            return False, "estimated_cost_usd must be non-negative"
+        field_edits = shot.field_edit_counts.get(field_name, 0)
+        if field_edits >= self._config.max_edits_per_field:
+            return (
+                False,
+                f"Field {field_name!r} reached "
+                f"max_edits_per_field={self._config.max_edits_per_field}",
+            )
+        total_edits = sum(shot.field_edit_counts.values())
+        if total_edits >= self._config.max_qc_retries_per_shot:
+            return (
+                False,
+                f"Shot {shot.id} reached "
+                f"max_qc_retries_per_shot={self._config.max_qc_retries_per_shot}",
+            )
+        projected_cost = shot.qc_retry_cost_usd + estimated_cost_usd
+        if projected_cost > self._config.max_qc_cost_per_shot_usd + 1e-9:
+            return (
+                False,
+                f"Shot {shot.id} would exceed max_qc_cost_per_shot_usd="
+                f"{self._config.max_qc_cost_per_shot_usd:.2f} (projected {projected_cost:.2f})",
+            )
+        fingerprint = f"{field_name}={new_value.strip().lower()}"
+        if fingerprint in shot.applied_edit_fingerprints:
+            return (
+                False,
+                f"Cycle guard rejected repeated structural edit {fingerprint!r} on {shot.id}",
+            )
+        return True, "allowed"
+
+    def record_structural_edit(
+        self,
+        shot: Shot,
+        field_name: str,
+        new_value: str,
+        *,
+        reason: str = "",
+        estimated_cost_usd: float = 0.0,
+    ) -> Any:
+        """Validate, record budget/cycle state, and emit a priority-2 ``PromptOverlay`` edit."""
+        from mvdirector.models import (
+            CameraAnglePreset,
+            CameraMove,
+            FaceVisibilityMode,
+            Framing,
+            LightingPolarity,
+            MouthStateMode,
+        )
+        from mvdirector.planning.resolver import PRIORITY_QC_OR_REVIEW, PromptOverlay
+
+        ok, msg = self.can_apply_structural_edit(
+            shot, field_name, new_value, estimated_cost_usd=estimated_cost_usd
+        )
+        if not ok:
+            raise ConfigError(msg)
+
+        overlay_kwargs: dict[str, Any] = {
+            "source": f"qc_structural_edit:{reason or field_name}",
+            "priority": PRIORITY_QC_OR_REVIEW,
+        }
+        val = new_value.strip()
+        if field_name == "framing":
+            overlay_kwargs["framing"] = Framing(val)
+        elif field_name == "camera_angle":
+            overlay_kwargs["camera_angle"] = CameraAnglePreset(val)
+        elif field_name == "camera_move":
+            overlay_kwargs["camera_move"] = CameraMove(val)
+        elif field_name == "face_visibility":
+            overlay_kwargs["face_visibility"] = FaceVisibilityMode(val)
+        elif field_name == "mouth_state":
+            overlay_kwargs["mouth_state"] = MouthStateMode(val)
+        elif field_name == "lighting_override":
+            overlay_kwargs["lighting_override"] = LightingPolarity(val)
+        elif field_name == "still_scene":
+            overlay_kwargs["still_scene_replace"] = val
+        elif field_name == "motion_action":
+            overlay_kwargs["motion_action_replace"] = val
+        else:
+            raise ConfigError(f"Unsupported structural QC edit field {field_name!r}.")
+
+        # Record state ONLY after typed validation succeeds so invalid values never burn budget.
+        shot.field_edit_counts[field_name] = shot.field_edit_counts.get(field_name, 0) + 1
+        shot.applied_edit_fingerprints.append(f"{field_name}={val.lower()}")
+        shot.qc_retry_cost_usd = round(shot.qc_retry_cost_usd + estimated_cost_usd, 6)
+        return PromptOverlay(**overlay_kwargs)
 
     def seed_for(self, shot: Shot, kind: AssetKind, number: int) -> int:
         """Deterministic 31-bit seed per attempt using Knuth stride dispersion."""

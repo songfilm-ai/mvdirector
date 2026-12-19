@@ -76,6 +76,7 @@ from mvdirector.models import (
     Review,
     ReviewDecision,
     Shot,
+    ShotSpec,
     ShotType,
     VideoRole,
 )
@@ -574,6 +575,7 @@ class _CutawayShotSnapshot(NamedTuple):
     character_wardrobes: dict[str, str]
     still_prompt: str
     motion_prompt: str
+    spec: ShotSpec | None
     still: AssetState
     image_role: ImageRole | None
     video_role: VideoRole | None
@@ -602,6 +604,7 @@ def _apply_cutaway_snapshot(shot: Shot, snap: _CutawayShotSnapshot) -> None:
     shot.character_wardrobes = dict(snap.character_wardrobes)
     shot.still_prompt = snap.still_prompt
     shot.motion_prompt = snap.motion_prompt
+    shot.spec = snap.spec.model_copy(deep=True) if snap.spec is not None else None
     shot.still = snap.still.model_copy(deep=True)
     shot.image_role = snap.image_role
     shot.video_role = snap.video_role
@@ -695,6 +698,7 @@ class ShotRunner:
         router: ProfileRouter | None = None,
         cancel_event: threading.Event | None = None,
         force_end_frame: bool = False,
+        overlay_hook: Any | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -711,6 +715,7 @@ class ShotRunner:
         self._observer = observer
         self._draft = draft
         self._force_end_frame = bool(force_end_frame)
+        self._overlay_hook = overlay_hook
         self._router = (
             router
             if router is not None
@@ -3571,18 +3576,27 @@ class ShotRunner:
                 is_tight_insert = self._is_tight_object_insert(shot, raw_still_text)
                 plate = self._plate_for(shot, template=still_tpl)
                 still_refs = self._still_reference_paths(shot, plate, template=still_tpl)
+                anchors_enforced = self._project.config.routing.enforce_approved_anchors or bool(
+                    shot.anchor_asset_ids
+                )
+                if (
+                    not anchors_enforced
+                    and shot.continuity is ContinuityMode.REFRAME
+                    and still_tpl.accepts("previous_frame")
+                ):
+                    handoff = self._previous_handoff_frame(shot)
+                    if handoff is not None:
+                        still_refs = [*still_refs, ("previous_frame", "previous_frame", handoff)]
                 still_targets = self._targets_for_params(
                     still_tpl, (param for param, _, _ in still_refs)
                 )
                 bound_props, bound_prop_names = self._collect_prop_refs(
                     still_tpl, prop_refs, used_targets=still_targets
                 )
+                # Always preserve workflow binding slot order so Picture 1 / @image1 matches
+                # slot 1 in the rendered graph (never invert prop_image ahead of reference_image).
                 if bound_props:
-                    still_refs = (
-                        [*bound_props, *still_refs]
-                        if is_tight_insert
-                        else [*still_refs, *bound_props]
-                    )
+                    still_refs = [*still_refs, *bound_props]
                 sketch_binding = self._sketch_binding(shot, still_tpl, still_refs)
                 if sketch_binding is not None:
                     still_refs = [*still_refs, sketch_binding]
@@ -3623,6 +3637,8 @@ class ShotRunner:
                     prompt_cue=self._project.config.comfy.still_prompt_cue,
                     extra_learned_rules=self._project.config.planning.learned_rules,
                     dialect=profile.prompt_dialect if profile is not None else None,
+                    capabilities=profile.capabilities if profile is not None else None,
+                    overlay_hook=self._overlay_hook,
                 )
                 if still_spot_plate is not None:
                     spot_idx = recognized_still_refs + 1
@@ -3659,26 +3675,17 @@ class ShotRunner:
                 used_targets=video_targets,
             )
             if bound_props:
-                raw_vid_still = (shot.still.prompt_override or shot.still_prompt).strip()
-                is_tight_vid_insert = self._is_tight_object_insert(shot, raw_vid_still)
-                # Keep priority order: lead > set > secondaries > props (> draft_grid_image),
-                # except on tight object/detail inserts where prop plates lead before character/set.
+                # Preserve workflow slot order (lead > set > secondaries > props > draft_grid_image)
+                # so reference indices in the motion prompt match actual bound video graph slots.
                 grid_idx = next(
                     (i for i, (_, role, _) in enumerate(video_refs) if role == "draft_grid_image"),
                     len(video_refs),
                 )
-                if is_tight_vid_insert:
-                    video_refs = [
-                        *bound_props,
-                        *video_refs[:grid_idx],
-                        *video_refs[grid_idx:],
-                    ]
-                else:
-                    video_refs = [
-                        *video_refs[:grid_idx],
-                        *bound_props,
-                        *video_refs[grid_idx:],
-                    ]
+                video_refs = [
+                    *video_refs[:grid_idx],
+                    *bound_props,
+                    *video_refs[grid_idx:],
+                ]
             video_all_targets = video_targets | self._targets_for_params(
                 video_template, (p for p, _, _ in bound_props)
             )
@@ -3737,6 +3744,8 @@ class ShotRunner:
                 supports_internal_cuts=profile_supports_cuts,
                 max_internal_cuts_per_sec=profile_max_cuts_rate,
                 supports_camera_motion=profile_supports_camera_motion,
+                capabilities=profile.capabilities if profile is not None else None,
+                overlay_hook=self._overlay_hook,
             )
             extra_cues: list[str] = []
             recognized_vid_img_refs = sum(
@@ -4971,6 +4980,7 @@ class ShotRunner:
             and not anchors_enforced
             and shot.continuity is ContinuityMode.REFRAME
             and template.accepts("previous_frame")
+            and "previous_frame" not in params
         ):
             handoff = self._previous_handoff_frame(shot)
             if handoff is not None:
@@ -6057,6 +6067,7 @@ class ShotRunner:
                 character_wardrobes=dict(shot.character_wardrobes),
                 still_prompt=shot.still_prompt,
                 motion_prompt=shot.motion_prompt,
+                spec=shot.spec.model_copy(deep=True) if shot.spec is not None else None,
                 still=shot.still.model_copy(deep=True),
                 image_role=shot.image_role,
                 video_role=shot.video_role,
@@ -6268,6 +6279,15 @@ class ShotRunner:
             shot.requires_audio_input = False
             shot.video_role = VideoRole.MULTI_REF_PERFORMANCE
             shot.motion_prompt = prompts.PERFORMANCE_MOTION
+            if shot.spec is not None:
+                from mvdirector.models import MouthStateMode
+
+                shot.spec = shot.spec.model_copy(
+                    update={
+                        "motion_action": "The singer moves naturally with the music.",
+                        "mouth_state": MouthStateMode.CLOSED,
+                    }
+                )
             # Retire the lip-sync takes: they are not candidates for the performance shot, and
             # an INITIAL take opened after an earlier still replacement would otherwise be read
             # as the fallback boundary, pulling a lip-sync clip into the performance pass.

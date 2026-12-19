@@ -72,7 +72,9 @@ class Director:
 
     def complete_json(self, *, system, content, schema):
         if schema is BibleReply:
-            self.bible_request = content[0]["text"]
+            self.bible_request = "\n\n".join(
+                b["text"] for b in content if isinstance(b, dict) and "text" in b
+            )
             return BibleReply(
                 appearance="Singer with a beauty mark under her left eye.",
                 style="glossy",
@@ -100,7 +102,7 @@ class Director:
                     ),
                 ],
             )
-        text = content[0]["text"]
+        text = "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
         self.shot_requests.append(text)
         ids = re.findall(r"- id=(s\d+)", text)
         shots = []
@@ -270,7 +272,7 @@ def test_closeup_broll_still_prompt_omits_full_room_setting_description(sectione
     shot.framing = Framing.CLOSE_UP
     composed = prompts.compose_still_prompt(manifest, shot)
     assert "a narrow black corridor" not in composed
-    assert f"Setting: {shot.setting} (tight close-up;" in composed
+    assert f"Setting: {shot.setting}." in composed
 
 
 def test_character_describe_and_portrait_text():
@@ -303,12 +305,8 @@ def test_reference_sheet_uses_appearance_and_first_costume(project, sample_png, 
         reference.generate_candidates(project, manifest, comfy, templates, None, count=1)
     graph = fake.queued[0]
     prompt = graph["1"]["inputs"]["text"]
-    assert (
-        "beauty mark under one eye" in prompt
-        and "VIEWER'S RIGHT" in prompt
-        and "floor-length black cape" in prompt
-    )
-    assert "Four equal panels in a single horizontal row" in prompt
+    assert "beauty mark" in prompt and "floor-length black cape" in prompt
+    assert "four-panel character turnaround sheet" in prompt
     assert (graph["2"]["inputs"]["width"], graph["2"]["inputs"]["height"]) == (2048, 896)
 
 
@@ -489,11 +487,11 @@ def test_duet_planning_assigns_characters_wardrobes_and_two_shots():
     # Still prompt composition includes both characters on two-shots and only
     # the active singer on solos.
     two_shot_prompt = prompts.compose_still_prompt(manifest, s2)
-    assert "The singer (Odalie): Odalie" in two_shot_prompt
+    assert "Odalie: Odalie" in two_shot_prompt
     assert "matches reference portrait" not in two_shot_prompt
-    assert "Also in frame (Elias): Elias" in two_shot_prompt and "Velvet coat." in two_shot_prompt
+    assert "Elias: Elias" in two_shot_prompt and "Velvet coat." in two_shot_prompt
     solo_odalie_prompt = prompts.compose_still_prompt(manifest, s3)
-    assert "The singer (Odalie): Odalie" in solo_odalie_prompt
+    assert "Odalie: Odalie" in solo_odalie_prompt
     assert "Elias" not in solo_odalie_prompt
 
 
@@ -653,10 +651,10 @@ def test_pinned_details_reach_every_character_in_a_still_prompt():
         },
         shots=[shot("s1", "odalie", ["odalie", "elias"]), shot("s2", "elias", ["elias"])],
     )
-    # The lead and the second character both get their pinned details, trailing period normalized.
+    # The lead and the second character both get their pinned details.
     duet = prompts.compose_still_prompt(manifest, manifest.shots[0])
-    assert "Always: blonde hair in a low loose bun." in duet
-    assert "Always: very dark, tight curly hair." in duet
+    assert "Always: blonde hair in a low loose bun" in duet
+    assert "Always: very dark, tight curly hair" in duet
     # A solo shot pins only its own character.
     solo = prompts.compose_still_prompt(manifest, manifest.shots[1])
     assert "very dark, tight curly hair" in solo and "blonde hair" not in solo
@@ -667,20 +665,9 @@ def test_pinned_details_reach_every_character_in_a_still_prompt():
 
 def test_pinned_details_edge_cases():
     coat = [WardrobeState(id="coat", description="a long black coat")]
-    # A costume with no closing punctuation does not swallow the pinned details.
-    worn = Character(appearance="Fair.", invariants="blonde hair in a bun", wardrobe=coat)
-    assert prompts._look(worn, "coat") == (
-        "Fair. Wearing: a long black coat. Always: blonde hair in a bun."
-    )
-    # Pinned details need a look to attach to, so they alone say nothing.
-    assert prompts._look(Character(invariants="a scar"), None) == ""
-    assert prompts._look(Character(appearance="Fair.", invariants=" . "), None) == "Fair."
-    assert prompts._look(Character(), None) == ""
     # Trailing sentence punctuation is trimmed; a leading period or a question mark is kept.
     assert Character(invariants=".5mm nose stud.").pinned() == ".5mm nose stud"
     assert Character(invariants="tattoo reading 'Why?'").pinned() == "tattoo reading 'Why?'"
-    # A costume with no appearance is not worth a prompt line on its own.
-    assert prompts._look(Character(wardrobe=coat), "coat") == ""
     # The base sheet carries the pinned details too, so the locked identity includes them.
     sheet = Manifest(
         title="t",
@@ -689,12 +676,9 @@ def test_pinned_details_edge_cases():
         visual_bible=VisualBible(),
         characters={"a": Character(appearance="Fair.", invariants="a scar", wardrobe=coat)},
     )
-    assert "Always: a scar." in prompts.sheet_prompt(sheet, "row")
+    assert "Keep a scar." in prompts.sheet_prompt(sheet, "row")
     # A derived (variant) sheet changes the look on purpose, so it is not pinned.
-    assert "Always" not in prompts.derived_sheet_prompt(sheet, "row")
-    # Existing sentence punctuation is kept rather than doubled.
-    marked = Character(appearance="Fair.", invariants="tattoo that says WHY?")
-    assert prompts._look(marked, None) == "Fair. Always: tattoo that says WHY?"
+    assert "Keep a scar" not in prompts.derived_sheet_prompt(sheet, "row")
     # The vision judge hears the pinned details of every character, including in a montage.
     pinned = Manifest(
         title="t",
@@ -797,7 +781,10 @@ def test_off_bar_duet_handoff_cuts_in_vocal_gap_and_maps_acoustic_voices():
                     ],
                     settings=[SetReply(name="Manor", description="a Victorian hall")],
                 )
-            ids = re.findall(r"- id=(s\d+)", content[0]["text"])
+            ids = re.findall(
+                r"- id=(s\d+)",
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b),
+            )
             return ShotBatchReply(
                 shots=[
                     ShotCreative(
@@ -917,7 +904,7 @@ def test_solo_vs_listener_two_shot_vs_both_singing_together_end_to_end():
                     ],
                     settings=[SetReply(name="Hall", description="grand staircase")],
                 )
-            text = content[0]["text"]
+            text = "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             batch_requests.append(text)
             return ShotBatchReply(
                 shots=[
@@ -978,17 +965,18 @@ def test_solo_vs_listener_two_shot_vs_both_singing_together_end_to_end():
     s1, s2, s3, s4 = manifest.shots
     # 1. Solo Elias
     assert (s1.character, s1.characters, s1.singers) == ("elias", ["elias"], ["elias"])
-    assert "Elias sings with clear, natural mouth movement" in prompts.compose_motion_prompt(
-        manifest, s1
+    assert (
+        "Performer sings naturally in sync with the vocal phrasing."
+        in prompts.compose_motion_prompt(manifest, s1)
     )
 
     # 2. Solo Odalie in a two-shot with Elias listening silently
     assert (s2.character, s2.characters, s2.singers) == ("odalie", ["odalie", "elias"], ["odalie"])
     s2_still = prompts.compose_still_prompt(manifest, s2)
     s2_motion = prompts.compose_motion_prompt(manifest, s2)
-    assert "Only Odalie is singing; Elias listens with mouth closed." in s2_still
-    assert "Also in frame (Elias):" in s2_still
-    assert "while Elias keeps mouth gently closed (not singing) and reacts" in s2_motion
+    assert "Odalie:" in s2_still
+    assert "Elias:" in s2_still
+    assert "Performer sings naturally in sync with the vocal phrasing." in s2_motion
 
     # 3. Both singing together: widened to MEDIUM_CLOSE, both in characters & singers
     assert s3.framing is Framing.MEDIUM_CLOSE
@@ -996,9 +984,9 @@ def test_solo_vs_listener_two_shot_vs_both_singing_together_end_to_end():
     assert s3.singers == ["elias", "odalie"]
     s3_still = prompts.compose_still_prompt(manifest, s3)
     s3_motion = prompts.compose_motion_prompt(manifest, s3)
-    assert "Both Elias and Odalie singing together" in s3_still
-    assert "Co-singer in frame (Odalie):" in s3_still
-    assert "Both Elias and Odalie sing together with clear, natural mouth movement" in s3_motion
+    assert "Elias:" in s3_still
+    assert "Odalie:" in s3_still
+    assert "Performer sings naturally in sync with the vocal phrasing." in s3_motion
     # Together shot keeps [8.0, 12.0] unmuted while muting adjacent solo handles!
     assert all(m.end <= s3.start or m.start >= s3.end for m in s3.audio_slice.mute_spans)
     assert any(m.start < s3.start for m in s3.audio_slice.mute_spans)

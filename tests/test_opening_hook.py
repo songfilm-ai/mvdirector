@@ -92,7 +92,7 @@ def _pass_shot(shot: Shot, *, score: float = 0.90) -> None:
 
 
 def test_opening_config_validation_and_schema_version() -> None:
-    assert MANIFEST_SCHEMA_VERSION == 1
+    assert MANIFEST_SCHEMA_VERSION == 2
     assert PlanningConfig().opening_seconds == 8.0
     assert RetryConfig().opening_extra_attempts == 2
     assert QCConfig().opening_threshold_margin == 0.0

@@ -292,7 +292,9 @@ def test_vision_spec_still_prompt_retry_and_planner_reconcile_wide_framing() -> 
     class _RecordingLLM:
         def complete_json(self, *, system: str, content: list[dict[str, Any]], schema: Any) -> Any:
             del system
-            captured.append(content[0]["text"])
+            captured.append(
+                "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
             return schema(prompt="Wide frontal shot across the empty theater hall.")
 
     shot.still.attempts.append(
@@ -434,24 +436,6 @@ def test_planner_prompt_and_vision_spec_unbind_excluded_or_destroyed_props() -> 
     assert planned.props == ["brass_lantern"]
 
 
-def test_compose_still_prompt_enforces_single_instance_when_props_attached() -> None:
-    glass = PropDesign(id="crystal_glass", name="Crystal Glass", description="cut crystal tumbler")
-    shot = _make_shot(
-        shot_type=ShotType.BROLL,
-        framing=Framing.MEDIUM,
-        still_prompt="Medium shot of a single crystal glass resting on a rain-lit counter.",
-        shot_props=["crystal_glass"],
-    )
-    manifest = _make_manifest(shot=shot, props=[glass])
-    composed = prompts.compose_still_prompt(
-        manifest,
-        shot,
-        props_attached=True,
-        bound_prop_names={"prop_image": "Crystal Glass"},
-    )
-    assert "Render strictly one single instance of each referenced hero prop" in composed
-
-
 def test_runner_auto_unbinds_prop_ref_after_repeated_duplication_or_conflict(
     tmp_path: Path,
 ) -> None:
@@ -543,76 +527,6 @@ def test_runner_auto_unbinds_prop_ref_after_repeated_duplication_or_conflict(
 # ---------------------------------------------------------------------------
 # 3. Anti-studio-backdrop enforcement & structural retry classification
 # ---------------------------------------------------------------------------
-
-
-def test_compose_still_prompt_adds_environment_integration_and_respects_studio_sets() -> None:
-    shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.CLOSE_UP,
-        still_prompt="Close-up of Nadia standing under warm sodium platform lamps at dusk.",
-    )
-    manifest = _make_manifest(shot=shot)
-
-    # With set plate attached: single Picture N block (adapted on CU) + environment integration.
-    with_plate = prompts.compose_still_prompt(
-        manifest,
-        shot,
-        plate_attached=True,
-        bound_references=["reference_image", "set_image"],
-    )
-    assert "The first reference image shows" not in with_plate
-    assert "Picture 1 defines" in with_plate and "Picture 2 defines the location" in with_plate
-    assert "preserve its architectural materials and palette" in with_plate
-    assert "discard the plain studio backdrop and flat studio lighting" in with_plate.lower()
-
-    # Without set plate, when character ref is bound: still enforces environment integration.
-    char_only = prompts.compose_still_prompt(
-        manifest,
-        shot,
-        plate_attached=False,
-        bound_references=["reference_image", "reference_face"],
-    )
-    assert "discard the plain studio backdrop and flat studio lighting" in char_only.lower()
-
-    # Genuine studio/cyclorama music video setting must NOT get the anti-studio clause.
-    studio_shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.MEDIUM,
-        setting="White Cyclorama",
-        still_prompt="Medium fashion shot of Nadia standing against a seamless white cyclorama.",
-    )
-    studio_manifest = _make_manifest(
-        shot=studio_shot,
-        settings=[
-            SetDesign(
-                name="White Cyclorama",
-                description=(
-                    "Clean seamless white photography studio cyclorama with soft key light."
-                ),
-            )
-        ],
-    )
-    studio_prompt = prompts.compose_still_prompt(
-        studio_manifest,
-        studio_shot,
-        plate_attached=True,
-        bound_references=["reference_image", "set_image"],
-    )
-    assert "discard the plain studio backdrop" not in studio_prompt
-
-    # Silhouette shots use their own silhouette lighting directive instead.
-    sil_shot = _make_shot(
-        shot_type=ShotType.PERFORMANCE,
-        framing=Framing.WIDE,
-        still_prompt="Wide backlit dark silhouette of Nadia standing in a foggy doorway.",
-    )
-    sil_prompt = prompts.compose_still_prompt(
-        _make_manifest(shot=sil_shot),
-        sil_shot,
-        plate_attached=True,
-        bound_references=["reference_image", "set_image"],
-    )
-    assert "discard the plain studio backdrop" not in sil_prompt
 
 
 def test_retry_blocks_in_place_repair_on_plain_studio_background_failure() -> None:
@@ -1018,8 +932,3 @@ def test_still_restart_with_attempts_left_or_repeated_error_stays_pending(tmp_pa
     )
     assert runner._settle_blocked_still_restart(shot) is False
     assert shot.still.status is AssetStatus.PENDING
-
-
-def test_shot_planners_ask_for_literal_lighting_verbs() -> None:
-    for system in (prompts.SHOTS_SYSTEM, prompts.VISUAL_SHOTS_SYSTEM):
-        assert "ignites" in system and "literal" in system

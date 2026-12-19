@@ -27,7 +27,9 @@ class _FakeBriefLLM:
 
     def complete_json(self, *, system, content, schema):
         assert schema is BriefReply
-        self.seen_request = content[0]["text"]
+        self.seen_request = "\n\n".join(
+            b["text"] for b in content if isinstance(b, dict) and "text" in b
+        )
         return self.reply
 
 

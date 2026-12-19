@@ -164,7 +164,7 @@ def test_apply_creative_locks_mouth_on_sung_performance_shots_only() -> None:
         shots=[sung_perf],
     )
     motion = prompts.compose_motion_prompt(manifest, sung_perf)
-    assert "mouth relaxed and closed" in motion.lower()
+    assert "mouth remains closed; no singing" in motion.lower()
 
     # Instrumental performance shot with no lyrics leaves lock_mouth False.
     inst_perf = _shot(1, "Intro", 0.4, kind=ShotType.PERFORMANCE, lyrics="")
@@ -311,20 +311,3 @@ def test_section_beat_blocking_round_trips_and_surfaces_in_shot_batch_prompt() -
         "blocking: Protagonist alone on platform A; companion watches from across the tracks."
     )
     assert expected in captured[0]
-
-
-def test_bible_and_shot_prompts_encode_narrative_staging_and_prop_hygiene() -> None:
-    bible_norm = " ".join(prompts.BIBLE_SYSTEM.split()).lower()
-    shots_norm = " ".join(prompts.SHOTS_SYSTEM.split()).lower()
-    visual_shots_norm = " ".join(prompts.VISUAL_SHOTS_SYSTEM.split()).lower()
-
-    assert "never cross out concrete story locations" in bible_norm
-    assert "blocking: character spatial staging" in bible_norm
-    assert "honor every distinct story location explicitly requested" in bible_norm
-    assert "recurring non-singing story figure, antagonist, or creature" in bible_norm
-    assert "exact silhouette geometry" in bible_norm
-
-    assert "strictly honor each section's 'blocking' cue" in shots_norm
-    assert "contrast 'performance' clearly against tight camera-facing 'lipsync'" in shots_norm
-    assert "large environmental or moving action props" in shots_norm
-    assert "lipsync" not in visual_shots_norm

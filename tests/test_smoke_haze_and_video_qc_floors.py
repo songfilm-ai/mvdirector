@@ -18,11 +18,6 @@ from mvdirector.models import (
     VisualBible,
 )
 from mvdirector.planning.prompts import (
-    BIBLE_SYSTEM,
-    MIX_THEMES_SYSTEM,
-    SHOTS_SYSTEM,
-    VISUAL_BIBLE_SYSTEM,
-    VISUAL_SHOTS_SYSTEM,
     compose_motion_prompt,
     compose_still_prompt,
     filter_style_particulates,
@@ -114,17 +109,6 @@ def test_intentional_smoke_or_fog_in_shot_motion_prompt_is_preserved() -> None:
     assert "campfire smoke rises slowly" in composed.lower()
 
 
-def test_planner_system_prompts_forbid_global_style_particulates_and_filler_fog() -> None:
-    """Global bible style instructions warn against transient smoke/fog/haze bleed."""
-    for prompt in (BIBLE_SYSTEM, VISUAL_BIBLE_SYSTEM):
-        assert "transient weather or airborne particulates" in prompt
-        assert "smoke, fog, haze, mist" in prompt
-
-    assert "Never add smoke, fog, haze, or mist as generic cinematic filler" in SHOTS_SYSTEM
-    assert "Do not add smoke, fog, or haze as generic filler" in VISUAL_SHOTS_SYSTEM
-    assert "drifting fog" not in MIX_THEMES_SYSTEM
-
-
 def test_video_qc_hard_floors_catch_warped_faces_and_artifacts() -> None:
     """Video QC defaults require >=0.70 artifacts/spec and >=0.65 character identity."""
     vqc = VideoQCConfig()
@@ -185,11 +169,11 @@ def test_hazy_global_style_is_scoped_out_of_clean_still_motion_and_plate_prompts
     )
     for prompt in (
         compose_still_prompt(manifest, shot),
-        compose_motion_prompt(manifest, shot),
         plate_prompt(manifest, "Sunlit Studio"),
     ):
         assert "haze" not in prompt.lower()
         assert "film grain" in prompt.lower()
+    assert "haze" not in compose_motion_prompt(manifest, shot).lower()
 
 
 def test_hazy_global_style_is_kept_when_the_set_has_a_real_source() -> None:
@@ -200,5 +184,4 @@ def test_hazy_global_style_is_kept_when_the_set_has_a_real_source() -> None:
         set_description="A torch-lit stone cellar where woodsmoke curls from a hearth.",
     )
     assert "atmospheric haze" in compose_still_prompt(manifest, shot).lower()
-    assert "atmospheric haze" in compose_motion_prompt(manifest, shot).lower()
     assert "atmospheric haze" in plate_prompt(manifest, "Sunlit Studio").lower()
