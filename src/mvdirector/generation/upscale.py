@@ -968,6 +968,7 @@ def upscale_videos(
         if merge_on_save:
             project.storage.push()
             stale = False
+            still_referenced = False
             with project.acquire_run_lock(wait_seconds=15.0):
                 fresh = project.load_manifest()
                 fresh_shot = next((s for s in fresh.shots if s.id == shot.id), None)
@@ -977,6 +978,9 @@ def upscale_videos(
                     or fresh_shot.video.status is AssetStatus.PENDING
                 ):
                     stale = True
+                    still_referenced = (
+                        fresh_shot is not None and fresh_shot.video.upscaled_path == rel_dest
+                    )
                 else:
                     fresh_shot.video.upscaled_path = rel_dest
                     fresh_shot.video.upscaled_from_attempt = selected.number
@@ -985,7 +989,8 @@ def upscale_videos(
                     fresh.updated_at = utc_now()
                     project.state.save_manifest(fresh)
             if stale:
-                job.destination.unlink(missing_ok=True)
+                if not still_referenced:
+                    job.destination.unlink(missing_ok=True)
                 log.info(
                     "%s: discarded stale upscale for attempt %d (shot changed during upscale)",
                     shot.id,

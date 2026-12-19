@@ -264,8 +264,13 @@ def test_lock_free_regenerate_still_rollback_preserves_other_shot_edits(
 
 
 @needs_ffmpeg
+@pytest.mark.parametrize("prior_upscale_referenced", [False, True])
 def test_lock_free_upscale_preserves_edits_and_discards_stale_take(
-    project: Project, analysis, sample_png: bytes, sample_mp4: bytes
+    project: Project,
+    analysis,
+    sample_png: bytes,
+    sample_mp4: bytes,
+    prior_upscale_referenced: bool,
 ) -> None:
     write_upscale_workflow(project, length=16)
     project.config.comfy.workflows["upscale"] = "upscale.bindings.json"
@@ -309,6 +314,9 @@ def test_lock_free_upscale_preserves_edits_and_discards_stale_take(
         with project.edit_manifest() as live:
             live.shot(s1).motion_prompt = "edited during upscale"
             live.shot(s0).video.selected_attempt = 2
+            if prior_upscale_referenced:
+                # A previous upscale of attempt 1 is still recorded on the shot.
+                live.shot(s0).video.upscaled_path = project.rel(project.upscaled_video_path(s0, 1))
     finally:
         release_gpu.set()
         t.join(15.0)
@@ -316,9 +324,16 @@ def test_lock_free_upscale_preserves_edits_and_discards_stale_take(
     assert not errors, errors
     final = project.load_manifest()
     assert final.shot(s1).motion_prompt == "edited during upscale"
-    # Stale upscale for attempt 1 must NOT be attached when selected_attempt moved to 2.
-    assert final.shot(s0).video.upscaled_path is None
     assert final.shot(s0).video.selected_attempt == 2
+    stale_file = project.upscaled_video_path(s0, 1)
+    if prior_upscale_referenced:
+        # Never delete a file the live manifest still points at.
+        assert final.shot(s0).video.upscaled_path == project.rel(stale_file)
+        assert stale_file.exists()
+    else:
+        # Stale upscale for attempt 1 must NOT be attached when selected_attempt moved to 2.
+        assert final.shot(s0).video.upscaled_path is None
+        assert not stale_file.exists()
 
 
 def test_default_hold_project_lock_remains_backwards_compatible(
@@ -395,3 +410,77 @@ def test_acquire_run_lock_and_merge_shot_updates_boundary_validation(
         push_assets=False,
     )
     assert [s.still_prompt for s in merged.shots] == before_prompts
+
+
+def test_merge_shot_updates_rejects_shot_id_rewrites(project: Project, analysis) -> None:
+    """A field update can never rename a shot, so ids stay unique and traversal-free."""
+    project.config.llm.enabled = False
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    project.save_manifest(manifest)
+    ids = [s.id for s in manifest.shots]
+    assert len(ids) >= 2
+
+    for bad_id in (ids[1], "../../escape"):
+        with pytest.raises(ValueError, match="Shot id is immutable"):
+            project.merge_shot_updates({ids[0]: {"id": bad_id}}, push_assets=False)
+    # Re-stating the same id is harmless.
+    project.merge_shot_updates({ids[0]: {"id": ids[0], "still_prompt": "ok"}}, push_assets=False)
+
+    final = project.load_manifest()
+    assert [s.id for s in final.shots] == ids
+    assert final.shot(ids[0]).still_prompt == "ok"
+    assert not project.is_locked
+
+
+def test_acquire_run_lock_contention_timeout_and_release(project: Project) -> None:
+    """Waiting gives up with ProjectLocked after the deadline and always releases the lock."""
+    with (
+        project.run_lock(),
+        pytest.raises(ProjectLocked),
+        project.acquire_run_lock(wait_seconds=0.2),
+    ):
+        pass
+    assert not project.is_locked
+
+    with pytest.raises(RuntimeError), project.acquire_run_lock(wait_seconds=1.0):
+        assert project.is_locked
+        raise RuntimeError("body failure")
+    assert not project.is_locked
+
+    with project.acquire_run_lock(wait_seconds=-1.0):
+        assert project.is_locked
+    assert not project.is_locked
+
+
+def test_concurrent_merges_lose_no_updates(project: Project, analysis) -> None:
+    """Many threads merging into the on-disk manifest never drop generation counts."""
+    project.config.llm.enabled = False
+    manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
+    project.save_manifest(manifest)
+    ids = [s.id for s in manifest.shots]
+    threads_n, per_thread = 8, 10
+    errors: list[BaseException] = []
+
+    def _worker(index: int) -> None:
+        sid = ids[index % len(ids)]
+        try:
+            for step in range(per_thread):
+                project.merge_shot_updates(
+                    {sid: {"still_prompt": f"w{index}-{step}"}},
+                    total_generations_delta=1,
+                    push_assets=False,
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=_worker, args=(i,)) for i in range(threads_n)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(60.0)
+
+    assert not errors, errors[:3]
+    final = project.load_manifest()
+    assert final.total_generations == manifest.total_generations + threads_n * per_thread
+    assert [s.id for s in final.shots] == ids
+    assert not project.is_locked

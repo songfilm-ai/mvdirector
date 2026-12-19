@@ -275,13 +275,13 @@ class Project:
         When ``wait_seconds <= 0``, behaves identically to ``run_lock()``. When positive,
         retries ``ProjectLocked`` with short jittered sleeps until ``wait_seconds`` elapses.
         """
-        if isinstance(wait_seconds, bool) or not math.isfinite(float(wait_seconds)):
+        if isinstance(wait_seconds, bool) or not math.isfinite(wait := float(wait_seconds)):
             raise ValueError("wait_seconds must be a finite number.")
-        if wait_seconds <= 0.0:
+        if wait <= 0.0:
             with self.run_lock():
                 yield
             return
-        deadline = time.monotonic() + float(wait_seconds)
+        deadline = time.monotonic() + wait
         while True:
             try:
                 cm = self.run_lock()
@@ -325,6 +325,9 @@ class Project:
         """
         if isinstance(lock_wait_seconds, bool) or not math.isfinite(float(lock_wait_seconds)):
             raise ValueError("lock_wait_seconds must be a finite number.")
+        for sid, updates in shot_field_updates.items():
+            if "id" in updates and updates["id"] != sid:
+                raise ValueError(f"Shot id is immutable; refusing to rename {sid!r}.")
         if push_assets:
             self.storage.push()
         with self.acquire_run_lock(wait_seconds=lock_wait_seconds):

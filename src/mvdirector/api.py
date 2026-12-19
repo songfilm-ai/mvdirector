@@ -1999,6 +1999,12 @@ def generate(
     The writer lock is taken before the ComfyUI endpoint is leased, so a provider that waits
     for capacity does so while holding the lock. The manifest is reloaded under the lock, so
     changes made by another job during preflight are never overwritten.
+
+    With ``hold_project_lock=False`` the lock is held only for brief manifest reads and
+    field-level merges (see ``Project.merge_shot_updates``), so other writers can edit the
+    project while GPU work runs. The caller must then keep overlapping runs off the same shots
+    and keep ``clean(delete=True)`` from running until the run finishes, because files a run has
+    written but not yet recorded look orphaned.
     """
 
     def emit(event: RunEvent) -> None:

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Optional lock-free renders (`api.py`, `project.py`, `generation/runner.py`, `generation/upscale.py`, `#199`):** `generate`, `regenerate_still`, `repair_still` and `upscale` accept a keyword-only `hold_project_lock` (default `True`, which keeps the old behavior). With `hold_project_lock=False`, the writer lock is held only for short manifest reads and merges, so prompt edits, approvals and renders of other shots can go ahead while GPU work runs. New `Project.acquire_run_lock(wait_seconds=...)` and `Project.merge_shot_updates(...)` reload the newest manifest and write back only the shot fields a run changed (`compute_shot_field_diff`). A shot id can never be renamed through a merge. An upscale finished for a take that is no longer selected is thrown away, unless the manifest still points at that file. See "Lock-free renders" in `docs/library.md` for what the host must coordinate in this mode.
+
 ## [2.0.0] - 2026-12-18
 
 Major release introducing the typed **Prompt Pipeline v2.0** compiler (`Decide -> Resolve -> Render`, Manifest Schema v2) and removing commercial pricing, licensing, and cost-tier policy gating from the OSS core.

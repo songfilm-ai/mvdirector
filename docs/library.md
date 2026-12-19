@@ -40,7 +40,7 @@ Semver applies (`v2.0.0+`; manifests are written at `MANIFEST_SCHEMA_VERSION = 2
 
 | Name | Purpose |
 | --- | --- |
-| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails; `generate`, `regenerate_still`, and `repair_still` also accept `overlay_hook`, `prompt_event_sink`, and `attempt_cost_estimator` (`plan` and `plan_shots_from_treatment` accept `prompt_event_sink`). |
+| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails, and `generate`, `regenerate_still`, `repair_still`, and `upscale` accept `hold_project_lock` (see [Lock-free renders](#lock-free-renders-hold_project_lockfalse)); `generate`, `regenerate_still`, and `repair_still` also accept `overlay_hook`, `prompt_event_sink`, and `attempt_cost_estimator` (`plan` and `plan_shots_from_treatment` accept `prompt_event_sink`). |
 | `use_profile_filter` / `ProfileFilterHook` | `ContextVar`-scoped workflow profile eligibility filter (`mvdirector.api.use_profile_filter`) letting host applications enforce custom routing or policy checks without embedding host-specific gating in OSS core. |
 | `Project` | A workspace folder plus its config, state store and asset storage. |
 | `StateStore` | Where `analysis` and `manifest` live, plus the single-writer lock. |
@@ -84,7 +84,8 @@ must be safe to call repeatedly. `LocalAssetStorage` is a no-op.
 
 `lease(project)` returns a context manager that yields a `ComfyClient`. The default
 `StaticComfyProvider` uses `comfy.base_url` from the project config. Stages that generate acquire
-the writer lock before calling `lease(project)`. Providers that manage heterogeneous worker pools
+the writer lock before calling `lease(project)` (unless called with `hold_project_lock=False`; see
+below). Providers that manage heterogeneous worker pools
 can also implement `ProfileAwareComfyProvider` (`lease_for_profile(project, *, profile_id, vram_class)`),
 which `ShotRunner` uses automatically with fallback to `lease(project)`. Pass a custom provider as
 `comfy_provider=` to any `api` function that talks to ComfyUI.
@@ -100,6 +101,26 @@ api.generate(project, kinds, comfy_provider=MyComfyProvider())
 
 Every `api` function accepts a `Project` in place of a folder path. A `review_mode=` override
 applies to that call only; the `Project` you pass in is never modified.
+
+### Lock-free renders (`hold_project_lock=False`)
+
+By default `generate`, `regenerate_still`, `repair_still` and `upscale` hold the writer lock for
+the whole run. Pass `hold_project_lock=False` to hold it only for short manifest reads and merges,
+so other writers (prompt edits, approvals, renders of other shots) can change the project while
+GPU work runs. In this mode each save calls `Project.merge_shot_updates(...)`, which reloads the
+newest manifest and writes back only the shot fields the run changed (using
+`compute_shot_field_diff`). An upscale finished for a take that is no longer selected is thrown
+away rather than attached. `Project.acquire_run_lock(wait_seconds=...)` is the short-wait lock
+used for these merges.
+
+In this mode the host must coordinate what the lock used to guarantee:
+
+- Do not run two renders on the same shot at once. Each run's changes win on the fields it
+  touched, so the attempts of one run would overwrite the other's.
+- Do not run `clean(delete=True)` while a lock-free render is in progress. A file the render has
+  written but not yet recorded in the manifest looks orphaned and would be deleted.
+
+The default (`hold_project_lock=True`) behaves exactly as before.
 
 ### Host hooks (profile filtering, prompt overlays, telemetry, cost, and remote QC)
 
