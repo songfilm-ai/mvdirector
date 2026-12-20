@@ -1069,9 +1069,11 @@ def _build_shot_dynamic_spec(
             )
         if hands_detail:
             lines.append(
-                "Hands-only detail insert: this shot intentionally frames only the hands/forearms "
+                "Hands-only detail insert: this shot intentionally frames ONLY the hands/forearms "
                 "and focal object — NEVER penalize absent face, hair, or out-of-frame upper-body "
-                "or lower-body garments."
+                "or lower-body garments, AND FAIL shot_spec_match if a performer's face or head "
+                "appears prominently in frame instead of keeping framing tightly on the hands and "
+                "focal object."
             )
         if character.appearance:
             appearance = _qc_character_text(

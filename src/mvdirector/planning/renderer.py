@@ -232,7 +232,21 @@ def _scrub_prose_framing(text: str) -> str:
 
 
 _DANGLING_TAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:a|an|the|with|of|and|or|to)\s*\Z", re.IGNORECASE
+    r"(?<![A-Za-z0-9-])(?:"
+    r"a|an|the|with|of|and|or|to|from|into|onto|toward|towards|against|beneath|beside|"
+    r"between|during|without|while|when|where|until|because|though|although|whereas|unless|"
+    r"his|her|their|its|my|our|your"
+    r")\s*\Z",
+    re.IGNORECASE,
+)
+# Incomplete trailing subordinate clause left by a mid-clause word cut (e.g. "...to the lens
+# while mist" or "...across the floor when the fog"). Preserves valid participial clauses such as
+# "while singing" and prepositional time phrases such as "before dawn".
+_DANGLING_SUBORDINATE_TAIL_RE = re.compile(
+    r"(?:,\s*|\s+)(?:while|when|where|because|though|although|whereas|unless)\s+"
+    r"(?:(?:a|an|the|his|her|their|its|this|that|these|those|my|our|your)\s+)?"
+    r"(?!\w+ing\b)[A-Za-z][A-Za-z'-]*\s*\Z",
+    re.IGNORECASE,
 )
 _WEAK_SPIN_RE = re.compile(r"\b(?:rapid|fast|full[- ]body)\s+spin(?:ning)?\b", re.IGNORECASE)
 _WEAK_HANDOFF_RE = re.compile(r"\b(?:passes?|hands?\s+over|tosses?)\b", re.IGNORECASE)
@@ -317,12 +331,17 @@ def trim_prompt_cleanly(text: str, max_chars: int) -> str:
 
 
 def _strip_dangling_tail(text: str) -> str:
-    """Repeatedly drop trailing function words/punctuation left by a hard cut."""
+    """Repeatedly drop trailing function words and truncated subordinate fragments."""
     prev = None
     out = text.rstrip(" ,;:-")
     while out != prev:
         prev = out
-        out = _DANGLING_TAIL_RE.sub("", out).rstrip(" ,;:-")
+        candidate = _DANGLING_SUBORDINATE_TAIL_RE.sub("", out).rstrip(" ,;:-")
+        if candidate:
+            out = candidate
+        candidate = _DANGLING_TAIL_RE.sub("", out).rstrip(" ,;:-")
+        if candidate:
+            out = candidate
     return out
 
 
@@ -572,6 +591,7 @@ def still_ref_role_description(
     fallback_wardrobe: bool = False,
     shows_performers: bool = True,
     characters: Sequence[object] = (),
+    hands_detail: bool = False,
 ) -> str | None:
     """Describe one attached reference slot using its exact bound workflow role name."""
 
@@ -584,6 +604,12 @@ def still_ref_role_description(
 
     if role_name == "reference_image":
         cname = _char_name(0)
+        if hands_detail:
+            label = f"{cname}'s" if cname else "the subject's"
+            return (
+                f"{label} appearance (skin tone and sleeve/wrist detail only; "
+                "hands-only framing with face and head out of frame)"
+            )
         if fallback_wardrobe:
             label = f"{cname}'s" if cname else "the subject's"
             return f"{label} face and hair (wearing the outfit described above)"
@@ -630,6 +656,12 @@ def still_ref_role_description(
         idx_str = role_name.removeprefix("reference_image_")
         slot_num = int(idx_str) - 1 if idx_str.isdigit() else -1
         cname = _char_name(slot_num)
+        if hands_detail:
+            label = f"{cname}'s" if cname else f"performer #{idx_str}'s"
+            return (
+                f"{label} appearance (skin tone and sleeve/wrist detail only; "
+                "hands-only framing with face and head out of frame)"
+            )
         if cname:
             return f"{cname}'s appearance and wardrobe"
         return f"performer #{idx_str}'s face, hair, and wardrobe"
@@ -658,6 +690,7 @@ def _render_references(
     characters: Sequence[object] = (),
     for_motion: bool = False,
     plate_attached: bool = False,
+    hands_detail: bool = False,
 ) -> str:
     clean_sketch = sketch_guidance.strip()
     active: list[tuple[str, str]] = []
@@ -676,6 +709,7 @@ def _render_references(
             fallback_wardrobe=fallback_wardrobe,
             shows_performers=shows_performers,
             characters=characters,
+            hands_detail=hands_detail,
         )
         if desc is not None:
             active.append((role, desc))
@@ -929,7 +963,11 @@ def render_still_prompt_with_report(
     )
     setting_clause = ""
     if not has_set_plate:
-        if resolved.framing is Framing.CLOSE_UP and resolved.shot_type is ShotType.BROLL:
+        if resolved.framing is Framing.CLOSE_UP and (
+            resolved.shot_type is ShotType.BROLL
+            or resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL
+            or resolved.is_tight_insert
+        ):
             if resolved.set_name:
                 setting_clause = f"Setting: {resolved.set_name}"
         elif resolved.set_description:
@@ -958,6 +996,7 @@ def render_still_prompt_with_report(
         characters=resolved.characters,
         for_motion=False,
         plate_attached=resolved.plate_attached,
+        hands_detail=(resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL),
     )
     has_character_ref = bool(
         bound_references
@@ -1263,6 +1302,7 @@ def render_motion_prompt_with_report(
                 prop_name=(bound_prop_names or {}).get(role),
                 shows_performers=resolved.shot_type.shows_singer,
                 characters=resolved.characters,
+                hands_detail=(resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL),
             )
             if desc is None:
                 continue
@@ -1309,6 +1349,7 @@ def render_motion_prompt_with_report(
             shows_performers=resolved.shot_type.shows_singer,
             characters=resolved.characters,
             for_motion=True,
+            hands_detail=(resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL),
         )
         if refs_clause:
             clauses.append(BudgetClause(text=refs_clause, tier="refs", label="refs"))
@@ -1334,9 +1375,11 @@ def render_motion_prompt_with_report(
             )
         )
 
-    if resolved.shot_type.shows_singer:
+    if (
+        resolved.shot_type.shows_singer
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    ):
         hide_frontal_invariants = resolved.face_visibility in (
-            FaceVisibilityMode.HANDS_DETAIL,
             FaceVisibilityMode.REAR,
             FaceVisibilityMode.SILHOUETTE,
         )

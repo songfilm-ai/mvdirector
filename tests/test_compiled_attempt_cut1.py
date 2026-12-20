@@ -592,3 +592,168 @@ def test_docx_loader_rejects_oversized_decompressed_stream(
     monkeypatch.setattr(corpus_mod, "_MAX_DOCX_XML_BYTES", 256)
     with pytest.raises(ValueError, match="exceeds"):
         corpus_mod.load_song_sheet_tracks(docx_path)
+
+
+def test_hands_detail_suppresses_portrait_anchors_room_inventory_and_face_qc(
+    tmp_path: Path, sample_png: bytes
+) -> None:
+    """HANDS_DETAIL forces IdentityAnchorMode.NONE, concise setting, sleeve ref & face guard."""
+    from mvdirector.comfy.profiles import PromptDialectSpec
+    from mvdirector.models import (
+        CameraMove,
+        FaceVisibilityMode,
+        IdentityAnchorMode,
+        ReferenceSet,
+    )
+    from mvdirector.planning.renderer import (
+        render_motion_prompt,
+        render_still_prompt,
+        still_ref_role_description,
+    )
+    from mvdirector.planning.resolver import ResolveContext, resolve_shot_intent
+
+    hands_shot = _make_shot(
+        id="s010",
+        type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        lyrics="",
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            camera_move=CameraMove.STATIC,
+            face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+            mouth_state=MouthStateMode.NONE,
+            identity_anchor_mode=IdentityAnchorMode.FULL,
+            still_scene=(
+                "Tight detail of weathered fingers pressing a cold brass latch on a wet door."
+            ),
+            motion_action="Fingers press firmly against the brass latch as rainwater beads.",
+        ),
+    )
+    manifest = _base_manifest(hands_shot)
+    manifest.character.invariants = "silver nose ring, dark cropped hair, scar over left brow"
+    manifest.visual_bible.settings[0].description = (
+        "Long vaulted limestone corridor with arched iron doors, flickering wall sconces, "
+        "puddled flagstones, and a tall stained-glass window at the far end."
+    )
+
+    dialect = PromptDialectSpec(identity_anchor_mode=IdentityAnchorMode.MINIMAL)
+    resolved = resolve_shot_intent(
+        manifest,
+        hands_shot,
+        context=ResolveContext(
+            dialect=dialect, reference_attached=True, pin_character_details=True
+        ),
+    )
+    assert resolved.identity_anchor_mode is IdentityAnchorMode.NONE
+    assert any(c.constraint == "hands_detail_no_face_anchor" for c in resolved.clamps)
+
+    still_p = render_still_prompt(resolved, dialect=dialect)
+    motion_p = render_motion_prompt(resolved, dialect=dialect)
+    for out in (still_p.lower(), motion_p.lower()):
+        assert "silver nose ring" not in out
+        assert "dark cropped hair" not in out
+        assert "scar over left brow" not in out
+        assert "always:" not in out
+    assert "Setting: Studio" in still_p
+    assert "stained-glass window" not in still_p.lower()
+
+    # Required reference_image description on hands_detail constrains to skin/sleeve only.
+    desc = still_ref_role_description(
+        "reference_image", characters=resolved.characters, hands_detail=True
+    )
+    assert desc is not None and "face and head out of frame" in desc.lower()
+
+    # Negative boundary: normal medium performance shot retains identity anchors & set description.
+    normal_shot = _make_shot(
+        id="s011",
+        type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        lyrics="",
+        spec=ShotSpec(
+            framing=Framing.MEDIUM,
+            face_visibility=FaceVisibilityMode.FRONTAL,
+            mouth_state=MouthStateMode.CLOSED,
+            still_scene="Performer pauses in the vaulted corridor looking down the hall.",
+            motion_action="Performer shifts weight quietly.",
+        ),
+    )
+    normal_resolved = resolve_shot_intent(
+        manifest,
+        normal_shot,
+        context=ResolveContext(dialect=dialect, pin_character_details=True),
+    )
+    assert normal_resolved.identity_anchor_mode is IdentityAnchorMode.MINIMAL
+    normal_still = render_still_prompt(normal_resolved, dialect=dialect)
+    assert "stained-glass window" in normal_still.lower()
+    assert "dark cropped hair" in normal_still.lower()
+
+    # Runner preserves front ref on hands_detail stills (for skin tone / sleeve continuity) while
+    # skipping optional portrait refs on R2V video.
+    proj_dir = tmp_path / "hands_proj"
+    proj_dir.mkdir()
+    ref_p = proj_dir / "assets" / "ref_front.png"
+    ref_p.parent.mkdir(parents=True)
+    ref_p.write_bytes(sample_png)
+    manifest.character.references["base"] = ReferenceSet(
+        sheet="assets/ref_front.png", panels={"front": "assets/ref_front.png"}
+    )
+    project = Project(proj_dir, ProjectConfig())
+    t2i_tpl = _make_still_template([])
+    still_tpl = _make_still_template(["reference_image", "prop_image"])
+    fake = FakeComfy(png=sample_png)
+    runner = ShotRunner(
+        project,
+        manifest,
+        ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None),
+        QualityGates(image=ScriptedGate([True]), video=ScriptedGate([True]), face_analyzer=None),  # type: ignore[arg-type]
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        {"t2i": t2i_tpl, "still": still_tpl},
+        RunBudget(4),
+    )
+    assert len(runner._still_reference_paths(hands_shot, None)) == 1
+    assert runner._video_reference_paths(hands_shot, still_tpl) == []
+
+    # Vision QC rubric explicitly instructs failing shot_spec_match if a face dominates frame.
+    compiled = compile_shot_for_qc(manifest, hands_shot, kind=AssetKind.STILL)
+    spec_text = VisionJudge.specification(hands_shot, manifest, compiled=compiled)
+    assert "fail shot_spec_match if a performer's face or head appears prominently" in (
+        spec_text.lower()
+    )
+
+
+def test_strip_dangling_tail_trims_incomplete_subordinate_clauses_safely() -> None:
+    """Over-budget trimming drops incomplete subordinate fragments without hurting valid clauses."""
+    from mvdirector.planning.renderer import _strip_dangling_tail, _trim_words_cleanly
+
+    assert _strip_dangling_tail("turns her back to the lens while mist") == (
+        "turns her back to the lens"
+    )
+    assert _strip_dangling_tail("leans against the railing when the fog") == (
+        "leans against the railing"
+    )
+    assert _strip_dangling_tail("grasping the cold iron rail with her") == (
+        "grasping the cold iron rail"
+    )
+    assert _strip_dangling_tail("turns sharply away because shadow") == "turns sharply away"
+    assert (
+        _trim_words_cleanly(
+            "Turns her back to the lens while mist curls softly across the wet tiles.",
+            8,
+        )
+        == "Turns her back to the lens."
+    )
+
+    # Negative boundaries: valid participial, finite, prepositional, and phrasal-verb endings stay.
+    assert _strip_dangling_tail("glances over her shoulder while singing") == (
+        "glances over her shoulder while singing"
+    )
+    assert _strip_dangling_tail("facing the camera as steam rises") == (
+        "facing the camera as steam rises"
+    )
+    assert _strip_dangling_tail("stands completely silent before dawn") == (
+        "stands completely silent before dawn"
+    )
+    assert _strip_dangling_tail("the warm amber stage lights fade out") == (
+        "the warm amber stage lights fade out"
+    )
+    assert _strip_dangling_tail("she slowly steps back") == "she slowly steps back"

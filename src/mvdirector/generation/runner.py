@@ -5195,7 +5195,8 @@ class ShotRunner:
                         return rel
                 return None
 
-            if self._has_distinct_ref_target(
+            skip_portrait_on_hands_detail = is_hands_detail and not require_primary_reference
+            if not skip_portrait_on_hands_detail and self._has_distinct_ref_target(
                 template, "reference_image", exclude_param=exclude_param, used_targets=used_targets
             ):
                 if reference is None or front is None:
@@ -5336,6 +5337,8 @@ class ShotRunner:
             if len(visible) > 1:
                 for idx, (_, sec_char, sec_state) in enumerate(visible[1:], start=2):
                     param = f"reference_image_{idx}"
+                    if is_hands_detail and not require_primary_reference:
+                        continue
                     sec_ref = sec_char.reference_for(sec_state)
                     sec_path: Path | None = None
                     if self._has_distinct_ref_target(

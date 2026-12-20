@@ -177,7 +177,11 @@ class ClampRecord(StrictModel):
     requested: str
     clamped_to: str
     constraint: Literal[
-        "content_safety", "model_capabilities", "lipsync_framing_floor", "prompt_budget"
+        "content_safety",
+        "model_capabilities",
+        "lipsync_framing_floor",
+        "hands_detail_no_face_anchor",
+        "prompt_budget",
     ]
     reason: str
 
@@ -1116,17 +1120,33 @@ def resolve_shot_intent(
     )
     beat_rest_note = str(ov_beat_rest[0]) if ov_beat_rest is not None else ""
 
-    # Identity anchor mode: full when unreferenced or pinned, minimal when reference attached.
-    if spec is not None and spec.identity_anchor_mode is not None:
+    # Identity anchor mode: hands-only inserts and characterless shots NEVER inject facial/hair
+    # identity invariants (even when a workflow dialect requests MINIMAL/FULL), avoiding portrait
+    # leaks onto hands-detail frames.
+    if face_visibility in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.NONE):
+        if (
+            face_visibility is FaceVisibilityMode.HANDS_DETAIL
+            and spec is not None
+            and spec.identity_anchor_mode not in (None, IdentityAnchorMode.NONE)
+        ):
+            clamps.append(
+                ClampRecord(
+                    axis="identity_anchor_mode",
+                    requested=spec.identity_anchor_mode.value,
+                    clamped_to=IdentityAnchorMode.NONE.value,
+                    constraint="hands_detail_no_face_anchor",
+                    reason=(
+                        "Forced identity_anchor_mode=none on hands-only detail insert so "
+                        "facial and hair invariants do not pull a portrait into frame."
+                    ),
+                )
+            )
+        identity_mode = IdentityAnchorMode.NONE
+    elif spec is not None and spec.identity_anchor_mode is not None:
         identity_mode = spec.identity_anchor_mode
     elif ctx.dialect is not None and ctx.dialect.identity_anchor_mode is not None:
         identity_mode = ctx.dialect.identity_anchor_mode
-    elif face_visibility in (
-        FaceVisibilityMode.REAR,
-        FaceVisibilityMode.HANDS_DETAIL,
-        FaceVisibilityMode.SILHOUETTE,
-        FaceVisibilityMode.NONE,
-    ):
+    elif face_visibility in (FaceVisibilityMode.REAR, FaceVisibilityMode.SILHOUETTE):
         identity_mode = IdentityAnchorMode.NONE
     elif ctx.reference_attached and not ctx.pin_character_details:
         identity_mode = IdentityAnchorMode.MINIMAL
