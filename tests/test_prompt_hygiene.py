@@ -365,7 +365,9 @@ def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
                     "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b),
                 )
             )
-            return schema(prompt="Affirmative rewritten shot prompt.")
+            return schema(
+                still_scene=f"Performer stands poised under warm lamp light revision {len(calls)}."
+            )
 
     cfg = ProjectConfig()
     cfg.retry.strategies = [RetryStrategy.REWRITE_PROMPT, RetryStrategy.REWRITE_PROMPT]
@@ -400,7 +402,7 @@ def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
     plan1 = policy.prepare(shot, AssetKind.STILL, can_repair=False)
     assert plan1.strategy is RetryStrategy.REWRITE_PROMPT
     assert calls[0][0] == prompts.REWRITE_SYSTEM
-    assert "CURRENT PROMPT:\nPatched v1 prompt." in calls[0][1]
+    assert "CURRENT SCENE:\nPatched v1 prompt." in calls[0][1]
 
     # Second rewrite (prior_rewrites >= 1): resets to original base with REWRITE_CLEAN_SLATE_SYSTEM
     shot.still.attempts.append(
@@ -410,7 +412,7 @@ def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
     plan2 = policy.prepare(shot, AssetKind.STILL, can_repair=False)
     assert plan2.strategy is RetryStrategy.REWRITE_PROMPT
     assert calls[1][0] == prompts.REWRITE_CLEAN_SLATE_SYSTEM
-    assert "ORIGINAL PROMPT:\nOriginal base still prompt." in calls[1][1]
+    assert "ORIGINAL SCENE:\nOriginal base still prompt." in calls[1][1]
     assert "Patched v1 with stacked" not in calls[1][1]
 
     # Non-LLM fallback resets to base on retry 2+ and deduplicates case-insensitively

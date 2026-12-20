@@ -205,7 +205,7 @@ class _CountingRewriteLLM:
         del system, content
         text = self._replies[min(self.calls, len(self._replies) - 1)]
         self.calls += 1
-        return schema(prompt=text)
+        return schema(still_scene=text, motion_action=text)
 
 
 # --------------------------------------------------------------------------- RetryPolicy unit tests
@@ -262,10 +262,10 @@ def test_prepare_gates_autonomous_rewrite_with_structural_edit_caps_and_cycle_gu
     shot = manifest.shots[0]
     llm = _CountingRewriteLLM(
         [
-            "Rewrite one: steady medium shot under warm amber key.",
-            "Rewrite one: steady medium shot under warm amber key.",  # duplicate -> cycle guard
-            "Rewrite two: balanced medium shot with centered subject.",
-            "Rewrite three: should never be requested after max_edits_per_field=2.",
+            "Rewrite one: steady subject posture under warm amber key light.",
+            "Rewrite one: steady subject posture under warm amber key light.",  # duplicate -> guard
+            "Rewrite two: balanced centered subject posture with relaxed shoulders.",
+            "Rewrite three: should be blocked after max_edits_per_field=2.",
         ]
     )
     policy = RetryPolicy(
@@ -318,7 +318,10 @@ def test_prepare_gates_autonomous_rewrite_with_structural_edit_caps_and_cycle_gu
     assert shot.field_edit_counts == {"still_scene": 1}
     assert len(shot.applied_edit_fingerprints) == 1
     assert shot.qc_retry_cost_usd == 0.0
-    assert shot.still.prompt_override == "Rewrite one: steady medium shot under warm amber key."
+    assert (
+        shot.still.prompt_override
+        == "Rewrite one: steady subject posture under warm amber key light."
+    )
 
     # Rewrite #2 produces identical prompt -> cycle guard refuses to burn edit count or overwrite.
     _append_fail(2, RetryStrategy.REWRITE_PROMPT)
@@ -331,20 +334,22 @@ def test_prepare_gates_autonomous_rewrite_with_structural_edit_caps_and_cycle_gu
     _append_fail(3, RetryStrategy.REWRITE_PROMPT)
     policy.prepare(shot, AssetKind.STILL, can_repair=False, estimated_cost_usd=0.20)
     assert shot.field_edit_counts == {"still_scene": 2}
-    assert shot.still.prompt_override == "Rewrite two: balanced medium shot with centered subject."
-    calls_before_cap = llm.calls
+    assert shot.still.prompt_override == (
+        "Rewrite two: balanced centered subject posture with relaxed shoulders."
+    )
 
-    # Rewrite #3 exceeds max_edits_per_field=2 -> skips LLM completely and falls back to NEW_SEED.
+    # Rewrite #3 exceeds max_edits_per_field=2 for still_scene -> blocked -> NEW_SEED.
     _append_fail(4, RetryStrategy.REWRITE_PROMPT)
     plan_capped = policy.prepare(shot, AssetKind.STILL, can_repair=False, estimated_cost_usd=0.20)
     assert plan_capped.strategy is RetryStrategy.NEW_SEED
-    assert llm.calls == calls_before_cap
+    assert shot.field_edit_counts == {"still_scene": 2}
+    calls_before_note = llm.calls
 
     # Explicit human director_note bypasses autonomous structural caps.
     shot.still.director_note = "Make lighting warmer and tighter."
     plan_note = policy.prepare(shot, AssetKind.STILL, can_repair=False, estimated_cost_usd=10.0)
     assert plan_note.strategy is RetryStrategy.REWRITE_PROMPT
-    assert llm.calls == calls_before_cap + 1
+    assert llm.calls == calls_before_note + 1
 
 
 # --------------------------------------------------------------------------- ShotRunner integration
@@ -1228,12 +1233,16 @@ def test_adversarial_float_overflow_whitespace_cycle_and_oversized_fingerprint(
         ok_bad, _ = policy.can_apply_structural_edit(shot, bad_field, bad_val)  # type: ignore[arg-type]
         assert ok_bad is False
 
-    # 3. Whitespace-jitter duplicate rejected by cycle guard.
-    huge_prose = "Performers gather beneath warm lanterns on rain-slicked cobblestones. " * 3000
-    assert len(huge_prose) > 100_000
-    huge_jitter = huge_prose.replace(" ", "   ", 5)
+    # 3. Whitespace-jitter duplicate rejected by cycle guard; >160 char prose uses bounded sha256.
+    long_prose = (
+        "Performers gather calmly beneath warm golden street lanterns along rain-slicked "
+        "cobblestones while amber window reflections shimmer gently across damp weathered brick "
+        "arches and twilight mist drifts softly between old wrought-iron railings."
+    )
+    assert 160 < len(long_prose) < 400 and len(long_prose.split()) <= 40
+    long_jitter = long_prose.replace(" ", "   ", 5)
 
-    llm = _CountingRewriteLLM([huge_prose, huge_jitter])
+    llm = _CountingRewriteLLM([long_prose, long_jitter])
     policy_llm = RetryPolicy(
         RetryConfig(
             strategies=[RetryStrategy.REWRITE_PROMPT],

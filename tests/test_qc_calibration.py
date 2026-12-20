@@ -807,7 +807,11 @@ def test_structural_defect_skips_in_place_repair_and_rewrite_preserves_prop_scal
             captured_requests.append(
                 "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             )
-            return schema(prompt="Rewritten affirmative wide silhouette prompt.")
+            return schema(
+                still_scene=(
+                    "Protagonist stands as a dark backlit silhouette holding the small ledger."
+                )
+            )
 
     sil_shot = _make_shot(
         shot_type=ShotType.PERFORMANCE,

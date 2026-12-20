@@ -44,6 +44,18 @@
           "description": "Rewritten shot prompt, set by the retry policy.",
           "title": "Prompt Override"
         },
+        "retry_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryOverride"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed conditioning and axis overrides applied by structured retry."
+        },
         "param_overrides": {
           "additionalProperties": true,
           "title": "Param Overrides",
@@ -1070,6 +1082,83 @@
       "title": "ReferenceSet",
       "type": "object"
     },
+    "RetryOverride": {
+      "additionalProperties": false,
+      "description": "Typed, modality-validated conditioning & axis overrides proposed by structured retry.",
+      "properties": {
+        "unbind_props": {
+          "description": "Prop IDs explicitly unbound from prompt text and reference slots on retry.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Unbind Props",
+          "type": "array"
+        },
+        "drop_plate": {
+          "default": false,
+          "description": "Drop attached set/spot plate references when plate geometry clashes.",
+          "title": "Drop Plate",
+          "type": "boolean"
+        },
+        "plate_angle": {
+          "anyOf": [
+            {
+              "enum": [
+                "wide",
+                "reverse",
+                "side",
+                "detail"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alternate set turnaround panel angle selected on still retry.",
+          "title": "Plate Angle"
+        },
+        "framing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Framing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Adjusted framing scale proposed on still retry."
+        },
+        "face_visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FaceVisibilityMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Adjusted face visibility proposed on still retry."
+        },
+        "camera_move": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CameraMove"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Adjusted camera move proposed on video retry."
+        }
+      },
+      "title": "RetryOverride",
+      "type": "object"
+    },
     "RetryStrategy": {
       "enum": [
         "initial",
@@ -1937,6 +2026,19 @@
           "default": null,
           "description": "Optional project-relative driving motion video path.",
           "title": "Driving Video"
+        },
+        "driving_video_prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional styling/relighting prompt dedicated to driving_video shots, kept separate from autonomous retry overrides.",
+          "title": "Driving Video Prompt"
         },
         "driving_video_bpm": {
           "anyOf": [

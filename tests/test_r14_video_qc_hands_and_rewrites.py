@@ -39,7 +39,7 @@ from mvdirector.planning.planner import apply_rule_based_cutaway
 from mvdirector.planning.renderer import render_motion_prompt
 from mvdirector.planning.resolver import resolve_shot_intent
 from mvdirector.qc import vision
-from mvdirector.retry import RetryPolicy, _RewriteReply
+from mvdirector.retry import RetryAction, RetryPolicy
 
 
 def _make_manifest(
@@ -288,21 +288,29 @@ def test_lipsync_smile_rewrite_injects_invariant_and_strips_closed_mouth() -> No
             )
         ]
     )
+    shot.video = state
     fake_llm = MagicMock()
-    fake_llm.complete_json.return_value = _RewriteReply(
-        prompt=(
-            "Serious expression, jaw set, lips closed or only lightly parted as he sings, "
-            "no smile, no wide-open mouth. Steady locked-off camera."
-        )
+    fake_llm.complete_json.return_value = RetryAction(
+        motion_action=("Serious expression, jaw set, lips closed as he sings, no smile.")
     )
     policy = RetryPolicy(RetryConfig(), project_seed=42, llm=fake_llm)
-    rewritten = policy._rewrite(shot, AssetKind.VIDEO, state)
+    plan = policy.prepare(shot, AssetKind.VIDEO)
 
     sent_request = fake_llm.complete_json.call_args.kwargs["content"][0]["text"]
-    assert "NEVER write 'lips closed'" in sent_request
-    assert "lips closed" not in rewritten.lower()
-    assert "no wide-open mouth" not in rewritten.lower()
-    assert "no smile" in rewritten.lower()
+    assert "never write 'lips closed'" in sent_request.lower()
+    # Closed-mouth trespass prose is rejected outright so it can never enter LIPSYNC overrides.
+    assert shot.video.prompt_override is None
+    assert plan.strategy is RetryStrategy.NEW_SEED
+
+    # Valid serious vocal prose without closed-mouth trespass is accepted cleanly.
+    fake_llm.complete_json.return_value = RetryAction(
+        motion_action="Serious unsmiling vocal expression with firm brow and steady singing."
+    )
+    plan_ok = policy.prepare(shot, AssetKind.VIDEO)
+    assert plan_ok.strategy is RetryStrategy.REWRITE_PROMPT
+    assert shot.video.prompt_override is not None
+    assert "lips closed" not in shot.video.prompt_override.lower()
+    assert "serious unsmiling" in shot.video.prompt_override.lower()
 
 
 def test_lipsync_resolver_sanitizes_overridden_closed_mouth_directives() -> None:
@@ -315,7 +323,7 @@ def test_lipsync_resolver_sanitizes_overridden_closed_mouth_directives() -> None
     )
     shot.video.prompt_override = "Jaw set, keep mouth closed, no smile. Steady locked-off camera."
     manifest = _make_manifest([shot])
-    resolved = resolve_shot_intent(manifest, shot)
+    resolved = resolve_shot_intent(manifest, shot, kind=AssetKind.VIDEO)
     assert "mouth closed" not in resolved.motion_action.lower()
     assert "no smile" in resolved.motion_action.lower()
 
@@ -354,14 +362,17 @@ def test_hands_detail_rewrite_injects_locked_framing_invariant() -> None:
             )
         ]
     )
+    shot.video = state
     fake_llm = MagicMock()
-    fake_llm.complete_json.return_value = _RewriteReply(
-        prompt="Locked tight close-up on the hand releasing the keys onto the stone step."
+    fake_llm.complete_json.return_value = RetryAction(
+        camera_move=CameraMove.STATIC,
+        motion_action="Fingers release the two keys onto the stone step and gently withdraw.",
     )
     policy = RetryPolicy(RetryConfig(), project_seed=42, llm=fake_llm)
-    policy._rewrite(shot, AssetKind.VIDEO, state)
+    plan = policy.prepare(shot, AssetKind.VIDEO)
+    assert plan.strategy is RetryStrategy.REWRITE_PROMPT
     sent_request = fake_llm.complete_json.call_args.kwargs["content"][0]["text"]
-    assert "never pull back, zoom out, or tilt up to reveal any face" in sent_request
+    assert "never pull back, zoom out, or tilt up to reveal a face" in sent_request.lower()
 
 
 # ---------------------------------------------------------------------------

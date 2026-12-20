@@ -1756,6 +1756,90 @@ class ModelLimitInfo(StrictModel):
     suggested_fixes: list[str] = Field(default_factory=list)
 
 
+PlateAngle = Literal["wide", "reverse", "side", "detail"]
+
+
+class RetryOverride(StrictModel):
+    """Typed, modality-validated conditioning & axis overrides proposed by structured retry."""
+
+    unbind_props: list[str] = Field(
+        default_factory=list,
+        description="Prop IDs explicitly unbound from prompt text and reference slots on retry.",
+    )
+    drop_plate: bool = Field(
+        default=False,
+        description="Drop attached set/spot plate references when plate geometry clashes.",
+    )
+    plate_angle: PlateAngle | None = Field(
+        default=None,
+        description="Alternate set turnaround panel angle selected on still retry.",
+    )
+    framing: Framing | None = Field(
+        default=None,
+        description="Adjusted framing scale proposed on still retry.",
+    )
+    face_visibility: FaceVisibilityMode | None = Field(
+        default=None,
+        description="Adjusted face visibility proposed on still retry.",
+    )
+    camera_move: CameraMove | None = Field(
+        default=None,
+        description="Adjusted camera move proposed on video retry.",
+    )
+
+    @field_validator("unbind_props")
+    @classmethod
+    def _validate_unbind_props(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw_pid in value:
+            pid = validate_safe_id(raw_pid, "prop id")
+            key = pid.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(pid)
+        return out
+
+    @model_validator(mode="after")
+    def _check_plate_exclusivity(self) -> RetryOverride:
+        if self.drop_plate and self.plate_angle is not None:
+            raise ValueError("RetryOverride cannot set both drop_plate=True and plate_angle.")
+        return self
+
+    def is_empty(self) -> bool:
+        return not (
+            self.unbind_props
+            or self.drop_plate
+            or self.plate_angle is not None
+            or self.framing is not None
+            or self.face_visibility is not None
+            or self.camera_move is not None
+        )
+
+    def merge(self, patch: RetryOverride) -> RetryOverride:
+        """Merge ``patch`` additively onto this override without dropping prior fixes."""
+        merged_unbind = list(dict.fromkeys([*self.unbind_props, *patch.unbind_props]))
+        if patch.plate_angle is not None and not patch.drop_plate:
+            drop_plate = False
+            plate_angle: PlateAngle | None = patch.plate_angle
+        elif patch.drop_plate:
+            drop_plate = True
+            plate_angle = None
+        else:
+            drop_plate = self.drop_plate
+            plate_angle = self.plate_angle
+        return RetryOverride(
+            unbind_props=merged_unbind,
+            drop_plate=drop_plate,
+            plate_angle=plate_angle,
+            framing=patch.framing if patch.framing is not None else self.framing,
+            face_visibility=(
+                patch.face_visibility if patch.face_visibility is not None else self.face_visibility
+            ),
+            camera_move=patch.camera_move if patch.camera_move is not None else self.camera_move,
+        )
+
+
 class AssetState(StrictModel):
     status: AssetStatus = AssetStatus.PENDING
     attempts: list[Attempt] = Field(default_factory=list)
@@ -1763,6 +1847,10 @@ class AssetState(StrictModel):
     selected_attempt: int | None = None
     prompt_override: str | None = Field(
         default=None, description="Rewritten shot prompt, set by the retry policy."
+    )
+    retry_override: RetryOverride | None = Field(
+        default=None,
+        description="Typed conditioning and axis overrides applied by structured retry.",
     )
     param_overrides: dict[str, Any] = Field(default_factory=dict)
     director_note: str | None = Field(
@@ -1835,6 +1923,13 @@ class AssetState(StrictModel):
         default=None,
         description="Structured customer-facing explanation and fix choices on a model limit.",
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.retry_override is None or self.retry_override.is_empty():
+            data.pop("retry_override", None)
+        return data
 
     @property
     def selected(self) -> Attempt | None:
@@ -1953,7 +2048,12 @@ class AssetState(StrictModel):
         return max(usable, key=_rank)
 
     def reset(
-        self, extra_attempts: int, note: str | None = None, *, supersede: bool = False
+        self,
+        extra_attempts: int,
+        note: str | None = None,
+        *,
+        supersede: bool = False,
+        keep_override: bool = False,
     ) -> None:
         """Send the asset back for regeneration, keeping history as an audit trail.
 
@@ -1961,6 +2061,9 @@ class AssetState(StrictModel):
         animated from the old still, so they must never be selected for the new one (on
         exhaustion ``best_attempt`` used to fall back to them, pairing the new still with a clip
         of the old, often rejected, image).
+
+        Always clears ``prompt_override``; clears ``retry_override`` unless ``keep_override=True``
+        (used by autonomous restarts and in-place repairs to retain learned conditioning fixes).
         """
         if self.attempts:
             latest_num = max(a.number for a in self.attempts)
@@ -1976,6 +2079,9 @@ class AssetState(StrictModel):
         self.upscaled_window = None
         self.attempts_allowed = len(self.attempts) + extra_attempts
         self.director_note = note
+        self.prompt_override = None
+        if not keep_override:
+            self.retry_override = None
         self.param_overrides = {}
         self.exhausted_reason = None
         self.model_limit = None
@@ -2305,6 +2411,13 @@ class Shot(StrictModel):
         default=None,
         description="Optional project-relative driving motion video path.",
     )
+    driving_video_prompt: str | None = Field(
+        default=None,
+        description=(
+            "Optional styling/relighting prompt dedicated to driving_video shots, kept separate "
+            "from autonomous retry overrides."
+        ),
+    )
     driving_video_bpm: float | None = Field(
         default=None,
         gt=20.0,
@@ -2578,6 +2691,7 @@ class Shot(StrictModel):
             "driving_video_bpm",
             "driving_video_beat_offset",
             "driving_video_retime",
+            "driving_video_prompt",
             "spec",
             "raw_override",
         ):
@@ -2617,9 +2731,48 @@ class Shot(StrictModel):
 
         Fires only when ``spec is None`` (covering both ``Project.load_manifest`` and direct
         ``Manifest.model_validate`` / ``model_validate_json`` loaders without touching v2 shots).
+        Also enforces modality bounds on ``retry_override`` and backfills legacy relight prompts
+        into ``driving_video_prompt``.
         """
         if self.spec is None:
             self.spec = migrate_legacy_shot(self)
+        still_ov = self.still.retry_override
+        if still_ov is not None and still_ov.camera_move is not None:
+            raise ValueError(
+                f"Shot {self.id!r}: still.retry_override must not set camera_move "
+                "(camera motion belongs on video.retry_override)."
+            )
+        video_ov = self.video.retry_override
+        if video_ov is not None and (
+            video_ov.drop_plate
+            or video_ov.plate_angle is not None
+            or video_ov.framing is not None
+            or video_ov.face_visibility is not None
+        ):
+            raise ValueError(
+                f"Shot {self.id!r}: video.retry_override may only set unbind_props and "
+                "camera_move (Frame-1 plate/framing/face_visibility belong on still)."
+            )
+        # Load-time backfill for legacy persisted relit shots using video.prompt_override.
+        if (
+            self.driving_video
+            and self.driving_video_prompt is None
+            and any(
+                isinstance(att.params, dict) and att.params.get("relight_prompt")
+                for att in self.video.attempts
+            )
+        ):
+            legacy_relight = (self.video.prompt_override or "").strip()
+            if not legacy_relight:
+                for att in reversed(self.video.attempts):
+                    val = att.params.get("relight_prompt") if isinstance(att.params, dict) else None
+                    if isinstance(val, str) and val.strip():
+                        legacy_relight = val.strip()
+                        break
+            if legacy_relight:
+                self.driving_video_prompt = legacy_relight
+                if (self.video.prompt_override or "").strip() == legacy_relight:
+                    self.video.prompt_override = None
         return self
 
     @model_validator(mode="after")
@@ -2736,7 +2889,6 @@ PANEL_NAMES = ("front", "profile", "three_quarter", "face")
 COLUMNS_PANEL_NAMES = ("face", "profile", "front", "back")
 HEADLESS_3PANEL_NAMES = ("front", "side", "back")
 PLATE_ANGLE_NAMES = ("wide", "reverse", "side", "detail")
-PlateAngle = Literal["wide", "reverse", "side", "detail"]
 BASE_STATE = "base"  # reference key used when a character has no wardrobe states
 
 

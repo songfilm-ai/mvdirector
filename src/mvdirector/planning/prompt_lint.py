@@ -611,6 +611,88 @@ def _check_prose_axis_trespass(
             )
 
 
+def check_retry_prose_trespass(
+    shot: Shot,
+    kind: AssetKind,
+    prose: str,
+    *,
+    effective_framing: Framing | None = None,
+) -> list[LintIssue]:
+    """Validate bounded retry prose against typed-axis trespass rules (e.g. ``lips closed``)."""
+    text = (prose or "").strip()
+    if not text:
+        return []
+    issues: list[LintIssue] = []
+    framing = effective_framing or (
+        shot.spec.framing
+        if shot.spec is not None and shot.spec.framing is not None
+        else shot.framing
+    )
+    if kind is AssetKind.STILL:
+        if m := _FRAMING_ANY_RE.search(text):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"retry still_scene asserts framing ({m.group(0)!r}); "
+                        "use RetryOverride.framing instead"
+                    ),
+                    snippet=_excerpt(text, m),
+                )
+            )
+        if (
+            framing is Framing.CLOSE_UP
+            and shot.type.shows_singer
+            and (m := _CLOSEUP_LOWER_BODY_STAGING_RE.search(text))
+        ):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"retry still_scene on CLOSE_UP singer shot asserts lower-body staging "
+                        f"({m.group(0)!r})"
+                    ),
+                    snippet=_excerpt(text, m),
+                )
+            )
+    else:
+        if (m := _CAMERA_DYNAMIC_RE.search(text)) or (m := _CAMERA_STATIC_RE.search(text)):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"retry motion_action asserts camera motion ({m.group(0)!r}); "
+                        "use RetryOverride.camera_move instead"
+                    ),
+                    snippet=_excerpt(text, m),
+                )
+            )
+        if (m := _MOUTH_CLOSED_RE.search(text)) or (m := _MOUTH_SINGING_RE.search(text)):
+            issues.append(
+                LintIssue(
+                    rule="prose_axis_trespass",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"retry motion_action asserts mouth state ({m.group(0)!r}), "
+                        "which is owned by typed mouth_state"
+                    ),
+                    snippet=_excerpt(text, m),
+                )
+            )
+    return issues
+
+
 def lint_visual_bible(manifest: Manifest) -> list[LintIssue]:
     """Check typed ``VisualBible`` invariants before asset or shot generation.
 
@@ -1539,11 +1621,18 @@ def check_shot_invariants(
                 ),
             )
         )
+    from mvdirector.planning.resolver import effective_retry_override
+
+    eff_ov = effective_retry_override(shot, kind=compiled.kind)
+    expected_framing = (
+        eff_ov.framing
+        if (eff_ov is not None and eff_ov.framing is not None and not compiled.user_owned)
+        else (spec.framing if spec is not None and spec.framing is not None else shot.framing)
+    )
     if (
-        spec is not None
-        and spec.framing is not None
+        expected_framing is not None
         and not any("framing" in c for c in compiled.clamps)
-        and compiled.framing is not spec.framing
+        and compiled.framing is not expected_framing
     ):
         issues.append(
             LintIssue(
@@ -1553,7 +1642,7 @@ def check_shot_invariants(
                 modality=modality,
                 message=(
                     f"compiled.framing ({compiled.framing.value}) disagrees with "
-                    f"shot.spec.framing ({spec.framing.value}) without a clamp."
+                    f"expected framing ({expected_framing.value}) without a clamp."
                 ),
             )
         )

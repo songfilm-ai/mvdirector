@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from mvdirector.bench.canary_corpus import CANARY_TRACKS, build_canary_manifest
@@ -13,7 +15,6 @@ from mvdirector.bench.prompt_lint import lint_shot_prompts
 from mvdirector.bench.prompt_snapshots import snapshot_corpus
 from mvdirector.comfy.profiles import ProfileCapabilities, PromptDialectSpec
 from mvdirector.config import RetryConfig
-from mvdirector.errors import ConfigError
 from mvdirector.models import (
     AudioSlice,
     CameraMove,
@@ -33,7 +34,6 @@ from mvdirector.planning.renderer import (
     render_still_prompt,
 )
 from mvdirector.planning.resolver import (
-    PRIORITY_QC_OR_REVIEW,
     PRIORITY_SECTION_ARC,
     PRIORITY_USER,
     PromptOverlay,
@@ -225,48 +225,121 @@ def test_prose_axis_trespass_rule_flags_contradicting_spec_prose() -> None:
 
 
 def test_budgeted_qc_retry_enforces_field_cap_shot_cap_cost_cap_and_cycle_guard() -> None:
+    from mvdirector.models import (
+        AssetKind,
+        Attempt,
+        CheckResult,
+        CheckStatus,
+        QCReport,
+        RetryStrategy,
+    )
+    from mvdirector.retry import RetryAction
+
     manifest = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
     shot = manifest.shots[1]
+    shot.type = ShotType.PERFORMANCE
+    shot.framing = Framing.MEDIUM
+    if shot.spec is not None:
+        shot.spec = shot.spec.model_copy(update={"framing": Framing.MEDIUM})
+
+    actions = [
+        RetryAction(framing=Framing.CLOSE_UP),
+        RetryAction(framing=Framing.MEDIUM_CLOSE),
+        RetryAction(drop_plate=True),
+        RetryAction(still_scene="Performer stands calmly beside warm stage lamps."),
+    ]
+    idx = 0
+
+    class _SeqLLM:
+        def complete_json(self, *, system: str, content: Any, schema: Any) -> Any:
+            nonlocal idx
+            del system, content, schema
+            act = actions[min(idx, len(actions) - 1)]
+            idx += 1
+            return act
+
     policy = RetryPolicy(
         RetryConfig(
-            max_edits_per_field=2, max_qc_retries_per_shot=3, max_qc_cost_per_shot_usd=0.50
+            strategies=[RetryStrategy.REWRITE_PROMPT],
+            max_edits_per_field=2,
+            max_qc_retries_per_shot=3,
+            max_qc_cost_per_shot_usd=0.50,
+            in_place_repair=False,
         ),
         project_seed=42,
-        llm=None,
+        llm=_SeqLLM(),  # type: ignore[arg-type]
     )
 
-    ov1 = policy.record_structural_edit(shot, "framing", "close_up", estimated_cost_usd=0.15)
-    assert ov1.priority == PRIORITY_QC_OR_REVIEW
-    assert ov1.framing is Framing.CLOSE_UP
+    def _add_fail(num: int) -> None:
+        shot.still.attempts.append(
+            Attempt(
+                number=num,
+                strategy=RetryStrategy.INITIAL if num == 1 else RetryStrategy.REWRITE_PROMPT,
+                seed=num,
+                prompt="p",
+                path=f"a{num}.png",
+                qc=QCReport(
+                    passed=False,
+                    score=0.4,
+                    checks=[
+                        CheckResult(
+                            name="vision_spec",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            detail="framing off",
+                        )
+                    ],
+                ),
+            )
+        )
 
-    # Cycle guard rejects reverting to already-applied (framing=close_up).
-    ok_cycle, msg_cycle = policy.can_apply_structural_edit(shot, "framing", "close_up")
+    _add_fail(1)
+    p1 = policy.prepare(shot, AssetKind.STILL, can_repair=False, estimated_cost_usd=0.15)
+    assert p1.strategy is RetryStrategy.REWRITE_PROMPT
+    assert shot.still.retry_override is not None
+    assert shot.still.retry_override.framing is Framing.CLOSE_UP
+    policy.record_qc_retry_cost(shot, 0.15)
+
+    # Cycle guard rejects reverting to already-applied (retry_override.framing=close_up).
+    ok_cycle, msg_cycle = policy.can_apply_structural_edit(
+        shot, "retry_override.framing", "close_up"
+    )
     assert ok_cycle is False
     assert "Cycle guard" in msg_cycle
 
     # Second distinct framing edit succeeds (hits max_edits_per_field=2).
-    policy.record_structural_edit(shot, "framing", "medium_close", estimated_cost_usd=0.15)
-    ok_field_cap, msg_field = policy.can_apply_structural_edit(shot, "framing", "medium")
+    _add_fail(2)
+    policy.prepare(shot, AssetKind.STILL, can_repair=False, estimated_cost_usd=0.15)
+    assert shot.still.retry_override.framing is Framing.MEDIUM_CLOSE
+    policy.record_qc_retry_cost(shot, 0.15)
+    ok_field_cap, msg_field = policy.can_apply_structural_edit(
+        shot, "retry_override.framing", "wide"
+    )
     assert ok_field_cap is False
     assert "max_edits_per_field" in msg_field
 
     # Cost cap blocks edit exceeding $0.50 cumulative.
     ok_cost, msg_cost = policy.can_apply_structural_edit(
-        shot, "camera_move", "slow_push_in", estimated_cost_usd=0.25
+        shot, "retry_override.drop_plate", "true", estimated_cost_usd=0.25
     )
     assert ok_cost is False
     assert "max_qc_cost_per_shot_usd" in msg_cost
 
     # Third total edit within cost cap succeeds -> hits max_qc_retries_per_shot=3.
-    policy.record_structural_edit(shot, "camera_move", "slow_push_in", estimated_cost_usd=0.10)
+    _add_fail(3)
+    policy.prepare(shot, AssetKind.STILL, can_repair=False, estimated_cost_usd=0.10)
+    assert shot.still.retry_override.drop_plate is True
+    policy.record_qc_retry_cost(shot, 0.10)
     ok_shot_cap, msg_shot = policy.can_apply_structural_edit(
-        shot, "camera_angle", "low_angle", estimated_cost_usd=0.05
+        shot, "still_scene", "New scene", estimated_cost_usd=0.05
     )
     assert ok_shot_cap is False
     assert "max_qc_retries_per_shot" in msg_shot
 
-    with pytest.raises(ConfigError):
-        policy.record_structural_edit(shot, "camera_angle", "low_angle", estimated_cost_usd=0.05)
+    # Fourth attempt falls back to NEW_SEED without mutating state.
+    _add_fail(4)
+    p4 = policy.prepare(shot, AssetKind.STILL, can_repair=False, estimated_cost_usd=0.05)
+    assert p4.strategy is RetryStrategy.NEW_SEED
 
 
 def test_system_prompts_are_compact_and_debiased() -> None:

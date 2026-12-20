@@ -679,15 +679,25 @@ def shot_staging_hides_mouth(shot: Shot) -> bool:
 
 def shot_staging_without_manifest(shot: Shot) -> ShotStaging:
     """Lightweight staging view when no full ``Manifest`` is in scope (e.g. legacy retry)."""
+    user_owned = bool(shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+    still_ov = None if user_owned else shot.still.retry_override
     fv = (
-        shot.spec.face_visibility
-        if shot.spec is not None and shot.spec.face_visibility is not None
-        else (FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE)
+        still_ov.face_visibility
+        if still_ov is not None and still_ov.face_visibility is not None
+        else (
+            shot.spec.face_visibility
+            if shot.spec is not None and shot.spec.face_visibility is not None
+            else (FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE)
+        )
     )
     framing = (
-        shot.spec.framing
-        if shot.spec is not None and shot.spec.framing is not None
-        else shot.framing
+        still_ov.framing
+        if still_ov is not None and still_ov.framing is not None
+        else (
+            shot.spec.framing
+            if shot.spec is not None and shot.spec.framing is not None
+            else shot.framing
+        )
     )
     camera_angle = (
         shot.spec.camera_angle
@@ -946,6 +956,10 @@ def render_compiled_attempt(
     supports_cam = capabilities.supports_camera_motion if capabilities is not None else True
     has_travel = bool(supports_cam and resolved.camera_move in _TRAVEL_MOVES)
 
+    eff_drop_plate = bool(drop_plate or resolved.drop_plate)
+    eff_plate_angle = plate_angle if plate_angle is not None else resolved.plate_angle
+    eff_unbind_props = list(dict.fromkeys([*resolved.unbind_props, *unbind_props]))
+
     all_clamps = [*resolved.clamps, *budget_clamps]
     clamp_codes, budget_drops = _format_clamp_codes(all_clamps)
     digest_input: dict[str, object] = {
@@ -957,6 +971,9 @@ def render_compiled_attempt(
         "face_visibility": resolved.face_visibility.value,
         "mouth_state": resolved.mouth_state.value,
         "somber_vocal_mood": resolved.somber_vocal_mood,
+        "drop_plate": eff_drop_plate,
+        "plate_angle": eff_plate_angle,
+        "unbind_props": eff_unbind_props,
         "bound_ref_roles": roles_list,
         "bound_prop_ids": list(bound_prop_ids),
         "generator_prompt": gen_prompt,
@@ -978,9 +995,9 @@ def render_compiled_attempt(
         supports_camera_motion=supports_cam,
         look_direction=resolved.look_direction,
         user_owned=resolved.user_owned,
-        drop_plate=drop_plate,
-        plate_angle=plate_angle,
-        unbind_props=list(unbind_props),
+        drop_plate=eff_drop_plate,
+        plate_angle=eff_plate_angle,
+        unbind_props=eff_unbind_props,
         bound_ref_roles=roles_list,
         bound_prop_ids=list(bound_prop_ids),
         still_scene=resolved.still_scene,

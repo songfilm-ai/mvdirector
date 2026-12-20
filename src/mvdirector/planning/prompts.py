@@ -206,16 +206,27 @@ song tone and genre without adding generic dark/neon clichés. Never translate l
 in their original language — and write visual descriptions in English.
 Return strictly valid JSON matching the requested schema."""
 
-REWRITE_SYSTEM = """You fix prompts for a single shot to resolve specific QC defects while
-preserving shot identity, framing, wardrobe, setting, and continuity. Keep the rewritten prompt
-concise (still <= 120 words, motion <= 55 words), concrete, contradiction-free, in English, and
-free of bracketed tags or meta-instructions.
+REWRITE_SYSTEM = """You resolve specific QC defects for a single shot by returning a structured
+RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose:
+- Still levers: unbind_props (prop IDs causing unwanted presence or duplication), drop_plate (true
+  when the location plate geometry contradicts the action), plate_angle (wide|reverse|side|detail),
+  framing (close_up|medium_close|medium|wide), face_visibility
+  (frontal|three_quarter|profile|rear|silhouette|obscured|hands_detail|none), escalate_profile.
+- Video levers: unbind_props, camera_move (static|slow_push_in|slow_pull_back|pan_left|pan_right|
+  tilt_up|tilt_down|track_lateral|crane_rise|crane_drop|orbit|handheld_subtle), restart_still
+  (true only when Frame 1 geometry/plate/composition must be regenerated, paired with a brief
+  restart_note), escalate_profile.
+- Optional prose patch: still_scene (<= 40 words) for stills or motion_action (<= 25 words) for
+  videos. Write concrete physical staging/movement in English only; never add framing labels,
+  camera-move verbs, bracketed tags, meta-instructions, or closed-mouth wording on singing shots.
 Return strictly valid JSON matching the requested schema."""
 
-REWRITE_CLEAN_SLATE_SYSTEM = """You fix prompts from a clean slate using only the core shot intent,
-character/set design, and the QC defect report. Eliminate cluttered clauses, conflicting
-framing/lighting/camera cues, and over-specified phrasing. Keep still prompts <= 100 words and
-motion prompts <= 45 words.
+REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
+intent, reference bindings, and QC defect report, returning a structured RetryAction JSON. Prefer
+conditioning and typed-axis levers (unbind_props, drop_plate, plate_angle, framing, face_visibility,
+camera_move, restart_still, escalate_profile) over prose patches. If prose is needed, write a fresh,
+minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing labels, camera-move
+verbs, bracketed tags, or closed-mouth directives on active lip-sync shots.
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================

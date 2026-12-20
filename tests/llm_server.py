@@ -158,7 +158,10 @@ class FakeLLMServer:
         if kind == "vision":
             return self.verdicts.pop(0) if len(self.verdicts) > 1 else self.verdicts[0]
         if kind == "rewrite":
-            return {"prompt": "A rewritten prompt."}
+            return {
+                "still_scene": "A rewritten prompt.",
+                "motion_action": "A rewritten prompt.",
+            }
         if images:
             return {"color": "blue"}
         return {"ok": True, "word": "ready"}
@@ -171,7 +174,7 @@ def _kind(system: str) -> str:
         return "shots"
     if "quality-control supervisor" in system:
         return "vision"
-    if "You fix prompts" in system:
+    if "You fix prompts" in system or "RetryAction" in system:
         return "rewrite"
     return "check"
 

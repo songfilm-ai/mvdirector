@@ -12,6 +12,10 @@ Fails when production code:
    ``framing`` without also updating ``spec`` in the same call.
 3. Concatenates text onto a post-render prompt variable in ``generation/runner.py``
    (e.g. ``prompt += ...`` or ``prompt = f"{prompt} ..."``).
+4. Omits an explicit ``kind=...`` keyword argument on ``resolve_shot_intent`` or
+   ``compile_shot_for_qc`` calls in ``generation/runner.py``, ``qc/video.py``, or
+   motion/end-frame helpers in ``planning/prompts.py`` (preventing silent omission of
+   ``video.retry_override`` / ``video.prompt_override``).
 """
 
 from __future__ import annotations
@@ -22,6 +26,17 @@ import sys
 from pathlib import Path
 
 MIRRORED_FIELDS: frozenset[str] = frozenset({"still_prompt", "motion_prompt", "framing"})
+EXPLICIT_KIND_CALLEES: frozenset[str] = frozenset({"resolve_shot_intent", "compile_shot_for_qc"})
+VIDEO_PROMPTS_HELPERS: frozenset[str] = frozenset(
+    {
+        "resolve_motion_intent",
+        "compose_motion_clauses",
+        "compose_motion_prompt_with_intent",
+        "compose_motion_prompt",
+        "compose_end_frame_prompt",
+        "compile_shot_prompts",
+    }
+)
 
 # Narrow allowlist of (relative_path_suffix, enclosing_function_name) where direct writes are
 # intentionally part of the single-writer helper or DTO alias normalization.
@@ -152,6 +167,21 @@ class _PromptWriterVisitor(ast.NodeVisitor):
             return True
         return isinstance(target, ast.Name) and (target.id == "spec" or target.id.endswith("_spec"))
 
+    @staticmethod
+    def _callee_name(func: ast.AST) -> str | None:
+        if isinstance(func, ast.Name):
+            return func.id
+        if isinstance(func, ast.Attribute):
+            return func.attr
+        return None
+
+    def _requires_explicit_kind(self) -> bool:
+        if self.rel_path.endswith(("generation/runner.py", "qc/video.py")):
+            return True
+        if self.rel_path.endswith("planning/prompts.py") and self._fn_stack:
+            return self._fn_stack[-1] in VIDEO_PROMPTS_HELPERS
+        return False
+
     def visit_Call(self, node: ast.Call) -> None:
         if (
             not self._is_allowed()
@@ -171,6 +201,17 @@ class _PromptWriterVisitor(ast.NodeVisitor):
                                 f"model_copy(update=...) touches {sorted(touched)} without 'spec'",
                             )
                         )
+        callee = self._callee_name(node.func)
+        if callee in EXPLICIT_KIND_CALLEES and self._requires_explicit_kind():
+            has_kind_kw = any(kw.arg == "kind" for kw in node.keywords)
+            if not has_kind_kw:
+                self.violations.append(
+                    (
+                        self.rel_path,
+                        node.lineno,
+                        f"{callee}() in {self.rel_path} must pass explicit 'kind=' keyword",
+                    )
+                )
         self.generic_visit(node)
 
 

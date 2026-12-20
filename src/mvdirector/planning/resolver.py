@@ -14,7 +14,7 @@ downstream auditors.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -31,6 +31,8 @@ from mvdirector.models import (
     Manifest,
     MouthStateMode,
     PaletteMode,
+    PlateAngle,
+    RetryOverride,
     RuleProposal,
     SetDesign,
     Shot,
@@ -273,6 +275,9 @@ class ResolvedShotIntent(StrictModel):
     is_distant_subject: bool = False
     is_overhead_wide: bool = False
     is_face_obscured: bool = False
+    drop_plate: bool = False
+    plate_angle: PlateAngle | None = None
+    unbind_props: list[str] = Field(default_factory=list)
     user_owned: bool = False
     clamps: list[ClampRecord] = Field(default_factory=list)
     trace: list[TraceEntry] = Field(default_factory=list)
@@ -362,42 +367,36 @@ _FACE_VISIBILITY_MAP: dict[str, FaceVisibilityMode] = {
     "uninhabited": FaceVisibilityMode.NONE,
 }
 
-_CAMERA_MOVE_PATTERNS: tuple[tuple[re.Pattern[str], CameraMove], ...] = (
-    (
-        re.compile(r"\b(?:push(?:es|ing)?\s+in|push_in|dolly\s+in|dolly_in|zoom\s+in)\b"),
-        CameraMove.SLOW_PUSH_IN,
-    ),
-    (
-        re.compile(r"\b(?:pull(?:s|ing)?\s+back|pull_back|dolly\s+out|dolly_out|zoom\s+out)\b"),
-        CameraMove.SLOW_PULL_BACK,
-    ),
-    (re.compile(r"\b(?:orbit(?:s|ing)?|arc(?:s|ing)?\s+around)\b"), CameraMove.ORBIT),
-    (
-        re.compile(
-            r"\b(?:track(?:s|ing)?\s+(?:lateral(?:ly)?|shot|move|alongside)|lateral\s+track(?:ing)?|lateral\s+move|truck(?:ing)?)\b"
-        ),
-        CameraMove.TRACK_LATERAL,
-    ),
-    (re.compile(r"\b(?:pan(?:s|ning)?\s+left|pan_left)\b"), CameraMove.PAN_LEFT),
-    (
-        re.compile(r"\b(?:pan(?:s|ning)?\s+right|pan_right|slow\s+pan|whip\s+pan|swish\s+pan)\b"),
-        CameraMove.PAN_RIGHT,
-    ),
-    (re.compile(r"\b(?:tilt(?:s|ing)?\s+up|tilt_up|tilt\s+upward)\b"), CameraMove.TILT_UP),
-    (re.compile(r"\b(?:tilt(?:s|ing)?\s+down|tilt_down|tilt\s+downward)\b"), CameraMove.TILT_DOWN),
-    (re.compile(r"\b(?:crane\s+drop|crane_drop|crane\s+down|jib\s+down)\b"), CameraMove.CRANE_DROP),
-    (
-        re.compile(r"\b(?:crane\s+rise|crane_rise|crane\s+up|crane\s+shot|jib\s+up)\b"),
-        CameraMove.CRANE_RISE,
-    ),
-    (re.compile(r"\b(?:handheld|steadicam)\b"), CameraMove.HANDHELD_SUBTLE),
-    (
-        re.compile(
-            r"\b(?:static|locked(?:_off|\s+off)?|stationary|tripod(?:_locked|\s+locked)?|still\s+camera|camera\s+still)\b"
-        ),
-        CameraMove.STATIC,
-    ),
+_CAMERA_MOVE_RE = re.compile(
+    r"\b(?:"
+    r"(?P<slow_push_in>push(?:es|ing)?\s+in|push_in|dolly\s+in|dolly_in|zoom\s+in)"
+    r"|(?P<slow_pull_back>pull(?:s|ing)?\s+back|pull_back|dolly\s+out|dolly_out|zoom\s+out)"
+    r"|(?P<orbit>orbit(?:s|ing)?|arc(?:s|ing)?\s+around)"
+    r"|(?P<track_lateral>track(?:s|ing)?\s+(?:lateral(?:ly)?|shot|move|alongside)|lateral\s+track(?:ing)?|lateral\s+move|truck(?:ing)?)"
+    r"|(?P<pan_left>pan(?:s|ning)?\s+left|pan_left)"
+    r"|(?P<pan_right>pan(?:s|ning)?\s+right|pan_right|slow\s+pan|whip\s+pan|swish\s+pan)"
+    r"|(?P<tilt_up>tilt(?:s|ing)?\s+up|tilt_up|tilt\s+upward)"
+    r"|(?P<tilt_down>tilt(?:s|ing)?\s+down|tilt_down|tilt\s+downward)"
+    r"|(?P<crane_drop>crane\s+drop|crane_drop|crane\s+down|jib\s+down)"
+    r"|(?P<crane_rise>crane\s+rise|crane_rise|crane\s+up|crane\s+shot|jib\s+up)"
+    r"|(?P<handheld_subtle>handheld|steadicam)"
+    r"|(?P<static>static|locked(?:_off|\s+off)?|stationary|tripod(?:_locked|\s+locked)?|still\s+camera|camera\s+still)"
+    r")\b"
 )
+_CAMERA_MOVE_GROUP_PRIORITY: dict[str, tuple[int, CameraMove]] = {
+    "slow_push_in": (0, CameraMove.SLOW_PUSH_IN),
+    "slow_pull_back": (1, CameraMove.SLOW_PULL_BACK),
+    "orbit": (2, CameraMove.ORBIT),
+    "track_lateral": (3, CameraMove.TRACK_LATERAL),
+    "pan_left": (4, CameraMove.PAN_LEFT),
+    "pan_right": (5, CameraMove.PAN_RIGHT),
+    "tilt_up": (6, CameraMove.TILT_UP),
+    "tilt_down": (7, CameraMove.TILT_DOWN),
+    "crane_drop": (8, CameraMove.CRANE_DROP),
+    "crane_rise": (9, CameraMove.CRANE_RISE),
+    "handheld_subtle": (10, CameraMove.HANDHELD_SUBTLE),
+    "static": (11, CameraMove.STATIC),
+}
 
 
 def parse_camera_move(raw: str | CameraMove | None) -> CameraMove | None:
@@ -410,10 +409,17 @@ def parse_camera_move(raw: str | CameraMove | None) -> CameraMove | None:
     if norm in _CAMERA_MOVE_MAP:
         return _CAMERA_MOVE_MAP[norm]
     spaced = norm.replace("_", " ")
-    for pattern, move in _CAMERA_MOVE_PATTERNS:
-        if pattern.search(spaced):
-            return move
-    return None
+    best: tuple[int, CameraMove] | None = None
+    for match in _CAMERA_MOVE_RE.finditer(spaced):
+        group_name = match.lastgroup
+        if group_name is None:
+            continue
+        candidate = _CAMERA_MOVE_GROUP_PRIORITY[group_name]
+        if best is None or candidate[0] < best[0]:
+            best = candidate
+            if best[0] == 0:
+                break
+    return best[1] if best is not None else None
 
 
 def parse_face_visibility(raw: str | FaceVisibilityMode | None) -> FaceVisibilityMode | None:
@@ -812,6 +818,7 @@ def _resolve_props(
     shot: Shot,
     *,
     still_text: str | None = None,
+    unbind_props: Collection[str] = (),
 ) -> list[PropRenderInfo]:
     from mvdirector.planning.prompts import is_prop_excluded_or_destroyed
 
@@ -820,8 +827,11 @@ def _resolve_props(
         if still_text is not None
         else (shot.still.prompt_override or shot.still_prompt or "")
     ).strip()
+    unbound = {pid.strip().lower() for pid in unbind_props if pid and pid.strip()}
     out: list[PropRenderInfo] = []
     for prop in manifest.visual_bible.resolve_props(shot.props):
+        if prop.id.strip().lower() in unbound:
+            continue
         if effective_still and is_prop_excluded_or_destroyed(prop.name, prop.id, effective_still):
             continue
         out.append(
@@ -891,6 +901,33 @@ def _resolve_somber_vocal_mood(
     return bool(_SOMBER_MOOD_RE.search(" ".join(mood_parts)))
 
 
+def effective_retry_override(
+    shot: Shot,
+    *,
+    kind: AssetKind | None = None,
+) -> RetryOverride | None:
+    """Return the effective ``RetryOverride`` for ``shot`` at ``kind``.
+
+    ``still.retry_override`` is the base for both kinds. ``video.retry_override`` is
+    layered ONLY when ``kind is AssetKind.VIDEO``; ``kind=None`` applies only still
+    overrides so previews and still QC never inherit video-only overrides.
+    """
+    base = (
+        shot.still.retry_override
+        if (shot.still.retry_override is not None and not shot.still.retry_override.is_empty())
+        else None
+    )
+    if (
+        kind is AssetKind.VIDEO
+        and shot.video.retry_override is not None
+        and not shot.video.retry_override.is_empty()
+    ):
+        return (
+            base.merge(shot.video.retry_override) if base is not None else shot.video.retry_override
+        )
+    return base
+
+
 def effective_shot_still_scene(shot: Shot) -> str:
     """Return the effective still scene text using the resolver's override precedence."""
     override = (shot.still.prompt_override or "").strip()
@@ -902,10 +939,13 @@ def effective_shot_still_scene(shot: Shot) -> str:
 
 
 def effective_shot_motion_action(shot: Shot) -> str:
-    """Return the effective motion action text using the resolver's override precedence."""
+    """Return the effective motion action text using the resolver's video override precedence."""
     override = (shot.video.prompt_override or "").strip()
     if override:
         return override
+    driving = (shot.driving_video_prompt or "").strip()
+    if shot.driving_video and driving:
+        return driving
     if shot.spec is not None and shot.spec.motion_action.strip():
         return shot.spec.motion_action.strip()
     return (shot.motion_prompt or "").strip()
@@ -927,9 +967,20 @@ def resolve_shot_intent(
     2. Merge overlays cleanly by priority (1 highest -> 8 lowest).
     3. Enforce Tier 0 Hard Constraints (content safety, model capabilities, lipsync framing floor).
     """
-    del kind  # Cut 3 uses ``kind`` to gate video.retry_override / video.prompt_override.
     ctx = context or ResolveContext()
+    user_owned = bool(shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+    eff_override = None if user_owned else effective_retry_override(shot, kind=kind)
     all_overlays: list[PromptOverlay] = list(overlays)
+    if eff_override is not None and not eff_override.is_empty():
+        all_overlays.append(
+            PromptOverlay(
+                source="retry_override",
+                priority=PRIORITY_QC_OR_REVIEW,
+                framing=eff_override.framing,
+                face_visibility=eff_override.face_visibility,
+                camera_move=eff_override.camera_move,
+            )
+        )
     if overlay_hook is not None:
         all_overlays.extend(overlay_hook.resolve_overlays(manifest, shot, ctx))
     # Deterministic order: lowest priority number (highest precedence) first.
@@ -1131,7 +1182,16 @@ def resolve_shot_intent(
         raw_motion_override = shot.raw_override.motion
 
     still_base = (shot.still.prompt_override or "") or (spec.still_scene or "")
-    motion_base = (shot.video.prompt_override or "") or (spec.motion_action or "")
+    using_driving_video_prompt = False
+    driving_prompt = (shot.driving_video_prompt or "").strip()
+    if kind is AssetKind.VIDEO and (shot.video.prompt_override or "").strip():
+        motion_base = (shot.video.prompt_override or "").strip()
+    elif shot.driving_video and driving_prompt:
+        motion_base = driving_prompt
+        using_driving_video_prompt = True
+    else:
+        motion_base = spec.motion_action or ""
+    motion_char_limit = 1600 if using_driving_video_prompt else MOTION_ACTION_MAX_CHARS
 
     ov_still_replace = _pick_highest_priority(
         [(ov.priority, ov.source, ov.still_scene_replace) for ov in all_overlays]
@@ -1149,9 +1209,7 @@ def resolve_shot_intent(
         motion_base = str(ov_motion_replace[0])
     for ov in all_overlays:
         if ov.motion_action_append:
-            motion_base = _merge_prose(
-                motion_base, ov.motion_action_append, MOTION_ACTION_MAX_CHARS
-            )
+            motion_base = _merge_prose(motion_base, ov.motion_action_append, motion_char_limit)
 
     # --- 8. Diegetic text, style, demeanor, preservation, beat rest, negatives ---
     ov_diegetic = _pick_highest_priority(
@@ -1375,7 +1433,27 @@ def resolve_shot_intent(
         framing=framing,
         pin_character_details=ctx.pin_character_details,
     )
-    props = _resolve_props(manifest, shot, still_text=still_base)
+    drop_plate = bool(eff_override.drop_plate) if eff_override is not None else False
+    plate_angle = (
+        eff_override.plate_angle if (eff_override is not None and not drop_plate) else None
+    )
+    unbind_props = list(eff_override.unbind_props) if eff_override is not None else []
+    props = _resolve_props(
+        manifest,
+        shot,
+        still_text=still_base,
+        unbind_props=unbind_props,
+    )
+    unbound_lower = {pid.lower() for pid in unbind_props}
+    if unbound_lower:
+        for prop in manifest.visual_bible.resolve_props(shot.props):
+            if prop.id.strip().lower() in unbound_lower and prop.name.strip():
+                unbound_lower.add(prop.name.strip().lower())
+    resolved_prop_focus = [
+        pf
+        for pf in (spec.prop_focus if spec is not None else ())
+        if pf.strip().lower() not in unbound_lower
+    ]
     lyrics = sanitize_prompt_text(shot.lyrics or "", max_chars=240)
     previz_mapping = (shot.previz_mapping or "").strip()
 
@@ -1411,7 +1489,6 @@ def resolve_shot_intent(
             if text_field:
                 ctx.content_safety_checker(text_field)
 
-    user_owned = bool(shot.raw_override is not None and shot.raw_override.bypass_structured_render)
     is_overhead_wide = camera_angle is CameraAnglePreset.OVERHEAD
     is_face_obscured = face_visibility is FaceVisibilityMode.OBSCURED
     is_distant_subject = (
@@ -1448,7 +1525,7 @@ def resolve_shot_intent(
         lighting_text=lighting_text,
         is_exterior=is_exterior,
         is_realistic_style=is_realistic,
-        plate_attached=ctx.plate_attached,
+        plate_attached=False if drop_plate else ctx.plate_attached,
         set_name=set_design.name if set_design else (shot.setting or ""),
         set_description=set_description,
         style=style,
@@ -1457,7 +1534,7 @@ def resolve_shot_intent(
             _PALETTE_MODE_CUES.get(shot.palette_mode, "") if shot.palette_mode is not None else ""
         ),
         still_scene=bound_prose(still_base, STILL_SCENE_MAX_CHARS),
-        motion_action=bound_prose(motion_base, MOTION_ACTION_MAX_CHARS),
+        motion_action=bound_prose(motion_base, motion_char_limit),
         lyrics=lyrics,
         diegetic_text=diegetic_text,
         atmosphere_cue=atmosphere_cue,
@@ -1466,7 +1543,7 @@ def resolve_shot_intent(
         identity_anchor_mode=identity_mode,
         characters=characters,
         props=props,
-        prop_focus=list(spec.prop_focus) if spec is not None else [],
+        prop_focus=resolved_prop_focus,
         active_rules=active_rules[:8],
         negative_terms=negative_terms,
         raw_still_override=raw_still_override,
@@ -1479,6 +1556,9 @@ def resolve_shot_intent(
         is_distant_subject=is_distant_subject,
         is_overhead_wide=is_overhead_wide,
         is_face_obscured=is_face_obscured,
+        drop_plate=drop_plate,
+        plate_angle=plate_angle,
+        unbind_props=unbind_props,
         user_owned=user_owned,
         clamps=clamps,
         trace=trace,

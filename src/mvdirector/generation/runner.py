@@ -94,7 +94,12 @@ from mvdirector.planning.compiled import (
     use_active_compiled_attempt,
 )
 from mvdirector.planning.planner import apply_rule_based_cutaway
-from mvdirector.planning.resolver import ResolveContext, ResolvedShotIntent, resolve_shot_intent
+from mvdirector.planning.resolver import (
+    ResolveContext,
+    ResolvedShotIntent,
+    effective_retry_override,
+    resolve_shot_intent,
+)
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.planning.telemetry import (
     PromptEventSink,
@@ -1727,7 +1732,23 @@ class ShotRunner:
                     can_repair=can_repair,
                     available_escalation=available_escalation,
                     estimated_cost_usd=estimated_cost,
+                    capabilities=(
+                        attempt_profile.capabilities if attempt_profile is not None else None
+                    ),
                 )
+                if (
+                    item.cutaway_rescue is None
+                    and item_kind is AssetKind.VIDEO
+                    and plan.restart_still
+                ):
+                    if self._trigger_retry_still_restart(shot, state, plan.restart_note):
+                        self._budget.refund()
+                        return None, _WorkItem(shot=shot, kind=AssetKind.STILL), None
+                    plan = AttemptPlan(
+                        number=plan.number,
+                        strategy=RetryStrategy.NEW_SEED,
+                        seed=plan.seed,
+                    )
                 attempt_profile = self._profile_for_plan(shot, item_kind, plan, current_profile)
             except (ConfigError, WorkflowBindingError) as exc:
                 self._budget.refund()
@@ -2408,8 +2429,21 @@ class ShotRunner:
                 self._identities[images] = identity
             return identity
 
-    def _plate_for(self, shot: Shot, template: WorkflowTemplate | None = None) -> Path | None:
+    def _plate_for(
+        self,
+        shot: Shot,
+        template: WorkflowTemplate | None = None,
+        *,
+        resolved: ResolvedShotIntent | None = None,
+    ) -> Path | None:
         """The shot's set plate when the target workflow accepts ``set_image`` and one exists."""
+        drop_plate = (
+            bool(resolved.drop_plate)
+            if resolved is not None
+            else bool(shot.still.retry_override and shot.still.retry_override.drop_plate)
+        )
+        if drop_plate:
+            return None
         active_template = template
         if active_template is None:
             router = self._get_router()
@@ -2431,7 +2465,12 @@ class ShotRunner:
         scene = self._manifest.visual_bible.find_set(shot.setting)
         if scene is None:
             return None
-        angle = plates.select_plate_angle(shot, scene)
+        angle_override = (
+            resolved.plate_angle
+            if resolved is not None
+            else (shot.still.retry_override.plate_angle if shot.still.retry_override else None)
+        )
+        angle = angle_override or plates.select_plate_angle(shot, scene)
         candidates: list[str] = []
         if angle and angle in scene.panels:
             candidates.append(scene.panels[angle])
@@ -2573,6 +2612,7 @@ class ShotRunner:
         for_qc: bool = False,
         suppress_retry_conflicts: bool = True,
         resolved: ResolvedShotIntent | None = None,
+        kind: AssetKind | None = None,
     ) -> list[tuple[str, Path]]:
         """Locked prop refs for ``shot.props``, sorted by ``prop_focus`` then scene mention."""
         still_text = (
@@ -2607,6 +2647,16 @@ class ShotRunner:
             )
             if f and f.strip()
         ]
+        eff_ov = effective_retry_override(shot, kind=kind)
+        explicit_unbound = {
+            pid.strip().lower()
+            for pid in (
+                resolved.unbind_props
+                if resolved is not None
+                else (eff_ov.unbind_props if eff_ov is not None else ())
+            )
+            if pid and pid.strip()
+        }
         suppressed_ids = (
             set()
             if (for_qc or not suppress_retry_conflicts)
@@ -2614,6 +2664,8 @@ class ShotRunner:
         )
         candidates: list[tuple[tuple[int, int, int, int], str, Path]] = []
         for orig_idx, prop in enumerate(self._manifest.visual_bible.resolve_props(shot.props)):
+            if prop.id.strip().lower() in explicit_unbound:
+                continue
             if prompts.is_prop_excluded_or_destroyed(prop.name, prop.id, still_text):
                 continue
             if prop.id in suppressed_ids:
@@ -2670,6 +2722,7 @@ class ShotRunner:
         *,
         resolved: ResolvedShotIntent | None = None,
         suppress_retry_conflicts: bool = True,
+        kind: AssetKind | None = None,
     ) -> list[str]:
         """Active prop IDs for this attempt (including text-only props, excluding unbound ones)."""
         still_text = (
@@ -2681,6 +2734,16 @@ class ShotRunner:
                 or shot.still_prompt
             )
         )
+        eff_ov = effective_retry_override(shot, kind=kind)
+        explicit_unbound = {
+            pid.strip().lower()
+            for pid in (
+                resolved.unbind_props
+                if resolved is not None
+                else (eff_ov.unbind_props if eff_ov is not None else ())
+            )
+            if pid and pid.strip()
+        }
         suppressed_ids = (
             self._suppressed_prop_ids_from_prior_failures(shot)
             if suppress_retry_conflicts
@@ -2688,6 +2751,8 @@ class ShotRunner:
         )
         active: list[str] = []
         for prop in self._manifest.visual_bible.resolve_props(shot.props):
+            if prop.id.strip().lower() in explicit_unbound:
+                continue
             if prompts.is_prop_excluded_or_destroyed(prop.name, prop.id, still_text):
                 continue
             if prop.id in suppressed_ids:
@@ -2795,7 +2860,15 @@ class ShotRunner:
         *,
         exclude_param: str | None = None,
         used_targets: set[tuple[str, str]] | None = None,
+        resolved: ResolvedShotIntent | None = None,
     ) -> Path | None:
+        drop_plate = (
+            bool(resolved.drop_plate)
+            if resolved is not None
+            else bool(shot.still.retry_override and shot.still.retry_override.drop_plate)
+        )
+        if drop_plate:
+            return None
         if not self._has_distinct_ref_target(
             template, "set_spot_image", exclude_param=exclude_param, used_targets=used_targets
         ):
@@ -4175,7 +4248,36 @@ class ShotRunner:
                         can_repair=can_repair,
                         available_escalation=available_escalation,
                         estimated_cost_usd=estimated_cost,
+                        capabilities=(
+                            attempt_profile.capabilities if attempt_profile is not None else None
+                        ),
                     )
+                    if kind is AssetKind.VIDEO and plan.restart_still:
+                        if self._trigger_retry_still_restart(shot, state, plan.restart_note):
+                            self._budget.refund()
+                            if (
+                                is_profile_aware
+                                and lease_handle is not None
+                                and active_client is not None
+                            ):
+                                self._release_shot_client(active_client, lease_handle)
+                                active_client = None
+                                lease_handle = None
+                                leased_profile_id = None
+                            self._run_asset(
+                                shot,
+                                AssetKind.STILL,
+                                client=None if is_profile_aware else active_client,
+                            )
+                            if shot.still.status is not AssetStatus.PASSED:
+                                break
+                            attempts_this_call = 0
+                            continue
+                        plan = AttemptPlan(
+                            number=plan.number,
+                            strategy=RetryStrategy.NEW_SEED,
+                            seed=plan.seed,
+                        )
                     attempt_profile = self._profile_for_plan(shot, kind, plan, current_profile)
                 except BaseException:
                     self._budget.refund()
@@ -4431,11 +4533,13 @@ class ShotRunner:
             shot,
             suppress_retry_conflicts=(kind is AssetKind.STILL),
             resolved=resolved_pre,
+            kind=kind,
         )
         active_prop_ids = self._active_prop_ids(
             shot,
             resolved=resolved_pre,
             suppress_retry_conflicts=(kind is AssetKind.STILL),
+            kind=kind,
         )
         compiled: CompiledAttempt | None = None
         repair_source: Path | None = None
@@ -4525,7 +4629,7 @@ class ShotRunner:
                     else self._templates["still" if shot.type.shows_singer else "t2i"]
                 )
                 is_tight_insert = self._is_tight_object_insert(shot, resolved=resolved_pre)
-                plate = self._plate_for(shot, template=still_tpl)
+                plate = self._plate_for(shot, template=still_tpl, resolved=resolved_pre)
                 still_refs = self._still_reference_paths(
                     shot, plate, template=still_tpl, resolved=resolved_pre
                 )
@@ -4560,7 +4664,12 @@ class ShotRunner:
                 still_spot_plate = (
                     None
                     if is_tight_insert
-                    else self._spot_plate_for(shot, still_tpl, used_targets=still_all_targets)
+                    else self._spot_plate_for(
+                        shot,
+                        still_tpl,
+                        used_targets=still_all_targets,
+                        resolved=resolved_pre,
+                    )
                 )
                 if still_spot_plate is not None:
                     still_refs = [
@@ -4656,7 +4765,11 @@ class ShotRunner:
                 video_template, (p for p, _, _ in bound_props)
             )
             video_spot_plate = self._spot_plate_for(
-                shot, video_template, exclude_param="image", used_targets=video_all_targets
+                shot,
+                video_template,
+                exclude_param="image",
+                used_targets=video_all_targets,
+                resolved=resolved_pre,
             )
             if video_spot_plate is not None:
                 spot_targets = self._targets_for_params(video_template, ("set_spot_image",))
@@ -5439,7 +5552,11 @@ class ShotRunner:
         resolved: ResolvedShotIntent | None = None,
     ) -> list[tuple[str, str, Path]]:
         """Optional R2V character/scene reference triples uploaded to ``lipsync`` / ``i2v``."""
-        plate = None if drop_wide_set_image else self._plate_for(shot, template=template)
+        plate = (
+            None
+            if drop_wide_set_image
+            else self._plate_for(shot, template=template, resolved=resolved)
+        )
         refs = self._collect_reference_paths(
             shot,
             template,
@@ -5645,6 +5762,7 @@ class ShotRunner:
         can_repair: bool,
         available_escalation: str | None,
         estimated_cost_usd: float = 0.0,
+        capabilities: Any = None,
     ) -> Any:
         prop_context: tuple[str, ...] = ()
         if kind is AssetKind.STILL and shot.props:
@@ -5659,11 +5777,55 @@ class ShotRunner:
             kwargs["prop_context"] = prop_context
         if estimated_cost_usd > 0.0:
             kwargs["estimated_cost_usd"] = estimated_cost_usd
+        if type(self._policy) is RetryPolicy:
+            kwargs["manifest"] = self._manifest
+            kwargs["capabilities"] = capabilities
+            kwargs["content_safety_checker"] = self._content_safety_checker
         with collect_call_telemetry() as llm_records:
             try:
                 return self._policy.prepare(shot, kind, **kwargs)
             finally:
                 self._record_qc_llm_spend(shot, kind, llm_records, update_observation=False)
+
+    def _trigger_retry_still_restart(
+        self,
+        shot: Shot,
+        state: AssetState,
+        note: str | None,
+    ) -> bool:
+        """Restart the still from a video RetryAction ``restart_still=True`` handoff."""
+        retry = self._project.config.retry
+        if shot.still.accepted_by_reviewer or shot.still_restarts >= retry.max_still_restarts:
+            return False
+        if not self._can_afford_still_restart(shot):
+            return False
+        with self._manifest_lock:
+            if shot.still.accepted_by_reviewer or shot.still_restarts >= retry.max_still_restarts:
+                return False
+            shot.still_restarts += 1
+            budget = self._project.config.attempt_budget(shot.start)
+            clean_note = (note or "").strip() or "Video retry requested Frame 1 regeneration."
+            shot.still.reset(budget, note=clean_note, keep_override=True)
+            state.reset(budget, supersede=True)
+            self._persist_manifest(shot.id)
+        self._emit(
+            RunEvent(
+                "asset_restarted",
+                asset=AssetKind.VIDEO.value,
+                shot_id=shot.id,
+                attempt=len(state.attempts),
+                generations_used=self._budget.used,
+            )
+        )
+        log.warning(
+            "%s video retry requested still restart (%s); restarting from a new still "
+            "(restart %d/%d)",
+            shot.id,
+            clean_note,
+            shot.still_restarts,
+            retry.max_still_restarts,
+        )
+        return True
 
     def _available_escalation(
         self,
@@ -7626,7 +7788,7 @@ class ShotRunner:
                 return False
             shot.still_restarts += 1
             budget = self._project.config.attempt_budget(shot.start)
-            shot.still.reset(budget)
+            shot.still.reset(budget, keep_override=True)
             note_parts = [
                 part.strip()
                 for part in (trigger_check.detail, trigger_check.fix_hint or "")
@@ -7895,7 +8057,7 @@ class ShotRunner:
                 # Capped, so a shot that keeps failing goes to review instead of cycling.
                 shot.still_restarts += 1
                 budget = self._project.config.attempt_budget(shot.start)
-                shot.still.reset(budget)
+                shot.still.reset(budget, keep_override=True)
                 state.reset(budget, supersede=True)
             self._persist_manifest(shot.id)
         # A restart is not an exhaustion: the shot is pending again, not queued for review.

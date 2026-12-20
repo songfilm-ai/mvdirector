@@ -67,6 +67,9 @@ jobs:
       - name: Verify prompt compiler canary & regression corpus
         run: .venv/bin/python scripts/verify_prompt_candidate.py
 
+      - name: Enforce prompt-layer regex ceiling
+        run: .venv/bin/python scripts/count_prompt_regexes.py --max-total 327
+
       - name: Cache mypy
         uses: actions/cache@v6
         with:

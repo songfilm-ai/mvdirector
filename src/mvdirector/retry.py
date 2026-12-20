@@ -19,27 +19,70 @@ import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mvdirector.config import ProfileEscalationRule, RetryConfig
-from mvdirector.errors import ConfigError, LLMError, LLMUnavailableError
+from mvdirector.errors import ConfigError, LLMError, LLMUnavailableError, MVDError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.models import (
     AssetKind,
     AssetState,
+    CameraMove,
     CheckResult,
+    FaceVisibilityMode,
+    Framing,
+    Manifest,
     ModelLimitInfo,
+    PlateAngle,
     QCReport,
+    RetryOverride,
     RetryStrategy,
     Shot,
     ShotType,
+    sanitize_prompt_text,
+    validate_safe_id,
 )
 from mvdirector.planning import prompts
-from mvdirector.planning.compiled import shot_staging_without_manifest
+from mvdirector.planning.compiled import render_compiled_attempt, shot_staging_without_manifest
+from mvdirector.planning.prompt_lint import check_retry_prose_trespass, check_shot_invariants
+from mvdirector.planning.resolver import (
+    ResolveContext,
+    effective_retry_override,
+    effective_shot_motion_action,
+    effective_shot_still_scene,
+    parse_camera_move,
+    parse_face_visibility,
+    resolve_shot_intent,
+)
+
+if TYPE_CHECKING:
+    from mvdirector.comfy.profiles import ProfileCapabilities
 
 log = logging.getLogger(__name__)
+
+STILL_RETRY_PROSE_MAX_WORDS = 40
+MOTION_RETRY_PROSE_MAX_WORDS = 25
+_ALLOWED_PLATE_ANGLES: frozenset[str] = frozenset({"wide", "reverse", "side", "detail"})
+_LIPSYNC_FORBIDDEN_FACE_VISIBILITY: frozenset[FaceVisibilityMode] = frozenset(
+    {
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.NONE,
+    }
+)
+_HANDS_DETAIL_FORBIDDEN_MOVES: frozenset[CameraMove] = frozenset(
+    {
+        CameraMove.SLOW_PULL_BACK,
+        CameraMove.TILT_UP,
+        CameraMove.CRANE_RISE,
+        CameraMove.ORBIT,
+        CameraMove.TRACK_LATERAL,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -48,6 +91,8 @@ class AttemptPlan:
     strategy: RetryStrategy
     seed: int
     target_profile_id: str | None = None
+    restart_still: bool = False
+    restart_note: str | None = None
 
 
 _CONTENT_REFUSAL_ERROR_RE = re.compile(
@@ -230,29 +275,28 @@ _BACKGROUND_DRIFT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Word-bounded issue cues for targeted video rewrite invariants. Bare substrings are unsafe: every
-# continuity issue says "mid-clip" (not framing clipping) and "address" contains "dress".
-_WARDROBE_DRIFT_RE = re.compile(
-    r"\b(?:wardrobe|outfits?|clothing|clothes|jackets?|shirts?|dress(?:es)?|garments?)\b",
-    re.IGNORECASE,
-)
-_EXTRA_ACTION_RE = re.compile(
-    r"\b(?:unrequested (?:actions?|gestures?|movements?|motion|business)|"
-    r"extra (?:actions?|gestures?)|unexpected movements?|wandering)\b",
-    re.IGNORECASE,
-)
-_FRAME_CLIPPING_RE = re.compile(
-    r"\b(?:clipp(?:ed|ing)|clips (?:the|her|his|their|its)|crop(?:ped|ping|s)?|headroom|"
-    r"camera drift|out of frame|cut off|leave(?:s|ing)? the frame|exits? the frame|"
-    r"vanish(?:es|ed|ing)?|absent (?:in|from) frames?)\b",
-    re.IGNORECASE,
-)
-_HANDS_FACE_LEAK_RE = re.compile(
-    r"\b(?:hands[- ]only|visible face and torso|face and torso|recognizable face)\b",
-    re.IGNORECASE,
-)
-_SMILE_ISSUE_RE = re.compile(
-    r"\b(?:smil(?:e|es|ing)|grin(?:s|ning)?|cheerful|mouth opens? wide|lips? closed)\b",
+# Conditioning and structural QC cues that preempt in-place still repair and seed-only rerolls
+# so retry routes straight to typed RetryOverride levers (unbind_props, drop_plate, camera_move,
+# restart_still) before burning attempts on the same broken conditioning inputs.
+_CONDITIONING_FAILURE_RE = re.compile(
+    r"(?:"
+    r"\b(?:unrequested|unwanted|duplicat(?:ed|es|ion)|extra|spurious|hallucinated|stray|"
+    r"persistent|reappearing)\b[^.;\n]{0,40}\b(?:hero\s+|focal\s+|bound\s+|attached\s+)?"
+    r"props?\b"
+    r"|\bprops?\b[^.;\n]{0,40}\b(?:duplicat(?:ed|ion)|conflict(?:s|ing)?|persists?|"
+    r"reappears?|contradicts?|unwanted|unrequested)\b"
+    r"|\b(?:location|set|background)\s+plate\b[^.;\n]{0,50}\b(?:geometry|perspective|layout|"
+    r"direction|mismatch|contradict|clash|wrong)\b"
+    r"|\b(?:plate\s+geometry|plate\s+perspective|geometry\s+clash|perspective\s+clash|"
+    r"architecture\s+contradicts?|wrong\s+(?:direction|slope|elevation)\s+of\s+travel)\b"
+    r"|\b(?:camera\s+(?:motion|movement|pan|tilt|zoom|pull[\s-]?back|orbit|drift)|"
+    r"pull(?:s|ing)?\s+back|zoom(?:s|ing)?\s+out|tilt(?:s|ing)?\s+up)\b[^.;\n]{0,60}"
+    r"\b(?:morph(?:s|ed|ing)?|warp(?:s|ed|ing)?|melt(?:s|ed|ing)?|distort(?:s|ed|ing)?|"
+    r"drift(?:s|ed|ing)?|reveal(?:s|ed|ing)?|clip(?:s|ped|ping)?|hallucinat(?:es?|ed|ing)|"
+    r"unrequested|contradicts?)\b"
+    r"|\b(?:warped|melted|morphed|distorted)\s+(?:during|from|by)\s+(?:the\s+)?camera\s+"
+    r"(?:motion|movement|pan|tilt|orbit|pull|zoom)\b"
+    r")",
     re.IGNORECASE,
 )
 _LIPSYNC_TRACKING_RE = re.compile(
@@ -548,9 +592,146 @@ def is_escalation_chain_exhausted(
     return False
 
 
-class _RewriteReply(BaseModel):
+def _coerce_framing_optional(value: Any) -> Framing | None:
+    if value is None or isinstance(value, Framing):
+        return value
+    if not isinstance(value, str):
+        return None
+    norm = value.strip().lower().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "cu": Framing.CLOSE_UP,
+        "closeup": Framing.CLOSE_UP,
+        "close_up": Framing.CLOSE_UP,
+        "mcu": Framing.MEDIUM_CLOSE,
+        "medium_closeup": Framing.MEDIUM_CLOSE,
+        "medium_close_up": Framing.MEDIUM_CLOSE,
+        "medium_close": Framing.MEDIUM_CLOSE,
+        "ms": Framing.MEDIUM,
+        "medium": Framing.MEDIUM,
+        "medium_shot": Framing.MEDIUM,
+        "ws": Framing.WIDE,
+        "wide": Framing.WIDE,
+        "wide_shot": Framing.WIDE,
+    }
+    if norm in aliases:
+        return aliases[norm]
+    try:
+        return Framing(norm)
+    except ValueError:
+        return None
+
+
+class RetryAction(BaseModel):
+    """Structured retry action returned by the retry LLM or deterministic fallback."""
+
     model_config = ConfigDict(extra="ignore")
-    prompt: str
+
+    unbind_props: list[str] = Field(default_factory=list)
+    drop_plate: bool | None = None
+    plate_angle: PlateAngle | None = None
+    framing: Framing | None = None
+    face_visibility: FaceVisibilityMode | None = None
+    camera_move: CameraMove | None = None
+    restart_still: bool = False
+    restart_note: str | None = None
+    escalate_profile: bool = False
+    still_scene: str | None = None
+    motion_action: str | None = None
+    reason: str = ""
+
+    @field_validator("unbind_props", mode="before")
+    @classmethod
+    def _coerce_unbind_props(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        raw_items = (
+            [value]
+            if isinstance(value, str)
+            else list(value)
+            if isinstance(value, (list, tuple, set))
+            else []
+        )
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            if not isinstance(item, str):
+                continue
+            cand = item.strip()
+            if not cand:
+                continue
+            try:
+                validate_safe_id(cand, "prop id")
+            except ValueError:
+                continue
+            key = cand.lower()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(cand)
+        return cleaned
+
+    @field_validator("plate_angle", mode="before")
+    @classmethod
+    def _coerce_plate_angle(cls, value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        norm = value.strip().lower()
+        return norm if norm in _ALLOWED_PLATE_ANGLES else None
+
+    @field_validator("framing", mode="before")
+    @classmethod
+    def _coerce_framing(cls, value: Any) -> Framing | None:
+        return _coerce_framing_optional(value)
+
+    @field_validator("face_visibility", mode="before")
+    @classmethod
+    def _coerce_face_visibility(cls, value: Any) -> FaceVisibilityMode | None:
+        if value is None or isinstance(value, FaceVisibilityMode):
+            return value
+        return parse_face_visibility(value) if isinstance(value, str) else None
+
+    @field_validator("camera_move", mode="before")
+    @classmethod
+    def _coerce_camera_move(cls, value: Any) -> CameraMove | None:
+        if value is None or isinstance(value, CameraMove):
+            return value
+        return parse_camera_move(value) if isinstance(value, str) else None
+
+    @field_validator("still_scene", "motion_action", "restart_note", mode="before")
+    @classmethod
+    def _coerce_optional_text(cls, value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        cleaned = " ".join(value.split()).strip()
+        return cleaned or None
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _coerce_reason(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        return " ".join(value.split()).strip()
+
+    @field_validator("restart_still", "escalate_profile", mode="before")
+    @classmethod
+    def _coerce_bool_flag(cls, value: Any) -> bool:
+        return value if isinstance(value, bool) else False
+
+
+def is_conditioning_or_structural_failure(qc: QCReport | None, kind: AssetKind) -> bool:
+    """True when QC reports a conditioning/structural defect that should preempt repair/new_seed."""
+    if qc is None or qc.passed:
+        return False
+    if kind is AssetKind.VIDEO and is_background_drift_failure(qc):
+        return True
+    for check in qc.failed_checks:
+        if is_vision_unverified_check(check):
+            continue
+        if check.metrics.get("conditioning_defect", 0.0) >= 0.5:
+            return True
+        text = f"{check.detail or ''} {check.fix_hint or ''}".strip()
+        if text and _CONDITIONING_FAILURE_RE.search(text):
+            return True
+    return False
 
 
 _PROMPT_FAILURE_CHECKS = frozenset(
@@ -759,10 +940,33 @@ class RetryPolicy:
                 ),
             )
         has_note = _has_actionable_director_note(state.director_note)
+        user_owned = bool(
+            shot.raw_override is not None and shot.raw_override.bypass_structured_render
+        )
+        cycle_prior = [
+            a
+            for a in state.pass_attempts(after_fallback=after_fallback)
+            if a.number > state.strategy_reset_through
+        ]
+        last_non_error = next((a for a in reversed(cycle_prior) if a.error is None), None)
+        last_qc = next((a.qc for a in reversed(cycle_prior) if a.qc is not None), None)
+        prior_rewrites = sum(
+            1 for a in cycle_prior if a.error is None and a.strategy is RetryStrategy.REWRITE_PROMPT
+        )
+        conditioning_preempt = (
+            not has_note
+            and not user_owned
+            and RetryStrategy.REWRITE_PROMPT in self._config.strategies
+            and last_non_error is not None
+            and last_non_error.strategy is not RetryStrategy.REWRITE_PROMPT
+            and prior_rewrites < 2
+            and is_conditioning_or_structural_failure(last_qc, kind)
+        )
         if (
             kind is AssetKind.STILL
             and can_repair
             and not has_note
+            and not conditioning_preempt
             and self.can_repair_still(state, after_fallback=after_fallback)
         ):
             return AttemptPlan(
@@ -777,7 +981,15 @@ class RetryPolicy:
                 seed=self.seed_for(shot, kind, number),
                 target_profile_id=available_escalation,
             )
+        if conditioning_preempt:
+            return AttemptPlan(
+                number=number,
+                strategy=RetryStrategy.REWRITE_PROMPT,
+                seed=self.seed_for(shot, kind, number),
+            )
         strategy = self._strategy_for(state, after_fallback=after_fallback)
+        if user_owned and not has_note and strategy is RetryStrategy.REWRITE_PROMPT:
+            strategy = RetryStrategy.NEW_SEED
         return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
 
     def prepare(
@@ -789,8 +1001,11 @@ class RetryPolicy:
         available_escalation: str | None = None,
         prop_context: Sequence[str] = (),
         estimated_cost_usd: float = 0.0,
+        manifest: Manifest | None = None,
+        capabilities: ProfileCapabilities | None = None,
+        content_safety_checker: Callable[[str], None] | None = None,
     ) -> AttemptPlan:
-        """Choose the next attempt's strategy and apply it to the asset's overrides."""
+        """Choose the next attempt's strategy and apply typed retry overrides / bounded prose."""
         plan = self.preview_plan(
             shot,
             kind,
@@ -803,52 +1018,68 @@ class RetryPolicy:
         )
         pending = state.pending_strategy
         has_note = _has_actionable_director_note(state.director_note)
+        autonomous = pending is None and not has_note
+        user_owned = bool(
+            shot.raw_override is not None and shot.raw_override.bypass_structured_render
+        )
         if plan.strategy is RetryStrategy.REWRITE_PROMPT:
-            if pending is None and not has_note:
-                field_name = "still_scene" if kind is AssetKind.STILL else "motion_action"
-                budget_ok, budget_msg = self._check_structural_edit_budget(
-                    shot, field_name, estimated_cost_usd=estimated_cost_usd
+            if user_owned and autonomous:
+                log.info(
+                    "%s %s: shot has user-owned raw_override; skipping autonomous retry edit",
+                    shot.id,
+                    kind.value,
                 )
-                if not budget_ok:
+                return AttemptPlan(
+                    number=plan.number,
+                    strategy=RetryStrategy.NEW_SEED,
+                    seed=plan.seed,
+                )
+            if autonomous:
+                shot_budget_ok, shot_budget_msg = self._check_shot_retry_budget(
+                    shot, estimated_cost_usd=estimated_cost_usd
+                )
+                if not shot_budget_ok:
                     log.info(
-                        "%s %s: skipping autonomous prompt rewrite (%s); falling back to new_seed",
+                        "%s %s: skipping autonomous retry action (%s); falling back to new_seed",
                         shot.id,
                         kind.value,
-                        budget_msg,
+                        shot_budget_msg,
                     )
                     return AttemptPlan(
                         number=plan.number,
                         strategy=RetryStrategy.NEW_SEED,
                         seed=plan.seed,
                     )
-                rewritten = self._rewrite(
-                    shot, kind, state, after_fallback=after_fallback, prop_context=prop_context
-                )
-                ok, msg = self.can_apply_structural_edit(
-                    shot,
-                    field_name,
-                    rewritten,
-                    estimated_cost_usd=estimated_cost_usd,
-                )
-                if not ok:
-                    log.info(
-                        "%s %s: structural edit guard blocked prompt rewrite (%s)",
-                        shot.id,
-                        kind.value,
-                        msg,
-                    )
-                else:
-                    shot.field_edit_counts[field_name] = (
-                        shot.field_edit_counts.get(field_name, 0) + 1
-                    )
-                    shot.applied_edit_fingerprints.append(_edit_fingerprint(field_name, rewritten))
-                    state.prompt_override = rewritten
-                state.director_note = None
-            else:
-                state.prompt_override = self._rewrite(
-                    shot, kind, state, after_fallback=after_fallback, prop_context=prop_context
-                )
-                state.director_note = None
+            prior = state.pass_attempts(after_fallback=after_fallback)
+            prior_rewrites = sum(
+                1 for a in prior if a.strategy is RetryStrategy.REWRITE_PROMPT and a.error is None
+            )
+            clean_slate = prior_rewrites >= 1
+            action = self._propose_retry_action(
+                shot,
+                kind,
+                state,
+                after_fallback=after_fallback,
+                prop_context=prop_context,
+                available_escalation=available_escalation,
+                manifest=manifest,
+                clean_slate=clean_slate,
+            )
+            plan = self._apply_retry_action(
+                shot,
+                kind,
+                state,
+                plan,
+                action,
+                autonomous=autonomous,
+                clean_slate=clean_slate,
+                available_escalation=available_escalation,
+                estimated_cost_usd=estimated_cost_usd,
+                manifest=manifest,
+                capabilities=capabilities,
+                content_safety_checker=content_safety_checker,
+            )
+            state.director_note = None
         elif plan.strategy is RetryStrategy.ADJUST_PARAMS:
             state.param_overrides = {
                 **state.param_overrides,
@@ -915,6 +1146,23 @@ class RetryPolicy:
         shot.qc_retry_cost_usd = round(total, 6)
         return delta
 
+    def _check_shot_retry_budget(
+        self,
+        shot: Shot,
+        *,
+        estimated_cost_usd: float = 0.0,
+    ) -> tuple[bool, str]:
+        if self._validate_estimated_cost(estimated_cost_usd) is None:
+            return False, "estimated_cost_usd must be a finite non-negative number"
+        total_edits = sum(shot.field_edit_counts.values())
+        if total_edits >= self._config.max_qc_retries_per_shot:
+            return (
+                False,
+                f"Shot {shot.id} reached "
+                f"max_qc_retries_per_shot={self._config.max_qc_retries_per_shot}",
+            )
+        return self.can_afford_qc_retry(shot, estimated_cost_usd=estimated_cost_usd)
+
     def _check_structural_edit_budget(
         self,
         shot: Shot,
@@ -931,14 +1179,7 @@ class RetryPolicy:
                 f"Field {field_name!r} reached "
                 f"max_edits_per_field={self._config.max_edits_per_field}",
             )
-        total_edits = sum(shot.field_edit_counts.values())
-        if total_edits >= self._config.max_qc_retries_per_shot:
-            return (
-                False,
-                f"Shot {shot.id} reached "
-                f"max_qc_retries_per_shot={self._config.max_qc_retries_per_shot}",
-            )
-        return self.can_afford_qc_retry(shot, estimated_cost_usd=estimated_cost_usd)
+        return self._check_shot_retry_budget(shot, estimated_cost_usd=estimated_cost_usd)
 
     def can_apply_structural_edit(
         self,
@@ -965,62 +1206,6 @@ class RetryPolicy:
                 f"Cycle guard rejected repeated structural edit {fingerprint!r} on {shot.id}",
             )
         return True, "allowed"
-
-    def record_structural_edit(
-        self,
-        shot: Shot,
-        field_name: str,
-        new_value: str,
-        *,
-        reason: str = "",
-        estimated_cost_usd: float = 0.0,
-    ) -> Any:
-        """Validate, record budget/cycle state, and emit a priority-2 ``PromptOverlay`` edit."""
-        from mvdirector.models import (
-            CameraAnglePreset,
-            CameraMove,
-            FaceVisibilityMode,
-            Framing,
-            LightingPolarity,
-            MouthStateMode,
-        )
-        from mvdirector.planning.resolver import PRIORITY_QC_OR_REVIEW, PromptOverlay
-
-        ok, msg = self.can_apply_structural_edit(
-            shot, field_name, new_value, estimated_cost_usd=estimated_cost_usd
-        )
-        if not ok:
-            raise ConfigError(msg)
-
-        overlay_kwargs: dict[str, Any] = {
-            "source": f"qc_structural_edit:{reason or field_name}",
-            "priority": PRIORITY_QC_OR_REVIEW,
-        }
-        val = new_value.strip()
-        if field_name == "framing":
-            overlay_kwargs["framing"] = Framing(val)
-        elif field_name == "camera_angle":
-            overlay_kwargs["camera_angle"] = CameraAnglePreset(val)
-        elif field_name == "camera_move":
-            overlay_kwargs["camera_move"] = CameraMove(val)
-        elif field_name == "face_visibility":
-            overlay_kwargs["face_visibility"] = FaceVisibilityMode(val)
-        elif field_name == "mouth_state":
-            overlay_kwargs["mouth_state"] = MouthStateMode(val)
-        elif field_name == "lighting_override":
-            overlay_kwargs["lighting_override"] = LightingPolarity(val)
-        elif field_name == "still_scene":
-            overlay_kwargs["still_scene_replace"] = val
-        elif field_name == "motion_action":
-            overlay_kwargs["motion_action_replace"] = val
-        else:
-            raise ConfigError(f"Unsupported structural QC edit field {field_name!r}.")
-
-        # Record state ONLY after typed validation succeeds so invalid values never burn budget.
-        shot.field_edit_counts[field_name] = shot.field_edit_counts.get(field_name, 0) + 1
-        shot.applied_edit_fingerprints.append(_edit_fingerprint(field_name, val))
-        self.record_qc_retry_cost(shot, estimated_cost_usd)
-        return PromptOverlay(**overlay_kwargs)
 
     def seed_for(self, shot: Shot, kind: AssetKind, number: int) -> int:
         """Deterministic 31-bit seed per attempt using Knuth stride dispersion."""
@@ -1126,7 +1311,7 @@ class RetryPolicy:
         non_error_count = sum(1 for a in cycle_prior if a.error is None)
         return ladder[min(max(0, non_error_count - 1), len(ladder) - 1)]
 
-    def _rewrite(
+    def _propose_retry_action(
         self,
         shot: Shot,
         kind: AssetKind,
@@ -1134,17 +1319,13 @@ class RetryPolicy:
         *,
         after_fallback: bool = False,
         prop_context: Sequence[str] = (),
-    ) -> str:
-        base = shot.still_prompt if kind is AssetKind.STILL else shot.motion_prompt
+        available_escalation: str | None = None,
+        manifest: Manifest | None = None,
+        clean_slate: bool = False,
+    ) -> RetryAction:
+        """Propose a structured ``RetryAction`` via the retry LLM or deterministic fallback."""
         prior = state.pass_attempts(after_fallback=after_fallback)
-        prior_rewrites = sum(
-            1 for a in prior if a.strategy is RetryStrategy.REWRITE_PROMPT and a.error is None
-        )
-        clean_slate = prior_rewrites >= 1
-        source_prompt = base if clean_slate else (state.prompt_override or base)
         last_report = next((a.qc for a in reversed(prior) if a.qc is not None), None)
-        # Unverified vision checks describe provider outages, not the asset: keep them out of
-        # the rewrite request so an outage message never steers the prompt.
         issues = (
             [
                 f"{c.name}: {c.detail}" if c.detail else c.name
@@ -1154,154 +1335,688 @@ class RetryPolicy:
             if last_report
             else []
         )
-        hints = last_report.fix_hints if last_report else []
+        hints = list(last_report.fix_hints) if last_report else []
         if _has_actionable_director_note(state.director_note):
             assert state.director_note is not None
             hints = [state.director_note.strip(), *hints]
 
+        base_prose = (
+            (
+                shot.spec.still_scene
+                if shot.spec is not None and shot.spec.still_scene
+                else shot.still_prompt
+            )
+            if kind is AssetKind.STILL
+            else (
+                shot.spec.motion_action
+                if shot.spec is not None and shot.spec.motion_action
+                else shot.motion_prompt
+            )
+        )
+        current_prose = (
+            base_prose
+            if clean_slate
+            else (
+                effective_shot_still_scene(shot)
+                if kind is AssetKind.STILL
+                else effective_shot_motion_action(shot)
+            )
+        )
+
         with self._lock:
             llm = self._llm
         if llm is not None:
-            prompt_label = "ORIGINAL PROMPT" if clean_slate else "CURRENT PROMPT"
             system_prompt = (
                 prompts.REWRITE_CLEAN_SLATE_SYSTEM if clean_slate else prompts.REWRITE_SYSTEM
             )
             staging = shot_staging_without_manifest(shot)
             extra_sections: list[str] = []
-            if prop_context:
-                extra_sections.append(
-                    "HERO PROPS (preserve exact physical scale, visibility, and design):\n"
-                    + "\n".join(f"- {item}" for item in prop_context)
-                )
-            if kind is AssetKind.VIDEO:
-                still_ctx = (
-                    (
-                        shot.spec.still_scene
-                        if shot.spec is not None and shot.spec.still_scene
-                        else ""
+
+            bound_prop_lines: list[str] = []
+            if manifest is not None and shot.props:
+                eff_ov = effective_retry_override(shot, kind=kind)
+                already_unbound = {p.lower() for p in (eff_ov.unbind_props if eff_ov else ())}
+                for prop in manifest.visual_bible.resolve_props(shot.props):
+                    if prop.id.lower() in already_unbound:
+                        continue
+                    bound_prop_lines.append(
+                        f"- {prop.id}: {prop.name}"
+                        + (f" ({prop.description[:120]})" if prop.description else "")
                     )
-                    or shot.still.prompt_override
-                    or shot.still_prompt
-                    or ""
-                ).strip()
+            elif shot.props:
+                bound_prop_lines.extend(f"- {pid}" for pid in shot.props)
+            if prop_context:
+                bound_prop_lines.extend(f"- {item}" for item in prop_context)
+            if bound_prop_lines:
+                extra_sections.append(
+                    "BOUND HERO PROPS (use exact prop IDs for unbind_props; preserve scale "
+                    "for remaining props):\n" + "\n".join(bound_prop_lines)
+                )
+
+            eff_ov = effective_retry_override(shot, kind=kind)
+            if eff_ov is not None and not eff_ov.is_empty():
+                extra_sections.append(
+                    f"ACTIVE RETRY OVERRIDE:\n{eff_ov.model_dump_json(exclude_none=True)}"
+                )
+
+            if kind is AssetKind.STILL:
+                allowed = (
+                    "unbind_props, drop_plate, plate_angle (wide|reverse|side|detail), "
+                    "framing, face_visibility, still_scene (<= 40 words)"
+                )
+            else:
+                allowed = (
+                    "unbind_props, camera_move, restart_still + restart_note, "
+                    "motion_action (<= 25 words)"
+                )
+                still_ctx = effective_shot_still_scene(shot)
                 if still_ctx:
                     extra_sections.append(
                         f"OPENING FRAME CONTEXT (do not re-describe):\n{still_ctx[:400]}"
                     )
+            if available_escalation:
+                allowed += f", escalate_profile (next: {available_escalation})"
+            extra_sections.append(f"ALLOWED LEVERS:\n{allowed}")
+
+            invariants: list[str] = []
             if kind is AssetKind.STILL and shot.type.shows_singer and staging.is_silhouette:
-                extra_sections.append(
-                    "INVARIANTS:\n"
+                invariants.append(
                     "- Keep the character staged as a dark/rim-lit silhouette (do not brighten "
                     "the front face)."
                 )
-            if kind is AssetKind.VIDEO:
-                video_invariants: list[str] = []
-                if is_background_drift_failure(last_report):
-                    video_invariants.append(
-                        "- Keep the opening frame's environment, architecture, parked elements, "
-                        "and props consistent with no newly entering moving figures or passing "
-                        "traffic, while preserving the requested camera or subject travel."
-                        if prompts.has_camera_or_subject_travel(f"{base} {source_prompt}")
-                        else "- Lock the background scenery, parked elements, props, and frame "
-                        "perimeter identically to Frame 1 with no newly entering moving figures "
-                        "or passing traffic; confine motion strictly to facial singing and subtle "
-                        "upper-body delivery."
-                    )
-                issue_blob = " ".join([*issues, *hints])
-                if _WARDROBE_DRIFT_RE.search(issue_blob):
-                    video_invariants.append(
-                        "- Keep the opening frame's exact wardrobe, colors, and accessories "
-                        "unchanged across the entire clip."
-                    )
-                if _EXTRA_ACTION_RE.search(issue_blob):
-                    video_invariants.append(
-                        "- Simplify to one calm, concrete primary movement with grounded posture "
-                        "and steady hands; omit secondary gestures."
-                    )
-                if _FRAME_CLIPPING_RE.search(issue_blob):
-                    video_invariants.append(
-                        "- Use a locked or minimal steady camera framing that keeps subject "
-                        "headroom and focal props comfortably inside frame margins throughout."
-                    )
-                if shot.type is ShotType.PERFORMANCE and (
-                    staging.is_hands_detail or _HANDS_FACE_LEAK_RE.search(issue_blob)
-                ):
-                    video_invariants.append(
-                        "- Keep framing tightly locked on the hands and focal object from "
-                        "Frame 1; never pull back, zoom out, or tilt up to reveal any face, "
-                        "head, or torso."
-                    )
-                if shot.type is ShotType.LIPSYNC and _SMILE_ISSUE_RE.search(issue_blob):
-                    video_invariants.append(
-                        "- This is an active singing/rapping LIPSYNC shot: fix unwanted smiles "
-                        "with a serious, unsmiling vocal expression (relaxed cheeks, firm brow, "
-                        "no grin) while preserving natural full vocal mouth articulation — NEVER "
-                        "write 'lips closed', 'mouth closed', 'lightly parted', or "
-                        "'no wide-open mouth'."
-                    )
-                if video_invariants:
-                    extra_sections.append("INVARIANTS:\n" + "\n".join(video_invariants))
+            if shot.type is ShotType.LIPSYNC:
+                invariants.append(
+                    "- Active LIPSYNC shot: preserve unobstructed frontal/3/4 singing mouth; "
+                    "never write 'lips closed' or 'mouth closed'."
+                )
+            if staging.is_hands_detail:
+                invariants.append(
+                    "- Hands-only detail insert: keep camera_move=static and never pull back, "
+                    "zoom out, or tilt up to reveal a face or torso."
+                )
+            if invariants:
+                extra_sections.append("INVARIANTS:\n" + "\n".join(invariants))
+
             extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
-            effective_framing = staging.framing
+            prompt_label = "ORIGINAL SCENE" if kind is AssetKind.STILL else "ORIGINAL MOTION"
+            if not clean_slate:
+                prompt_label = "CURRENT SCENE" if kind is AssetKind.STILL else "CURRENT MOTION"
             request = (
                 f"ASSET: {kind.value} for a {shot.type.value} shot, framing "
-                f"{effective_framing.value}\n"
-                f"{prompt_label}:\n{source_prompt}{extra_block}\n\nPROBLEMS FOUND:\n"
+                f"{staging.framing.value}, face_visibility {staging.face_visibility.value}\n"
+                f"{prompt_label}:\n{current_prose}{extra_block}\n\nPROBLEMS FOUND:\n"
                 + "\n".join(f"- {issue}" for issue in issues or ["(none recorded)"])
                 + "\n\nSUGGESTED FIXES:\n"
                 + "\n".join(f"- {hint}" for hint in hints or ["(none)"])
             )
             try:
-                reply = llm.complete_json(
+                return llm.complete_json(
                     system=system_prompt,
                     content=[text_block(request)],
-                    schema=_RewriteReply,
+                    schema=RetryAction,
                 )
-                if reply.prompt.strip():
-                    rewritten = reply.prompt.strip()
-                    if kind is AssetKind.VIDEO and shot.type is ShotType.LIPSYNC:
-                        rewritten = prompts.strip_closed_mouth_directives_for_lipsync(rewritten)
-                    if (
-                        kind is AssetKind.VIDEO
-                        and is_background_drift_failure(last_report)
-                        and "strict background lock:" not in rewritten.lower()
-                    ):
-                        strict_lock = prompts.strict_background_lock_for(f"{base} {source_prompt}")
-                        rewritten = f"{rewritten} {strict_lock}".strip()
-                    return rewritten
             except LLMUnavailableError as exc:
                 with self._lock:
                     first_disable = self._llm is not None
                     self._llm = None
                 if first_disable:
                     log.warning(
-                        "Prompt rewrite unavailable for %s (%s); disabling LLM rewrites for "
+                        "Structured retry unavailable for %s (%s); disabling LLM retries for "
                         "this run",
                         shot.id,
                         exc,
                     )
             except LLMError as exc:
-                log.warning("Prompt rewrite failed for %s (%s); appending fix hints", shot.id, exc)
+                log.warning(
+                    "Structured retry LLM failed for %s (%s); falling back to deterministic action",
+                    shot.id,
+                    exc,
+                )
 
-        base_norm = " ".join(source_prompt.split()).casefold()
-        seen_keys: set[str] = set()
-        additions: list[str] = []
-        for raw_hint in hints:
-            cleaned = " ".join(raw_hint.split())
-            if not cleaned:
-                continue
-            key = cleaned.rstrip(".!?").casefold()
-            if not key or key in seen_keys or key in base_norm:
-                continue
-            seen_keys.add(key)
-            additions.append(cleaned)
-        if (
-            kind is AssetKind.VIDEO
-            and is_background_drift_failure(last_report)
-            and "strict background lock:" not in base_norm
+        return self._deterministic_retry_action(
+            shot,
+            kind,
+            state,
+            last_report=last_report,
+            issues=issues,
+            hints=hints,
+            manifest=manifest,
+            base_prose=base_prose,
+            current_prose=current_prose,
+            clean_slate=clean_slate,
+        )
+
+    def _deterministic_retry_action(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        *,
+        last_report: QCReport | None,
+        issues: Sequence[str],
+        hints: Sequence[str],
+        manifest: Manifest | None,
+        base_prose: str,
+        current_prose: str,
+        clean_slate: bool,
+    ) -> RetryAction:
+        """Deterministic structured fallback when the retry LLM is unavailable or errors."""
+        blob = " ".join([*issues, *hints]).strip()
+        blob_lower = blob.lower()
+        staging = shot_staging_without_manifest(shot)
+        source_prose = (base_prose if clean_slate else current_prose).strip()
+        max_words = (
+            STILL_RETRY_PROSE_MAX_WORDS if kind is AssetKind.STILL else MOTION_RETRY_PROSE_MAX_WORDS
+        )
+
+        def _combine_bounded_hints(src: str, raw_hints: Sequence[str]) -> str | None:
+            src_norm = " ".join(src.split()).casefold()
+            seen_keys: set[str] = set()
+            additions: list[str] = []
+            for raw_hint in raw_hints:
+                cleaned = " ".join(raw_hint.split()).strip()
+                if not cleaned:
+                    continue
+                if check_retry_prose_trespass(
+                    shot, kind, cleaned, effective_framing=staging.framing
+                ):
+                    continue
+                key = cleaned.rstrip(".!?").casefold()
+                if not key or key in seen_keys or key in src_norm:
+                    continue
+                seen_keys.add(key)
+                additions.append(cleaned)
+            if not additions:
+                return None
+            # Only prepend source prose when it is itself free of axis trespass and fits the cap.
+            combined = " ".join([src, *additions]).strip() if src else " ".join(additions).strip()
+            if (
+                src
+                and len(combined.split()) <= max_words
+                and not check_retry_prose_trespass(
+                    shot, kind, combined, effective_framing=staging.framing
+                )
+            ):
+                return combined
+            hint_only = " ".join(additions).strip()
+            words = hint_only.split()
+            if len(words) > max_words:
+                hint_only = " ".join(words[:max_words]).rstrip(",;:") + "."
+            return hint_only or None
+
+        unbind: list[str] = []
+        if shot.props and _CONDITIONING_FAILURE_RE.search(blob):
+            prop_lookup: list[tuple[str, str]] = (
+                [(p.id, p.name.lower()) for p in manifest.visual_bible.resolve_props(shot.props)]
+                if manifest is not None
+                else [(pid, pid.lower()) for pid in shot.props]
+            )
+            for pid, pname in prop_lookup:
+                if pid.lower() in blob_lower or (pname and pname in blob_lower):
+                    unbind.append(pid)
+
+        if kind is AssetKind.STILL:
+            drop_plate = (
+                True
+                if (
+                    "plate" in blob_lower
+                    and any(
+                        tok in blob_lower
+                        for tok in ("geometry", "perspective", "contradict", "clash", "mismatch")
+                    )
+                )
+                else None
+            )
+            framing_ov: Framing | None = None
+            face_ov: FaceVisibilityMode | None = None
+            if shot.type is not ShotType.LIPSYNC:
+                if (
+                    any(
+                        tok in blob_lower
+                        for tok in ("pull the camera back", "wide establishing", "to a wide shot")
+                    )
+                    and staging.framing is not Framing.WIDE
+                ):
+                    framing_ov = Framing.WIDE
+                elif (
+                    "silhouette" in blob_lower
+                    and staging.face_visibility is not FaceVisibilityMode.SILHOUETTE
+                ):
+                    face_ov = FaceVisibilityMode.SILHOUETTE
+            still_prose = _combine_bounded_hints(source_prose, hints)
+            if (
+                not unbind
+                and drop_plate is None
+                and framing_ov is None
+                and face_ov is None
+                and not still_prose
+            ):
+                if "silhouette" in blob_lower:
+                    still_prose = "Dark backlit silhouette with rim light only and unlit face."
+                elif issues or last_report is not None:
+                    still_prose = (
+                        "Grounded subject composition matching reference identity "
+                        "and scene lighting."
+                    )
+            return RetryAction(
+                unbind_props=unbind,
+                drop_plate=drop_plate,
+                framing=framing_ov,
+                face_visibility=face_ov,
+                still_scene=still_prose,
+                reason="deterministic_fallback",
+            )
+
+        # Video fallback.
+        camera_move: CameraMove | None = None
+        motion_prose: str | None = None
+        restart_still = False
+        restart_note: str | None = None
+        if is_background_drift_failure(last_report):
+            travel_ctx = f"{base_prose} {current_prose}"
+            is_moving = prompts.has_camera_or_subject_travel(travel_ctx)
+            if not is_moving or staging.is_hands_detail:
+                camera_move = CameraMove.STATIC
+            motion_prose = prompts.strict_background_lock_for(travel_ctx)
+        elif "frame 1" in blob_lower and any(
+            tok in blob_lower for tok in ("geometry", "plate", "perspective", "composition")
         ):
-            additions.append(prompts.strict_background_lock_for(f"{base} {source_prompt}"))
-        fallback_text = " ".join([source_prompt, *additions]).strip()
-        if kind is AssetKind.VIDEO and shot.type is ShotType.LIPSYNC:
-            fallback_text = prompts.strip_closed_mouth_directives_for_lipsync(fallback_text)
-        return fallback_text
+            restart_still = True
+            restart_note = sanitize_prompt_text(blob, max_chars=220) or "Fix Frame 1 geometry."
+        else:
+            motion_prose = _combine_bounded_hints(source_prose, hints)
+            if not unbind and not motion_prose:
+                if "almost static" in blob_lower:
+                    if not staging.is_hands_detail:
+                        camera_move = CameraMove.SLOW_PUSH_IN
+                    motion_prose = "Clear continuous natural subject movement throughout the clip."
+                elif issues or last_report is not None:
+                    motion_prose = "Steady grounded delivery with natural continuous motion."
+        return RetryAction(
+            unbind_props=unbind,
+            camera_move=camera_move,
+            restart_still=restart_still,
+            restart_note=restart_note,
+            motion_action=motion_prose,
+            reason="deterministic_fallback",
+        )
+
+    def _apply_retry_action(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        plan: AttemptPlan,
+        action: RetryAction,
+        *,
+        autonomous: bool,
+        clean_slate: bool,
+        available_escalation: str | None,
+        estimated_cost_usd: float,
+        manifest: Manifest | None,
+        capabilities: ProfileCapabilities | None,
+        content_safety_checker: Callable[[str], None] | None,
+    ) -> AttemptPlan:
+        """Validate modality, invariants, safety, and budgets, then commit valid levers."""
+        # 1. Explicit profile escalation requested by RetryAction (only if eligible).
+        if action.escalate_profile and available_escalation and available_escalation.strip():
+            return AttemptPlan(
+                number=plan.number,
+                strategy=RetryStrategy.ESCALATE_PROFILE,
+                seed=plan.seed,
+                target_profile_id=available_escalation,
+            )
+
+        # 2. Video-only restart_still handoff back to still generation.
+        if kind is AssetKind.VIDEO and action.restart_still:
+            raw_note = (
+                action.restart_note or action.reason or "Regenerate Frame 1 to fix video defect."
+            )
+            clean_note = sanitize_prompt_text(raw_note, max_chars=240)
+            note_safe = True
+            if content_safety_checker is not None and clean_note:
+                try:
+                    content_safety_checker(clean_note)
+                except Exception as exc:  # noqa: BLE001 — checker may raise custom policy error
+                    log.warning(
+                        "%s video: rejected unsafe restart_note (%s)",
+                        shot.id,
+                        exc,
+                    )
+                    note_safe = False
+            if note_safe and clean_note:
+                ok_restart = True
+                if autonomous:
+                    ok_restart, msg = self.can_apply_structural_edit(
+                        shot,
+                        "retry_override.restart_still",
+                        clean_note,
+                        estimated_cost_usd=estimated_cost_usd,
+                    )
+                    if not ok_restart:
+                        log.info("%s video: blocked restart_still (%s)", shot.id, msg)
+                if ok_restart:
+                    if autonomous:
+                        shot.field_edit_counts["retry_override.restart_still"] = (
+                            shot.field_edit_counts.get("retry_override.restart_still", 0) + 1
+                        )
+                        shot.applied_edit_fingerprints.append(
+                            _edit_fingerprint("retry_override.restart_still", clean_note)
+                        )
+                    return AttemptPlan(
+                        number=plan.number,
+                        strategy=RetryStrategy.REWRITE_PROMPT,
+                        seed=plan.seed,
+                        restart_still=True,
+                        restart_note=clean_note,
+                    )
+
+        # 3. Modality-filtered RetryOverride levers.
+        staging = shot_staging_without_manifest(shot)
+        existing_eff = effective_retry_override(shot, kind=kind)
+        already_unbound = {p.lower() for p in (existing_eff.unbind_props if existing_eff else ())}
+        bound_lookup = {pid.lower(): pid for pid in shot.props}
+
+        candidate_unbind: list[str] = []
+        for pid in action.unbind_props:
+            key = pid.lower()
+            if key in already_unbound:
+                continue
+            if bound_lookup:
+                if key not in bound_lookup:
+                    continue
+                canonical = bound_lookup[key]
+            else:
+                canonical = pid
+            if canonical not in candidate_unbind:
+                candidate_unbind.append(canonical)
+
+        patch_kwargs: dict[str, Any] = {}
+        accepted_lever_records: list[tuple[str, str]] = []
+
+        def _accept_lever(field_key: str, val_str: str) -> bool:
+            if not autonomous:
+                return True
+            ok, msg = self.can_apply_structural_edit(
+                shot, field_key, val_str, estimated_cost_usd=estimated_cost_usd
+            )
+            if not ok:
+                log.info("%s %s: blocked %s (%s)", shot.id, kind.value, field_key, msg)
+                return False
+            # Also account for pending records in this single RetryAction so we don't exceed
+            # max_qc_retries_per_shot within one batch.
+            projected = sum(shot.field_edit_counts.values()) + len(accepted_lever_records)
+            return projected < self._config.max_qc_retries_per_shot
+
+        if candidate_unbind:
+            unbind_val = ",".join(sorted(candidate_unbind))
+            if _accept_lever("retry_override.unbind_props", unbind_val):
+                patch_kwargs["unbind_props"] = candidate_unbind
+                accepted_lever_records.append(("retry_override.unbind_props", unbind_val))
+
+        current_framing = (
+            existing_eff.framing
+            if (existing_eff is not None and existing_eff.framing is not None)
+            else staging.framing
+        )
+        current_face_vis = (
+            existing_eff.face_visibility
+            if (existing_eff is not None and existing_eff.face_visibility is not None)
+            else staging.face_visibility
+        )
+
+        if kind is AssetKind.STILL:
+            if action.drop_plate is True and not (existing_eff and existing_eff.drop_plate):
+                if _accept_lever("retry_override.drop_plate", "true"):
+                    patch_kwargs["drop_plate"] = True
+                    accepted_lever_records.append(("retry_override.drop_plate", "true"))
+            elif (
+                action.plate_angle is not None
+                and not (existing_eff and existing_eff.plate_angle == action.plate_angle)
+                and _accept_lever("retry_override.plate_angle", action.plate_angle)
+            ):
+                patch_kwargs["plate_angle"] = action.plate_angle
+                patch_kwargs["drop_plate"] = False
+                accepted_lever_records.append(("retry_override.plate_angle", action.plate_angle))
+            if action.framing is not None and action.framing is not current_framing:
+                # Never allow LIPSYNC framing wider than medium_close (Tier 0 floor).
+                lipsync_blocked = shot.type is ShotType.LIPSYNC and action.framing in (
+                    Framing.MEDIUM,
+                    Framing.WIDE,
+                )
+                if not lipsync_blocked and _accept_lever(
+                    "retry_override.framing", action.framing.value
+                ):
+                    patch_kwargs["framing"] = action.framing
+                    accepted_lever_records.append(("retry_override.framing", action.framing.value))
+            if (
+                action.face_visibility is not None
+                and action.face_visibility is not current_face_vis
+            ):
+                lipsync_vis_blocked = (
+                    shot.type is ShotType.LIPSYNC
+                    and action.face_visibility in _LIPSYNC_FORBIDDEN_FACE_VISIBILITY
+                )
+                if not lipsync_vis_blocked and _accept_lever(
+                    "retry_override.face_visibility", action.face_visibility.value
+                ):
+                    patch_kwargs["face_visibility"] = action.face_visibility
+                    accepted_lever_records.append(
+                        ("retry_override.face_visibility", action.face_visibility.value)
+                    )
+        else:
+            if action.camera_move is not None:
+                cap_blocks_motion = (
+                    capabilities is not None
+                    and not capabilities.supports_camera_motion
+                    and action.camera_move is not CameraMove.STATIC
+                )
+                hands_blocks_motion = (
+                    staging.is_hands_detail and action.camera_move in _HANDS_DETAIL_FORBIDDEN_MOVES
+                )
+                current_move = (
+                    existing_eff.camera_move
+                    if existing_eff is not None and existing_eff.camera_move is not None
+                    else (shot.spec.camera_move if shot.spec is not None else None)
+                )
+                if (
+                    not cap_blocks_motion
+                    and not hands_blocks_motion
+                    and action.camera_move is not current_move
+                    and _accept_lever("retry_override.camera_move", action.camera_move.value)
+                ):
+                    patch_kwargs["camera_move"] = action.camera_move
+                    accepted_lever_records.append(
+                        ("retry_override.camera_move", action.camera_move.value)
+                    )
+
+        candidate_patch = RetryOverride(**patch_kwargs) if patch_kwargs else None
+
+        # 4. Validate optional bounded prose (still_scene <= 40w / motion_action <= 25w).
+        prose_field = "still_scene" if kind is AssetKind.STILL else "motion_action"
+        raw_prose = action.still_scene if kind is AssetKind.STILL else action.motion_action
+        max_words = (
+            STILL_RETRY_PROSE_MAX_WORDS if kind is AssetKind.STILL else MOTION_RETRY_PROSE_MAX_WORDS
+        )
+        candidate_prose: str | None = None
+        if raw_prose:
+            cleaned_prose = sanitize_prompt_text(raw_prose, max_chars=480)
+            words = cleaned_prose.split()
+            existing_prose = (
+                effective_shot_still_scene(shot)
+                if kind is AssetKind.STILL
+                else effective_shot_motion_action(shot)
+            )
+            is_canonical_bg_lock = kind is AssetKind.VIDEO and cleaned_prose.lower().startswith(
+                "strict background lock:"
+            )
+            effective_word_cap = 32 if is_canonical_bg_lock else max_words
+            if not cleaned_prose or (
+                autonomous and cleaned_prose.casefold() == existing_prose.casefold()
+            ):
+                candidate_prose = None
+            elif len(words) > effective_word_cap:
+                log.info(
+                    "%s %s: rejected retry prose (%d words > %d word cap)",
+                    shot.id,
+                    kind.value,
+                    len(words),
+                    effective_word_cap,
+                )
+            else:
+                eff_framing = (
+                    candidate_patch.framing
+                    if (candidate_patch is not None and candidate_patch.framing is not None)
+                    else current_framing
+                )
+                trespass = check_retry_prose_trespass(
+                    shot, kind, cleaned_prose, effective_framing=eff_framing
+                )
+                if trespass:
+                    log.info(
+                        "%s %s: rejected retry prose due to axis trespass (%s)",
+                        shot.id,
+                        kind.value,
+                        "; ".join(i.message for i in trespass),
+                    )
+                else:
+                    prose_safe = True
+                    if content_safety_checker is not None:
+                        try:
+                            content_safety_checker(cleaned_prose)
+                        except Exception as exc:  # noqa: BLE001 — checker may raise custom policy error
+                            log.warning(
+                                "%s %s: rejected unsafe retry prose (%s)",
+                                shot.id,
+                                kind.value,
+                                exc,
+                            )
+                            prose_safe = False
+                    if prose_safe and _accept_lever(prose_field, cleaned_prose):
+                        candidate_prose = cleaned_prose
+
+        # 5. Full compiler & invariant verification (when manifest is available). If prose fails
+        #    invariants or safety, drop ONLY the prose and preserve valid RetryOverride levers.
+        if manifest is not None and (candidate_patch is not None or candidate_prose is not None):
+            candidate_patch, candidate_prose = self._verify_candidate_invariants(
+                manifest,
+                shot,
+                kind,
+                candidate_patch=candidate_patch,
+                candidate_prose=candidate_prose,
+                capabilities=capabilities,
+                content_safety_checker=content_safety_checker,
+            )
+
+        # 6. If nothing valid survived, fall back cleanly to NEW_SEED without mutating state.
+        if candidate_patch is None and candidate_prose is None:
+            log.info(
+                "%s %s: retry action produced no valid levers or prose; falling back to new_seed",
+                shot.id,
+                kind.value,
+            )
+            return AttemptPlan(
+                number=plan.number,
+                strategy=RetryStrategy.NEW_SEED,
+                seed=plan.seed,
+            )
+
+        # 7. Commit validated levers and prose onto AssetState + anti-oscillation fingerprints.
+        if candidate_patch is not None and not candidate_patch.is_empty():
+            state.retry_override = (
+                state.retry_override.merge(candidate_patch)
+                if state.retry_override is not None
+                else candidate_patch
+            )
+            if autonomous:
+                for field_key, val_str in accepted_lever_records:
+                    shot.field_edit_counts[field_key] = shot.field_edit_counts.get(field_key, 0) + 1
+                    shot.applied_edit_fingerprints.append(_edit_fingerprint(field_key, val_str))
+
+        if candidate_prose is not None:
+            state.prompt_override = candidate_prose
+            if autonomous:
+                shot.field_edit_counts[prose_field] = shot.field_edit_counts.get(prose_field, 0) + 1
+                shot.applied_edit_fingerprints.append(
+                    _edit_fingerprint(prose_field, candidate_prose)
+                )
+        elif clean_slate and state.prompt_override is not None:
+            # Clean-slate override-only retry drops stale prior rewrite prose.
+            state.prompt_override = None
+
+        return plan
+
+    def _verify_candidate_invariants(
+        self,
+        manifest: Manifest,
+        shot: Shot,
+        kind: AssetKind,
+        *,
+        candidate_patch: RetryOverride | None,
+        candidate_prose: str | None,
+        capabilities: ProfileCapabilities | None,
+        content_safety_checker: Callable[[str], None] | None,
+    ) -> tuple[RetryOverride | None, str | None]:
+        """Run resolve_shot_intent + check_shot_invariants; keep overrides if prose fails."""
+
+        def _evaluate(patch: RetryOverride | None, prose: str | None) -> bool:
+            trial = shot.model_copy(deep=True)
+            trial_state = trial.asset(kind)
+            if patch is not None and not patch.is_empty():
+                trial_state.retry_override = (
+                    trial_state.retry_override.merge(patch)
+                    if trial_state.retry_override is not None
+                    else patch
+                )
+            if prose is not None:
+                trial_state.prompt_override = prose
+            try:
+                ctx = ResolveContext(
+                    capabilities=capabilities,
+                    content_safety_checker=content_safety_checker,
+                )
+                resolved = resolve_shot_intent(manifest, trial, kind=kind, context=ctx)
+                compiled = render_compiled_attempt(manifest, trial, kind=kind, resolved=resolved)
+            except (MVDError, ValueError) as exc:
+                log.info("%s %s: candidate retry failed resolve (%s)", shot.id, kind.value, exc)
+                return False
+            except Exception as exc:  # noqa: BLE001 — content_safety_checker custom policy errors
+                if content_safety_checker is None:
+                    raise
+                log.info(
+                    "%s %s: candidate retry blocked by content safety (%s)",
+                    shot.id,
+                    kind.value,
+                    exc,
+                )
+                return False
+            errors = [
+                issue
+                for issue in check_shot_invariants(manifest, trial, compiled, capabilities)
+                if issue.severity == "error"
+            ]
+            if errors:
+                log.info(
+                    "%s %s: candidate retry failed invariants (%s)",
+                    shot.id,
+                    kind.value,
+                    "; ".join(i.rule for i in errors),
+                )
+                return False
+            return True
+
+        if _evaluate(candidate_patch, candidate_prose):
+            return candidate_patch, candidate_prose
+        # If prose + patch failed, retry with patch alone so valid conditioning levers survive.
+        if (
+            candidate_prose is not None
+            and candidate_patch is not None
+            and _evaluate(candidate_patch, None)
+        ):
+            log.info(
+                "%s %s: dropped failing retry prose while preserving RetryOverride",
+                shot.id,
+                kind.value,
+            )
+            return candidate_patch, None
+        return None, None

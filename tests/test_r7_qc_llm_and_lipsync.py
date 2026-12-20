@@ -188,7 +188,7 @@ def test_video_rewrite_includes_frame1_and_prop_context_and_routes_actionable_ar
                 "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             )
             return schema(
-                prompt="Keep opening wardrobe steady; subtle head turn with locked framing."
+                motion_action="Keep opening wardrobe steady with a subtle natural head turn."
             )
 
     shot = Shot(
@@ -247,7 +247,7 @@ def test_video_rewrite_includes_frame1_and_prop_context_and_routes_actionable_ar
     req = captured_requests[0]
     assert "HERO PROPS" in req and "brass lantern" in req
     assert "OPENING FRAME CONTEXT" in req
-    assert "wardrobe" in req.lower() and "headroom and focal props" in req.lower()
+    assert "wardrobe" in req.lower() and "camera drift" in req.lower()
 
 
 def test_lipsync_recall_guards_protect_partial_whisper_and_instrumental_phrase_mentions() -> None:
@@ -321,7 +321,9 @@ def test_video_rewrite_invariants_ignore_mid_clip_exposure_wording() -> None:
             captured_requests.append(
                 "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             )
-            return schema(prompt="Slow dolly left as the performer turns toward the balcony.")
+            return schema(
+                motion_action="Performer turns smoothly toward the balcony under even light."
+            )
 
     shot = Shot(
         id="s003",

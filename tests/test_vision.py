@@ -462,31 +462,47 @@ def test_vision_rubric_checks_structural_completeness_and_mirror_consistency(man
 
 
 def test_vision_spec_grades_against_edited_prompt_overrides_and_camera_metadata(manifest, png):
+    from mvdirector.models import update_shot_spec
+
     shot = _shot(ShotType.PERFORMANCE, None)
-    shot.still_prompt = "Original wide shot with a bright red umbrella on a rooftop."
-    shot.motion_prompt = "Original slow tilt up toward the clouds."
-    shot.still.prompt_override = "Edited low-angle close-up in a dimly lit alley, no umbrella."
+    update_shot_spec(
+        shot,
+        still_scene="Original wide shot with a bright red umbrella on a rooftop.",
+        motion_action="Original slow tilt up toward the clouds.",
+    )
+    shot.still.prompt_override = "Edited low-angle alley staging, no umbrella."
     shot.video.prompt_override = "Edited steady lateral dolly left as the performer turns away."
     shot.camera_angle = "low side three-quarter angle"
     shot.look_direction = "screen_right"
 
-    llm = FakeLLM(_verdict())
-    VisionJudge(llm).judge([png], shot, manifest, AssetKind.STILL)
-    spec_text = llm.content[-1]["text"]
+    llm_still = FakeLLM(_verdict())
+    VisionJudge(llm_still).judge([png], shot, manifest, AssetKind.STILL)
+    still_spec = llm_still.content[-1]["text"]
 
-    assert "First frame: Edited low-angle close-up in a dimly lit alley, no umbrella." in spec_text
-    assert "Action: Edited steady lateral dolly left as the performer turns away." in spec_text
-    assert "Original wide shot" not in spec_text
-    assert "Original slow tilt up" not in spec_text
-    assert "Camera angle: low side three-quarter angle" in spec_text
-    assert "Look direction: screen_right" in spec_text
-    assert "Must NOT appear in frame (hard fail if visible): umbrella" in spec_text
+    assert "First frame: Edited low-angle alley staging, no umbrella." in still_spec
+    # STILL grading must not leak video.prompt_override onto still specs.
+    assert "Edited steady lateral dolly left" not in still_spec
+    assert "Original wide shot" not in still_spec
+    assert "Camera angle: low side three-quarter angle" in still_spec
+    assert "Look direction: screen_right" in still_spec
+    assert "Must NOT appear in frame (hard fail if visible): umbrella" in still_spec
+
+    llm_video = FakeLLM(_verdict())
+    VisionJudge(llm_video).judge([png], shot, manifest, AssetKind.VIDEO)
+    video_spec = llm_video.content[-1]["text"]
+    assert "Action: Edited steady lateral dolly left as the performer turns away." in video_spec
+    assert "Original slow tilt up" not in video_spec
 
 
 def test_vision_spec_falls_back_cleanly_when_overrides_and_camera_metadata_absent(manifest, png):
+    from mvdirector.models import update_shot_spec
+
     shot = _shot(ShotType.PERFORMANCE, None)
-    shot.still_prompt = "Medium shot of a guitarist tuning under warm studio tungsten."
-    shot.motion_prompt = "Slow push-in as the guitarist plucks an opening chord."
+    update_shot_spec(
+        shot,
+        still_scene="Guitarist tuning under warm studio tungsten.",
+        motion_action="Slow push-in as the guitarist plucks an opening chord.",
+    )
     shot.still.prompt_override = "   "
     shot.video.prompt_override = "\t\n"
     shot.camera_angle = ""
@@ -496,7 +512,7 @@ def test_vision_spec_falls_back_cleanly_when_overrides_and_camera_metadata_absen
     VisionJudge(llm).judge([png], shot, manifest, AssetKind.STILL)
     spec_text = llm.content[-1]["text"]
 
-    assert "First frame: Medium shot of a guitarist tuning under warm studio tungsten." in spec_text
+    assert "First frame: Guitarist tuning under warm studio tungsten." in spec_text
     assert "Action: Slow push-in as the guitarist plucks an opening chord." in spec_text
     assert "Camera angle:" not in spec_text
     assert "Look direction:" not in spec_text

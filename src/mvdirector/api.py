@@ -2490,7 +2490,9 @@ def regenerate_still(
                     if strategy == "repair":
                         locked_source = _resolve_repair_still_source(project, target_shot)
                         source_number = locked_source.number
-                        target_shot.still.reset(attempts if attempts is not None else 1)
+                        target_shot.still.reset(
+                            attempts if attempts is not None else 1, keep_override=True
+                        )
                         target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
                         target_shot.still.repair_instruction = cleaned_instruction or None
                         target_shot.still.repair_source_attempt = source_number
