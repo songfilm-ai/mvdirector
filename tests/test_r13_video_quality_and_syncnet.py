@@ -289,7 +289,15 @@ class _StubFaceAnalyzer:
 class _FakeSyncNetTorchScorer(syncnet.StableSyncNetScorer):
     """Subclass bypassing checkpoint loading while exercising real prepare/score_all caching."""
 
-    def __init__(self, *, device: str = "cpu") -> None:
+    visual_calls: int
+    audio_calls: int
+    visual_windows_seen: int
+    audio_windows_seen: int
+
+    @classmethod
+    def build(cls, *, device: str = "cpu") -> _FakeSyncNetTorchScorer:
+        """Construct without ``StableSyncNetScorer.__init__`` (which loads a real checkpoint)."""
+        self = cls.__new__(cls)
         self._batch_size = 16
         self._closed = False
         self._lock = syncnet.threading.Lock()
@@ -304,6 +312,7 @@ class _FakeSyncNetTorchScorer(syncnet.StableSyncNetScorer):
         self.audio_calls = 0
         self.visual_windows_seen = 0
         self.audio_windows_seen = 0
+        return self
 
     @staticmethod
     def _synthetic_embeds(count: int) -> np.ndarray:
@@ -343,7 +352,7 @@ def test_syncnet_caches_audio_embeds_across_decoy_shifts_and_strides_long_cpu_cl
     audio_path = tmp_path / "slice.wav"
     sf.write(str(audio_path), samples, sr)
 
-    scorer = _FakeSyncNetTorchScorer(device="cpu")
+    scorer = _FakeSyncNetTorchScorer.build(device="cpu")
     qc = VideoQC(
         QCConfig(
             lipsync_backend="stable_syncnet",
@@ -373,7 +382,7 @@ def test_syncnet_caches_audio_embeds_across_decoy_shifts_and_strides_long_cpu_cl
 def test_syncnet_short_clip_keeps_stride_one() -> None:
     fps = 25.0
     frames = [np.zeros((180, 180, 3), dtype=np.uint8) for _ in range(60)]  # 45 windows <= 125
-    scorer = _FakeSyncNetTorchScorer(device="cpu")
+    scorer = _FakeSyncNetTorchScorer.build(device="cpu")
     prepared = scorer.prepare_visual_features(frames, fps, max_faces=1)
     assert prepared["window_stride"] == 1
     assert scorer.visual_windows_seen == 45
@@ -534,7 +543,7 @@ def test_syncnet_cached_audio_embeds_are_only_rolled_for_the_same_audio() -> Non
     own = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
     other = (0.25 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
 
-    scorer = _FakeSyncNetTorchScorer(device="cpu")
+    scorer = _FakeSyncNetTorchScorer.build(device="cpu")
     prepared = scorer.prepare_visual_features(frames, fps, max_faces=1)
     scorer.score_all(frames, fps, own, sr, 0.3, prepared_visual=prepared)
     assert scorer.audio_calls == 1
