@@ -21,6 +21,7 @@ from mvdirector.errors import ConfigError
 log = logging.getLogger(__name__)
 
 QC_CHECKS_GROUP = "mvdirector.qc_checks"
+QC_TIEBREAKERS_GROUP = "mvdirector.qc_tiebreakers"
 AUDIO_CONDITIONERS_GROUP = "mvdirector.audio_conditioners"
 PACING_GROUP = "mvdirector.pacing"
 CLIP_SELECTORS_GROUP = "mvdirector.clip_selectors"
@@ -28,6 +29,7 @@ CLIP_SELECTORS_GROUP = "mvdirector.clip_selectors"
 ALLOWED_GROUPS: frozenset[str] = frozenset(
     {
         QC_CHECKS_GROUP,
+        QC_TIEBREAKERS_GROUP,
         AUDIO_CONDITIONERS_GROUP,
         PACING_GROUP,
         CLIP_SELECTORS_GROUP,

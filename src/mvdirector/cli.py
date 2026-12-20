@@ -2509,11 +2509,29 @@ def bench_lipsync(
     output: Path = typer.Option(
         Path("benchmarks/lipsync.json"), "--output", "-o", help="Per-take results (JSON)."
     ),
+    sample_takes: int | None = typer.Option(
+        None,
+        "--sample-takes",
+        min=1,
+        help="Deterministically sample at most N takes (stratified across shots).",
+    ),
+    sample_others: int | None = typer.Option(
+        None,
+        "--sample-others",
+        min=1,
+        help="Compare each take against at most M sampled wrong vocals instead of all shots.",
+    ),
+    seed: int = typer.Option(
+        0,
+        "--seed",
+        help="Deterministic RNG seed used with --sample-takes / --sample-others.",
+    ),
 ) -> None:
     """Measure whether a lip-sync backend tells each take's own vocal from other shots' vocals.
 
     Needs no labels. Each take is scored once per singing shot (plus 2 x decoys), so SyncNet
-    takes about a second per score on a GPU.
+    takes about a second per score on a GPU. Pass ``--sample-takes`` and/or ``--sample-others``
+    to bound runtime for slow or external scorers.
     """
     from mvdirector.bench.lipsync import render_lipsync_markdown, run_lipsync_benchmark
 
@@ -2524,6 +2542,9 @@ def bench_lipsync(
             project,
             backend,  # type: ignore[arg-type]
             decoy_shifts=decoy_shift,
+            sample_takes=sample_takes,
+            sample_others=sample_others,
+            seed=seed,
             progress=lambda t: typer.echo(
                 f"{t.shot} attempt {t.attempt}: own {t.own:.2f}, ranks above "
                 f"{t.rank_pct:.0%} of other vocals"

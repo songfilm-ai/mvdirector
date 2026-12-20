@@ -77,6 +77,7 @@ from mvdirector.generation.preflight import CoverageFinding, check_assets, lint_
 from mvdirector.generation.reference import SeedReferenceResult
 from mvdirector.generation.runner import RunBudget, RunEvent, ShotRunner, load_templates
 from mvdirector.llm import LLMClient, build_llm
+from mvdirector.llm.base import CallTelemetry
 from mvdirector.llm.check import LLMCheckResult, ping_llm, run_llm_check
 from mvdirector.llm.http import redact_url
 from mvdirector.models import (
@@ -112,6 +113,7 @@ from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.telemetry import PromptEventSink
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.factory import build_quality_gates
+from mvdirector.qc.tiebreaker import TieBreakerHook
 from mvdirector.qc.vision import VisionJudge, VisionVerdict
 from mvdirector.report import AttemptBucketStats, AttemptStatsSummary
 from mvdirector.retry import RetryPolicy
@@ -1989,6 +1991,8 @@ def generate(
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
     attempt_cost_estimator: Callable[..., float] | None = None,
+    qc_llm_cost_estimator: Callable[[CallTelemetry], float] | None = None,
+    pre_escalation_tie_breaker: TieBreakerHook | None = None,
     hold_project_lock: bool = True,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
@@ -2198,6 +2202,8 @@ def generate(
                     overlay_hook=overlay_hook,
                     prompt_event_sink=prompt_event_sink,
                     attempt_cost_estimator=attempt_cost_estimator,
+                    qc_llm_cost_estimator=qc_llm_cost_estimator,
+                    pre_escalation_tie_breaker=pre_escalation_tie_breaker,
                     merge_on_save=not hold_project_lock,
                 )
                 try:
@@ -2315,6 +2321,7 @@ def regenerate_still(
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
     attempt_cost_estimator: Callable[..., float] | None = None,
+    qc_llm_cost_estimator: Callable[[CallTelemetry], float] | None = None,
     hold_project_lock: bool = True,
 ) -> GenerateResult:
     """Explicitly repair a shot's active still in place or recreate it from scratch."""
@@ -2557,6 +2564,7 @@ def regenerate_still(
                     overlay_hook=overlay_hook,
                     prompt_event_sink=prompt_event_sink,
                     attempt_cost_estimator=attempt_cost_estimator,
+                    qc_llm_cost_estimator=qc_llm_cost_estimator,
                     merge_on_save=not hold_project_lock,
                 )
                 rolled_back = False
@@ -2606,6 +2614,7 @@ def repair_still(
     overlay_hook: Any | None = None,
     prompt_event_sink: PromptEventSink | None = None,
     attempt_cost_estimator: Callable[..., float] | None = None,
+    qc_llm_cost_estimator: Callable[[CallTelemetry], float] | None = None,
     hold_project_lock: bool = True,
 ) -> GenerateResult:
     """Repair a shot's active still frame in place via ``RetryStrategy.REPAIR_STILL``."""
@@ -2631,6 +2640,7 @@ def repair_still(
         overlay_hook=overlay_hook,
         prompt_event_sink=prompt_event_sink,
         attempt_cost_estimator=attempt_cost_estimator,
+        qc_llm_cost_estimator=qc_llm_cost_estimator,
         hold_project_lock=hold_project_lock,
     )
 
