@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-19
+
+Minor release: optional QC LLM spend accounting under the per-shot QC cost cap, a vendor-neutral pre-escalation QC tie-breaker hook, sampled lip-sync benchmarking, faster CPU SyncNet scoring, and prompt, planning, and QC fixes from draft-cut review. It is backwards compatible with `2.1.0`. Every new parameter is optional and defaults to the old behavior, and the manifest schema is unchanged.
+
+### Added
+
+- **QC LLM spend under the QC cost cap (`llm/base.py`, `generation/runner.py`, `api.py`, `#202`):** optional `qc_llm_cost_estimator` on `generate`, `regenerate_still`, and `repair_still`. Vision QC and prompt-rewrite LLM calls are reported through thread-isolated call telemetry (`collect_call_telemetry()`), added to `Shot.qc_retry_cost_usd`, and counted in the `retry.max_qc_cost_per_shot_usd` check before each autonomous retry. Retry telemetry `cost_delta_usd` includes this spend without counting it twice. With no estimator nothing changes.
+- **Pre-escalation QC tie-breaker hook (`qc/tiebreaker.py`, `plugins.py`, `generation/runner.py`, `api.py`, `#202`):** optional `pre_escalation_tie_breaker` (`PreEscalationTieBreaker` protocol, validated `PreEscalationTieBreakerRequest` / `PreEscalationTieBreakerResult`). It is asked only about lip-sync-only failures, before a GPU retry or `lipsync_fallback`, stays inside the QC cost cap, and treats any error as `abstain`. When a tie-breaker is configured, lip-sync clips keep their vision and identity QC even after a lip-sync hard fail, so a tie-breaker `pass` can never promote a take vision QC did not grade (`keep_vision_after_lipsync_failure()`); this adds vision QC calls on those clips. Rescued takes are judged against the same effective bar as the gate, including `opening_threshold_margin`. A `mvdirector.qc_tiebreakers` entry-point group is declared for plugins, but nothing loads it yet.
+- **Sampled lip-sync benchmark (`bench/lipsync.py`, `cli.py`, `#202`):** `mvd bench lipsync --sample-takes N --sample-others M --seed S` scores a deterministic, shot-stratified sample to bound the cost of slow or external scorers. The summary and markdown report record the sampling.
+
+### Changed
+
+- **Faster CPU SyncNet scoring (`qc/syncnet.py`, `qc/video.py`, `#203`):** unshifted audio embeddings are cached and rolled for decoy shifts instead of being re-encoded four more times per clip. The cache is keyed to the audio it came from, so reusing prepared visual features with a different track re-encodes. On CPU, clips with more than 125 sliding windows (about 5.6 s) are scored at `window_stride=2`, with `lag_frames` rescaled to 25 fps units. Lag on those clips moves in 80 ms steps, so CPU and GPU scores for the same long clip can differ slightly near `lipsync_min`.
+
+### Fixed
+
+- **Stationary lip-sync sanitizer (`planning/prompts.py`, `#203`):** noun uses such as "with the march", "a long walk", or "quiet retreat" are kept, while real subject travel ("breaks into a run down the hallway", "leads the march down the boulevard") is still removed.
+- **Background lock and vehicles (`planning/prompts.py`, `retry.py`, `#203`):** the plural `buses` is now matched as a vehicle, and the Frame-1 background lock uses positive phrasing ("no newly entering moving figures or passing traffic") instead of a bare "vehicles" token that could add phantom vehicles.
+- **Hands inserts (`#203`):** possessive leads ("The Narrator's hands grip...", "Her calloused fingers...") are treated as hands-detail shots when no face cue is present, without matching compounds such as "drum head".
+- **Wordless vocal sections (`planning/planner.py`, `#203`):** `LIPSYNC` shots with no lyrics, no aligned-lyric overlap, and a non-singing pose become mouth-locked `PERFORMANCE` shots, so background vocals no longer drive mouth motion.
+- **Cutaways (`#203`):** grounded light-and-shadow wording replaces "environmental elements/energy", crowd cues from the original prompt are kept through a cutaway rewrite, and back-to-back cutaways avoid repeating the same prop (`avoid_prop_ids`).
+- **Planning prompts (`BIBLE_SYSTEM`, `SHOTS_SYSTEM`, `#203`):** plain pages instead of "abstract shapes" on books and paper, grounded footing beside railings and parapets, no extra prop-carrying figure at the lead's shoulder in close shots, and set progression that follows chapters.
+- **QC rubrics (`qc/video.py`, `qc/vision.py`, `#203`):** natural fades and dissolves to darkness count as intentional darkening. Forensic checks now flag impossible footing on narrow railings, liquid streams on faces, and miniature or floating props fused to a shoulder. Smiles on solemn, grave, or resolute shots lower `spec_match`.
+- **Manual redos (`retry.py`, `#203`):** the synthetic "Regenerate video clip per reviewer request." note no longer counts as a directive, so a manual prompt edit runs as written with a new seed instead of an unrequested rewrite.
+- **Approving exhausted assets (`review/policy.py`, `#203`):** approving an `EXHAUSTED` still or video now sets `accepted_by_reviewer`.
+
 ## [2.1.0] - 2026-12-19
 
 Minor release: optional lock-free renders for host applications, enforced QC retry cost and edit limits, the Prompt Feedback Loop (pre-generation lint, two-pass repair, and privacy-safe quality telemetry), and planning, routing, and QC fixes. It is backwards compatible with `2.0.0`. Every new parameter defaults to the old behavior, and the only schema change is the new optional `Manifest.primary_character` field.
