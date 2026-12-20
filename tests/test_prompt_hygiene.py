@@ -54,7 +54,7 @@ def _make_shot(
     shot_type: ShotType = ShotType.LIPSYNC,
     framing: Framing = Framing.MEDIUM_CLOSE,
     setting: str = "Alley",
-    still_prompt: str = "Medium close-up of Mara leaning into the doorway.",
+    still_prompt: str = "Mara leaning into the doorway.",
     motion_prompt: str = "Mara shifts weight onto her back heel as camera pushes in slowly.",
     camera_angle: str = "",
     camera_side: str = "",

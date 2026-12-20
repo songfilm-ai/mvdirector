@@ -915,24 +915,79 @@ def test_legacy_v1_backfill_syncs_shot_framing_and_respects_lipsync_floor() -> N
         "still": {"attempts_allowed": 2},
         "video": {"attempts_allowed": 2},
     }
+    # 2b. Legacy MEDIUM LIPSYNC shot whose prose mentions "wide shot" must stay MEDIUM
+    # (never widened to WIDE on migration).
+    lip_med_raw = {
+        "id": "s003",
+        "index": 2,
+        "start": 8.0,
+        "end": 12.0,
+        "type": "lipsync",
+        "framing": "medium",
+        "lyrics": "Stand tall against the night",
+        "still_prompt": "Wide shot of singer performing on a dimly lit brick alley stage.",
+        "motion_prompt": "Singer delivers the bridge while stepping slightly forward.",
+        "audio_slice": {
+            "path": "assets/audio/s003.wav",
+            "start": 8.0,
+            "end": 12.0,
+            "head_handle": 0.0,
+        },
+        "num_frames": 97,
+        "still": {"attempts_allowed": 2},
+        "video": {"attempts_allowed": 2},
+    }
     manifest = Manifest.model_validate(
         {
             "title": "Legacy Backfill Sync",
-            "duration": 8.0,
+            "duration": 12.0,
             "fps": 24,
-            "shots": [perf_raw, lip_raw],
+            "shots": [perf_raw, lip_raw, lip_med_raw],
         }
     )
-    s1, s2 = manifest.shots
+    s1, s2, s3 = manifest.shots
     assert s1.spec is not None and s1.spec.framing is Framing.WIDE
     assert s1.framing is Framing.WIDE
     assert s2.spec is not None and s2.spec.framing is Framing.MEDIUM_CLOSE
     assert s2.framing is Framing.MEDIUM_CLOSE
+    assert s3.spec is not None and s3.spec.framing is Framing.MEDIUM
+    assert s3.framing is Framing.MEDIUM
 
-    for sh in (s1, s2):
+    for sh in (s1, s2, s3):
         ca = compile_shot_for_qc(manifest, sh, kind=AssetKind.STILL)
         err_rules = [
-            i.rule for i in check_shot_invariants(manifest, sh, ca) if i.severity == "error"
+            i.rule
+            for i in check_shot_invariants(
+                manifest,
+                sh,
+                ca,
+                lipsync_widest=(Framing.MEDIUM if sh.id == "s003" else Framing.MEDIUM_CLOSE),
+            )
+            if i.severity == "error"
         ]
         assert "invariant_framing_sync" not in err_rules
         assert "invariant_lipsync_framing_floor" not in err_rules
+
+    # 3. Existing v2 HANDS_DETAIL shot carrying non-static camera_move clamps cleanly to STATIC
+    # in resolve_shot_intent so check_shot_invariants passes without rejecting retries.
+    from mvdirector.models import update_shot_spec
+
+    hands_manifest, hands_shot = _make_manifest(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        camera_move=CameraMove.SLOW_PUSH_IN,
+    )
+    update_shot_spec(
+        hands_shot,
+        face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+        camera_move=CameraMove.SLOW_PUSH_IN,
+    )
+    hands_ca = compile_shot_for_qc(hands_manifest, hands_shot, kind=AssetKind.VIDEO)
+    assert hands_ca.camera_move is CameraMove.STATIC
+    assert any("camera_move" in c for c in hands_ca.clamps)
+    hands_errs = [
+        i.rule
+        for i in check_shot_invariants(hands_manifest, hands_shot, hands_ca)
+        if i.severity == "error"
+    ]
+    assert "invariant_hands_detail_camera" not in hands_errs

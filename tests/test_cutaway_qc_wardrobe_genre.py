@@ -121,7 +121,7 @@ def _make_shot(
         ots_shoulder=ots_shoulder,  # type: ignore[arg-type]
         allow_cuts=allow_cuts,
         lock_mouth=lock_mouth,
-        still_prompt="Close-up of the vocalist singing into the lens.",
+        still_prompt="The vocalist singing into the lens.",
         motion_prompt="Subtle head tilt while delivering the chorus line.",
         image_role=ImageRole.SHEET_EDIT if shot_type.shows_singer else ImageRole.SCENE_STILL,
         video_role=(

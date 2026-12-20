@@ -43,7 +43,7 @@ def _shot(
     camera_angle: str = "eye-level",
     camera_side: str = "center",
     lyrics: str = "Running down the platform edge",
-    still_prompt: str = "Medium close-up of the traveler from the chest up.",
+    still_prompt: str = "The traveler standing on the station platform.",
     motion_prompt: str = "Gentle push-in.",
 ) -> Shot:
     start = round(index * duration, 3)

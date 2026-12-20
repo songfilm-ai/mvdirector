@@ -194,6 +194,7 @@ class ClampRecord(StrictModel):
         "model_capabilities",
         "lipsync_framing_floor",
         "hands_detail_no_face_anchor",
+        "hands_detail_static_camera",
         "prompt_budget",
     ]
     reason: str
@@ -1387,6 +1388,20 @@ def resolve_shot_intent(
             if face_visibility in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.REAR)
             else MouthStateMode.CLOSED
         )
+    if face_visibility is FaceVisibilityMode.HANDS_DETAIL and camera_move is not CameraMove.STATIC:
+        clamps.append(
+            ClampRecord(
+                axis="camera_move",
+                requested=camera_move.value,
+                clamped_to=CameraMove.STATIC.value,
+                constraint="hands_detail_static_camera",
+                reason=(
+                    "Clamped camera motion to static for hands-detail insert so camera "
+                    "travel cannot pull back and reveal a face."
+                ),
+            )
+        )
+        camera_move = CameraMove.STATIC
 
     # 2. Workflow / model physical capability constraints.
     if ctx.capabilities is not None and not ctx.capabilities.supports_camera_motion:
