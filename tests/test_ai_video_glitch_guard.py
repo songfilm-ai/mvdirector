@@ -488,6 +488,19 @@ def test_short_clip_beat_budget_flags_overpacked_2_to_4s_directions(
             "0-1.5s: slow push-in. 1.5-3.0s: crane up and pan right.",
             True,
         ),
+        # Ultra-short <= 1.5s single instantaneous beat stays clean across diverse styles
+        (0.9, "Her palm shoves the metal door open in one sharp burst.", False),
+        (1.0, "He snaps his head sideways as rain sprays off his collar.", False),
+        (1.2, "Camera holds low as sparks burst across the dark stage.", False),
+        (1.4, "The drummer strikes the cymbal as haze rolls across the risers.", False),
+        # Negated mid-clip / slow-dolly phrases must not false-flag on ultra-short clips
+        (1.0, "Single crisp recoil with no mid-clip stops and no slow dolly move.", False),
+        # "the moment of ..." is a noun phrase, not a reactive sequential trigger
+        (1.1, "Holds the moment of impact as confetti erupts through the floodlights.", False),
+        # Spatial "next to", adjectival "the next ...", and "back then" must not false-flag
+        (0.9, "She turns sharply next to the wet brick archway.", False),
+        (1.0, "He strikes the next chord hard as strobe light flashes.", False),
+        (1.2, "She gazes toward the harbor just like back then in winter.", False),
     ],
 )
 def test_short_clip_beat_budget_avoids_false_positives(
@@ -497,7 +510,68 @@ def test_short_clip_beat_budget_avoids_false_positives(
     assert glitch_guard.lint_shot_glitches(shot) == []
 
 
+def test_ultra_short_clip_regexes_resist_redos() -> None:
+    """Adversarial repetitive strings across all short-clip regexes remain linear-time."""
+    adversarial = (
+        "slow steady forward " * 250
+        + "within the first " * 250
+        + "the instant " * 250
+        + "next to " * 250
+        + "." * 3000
+    )
+    shot = _shot(duration=0.9, motion_prompt=adversarial)
+    t0 = time.process_time()
+    findings = glitch_guard.lint_shot_glitches(shot)
+    elapsed = time.process_time() - t0
+    assert any(f.rule_id == "multi_step_action_cramming" for f in findings)
+    assert elapsed < 1.0, f"Short-clip linter took too long on adversarial input: {elapsed:.3f}s"
+
+
+@pytest.mark.parametrize(
+    ("duration", "motion_prompt"),
+    [
+        # Single sequential "then" on <= 1.5s clip cannot execute two beats cleanly
+        (0.9, "She lowers her guitar, then spins toward the spotlights."),
+        # Temporal-phase / reactive split phrasing on ultra-short clip
+        (
+            1.0,
+            "Two bystanders step inward within the first half of the clip. "
+            "The instant she steps back, the runner whips his head toward the alley.",
+        ),
+        (1.3, "Halfway through, the spotlights drop and the crowd leaps forward."),
+        (1.4, "As soon as the train passes, the traveler bolts across the platform."),
+        # Word / sentence bloat on <= 1.5s clip
+        (
+            0.8,
+            "The vocalist leans forward against the microphone stand. Her right hand grips the "
+            "collar tightly. Behind her the brass section steps into formation while golden haze "
+            "sweeps steadily across the wooden floorboards.",
+        ),
+        # Contradictory extended slow camera travel on <= 1.2s clip
+        (0.9, "Slow steady forward dolly push across the tiled hallway."),
+        # Two temporal splits even on a 2.5s clip
+        (
+            2.5,
+            "Within the first half of the clip the curtain falls; "
+            "the instant the light clears, the soloist vaults onto the riser.",
+        ),
+    ],
+)
+def test_ultra_short_clip_flags_sequential_splits_bloat_and_slow_travel(
+    duration: float, motion_prompt: str
+) -> None:
+    shot = _shot(duration=duration, motion_prompt=motion_prompt)
+    findings = glitch_guard.lint_shot_glitches(shot)
+    rule_ids = {f.rule_id for f in findings}
+    assert "multi_step_action_cramming" in rule_ids
+    match = next(f for f in findings if f.rule_id == "multi_step_action_cramming")
+    assert "ONE continuous camera move" in match.rewrite_guidance
+    assert "ONE primary subject action" in match.rewrite_guidance
+
+
 def test_planner_system_prompts_state_one_camera_move_and_one_action_budget() -> None:
     assert "ONE clean typed move" in prompts.SHOTS_SYSTEM
     assert "ONE continuous physical action" in prompts.SHOTS_SYSTEM
+    assert "short_clip=true" in prompts.SHOTS_SYSTEM
     assert "motion_action <= 25 words" in prompts.VISUAL_SHOTS_SYSTEM
+    assert "short_clip=true" in prompts.VISUAL_SHOTS_SYSTEM

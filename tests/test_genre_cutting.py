@@ -256,7 +256,7 @@ def test_drum_fill_unlocks_one_beat_accents() -> None:
     energy = [0.95] * 32
     feats = {"bar_onset_density": density, "beat_strength": [0.9] * 128}
     analysis = _analysis(energy=energy, genre="pop", features=feats)
-    cuts = sg.cut_points(analysis, _video(min_clip_seconds=0.5))
+    cuts = sg.cut_points(analysis, _video(min_clip_seconds=0.5, multi_take_coverage=True))
     fill = [round(b - a, 3) for a, b in zip(cuts, cuts[1:]) if 12.0 <= a < 16.0]
     assert any(d <= 1.5 * BEAT for d in fill)
 

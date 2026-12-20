@@ -41,11 +41,36 @@ _NEGATION_WORDS = frozenset(
 )
 _REWRITE_BATCH_SIZE = 8
 _SHORT_CLIP_MAX_SECONDS = 4.0
+_ULTRA_SHORT_CLIP_MAX_SECONDS = 1.5
+_ULTRA_SHORT_SLOW_CAMERA_MAX_SECONDS = 1.2
+_ULTRA_SHORT_MAX_WORDS = 30
+_ULTRA_SHORT_MAX_SENTENCES = 2
 
 _MIRROR_MOTIF_RE = re.compile(r"\bmirrors?\b", re.IGNORECASE)
 _SEQUENCE_CHAIN_RE = re.compile(
-    r"\b(?:then|next|after\s+that|finally|"
+    r"\b(?:then|next(?!\s+to\b)|after\s+that|finally|"
     r"before\s+(?:turning|walking|running|standing|sitting|opening|grabbing|leaving))\b",
+    re.IGNORECASE,
+)
+_NEXT_DETERMINERS = frozenset(
+    {"the", "a", "an", "this", "that", "his", "her", "their", "its", "my", "our", "your", "very"}
+)
+_THEN_PREPOSITIONS = frozenset({"back", "by", "until", "since", "from"})
+_TEMPORAL_SPLIT_RE = re.compile(
+    r"\b(?:"
+    r"(?:within|in|during)\s+the\s+(?:first|second|opening|final|latter)\s+half"
+    r"|(?:halfway|midway)\s+through"
+    r"|mid[\s-]+clip"
+    r"|(?:first|second)\s+half\s+of\s+the\s+(?:clip|shot)"
+    r"|(?:the\s+(?:instant|moment)|as\s+soon\s+as)\s+(?:he|she|they|it|the\s+[a-z]+)"
+    r")\b",
+    re.IGNORECASE,
+)
+_SLOW_TRAVEL_CAMERA_RE = re.compile(
+    r"\b(?:slow(?:ly)?|gradual(?:ly)?|lingering)\s+"
+    r"(?:(?:steady|deliberate|smooth|gentle|continuous)\s+)?"
+    r"(?:(?:forward|backward|lateral|upward|downward)\s+)?"
+    r"(?:dolly|push[\s-]+in|pull[\s-]+back|pan|orbit|crane|track(?:ing)?|glide|zoom)\b",
     re.IGNORECASE,
 )
 _TIMESTAMP_BEAT_RE = re.compile(
@@ -476,18 +501,46 @@ def _bible_centers_on_mirror(bible: VisualBible) -> bool:
     )
 
 
-def _find_unnegated_match(pattern: re.Pattern[str], text: str) -> str | None:
-    """Return the first matched snippet not preceded by a negation word in the same clause."""
+def _findall_unnegated(pattern: re.Pattern[str], text: str) -> list[str]:
+    """Return all matched snippets not preceded by a negation word in the same clause."""
     if not text:
-        return None
+        return []
+    hits: list[str] = []
     for match in pattern.finditer(text):
         prefix = text[max(0, match.start() - 32) : match.start()]
         clause = re.split(r"[.!?;:\n]", prefix)[-1]
         preceding_words = re.findall(r"[a-z]+", clause.lower())[-3:]
         if any(word in _NEGATION_WORDS for word in preceding_words):
             continue
-        return match.group(0)
-    return None
+        hits.append(match.group(0))
+    return hits
+
+
+def _find_sequence_chain_hits(text: str) -> list[str]:
+    """Return unnegated sequential-time connectors, ignoring spatial/adjectival uses."""
+    if not text:
+        return []
+    hits: list[str] = []
+    for match in _SEQUENCE_CHAIN_RE.finditer(text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        clause = re.split(r"[.!?;:\n]", prefix)[-1]
+        preceding_words = re.findall(r"[a-z]+", clause.lower())[-3:]
+        if any(word in _NEGATION_WORDS for word in preceding_words):
+            continue
+        token = match.group(0).lower()
+        prev_word = preceding_words[-1] if preceding_words else ""
+        if token == "next" and prev_word in _NEXT_DETERMINERS:
+            continue
+        if token == "then" and prev_word in _THEN_PREPOSITIONS:
+            continue
+        hits.append(match.group(0))
+    return hits
+
+
+def _find_unnegated_match(pattern: re.Pattern[str], text: str) -> str | None:
+    """Return the first matched snippet not preceded by a negation word in the same clause."""
+    hits = _findall_unnegated(pattern, text)
+    return hits[0] if hits else None
 
 
 def _manifest_character_names(manifest: Manifest) -> tuple[str, ...]:
@@ -599,25 +652,54 @@ def lint_shot_glitches(
 
     if not shot.allow_cuts and shot.duration <= _SHORT_CLIP_MAX_SECONDS and shot.motion_prompt:
         motion_text = shot.motion_prompt
-        seq_hits = _SEQUENCE_CHAIN_RE.findall(motion_text)
+        seq_hits = _find_sequence_chain_hits(motion_text)
+        split_hits = _findall_unnegated(_TEMPORAL_SPLIT_RE, motion_text)
         ts_hits = _TIMESTAMP_BEAT_RE.findall(motion_text)
         cam_axes = [
             axis
             for axis, pat in _CAMERA_MOVE_AXIS_PATTERNS
             if _find_unnegated_match(pat, motion_text) is not None
         ]
+        is_ultra_short = shot.duration <= _ULTRA_SHORT_CLIP_MAX_SECONDS
         cram_reasons: list[str] = []
         matched_parts: list[str] = []
-        if len(seq_hits) >= 2:
-            cram_reasons.append(f"chaining {len(seq_hits) + 1} sequential steps")
-            matched_parts.extend(seq_hits[:4])
-        if len(ts_hits) >= 2:
+        combined_seq_hits = [*seq_hits, *split_hits]
+        seq_threshold = 1 if is_ultra_short else 2
+        if len(combined_seq_hits) >= seq_threshold:
+            cram_reasons.append(f"chaining {len(combined_seq_hits) + 1} sequential steps")
+            matched_parts.extend(combined_seq_hits[:4])
+        ts_threshold = 1 if is_ultra_short else 2
+        if len(ts_hits) >= ts_threshold:
             cram_reasons.append(f"splitting into {len(ts_hits)} timestamped sub-beats")
             matched_parts.extend(ts_hits[:3])
         if len(cam_axes) >= 2:
             cram_reasons.append(f"combining {len(cam_axes)} camera moves ({', '.join(cam_axes)})")
             matched_parts.extend(cam_axes)
+        if is_ultra_short:
+            word_count = len(motion_text.split())
+            sentence_count = len(
+                [p for p in re.split(r"[.!?]+(?:\s+|$)", motion_text.strip()) if p.strip()]
+            )
+            if word_count > _ULTRA_SHORT_MAX_WORDS:
+                cram_reasons.append(
+                    f"packing {word_count} words of motion direction (>{_ULTRA_SHORT_MAX_WORDS})"
+                )
+                matched_parts.append(f"{word_count}_words")
+            if sentence_count > _ULTRA_SHORT_MAX_SENTENCES:
+                cram_reasons.append(f"stacking {sentence_count} separate motion sentences")
+                matched_parts.append(f"{sentence_count}_sentences")
+            if shot.duration <= _ULTRA_SHORT_SLOW_CAMERA_MAX_SECONDS:
+                slow_cam = _find_unnegated_match(_SLOW_TRAVEL_CAMERA_RE, motion_text)
+                if slow_cam is not None:
+                    cram_reasons.append(f"requesting extended slow camera travel ('{slow_cam}')")
+                    matched_parts.append(slow_cam)
         if cram_reasons:
+            ultra_note = (
+                " Keep it to one concise instantaneous beat (<= 20 words, 1 sentence) with no "
+                "multi-phase triggers or slow extended camera travel."
+                if is_ultra_short
+                else ""
+            )
             findings.append(
                 GlitchFinding(
                     shot_id=shot.id,
@@ -632,7 +714,7 @@ def lint_shot_glitches(
                     rewrite_guidance=(
                         f"Simplify motion_prompt to ONE continuous camera move and ONE primary "
                         f"subject action (no timestamp splits) that fit naturally inside "
-                        f"{shot.duration:.1f} seconds."
+                        f"{shot.duration:.1f} seconds.{ultra_note}"
                     ),
                 )
             )
