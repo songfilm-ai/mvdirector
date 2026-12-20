@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -814,11 +815,16 @@ def test_lipsync_benchmark_rejects_invalid_sampling_params(tmp_path: Path) -> No
 
 def test_cli_bench_lipsync_exposes_sampled_flags() -> None:
     runner = CliRunner()
-    res = runner.invoke(cli_app, ["bench", "lipsync", "--help"])
+    res = runner.invoke(
+        cli_app,
+        ["bench", "lipsync", "--help"],
+        env={"NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "120"},
+    )
     assert res.exit_code == 0
-    assert "--sample-takes" in res.output
-    assert "--sample-others" in res.output
-    assert "--seed" in res.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--sample-takes" in plain
+    assert "--sample-others" in plain
+    assert "--seed" in plain
 
 
 # ---------------------------------------------------------------------------
