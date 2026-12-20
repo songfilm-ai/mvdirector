@@ -192,7 +192,15 @@ def test_enforce_framing_widens_boxed_performance_shots_and_reconciles_prompts()
     _enforce_framing_readability_and_cuts(shots, Framing.MEDIUM_CLOSE)
     assert shots[0].framing is Framing.MEDIUM_CLOSE
     assert shots[1].framing is Framing.WIDE
-    assert "from the chest up" not in shots[1].still_prompt.lower()
+    assert shots[1].spec is not None and shots[1].spec.framing is Framing.WIDE
+    from mvdirector.models import Manifest
+    from mvdirector.planning import prompts
+
+    rendered_wide = prompts.compose_still_prompt(
+        Manifest(title="T", duration=10.0, fps=24, shots=shots), shots[1]
+    )
+    assert rendered_wide.startswith("Wide shot")
+    assert "from the chest up" not in rendered_wide.lower()
     assert shots[2].framing is Framing.CLOSE_UP
 
     # Calm ballad performance beat (intensity < 0.45) steps gently to MEDIUM rather than WIDE.

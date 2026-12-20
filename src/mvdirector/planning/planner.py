@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mvdirector import tuning as tuning_mod
 from mvdirector.audio import genre as genre_mod
@@ -40,7 +40,8 @@ from mvdirector.audio.lyrics import (
     tokenize,
 )
 from mvdirector.audio.stem_pack import active_stems_in_span
-from mvdirector.config import PlanningConfig, ProjectConfig
+from mvdirector.comfy.profiles import ProfileCapabilities
+from mvdirector.config import PlanningConfig, ProjectConfig, VideoConfig
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, complete_json_with_optional_audio, text_block
 from mvdirector.models import (
@@ -50,8 +51,11 @@ from mvdirector.models import (
     Analysis,
     AssetState,
     AudioSlice,
+    CameraAnglePreset,
     CameraMove,
     Character,
+    ContinuityMode,
+    FaceVisibilityMode,
     Framing,
     ImageRole,
     Manifest,
@@ -72,12 +76,18 @@ from mvdirector.models import (
     ascii_fold,
     normalize_exclusions,
     sanitize_prompt_text,
+    update_shot_spec,
     validate_safe_id,
 )
 from mvdirector.planning import coverage as coverage_mod
 from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import PromptLabels
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
+from mvdirector.planning.resolver import (
+    parse_camera_angle_preset,
+    parse_camera_move,
+    parse_face_visibility,
+)
 from mvdirector.planning.segmenter import (
     dominant_voice,
     editorial_lock_spans,
@@ -612,17 +622,34 @@ def _normalize_choice(value: object) -> object:
     return _ENUM_ALIASES.get(key, key)
 
 
+def _strip_legacy_shot_creative_schema(schema: dict[str, Any]) -> None:
+    """Stop requesting duplicate ``still_prompt`` / ``motion_prompt`` fields from the LLM."""
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        props.pop("still_prompt", None)
+        props.pop("motion_prompt", None)
+    req = schema.get("required")
+    if isinstance(req, list):
+        schema["required"] = [r for r in req if r not in ("still_prompt", "motion_prompt")]
+
+
 class ShotCreative(_Reply):
+    model_config = ConfigDict(
+        extra="ignore",
+        json_schema_extra=_strip_legacy_shot_creative_schema,
+    )
+
     id: str
     type: ShotType
     framing: Framing | None = None  # small models return null for a cutaway with nothing to frame
     setting: str
-    still_prompt: str
-    motion_prompt: str
     still_scene: str = ""
     motion_action: str = ""
-    camera_move: str = ""
-    face_visibility: str = ""
+    # Legacy input aliases accepted for backward compatibility; omitted from LLM JSON schema.
+    still_prompt: str = ""
+    motion_prompt: str = ""
+    camera_move: CameraMove | None = None
+    face_visibility: FaceVisibilityMode | None = None
     diegetic_text: str | None = None
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
@@ -631,7 +658,7 @@ class ShotCreative(_Reply):
     is_flashback: bool = False
     allow_cuts: bool = False
     props: list[str] = Field(default_factory=list)
-    camera_angle: str = ""
+    camera_angle: CameraAnglePreset | None = None
     camera_side: Literal["", "left", "center", "right"] = ""
     look_direction: Literal["", "screen_left", "screen_right", "camera"] = ""
     ots_shoulder: Literal["", "left", "right"] = ""
@@ -639,6 +666,18 @@ class ShotCreative(_Reply):
     visual_setup: str = ""
     music_direction_cues: list[str] = Field(default_factory=list)
     prompt_labels: PromptLabels | None = None
+
+    @model_validator(mode="after")
+    def _sync_scene_action_aliases(self) -> ShotCreative:
+        if not self.still_scene.strip() and self.still_prompt.strip():
+            self.still_scene = self.still_prompt.strip()
+        elif not self.still_prompt.strip() and self.still_scene.strip():
+            self.still_prompt = self.still_scene.strip()
+        if not self.motion_action.strip() and self.motion_prompt.strip():
+            self.motion_action = self.motion_prompt.strip()
+        elif not self.motion_prompt.strip() and self.motion_action.strip():
+            self.motion_prompt = self.motion_action.strip()
+        return self
 
     @field_validator("character_wardrobes", mode="before")
     @classmethod
@@ -680,10 +719,30 @@ class ShotCreative(_Reply):
 
     @field_validator("camera_angle", mode="before")
     @classmethod
-    def _coerce_camera_angle(cls, value: object) -> str:
-        if not isinstance(value, str):
-            return ""
-        return sanitize_prompt_text(value, max_chars=120)
+    def _coerce_camera_angle(cls, value: object) -> CameraAnglePreset | None:
+        if isinstance(value, CameraAnglePreset):
+            return value
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return parse_camera_angle_preset(sanitize_prompt_text(value, max_chars=120))
+
+    @field_validator("camera_move", mode="before")
+    @classmethod
+    def _coerce_camera_move(cls, value: object) -> CameraMove | None:
+        if isinstance(value, CameraMove):
+            return value
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return parse_camera_move(sanitize_prompt_text(value, max_chars=120))
+
+    @field_validator("face_visibility", mode="before")
+    @classmethod
+    def _coerce_face_visibility(cls, value: object) -> FaceVisibilityMode | None:
+        if isinstance(value, FaceVisibilityMode):
+            return value
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return parse_face_visibility(sanitize_prompt_text(value, max_chars=120))
 
     @field_validator("camera_side", mode="before")
     @classmethod
@@ -2773,21 +2832,22 @@ def _infer_character_wardrobe_from_prompt(
     return matched_states[0] if len(matched_states) == 1 else None
 
 
-def _shot_profile_supports_camera_motion(
+def resolve_planned_video_capabilities(
     shot: Shot, config: ProjectConfig, manifest: Manifest
-) -> bool:
-    """Return False when a LIPSYNC shot resolves to a profile with supports_camera_motion=False."""
-    if shot.type is not ShotType.LIPSYNC or not config.profiles:
-        return True
+) -> ProfileCapabilities | None:
+    """Resolve the planned video profile's ``ProfileCapabilities`` for ``shot``, if configured."""
+    if not config.profiles:
+        return None
     if shot.video_profile_override:
         entry = config.profiles.get(shot.video_profile_override)
         if entry is not None and entry.capabilities is not None:
-            return entry.capabilities.supports_camera_motion
+            return entry.capabilities
     is_duet = len(manifest.singing_characters(shot)) >= 2 or len(shot.singers) >= 2
+    requires_audio = shot.type is ShotType.LIPSYNC or shot.requires_audio_input
     effective_role = (
         shot.video_role.value
         if shot.video_role is not None
-        else VideoRole.VOCAL_LIPSYNC_CLOSEUP.value
+        else (VideoRole.VOCAL_LIPSYNC_CLOSEUP.value if shot.type is ShotType.LIPSYNC else None)
     )
     for rule in config.routing.rules:
         if rule.modality is not None and rule.modality != "video":
@@ -2798,9 +2858,9 @@ def _shot_profile_supports_camera_motion(
             continue
         if rule.framings and shot.framing not in rule.framings:
             continue
-        if rule.roles and effective_role not in rule.roles:
+        if rule.roles and (effective_role is None or effective_role not in rule.roles):
             continue
-        if rule.requires_audio is False:
+        if rule.requires_audio is not None and rule.requires_audio != requires_audio:
             continue
         if rule.is_duet is not None and rule.is_duet != is_duet:
             continue
@@ -2808,15 +2868,381 @@ def _shot_profile_supports_camera_motion(
             continue
         if rule.max_intensity is not None and shot.intensity > rule.max_intensity:
             continue
+        if rule.workflow_classes and shot.workflow_class not in rule.workflow_classes:
+            continue
         entry = config.profiles.get(rule.profile)
         if entry is not None and entry.capabilities is not None:
-            return entry.capabilities.supports_camera_motion
+            return entry.capabilities
+        return None
+    if shot.type is ShotType.LIPSYNC:
+        fallback_slots: tuple[str, ...] = ("lipsync_duet", "lipsync") if is_duet else ("lipsync",)
+    elif shot.type is ShotType.BROLL:
+        fallback_slots = ("broll_video", "i2v")
+    else:
+        fallback_slots = ("i2v",)
+    for slot in fallback_slots:
+        entry = config.profiles.get(slot)
+        if entry is not None and entry.capabilities is not None:
+            return entry.capabilities
+    return None
+
+
+def _shot_profile_supports_camera_motion(
+    shot: Shot, config: ProjectConfig, manifest: Manifest
+) -> bool:
+    """Return False when a LIPSYNC shot resolves to a profile with supports_camera_motion=False."""
+    if shot.type is not ShotType.LIPSYNC:
         return True
-    fallback_slot = "lipsync_duet" if is_duet else "lipsync"
-    entry = config.profiles.get(fallback_slot) or config.profiles.get("lipsync")
-    if entry is not None and entry.capabilities is not None:
-        return entry.capabilities.supports_camera_motion
-    return True
+    caps = resolve_planned_video_capabilities(shot, config, manifest)
+    return caps.supports_camera_motion if caps is not None else True
+
+
+_STATIC_INSERT_MIN_SECONDS = 1.5
+
+
+def _is_static_detail_insert(shot: Shot) -> bool:
+    """True when ``shot`` is a non-lipsync hands-detail or static macro detail insert."""
+    if shot.type is ShotType.LIPSYNC or shot.spec is None:
+        return False
+    if shot.spec.face_visibility is FaceVisibilityMode.HANDS_DETAIL:
+        return True
+    if shot.spec.camera_move not in (None, CameraMove.STATIC):
+        return False
+    raw = (shot.spec.still_scene or shot.still_prompt or "").strip()
+    return bool(shot.spec.is_tight_insert is True and raw and prompts.is_macro_detail_prompt(raw))
+
+
+def _pick_best_interior_beat(
+    t_min: float,
+    t_max: float,
+    analysis: Analysis | None,
+    *,
+    target: float,
+) -> float:
+    """Choose the best beat (preferring downbeats) inside ``[t_min, t_max]``, else ``target``."""
+    lo = min(t_min, t_max)
+    hi = max(t_min, t_max)
+    clamped_target = round(min(hi, max(lo, target)), 3)
+    if analysis is None:
+        return clamped_target
+    raw_beats = analysis.beats if analysis.beats else analysis.bars
+    candidates = [
+        float(b)
+        for b in raw_beats
+        if isinstance(b, (int, float))
+        and not isinstance(b, bool)
+        and math.isfinite(float(b))
+        and lo - 1e-4 <= float(b) <= hi + 1e-4
+    ]
+    if not candidates:
+        return clamped_target
+    downbeats = {
+        round(float(b), 2)
+        for b in analysis.bars
+        if isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(float(b))
+    }
+
+    def _score(t: float) -> tuple[float, int]:
+        dist = abs(t - clamped_target)
+        # Prefer a downbeat when within 0.15s of the closest beat.
+        bonus = -0.15 if round(t, 2) in downbeats else 0.0
+        return (dist + bonus, 0 if round(t, 2) in downbeats else 1)
+
+    best = min(candidates, key=_score)
+    return round(min(hi, max(lo, best)), 3)
+
+
+def _recompute_shot_timing(
+    shot: Shot,
+    start: float,
+    end: float,
+    video_cfg: VideoConfig,
+    song_duration: float,
+) -> None:
+    """Recompute ``start``, ``end``, ``audio_slice``, and ``num_frames`` after a boundary edit."""
+    t_start = round(max(0.0, start), 3)
+    t_end = round(max(t_start + 0.05, end), 3)
+    head_h = min(video_cfg.handle_seconds, max(0.0, t_start))
+    tail_h = min(video_cfg.handle_seconds, max(0.0, song_duration - t_end))
+    slice_start = max(0.0, t_start - head_h)
+    slice_end = min(song_duration, t_end + tail_h) if song_duration > 0.0 else (t_end + tail_h)
+    shot.start = t_start
+    shot.end = t_end
+    shot.audio_slice = AudioSlice(
+        path=shot.audio_slice.path,
+        start=round(slice_start, 3),
+        end=round(slice_end, 3),
+        head_handle=round(t_start - slice_start, 3),
+    )
+    shot.num_frames = frames_for(
+        slice_end - slice_start,
+        video_cfg.fps,
+        video_cfg.frame_multiple,
+        video_cfg.frame_offset,
+    )
+
+
+def _shorten_overlong_static_inserts(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis | None,
+) -> int:
+    """Shorten overlong ``HANDS_DETAIL`` / static macro inserts on beats before GPU spend.
+
+    Strategy order (respecting the 1.5s standalone clip floor):
+    1. Extend a contiguous same-section neighbor's boundary to the best interior beat if the
+       neighbor stays within ``video.max_clip_seconds``.
+    2. If ``capabilities.supports_internal_cuts`` is True, enable internal cuts on the shot.
+    3. Otherwise split on an interior beat into a shared ``coverage_group`` paired with an
+       existing section shot (or widened companion take) so assembly intercuts cleanly without
+       requiring an extra LLM call.
+    """
+    if not manifest.shots:
+        return 0
+    song_dur = (
+        float(analysis.duration)
+        if (analysis is not None and analysis.duration > 0.0)
+        else float(manifest.duration)
+    )
+    max_clip = max(4.0, float(config.video.max_clip_seconds))
+    video_cfg = config.video
+    adjusted = 0
+    existing_ids = {s.id for s in manifest.shots}
+    new_shots: list[Shot] = []
+
+    i = 0
+    shots = list(manifest.shots)
+    while i < len(shots):
+        shot = shots[i]
+        if (
+            not _is_static_detail_insert(shot)
+            or shot.allow_cuts
+            or (shot.coverage_group or "").strip()
+        ):
+            new_shots.append(shot)
+            i += 1
+            continue
+
+        caps = resolve_planned_video_capabilities(shot, config, manifest)
+        cap = max(
+            _STATIC_INSERT_MIN_SECONDS,
+            float(caps.max_static_insert_seconds) if caps is not None else 3.0,
+        )
+        if shot.duration <= cap + 1e-3:
+            new_shots.append(shot)
+            i += 1
+            continue
+
+        # Option 1: Extend previous or next same-section neighbor on an interior beat.
+        prev_shot = new_shots[-1] if new_shots else None
+        next_shot = shots[i + 1] if i + 1 < len(shots) else None
+        excess = shot.duration - cap
+
+        def _can_absorb(
+            neighbor: Shot | None,
+            *,
+            cur: Shot,
+            needed: float,
+            is_next: bool,
+        ) -> bool:
+            if neighbor is None or (neighbor.coverage_group or "").strip():
+                return False
+            if (neighbor.section or "").casefold() != (cur.section or "").casefold():
+                return False
+            contiguous = (
+                abs(cur.end - neighbor.start) <= 0.05
+                if is_next
+                else abs(neighbor.end - cur.start) <= 0.05
+            )
+            if not contiguous:
+                return False
+            if _is_static_detail_insert(neighbor) or neighbor.type is ShotType.LIPSYNC:
+                return False
+            return (neighbor.duration + needed) <= max_clip + 1e-3
+
+        can_next = _can_absorb(next_shot, cur=shot, needed=excess, is_next=True)
+        can_prev = _can_absorb(prev_shot, cur=shot, needed=excess, is_next=False)
+        if can_next or can_prev:
+            # Prefer whichever neighbor has more duration headroom below max_clip.
+            pick_next = can_next and (
+                not can_prev
+                or (
+                    next_shot is not None
+                    and prev_shot is not None
+                    and next_shot.duration <= prev_shot.duration
+                )
+            )
+            if pick_next and next_shot is not None:
+                hi = min(shot.start + cap, next_shot.end - _STATIC_INSERT_MIN_SECONDS)
+                lo = max(shot.start + _STATIC_INSERT_MIN_SECONDS, next_shot.end - max_clip)
+                if lo <= hi + 1e-3:
+                    split_t = _pick_best_interior_beat(lo, hi, analysis, target=shot.start + cap)
+                    _recompute_shot_timing(shot, shot.start, split_t, video_cfg, song_dur)
+                    _recompute_shot_timing(next_shot, split_t, next_shot.end, video_cfg, song_dur)
+                    log.info(
+                        "%s: shortened static detail insert to %.2fs by extending next shot %s "
+                        "on beat %.2fs",
+                        shot.id,
+                        shot.duration,
+                        next_shot.id,
+                        split_t,
+                    )
+                    adjusted += 1
+                    new_shots.append(shot)
+                    i += 1
+                    continue
+            if can_prev and prev_shot is not None:
+                lo = max(shot.end - cap, prev_shot.start + _STATIC_INSERT_MIN_SECONDS)
+                hi = min(shot.end - _STATIC_INSERT_MIN_SECONDS, prev_shot.start + max_clip)
+                if lo <= hi + 1e-3:
+                    split_t = _pick_best_interior_beat(lo, hi, analysis, target=shot.end - cap)
+                    _recompute_shot_timing(prev_shot, prev_shot.start, split_t, video_cfg, song_dur)
+                    _recompute_shot_timing(shot, split_t, shot.end, video_cfg, song_dur)
+                    log.info(
+                        "%s: shortened static detail insert to %.2fs by extending previous shot "
+                        "%s on beat %.2fs",
+                        shot.id,
+                        shot.duration,
+                        prev_shot.id,
+                        split_t,
+                    )
+                    adjusted += 1
+                    new_shots.append(shot)
+                    i += 1
+                    continue
+
+        # Option 2a: Single-clip internal cuts when profile explicitly supports them.
+        if caps is not None and caps.supports_internal_cuts:
+            shot.allow_cuts = True
+            log.info(
+                "%s: enabled allow_cuts on %.2fs static detail insert "
+                "(supports_internal_cuts=true)",
+                shot.id,
+                shot.duration,
+            )
+            adjusted += 1
+            new_shots.append(shot)
+            i += 1
+            continue
+
+        # Option 2b: Beat-locked split into a shared coverage_group paired with a section shot.
+        if shot.duration >= (2.0 * _STATIC_INSERT_MIN_SECONDS) - 1e-3:
+            lo = shot.start + _STATIC_INSERT_MIN_SECONDS
+            hi = min(shot.start + cap, shot.end - _STATIC_INSERT_MIN_SECONDS)
+            if lo <= hi + 1e-3:
+                split_t = _pick_best_interior_beat(
+                    lo,
+                    hi,
+                    analysis,
+                    target=min(shot.start + cap, 0.5 * (shot.start + shot.end)),
+                )
+                companion_src = next(
+                    (
+                        cand
+                        for cand in shots
+                        if cand is not shot
+                        and not _is_static_detail_insert(cand)
+                        and (cand.section or "").casefold() == (shot.section or "").casefold()
+                        and cand.setting == shot.setting
+                    ),
+                    None,
+                )
+                if companion_src is None:
+                    companion_src = next(
+                        (
+                            cand
+                            for cand in shots
+                            if cand is not shot
+                            and not _is_static_detail_insert(cand)
+                            and (cand.section or "").casefold() == (shot.section or "").casefold()
+                        ),
+                        None,
+                    )
+                base_id = shot.id[:48]
+                suffix = 2
+                comp_id = f"{base_id}_b"
+                while comp_id in existing_ids:
+                    comp_id = f"{base_id}_b{suffix}"
+                    suffix += 1
+                comp_id = validate_safe_id(comp_id, "shot_id")
+                existing_ids.add(comp_id)
+
+                group_id = validate_safe_id(f"cov_ins_{base_id}", "coverage_group")
+                orig_end = shot.end
+                _recompute_shot_timing(shot, shot.start, split_t, video_cfg, song_dur)
+                shot.coverage_group = group_id
+                shot.coverage_cut_times = [split_t]
+
+                if companion_src is not None:
+                    companion = companion_src.model_copy(deep=True)
+                    companion.id = comp_id
+                    companion.still = AssetState()
+                    companion.video = AssetState()
+                    companion.type = (
+                        ShotType.PERFORMANCE
+                        if companion.type is ShotType.LIPSYNC
+                        else companion.type
+                    )
+                    companion.singers = []
+                    companion.lyrics = ""
+                    companion.requires_audio_input = False
+                    if companion.type is ShotType.PERFORMANCE and companion.spec is not None:
+                        update_shot_spec(companion, mouth_state=MouthStateMode.CLOSED)
+                else:
+                    companion = shot.model_copy(deep=True)
+                    companion.id = comp_id
+                    companion.still = AssetState()
+                    companion.video = AssetState()
+                    companion.lyrics = ""
+                    update_shot_spec(
+                        companion,
+                        framing=Framing.MEDIUM,
+                        face_visibility=(
+                            FaceVisibilityMode.THREE_QUARTER
+                            if companion.type.shows_singer
+                            else FaceVisibilityMode.NONE
+                        ),
+                        camera_move=CameraMove.SLOW_PUSH_IN,
+                        is_tight_insert=False,
+                    )
+                companion.section = shot.section
+                companion.visual_setup = shot.visual_setup
+                companion.chapter_id = shot.chapter_id
+                companion.intensity = shot.intensity
+                companion.continuity = ContinuityMode.CUT
+                companion.coverage_group = group_id
+                companion.coverage_cut_times = []
+                companion.audio_slice = companion.audio_slice.model_copy(
+                    update={"path": f"assets/audio_slices/{comp_id}.wav"}
+                )
+                _recompute_shot_timing(companion, split_t, orig_end, video_cfg, song_dur)
+
+                log.info(
+                    "%s: split %.2fs static detail insert at beat %.2fs into coverage_group=%s "
+                    "(%s=%.2fs, %s=%.2fs)",
+                    shot.id,
+                    orig_end - shot.start,
+                    split_t,
+                    group_id,
+                    shot.id,
+                    shot.duration,
+                    companion.id,
+                    companion.duration,
+                )
+                new_shots.append(shot)
+                new_shots.append(companion)
+                adjusted += 1
+                i += 1
+                continue
+
+        new_shots.append(shot)
+        i += 1
+
+    if adjusted:
+        for idx, s in enumerate(new_shots):
+            s.index = idx
+        manifest.shots = new_shots
+    return adjusted
 
 
 class _Wardrobe:
@@ -3553,26 +3979,26 @@ def _fix_mismatched_singer_prompt(
     shot: Shot, primary_id: str, characters: dict[str, Character]
 ) -> None:
     """Replace an accidentally swapped proper-noun name when a section names a single singer."""
-    mentioned = _characters_in_text(shot.still_prompt, characters, proper_noun_only=True)
+    base_still = (
+        shot.spec.still_scene
+        if shot.spec is not None and shot.spec.still_scene
+        else shot.still_prompt
+    )
+    base_motion = (
+        shot.spec.motion_action
+        if shot.spec is not None and shot.spec.motion_action
+        else shot.motion_prompt
+    )
+    mentioned = _characters_in_text(base_still, characters, proper_noun_only=True)
     if not mentioned or primary_id in mentioned:
         return
     target = characters[primary_id].name or primary_id
     wrong_ids = set(mentioned)
-    shot.still_prompt = _replace_character_mentions(
-        shot.still_prompt, wrong_ids, target, characters
+    update_shot_spec(
+        shot,
+        still_scene=_replace_character_mentions(base_still, wrong_ids, target, characters),
+        motion_action=_replace_character_mentions(base_motion, wrong_ids, target, characters),
     )
-    shot.motion_prompt = _replace_character_mentions(
-        shot.motion_prompt, wrong_ids, target, characters
-    )
-    if shot.spec is not None:
-        if shot.spec.still_scene:
-            shot.spec.still_scene = _replace_character_mentions(
-                shot.spec.still_scene, wrong_ids, target, characters
-            )
-        if shot.spec.motion_action:
-            shot.spec.motion_action = _replace_character_mentions(
-                shot.spec.motion_action, wrong_ids, target, characters
-            )
 
 
 _LOW_REGISTER_RE = re.compile(
@@ -4864,9 +5290,7 @@ def _direct_shots(
                         *(cid for cid in enforced_singers if cid != primary_id),
                     ][:MAX_SIMULTANEOUS_MEMBERS]
                     if shot.framing is Framing.CLOSE_UP:
-                        shot.framing = Framing.MEDIUM_CLOSE
-                        if item is not None:
-                            _reconcile_shot_framing_prompts(shot)
+                        update_shot_spec(shot, framing=Framing.MEDIUM_CLOSE)
                     mentioned_singers = set(
                         _characters_in_text(shot.still_prompt, manifest.characters)
                     ) | set(_descriptive_role_mentions(shot.still_prompt, manifest.characters))
@@ -4890,13 +5314,19 @@ def _direct_shots(
                         energy = (
                             "high-energy" if pace_label(shot.intensity) == "high" else "restrained"
                         )
-                        shot.still_prompt = (
-                            f"Medium close-up two-shot of {names} singing together directly to "
-                            f"camera, {energy} mood, {shot.setting}."
-                        )
-                        shot.motion_prompt = (
-                            f"{names} sing the line together in harmony with natural head "
-                            "movement. Steady camera."
+                        update_shot_spec(
+                            shot,
+                            framing=Framing.MEDIUM_CLOSE,
+                            camera_move=CameraMove.STATIC,
+                            face_visibility=FaceVisibilityMode.FRONTAL,
+                            still_scene=(
+                                f"Two-shot of {names} singing together directly to camera, "
+                                f"{energy} mood, {shot.setting}."
+                            ),
+                            motion_action=(
+                                f"{names} sing the line together in harmony with natural head "
+                                "movement."
+                            ),
                         )
                 else:
                     shot.singers = [primary_id]
@@ -4950,8 +5380,7 @@ def _direct_shots(
                     len(visible_ids),
                     shot.framing.value,
                 )
-                shot.framing = Framing.WIDE
-                _reconcile_shot_framing_prompts(shot)
+                update_shot_spec(shot, framing=Framing.WIDE)
 
             shot.character = primary_id
             shot.characters = visible_ids
@@ -5017,6 +5446,7 @@ def _direct_shots(
             f"Shot direction aborted: the language model became unavailable for "
             f"{unavailable_fallback_shots}/{len(manifest.shots)} shots ({unavailable_exc})."
         ) from unavailable_exc
+    _shorten_overlong_static_inserts(manifest, config, analysis)
     _apply_doc2_guards(manifest, config, analysis, creative_by_id)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
@@ -5039,17 +5469,15 @@ def _direct_shots(
         if shot.type is ShotType.LIPSYNC and not _shot_profile_supports_camera_motion(
             shot, config, manifest
         ):
-            shot.motion_prompt = prompts.constrain_stationary_lipsync_motion(shot.motion_prompt)
-            if shot.spec is not None:
-                shot.spec = shot.spec.model_copy(
-                    update={
-                        "camera_move": CameraMove.STATIC,
-                        "motion_action": shot.motion_prompt.removesuffix(
-                            " Steady locked-off camera."
-                        ).strip(),
-                    }
-                )
-    repair_report = repair_manifest_prompts(
+            base_action = (
+                shot.spec.motion_action
+                if shot.spec is not None and shot.spec.motion_action
+                else shot.motion_prompt
+            )
+            constrained = prompts.constrain_stationary_lipsync_motion(base_action)
+            clean_action = constrained.removesuffix(" Steady locked-off camera.").strip()
+            update_shot_spec(shot, camera_move=CameraMove.STATIC, motion_action=clean_action)
+    repair_manifest_prompts(
         manifest,
         config=config,
         analysis=analysis,
@@ -5061,11 +5489,6 @@ def _direct_shots(
         },
         prompt_event_sink=prompt_event_sink,
     )
-    if repair_report.rewritten_shot_ids:
-        rewritten_set = set(repair_report.rewritten_shot_ids)
-        for shot in manifest.shots:
-            if shot.id in rewritten_set:
-                _reconcile_shot_framing_prompts(shot)
     for warning in check_consecutive_camera_repetition(manifest.shots):
         log.warning("Camera anti-repetition: %s", warning)
     for repair_note in repair_axis_continuity(manifest.shots):
@@ -5878,277 +6301,55 @@ def _broll_mentions_cast(text: str, characters: dict[str, Character] | None) -> 
     return found
 
 
-_ANY_SHOT_LABEL_RE = re.compile(
-    r"\b(?:medium[\s_-]*close(?:[\s_-]*up)?(?:\s+(?:macro|shot|view|frame|framing|portrait))?"
-    r"|(?:(?:extreme|tight|macro)\s+)?close[\s_-]?ups?"
-    r"(?:\s+(?:macro|shot|view|frame|framing|portrait))?"
-    r"|chest-up(?:\s+(?:shot|view|frame|framing|portrait))?"
-    r"|chest\s+up\s+(?:shot|view|frame|framing|portrait)"
-    r"|bust\s+shot"
-    r"|(?:(?:extreme|tight)\s+)?macro\s+(?:shot|view|detail|insert|framing|frame)"
-    r"|detail\s+shot"
-    r"|tight\s+portrait"
-    r"|insert\s+(?:shot|view|frame|framing)"
-    r"|(?:(?:extreme\s+)?wide|establishing|full[\s-]+(?:body|length)|"
-    r"(?:extreme\s+)?long|panoramic)\s+(?:shot|view|frame|framing|portrait|vista)"
-    r"|medium\s+(?:shot|view|frame|framing|portrait|two[\s-]*shot)"
-    r"|mid[\s-]+shot"
-    r"|(?:half-body|waist-up|knee-up)(?:\s+(?:shot|view|frame|framing|portrait))?"
-    r"|(?:half\s+body|waist\s+up|knee\s+up)\s+(?:shot|view|frame|framing|portrait))\b",
-    re.IGNORECASE,
-)
-_OPENING_WIDE_PREFIX_RE = re.compile(
-    r"^(?P<lead>\s*)(?P<art>an?\s+)?"
-    r"(?P<mods>(?:(?:extreme|monumental|symmetrical|static|locked(?:[\s-]+off)?|elevated|"
-    r"distant|high(?:[\s-]+(?:angle|level))?|low(?:[\s-]+(?:angle|level))?|"
-    r"(?:eye|ground|street|waist|chest)[\s-]+level|"
-    r"one[\s-]+point(?:\s+perspective)?|two[\s-]+point(?:\s+perspective)?|"
-    r"centered|central|frontal|side|lateral|tracking|handheld|crane|dolly|master|"
-    r"oblique|aerial|overhead|top[\s-]+down|bird'?s[\s-]+eye|sweeping|panoramic|"
-    r"grand|vast|full|deep|broad|architectural|long|establishing)\s+){0,3})"
-    r"(?P<core>"
-    r"wide-angle(?:\s+(?:establishing(?:\s+(?:shot|view|frame|framing|angle))?|"
-    r"master(?:\s+shot)?|shot|view|frame|framing|angle))?"
-    r"|wide(?:\s+(?:establishing(?:\s+(?:shot|view|frame|framing|angle))?|"
-    r"master(?:\s+shot)?|two[\s-]*shot|shot|view|frame|framing|angle|portrait))?"
-    r"|establishing(?:\s+wide)?\s+(?:shot|frame|view|angle|framing)"
-    r"|(?:extreme\s+)?long\s+(?:shot|view|frame|angle|framing)"
-    r"|panoramic\s+(?:shot|view|frame|vista|framing)"
-    r")(?=\s|[,:;.]|$)",
-    re.IGNORECASE,
-)
-_OPENING_OVERHEAD_RE = re.compile(
-    r"^(?P<lead>\s*)(?P<art>an?\s+)?"
-    r"(?P<core>bird'?s[\s-]+eye(?:\s+(?:wide|shot|view|angle|frame|framing))?"
-    r"|(?:top[\s-]+down|overhead)\s+(?:wide|shot|view|angle|camera|frame|framing|establishing))(?=\s|[,:;.]|$)",
-    re.IGNORECASE,
-)
-_OPENING_BARE_INSERT_RE = re.compile(
-    r"^(?P<lead>\s*)(?P<art>an?\s+)?(?:tight\s+|macro\s+)?insert\b",
-    re.IGNORECASE,
-)
-_WIDE_ONLY_MODIFIER_RE = re.compile(
-    r"^(?:extreme|monumental|elevated|distant|aerial|overhead|top[\s-]+down|bird'?s[\s-]+eye|"
-    r"sweeping|panoramic|grand|vast|full|deep|broad|long|establishing|master|crane)$",
-    re.IGNORECASE,
-)
-_LOWER_CROP_PHRASE_RE = re.compile(
-    r"\bfrom\s+(?:the|his|her|their)\s+(?:waist|hips?|knees?)\s+up\b", re.IGNORECASE
-)
-_TIGHT_CROP_PHRASE_RE = re.compile(
-    r"\b(?:head[\s-]and[\s-]shoulders|"
-    r"from\s+(?:the|his|her|their)\s+(?:upper\s+)?(?:chest|shoulders?|neck)\s+up)\b",
-    re.IGNORECASE,
-)
-_CLOSEUP_CROP_PHRASE_RE = re.compile(
-    r"\b(?:from\s+(?:just\s+)?above\s+(?:the|his|her|their)\s+"
-    r"(?:[a-z]+(?:-[a-z]+)?\s+){0,2}(?:head|crown|hair|bob|hat|cap)\s+to\s+"
-    r"(?:the|his|her|their)\s+(?:[a-z]+(?:-[a-z]+)?\s+){0,2}"
-    r"(?:collarbone|shoulders?|chest|chin|collar)|"
-    r"head[\s-]+to[\s-]+collarbone)\b",
-    re.IGNORECASE,
-)
 _LEADING_MACRO_PROMPT_RE = re.compile(
     r"^\s*(?:(?:tight|extreme|tactile)\s+)?(?:(medium[\s-]close)|close(?:[\s-]up)?)\s+macro\b",
     re.IGNORECASE,
 )
-_WIDE_CROP_PHRASE_RE = re.compile(r"\bfull[\s-]+body\b", re.IGNORECASE)
-_TIGHT_FEET_SENTENCE_RE = re.compile(
-    r"\b(?:(?:around|at)\s+(?:his|her|their)\s+feet|bare\s+feet|is\s+barefoot)\b",
-    re.IGNORECASE,
-)
-_UPPER_BODY_KEEP_RE = re.compile(
-    r"\b(?:face|eyes?|mouth|lips?|jaw|cheek|hair|neck|shoulders?|chest|blazer|jacket|coat|shirt|hands?)\b",
-    re.IGNORECASE,
-)
-
-
-def _shot_label_framing(raw: str) -> Framing:
-    lower = raw.lower().strip()
-    if (
-        re.match(r"^medium[\s_-]*close", lower)
-        or lower.startswith("chest")
-        or lower.startswith("bust")
-    ):
-        return Framing.MEDIUM_CLOSE
-    if (
-        "close" in lower
-        or "macro" in lower
-        or lower.startswith(("detail", "tight portrait", "insert"))
-    ):
-        return Framing.CLOSE_UP
-    if lower.startswith(("medium", "mid", "half", "waist", "knee")):
-        return Framing.MEDIUM
-    return Framing.WIDE
-
-
-def _normalize_article(article: str, next_word: str) -> str:
-    if not article or not next_word:
-        return article
-    wants_an = next_word[0].lower() in "aeiou"
-    base = "an" if wants_an else "a"
-    if article[0].isupper():
-        base = base.capitalize()
-    return base + " "
-
-
-def _reconcile_opening_wide_or_insert(text: str, framing: Framing, target_label: str) -> str:
-    """Rewrite opening wide/overhead/bare-insert cues recognized by ``infer_opening_framing``."""
-    opening = prompts.infer_opening_framing(text)
-    if opening is None or opening is framing:
-        return text
-
-    if opening is Framing.WIDE and framing is not Framing.WIDE:
-        wide_m = _OPENING_WIDE_PREFIX_RE.match(text)
-        if wide_m is not None:
-            lead = wide_m.group("lead")
-            art = wide_m.group("art") or ""
-            raw_mods = wide_m.group("mods") or ""
-            kept_mods: list[str] = []
-            for tok in raw_mods.split():
-                if not _WIDE_ONLY_MODIFIER_RE.match(tok):
-                    kept_mods.append(tok)
-            if kept_mods:
-                # Preserve capitalization on the first kept modifier when there is no article.
-                if not art and wide_m.group(0).lstrip()[0].isupper():
-                    kept_mods[0] = kept_mods[0][0].upper() + kept_mods[0][1:]
-                mod_str = " ".join(kept_mods)
-                prefix = f"{lead}{_normalize_article(art, mod_str)}{mod_str} {target_label}"
-            else:
-                cap_target = (
-                    target_label.capitalize()
-                    if (not art and wide_m.group(0).lstrip()[0].isupper())
-                    else target_label
-                )
-                prefix = f"{lead}{_normalize_article(art, cap_target)}{cap_target}"
-            return prefix + text[wide_m.end() :]
-
-        over_m = _OPENING_OVERHEAD_RE.match(text)
-        if over_m is not None:
-            lead = over_m.group("lead")
-            art = over_m.group("art") or ""
-            cap_target = (
-                target_label.capitalize()
-                if (not art and over_m.group(0).lstrip()[0].isupper())
-                else target_label
-            )
-            return f"{lead}{_normalize_article(art, cap_target)}{cap_target}" + text[over_m.end() :]
-
-    if opening is Framing.CLOSE_UP and framing is not Framing.CLOSE_UP:
-        ins_m = _OPENING_BARE_INSERT_RE.match(text)
-        if ins_m is not None:
-            lead = ins_m.group("lead")
-            art = ins_m.group("art") or ""
-            cap_target = (
-                target_label.capitalize()
-                if (not art and ins_m.group(0).lstrip()[0].isupper())
-                else target_label
-            )
-            return f"{lead}{_normalize_article(art, cap_target)}{cap_target}" + text[ins_m.end() :]
-
-    return text
-
-
-_POSSESSIVE_ANATOMICAL_PREFIX_RE = re.compile(
-    r"(?:\b(?:his|her|their|its|my|our|your)|['\u2019]s|s['\u2019])\s+$",
-    re.IGNORECASE,
-)
-_HEAD_AND_SHOULDERS_RE = re.compile(r"^head[\s-]+and[\s-]+shoulders$", re.IGNORECASE)
-
-
-def _sub_crop_phrase(text: str, pattern: re.Pattern[str], label: str) -> str:
-    """Replace framing crop phrases while leaving possessive anatomical noun phrases intact.
-
-    ``"rims his head and shoulders"`` refers to body parts rather than a camera crop; substituting
-    an adverbial crop label such as ``"from the chest up"`` would corrupt it into
-    ``"rims his from the chest up"``.
-    """
-
-    def _repl(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        if _HEAD_AND_SHOULDERS_RE.match(raw):
-            prefix = text[max(0, match.start() - 16) : match.start()]
-            if _POSSESSIVE_ANATOMICAL_PREFIX_RE.search(prefix):
-                return raw
-        return label.capitalize() if raw[0].isupper() else label
-
-    return pattern.sub(_repl, text)
-
-
-def _reconcile_tight_framing_prompt(
-    text: str, framing: Framing, *, shows_singer: bool = True
-) -> str:
-    """Align framing prose with tightened or widened ``Shot.framing``."""
-    if not text:
-        return text
-
-    target_label = _FRAMING_PHRASE[framing].lower()
-
-    def _sub_shot_label(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        if _shot_label_framing(raw) is framing:
-            return raw
-        return target_label.capitalize() if raw[0].isupper() else target_label
-
-    updated = _reconcile_opening_wide_or_insert(text, framing, target_label)
-    updated = _ANY_SHOT_LABEL_RE.sub(_sub_shot_label, updated)
-    # Normalize any leading "An <consonant>" produced when an earlier label changed.
-    updated = re.sub(
-        r"^(\s*)(An)(\s+)(?=[bcdfghjklmnpqrstvwxyz])",
-        lambda m: f"{m.group(1)}{'A' if m.group(2)[0].isupper() else 'a'}{m.group(3)}",
-        updated,
-        flags=re.IGNORECASE,
-    )
-    if not shows_singer:
-        return updated
-
-    if framing in (Framing.MEDIUM, Framing.WIDE):
-        crop_label = "from the waist up" if framing is Framing.MEDIUM else "full-body"
-        updated = _sub_crop_phrase(updated, _CLOSEUP_CROP_PHRASE_RE, crop_label)
-        updated = _sub_crop_phrase(updated, _TIGHT_CROP_PHRASE_RE, crop_label)
-        if framing is Framing.WIDE:
-            updated = _sub_crop_phrase(updated, _LOWER_CROP_PHRASE_RE, crop_label)
-        else:
-            updated = _sub_crop_phrase(updated, _WIDE_CROP_PHRASE_RE, crop_label)
-        return updated
-
-    if framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
-        return updated
-    crop_label = "head-and-shoulders" if framing is Framing.CLOSE_UP else "from the chest up"
-    updated = _sub_crop_phrase(updated, _WIDE_CROP_PHRASE_RE, crop_label)
-    updated = _sub_crop_phrase(updated, _LOWER_CROP_PHRASE_RE, crop_label)
-    updated = _sub_crop_phrase(updated, _TIGHT_CROP_PHRASE_RE, crop_label)
-    if framing is Framing.MEDIUM_CLOSE:
-        updated = _sub_crop_phrase(updated, _CLOSEUP_CROP_PHRASE_RE, crop_label)
-    kept_sentences = [
-        s
-        for s in re.split(r"(?<=[.!?])\s+", updated.strip())
-        if s and not (_TIGHT_FEET_SENTENCE_RE.search(s) and not _UPPER_BODY_KEEP_RE.search(s))
-    ]
-    return " ".join(kept_sentences) if kept_sentences else updated
 
 
 def _is_non_overridable_staging(shot: Shot, target: Framing) -> bool:
     """True when overriding ``shot.framing`` to ``target`` would break inherent staging.
 
-    Editorial framing rules stay active for ordinary shots (and rewrite prose to match),
-    skipping only staging whose visual meaning depends on its scale:
+    Editorial framing rules stay active for ordinary shots, skipping only staging whose
+    visual meaning depends on its scale:
     - hands-only / macro detail inserts when an editorial rule would widen them;
     - distant-subject / overhead / rear / silhouette wides when a rule would tighten them.
     """
-    if target is shot.framing:
+    cur_framing = (
+        shot.spec.framing
+        if shot.spec is not None and shot.spec.framing is not None
+        else shot.framing
+    )
+    if target is cur_framing:
         return False
-    raw = (shot.still_prompt or "").strip()
+    widening = _TIGHT_TO_WIDE.index(target) > _TIGHT_TO_WIDE.index(cur_framing)
+    tightening = _TIGHT_TO_WIDE.index(target) < _TIGHT_TO_WIDE.index(cur_framing)
+    if shot.spec is not None:
+        if widening and shot.spec.face_visibility is FaceVisibilityMode.HANDS_DETAIL:
+            return True
+        if tightening and shot.type is not ShotType.LIPSYNC:
+            if shot.spec.is_distant_subject is True or (
+                shot.spec.camera_angle is CameraAnglePreset.OVERHEAD and cur_framing is Framing.WIDE
+            ):
+                return True
+            if cur_framing is Framing.WIDE and shot.spec.face_visibility in (
+                FaceVisibilityMode.REAR,
+                FaceVisibilityMode.SILHOUETTE,
+            ):
+                return True
+    raw = (
+        shot.spec.still_scene
+        if shot.spec is not None and shot.spec.still_scene
+        else (shot.still_prompt or "")
+    ).strip()
     if not raw:
         return False
-    widening = _TIGHT_TO_WIDE.index(target) > _TIGHT_TO_WIDE.index(shot.framing)
-    tightening = _TIGHT_TO_WIDE.index(target) < _TIGHT_TO_WIDE.index(shot.framing)
     if widening and (prompts.is_hands_detail_prompt(raw) or prompts.is_macro_detail_prompt(raw)):
         return True
     if tightening and shot.type is not ShotType.LIPSYNC:
         if prompts.is_distant_subject_prompt(raw) or prompts.is_overhead_wide_prompt(raw):
             return True
-        if shot.framing is Framing.WIDE and (
+        if cur_framing is Framing.WIDE and (
             prompts.is_rear_view_prompt(raw) or prompts.is_silhouette_prompt(raw)
         ):
             return True
@@ -6188,6 +6389,7 @@ def reconcile_empty_scene_lipsync_shot(
     *,
     characters: dict[str, Character] | None = None,
     has_other_lipsync: bool = True,
+    raw_still: str | None = None,
 ) -> bool:
     """Convert an explicitly empty/unoccupied ``LIPSYNC`` shot to uninhabited ``BROLL``.
 
@@ -6198,7 +6400,8 @@ def reconcile_empty_scene_lipsync_shot(
     """
     if shot.type is not ShotType.LIPSYNC or not has_other_lipsync:
         return False
-    if not is_empty_unoccupied_scene(shot.still_prompt, shot.motion_prompt, characters):
+    check_still = raw_still if raw_still is not None else shot.still_prompt
+    if not is_empty_unoccupied_scene(check_still, shot.motion_prompt, characters):
         return False
     log.info(
         "%s: converting explicitly empty-scene lipsync shot to uninhabited broll",
@@ -6212,8 +6415,8 @@ def reconcile_empty_scene_lipsync_shot(
     shot.character_wardrobes = {}
     shot.lock_mouth = False
     shot.requires_audio_input = False
-    reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
-    _reconcile_shot_framing_prompts(shot)
+    update_shot_spec(shot, face_visibility=FaceVisibilityMode.NONE, mouth_state=MouthStateMode.NONE)
+    reconcile_shot_framing_from_prompt(shot, lipsync_widest=None, raw_still=check_still)
     return True
 
 
@@ -6239,7 +6442,7 @@ def reconcile_lipsync_non_face_shot(shot: Shot, *, has_other_lipsync: bool) -> b
     if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
         shot.video_role = None
     if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
-        shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
+        update_shot_spec(shot, mouth_state=MouthStateMode.CLOSED)
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 
@@ -6372,7 +6575,7 @@ def reconcile_lyricless_lipsync_shot(
     if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
         shot.video_role = None
     if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
-        shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
+        update_shot_spec(shot, mouth_state=MouthStateMode.CLOSED)
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 
@@ -6559,6 +6762,7 @@ def reconcile_shot_framing_from_prompt(
     shot: Shot,
     *,
     lipsync_widest: Framing | None = None,
+    raw_still: str | None = None,
 ) -> Framing:
     """Reconcile ``shot.framing`` and ``shot.camera_angle`` against ``shot.still_prompt``.
 
@@ -6567,7 +6771,7 @@ def reconcile_shot_framing_from_prompt(
     spatial depth/full-body locomotion, aerial angle + tight framing, and opposite vertical
     elevations), and respects ``lipsync_widest`` on ``LIPSYNC`` shots.
     """
-    raw = (shot.still_prompt or "").strip()
+    raw = (raw_still if raw_still is not None else (shot.still_prompt or "")).strip()
     angle = (shot.camera_angle or "").strip()
 
     # Resolve opposite vertical elevation between camera_angle and still_prompt's opening clause
@@ -6586,6 +6790,7 @@ def reconcile_shot_framing_from_prompt(
         angle = ""
 
     opening = prompts.infer_opening_framing(raw)
+    new_framing = shot.framing
     if opening is not None:
         target = opening
         if (
@@ -6594,37 +6799,41 @@ def reconcile_shot_framing_from_prompt(
             and _TIGHT_TO_WIDE.index(target) > _TIGHT_TO_WIDE.index(lipsync_widest)
         ):
             target = lipsync_widest
-        if target is not shot.framing:
+        if target is not new_framing:
             log.info(
                 "%s: reconciling shot.framing %s -> %s from opening still_prompt clause",
                 shot.id,
-                shot.framing.value,
+                new_framing.value,
                 target.value,
             )
-            shot.framing = target
+            new_framing = target
     elif shot.type is not ShotType.LIPSYNC:
         if (
-            shot.framing is not Framing.WIDE
+            new_framing is not Framing.WIDE
             and prompts.effective_shot_framing(shot, raw) is Framing.WIDE
         ):
-            shot.framing = Framing.WIDE
-        elif shot.type is ShotType.BROLL and shot.framing is Framing.WIDE:
+            new_framing = Framing.WIDE
+        elif shot.type is ShotType.BROLL and new_framing is Framing.WIDE:
             macro_match = _LEADING_MACRO_PROMPT_RE.search(raw)
             if macro_match:
-                shot.framing = Framing.MEDIUM_CLOSE if macro_match.group(1) else Framing.CLOSE_UP
+                new_framing = Framing.MEDIUM_CLOSE if macro_match.group(1) else Framing.CLOSE_UP
 
     # Contradiction 1: WIDE framing paired with intimate facial micro-details -> tighten to
     # MEDIUM_CLOSE so framing rules and facial detail cues align. Clear any conflicting aerial
     # angle so Contradiction 3 cannot re-widen an intimate facial shot back to WIDE.
+    if new_framing is not shot.framing:
+        update_shot_spec(shot, framing=new_framing)
     if _has_wide_facial_microdetail_contradiction(shot, raw):
         log.info(
             "%s: tightening shot.framing wide -> medium_close due to intimate facial micro-details",
             shot.id,
         )
-        shot.framing = Framing.MEDIUM_CLOSE
+        new_framing = Framing.MEDIUM_CLOSE
+        update_shot_spec(shot, framing=new_framing)
         if angle and _AERIAL_WIDE_ANGLE_RE.search(angle):
             shot.camera_angle = ""
             angle = ""
+            update_shot_spec(shot, camera_angle=CameraAnglePreset.EYE_LEVEL)
 
     # Contradiction 2: CLOSE_UP with no explicit tight cue but multi-subject spatial depth or
     # full-body locomotion -> widen to MEDIUM or WIDE.
@@ -6635,12 +6844,13 @@ def reconcile_shot_framing_from_prompt(
             shot.id,
             spatial_target.value,
         )
-        shot.framing = spatial_target
+        new_framing = spatial_target
+        update_shot_spec(shot, framing=new_framing)
 
     # Contradiction 3: aerial/overhead wide camera_angle paired with tight non-lipsync framing.
     if (
         shot.type is not ShotType.LIPSYNC
-        and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and new_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
         and angle
         and _AERIAL_WIDE_ANGLE_RE.search(angle)
         and opening not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
@@ -6648,28 +6858,18 @@ def reconcile_shot_framing_from_prompt(
         log.info(
             "%s: widening shot.framing %s -> wide for aerial/distant camera_angle %r",
             shot.id,
-            shot.framing.value,
+            new_framing.value,
             angle,
         )
-        shot.framing = Framing.WIDE
+        new_framing = Framing.WIDE
+        update_shot_spec(shot, framing=new_framing)
 
     return shot.framing
 
 
-def _reconcile_shot_framing_prompts(shot: Shot) -> None:
-    """Keep both still_prompt and motion_prompt aligned with ``shot.framing``."""
-    shows_singer = shot.type.shows_singer
-    shot.still_prompt = _reconcile_tight_framing_prompt(
-        shot.still_prompt, shot.framing, shows_singer=shows_singer
-    )
-    shot.motion_prompt = _reconcile_tight_framing_prompt(
-        shot.motion_prompt, shot.framing, shows_singer=shows_singer
-    )
-    if shot.spec is not None and shot.spec.framing is not shot.framing:
-        shot.spec = shot.spec.model_copy(update={"framing": shot.framing})
-
-
 _SPEC_FRAMING_CLAUSE_RE = re.compile(
+    r"(?:\b(?:framed|cropped)\s+)?\bfrom\s+(?:the|his|her|their)\s+"
+    r"(?:upper\s+)?(?:waist|chest|shoulders?|hips?|knees?)\s+up\b|"
     r"(?:\b(?:an?|the)\s+)?\b(?:extreme\s+wide|establishing\s+wide|wide\s+(?:establishing\s+)?shot|"
     r"wide\s+establishing|full[- ]body(?:\s+shot)?|medium\s+wide|medium\s+shot|"
     r"waist[- ]up|medium\s+close[- ]up|chest[- ]up|head[- ]and[- ]shoulders|"
@@ -6681,10 +6881,8 @@ _SPEC_CAMERA_CLAUSE_RE = re.compile(
     r"locked[- ]off\s+camera|static\s+camera|tripod[- ]locked|stationary\s+camera|"
     r"camera\s+remains\s+still|no\s+camera\s+movement|steady\s+camera|camera\s+stays\s+stable|"
     r"(?:gentle|slow|firm,\s+smooth|smooth)\s+push[- ]in|"
-    r"whip[- ]?pan|crash[- ]?zoom|rapid\s+(?:pan|dolly|orbit|tracking|zoom)|"
-    r"camera\s+(?:orbits?|tracks?|dollies|pans?|sweeps?|pushes?\s+in|pulls?\s+back)|"
-    r"handheld\s+(?:tracking|shake|chase)|sweeping\s+crane"
-    r")\b[^,.;!?]*",
+    r"camera\s+(?:orbits?|tracks?|dollies|pans?|sweeps?|pushes?\s+in|pulls?\s+back)"
+    r")\b(?:(?!\b(?:as|while|when|where)\b)[^,.;!?])*(?:\b(?:as|while)\s+)?",
     re.IGNORECASE,
 )
 _SPEC_MOUTH_CLAUSE_RE = re.compile(
@@ -6710,26 +6908,64 @@ def _tidy_spec_prose(text: str) -> str:
     return cleaned
 
 
-def _clean_spec_still_scene(text: str) -> str:
+_POSSESSIVE_PRE_RE = re.compile(
+    r"(?:\b(?:his|her|their|my|our|your)|[A-Za-z0-9]['\u2019]s)\s+\Z",
+    re.IGNORECASE,
+)
+
+
+_TIGHT_LOWER_BODY_SENTENCE_RE = re.compile(
+    r"\b(?:bare\s+feet|feet|shoes?|boots?|sneakers?|ankles?|knees?|trousers?|pants?|skirts?)\b",
+    re.IGNORECASE,
+)
+_UPPER_BODY_KEEP_RE = re.compile(
+    r"\b(?:face|eyes?|lips?|mouth|jaw|chin|head|hair|cheek|neck|collar|shoulders?|chest|gaze|lens|camera|sing\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_spec_still_scene(text: str, *, drop_lower_body: bool = False) -> str:
     """Strip framing labels owned by typed ``ShotSpec.framing`` from ``still_scene`` prose."""
     raw = (text or "").strip()
-    if not raw or not _SPEC_FRAMING_CLAUSE_RE.search(raw):
+    if not raw:
         return raw
-    stripped = _SPEC_FRAMING_CLAUSE_RE.sub(" ", raw)
-    cleaned = _tidy_spec_prose(stripped)
-    return cleaned or raw
+    updated = raw
+    if _SPEC_FRAMING_CLAUSE_RE.search(updated):
+        stripped = _SPEC_FRAMING_CLAUSE_RE.sub(
+            lambda m: m.group(0) if _POSSESSIVE_PRE_RE.search(updated[: m.start()]) else " ",
+            updated,
+        )
+        updated = _tidy_spec_prose(stripped) or updated
+    if drop_lower_body and _TIGHT_LOWER_BODY_SENTENCE_RE.search(updated):
+        kept = [
+            s
+            for s in re.split(r"(?<=[.!?])\s+", updated)
+            if s
+            and not (_TIGHT_LOWER_BODY_SENTENCE_RE.search(s) and not _UPPER_BODY_KEEP_RE.search(s))
+        ]
+        if kept:
+            updated = " ".join(kept)
+    return updated
 
 
 def _clean_spec_motion_action(text: str) -> str:
-    """Strip camera-move and mouth-state clauses owned by typed ``ShotSpec`` fields."""
+    """Strip framing, camera-move, and mouth-state clauses owned by typed ``ShotSpec`` fields."""
     raw = (text or "").strip()
     if not raw:
         return ""
-    if not (_SPEC_CAMERA_CLAUSE_RE.search(raw) or _SPEC_MOUTH_CLAUSE_RE.search(raw)):
+    if not (
+        _SPEC_FRAMING_CLAUSE_RE.search(raw)
+        or _SPEC_CAMERA_CLAUSE_RE.search(raw)
+        or _SPEC_MOUTH_CLAUSE_RE.search(raw)
+    ):
         return raw
     kept: list[str] = []
     for sent in re.split(r"(?<=[.!?])\s+", raw):
-        part = _SPEC_CAMERA_CLAUSE_RE.sub("", sent)
+        part = _SPEC_FRAMING_CLAUSE_RE.sub(
+            lambda m, s=sent: m.group(0) if _POSSESSIVE_PRE_RE.search(s[: m.start()]) else " ",
+            sent,
+        )
+        part = _SPEC_CAMERA_CLAUSE_RE.sub("", part)
         part = _SPEC_MOUTH_CLAUSE_RE.sub("", part)
         part = re.sub(
             r"\b(?:with|as|while|and)\s*(?=[,.;!?]|$)",
@@ -6853,65 +7089,54 @@ def _apply_creative(
         shot.lock_mouth = True
     if shot.coverage_group:
         # Preserve the distinct A/B/C coverage take framing assigned by coverage.py.
-        shot.framing = shot.framing or creative.framing or _default_framing(shot)
+        chosen_framing = shot.framing or creative.framing or _default_framing(shot)
     else:
-        shot.framing = creative.framing or _default_framing(shot)
-    if shot.type is ShotType.LIPSYNC and _TIGHT_TO_WIDE.index(shot.framing) > _TIGHT_TO_WIDE.index(
-        lipsync_widest
-    ):
-        shot.framing = lipsync_widest  # a wider shot hides the mouth
+        chosen_framing = creative.framing or _default_framing(shot)
+    if shot.type is ShotType.LIPSYNC and _TIGHT_TO_WIDE.index(
+        chosen_framing
+    ) > _TIGHT_TO_WIDE.index(lipsync_widest):
+        chosen_framing = lipsync_widest  # a wider shot hides the mouth
     shot.setting = _resolve_set(bible, creative.setting, shot.id)
     shot.allow_cuts = bool(allow_multicut and creative.allow_cuts)
     shot.props = _resolve_props(bible, creative.props, shot.id)
-    shot.camera_angle = creative.camera_angle
+    shot.camera_angle = creative.camera_angle.value if creative.camera_angle is not None else ""
     shot.camera_side = creative.camera_side
     shot.look_direction = creative.look_direction
     shot.ots_shoulder = creative.ots_shoulder
-    shot.still_prompt = creative.still_prompt
-    # Populate hybrid v2.0 ShotSpec directly from planner reply.
-    from mvdirector.models import (
-        CameraAnglePreset,
-        CameraMove,
-        FaceVisibilityMode,
-        ShotSpec,
-    )
-    from mvdirector.planning.resolver import parse_camera_angle_preset, parse_camera_move
 
-    parsed_angle = parse_camera_angle_preset(creative.camera_angle) or CameraAnglePreset.EYE_LEVEL
+    parsed_angle = creative.camera_angle or CameraAnglePreset.EYE_LEVEL
     parsed_move = (
-        parse_camera_move(creative.camera_move or creative.motion_prompt) or CameraMove.STATIC
+        creative.camera_move
+        or parse_camera_move(creative.motion_action or creative.motion_prompt)
+        or CameraMove.STATIC
     )
-    raw_vis = (creative.face_visibility or "").strip().lower().replace("-", "_")
-    try:
-        parsed_vis = (
-            FaceVisibilityMode(raw_vis)
-            if raw_vis
-            else (FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE)
-        )
-    except ValueError:
-        parsed_vis = (
-            FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE
-        )
+    parsed_vis = (
+        creative.face_visibility
+        if creative.face_visibility is not None
+        else (FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE)
+    )
+    if not shot.type.shows_singer:
+        parsed_vis = FaceVisibilityMode.NONE
     raw_still_scene = (creative.still_scene or creative.still_prompt or "").strip()
     raw_motion_action = (creative.motion_action or creative.motion_prompt or "").strip()
-    shot.spec = ShotSpec(
-        framing=shot.framing,
-        camera_angle=parsed_angle,
-        camera_move=parsed_move,
-        face_visibility=parsed_vis,
-        still_scene=_clean_spec_still_scene(raw_still_scene),
-        motion_action=_clean_spec_motion_action(raw_motion_action),
-        diegetic_text=creative.diegetic_text,
+    clamped_to_tight = (
+        shot.type.shows_singer
+        and chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and creative.framing is not None
+        and _TIGHT_TO_WIDE.index(chosen_framing) < _TIGHT_TO_WIDE.index(creative.framing)
     )
+    clean_still_scene = _clean_spec_still_scene(raw_still_scene, drop_lower_body=clamped_to_tight)
+    clean_motion_action = _clean_spec_motion_action(raw_motion_action)
+
     if shot.props:
         kept_props: list[str] = []
         for pid in shot.props:
             prop_obj = bible.find_prop(pid)
             if prop_obj is not None and prompts.is_prop_excluded_or_destroyed(
-                prop_obj.name, prop_obj.id, shot.still_prompt
+                prop_obj.name, prop_obj.id, raw_still_scene
             ):
                 log.info(
-                    "%s: unbinding prop %r because still_prompt excludes it or depicts only "
+                    "%s: unbinding prop %r because still_scene excludes it or depicts only "
                     "destroyed remains",
                     shot.id,
                     prop_obj.id,
@@ -6919,38 +7144,53 @@ def _apply_creative(
                 continue
             kept_props.append(pid)
         shot.props = kept_props
+
     if (
         shot.type is ShotType.BROLL
         and creative.type is ShotType.PERFORMANCE
         and (
-            _PERFORMER_CUE_RE.search(creative.motion_prompt)
-            or bool(characters and _characters_in_text(creative.motion_prompt, characters))
+            _PERFORMER_CUE_RE.search(raw_motion_action)
+            or bool(characters and _characters_in_text(raw_motion_action, characters))
         )
     ):
         broll_pace = pace_label(shot.intensity)
-        shot.motion_prompt = _BROLL_PACE_MOTION[broll_pace]
-        if shot.spec is not None:
-            shot.spec = shot.spec.model_copy(
-                update={
-                    "face_visibility": FaceVisibilityMode.NONE,
-                    "camera_move": (
-                        CameraMove.STATIC if broll_pace == "calm" else CameraMove.SLOW_PUSH_IN
-                    ),
-                    "motion_action": _clean_spec_motion_action(shot.motion_prompt),
-                }
+        parsed_vis = FaceVisibilityMode.NONE
+        parsed_move = CameraMove.STATIC if broll_pace == "calm" else CameraMove.SLOW_PUSH_IN
+        clean_motion_action = _clean_spec_motion_action(_BROLL_PACE_MOTION[broll_pace])
+
+    is_tight_insert = (
+        True
+        if (
+            shot.type is not ShotType.LIPSYNC
+            and (
+                parsed_vis is FaceVisibilityMode.HANDS_DETAIL
+                or (shot.type is ShotType.BROLL and chosen_framing is Framing.CLOSE_UP)
             )
-    else:
-        shot.motion_prompt = creative.motion_prompt
+        )
+        else None
+    )
+    update_shot_spec(
+        shot,
+        framing=chosen_framing,
+        camera_angle=parsed_angle,
+        camera_move=parsed_move,
+        face_visibility=parsed_vis,
+        still_scene=clean_still_scene,
+        motion_action=clean_motion_action,
+        diegetic_text=creative.diegetic_text,
+        is_tight_insert=is_tight_insert,
+    )
     if not reconcile_empty_scene_lipsync_shot(
         shot,
         characters=characters,
         has_other_lipsync=has_other_lipsync,
+        raw_still=raw_still_scene,
     ):
         reconcile_shot_framing_from_prompt(
             shot,
             lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
+            raw_still=raw_still_scene,
         )
-        _reconcile_shot_framing_prompts(shot)
 
 
 def _resolve_props(bible: VisualBible, raw_props: list[str], shot_id: str) -> list[str]:
@@ -7298,17 +7538,10 @@ def apply_rule_based_cutaway(
         else f"inside the uninhabited {setting_bare}, empty space"
     )
 
-    from mvdirector.models import (
-        CameraAnglePreset,
-        CameraMove,
-        FaceVisibilityMode,
-        ShotSpec,
-    )
-
     cutaway_move = CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN
 
     if prop is not None:
-        shot.framing = (
+        cutaway_framing: Framing = (
             preferred_framing
             if preferred_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
             else Framing.CLOSE_UP
@@ -7318,26 +7551,30 @@ def apply_rule_based_cutaway(
             re.sub(r"^(?:the|an?)\s+", "", prop_clean, flags=re.IGNORECASE).strip() or prop_clean
         )
         prop_ref = f"the {prop_bare}"
-        prop_action = "in motion" if collective_atmosphere else "resting"
-        scene_body = f"{prop_ref} {prop_action} {space_phrase}, {mood_clause}."
-        shot.still_prompt = f"{_FRAMING_PHRASE[shot.framing]} of {scene_body}"
-        shot.motion_prompt = _build_cutaway_motion(
+        # B-roll cutaways have no character reference anchor: keep hero props resting untouched
+        # rather than "in motion" so image models never conjure unanchored disembodied hands.
+        scene_body = f"{prop_ref} resting {space_phrase}, {mood_clause}."
+        motion_raw = _build_cutaway_motion(
             pace,
             prop_ref=prop_ref,
             section_mood=section_mood,
             collective_atmosphere=collective_atmosphere,
         )
-        shot.spec = ShotSpec(
-            framing=shot.framing,
+        update_shot_spec(
+            shot,
+            framing=cutaway_framing,
             camera_angle=CameraAnglePreset.EYE_LEVEL,
             camera_move=cutaway_move,
             face_visibility=FaceVisibilityMode.NONE,
+            mouth_state=MouthStateMode.NONE,
             still_scene=scene_body[0].upper() + scene_body[1:],
-            motion_action=_clean_spec_motion_action(shot.motion_prompt),
+            motion_action=_clean_spec_motion_action(motion_raw),
+            prop_focus=[prop.id],
+            is_tight_insert=(cutaway_framing is Framing.CLOSE_UP),
         )
         return
 
-    shot.framing = _default_framing(shot)
+    cutaway_framing = _default_framing(shot)
     dressing: list[str] = []
     if scene is not None and scene.set_dressing:
         for item in scene.set_dressing:
@@ -7371,20 +7608,23 @@ def apply_rule_based_cutaway(
         )
     else:
         scene_body = f"an atmospheric architectural detail {ambient_space_phrase}, {mood_clause}."
-    shot.still_prompt = f"{_FRAMING_PHRASE[shot.framing]} of {scene_body}"
-    shot.motion_prompt = _build_cutaway_motion(
+    motion_raw = _build_cutaway_motion(
         pace,
         prop_ref=None,
         section_mood=section_mood,
         collective_atmosphere=collective_atmosphere,
     )
-    shot.spec = ShotSpec(
-        framing=shot.framing,
+    update_shot_spec(
+        shot,
+        framing=cutaway_framing,
         camera_angle=CameraAnglePreset.EYE_LEVEL,
         camera_move=cutaway_move,
         face_visibility=FaceVisibilityMode.NONE,
+        mouth_state=MouthStateMode.NONE,
         still_scene=scene_body[0].upper() + scene_body[1:],
-        motion_action=_clean_spec_motion_action(shot.motion_prompt),
+        motion_action=_clean_spec_motion_action(motion_raw),
+        prop_focus=[],
+        is_tight_insert=(cutaway_framing is Framing.CLOSE_UP),
     )
 
 
@@ -7397,47 +7637,30 @@ def _apply_rule_based(
     if shot.type is ShotType.BROLL:
         apply_rule_based_cutaway(shot, bible=bible, preferred_framing=preferred_framing)
         return
-    from mvdirector.models import (
-        CameraAnglePreset,
-        CameraMove,
-        FaceVisibilityMode,
-        ShotSpec,
-    )
 
     pace = pace_label(shot.intensity)
     energy = "high-energy" if pace == "high" else "restrained"
     shot.setting = shot.setting or "performance stage"
-    if not shot.coverage_group:
-        shot.framing = _default_framing(shot)
+    chosen_framing = shot.framing if shot.coverage_group else _default_framing(shot)
     if shot.type is ShotType.LIPSYNC:
-        shot.still_prompt = (
-            f"{_FRAMING_PHRASE[shot.framing]} of the singer singing directly to camera, "
-            f"{energy} mood, {shot.setting}."
-        )
-        shot.motion_prompt = (
-            "The singer performs the line to camera with natural head movement. Slow push-in."
-        )
-        shot.spec = ShotSpec(
-            framing=shot.framing,
+        update_shot_spec(
+            shot,
+            framing=chosen_framing,
             camera_angle=CameraAnglePreset.EYE_LEVEL,
             camera_move=CameraMove.SLOW_PUSH_IN,
             face_visibility=FaceVisibilityMode.FRONTAL,
-            still_scene=(f"The singer singing directly to camera, {energy} mood, {shot.setting}."),
+            mouth_state=MouthStateMode.SINGING,
+            still_scene=f"The singer singing directly to camera, {energy} mood, {shot.setting}.",
             motion_action="The singer performs the line to camera with natural head movement.",
         )
         return
-    shot.still_prompt = (
-        f"{_FRAMING_PHRASE[shot.framing]} of the singer moving to the music, not singing, "
-        f"{energy} mood, {shot.setting}."
-    )
-    shot.motion_prompt = (
-        f"The singer moves with the music, mouth closed, not singing. {_PACE_MOTION[pace]}"
-    )
-    shot.spec = ShotSpec(
-        framing=shot.framing,
+    update_shot_spec(
+        shot,
+        framing=chosen_framing,
         camera_angle=CameraAnglePreset.EYE_LEVEL,
         camera_move=CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN,
         face_visibility=FaceVisibilityMode.FRONTAL,
+        mouth_state=MouthStateMode.CLOSED,
         still_scene=f"The singer moving to the music, {energy} mood, {shot.setting}.",
         motion_action="The singer moves naturally with the music.",
     )
@@ -8573,8 +8796,7 @@ def _enforce_section_scale_progression(
             ):
                 chosen = Framing.MEDIUM_CLOSE
             if chosen is not shot.framing and not _is_non_overridable_staging(shot, chosen):
-                shot.framing = chosen
-                _reconcile_shot_framing_prompts(shot)
+                update_shot_spec(shot, framing=chosen)
 
 
 def _match_anchor_line(lyrics: str, anchor_lines: Sequence[str]) -> str:
@@ -8617,8 +8839,7 @@ def _enforce_framing_readability_and_cuts(
                 target_idx = min(target_idx, max_ls_idx)
             target = scale_order[target_idx]
             if not _is_non_overridable_staging(shot, target):
-                shot.framing = target
-                _reconcile_shot_framing_prompts(shot)
+                update_shot_spec(shot, framing=target)
 
     # 2. Break accidental consecutive same-framing jump cuts in the same setting:
     #    - Any run of >= 3 consecutive identical-framing shots in the same setting, OR
@@ -8670,8 +8891,7 @@ def _enforce_framing_readability_and_cuts(
                 cand_framing = scale_order[cand_idx]
                 if _is_non_overridable_staging(curr, cand_framing):
                     continue
-                curr.framing = cand_framing
-                _reconcile_shot_framing_prompts(curr)
+                update_shot_spec(curr, framing=cand_framing)
                 same_run = 1
                 break
 
@@ -8713,8 +8933,7 @@ def _enforce_framing_readability_and_cuts(
                 chosen = preferred[0]
             if _is_non_overridable_staging(curr, chosen):
                 continue
-            curr.framing = chosen
-            _reconcile_shot_framing_prompts(curr)
+            update_shot_spec(curr, framing=chosen)
             tight_perf_count -= 1
             too_tight_overall = (tight_perf_count / len(eligible_perf)) > 0.60
 
@@ -8744,37 +8963,47 @@ def _apply_doc2_guards(
         if bundle.editorial_lock:
             shot.allow_cuts = False
         if creative is None:
+            cue_updates: dict[str, str] = {}
+            base_still = (
+                shot.spec.still_scene
+                if shot.spec is not None and shot.spec.still_scene
+                else shot.still_prompt
+            )
+            base_motion = (
+                shot.spec.motion_action
+                if shot.spec is not None and shot.spec.motion_action
+                else shot.motion_prompt
+            )
             if bundle.still_hints:
-                hint_str = " ".join(h for h in bundle.still_hints if h not in shot.still_prompt)
+                hint_str = " ".join(h for h in bundle.still_hints if h not in base_still)
                 if hint_str:
-                    shot.still_prompt = f"{shot.still_prompt.rstrip()} {hint_str}".strip()
+                    cue_updates["still_scene"] = f"{base_still.rstrip()} {hint_str}".strip()
             if bundle.motion_hints:
-                m_hint = " ".join(h for h in bundle.motion_hints if h not in shot.motion_prompt)
+                m_hint = " ".join(h for h in bundle.motion_hints if h not in base_motion)
                 if m_hint:
-                    shot.motion_prompt = f"{shot.motion_prompt.rstrip()} {m_hint}".strip()
+                    cue_updates["motion_action"] = f"{base_motion.rstrip()} {m_hint}".strip()
+            if cue_updates:
+                update_shot_spec(shot, **cue_updates)
         if interp is not None and interp.literal_traps:
             replacement = (
                 "uninhabited atmospheric light and shadow"
                 if shot.type is ShotType.BROLL
                 else (interp.napkin_motif or "atmospheric light and shadow")
             )
-            shot.still_prompt = _scrub_literal_traps(
-                shot.still_prompt, interp.literal_traps, replacement
+            cur_still = (
+                shot.spec.still_scene
+                if shot.spec is not None and shot.spec.still_scene
+                else shot.still_prompt
             )
-            shot.motion_prompt = _scrub_literal_traps(
-                shot.motion_prompt, interp.literal_traps, replacement
+            cur_motion = (
+                shot.spec.motion_action
+                if shot.spec is not None and shot.spec.motion_action
+                else shot.motion_prompt
             )
-            if shot.spec is not None:
-                shot.spec = shot.spec.model_copy(
-                    update={
-                        "still_scene": _scrub_literal_traps(
-                            shot.spec.still_scene, interp.literal_traps, replacement
-                        ),
-                        "motion_action": _scrub_literal_traps(
-                            shot.spec.motion_action, interp.literal_traps, replacement
-                        ),
-                    }
-                )
+            new_still = _scrub_literal_traps(cur_still, interp.literal_traps, replacement)
+            new_motion = _scrub_literal_traps(cur_motion, interp.literal_traps, replacement)
+            if new_still != cur_still or new_motion != cur_motion:
+                update_shot_spec(shot, still_scene=new_still, motion_action=new_motion)
         shot.visual_setup = _resolve_initial_setup(shot, creative, bible, duration)
 
     # 2. Setup A-E <= 45s early-burn rationing guard
@@ -8967,8 +9196,7 @@ def _apply_doc2_guards(
                     overridable_tagged,
                     key=lambda s: (s.intensity, s.index),
                 )
-                hero_tight.framing = Framing.MEDIUM_CLOSE
-                _reconcile_shot_framing_prompts(hero_tight)
+                update_shot_spec(hero_tight, framing=Framing.MEDIUM_CLOSE)
 
     # 6. Step 5 / Step 7 pre-beat anticipation frames (0..3)
     sa_frames = (

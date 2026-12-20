@@ -113,8 +113,18 @@ class ProfileCapabilities(StrictModel):
             "supports_internal_cuts is enabled (prevents fast-forward strobe pacing)."
         ),
     )
+    max_static_insert_seconds: float = Field(
+        default=3.0,
+        gt=0.0,
+        le=30.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum duration (seconds) for hands-only or static macro detail inserts before "
+            "plan-time beat-locked splitting shortens or intercuts the shot."
+        ),
+    )
 
-    @field_validator("max_internal_cuts_per_sec", mode="before")
+    @field_validator("max_internal_cuts_per_sec", "max_static_insert_seconds", mode="before")
     @classmethod
     def _no_bool_max_cuts(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_number(value, info)

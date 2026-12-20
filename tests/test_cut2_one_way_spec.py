@@ -1,0 +1,792 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Cut 2 tests: one-way ShotSpec cutover, typed ShotCreative, duration splitting, and invariants."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from mvdirector.bench.canary_corpus import CANARY_TRACKS, build_canary_manifest
+from mvdirector.comfy.profiles import ProfileCapabilities
+from mvdirector.config import ProfileEntryConfig, ProjectConfig
+from mvdirector.models import (
+    Analysis,
+    AssetKind,
+    AudioSlice,
+    CameraAnglePreset,
+    CameraMove,
+    Character,
+    FaceVisibilityMode,
+    Framing,
+    IdentityAnchorMode,
+    Manifest,
+    MouthStateMode,
+    PropDesign,
+    SetDesign,
+    Shot,
+    ShotSpec,
+    ShotType,
+    VisualBible,
+    WardrobeState,
+    update_shot_spec,
+)
+from mvdirector.planning import planner
+from mvdirector.planning.compiled import (
+    CompiledAttempt,
+    compile_shot_for_qc,
+    migrate_legacy_shot,
+)
+from mvdirector.planning.prompt_lint import check_shot_invariants
+from mvdirector.planning.resolver import parse_camera_angle_preset, parse_camera_move
+from mvdirector.project import Project
+
+
+def _make_shot(
+    shot_id: str = "s001",
+    index: int = 0,
+    start: float = 0.0,
+    end: float = 4.0,
+    *,
+    shot_type: ShotType = ShotType.PERFORMANCE,
+    framing: Framing = Framing.MEDIUM,
+    section: str = "Verse 1",
+    setting: str = "Station Hall",
+    still_prompt: str = "Performer stands beneath tall arched windows.",
+    motion_prompt: str = "Gentle shift of weight as light drifts.",
+    spec: ShotSpec | None = None,
+    character: str | None = "lead",
+    characters: list[str] | None = None,
+    props: list[str] | None = None,
+) -> Shot:
+    return Shot(
+        id=shot_id,
+        index=index,
+        start=start,
+        end=end,
+        section=section,
+        type=shot_type,
+        framing=framing,
+        setting=setting,
+        character=character if shot_type.shows_singer else None,
+        characters=(
+            characters if characters is not None else (["lead"] if shot_type.shows_singer else [])
+        ),
+        props=props or [],
+        still_prompt=still_prompt,
+        motion_prompt=motion_prompt,
+        spec=spec,
+        audio_slice=AudioSlice(
+            path=f"assets/audio_slices/{shot_id}.wav",
+            start=start,
+            end=end,
+            head_handle=0.0,
+        ),
+        num_frames=int(round((end - start) * 24)),
+    )
+
+
+def _make_manifest(shots: list[Shot]) -> Manifest:
+    return Manifest(
+        title="Cut 2 Generic Test",
+        duration=max((s.end for s in shots), default=12.0),
+        fps=24,
+        character=Character(
+            name="Morgan",
+            appearance="Vocalist in a dark wool coat",
+            wardrobe=[WardrobeState(id="coat", description="Dark charcoal wool coat")],
+        ),
+        characters={
+            "lead": Character(
+                name="Morgan",
+                appearance="Vocalist in a dark wool coat",
+                wardrobe=[WardrobeState(id="coat", description="Dark charcoal wool coat")],
+            ),
+            "guest": Character(
+                name="Devon",
+                appearance="Guitarist in a tan canvas jacket",
+                wardrobe=[WardrobeState(id="jacket", description="Tan canvas jacket")],
+            ),
+        },
+        visual_bible=VisualBible(
+            style="35mm naturalistic cinema",
+            palette="amber tungsten and cool slate",
+            lighting="soft practical window key",
+            settings=[
+                SetDesign(
+                    name="Station Hall",
+                    description="Vaulted brick hall with rain-streaked skylights.",
+                )
+            ],
+            props=[
+                PropDesign(
+                    id="brass_metronome",
+                    name="tarnished brass metronome",
+                    description="weighted pyramid metronome with worn wood casing",
+                    sections=["Verse 1", "Chorus"],
+                )
+            ],
+        ),
+        shots=shots,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2a. ShotCreative typed enum coercion & schema deduplication
+# ---------------------------------------------------------------------------
+
+
+def test_shot_creative_typed_enums_coercion_and_schema_dedup() -> None:
+    schema = planner.ShotCreative.model_json_schema()
+    props = schema.get("properties", {})
+    assert "still_scene" in props and "motion_action" in props
+    assert "still_prompt" not in props
+    assert "motion_prompt" not in props
+
+    # Tolerant coercion from legacy string phrasings.
+    sc = planner.ShotCreative.model_validate(
+        {
+            "id": "s001",
+            "type": "performance",
+            "framing": "medium",
+            "setting": "Station Hall",
+            "still_prompt": "Performer waits near the bench.",
+            "motion_prompt": "Slow dolly push toward the bench.",
+            "camera_angle": "low three-quarter",
+            "camera_move": "slow dolly in",
+            "face_visibility": "three-quarter",
+        }
+    )
+    assert sc.still_scene == "Performer waits near the bench."
+    assert sc.motion_action == "Slow dolly push toward the bench."
+    assert sc.camera_angle is CameraAnglePreset.LOW_ANGLE
+    assert sc.camera_move is CameraMove.SLOW_PUSH_IN
+    assert sc.face_visibility is FaceVisibilityMode.THREE_QUARTER
+
+    # Negative boundary: substrings like "stillness", "panel", "soundtrack" must NOT false-match.
+    assert parse_camera_move("A heavy stillness settles over the wooden panel.") is None
+    assert parse_camera_move("The distant soundtrack echoes across the hall.") is None
+    assert parse_camera_angle_preset("bird's-eye aerial view") is CameraAnglePreset.OVERHEAD
+    assert parse_camera_angle_preset("canted dutch tilt") is CameraAnglePreset.DUTCH_TILT
+
+
+# ---------------------------------------------------------------------------
+# 2b. One-way v1->v2 backfill, update_shot_spec, merge_shot_updates, B-roll cutaway
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_v1_manifest_backfills_on_direct_model_validate_and_preserves_v2(
+    tmp_path: Path,
+) -> None:
+    legacy_payload = {
+        "title": "Legacy V1 Track",
+        "duration": 8.0,
+        "fps": 24,
+        "visual_bible": {
+            "style": "35mm cinema",
+            "palette": "warm amber",
+            "lighting": "soft key",
+            "settings": [{"name": "Hall", "description": "Brick hall"}],
+        },
+        "shots": [
+            {
+                "id": "s001",
+                "index": 0,
+                "start": 0.0,
+                "end": 4.0,
+                "type": "performance",
+                "framing": "wide",
+                "setting": "Hall",
+                "camera_angle": "rear over-the-shoulder",
+                "still_prompt": "Wide view from behind as the singer looks down the corridor.",
+                "motion_prompt": "Lateral tracking shot along the corridor.",
+                "audio_slice": {"path": "a.wav", "start": 0.0, "end": 4.0, "head_handle": 0.0},
+                "num_frames": 96,
+            },
+            {
+                "id": "s002",
+                "index": 1,
+                "start": 4.0,
+                "end": 8.0,
+                "type": "performance",
+                "framing": "medium",
+                "setting": "Hall",
+                "still_prompt": "Legacy export text that differs from v2 spec.",
+                "motion_prompt": "Legacy motion text.",
+                "spec": {
+                    "framing": "close_up",
+                    "camera_angle": "low_angle",
+                    "camera_move": "static",
+                    "face_visibility": "profile",
+                    "still_scene": "Authoritative v2 scene prose.",
+                    "motion_action": "Authoritative v2 motion prose.",
+                },
+                "audio_slice": {"path": "b.wav", "start": 4.0, "end": 8.0, "head_handle": 0.0},
+                "num_frames": 96,
+            },
+        ],
+    }
+
+    # Direct Manifest.model_validate / model_validate_json covers all 35 Enterprise loaders.
+    loaded_direct = Manifest.model_validate_json(json.dumps(legacy_payload))
+    s1, s2 = loaded_direct.shots
+    assert s1.spec is not None
+    assert s1.spec.face_visibility is FaceVisibilityMode.REAR
+    assert s1.spec.framing is Framing.WIDE
+    assert s1.spec.camera_move is CameraMove.TRACK_LATERAL
+
+    # Existing v2 shot is NEVER overwritten by legacy export fields (no bidirectional mirror).
+    assert s2.spec is not None
+    assert s2.spec.framing is Framing.CLOSE_UP
+    assert s2.spec.face_visibility is FaceVisibilityMode.PROFILE
+    assert s2.spec.still_scene == "Authoritative v2 scene prose."
+
+    # Project.load_manifest produces the exact same one-way backfill.
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    proj = Project(root=proj_dir, config=ProjectConfig(title="Legacy V1 Track"))
+    proj.manifest_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    loaded_proj = proj.load_manifest()
+    assert loaded_proj.shots[0].spec is not None
+    assert loaded_proj.shots[0].spec.face_visibility is FaceVisibilityMode.REAR
+    assert loaded_proj.shots[1].spec is not None
+    assert loaded_proj.shots[1].spec.still_scene == "Authoritative v2 scene prose."
+
+
+def test_update_shot_spec_syncs_one_way_and_validates() -> None:
+    shot = _make_shot(
+        still_prompt="Initial scene.",
+        motion_prompt="Initial motion.",
+        spec=ShotSpec(
+            framing=Framing.MEDIUM,
+            camera_move=CameraMove.STATIC,
+            still_scene="Initial scene.",
+            motion_action="Initial motion.",
+        ),
+    )
+    old_spec = shot.spec
+    new_spec = update_shot_spec(
+        shot,
+        framing=Framing.CLOSE_UP,
+        camera_move=CameraMove.SLOW_PUSH_IN,
+        still_scene="Updated portrait scene by the rain window.",
+        motion_action="Gentle head turn toward the glass.",
+    )
+    assert new_spec is not old_spec
+    assert shot.spec is new_spec
+    assert shot.framing is Framing.CLOSE_UP
+    assert shot.still_prompt == "Updated portrait scene by the rain window."
+    assert shot.motion_prompt == "Gentle head turn toward the glass."
+    # Export fields never contain compiled prefixes or setting boilerplate.
+    assert not shot.still_prompt.startswith("Close-up,")
+
+    # Invalid enum values fail validation cleanly via ShotSpec.model_validate.
+    with pytest.raises(ValueError):
+        update_shot_spec(shot, framing="not_a_framing")  # type: ignore[arg-type]
+
+
+def test_merge_shot_updates_forwards_top_level_fields_into_spec(tmp_path: Path) -> None:
+    shot = _make_shot()
+    manifest = _make_manifest([shot])
+    proj_dir = tmp_path / "merge_proj"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    proj = Project(root=proj_dir, config=ProjectConfig(title="Merge"))
+    proj.save_manifest(manifest)
+
+    merged = proj.merge_shot_updates(
+        {
+            "s001": {
+                "framing": "close_up",
+                "still_prompt": "Updated studio scene prose.",
+                "motion_prompt": "Subtle breath in still air.",
+            }
+        }
+    )
+    updated = merged.shot("s001")
+    assert updated.framing is Framing.CLOSE_UP
+    assert updated.spec is not None
+    assert updated.spec.framing is Framing.CLOSE_UP
+    assert updated.spec.still_scene == "Updated studio scene prose."
+    assert updated.spec.motion_action == "Subtle breath in still air."
+
+
+def test_apply_rule_based_cutaway_always_stages_resting_broll_props() -> None:
+    shot = _make_shot(
+        shot_type=ShotType.BROLL,
+        framing=Framing.MEDIUM,
+        props=["brass_metronome"],
+    )
+    manifest = _make_manifest([shot])
+    # Even when set movement depicts a live crowd (collective_atmosphere=True), B-roll props
+    # must stay resting untouched (never "in motion" with unanchored disembodied hands).
+    manifest.visual_bible.settings[0].movement = "cheering crowd swaying in the distance"
+    planner.apply_rule_based_cutaway(
+        shot,
+        manifest.visual_bible,
+        characters=manifest.characters,
+    )
+    assert shot.type is ShotType.BROLL
+    assert shot.spec is not None
+    assert shot.spec.face_visibility is FaceVisibilityMode.NONE
+    assert "resting" in shot.spec.still_scene.lower()
+    assert "in motion" not in shot.spec.still_scene.lower()
+    assert "in motion" not in shot.spec.motion_action.lower()
+
+
+# ---------------------------------------------------------------------------
+# 2c. Plan-time beat-locked splitting for overlong HANDS_DETAIL / static inserts
+# ---------------------------------------------------------------------------
+
+
+def _beat_analysis(duration: float = 16.0, bpm: float = 120.0) -> Analysis:
+    step = 60.0 / bpm
+    beats = [round(i * step, 3) for i in range(int(duration / step) + 1)]
+    bars = beats[::4]
+    return Analysis(
+        duration=duration,
+        tempo_bpm=bpm,
+        beats=beats,
+        bars=bars,
+        bar_intensity=[0.5] * max(1, len(bars)),
+        vocal_windows=[],
+    )
+
+
+def test_shorten_overlong_hands_detail_option1_extends_neighbor_on_beat() -> None:
+    s1 = _make_shot("s001", 0, 0.0, 2.5, shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    s2 = _make_shot(
+        "s002",
+        1,
+        2.5,
+        8.0,  # 5.5s HANDS_DETAIL (> 3.0s cap)
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Gloved hands adjusting the brass metronome dial.",
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+            camera_move=CameraMove.STATIC,
+            still_scene="Gloved hands adjusting the brass metronome dial.",
+            motion_action="Fingers turn the small brass screw steadily.",
+            is_tight_insert=True,
+        ),
+    )
+    s3 = _make_shot("s003", 2, 8.0, 12.0, shot_type=ShotType.PERFORMANCE, framing=Framing.WIDE)
+    manifest = _make_manifest([s1, s2, s3])
+    cfg = ProjectConfig()
+    cfg.video.max_clip_seconds = 6.0
+    analysis = _beat_analysis(12.0, bpm=120.0)
+
+    planner._shorten_overlong_static_inserts(manifest, cfg, analysis)
+    assert len(manifest.shots) == 3
+    assert s2.duration <= 3.0 + 1e-6
+    assert s2.duration >= 1.5 - 1e-6
+    # Continuous timeline preserved without gaps or overlaps.
+    assert s1.end == pytest.approx(s2.start)
+    assert s2.end == pytest.approx(s3.start)
+    assert s1.duration <= cfg.video.max_clip_seconds + 1e-6
+    assert s3.duration <= cfg.video.max_clip_seconds + 1e-6
+    # Boundary landed on an analysis beat.
+    assert any(abs(s2.start - b) < 1e-3 for b in analysis.beats)
+
+
+def test_shorten_overlong_hands_detail_option2a_enables_allow_cuts_when_supported() -> None:
+    # Neighbors are already at max_clip_seconds so Option 1 cannot absorb time.
+    s1 = _make_shot("s001", 0, 0.0, 6.0, shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    s2 = _make_shot(
+        "s002",
+        1,
+        6.0,
+        12.0,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+            camera_move=CameraMove.STATIC,
+            still_scene="Hands resting beside the metronome.",
+            motion_action="Fingers tap once on the wood.",
+            is_tight_insert=True,
+        ),
+    )
+    manifest = _make_manifest([s1, s2])
+    cfg = ProjectConfig()
+    cfg.video.max_clip_seconds = 6.0
+    cfg.profiles["i2v"] = ProfileEntryConfig(
+        workflow="i2v.json",
+        capabilities=ProfileCapabilities(
+            modality="video",
+            supports_internal_cuts=True,
+            max_static_insert_seconds=3.0,
+        ),
+    )
+
+    planner._shorten_overlong_static_inserts(manifest, cfg, _beat_analysis(12.0))
+    assert len(manifest.shots) == 2
+    assert s2.allow_cuts is True
+
+
+def test_shorten_overlong_hands_detail_option2b_splits_into_coverage_group() -> None:
+    s1 = _make_shot("s001", 0, 0.0, 6.0, shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    s2 = _make_shot(
+        "s002",
+        1,
+        6.0,
+        12.0,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+            camera_move=CameraMove.STATIC,
+            still_scene="Hands turning a rusted brass key in a lock.",
+            motion_action="Thumb turns the key gently.",
+            is_tight_insert=True,
+        ),
+    )
+    manifest = _make_manifest([s1, s2])
+    cfg = ProjectConfig()
+    cfg.video.max_clip_seconds = 6.0
+    cfg.profiles["i2v"] = ProfileEntryConfig(
+        workflow="i2v.json",
+        capabilities=ProfileCapabilities(
+            modality="video",
+            supports_internal_cuts=False,
+            max_static_insert_seconds=3.0,
+        ),
+    )
+
+    planner._shorten_overlong_static_inserts(manifest, cfg, _beat_analysis(12.0))
+    assert len(manifest.shots) == 3
+    hands_shot = next(s for s in manifest.shots if s.id == "s002")
+    companion = manifest.shots[-1]
+    assert hands_shot.duration <= 3.0 + 1e-6
+    assert companion.duration >= 1.5 - 1e-6
+    assert hands_shot.coverage_group
+    assert companion.coverage_group == hands_shot.coverage_group
+    assert hands_shot.coverage_cut_times
+    assert (
+        companion.spec is not None
+        and companion.spec.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    )
+    # Exact continuous timeline across all 3 shots.
+    assert manifest.shots[0].start == pytest.approx(0.0)
+    assert manifest.shots[0].end == pytest.approx(manifest.shots[1].start)
+    assert manifest.shots[1].end == pytest.approx(manifest.shots[2].start)
+    assert manifest.shots[2].end == pytest.approx(12.0)
+
+
+def test_shorten_overlong_static_inserts_ignores_short_lipsync_and_ordinary_broll() -> None:
+    short_hands = _make_shot(
+        "s001",
+        0,
+        0.0,
+        2.5,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+            camera_move=CameraMove.STATIC,
+            still_scene="Hands holding a ticket stub.",
+            motion_action="Fingers fold the edge.",
+        ),
+    )
+    long_lipsync = _make_shot(
+        "s002",
+        1,
+        2.5,
+        8.0,
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            face_visibility=FaceVisibilityMode.FRONTAL,
+            camera_move=CameraMove.STATIC,
+            still_scene="Singer faces camera in warm key light.",
+            motion_action="Sings steadily into the lens.",
+        ),
+    )
+    ordinary_broll = _make_shot(
+        "s003",
+        2,
+        8.0,
+        13.5,
+        shot_type=ShotType.BROLL,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Rain streaks down a glass station window.",
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            face_visibility=FaceVisibilityMode.NONE,
+            camera_move=CameraMove.STATIC,
+            still_scene="Rain streaks down a glass station window.",
+            motion_action="Droplets slide slowly down the pane.",
+            is_tight_insert=True,
+        ),
+    )
+    manifest = _make_manifest([short_hands, long_lipsync, ordinary_broll])
+    planner._shorten_overlong_static_inserts(manifest, ProjectConfig(), _beat_analysis(13.5))
+    assert [s.id for s in manifest.shots] == ["s001", "s002", "s003"]
+    assert short_hands.duration == pytest.approx(2.5)
+    assert long_lipsync.duration == pytest.approx(5.5)
+    assert ordinary_broll.duration == pytest.approx(5.5)
+
+
+# ---------------------------------------------------------------------------
+# 2c. Consolidated check_shot_invariants + AST prompt-writer CI check
+# ---------------------------------------------------------------------------
+
+
+def test_check_shot_invariants_passes_clean_shots_and_catches_all_violations() -> None:
+    manifest = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
+    for shot in manifest.shots:
+        compiled = compile_shot_for_qc(manifest, shot, kind=AssetKind.STILL)
+        issues = check_shot_invariants(manifest, shot, compiled)
+        assert [i for i in issues if i.severity == "error"] == [], f"{shot.id}: {issues}"
+
+    # 1. Framing inequality + missing leading label + governed budget drop + audio jargon.
+    shot = _make_shot("s010", 0, 0.0, 3.0, shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP)
+    shot.lyrics = ""
+    shot.wardrobe = "nonexistent_wardrobe"
+    other_lip = _make_shot(
+        "s009", 1, 3.0, 6.0, shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP
+    )
+    other_lip.lyrics = "Hold the light"
+    bad_manifest = _make_manifest([shot, other_lip])
+    bad_compiled = CompiledAttempt(
+        shot_id=shot.id,
+        kind=AssetKind.STILL,
+        shot_type=ShotType.LIPSYNC,
+        framing=Framing.WIDE,
+        camera_move=CameraMove.ORBIT,
+        face_visibility=FaceVisibilityMode.REAR,
+        mouth_state=MouthStateMode.CLOSED,
+        generator_prompt="Random scene without framing label synced on the snare hit.",
+        budget_drops=["prompt_budget:budget:framing->governed_over_budget"],
+    )
+    caps = ProfileCapabilities(modality="video", supports_camera_motion=False)
+    issues = check_shot_invariants(
+        bad_manifest,
+        shot,
+        bad_compiled,
+        caps,
+        lipsync_widest=Framing.MEDIUM_CLOSE,
+    )
+    rules = {i.rule for i in issues}
+    assert "invariant_compiled_framing_mismatch" in rules
+    assert "invariant_missing_framing_label" in rules
+    assert "invariant_lipsync_framing_floor" in rules
+    assert "invariant_lipsync_face_visibility" in rules
+    assert "invariant_lipsync_mouth_state" in rules
+    assert "invariant_lipsync_missing_lyrics" in rules
+    assert "invariant_stationary_camera_capability" in rules
+    assert "invariant_invalid_wardrobe" in rules
+    assert "governed_over_budget" in rules
+    assert "audio_jargon_in_visual_prompt" in rules
+
+    # 2. HANDS_DETAIL duration cap + face anchor leak + camera move + mouth state.
+    hands_shot = _make_shot(
+        "s011", 1, 3.0, 8.5, shot_type=ShotType.PERFORMANCE, framing=Framing.CLOSE_UP
+    )
+    update_shot_spec(
+        hands_shot,
+        face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+        identity_anchor_mode=IdentityAnchorMode.FULL,
+    )
+    hands_compiled = CompiledAttempt(
+        shot_id=hands_shot.id,
+        kind=AssetKind.VIDEO,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        camera_move=CameraMove.SLOW_PULL_BACK,
+        face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+        mouth_state=MouthStateMode.SINGING,
+        is_hands_detail=True,
+        bound_ref_roles=["reference_image", "reference_face"],
+        generator_prompt="Close-up of hands pulling away. Always: sharp jawline.",
+    )
+    hands_issues = check_shot_invariants(
+        _make_manifest([hands_shot]),
+        hands_shot,
+        hands_compiled,
+        ProfileCapabilities(modality="video", max_static_insert_seconds=3.0),
+    )
+    hands_rules = {i.rule for i in hands_issues}
+    assert "invariant_hands_detail_anchor_leak" in hands_rules
+    assert "invariant_hands_detail_mouth" in hands_rules
+    assert "invariant_hands_detail_camera" in hands_rules
+    assert "invariant_hands_detail_duration_cap" in hands_rules
+
+    # 3. BROLL no-character & resting-prop invariant.
+    broll_shot = _make_shot(
+        "s012",
+        2,
+        8.5,
+        11.0,
+        shot_type=ShotType.BROLL,
+        framing=Framing.CLOSE_UP,
+        props=["brass_metronome"],
+    )
+    broll_compiled = CompiledAttempt(
+        shot_id=broll_shot.id,
+        kind=AssetKind.STILL,
+        shot_type=ShotType.BROLL,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.NONE,
+        bound_ref_roles=["reference_image"],
+        still_scene="Morgan watches the brass metronome in motion on the desk.",
+        generator_prompt="Close-up. Morgan watches the brass metronome in motion on the desk.",
+    )
+    broll_rules = {
+        i.rule
+        for i in check_shot_invariants(_make_manifest([broll_shot]), broll_shot, broll_compiled)
+    }
+    assert "invariant_broll_character_ref" in broll_rules
+    assert "invariant_broll_unbound_cast" in broll_rules
+    assert "invariant_broll_prop_not_resting" in broll_rules
+
+
+def test_check_prompt_writers_passes_repo_and_catches_illegal_mutations(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    script = repo_root / "scripts" / "check_prompt_writers.py"
+
+    # 1. Real repository must pass cleanly.
+    ok = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    # 2. Synthetic violations must be caught; update_shot_spec and spec-inclusive model_copy pass.
+    src_dir = tmp_path / "src" / "mvdirector" / "generation"
+    src_dir.mkdir(parents=True)
+    bad_file = src_dir / "runner.py"
+    bad_file.write_text(
+        "\n".join(
+            [
+                "def bad(shot, prompt):",
+                "    shot.still_prompt = 'direct write'",
+                "    shot.framing = 'wide'",
+                "    shot.model_copy(update={'framing': 'close_up'})",
+                "    prompt = f'{prompt} extra tail'",
+                "    return prompt",
+                "",
+                "def good(shot):",
+                "    update_shot_spec(shot, framing='wide', still_scene='clean')",
+                "    shot.model_copy(update={'framing': 'close_up', 'spec': shot.spec})",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bad = subprocess.run(
+        [sys.executable, str(script), "--root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 1
+    out = bad.stdout + bad.stderr
+    assert "direct assignment to '.still_prompt'" in out
+    assert "direct assignment to '.framing'" in out
+    assert "without 'spec'" in out
+    assert "post-render string concatenation" in out
+    assert "good" not in out
+
+
+def test_migrate_legacy_shot_handles_edge_cases() -> None:
+    s = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        still_prompt="Close-up of fingers tapping a wooden desk, face out of frame.",
+        motion_prompt="Steady hold.",
+    )
+    spec = migrate_legacy_shot(s)
+    assert spec.face_visibility is FaceVisibilityMode.HANDS_DETAIL
+    assert spec.is_tight_insert is True
+
+
+def test_qa_cut2_split_unique_audio_slice_no_lipsync_stretch_long_id_and_redos() -> None:
+    """QA Pass 1 regressions: unique audio slice, no LIPSYNC stretch, long IDs, ReDoS linearity."""
+    import time
+
+    from mvdirector.planning.renderer import _scrub_prose_body_crops, _scrub_prose_framing
+
+    # 1. HANDS_DETAIL boxed between two LIPSYNC shots must NOT stretch a LIPSYNC neighbor;
+    #    must split via Option 2b with a unique companion audio_slice.path and safe <=64-char IDs.
+    long_id = "s_" + "a" * 54
+    lip_prev = _make_shot("s001", 0, 0.0, 3.0, shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP)
+    lip_prev.lyrics = "Line one"
+    hands = _make_shot(
+        long_id,
+        1,
+        3.0,
+        9.0,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+            camera_move=CameraMove.STATIC,
+            still_scene="Gloved hands turning a brass lock.",
+            motion_action="Fingers turn the latch.",
+            is_tight_insert=True,
+        ),
+    )
+    lip_next = _make_shot(
+        "s003", 2, 9.0, 12.0, shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP
+    )
+    lip_next.lyrics = "Line two"
+    manifest = _make_manifest([lip_prev, hands, lip_next])
+    planner._shorten_overlong_static_inserts(manifest, ProjectConfig(), _beat_analysis(12.0))
+    assert len(manifest.shots) == 4
+    assert lip_prev.duration == pytest.approx(3.0)
+    assert lip_next.duration == pytest.approx(3.0)
+    comp = manifest.shots[2]
+    assert len(comp.id) <= 64
+    assert len(comp.coverage_group) <= 64
+    assert comp.audio_slice.path != hands.audio_slice.path
+    assert comp.audio_slice.path.endswith(f"{comp.id}.wav")
+
+    # 2. Single-shot overlong HANDS_DETAIL manifest with empty beats splits safely with no crash.
+    solo = _make_shot(
+        "s099",
+        0,
+        0.0,
+        6.0,
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        spec=ShotSpec(
+            framing=Framing.CLOSE_UP,
+            face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+            camera_move=CameraMove.STATIC,
+            still_scene="Hands resting on keys.",
+            motion_action="Fingers press softly.",
+        ),
+    )
+    solo_manifest = _make_manifest([solo])
+    planner._shorten_overlong_static_inserts(solo_manifest, ProjectConfig(), analysis=None)
+    assert len(solo_manifest.shots) == 2
+    assert solo_manifest.shots[0].end == pytest.approx(solo_manifest.shots[1].start)
+    assert solo_manifest.shots[1].audio_slice.path != solo_manifest.shots[0].audio_slice.path
+
+    # 3. update_shot_spec rejects unknown/mass-assignment fields via StrictModel extra='forbid'.
+    with pytest.raises(ValueError):
+        update_shot_spec(solo, injected_field="evil")
+
+    # 4. Adversarial ReDoS inputs against new renderer scrubbing regexes execute in <0.1s linearly.
+    adversarial = [
+        "from just above " + "soft-spun " * 1500 + "collar",
+        "wide " * 2000 + "smile",
+        "full-body " * 1500 + "silhouette",
+        "framed from the " + "upper " * 1500 + "edge",
+        "Elena's " + "head and shoulders " * 500 + "glow.",
+    ]
+    t0 = time.perf_counter()
+    for text in adversarial:
+        _ = _scrub_prose_framing(text)
+        _ = _scrub_prose_body_crops(text)
+    assert (time.perf_counter() - t0) < 0.25

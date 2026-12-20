@@ -236,8 +236,10 @@ def test_vision_qc_cache_rejudges_changed_still_or_spec(tmp_path: Path) -> None:
     assert run() == 1
 
     # Edited shot prompt changes the specification the judge scores against.
+    from mvdirector.models import update_shot_spec
+
     manifest = Manifest.model_validate_json((proj / "manifest.json").read_text(encoding="utf-8"))
-    manifest.shots[1].still_prompt = "Crowded neon street"
+    update_shot_spec(manifest.shots[1], still_scene="Crowded neon street")
     (proj / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
     assert run() == 1
     assert run() == 0

@@ -19,6 +19,8 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from mvdirector.models import (
+    AssetKind,
+    CameraMove,
     FaceVisibilityMode,
     Framing,
     Manifest,
@@ -27,11 +29,13 @@ from mvdirector.models import (
     ShotType,
 )
 from mvdirector.planning.age import AgeBand, age_band_from_text
-from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE
+from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE, _FRAMING_PHRASES
 from mvdirector.planning.telemetry import compute_vocal_coverage
 
 if TYPE_CHECKING:
+    from mvdirector.comfy.profiles import ProfileCapabilities
     from mvdirector.models import Analysis
+    from mvdirector.planning.compiled import CompiledAttempt
 
 LintSeverity = Literal["error", "warning"]
 LintModality = Literal["still", "motion", "manifest", "bible", "asset"]
@@ -1475,6 +1479,348 @@ def lint_budget_clamps(
                     snippet=str(getattr(clamp, "axis", ""))[:80],
                 )
             )
+    return issues
+
+
+_FRAMING_ORDER: tuple[Framing, ...] = (
+    Framing.CLOSE_UP,
+    Framing.MEDIUM_CLOSE,
+    Framing.MEDIUM,
+    Framing.WIDE,
+)
+_BROLL_ACTIVE_PROP_RE = re.compile(
+    r"\b(?:in\s+motion|held\s+in\s+(?:a|an|the|his|her|their)?\s*hands?|"
+    r"gripped\s+by\s+(?:a|an|the|his|her|their)?\s*hands?|"
+    r"wielded\s+by|grasped\s+by)\b",
+    re.IGNORECASE,
+)
+
+
+def check_shot_invariants(
+    manifest: Manifest,
+    shot: Shot,
+    compiled: CompiledAttempt,
+    capabilities: ProfileCapabilities | None = None,
+    *,
+    lipsync_widest: Framing = Framing.MEDIUM_CLOSE,
+) -> list[LintIssue]:
+    """Consolidated deterministic invariant checker over ``(manifest, shot, compiled)``.
+
+    Checks:
+    1. Framing equality across ``shot``, ``shot.spec``, and ``compiled``, plus leading still
+       framing label when structured rendering owns the prompt.
+    2. ``LIPSYNC`` floors (framing <= ``lipsync_widest``, mouth visible & singing, non-empty
+       lyrics when other lip-sync shots exist).
+    3. ``HANDS_DETAIL`` invariants (no facial/hair ``Always:`` leak, ``mouth_state == NONE``,
+       ``camera_move == STATIC``, duration <= ``max_static_insert_seconds`` unless intercut).
+    4. ``supports_camera_motion == False`` => ``STATIC`` with no camera travel.
+    5. ``BROLL`` no-character / resting-prop invariant.
+    6. Primary/secondary/flashback wardrobe state validity.
+    7. Zero governed prompt budget drops.
+    8. Audio-production jargon backstop.
+    """
+    issues: list[LintIssue] = []
+    modality: LintModality = "still" if compiled.kind is AssetKind.STILL else "motion"
+    gen_prompt = compiled.generator_prompt or ""
+    gen_low = gen_prompt.lower()
+
+    # 1. Framing equality + leading shot-size label on structured stills.
+    spec = shot.spec
+    if spec is not None and spec.framing is not None and spec.framing is not shot.framing:
+        issues.append(
+            LintIssue(
+                rule="invariant_framing_sync",
+                severity="error",
+                shot_id=shot.id,
+                modality=modality,
+                message=(
+                    f"shot.framing ({shot.framing.value}) disagrees with shot.spec.framing "
+                    f"({spec.framing.value})."
+                ),
+            )
+        )
+    if (
+        spec is not None
+        and spec.framing is not None
+        and not any("framing" in c for c in compiled.clamps)
+        and compiled.framing is not spec.framing
+    ):
+        issues.append(
+            LintIssue(
+                rule="invariant_compiled_framing_mismatch",
+                severity="error",
+                shot_id=shot.id,
+                modality=modality,
+                message=(
+                    f"compiled.framing ({compiled.framing.value}) disagrees with "
+                    f"shot.spec.framing ({spec.framing.value}) without a clamp."
+                ),
+            )
+        )
+    if compiled.kind is AssetKind.STILL and not compiled.user_owned and gen_prompt:
+        expected_label = _FRAMING_PHRASES[compiled.framing].lower()
+        if expected_label not in gen_low:
+            issues.append(
+                LintIssue(
+                    rule="invariant_missing_framing_label",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"Compiled still prompt is missing governed framing label "
+                        f"{expected_label!r}."
+                    ),
+                )
+            )
+
+    # 2. LIPSYNC floors.
+    if shot.type is ShotType.LIPSYNC:
+        if _FRAMING_ORDER.index(compiled.framing) > _FRAMING_ORDER.index(lipsync_widest):
+            issues.append(
+                LintIssue(
+                    rule="invariant_lipsync_framing_floor",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=(
+                        f"LIPSYNC compiled framing {compiled.framing.value} exceeds widest "
+                        f"allowed {lipsync_widest.value}."
+                    ),
+                )
+            )
+        if compiled.face_visibility in _MOUTH_HIDING_VISIBILITY:
+            issues.append(
+                LintIssue(
+                    rule="invariant_lipsync_face_visibility",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=(
+                        f"LIPSYNC shot has mouth-hiding face_visibility="
+                        f"{compiled.face_visibility.value}."
+                    ),
+                )
+            )
+        if not shot.lock_mouth and compiled.mouth_state is not MouthStateMode.SINGING:
+            issues.append(
+                LintIssue(
+                    rule="invariant_lipsync_mouth_state",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=(
+                        f"LIPSYNC shot has mouth_state={compiled.mouth_state.value} "
+                        "(expected singing)."
+                    ),
+                )
+            )
+        lipsync_total = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
+        if lipsync_total > 1 and not (shot.lyrics or "").strip():
+            issues.append(
+                LintIssue(
+                    rule="invariant_lipsync_missing_lyrics",
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message="LIPSYNC shot has empty lyrics despite other lip-sync shots existing.",
+                )
+            )
+
+    # 3. HANDS_DETAIL invariants (anchors, mouth, camera, duration cap).
+    if compiled.face_visibility is FaceVisibilityMode.HANDS_DETAIL:
+        if "always:" in gen_low:
+            issues.append(
+                LintIssue(
+                    rule="invariant_hands_detail_anchor_leak",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message="HANDS_DETAIL prompt leaked facial/identity 'Always:' invariants.",
+                )
+            )
+        if compiled.mouth_state is not MouthStateMode.NONE:
+            issues.append(
+                LintIssue(
+                    rule="invariant_hands_detail_mouth",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=(
+                        f"HANDS_DETAIL shot must have mouth_state=none (got "
+                        f"{compiled.mouth_state.value})."
+                    ),
+                )
+            )
+        if compiled.camera_move is not CameraMove.STATIC:
+            issues.append(
+                LintIssue(
+                    rule="invariant_hands_detail_camera",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=(
+                        f"HANDS_DETAIL shot must use static camera (got "
+                        f"{compiled.camera_move.value})."
+                    ),
+                )
+            )
+        max_insert = (
+            float(capabilities.max_static_insert_seconds) if capabilities is not None else 3.0
+        )
+        if (
+            shot.duration > max_insert + 1e-3
+            and not shot.allow_cuts
+            and not (shot.coverage_group or "").strip()
+        ):
+            issues.append(
+                LintIssue(
+                    rule="invariant_hands_detail_duration_cap",
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=(
+                        f"HANDS_DETAIL shot duration {shot.duration:.2f}s exceeds "
+                        f"max_static_insert_seconds ({max_insert:.2f}s) without intercut."
+                    ),
+                )
+            )
+
+    # 4. Model capability supports_camera_motion == False => STATIC.
+    supports_cam = (
+        capabilities.supports_camera_motion
+        if capabilities is not None
+        else compiled.supports_camera_motion
+    )
+    if not supports_cam and (
+        compiled.camera_move is not CameraMove.STATIC or compiled.has_camera_travel
+    ):
+        issues.append(
+            LintIssue(
+                rule="invariant_stationary_camera_capability",
+                severity="error",
+                shot_id=shot.id,
+                modality=modality,
+                message=(
+                    "Profile declares supports_camera_motion=false, but compiled intent "
+                    f"carries camera_move={compiled.camera_move.value} / "
+                    f"has_camera_travel={compiled.has_camera_travel}."
+                ),
+            )
+        )
+
+    # 5. BROLL no-character & resting-prop invariant.
+    if shot.type is ShotType.BROLL:
+        if any(
+            r == "reference_image" or r.startswith("reference_") for r in compiled.bound_ref_roles
+        ):
+            issues.append(
+                LintIssue(
+                    rule="invariant_broll_character_ref",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message="BROLL shot must not bind character reference images.",
+                )
+            )
+        if manifest.characters and not shot.characters and not shot.character:
+            from mvdirector.planning import planner as _planner
+
+            leaked_cast = _planner._broll_mentions_cast(
+                f"{compiled.still_scene} {compiled.motion_action}",
+                manifest.characters,
+            )
+            if leaked_cast:
+                issues.append(
+                    LintIssue(
+                        rule="invariant_broll_unbound_cast",
+                        severity="error",
+                        shot_id=shot.id,
+                        modality=modality,
+                        message=(
+                            f"BROLL shot names unbound cast member(s): {', '.join(leaked_cast)}."
+                        ),
+                    )
+                )
+        if shot.props and (m := _BROLL_ACTIVE_PROP_RE.search(compiled.still_scene or "")):
+            issues.append(
+                LintIssue(
+                    rule="invariant_broll_prop_not_resting",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality="still",
+                    message=(
+                        f"BROLL shot with props must stage props resting untouched, not "
+                        f"{m.group(0)!r}."
+                    ),
+                    snippet=_excerpt(compiled.still_scene, m),
+                )
+            )
+
+    # 6. Primary, secondary & flashback wardrobe validity.
+    if shot.type.shows_singer:
+        lead_char = manifest.shot_character(shot)
+        if shot.wardrobe and lead_char.wardrobe and lead_char.state(shot.wardrobe) is None:
+            issues.append(
+                LintIssue(
+                    rule="invariant_invalid_wardrobe",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=f"Shot wardrobe {shot.wardrobe!r} does not exist on primary character.",
+                )
+            )
+        for cid, wid in shot.character_wardrobes.items():
+            char_obj = manifest.characters.get(cid)
+            if char_obj is not None and char_obj.wardrobe and char_obj.state(wid) is None:
+                issues.append(
+                    LintIssue(
+                        rule="invariant_invalid_secondary_wardrobe",
+                        severity="error",
+                        shot_id=shot.id,
+                        modality=modality,
+                        message=(
+                            f"character_wardrobes[{cid!r}]={wid!r} does not exist on character "
+                            f"{cid!r}."
+                        ),
+                    )
+                )
+
+    # 7. Zero governed budget drops.
+    for code in compiled.budget_drops:
+        if "governed" in code:
+            issues.append(
+                LintIssue(
+                    rule="governed_over_budget",
+                    severity="error",
+                    shot_id=shot.id,
+                    modality=modality,
+                    message=f"Priority budget dropped a governed clause: {code}",
+                    snippet=code,
+                )
+            )
+
+    # 8. Audio-jargon backstop.
+    if (
+        gen_prompt
+        and (aj := _AUDIO_PRODUCTION_JARGON_RE.search(gen_prompt))
+        and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(
+            f"{compiled.still_scene} {compiled.motion_action} {gen_prompt}"
+        )
+    ):
+        issues.append(
+            LintIssue(
+                rule="audio_jargon_in_visual_prompt",
+                severity="warning",
+                shot_id=shot.id,
+                modality=modality,
+                message=(
+                    f"Compiled prompt contains audio-production jargon ({aj.group(0)!r}); "
+                    "describe visible physical movement instead."
+                ),
+                snippet=_excerpt(gen_prompt, aj),
+            )
+        )
+
     return issues
 
 

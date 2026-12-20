@@ -155,16 +155,16 @@ Hard ShotSpec rules:
    On stationary lip-sync profiles, use static.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
    none (for b-roll).
-5. still_scene (and still_prompt): <= 40 words describing subject pose, expression, blocking,
-   and focal prop interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves,
-   or global lighting polarity inside still_scene.
-6. motion_action (and motion_prompt): <= 25 words describing ONE continuous physical action matching
-   the song's actual energy (dynamic for high-energy songs, restrained for ballads). NEVER write
-   camera moves ("camera orbits", "locked-off camera") or mouth-state instructions inside
-   motion_action — typed fields render those cleanly without contradiction. Scale motion complexity
-   to shot duration: on ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up,
-   medium_close, or medium framing and write ONE concise instantaneous beat (<= 15 words, 1
-   sentence) with no sequential phases or slow extended camera travel.
+5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
+   interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
+   lighting polarity inside still_scene.
+6. motion_action: <= 25 words describing ONE continuous physical action matching the song's actual
+   energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves
+   ("camera orbits", "locked-off camera") or mouth-state instructions inside motion_action — typed
+   fields render those cleanly without contradiction. Scale motion complexity to shot duration: on
+   ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium
+   framing and write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential
+   phases or slow extended camera travel.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
    flashback shots, populate character_wardrobes for multi-character wardrobe states, and write

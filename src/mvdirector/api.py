@@ -2536,12 +2536,10 @@ def regenerate_still(
                             else RetryStrategy.NEW_SEED
                         )
                     if prompt_override is not None and prompt_override.strip():
+                        from mvdirector.models import update_shot_spec
+
                         cleaned_override = prompt_override.strip()
-                        target_shot.still_prompt = cleaned_override
-                        if target_shot.spec is not None:
-                            target_shot.spec = target_shot.spec.model_copy(
-                                update={"still_scene": cleaned_override}
-                            )
+                        update_shot_spec(target_shot, still_scene=cleaned_override)
                     target_shot.video.reset(
                         project.config.attempt_budget(target_shot.start), supersede=True
                     )

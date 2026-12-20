@@ -308,10 +308,17 @@ def test_tight_object_insert_prioritizes_prop_plate_and_drops_wide_room_plate(
     # Case 1: PERFORMANCE tight prop insert drops wide room set_image & set_spot_image,
     # drops face.png, and keeps reference indices aligned with actual workflow slot order
     # (reference_image -> slot 1 / @image1, prop_image -> slot 2 / @image2).
+    from mvdirector.models import FaceVisibilityMode, update_shot_spec
+
     perf_shot = manifest.shots[0]
     perf_shot.type = ShotType.PERFORMANCE
-    perf_shot.framing = Framing.CLOSE_UP
-    perf_shot.still_prompt = "Tight detail shot of gloved fingers holding the Brass Watch."
+    update_shot_spec(
+        perf_shot,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+        is_tight_insert=True,
+        still_scene="Tight detail shot of gloved fingers holding the Brass Watch.",
+    )
 
     still_tpl = _make_template(
         "still",
@@ -358,6 +365,8 @@ def test_tight_object_insert_prioritizes_prop_plate_and_drops_wide_room_plate(
     assert "spatial spot plate" not in perf_prompt
 
     # Case 2: BROLL tight object insert drops wide room set_image so prop_image wins.
+    from mvdirector.models import ShotSpec
+
     broll_insert = perf_shot.model_copy(
         update={
             "id": "s002",
@@ -367,6 +376,12 @@ def test_tight_object_insert_prioritizes_prop_plate_and_drops_wide_room_plate(
             "character": None,
             "characters": [],
             "still_prompt": "Close-up insert of the Brass Watch resting on dark oak.",
+            "spec": ShotSpec(
+                framing=Framing.CLOSE_UP,
+                face_visibility=FaceVisibilityMode.NONE,
+                is_tight_insert=True,
+                still_scene="Close-up insert of the Brass Watch resting on dark oak.",
+            ),
             "still": AssetState(attempts_allowed=2),
         }
     )
@@ -406,12 +421,19 @@ def test_reference_routing_negative_boundaries_preserve_face_and_set_plates(
         RunBudget(10),
     )
 
+    from mvdirector.models import FaceVisibilityMode, ShotSpec
+
     # 1. Frontal portrait holding a prop MUST keep reference_face AND set_image.
     portrait = manifest.shots[0].model_copy(
         update={
             "type": ShotType.PERFORMANCE,
             "framing": Framing.CLOSE_UP,
             "still_prompt": "Close-up portrait of Elena's face beside the Brass Watch.",
+            "spec": ShotSpec(
+                framing=Framing.CLOSE_UP,
+                face_visibility=FaceVisibilityMode.FRONTAL,
+                still_scene="Close-up portrait of Elena's face beside the Brass Watch.",
+            ),
         }
     )
     refs_portrait = runner._still_reference_paths(portrait, paths["set_plate"], template=tpl)
@@ -423,6 +445,11 @@ def test_reference_routing_negative_boundaries_preserve_face_and_set_plates(
             "type": ShotType.LIPSYNC,
             "framing": Framing.CLOSE_UP,
             "still_prompt": "Close-up of Elena singing while fingers hold the Brass Watch.",
+            "spec": ShotSpec(
+                framing=Framing.CLOSE_UP,
+                face_visibility=FaceVisibilityMode.FRONTAL,
+                still_scene="Close-up of Elena singing while fingers hold the Brass Watch.",
+            ),
         }
     )
     refs_ls = runner._still_reference_paths(lipsync, paths["set_plate"], template=tpl)
@@ -435,6 +462,13 @@ def test_reference_routing_negative_boundaries_preserve_face_and_set_plates(
             "framing": Framing.CLOSE_UP,
             "still_prompt": (
                 "Close-up frontal portrait: warm rim light from behind traces her hair."
+            ),
+            "spec": ShotSpec(
+                framing=Framing.CLOSE_UP,
+                face_visibility=FaceVisibilityMode.FRONTAL,
+                still_scene=(
+                    "Close-up frontal portrait: warm rim light from behind traces her hair."
+                ),
             ),
         }
     )
@@ -449,6 +483,11 @@ def test_reference_routing_negative_boundaries_preserve_face_and_set_plates(
             "character": None,
             "characters": [],
             "still_prompt": "Wide establishing view of the empty jazz club.",
+            "spec": ShotSpec(
+                framing=Framing.WIDE,
+                face_visibility=FaceVisibilityMode.NONE,
+                still_scene="Wide establishing view of the empty jazz club.",
+            ),
         }
     )
     refs_broll = runner._still_reference_paths(broll_wide, paths["set_plate"], template=tpl)
@@ -464,6 +503,12 @@ def test_reference_routing_negative_boundaries_preserve_face_and_set_plates(
             "character": None,
             "characters": [],
             "still_prompt": "Close-up detail shot of the Brass Watch on the bar.",
+            "spec": ShotSpec(
+                framing=Framing.CLOSE_UP,
+                face_visibility=FaceVisibilityMode.NONE,
+                is_tight_insert=True,
+                still_scene="Close-up detail shot of the Brass Watch on the bar.",
+            ),
         }
     )
     refs_detail = runner._still_reference_paths(explicit_detail, paths["set_detail"], template=tpl)

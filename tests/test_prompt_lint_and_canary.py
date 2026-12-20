@@ -95,10 +95,12 @@ def test_prompt_linter_clean_prompt_passes_without_false_positives() -> None:
 
 
 def test_prompt_linter_flags_lipsync_wide_framing() -> None:
+    from mvdirector.models import update_shot_spec
+
     manifest = build_canary_manifest(CANARY_TRACKS[0])
-    wide_lip = manifest.shots[1].model_copy(
-        update={"type": ShotType.LIPSYNC, "framing": Framing.WIDE}
-    )
+    wide_lip = manifest.shots[1].model_copy(deep=True)
+    wide_lip.type = ShotType.LIPSYNC
+    update_shot_spec(wide_lip, framing=Framing.WIDE)
     issues = lint_shot_prompts(
         manifest,
         wide_lip,

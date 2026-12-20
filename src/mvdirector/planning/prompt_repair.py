@@ -40,6 +40,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     VideoRole,
+    update_shot_spec,
 )
 from mvdirector.planning import prompts
 from mvdirector.planning.glitch_guard import (
@@ -270,27 +271,22 @@ def _dedup_tokens(items: Sequence[str]) -> list[str]:
 
 
 def _apply_stationary_lipsync_constraint(shot: Shot) -> bool:
-    """Apply stationary lip-sync motion constraint and sync ``shot.spec``."""
-    changed = False
-    constrained_motion = prompts.constrain_stationary_lipsync_motion(shot.motion_prompt)
-    if constrained_motion != shot.motion_prompt:
-        shot.motion_prompt = constrained_motion
-        changed = True
-    if shot.spec is not None:
-        spec_updates: dict[str, Any] = {}
-        if shot.spec.camera_move not in (None, CameraMove.STATIC):
-            spec_updates["camera_move"] = CameraMove.STATIC
-        if shot.spec.motion_action and prompts.has_camera_or_subject_travel(
-            shot.spec.motion_action
-        ):
-            clean_action = prompts.constrain_stationary_lipsync_motion(shot.spec.motion_action)
-            clean_action = _strip_motion_trespass(clean_action)
-            if clean_action != shot.spec.motion_action:
-                spec_updates["motion_action"] = clean_action
-        if spec_updates:
-            shot.spec = shot.spec.model_copy(update=spec_updates)
-            changed = True
-    return changed
+    """Apply stationary lip-sync motion constraint via ``update_shot_spec``."""
+    spec = shot.spec
+    if spec is None:
+        return False
+    spec_updates: dict[str, Any] = {}
+    if spec.camera_move is not CameraMove.STATIC:
+        spec_updates["camera_move"] = CameraMove.STATIC
+    if spec.motion_action and prompts.has_camera_or_subject_travel(spec.motion_action):
+        clean_action = prompts.constrain_stationary_lipsync_motion(spec.motion_action)
+        clean_action = _strip_motion_trespass(clean_action)
+        if clean_action != spec.motion_action:
+            spec_updates["motion_action"] = clean_action
+    if spec_updates:
+        update_shot_spec(shot, **spec_updates)
+        return True
+    return False
 
 
 def _sync_demoted_performance_spec(shot: Shot) -> None:
@@ -306,7 +302,7 @@ def _sync_demoted_performance_spec(shot: Shot) -> None:
         if cleaned != shot.spec.motion_action:
             updates["motion_action"] = cleaned
     if updates:
-        shot.spec = shot.spec.model_copy(update=updates)
+        update_shot_spec(shot, **updates)
 
 
 def _snapshot_shot(shot: Shot) -> _ShotSnapshot:
@@ -321,10 +317,21 @@ def _snapshot_shot(shot: Shot) -> _ShotSnapshot:
 
 
 def _restore_shot(shot: Shot, snap: _ShotSnapshot) -> None:
-    shot.still_prompt = snap.still_prompt
-    shot.motion_prompt = snap.motion_prompt
-    shot.spec = snap.spec.model_copy(deep=True) if snap.spec is not None else None
-    shot.framing = snap.framing
+    if snap.spec is not None:
+        shot.spec = snap.spec.model_copy(deep=True)
+        update_shot_spec(
+            shot,
+            framing=snap.framing,
+            still_scene=snap.spec.still_scene,
+            motion_action=snap.spec.motion_action,
+        )
+    else:
+        update_shot_spec(
+            shot,
+            framing=snap.framing,
+            still_scene=snap.still_prompt,
+            motion_action=snap.motion_prompt,
+        )
     shot.type = snap.shot_type
     shot.lock_mouth = snap.lock_mouth
 
@@ -456,7 +463,7 @@ def _run_pass_a_deterministic_repair(
                 shot.characters = list(leaked_cast)
                 shot.character = leaked_cast[0]
                 if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
-                    shot.spec = shot.spec.model_copy(update={"mouth_state": MouthStateMode.CLOSED})
+                    update_shot_spec(shot, mouth_state=MouthStateMode.CLOSED)
                 _mark(shot.id)
 
         # 1c. Reconcile unambiguous wardrobe look-tag drift against still prose.
@@ -480,18 +487,15 @@ def _run_pass_a_deterministic_repair(
 
         # 2. Typed ShotSpec lip-sync Tier 0 consistency (never relaxes Tier 0).
         if shot.type is ShotType.LIPSYNC:
-            if _FRAMING_ORDER.index(shot.framing) > _FRAMING_ORDER.index(lipsync_widest):
-                shot.framing = lipsync_widest
-                if shot.spec is not None:
-                    shot.spec = shot.spec.model_copy(update={"framing": lipsync_widest})
-                _mark(shot.id)
+            spec_updates: dict[str, Any] = {}
+            cur_framing = (
+                shot.spec.framing
+                if shot.spec is not None and shot.spec.framing is not None
+                else shot.framing
+            )
+            if _FRAMING_ORDER.index(cur_framing) > _FRAMING_ORDER.index(lipsync_widest):
+                spec_updates["framing"] = lipsync_widest
             if shot.spec is not None:
-                spec_updates: dict[str, Any] = {}
-                if shot.spec.framing is not None and _FRAMING_ORDER.index(
-                    shot.spec.framing
-                ) > _FRAMING_ORDER.index(lipsync_widest):
-                    spec_updates["framing"] = lipsync_widest
-                    shot.framing = lipsync_widest
                 if (
                     shot.spec.face_visibility is not None
                     and shot.spec.face_visibility in _MOUTH_HIDING_VISIBILITY
@@ -499,9 +503,9 @@ def _run_pass_a_deterministic_repair(
                     spec_updates["face_visibility"] = FaceVisibilityMode.FRONTAL
                 if not shot.lock_mouth and shot.spec.mouth_state is MouthStateMode.CLOSED:
                     spec_updates["mouth_state"] = MouthStateMode.SINGING
-                if spec_updates:
-                    shot.spec = shot.spec.model_copy(update=spec_updates)
-                    _mark(shot.id)
+            if spec_updates:
+                update_shot_spec(shot, **spec_updates)
+                _mark(shot.id)
 
         # 3. Stationary lip-sync motion sync (reusing shipped constrain_stationary_lipsync_motion).
         if (
@@ -546,25 +550,7 @@ def _run_pass_a_deterministic_repair(
                 if deduped_neg != shot.spec.negative_additions:
                     spec_updates["negative_additions"] = deduped_neg
             if spec_updates:
-                shot.spec = shot.spec.model_copy(update=spec_updates)
-                _mark(shot.id)
-
-        # Clean legacy prose fields as well when they contain hygiene/budget issues.
-        if needs_prose_scrub and shot.still_prompt:
-            cleaned_still = _clean_grammar(shot.still_prompt)
-            cleaned_still = _trim_to_sentence_budget(
-                cleaned_still, max_words=max_still_words, max_chars=max_prompt_chars
-            )
-            if cleaned_still != shot.still_prompt:
-                shot.still_prompt = cleaned_still
-                _mark(shot.id)
-        if needs_prose_scrub and shot.motion_prompt:
-            cleaned_motion = _clean_grammar(shot.motion_prompt)
-            cleaned_motion = _trim_to_sentence_budget(
-                cleaned_motion, max_words=max_motion_words, max_chars=max_prompt_chars
-            )
-            if cleaned_motion != shot.motion_prompt:
-                shot.motion_prompt = cleaned_motion
+                update_shot_spec(shot, **spec_updates)
                 _mark(shot.id)
 
     # 5. Diversify runs of >3 consecutive identical-framing stationary lip-sync shots when safe.
@@ -590,10 +576,7 @@ def _run_pass_a_deterministic_repair(
                         if shot.framing is Framing.CLOSE_UP
                         else Framing.CLOSE_UP
                     )
-                    shot.framing = alt
-                    if shot.spec is not None:
-                        shot.spec = shot.spec.model_copy(update={"framing": alt})
-                    _planner._reconcile_shot_framing_prompts(shot)
+                    update_shot_spec(shot, framing=alt)
                     _mark(shot.id)
                     prev_framing = alt
                     run_count = 1
@@ -889,7 +872,6 @@ def repair_manifest_prompts(
                         pass_b_rolled_back.append(sid)
                     continue
 
-                _planner._reconcile_shot_framing_prompts(shot)
                 if sid not in pass_b_repaired:
                     pass_b_repaired.append(sid)
                 if post_err > 0:

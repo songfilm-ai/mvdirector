@@ -439,9 +439,11 @@ def test_pass_a_reuses_shipped_lipsync_helpers_and_diversifies_stationary_framin
     assert sliver.spec is not None and sliver.spec.mouth_state is MouthStateMode.CLOSED
 
     # Stationary lip-sync motion constrained & spec synced to STATIC.
+    from mvdirector.planning import prompts as _prompts
+
     assert manifest.shots[0].spec is not None
     assert manifest.shots[0].spec.camera_move is CameraMove.STATIC
-    assert "locked-off" in manifest.shots[0].motion_prompt.lower()
+    assert "locked-off" in _prompts.compose_motion_prompt(manifest, manifest.shots[0]).lower()
 
     # First 3 consecutive CLOSE_UP shots stay CLOSE_UP; 4th (>3) diversifies to MEDIUM_CLOSE.
     assert manifest.shots[0].framing is Framing.CLOSE_UP
@@ -450,12 +452,14 @@ def test_pass_a_reuses_shipped_lipsync_helpers_and_diversifies_stationary_framin
     assert manifest.shots[3].framing is Framing.MEDIUM_CLOSE
 
     # Non-stationary lip-sync profiles must NOT have framing runs auto-diversified.
+    from mvdirector.models import update_shot_spec
+
     mobile_manifest = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
     mobile_cfg = ProjectConfig()
     for idx in range(4):
         sh = mobile_manifest.shots[idx]
         sh.type = ShotType.LIPSYNC
-        sh.framing = Framing.CLOSE_UP
+        update_shot_spec(sh, framing=Framing.CLOSE_UP)
         sh.singers = ["lead"]
         sh.lyrics = f"Line {idx}"
     repair_manifest_prompts(mobile_manifest, config=mobile_cfg, analysis=analysis, llm=None)
@@ -882,8 +886,8 @@ def test_pass_b_reapplies_stationary_lipsync_constraint_after_rewrite() -> None:
 
     report = repair_manifest_prompts(manifest, config=config, llm=_ReintroducingTravelLLM())
     assert shot.id in report.pass_b_repaired_shot_ids
-    assert "locked-off" in shot.motion_prompt.lower()
     assert shot.spec is not None and shot.spec.camera_move is CameraMove.STATIC
+    assert "locked-off" in prompts.compose_motion_prompt(manifest, shot).lower()
     assert not prompts.has_camera_or_subject_travel(shot.spec.motion_action)
 
 

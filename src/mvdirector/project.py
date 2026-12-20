@@ -351,6 +351,16 @@ class Project:
                         merged_dict[key] = asset_dict
                     else:
                         merged_dict[key] = copy.deepcopy(val)
+                # Forward partial top-level framing/prompt updates into spec when spec was omitted.
+                if "spec" not in updates and isinstance(merged_dict.get("spec"), dict):
+                    spec_dict = dict(merged_dict["spec"])
+                    if "framing" in updates and updates["framing"] is not None:
+                        spec_dict["framing"] = copy.deepcopy(updates["framing"])
+                    if "still_prompt" in updates and updates["still_prompt"] is not None:
+                        spec_dict["still_scene"] = copy.deepcopy(updates["still_prompt"])
+                    if "motion_prompt" in updates and updates["motion_prompt"] is not None:
+                        spec_dict["motion_action"] = copy.deepcopy(updates["motion_prompt"])
+                    merged_dict["spec"] = spec_dict
                 fresh.shots[idx] = Shot.model_validate(merged_dict)
                 mutated = True
 

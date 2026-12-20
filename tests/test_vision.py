@@ -244,11 +244,16 @@ def test_still_with_wrong_costume_is_rejected_even_when_the_face_matches(manifes
 def test_broll_exclusion_violation_like_minute_hand_is_a_hard_qc_failure(manifest, png):
     """Even when sharpness and artifact_free are 1.0, failing vision_spec rejects the still."""
     config = ProjectConfig()
+    from mvdirector.models import update_shot_spec
+
     clock_shot = _shot(ShotType.BROLL, None)
-    clock_shot.framing = Framing.MEDIUM
-    clock_shot.still_prompt = (
-        "Dust motes floating in shafts of light revealing a large silent grandfather clock, "
-        "no minute hand, tarnished brass."
+    update_shot_spec(
+        clock_shot,
+        framing=Framing.MEDIUM,
+        still_scene=(
+            "Dust motes floating in shafts of light revealing a large silent grandfather clock, "
+            "no minute hand, tarnished brass."
+        ),
     )
     verdict = VisionVerdict(
         spec_match=0.2,

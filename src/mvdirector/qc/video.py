@@ -33,7 +33,11 @@ from mvdirector.models import (
     ShotType,
     VideoRole,
 )
-from mvdirector.planning.compiled import CompiledAttempt, compile_shot_for_qc
+from mvdirector.planning.compiled import (
+    CompiledAttempt,
+    compile_shot_for_qc,
+    shot_staging_hides_mouth,
+)
 from mvdirector.qc import continuity as continuity_mod
 from mvdirector.qc import lipsync
 from mvdirector.qc.common import (
@@ -403,6 +407,7 @@ class VideoQC:
             shot.type is ShotType.LIPSYNC
             and shot.video_role not in MOUTH_HIDDEN_VIDEO_ROLES
             and not eff_compiled.mouth_hidden
+            and not shot_staging_hides_mouth(shot)
         ):
             checks += self._lipsync_checks(
                 frames,

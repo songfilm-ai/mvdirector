@@ -330,11 +330,15 @@ def test_solo_face_fallback_skips_rear_view_shots_and_aliased_front_paths(tmp_pa
     runner = _make_runner(proj, manifest, tpl)
 
     # Rear-view non-lipsync performance shots must not inject a frontal face close-up.
-    rear_shot = shot.model_copy(
-        update={
-            "type": ShotType.PERFORMANCE,
-            "still_prompt": "Wide shot from behind looking away from camera down the hall.",
-        }
+    from mvdirector.models import FaceVisibilityMode, update_shot_spec
+
+    rear_shot = shot.model_copy(deep=True)
+    rear_shot.type = ShotType.PERFORMANCE
+    update_shot_spec(
+        rear_shot,
+        framing=Framing.WIDE,
+        face_visibility=FaceVisibilityMode.REAR,
+        still_scene="From behind looking away from camera down the hall.",
     )
     rear_refs = runner._still_reference_paths(rear_shot, plate=None)
     assert [(param, role) for param, role, _ in rear_refs] == [

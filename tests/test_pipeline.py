@@ -499,8 +499,12 @@ def _fallback_run(planned, sample_png, *, fallback):
 
 def test_a_singing_shot_that_cannot_be_made_becomes_a_performance_shot(planned, sample_png):
     project, manifest, shot, events = _fallback_run(planned, sample_png, fallback=True)
+    from mvdirector.models import MouthStateMode
+    from mvdirector.planning import prompts
+
     assert shot.type is ShotType.PERFORMANCE and shot.fallback_from is ShotType.LIPSYNC
-    assert "not singing" in shot.motion_prompt
+    assert shot.spec is not None and shot.spec.mouth_state is MouthStateMode.CLOSED
+    assert "mouth remains closed" in prompts.compose_motion_prompt(manifest, shot).lower()
     assert shot.video.status is AssetStatus.PASSED and len(shot.video.attempts) == 5
     assert [a.strategy for a in shot.video.attempts] == [
         RetryStrategy.INITIAL,

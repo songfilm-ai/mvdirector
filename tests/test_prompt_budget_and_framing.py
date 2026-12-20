@@ -383,7 +383,10 @@ def test_lipsync_opening_framing_reconciliation_still_respects_lipsync_widest() 
     )
     planner._apply_creative(shot, wide_creative, bible, lipsync_widest=Framing.MEDIUM_CLOSE)
     assert shot.framing is Framing.MEDIUM_CLOSE
-    assert "medium close-up" in shot.still_prompt.lower()
+    assert shot.spec is not None and shot.spec.framing is Framing.MEDIUM_CLOSE
+    assert "wide shot" not in shot.still_prompt.lower()
+    rendered_mc = prompts.compose_still_prompt(_make_manifest(shot), shot)
+    assert "medium close-up" in rendered_mc.lower()
 
 
 def test_opening_framing_echo_quotes_and_single_set_plate_broll_edge_cases() -> None:
@@ -536,7 +539,10 @@ def test_general_framing_contradictions_detect_and_reconcile() -> None:
     )
     planner._apply_creative(wide_face_shot, creative_wide_face, bible)
     assert wide_face_shot.framing is Framing.MEDIUM_CLOSE
-    assert "medium close-up" in wide_face_shot.still_prompt.lower()
+    assert wide_face_shot.spec is not None and wide_face_shot.spec.framing is Framing.MEDIUM_CLOSE
+    assert "wide shot" not in wide_face_shot.still_prompt.lower()
+    rendered_wf = prompts.compose_still_prompt(_make_manifest(wide_face_shot), wide_face_shot)
+    assert "medium close-up" in rendered_wf.lower()
     assert planner.detect_framing_contradictions(wide_face_shot) == []
 
     # Negative control: genuine wide full-body performance shot stays WIDE.

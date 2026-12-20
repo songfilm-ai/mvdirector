@@ -81,6 +81,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     VideoRole,
+    update_shot_spec,
 )
 from mvdirector.planning import prompts
 from mvdirector.planning.compiled import (
@@ -656,7 +657,6 @@ def _apply_cutaway_snapshot(shot: Shot, snap: _CutawayShotSnapshot) -> None:
     shot.type = snap.type
     shot.continuity = snap.continuity
     shot.setting = snap.setting
-    shot.framing = snap.framing
     shot.camera_angle = snap.camera_angle
     shot.look_direction = snap.look_direction
     shot.ots_shoulder = snap.ots_shoulder
@@ -668,9 +668,21 @@ def _apply_cutaway_snapshot(shot: Shot, snap: _CutawayShotSnapshot) -> None:
     shot.singers = list(snap.singers)
     shot.wardrobe = snap.wardrobe
     shot.character_wardrobes = dict(snap.character_wardrobes)
-    shot.still_prompt = snap.still_prompt
-    shot.motion_prompt = snap.motion_prompt
-    shot.spec = snap.spec.model_copy(deep=True) if snap.spec is not None else None
+    if snap.spec is not None:
+        shot.spec = snap.spec.model_copy(deep=True)
+        update_shot_spec(
+            shot,
+            framing=snap.framing,
+            still_scene=snap.spec.still_scene,
+            motion_action=snap.spec.motion_action,
+        )
+    else:
+        update_shot_spec(
+            shot,
+            framing=snap.framing,
+            still_scene=snap.still_prompt,
+            motion_action=snap.motion_prompt,
+        )
     shot.still = snap.still.model_copy(deep=True)
     shot.image_role = snap.image_role
     shot.video_role = snap.video_role
@@ -7537,16 +7549,13 @@ class ShotRunner:
             shot.singers = []
             shot.requires_audio_input = False
             shot.video_role = VideoRole.MULTI_REF_PERFORMANCE
-            shot.motion_prompt = prompts.PERFORMANCE_MOTION
-            if shot.spec is not None:
-                from mvdirector.models import MouthStateMode
+            from mvdirector.models import MouthStateMode
 
-                shot.spec = shot.spec.model_copy(
-                    update={
-                        "motion_action": "The singer moves naturally with the music.",
-                        "mouth_state": MouthStateMode.CLOSED,
-                    }
-                )
+            update_shot_spec(
+                shot,
+                motion_action="The singer moves naturally with the music.",
+                mouth_state=MouthStateMode.CLOSED,
+            )
             # Retire the lip-sync takes: they are not candidates for the performance shot, and
             # an INITIAL take opened after an earlier still replacement would otherwise be read
             # as the fallback boundary, pulling a lip-sync clip into the performance pass.

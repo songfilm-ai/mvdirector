@@ -341,7 +341,9 @@ def test_planner_batch_context_includes_continuity_camera_motion_and_bans() -> N
         cast_wardrobes=None,
         llm=_CapturingLLM(),  # type: ignore[arg-type]
     )
-    assert out["s002"].camera_angle == "low three-quarter"
+    from mvdirector.models import CameraAnglePreset
+
+    assert out["s002"].camera_angle is CameraAnglePreset.LOW_ANGLE
     assert out["s002"].camera_side == "left"
     prompt_text = captured[0]
     assert "LEARNED PRODUCTION RULES:" in prompt_text

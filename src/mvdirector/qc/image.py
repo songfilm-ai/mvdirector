@@ -122,8 +122,8 @@ def _is_context_relaxed_wide(
     if effective_framing is not Framing.WIDE or is_distant:
         return False
     raw_prompt = (
-        (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
-        or shot.still.prompt_override
+        shot.still.prompt_override
+        or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
         or shot.still_prompt
         or shot.motion_prompt
         or ""

@@ -2612,6 +2612,17 @@ class Shot(StrictModel):
         return validate_safe_id(value, "shot id")
 
     @model_validator(mode="after")
+    def _backfill_legacy_spec(self) -> Shot:
+        """One-way v1 -> v2 backfill so every loaded ``Shot`` carries a typed ``ShotSpec``.
+
+        Fires only when ``spec is None`` (covering both ``Project.load_manifest`` and direct
+        ``Manifest.model_validate`` / ``model_validate_json`` loaders without touching v2 shots).
+        """
+        if self.spec is None:
+            self.spec = migrate_legacy_shot(self)
+        return self
+
+    @model_validator(mode="after")
     def _check_timeline(self) -> Shot:
         """Reject a backwards shot span.
 
@@ -2676,6 +2687,37 @@ class Shot(StrictModel):
 
     def asset(self, kind: AssetKind) -> AssetState:
         return self.still if kind is AssetKind.STILL else self.video
+
+
+def migrate_legacy_shot(shot: Shot) -> ShotSpec:
+    """One-way v1 -> v2 ``ShotSpec`` backfill for legacy shots loaded with ``spec=None``."""
+    from mvdirector.planning.compiled import migrate_legacy_shot as _migrate
+
+    return _migrate(shot)
+
+
+def update_shot_spec(shot: Shot, **updates: Any) -> ShotSpec:
+    """Update ``shot.spec`` and sync legacy export fields strictly one-way.
+
+    Never writes full compiled prompts back into ``still_prompt`` or ``motion_prompt``, and always
+    validates updated fields through ``ShotSpec`` rather than mutating in place.
+    """
+    base = shot.spec if shot.spec is not None else migrate_legacy_shot(shot)
+    clean_updates = dict(updates)
+    if clean_updates:
+        payload = {field: getattr(base, field) for field in ShotSpec.model_fields}
+        payload.update(clean_updates)
+        updated = ShotSpec.model_validate(payload)
+    else:
+        updated = base
+    shot.spec = updated
+    if "framing" in clean_updates and updated.framing is not None:
+        shot.framing = updated.framing
+    if "still_scene" in clean_updates:
+        shot.still_prompt = updated.still_scene
+    if "motion_action" in clean_updates:
+        shot.motion_prompt = updated.motion_action
+    return updated
 
 
 class WardrobeState(StrictModel):

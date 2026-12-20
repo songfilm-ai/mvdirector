@@ -55,7 +55,6 @@ from mvdirector.planning.planner import (
     WardrobeReply,
     _default_setup_for_section,
     _enforce_section_scale_progression,
-    _reconcile_tight_framing_prompt,
     _scrub_literal_traps,
     build_manifest,
 )
@@ -1986,7 +1985,13 @@ def test_descending_scale_progression_preserved_and_widened_prose_reconciled() -
         Framing.MEDIUM,
         Framing.WIDE,
     ]
-    assert "close-up" not in shots[-1].still_prompt.lower()
+    assert shots[-1].spec is not None and shots[-1].spec.framing is Framing.WIDE
+    rendered_last = prompts.compose_still_prompt(
+        Manifest(title="Scale", duration=16.0, fps=24, visual_bible=bible, shots=shots),
+        shots[-1],
+    )
+    assert rendered_last.startswith("Wide shot")
+    assert "close-up" not in rendered_last.lower()
 
 
 def test_scrub_literal_traps_single_pass_avoids_double_substitution() -> None:
@@ -2366,12 +2371,18 @@ def test_r2_bug4_framing_reconciliation_syncs_motion_prompt_and_broll_still_prom
     ]
     _enforce_section_scale_progression(shots, bible, Framing.MEDIUM_CLOSE)
     assert shots[1].framing is Framing.WIDE
-    assert "close-up" not in shots[1].still_prompt.lower()
-    assert "close-up" not in shots[1].motion_prompt.lower()
-    assert "uninhabited" in shots[1].still_prompt.lower()
+    assert shots[1].spec is not None and shots[1].spec.framing is Framing.WIDE
+    broll_manifest = Manifest(
+        title="BrollScale", duration=8.0, fps=24, visual_bible=bible, shots=shots
+    )
+    rendered_still = prompts.compose_still_prompt(broll_manifest, shots[1])
+    rendered_motion = prompts.compose_motion_prompt(broll_manifest, shots[1])
+    assert rendered_still.startswith("Wide shot")
+    assert "close-up" not in rendered_still.lower()
+    assert "uninhabited" in rendered_still.lower()
     for human_crop in ("full-body", "head-and-shoulders", "waist up", "chest up"):
-        assert human_crop not in shots[1].still_prompt.lower()
-        assert human_crop not in shots[1].motion_prompt.lower()
+        assert human_crop not in rendered_still.lower()
+        assert human_crop not in rendered_motion.lower()
 
 
 def test_r3_bug2_reconcile_framing_prose_waist_up_and_tight_crop_transitions() -> None:
@@ -2419,46 +2430,54 @@ def test_r3_bug2_reconcile_framing_prose_waist_up_and_tight_crop_transitions() -
     ]
     _enforce_section_scale_progression(shots, bible, Framing.MEDIUM_CLOSE)
     assert shots[1].framing is Framing.WIDE
-    assert "waist up" not in shots[1].still_prompt.lower()
-    assert "waist up" not in shots[1].motion_prompt.lower()
+    assert shots[1].spec is not None and shots[1].spec.framing is Framing.WIDE
 
     manifest = Manifest(title="CropCheck", duration=8.0, fps=24, visual_bible=bible, shots=shots)
     composed = prompts.compose_still_prompt(manifest, shots[1])
+    composed_motion = prompts.compose_motion_prompt(manifest, shots[1])
     assert "waist up" not in composed.lower()
+    assert "waist up" not in composed_motion.lower()
 
-    # CLOSE_UP -> MEDIUM_CLOSE clamping must not leave "Head-and-shoulders" behind.
-    duet_text = _reconcile_tight_framing_prompt(
-        "Head-and-shoulders shot of Alice and Bob singing together.",
-        Framing.MEDIUM_CLOSE,
-        shows_singer=True,
+    # CLOSE_UP -> MEDIUM_CLOSE rendering must not leave "Head-and-shoulders" behind.
+    from mvdirector.models import update_shot_spec
+
+    duet_shot = shots[0].model_copy(deep=True)
+    update_shot_spec(
+        duet_shot,
+        framing=Framing.MEDIUM_CLOSE,
+        still_scene="Head-and-shoulders shot of Alice and Bob singing together.",
     )
+    duet_text = prompts.compose_still_prompt(manifest, duet_shot)
     assert "head-and-shoulders" not in duet_text.lower()
-    assert duet_text.startswith("From the chest up")
+    assert duet_text.startswith("Medium close-up")
 
-    # WIDE -> CLOSE_UP must preserve sentence-initial capitalization on lower-crop replacement.
-    tight_text = _reconcile_tight_framing_prompt(
-        "From the waist up, the singer walks.",
-        Framing.CLOSE_UP,
-        shows_singer=True,
+    # WIDE -> CLOSE_UP renders head-and-shoulders and strips lower-crop prose cleanly.
+    tight_shot = shots[0].model_copy(deep=True)
+    update_shot_spec(
+        tight_shot,
+        framing=Framing.CLOSE_UP,
+        still_scene="From the waist up, the singer walks.",
     )
-    assert tight_text.startswith("Head-and-shoulders")
+    tight_text = prompts.compose_still_prompt(manifest, tight_shot)
+    assert tight_text.startswith("Close-up")
+    assert "waist up" not in tight_text.lower()
 
-    # CLOSE_UP -> MEDIUM rewrites tight crop to waist-up while preserving case.
-    med_text = _reconcile_tight_framing_prompt(
-        "Head-and-shoulders of the singer at the window.",
-        Framing.MEDIUM,
-        shows_singer=True,
+    # CLOSE_UP -> MEDIUM renders waist-up and strips tight head-and-shoulders prose.
+    med_shot = shots[0].model_copy(deep=True)
+    update_shot_spec(
+        med_shot,
+        framing=Framing.MEDIUM,
+        still_scene="Head-and-shoulders of the singer at the window.",
     )
-    assert med_text.startswith("From the waist up")
+    med_text = prompts.compose_still_prompt(manifest, med_shot)
+    assert med_text.startswith("Medium shot")
     assert "head-and-shoulders" not in med_text.lower()
 
-    # BROLL (shows_singer=False) updates shot labels only and never injects human crops.
-    for target in (Framing.WIDE, Framing.MEDIUM, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP):
-        broll_out = _reconcile_tight_framing_prompt(
-            "Close-up of a teacup on the sill.",
-            target,
-            shows_singer=False,
-        )
+    # BROLL (shows_singer=False) renders framing cleanly without injecting human crops into scene.
+    from mvdirector.planning.renderer import _scrub_prose_framing
+
+    for _target in (Framing.WIDE, Framing.MEDIUM, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP):
+        broll_out = _scrub_prose_framing("Close-up of a teacup on the sill.")
         for human_crop in ("full-body", "head-and-shoulders", "waist up", "chest up"):
             assert human_crop not in broll_out.lower()
 
@@ -2615,40 +2634,51 @@ def test_r4_bug1_standalone_full_body_roundtrip_contradiction_in_build_manifest(
 
 
 def test_r4_bug1_reconcile_narrowing_standalone_full_body_across_tighter_framings() -> None:
-    """Narrowing standalone 'Full-body' prose must rewrite for MEDIUM/MEDIUM_CLOSE/CLOSE_UP."""
-    for target, expected_sub in (
-        (Framing.MEDIUM, "From the waist up"),
-        (Framing.MEDIUM_CLOSE, "From the chest up"),
-        (Framing.CLOSE_UP, "Head-and-shoulders"),
+    """Narrowing standalone 'Full-body' prose strips full-body at render time."""
+    from mvdirector.models import update_shot_spec
+    from mvdirector.planning.renderer import _scrub_prose_framing
+
+    bible = VisualBible(style="cinematic 35mm", palette="cobalt", lighting="backlit")
+    base_shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        section="Intro",
+        type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        still_prompt="Full-body, Elena leans on the rail.",
+        motion_prompt="Full-body, Elena moves slowly.",
+        audio_slice={"path": "a.wav", "start": 0.0, "end": 4.0, "head_handle": 0.0},
+        num_frames=97,
+    )
+    manifest = Manifest(
+        title="NarrowCheck", duration=4.0, fps=24, visual_bible=bible, shots=[base_shot]
+    )
+
+    for target, expected_prefix in (
+        (Framing.MEDIUM, "Medium shot"),
+        (Framing.MEDIUM_CLOSE, "Medium close-up"),
+        (Framing.CLOSE_UP, "Close-up"),
     ):
-        reconciled = _reconcile_tight_framing_prompt(
-            "Full-body, Elena leans on the rail.",
-            target,
-            shows_singer=True,
+        shot = base_shot.model_copy(deep=True)
+        update_shot_spec(shot, framing=target, still_scene="Full-body, Elena leans on the rail.")
+        rendered = prompts.compose_still_prompt(manifest, shot)
+        assert "full-body" not in rendered.lower()
+        assert rendered.startswith(expected_prefix)
+
+        update_shot_spec(
+            shot, framing=target, still_scene="Elena stands in a full-body silhouette."
         )
-        assert "full-body" not in reconciled.lower()
-        assert reconciled.startswith(expected_sub)
+        rendered_mid = prompts.compose_still_prompt(manifest, shot)
+        assert "full-body" not in rendered_mid.lower()
+        assert rendered_mid.startswith(expected_prefix)
 
-        mid_sentence = _reconcile_tight_framing_prompt(
-            "Elena stands in a full-body silhouette.",
-            target,
-            shows_singer=True,
-        )
-        assert "full-body" not in mid_sentence.lower()
-        assert expected_sub.lower() in mid_sentence
+    broll_clean = _scrub_prose_framing("Full-body shot of an empty alley.")
+    assert "full-body" not in broll_clean.lower()
+    assert "head-and-shoulders" not in broll_clean.lower()
+    assert "empty alley" in broll_clean.lower()
 
-    broll = _reconcile_tight_framing_prompt(
-        "Full-body shot of an empty alley.",
-        Framing.CLOSE_UP,
-        shows_singer=False,
-    )
-    assert "head-and-shoulders" not in broll.lower()
-    assert broll.startswith("Close-up")
-
-    broll_bare = _reconcile_tight_framing_prompt(
-        "Full-body view of an empty alley.",
-        Framing.MEDIUM_CLOSE,
-        shows_singer=False,
-    )
-    for human_crop in ("head-and-shoulders", "waist up", "chest up"):
+    broll_bare = _scrub_prose_framing("Full-body view of an empty alley.")
+    for human_crop in ("full-body", "head-and-shoulders", "waist up", "chest up"):
         assert human_crop not in broll_bare.lower()

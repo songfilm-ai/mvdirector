@@ -34,9 +34,11 @@ from mvdirector.models import (
     RuleProposal,
     SetDesign,
     Shot,
+    ShotSpec,
     ShotType,
     StrictModel,
     bound_prose,
+    migrate_legacy_shot,
     sanitize_prompt_text,
 )
 
@@ -78,6 +80,8 @@ _NIGHT_HINT_RE = re.compile(
 _CAMERA_ANGLE_MAP: dict[str, CameraAnglePreset] = {
     "eye_level": CameraAnglePreset.EYE_LEVEL,
     "eye level": CameraAnglePreset.EYE_LEVEL,
+    "neutral": CameraAnglePreset.EYE_LEVEL,
+    "straight_on": CameraAnglePreset.EYE_LEVEL,
     "low_angle": CameraAnglePreset.LOW_ANGLE,
     "low angle": CameraAnglePreset.LOW_ANGLE,
     "low": CameraAnglePreset.LOW_ANGLE,
@@ -90,9 +94,16 @@ _CAMERA_ANGLE_MAP: dict[str, CameraAnglePreset] = {
     "dutch_tilt": CameraAnglePreset.DUTCH_TILT,
     "dutch tilt": CameraAnglePreset.DUTCH_TILT,
     "dutch": CameraAnglePreset.DUTCH_TILT,
+    "canted": CameraAnglePreset.DUTCH_TILT,
     "overhead": CameraAnglePreset.OVERHEAD,
     "top_down": CameraAnglePreset.OVERHEAD,
+    "top down": CameraAnglePreset.OVERHEAD,
+    "aerial": CameraAnglePreset.OVERHEAD,
+    "birds_eye": CameraAnglePreset.OVERHEAD,
+    "bird's_eye": CameraAnglePreset.OVERHEAD,
     "worms_eye": CameraAnglePreset.WORMS_EYE,
+    "worm's_eye": CameraAnglePreset.WORMS_EYE,
+    "worms eye": CameraAnglePreset.WORMS_EYE,
     "ground_level": CameraAnglePreset.WORMS_EYE,
 }
 _CAMERA_MOVE_MAP: dict[str, CameraMove] = {
@@ -303,14 +314,94 @@ def parse_camera_angle_preset(raw: str | CameraAnglePreset | None) -> CameraAngl
     norm = raw.strip().lower().replace("-", "_")
     if norm in _CAMERA_ANGLE_MAP:
         return _CAMERA_ANGLE_MAP[norm]
-    for key, preset in _CAMERA_ANGLE_MAP.items():
-        if key in norm:
+    spaced = norm.replace("_", " ")
+    for key, preset in sorted(_CAMERA_ANGLE_MAP.items(), key=lambda kv: len(kv[0]), reverse=True):
+        key_spaced = key.replace("_", " ")
+        if re.search(rf"\b{re.escape(key_spaced)}\b", spaced):
             return preset
     return None
 
 
+_FACE_VISIBILITY_MAP: dict[str, FaceVisibilityMode] = {
+    "frontal": FaceVisibilityMode.FRONTAL,
+    "front": FaceVisibilityMode.FRONTAL,
+    "face": FaceVisibilityMode.FRONTAL,
+    "direct": FaceVisibilityMode.FRONTAL,
+    "to_camera": FaceVisibilityMode.FRONTAL,
+    "eye_contact": FaceVisibilityMode.FRONTAL,
+    "three_quarter": FaceVisibilityMode.THREE_QUARTER,
+    "three_quarters": FaceVisibilityMode.THREE_QUARTER,
+    "3/4": FaceVisibilityMode.THREE_QUARTER,
+    "3_4": FaceVisibilityMode.THREE_QUARTER,
+    "profile": FaceVisibilityMode.PROFILE,
+    "side_profile": FaceVisibilityMode.PROFILE,
+    "side": FaceVisibilityMode.PROFILE,
+    "in_profile": FaceVisibilityMode.PROFILE,
+    "rear": FaceVisibilityMode.REAR,
+    "back": FaceVisibilityMode.REAR,
+    "from_behind": FaceVisibilityMode.REAR,
+    "over_shoulder": FaceVisibilityMode.REAR,
+    "over_the_shoulder": FaceVisibilityMode.REAR,
+    "silhouette": FaceVisibilityMode.SILHOUETTE,
+    "backlit": FaceVisibilityMode.SILHOUETTE,
+    "backlit_silhouette": FaceVisibilityMode.SILHOUETTE,
+    "obscured": FaceVisibilityMode.OBSCURED,
+    "partially_obscured": FaceVisibilityMode.OBSCURED,
+    "hidden": FaceVisibilityMode.OBSCURED,
+    "shadowed": FaceVisibilityMode.OBSCURED,
+    "veiled": FaceVisibilityMode.OBSCURED,
+    "hands_detail": FaceVisibilityMode.HANDS_DETAIL,
+    "hands_only": FaceVisibilityMode.HANDS_DETAIL,
+    "hands": FaceVisibilityMode.HANDS_DETAIL,
+    "macro_hands": FaceVisibilityMode.HANDS_DETAIL,
+    "detail": FaceVisibilityMode.HANDS_DETAIL,
+    "none": FaceVisibilityMode.NONE,
+    "no_face": FaceVisibilityMode.NONE,
+    "broll": FaceVisibilityMode.NONE,
+    "empty": FaceVisibilityMode.NONE,
+    "uninhabited": FaceVisibilityMode.NONE,
+}
+
+_CAMERA_MOVE_PATTERNS: tuple[tuple[re.Pattern[str], CameraMove], ...] = (
+    (
+        re.compile(r"\b(?:push(?:es|ing)?\s+in|push_in|dolly\s+in|dolly_in|zoom\s+in)\b"),
+        CameraMove.SLOW_PUSH_IN,
+    ),
+    (
+        re.compile(r"\b(?:pull(?:s|ing)?\s+back|pull_back|dolly\s+out|dolly_out|zoom\s+out)\b"),
+        CameraMove.SLOW_PULL_BACK,
+    ),
+    (re.compile(r"\b(?:orbit(?:s|ing)?|arc(?:s|ing)?\s+around)\b"), CameraMove.ORBIT),
+    (
+        re.compile(
+            r"\b(?:track(?:s|ing)?\s+(?:lateral(?:ly)?|shot|move|alongside)|lateral\s+track(?:ing)?|lateral\s+move|truck(?:ing)?)\b"
+        ),
+        CameraMove.TRACK_LATERAL,
+    ),
+    (re.compile(r"\b(?:pan(?:s|ning)?\s+left|pan_left)\b"), CameraMove.PAN_LEFT),
+    (
+        re.compile(r"\b(?:pan(?:s|ning)?\s+right|pan_right|slow\s+pan|whip\s+pan|swish\s+pan)\b"),
+        CameraMove.PAN_RIGHT,
+    ),
+    (re.compile(r"\b(?:tilt(?:s|ing)?\s+up|tilt_up|tilt\s+upward)\b"), CameraMove.TILT_UP),
+    (re.compile(r"\b(?:tilt(?:s|ing)?\s+down|tilt_down|tilt\s+downward)\b"), CameraMove.TILT_DOWN),
+    (re.compile(r"\b(?:crane\s+drop|crane_drop|crane\s+down|jib\s+down)\b"), CameraMove.CRANE_DROP),
+    (
+        re.compile(r"\b(?:crane\s+rise|crane_rise|crane\s+up|crane\s+shot|jib\s+up)\b"),
+        CameraMove.CRANE_RISE,
+    ),
+    (re.compile(r"\b(?:handheld|steadicam)\b"), CameraMove.HANDHELD_SUBTLE),
+    (
+        re.compile(
+            r"\b(?:static|locked(?:_off|\s+off)?|stationary|tripod(?:_locked|\s+locked)?|still\s+camera|camera\s+still)\b"
+        ),
+        CameraMove.STATIC,
+    ),
+)
+
+
 def parse_camera_move(raw: str | CameraMove | None) -> CameraMove | None:
-    """Normalize a string or enum camera move to ``CameraMove``."""
+    """Normalize a string or enum camera move to ``CameraMove`` using word-bounded matching."""
     if isinstance(raw, CameraMove):
         return raw
     if not raw:
@@ -318,29 +409,26 @@ def parse_camera_move(raw: str | CameraMove | None) -> CameraMove | None:
     norm = raw.strip().lower().replace("-", "_")
     if norm in _CAMERA_MOVE_MAP:
         return _CAMERA_MOVE_MAP[norm]
-    if "push" in norm or "dolly in" in norm:
-        return CameraMove.SLOW_PUSH_IN
-    if "pull" in norm or "dolly out" in norm:
-        return CameraMove.SLOW_PULL_BACK
-    if "orbit" in norm:
-        return CameraMove.ORBIT
-    if "track" in norm or "lateral" in norm:
-        return CameraMove.TRACK_LATERAL
-    if "pan left" in norm:
-        return CameraMove.PAN_LEFT
-    if "pan right" in norm or "pan" in norm:
-        return CameraMove.PAN_RIGHT
-    if "tilt up" in norm:
-        return CameraMove.TILT_UP
-    if "tilt down" in norm:
-        return CameraMove.TILT_DOWN
-    if "crane" in norm or "jib" in norm:
-        return CameraMove.CRANE_RISE
-    if "handheld" in norm:
-        return CameraMove.HANDHELD_SUBTLE
-    if "static" in norm or "locked" in norm or "still" in norm:
-        return CameraMove.STATIC
+    spaced = norm.replace("_", " ")
+    for pattern, move in _CAMERA_MOVE_PATTERNS:
+        if pattern.search(spaced):
+            return move
     return None
+
+
+def parse_face_visibility(raw: str | FaceVisibilityMode | None) -> FaceVisibilityMode | None:
+    """Normalize a string or enum face visibility value to ``FaceVisibilityMode``."""
+    if isinstance(raw, FaceVisibilityMode):
+        return raw
+    if not raw:
+        return None
+    norm = "_".join(raw.strip().lower().replace("-", " ").split())
+    if norm in _FACE_VISIBILITY_MAP:
+        return _FACE_VISIBILITY_MAP[norm]
+    try:
+        return FaceVisibilityMode(norm)
+    except ValueError:
+        return None
 
 
 def _infer_is_exterior(set_design: SetDesign | None) -> bool:
@@ -412,10 +500,16 @@ _FACE_PRIMARY_RE = re.compile(
 )
 
 
-def _infer_face_visibility_from_text(shot: Shot) -> FaceVisibilityMode:
+def _infer_face_visibility_from_text(
+    shot: Shot, *, still_text: str | None = None
+) -> FaceVisibilityMode:
     if not shot.type.shows_singer:
         return FaceVisibilityMode.NONE
-    raw = shot.still.prompt_override or shot.still_prompt or ""
+    raw = (
+        still_text
+        if still_text is not None
+        else (shot.still.prompt_override or shot.still_prompt or "")
+    )
     text = raw.lower()
     if _REAR_VIEW_TEXT_RE.search(text) and not (
         _OTS_TEXT_RE.search(text) and _OTS_FRONTAL_TEXT_RE.search(text)
@@ -434,8 +528,11 @@ def _infer_face_visibility_from_text(shot: Shot) -> FaceVisibilityMode:
     return FaceVisibilityMode.FRONTAL
 
 
-def _infer_camera_move_from_text(shot: Shot) -> CameraMove:
-    text = (shot.motion_prompt or "").lower()
+def _infer_camera_move_from_text_optional(
+    shot: Shot, *, motion_text: str | None = None
+) -> CameraMove | None:
+    """Return an explicit ``CameraMove`` cue found in legacy motion text, or ``None``."""
+    text = (motion_text if motion_text is not None else (shot.motion_prompt or "")).lower()
     if any(
         k in text
         for k in ("locked-off", "static camera", "stationary camera", "camera remains still")
@@ -462,11 +559,17 @@ def _infer_camera_move_from_text(shot: Shot) -> CameraMove:
         return CameraMove.TILT_UP
     if "tilt down" in text:
         return CameraMove.TILT_DOWN
+    if "crane drop" in text or "crane down" in text:
+        return CameraMove.CRANE_DROP
     if "crane" in text:
         return CameraMove.CRANE_RISE
     if "handheld" in text:
         return CameraMove.HANDHELD_SUBTLE
-    return CameraMove.STATIC
+    return None
+
+
+def _infer_camera_move_from_text(shot: Shot) -> CameraMove:
+    return _infer_camera_move_from_text_optional(shot) or CameraMove.STATIC
 
 
 def filter_lighting_for_set(
@@ -747,35 +850,25 @@ def _pick_highest_priority(
 def _resolve_somber_vocal_mood(
     manifest: Manifest,
     shot: Shot,
-    *,
-    still_base: str,
-    motion_base: str,
+    spec: ShotSpec,
 ) -> bool:
-    """Resolve whether a shot carries a somber vocal mood without regex-scanning v2 prose.
+    """Resolve whether a shot carries a somber vocal mood from typed spec + section/song tone.
 
     Precedence:
-    1. Explicit ``shot.spec.smile_intended`` typed boolean (True opts out; False forces somber).
-    2. Legacy ``spec is None`` explicit unnegated smile opt-out.
-    3. Section beat emotion (supports dark-to-light arcs).
-    4. Song interpretation tone (plus legacy ``spec is None`` prose fallback).
+    1. Explicit ``spec.smile_intended`` typed boolean (True opts out; False forces somber).
+    2. Section beat emotion (supports dark-to-light arcs).
+    3. Song interpretation tone.
     """
     from mvdirector.planning.prompts import (
         _NEGATED_UPBEAT_RE,
-        _SMILE_RE,
         _SOMBER_MOOD_RE,
         _UPBEAT_MOOD_RE,
     )
 
-    spec = shot.spec
-    if spec is not None and spec.smile_intended is True:
+    if spec.smile_intended is True:
         return False
-    if spec is not None and spec.smile_intended is False:
+    if spec.smile_intended is False:
         return True
-
-    if spec is None:
-        shot_text = f"{still_base} {motion_base}"
-        if _SMILE_RE.search(_NEGATED_UPBEAT_RE.sub("", shot_text)):
-            return False
 
     interp = manifest.visual_bible.interpretation
     sec_norm = (shot.section or "").strip().lower()
@@ -795,9 +888,27 @@ def _resolve_somber_vocal_mood(
         if _UPBEAT_MOOD_RE.search(tone_clean):
             return False
         mood_parts.append(tone_clean)
-    if spec is None:
-        mood_parts.append(f"{still_base} {motion_base}")
     return bool(_SOMBER_MOOD_RE.search(" ".join(mood_parts)))
+
+
+def effective_shot_still_scene(shot: Shot) -> str:
+    """Return the effective still scene text using the resolver's override precedence."""
+    override = (shot.still.prompt_override or "").strip()
+    if override:
+        return override
+    if shot.spec is not None and shot.spec.still_scene.strip():
+        return shot.spec.still_scene.strip()
+    return (shot.still_prompt or "").strip()
+
+
+def effective_shot_motion_action(shot: Shot) -> str:
+    """Return the effective motion action text using the resolver's override precedence."""
+    override = (shot.video.prompt_override or "").strip()
+    if override:
+        return override
+    if shot.spec is not None and shot.spec.motion_action.strip():
+        return shot.spec.motion_action.strip()
+    return (shot.motion_prompt or "").strip()
 
 
 def resolve_shot_intent(
@@ -824,7 +935,7 @@ def resolve_shot_intent(
     # Deterministic order: lowest priority number (highest precedence) first.
     all_overlays.sort(key=lambda ov: ov.priority)
 
-    spec = shot.spec
+    spec = shot.spec if shot.spec is not None else migrate_legacy_shot(shot)
     set_design = manifest.visual_bible.find_set(shot.setting)
     chapter = manifest.find_chapter(shot.chapter_id) if shot.chapter_id else None
     is_exterior = _infer_is_exterior(set_design)
@@ -836,30 +947,8 @@ def resolve_shot_intent(
     framing_candidates: list[tuple[int, str, Framing | None]] = [
         (ov.priority, ov.source, ov.framing) for ov in all_overlays if ov.framing is not None
     ]
-    if spec is not None and spec.framing is not None:
+    if spec.framing is not None:
         framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.framing))
-    elif spec is None:
-        from mvdirector.planning import prompts as _prompts
-
-        legacy_still = (shot.still.prompt_override or shot.still_prompt or "").strip()
-        legacy_motion = (shot.video.prompt_override or shot.motion_prompt or "").strip()
-        legacy_non_portrait = shot.type is ShotType.PERFORMANCE and (
-            _prompts.is_rear_view_prompt(legacy_still)
-            or _prompts.is_silhouette_prompt(legacy_still)
-            or _prompts.is_hands_detail_prompt(legacy_still)
-            or (
-                shot.framing is Framing.CLOSE_UP
-                and _prompts.is_macro_detail_prompt(legacy_still)
-                and not _prompts.has_unnegated_face_focus(legacy_still)
-            )
-        )
-        legacy_framing = _prompts.effective_shot_framing(
-            shot,
-            legacy_still,
-            secondary_text=legacy_motion,
-            non_portrait_performance=legacy_non_portrait,
-        )
-        framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.framing", legacy_framing))
     else:
         framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.framing", shot.framing))
     picked_framing = _pick_highest_priority(framing_candidates)
@@ -903,14 +992,8 @@ def resolve_shot_intent(
         for ov in all_overlays
         if ov.camera_move is not None
     ]
-    if spec is not None and spec.camera_move is not None:
+    if spec.camera_move is not None:
         move_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.camera_move))
-    else:
-        inferred_mv = _infer_camera_move_from_text(shot)
-        if inferred_mv is not CameraMove.STATIC or not any(
-            ov.camera_move is not None for ov in all_overlays
-        ):
-            move_candidates.append((PRIORITY_GLOBAL_DEFAULT, "inferred_motion", inferred_mv))
     move_candidates.append((PRIORITY_GLOBAL_DEFAULT, "default", CameraMove.STATIC))
     picked_move = _pick_highest_priority(move_candidates)
     assert picked_move is not None
@@ -942,11 +1025,15 @@ def resolve_shot_intent(
         for ov in all_overlays
         if ov.face_visibility is not None
     ]
-    if spec is not None and spec.face_visibility is not None:
+    if spec.face_visibility is not None:
         face_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.face_visibility))
     else:
         face_candidates.append(
-            (PRIORITY_GLOBAL_DEFAULT, "inferred_still", _infer_face_visibility_from_text(shot))
+            (
+                PRIORITY_GLOBAL_DEFAULT,
+                "default",
+                FaceVisibilityMode.FRONTAL if shot.type.shows_singer else FaceVisibilityMode.NONE,
+            )
         )
     picked_face = _pick_highest_priority(face_candidates)
     face_visibility: FaceVisibilityMode = (
@@ -1043,16 +1130,8 @@ def resolve_shot_intent(
         raw_still_override = shot.raw_override.still
         raw_motion_override = shot.raw_override.motion
 
-    still_base = (
-        (shot.still.prompt_override or "")
-        or (spec.still_scene if spec is not None and spec.still_scene else "")
-        or (shot.still_prompt or "")
-    )
-    motion_base = (
-        (shot.video.prompt_override or "")
-        or (spec.motion_action if spec is not None and spec.motion_action else "")
-        or (shot.motion_prompt or "")
-    )
+    still_base = (shot.still.prompt_override or "") or (spec.still_scene or "")
+    motion_base = (shot.video.prompt_override or "") or (spec.motion_action or "")
 
     ov_still_replace = _pick_highest_priority(
         [(ov.priority, ov.source, ov.still_scene_replace) for ov in all_overlays]
@@ -1170,9 +1249,7 @@ def resolve_shot_intent(
             active_rules.append(clean_rule)
 
     # Negative terms: bible negative + exclusions + shot spec + overlays + somber lipsync guard.
-    somber_vocal_mood = _resolve_somber_vocal_mood(
-        manifest, shot, still_base=still_base, motion_base=motion_base
-    )
+    somber_vocal_mood = _resolve_somber_vocal_mood(manifest, shot, spec)
     negative_terms: list[str] = []
 
     def _add_neg(term: str) -> None:
@@ -1335,14 +1412,17 @@ def resolve_shot_intent(
                 ctx.content_safety_checker(text_field)
 
     user_owned = bool(shot.raw_override is not None and shot.raw_override.bypass_structured_render)
-    is_overhead_wide = camera_angle is CameraAnglePreset.OVERHEAD and framing is Framing.WIDE
+    is_overhead_wide = camera_angle is CameraAnglePreset.OVERHEAD
     is_face_obscured = face_visibility is FaceVisibilityMode.OBSCURED
     is_distant_subject = (
-        bool(spec.is_distant_subject)
-        if (spec is not None and spec.is_distant_subject is not None)
-        else False
+        bool(spec.is_distant_subject) if spec.is_distant_subject is not None else False
     )
-    if spec is not None and spec.is_tight_insert is not None:
+    if not is_distant_subject and shot.still.prompt_override:
+        from mvdirector.planning.prompts import is_distant_subject_prompt
+
+        if is_distant_subject_prompt(shot.still.prompt_override):
+            is_distant_subject = True
+    if spec.is_tight_insert is not None:
         is_tight_insert = bool(spec.is_tight_insert)
     elif shot.type is ShotType.LIPSYNC:
         is_tight_insert = False
@@ -1351,26 +1431,6 @@ def resolve_shot_intent(
             face_visibility is FaceVisibilityMode.HANDS_DETAIL
             or (shot.type is ShotType.BROLL and framing is Framing.CLOSE_UP)
         )
-    if spec is None:
-        from mvdirector.planning.prompts import (
-            is_distant_subject_prompt,
-            is_face_obscured_prompt,
-            is_macro_detail_prompt,
-            is_overhead_wide_prompt,
-        )
-
-        if not is_overhead_wide and is_overhead_wide_prompt(still_base):
-            is_overhead_wide = True
-        if not is_face_obscured and is_face_obscured_prompt(still_base):
-            is_face_obscured = True
-        if not is_distant_subject and is_distant_subject_prompt(still_base):
-            is_distant_subject = True
-        if (
-            shot.type is not ShotType.LIPSYNC
-            and not is_tight_insert
-            and is_macro_detail_prompt(still_base)
-        ):
-            is_tight_insert = True
 
     return ResolvedShotIntent(
         shot_id=shot.id,

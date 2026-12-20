@@ -34,6 +34,7 @@ from mvdirector.bench.prompt_snapshots import (
 from mvdirector.models import AssetKind
 from mvdirector.planning.compiled import compile_shot_for_qc, resolve_shot_staging
 from mvdirector.planning.prompt_lint import (
+    check_shot_invariants,
     lint_budget_clamps,
     lint_manifest_prompts,
     summarize_reports,
@@ -172,6 +173,7 @@ def verify_prompt_candidate(
     governed_budget_drops = 0
     total_budget_drops = 0
     staging_mismatches = 0
+    invariant_errors = 0
     missing_regression_spec_shots = sum(
         1 for _, manifest in regression_corpus for shot in manifest.shots if shot.spec is None
     )
@@ -192,6 +194,8 @@ def verify_prompt_candidate(
                 for code in compiled.budget_drops:
                     if "governed" in code:
                         governed_budget_drops += 1
+                inv_issues = check_shot_invariants(manifest, shot, compiled)
+                invariant_errors += sum(1 for item in inv_issues if item.severity == "error")
                 # Also exercise lint_budget_clamps contract.
                 _ = lint_budget_clamps(shot.id, ())
 
@@ -200,6 +204,7 @@ def verify_prompt_candidate(
         "total_budget_drops": total_budget_drops,
         "staging_mismatches": staging_mismatches,
         "missing_regression_spec_shots": missing_regression_spec_shots,
+        "invariant_errors": invariant_errors,
     }
 
     reasons: list[str] = []
@@ -223,6 +228,8 @@ def verify_prompt_candidate(
             f"Expected typed ShotSpec on all regression shots, found "
             f"{missing_regression_spec_shots} missing"
         )
+    if invariant_errors > 0:
+        reasons.append(f"check_shot_invariants failed with {invariant_errors} error(s)")
     static_passed = not reasons
 
     vlm_dict: dict[str, Any] | None = None

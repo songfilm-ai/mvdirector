@@ -485,6 +485,187 @@ def _derive_staging_flags(
     }
 
 
+def migrate_legacy_shot(shot: Shot) -> ShotSpec:
+    """One-way v1 -> v2 ``ShotSpec`` backfill for legacy shots loaded with ``spec=None``."""
+    from mvdirector.planning import prompts as _prompts
+    from mvdirector.planning.resolver import (
+        _infer_camera_move_from_text_optional,
+        parse_camera_angle_preset,
+    )
+
+    raw_still = (shot.still_prompt or "").strip()
+    raw_motion = (shot.motion_prompt or "").strip()
+    angle = (shot.camera_angle or "").strip()
+
+    # Face visibility with full v1 parity (including legacy camera_angle descriptors).
+    is_rear = shot.type.shows_singer and bool(
+        _prompts.is_rear_view_prompt(raw_still)
+        or _LEGACY_PROMPT_REAR_EXTRA_RE.search(raw_still)
+        or (angle and (_prompts.is_rear_view_prompt(angle) or _LEGACY_ANGLE_REAR_RE.search(angle)))
+    )
+    is_silhouette = shot.type.shows_singer and bool(
+        _prompts.is_silhouette_prompt(raw_still)
+        or (
+            angle
+            and (_prompts.is_silhouette_prompt(angle) or _LEGACY_ANGLE_SILHOUETTE_RE.search(angle))
+        )
+    )
+    is_hands_detail = (
+        shot.type.shows_singer
+        and shot.type is not ShotType.LIPSYNC
+        and bool(_prompts.is_hands_detail_prompt(raw_still))
+    )
+    is_profile = (
+        shot.type.shows_singer
+        and not is_rear
+        and bool(
+            _prompts.is_profile_view_prompt(raw_still)
+            or (
+                angle
+                and not _LEGACY_THREE_QUARTER_ANGLE_RE.search(angle)
+                and (
+                    _prompts.is_profile_view_prompt(angle)
+                    or _LEGACY_ANGLE_STRICT_PROFILE_RE.search(angle)
+                )
+            )
+        )
+    )
+    is_face_obscured = shot.type.shows_singer and bool(
+        _prompts.is_face_obscured_prompt(raw_still)
+        or _LEGACY_PROMPT_OCCLUDED_EXTRA_RE.search(raw_still)
+        or (
+            angle
+            and (_prompts.is_face_obscured_prompt(angle) or _LEGACY_ANGLE_OCCLUDED_RE.search(angle))
+        )
+    )
+    is_three_quarter = (
+        shot.type.shows_singer
+        and not is_rear
+        and not is_profile
+        and not is_hands_detail
+        and not is_silhouette
+        and bool(
+            _prompts.is_three_quarter_view_prompt(raw_still)
+            or (angle and _LEGACY_THREE_QUARTER_ANGLE_RE.search(angle))
+        )
+    )
+
+    if not shot.type.shows_singer:
+        fv = FaceVisibilityMode.NONE
+    elif is_rear:
+        fv = FaceVisibilityMode.REAR
+    elif is_silhouette:
+        fv = FaceVisibilityMode.SILHOUETTE
+    elif is_hands_detail:
+        fv = FaceVisibilityMode.HANDS_DETAIL
+    elif is_profile:
+        fv = FaceVisibilityMode.PROFILE
+    elif is_face_obscured:
+        fv = FaceVisibilityMode.OBSCURED
+    elif is_three_quarter:
+        fv = FaceVisibilityMode.THREE_QUARTER
+    else:
+        fv = FaceVisibilityMode.FRONTAL
+
+    is_non_portrait_perf = shot.type is ShotType.PERFORMANCE and (
+        fv
+        in (
+            FaceVisibilityMode.REAR,
+            FaceVisibilityMode.SILHOUETTE,
+            FaceVisibilityMode.HANDS_DETAIL,
+        )
+        or (
+            shot.framing is Framing.CLOSE_UP
+            and bool(raw_still)
+            and _prompts.is_macro_detail_prompt(raw_still)
+            and not _prompts.has_unnegated_face_focus(raw_still)
+        )
+    )
+    framing = (
+        _prompts.effective_shot_framing(
+            shot,
+            raw_still,
+            secondary_text=raw_motion,
+            non_portrait_performance=is_non_portrait_perf,
+        )
+        if (raw_still or raw_motion)
+        else shot.framing
+    )
+
+    parsed_angle = parse_camera_angle_preset(angle)
+    if parsed_angle is None and (
+        _prompts.is_overhead_wide_prompt(raw_still)
+        or (
+            angle
+            and (_prompts.is_overhead_wide_prompt(angle) or _LEGACY_ANGLE_OVERHEAD_RE.search(angle))
+        )
+    ):
+        parsed_angle = CameraAnglePreset.OVERHEAD
+    camera_angle = parsed_angle or CameraAnglePreset.EYE_LEVEL
+    camera_move = (
+        _infer_camera_move_from_text_optional(shot, motion_text=raw_motion) if raw_motion else None
+    )
+
+    has_face_cue = _prompts.has_unnegated_face_focus(raw_still)
+    not_wide_context = not (
+        _prompts.is_wide_framing_prompt(raw_still)
+        or _prompts.is_distant_subject_prompt(raw_still)
+        or _prompts.is_overhead_wide_prompt(raw_still)
+    )
+    is_tight_insert: bool | None = None
+    if shot.type is not ShotType.LIPSYNC:
+        has_insert_cue = bool(
+            fv is FaceVisibilityMode.HANDS_DETAIL
+            or (shot.type is ShotType.BROLL and framing is Framing.CLOSE_UP)
+            or _prompts.is_macro_detail_prompt(raw_still)
+            or _LEGACY_INSERT_CUE_RE.search(raw_still)
+            or (angle and _LEGACY_ANGLE_INSERT_RE.search(angle))
+            or (
+                framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+                and _LEGACY_FACE_EXCLUDED_RE.search(raw_still)
+            )
+        )
+        if (
+            has_insert_cue
+            and not has_face_cue
+            and (fv is FaceVisibilityMode.HANDS_DETAIL or not_wide_context)
+        ):
+            is_tight_insert = True
+
+    is_distant_subject: bool | None = (
+        True
+        if (
+            (angle and _LEGACY_ANGLE_DISTANT_RE.search(angle))
+            or (
+                framing is Framing.WIDE
+                and (
+                    _prompts.is_distant_subject_prompt(raw_still)
+                    or _LEGACY_EXTREME_WIDE_OR_DISTANT_RE.search(raw_still)
+                )
+            )
+            or (bool(raw_still) and _prompts.is_distant_subject_prompt(raw_still))
+        )
+        else None
+    )
+
+    smile_intended: bool | None = None
+    combined = f"{raw_still} {raw_motion}".strip()
+    if combined and _prompts._SMILE_RE.search(_prompts._NEGATED_UPBEAT_RE.sub("", combined)):
+        smile_intended = True
+
+    return ShotSpec(
+        framing=framing,
+        camera_angle=camera_angle,
+        camera_move=camera_move,
+        face_visibility=fv,
+        still_scene=raw_still,
+        motion_action=raw_motion,
+        smile_intended=smile_intended,
+        is_tight_insert=is_tight_insert,
+        is_distant_subject=is_distant_subject,
+    )
+
+
 def shot_staging_hides_mouth(shot: Shot) -> bool:
     """Profile-independent mouth-visibility check for router calls without a full manifest."""
     if not shot.type.shows_singer:
@@ -650,7 +831,30 @@ def resolve_shot_staging(
         overlay_hook=overlay_hook,
         context=staging_ctx,
     )
-    return staging_from_resolved(shot, resolved)
+    staging = staging_from_resolved(shot, resolved)
+    # Pre-routing staging must reflect explicit mouth-hiding face visibility on the shot
+    # before Tier-0 lipsync clamps force FRONTAL, matching ProfileRouter.effective_requires_audio.
+    if (
+        shot.type is ShotType.LIPSYNC
+        and shot.spec is not None
+        and shot.spec.face_visibility in _MOUTH_HIDDEN_FACES
+        and any(
+            c.constraint == "lipsync_framing_floor" and c.axis == "face_visibility"
+            for c in resolved.clamps
+        )
+    ):
+        raw_fv = shot.spec.face_visibility
+        staging = staging.model_copy(
+            update={
+                "face_visibility": raw_fv,
+                "is_rear": raw_fv is FaceVisibilityMode.REAR,
+                "is_silhouette": raw_fv is FaceVisibilityMode.SILHOUETTE,
+                "is_hands_detail": raw_fv is FaceVisibilityMode.HANDS_DETAIL,
+                "is_face_obscured": raw_fv is FaceVisibilityMode.OBSCURED,
+                "mouth_hidden": True,
+            }
+        )
+    return staging
 
 
 def _format_clamp_codes(clamps: Sequence[ClampRecord]) -> tuple[list[str], list[str]]:

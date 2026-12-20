@@ -190,11 +190,29 @@ _DUPLICATE_FRAMING_LEAD_RE = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_START = r"(?:^|(?<=[.!?])\s+)"
+_POSSESSIVE_PRE_RE = re.compile(
+    r"(?:\b(?:his|her|their|my|our|your)|[A-Za-z0-9]['\u2019]s)\s+\Z",
+    re.IGNORECASE,
+)
 _FRAMING_LABEL = (
-    r"(?:(?:extreme|tight|macro)\s+close[- ]up(?:\s+shot)?|medium\s+close[- ]up(?:\s+shot)?|"
-    r"close[- ]up(?:\s+shot)?|extreme\s+wide(?:\s+shot)?|(?:establishing\s+)?wide\s+"
-    r"(?:(?:establishing|static|locked|still|steady|slow|cinematic|aerial)\s+){0,2}shot|"
-    r"establishing\s+shot|full[- ]body\s+shot|long\s+shot|medium\s+(?:wide\s+)?shot)"
+    r"(?:(?:extreme|tight|macro)\s+close[- ]up(?:\s+(?:shot|macro|view|frame))?|"
+    r"close[- ]up(?:\s+(?:macro|shot|view|frame))?|"
+    r"medium\s+close[- ]up(?:\s+(?:shot|view|frame))?|"
+    r"medium\s+close(?:\s+(?:shot|view|frame))?|"
+    r"extreme\s+wide(?:\s+(?:shot|view|frame))?|"
+    r"(?:one[- ]point(?:\s+perspective)?|symmetrical|low[- ]angle|high[- ]angle|"
+    r"static|locked[- ]off|overhead|establishing)\s+wide(?:\s+(?:shot|view|frame))?|"
+    r"wide[- ]angle(?:\s+head[- ]and[- ]shoulders)?\s+(?:shot|view|frame)|"
+    r"(?:establishing\s+)?wide\s+"
+    r"(?:(?:establishing|static|locked|still|steady|slow|cinematic|aerial)\s+){0,2}(?:shot|view|frame)|"
+    r"bird['\u2019]?s[- ]eye\s+(?:view|shot|frame)|"
+    r"vast\s+panoramic\s+(?:vista|view|shot)|"
+    r"establishing\s+(?:shot|view|frame)|"
+    r"full[- ]body(?:\s+(?:shot|view|frame))?|"
+    r"long\s+shot|mid[- ]shot|medium\s+(?:wide\s+)?(?:shot|view|frame)|"
+    r"(?:waist|chest)[- ]up(?:\s+(?:shot|view|frame))?|"
+    r"head[- ]and[- ]shoulders(?:\s+(?:shot|portrait|view|frame))?|"
+    r"tight\s+portrait|detail\s+(?:shot|view)|insert(?:\s+(?:shot|view)|(?=\s+of\b)))"
 )
 # Legacy prose often restates (or contradicts) the governed framing: "Framing is close_up.",
 # "A wide shot of the chamber...". The typed axis owns framing, so these labels are removed.
@@ -208,11 +226,37 @@ _PROSE_FRAMING_LEAD_RE = re.compile(
     + r"(?:\s+(?:of|showing|featuring|on|capturing))?[,:\s-]+",
     re.IGNORECASE,
 )
-
-
 _PROSE_FRAMING_INLINE_RE = re.compile(
     r"\b(?:(?:a|an|the)\s+)?" + _FRAMING_LABEL + r"\s+framing\b[,]?\s*", re.IGNORECASE
 )
+# Body-crop clauses owned by Framing; stripped from both still & motion prose (while preserving
+# possessive anatomical references such as "his/her/their/Elena's head and shoulders").
+_PROSE_BODY_CROP_RE = re.compile(
+    r"(?:\b(?:framed|cropped)\s+)?\bfrom\s+(?:(?:the|his|her|their)\s+)?"
+    r"(?:upper\s+)?(?:waist|chest)\s+up\b[,]?\s*"
+    r"|\bframed\s+head[- ]and[- ]shoulders\b[,]?\s*"
+    r"|\bhead[- ]and[- ]shoulders\s+(?:shot|portrait|framing|view|crop)\b[,]?\s*"
+    r"|\bfull[- ]body(?:\s+(?:shot|view|frame|framing))?\b[,]?\s*",
+    re.IGNORECASE,
+)
+_PROSE_COLLARBONE_CROP_RE = re.compile(
+    r"(?:\b(?:framed|cropped)\s+)?\bfrom\s+just\s+above\s+"
+    r"(?:\S+\s+){0,4}(?:head|bob|crown|hair)\s+to\s+"
+    r"(?:\S+\s+){0,4}collarbone\b[,]?\s*",
+    re.IGNORECASE,
+)
+
+
+def _scrub_prose_body_crops(text: str) -> str:
+    """Drop explicit body-crop phrases owned by ``Framing`` while keeping possessive anatomy."""
+    if not text:
+        return text
+    out = _PROSE_BODY_CROP_RE.sub("", text)
+    if "collarbone" in out.lower():
+        out = _PROSE_COLLARBONE_CROP_RE.sub("", out)
+    out = re.sub(r"\s+([,.;!?])", r"\1", out)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ,;:-")
+    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
 
 
 def _scrub_prose_framing(text: str) -> str:
@@ -222,10 +266,14 @@ def _scrub_prose_framing(text: str) -> str:
     out = _PROSE_FRAMING_SENTENCE_RE.sub(" ", humanize_schema_enums(text))
 
     def _lead(match: re.Match[str]) -> str:
+        # Guard possessive anatomical "His head and shoulders..." if ever at sentence start.
+        if _POSSESSIVE_PRE_RE.search(out[: match.start()]):
+            return match.group(0)
         return " " if match.start() > 0 else ""
 
     out = _PROSE_FRAMING_LEAD_RE.sub(_lead, out)
     out = _PROSE_FRAMING_INLINE_RE.sub("", out)
+    out = _scrub_prose_body_crops(out)
     out = re.sub(r"\s{2,}", " ", out).strip()
     # Re-capitalize sentence starts exposed by the removal.
     return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
@@ -1128,7 +1176,7 @@ def render_motion_prompt_with_report(
     clauses: list[BudgetClause] = []
 
     # 1. Bounded subject action prose (softened by weak_at capabilities if declared).
-    action = _apply_weak_at_degradation(resolved.motion_action, weak_at)
+    action = _scrub_prose_body_crops(_apply_weak_at_degradation(resolved.motion_action, weak_at))
     if action:
         clauses.append(BudgetClause(text=action, tier="action", label="motion_action"))
 

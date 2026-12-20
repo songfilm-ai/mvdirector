@@ -31,8 +31,17 @@ def _legacy() -> Manifest:
 
 def _broll(manifest: Manifest) -> Shot:
     shot = next(s for s in manifest.shots if s.type is ShotType.BROLL)
-    assert shot.spec is None
+    # Cut 2: legacy spec-less shots are automatically backfilled on deserialization/construction.
+    assert shot.spec is not None
     return shot
+
+
+def _legacy_shot_with(shot: Shot, **updates: object) -> Shot:
+    """Re-deserialize ``shot`` as a legacy v1 payload (no ``spec``) with ``updates`` applied."""
+    data = shot.model_dump(mode="python")
+    data.pop("spec", None)
+    data.update(updates)
+    return Shot.model_validate(data)
 
 
 @pytest.mark.parametrize(
@@ -46,7 +55,7 @@ def _broll(manifest: Manifest) -> Shot:
 )
 def test_legacy_camera_prose_never_gets_contradicting_locked_off_clause(motion: str) -> None:
     manifest = _legacy()
-    shot = _broll(manifest).model_copy(update={"motion_prompt": motion})
+    shot = _legacy_shot_with(_broll(manifest), motion_prompt=motion)
     out = prompts.compose_motion_prompt(manifest, shot)
     assert "locked-off" not in out.lower()
     issues = lint_shot_prompts(manifest, shot, still_prompt="", motion_prompt=out)
@@ -55,8 +64,9 @@ def test_legacy_camera_prose_never_gets_contradicting_locked_off_clause(motion: 
 
 def test_legacy_static_prose_is_not_repeated_by_governed_static_clause() -> None:
     manifest = _legacy()
-    shot = _broll(manifest).model_copy(
-        update={"motion_prompt": "Light and shadow drift slowly through the frame. Steady camera."}
+    shot = _legacy_shot_with(
+        _broll(manifest),
+        motion_prompt="Light and shadow drift slowly through the frame. Steady camera.",
     )
     out = prompts.compose_motion_prompt(manifest, shot)
     assert "Steady locked-off camera" not in out
@@ -65,8 +75,9 @@ def test_legacy_static_prose_is_not_repeated_by_governed_static_clause() -> None
 
 def test_negated_camera_travel_still_gets_static_clause() -> None:
     manifest = _legacy()
-    shot = _broll(manifest).model_copy(
-        update={"motion_prompt": "Dust drifts through the beam of light with no camera pan."}
+    shot = _legacy_shot_with(
+        _broll(manifest),
+        motion_prompt="Dust drifts through the beam of light with no camera pan.",
     )
     out = prompts.compose_motion_prompt(manifest, shot)
     assert "Steady locked-off camera." in out
@@ -74,8 +85,9 @@ def test_negated_camera_travel_still_gets_static_clause() -> None:
 
 def test_capability_clamped_static_keeps_governed_clause_even_with_camera_prose() -> None:
     manifest = _legacy()
-    shot = _broll(manifest).model_copy(
-        update={"motion_prompt": "Camera tracks the ripples across the dark water."}
+    shot = _legacy_shot_with(
+        _broll(manifest),
+        motion_prompt="Camera tracks the ripples across the dark water.",
     )
     resolved = resolve_shot_intent(
         manifest,
@@ -108,8 +120,8 @@ def test_bound_prose_never_cuts_mid_word_or_leaves_dangling_function_words() -> 
 def test_long_legacy_prose_keeps_complete_sentences_in_still_and_motion() -> None:
     manifest = _legacy()
     sentence = "The performer leans toward the window light as rain beads on the glass. "
-    shot = _broll(manifest).model_copy(
-        update={"still_prompt": sentence * 12, "motion_prompt": sentence * 12}
+    shot = _legacy_shot_with(
+        _broll(manifest), still_prompt=sentence * 12, motion_prompt=sentence * 12
     )
     resolved = resolve_shot_intent(manifest, shot)
     assert len(resolved.still_scene) <= STILL_SCENE_MAX_CHARS
@@ -120,8 +132,9 @@ def test_long_legacy_prose_keeps_complete_sentences_in_still_and_motion() -> Non
 
 def test_overlay_appends_survive_long_base_prose() -> None:
     manifest = _legacy()
-    shot = _broll(manifest).model_copy(
-        update={"still_prompt": "Wide view of the empty pier at dusk with gulls overhead. " * 15}
+    shot = _legacy_shot_with(
+        _broll(manifest),
+        still_prompt="Wide view of the empty pier at dusk with gulls overhead. " * 15,
     )
     overlay = PromptOverlay(
         source="enterprise.preservation",
@@ -219,7 +232,7 @@ def test_shot_spec_validator_bounds_prose_on_sentence_or_word_boundary() -> None
 )
 def test_legacy_prose_schema_enum_leaks_are_humanized(leaky: str, clean: str) -> None:
     manifest = _legacy()
-    shot = _broll(manifest).model_copy(update={"still_prompt": leaky, "motion_prompt": leaky})
+    shot = _legacy_shot_with(_broll(manifest), still_prompt=leaky, motion_prompt=leaky)
     still = prompts.compose_still_prompt(manifest, shot)
     motion = prompts.compose_motion_prompt(manifest, shot)
     # Motion keeps the (humanized) prose; still drops framing labels in favour of the governed axis.
@@ -252,8 +265,9 @@ def test_word_budget_trim_never_leaves_dangling_words() -> None:
 
 def test_legacy_whip_pan_prose_does_not_get_locked_off_clause() -> None:
     manifest = _legacy()
-    shot = _broll(manifest).model_copy(
-        update={"motion_prompt": "Camera executes an accelerating whip-pan across the glass."}
+    shot = _legacy_shot_with(
+        _broll(manifest),
+        motion_prompt="Camera executes an accelerating whip-pan across the glass.",
     )
     out = prompts.compose_motion_prompt(manifest, shot)
     assert "locked-off" not in out.lower()
@@ -268,8 +282,10 @@ def test_legacy_whip_pan_prose_does_not_get_locked_off_clause() -> None:
 )
 def test_legacy_prose_framing_labels_defer_to_governed_framing(still: str) -> None:
     manifest = _legacy()
-    shot = next(s for s in manifest.shots if s.type is ShotType.LIPSYNC)
-    shot = shot.model_copy(update={"still_prompt": still})
+    shot = _legacy_shot_with(
+        next(s for s in manifest.shots if s.type is ShotType.LIPSYNC),
+        still_prompt=still,
+    )
     out = prompts.compose_still_prompt(manifest, shot)
     motion = prompts.compose_motion_prompt(manifest, shot)
     assert "wide shot" not in out.lower()
