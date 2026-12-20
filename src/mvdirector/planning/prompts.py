@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from mvdirector.models import (
+    AssetKind,
     CameraMove,
     Character,
     FaceVisibilityMode,
@@ -659,7 +660,12 @@ def resolve_still_intent(
 ) -> StillIntent:
     """Resolve still intent via ``resolver.resolve_shot_intent`` (legacy StillIntent view)."""
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=context
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=context,
     )
     return StillIntent(
         framing=resolved.framing,
@@ -703,7 +709,12 @@ def resolve_motion_intent(
         )
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     return MotionIntent(
         cut_mode=CutMode.CUTS if resolved.allow_cuts else CutMode.SINGLE_TAKE,
@@ -749,7 +760,12 @@ def compose_still_clauses(
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     lead_char = manifest.shot_character(shot)
     fallback_w = (
@@ -840,7 +856,12 @@ def compose_still_prompt_with_intent(
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     lead_char = manifest.shot_character(shot)
     fallback_w = (
@@ -942,7 +963,12 @@ def compose_motion_clauses(
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     rendered = render_motion_prompt(
         resolved,
@@ -1028,7 +1054,12 @@ def compose_motion_prompt_with_intent(
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     rendered = render_motion_prompt(
         resolved,
@@ -1096,12 +1127,34 @@ def compose_end_frame_prompt(
     shot: Shot,
     *,
     dialect: PromptDialectSpec | None = None,
+    capabilities: ProfileCapabilities | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
     overlays: Sequence[PromptOverlay] = (),
     overlay_hook: PromptOverlayHook | None = None,
 ) -> str:
-    """Compile a coherent end-frame still prompt for first-last-frame generation."""
-    resolved = resolve_shot_intent(manifest, shot, overlays=overlays, overlay_hook=overlay_hook)
-    return render_end_frame_prompt(resolved, dialect=dialect)
+    """Compile a coherent end-frame still prompt for first-last-frame video workflows."""
+    ctx = ResolveContext(
+        capabilities=capabilities,
+        dialect=dialect,
+        reference_attached=bool(bound_references),
+    )
+    resolved = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
+    )
+    return render_end_frame_prompt(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=_humanize_bound_prop_names(manifest, bound_prop_names),
+        reference_notation=reference_notation,
+    )
 
 
 def compile_shot_prompts(
@@ -1122,11 +1175,24 @@ def compile_shot_prompts(
         dialect=dialect,
         reference_attached=bool(bound_references),
     )
-    resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+    still_resolved = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
+    )
+    video_resolved = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     still_p = render_still_prompt(
-        resolved,
+        still_resolved,
         dialect=dialect or ctx.dialect,
         bound_references=bound_references,
         bound_prop_names=bound_prop_names,
@@ -1134,13 +1200,13 @@ def compile_shot_prompts(
         aspect=aspect,
     )
     motion_p = render_motion_prompt(
-        resolved,
+        video_resolved,
         dialect=dialect or ctx.dialect,
         bound_references=bound_references,
         bound_prop_names=bound_prop_names,
         reference_notation=reference_notation,
     )
-    return resolved, still_p, motion_p
+    return video_resolved, still_p, motion_p
 
 
 # =============================================================================
@@ -2214,7 +2280,10 @@ def _sheet_studio(layout: str, background: str, band: AgeBand = AgeBand.UNKNOWN)
             f"{bg} Three neck-down full-body panels. No face appears in any panel. "
             "No text, no labels, no captions, no watermarks."
         )
-    return f"{bg} Natural skin texture. No text, no labels, no captions, no watermarks."
+    return (
+        f"{bg} Calm, neutral, relaxed facial expression across all panels. "
+        "Natural skin texture. No text, no labels, no captions, no watermarks."
+    )
 
 
 _SHEET_GESTURE_INVARIANT_RE = re.compile(

@@ -1420,6 +1420,39 @@ class ShotSpec(StrictModel):
         default_factory=list,
         description="Optional shot-scoped negative prompt terms.",
     )
+    smile_intended: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed opt-out/in for smiling expression on vocal shots "
+            "(True overrides somber mood suppression; None inherits song/section mood)."
+        ),
+    )
+    is_tight_insert: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag marking a tight object/hands detail insert with no "
+            "frontal face focus."
+        ),
+    )
+    is_distant_subject: bool | None = Field(
+        default=None,
+        description="Optional typed flag marking a far/tiny distant-figure wide framing.",
+    )
+
+    @field_validator("smile_intended", "is_tight_insert", "is_distant_subject", mode="before")
+    @classmethod
+    def _check_optional_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, info)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for key in ("smile_intended", "is_tight_insert", "is_distant_subject"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
     @field_validator("still_scene", "motion_action", "atmosphere_cue", mode="before")
     @classmethod
@@ -1649,6 +1682,10 @@ class Attempt(StrictModel):
         default=None,
         description="Whether the probed output video contains an audio stream.",
     )
+    resolved_intent_digest: str | None = Field(
+        default=None,
+        description="Short deterministic digest of CompiledAttempt used to render this attempt.",
+    )
     error: str | None = None
     created_at: str = Field(default_factory=utc_now)
 
@@ -1678,6 +1715,7 @@ class Attempt(StrictModel):
             "actual_fps",
             "actual_duration_sec",
             "has_audio",
+            "resolved_intent_digest",
         ):
             if data.get(key) is None:
                 data.pop(key, None)

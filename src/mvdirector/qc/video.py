@@ -33,12 +33,7 @@ from mvdirector.models import (
     ShotType,
     VideoRole,
 )
-from mvdirector.planning.prompts import (
-    is_hands_detail_prompt,
-    is_rear_view_prompt,
-    is_silhouette_prompt,
-    shot_prompt_hides_mouth,
-)
+from mvdirector.planning.compiled import CompiledAttempt, compile_shot_for_qc
 from mvdirector.qc import continuity as continuity_mod
 from mvdirector.qc import lipsync
 from mvdirector.qc.common import (
@@ -320,8 +315,10 @@ class VideoQC:
         genre: str | None = None,
         margin: float | None = None,
         effective_pass: float | None = None,
+        compiled: CompiledAttempt | None = None,
     ) -> RemoteVideoQCResult:
         """Run deterministic (non-vision) video QC checks and sample keyframes locally."""
+        eff_compiled = compiled or compile_shot_for_qc(manifest, shot, kind=AssetKind.VIDEO)
         eff_margin = self._opening_margin(shot) if margin is None else margin
         eff_pass = (
             min(1.0, self._qc.pass_score + eff_margin) if effective_pass is None else effective_pass
@@ -391,11 +388,11 @@ class VideoQC:
             )
         checks = [*technical, *temporal_checks]
         if self._cfg.motion_jitter_enabled and not shot.allow_cuts:
-            jitter_check = self._motion_smoothness_check(frames, fps, shot)
+            jitter_check = self._motion_smoothness_check(frames, fps, shot, compiled=eff_compiled)
             if jitter_check is not None:
                 checks.append(jitter_check)
         if self._cfg.color_drift_enabled and not shot.allow_cuts:
-            drift_check = self._color_exposure_drift_check(frames, shot)
+            drift_check = self._color_exposure_drift_check(frames, shot, compiled=eff_compiled)
             if drift_check is not None:
                 checks.append(drift_check)
         if prev_tail_frames:
@@ -405,7 +402,7 @@ class VideoQC:
         if (
             shot.type is ShotType.LIPSYNC
             and shot.video_role not in MOUTH_HIDDEN_VIDEO_ROLES
-            and not shot_prompt_hides_mouth(shot)
+            and not eff_compiled.mouth_hidden
         ):
             checks += self._lipsync_checks(
                 frames,
@@ -415,10 +412,11 @@ class VideoQC:
                 audio_slice,
                 pass_score=eff_pass,
                 tempo_bpm=tempo_bpm,
+                compiled=eff_compiled,
             )
             checks = _waive_static_for_passing_lipsync(checks)
         elif self._cfg.mouth_leak_enabled and shot.lock_mouth and shot.type.shows_singer:
-            leak_check = self._mouth_leak_check(frames, shot)
+            leak_check = self._mouth_leak_check(frames, shot, compiled=eff_compiled)
             if leak_check is not None:
                 checks.append(leak_check)
         checks += self._plugin_checks(frames, fps, shot, manifest, audio_slice)
@@ -476,7 +474,15 @@ class VideoQC:
         tempo_bpm: float | None = None,
         genre: str | None = None,
         supports_camera_motion: bool = True,
+        compiled: CompiledAttempt | None = None,
     ) -> QCReport:
+        eff_compiled = compiled or compile_shot_for_qc(
+            manifest,
+            shot,
+            kind=AssetKind.VIDEO,
+            supports_camera_motion=supports_camera_motion,
+        )
+        eff_supports_cam = supports_camera_motion and eff_compiled.supports_camera_motion
         margin = self._opening_margin(shot)
         effective_pass = min(1.0, self._qc.pass_score + margin)
         local_result: RemoteVideoQCResult | None = None
@@ -505,6 +511,7 @@ class VideoQC:
                 ),
                 video_config=self._video,
                 qc_check_plugins=self._qc_check_plugins,
+                compiled=eff_compiled,
             )
         if local_result is None:
             reference = self._ensure_local_backends(reference)
@@ -522,6 +529,7 @@ class VideoQC:
                 genre=genre,
                 margin=margin,
                 effective_pass=effective_pass,
+                compiled=eff_compiled,
             )
         checks = list(local_result.checks)
         if local_result.early_technical_fail:
@@ -570,7 +578,8 @@ class VideoQC:
             reference_image,
             extra_references=extra_references,
             spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
-            supports_camera_motion=supports_camera_motion,
+            supports_camera_motion=eff_supports_cam,
+            compiled=eff_compiled,
         )
         return aggregate(checks, self._qc.weights, effective_pass)
 
@@ -638,7 +647,12 @@ class VideoQC:
         return results
 
     def _motion_smoothness_check(
-        self, frames: list[np.ndarray], fps: float, shot: Shot
+        self,
+        frames: list[np.ndarray],
+        fps: float,
+        shot: Shot,
+        *,
+        compiled: CompiledAttempt | None = None,
     ) -> CheckResult | None:
         """Flag nervous twitching, erratic jitter, or aimless back-and-forth pacing loops."""
         if shot.video_role is VideoRole.DANCE_SEQUENCE:
@@ -646,8 +660,12 @@ class VideoQC:
         prompt_text = " ".join(
             part
             for part in (
-                shot.video.prompt_override or shot.motion_prompt,
-                shot.still.prompt_override or shot.still_prompt,
+                (compiled.motion_action if compiled is not None else "")
+                or shot.video.prompt_override
+                or shot.motion_prompt,
+                (compiled.still_scene if compiled is not None else "")
+                or shot.still.prompt_override
+                or shot.still_prompt,
             )
             if part
         )
@@ -681,12 +699,21 @@ class VideoQC:
         )
 
     def _color_exposure_drift_check(
-        self, frames: list[np.ndarray], shot: Shot
+        self,
+        frames: list[np.ndarray],
+        shot: Shot,
+        *,
+        compiled: CompiledAttempt | None = None,
     ) -> CheckResult | None:
         """Flag unrequested mid-clip crush-to-black, exposure blowout, or severe color shift."""
         # Evaluate intentional lighting transitions against motion_prompt only so static still
         # terms (e.g. 'lens flares', 'sunset', 'spotlights') never disable clip exposure QC.
-        motion_text = shot.video.prompt_override or shot.motion_prompt or ""
+        motion_text = (
+            (compiled.motion_action if compiled is not None else "")
+            or shot.video.prompt_override
+            or shot.motion_prompt
+            or ""
+        )
         intentional_darkening = bool(_INTENTIONAL_DARKENING_RE.search(motion_text))
         intentional_brightening = bool(_INTENTIONAL_BRIGHTENING_RE.search(motion_text))
         if _has_moving_light_source(motion_text):
@@ -720,18 +747,36 @@ class VideoQC:
             },
         )
 
-    def _mouth_leak_check(self, frames: list[np.ndarray], shot: Shot) -> CheckResult | None:
+    def _mouth_leak_check(
+        self,
+        frames: list[np.ndarray],
+        shot: Shot,
+        *,
+        compiled: CompiledAttempt | None = None,
+    ) -> CheckResult | None:
         """Detect unwanted jaw-drop or talking mouth movement on silent ``lock_mouth`` shots."""
-        if self._mouth is None or shot.framing not in self._cfg.lipsync_framings:
+        eff_framing = compiled.framing if compiled is not None else shot.framing
+        if self._mouth is None or eff_framing not in self._cfg.lipsync_framings:
             return None
-        raw_still = shot.still.prompt_override or shot.still_prompt
-        raw_motion = shot.video.prompt_override or shot.motion_prompt
-        if (
-            is_rear_view_prompt(raw_still)
-            or is_silhouette_prompt(raw_still)
-            or is_hands_detail_prompt(raw_still)
-            or _INTENTIONAL_OPEN_MOUTH_RE.search(f"{raw_still} {raw_motion}")
-        ):
+        raw_still = (
+            (compiled.still_scene if compiled is not None else "")
+            or shot.still.prompt_override
+            or shot.still_prompt
+        )
+        raw_motion = (
+            (compiled.motion_action if compiled is not None else "")
+            or shot.video.prompt_override
+            or shot.motion_prompt
+        )
+        mouth_visually_hidden = (
+            compiled.is_rear
+            or compiled.is_silhouette
+            or compiled.is_hands_detail
+            or compiled.is_face_obscured
+            if compiled is not None
+            else False
+        )
+        if mouth_visually_hidden or _INTENTIONAL_OPEN_MOUTH_RE.search(f"{raw_still} {raw_motion}"):
             return None
         if len(frames) < 6:
             return None
@@ -976,11 +1021,13 @@ class VideoQC:
         *,
         pass_score: float | None = None,
         tempo_bpm: float | None = None,
+        compiled: CompiledAttempt | None = None,
     ) -> list[CheckResult]:
         names = ("face_presence", "lipsync")
-        if shot.framing not in self._cfg.lipsync_framings:
+        eff_framing = compiled.framing if compiled is not None else shot.framing
+        if eff_framing not in self._cfg.lipsync_framings:
             return [
-                skipped(n, f"mouth too small to measure in a {shot.framing.value} shot")
+                skipped(n, f"mouth too small to measure in a {eff_framing.value} shot")
                 for n in names
             ]
         if self._lipsync_scorer is None and self._mouth is None:

@@ -103,6 +103,10 @@ from mvdirector.models import (
 )
 from mvdirector.planning import previz as previz_plan_mod
 from mvdirector.planning.brief import ensure_writable, generate_brief, write_brief
+from mvdirector.planning.compiled import (
+    append_prompt_outcome,
+    build_human_review_outcome_record,
+)
 from mvdirector.planning.mix_planner import build_mix_manifest
 from mvdirector.planning.planner import (
     build_manifest,
@@ -2856,10 +2860,23 @@ def approve(
         if still:
             for sid in targets:
                 review_policy.accept_still(manifest, sid)
+                append_prompt_outcome(
+                    project.root,
+                    build_human_review_outcome_record(
+                        manifest.shot(sid), AssetKind.STILL, decision="approved"
+                    ),
+                )
         else:
             stills_only = review_policy.uses_stills_only(manifest, project.config)
+            review_kind = AssetKind.STILL if stills_only else AssetKind.VIDEO
             for sid in targets:
                 review_policy.approve(manifest, sid, stills_only=stills_only)
+                append_prompt_outcome(
+                    project.root,
+                    build_human_review_outcome_record(
+                        manifest.shot(sid), review_kind, decision="approved"
+                    ),
+                )
 
     _decide(project_dir, _apply)
 
@@ -2874,9 +2891,13 @@ def reject(
     attempts: int | None = None,
 ) -> None:
     """Reject a shot and send it back for regeneration with the reviewer's note."""
-    _decide(
-        project_dir,
-        lambda manifest, project: review_policy.reject(
+
+    def _apply(manifest: Manifest, project: Project) -> None:
+        # Capture active attempt metadata before reject() resets the asset state.
+        record = build_human_review_outcome_record(
+            manifest.shot(shot_id), target, decision="rejected", note=note
+        )
+        review_policy.reject(
             manifest,
             shot_id,
             note,
@@ -2884,8 +2905,10 @@ def reject(
             project.config,
             remember=remember,
             attempts=attempts,
-        ),
-    )
+        )
+        append_prompt_outcome(project.root, record)
+
+    _decide(project_dir, _apply)
 
 
 def clean(

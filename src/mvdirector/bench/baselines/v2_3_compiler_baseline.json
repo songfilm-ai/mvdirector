@@ -1,0 +1,14 @@
+{
+  "version": "v2.3",
+  "tracks": 18,
+  "total_shots": 99,
+  "max_errors": 0,
+  "max_warnings": 0,
+  "max_governed_budget_drops": 0,
+  "max_spec_vs_text_mismatches": 0,
+  "by_rule": {},
+  "still_words_mean": 73.3,
+  "still_words_max": 123,
+  "motion_words_mean": 34.5,
+  "motion_words_max": 60
+}

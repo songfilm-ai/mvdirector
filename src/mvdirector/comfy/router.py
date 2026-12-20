@@ -42,7 +42,7 @@ from mvdirector.models import (
     VideoRole,
     validate_safe_id,
 )
-from mvdirector.planning import prompts
+from mvdirector.planning.compiled import shot_staging_hides_mouth
 from mvdirector.project import Project
 
 log = logging.getLogger(__name__)
@@ -373,9 +373,14 @@ class ProfileRouter:
         )
         if not skip_active:
             return base_requires_audio
+        effective_framing = (
+            shot.spec.framing
+            if shot.spec is not None and shot.spec.framing is not None
+            else shot.framing
+        )
         if (
-            shot.framing is Framing.WIDE
-            or prompts.shot_prompt_hides_mouth(shot)
+            effective_framing is Framing.WIDE
+            or shot_staging_hides_mouth(shot)
             or (shot.type is not ShotType.LIPSYNC and not shot.requires_audio_input)
             or shot.video_role in _MOUTH_HIDDEN_VIDEO_ROLES
         ):

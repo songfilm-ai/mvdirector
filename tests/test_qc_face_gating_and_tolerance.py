@@ -467,12 +467,13 @@ def test_undersize_two_shot_co_singer_never_softens(tmp_path: Path) -> None:
 def test_insert_out_suffix_regex_avoids_quadratic_backtracking() -> None:
     import time
 
-    from mvdirector.qc import image as image_qc
+    from mvdirector.planning import compiled as compiled_mod
+    from mvdirector.planning import prompts as prompts_mod
 
     adversarial = " " * 5000 + "x"
     t0 = time.perf_counter()
-    assert image_qc._INSERT_OUT_SUFFIX_RE.search(adversarial) is None
-    assert image_qc._INSERT_OUT_SUFFIX_RE.match(adversarial) is None
+    assert prompts_mod.has_unnegated_face_focus(adversarial) is False
+    assert compiled_mod._LEGACY_PROMPT_OCCLUDED_EXTRA_RE.search(adversarial) is None
     assert (time.perf_counter() - t0) < 0.05
 
 

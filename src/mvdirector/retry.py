@@ -37,6 +37,7 @@ from mvdirector.models import (
     ShotType,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.compiled import shot_staging_without_manifest
 
 log = logging.getLogger(__name__)
 
@@ -1165,6 +1166,7 @@ class RetryPolicy:
             system_prompt = (
                 prompts.REWRITE_CLEAN_SLATE_SYSTEM if clean_slate else prompts.REWRITE_SYSTEM
             )
+            staging = shot_staging_without_manifest(shot)
             extra_sections: list[str] = []
             if prop_context:
                 extra_sections.append(
@@ -1172,16 +1174,21 @@ class RetryPolicy:
                     + "\n".join(f"- {item}" for item in prop_context)
                 )
             if kind is AssetKind.VIDEO:
-                still_ctx = (shot.still.prompt_override or shot.still_prompt or "").strip()
+                still_ctx = (
+                    (
+                        shot.spec.still_scene
+                        if shot.spec is not None and shot.spec.still_scene
+                        else ""
+                    )
+                    or shot.still.prompt_override
+                    or shot.still_prompt
+                    or ""
+                ).strip()
                 if still_ctx:
                     extra_sections.append(
                         f"OPENING FRAME CONTEXT (do not re-describe):\n{still_ctx[:400]}"
                     )
-            if (
-                kind is AssetKind.STILL
-                and shot.type.shows_singer
-                and prompts.is_silhouette_prompt(base)
-            ):
+            if kind is AssetKind.STILL and shot.type.shows_singer and staging.is_silhouette:
                 extra_sections.append(
                     "INVARIANTS:\n"
                     "- Keep the character staged as a dark/rim-lit silhouette (do not brighten "
@@ -1217,8 +1224,7 @@ class RetryPolicy:
                         "headroom and focal props comfortably inside frame margins throughout."
                     )
                 if shot.type is ShotType.PERFORMANCE and (
-                    prompts.is_hands_detail_prompt(still_ctx)
-                    or _HANDS_FACE_LEAK_RE.search(issue_blob)
+                    staging.is_hands_detail or _HANDS_FACE_LEAK_RE.search(issue_blob)
                 ):
                     video_invariants.append(
                         "- Keep framing tightly locked on the hands and focal object from "
@@ -1236,15 +1242,7 @@ class RetryPolicy:
                 if video_invariants:
                     extra_sections.append("INVARIANTS:\n" + "\n".join(video_invariants))
             extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
-            effective_framing = prompts.effective_shot_framing(
-                shot,
-                source_prompt,
-                secondary_text=(
-                    (shot.still.prompt_override or shot.still_prompt)
-                    if kind is AssetKind.VIDEO
-                    else base
-                ),
-            )
+            effective_framing = staging.framing
             request = (
                 f"ASSET: {kind.value} for a {shot.type.value} shot, framing "
                 f"{effective_framing.value}\n"

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from pydantic import Field
 
 from mvdirector.models import (
+    AssetKind,
     CameraAnglePreset,
     CameraMove,
     FaceVisibilityMode,
@@ -92,6 +93,7 @@ _CAMERA_ANGLE_MAP: dict[str, CameraAnglePreset] = {
     "overhead": CameraAnglePreset.OVERHEAD,
     "top_down": CameraAnglePreset.OVERHEAD,
     "worms_eye": CameraAnglePreset.WORMS_EYE,
+    "ground_level": CameraAnglePreset.WORMS_EYE,
 }
 _CAMERA_MOVE_MAP: dict[str, CameraMove] = {
     "static": CameraMove.STATIC,
@@ -99,8 +101,11 @@ _CAMERA_MOVE_MAP: dict[str, CameraMove] = {
     "locked_off": CameraMove.STATIC,
     "slow_push_in": CameraMove.SLOW_PUSH_IN,
     "push_in": CameraMove.SLOW_PUSH_IN,
+    "zoom_in": CameraMove.SLOW_PUSH_IN,
+    "crash_zoom_in": CameraMove.SLOW_PUSH_IN,
     "slow_pull_back": CameraMove.SLOW_PULL_BACK,
     "pull_back": CameraMove.SLOW_PULL_BACK,
+    "zoom_out": CameraMove.SLOW_PULL_BACK,
     "pan_left": CameraMove.PAN_LEFT,
     "pan_right": CameraMove.PAN_RIGHT,
     "tilt_up": CameraMove.TILT_UP,
@@ -166,12 +171,14 @@ class PromptOverlay(StrictModel):
 
 
 class ClampRecord(StrictModel):
-    """Records when a Tier 0 Hard Constraint overrides a lower-tier or user edit."""
+    """Records when a Tier 0 Hard Constraint or budget tier drops/clamps an axis."""
 
     axis: str
     requested: str
     clamped_to: str
-    constraint: Literal["content_safety", "model_capabilities", "lipsync_framing_floor"]
+    constraint: Literal[
+        "content_safety", "model_capabilities", "lipsync_framing_floor", "prompt_budget"
+    ]
     reason: str
 
 
@@ -238,6 +245,7 @@ class ResolvedShotIntent(StrictModel):
     identity_anchor_mode: IdentityAnchorMode = IdentityAnchorMode.MINIMAL
     characters: list[CharacterRenderInfo] = Field(default_factory=list)
     props: list[PropRenderInfo] = Field(default_factory=list)
+    prop_focus: list[str] = Field(default_factory=list)
     active_rules: list[str] = Field(default_factory=list)
     negative_terms: list[str] = Field(default_factory=list)
     raw_still_override: str | None = None
@@ -245,6 +253,12 @@ class ResolvedShotIntent(StrictModel):
     previz_mapping: str = ""
     allow_cuts: bool = False
     lyric_safe_motion: bool = False
+    somber_vocal_mood: bool = False
+    is_tight_insert: bool = False
+    is_distant_subject: bool = False
+    is_overhead_wide: bool = False
+    is_face_obscured: bool = False
+    user_owned: bool = False
     clamps: list[ClampRecord] = Field(default_factory=list)
     trace: list[TraceEntry] = Field(default_factory=list)
 
@@ -686,13 +700,22 @@ def _resolve_characters(
     return out
 
 
-def _resolve_props(manifest: Manifest, shot: Shot) -> list[PropRenderInfo]:
+def _resolve_props(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    still_text: str | None = None,
+) -> list[PropRenderInfo]:
     from mvdirector.planning.prompts import is_prop_excluded_or_destroyed
 
-    still_text = (shot.still.prompt_override or shot.still_prompt or "").strip()
+    effective_still = (
+        still_text
+        if still_text is not None
+        else (shot.still.prompt_override or shot.still_prompt or "")
+    ).strip()
     out: list[PropRenderInfo] = []
     for prop in manifest.visual_bible.resolve_props(shot.props):
-        if still_text and is_prop_excluded_or_destroyed(prop.name, prop.id, still_text):
+        if effective_still and is_prop_excluded_or_destroyed(prop.name, prop.id, effective_still):
             continue
         out.append(
             PropRenderInfo(
@@ -717,10 +740,67 @@ def _pick_highest_priority(
     return val, src, prio
 
 
+def _resolve_somber_vocal_mood(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    still_base: str,
+    motion_base: str,
+) -> bool:
+    """Resolve whether a shot carries a somber vocal mood without regex-scanning v2 prose.
+
+    Precedence:
+    1. Explicit ``shot.spec.smile_intended`` typed boolean (True opts out; False forces somber).
+    2. Legacy ``spec is None`` explicit unnegated smile opt-out.
+    3. Section beat emotion (supports dark-to-light arcs).
+    4. Song interpretation tone (plus legacy ``spec is None`` prose fallback).
+    """
+    from mvdirector.planning.prompts import (
+        _NEGATED_UPBEAT_RE,
+        _SMILE_RE,
+        _SOMBER_MOOD_RE,
+        _UPBEAT_MOOD_RE,
+    )
+
+    spec = shot.spec
+    if spec is not None and spec.smile_intended is True:
+        return False
+    if spec is not None and spec.smile_intended is False:
+        return True
+
+    if spec is None:
+        shot_text = f"{still_base} {motion_base}"
+        if _SMILE_RE.search(_NEGATED_UPBEAT_RE.sub("", shot_text)):
+            return False
+
+    interp = manifest.visual_bible.interpretation
+    sec_norm = (shot.section or "").strip().lower()
+    if interp is not None and sec_norm and interp.section_beats:
+        for beat in interp.section_beats:
+            b_sec = (beat.section or "").strip().lower()
+            if b_sec and (b_sec == sec_norm or b_sec in sec_norm or sec_norm in b_sec):
+                emo_clean = _NEGATED_UPBEAT_RE.sub("", beat.emotion or "")
+                if _UPBEAT_MOOD_RE.search(emo_clean):
+                    return False
+                if _SOMBER_MOOD_RE.search(emo_clean):
+                    return True
+
+    mood_parts: list[str] = [shot.section or ""]
+    if interp is not None:
+        tone_clean = _NEGATED_UPBEAT_RE.sub("", interp.tone or "")
+        if _UPBEAT_MOOD_RE.search(tone_clean):
+            return False
+        mood_parts.append(tone_clean)
+    if spec is None:
+        mood_parts.append(f"{still_base} {motion_base}")
+    return bool(_SOMBER_MOOD_RE.search(" ".join(mood_parts)))
+
+
 def resolve_shot_intent(
     manifest: Manifest,
     shot: Shot,
     *,
+    kind: AssetKind | None = None,
     overlays: Sequence[PromptOverlay] = (),
     overlay_hook: PromptOverlayHook | None = None,
     context: ResolveContext | None = None,
@@ -732,6 +812,7 @@ def resolve_shot_intent(
     2. Merge overlays cleanly by priority (1 highest -> 8 lowest).
     3. Enforce Tier 0 Hard Constraints (content safety, model capabilities, lipsync framing floor).
     """
+    del kind  # Cut 3 uses ``kind`` to gate video.retry_override / video.prompt_override.
     ctx = context or ResolveContext()
     all_overlays: list[PromptOverlay] = list(overlays)
     if overlay_hook is not None:
@@ -753,7 +834,30 @@ def resolve_shot_intent(
     ]
     if spec is not None and spec.framing is not None:
         framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.spec", spec.framing))
-    framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.framing", shot.framing))
+    elif spec is None:
+        from mvdirector.planning import prompts as _prompts
+
+        legacy_still = (shot.still.prompt_override or shot.still_prompt or "").strip()
+        legacy_motion = (shot.video.prompt_override or shot.motion_prompt or "").strip()
+        legacy_non_portrait = shot.type is ShotType.PERFORMANCE and (
+            _prompts.is_rear_view_prompt(legacy_still)
+            or _prompts.is_silhouette_prompt(legacy_still)
+            or _prompts.is_hands_detail_prompt(legacy_still)
+            or (
+                shot.framing is Framing.CLOSE_UP
+                and _prompts.is_macro_detail_prompt(legacy_still)
+                and not _prompts.has_unnegated_face_focus(legacy_still)
+            )
+        )
+        legacy_framing = _prompts.effective_shot_framing(
+            shot,
+            legacy_still,
+            secondary_text=legacy_motion,
+            non_portrait_performance=legacy_non_portrait,
+        )
+        framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.framing", legacy_framing))
+    else:
+        framing_candidates.append((PRIORITY_SHOT_SPEC, "shot.framing", shot.framing))
     picked_framing = _pick_highest_priority(framing_candidates)
     framing: Framing = picked_framing[0] if picked_framing else Framing.MEDIUM
     trace.append(
@@ -1045,7 +1149,10 @@ def resolve_shot_intent(
             seen_rules.add(clean_rule.lower())
             active_rules.append(clean_rule)
 
-    # Negative terms: bible negative + exclusions + shot spec + overlays.
+    # Negative terms: bible negative + exclusions + shot spec + overlays + somber lipsync guard.
+    somber_vocal_mood = _resolve_somber_vocal_mood(
+        manifest, shot, still_base=still_base, motion_base=motion_base
+    )
     negative_terms: list[str] = []
 
     def _add_neg(term: str) -> None:
@@ -1064,6 +1171,11 @@ def resolve_shot_intent(
     for ov in all_overlays:
         for term in ov.negative_additions:
             _add_neg(term)
+    if shot.type is ShotType.LIPSYNC and somber_vocal_mood:
+        from mvdirector.planning.prompts import SOMBER_LIPSYNC_NEGATIVE_TERMS
+
+        for chunk in SOMBER_LIPSYNC_NEGATIVE_TERMS.split(","):
+            _add_neg(chunk)
 
     # =========================================================================
     # TIER 0 HARD CONSTRAINTS (NEVER overridable by Tier 1 or raw_override!)
@@ -1166,7 +1278,7 @@ def resolve_shot_intent(
         framing=framing,
         pin_character_details=ctx.pin_character_details,
     )
-    props = _resolve_props(manifest, shot)
+    props = _resolve_props(manifest, shot, still_text=still_base)
     lyrics = sanitize_prompt_text(shot.lyrics or "", max_chars=240)
     previz_mapping = (shot.previz_mapping or "").strip()
 
@@ -1202,6 +1314,44 @@ def resolve_shot_intent(
             if text_field:
                 ctx.content_safety_checker(text_field)
 
+    user_owned = bool(shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+    is_overhead_wide = camera_angle is CameraAnglePreset.OVERHEAD and framing is Framing.WIDE
+    is_face_obscured = face_visibility is FaceVisibilityMode.OBSCURED
+    is_distant_subject = (
+        bool(spec.is_distant_subject)
+        if (spec is not None and spec.is_distant_subject is not None)
+        else False
+    )
+    if spec is not None and spec.is_tight_insert is not None:
+        is_tight_insert = bool(spec.is_tight_insert)
+    elif shot.type is ShotType.LIPSYNC:
+        is_tight_insert = False
+    else:
+        is_tight_insert = bool(
+            face_visibility is FaceVisibilityMode.HANDS_DETAIL
+            or (shot.type is ShotType.BROLL and framing is Framing.CLOSE_UP)
+        )
+    if spec is None:
+        from mvdirector.planning.prompts import (
+            is_distant_subject_prompt,
+            is_face_obscured_prompt,
+            is_macro_detail_prompt,
+            is_overhead_wide_prompt,
+        )
+
+        if not is_overhead_wide and is_overhead_wide_prompt(still_base):
+            is_overhead_wide = True
+        if not is_face_obscured and is_face_obscured_prompt(still_base):
+            is_face_obscured = True
+        if not is_distant_subject and is_distant_subject_prompt(still_base):
+            is_distant_subject = True
+        if (
+            shot.type is not ShotType.LIPSYNC
+            and not is_tight_insert
+            and is_macro_detail_prompt(still_base)
+        ):
+            is_tight_insert = True
+
     return ResolvedShotIntent(
         shot_id=shot.id,
         shot_type=shot.type,
@@ -1236,6 +1386,7 @@ def resolve_shot_intent(
         identity_anchor_mode=identity_mode,
         characters=characters,
         props=props,
+        prop_focus=list(spec.prop_focus) if spec is not None else [],
         active_rules=active_rules[:8],
         negative_terms=negative_terms,
         raw_still_override=raw_still_override,
@@ -1243,6 +1394,12 @@ def resolve_shot_intent(
         previz_mapping=previz_mapping,
         allow_cuts=shot.allow_cuts,
         lyric_safe_motion=lyric_safe,
+        somber_vocal_mood=somber_vocal_mood,
+        is_tight_insert=is_tight_insert,
+        is_distant_subject=is_distant_subject,
+        is_overhead_wide=is_overhead_wide,
+        is_face_obscured=is_face_obscured,
+        user_owned=user_owned,
         clamps=clamps,
         trace=trace,
     )

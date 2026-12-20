@@ -349,6 +349,19 @@
           "description": "Whether the probed output video contains an audio stream.",
           "title": "Has Audio"
         },
+        "resolved_intent_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Short deterministic digest of CompiledAttempt used to render this attempt.",
+          "title": "Resolved Intent Digest"
+        },
         "error": {
           "anyOf": [
             {
@@ -2343,6 +2356,45 @@
           },
           "title": "Negative Additions",
           "type": "array"
+        },
+        "smile_intended": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional typed opt-out/in for smiling expression on vocal shots (True overrides somber mood suppression; None inherits song/section mood).",
+          "title": "Smile Intended"
+        },
+        "is_tight_insert": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional typed flag marking a tight object/hands detail insert with no frontal face focus.",
+          "title": "Is Tight Insert"
+        },
+        "is_distant_subject": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional typed flag marking a far/tiny distant-figure wide framing.",
+          "title": "Is Distant Subject"
         }
       },
       "title": "ShotSpec",

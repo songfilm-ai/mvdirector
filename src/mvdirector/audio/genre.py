@@ -634,11 +634,11 @@ DIRECTING_SPECS: dict[str, GenreDirectingSpec] = {
             "verses and hooks."
         ),
         performance_energy=(
-            "Assertive, physically alive performance: rhythmic head nods on the snare, leaning "
-            "into the lens on emphatic bars, pacing or striding with command, shoulder groove, "
-            "and expressive hand/arm cadence gestures kept below chin height so the mouth stays "
-            "unobstructed. Never stage energetic rap sections as motionless standing or quiet "
-            "exhaling."
+            "Assertive, physically alive performance: sharp rhythmic head nods on the backbeat, "
+            "leaning into the lens on emphatic lines, pacing or striding with command, shoulder "
+            "groove, and expressive hand/arm cadence gestures kept below chin height so the mouth "
+            "stays unobstructed. Never stage energetic rap sections as motionless standing or "
+            "quiet exhaling."
         ),
         lighting_and_texture=(
             "High-contrast chiaroscuro with crisp rim highlights and gritty 16mm/35mm grain for "
@@ -646,8 +646,8 @@ DIRECTING_SPECS: dict[str, GenreDirectingSpec] = {
             "flash hits for modern club/trap energy."
         ),
         lipsync_delivery=(
-            "Direct-to-lens rap/vocal performance with rhythmic head bounce on the snare, "
-            "assertive brow and jaw engagement, leaning toward the lens on punchlines, and "
+            "Direct-to-lens rap/vocal performance with sharp rhythmic head bounce on the pulse, "
+            "assertive brow and jaw engagement, leaning toward the lens on emphatic lines, and "
             "expressive hand cadence below the chin rather than stiff spoken recitation."
         ),
         editing_rhythm=(
@@ -668,8 +668,8 @@ DIRECTING_SPECS: dict[str, GenreDirectingSpec] = {
         ),
         performance_energy=(
             "High-energy physical movement: striding, running, leaning forward into instruments "
-            "or the lens, energetic torso/head motion on drum hits, and active narrative action "
-            "beats rather than sitting still or passively glancing around."
+            "or the lens, energetic torso/head motion on strong rhythmic accents, and active "
+            "narrative action beats rather than sitting still or passively glancing around."
         ),
         lighting_and_texture=(
             "High-contrast natural, practical, or raw backlit stage lighting with tactile film "
@@ -678,7 +678,7 @@ DIRECTING_SPECS: dict[str, GenreDirectingSpec] = {
         lipsync_delivery=(
             "Passionate live-vocal performance with wide open-vowel jaw movement on belted chorus "
             "notes, visible breath and chest lift, knitted brows, leaning into the lens, and "
-            "energetic head and shoulder motion on drum accents."
+            "energetic head and shoulder motion on strong rhythmic accents."
         ),
         editing_rhythm=(
             "Snap cuts to snare hits, drum fills, and cymbal crashes; build from gritty verse "
@@ -753,7 +753,7 @@ DIRECTING_SPECS: dict[str, GenreDirectingSpec] = {
         ),
         performance_energy=(
             "Hypnotic rhythmic movement, kinetic silhouette/dancer motion, pulsing crowd or "
-            "environmental energy synchronized to bass and risers."
+            "environmental energy rising and releasing in waves."
         ),
         lighting_and_texture=(
             "Deep dark voids pierced by sharp practical beams, volumetric haze, pulsing neon "

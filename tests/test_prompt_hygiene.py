@@ -606,6 +606,7 @@ def test_headless_3panel_direct_seed_and_profile_side_panel_resolution(
     shot.characters = ["lead", "co"]
     shot.camera_angle = "side profile"
     shot.still_prompt = "Side profile two-shot walking down the hall."
+    shot.spec = None
 
     from mvdirector.comfy.workflow import Binding
 

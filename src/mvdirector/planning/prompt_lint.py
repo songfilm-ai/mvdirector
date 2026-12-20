@@ -170,6 +170,20 @@ _PROSE_LIGHTING_POLARITY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_AUDIO_PRODUCTION_JARGON_RE = re.compile(
+    r"\b(?:on\s+the\s+snare|snare\s+(?:hit|hits|crack|drop|roll)|808\s+(?:hit|hits|sub|bass|kick)|"
+    r"kick\s+drum|hi[- ]?hat\s+(?:roll|tick|pattern)|sub[- ]?bass\s+drop|sidechain\s+pump|"
+    r"reverb\s+tail|eq\s+sweep)\b",
+    re.IGNORECASE,
+)
+_ONSCREEN_INSTRUMENT_CONTEXT_RE = re.compile(
+    r"\b(?:drum(?:mer|s|kit|stick|sticks)?|percussion|cymbal|synthesizer|synth\s+rig|"
+    r"mixing\s+(?:desk|console|board)|studio\s+console|turntable|dj\s+booth|guitar(?:ist)?|"
+    r"bassist|bass\s+(?:guitar|player|amp|strings?)|upright\s+bass|"
+    r"piano|keyboard(?:ist)?|band\s+rehearsal)\b",
+    re.IGNORECASE,
+)
+
 # VisualBible / Asset-prompt invariant helpers.
 _AGE_SPAN_RE = re.compile(r"\b(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\b", re.IGNORECASE)
 _CUTAWAY_VANTAGE_RE = re.compile(
@@ -1136,6 +1150,23 @@ def lint_shot_prompts(
         _check_common_hygiene(motion_prompt, shot_id=shot.id, modality="motion", issues=issues)
         _check_cross_section_leak(motion_prompt, shot=shot, modality="motion", issues=issues)
 
+        if (aj_m := _AUDIO_PRODUCTION_JARGON_RE.search(motion_prompt)) and not (
+            _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(f"{still_prompt} {motion_prompt}")
+        ):
+            issues.append(
+                LintIssue(
+                    rule="audio_jargon_in_visual_prompt",
+                    severity="warning",
+                    shot_id=shot.id,
+                    modality="motion",
+                    message=(
+                        f"Motion prompt contains audio-production jargon ({aj_m.group(0)!r}); "
+                        "describe visible physical movement instead."
+                    ),
+                    snippet=_excerpt(motion_prompt, aj_m),
+                )
+            )
+
         if (s_m := _CAMERA_STATIC_RE.search(motion_prompt)) and (
             d_m := _CAMERA_DYNAMIC_RE.search(motion_prompt)
         ):
@@ -1195,6 +1226,25 @@ def lint_shot_prompts(
                     ),
                 )
             )
+
+    if (
+        still_prompt
+        and (aj_s := _AUDIO_PRODUCTION_JARGON_RE.search(still_prompt))
+        and not _ONSCREEN_INSTRUMENT_CONTEXT_RE.search(f"{still_prompt} {motion_prompt}")
+    ):
+        issues.append(
+            LintIssue(
+                rule="audio_jargon_in_visual_prompt",
+                severity="warning",
+                shot_id=shot.id,
+                modality="still",
+                message=(
+                    f"Still prompt contains audio-production jargon ({aj_s.group(0)!r}); "
+                    "describe visible physical action instead."
+                ),
+                snippet=_excerpt(still_prompt, aj_s),
+            )
+        )
 
     _check_prose_axis_trespass(shot, issues)
 
@@ -1399,6 +1449,33 @@ def lint_manifest_prompts(
                 )
 
     return report
+
+
+def lint_budget_clamps(
+    shot_id: str,
+    clamps: Sequence[object],
+    *,
+    modality: LintModality = "still",
+) -> list[LintIssue]:
+    """Convert ``governed_over_budget`` ``ClampRecord`` entries into lint errors."""
+    issues: list[LintIssue] = []
+    for clamp in clamps:
+        if getattr(clamp, "constraint", None) != "prompt_budget":
+            continue
+        if getattr(clamp, "clamped_to", None) == "governed_over_budget":
+            issues.append(
+                LintIssue(
+                    rule="governed_over_budget",
+                    severity="error",
+                    shot_id=shot_id,
+                    modality=modality,
+                    message=str(
+                        getattr(clamp, "reason", "Governed clauses exceeded prompt budget.")
+                    ),
+                    snippet=str(getattr(clamp, "axis", ""))[:80],
+                )
+            )
+    return issues
 
 
 def summarize_reports(reports: Sequence[LintReport]) -> dict[str, object]:

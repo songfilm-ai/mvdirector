@@ -253,6 +253,7 @@ def test_non_frontal_and_insert_shots_drop_frontal_face_references(
     shot.type = ShotType.PERFORMANCE
     shot.framing = framing
     shot.still_prompt = still_prompt
+    shot.spec = None
     shot.characters = ["lead", "sec"]
 
     multi_tpl = _make_template(
