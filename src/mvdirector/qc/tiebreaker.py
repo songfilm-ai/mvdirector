@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
@@ -29,6 +31,30 @@ TieBreakerVerdict = Literal["pass", "fail", "abstain"]
 _VALID_VERDICTS: frozenset[str] = frozenset({"pass", "fail", "abstain"})
 _MAX_REASON_CHARS = 512
 _MAX_METRICS = 16
+VISION_SHORT_CIRCUIT_CHECK = "vision_fast_failed"
+
+_KEEP_VISION_AFTER_LIPSYNC_FAIL: ContextVar[bool] = ContextVar(
+    "mvdirector_keep_vision_after_lipsync_fail", default=False
+)
+
+
+@contextmanager
+def keep_vision_after_lipsync_failure() -> Iterator[None]:
+    """Within this scope, a lip-sync hard failure does not short-circuit vision/identity QC.
+
+    ``ShotRunner`` enters it while grading lip-sync clips when a tie-breaker is configured, so a
+    tie-breaker ``pass`` can never promote a clip whose vision QC was skipped.
+    """
+    token = _KEEP_VISION_AFTER_LIPSYNC_FAIL.set(True)
+    try:
+        yield
+    finally:
+        _KEEP_VISION_AFTER_LIPSYNC_FAIL.reset(token)
+
+
+def vision_kept_after_lipsync_failure() -> bool:
+    """True inside ``keep_vision_after_lipsync_failure()`` on the current thread/context."""
+    return _KEEP_VISION_AFTER_LIPSYNC_FAIL.get()
 
 
 def _safe_finite_float(
@@ -183,6 +209,13 @@ def is_lipsync_only_failure(
         if c.name != "lipsync" and c.hard and c.status is CheckStatus.FAILED
     ]
     if other_hard_failures:
+        return False
+    # Vision/identity QC that was short-circuited by the lip-sync failure never graded the clip,
+    # so a rescue would promote an unreviewed take: fail closed.
+    if any(
+        c.name == VISION_SHORT_CIRCUIT_CHECK and c.status is CheckStatus.SKIPPED
+        for c in report.checks
+    ):
         return False
     # Simulate promoting lipsync to passing at pass_score and confirm the report clears pass_score.
     promoted = [

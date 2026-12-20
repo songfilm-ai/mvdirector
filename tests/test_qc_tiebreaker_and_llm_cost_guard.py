@@ -1077,3 +1077,258 @@ def test_parallel_merge_on_save_stress_with_llm_cost_and_tiebreaker(
             assert s.qc_retry_cost_usd == pytest.approx(0.36, abs=1e-6)
         shot_events_cost = sum(e.cost_delta_usd for e in events if e.shot_id == s.id)
         assert shot_events_cost == pytest.approx(s.qc_retry_cost_usd, abs=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# QA audit regressions: tie-breaker must never promote a clip vision QC never graded
+# ---------------------------------------------------------------------------
+
+
+def _lipsync_fail_report_vision_short_circuited() -> QCReport:
+    """What ``VideoGate`` returns by default (``skip_vision_on_hard_fail``) on a lip-sync fail."""
+    checks = [
+        CheckResult(name="duration", status=CheckStatus.PASSED, hard=True, score=1.0),
+        CheckResult(name="face_presence", status=CheckStatus.PASSED, hard=True, score=1.0),
+        CheckResult(
+            name="lipsync",
+            status=CheckStatus.FAILED,
+            hard=True,
+            score=0.35,
+            metrics={"correlation": 0.36},
+        ),
+        CheckResult(
+            name="vision_fast_failed",
+            status=CheckStatus.SKIPPED,
+            hard=False,
+            detail="skipped vision QC after hard failure in: lipsync",
+        ),
+    ]
+    return QCReport(passed=False, score=0.45, checks=checks)
+
+
+def test_is_lipsync_only_failure_fails_closed_when_vision_was_short_circuited() -> None:
+    weights = {"lipsync": 1.0, "duration": 1.0, "face_presence": 1.0}
+    assert not is_lipsync_only_failure(
+        _lipsync_fail_report_vision_short_circuited(), weights=weights, pass_score=0.7
+    )
+
+
+def test_video_gate_keeps_vision_after_lipsync_fail_only_inside_scope() -> None:
+    from mvdirector.qc.tiebreaker import (
+        keep_vision_after_lipsync_failure,
+        vision_kept_after_lipsync_failure,
+    )
+    from mvdirector.qc.video import _vision_skip_triggers
+
+    checks = [
+        CheckResult(name="lipsync", status=CheckStatus.FAILED, hard=True, score=0.3),
+        CheckResult(name="duration", status=CheckStatus.PASSED, hard=True, score=1.0),
+    ]
+    assert _vision_skip_triggers(checks) == ["lipsync"]
+    with keep_vision_after_lipsync_failure():
+        assert vision_kept_after_lipsync_failure()
+        assert _vision_skip_triggers(checks) == []
+        # Any other hard failure still short-circuits vision.
+        other = [*checks, CheckResult(name="temporal", status=CheckStatus.FAILED, hard=True)]
+        assert _vision_skip_triggers(other) == ["temporal"]
+    assert not vision_kept_after_lipsync_failure()
+
+    # The scope is per thread: a sibling worker never inherits it.
+    seen: list[bool] = []
+    with keep_vision_after_lipsync_failure():
+        t = threading.Thread(target=lambda: seen.append(vision_kept_after_lipsync_failure()))
+        t.start()
+        t.join()
+    assert seen == [False]
+
+
+def test_runner_never_rescues_clip_whose_vision_qc_was_skipped(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    project, manifest, templates = _setup_project(
+        tmp_path, sample_png, shot_type=ShotType.LIPSYNC, max_attempts=1, lipsync_fallback=False
+    )
+    comfy = _comfy(project, sample_png, sample_mp4)
+    from mvdirector.qc.tiebreaker import vision_kept_after_lipsync_failure
+
+    scope_seen: list[bool] = []
+
+    class _ShortCircuitGate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            scope_seen.append(vision_kept_after_lipsync_failure())
+            return _lipsync_fail_report_vision_short_circuited()
+
+    tb_calls = 0
+
+    class _AlwaysPass:
+        def evaluate(self, _req: PreEscalationTieBreakerRequest) -> PreEscalationTieBreakerResult:
+            nonlocal tb_calls
+            tb_calls += 1
+            return PreEscalationTieBreakerResult(verdict="pass", confidence=0.99)
+
+    gates = QualityGates(image=ScriptedGate([]), video=_ShortCircuitGate(), face_analyzer=None)  # type: ignore[arg-type]
+    runner = ShotRunner(
+        project,
+        manifest,
+        comfy,  # type: ignore[arg-type]
+        gates,
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(5),
+        pre_escalation_tie_breaker=_AlwaysPass(),
+    )
+    runner.run([AssetKind.VIDEO], ["s001"])
+
+    # The runner asked the gate to keep grading vision past the lip-sync failure...
+    assert scope_seen and all(scope_seen)
+    # ...and a gate that skipped it anyway is never rescued.
+    assert tb_calls == 0
+    assert manifest.shots[0].video.status is not AssetStatus.PASSED
+
+
+def test_runner_does_not_enter_vision_scope_without_tie_breaker(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    project, manifest, templates = _setup_project(
+        tmp_path, sample_png, shot_type=ShotType.LIPSYNC, max_attempts=1, lipsync_fallback=False
+    )
+    from mvdirector.qc.tiebreaker import vision_kept_after_lipsync_failure
+
+    scope_seen: list[bool] = []
+
+    class _Gate:
+        def evaluate(self, *args: Any, **kwargs: Any) -> QCReport:
+            scope_seen.append(vision_kept_after_lipsync_failure())
+            return _lipsync_fail_report()
+
+    runner = ShotRunner(
+        project,
+        manifest,
+        _comfy(project, sample_png, sample_mp4),  # type: ignore[arg-type]
+        QualityGates(image=ScriptedGate([]), video=_Gate(), face_analyzer=None),  # type: ignore[arg-type]
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(5),
+    )
+    runner.run([AssetKind.VIDEO], ["s001"])
+    assert scope_seen == [False]
+
+
+def test_tie_breaker_uses_opening_hook_pass_margin(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """Opening-hook shots are graded at pass_score + margin; a rescue must clear the same bar."""
+    project, manifest, templates = _setup_project(
+        tmp_path, sample_png, shot_type=ShotType.LIPSYNC, max_attempts=1, lipsync_fallback=False
+    )
+    project.config.qc.opening_threshold_margin = 0.25  # effective bar 0.95
+    shot = manifest.shots[0]
+    shot.start, shot.end = 0.0, 4.0
+    shot.audio_slice = AudioSlice(path=shot.audio_slice.path, start=0.0, end=4.0, head_handle=0.0)
+    assert shot.is_opening_at(project.config.planning.opening_seconds)
+    project.save_manifest(manifest)
+
+    tb_calls = 0
+
+    class _AlwaysPass:
+        def evaluate(self, _req: PreEscalationTieBreakerRequest) -> PreEscalationTieBreakerResult:
+            nonlocal tb_calls
+            tb_calls += 1
+            return PreEscalationTieBreakerResult(verdict="pass", confidence=0.99)
+
+    # Other checks score 0.9, so even a perfect lip-sync rescue averages < 0.95.
+    report = _lipsync_fail_report()
+    runner = ShotRunner(
+        project,
+        manifest,
+        _comfy(project, sample_png, sample_mp4),  # type: ignore[arg-type]
+        QualityGates(image=ScriptedGate([]), video=_ReportGate([report]), face_analyzer=None),  # type: ignore[arg-type]
+        RetryPolicy(project.config.retry, project.config.seed, llm=None),
+        templates,
+        RunBudget(5),
+        pre_escalation_tie_breaker=_AlwaysPass(),
+    )
+    assert runner._effective_video_pass_score(shot) == pytest.approx(0.95)
+    runner.run([AssetKind.VIDEO], ["s001"])
+    assert tb_calls == 0
+    assert manifest.shots[0].video.status is not AssetStatus.PASSED
+
+
+def test_video_gate_grades_vision_after_lipsync_fail_in_scope_incl_remote_local_qc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real VideoQC + remote local-QC executor: the scope makes vision QC actually run."""
+    from mvdirector.qc import video as video_mod
+    from mvdirector.qc.remote import RemoteVideoQCResult
+    from mvdirector.qc.tiebreaker import keep_vision_after_lipsync_failure
+
+    cfg = ProjectConfig(title="Keep Vision")
+    assert cfg.qc.skip_vision_on_hard_fail is True
+    shot = Shot(
+        id="s001",
+        index=1,
+        start=0.0,
+        end=3.0,
+        audio_slice=AudioSlice(path="a.wav", start=0.0, end=3.0, head_handle=0.0),
+        num_frames=49,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        still_prompt="Performer in studio.",
+        motion_prompt="Performer sings.",
+        singers=["lead"],
+    )
+    manifest = Manifest(title="t", duration=30.0, fps=16, shots=[shot])
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"x")
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"x")
+
+    class _Remote:
+        def __init__(self) -> None:
+            self.skip_flags: list[bool] = []
+
+        def evaluate_video_local(self, **kwargs: Any) -> RemoteVideoQCResult:
+            skip = bool(kwargs["qc_config"].skip_vision_on_hard_fail)
+            self.skip_flags.append(skip)
+            checks = [
+                CheckResult(name="duration", status=CheckStatus.PASSED, hard=True, score=1.0),
+                CheckResult(name="lipsync", status=CheckStatus.FAILED, hard=True, score=0.3),
+            ]
+            frames = [] if skip else [np.zeros((8, 8, 3), dtype=np.uint8)]
+            return RemoteVideoQCResult(checks=checks, vision_frames=frames)
+
+        def evaluate_image_local(self, **kwargs: Any) -> None:
+            return None
+
+        def close(self) -> None:
+            pass
+
+    graded_frames: list[int] = []
+
+    def _fake_vision_checks(_judge: Any, images: list[Any], *args: Any, **kwargs: Any) -> list:
+        graded_frames.append(len(images))
+        return [CheckResult(name="vision_spec", status=CheckStatus.PASSED, hard=True, score=0.9)]
+
+    monkeypatch.setattr(video_mod, "vision_checks", _fake_vision_checks)
+    remote = _Remote()
+    gate = video_mod.VideoQC(
+        cfg.qc,
+        cfg.video,
+        face_analyzer=None,
+        mouth_tracker=None,
+        vision=None,
+        remote_local_qc=remote,
+    )
+
+    outside = gate.evaluate(clip, shot, manifest, wav, None)
+    assert any(
+        c.name == "vision_fast_failed" and c.status is CheckStatus.SKIPPED for c in outside.checks
+    )
+    assert graded_frames == []
+
+    with keep_vision_after_lipsync_failure():
+        inside = gate.evaluate(clip, shot, manifest, wav, None)
+    assert not any(c.name == "vision_fast_failed" for c in inside.checks)
+    assert graded_frames == [1]  # vision QC graded real frames
+    assert remote.skip_flags == [True, False]
+    assert cfg.qc.skip_vision_on_hard_fail is True  # caller's config untouched

@@ -105,6 +105,7 @@ from mvdirector.qc.tiebreaker import (
     estimate_tie_breaker_cost,
     invoke_tie_breaker,
     is_lipsync_only_failure,
+    keep_vision_after_lipsync_failure,
 )
 from mvdirector.retry import (
     AttemptPlan,
@@ -6597,7 +6598,13 @@ class ShotRunner:
         profile_supports_camera_motion = (
             profile.capabilities.supports_camera_motion if profile is not None else True
         )
-        with collect_call_telemetry() as llm_records:
+        keep_vision: AbstractContextManager[Any] = (
+            keep_vision_after_lipsync_failure()
+            if getattr(self, "_pre_escalation_tie_breaker", None) is not None
+            and shot.type is ShotType.LIPSYNC
+            else nullcontext()
+        )
+        with collect_call_telemetry() as llm_records, keep_vision:
             try:
                 return self._gates.video.evaluate(
                     path,
@@ -6618,6 +6625,14 @@ class ShotRunner:
             finally:
                 self._record_qc_llm_spend(shot, kind, llm_records)
 
+    def _effective_video_pass_score(self, shot: Shot) -> float:
+        """The pass bar ``VideoGate`` graded ``shot`` against (incl. the opening-hook margin)."""
+        qc_cfg = self._project.config.qc
+        margin = float(qc_cfg.opening_threshold_margin)
+        if margin > 0.0 and shot.is_opening_at(self._project.config.planning.opening_seconds):
+            return min(1.0, float(qc_cfg.pass_score) + margin)
+        return float(qc_cfg.pass_score)
+
     def _maybe_run_pre_escalation_tie_breaker(
         self,
         shot: Shot,
@@ -6632,9 +6647,8 @@ class ShotRunner:
         if hook is None or shot.type is not ShotType.LIPSYNC:
             return prior_report
         qc_cfg = self._project.config.qc
-        if not is_lipsync_only_failure(
-            prior_report, weights=qc_cfg.weights, pass_score=qc_cfg.pass_score
-        ):
+        pass_score = self._effective_video_pass_score(shot)
+        if not is_lipsync_only_failure(prior_report, weights=qc_cfg.weights, pass_score=pass_score):
             return prior_report
         projected_cost = estimate_tie_breaker_cost(hook)
         can_afford, reason = self._can_afford_qc_retry(shot, estimated_cost_usd=projected_cost)
@@ -6669,7 +6683,7 @@ class ShotRunner:
             prior_report,
             result,
             weights=qc_cfg.weights,
-            pass_score=qc_cfg.pass_score,
+            pass_score=pass_score,
         )
         if result.verdict == "pass" and updated.passed:
             log.info(

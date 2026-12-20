@@ -151,7 +151,11 @@ core internals:
   `PreEscalationTieBreaker` (from `mvdirector.qc.tiebreaker`) to `api.generate` or `ShotRunner` to
   adjudicate lip-sync-only video failures (receiving the rendered MP4 path, vocal audio slice, and
   prior `QCReport`) before burning a GPU retry or `lipsync_fallback`, with tie-breaker cost gated
-  and accrued under `retry.max_qc_cost_per_shot_usd`.
+  and accrued under `retry.max_qc_cost_per_shot_usd`. While a tie-breaker is configured, a lip-sync
+  hard failure no longer short-circuits vision/identity QC (`qc.skip_vision_on_hard_fail`) on
+  lip-sync shots, and a clip whose vision QC was skipped is never sent to the tie-breaker, so a
+  rescue cannot promote a take that vision QC never graded. Rescues are re-scored against the
+  same bar the gate used (including `qc.opening_threshold_margin`).
 - **Remote deterministic QC (`mvdirector.qc.remote.use_remote_local_qc`):** Bind a
   `RemoteLocalQCExecutor` so deterministic `ImageQC`/`VideoQC` checks (dimensions, sharpness, face
   presence/framing, lip-sync, temporal, continuity) run on an out-of-process worker without loading
