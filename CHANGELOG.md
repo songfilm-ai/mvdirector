@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.2.2] - 2026-12-20
+
+Patch release: a 1.5 s standalone clip floor for scored cuts, short-clip motion guidance and glitch-guard checks, and no automatic FLF2V on clips under 1.5 s. It is backwards compatible with `2.2.1`: no new parameters, and the manifest schema is unchanged.
+
 ### Fixed
 
 - **Short-clip motion floor (`planning/scored_cutter.py`, `planning/planner.py`, `#207`):** with `video.multi_take_coverage` off, scored cuts and section retiming never produce a standalone clip shorter than 1.5 s (capped by `video.max_clip_seconds`), so fast genres no longer render sub-second clips with too few frames to show motion. `minimum_floor()` reports the same floor for plugin cuts. With multi-take coverage on, sub-second flash cuts are unchanged.
