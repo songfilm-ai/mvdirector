@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -58,6 +59,9 @@ class LipsyncBenchSummary:
     decoy_shifts: list[float] = field(default_factory=list)
     decoy_own_pass_rate: float | None = None
     decoy_wrong_pass_rate: float | None = None
+    sampled_takes: int | None = None
+    sampled_others: int | None = None
+    sample_seed: int | None = None
 
 
 @dataclass
@@ -132,6 +136,36 @@ def _auc(own: np.ndarray, wrong: np.ndarray) -> float:
     return float(greater + 0.5 * ties)
 
 
+def _select_stratified_takes(
+    eligible: list[tuple[Shot, int, Path]],
+    sample_takes: int,
+    rng: random.Random,
+) -> list[tuple[Shot, int, Path]]:
+    """Deterministically sample up to ``sample_takes`` takes across distinct shots first."""
+    if len(eligible) <= sample_takes:
+        return list(eligible)
+    by_shot: dict[str, list[tuple[Shot, int, Path]]] = {}
+    for item in eligible:
+        by_shot.setdefault(item[0].id, []).append(item)
+    shot_ids = list(by_shot.keys())
+    rng.shuffle(shot_ids)
+    for sid in shot_ids:
+        rng.shuffle(by_shot[sid])
+    chosen: list[tuple[Shot, int, Path]] = []
+    while len(chosen) < sample_takes:
+        progressed = False
+        for sid in shot_ids:
+            bucket = by_shot[sid]
+            if bucket:
+                chosen.append(bucket.pop(0))
+                progressed = True
+                if len(chosen) >= sample_takes:
+                    break
+        if not progressed:
+            break
+    return chosen
+
+
 def run_lipsync_benchmark(
     project_root: Path,
     backend: LipsyncBackend,
@@ -139,8 +173,23 @@ def run_lipsync_benchmark(
     decoy_shifts: list[float] | None = None,
     scorer: SyncScorer | None = None,
     progress: Callable[[LipsyncTakeResult], None] | None = None,
+    sample_takes: int | None = None,
+    sample_others: int | None = None,
+    seed: int = 0,
 ) -> LipsyncBenchReport:
-    """Score every singing take against its own and every other lip-sync shot's vocal."""
+    """Score singing takes against their own and other lip-sync shots' vocals.
+
+    When ``sample_takes`` and/or ``sample_others`` are set, deterministically sub-samples
+    takes (stratified across distinct shots) and/or wrong-vocal comparisons using ``seed``,
+    reducing full ``O(takes * shots)`` runs to bounded cost for slow or external scorers.
+    """
+    if sample_takes is not None and (isinstance(sample_takes, bool) or sample_takes < 1):
+        raise ConfigError(f"sample_takes must be a positive integer; got {sample_takes!r}")
+    if sample_others is not None and (isinstance(sample_others, bool) or sample_others < 1):
+        raise ConfigError(f"sample_others must be a positive integer; got {sample_others!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ConfigError(f"seed must be an integer; got {seed!r}")
+
     project = Project.open(project_root)
     cfg = project.config.qc.video
     shifts = list(decoy_shifts or [])
@@ -170,8 +219,9 @@ def run_lipsync_benchmark(
     score = scorer or build_scorer(backend, cfg.lipsync_max_lag_seconds)
     window = cfg.lipsync_max_lag_seconds
     ids = list(audio)
+    rng = random.Random(seed)
 
-    takes: list[LipsyncTakeResult] = []
+    eligible: list[tuple[Shot, int, Path]] = []
     for shot in shots:
         if shot.id not in audio:
             continue
@@ -183,37 +233,60 @@ def run_lipsync_benchmark(
             clip = project.path(attempt.path)
             if not clip.is_file():
                 continue
-            frames = media.extract_frames(clip, cfg.analysis_width)
-            fps = media.probe(clip).fps or float(project.config.video.fps)
-            scores = {aid: score(frames, fps, mono, sr) for aid, (mono, sr) in audio.items()}
-            own = scores[shot.id]
-            others = [v for k, v in scores.items() if k != shot.id]
-            result = LipsyncTakeResult(
-                shot=shot.id,
-                attempt=attempt.number,
-                own=own,
-                others=others,
-                rank_pct=float(np.mean([o < own for o in others])),
-            )
-            if shifts:
-                # The wrong vocal is the next singing shot's, so runs are repeatable.
-                wrong_id = ids[(ids.index(shot.id) + 1) % len(ids)]
-                own_mono, own_sr = audio[shot.id]
-                wrong_mono, wrong_sr = audio[wrong_id]
-                result.own_decoy_best = _decoy_best(
-                    score, frames, fps, own_mono, own_sr, shifts, window
-                )
-                result.wrong = scores[wrong_id]
-                result.wrong_decoy_best = _decoy_best(
-                    score, frames, fps, wrong_mono, wrong_sr, shifts, window
-                )
-            takes.append(result)
-            if progress is not None:
-                progress(result)
-    return LipsyncBenchReport(
-        summary=summarize(takes, backend, cfg.lipsync_min, cfg.lipsync_decoy_margin, shifts),
-        takes=takes,
+            eligible.append((shot, attempt.number, clip))
+
+    selected_takes = (
+        _select_stratified_takes(eligible, sample_takes, rng)
+        if sample_takes is not None
+        else eligible
     )
+
+    takes: list[LipsyncTakeResult] = []
+    for shot, attempt_number, clip in selected_takes:
+        frames = media.extract_frames(clip, cfg.analysis_width)
+        fps = media.probe(clip).fps or float(project.config.video.fps)
+        other_ids = [aid for aid in ids if aid != shot.id]
+        if sample_others is not None and len(other_ids) > sample_others:
+            chosen_others = rng.sample(other_ids, sample_others)
+        else:
+            chosen_others = other_ids
+        eval_ids = [shot.id, *chosen_others]
+        scores = {aid: score(frames, fps, *audio[aid]) for aid in eval_ids}
+        own = scores[shot.id]
+        others = [scores[aid] for aid in chosen_others]
+        result = LipsyncTakeResult(
+            shot=shot.id,
+            attempt=attempt_number,
+            own=own,
+            others=others,
+            rank_pct=float(np.mean([o < own for o in others])),
+        )
+        if shifts:
+            # In unsampled mode use the next singing shot's vocal for repeatability;
+            # in sampled mode reuse the first sampled wrong vocal so no extra full pass is needed.
+            if sample_others is not None and chosen_others:
+                wrong_id = chosen_others[0]
+            else:
+                wrong_id = ids[(ids.index(shot.id) + 1) % len(ids)]
+            own_mono, own_sr = audio[shot.id]
+            wrong_mono, wrong_sr = audio[wrong_id]
+            result.own_decoy_best = _decoy_best(
+                score, frames, fps, own_mono, own_sr, shifts, window
+            )
+            result.wrong = scores[wrong_id]
+            result.wrong_decoy_best = _decoy_best(
+                score, frames, fps, wrong_mono, wrong_sr, shifts, window
+            )
+        takes.append(result)
+        if progress is not None:
+            progress(result)
+
+    summary = summarize(takes, backend, cfg.lipsync_min, cfg.lipsync_decoy_margin, shifts)
+    if sample_takes is not None or sample_others is not None:
+        summary.sampled_takes = sample_takes
+        summary.sampled_others = sample_others
+        summary.sample_seed = seed
+    return LipsyncBenchReport(summary=summary, takes=takes)
 
 
 def summarize(
@@ -272,4 +345,13 @@ def render_lipsync_markdown(report: LipsyncBenchReport) -> str:
             f"| Decoy rule ({s.decoy_shifts}) passes the own vocal | {s.decoy_own_pass_rate:.0%} |",
             f"| Decoy rule passes a wrong vocal | {s.decoy_wrong_pass_rate:.0%} |",
         ]
+    if s.sampled_takes is not None or s.sampled_others is not None:
+        parts = []
+        if s.sampled_takes is not None:
+            parts.append(f"takes={s.sampled_takes}")
+        if s.sampled_others is not None:
+            parts.append(f"others={s.sampled_others}")
+        if s.sample_seed is not None:
+            parts.append(f"seed={s.sample_seed}")
+        lines.append(f"| Sampled mode | {', '.join(parts)} |")
     return "\n".join(lines) + "\n"

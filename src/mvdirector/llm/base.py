@@ -533,6 +533,40 @@ class Reply:
     finish_reason: str | None = None
 
 
+_TELEMETRY_COLLECTORS = threading.local()
+
+
+@contextmanager
+def collect_call_telemetry() -> Iterator[list[CallTelemetry]]:
+    """Collect ``CallTelemetry`` records emitted by ``ChatBackend`` calls on the current thread.
+
+    Thread-safe and nestable: each thread only observes LLM calls executed on that thread,
+    without mutating or clobbering any backend's ``on_call`` hook.
+    """
+    stack: list[list[CallTelemetry]] | None = getattr(_TELEMETRY_COLLECTORS, "stack", None)
+    if stack is None:
+        stack = []
+        _TELEMETRY_COLLECTORS.stack = stack
+    bucket: list[CallTelemetry] = []
+    stack.append(bucket)
+    try:
+        yield bucket
+    finally:
+        if stack and stack[-1] is bucket:
+            stack.pop()
+        elif bucket in stack:
+            stack.remove(bucket)
+
+
+def emit_call_telemetry(record: CallTelemetry) -> None:
+    """Publish ``record`` to any active ``collect_call_telemetry()`` scopes on this thread."""
+    stack: list[list[CallTelemetry]] | None = getattr(_TELEMETRY_COLLECTORS, "stack", None)
+    if not stack:
+        return
+    for bucket in stack:
+        bucket.append(record)
+
+
 class ChatBackend(ABC):
     """The request loop common to every provider: ask for JSON, validate, correct once."""
 
@@ -724,34 +758,39 @@ class ChatBackend(ABC):
                 error_text = str(exc)
             raise
         finally:
+            active_collectors: list[list[CallTelemetry]] | None = getattr(
+                _TELEMETRY_COLLECTORS, "stack", None
+            )
             with self._telemetry_lock:
                 hook = self._on_call
-                if hook is not None:
+                if hook is not None or active_collectors:
                     latency = (
                         round(max(0.0, time.monotonic() - started), 4)
                         if started is not None
                         else 0.0
                     )
-                    try:
-                        hook(
-                            CallTelemetry(
-                                schema=schema.__name__,
-                                model=self._model,
-                                latency_seconds=latency,
-                                attempts=attempts,
-                                schema_retries=schema_retries,
-                                first_pass_ok=succeeded and schema_retries == 0,
-                                succeeded=succeeded,
-                                truncated=truncated,
-                                refused=refused,
-                                has_audio=has_audio(messages),
-                                has_images=has_images(messages),
-                                usage=total_usage,
-                                error=error_text,
-                            )
-                        )
-                    except Exception:
-                        log.warning("LLM telemetry hook raised an exception", exc_info=True)
+                    record = CallTelemetry(
+                        schema=schema.__name__,
+                        model=self._model,
+                        latency_seconds=latency,
+                        attempts=attempts,
+                        schema_retries=schema_retries,
+                        first_pass_ok=succeeded and schema_retries == 0,
+                        succeeded=succeeded,
+                        truncated=truncated,
+                        refused=refused,
+                        has_audio=has_audio(messages),
+                        has_images=has_images(messages),
+                        usage=total_usage,
+                        error=error_text,
+                    )
+                    if active_collectors:
+                        emit_call_telemetry(record)
+                    if hook is not None:
+                        try:
+                            hook(record)
+                        except Exception:
+                            log.warning("LLM telemetry hook raised an exception", exc_info=True)
 
     def _warn_if_large(self, system: str, messages: list[Message]) -> None:
         if self._context_tokens is None:

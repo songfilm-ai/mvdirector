@@ -40,7 +40,7 @@ Semver applies (`v2.0.0+`; manifests are written at `MANIFEST_SCHEMA_VERSION = 2
 
 | Name | Purpose |
 | --- | --- |
-| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails, and `generate`, `regenerate_still`, `repair_still`, and `upscale` accept `hold_project_lock` (see [Lock-free renders](#lock-free-renders-hold_project_lockfalse)); `generate`, `regenerate_still`, and `repair_still` also accept `overlay_hook`, `prompt_event_sink`, and `attempt_cost_estimator` (`plan` and `plan_shots_from_treatment` accept `prompt_event_sink`). |
+| `mvdirector.api` | One function per pipeline stage (`analyze`, `plan`, `audit_reference_sheet`, `lint_assets`, `list_bundled_profiles`, `generate`, `generate_dual_plates`, `lock_dual_plates`, `select_canary_shot`, `upscale`, `attempt_stats`, `approve`, `reject(..., attempts=...)`, `assemble`, `clean`, etc. — see `api.__all__`). Generation and upscale functions accept optional `cancel_event`, `max_gpu_seconds`, and `max_wall_seconds` guardrails, and `generate`, `regenerate_still`, `repair_still`, and `upscale` accept `hold_project_lock` (see [Lock-free renders](#lock-free-renders-hold_project_lockfalse)); `generate`, `regenerate_still`, and `repair_still` also accept `overlay_hook`, `prompt_event_sink`, `attempt_cost_estimator`, and `qc_llm_cost_estimator`, and `generate` additionally accepts `pre_escalation_tie_breaker` (`plan` and `plan_shots_from_treatment` accept `prompt_event_sink`). |
 | `use_profile_filter` / `ProfileFilterHook` | `ContextVar`-scoped workflow profile eligibility filter (`mvdirector.api.use_profile_filter`) letting host applications enforce custom routing or policy checks without embedding host-specific gating in OSS core. |
 | `Project` | A workspace folder plus its config, state store and asset storage. |
 | `StateStore` | Where `analysis` and `manifest` live, plus the single-writer lock. |
@@ -139,13 +139,23 @@ core internals:
   `api.plan_shots_from_treatment`, `api.generate`, `api.regenerate_still`, or `api.repair_still` to
   receive strictly typed `PromptQualityEvent` records containing bounded enum/slug tokens only (no
   raw prose, lyrics, or secrets).
-- **Per-attempt cost estimation (`attempt_cost_estimator`):** Pass a callable to `api.generate`,
-  `api.regenerate_still`, or `api.repair_still` so `ShotRunner` accumulates completed retry spend
-  onto `Shot.qc_retry_cost_usd`, gates autonomous QC retries (including escalations, automatic
-  still restarts, and lip-sync fallbacks) against `retry.max_qc_cost_per_shot_usd` via
+- **Per-attempt & QC LLM cost estimation (`attempt_cost_estimator`, `qc_llm_cost_estimator`):** Pass
+  callables to `api.generate`, `api.regenerate_still`, or `api.repair_still` so `ShotRunner`
+  accumulates completed retry spend AND per-shot QC/rewrite LLM spend onto `Shot.qc_retry_cost_usd`,
+  gates autonomous QC retries (including escalations, pre-escalation tie-breakers, automatic still
+  restarts, and lip-sync fallbacks) against `retry.max_qc_cost_per_shot_usd` via
   `RetryPolicy.can_afford_qc_retry()` (exhausting with `exhausted_reason="qc_cost_limit"` while
   always allowing initial renders and explicit human redos), and attributes incremental
   `cost_delta_usd` telemetry without double-counting.
+- **Pre-escalation QC tie-breaker (`pre_escalation_tie_breaker`):** Pass a vendor-agnostic
+  `PreEscalationTieBreaker` (from `mvdirector.qc.tiebreaker`) to `api.generate` or `ShotRunner` to
+  adjudicate lip-sync-only video failures (receiving the rendered MP4 path, vocal audio slice, and
+  prior `QCReport`) before burning a GPU retry or `lipsync_fallback`, with tie-breaker cost gated
+  and accrued under `retry.max_qc_cost_per_shot_usd`. While a tie-breaker is configured, a lip-sync
+  hard failure no longer short-circuits vision/identity QC (`qc.skip_vision_on_hard_fail`) on
+  lip-sync shots, and a clip whose vision QC was skipped is never sent to the tie-breaker, so a
+  rescue cannot promote a take that vision QC never graded. Rescues are re-scored against the
+  same bar the gate used (including `qc.opening_threshold_margin`).
 - **Remote deterministic QC (`mvdirector.qc.remote.use_remote_local_qc`):** Bind a
   `RemoteLocalQCExecutor` so deterministic `ImageQC`/`VideoQC` checks (dimensions, sharpness, face
   presence/framing, lip-sync, temporal, continuity) run on an out-of-process worker without loading
@@ -154,10 +164,11 @@ core internals:
 
 ### Entry-point plugins (`plugins`)
 
-Optional downstream extensions can register Python entry points in four groups without modifying
+Optional downstream extensions can register Python entry points in five groups without modifying
 `mvdirector`:
 
 - `mvdirector.qc_checks` (`plugins.qc_checks`) — extra video QC checks `(frames, fps, shot, manifest, audio_slice) -> list[CheckResult]`.
+- `mvdirector.qc_tiebreakers` — vendor-agnostic pre-escalation lip-sync QC tie-breaker factories (`PreEscalationTieBreaker`).
 - `mvdirector.audio_conditioners` (`plugins.audio_conditioner`) — conditioning-only vocal DSP for `LIPSYNC` shots (QC still scores the raw slice).
 - `mvdirector.pacing` (`plugins.pacing`) — post-processing of cut timestamps, re-validated against min/max clip rules with fallback on error.
 - `mvdirector.clip_selectors` (`plugins.clip_selector`) — selects `Attempt.optimal_in_offset` within handle slack on non-lip-sync shots.

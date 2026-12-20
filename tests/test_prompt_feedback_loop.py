@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -976,27 +977,44 @@ def test_verify_prompt_candidate_cli_and_noise_band_adversarial_boundaries(tmp_p
 
 
 def test_large_120_shot_manifest_repair_stress() -> None:
-    """Stress test: 120-shot manifest passes lint + Pass A linearly under budget."""
-    base = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
-    shots = [
-        base.shots[i % len(base.shots)].model_copy(
-            deep=True,
-            update={"id": f"s{i + 1:03d}", "start": float(i * 4), "end": float((i + 1) * 4)},
-        )
-        for i in range(120)
-    ]
-    manifest = base.model_copy(deep=True, update={"shots": shots})
+    """Stress test: a 120-shot manifest passes lint + Pass A, and repair scales linearly.
 
-    repair_manifest_prompts(manifest, llm=None)
-    t0 = time.perf_counter()
-    report = repair_manifest_prompts(manifest, llm=None)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert report.final_lint.error_count == 0
-    assert report.llm_rounds_used == 0
-    budget_ms = 600.0 if os.environ.get("CI") else 300.0
-    assert elapsed_ms < budget_ms, (
-        f"120-shot repair took {elapsed_ms:.1f} ms (>= {budget_ms:.0f} ms)"
+    Compares best-of-3 timings at 30 vs 120 shots instead of an absolute wall-clock budget, which
+    flaked on loaded CI runners (910 ms vs a 600 ms cap) without any change in complexity.
+    Linear work gives a ratio near 4; quadratic work gives about 16.
+    """
+    base = build_canary_manifest(CANARY_TRACKS[0], include_typed_fields=True)
+
+    def _manifest(n: int) -> Any:
+        shots = [
+            base.shots[i % len(base.shots)].model_copy(
+                deep=True,
+                update={"id": f"s{i + 1:03d}", "start": float(i * 4), "end": float((i + 1) * 4)},
+            )
+            for i in range(n)
+        ]
+        return base.model_copy(deep=True, update={"shots": shots})
+
+    def _best_ms(manifest: Any) -> float:
+        repair_manifest_prompts(manifest, llm=None)  # warm-up / reach steady state
+        best = math.inf
+        for _ in range(3):
+            t0 = time.perf_counter()
+            report = repair_manifest_prompts(manifest, llm=None)
+            best = min(best, (time.perf_counter() - t0) * 1000.0)
+            assert report.final_lint.error_count == 0
+            assert report.llm_rounds_used == 0
+        return best
+
+    small_ms = _best_ms(_manifest(30))
+    large_ms = _best_ms(_manifest(120))
+    ratio = large_ms / max(small_ms, 1e-3)
+    assert ratio < 9.0, (
+        f"repair scaled super-linearly: 30 shots {small_ms:.1f} ms, 120 shots {large_ms:.1f} ms "
+        f"(x{ratio:.1f}, linear ~x4)"
     )
+    # Generous absolute sanity bound so a pathological regression still fails on any runner.
+    assert large_ms < 5000.0
 
 
 def test_telemetry_event_rejects_adversarial_payloads() -> None:

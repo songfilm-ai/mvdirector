@@ -54,6 +54,7 @@ from mvdirector.errors import (
 from mvdirector.generation import plates
 from mvdirector.generation.candidates import ensure_upload_audio_track
 from mvdirector.generation.driving_retiming import retime_driving_video_for_shot
+from mvdirector.llm.base import CallTelemetry, collect_call_telemetry
 from mvdirector.models import (
     BASE_STATE,
     MAX_SIMULTANEOUS_MEMBERS,
@@ -97,6 +98,15 @@ from mvdirector.planning.telemetry import (
 from mvdirector.project import Project, compute_shot_field_diff, require_safe_id
 from mvdirector.qc.faces import IdentityReference
 from mvdirector.qc.factory import QualityGates
+from mvdirector.qc.tiebreaker import (
+    PreEscalationTieBreakerRequest,
+    TieBreakerHook,
+    apply_tie_breaker_verdict,
+    estimate_tie_breaker_cost,
+    invoke_tie_breaker,
+    is_lipsync_only_failure,
+    keep_vision_after_lipsync_failure,
+)
 from mvdirector.retry import (
     AttemptPlan,
     RetryPolicy,
@@ -713,6 +723,8 @@ class ShotRunner:
         prompt_event_sink: PromptEventSink | None = None,
         attempt_cost_estimator: Callable[[Shot, AssetKind, Attempt, ResolvedProfile | None], float]
         | None = None,
+        qc_llm_cost_estimator: Callable[[CallTelemetry], float] | None = None,
+        pre_escalation_tie_breaker: TieBreakerHook | None = None,
         merge_on_save: bool = False,
     ) -> None:
         raw_concurrency = (
@@ -733,6 +745,9 @@ class ShotRunner:
         self._overlay_hook = overlay_hook
         self._prompt_event_sink = prompt_event_sink
         self._attempt_cost_estimator = attempt_cost_estimator
+        self._qc_llm_cost_estimator = qc_llm_cost_estimator
+        self._pre_escalation_tie_breaker = pre_escalation_tie_breaker
+        self._observed_qc_llm_cost_by_key: dict[tuple[str, AssetKind], float] = {}
         self._merge_on_save = bool(merge_on_save)
         self._shot_baselines: dict[str, dict[str, Any]] = (
             {s.id: s.model_dump(mode="json") for s in manifest.shots} if self._merge_on_save else {}
@@ -3340,6 +3355,67 @@ class ShotRunner:
             self._project.config.retry, self._project.config.seed, llm=None
         ).record_qc_retry_cost(shot, cost_usd)
 
+    def _estimate_qc_llm_cost(self, records: Sequence[CallTelemetry]) -> float:
+        """Sum validated USD cost across QC/retry LLM calls via ``qc_llm_cost_estimator``."""
+        estimator = getattr(self, "_qc_llm_cost_estimator", None)
+        if estimator is None or not records:
+            return 0.0
+        total = 0.0
+        for rec in records:
+            try:
+                est = estimator(rec)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("qc_llm_cost_estimator failed: %s", exc)
+                continue
+            if (
+                isinstance(est, (int, float))
+                and not isinstance(est, bool)
+                and math.isfinite(float(est))
+                and float(est) > 0.0
+            ):
+                total += float(est)
+        return round(total, 6) if math.isfinite(total) and total > 0.0 else 0.0
+
+    def _record_qc_llm_spend(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        records: Sequence[CallTelemetry],
+        *,
+        update_observation: bool = True,
+    ) -> float:
+        """Accrue measured QC/rewrite LLM spend onto ``Shot.qc_retry_cost_usd``."""
+        cost = self._estimate_qc_llm_cost(records)
+        if cost <= 0.0:
+            return 0.0
+        with self._manifest_lock:
+            self._record_qc_retry_cost(shot, cost)
+            if self._merge_on_save:
+                self._touched_shot_ids.add(shot.id)
+        if update_observation:
+            state_lock = getattr(self, "_state_lock", None)
+            obs_map = getattr(self, "_observed_qc_llm_cost_by_key", None)
+            if obs_map is not None:
+                if state_lock is not None:
+                    with state_lock:
+                        obs_map[(shot.id, kind)] = cost
+                else:
+                    obs_map[(shot.id, kind)] = cost
+        return cost
+
+    def _projected_qc_llm_cost(self, shot: Shot, kind: AssetKind) -> float:
+        """Last observed per-check QC LLM spend for ``(shot, kind)``, or 0.0 if none."""
+        if getattr(self, "_qc_llm_cost_estimator", None) is None:
+            return 0.0
+        obs_map = getattr(self, "_observed_qc_llm_cost_by_key", None)
+        if obs_map is None:
+            return 0.0
+        state_lock = getattr(self, "_state_lock", None)
+        if state_lock is not None:
+            with state_lock:
+                return float(obs_map.get((shot.id, kind), 0.0))
+        return float(obs_map.get((shot.id, kind), 0.0))
+
     def _qc_cost_budget_check(
         self,
         shot: Shot,
@@ -3358,13 +3434,19 @@ class ShotRunner:
             prompt="",
             profile_id=attempt_profile.profile_id if attempt_profile is not None else None,
         )
-        estimated = self._estimate_attempt_cost(shot, kind, provisional, attempt_profile)
+        render_est = self._estimate_attempt_cost(shot, kind, provisional, attempt_profile)
+        llm_est = self._projected_qc_llm_cost(shot, kind)
+        estimated = round(render_est + llm_est, 6)
         ok, reason = self._can_afford_qc_retry(shot, estimated_cost_usd=estimated)
         return estimated, (None if ok else reason)
 
     def _can_afford_still_restart(self, shot: Shot) -> bool:
-        still_est = self._estimate_projected_kind_cost(shot, AssetKind.STILL)
-        video_est = self._estimate_projected_kind_cost(shot, AssetKind.VIDEO)
+        still_est = self._estimate_projected_kind_cost(
+            shot, AssetKind.STILL
+        ) + self._projected_qc_llm_cost(shot, AssetKind.STILL)
+        video_est = self._estimate_projected_kind_cost(
+            shot, AssetKind.VIDEO
+        ) + self._projected_qc_llm_cost(shot, AssetKind.VIDEO)
         ok, reason = self._can_afford_qc_retry(
             shot, estimated_cost_usd=round(still_est + video_est, 6)
         )
@@ -3392,8 +3474,12 @@ class ShotRunner:
                     "video": AssetState(),
                 }
             )
-            still_est = self._estimate_projected_kind_cost(probe_shot, AssetKind.STILL)
-            video_est = self._estimate_projected_kind_cost(probe_shot, AssetKind.VIDEO)
+            still_est = self._estimate_projected_kind_cost(
+                probe_shot, AssetKind.STILL
+            ) + self._projected_qc_llm_cost(shot, AssetKind.STILL)
+            video_est = self._estimate_projected_kind_cost(
+                probe_shot, AssetKind.VIDEO
+            ) + self._projected_qc_llm_cost(shot, AssetKind.VIDEO)
             total_est = round(still_est + video_est, 6)
         else:
             probe_shot = shot.model_copy(
@@ -3406,7 +3492,11 @@ class ShotRunner:
                     "video": AssetState(),
                 }
             )
-            total_est = self._estimate_projected_kind_cost(probe_shot, AssetKind.VIDEO)
+            total_est = round(
+                self._estimate_projected_kind_cost(probe_shot, AssetKind.VIDEO)
+                + self._projected_qc_llm_cost(shot, AssetKind.VIDEO),
+                6,
+            )
         ok, reason = self._can_afford_qc_retry(shot, estimated_cost_usd=total_est)
         if not ok:
             log.warning("%s: skipping lip-sync fallback (%s)", shot.id, reason)
@@ -3536,7 +3626,7 @@ class ShotRunner:
                 severity="info",
                 action_taken="reported" if is_first_pass else "retried_passed",
                 attempt_n=max(0, attempt.number),
-                cost_delta_usd=0.0 if is_first_pass else round(cost_delta, 6),
+                cost_delta_usd=round(cost_delta, 6),
                 metadata=meta,
             )
             emit_prompt_event(self._prompt_event_sink, ev)
@@ -4605,6 +4695,14 @@ class ShotRunner:
             log.warning("%s %s attempt %d errored: %s", shot.id, kind.value, plan.number, exc)
             attempt.error = str(exc)
             return
+        if kind is AssetKind.VIDEO and attempt.qc is not None:
+            attempt.qc = self._maybe_run_pre_escalation_tie_breaker(
+                shot,
+                prepared.destination,
+                attempt.qc,
+                attempt_number=plan.number,
+                profile=prepared.profile,
+            )
         if kind is AssetKind.VIDEO and attempt.error is None:
             try:
                 info = media.probe(prepared.destination)
@@ -5346,7 +5444,11 @@ class ShotRunner:
             kwargs["prop_context"] = prop_context
         if estimated_cost_usd > 0.0:
             kwargs["estimated_cost_usd"] = estimated_cost_usd
-        return self._policy.prepare(shot, kind, **kwargs)
+        with collect_call_telemetry() as llm_records:
+            try:
+                return self._policy.prepare(shot, kind, **kwargs)
+            finally:
+                self._record_qc_llm_spend(shot, kind, llm_records, update_observation=False)
 
     def _available_escalation(
         self,
@@ -6479,35 +6581,174 @@ class ShotRunner:
         else:
             expected_size = None
         if kind is AssetKind.STILL:
-            return self._gates.image.evaluate(
-                path,
-                shot,
-                self._manifest,
-                identity,
-                reference_image=reference_image,
-                extra_references=extra_references or None,
-                expected_size=expected_size,
-            )
+            with collect_call_telemetry() as llm_records:
+                try:
+                    return self._gates.image.evaluate(
+                        path,
+                        shot,
+                        self._manifest,
+                        identity,
+                        reference_image=reference_image,
+                        extra_references=extra_references or None,
+                        expected_size=expected_size,
+                    )
+                finally:
+                    self._record_qc_llm_spend(shot, kind, llm_records)
         tempo_bpm, genre_name = self._analysis_tempo_and_genre()
         profile_supports_camera_motion = (
             profile.capabilities.supports_camera_motion if profile is not None else True
         )
-        return self._gates.video.evaluate(
-            path,
-            shot,
-            self._manifest,
-            self._ensure_audio_slice(shot, profile=profile),
-            identity,
-            reference_image=reference_image,
-            extra_references=extra_references or None,
-            expected_size=expected_size,
-            prev_tail_frames=self._previous_tail_frames(shot),
-            beat_times=self._beats_for_shot(shot),
-            preroll_seconds=preroll_seconds,
-            tempo_bpm=tempo_bpm,
-            genre=genre_name,
-            supports_camera_motion=profile_supports_camera_motion,
+        keep_vision: AbstractContextManager[Any] = (
+            keep_vision_after_lipsync_failure()
+            if getattr(self, "_pre_escalation_tie_breaker", None) is not None
+            and shot.type is ShotType.LIPSYNC
+            else nullcontext()
         )
+        with collect_call_telemetry() as llm_records, keep_vision:
+            try:
+                return self._gates.video.evaluate(
+                    path,
+                    shot,
+                    self._manifest,
+                    self._ensure_audio_slice(shot, profile=profile),
+                    identity,
+                    reference_image=reference_image,
+                    extra_references=extra_references or None,
+                    expected_size=expected_size,
+                    prev_tail_frames=self._previous_tail_frames(shot),
+                    beat_times=self._beats_for_shot(shot),
+                    preroll_seconds=preroll_seconds,
+                    tempo_bpm=tempo_bpm,
+                    genre=genre_name,
+                    supports_camera_motion=profile_supports_camera_motion,
+                )
+            finally:
+                self._record_qc_llm_spend(shot, kind, llm_records)
+
+    def _effective_video_pass_score(self, shot: Shot) -> float:
+        """The pass bar ``VideoGate`` graded ``shot`` against (incl. the opening-hook margin)."""
+        qc_cfg = self._project.config.qc
+        margin = float(qc_cfg.opening_threshold_margin)
+        if margin > 0.0 and shot.is_opening_at(self._project.config.planning.opening_seconds):
+            return min(1.0, float(qc_cfg.pass_score) + margin)
+        return float(qc_cfg.pass_score)
+
+    def _maybe_run_pre_escalation_tie_breaker(
+        self,
+        shot: Shot,
+        clip_path: Path,
+        prior_report: QCReport,
+        *,
+        attempt_number: int,
+        profile: ResolvedProfile | None = None,
+    ) -> QCReport:
+        """Invoke the optional pre-escalation lip-sync tie-breaker before GPU retry/fallback."""
+        hook = getattr(self, "_pre_escalation_tie_breaker", None)
+        if hook is None or shot.type is not ShotType.LIPSYNC:
+            return prior_report
+        qc_cfg = self._project.config.qc
+        pass_score = self._effective_video_pass_score(shot)
+        if not is_lipsync_only_failure(prior_report, weights=qc_cfg.weights, pass_score=pass_score):
+            return prior_report
+        projected_cost = estimate_tie_breaker_cost(hook)
+        can_afford, reason = self._can_afford_qc_retry(shot, estimated_cost_usd=projected_cost)
+        if not can_afford:
+            log.warning("%s: skipping pre-escalation lip-sync tie-breaker (%s)", shot.id, reason)
+            return prior_report
+        try:
+            audio_slice = self._ensure_audio_slice(shot, profile=profile)
+        except (MediaToolError, ConfigError, OSError) as exc:
+            log.debug("%s: tie-breaker skipped (audio slice unavailable: %s)", shot.id, exc)
+            return prior_report
+        if not clip_path.is_file() or not audio_slice.is_file():
+            return prior_report
+
+        request = PreEscalationTieBreakerRequest(
+            clip_path=clip_path,
+            audio_slice=audio_slice,
+            prior_report=prior_report,
+            shot=shot,
+            manifest=self._manifest,
+            attempt_number=attempt_number,
+            expected_singers=max(1, len(self._manifest.singing_characters(shot))),
+        )
+        result = invoke_tie_breaker(hook, request)
+        if result.cost_usd > 0.0:
+            with self._manifest_lock:
+                self._record_qc_retry_cost(shot, result.cost_usd)
+                if self._merge_on_save:
+                    self._touched_shot_ids.add(shot.id)
+
+        updated = apply_tie_breaker_verdict(
+            prior_report,
+            result,
+            weights=qc_cfg.weights,
+            pass_score=pass_score,
+        )
+        if result.verdict == "pass" and updated.passed:
+            log.info(
+                "%s video attempt %d rescued by pre-escalation lip-sync tie-breaker "
+                "(score %.2f -> %.2f, cost $%.4f)",
+                shot.id,
+                attempt_number,
+                prior_report.score,
+                updated.score,
+                result.cost_usd,
+            )
+        elif result.verdict == "fail":
+            log.info(
+                "%s video attempt %d lip-sync failure confirmed by tie-breaker (cost $%.4f)",
+                shot.id,
+                attempt_number,
+                result.cost_usd,
+            )
+
+        if self._prompt_event_sink is not None:
+            pid, dialect_id, model_family = self._profile_telemetry_tags(profile)
+            tb_cost_delta = 0.0
+            if result.cost_usd > 0.0:
+                state_lock = getattr(self, "_state_lock", None)
+                emitted_map = getattr(self, "_emitted_qc_cost_by_shot", None)
+                current_cum = max(0.0, float(getattr(shot, "qc_retry_cost_usd", 0.0) or 0.0))
+                if state_lock is not None and emitted_map is not None:
+                    with state_lock:
+                        prev_cum = emitted_map.get(shot.id, 0.0)
+                        tb_cost_delta = round(
+                            min(result.cost_usd, max(0.0, current_cum - prev_cum)), 6
+                        )
+                        if tb_cost_delta > 0.0:
+                            emitted_map[shot.id] = round(prev_cum + tb_cost_delta, 6)
+                else:
+                    tb_cost_delta = result.cost_usd
+            action = (
+                "retried_passed"
+                if result.verdict == "pass" and updated.passed
+                else ("retried_failed" if result.verdict == "fail" else "reported")
+            )
+            meta: dict[str, str | int | float | bool] = {"verdict": result.verdict}
+            if result.provider_name:
+                meta["provider"] = result.provider_name
+            if result.confidence is not None:
+                meta["confidence"] = result.confidence
+            emit_prompt_event(
+                self._prompt_event_sink,
+                PromptQualityEvent(
+                    stage="qc_retry",
+                    modality="motion",
+                    shot_id=sanitize_enum_token(shot.id) or "shot",
+                    shot_type=shot.type.value,
+                    profile_id=pid,
+                    dialect_id=dialect_id,
+                    model_family=model_family,
+                    rule_or_check="lipsync_tiebreaker",
+                    severity="info" if action == "retried_passed" else "warning",
+                    action_taken=action,
+                    attempt_n=max(0, attempt_number),
+                    cost_delta_usd=tb_cost_delta,
+                    metadata=meta,
+                ),
+            )
+        return updated
 
     def _previous_tail_frames(self, shot: Shot) -> list[Any] | None:
         """Last 4 played frames of the previous shot when auditing a CONTINUE seam."""

@@ -50,6 +50,7 @@ from mvdirector.qc.common import (
 from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, MouthTracker
 from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, RemoteVideoQCResult
 from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
+from mvdirector.qc.tiebreaker import vision_kept_after_lipsync_failure
 from mvdirector.qc.vision import VisionJudge
 
 log = logging.getLogger(__name__)
@@ -153,6 +154,20 @@ _INTENTIONAL_OSCILLATION_RE = re.compile(
     r"choreograph(?:y|ed)|danc(?:e|es|ing))\b",
     re.IGNORECASE,
 )
+
+
+def _vision_skip_triggers(checks: list[CheckResult]) -> list[str]:
+    """Hard-failed check names that let ``skip_vision_on_hard_fail`` short-circuit vision QC.
+
+    A lip-sync failure does not count while a pre-escalation tie-breaker may still rescue the
+    clip, so vision/identity QC has run before any rescue promotes it.
+    """
+    keep_vision = vision_kept_after_lipsync_failure()
+    return [
+        c.name
+        for c in checks
+        if c.status is CheckStatus.FAILED and c.hard and not (keep_vision and c.name == "lipsync")
+    ]
 
 
 def _waive_static_for_passing_lipsync(checks: list[CheckResult]) -> list[CheckResult]:
@@ -428,7 +443,7 @@ class VideoQC:
                     )
                 )
 
-        hard_failures = [c.name for c in checks if c.status is CheckStatus.FAILED and c.hard]
+        hard_failures = _vision_skip_triggers(checks)
         sampled = (
             []
             if (self._qc.skip_vision_on_hard_fail and hard_failures)
@@ -478,7 +493,13 @@ class VideoQC:
                 genre=genre,
                 margin=margin,
                 effective_pass=effective_pass,
-                qc_config=self._qc,
+                # The remote side cannot see the caller's keep-vision scope: send it a config
+                # that still samples vision frames, and decide the skip here.
+                qc_config=(
+                    self._qc.model_copy(update={"skip_vision_on_hard_fail": False})
+                    if vision_kept_after_lipsync_failure()
+                    else self._qc
+                ),
                 video_config=self._video,
                 qc_check_plugins=self._qc_check_plugins,
             )
@@ -504,7 +525,7 @@ class VideoQC:
             return aggregate(checks, self._qc.weights, effective_pass)
         pending_vlm_samples = local_result.pending_vlm_samples
 
-        hard_failures = [c.name for c in checks if c.status is CheckStatus.FAILED and c.hard]
+        hard_failures = _vision_skip_triggers(checks)
         if self._qc.skip_vision_on_hard_fail and hard_failures:
             reason = f"skipped vision QC after hard failure in: {', '.join(hard_failures)}"
             if pending_vlm_samples is not None:
@@ -525,7 +546,7 @@ class VideoQC:
                     pass_score=effective_pass,
                 )
             )
-            hard_failures = [c.name for c in checks if c.status is CheckStatus.FAILED and c.hard]
+            hard_failures = _vision_skip_triggers(checks)
             if self._qc.skip_vision_on_hard_fail and hard_failures:
                 checks.append(
                     skipped(
