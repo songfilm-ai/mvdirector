@@ -484,6 +484,41 @@ _LOCOMOTION_NOUN_MODIFIER_PRECEDERS = _LOCOMOTION_ARTICLE_PRECEDERS | frozenset(
 )
 
 
+# A locomotion noun is still the subject's own travel when a verb launches it ("takes a long
+# walk", "breaks into a run", "leads the march") or a path follows it ("a walk across the roof").
+_LOCOMOTION_NOUN_LAUNCH_VERBS = frozenset(
+    {
+        "take", "takes", "taking", "took",
+        "break", "breaks", "breaking", "broke",
+        "go", "goes", "going", "went",
+        "set", "sets", "setting",
+        "lead", "leads", "leading", "led",
+        "start", "starts", "starting", "started",
+        "begin", "begins", "beginning", "began",
+        "launch", "launches", "launching", "launched",
+        "make", "makes", "making", "made",
+        "head", "heads", "heading", "headed",
+        "join", "joins", "joining", "joined",
+        "continue", "continues", "continuing", "continued",
+    }
+)  # fmt: skip
+_LOCOMOTION_PATH_FOLLOW_RE = re.compile(
+    r"^\s*(?:[a-z'-]+\s+){0,2}?(?:down|across|toward|towards|through|along|up|forward|away|"
+    r"past|around|over|into|onto|out\s+of|off\s+toward|to\s+the)\b",
+    re.IGNORECASE,
+)
+
+
+def _nominal_locomotion_is_subject_travel(
+    text: str, match: re.Match[str], prev_words: list[str]
+) -> bool:
+    """True when a bare locomotion noun still stages the subject moving (not a nominal aside)."""
+    if any(w in _LOCOMOTION_NOUN_LAUNCH_VERBS for w in prev_words[-4:]):
+        return True
+    follow = re.split(r"[,.!?;:\n]", text[match.end() : match.end() + 48])[0]
+    return bool(_LOCOMOTION_PATH_FOLLOW_RE.match(follow))
+
+
 def _is_non_locomotion_match(text: str, match: re.Match[str]) -> bool:
     """True when a travel hit is negated, ambient, nominal, transitive run, or attributive."""
     if _is_negated_travel_span(text, match.start()):
@@ -497,7 +532,11 @@ def _is_non_locomotion_match(text: str, match: re.Match[str]) -> bool:
     prev_words = re.findall(r"[a-z]+", clause.lower())
     if raw.lower() == "pace" and prev_words and prev_words[-1] in _PACE_NOUN_PRECEDERS:
         return True
-    if first_word in _BARE_LOCOMOTION_NOUNS and prev_words:
+    if (
+        first_word in _BARE_LOCOMOTION_NOUNS
+        and prev_words
+        and not _nominal_locomotion_is_subject_travel(text, match, prev_words)
+    ):
         if prev_words[-1] in _LOCOMOTION_ARTICLE_PRECEDERS:
             return True
         if " " not in raw and prev_words[-1] in _LOCOMOTION_NOUN_MODIFIER_PRECEDERS:

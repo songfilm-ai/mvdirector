@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 """Generalized regression tests for Round 13 video-watch, SyncNet CPU, and QC fixes."""
 
 from __future__ import annotations
@@ -500,3 +504,45 @@ def test_prompt_and_vision_rubric_contracts_include_footing_shoulder_and_scribbl
     assert "on top of a narrow railing" in forensic_norm
     assert "perched on a character's shoulder" in forensic_norm
     assert "even on 1-2 frames" in scope_norm
+
+
+# ------------------------------------------------------------------ QA audit regressions
+
+
+@pytest.mark.parametrize(
+    "motion",
+    [
+        "He takes a long walk toward camera while singing.",
+        "She breaks into a run down the hallway.",
+        "The singer sets off on a slow march toward the lens.",
+        "He leads the march down the boulevard, singing.",
+        "She goes for a walk across the rooftop, singing softly.",
+    ],
+)
+def test_locomotion_nouns_that_stage_subject_travel_are_still_constrained(motion: str) -> None:
+    """Nominal exemption must not let a launched or pathed walk/run/march through."""
+    assert prompts.has_camera_or_subject_travel(motion)
+    out = prompts.constrain_stationary_lipsync_motion(motion)
+    assert not prompts.has_camera_or_subject_travel(out)
+
+
+def test_syncnet_cached_audio_embeds_are_only_rolled_for_the_same_audio() -> None:
+    fps = 25.0
+    frames = [np.zeros((180, 180, 3), dtype=np.uint8) for _ in range(80)]
+    sr = 16000
+    t = np.linspace(0.0, 80 / fps, int(sr * 80 / fps), dtype=np.float32)
+    own = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    other = (0.25 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+
+    scorer = _FakeSyncNetTorchScorer(device="cpu")
+    prepared = scorer.prepare_visual_features(frames, fps, max_faces=1)
+    scorer.score_all(frames, fps, own, sr, 0.3, prepared_visual=prepared)
+    assert scorer.audio_calls == 1
+
+    # Same track, shifted: roll the cache, no re-encode.
+    scorer.score_all(frames, fps, own, sr, 0.3, prepared_visual=prepared, audio_shift_seconds=0.6)
+    assert scorer.audio_calls == 1
+
+    # Different track reusing the same visuals: must encode that track, not roll `own`.
+    scorer.score_all(frames, fps, other, sr, 0.3, prepared_visual=prepared, audio_shift_seconds=0.6)
+    assert scorer.audio_calls == 2

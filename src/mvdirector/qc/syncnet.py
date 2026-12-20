@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import logging
 import math
 import os
@@ -719,6 +720,16 @@ def _release_shared_model(
                     empty_cache()
 
 
+def _audio_cache_key(samples: np.ndarray, sample_rate: int) -> tuple[int, int, str]:
+    """Cheap identity of an audio track, so cached audio embeddings are reused only for it."""
+    arr = np.ascontiguousarray(samples)
+    return (
+        int(sample_rate),
+        int(arr.size),
+        hashlib.blake2b(arr.tobytes(), digest_size=16).hexdigest(),
+    )
+
+
 class StableSyncNetScorer:
     """LipSyncScorer using ByteDance LatentSync's ``stable_syncnet.pt`` + MediaPipe."""
 
@@ -949,6 +960,9 @@ class StableSyncNetScorer:
         cached_audio_embeds: np.ndarray | None = None
         audio_windows: np.ndarray | None = None
 
+        # The cached embeddings belong to one audio track: only roll them for that same track
+        # (a duet stem or wrong-vocal comparison reusing these visuals must re-encode).
+        audio_key = _audio_cache_key(samples, sample_rate)
         base_audio_embeds = prepared_visual.get("audio_embeds")
         if (
             audio_shift_seconds is not None
@@ -956,6 +970,7 @@ class StableSyncNetScorer:
             and not uses_custom_encoder
             and isinstance(base_audio_embeds, np.ndarray)
             and len(base_audio_embeds) > 0
+            and prepared_visual.get("audio_embeds_key") == audio_key
         ):
             shift_steps = int(round(audio_shift_seconds * SYNCNET_FPS / window_stride))
             cached_audio_embeds = np.roll(base_audio_embeds, shift_steps, axis=0)
@@ -988,6 +1003,7 @@ class StableSyncNetScorer:
                 cached_audio_embeds = self._encode_audio(audio_windows)
                 if audio_shift_seconds is None:
                     prepared_visual["audio_embeds"] = cached_audio_embeds
+                    prepared_visual["audio_embeds_key"] = audio_key
 
         max_lag_frames = max(1, round(max_lag_seconds * SYNCNET_FPS))
         max_lag_steps = max(1, round(max_lag_frames / window_stride))
