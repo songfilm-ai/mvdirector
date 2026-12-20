@@ -213,18 +213,46 @@ def test_retry_override_validation_merge_and_serialization() -> None:
     assert "driving_video_prompt" not in shot.model_dump()
 
 
-def test_shot_modality_validator_enforces_still_vs_video_override_fields() -> None:
+def test_shot_modality_validator_enforces_still_vs_video_override_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from mvdirector.models import validate_retry_override_for_kind
+
     _, shot = _make_manifest()
-    with pytest.raises(ValidationError, match="still.retry_override"):
-        Shot.model_validate(
+
+    # 1. Write-time validation strictly rejects disallowed modality fields.
+    with pytest.raises(ValueError, match="still.retry_override"):
+        validate_retry_override_for_kind(
+            AssetKind.STILL, RetryOverride(camera_move=CameraMove.STATIC), shot_id=shot.id
+        )
+    for bad_ov in (
+        RetryOverride(drop_plate=True),
+        RetryOverride(plate_angle="reverse"),
+        RetryOverride(framing=Framing.WIDE),
+        RetryOverride(face_visibility=FaceVisibilityMode.PROFILE),
+    ):
+        with pytest.raises(ValueError, match="video.retry_override"):
+            validate_retry_override_for_kind(AssetKind.VIDEO, bad_ov, shot_id=shot.id)
+
+    # 2. Load-time validation warns and strips disallowed fields rather than bricking a manifest,
+    # preserving valid co-located fields (like unbind_props) or clearing empty overrides to None.
+    with caplog.at_level("WARNING", logger="mvdirector.models"):
+        loaded_still = Shot.model_validate(
             {
                 **shot.model_dump(),
                 "still": {
                     **shot.still.model_dump(),
-                    "retry_override": {"camera_move": "static"},
+                    "retry_override": {
+                        "camera_move": "static",
+                        "unbind_props": ["prop_lantern"],
+                    },
                 },
             }
         )
+    assert loaded_still.still.retry_override is not None
+    assert loaded_still.still.retry_override.camera_move is None
+    assert loaded_still.still.retry_override.unbind_props == ["prop_lantern"]
+    assert "still.retry_override" in caplog.text
 
     for bad_field in (
         {"drop_plate": True},
@@ -232,8 +260,9 @@ def test_shot_modality_validator_enforces_still_vs_video_override_fields() -> No
         {"framing": "wide"},
         {"face_visibility": "profile"},
     ):
-        with pytest.raises(ValidationError, match="video.retry_override"):
-            Shot.model_validate(
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="mvdirector.models"):
+            loaded_video = Shot.model_validate(
                 {
                     **shot.model_dump(),
                     "video": {
@@ -242,6 +271,29 @@ def test_shot_modality_validator_enforces_still_vs_video_override_fields() -> No
                     },
                 }
             )
+        assert loaded_video.video.retry_override is None
+        assert "video.retry_override" in caplog.text
+
+    # Valid video fields survive alongside stripped Frame-1 fields on load.
+    loaded_mixed = Shot.model_validate(
+        {
+            **shot.model_dump(),
+            "video": {
+                **shot.video.model_dump(),
+                "retry_override": {
+                    "drop_plate": True,
+                    "framing": "wide",
+                    "unbind_props": ["prop_satchel"],
+                    "camera_move": "static",
+                },
+            },
+        }
+    )
+    assert loaded_mixed.video.retry_override is not None
+    assert loaded_mixed.video.retry_override.drop_plate is False
+    assert loaded_mixed.video.retry_override.framing is None
+    assert loaded_mixed.video.retry_override.unbind_props == ["prop_satchel"]
+    assert loaded_mixed.video.retry_override.camera_move is CameraMove.STATIC
 
 
 def test_kind_precedence_and_end_frame_video_resolution() -> None:
@@ -693,3 +745,123 @@ def test_check_prompt_writers_flags_missing_kind_kwarg_on_video_paths(tmp_path: 
         kind=AssetKind.STILL,
     )
     assert c_base.resolved_intent_digest != c_patched.resolved_intent_digest
+
+
+def test_multi_piece_wardrobe_survives_tight_dialect_budgets_without_mid_phrase_clipping() -> None:
+    """Multi-piece wardrobe + identity survives tight word/char budgets intact without slicing."""
+    from mvdirector.comfy.profiles import PromptDialectSpec
+    from mvdirector.models import CameraAnglePreset, MouthStateMode
+    from mvdirector.planning.resolver import ResolveContext
+
+    wardrobe_desc = (
+        "crisp rolled-sleeve ivory dress shirt, narrow charcoal silk necktie, "
+        "and worn brown leather suspenders over pleated wool trousers"
+    )
+    lead = Character(
+        name="Elena",
+        appearance="early-30s performer with dark curly hair and sharp amber eyes",
+        invariants="dark curly hair, sharp amber eyes, thin silver lapel pin",
+        wardrobe=[WardrobeState(id="vest_off", description=wardrobe_desc)],
+    )
+    vb = VisualBible(
+        concept="A dimly lit rehearsal hall before curtain call.",
+        style="35mm naturalistic cinema with crisp practical tungsten highlights",
+        palette="warm tungsten amber, deep charcoal, muted ivory",
+        lighting="warm overhead theater footlights and soft rim bounce",
+        settings=[
+            SetDesign(
+                name="Rehearsal Hall",
+                description=(
+                    "Wide timber-floored rehearsal room with tall arched windows, stacked "
+                    "wooden chairs, velvet stage curtains, and antique music stands."
+                ),
+            )
+        ],
+    )
+    verbose_scene = (
+        "Elena leans calmly against the scratched wooden rehearsal table beside tall arched "
+        "windows while shafts of warm afternoon dust drift across the floorboards, holding "
+        "her posture poised and focused as distant stage curtains sway gently behind her "
+        "under flickering tungsten fixtures across the quiet empty hall"
+    )
+    shot = Shot(
+        id="s040",
+        index=0,
+        start=0.0,
+        end=4.0,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        setting="Rehearsal Hall",
+        character="lead",
+        characters=["lead"],
+        wardrobe="vest_off",
+        still_prompt=verbose_scene,
+        motion_prompt=(
+            "Elena turns her head slowly toward the tall window as warm dust drifts across "
+            "the wooden rehearsal floor and tungsten overhead lights shimmer across her collar."
+        ),
+        spec=ShotSpec(
+            framing=Framing.MEDIUM,
+            camera_angle=CameraAnglePreset.EYE_LEVEL,
+            camera_move=CameraMove.SLOW_PUSH_IN,
+            face_visibility=FaceVisibilityMode.THREE_QUARTER,
+            mouth_state=MouthStateMode.CLOSED,
+            still_scene=verbose_scene,
+            motion_action=(
+                "Elena turns her head slowly toward the tall window as warm dust drifts across "
+                "the wooden rehearsal floor and tungsten overhead lights shimmer across her collar."
+            ),
+        ),
+        audio_slice=AudioSlice(path="assets/audio/s040.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+        still=AssetState(attempts_allowed=3),
+        video=AssetState(attempts_allowed=3),
+    )
+    manifest = Manifest(
+        title="Wardrobe Budget Survival",
+        duration=10.0,
+        fps=24,
+        character=lead,
+        characters={"lead": lead},
+        visual_bible=vb,
+        shots=[shot],
+    )
+
+    # 1. Tight cloud/edit still dialect budgets (115w / 950c and 125w / 1500c): full multi-piece
+    # wardrobe survives completely unclipped (shirt, necktie, AND suspenders all present).
+    for still_words, max_chars in ((115, 950), (125, 1500)):
+        dialect = PromptDialectSpec(
+            still_word_budget=still_words,
+            motion_word_budget=45,
+            max_prompt_chars=max_chars,
+            identity_anchor_mode="minimal",
+        )
+        ctx = ResolveContext(dialect=dialect)
+        resolved = resolve_shot_intent(manifest, shot, kind=AssetKind.STILL, context=ctx)
+        compiled = render_compiled_attempt(
+            manifest, shot, resolved, kind=AssetKind.STILL, dialect=dialect
+        )
+        assert len(compiled.generator_prompt) <= max_chars
+        assert "rolled-sleeve ivory dress shirt" in compiled.generator_prompt
+        assert "narrow charcoal silk necktie" in compiled.generator_prompt
+        assert "worn brown leather suspenders" in compiled.generator_prompt
+        assert not any("governed_over_budget" in entry for entry in compiled.budget_drops)
+
+    # 2. Extreme squeeze (35 words): identity/wardrobe is NEVER sliced mid-phrase between
+    # shirtsleeves and suspenders — it stays 100% whole or drops whole with a ClampRecord.
+    extreme_dialect = PromptDialectSpec(
+        still_word_budget=35,
+        max_prompt_chars=300,
+        identity_anchor_mode="minimal",
+    )
+    resolved_sq = resolve_shot_intent(
+        manifest, shot, kind=AssetKind.STILL, context=ResolveContext(dialect=extreme_dialect)
+    )
+    compiled_sq = render_compiled_attempt(
+        manifest, shot, resolved_sq, kind=AssetKind.STILL, dialect=extreme_dialect
+    )
+    has_shirt = "rolled-sleeve ivory dress shirt" in compiled_sq.generator_prompt
+    has_suspenders = "worn brown leather suspenders" in compiled_sq.generator_prompt
+    assert has_shirt == has_suspenders, (
+        f"Wardrobe was clipped mid-phrase under extreme budget: {compiled_sq.generator_prompt!r}"
+    )

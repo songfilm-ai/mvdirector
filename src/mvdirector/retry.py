@@ -42,6 +42,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
     sanitize_prompt_text,
+    validate_retry_override_for_kind,
     validate_safe_id,
 )
 from mvdirector.planning import prompts
@@ -1923,10 +1924,13 @@ class RetryPolicy:
 
         # 7. Commit validated levers and prose onto AssetState + anti-oscillation fingerprints.
         if candidate_patch is not None and not candidate_patch.is_empty():
-            state.retry_override = (
+            merged_override = (
                 state.retry_override.merge(candidate_patch)
                 if state.retry_override is not None
                 else candidate_patch
+            )
+            state.retry_override = validate_retry_override_for_kind(
+                kind, merged_override, shot_id=shot.id
             )
             if autonomous:
                 for field_key, val_str in accepted_lever_records:
@@ -1963,10 +1967,13 @@ class RetryPolicy:
             trial = shot.model_copy(deep=True)
             trial_state = trial.asset(kind)
             if patch is not None and not patch.is_empty():
-                trial_state.retry_override = (
+                trial_override = (
                     trial_state.retry_override.merge(patch)
                     if trial_state.retry_override is not None
                     else patch
+                )
+                trial_state.retry_override = validate_retry_override_for_kind(
+                    kind, trial_override, shot_id=shot.id
                 )
             if prose is not None:
                 trial_state.prompt_override = prose

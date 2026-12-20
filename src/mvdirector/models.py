@@ -12,6 +12,7 @@ be moved between machines.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import unicodedata
@@ -43,6 +44,7 @@ from mvdirector.timebase import (
 ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
+log = logging.getLogger(__name__)
 DEFAULT_OPENING_SECONDS = 8.0
 DEFAULT_MAX_SIMULTANEOUS_MEMBERS = 5
 MAX_SIMULTANEOUS_MEMBERS = 7
@@ -1840,6 +1842,85 @@ class RetryOverride(StrictModel):
         )
 
 
+def validate_retry_override_for_kind(
+    kind: AssetKind,
+    override: RetryOverride,
+    *,
+    shot_id: str = "",
+) -> RetryOverride:
+    """Strictly validate ``override`` modality bounds at write time.
+
+    Raises ``ValueError`` if a writer tries to attach ``camera_move`` to a still override or
+    Frame-1 plate/framing/face fields to a video override.
+    """
+    prefix = f"Shot {shot_id!r}: " if shot_id else ""
+    if kind is AssetKind.STILL and override.camera_move is not None:
+        raise ValueError(
+            f"{prefix}still.retry_override must not set camera_move "
+            "(camera motion belongs on video.retry_override)."
+        )
+    if kind is AssetKind.VIDEO and (
+        override.drop_plate
+        or override.plate_angle is not None
+        or override.framing is not None
+        or override.face_visibility is not None
+    ):
+        raise ValueError(
+            f"{prefix}video.retry_override may only set unbind_props and "
+            "camera_move (Frame-1 plate/framing/face_visibility belong on still)."
+        )
+    return override
+
+
+def sanitize_retry_override_for_kind(
+    kind: AssetKind,
+    override: RetryOverride,
+    *,
+    shot_id: str = "",
+) -> RetryOverride | None:
+    """Warn and strip disallowed modality fields when loading a persisted manifest.
+
+    Keeps projects openable across rollbacks or future schema widenings while logging any
+    stripped fields loudly. Returns ``None`` if no valid fields remain after stripping.
+    """
+    if kind is AssetKind.STILL:
+        if override.camera_move is None:
+            return override
+        log.warning(
+            "Shot %r: stripping disallowed still.retry_override field(s) ['camera_move'] on load",
+            shot_id,
+        )
+        cleaned = override.model_copy(update={"camera_move": None})
+        return None if cleaned.is_empty() else cleaned
+
+    if kind is AssetKind.VIDEO:
+        stripped: list[str] = []
+        updates: dict[str, Any] = {}
+        if override.drop_plate:
+            stripped.append("drop_plate")
+            updates["drop_plate"] = False
+        if override.plate_angle is not None:
+            stripped.append("plate_angle")
+            updates["plate_angle"] = None
+        if override.framing is not None:
+            stripped.append("framing")
+            updates["framing"] = None
+        if override.face_visibility is not None:
+            stripped.append("face_visibility")
+            updates["face_visibility"] = None
+        if not stripped:
+            return override
+        log.warning(
+            "Shot %r: stripping disallowed video.retry_override field(s) %s on load",
+            shot_id,
+            stripped,
+        )
+        cleaned = override.model_copy(update=updates)
+        return None if cleaned.is_empty() else cleaned
+
+    return override
+
+
 class AssetState(StrictModel):
     status: AssetStatus = AssetStatus.PENDING
     attempts: list[Attempt] = Field(default_factory=list)
@@ -2736,22 +2817,13 @@ class Shot(StrictModel):
         """
         if self.spec is None:
             self.spec = migrate_legacy_shot(self)
-        still_ov = self.still.retry_override
-        if still_ov is not None and still_ov.camera_move is not None:
-            raise ValueError(
-                f"Shot {self.id!r}: still.retry_override must not set camera_move "
-                "(camera motion belongs on video.retry_override)."
+        if self.still.retry_override is not None:
+            self.still.retry_override = sanitize_retry_override_for_kind(
+                AssetKind.STILL, self.still.retry_override, shot_id=self.id
             )
-        video_ov = self.video.retry_override
-        if video_ov is not None and (
-            video_ov.drop_plate
-            or video_ov.plate_angle is not None
-            or video_ov.framing is not None
-            or video_ov.face_visibility is not None
-        ):
-            raise ValueError(
-                f"Shot {self.id!r}: video.retry_override may only set unbind_props and "
-                "camera_move (Frame-1 plate/framing/face_visibility belong on still)."
+        if self.video.retry_override is not None:
+            self.video.retry_override = sanitize_retry_override_for_kind(
+                AssetKind.VIDEO, self.video.retry_override, shot_id=self.id
             )
         # Load-time backfill for legacy persisted relit shots using video.prompt_override.
         if (
