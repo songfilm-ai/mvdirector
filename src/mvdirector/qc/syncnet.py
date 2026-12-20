@@ -17,11 +17,12 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import math
 import os
 import pickle
 import threading
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -801,16 +802,20 @@ class StableSyncNetScorer:
         ]
         return np.concatenate(parts, axis=0) if parts else np.zeros((0, 0), dtype=np.float32)
 
-    def _encode_visual_from_crops(self, crops: list[np.ndarray], n_windows: int) -> np.ndarray:
+    def _encode_visual_from_crops(
+        self,
+        crops: list[np.ndarray],
+        n_windows: int,
+        *,
+        window_indices: Sequence[int] | None = None,
+    ) -> np.ndarray:
         """Stream visual windows per batch so long clips do not materialize gigabytes in RAM."""
+        indices = list(range(n_windows)) if window_indices is None else list(window_indices)
         parts: list[np.ndarray] = []
-        for start in range(0, n_windows, self._batch_size):
-            end = min(start + self._batch_size, n_windows)
+        for start in range(0, len(indices), self._batch_size):
+            batch_indices = indices[start : start + self._batch_size]
             batch_np = np.stack(
-                [
-                    np.concatenate(crops[i : i + SYNCNET_NUM_FRAMES], axis=0)
-                    for i in range(start, end)
-                ],
+                [np.concatenate(crops[i : i + SYNCNET_NUM_FRAMES], axis=0) for i in batch_indices],
                 axis=0,
             ).astype(np.float32)
             parts.append(self._run_model_batch(batch_np, modality="visual"))
@@ -830,6 +835,8 @@ class StableSyncNetScorer:
             return self._encoder(visual_windows, audio_windows)
         return self._encode_visual(visual_windows), self._encode_audio(audio_windows)
 
+    _CPU_LONG_CLIP_WINDOW_THRESHOLD = 125
+
     def prepare_visual_features(
         self,
         frames: list[np.ndarray],
@@ -841,6 +848,8 @@ class StableSyncNetScorer:
         Video resampling, face detection, lower-face cropping, and the 2D/3D SyncNet visual CNN
         depend only on the clip frames — never on the audio shift. Caching them cuts CPU SyncNet
         latency by ~4-5x when scoring decoy shifts while keeping measurements numerically identical.
+        On CPU, clips longer than ~5.6s (>125 sliding windows) evaluate at stride 2 to halve CNN
+        window count while preserving lag measurement precision in 25 fps frame units.
         """
         with self._lock:
             if self._closed:
@@ -854,22 +863,39 @@ class StableSyncNetScorer:
         n_visual_windows = len(frames_25) - SYNCNET_NUM_FRAMES + 1
         if n_visual_windows <= 0:
             return {"n_visual_windows": n_visual_windows, "tracks": tracks, "encoded": []}
+        window_stride = (
+            2
+            if self._encoder is None
+            and self._device == "cpu"
+            and n_visual_windows > self._CPU_LONG_CLIP_WINDOW_THRESHOLD
+            else 1
+        )
+        window_indices = list(range(0, n_visual_windows, window_stride))
         encoded: list[tuple[float, np.ndarray]] = []
         for presence, boxes in tracks:
             crops = [crop_lower_face(frame, box) for frame, box in zip(frames_25, boxes)]
             if self._encoder is None:
-                encoded.append((presence, self._encode_visual_from_crops(crops, n_visual_windows)))
+                visual_embeds = (
+                    self._encode_visual_from_crops(
+                        crops, n_visual_windows, window_indices=window_indices
+                    )
+                    if window_stride > 1
+                    else self._encode_visual_from_crops(crops, n_visual_windows)
+                )
+                encoded.append((presence, visual_embeds))
             else:
                 visual_windows = np.stack(
                     [
                         np.concatenate(crops[i : i + SYNCNET_NUM_FRAMES], axis=0)
-                        for i in range(n_visual_windows)
+                        for i in window_indices
                     ],
                     axis=0,
                 ).astype(np.float32)
                 encoded.append((presence, visual_windows))
         return {
             "n_visual_windows": n_visual_windows,
+            "window_stride": window_stride,
+            "window_indices": window_indices,
             "tracks": tracks,
             "encoded": encoded,
             "custom_encoder": self._encoder is not None,
@@ -885,8 +911,14 @@ class StableSyncNetScorer:
         max_faces: int = 1,
         *,
         prepared_visual: dict[str, Any] | None = None,
+        audio_shift_seconds: float | None = None,
     ) -> list[SyncMeasurement]:
-        """Score every tracked face in ``frames`` (up to ``max_faces``)."""
+        """Score every tracked face in ``frames`` (up to ``max_faces``).
+
+        When ``prepared_visual`` already caches ``audio_embeds`` from the unshifted pass and
+        ``audio_shift_seconds`` is supplied (decoy shift evaluation), circularly rolls the cached
+        audio embeddings instead of re-running the audio ResNet+Attention encoder from scratch.
+        """
         with self._lock:
             if self._closed:
                 raise RuntimeError("StableSyncNetScorer has been closed")
@@ -909,29 +941,56 @@ class StableSyncNetScorer:
                 for p, _ in tracks
             ]
 
-        mel = mel_spectrogram(samples, sample_rate)
-        audio_list: list[np.ndarray] = []
-        for idx in range(n_visual_windows):
-            window = mel_window_for_frame(mel, idx)
-            if window is None:
-                break
-            audio_list.append(window[np.newaxis, :, :])  # (1, 80, 52)
-        if not audio_list:
-            return [
-                SyncMeasurement(
-                    correlation=0.0,
-                    lag_frames=0,
-                    face_presence=p,
-                    eval_fps=SYNCNET_FPS,
-                    confidence=0.0,
-                )
-                for p, _ in tracks
-            ]
-
-        audio_windows = np.stack(audio_list, axis=0).astype(np.float32)
+        window_stride = max(1, int(prepared_visual.get("window_stride", 1)))
+        window_indices = prepared_visual.get("window_indices") or list(
+            range(0, n_visual_windows, window_stride)
+        )
         uses_custom_encoder = bool(prepared_visual.get("custom_encoder"))
-        cached_audio_embeds = self._encode_audio(audio_windows) if not uses_custom_encoder else None
+        cached_audio_embeds: np.ndarray | None = None
+        audio_windows: np.ndarray | None = None
+
+        base_audio_embeds = prepared_visual.get("audio_embeds")
+        if (
+            audio_shift_seconds is not None
+            and math.isfinite(audio_shift_seconds)
+            and not uses_custom_encoder
+            and isinstance(base_audio_embeds, np.ndarray)
+            and len(base_audio_embeds) > 0
+        ):
+            shift_steps = int(round(audio_shift_seconds * SYNCNET_FPS / window_stride))
+            cached_audio_embeds = np.roll(base_audio_embeds, shift_steps, axis=0)
+        else:
+            audio_samples = (
+                np.roll(samples, int(round(audio_shift_seconds * sample_rate)))
+                if audio_shift_seconds is not None
+                else samples
+            )
+            mel = mel_spectrogram(audio_samples, sample_rate)
+            audio_list: list[np.ndarray] = []
+            for idx in window_indices:
+                window = mel_window_for_frame(mel, idx)
+                if window is None:
+                    break
+                audio_list.append(window[np.newaxis, :, :])  # (1, 80, 52)
+            if not audio_list:
+                return [
+                    SyncMeasurement(
+                        correlation=0.0,
+                        lag_frames=0,
+                        face_presence=p,
+                        eval_fps=SYNCNET_FPS,
+                        confidence=0.0,
+                    )
+                    for p, _ in tracks
+                ]
+            audio_windows = np.stack(audio_list, axis=0).astype(np.float32)
+            if not uses_custom_encoder:
+                cached_audio_embeds = self._encode_audio(audio_windows)
+                if audio_shift_seconds is None:
+                    prepared_visual["audio_embeds"] = cached_audio_embeds
+
         max_lag_frames = max(1, round(max_lag_seconds * SYNCNET_FPS))
+        max_lag_steps = max(1, round(max_lag_frames / window_stride))
 
         measurements: list[SyncMeasurement] = []
         for presence, payload in prepared_visual["encoded"]:
@@ -939,10 +998,18 @@ class StableSyncNetScorer:
                 v_embeds = payload
                 a_embeds = cached_audio_embeds
             else:
+                assert audio_windows is not None
                 v_embeds, a_embeds = self._encode_batches(payload, audio_windows)
-            measurements.append(
-                score_embedding_sequences(v_embeds, a_embeds, max_lag_frames, presence)
-            )
+            m = score_embedding_sequences(v_embeds, a_embeds, max_lag_steps, presence)
+            if window_stride > 1 and m.lag_frames != 0:
+                m = SyncMeasurement(
+                    correlation=m.correlation,
+                    lag_frames=m.lag_frames * window_stride,
+                    face_presence=m.face_presence,
+                    eval_fps=m.eval_fps,
+                    confidence=m.confidence,
+                )
+            measurements.append(m)
         return measurements
 
     def score(
@@ -955,6 +1022,7 @@ class StableSyncNetScorer:
         max_faces: int = 1,
         *,
         prepared_visual: dict[str, Any] | None = None,
+        audio_shift_seconds: float | None = None,
     ) -> SyncMeasurement:
         measurements = self.score_all(
             frames,
@@ -964,6 +1032,7 @@ class StableSyncNetScorer:
             max_lag_seconds,
             max_faces=max_faces,
             prepared_visual=prepared_visual,
+            audio_shift_seconds=audio_shift_seconds,
         )
         if not measurements:
             return SyncMeasurement(

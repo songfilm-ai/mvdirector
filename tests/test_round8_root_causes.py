@@ -482,7 +482,9 @@ def test_syncnet_visual_features_encoded_once_across_real_and_decoy_shifts(tmp_p
     assert visual_calls == 1, (
         f"Expected 1 cached visual pass across real + decoys, got {visual_calls}"
     )
-    assert audio_calls >= 3
+    assert audio_calls == 1, (
+        f"Expected 1 cached audio pass reused via circular roll across decoys, got {audio_calls}"
+    )
 
 
 # ---------------------------------------------------------------------------

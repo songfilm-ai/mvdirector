@@ -92,9 +92,10 @@ Structured fields you MUST populate accurately:
     song sections staged there, and describe ONLY empty physical architecture, terrain, and fixed
     set dressing inside that vantage — never people, crowds, performers, or character blocking.
 - props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe
-  paper, books, or placards affirmatively as unmarked or abstract shapes (avoid readable text
-  or handwriting) unless readable text is strictly central. Set is_plural=true for pairs/sets
-  (gloves, boots, earrings, drumsticks, glasses).
+  paper, books, or placards affirmatively as clean unmarked pages, blank covers, or weathered
+  plain leather/cloth (avoid child-like scribbles, readable text, or handwriting) unless readable
+  text is strictly central. Set is_plural=true for pairs/sets (gloves, boots, earrings,
+  drumsticks, glasses).
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
 - rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
@@ -137,10 +138,15 @@ Hard ShotSpec rules:
    consecutive shots (avoid back-to-back identical framings on the same character). Lip-sync shots
    MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed.
    Reserve bulky waist-, hip-, or floor-level carried props for medium or wide shots rather than
-   close_up/medium_close lip-sync frames, and keep each shot's wardrobe tag aligned with the
-   garments described in still_scene. If a
+   close_up/medium_close lip-sync frames, never place a second prop-carrying figure directly beside
+   the lead's shoulder in close_up or medium_close portraits, keep each shot's wardrobe tag aligned
+   with the garments described in still_scene, and specify grounded floor/deck/walkway footing
+   beside railings or parapets (never "paces the rail" or "walks the ledge"). If a
    shot lists required_framing (coverage take), keep that exact framing. Match each shot's setting
-   to its lyric's location and time of day.
+   to its lyric's location and time of day, advancing across planned chapter locations rather than
+   parking consecutive verses on one set while another planned set goes unused. In close-ups,
+   describe rain-damp skin or mist on shoulders rather than literal liquid streams dripping off a
+   beard or chin.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
    worms_eye.
 3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
@@ -429,8 +435,57 @@ def _is_negated_travel_span(text: str, start: int) -> bool:
     return any(w in _TRAVEL_NEGATION_WORDS for w in scope)
 
 
+_BARE_LOCOMOTION_NOUNS = frozenset(
+    {"march", "walk", "run", "stride", "stroll", "sprint", "retreat"}
+)
+_LOCOMOTION_ARTICLE_PRECEDERS = frozenset(
+    {"a", "an", "the", "this", "his", "her", "their", "my", "our", "its", "each", "every"}
+)
+_LOCOMOTION_NOUN_MODIFIER_PRECEDERS = _LOCOMOTION_ARTICLE_PRECEDERS | frozenset(
+    {
+        "in",
+        "at",
+        "on",
+        "with",
+        "of",
+        "for",
+        "from",
+        "through",
+        "during",
+        "after",
+        "before",
+        "slow",
+        "steady",
+        "brisk",
+        "measured",
+        "gentle",
+        "quick",
+        "rapid",
+        "fast",
+        "calm",
+        "easy",
+        "deliberate",
+        "unhurried",
+        "natural",
+        "long",
+        "short",
+        "silent",
+        "quiet",
+        "solemn",
+        "final",
+        "distant",
+        "passing",
+        "oncoming",
+        "first",
+        "last",
+        "full",
+        "endless",
+    }
+)
+
+
 def _is_non_locomotion_match(text: str, match: re.Match[str]) -> bool:
-    """True when a travel hit is negated, ambient/non-subject, transitive run, or attributive."""
+    """True when a travel hit is negated, ambient, nominal, transitive run, or attributive."""
     if _is_negated_travel_span(text, match.start()):
         return True
     prefix = text[max(0, match.start() - 48) : match.start()]
@@ -439,9 +494,13 @@ def _is_non_locomotion_match(text: str, match: re.Match[str]) -> bool:
         return True
     raw = match.group(0).strip()
     first_word = raw.split()[0].lower()
-    if raw.lower() == "pace":
-        prev_words = re.findall(r"[a-z]+", clause.lower())
-        if prev_words and prev_words[-1] in _PACE_NOUN_PRECEDERS:
+    prev_words = re.findall(r"[a-z]+", clause.lower())
+    if raw.lower() == "pace" and prev_words and prev_words[-1] in _PACE_NOUN_PRECEDERS:
+        return True
+    if first_word in _BARE_LOCOMOTION_NOUNS and prev_words:
+        if prev_words[-1] in _LOCOMOTION_ARTICLE_PRECEDERS:
+            return True
+        if " " not in raw and prev_words[-1] in _LOCOMOTION_NOUN_MODIFIER_PRECEDERS:
             return True
     if first_word in {"run", "runs", "running"} and _TRANSITIVE_RUN_FOLLOW_RE.match(
         text[match.end() :]
@@ -1157,6 +1216,21 @@ _FACE_PRIMARY_RE = re.compile(
 )
 
 
+_HANDS_SUBJECT_LEAD_RE = re.compile(
+    r"^\s*(?:the\s+)?(?:[A-Za-z][\w'-]*\s+){0,2}"
+    r"(?:[A-Za-z][\w'-]*'s|his|her|their|two|bare|weathered|gloved|ringed|calloused|trembling)\s+"
+    r"(?:(?:[A-Za-z-]+)\s+){0,2}"
+    r"(?:hands?|fingers?|fingertips?|knuckles?|palms?|wrists?)\b",
+    re.IGNORECASE,
+)
+_HANDS_LEAD_FACE_CUE_RE = re.compile(
+    r"\b(?:face|faces|eyes?|eyebrows?|brows?|eyelashes?|nose|lips?|mouth|chin|cheeks?|"
+    r"jawline|jaw|beard|mustache|gaze|gazing|stare|staring|expression|smil(?:e|es|ing)|"
+    r"grin(?:s|ning)?|portrait|head[\s-]+and[\s-]+shoulders)\b",
+    re.IGNORECASE,
+)
+
+
 def is_hands_detail_prompt(text: str) -> bool:
     raw = text or ""
     if _FACE_PRIMARY_RE.search(raw):
@@ -1164,6 +1238,10 @@ def is_hands_detail_prompt(text: str) -> bool:
     masked = _INANIMATE_HAND_COMPOUND_RE.sub(" ", raw)
     if _HANDS_DETAIL_PROMPT_RE.search(masked):
         return True
+    if _HANDS_SUBJECT_LEAD_RE.search(masked):
+        masked_face = _INANIMATE_FACE_EYE_COMPOUND_RE.sub(" ", masked)
+        if not _HANDS_LEAD_FACE_CUE_RE.search(masked_face):
+            return True
     return bool(_HANDS_SUBJECT_RE.search(masked) and _FACE_EXCLUDED_RE.search(raw))
 
 
@@ -1800,12 +1878,14 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
 def strict_background_lock_for(motion_text: str) -> str:
     if has_camera_or_subject_travel(motion_text):
         return (
-            "Strict background lock: maintain consistent architecture, props, and lighting "
-            "continuity along the move with zero entering pedestrians or vehicles."
+            "Strict background lock: maintain consistent architecture, parked elements, props, "
+            "and lighting continuity along the move with no newly entering moving figures or "
+            "passing traffic."
         )
     return (
-        "Strict background lock: keep background architecture, lighting, and props steady "
-        "against the opening frame with zero entering pedestrians or vehicles."
+        "Strict background lock: keep background scenery, architecture, parked elements, props, "
+        "and lighting frozen identically to the opening frame with no newly entering moving "
+        "figures or passing traffic."
     )
 
 
@@ -2271,7 +2351,7 @@ def _plate_lighting_for(manifest: Manifest, set_name: str) -> str:
 
 
 _VEHICLE_SET_RE = re.compile(
-    r"\b(?:buses?|vans?|cars?|trucks?|taxis?|cabs?|trains?|trams?|subways?|metros?|"
+    r"\b(?:bus(?:es)?|vans?|cars?|trucks?|taxis?|cabs?|trains?|trams?|subways?|metros?|"
     r"coaches?|limousines?|sedans?|pickups?|suvs?|motorcycles?|scooters?|bicycles?|"
     r"boats?|ships?|ferr(?:y|ies)|yachts?|airplanes?|aircraft|jets?|helicopters?|"
     r"vehicles?|automobiles?|trolleys?|railcars?|boxcars?|trailers?|campers?|"

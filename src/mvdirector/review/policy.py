@@ -187,8 +187,13 @@ def approve(
     if stills_only:
         if shot.still.selected is None:
             raise ValueError(f"{shot_id} has no still to approve")
-    elif shot.video.selected is None:
-        raise ValueError(f"{shot_id} has no video to approve")
+        if shot.still.status is AssetStatus.EXHAUSTED:
+            shot.still.accepted_by_reviewer = True
+    else:
+        if shot.video.selected is None:
+            raise ValueError(f"{shot_id} has no video to approve")
+        if shot.video.status is AssetStatus.EXHAUSTED:
+            shot.video.accepted_by_reviewer = True
     shot.review.required = True
     shot.review.decision = ReviewDecision.APPROVED
     shot.review.note = note
