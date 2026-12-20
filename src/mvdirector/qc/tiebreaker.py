@@ -108,7 +108,8 @@ class PreEscalationTieBreaker(Protocol):
 
     def evaluate(
         self, request: PreEscalationTieBreakerRequest
-    ) -> PreEscalationTieBreakerResult | None: ...
+    ) -> PreEscalationTieBreakerResult | None:
+        """Evaluate a failed lip-sync clip and return a verdict or ``None`` to abstain."""
 
 
 TieBreakerCallable = Callable[

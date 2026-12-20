@@ -590,16 +590,18 @@ def test_runner_tie_breaker_skipped_when_budget_exhausted_or_other_hard_fail(
         lipsync_fallback=False,
     )
     comfy = _comfy(project, sample_png, sample_mp4)
-    called = 0
 
     class _ExpensiveTieBreaker:
         estimated_cost_usd = 0.08  # > $0.05 cap
 
+        def __init__(self) -> None:
+            self.calls = 0
+
         def evaluate(self, _req: PreEscalationTieBreakerRequest) -> PreEscalationTieBreakerResult:
-            nonlocal called
-            called += 1
+            self.calls += 1
             return PreEscalationTieBreakerResult(verdict="pass", cost_usd=0.08)
 
+    tb_budget = _ExpensiveTieBreaker()
     gates = QualityGates(
         image=ScriptedGate([]),
         video=_ReportGate([_lipsync_fail_report()]),
@@ -614,10 +616,10 @@ def test_runner_tie_breaker_skipped_when_budget_exhausted_or_other_hard_fail(
         policy,
         templates,
         RunBudget(10),
-        pre_escalation_tie_breaker=_ExpensiveTieBreaker(),
+        pre_escalation_tie_breaker=tb_budget,
     )
     runner.run([AssetKind.VIDEO], ["s001"])
-    assert called == 0
+    assert tb_budget.calls == 0
 
     # Also verify non-lipsync hard failure skips tie-breaker even with ample budget
     project2, manifest2, templates2 = _setup_project(
@@ -628,6 +630,7 @@ def test_runner_tie_breaker_skipped_when_budget_exhausted_or_other_hard_fail(
         max_qc_cost_per_shot_usd=1.0,
         lipsync_fallback=False,
     )
+    tb_hard_fail = _ExpensiveTieBreaker()
     gates2 = QualityGates(
         image=ScriptedGate([]),
         video=_ReportGate([_lipsync_fail_report(extra_hard_fail=True)]),
@@ -641,10 +644,10 @@ def test_runner_tie_breaker_skipped_when_budget_exhausted_or_other_hard_fail(
         RetryPolicy(project2.config.retry, project2.config.seed, llm=None),
         templates2,
         RunBudget(10),
-        pre_escalation_tie_breaker=_ExpensiveTieBreaker(),
+        pre_escalation_tie_breaker=tb_hard_fail,
     )
     runner2.run([AssetKind.VIDEO], ["s001"])
-    assert called == 0
+    assert tb_hard_fail.calls == 0
 
 
 def test_invoke_tie_breaker_fails_open_on_exception_and_plugin_group_allowlisted() -> None:
