@@ -1108,3 +1108,202 @@ def test_temporal_checks_allow_smooth_steady_motion_while_catching_flicker():
     assert strobe.status is CheckStatus.FAILED
     assert strobe.score == 0.0
     assert "flicker" in strobe.detail
+
+
+def _shallow_dof_macro_frame(*, sharp_fraction_quadrant: bool = True) -> np.ndarray:
+    """Synthetic 512x288 shallow-DOF frame: crisp textured focal quarter on smooth bokeh."""
+    frame = np.full((288, 512, 3), 120, dtype=np.uint8)
+    rng = np.random.default_rng(17)
+    if sharp_fraction_quadrant:
+        # Crisp focal region covering 4 of 16 tiles (25% of frame, e.g., hands/instrument insert)
+        # with realistic local edge contrast (~85-100 variance inside subject, ~20-30 globally).
+        patch = rng.integers(115, 126, (144, 256, 3), dtype=np.uint8)
+        frame[72:216, 128:384] = patch
+    return frame
+
+
+def test_focal_sharpness_handles_shallow_dof_and_rejects_blur_and_single_corner_noise():
+    from mvdirector.qc.image import focal_sharpness
+
+    # 1. Tiny image boundary returns 0.0 without NaN/ZeroDivisionError.
+    assert focal_sharpness(np.zeros((2, 2, 3), dtype=np.uint8)) == 0.0
+
+    # 2. Shallow-DOF macro frame: crisp focal quarter clears threshold despite soft global bokeh.
+    macro = _shallow_dof_macro_frame(sharp_fraction_quadrant=True)
+    assert sharpness(macro) < 40.0
+    assert focal_sharpness(macro) > 60.0
+
+    # 3. Uniformly flat/blurry frame fails both full-frame and focal sharpness.
+    flat = _shallow_dof_macro_frame(sharp_fraction_quadrant=False)
+    assert focal_sharpness(flat) == 0.0
+
+    # 4. Adversarial single-tile corner glitch on a blurry frame is rejected by the top-quartile
+    # floor (at least 4 of 16 tiles must be sharp, not just 1 noisy corner).
+    corner_glitch = np.full((288, 512, 3), 90, dtype=np.uint8)
+    rng = np.random.default_rng(99)
+    corner_glitch[:60, :100] = rng.integers(0, 255, (60, 100, 3), dtype=np.uint8)
+    assert sharpness(corner_glitch) > 40.0
+    assert focal_sharpness(corner_glitch) < 1.0
+
+
+def test_shallow_dof_tight_insert_passes_with_floor_scoring_and_still_rejects_blur_or_weak_vision(
+    tmp_path,
+):
+    from PIL import Image
+
+    from mvdirector.models import (
+        CameraAnglePreset,
+        CameraMove,
+        FaceVisibilityMode,
+        MouthStateMode,
+        ShotSpec,
+    )
+    from mvdirector.qc.image import focal_sharpness
+    from mvdirector.qc.vision import VisionVerdict
+
+    # Build a crisp shallow-DOF macro image whose global Laplacian variance is below sharpness_bad
+    # (< 40) while its focal quarter (4/16 tiles) is sharply textured (> 60).
+    macro_rgb = _shallow_dof_macro_frame(sharp_fraction_quadrant=True)
+    assert sharpness(macro_rgb) < 40.0
+    assert focal_sharpness(macro_rgb) > 60.0
+
+    macro_path = tmp_path / "cello_bow_macro.png"
+    Image.fromarray(macro_rgb).save(macro_path)
+
+    blur_path = tmp_path / "blurry_macro.png"
+    Image.fromarray(np.full((288, 512, 3), 120, dtype=np.uint8)).save(blur_path)
+
+    class _StubVision:
+        disabled_reason: str | None = None
+
+        def __init__(self, spec_score: float, art_score: float) -> None:
+            self._spec = spec_score
+            self._art = art_score
+
+        def judge(self, *_args, **_kwargs) -> VisionVerdict:
+            return VisionVerdict(
+                spec_match=self._spec,
+                artifact_free=self._art,
+                character_match=None,
+                issues=[],
+                fix_hints=[],
+            )
+
+    scene = "Macro detail of rosined bow hairs gliding over varnished cello strings."
+    shot = _shot(ShotType.PERFORMANCE, Framing.CLOSE_UP).model_copy(
+        update={
+            "still_prompt": scene,
+            "spec": ShotSpec(
+                framing=Framing.CLOSE_UP,
+                camera_angle=CameraAnglePreset.HIGH_ANGLE,
+                camera_move=CameraMove.STATIC,
+                face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+                mouth_state=MouthStateMode.NONE,
+                still_scene=scene,
+                motion_action="Bow hairs draw steadily across the trembling cello string.",
+            ),
+        }
+    )
+    manifest = Manifest(title="Acoustic Cello Ballad", duration=4.0, fps=24, shots=[shot])
+    cfg = ProjectConfig()
+    cfg.video.width, cfg.video.height = 512, 288
+
+    # 1. Crisp shallow-DOF macro insert + passing Vision QC (0.75/0.75) passes cleanly!
+    gate_pass = ImageQC(cfg.qc, cfg.video, FakeFaces([]), _StubVision(0.75, 0.75))
+    report_pass = gate_pass.evaluate(macro_path, shot, manifest, reference=None)
+    sharp_check = next(c for c in report_pass.checks if c.name == "sharpness")
+    assert report_pass.passed
+    assert sharp_check.status is CheckStatus.PASSED
+    assert sharp_check.score is not None and sharp_check.score >= cfg.qc.pass_score
+    assert "full_frame_laplacian_variance" in sharp_check.metrics
+    assert "focal_laplacian_variance" in sharp_check.metrics
+
+    # 2. Passing sharpness NEVER rescues weak Vision QC averaging below pass_score (0.70/0.66).
+    gate_weak = ImageQC(cfg.qc, cfg.video, FakeFaces([]), _StubVision(0.70, 0.66))
+    report_weak = gate_weak.evaluate(macro_path, shot, manifest, reference=None)
+    assert not report_weak.passed
+
+    # 3. Genuinely blurry macro insert fails sharpness (score 0.0) and NEVER asks for a face.
+    report_blur = gate_pass.evaluate(blur_path, shot, manifest, reference=None)
+    blur_check = next(c for c in report_blur.checks if c.name == "sharpness")
+    assert blur_check.status is CheckStatus.FAILED
+    assert blur_check.score == 0.0
+    assert blur_check.fix_hint is not None
+    assert "face" not in blur_check.fix_hint.lower()
+    assert "primary subject" in blur_check.fix_hint.lower()
+
+
+def test_sharpness_fix_hint_respects_face_visibility_across_shot_types(tmp_path):
+    from PIL import Image
+
+    from mvdirector.models import (
+        CameraAnglePreset,
+        CameraMove,
+        FaceVisibilityMode,
+        MouthStateMode,
+        ShotSpec,
+    )
+
+    blur_path = tmp_path / "blur.png"
+    Image.fromarray(np.full((288, 512, 3), 100, dtype=np.uint8)).save(blur_path)
+    cfg = ProjectConfig()
+    cfg.video.width, cfg.video.height = 512, 288
+    gate = ImageQC(cfg.qc, cfg.video, FakeFaces([]), vision=None)
+
+    # Non-face shots (BROLL, REAR performance, SILHOUETTE performance) never request a face.
+    non_face_cases = [
+        _shot(ShotType.BROLL, Framing.WIDE),
+        _shot(ShotType.PERFORMANCE, Framing.MEDIUM).model_copy(
+            update={
+                "spec": ShotSpec(
+                    framing=Framing.MEDIUM,
+                    camera_angle=CameraAnglePreset.EYE_LEVEL,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.REAR,
+                    mouth_state=MouthStateMode.NONE,
+                    still_scene="Performer walks away down a neon-lit boardwalk.",
+                    motion_action="Performer strolls forward along the planks.",
+                )
+            }
+        ),
+        _shot(ShotType.PERFORMANCE, Framing.WIDE).model_copy(
+            update={
+                "spec": ShotSpec(
+                    framing=Framing.WIDE,
+                    camera_angle=CameraAnglePreset.EYE_LEVEL,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.SILHOUETTE,
+                    mouth_state=MouthStateMode.NONE,
+                    still_scene="Dark backlit silhouette against a golden stage haze.",
+                    motion_action="Silhouette sways gently with the rhythm.",
+                )
+            }
+        ),
+    ]
+    for shot in non_face_cases:
+        manifest = Manifest(title="Diverse Genre Test", duration=4.0, fps=24, shots=[shot])
+        local = gate.evaluate_local_checks(blur_path, shot, manifest, reference=None)
+        sc = next(c for c in local.checks if c.name == "sharpness")
+        assert sc.status is CheckStatus.FAILED
+        assert sc.fix_hint is not None and "face" not in sc.fix_hint.lower()
+
+    # Frontal LIPSYNC shot retains face-focused sharpness hint.
+    lipsync_shot = _shot(ShotType.LIPSYNC, Framing.MEDIUM_CLOSE)
+    manifest_lip = Manifest(title="Pop Vocal", duration=4.0, fps=24, shots=[lipsync_shot])
+    local_lip = gate.evaluate_local_checks(blur_path, lipsync_shot, manifest_lip, reference=None)
+    sc_lip = next(c for c in local_lip.checks if c.name == "sharpness")
+    assert sc_lip.status is CheckStatus.FAILED
+    assert sc_lip.fix_hint is not None and "face" in sc_lip.fix_hint.lower()
+
+    # Wide shot (non-shallow-DOF) does NOT get rescued by focal_sharpness alone.
+    patch_only = np.full((288, 512, 3), 120, dtype=np.uint8)
+    rng = np.random.default_rng(5)
+    patch_only[72:216, 128:384] = rng.integers(112, 128, (144, 256, 3), dtype=np.uint8)
+    wide_path = tmp_path / "wide_partial_sharp.png"
+    Image.fromarray(patch_only).save(wide_path)
+    wide_shot = _shot(ShotType.BROLL, Framing.WIDE)
+    manifest_wide = Manifest(title="Landscape", duration=4.0, fps=24, shots=[wide_shot])
+    local_wide = gate.evaluate_local_checks(wide_path, wide_shot, manifest_wide, reference=None)
+    sc_wide = next(c for c in local_wide.checks if c.name == "sharpness")
+    assert "focal_laplacian_variance" not in sc_wide.metrics
+    assert sc_wide.metrics["laplacian_variance"] == round(sharpness(patch_only), 2)
