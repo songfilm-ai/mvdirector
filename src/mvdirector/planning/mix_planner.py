@@ -204,17 +204,17 @@ def _motion_for_energy(energy: float, custom: str = "") -> str:
         return f"{base}. Smooth continuous ambient motion, uninhabited space."
     if energy >= 0.72:
         return (
-            "Steady forward camera glide as volumetric light beams, reflections, and atmospheric "
-            "particles flow briskly and continuously through the uninhabited space."
+            "Volumetric light beams, reflections, and atmospheric particles flow briskly and "
+            "continuously through the uninhabited space."
         )
     if energy >= 0.42:
         return (
-            "Gentle, steady camera drift while light, mist, and surface reflections shift "
-            "smoothly and continuously across the uninhabited environment."
+            "Light, mist, and surface reflections shift smoothly and continuously across "
+            "the uninhabited environment."
         )
     return (
-        "Slow, meditative camera drift as soft mist, ambient light, and subtle reflections "
-        "breathe calmly across the uninhabited scene."
+        "Soft mist, ambient light, and subtle reflections breathe calmly across the "
+        "uninhabited scene."
     )
 
 

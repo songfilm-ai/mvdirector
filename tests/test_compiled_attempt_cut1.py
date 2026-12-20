@@ -317,6 +317,9 @@ def test_mix_planner_populates_shot_spec_on_every_shot(analysis: Analysis) -> No
         assert shot.spec.framing == shot.framing
         assert shot.spec.still_scene
         assert shot.spec.motion_action
+        assert "camera" not in shot.spec.motion_action.lower()
+        compiled_vid = compile_shot_for_qc(manifest, shot, kind=AssetKind.VIDEO)
+        assert compiled_vid.generator_prompt.lower().count("camera") == 1
 
 
 def test_compiled_attempt_frame1_somber_gate_and_prop_unbind_consistency(
