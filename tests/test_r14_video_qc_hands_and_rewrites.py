@@ -450,3 +450,38 @@ def test_vision_video_scope_exempts_frame1_camera_angle_and_allows_lipsync_artic
     assert "normal open-mouth singing/rapping articulation is expected" in vision._VIDEO_SCOPE_NOTE
     assert "static camera angle/elevation/horizon tilt" in vision._VIDEO_OBSERVER_NOTE
     assert "on both" in vision._SYSTEM and "opening stills and video frames" in vision._SYSTEM
+
+
+# ---------------------------------------------------------------------------
+# QA audit regressions (closed-mouth sentence removal / somber-mood false positives)
+# ---------------------------------------------------------------------------
+
+
+def test_strip_closed_mouth_directives_leaves_no_orphan_punctuation_or_conjunctions() -> None:
+    strip = prompts.strip_closed_mouth_directives_for_lipsync
+    assert strip("Keep her lips closed as she sings. Steady locked-off camera.") == (
+        "Steady locked-off camera."
+    )
+    assert strip("Mouth stays closed. He raps the verse.") == "He raps the verse."
+    assert strip("The shutter closed; mouth remains closed.") == "The shutter closed."
+    assert strip("She sings with mouth shut and eyes steady, then turns.") == (
+        "She sings with eyes steady, then turns."
+    )
+    assert strip("He raps hard and mouth shut.") == "He raps hard."
+    # Non-mouth "closed" stays untouched.
+    assert strip("Closed doors behind her; she sings softly.") == (
+        "Closed doors behind her; she sings softly."
+    )
+    assert strip("He sings with eyes closed.") == "He sings with eyes closed."
+
+
+def test_somber_mood_ignores_physical_gravity_and_weighted_objects() -> None:
+    for text in (
+        "gravity-defying leap",
+        "zero gravity float",
+        "anti-gravity boots",
+        "weighted vest",
+    ):
+        assert not prompts._SOMBER_MOOD_RE.search(text), text
+    for text in ("weighted, resolute", "a sense of gravity", "quiet gravitas", "tense"):
+        assert prompts._SOMBER_MOOD_RE.search(text), text

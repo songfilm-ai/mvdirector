@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Hands-detail inserts (`planning/resolver.py`, `planning/renderer.py`, `retry.py`, `#205`):** hands-only `PERFORMANCE` shots (also detected from `still.prompt_override`) lock the camera (pull-back, tilt-up, crane-rise, orbit, and lateral track become `static`), drop the "mouth remains closed" clause and frontal facial invariants, skip the face identity anchor, and keep framing on the hands and focal object. Rear-view performance shots drop the closed-mouth clause too. A video retry that reports a face or torso leak on a hands insert adds a locked-framing invariant.
+- **Lip-sync closed-mouth rewrites (`planning/prompts.py`, `planning/resolver.py`, `retry.py`, `#205`):** new `strip_closed_mouth_directives_for_lipsync()` removes "lips closed", "mouth shut", "no wide-open mouth", and similar clauses from active (not mouth-locked) `LIPSYNC` motion prompts, LLM video rewrites, and the deterministic retry fallback, while keeping unsmiling cues such as "no smile" and "jaw set". Removing a whole-sentence directive leaves no stray punctuation or dangling "with"/"and". Smile failures on lip-sync video retries ask for a serious vocal expression instead of closed lips.
+- **Somber vocal mood (`planning/prompts.py`, `#205`):** resolute, urgent, defiant, angry, fierce, grim, bleak, brooding, stoic, tense, weighted, gravity, and gravitas now count as somber for smile suppression. Physical uses ("gravity-defying", "zero gravity", "weighted vest") do not.
+- **B-roll cutaways (`generation/runner.py`, `planning/renderer.py`, `#205`):** rule-based cutaways avoid props already used by any b-roll shot in the same section, not only the previous shot, and b-roll motion prompts keep up to two focal props inside the frame.
+- **Video QC scope (`qc/vision.py`, `#205`):** static framing scale and camera angle, elevation, or horizon tilt inherited from frame 1 are never hard-failed on video. Normal open-mouth articulation on active lip-sync shots is never penalized, and only a broad cheerful grin counts as a tone mismatch on solemn or defiant vocals, on stills and video. Retry issue matching also treats "leaves the frame", "vanishes", and "absent from frames" as framing failures.
+
 ## [2.2.0] - 2026-12-19
 
 Minor release: optional QC LLM spend accounting under the per-shot QC cost cap, a vendor-neutral pre-escalation QC tie-breaker hook, sampled lip-sync benchmarking, faster CPU SyncNet scoring, and prompt, planning, and QC fixes from draft-cut review. It is backwards compatible with `2.1.0`. Every new parameter is optional and defaults to the old behavior, and the manifest schema is unchanged.

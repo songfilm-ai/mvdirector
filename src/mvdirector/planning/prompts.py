@@ -1520,8 +1520,9 @@ def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
 
 _SOMBER_MOOD_RE = re.compile(
     r"\b(?:somber|grave|grief|mournful|weeping|haunted|sorrow|solemn|melanchol\w+|tragic|"
-    r"resolute|urgent|defian(?:t|ce)|angry|furious|fierce|grim|bleak|brooding|weighted|"
-    r"gravity|stoic|tense)\b",
+    r"resolute|urgent|defian(?:t|ce)|angry|furious|fierce|grim|bleak|brooding|stoic|tense|"
+    r"weighted(?!\s+(?:vests?|blankets?|bags?|ropes?|chains?|bars?|sacks?|nets?|balls?|hems?))|"
+    r"gravitas|(?<!zero[\s-])(?<!anti[\s-])(?<!low[\s-])gravity(?![\s-]*(?:defying|-free)))\b",
     re.IGNORECASE,
 )
 _UPBEAT_MOOD_RE = re.compile(
@@ -1940,9 +1941,15 @@ def strip_closed_mouth_directives_for_lipsync(motion_text: str) -> str:
     if not raw or not _LIPSYNC_CLOSED_MOUTH_DIRECTIVE_RE.search(raw):
         return raw
     cleaned = _LIPSYNC_CLOSED_MOUTH_DIRECTIVE_RE.sub("", raw)
+    # Repair conjunctions orphaned by a removed clause ("with and ...", "... and.").
+    cleaned = re.sub(r"\b(with|and)\s+(?:with|and)\b", r"\1", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+(?:with|and)\s*(?=[.,;!?]|$)", "", cleaned)
     cleaned = re.sub(r"\s*,\s*(?:,\s*)+", ", ", cleaned)
-    cleaned = re.sub(r"\s*,\s*([.;!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s*[,;]\s*([.;!?])", r"\1", cleaned)
     cleaned = re.sub(r"([.;!?])\s*,\s*", r"\1 ", cleaned)
+    # A directive that was a whole sentence leaves an empty sentence (". ." or a leading ".").
+    cleaned = re.sub(r"([.;!?])(?:\s*[.;])+", r"\1", cleaned)
+    cleaned = re.sub(r"^[\s.,;!?]+", "", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;")
     cleaned = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), cleaned)
     return cleaned
