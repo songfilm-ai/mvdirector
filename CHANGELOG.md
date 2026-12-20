@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Short-clip motion floor (`planning/scored_cutter.py`, `planning/planner.py`, `#207`):** with `video.multi_take_coverage` off, scored cuts and section retiming never produce a standalone clip shorter than 1.5 s (capped by `video.max_clip_seconds`), so fast genres no longer render sub-second clips with too few frames to show motion. `minimum_floor()` reports the same floor for plugin cuts. With multi-take coverage on, sub-second flash cuts are unchanged.
+- **Short-clip glitch guard and planning (`planning/glitch_guard.py`, `planning/prompts.py`, `planning/planner.py`, `#207`):** clips of 1.5 s or less are marked `short_clip=true` with single-beat guidance for the LLM. The glitch guard flags a single sequential or mid-clip phase, a single timestamp split, more than 30 words or 2 sentences, and slow dolly/crane travel on clips of 1.2 s or less. It ignores spatial and adjectival uses ("next to", "the next wave", "back then") and negated phrases.
+- **No automatic FLF2V on very short clips (`planning/prompts.py`, `generation/runner.py`, `#207`):** `is_high_drift_flf2v_candidate()` and automatic end-frame generation skip clips under 1.5 s (`MIN_AUTO_FLF2V_SECONDS`), unless the call forces it or the shot sets `requires_first_last_frame`.
+
 ## [2.2.1] - 2026-12-19
 
 Patch release: hands-detail framing locks, lip-sync closed-mouth rewrite guards, section-wide cutaway prop variety, and Frame-1 camera-angle exemptions in video QC. It is backwards compatible with `2.2.0`: no new parameters, and the manifest schema is unchanged.
