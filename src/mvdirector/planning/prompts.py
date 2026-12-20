@@ -160,7 +160,10 @@ Hard ShotSpec rules:
 6. motion_action (and motion_prompt): <= 25 words describing ONE continuous physical action matching
    the song's actual energy (dynamic for high-energy songs, restrained for ballads). NEVER write
    camera moves ("camera orbits", "locked-off camera") or mouth-state instructions inside
-   motion_action — typed fields render those cleanly without contradiction.
+   motion_action — typed fields render those cleanly without contradiction. Scale motion complexity
+   to shot duration: on ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up,
+   medium_close, or medium framing and write ONE concise instantaneous beat (<= 15 words, 1
+   sentence) with no sequential phases or slow extended camera travel.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
    flashback shots, populate character_wardrobes for multi-character wardrobe states, and write
@@ -172,7 +175,9 @@ VISUAL_SHOTS_SYSTEM = """You are directing a visual-first music video batch usin
 ShotSpec contract. Return exactly one entry per shot id. Prioritize striking silhouettes, rhythmic
 lighting changes, kinetic choreography, and varied framing across beats. Keep still_scene <= 40
 words and motion_action <= 25 words without duplicating typed framing, camera_move, or mouth_state
-inside prose.
+inside prose. On ultra-short clips (<= 1.5s, marked short_clip=true), prefer tight or medium
+framing and write ONE concise instantaneous motion beat (<= 15 words, 1 sentence) with no
+multi-phase splits.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -1500,7 +1505,12 @@ _HIGH_DRIFT_LOCOMOTION_RE = re.compile(
 )
 
 
+MIN_AUTO_FLF2V_SECONDS = 1.5
+
+
 def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
+    if shot.duration < MIN_AUTO_FLF2V_SECONDS - 1e-6:
+        return False
     if shot.type is not ShotType.PERFORMANCE:
         return False
     if shot.framing is Framing.WIDE:

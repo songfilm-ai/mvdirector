@@ -3734,6 +3734,18 @@ class ShotRunner:
             return None
         if not force and (shot.end_frame_path or "").strip():
             return None
+        if (
+            not force
+            and not shot.requires_first_last_frame
+            and shot.duration < prompts.MIN_AUTO_FLF2V_SECONDS - 1e-6
+        ):
+            log.info(
+                "Shot %s: skipping auto end-frame generation (duration %.2fs < %.1fs).",
+                shot.id,
+                shot.duration,
+                prompts.MIN_AUTO_FLF2V_SECONDS,
+            )
+            return None
         high_drift_eligible = (
             self._project.config.video.auto_end_frame_high_drift
             and prompts.is_high_drift_flf2v_candidate(shot)

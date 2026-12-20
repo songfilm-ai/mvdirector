@@ -441,19 +441,35 @@ def _hard_anchors(
     return anchors, tail, hints
 
 
+_STANDALONE_MIN_MOTION_SECONDS = 1.5
+
+
+def _standalone_floor(video: VideoConfig) -> float:
+    """Minimum clip length when every cut becomes its own standalone video generation.
+
+    When ``multi_take_coverage`` is enabled, sub-second burst cuts are sliced from a
+    longer generated take, so the genre's visual readability floor governs directly.
+    """
+    return 0.0 if video.multi_take_coverage else _STANDALONE_MIN_MOTION_SECONDS
+
+
 def _floor(ctx: _Context, a: float, b: float, profile: GenreProfile, kind: str) -> float:
-    """Shortest allowed clip: the genre's visual readability floor (never above max_clip).
+    """Shortest allowed clip: the genre's readability floor and standalone motion floor.
 
     ``video.min_clip_seconds`` / ``broll_min_clip_seconds`` do not apply in scored mode; the
-    genre profile decides how short a shot can be read.
+    genre profile decides how short a shot can be read, while standalone 1:1 video generation
+    (``multi_take_coverage=False``) enforces ``_STANDALONE_MIN_MOTION_SECONDS`` so clips have
+    enough frames to develop motion.
     """
-    del a, b  # the floor depends on the profile and section kind, not the span itself
+    del a, b  # the floor depends on the profile, section kind, and coverage mode
     floor = profile.rising_floor_seconds if kind == "rising" else profile.floor_seconds
+    floor = max(floor, _standalone_floor(ctx.video))
     return min(floor, ctx.video.max_clip_seconds)
 
 
 def _min_floor(ctx: _Context) -> float:
-    return min(genre_mod.floor_range(ctx.genre), ctx.video.max_clip_seconds)
+    floor = max(genre_mod.floor_range(ctx.genre), _standalone_floor(ctx.video))
+    return min(floor, ctx.video.max_clip_seconds)
 
 
 # ------------------------------------------------------------------------------ sections
@@ -1337,4 +1353,5 @@ def auto_transition_seconds(
 def minimum_floor(analysis: Analysis, video: VideoConfig, genre_override: str = "auto") -> float:
     """The shortest clip the scored cutter may produce for this song (validates plugin cuts)."""
     genre = resolve_genre(analysis, genre_override)
-    return min(genre_mod.floor_range(genre), video.max_clip_seconds)
+    floor = max(genre_mod.floor_range(genre), _standalone_floor(video))
+    return min(floor, video.max_clip_seconds)

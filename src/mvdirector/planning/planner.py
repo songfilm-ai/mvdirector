@@ -5712,6 +5712,8 @@ def _ask_for_batch(
             extra_tail += " editorial_lock=true"
         if s.coverage_group:
             extra_tail += f" coverage_group={s.coverage_group} required_framing={s.framing.value}"
+        if s.duration <= prompts.MIN_AUTO_FLF2V_SECONDS + 1e-6:
+            extra_tail += " short_clip=true (<=1.5s: 1 instant beat, <=15 words, avoid wide)"
         shot_lines.append(
             f"- id={s.id} {opening_flag}section={s.section or '(instrumental lead-in)'!r} "
             f"{scene_hint}{singer_hint}at={_clock(s.start)} "
@@ -5721,6 +5723,13 @@ def _ask_for_batch(
             f"lyrics={s.lyrics or '(instrumental)'!r}{extra_tail}"
         )
     lines.append("SHOTS\n" + "\n".join(shot_lines))
+    if any(s.duration <= prompts.MIN_AUTO_FLF2V_SECONDS + 1e-6 for s in batch):
+        lines.append(
+            "SHORT-CLIP MOTION GUIDANCE (shots marked short_clip=true, <= 1.5s): "
+            "Write ONE instantaneous, single-beat physical motion (<= 15 words, 1 sentence) "
+            "with no sequential phases ('then', 'first half', 'the instant') and no slow extended "
+            "dolly/crane travel; favor tight or medium framing over wide compositions."
+        )
     if has_fast_lipsync:
         lines.append(
             "RAPID VOCAL DELIVERY GUIDANCE (vocal_density >= 3.5 syl/s): "
@@ -8167,7 +8176,8 @@ def _retime_shots_for_section_asl(
             new_shots.append(shot)
             continue
         target_asl = beat.target_asl_sec
-        min_seg = max(0.8, min(video.min_clip_seconds, target_asl * 0.65))
+        standalone_min = 0.8 if video.multi_take_coverage else min(1.5, video.max_clip_seconds)
+        min_seg = max(standalone_min, min(video.min_clip_seconds, target_asl * 0.65))
         if shot.duration <= target_asl * 1.25 or shot.duration < 2.0 * min_seg:
             new_shots.append(shot)
             continue

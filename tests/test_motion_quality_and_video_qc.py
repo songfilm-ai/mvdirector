@@ -442,6 +442,38 @@ def test_video_qc_mouth_leak_catches_silent_jaw_flap_and_skips_intentional_laugh
             },
             False,
         ),
+        # Ultra-short (< 1.5s) shots must not auto-trigger high-drift FLF2V
+        (
+            {
+                "shot_type": ShotType.PERFORMANCE,
+                "framing": Framing.WIDE,
+                "duration": 0.9,
+                "still_prompt": "Wide shot of Alex crossing a wet courtyard.",
+                "motion_prompt": "Alex strides briskly across the stone tiles.",
+            },
+            False,
+        ),
+        (
+            {
+                "shot_type": ShotType.PERFORMANCE,
+                "framing": Framing.WIDE,
+                "duration": 1.49,
+                "still_prompt": "Rear view of Alex facing away on a dim boardwalk.",
+                "motion_prompt": "Alex walks forward down the pier.",
+            },
+            False,
+        ),
+        # Boundary: exactly 1.5s wide performance shot remains eligible
+        (
+            {
+                "shot_type": ShotType.PERFORMANCE,
+                "framing": Framing.WIDE,
+                "duration": 1.5,
+                "still_prompt": "Wide shot of Alex crossing a wet courtyard.",
+                "motion_prompt": "Alex strides briskly across the stone tiles.",
+            },
+            True,
+        ),
     ],
 )
 def test_is_high_drift_flf2v_candidate_generalized(
@@ -449,6 +481,57 @@ def test_is_high_drift_flf2v_candidate_generalized(
 ) -> None:
     shot = _make_shot(**shot_kwargs)  # type: ignore[arg-type]
     assert prompts.is_high_drift_flf2v_candidate(shot) is expected
+
+
+def test_maybe_generate_end_frame_skips_short_dance_shot_unless_forced(tmp_path: Path) -> None:
+    """Auto end-frame generation skips < 1.5s shots (even DANCE_SEQUENCE) unless explicit/forced."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from mvdirector.config import ProjectConfig, VideoConfig
+    from mvdirector.generation.runner import ShotRunner
+    from mvdirector.models import Attempt, RetryStrategy
+
+    short_dance = _make_shot(
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        duration=0.95,
+        video_role=VideoRole.DANCE_SEQUENCE,
+    )
+    runner = object.__new__(ShotRunner)
+    runner._project = SimpleNamespace(
+        config=ProjectConfig(
+            video=VideoConfig(auto_generate_end_frames=True, auto_end_frame_high_drift=True)
+        ),
+        path=lambda rel: tmp_path / rel,
+    )
+    runner._abort_event = MagicMock(is_set=MagicMock(return_value=False))
+    runner._is_caller_cancelled = MagicMock(return_value=False)
+    runner._get_router = MagicMock(return_value=None)
+    runner._has_usable_flf2v_workflow = MagicMock(return_value=False)
+    attempt = Attempt(
+        number=1,
+        strategy=RetryStrategy.INITIAL,
+        seed=42,
+        prompt="still",
+        path="assets/stills/s001.png",
+    )
+
+    assert runner._maybe_generate_end_frame(short_dance, start_still_attempt=attempt) is None
+    # Guard fired before touching FLF2V workflow checks or generation budget.
+    runner._has_usable_flf2v_workflow.assert_not_called()
+
+    # Explicit force=True bypasses the duration guard and reaches workflow eligibility check.
+    assert (
+        runner._maybe_generate_end_frame(short_dance, start_still_attempt=attempt, force=True)
+        is None
+    )
+    assert runner._has_usable_flf2v_workflow.call_count == 1
+
+    # Explicit requires_first_last_frame=True also bypasses the automatic duration guard.
+    short_explicit = short_dance.model_copy(update={"requires_first_last_frame": True})
+    assert runner._maybe_generate_end_frame(short_explicit, start_still_attempt=attempt) is None
+    assert runner._has_usable_flf2v_workflow.call_count == 2
 
 
 def test_compose_end_frame_prompt_locks_rear_orientation_and_wide_scale() -> None:

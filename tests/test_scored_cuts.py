@@ -96,9 +96,9 @@ def test_rising_section_compresses_clip_length() -> None:
         LyricLine(text="c", section="Drop", start=24.1, end=24.5, timing_source="aligned"),
     ]
     analysis = _analysis(duration=64.0, energy=energy, lines=lines)
-    sections = sc.scored_sections(analysis, _video())
+    sections = sc.scored_sections(analysis, _video(multi_take_coverage=True))
     assert [s.kind for s in sections] == ["low", "rising", "high"]
-    build = _lengths_in(sg.cut_points(analysis, _video()), 8.0, 24.0)
+    build = _lengths_in(sg.cut_points(analysis, _video(multi_take_coverage=True)), 8.0, 24.0)
     assert build[0] > build[-1]
 
 
@@ -452,3 +452,22 @@ def test_drop_payoff_widens_opening_shot_after_rising_build() -> None:
     payoff = sc._solve_section(ctx, section, times, salience, drop_payoff=True)
     assert normal[1] == 2.0
     assert payoff[1] == 2.5
+
+
+def test_standalone_scored_cuts_enforce_playable_motion_floor() -> None:
+    """Standalone 1:1 scored cuts stay >= 1.5s across fast genres; ballads keep 2.5s."""
+    for genre_name in ("pop", "dance_pop", "rock", "edm", "hiphop"):
+        energy = [0.3] * 4 + [0.3 + 0.08 * k for k in range(8)] + [0.95] * 20
+        analysis = _analysis(duration=64.0, energy=energy)
+        standalone_video = _video(multi_take_coverage=False)
+        cuts = sg.cut_points(analysis, standalone_video, genre_override=genre_name)
+        spans = np.diff(cuts)
+        assert spans.min() >= 1.5 - 1e-6, f"{genre_name} emitted {spans.min():.3f}s standalone cut"
+        assert sc.minimum_floor(analysis, standalone_video, genre_override=genre_name) == 1.5
+
+    ballad = _analysis(duration=64.0, energy=[0.3] * 32)
+    ballad_cuts = sg.cut_points(ballad, _video(multi_take_coverage=False), genre_override="ballad")
+    assert np.diff(ballad_cuts).min() >= 2.5 - 1e-6
+    # With multi_take_coverage=True, sub-second genre floors remain available for sliced bursts.
+    pop = _analysis(duration=64.0, energy=[0.95] * 32)
+    assert sc.minimum_floor(pop, _video(multi_take_coverage=True), genre_override="pop") < 1.0
