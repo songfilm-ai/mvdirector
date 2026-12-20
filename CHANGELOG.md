@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-19
+
+Patch release: hands-detail framing locks, lip-sync closed-mouth rewrite guards, section-wide cutaway prop variety, and Frame-1 camera-angle exemptions in video QC. It is backwards compatible with `2.2.0`: no new parameters, and the manifest schema is unchanged.
+
 ### Fixed
 
 - **Hands-detail inserts (`planning/resolver.py`, `planning/renderer.py`, `retry.py`, `#205`):** hands-only `PERFORMANCE` shots (also detected from `still.prompt_override`) lock the camera (pull-back, tilt-up, crane-rise, orbit, and lateral track become `static`), drop the "mouth remains closed" clause and frontal facial invariants, skip the face identity anchor, and keep framing on the hands and focal object. Rear-view performance shots drop the closed-mouth clause too. A video retry that reports a face or torso leak on a hands insert adds a locked-framing invariant.
