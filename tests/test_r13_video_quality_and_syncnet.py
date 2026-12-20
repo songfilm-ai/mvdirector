@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Generalized regression tests for Round 13 video-watch, SyncNet CPU, and QC fixes."""
+"""Generalized regression tests for video-quality, SyncNet CPU, and QC guards."""
 
 from __future__ import annotations
 
