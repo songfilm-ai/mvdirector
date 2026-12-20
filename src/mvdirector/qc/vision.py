@@ -126,8 +126,12 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        or smiles.
     2. Eyelines & blink physics: dead glassy stare, asymmetric/desynchronized blinks, drifting
        pupils, or wandering gaze.
-    3. Contact physics & biomechanics: feet, hands, or props hovering, sliding, or clipping
-       through floors, tables, rails, or fingers without weight transfer; or frozen/stiff
+    3. Contact physics, footing & biomechanics: feet, hands, or props hovering, sliding, or clipping
+       through floors, tables, rails, or fingers without weight transfer; physically impossible or
+       absurd footing where a walking/standing subject is perched ON TOP OF a narrow railing,
+       handrail, guardrail, or thin elevated parapet edge instead of grounded on the floor, deck,
+       or walkway beside it (unless the specification explicitly asks for balancing on a ledge);
+       unnatural continuous liquid streams pouring from a chin, beard, or face; or frozen/stiff
        mid-air levitation instead of active jump biomechanics (bent knees/hips, athletic
        takeoff/landing momentum, natural cloth/hair motion) when jumping or leaping is specified.
     4. Lockstep crowds: unrequested background people moving in unnatural robotic unison or showing
@@ -142,8 +146,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        young adults and is not a defect.
     7. Extra, duplicated, or fused handheld props & scene objects: objects spontaneously appearing,
        duplicating, vanishing, or fusing into hands/fingers mid-shot; in stills or video,
-       physically impossible prop-to-prop fusion (one object growing out of, impaled on, or merged
-       into an unrelated object), unrequested duplication of a singular focal prop (two copies of
+       physically impossible prop-to-prop or prop-to-body fusion (one object growing out of,
+       impaled on, or merged into an unrelated object, or a miniature/floating prop perched on a
+       character's shoulder), unrequested duplication of a singular focal prop (two copies of
        an object the spec calls singular; never penalize natural multiples like books on a shelf),
        or wrong/severely malformed focal prop geometry (object rendered as an unrelated object
        category, missing a defining structural component, or warped/overlapping mechanical
@@ -165,7 +170,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
        facing, clothing, or identity (ignore normal optical left-right mirror reversal).
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
-    hovering, shadow pop, extra or vanishing handheld prop, prop-to-prop fusion, unrequested
+    hovering, impossible footing on top of a narrow railing/parapet, unnatural liquid stream
+    pouring from face/chin, shadow pop, extra or vanishing handheld prop, prop-to-prop or
+    miniature shoulder-prop fusion, unrequested
     duplication of a singular focal prop, wrong/severely malformed focal prop geometry, implausible
     prop scale, extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or
     impossible physical containment, impossible vehicle light/steering or backward neck/joint
@@ -187,9 +194,9 @@ _VIDEO_SCOPE_NOTE = """
   jitter, erratic head/shoulder twitching, aimless back-and-forth pacing or direction reversals,
   or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
   (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots, and on singing
-  shots with an explicitly solemn, grave, urgent, defiant, angry, or melancholic emotional tone
-  penalize a jarring cheerful toothy smile/grin as an emotional-tone mismatch; score spec_match
-  <= 0.50), unintended
+  shots with an explicitly solemn, grave, resolute, urgent, defiant, angry, or melancholic
+  emotional tone penalize any clear warm/cheerful smile or toothy grin — even on 1-2 frames — as
+  an emotional-tone mismatch; score spec_match <= 0.45), unintended
   camera-path dolly/zoom overshoot or severe unintended zoom-in/scale drift (>~25% tighter framing
   or cropping the subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1
   when a static/locked camera was requested; score spec_match <= 0.40), spontaneous mid-clip

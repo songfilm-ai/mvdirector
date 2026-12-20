@@ -102,14 +102,14 @@ _PACE_MOTION = {
     "high": "Brisk movement in the frame and a firm, smooth push-in. Camera stays stable.",
 }
 _BROLL_PACE_MOTION = {
-    "calm": "Light, dust and shadow drift slowly through the uninhabited space. Steady camera.",
+    "calm": "Light and shadow drift slowly through the uninhabited space. Steady camera.",
     "moderate": (
-        "Light and shadow shift steadily across the empty, uninhabited space with natural "
-        "movement. Gentle push-in."
+        "Natural light and shadow shift steadily across the empty, uninhabited space. "
+        "Gentle push-in."
     ),
     "high": (
-        "Brisk movement of light and environmental elements across the empty, uninhabited space. "
-        "Firm, smooth push-in. Camera stays stable."
+        "Brisk movement of natural light and crisp shadow across the empty, uninhabited space "
+        "with grounded photorealistic atmosphere. Firm, smooth push-in. Camera stays stable."
     ),
 }
 _SCALE = {Framing.WIDE: 0, Framing.MEDIUM: 1, Framing.MEDIUM_CLOSE: 2, Framing.CLOSE_UP: 3}
@@ -6248,6 +6248,32 @@ def _shot_overlaps_any_vocals(shot: Shot, analysis: Analysis | None) -> bool:
     )
 
 
+_ACTIVE_VOCAL_PROMPT_RE = re.compile(
+    r"\b(?:sings?|singing|belts?|belting|raps?|rapping|whispers?|whispering|croons?|crooning|"
+    r"chants?|chanting|vocal(?:s|\s+phrase)?|lyric(?:s)?|mouth(?:s|ing)?\s+(?:open|words))\b",
+    re.IGNORECASE,
+)
+_SILENT_POSE_PROMPT_RE = re.compile(
+    r"\b(?:jaw\s+set|lips?\s+closed|mouth\s+closed|nods?\s+(?:firmly|slowly|steadily|on)|"
+    r"shoulders?\s+grooving|holds?\s+planted|stands?\s+silent|silent\s+gaze)\b",
+    re.IGNORECASE,
+)
+
+
+def _shot_overlaps_aligned_lyrics(shot: Shot, analysis: Analysis | None) -> bool:
+    if analysis is None or shot.end <= shot.start:
+        return False
+    return any(
+        ln.text.strip()
+        and ln.timing_source == "aligned"
+        and ln.start is not None
+        and ln.end is not None
+        and ln.end > ln.start
+        and min(shot.end, ln.end) - max(shot.start, ln.start) >= 0.1
+        for ln in analysis.lyric_lines
+    )
+
+
 def reconcile_lyricless_lipsync_shot(
     shot: Shot,
     *,
@@ -6258,8 +6284,11 @@ def reconcile_lyricless_lipsync_shot(
 
     Demotes when ``shot.lyrics`` is empty and either:
     (a) ``analysis`` carries aligned lyrics or vocal windows/turns AND the shot has valid timing
-        with no overlap against any vocal window, vocal turn, or aligned lyric line; or
-    (b) the shot's motion prompt explicitly stages a closed mouth or vocal hum.
+        with no overlap against any vocal window, vocal turn, or aligned lyric line;
+    (b) ``analysis`` carries aligned lyric lines AND no aligned lyric line overlaps the shot
+        while the prompt stages a silent pose without singing/vocal delivery (e.g. background
+        wordless choir sustain); or
+    (c) the shot's motion prompt explicitly stages a closed mouth or vocal hum.
 
     Preserves ``LIPSYNC`` when ``has_other_lipsync`` is False so a vocal track is never reduced
     to zero lip-sync shots.
@@ -6270,6 +6299,7 @@ def reconcile_lyricless_lipsync_shot(
         return False
     motion_text = (shot.video.prompt_override or shot.motion_prompt or "").strip()
     still_text = (shot.still.prompt_override or shot.still_prompt or "").strip()
+    combined_prompt = f"{still_text} {motion_text}".strip()
     explicit_closed_hum = prompts.is_closed_mouth_hum_motion(
         motion_text
     ) or prompts.is_closed_mouth_hum_motion(still_text)
@@ -6283,22 +6313,43 @@ def reconcile_lyricless_lipsync_shot(
             r"\b(?:sings?|singing|belts?|belting|raps?|rapping)\b", motion_text, re.IGNORECASE
         )
     )
+    has_aligned_lyrics = analysis is not None and any(
+        ln.text.strip() and ln.timing_source == "aligned" for ln in analysis.lyric_lines
+    )
     has_vocal_or_lyric_data = analysis is not None and (
-        bool(analysis.vocal_windows)
-        or bool(analysis.vocal_turns)
-        or any(ln.text.strip() and ln.timing_source == "aligned" for ln in analysis.lyric_lines)
+        bool(analysis.vocal_windows) or bool(analysis.vocal_turns) or has_aligned_lyrics
     )
     no_vocal_overlap = (
         has_vocal_or_lyric_data
         and shot.end > shot.start
         and not _shot_overlaps_any_vocals(shot, analysis)
     )
-    if not (explicit_closed_hum or explicit_breath_pause or no_vocal_overlap):
+    wordless_non_singing_pose = (
+        has_aligned_lyrics
+        and shot.end > shot.start
+        and not _shot_overlaps_aligned_lyrics(shot, analysis)
+        and bool(_SILENT_POSE_PROMPT_RE.search(combined_prompt))
+        and not bool(_ACTIVE_VOCAL_PROMPT_RE.search(combined_prompt))
+    )
+    if not (
+        explicit_closed_hum
+        or explicit_breath_pause
+        or no_vocal_overlap
+        or wordless_non_singing_pose
+    ):
         return False
     reason = (
         "closed-mouth/hum motion"
         if explicit_closed_hum
-        else ("between-phrase breath pause" if explicit_breath_pause else "no vocal/lyric overlap")
+        else (
+            "between-phrase breath pause"
+            if explicit_breath_pause
+            else (
+                "no vocal/lyric overlap"
+                if no_vocal_overlap
+                else "wordless vocal section with non-singing pose"
+            )
+        )
     )
     log.info(
         "%s: converting lyric-less lipsync shot (%s) to mouth-locked performance",
@@ -7019,12 +7070,16 @@ def _select_cutaway_prop(
     raw_props: Sequence[str] | None,
     characters: dict[str, Character] | None,
     allow_bible_prop_lookup: bool,
+    avoid_prop_ids: set[str] | None = None,
 ) -> PropDesign | None:
     """Pick one cutaway-safe hero prop from explicit shot props or section-matched bible props."""
     if bible is None or not bible.props:
         return None
+    avoid = avoid_prop_ids or set()
     explicit_source = list(raw_props) if raw_props is not None else list(shot.props)
     for prop_id in _resolve_props(bible, explicit_source, shot.id):
+        if prop_id in avoid:
+            continue
         prop = bible.find_prop(prop_id)
         if prop is not None and _sanitize_cutaway_fragment(prop.name, characters):
             return prop
@@ -7034,6 +7089,8 @@ def _select_cutaway_prop(
     section_matches = [p for p in bible.props if _prop_matches_section(p, shot.section)]
     general_props = [p for p in bible.props if not p.sections]
     for prop in (*section_matches, *general_props):
+        if prop.id in avoid:
+            continue
         if _sanitize_cutaway_fragment(prop.name, characters):
             return prop
     return None
@@ -7061,8 +7118,10 @@ def _section_allows_anonymous_collective(
     beat: SectionBeat | None,
     scene: SetDesign | None,
     bible: VisualBible | None,
+    *,
+    extra_texts: Sequence[str] = (),
 ) -> bool:
-    """True when the section beat or set movement explicitly depicts anonymous background crowds."""
+    """True when the section beat, set movement, or original shot depicts anonymous crowds."""
     # Respect explicit exclusions forbidding any people/crowds at all (allow "visible crowd faces").
     if bible is not None:
         for excl in bible.exclusions:
@@ -7075,6 +7134,7 @@ def _section_allows_anonymous_collective(
         beat.blocking if beat is not None else "",
         beat.visual_beat if beat is not None else "",
         scene.movement if scene is not None else "",
+        *extra_texts,
     ]
     for text in texts:
         if not text:
@@ -7116,7 +7176,7 @@ def _build_cutaway_motion(
                 "silhouettes with no recognizable faces"
             )
             return (
-                f"Brisk movement of light and environmental energy {loc}{mood_tail}. "
+                f"Brisk movement of natural light and crisp shadow {loc}{mood_tail}. "
                 "Firm, smooth push-in. Camera stays stable."
             )
         loc = (
@@ -7132,7 +7192,7 @@ def _build_cutaway_motion(
             if prop_ref
             else "through the uninhabited space"
         )
-        return f"Light, dust and shadow drift slowly {loc}{mood_tail}. Steady camera."
+        return f"Light and shadow drift slowly {loc}{mood_tail}. Steady camera."
     if pace == "high":
         loc = (
             f"around {prop_ref} in the empty, uninhabited space"
@@ -7140,17 +7200,15 @@ def _build_cutaway_motion(
             else "across the empty, uninhabited space"
         )
         return (
-            f"Brisk movement of light and environmental elements {loc}{mood_tail}. "
-            "Firm, smooth push-in. Camera stays stable."
+            f"Brisk movement of natural light and crisp shadow {loc} with grounded photorealistic "
+            f"atmosphere{mood_tail}. Firm, smooth push-in. Camera stays stable."
         )
     loc = (
         f"around {prop_ref} in the empty, uninhabited space"
         if prop_ref
         else "across the empty, uninhabited space"
     )
-    return (
-        f"Light and shadow shift steadily {loc} with natural movement{mood_tail}. Gentle push-in."
-    )
+    return f"Natural light and shadow shift steadily {loc}{mood_tail}. Gentle push-in."
 
 
 def apply_rule_based_cutaway(
@@ -7162,14 +7220,18 @@ def apply_rule_based_cutaway(
     preferred_framing: Framing | None = None,
     characters: dict[str, Character] | None = None,
     allow_bible_prop_lookup: bool = False,
+    avoid_prop_ids: Sequence[str] | None = None,
 ) -> None:
     """Populate a face-free ``BROLL`` cutaway grounded in ``bible`` sets, props, and mood.
 
     Shared by planner fallbacks and runner cutaway rescues so rescued shots never inherit
     stale lip-sync framing, camera angle, mouth lock, or generic placeholder prose. Preserves
-    anonymous distant/cropped crowd atmosphere when the section beat calls for collective scale,
-    while defaulting to uninhabited architectural/object cutaways for solitary scenes.
+    anonymous distant/cropped crowd atmosphere when the section beat or original shot calls for
+    collective scale, while defaulting to uninhabited architectural/object cutaways for solitary
+    scenes.
     """
+    orig_still_text = (shot.still_prompt or "").strip()
+    orig_motion_text = (shot.motion_prompt or "").strip()
     pace = pace_label(shot.intensity)
     energy = "high-energy" if pace == "high" else "restrained"
     target_setting = raw_setting if raw_setting is not None else shot.setting
@@ -7189,12 +7251,18 @@ def apply_rule_based_cutaway(
         raw_props=raw_props,
         characters=characters,
         allow_bible_prop_lookup=allow_bible_prop_lookup,
+        avoid_prop_ids=set(avoid_prop_ids) if avoid_prop_ids else None,
     )
     shot.props = [prop.id] if prop is not None else []
 
     beat = bible.find_section_beat(shot.section) if bible is not None else None
     scene = bible.find_set(shot.setting) if bible is not None else None
-    collective_atmosphere = _section_allows_anonymous_collective(beat, scene, bible)
+    collective_atmosphere = _section_allows_anonymous_collective(
+        beat,
+        scene,
+        bible,
+        extra_texts=(orig_still_text, orig_motion_text),
+    )
     raw_section_mood = (
         _sanitize_cutaway_fragment(beat.emotion, characters, max_chars=55)
         if beat is not None and beat.emotion

@@ -7051,11 +7051,21 @@ class ShotRunner:
                     or self._manifest.character.appearance.strip()
                 ):
                     cast = {"lead": self._manifest.character}
+                avoid_props: list[str] = []
+                shot_idx = next(
+                    (i for i, s in enumerate(self._manifest.shots) if s.id == shot.id),
+                    -1,
+                )
+                if shot_idx > 0:
+                    prev_shot = self._manifest.shots[shot_idx - 1]
+                    if prev_shot.type is ShotType.BROLL and prev_shot.props:
+                        avoid_props = list(prev_shot.props)
                 apply_rule_based_cutaway(
                     shot,
                     self._manifest.visual_bible,
                     characters=cast or None,
                     allow_bible_prop_lookup=True,
+                    avoid_prop_ids=avoid_props or None,
                 )
                 shot.still.reset(self._project.config.attempt_budget(shot.start))
                 shot.still.prompt_override = None

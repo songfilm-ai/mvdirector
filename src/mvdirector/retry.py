@@ -690,6 +690,18 @@ def _edit_fingerprint(field_name: str, value: str) -> str:
     return f"{field_name}=sha256:{digest}"
 
 
+_GENERIC_REDO_NOTE_RE = re.compile(
+    r"^regenerate\s+(?:video(?:\s+clip)?|still|frame|shot)\s+per\s+reviewer\s+request\.?$",
+    re.IGNORECASE,
+)
+
+
+def _has_actionable_director_note(note: str | None) -> bool:
+    """True when ``note`` carries real creative direction rather than a generic redo placeholder."""
+    cleaned = (note or "").strip()
+    return bool(cleaned and not _GENERIC_REDO_NOTE_RE.match(cleaned))
+
+
 class RetryPolicy:
     def __init__(self, config: RetryConfig, project_seed: int, llm: LLMClient | None) -> None:
         self._config = config
@@ -736,7 +748,7 @@ class RetryPolicy:
                     available_escalation if pending is RetryStrategy.ESCALATE_PROFILE else None
                 ),
             )
-        has_note = bool(state.director_note and state.director_note.strip())
+        has_note = _has_actionable_director_note(state.director_note)
         if (
             kind is AssetKind.STILL
             and can_repair
@@ -780,7 +792,7 @@ class RetryPolicy:
             kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
         )
         pending = state.pending_strategy
-        has_note = bool(state.director_note and state.director_note.strip())
+        has_note = _has_actionable_director_note(state.director_note)
         if plan.strategy is RetryStrategy.REWRITE_PROMPT:
             if pending is None and not has_note:
                 field_name = "still_scene" if kind is AssetKind.STILL else "motion_action"
@@ -832,6 +844,8 @@ class RetryPolicy:
                 **state.param_overrides,
                 **self._config.adjust_params.get(kind.value, {}),
             }
+        if not has_note and state.director_note is not None:
+            state.director_note = None
         return plan
 
     @staticmethod
@@ -1064,7 +1078,7 @@ class RetryPolicy:
         return (last.qc.score - prev.qc.score) < _PLATEAU_MIN_SCORE_GAIN
 
     def _strategy_for(self, state: AssetState, *, after_fallback: bool = False) -> RetryStrategy:
-        if state.director_note and state.director_note.strip():
+        if _has_actionable_director_note(state.director_note):
             return RetryStrategy.REWRITE_PROMPT
         prior = state.pass_attempts(after_fallback=after_fallback)
         if not prior:
@@ -1131,7 +1145,8 @@ class RetryPolicy:
             else []
         )
         hints = last_report.fix_hints if last_report else []
-        if state.director_note and state.director_note.strip():
+        if _has_actionable_director_note(state.director_note):
+            assert state.director_note is not None
             hints = [state.director_note.strip(), *hints]
 
         with self._lock:
@@ -1167,14 +1182,14 @@ class RetryPolicy:
                 video_invariants: list[str] = []
                 if is_background_drift_failure(last_report):
                     video_invariants.append(
-                        "- Keep the environment, architecture, and props consistent with zero "
-                        "newly entering people, pedestrians, vehicles, or stray background "
-                        "objects, while preserving the requested camera or subject travel."
+                        "- Keep the opening frame's environment, architecture, parked elements, "
+                        "and props consistent with no newly entering moving figures or passing "
+                        "traffic, while preserving the requested camera or subject travel."
                         if prompts.has_camera_or_subject_travel(f"{base} {source_prompt}")
-                        else "- Lock the background scenery, props, and frame perimeter "
-                        "identically to Frame 1 with zero newly entering people, pedestrians, "
-                        "vehicles, or moving background objects; confine motion strictly to "
-                        "facial singing and subtle upper-body delivery."
+                        else "- Lock the background scenery, parked elements, props, and frame "
+                        "perimeter identically to Frame 1 with no newly entering moving figures "
+                        "or passing traffic; confine motion strictly to facial singing and subtle "
+                        "upper-body delivery."
                     )
                 issue_blob = " ".join([*issues, *hints])
                 if _WARDROBE_DRIFT_RE.search(issue_blob):

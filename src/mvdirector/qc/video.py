@@ -67,7 +67,10 @@ _INTENTIONAL_DARKENING_RE = re.compile(
     r"(?:lights?|lamps?|candles?|neon|glow|screens?)\s+(?:slowly\s+|gradually\s+)?"
     r"(?:dim(?:s|med)?|fade(?:s|d)?|die(?:s|d)?|go(?:es)?\s+(?:out|off|dark)|"
     r"(?:turn|switch|cut)(?:s|ed)?\s+(?:off|out))|"
-    r"blackout|darken(?:s|ing|ed)?|dims|dimming|goes\s+dark|plunges?\s+into\s+darkness|"
+    r"blackout|darken(?:s|ing|ed)?|dims|dimming|goes\s+dark|"
+    r"(?:plung(?:e|es|ing)|fall(?:s|ing)?|sink(?:s|ing)?|slip(?:s|ping)?|melt(?:s|ing)?|"
+    r"dissolv(?:e|es|ing)|vanish(?:es|ing)?|fade(?:s|d|ing)?)\s+into\s+(?:darkness|shadow(?:s)?|black)|"
+    r"shadows?\s+(?:sweep(?:s|ing)?|swallow(?:s|ing)?|engulf(?:s|ing)?|descend(?:s|ing)?|fall(?:s|ing)?)|"
     r"sun\s+(?:sets|setting|goes\s+down|sinks)|nightfall\s+(?:falls|comes|descends)|"
     r"dusk\s+falls)\b",
     re.IGNORECASE,
@@ -1181,17 +1184,22 @@ class VideoQC:
         max_lag_seconds: float | None = None,
         smooth_width: int = 3,
         prepared_visual: Any = None,
+        audio_shift_seconds: float | None = None,
     ) -> tuple[list[lipsync.SyncMeasurement], bool]:
         """Per-face sync of ``frames`` against ``mono``, and whether faces were scored separately.
 
-        MediaPipe mouth tracks and SyncNet visual embeddings only depend on the frames, so the
-        first call computes them once and later calls (decoy audio) reuse them.
+        MediaPipe mouth tracks and SyncNet visual/audio embeddings only depend on the clip once,
+        so later calls (decoy audio shifts) reuse them rather than re-encoding from scratch.
         """
         eff_max_lag = (
             self._cfg.lipsync_max_lag_seconds if max_lag_seconds is None else max_lag_seconds
         )
         if self._lipsync_scorer is not None:
-            extra = {"prepared_visual": prepared_visual} if prepared_visual is not None else {}
+            extra: dict[str, Any] = {}
+            if prepared_visual is not None:
+                extra["prepared_visual"] = prepared_visual
+            if audio_shift_seconds is not None:
+                extra["audio_shift_seconds"] = audio_shift_seconds
             score_all = getattr(self._lipsync_scorer, "score_all", None)
             if visible_count > 1 and callable(score_all):
                 found = score_all(
@@ -1271,23 +1279,44 @@ class VideoQC:
         duration = len(mono) / sample_rate
         window = self._cfg.lipsync_max_lag_seconds if max_lag_seconds is None else max_lag_seconds
         shifts = self._cfg.lipsync_decoy_shifts if decoy_shifts is None else decoy_shifts
+        can_shift_cached_audio = (
+            self._lipsync_scorer is not None
+            and isinstance(prepared_visual, dict)
+            and isinstance(prepared_visual.get("audio_embeds"), np.ndarray)
+            and len(prepared_visual["audio_embeds"]) > 0
+        )
         best: float | None = None
         for shift in shifts:
             if min(shift, duration - shift) <= window:
                 continue
-            shifted = np.roll(mono, int(round(shift * sample_rate)))
-            found, multi = self._sync_measurements(
-                frames,
-                fps,
-                shifted,
-                sample_rate,
-                visible_count,
-                max_faces,
-                mouth_tracks,
-                max_lag_seconds=window,
-                smooth_width=smooth_width,
-                prepared_visual=prepared_visual,
-            )
+            if can_shift_cached_audio:
+                found, multi = self._sync_measurements(
+                    frames,
+                    fps,
+                    mono,
+                    sample_rate,
+                    visible_count,
+                    max_faces,
+                    mouth_tracks,
+                    max_lag_seconds=window,
+                    smooth_width=smooth_width,
+                    prepared_visual=prepared_visual,
+                    audio_shift_seconds=shift,
+                )
+            else:
+                shifted = np.roll(mono, int(round(shift * sample_rate)))
+                found, multi = self._sync_measurements(
+                    frames,
+                    fps,
+                    shifted,
+                    sample_rate,
+                    visible_count,
+                    max_faces,
+                    mouth_tracks,
+                    max_lag_seconds=window,
+                    smooth_width=smooth_width,
+                    prepared_visual=prepared_visual,
+                )
             correlation = self._select_sync_result(found, needed_singers, multi).correlation
             best = correlation if best is None else max(best, correlation)
         return best
