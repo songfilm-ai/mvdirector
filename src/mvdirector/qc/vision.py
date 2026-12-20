@@ -182,20 +182,26 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
-  generation cannot change static framing distance, baseline lighting polarity (such as front-lit
+  generation cannot change static framing distance/scale/crop (such as medium vs. close-up),
+  static camera angle, elevation, or horizon tilt (such as low_angle, high_angle, worms_eye,
+  dutch_tilt, overhead, or eye-level), baseline lighting polarity (such as front-lit
   vs. backlit silhouette), baseline costume exposure/colors, starting garment collar/lapel/button
   closure state, starting resting hand/arm placement (such as a hand already positioned near the
   jaw/chin in frame 1), set layout, background crowd presence or absence in frame 1, or minor
   left/right accessory placement inherited from frame 1. NEVER hard-fail spec_match, artifact_free,
-  or character_match for static framing, lighting polarity, costume exposure/closure, starting hand
+  or character_match for static framing scale, static camera angle/elevation/tilt, lighting
+  polarity, costume exposure/closure, starting hand
   placement, or background crowd presence already present in frame 1. Instead, judge spec_match and
   artifact_free strictly on temporal execution across
   frames 1 -> N: motion adherence, natural grounded human acting and locomotion (penalize nervous
   jitter, erratic head/shoulder twitching, aimless back-and-forth pacing or direction reversals,
   or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
-  (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots, and on singing
+  (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots; on active
+  lip-sync shots normal open-mouth singing/rapping articulation is expected and must NEVER be
+  penalized as a violation, whereas on singing
   shots with an explicitly solemn, grave, resolute, urgent, defiant, angry, or melancholic
-  emotional tone penalize any clear warm/cheerful smile or toothy grin — even on 1-2 frames — as
+  emotional tone penalize any clear warm/cheerful smile or broad toothy grin with upturned mouth
+  corners — even on 1-2 frames — as
   an emotional-tone mismatch; score spec_match <= 0.45), unintended
   camera-path dolly/zoom overshoot or severe unintended zoom-in/scale drift (>~25% tighter framing
   or cropping the subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1
@@ -223,7 +229,8 @@ _VIDEO_FRAME1_DEFECT_NOTE = (
 
 _VIDEO_OBSERVER_NOTE = """
 - temporal_changes (video only): explicitly distinguish static traits ALREADY present in frame 1
-  (initial framing/crop, baseline front-lit vs. silhouette lighting polarity, baseline costume
+  (initial framing/crop, static camera angle/elevation/horizon tilt, baseline front-lit vs.
+  silhouette lighting polarity, baseline costume
   colors/collar closure, starting hand placement, baseline background crowd presence or absence,
   baseline practical light sources) from changes introduced across frames 2 -> N: note any
   nervous jitter, erratic head/body twitching, aimless back-and-forth pacing or direction
@@ -291,6 +298,10 @@ Score from 0 to 1:
     shots, BOTH named vocalists must appear in frame with unobstructed mouths singing together; on
     solo two-shots with a listener, ONLY the named solo vocalist sings while the listener's mouth
     stays closed (score spec_match <= 0.2 if a co-singer is missing or the wrong person is singing).
+    When 'Expression register' calls for a grave, solemn, resolute, urgent, defiant, angry, or
+    melancholic vocal delivery, penalize a broad cheerful toothy smile or grin (upturned mouth
+    corners / raised cheeks) as an emotional-tone mismatch (score spec_match <= 0.45) on both
+    opening stills and video frames, while never penalizing normal open-mouth singing articulation.
   * Reference-image priority: when a character reference image is provided, treat the reference
     image as the visual ground truth for character appearance, garment construction/coverage
     (neckline, collar, undershirt/turtleneck, sleeves, coat), and accessory placement; do not

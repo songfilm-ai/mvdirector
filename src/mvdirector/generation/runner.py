@@ -7056,10 +7056,16 @@ class ShotRunner:
                     (i for i, s in enumerate(self._manifest.shots) if s.id == shot.id),
                     -1,
                 )
-                if shot_idx > 0:
-                    prev_shot = self._manifest.shots[shot_idx - 1]
-                    if prev_shot.type is ShotType.BROLL and prev_shot.props:
-                        avoid_props = list(prev_shot.props)
+                sec_key = (shot.section or "").strip().casefold()
+                for idx, other in enumerate(self._manifest.shots):
+                    if idx == shot_idx or other.type is not ShotType.BROLL or not other.props:
+                        continue
+                    same_section = (
+                        bool(sec_key) and (other.section or "").strip().casefold() == sec_key
+                    )
+                    adjacent = shot_idx >= 0 and abs(idx - shot_idx) == 1
+                    if same_section or adjacent:
+                        avoid_props.extend(other.props)
                 apply_rule_based_cutaway(
                     shot,
                     self._manifest.visual_bible,

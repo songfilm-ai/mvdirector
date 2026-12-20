@@ -397,7 +397,7 @@ _FACE_PRIMARY_RE = re.compile(
 def _infer_face_visibility_from_text(shot: Shot) -> FaceVisibilityMode:
     if not shot.type.shows_singer:
         return FaceVisibilityMode.NONE
-    raw = shot.still_prompt or ""
+    raw = shot.still.prompt_override or shot.still_prompt or ""
     text = raw.lower()
     if _REAR_VIEW_TEXT_RE.search(text) and not (
         _OTS_TEXT_RE.search(text) and _OTS_FRONTAL_TEXT_RE.search(text)
@@ -405,10 +405,9 @@ def _infer_face_visibility_from_text(shot: Shot) -> FaceVisibilityMode:
         return FaceVisibilityMode.REAR
     if "silhouette" in text and "silhouette" in _BG_SILHOUETTE_TEXT_RE.sub("", raw).lower():
         return FaceVisibilityMode.SILHOUETTE
-    if not _FACE_PRIMARY_RE.search(raw) and (
-        _HANDS_DETAIL_RE.search(raw)
-        or (re.search(r"\b(?:hands?|fingers?)\b", raw, re.I) and _FACE_EXCLUDED_RE.search(raw))
-    ):
+    from mvdirector.planning.prompts import is_hands_detail_prompt
+
+    if is_hands_detail_prompt(raw):
         return FaceVisibilityMode.HANDS_DETAIL
     if "side profile" in text or "in profile" in text:
         return FaceVisibilityMode.PROFILE
@@ -856,6 +855,24 @@ def resolve_shot_intent(
         )
     )
 
+    # Hands-only detail inserts must not widen/tilt out to reveal an unreferenced face or torso.
+    if face_visibility is FaceVisibilityMode.HANDS_DETAIL and camera_move in (
+        CameraMove.SLOW_PULL_BACK,
+        CameraMove.TILT_UP,
+        CameraMove.CRANE_RISE,
+        CameraMove.ORBIT,
+        CameraMove.TRACK_LATERAL,
+    ):
+        camera_move = CameraMove.STATIC
+        trace.append(
+            TraceEntry(
+                axis="camera_move",
+                value=camera_move.value,
+                source="hands_detail_frame_lock",
+                priority=PRIORITY_PROJECT_RULE,
+            )
+        )
+
     # --- 5. Mouth state ---
     mouth_candidates: list[tuple[int, str, MouthStateMode | None]] = [
         (ov.priority, ov.source, ov.mouth_state)
@@ -867,7 +884,11 @@ def resolve_shot_intent(
     if shot.type is ShotType.LIPSYNC:
         default_mouth = MouthStateMode.CLOSED if shot.lock_mouth else MouthStateMode.SINGING
     elif shot.type is ShotType.PERFORMANCE:
-        default_mouth = MouthStateMode.CLOSED if shot.lock_mouth else MouthStateMode.CLOSED
+        default_mouth = (
+            MouthStateMode.NONE
+            if face_visibility in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.REAR)
+            else MouthStateMode.CLOSED
+        )
     else:
         default_mouth = MouthStateMode.NONE
     mouth_candidates.append((PRIORITY_GLOBAL_DEFAULT, "shot_type_default", default_mouth))
@@ -998,6 +1019,7 @@ def resolve_shot_intent(
         identity_mode = ctx.dialect.identity_anchor_mode
     elif face_visibility in (
         FaceVisibilityMode.REAR,
+        FaceVisibilityMode.HANDS_DETAIL,
         FaceVisibilityMode.SILHOUETTE,
         FaceVisibilityMode.NONE,
     ):
@@ -1088,8 +1110,16 @@ def resolve_shot_intent(
                 )
             )
             mouth_state = MouthStateMode.SINGING
+        if not shot.lock_mouth and motion_base:
+            from mvdirector.planning.prompts import strip_closed_mouth_directives_for_lipsync
+
+            motion_base = strip_closed_mouth_directives_for_lipsync(motion_base)
     elif shot.type is ShotType.PERFORMANCE and shot.lock_mouth:
-        mouth_state = MouthStateMode.CLOSED
+        mouth_state = (
+            MouthStateMode.NONE
+            if face_visibility in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.REAR)
+            else MouthStateMode.CLOSED
+        )
 
     # 2. Workflow / model physical capability constraints.
     if ctx.capabilities is not None and not ctx.capabilities.supports_camera_motion:
