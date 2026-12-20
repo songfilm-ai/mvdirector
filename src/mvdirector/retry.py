@@ -242,7 +242,16 @@ _EXTRA_ACTION_RE = re.compile(
 )
 _FRAME_CLIPPING_RE = re.compile(
     r"\b(?:clipp(?:ed|ing)|clips (?:the|her|his|their|its)|crop(?:ped|ping|s)?|headroom|"
-    r"camera drift|out of frame|cut off)\b",
+    r"camera drift|out of frame|cut off|leave(?:s|ing)? the frame|exits? the frame|"
+    r"vanish(?:es|ed|ing)?|absent (?:in|from) frames?)\b",
+    re.IGNORECASE,
+)
+_HANDS_FACE_LEAK_RE = re.compile(
+    r"\b(?:hands[- ]only|visible face and torso|face and torso|recognizable face)\b",
+    re.IGNORECASE,
+)
+_SMILE_ISSUE_RE = re.compile(
+    r"\b(?:smil(?:e|es|ing)|grin(?:s|ning)?|cheerful|mouth opens? wide|lips? closed)\b",
     re.IGNORECASE,
 )
 _LIPSYNC_TRACKING_RE = re.compile(
@@ -1205,7 +1214,24 @@ class RetryPolicy:
                 if _FRAME_CLIPPING_RE.search(issue_blob):
                     video_invariants.append(
                         "- Use a locked or minimal steady camera framing that keeps subject "
-                        "headroom and focal props comfortably inside frame margins."
+                        "headroom and focal props comfortably inside frame margins throughout."
+                    )
+                if shot.type is ShotType.PERFORMANCE and (
+                    prompts.is_hands_detail_prompt(still_ctx)
+                    or _HANDS_FACE_LEAK_RE.search(issue_blob)
+                ):
+                    video_invariants.append(
+                        "- Keep framing tightly locked on the hands and focal object from "
+                        "Frame 1; never pull back, zoom out, or tilt up to reveal any face, "
+                        "head, or torso."
+                    )
+                if shot.type is ShotType.LIPSYNC and _SMILE_ISSUE_RE.search(issue_blob):
+                    video_invariants.append(
+                        "- This is an active singing/rapping LIPSYNC shot: fix unwanted smiles "
+                        "with a serious, unsmiling vocal expression (relaxed cheeks, firm brow, "
+                        "no grin) while preserving natural full vocal mouth articulation — NEVER "
+                        "write 'lips closed', 'mouth closed', 'lightly parted', or "
+                        "'no wide-open mouth'."
                     )
                 if video_invariants:
                     extra_sections.append("INVARIANTS:\n" + "\n".join(video_invariants))
@@ -1235,6 +1261,8 @@ class RetryPolicy:
                 )
                 if reply.prompt.strip():
                     rewritten = reply.prompt.strip()
+                    if kind is AssetKind.VIDEO and shot.type is ShotType.LIPSYNC:
+                        rewritten = prompts.strip_closed_mouth_directives_for_lipsync(rewritten)
                     if (
                         kind is AssetKind.VIDEO
                         and is_background_drift_failure(last_report)
@@ -1275,4 +1303,7 @@ class RetryPolicy:
             and "strict background lock:" not in base_norm
         ):
             additions.append(prompts.strict_background_lock_for(f"{base} {source_prompt}"))
-        return " ".join([source_prompt, *additions]).strip()
+        fallback_text = " ".join([source_prompt, *additions]).strip()
+        if kind is AssetKind.VIDEO and shot.type is ShotType.LIPSYNC:
+            fallback_text = prompts.strip_closed_mouth_directives_for_lipsync(fallback_text)
+        return fallback_text

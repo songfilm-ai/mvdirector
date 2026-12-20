@@ -1519,7 +1519,9 @@ def is_high_drift_flf2v_candidate(shot: Shot) -> bool:
 
 
 _SOMBER_MOOD_RE = re.compile(
-    r"\b(?:somber|grave|grief|mournful|weeping|haunted|sorrow|solemn|melanchol\w+|tragic)\b",
+    r"\b(?:somber|grave|grief|mournful|weeping|haunted|sorrow|solemn|melanchol\w+|tragic|"
+    r"resolute|urgent|defian(?:t|ce)|angry|furious|fierce|grim|bleak|brooding|weighted|"
+    r"gravity|stoic|tense)\b",
     re.IGNORECASE,
 )
 _UPBEAT_MOOD_RE = re.compile(
@@ -1912,6 +1914,38 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
     if body.lower().endswith("steady locked-off camera."):
         return body
     return f"{body} Steady locked-off camera."
+
+
+_LIPSYNC_CLOSED_MOUTH_DIRECTIVE_RE = re.compile(
+    r"(?:,\s*)?\b(?:"
+    r"(?:(?:keep(?:s|ing)?|hold(?:s|ing)?)\s+(?:(?:his|her|their|the)\s+)?)?"
+    r"lips?\s+(?:(?:stay|remain|kept|are|held)\s+)?closed(?:\s+or\s+(?:only\s+)?lightly\s+parted)?(?:\s+as\s+(?:he|she|they)\s+(?:speaks?|sings?|raps?))?|"
+    r"(?:(?:keep(?:s|ing)?|hold(?:s|ing)?)\s+(?:(?:his|her|their|the)\s+)?)?"
+    r"mouth\s+(?:(?:stays?|remains?|kept|held)\s+)?(?:closed|shut)(?:\s+or\s+(?:only\s+)?lightly\s+parted)?|"
+    r"no\s+wide[\s-]+open\s+mouth|"
+    r"without\s+opening\s+(?:his|her|their|the)\s+mouth|"
+    r"closed[\s-]+mouth\s+(?:delivery|expression|lip[\s-]?sync)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def strip_closed_mouth_directives_for_lipsync(motion_text: str) -> str:
+    """Remove contradictory closed-mouth directives from an active ``LIPSYNC`` motion prompt.
+
+    Preserves unsmiling/solemn expression cues (e.g. ``no smile``, ``jaw set``, ``serious``)
+    while stripping closed-mouth clauses that contradict singing or rapping articulation.
+    """
+    raw = (motion_text or "").strip()
+    if not raw or not _LIPSYNC_CLOSED_MOUTH_DIRECTIVE_RE.search(raw):
+        return raw
+    cleaned = _LIPSYNC_CLOSED_MOUTH_DIRECTIVE_RE.sub("", raw)
+    cleaned = re.sub(r"\s*,\s*(?:,\s*)+", ", ", cleaned)
+    cleaned = re.sub(r"\s*,\s*([.;!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([.;!?])\s*,\s*", r"\1 ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;")
+    cleaned = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), cleaned)
+    return cleaned
 
 
 def strict_background_lock_for(motion_text: str) -> str:

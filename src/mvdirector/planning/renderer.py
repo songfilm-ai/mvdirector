@@ -874,11 +874,26 @@ def render_motion_prompt(
             clauses.append(resolved.beat_rest_note)
     elif resolved.mouth_state is MouthStateMode.SUBTLE_HUM:
         clauses.append("Performer moves gently with subtle relaxed lip phrasing.")
-    elif resolved.mouth_state is MouthStateMode.CLOSED and resolved.shot_type.shows_singer:
+    elif (
+        resolved.mouth_state is MouthStateMode.CLOSED
+        and resolved.shot_type.shows_singer
+        and resolved.face_visibility
+        not in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.REAR)
+    ):
         if len(resolved.characters) >= 2:
             clauses.append("Keep all subjects' mouths relaxed and closed throughout.")
         else:
             clauses.append("Mouth remains closed; no singing.")
+
+    if resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL:
+        clauses.append(
+            "Keep framing tightly locked on the hands and focal object from the opening frame; "
+            "do not pull back or tilt up to reveal any face or torso."
+        )
+    elif resolved.shot_type is ShotType.BROLL and resolved.props:
+        prop_names = ", ".join(p.name.strip() for p in resolved.props[:2] if p.name.strip())
+        if prop_names:
+            clauses.append(f"Keep the {prop_names} clearly visible inside the frame throughout.")
 
     # 3. Single governed camera move clause (never contradicts static/dynamic).
     cam_clause = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
@@ -964,7 +979,25 @@ def render_motion_prompt(
         clauses.append(f"Maintain {resolved.palette_mode_cue}.")
 
     if resolved.shot_type.shows_singer:
-        pinned = [c.invariants.strip() for c in resolved.characters if c.invariants.strip()]
+        hide_frontal_invariants = resolved.face_visibility in (
+            FaceVisibilityMode.HANDS_DETAIL,
+            FaceVisibilityMode.REAR,
+            FaceVisibilityMode.SILHOUETTE,
+        )
+        pinned: list[str] = []
+        if hide_frontal_invariants:
+            from mvdirector.planning.prompts import scrub_frontal_facial_details
+
+            for c in resolved.characters:
+                if not c.invariants.strip():
+                    continue
+                scrubbed = scrub_frontal_facial_details(
+                    c.invariants.strip(), preserve_accessories=False
+                ).strip()
+                if scrubbed:
+                    pinned.append(scrubbed)
+        else:
+            pinned = [c.invariants.strip() for c in resolved.characters if c.invariants.strip()]
         if pinned:
             clauses.append(f"Always: {'; '.join(dict.fromkeys(pinned))}")
 
