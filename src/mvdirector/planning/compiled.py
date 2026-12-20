@@ -591,6 +591,12 @@ def migrate_legacy_shot(shot: Shot) -> ShotSpec:
         if (raw_still or raw_motion)
         else shot.framing
     )
+    if (
+        shot.type is ShotType.LIPSYNC
+        and framing in (Framing.MEDIUM, Framing.WIDE)
+        and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+    ):
+        framing = Framing.MEDIUM_CLOSE
 
     parsed_angle = parse_camera_angle_preset(angle)
     if parsed_angle is None and (

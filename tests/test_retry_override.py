@@ -865,3 +865,74 @@ def test_multi_piece_wardrobe_survives_tight_dialect_budgets_without_mid_phrase_
     assert has_shirt == has_suspenders, (
         f"Wardrobe was clipped mid-phrase under extreme budget: {compiled_sq.generator_prompt!r}"
     )
+
+
+def test_legacy_v1_backfill_syncs_shot_framing_and_respects_lipsync_floor() -> None:
+    """Legacy spec=None load backfill keeps shot.framing synced and never widens LIPSYNC past MC."""
+    from mvdirector.planning.compiled import compile_shot_for_qc
+    from mvdirector.planning.prompt_lint import check_shot_invariants
+
+    # 1. Legacy non-lipsync shot whose prose says "Wide shot" while stale framing says medium_close:
+    # backfill reconciles spec.framing to WIDE AND syncs shot.framing so invariants stay clean.
+    perf_raw = {
+        "id": "s001",
+        "index": 0,
+        "start": 0.0,
+        "end": 4.0,
+        "type": "performance",
+        "framing": "medium_close",
+        "still_prompt": "Wide shot of a misty mountain road stretching beneath pale clouds.",
+        "motion_prompt": "Mist drifts slowly across the mountain road.",
+        "audio_slice": {
+            "path": "assets/audio/s001.wav",
+            "start": 0.0,
+            "end": 4.0,
+            "head_handle": 0.0,
+        },
+        "num_frames": 97,
+        "still": {"attempts_allowed": 2},
+        "video": {"attempts_allowed": 2},
+    }
+    # 2. Legacy LIPSYNC shot whose prose mentions "waist-up" while framing is medium_close:
+    # backfill must NOT widen LIPSYNC past MEDIUM_CLOSE.
+    lip_raw = {
+        "id": "s002",
+        "index": 1,
+        "start": 4.0,
+        "end": 8.0,
+        "type": "lipsync",
+        "framing": "medium_close",
+        "lyrics": "Hold the line through the storm",
+        "still_prompt": "Singer framed waist-up in a candlelit timber room facing the lens.",
+        "motion_prompt": "Singer delivers the chorus directly to the camera.",
+        "audio_slice": {
+            "path": "assets/audio/s002.wav",
+            "start": 4.0,
+            "end": 8.0,
+            "head_handle": 0.0,
+        },
+        "num_frames": 97,
+        "still": {"attempts_allowed": 2},
+        "video": {"attempts_allowed": 2},
+    }
+    manifest = Manifest.model_validate(
+        {
+            "title": "Legacy Backfill Sync",
+            "duration": 8.0,
+            "fps": 24,
+            "shots": [perf_raw, lip_raw],
+        }
+    )
+    s1, s2 = manifest.shots
+    assert s1.spec is not None and s1.spec.framing is Framing.WIDE
+    assert s1.framing is Framing.WIDE
+    assert s2.spec is not None and s2.spec.framing is Framing.MEDIUM_CLOSE
+    assert s2.framing is Framing.MEDIUM_CLOSE
+
+    for sh in (s1, s2):
+        ca = compile_shot_for_qc(manifest, sh, kind=AssetKind.STILL)
+        err_rules = [
+            i.rule for i in check_shot_invariants(manifest, sh, ca) if i.severity == "error"
+        ]
+        assert "invariant_framing_sync" not in err_rules
+        assert "invariant_lipsync_framing_floor" not in err_rules

@@ -2817,6 +2817,8 @@ class Shot(StrictModel):
         """
         if self.spec is None:
             self.spec = migrate_legacy_shot(self)
+            if self.spec.framing is not None and self.framing is not self.spec.framing:
+                update_shot_spec(self, framing=self.spec.framing)
         if self.still.retry_override is not None:
             self.still.retry_override = sanitize_retry_override_for_kind(
                 AssetKind.STILL, self.still.retry_override, shot_id=self.id
