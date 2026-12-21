@@ -4924,11 +4924,14 @@ class ShotRunner:
                 shot, video_template, effective_requires_audio=effective_requires_audio
             )
             video_refs = video_template.order_reference_triples(video_refs)
-            video_ref_roles: list[str] = [role for _, role, _ in video_refs]
+            video_role_triples = list(video_refs)
             if video_spot_plate is not None:
-                video_ref_roles.append("set_spot_image")
+                video_role_triples.append(("set_spot_image", "set_spot_image", video_spot_plate))
             if video_grade_ref is not None:
-                video_ref_roles.append("grade_ref_image")
+                video_role_triples.append(("grade_ref_image", "grade_ref_image", video_grade_ref))
+            video_ref_roles: list[str] = [
+                role for _, role, _ in video_template.order_reference_triples(video_role_triples)
+            ]
             previz = self._previz_for(shot, video_template)
             if previz is not None:
                 video_ref_roles.append("previz_video")
@@ -5525,15 +5528,23 @@ class ShotRunner:
                     candidate_front = self._project.path(primary_panel)
                     if require_primary_reference or candidate_front.is_file():
                         front_path = candidate_front
-                        has_secondary_slot = self._has_distinct_ref_target(
+                        ref1_targets = self._targets_for_params(template, ("reference_image",))
+                        has_secondary_slot = front is not None and self._has_distinct_ref_target(
                             template,
                             "reference_image_2",
                             exclude_param=exclude_param,
-                            used_targets=used_targets,
+                            used_targets=used_targets | ref1_targets,
                         )
+                        wardrobe_front_distinct = False
+                        if has_secondary_slot and front is not None:
+                            wardrobe_front_path = self._project.path(front)
+                            wardrobe_front_distinct = (
+                                wardrobe_front_path.is_file()
+                                and wardrobe_front_path.resolve() != front_path.resolve()
+                            )
                         primary_role = (
                             "reference_face"
-                            if (lead_used_face_as_primary and has_secondary_slot)
+                            if (lead_used_face_as_primary and wardrobe_front_distinct)
                             else "reference_image"
                         )
                         _append_ref("reference_image", primary_role, front_path)
@@ -7161,8 +7172,26 @@ class ShotRunner:
         *,
         prop_refs: Sequence[tuple[str, Path]] | None = None,
     ) -> list[tuple[str, Path]]:
-        """Reference sheets for secondary visible performers, bound props, and the set plate."""
+        """Reference sheets for the set plate, secondary visible performers, and bound props.
+
+        Places the shared set plate first so VLM prompt-cache prefixes stay reusable across
+        consecutive shots in the same physical set, while omitting the plate when a retry or
+        tight object/detail insert explicitly dropped it.
+        """
         extras: list[tuple[str, Path]] = []
+        drop_plate = bool(shot.still.retry_override and shot.still.retry_override.drop_plate)
+        if not drop_plate:
+            set_plate = self._resolve_set_plate_path(
+                shot,
+                angle_override=(
+                    shot.still.retry_override.plate_angle if shot.still.retry_override else None
+                ),
+            )
+            if set_plate is not None:
+                set_label, plate_path = set_plate
+                raw_still = shot.still.prompt_override or shot.still_prompt or ""
+                if not self._should_drop_wide_plate(shot, raw_still, plate_path):
+                    extras.append((f"Set: {set_label}", plate_path))
         if shot.type.shows_singer:
             for sec_id, sec_char, sec_state in self._manifest.visible_characters(shot)[1:]:
                 sec_ref = sec_char.reference_for(sec_state)
@@ -7179,15 +7208,6 @@ class ShotRunner:
         )
         for prop_name, prop_path in active_props:
             extras.append((f"Prop: {prop_name}", prop_path))
-        set_plate = self._resolve_set_plate_path(
-            shot,
-            angle_override=(
-                shot.still.retry_override.plate_angle if shot.still.retry_override else None
-            ),
-        )
-        if set_plate is not None:
-            set_label, plate_path = set_plate
-            extras.append((f"Set: {set_label}", plate_path))
         return extras
 
     def _check(

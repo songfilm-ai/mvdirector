@@ -1483,9 +1483,10 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif label.startswith("Set:"):
+                    set_name = _sanitize_ref_label(label.removeprefix("Set:").strip() or label)
                     content += [
                         text_block(
-                            f"REFERENCE SET PLATE for {safe_label} (physical location ground "
+                            f"REFERENCE SET PLATE for {set_name} (physical location ground "
                             "truth — wall signage, posters, whiteboards, displays, windows, and "
                             "fixtures visible here belong to the physical set):",
                             cacheable=True,
@@ -1564,9 +1565,10 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif label.startswith("Set:"):
+                    set_name = _sanitize_ref_label(label.removeprefix("Set:").strip() or label)
                     obs_content += [
                         text_block(
-                            f"REFERENCE SET PLATE for {safe_label} (compare location details "
+                            f"REFERENCE SET PLATE for {set_name} (compare location details "
                             "neutrally; note explicitly when background signage, posters, "
                             "whiteboards, displays, or windows originate from this reference "
                             "set photo):",

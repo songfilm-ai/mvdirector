@@ -257,8 +257,8 @@ def test_minimal_identity_anchor_carries_appearance_wardrobe_and_exact_cast_coun
     assert "cropped wavy copper hair" in prompt
     assert "charcoal denim jacket" in prompt
     # Exact cast count prevents strangers or duplicated singers (#4 / #5)
-    assert "Exactly 3 distinct performers in frame" in prompt
-    assert "no extra people or duplicate faces" in prompt
+    assert "Exactly 3 performers" in prompt
+    assert "no duplicates/extras" in prompt
 
     # Negative boundary: crowd prompt uses foreground-distinct phrasing instead of forbidding extras
     crowd_shot = shot.model_copy(deep=True)
@@ -273,8 +273,8 @@ def test_minimal_identity_anchor_carries_appearance_wardrobe_and_exact_cast_coun
         context=ResolveContext(dialect=dialect, reference_attached=True),
     )
     crowd_prompt = render_still_prompt(crowd_resolved, dialect=dialect)
-    assert "All 3 distinct named foreground performers" in crowd_prompt
-    assert "no extra people" not in crowd_prompt
+    assert "All 3 named foreground performers" in crowd_prompt
+    assert "no duplicates/extras" not in crowd_prompt
 
 
 def test_autogrow_slot_alignment_matches_graph_order_and_balances_multi_char_refs(
@@ -490,7 +490,8 @@ def test_set_plate_aware_vision_qc_attaches_set_plate_and_exempts_physical_set_s
     single_call = captured_calls[-1]
     text_blocks = [b["text"] for b in single_call["content"] if b.get("type") == "text"]
     joined_text = "\n".join(text_blocks)
-    assert "REFERENCE SET PLATE for Set: Rehearsal Loft" in joined_text
+    assert "REFERENCE SET PLATE for Rehearsal Loft" in joined_text
+    assert "REFERENCE SET PLATE for Set:" not in joined_text
     assert "Set-plate ground truth:" in joined_text
     assert "Exclude background signage, posters, whiteboards" in joined_text
     assert "Visible cast parity: EXACTLY 3 distinct named performers" in joined_text
@@ -510,7 +511,7 @@ def test_set_plate_aware_vision_qc_attaches_set_plate_and_exempts_physical_set_s
     assert len(captured_calls) == 2
     obs_text = "\n".join(b["text"] for b in captured_calls[0]["content"] if b.get("type") == "text")
     aud_text = "\n".join(b["text"] for b in captured_calls[1]["content"] if b.get("type") == "text")
-    assert "REFERENCE SET PLATE for Set: Rehearsal Loft" in obs_text
+    assert "REFERENCE SET PLATE for Rehearsal Loft" in obs_text
     assert "Set-plate ground truth:" in aud_text
 
     # Negative boundary: without a set plate, no set-plate exemption is added
@@ -756,3 +757,293 @@ def test_qa_audit_batch2_security_and_boundary_guards(tmp_path: Path) -> None:
         runner._manifest = m_sec
         with pytest.raises(ConfigError):
             runner._resolve_set_plate_path(shot)
+
+
+def test_peer_review_batch2_budget_rear_switch_mouth_leak_and_cache_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for Batch 2 hostile peer-review findings (B4, B5, H3, H4, H5, M1-M3)."""
+    from mvdirector.models import RetryOverride
+    from mvdirector.planning.renderer import (
+        _condense_appearance_anchor,
+        render_end_frame_prompt,
+        render_still_prompt_with_report,
+    )
+
+    proj, manifest, shot, plate_path = _make_trio_project(tmp_path)
+
+    # B4: Tight 115w MINIMAL dialect keeps scene, character, and lighting for 1-3 chars + end-frame
+    tight_dialect = PromptDialectSpec(
+        identity_anchor_mode=IdentityAnchorMode.MINIMAL,
+        still_word_budget=115,
+    )
+    resolved_3 = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        context=ResolveContext(dialect=tight_dialect, reference_attached=True, plate_attached=True),
+    )
+    prompt_3, clamps_3 = render_still_prompt_with_report(
+        resolved_3,
+        dialect=tight_dialect,
+        bound_references=[
+            "reference_image",
+            "reference_image_2",
+            "reference_image_3",
+            "set_image",
+            "prop_image",
+        ],
+    )
+    dropped_axes = {c.axis for c in clamps_3}
+    assert "scene" not in dropped_axes
+    assert "character" not in dropped_axes
+    assert "lighting" not in dropped_axes
+    assert "vintage microphone" in prompt_3.lower()
+    assert "soft overhead tungsten" in prompt_3.lower()
+
+    end_prompt_3 = render_end_frame_prompt(
+        resolved_3,
+        dialect=tight_dialect,
+        bound_references=["reference_image", "reference_image_2", "reference_image_3", "set_image"],
+    )
+    assert "End-frame moment" in end_prompt_3
+    assert "ivory linen blazer" in end_prompt_3
+
+    # B5: REAR and SILHOUETTE under MINIMAL dialect never leak facial traits or "duplicate faces"
+    for vis in (FaceVisibilityMode.REAR, FaceVisibilityMode.SILHOUETTE):
+        vis_shot = shot.model_copy(deep=True)
+        vis_shot.type = ShotType.PERFORMANCE
+        vis_shot.singers = []
+        update_shot_spec(
+            vis_shot,
+            face_visibility=vis,
+            still_scene="Three performers standing with backs to camera in warm backlight.",
+        )
+        vis_resolved = resolve_shot_intent(
+            manifest,
+            vis_shot,
+            kind=AssetKind.STILL,
+            context=ResolveContext(dialect=tight_dialect, reference_attached=True),
+        )
+        vis_prompt = render_still_prompt(vis_resolved, dialect=tight_dialect)
+        assert "eyeglasses" not in vis_prompt.lower()
+        assert "freckles" not in vis_prompt.lower()
+        assert "duplicate faces" not in vis_prompt.lower()
+        if vis is FaceVisibilityMode.REAR:
+            assert "ivory linen blazer" in vis_prompt.lower()
+        else:
+            assert "ivory linen blazer" not in vis_prompt.lower()
+
+    # M3: Abbreviations and decimals survive clause splitting intact
+    abbrev = _condense_appearance_anchor(
+        "Dr. Maya Chen, 5.8 ft tall, auburn bob haircut, tortoiseshell frames, warm freckles",
+        max_words=10,
+    )
+    assert "Dr. Maya Chen" in abbrev
+    assert "5.8 ft" in abbrev
+
+    # H3a: Dead constant switch pointing to 0-based autogrow node does not scramble live 1-based
+    # slots, and render() recursively prunes orphaned unary ImageScale nodes before compaction.
+    mixed_graph: dict[str, Any] = {
+        "1": {"class_type": "PromptNode", "inputs": {"prompt": ""}},
+        "3": {"class_type": "Sampler", "inputs": {"seed": 0, "cond": ["40", 0]}},
+        "10": {"class_type": "LoadImage", "inputs": {"image": "a.png"}},
+        "11": {"class_type": "LoadImage", "inputs": {"image": "b.png"}},
+        "12": {"class_type": "LoadImage", "inputs": {"image": "c.png"}},
+        "17": {"class_type": "LoadImage", "inputs": {"image": "s.png"}},
+        "20": {"class_type": "ImageScale", "inputs": {"image": ["10", 0], "width": 1024}},
+        "21": {"class_type": "ImageScale", "inputs": {"image": ["11", 0], "width": 1024}},
+        "22": {"class_type": "ImageScale", "inputs": {"image": ["12", 0], "width": 1024}},
+        "27": {"class_type": "ImageScale", "inputs": {"image": ["17", 0], "width": 1024}},
+        "30": {
+            "class_type": "LiveMultiEncoder",
+            "inputs": {
+                "images.image_1": ["20", 0],
+                "images.image_2": ["21", 0],
+                "images.image_3": ["22", 0],
+                "images.image_4": ["27", 0],
+            },
+        },
+        "31": {"class_type": "DeadBatchNode", "inputs": {"images.image0": ["27", 0]}},
+        "40": {
+            "class_type": "ComfySwitchNode",
+            "inputs": {"switch": True, "on_true": ["30", 0], "on_false": ["31", 0]},
+        },
+        "99": {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}},
+    }
+    wf_dir = tmp_path / "wf_h3"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / "mixed.api.json").write_text(json.dumps(mixed_graph), "utf-8")
+    (wf_dir / "mixed.bindings.json").write_text(
+        json.dumps(
+            {
+                "workflow": "mixed.api.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "1", "field": "prompt"}],
+                    "seed": [{"node": "3", "field": "seed"}],
+                    "reference_image": [{"node": "10", "field": "image"}],
+                    "reference_image_2": [{"node": "11", "field": "image"}],
+                    "reference_image_3": [{"node": "12", "field": "image"}],
+                    "set_image": [{"node": "17", "field": "image"}],
+                },
+                "required": ["positive_prompt", "seed"],
+                "output": {"node": "99", "extensions": [".png"]},
+            }
+        ),
+        "utf-8",
+    )
+    mixed_tpl = WorkflowTemplate.load("mixed", wf_dir / "mixed.bindings.json")
+    assert mixed_tpl.autogrow_image_slot_index() == {
+        "reference_image": 1,
+        "reference_image_2": 2,
+        "reference_image_3": 3,
+        "set_image": 4,
+    }
+    rendered_mixed = mixed_tpl.render(
+        {
+            "positive_prompt": "test",
+            "seed": 42,
+            "reference_image": "a.png",
+            "set_image": "s.png",
+        }
+    )
+    # Orphaned loaders (11, 12) AND their unary ImageScale nodes (21, 22) must be pruned,
+    # compacting images.image_1..2 cleanly.
+    assert "11" not in rendered_mixed and "21" not in rendered_mixed
+    assert "12" not in rendered_mixed and "22" not in rendered_mixed
+    assert set(rendered_mixed["30"]["inputs"].keys()) == {"images.image_1", "images.image_2"}
+    assert rendered_mixed["30"]["inputs"]["images.image_1"] == ["20", 0]
+    assert rendered_mixed["30"]["inputs"]["images.image_2"] == ["27", 0]
+
+    # H3b: order_reference_triples permutes autogrow params in-place without moving non-autogrow
+    # params (e.g. a dedicated set_image at slot 0 in set_first mode).
+    dummy = tmp_path / "x.png"
+    in_place = mixed_tpl.order_reference_triples(
+        [
+            ("draft_grid_image", "draft_grid_image", dummy),
+            ("reference_image_3", "reference_image_3", dummy),
+            ("reference_image", "reference_image", dummy),
+        ]
+    )
+    assert [p for p, _, _ in in_place] == [
+        "draft_grid_image",
+        "reference_image",
+        "reference_image_3",
+    ]
+
+    # H4: Realistic 97-frame and 145-frame 24fps clips: 2-frame breath passes, 8-frame moderate
+    # silent-shot talking hard-fails (would have slipped under old 15% = 15-22 frame threshold).
+    cfg = ProjectConfig()
+    canvas = np.zeros((64, 64, 3), dtype=np.uint8)
+    canvas[::2, ::2] = 180
+    for n_frames in (97, 145):
+        frames_n = [np.roll(canvas, i % 16, axis=1) for i in range(n_frames)]
+        monkeypatch.setattr(
+            media,
+            "probe",
+            lambda _p, nf=n_frames: media.MediaInfo(
+                width=64, height=64, fps=24.0, duration=nf / 24.0, has_audio=False
+            ),
+        )
+        monkeypatch.setattr(media, "extract_frames", lambda _p, _w, fr=frames_n: fr)
+
+        class _StubMouthN:
+            def __init__(self, vals: list[float]) -> None:
+                self._vals = np.asarray(vals, dtype=np.float32)
+
+            def track(self, frs: list[np.ndarray]) -> np.ndarray:
+                return self._vals[: len(frs)]
+
+        silent_shot = Shot(
+            id="s_h4",
+            index=0,
+            start=0.0,
+            end=n_frames / 24.0,
+            audio_slice=AudioSlice(
+                path="assets/audio/s.wav", start=0.0, end=n_frames / 24.0, head_handle=0.0
+            ),
+            num_frames=n_frames,
+            type=ShotType.PERFORMANCE,
+            framing=Framing.CLOSE_UP,
+            section="Verse",
+            intensity=0.5,
+            lock_mouth=True,
+            still_prompt="Performer listens quietly.",
+            motion_prompt="Subtle glance.",
+        )
+        m_h4 = Manifest(title="H4 Track", duration=n_frames / 24.0, fps=24, shots=[silent_shot])
+        breath_vals = [0.012] * 30 + [0.075, 0.074] + [0.012] * (n_frames - 32)
+        rep_b = VideoQC(cfg.qc, cfg.video, None, _StubMouthN(breath_vals), None).evaluate(  # type: ignore[arg-type]
+            tmp_path / "v.mp4", silent_shot, m_h4, tmp_path / "a.wav", None, expected_size=(64, 64)
+        )
+        assert next(c for c in rep_b.checks if c.name == "mouth_leak").status is CheckStatus.PASSED
+
+        # Moderate 12-frame (~0.5s) silent-shot talking (above delta_max=0.06, below severe=0.09)
+        # would have slipped past the old 15% threshold (15-22 frames) on 97-145 frame clips.
+        talk_vals = [0.012] * 30 + [0.080] * 12 + [0.012] * (n_frames - 42)
+        rep_t = VideoQC(cfg.qc, cfg.video, None, _StubMouthN(talk_vals), None).evaluate(  # type: ignore[arg-type]
+            tmp_path / "v.mp4", silent_shot, m_h4, tmp_path / "a.wav", None, expected_size=(64, 64)
+        )
+        chk_t = next(c for c in rep_t.checks if c.name == "mouth_leak")
+        assert chk_t.status is CheckStatus.FAILED and chk_t.hard is True
+
+    # H5: Unsorted detector faces log sorted second_face_height_fraction accurately
+    img = np.full((512, 512, 3), 120, dtype=np.uint8)
+    iqc = ImageQC(cfg.qc, cfg.video, None, None)
+
+    class _UnsortedDetector:
+        def faces(self, _image: np.ndarray) -> list[Face]:
+            return [
+                Face(height_fraction=0.04, bbox=(380, 100, 400, 120), confidence=0.90),
+                Face(height_fraction=0.21, bbox=(50, 50, 130, 150), confidence=0.95),
+                Face(height_fraction=0.18, bbox=(200, 50, 280, 150), confidence=0.94),
+            ]
+
+    iqc._faces = _UnsortedDetector()  # type: ignore[assignment]
+    checks_u, _ = iqc._deterministic_face_checks(img, shot, manifest, reference=None)
+    fc = next(c for c in checks_u if c.name == "face_framing")
+    assert fc.status is CheckStatus.FAILED
+    assert fc.metrics["second_face_height_fraction"] == pytest.approx(0.18, abs=1e-4)
+
+    # M1: Close-up where front == face keeps primary_role="reference_image"
+    proj_m1, manifest_m1, shot_m1, plate_m1 = _make_trio_project(tmp_path / "m1")
+    proj_m1.config.reference.closeup_face_panel = True
+    shot_m1.characters = ["vocalist_a"]
+    shot_m1.singers = ["vocalist_a"]
+    update_shot_spec(
+        shot_m1,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+        still_scene="Close-up of Nadia singing.",
+    )
+    ref_a = manifest_m1.characters["vocalist_a"].references["base"]
+    ref_a.panels["front"] = ref_a.panels["face"]
+    tpl_m1 = _make_autogrow_still_template(tmp_path / "m1", name="m1_same")
+    runner_m1 = ShotRunner(
+        proj_m1,
+        manifest_m1,
+        ComfyClient(proj_m1.config.comfy),
+        QualityGates(image=None, video=None, face_analyzer=None),
+        RetryPolicy(proj_m1.config.retry, proj_m1.config.seed, llm=None),
+        {"still": tpl_m1},
+        RunBudget(10),
+    )
+    refs_m1 = runner_m1._still_reference_paths(shot_m1, plate_m1, template=tpl_m1)
+    assert refs_m1[0][1] == "reference_image"
+
+    # M2: Set plate is placed FIRST for VLM cache prefix reuse and omitted when drop_plate=True
+    runner_m2 = ShotRunner(
+        proj,
+        manifest,
+        ComfyClient(proj.config.comfy),
+        QualityGates(image=None, video=None, face_analyzer=None),
+        RetryPolicy(proj.config.retry, proj.config.seed, llm=None),
+        {"still": mixed_tpl},
+        RunBudget(10),
+    )
+    extras_ordered = runner_m2._extra_reference_images(shot)
+    assert extras_ordered[0] == ("Set: Rehearsal Loft", plate_path)
+    drop_shot = shot.model_copy(deep=True)
+    drop_shot.still.retry_override = RetryOverride(drop_plate=True)
+    extras_dropped = runner_m2._extra_reference_images(drop_shot)
+    assert not any(lbl.startswith("Set:") for lbl, _ in extras_dropped)

@@ -418,6 +418,6 @@ def resolve_still_and_references(
         if scene is not None and scene.plate:
             plate_path = project.path(scene.plate)
             if plate_path.is_file():
-                extra_references.append((f"Prop: Set plate ({scene.name})", plate_path))
+                extra_references.append((f"Set: {scene.name}", plate_path))
 
     return shot, still_path, reference_image, extra_references

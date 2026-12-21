@@ -987,7 +987,7 @@ class ImageQC:
             : max(2, singing_count)
         ]
         smallest_singing_fraction = (
-            min(f.height_fraction for f in top_singing_faces)
+            min(singer.height_fraction, *(f.height_fraction for f in top_singing_faces))
             if singing_count >= 2 and len(top_singing_faces) >= singing_count
             else singer.height_fraction
         )
@@ -1042,7 +1042,7 @@ class ImageQC:
                 ),
                 metrics={
                     "face_height_fraction": round(singer.height_fraction, 4),
-                    "second_face_height_fraction": round(faces[1].height_fraction, 4),
+                    "second_face_height_fraction": round(top_singing_faces[1].height_fraction, 4),
                     "smallest_singing_face_height_fraction": round(smaller, 4),
                 },
             )

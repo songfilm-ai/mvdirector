@@ -234,24 +234,44 @@ class WorkflowTemplate:
     def autogrow_image_slot_index(self) -> dict[str, int]:
         """Map bound input param names to their autogrow ``images.image*`` slot index.
 
-        Walks backward from each autogrow multi-image input (``images.image0..N`` or
-        ``images.image_1..N``) through intermediate graph links (such as image resize or
-        scale nodes) back to the loader nodes bound by ``self.bindings.inputs``. Returns
-        an empty dict when the workflow graph does not use autogrow image inputs.
+        Collapses constant switch branches first so dead alternate branches never mix
+        incompatible 0-based / 1-based slot numbers into the active encoder, then picks
+        the primary autogrow node with the most mapped bindings. Walks backward from each
+        autogrow multi-image input (``images.image0..N`` or ``images.image_1..N``) through
+        intermediate graph links (such as image resize or scale nodes) back to the loader
+        nodes bound by ``self.bindings.inputs``. Returns an empty dict when the workflow
+        graph does not use autogrow image inputs.
         """
         node_to_params: dict[str, list[str]] = {}
         for param, targets in self.bindings.inputs.items():
             for target in targets:
                 node_to_params.setdefault(target.node, []).append(param)
 
-        param_slots: dict[str, int] = {}
-        for node in self._graph.values():
+        active_graph = self._graph
+        has_switch = any(
+            isinstance(node, dict) and str(node.get("class_type", "")) in _SWITCH_CLASS_TYPES
+            for node in self._graph.values()
+        )
+        if has_switch:
+            active_graph = copy.deepcopy(self._graph)
+            for param, value in self.bindings.defaults.items():
+                for target in self.bindings.inputs.get(param, ()):
+                    if target.node in active_graph and isinstance(active_graph[target.node], dict):
+                        active_graph[target.node].setdefault("inputs", {})[target.field] = value
+            active_graph = prune_switch_branches(
+                active_graph, output_node=self.bindings.output.node
+            )
+
+        best_slots: dict[str, int] = {}
+        best_rank: tuple[int, int, str] = (-1, 0, "")
+        for node_id, node in active_graph.items():
             if not isinstance(node, dict):
                 continue
             inputs = node.get("inputs")
             if not isinstance(inputs, dict):
                 continue
             for pattern, _, _ in _AUTOGROW_IMAGE_KEY_SPECS:
+                node_slots: dict[str, int] = {}
                 for key, val in inputs.items():
                     match = pattern.match(key)
                     if match is None:
@@ -268,10 +288,10 @@ class WorkflowTemplate:
                             continue
                         seen.add(cur)
                         for bound_param in node_to_params.get(cur, ()):
-                            prev = param_slots.get(bound_param)
+                            prev = node_slots.get(bound_param)
                             if prev is None or slot_idx < prev:
-                                param_slots[bound_param] = slot_idx
-                        upstream = self._graph.get(cur)
+                                node_slots[bound_param] = slot_idx
+                        upstream = active_graph.get(cur)
                         if not isinstance(upstream, dict):
                             continue
                         up_inputs = upstream.get("inputs")
@@ -285,34 +305,40 @@ class WorkflowTemplate:
                                 and up_val[0] not in seen
                             ):
                                 queue.append(up_val[0])
-        return param_slots
+                if node_slots:
+                    rank = (len(node_slots), -sum(node_slots.values()), str(node_id))
+                    if rank > best_rank:
+                        best_rank = rank
+                        best_slots = node_slots
+        return best_slots
 
     def order_reference_triples(
         self, refs: Sequence[tuple[str, str, Path]]
     ) -> list[tuple[str, str, Path]]:
-        """Sort ``(param, role, path)`` triples to match compacted graph ``images.image*`` order.
+        """Sort autogrow ``(param, role, path)`` triples to match compacted graph slot order.
 
-        Guarantees prompt slot tags (``Picture 1..N`` / ``@image1..N``) match the exact
-        image index order delivered to multi-image nodes after optional loader pruning and
-        compaction. No-op when fewer than 2 triples bind to autogrow image inputs.
+        Permutes only matched autogrow entries across their existing positions so non-autogrow
+        params (such as dedicated ``set_image`` or ``draft_grid_image`` bindings) retain their
+        declared relative order. Guarantees prompt slot tags (``Picture 1..N`` / ``@image1..N``)
+        match the exact image index order delivered to multi-image nodes after optional loader
+        pruning and compaction. No-op when fewer than 2 triples bind to autogrow image inputs.
         """
         if len(refs) < 2:
             return list(refs)
         slot_map = self.autogrow_image_slot_index()
         if not slot_map:
             return list(refs)
-        matched = sum(1 for param, _, _ in refs if param in slot_map)
-        if matched < 2:
+        matched_positions = [i for i, (param, _, _) in enumerate(refs) if param in slot_map]
+        if len(matched_positions) < 2:
             return list(refs)
-        indexed = list(enumerate(refs))
-        indexed.sort(
-            key=lambda item: (
-                0 if item[1][0] in slot_map else 1,
-                slot_map.get(item[1][0], 0),
-                item[0],
-            )
+        sorted_positions = sorted(
+            matched_positions,
+            key=lambda pos: (slot_map[refs[pos][0]], pos),
         )
-        return [triple for _, triple in indexed]
+        out = list(refs)
+        for dest_pos, src_pos in zip(matched_positions, sorted_positions, strict=True):
+            out[dest_pos] = refs[src_pos]
+        return out
 
     def effective_profile(self, *, profile_id: str | None = None) -> ProfileMetadata:
         """Return effective ``ProfileMetadata`` combining inferred and explicit metadata."""
@@ -755,8 +781,31 @@ def _compact_autogrow_image_inputs(graph: dict[str, Any]) -> None:
                 inputs[f"{prefix}{new_idx}"] = val
 
 
+def _is_orphaned_unary_image_node(node: dict[str, Any], dropped_fields: Sequence[str]) -> bool:
+    """True when ``node`` is an intermediate unary image transform left without its image input."""
+    if "image" not in dropped_fields:
+        return False
+    ctype = str(node.get("class_type", ""))
+    if "Load" in ctype or any(hint in ctype for hint in _OUTPUT_CLASS_HINTS):
+        return False
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+        return False
+    # Never prune autogrow multi-image consumers or nodes that still receive other graph links.
+    if any(
+        pattern.match(key) is not None
+        for key in inputs
+        for pattern, _, _ in _AUTOGROW_IMAGE_KEY_SPECS
+    ):
+        return False
+    return not any(
+        isinstance(val, list) and len(val) >= 1 and isinstance(val[0], str)
+        for val in inputs.values()
+    )
+
+
 def _drop_loader(graph: dict[str, Any], node_id: str) -> None:
-    """Remove a ``Load...`` node and the inputs that read from it.
+    """Remove a ``Load...`` node, orphaned unary image transforms, and inputs that read from them.
 
     The consuming input has to be optional in ComfyUI (for example one slot of a multi-image
     input); a fixed input left without a link is reported by ComfyUI when the job is queued.
@@ -764,12 +813,26 @@ def _drop_loader(graph: dict[str, Any], node_id: str) -> None:
     node = graph.get(node_id)
     if not isinstance(node, dict) or "Load" not in str(node.get("class_type", "")):
         return
-    del graph[node_id]
-    for other in graph.values():
-        if not isinstance(other, dict):
+    to_remove: deque[str] = deque([node_id])
+    removed: set[str] = set()
+    while to_remove:
+        cur_id = to_remove.popleft()
+        if cur_id in removed or cur_id not in graph:
             continue
-        inputs = other.get("inputs")
-        if not isinstance(inputs, dict):
-            continue
-        for name in [n for n, v in inputs.items() if isinstance(v, list) and v[:1] == [node_id]]:
-            del inputs[name]
+        removed.add(cur_id)
+        del graph[cur_id]
+        for other_id, other in list(graph.items()):
+            if other_id in removed or not isinstance(other, dict):
+                continue
+            inputs = other.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            dropped_fields = [
+                n for n, v in inputs.items() if isinstance(v, list) and v[:1] == [cur_id]
+            ]
+            if not dropped_fields:
+                continue
+            for name in dropped_fields:
+                del inputs[name]
+            if _is_orphaned_unary_image_node(other, dropped_fields):
+                to_remove.append(other_id)
