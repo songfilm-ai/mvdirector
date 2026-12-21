@@ -1613,6 +1613,11 @@ class ShotRunner:
                             _WorkItem(shot=shot, kind=AssetKind.STILL, cutaway_rescue=rescue),
                             None,
                         )
+                    if (
+                        self._project.config.planning.max_broll_share is not None
+                        and self._fall_back_to_performance(shot, state)
+                    ):
+                        return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
                 elif self._fall_back_to_performance(shot, state):
                     return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
             inferred_limit = self._infer_exhausted_model_limit(shot, item_kind, state)
@@ -7835,11 +7840,16 @@ class ShotRunner:
             or not self._can_fall_back_from_lipsync(shot)
         ):
             return False
-        if (
+        prefer_broll = (
             self._project.config.retry.lipsync_fallback_mode == "broll"
             or self._is_lead_vocal_lipsync_shot(shot)
-        ):
-            return self._convert_lipsync_to_broll(shot, state, client=client)
+        ) and self._can_become_cutaway(shot)
+        if prefer_broll:
+            if self._convert_lipsync_to_broll(shot, state, client=client):
+                return True
+            if self._project.config.planning.max_broll_share is not None:
+                return self._fall_back_to_performance(shot, state)
+            return False
         return self._fall_back_to_performance(shot, state)
 
     def _fall_back_to_performance(self, shot: Shot, state: AssetState) -> bool:
@@ -7859,6 +7869,7 @@ class ShotRunner:
         with self._manifest_lock:
             shot.fallback_from, shot.type = shot.type, ShotType.PERFORMANCE
             shot.singers = []
+            shot.lock_mouth = True
             shot.requires_audio_input = False
             shot.video_role = VideoRole.MULTI_REF_PERFORMANCE
             from mvdirector.models import MouthStateMode

@@ -230,6 +230,9 @@ def test_apply_creative_blocks_broll_and_empty_scene_conversion_when_disallowed(
         type=ShotType.LIPSYNC,
         setting="Studio Room",
         framing=Framing.MEDIUM_CLOSE,
+        camera_side="left",
+        ots_shoulder="right",
+        diegetic_text="EXIT",
         still_prompt="Empty unoccupied rehearsal room with nobody in frame.",
         motion_prompt="Gentle camera hold on the empty chairs.",
     )
@@ -244,6 +247,9 @@ def test_apply_creative_blocks_broll_and_empty_scene_conversion_when_disallowed(
     assert lip_shot.type is ShotType.LIPSYNC
     assert "empty" not in lip_shot.still_prompt.lower()
     assert "nobody" not in lip_shot.still_prompt.lower()
+    assert not lip_shot.camera_side
+    assert not lip_shot.ots_shoulder
+    assert lip_shot.spec is None or lip_shot.spec.diegetic_text is None
 
 
 def test_runner_cutaway_rescue_and_fallback_respect_max_broll_share(tmp_path: Any) -> None:
@@ -283,6 +289,29 @@ def test_runner_cutaway_rescue_and_fallback_respect_max_broll_share(tmp_path: An
     # Default None allows single cutaway
     cfg.planning.max_broll_share = None
     assert runner._can_become_cutaway(shots[0]) is True
+
+    # Sequential _fall_back_from_lipsync on lead-vocal shot under max_broll_share=0.0 MUST fall
+    # back to PERFORMANCE (never broll) and set lock_mouth=True so mouth-leak QC stays active.
+    import threading
+
+    from mvdirector.generation.runner import RunBudget
+
+    cfg.planning.max_broll_share = 0.0
+    cfg.retry.lipsync_fallback = True
+    cfg.retry.lipsync_fallback_mode = "broll"
+    runner._manifest_lock = threading.RLock()
+    runner._budget = RunBudget(10)
+    runner._templates = {"i2v": object(), "lipsync": object()}  # type: ignore[dict-item]
+    runner._router = None
+    runner._policy = None  # type: ignore[assignment]
+    runner._observer = None
+    runner._persist_manifest = lambda _sid=None: None  # type: ignore[method-assign]
+    runner._emit = lambda _ev: None  # type: ignore[method-assign]
+    assert runner._can_fall_back_from_lipsync(shots[0]) is True
+    assert runner._fall_back_from_lipsync(shots[0], shots[0].video) is True
+    assert shots[0].type is ShotType.PERFORMANCE
+    assert shots[0].lock_mouth is True
+    assert shots[0].singers == []
 
 
 def test_regenerate_still_lock_free_uses_shot_scoped_merge_not_full_save(

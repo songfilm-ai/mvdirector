@@ -2543,7 +2543,6 @@ def regenerate_still(
             with lock_cm, effective_provider.lease(project) as comfy:
                 if not hold_project_lock:
                     comfy.ping()
-                prep_diff: dict[str, Any] = {}
                 manifest = result.manifest = project.load_manifest()
                 target_shot = manifest.shot(shot_id)
                 if strategy == "repair":
@@ -2616,7 +2615,12 @@ def regenerate_still(
                         target_shot.model_dump(mode="json"),
                     )
                     if prep_diff:
-                        project.merge_shot_updates({shot_id: prep_diff}, push_assets=False)
+                        project.merge_shot_updates(
+                            {shot_id: prep_diff},
+                            push_assets=bool(
+                                resolved_mask is not None or resolved_markup is not None
+                            ),
+                        )
                 if hold_project_lock:
                     comfy.ping()
                 runner = ShotRunner(

@@ -7162,6 +7162,20 @@ def _apply_creative(
             _apply_rule_based_with_set(shot, bible, creative.setting)
             return
         shot.type = effective_type
+    raw_still_scene = (creative.still_scene or creative.still_prompt or "").strip()
+    raw_motion_action = (creative.motion_action or creative.motion_prompt or "").strip()
+    if (
+        not allow_broll_conversion
+        and shot.type is ShotType.LIPSYNC
+        and is_empty_unoccupied_scene(raw_still_scene, raw_motion_action, characters)
+    ):
+        log.warning(
+            "%s: replacing empty-scene lipsync prompt with rule-based direction because "
+            "b-roll cutaways are disallowed",
+            shot.id,
+        )
+        _apply_rule_based_with_set(shot, bible, creative.setting)
+        return
     if shot.type is ShotType.PERFORMANCE and (shot.lyrics or "").strip():
         shot.lock_mouth = True
     if shot.coverage_group:
@@ -7194,8 +7208,6 @@ def _apply_creative(
     )
     if not shot.type.shows_singer:
         parsed_vis = FaceVisibilityMode.NONE
-    raw_still_scene = (creative.still_scene or creative.still_prompt or "").strip()
-    raw_motion_action = (creative.motion_action or creative.motion_prompt or "").strip()
     clamped_to_tight = (
         shot.type.shows_singer
         and chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
@@ -7257,18 +7269,6 @@ def _apply_creative(
         diegetic_text=creative.diegetic_text,
         is_tight_insert=is_tight_insert,
     )
-    if (
-        not allow_broll_conversion
-        and shot.type is ShotType.LIPSYNC
-        and is_empty_unoccupied_scene(raw_still_scene, raw_motion_action, characters)
-    ):
-        log.warning(
-            "%s: replacing empty-scene lipsync prompt with rule-based direction because "
-            "b-roll cutaways are disallowed",
-            shot.id,
-        )
-        _apply_rule_based_with_set(shot, bible, creative.setting)
-        return
     if not (
         allow_broll_conversion
         and reconcile_empty_scene_lipsync_shot(
