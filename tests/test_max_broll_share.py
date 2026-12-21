@@ -380,7 +380,15 @@ def test_regenerate_still_lock_free_uses_shot_scoped_merge_not_full_save(
         def run(self, *args: Any, **kwargs: Any) -> None:
             raise RuntimeError("stop after prep")
 
+    class _StubGates:
+        def check_summary(self) -> tuple[list[str], list[str]]:
+            return [], []
+
+        def close(self) -> None:
+            pass
+
     monkeypatch.setattr(mvd_api, "ShotRunner", _AbortRunner)
+    monkeypatch.setattr(mvd_api, "build_quality_gates", lambda *a, **kw: _StubGates())
     monkeypatch.setattr(mvd_api, "_resolve_still_repair_template", lambda *a, **kw: None)
     monkeypatch.setattr(mvd_api, "load_templates", lambda *a, **kw: {})
     monkeypatch.setattr(mvd_api.ComfyClient, "ping", lambda self: {})
