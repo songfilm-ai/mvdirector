@@ -253,7 +253,7 @@ The manifest holds the creative brief (`character` for solo projects, or `charac
 | `still`, `video` | An `AssetState` each (see below). |
 | `review` | Whether a person must look at the shot, why, and the decision. |
 
-An `AssetState` holds `status` (`pending`, `passed` or `exhausted`), the list of `attempts`, `attempts_allowed`, the `selected_attempt`, and the fields that steer the next attempt: `prompt_override`, `param_overrides` and `director_note`. `accepted_by_reviewer` marks a still that a person accepted after it failed QC.
+An `AssetState` holds `status` (`pending`, `passed` or `exhausted`), the list of `attempts`, `attempts_allowed`, the `selected_attempt`, and the fields that steer the next attempt: `prompt_override`, `param_overrides`, `director_note` and `retry_override` (a typed `RetryOverride` of conditioning levers proposed by structured retry; still and video accept different fields, and `reset()` clears it unless `keep_override=True`). `accepted_by_reviewer` marks a still that a person accepted after it failed QC.
 
 An `Attempt` records its number, strategy, seed, the exact prompt and params used, the output path, its `qc` report or an error string, and a timestamp. A `QCReport` holds `passed`, `score` and a `CheckResult` per check, each with `status`, `hard`, `score`, `weight`, `detail`, `fix_hint` and `metrics`. The metrics are the raw numbers (a correlation, a similarity) used for threshold calibration.
 
