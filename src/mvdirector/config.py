@@ -1210,6 +1210,22 @@ class LLMConfig(_Section):
             "planning replies."
         ),
     )
+    max_retries: int | None = Field(
+        default=None,
+        ge=0,
+        le=10,
+        description=(
+            "Maximum transport retry attempts after transient errors (0 disables transport "
+            "retries; null uses the backend default)."
+        ),
+    )
+
+    @field_validator("max_retries", mode="before")
+    @classmethod
+    def _reject_bool_for_max_retries(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("llm.max_retries must be an integer, not a boolean.")
+        return value
 
     @field_validator("json_mode", mode="before")
     @classmethod
@@ -1401,6 +1417,13 @@ class PlanningConfig(_Section):
         description=(
             "Optional ephemeral production lessons merged with visual_bible.learned_rules across "
             "planning, prompt composition, and Vision QC without mutating manifest.json."
+        ),
+    )
+    stable_batch_cache_prefix: bool = Field(
+        default=True,
+        description=(
+            "Place per-batch continuity context outside the cacheable static prefix and enable "
+            "system-prompt caching during batched shot direction."
         ),
     )
 
@@ -1787,6 +1810,23 @@ class QCConfig(_Section):
             "recorded a hard failure, saving VLM latency and tokens on doomed takes."
         ),
     )
+    vision_transient_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description=(
+            "Maximum outer retry attempts after transient vision-check transport errors "
+            "(0 disables outer retries so a host fallback client can fail over immediately)."
+        ),
+    )
+
+    @field_validator("vision_transient_retries", mode="before")
+    @classmethod
+    def _reject_bool_for_vision_transient_retries(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("qc.vision_transient_retries must be an integer, not a boolean.")
+        return value
+
     face_backend: Literal["mediapipe", "insightface"] = Field(
         default="mediapipe",
         description=(

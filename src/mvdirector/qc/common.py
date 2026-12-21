@@ -530,6 +530,7 @@ def vision_checks(
     spec_hard_min: float | None = None,
     supports_camera_motion: bool = True,
     compiled: CompiledAttempt | None = None,
+    transient_retries: int | None = None,
 ) -> list[CheckResult]:
     """Three results from one model call: shot spec, artifacts and the character's identity."""
     names = ("vision_spec", "vision_artifacts", "vision_character")
@@ -559,7 +560,12 @@ def vision_checks(
             judge_kwargs["compiled"] = compiled
     verdict = None
     last_exc: LLMError | None = None
-    max_attempts = 1 + len(_VISION_TRANSIENT_RETRY_DELAYS)
+    retry_limit = (
+        len(_VISION_TRANSIENT_RETRY_DELAYS)
+        if transient_retries is None
+        else max(0, int(transient_retries))
+    )
+    max_attempts = 1 + retry_limit
     for attempt_idx in range(max_attempts):
         try:
             verdict = judge.judge(images, shot, manifest, kind, reference_image, **judge_kwargs)
@@ -569,8 +575,9 @@ def vision_checks(
             return [skipped(name, reason) for name in names]
         except LLMError as exc:
             last_exc = exc
-            if is_transient_vision_error(exc) and attempt_idx < len(_VISION_TRANSIENT_RETRY_DELAYS):
-                base_delay = _VISION_TRANSIENT_RETRY_DELAYS[attempt_idx]
+            if is_transient_vision_error(exc) and attempt_idx < retry_limit:
+                delay_idx = min(attempt_idx, len(_VISION_TRANSIENT_RETRY_DELAYS) - 1)
+                base_delay = _VISION_TRANSIENT_RETRY_DELAYS[delay_idx]
                 delay = base_delay * random.uniform(0.85, 1.15)
                 log.warning(
                     "Transient vision check error for %s (%s); retrying in %.1fs (%d/%d)",
@@ -578,7 +585,7 @@ def vision_checks(
                     _format_vision_error_reason(str(exc)),
                     delay,
                     attempt_idx + 1,
-                    len(_VISION_TRANSIENT_RETRY_DELAYS),
+                    retry_limit,
                 )
                 time.sleep(delay)
                 continue

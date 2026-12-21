@@ -585,6 +585,7 @@ class VideoQC:
             spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
             supports_camera_motion=eff_supports_cam,
             compiled=eff_compiled,
+            transient_retries=self._qc.vision_transient_retries,
         )
         return aggregate(checks, self._qc.weights, effective_pass)
 

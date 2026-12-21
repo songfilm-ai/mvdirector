@@ -43,7 +43,12 @@ from mvdirector.audio.stem_pack import active_stems_in_span
 from mvdirector.comfy.profiles import ProfileCapabilities
 from mvdirector.config import PlanningConfig, ProjectConfig, VideoConfig
 from mvdirector.errors import LLMError, LLMUnavailableError
-from mvdirector.llm import LLMClient, complete_json_with_optional_audio, text_block
+from mvdirector.llm import (
+    LLMClient,
+    call_complete_json,
+    complete_json_with_optional_audio,
+    text_block,
+)
 from mvdirector.models import (
     BOTH_VOICES,
     MAX_SIMULTANEOUS_MEMBERS,
@@ -5108,6 +5113,7 @@ def _direct_shots(
                     stationary_lipsync=any(
                         not _shot_profile_supports_camera_motion(s, config, manifest) for s in batch
                     ),
+                    stable_batch_cache_prefix=config.planning.stable_batch_cache_prefix,
                 )
             except LLMUnavailableError as exc:
                 log.warning(
@@ -5911,6 +5917,7 @@ def _ask_for_batch(
     opening_seconds: float = 8.0,
     extra_learned_rules: Sequence[str] | None = None,
     stationary_lipsync: bool = False,
+    stable_batch_cache_prefix: bool = True,
 ) -> dict[str, ShotCreative]:
     bible, character = manifest.visual_bible, manifest.character
     lines = []
@@ -6023,6 +6030,7 @@ def _ask_for_batch(
         )
     # Place per-batch sections after all project-static context so repeated batches share a
     # byte-identical leading prefix for KV-cache / prompt-cache reuse across providers.
+    static_end_idx = len(lines)
     scene_arcs_block = _format_scene_arcs_for_batch(bible, batch, all_shots=manifest.shots)
     if scene_arcs_block:
         lines.append(scene_arcs_block)
@@ -6205,21 +6213,26 @@ def _ask_for_batch(
     else:
         shots_system = prompts.SHOTS_SYSTEM
     # Emit structured cache boundaries: static Bible/cast/sets/props prefix is cacheable,
-    # while per-batch shot details remain dynamic (immune to system prompt or text-anchor changes).
-    split_idx = next(
-        (i for i, chunk in enumerate(lines) if chunk.startswith("SHOTS\n")),
-        len(lines),
-    )
+    # while per-batch continuity and shot details remain dynamic.
+    if stable_batch_cache_prefix:
+        split_idx = static_end_idx
+    else:
+        split_idx = next(
+            (i for i, chunk in enumerate(lines) if chunk.startswith("SHOTS\n")),
+            len(lines),
+        )
     static_prefix = "\n\n".join(lines[:split_idx])
     dynamic_suffix = "\n\n".join(lines[split_idx:])
     batch_blocks = [
         *([] if not static_prefix else [text_block(static_prefix, cacheable=True)]),
         *([] if not dynamic_suffix else [text_block(dynamic_suffix, cacheable=False)]),
     ]
-    reply = llm.complete_json(
+    reply = call_complete_json(
+        llm,
         system=shots_system,
         content=batch_blocks or [text_block("\n\n".join(lines))],
         schema=ShotBatchReply,
+        cache_system=stable_batch_cache_prefix,
     )
     return {item.id: item for item in reply.shots}
 
