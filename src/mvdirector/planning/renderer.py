@@ -878,17 +878,16 @@ def _render_character_clause(
     segments: list[str] = []
     display_names: list[str] = []
     for char in resolved.characters:
+        raw_name = (char.name or "").strip()
         label = (
-            char.name[0].upper() + char.name[1:]
-            if char.name and char.name[0].islower()
-            else char.name
+            raw_name[0].upper() + raw_name[1:] if raw_name and raw_name[0].islower() else raw_name
         )
         if label:
             display_names.append(label)
         pieces: list[str] = []
         if resolved.identity_anchor_mode is IdentityAnchorMode.FULL:
             if char.appearance:
-                pieces.append(f"{label}: {char.appearance}")
+                pieces.append(f"{label}: {char.appearance}" if label else char.appearance)
             if char.wardrobe:
                 pieces.append(f"wearing {char.wardrobe}")
             if char.invariants:
@@ -899,11 +898,17 @@ def _render_character_clause(
             # without overwhelming attached reference images.
             short_app = _condense_appearance_anchor(char.appearance) if char.appearance else ""
             if short_app and char.wardrobe:
-                pieces.append(f"{label} ({short_app}), wearing {char.wardrobe}")
+                pieces.append(
+                    f"{label} ({short_app}), wearing {char.wardrobe}"
+                    if label
+                    else f"{short_app}, wearing {char.wardrobe}"
+                )
             elif char.wardrobe:
-                pieces.append(f"{label} wearing {char.wardrobe}")
+                pieces.append(
+                    f"{label} wearing {char.wardrobe}" if label else f"wearing {char.wardrobe}"
+                )
             elif short_app:
-                pieces.append(f"{label}: {short_app}")
+                pieces.append(f"{label}: {short_app}" if label else short_app)
             if char.invariants:
                 pieces.append(f"Always: {char.invariants}")
         if char.demeanor:

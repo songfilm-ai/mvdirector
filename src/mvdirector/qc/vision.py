@@ -1267,6 +1267,13 @@ def _build_specification(
     return f"{static}\n\n{dynamic}" if static else dynamic
 
 
+def _sanitize_ref_label(label: str, *, max_len: int = 120) -> str:
+    """Strip control characters and collapse newlines/whitespace in Vision QC ref labels."""
+    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in str(label or ""))
+    collapsed = " ".join(cleaned.split())
+    return collapsed[:max_len].strip()
+
+
 class VisionJudge:
     """Model-based visual judge supporting single-pass and two-pass Blind-Observer auditing.
 
@@ -1469,17 +1476,18 @@ class VisionJudge:
             ]
         if extra_references:
             for label, ref_path in extra_references:
+                safe_label = _sanitize_ref_label(label)
                 if label.startswith("Prop:"):
                     content += [
-                        text_block(f"REFERENCE for {label}:", cacheable=True),
+                        text_block(f"REFERENCE for {safe_label}:", cacheable=True),
                         image_block(ref_path, cacheable=True),
                     ]
                 elif label.startswith("Set:"):
                     content += [
                         text_block(
-                            f"REFERENCE SET PLATE for {label} (physical location ground truth — "
-                            "wall signage, posters, whiteboards, displays, windows, and fixtures "
-                            "visible here belong to the physical set):",
+                            f"REFERENCE SET PLATE for {safe_label} (physical location ground "
+                            "truth — wall signage, posters, whiteboards, displays, windows, and "
+                            "fixtures visible here belong to the physical set):",
                             cacheable=True,
                         ),
                         image_block(ref_path, cacheable=True),
@@ -1487,7 +1495,7 @@ class VisionJudge:
                 elif show_singer:
                     content += [
                         text_block(
-                            f"REFERENCE for additional character ({label}):", cacheable=True
+                            f"REFERENCE for additional character ({safe_label}):", cacheable=True
                         ),
                         image_block(ref_path, cacheable=True),
                     ]
@@ -1549,17 +1557,19 @@ class VisionJudge:
         )
         if extra_references:
             for label, ref_path in extra_references:
+                safe_label = _sanitize_ref_label(label)
                 if label.startswith("Prop:"):
                     obs_content += [
-                        text_block(f"REFERENCE for {label}:", cacheable=True),
+                        text_block(f"REFERENCE for {safe_label}:", cacheable=True),
                         image_block(ref_path, cacheable=True),
                     ]
                 elif label.startswith("Set:"):
                     obs_content += [
                         text_block(
-                            f"REFERENCE SET PLATE for {label} (compare location details neutrally; "
-                            "note explicitly when background signage, posters, whiteboards, "
-                            "displays, or windows originate from this reference set photo):",
+                            f"REFERENCE SET PLATE for {safe_label} (compare location details "
+                            "neutrally; note explicitly when background signage, posters, "
+                            "whiteboards, displays, or windows originate from this reference "
+                            "set photo):",
                             cacheable=True,
                         ),
                         image_block(ref_path, cacheable=True),
@@ -1567,7 +1577,7 @@ class VisionJudge:
                 elif shot.type.shows_singer:
                     obs_content += [
                         text_block(
-                            f"REFERENCE for additional character ({label}):", cacheable=True
+                            f"REFERENCE for additional character ({safe_label}):", cacheable=True
                         ),
                         image_block(ref_path, cacheable=True),
                     ]
