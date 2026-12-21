@@ -322,6 +322,8 @@ def test_regenerate_still_lock_free_uses_shot_scoped_merge_not_full_save(
     from mvdirector.project import Project
 
     proj = Project.open(mvd_api.init_project(tmp_path / "proj"))
+    proj.config.llm.enabled = False
+    proj.config.qc.vision_enabled = False
     still_rel = "assets/stills/s001_a01.png"
     still_file = proj.path(still_rel)
     still_file.parent.mkdir(parents=True, exist_ok=True)
