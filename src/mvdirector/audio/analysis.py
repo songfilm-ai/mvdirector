@@ -425,6 +425,7 @@ def detect_beats(
     times = librosa.frames_to_time(frames, sr=sr, hop_length=HOP_LENGTH)
     raw_tempo = float(np.atleast_1d(tempo)[0])
     beat_list = [float(t) for t in times]
+    drift = None
     if follow_drift:
         try:
             drift = track_tempo_drift(
@@ -440,6 +441,30 @@ def detect_beats(
         if drift is not None:
             raw_tempo, beat_list, (slow, fast) = drift
             log.info("Tempo drifts %.1f-%.1f BPM; the beat grid follows it", slow, fast)
+    if drift is None and len(beat_list) >= 4:
+        # librosa.beat_track quantizes its scalar tempo (and single-frame median IOI) to
+        # discrete hop-frame lag bins, whereas the DP beat grid tracks true onset spacing
+        # across beats. Use the trimmed mean of inlier inter-beat intervals around the median
+        # when it agrees within +/-15% of raw_tempo.
+        iois = np.diff(np.asarray(beat_list, dtype=np.float64))
+        pos_iois = iois[iois > 0.0]
+        if len(pos_iois) >= 3:
+            median_ioi = float(np.median(pos_iois))
+            if math.isfinite(median_ioi) and median_ioi > 0.0:
+                inliers = pos_iois[
+                    (pos_iois >= median_ioi * 0.85) & (pos_iois <= median_ioi * 1.15)
+                ]
+                mean_ioi = float(np.mean(inliers)) if len(inliers) >= 3 else median_ioi
+                grid_tempo = 60.0 / mean_ioi
+                if (
+                    math.isfinite(grid_tempo)
+                    and grid_tempo > 0.0
+                    and (
+                        not (math.isfinite(raw_tempo) and raw_tempo > 0.0)
+                        or 0.85 <= (grid_tempo / raw_tempo) <= 1.15
+                    )
+                ):
+                    raw_tempo = grid_tempo
     upper_fold = hint_bpm * (4.0 / 3.0) if has_hint and hint_bpm is not None else TEMPO_RANGE_BPM[1]
     fold_oenv = (
         librosa.onset.onset_strength(y=samples, sr=sr, hop_length=HOP_LENGTH)
@@ -1810,6 +1835,12 @@ def analyze_project(
     if words and lines:
         lines = lyrics_mod.align_lines_to_words(lines, words)
     lines = lyrics_mod.estimate_missing_timings(lines, windows)
+    if music.section_markers and lines:
+        lines = lyrics_mod.apply_section_marker_overrides(
+            lines,
+            [(m.label, m.start, m.end) for m in music.section_markers],
+            duration,
+        )
 
     pre_align_syl_rate: float | None = None
     pre_align_genre: str | None = None

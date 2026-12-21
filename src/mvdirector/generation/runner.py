@@ -2342,15 +2342,9 @@ class ShotRunner:
                     if prof is not None
                     else ("still" if s.type.shows_singer else "t2i")
                 )
-                return (
-                    pid,
-                    0 if s.type.shows_singer else 1,
-                    s.character or "",
-                    s.wardrobe or "",
-                    s.setting,
-                    s.still_prompt[:48],
-                    s.index,
-                )
+                # Group by model profile to keep weights warm while preserving song/timeline order
+                # so opening shots appear first during batch still generation.
+                return (pid, s.index)
 
             return sorted(shots, key=_still_key)
 

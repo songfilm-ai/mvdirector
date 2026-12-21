@@ -1016,6 +1016,21 @@ def profile_track(
     if vocal_reason:
         reasons.append(vocal_reason)
 
+    explicit_named_singers: set[str] = set()
+    tags_inferred = bool(getattr(analysis, "lyric_tags_inferred", False))
+    if not tags_inferred:
+        for tag in section_tags:
+            found = lyrics_mod.section_singers(tag)
+            if found:
+                explicit_named_singers |= found
+        if analysis is not None:
+            for line in analysis.lyric_lines:
+                if line.section:
+                    found = lyrics_mod.section_singers(line.section)
+                    if found:
+                        explicit_named_singers |= found
+    explicit_section_singers = len(explicit_named_singers) >= 2
+
     combined_cues = f"{pos_style}\n" + " | ".join(section_tags)
     syllable_rate, fast_burst = measure_syllable_rate(analysis)
     analyzed_genre = (
@@ -1076,6 +1091,7 @@ def profile_track(
         languages=languages,
         multilingual=multilingual,
         vocal_mode=vocal_mode,
+        explicit_section_singers=explicit_section_singers,
         rap_or_fast_vocal=rap_or_fast,
         drop_or_chop_heavy=drop_or_chop,
         extreme_vocals=extreme_vocals,
@@ -1204,7 +1220,7 @@ def recommend_adjustments(
     if lipsync_enabled:
         if profile.vocal_mode == "instrumental":
             share_caps.append((0.0, "instrumental track needs no on-camera lip-sync shots"))
-        if profile.vocal_mode == "group":
+        if profile.vocal_mode == "group" and not profile.explicit_section_singers:
             share_caps.append(
                 (0.30, "group/choir vocals cannot be acoustically diarized past 2 soloists")
             )

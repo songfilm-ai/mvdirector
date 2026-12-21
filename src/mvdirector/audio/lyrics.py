@@ -2401,3 +2401,118 @@ def _spread_over_windows(lines: list[LyricLine], windows: list[TimeSpan]) -> lis
         )
         cursor += share
     return result
+
+
+def apply_section_marker_overrides(
+    lines: list[LyricLine],
+    markers: Sequence[tuple[str, float, float]],
+    duration: float,
+) -> list[LyricLine]:
+    """Re-time lyric lines inside sections matched by user-defined ``(label, start, end)`` spans.
+
+    Consecutive runs of ``LyricLine`` sharing a section label are matched in order against
+    ``markers`` (case-insensitive whitespace-normalized label matching, consuming each marker at
+    most once so repeated sections like two Choruses align cleanly). Lines inside a matched
+    section are distributed proportionally by ``_sung_weight`` across ``[start, end]`` and marked
+    ``timing_source="aligned"``. Unmatched sections keep their existing timings.
+    """
+    if not lines or not markers:
+        return lines
+
+    def _norm_label(text: str | None) -> str:
+        return " ".join((text or "").split()).casefold()
+
+    runs: list[tuple[str, int, int]] = []
+    idx = 0
+    while idx < len(lines):
+        sec = _norm_label(lines[idx].section)
+        end_idx = idx + 1
+        while end_idx < len(lines) and _norm_label(lines[end_idx].section) == sec:
+            end_idx += 1
+        runs.append((sec, idx, end_idx))
+        idx = end_idx
+
+    clean_markers: list[tuple[str, float, float]] = []
+    duration_f = float(duration)
+    max_dur = duration_f if math.isfinite(duration_f) and duration_f > 0.0 else 0.0
+    for label, start, end in markers:
+        nlabel = _norm_label(label)
+        if not nlabel:
+            continue
+        if isinstance(start, bool) or isinstance(end, bool):
+            continue
+        start_f = float(start)
+        end_f = float(end)
+        if not (math.isfinite(start_f) and math.isfinite(end_f)):
+            continue
+        s = max(0.0, start_f)
+        e = end_f
+        if max_dur > 0.0:
+            s = min(s, max_dur)
+            e = min(e, max_dur)
+        if math.isfinite(s) and math.isfinite(e) and e > s:
+            clean_markers.append((nlabel, s, e))
+    if not clean_markers:
+        return lines
+
+    result = list(lines)
+    used_markers: set[int] = set()
+    for sec_key, run_start, run_end in runs:
+        if not sec_key:
+            continue
+        matched_idx: int | None = None
+        for m_idx, (m_label, _, _) in enumerate(clean_markers):
+            if m_idx in used_markers:
+                continue
+            if m_label == sec_key:
+                matched_idx = m_idx
+                break
+        if matched_idx is None:
+            continue
+        _, span_start, span_end = clean_markers[matched_idx]
+        span_dur = span_end - span_start
+        if not math.isfinite(span_dur) or span_dur <= 0.0:
+            continue
+        weights = [_sung_weight(result[i].text) for i in range(run_start, run_end)]
+        total_w = sum(weights) or float(run_end - run_start)
+        if not math.isfinite(total_w) or total_w <= 0.0:
+            continue
+        cursor = span_start
+        cum_weight = 0.0
+        updated_run: list[tuple[int, LyricLine]] = []
+        valid_span = True
+        for i, weight in zip(range(run_start, run_end), weights, strict=True):
+            cum_weight += weight
+            if i == run_end - 1:
+                next_cursor = span_end
+            else:
+                share = span_dur * (cum_weight / total_w)
+                next_cursor = span_start + share
+            if not (math.isfinite(cursor) and math.isfinite(next_cursor)):
+                valid_span = False
+                break
+            clamped_start = max(span_start, min(span_end, cursor))
+            clamped_end = max(clamped_start, min(span_end, next_cursor))
+            line_start = round(clamped_start, 3)
+            line_end = round(clamped_end, 3)
+            if not (math.isfinite(line_start) and math.isfinite(line_end)):
+                valid_span = False
+                break
+            updated_run.append(
+                (
+                    i,
+                    result[i].model_copy(
+                        update={
+                            "start": line_start,
+                            "end": line_end,
+                            "timing_source": "aligned",
+                        }
+                    ),
+                )
+            )
+            cursor = clamped_end
+        if valid_span:
+            used_markers.add(matched_idx)
+            for i, updated_line in updated_run:
+                result[i] = updated_line
+    return result

@@ -1366,6 +1366,12 @@
           "title": "Vocal Mode",
           "type": "string"
         },
+        "explicit_section_singers": {
+          "default": false,
+          "description": "True when explicit (non-inferred) section headers assign named singers across multiple voices, removing the need for acoustic speaker diarization.",
+          "title": "Explicit Section Singers",
+          "type": "boolean"
+        },
         "rap_or_fast_vocal": {
           "default": false,
           "description": "True when style cues or measured syllable rate indicate rap or rapid phrasing.",
