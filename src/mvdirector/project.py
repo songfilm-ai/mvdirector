@@ -17,7 +17,7 @@ import time
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig, load_config
 from mvdirector.dotenv import read_project_dotenv
@@ -307,6 +307,7 @@ class Project:
             yield manifest
             self.save_manifest(manifest)
 
+    @overload
     def merge_shot_updates(
         self,
         shot_field_updates: Mapping[str, Mapping[str, Any]],
@@ -315,10 +316,47 @@ class Project:
         refresh_reviews_for: Collection[str] | None = None,
         push_assets: bool = True,
         lock_wait_seconds: float = 15.0,
-    ) -> Manifest:
+        return_manifest: Literal[True] = True,
+    ) -> Manifest: ...
+
+    @overload
+    def merge_shot_updates(
+        self,
+        shot_field_updates: Mapping[str, Mapping[str, Any]],
+        *,
+        total_generations_delta: int = 0,
+        refresh_reviews_for: Collection[str] | None = None,
+        push_assets: bool = True,
+        lock_wait_seconds: float = 15.0,
+        return_manifest: Literal[False],
+    ) -> Manifest | None: ...
+
+    @overload
+    def merge_shot_updates(
+        self,
+        shot_field_updates: Mapping[str, Mapping[str, Any]],
+        *,
+        total_generations_delta: int = 0,
+        refresh_reviews_for: Collection[str] | None = None,
+        push_assets: bool = True,
+        lock_wait_seconds: float = 15.0,
+        return_manifest: bool,
+    ) -> Manifest | None: ...
+
+    def merge_shot_updates(
+        self,
+        shot_field_updates: Mapping[str, Mapping[str, Any]],
+        *,
+        total_generations_delta: int = 0,
+        refresh_reviews_for: Collection[str] | None = None,
+        push_assets: bool = True,
+        lock_wait_seconds: float = 15.0,
+        return_manifest: bool = True,
+    ) -> Manifest | None:
         """Atomically merge field-level updates for specific shots onto the latest manifest.
 
-        Pushes media assets outside the lock, then holds ``run_lock()`` only long enough to
+        Pushes media assets outside the lock, then delegates to ``state.patch_shots`` when
+        available (O(1) shot-scoped persistence) or holds ``run_lock()`` only long enough to
         reload the freshest manifest, patch only the changed fields on the named shots, and
         persist. Unrelated shots and untouched fields (such as concurrent user prompt edits or
         approvals) are preserved without lost updates.
@@ -330,6 +368,17 @@ class Project:
                 raise ValueError(f"Shot id is immutable; refusing to rename {sid!r}.")
         if push_assets:
             self.storage.push()
+        patch_fn = getattr(self.state, "patch_shots", None)
+        if callable(patch_fn):
+            patched_ok, patched_manifest = patch_fn(
+                shot_field_updates,
+                total_generations_delta=total_generations_delta,
+                refresh_reviews_for=refresh_reviews_for,
+                config=self.config,
+                return_manifest=return_manifest,
+            )
+            if patched_ok:
+                return patched_manifest
         with self.acquire_run_lock(wait_seconds=lock_wait_seconds):
             fresh = self.load_manifest()
             by_id = {s.id: idx for idx, s in enumerate(fresh.shots)}

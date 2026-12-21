@@ -1,0 +1,131 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Unit tests for Milestone 2 shot-scoped state-store patching delegation."""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from pathlib import Path
+from typing import Any
+
+from mvdirector import api as mvd_api
+from mvdirector.models import AudioSlice, Manifest, Shot, ShotType
+from mvdirector.project import Project
+from mvdirector.store import LocalStateStore
+
+
+def _make_manifest() -> Manifest:
+    return Manifest(
+        title="Patch Delegation Test",
+        duration=8.0,
+        fps=24,
+        shots=[
+            Shot(
+                id="s001",
+                index=0,
+                start=0.0,
+                end=4.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio_slices/s001.wav",
+                    start=0.0,
+                    end=4.0,
+                    head_handle=0.0,
+                ),
+                num_frames=97,
+                type=ShotType.PERFORMANCE,
+                section="Verse",
+                intensity=0.5,
+                still_prompt="Original prompt 1",
+            ),
+            Shot(
+                id="s002",
+                index=1,
+                start=4.0,
+                end=8.0,
+                audio_slice=AudioSlice(
+                    path="assets/audio_slices/s002.wav",
+                    start=4.0,
+                    end=8.0,
+                    head_handle=0.0,
+                ),
+                num_frames=97,
+                type=ShotType.PERFORMANCE,
+                section="Chorus",
+                intensity=0.8,
+                still_prompt="Original prompt 2",
+            ),
+        ],
+    )
+
+
+def test_merge_shot_updates_delegates_to_patch_shots_when_supported(tmp_path: Path) -> None:
+    mvd_api.init_project(tmp_path)
+    base_store = LocalStateStore(tmp_path)
+    manifest = _make_manifest()
+    base_store.save_manifest(manifest)
+
+    patch_calls: list[dict[str, Any]] = []
+
+    class _PatchableStore(LocalStateStore):
+        def patch_shots(
+            self,
+            shot_field_updates: Mapping[str, Mapping[str, Any]],
+            *,
+            total_generations_delta: int = 0,
+            refresh_reviews_for: Collection[str] | None = None,
+            config: Any | None = None,
+            return_manifest: bool = True,
+        ) -> tuple[bool, Manifest | None]:
+            patch_calls.append(
+                {
+                    "updates": dict(shot_field_updates),
+                    "delta": total_generations_delta,
+                    "refresh": list(refresh_reviews_for or ()),
+                    "has_config": config is not None,
+                    "return_manifest": return_manifest,
+                }
+            )
+            return True, (manifest if return_manifest else None)
+
+    project = Project.open(tmp_path, state=_PatchableStore(tmp_path))
+    res_none = project.merge_shot_updates(
+        {"s001": {"still_prompt": "Updated"}},
+        total_generations_delta=1,
+        push_assets=False,
+        return_manifest=False,
+    )
+    assert res_none is None
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["return_manifest"] is False
+    assert patch_calls[0]["delta"] == 1
+    assert patch_calls[0]["has_config"] is True
+
+    res_full = project.merge_shot_updates(
+        {"s002": {"still_prompt": "Updated 2"}},
+        push_assets=False,
+        return_manifest=True,
+    )
+    assert res_full is manifest
+    assert patch_calls[1]["return_manifest"] is True
+
+
+def test_merge_shot_updates_falls_back_when_patch_shots_declines(tmp_path: Path) -> None:
+    mvd_api.init_project(tmp_path)
+    base_store = LocalStateStore(tmp_path)
+    base_store.save_manifest(_make_manifest())
+
+    class _DecliningStore(LocalStateStore):
+        def patch_shots(self, *_args: Any, **_kwargs: Any) -> tuple[bool, Manifest | None]:
+            return False, None
+
+    project = Project.open(tmp_path, state=_DecliningStore(tmp_path))
+    updated = project.merge_shot_updates(
+        {"s001": {"still_prompt": "Fallback prompt"}},
+        total_generations_delta=2,
+        push_assets=False,
+    )
+    assert updated.shots[0].still_prompt == "Fallback prompt"
+    assert updated.shots[1].still_prompt == "Original prompt 2"
+    assert updated.total_generations == 2

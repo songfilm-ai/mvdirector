@@ -1160,6 +1160,7 @@ class ShotRunner:
         shot_id: str | None = None,
         *,
         refresh_reviews_for: Sequence[str] | None = None,
+        return_manifest: bool = False,
     ) -> Manifest | None:
         """Persist runner state; uses field-level shot merge when ``merge_on_save=True``."""
         with self._manifest_lock:
@@ -1194,6 +1195,7 @@ class ShotRunner:
                 updates,
                 total_generations_delta=gen_delta,
                 refresh_reviews_for=refresh_reviews_for,
+                return_manifest=return_manifest,
             )
             for sid, dump in new_dumps.items():
                 self._shot_baselines[sid] = dump
@@ -1211,7 +1213,8 @@ class ShotRunner:
         with self._manifest_lock:
             targets = list(shot_ids) if shot_ids is not None else sorted(self._touched_shot_ids)
             fresh = self._persist_manifest(
-                refresh_reviews_for=(targets if refresh_reviews and targets else None)
+                refresh_reviews_for=(targets if refresh_reviews and targets else None),
+                return_manifest=True,
             )
             if fresh is None:
                 fresh = self._project.load_manifest()
