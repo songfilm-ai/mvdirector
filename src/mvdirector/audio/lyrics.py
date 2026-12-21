@@ -2479,12 +2479,20 @@ def estimate_missing_timings(
                 gap_end = min(later_bounds) if later_bounds else gap_start
 
             # Symmetrically tighten gap_start against earlier non-adjacent anchors whose end falls
-            # inside (gap_start, gap_end], preserving _reflow_estimated_around_anchors' invariant
-            # without letting an out-of-range earlier anchor (> gap_end) collapse the gap.
+            # inside (gap_start, gap_end] — and collapse against any earlier anchor straddling
+            # gap_end (start < gap_end < end) — without letting genuinely distant earlier anchors
+            # (start >= gap_end) collapse unrelated gaps.
             for k in range(index - 1):
                 earlier_end = _finite_anchor_end(result[k])
-                if earlier_end is not None and gap_start < earlier_end <= gap_end:
+                if earlier_end is None:
+                    continue
+                if gap_start < earlier_end <= gap_end:
                     gap_start = earlier_end
+                elif earlier_end > gap_end:
+                    earlier_start = _finite_anchor_start(result[k])
+                    if earlier_start is not None and earlier_start < gap_end:
+                        gap_start = gap_end
+                        break
 
             gap_windows = _clip_windows_to_span(
                 norm_windows,
@@ -2573,9 +2581,16 @@ def _spread_over_windows(lines: list[LyricLine], windows: list[TimeSpan]) -> lis
     def to_absolute(vocal_time: float, at_end: bool) -> float:
         """Map seconds of cumulative singing back to a position in the song."""
         elapsed = 0.0
-        for window in windows:
-            reached = elapsed + window.duration
-            if vocal_time < reached or (at_end and vocal_time <= reached + 1e-9):
+        last_win = len(windows) - 1
+        for win_idx, window in enumerate(windows):
+            dur = window.duration
+            reached = elapsed + dur
+            tol = min(max(1e-9, reached * 1e-12), dur * 0.5)
+            if at_end:
+                in_window = win_idx == last_win or vocal_time <= reached + tol
+            else:
+                in_window = win_idx == last_win or vocal_time < reached - tol
+            if in_window:
                 return min(window.end, max(window.start, window.start + (vocal_time - elapsed)))
             elapsed = reached
         return windows[-1].end

@@ -1222,3 +1222,57 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
         duration=90.0,
     )
     assert out_tie_manual[3].end == pytest.approx(90.0, abs=0.05)
+
+    # 14. Symmetric earlier non-adjacent anchor straddling gap_end (start < gap_end < end)
+    # must collapse the gap instead of overlapping the straddling anchor.
+    out_earlier_straddle = estimate_missing_timings(
+        [
+            LyricLine(text="Ch", section="Chorus", start=50.0, end=70.01, timing_source="manual"),
+            LyricLine(
+                text="V2_a", section="Verse 2", start=40.0, end=45.0, timing_source="aligned"
+            ),
+            LyricLine(text="V2_b", section="Verse 2"),
+            LyricLine(text="Br", section="Bridge", start=70.0, end=75.0, timing_source="aligned"),
+        ],
+        [],
+        duration=90.0,
+    )
+    assert out_earlier_straddle[2].start == pytest.approx(70.0, abs=0.01)
+    assert out_earlier_straddle[2].end == pytest.approx(70.0, abs=0.01)
+
+    reflow_earlier_straddle, _ = apply_section_marker_overrides_with_report(
+        [
+            LyricLine(text="Ch", section="Chorus", start=5.0, end=10.0, timing_source="estimated"),
+            LyricLine(
+                text="V2_a", section="Verse 2", start=40.0, end=45.0, timing_source="aligned"
+            ),
+            LyricLine(
+                text="V2_b", section="Verse 2", start=45.0, end=69.96, timing_source="estimated"
+            ),
+            LyricLine(
+                text="V2_c", section="Verse 2", start=69.96, end=75.0, timing_source="estimated"
+            ),
+            LyricLine(text="Br", section="Bridge", start=75.0, end=80.0, timing_source="aligned"),
+        ],
+        [("Chorus", 62.0, 70.0)],
+        duration=90.0,
+    )
+    assert (
+        reflow_earlier_straddle[2].start is not None and reflow_earlier_straddle[2].start >= 69.95
+    )
+
+    # 15. _spread_over_windows symmetric boundary tolerance prevents 1-ULP float drift from
+    # smearing a lyric line across a silent instrumental break between vocal windows.
+    out_exact_break = estimate_missing_timings(
+        [LyricLine(text="a" * 13), LyricLine(text="b" * 10)],
+        [TimeSpan(start=10.0, end=23.0), TimeSpan(start=50.0, end=60.0)],
+    )
+    assert (out_exact_break[0].start, out_exact_break[0].end) == (10.0, 23.0)
+    assert (out_exact_break[1].start, out_exact_break[1].end) == (50.0, 60.0)
+
+    out_decimal_break = estimate_missing_timings(
+        [LyricLine(text="Hello world tonight") for _ in range(8)],
+        [TimeSpan(start=10.0, end=14.4), TimeSpan(start=50.0, end=54.4)],
+    )
+    assert out_decimal_break[3].end == pytest.approx(14.4, abs=0.01)
+    assert out_decimal_break[4].start == pytest.approx(50.0, abs=0.01)
