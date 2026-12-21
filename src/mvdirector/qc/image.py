@@ -22,6 +22,7 @@ from mvdirector.models import (
     AssetKind,
     CheckResult,
     CheckStatus,
+    FaceVisibilityMode,
     Framing,
     Manifest,
     QCReport,
@@ -131,16 +132,29 @@ def _allows_shallow_dof_sharpness(compiled: CompiledAttempt) -> bool:
     )
 
 
-def _expects_visible_face_for_sharpness_hint(shot: Shot, compiled: CompiledAttempt) -> bool:
+def _expects_visible_face_for_sharpness_hint(
+    shot: Shot, compiled: CompiledAttempt, manifest: Manifest | None = None
+) -> bool:
     """True when a sharpness failure fix hint may reference focusing on the singer's face."""
     if not shot.type.shows_singer:
         return False
-    return not (
+    if (
         compiled.is_hands_detail
         or compiled.is_tight_insert
         or compiled.is_rear
         or compiled.is_silhouette
         or compiled.is_lower_body_detail
+    ):
+        return False
+    return not (
+        shot.type is ShotType.PERFORMANCE
+        and (
+            compiled.is_face_obscured
+            or compiled.face_visibility is FaceVisibilityMode.NONE
+            or compiled.is_overhead_wide
+            or compiled.is_distant
+            or (manifest is not None and _has_empty_cast_in_multichar_manifest(manifest, shot))
+        )
     )
 
 
@@ -471,7 +485,7 @@ class ImageQC:
                 rgb,
                 pass_score=effective_pass,
                 allow_shallow_dof=_allows_shallow_dof_sharpness(eff_compiled),
-                expect_face=_expects_visible_face_for_sharpness_hint(shot, eff_compiled),
+                expect_face=_expects_visible_face_for_sharpness_hint(shot, eff_compiled, manifest),
             ),
         ]
         deferred_faces: list[Face] | None = None
@@ -703,7 +717,11 @@ class ImageQC:
             else full_value
         )
         failed = not math.isfinite(effective_value) or effective_value < self._cfg.sharpness_bad
-        eff_pass = self._qc.pass_score if pass_score is None else pass_score
+        eff_pass = (
+            self._qc.pass_score
+            if (pass_score is None or not math.isfinite(pass_score))
+            else pass_score
+        )
         score = (
             0.0
             if failed

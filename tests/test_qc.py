@@ -1279,6 +1279,46 @@ def test_sharpness_fix_hint_respects_face_visibility_across_shot_types(tmp_path)
                 )
             }
         ),
+        _shot(ShotType.PERFORMANCE, Framing.MEDIUM).model_copy(
+            update={
+                "spec": ShotSpec(
+                    framing=Framing.MEDIUM,
+                    camera_angle=CameraAnglePreset.EYE_LEVEL,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.OBSCURED,
+                    mouth_state=MouthStateMode.NONE,
+                    still_scene="Performer stands with face hidden behind velvet curtains.",
+                    motion_action="Curtain fabric shifts gently.",
+                )
+            }
+        ),
+        _shot(ShotType.PERFORMANCE, Framing.WIDE).model_copy(
+            update={
+                "spec": ShotSpec(
+                    framing=Framing.WIDE,
+                    camera_angle=CameraAnglePreset.OVERHEAD,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.FRONTAL,
+                    mouth_state=MouthStateMode.NONE,
+                    still_scene="High overhead view of a dancer crossing an empty courtyard.",
+                    motion_action="Dancer traces a slow circle across the tiles.",
+                )
+            }
+        ),
+        _shot(ShotType.PERFORMANCE, Framing.WIDE).model_copy(
+            update={
+                "spec": ShotSpec(
+                    framing=Framing.WIDE,
+                    camera_angle=CameraAnglePreset.EYE_LEVEL,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.FRONTAL,
+                    mouth_state=MouthStateMode.NONE,
+                    is_distant_subject=True,
+                    still_scene="Tiny figure standing far down a misty highway at dawn.",
+                    motion_action="Figure walks away toward the horizon.",
+                )
+            }
+        ),
     ]
     for shot in non_face_cases:
         manifest = Manifest(title="Diverse Genre Test", duration=4.0, fps=24, shots=[shot])
