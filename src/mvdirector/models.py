@@ -1796,8 +1796,12 @@ class RetryOverride(StrictModel):
         seen: set[str] = set()
         for raw_pid in value:
             pid = validate_safe_id(raw_pid, "prop id")
+            if len(pid) > 64:
+                raise ValueError(f"Invalid prop id {pid!r}: must be <= 64 characters.")
             key = pid.lower()
             if key not in seen:
+                if len(out) >= 32:
+                    raise ValueError("RetryOverride.unbind_props cannot exceed 32 prop IDs.")
                 seen.add(key)
                 out.append(pid)
         return out
@@ -2702,6 +2706,14 @@ class Shot(StrictModel):
     def _check_driving_video(cls, value: str | None) -> str | None:
         return validate_relative_asset_path(value, "driving_video")
 
+    @field_validator("driving_video_prompt")
+    @classmethod
+    def _sanitize_driving_video_prompt(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = sanitize_prompt_text(value, max_chars=2000)
+        return cleaned or None
+
     @field_validator("palette_mode", mode="before")
     @classmethod
     def _normalize_palette_mode(cls, value: Any) -> Any:
@@ -2844,9 +2856,11 @@ class Shot(StrictModel):
                         legacy_relight = val.strip()
                         break
             if legacy_relight:
-                self.driving_video_prompt = legacy_relight
-                if (self.video.prompt_override or "").strip() == legacy_relight:
-                    self.video.prompt_override = None
+                cleaned_relight = sanitize_prompt_text(legacy_relight, max_chars=2000)
+                if cleaned_relight:
+                    self.driving_video_prompt = cleaned_relight
+                    if (self.video.prompt_override or "").strip() == legacy_relight:
+                        self.video.prompt_override = None
         return self
 
     @model_validator(mode="after")
@@ -2944,6 +2958,12 @@ def update_shot_spec(shot: Shot, **updates: Any) -> ShotSpec:
         shot.still_prompt = updated.still_scene
     if "motion_action" in clean_updates:
         shot.motion_prompt = updated.motion_action
+    if "camera_angle" in clean_updates:
+        shot.camera_angle = (
+            ""
+            if updated.camera_angle in (None, CameraAnglePreset.EYE_LEVEL)
+            else updated.camera_angle.value.replace("_", " ")
+        )
     return updated
 
 

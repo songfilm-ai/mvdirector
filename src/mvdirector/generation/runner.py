@@ -98,6 +98,8 @@ from mvdirector.planning.resolver import (
     ResolveContext,
     ResolvedShotIntent,
     effective_retry_override,
+    effective_shot_motion_action,
+    effective_shot_still_scene,
     resolve_shot_intent,
 )
 from mvdirector.planning.segmenter import frames_for
@@ -2618,24 +2620,12 @@ class ShotRunner:
         still_text = (
             resolved.still_scene
             if resolved is not None and resolved.still_scene
-            else (
-                (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
-                or shot.still.prompt_override
-                or shot.still_prompt
-            )
+            else effective_shot_still_scene(shot)
         )
         motion_text = (
             resolved.motion_action
             if resolved is not None and resolved.motion_action
-            else (
-                (
-                    shot.spec.motion_action
-                    if shot.spec is not None and shot.spec.motion_action
-                    else ""
-                )
-                or shot.video.prompt_override
-                or shot.motion_prompt
-            )
+            else effective_shot_motion_action(shot)
         )
         haystack = f"{still_text}\n{motion_text}".casefold()
         focus_tokens = [
@@ -2728,11 +2718,7 @@ class ShotRunner:
         still_text = (
             resolved.still_scene
             if resolved is not None and resolved.still_scene
-            else (
-                (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
-                or shot.still.prompt_override
-                or shot.still_prompt
-            )
+            else effective_shot_still_scene(shot)
         )
         eff_ov = effective_retry_override(shot, kind=kind)
         explicit_unbound = {
@@ -4241,6 +4227,7 @@ class ShotRunner:
                     self._mark_exhausted(shot, kind, state, qc_cost_limit=True)
                     break
                 generations_used = self._budget.consume()
+                budget_refunded = False
                 try:
                     plan = self._prepare_plan(
                         shot,
@@ -4255,6 +4242,7 @@ class ShotRunner:
                     if kind is AssetKind.VIDEO and plan.restart_still:
                         if self._trigger_retry_still_restart(shot, state, plan.restart_note):
                             self._budget.refund()
+                            budget_refunded = True
                             if (
                                 is_profile_aware
                                 and lease_handle is not None
@@ -4280,7 +4268,8 @@ class ShotRunner:
                         )
                     attempt_profile = self._profile_for_plan(shot, kind, plan, current_profile)
                 except BaseException:
-                    self._budget.refund()
+                    if not budget_refunded:
+                        self._budget.refund()
                     raise
                 desired_pid = attempt_profile.profile_id if attempt_profile is not None else None
                 if active_client is None or (
@@ -4515,11 +4504,19 @@ class ShotRunner:
         video_context_source: tuple[Shot, Path, int] | None = None
 
         # Step 2 (pre-binding): resolve post-profile intent so reference binding obeys clamps.
+        lipsync_widest = self._project.config.planning.lipsync_widest_framing
+        suppressed_prop_ids = (
+            tuple(sorted(self._suppressed_prop_ids_from_prior_failures(shot)))
+            if kind is AssetKind.STILL
+            else ()
+        )
         pre_ctx = ResolveContext(
             capabilities=capabilities,
             dialect=effective_dialect,
             pin_character_details=self._project.config.planning.pin_character_details,
+            lipsync_widest_framing=lipsync_widest,
             extra_learned_rules=self._project.config.planning.learned_rules,
+            suppressed_prop_ids=suppressed_prop_ids,
             content_safety_checker=self._content_safety_checker,
         )
         resolved_pre = resolve_shot_intent(
@@ -4622,6 +4619,7 @@ class ShotRunner:
                     self._content_safety_checker(prompt)
                 if max_chars is not None:
                     prompt = prompts.fit_prompt_budget(prompt, max_chars)
+                compiled = compiled.model_copy(update={"generator_prompt": prompt})
             else:
                 still_tpl = (
                     profile.template
@@ -4687,7 +4685,9 @@ class ShotRunner:
                     props_attached=bool(bound_props),
                     reference_attached=ref_attached,
                     pin_character_details=self._project.config.planning.pin_character_details,
+                    lipsync_widest_framing=lipsync_widest,
                     extra_learned_rules=self._project.config.planning.learned_rules,
+                    suppressed_prop_ids=suppressed_prop_ids,
                     content_safety_checker=self._content_safety_checker,
                 )
                 resolved_still = resolve_shot_intent(
@@ -4709,6 +4709,9 @@ class ShotRunner:
                     lead_char is not None
                     and prompts.uses_fallback_wardrobe_sheet(lead_char, shot.wardrobe)
                 )
+                sketch_guidance_text = self._sketch_guidance_for(shot, sketch_binding) or ""
+                if sketch_guidance_text and self._content_safety_checker is not None:
+                    self._content_safety_checker(sketch_guidance_text)
                 compiled = render_compiled_attempt(
                     self._manifest,
                     shot,
@@ -4721,7 +4724,7 @@ class ShotRunner:
                     capabilities=capabilities,
                     reference_notation=notation,
                     fallback_wardrobe=fallback_wardrobe,
-                    sketch_guidance=self._sketch_guidance_for(shot, sketch_binding) or "",
+                    sketch_guidance=sketch_guidance_text,
                     prompt_cue=self._project.config.comfy.still_prompt_cue,
                     extra_negative_terms=self._still_extra_negative_terms(shot, resolved_still),
                 )
@@ -4816,6 +4819,7 @@ class ShotRunner:
                 dialect=effective_dialect,
                 reference_attached=bool(video_ref_roles),
                 pin_character_details=self._project.config.planning.pin_character_details,
+                lipsync_widest_framing=lipsync_widest,
                 extra_learned_rules=self._project.config.planning.learned_rules,
                 content_safety_checker=self._content_safety_checker,
             )
@@ -5226,10 +5230,7 @@ class ShotRunner:
         )
         raw_still = (
             (resolved.still_scene if resolved is not None and resolved.still_scene else "")
-            or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
-            or shot.still.prompt_override
-            or shot.still_prompt
-            or ""
+            or effective_shot_still_scene(shot)
         ).strip()
         effective_plate = (
             None
@@ -5778,9 +5779,18 @@ class ShotRunner:
         if estimated_cost_usd > 0.0:
             kwargs["estimated_cost_usd"] = estimated_cost_usd
         if type(self._policy) is RetryPolicy:
+            retry_cfg = self._project.config.retry
+            can_restart = (
+                kind is AssetKind.VIDEO
+                and not shot.still.accepted_by_reviewer
+                and shot.still_restarts < retry_cfg.max_still_restarts
+                and self._can_afford_still_restart(shot)
+            )
+            kwargs["can_restart_still"] = can_restart
             kwargs["manifest"] = self._manifest
             kwargs["capabilities"] = capabilities
             kwargs["content_safety_checker"] = self._content_safety_checker
+            kwargs["lipsync_widest_framing"] = self._project.config.planning.lipsync_widest_framing
         with collect_call_telemetry() as llm_records:
             try:
                 return self._policy.prepare(shot, kind, **kwargs)
@@ -6011,12 +6021,8 @@ class ShotRunner:
             )
         )
         raw_still = (
-            (resolved.still_scene if resolved is not None and resolved.still_scene else "")
-            or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
-            or shot.still.prompt_override
-            or shot.still_prompt
-            or ""
-        )
+            resolved.still_scene if resolved is not None and resolved.still_scene else ""
+        ) or effective_shot_still_scene(shot)
         parts: list[str] = list(prompts.extract_negative_exclusions(raw_still))
         if shot.type is ShotType.BROLL:
             parts.extend(["people", "human figures", "faces"])
@@ -6691,6 +6697,7 @@ class ShotRunner:
                         dialect=active_profile.prompt_dialect
                         if active_profile is not None
                         else None,
+                        lipsync_widest_framing=self._project.config.planning.lipsync_widest_framing,
                     ),
                 ),
                 kind=AssetKind.VIDEO,

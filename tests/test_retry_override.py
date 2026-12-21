@@ -991,3 +991,355 @@ def test_legacy_v1_backfill_syncs_shot_framing_and_respects_lipsync_floor() -> N
         if i.severity == "error"
     ]
     assert "invariant_hands_detail_camera" not in hands_errs
+
+
+def test_qa_audit_pass1_security_merge_clamps_retry_and_lint_regressions(tmp_path: Path) -> None:
+    """Pass 1 /qa-audit regressions across models, project merge, resolver, retry, and lint."""
+    from mvdirector.models import (
+        IdentityAnchorMode,
+        MouthStateMode,
+        PropDesign,
+        RetryOverride,
+        ShotSpec,
+        update_shot_spec,
+    )
+    from mvdirector.planning.compiled import (
+        compile_shot_for_qc,
+        shot_staging_hides_mouth,
+    )
+    from mvdirector.planning.prompt_lint import check_shot_invariants
+    from mvdirector.planning.renderer import render_semantic_qc_prompt
+    from mvdirector.planning.resolver import resolve_shot_intent
+    from mvdirector.project import Project, compute_shot_field_diff
+    from mvdirector.retry import AttemptPlan, RetryAction, RetryPolicy
+
+    # 1. driving_video_prompt sanitization (direct + legacy backfill) & unbind_props bounds.
+    with pytest.raises(ValidationError):
+        RetryOverride(unbind_props=["a" * 65])
+    with pytest.raises(ValidationError):
+        RetryOverride(unbind_props=[f"p{i}" for i in range(33)])
+
+    sanitized_m = Manifest.model_validate(
+        {
+            "title": "Sanitize Check",
+            "duration": 4.0,
+            "fps": 24,
+            "shots": [
+                {
+                    "id": "s001",
+                    "index": 0,
+                    "start": 0.0,
+                    "end": 4.0,
+                    "type": "performance",
+                    "framing": "medium",
+                    "driving_video": "assets/live/clip.mp4",
+                    "driving_video_prompt": "warm amber\x00\x1b[31m " + ("x" * 2500),
+                    "audio_slice": {
+                        "path": "assets/audio/s001.wav",
+                        "start": 0.0,
+                        "end": 4.0,
+                        "head_handle": 0.0,
+                    },
+                    "num_frames": 97,
+                    "still": {"attempts_allowed": 2},
+                    "video": {"attempts_allowed": 2},
+                }
+            ],
+        }
+    )
+    dvp = sanitized_m.shots[0].driving_video_prompt
+    assert dvp is not None and "\x00" not in dvp and "\x1b" not in dvp and len(dvp) <= 2000
+
+    # Legacy relight backfill via video.prompt_override + attempts[0].params.relight_prompt
+    legacy_relight_m = Manifest.model_validate(
+        {
+            "title": "Legacy Relight Sanitize",
+            "duration": 4.0,
+            "fps": 24,
+            "shots": [
+                {
+                    "id": "s001",
+                    "index": 0,
+                    "start": 0.0,
+                    "end": 4.0,
+                    "type": "performance",
+                    "framing": "medium",
+                    "driving_video": "assets/live/clip.mp4",
+                    "audio_slice": {
+                        "path": "assets/audio/s001.wav",
+                        "start": 0.0,
+                        "end": 4.0,
+                        "head_handle": 0.0,
+                    },
+                    "num_frames": 97,
+                    "still": {"attempts_allowed": 2},
+                    "video": {
+                        "attempts_allowed": 2,
+                        "prompt_override": "legacy\x00relight\x07 " + ("z" * 2400),
+                        "attempts": [
+                            {
+                                "number": 1,
+                                "strategy": "handoff",
+                                "profile_id": "live_action",
+                                "seed": 0,
+                                "prompt": "live",
+                                "params": {"relight_prompt": "warm tungsten"},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+    leg_dvp = legacy_relight_m.shots[0].driving_video_prompt
+    assert (
+        leg_dvp is not None
+        and "\x00" not in leg_dvp
+        and "\x07" not in leg_dvp
+        and len(leg_dvp) <= 2000
+    )
+
+    # 2. compute_shot_field_diff + Project.merge_shot_updates: cleared retry_override does NOT
+    #    resurrect stale disk state, and spec-only update mirrors framing back to top-level.
+    from mvdirector.config import ProjectConfig
+
+    proj_root = tmp_path / "merge_proj"
+    proj_root.mkdir(parents=True, exist_ok=True)
+    proj = Project(proj_root, ProjectConfig())
+    m_base, s_base = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    s_base.video.retry_override = RetryOverride(camera_move=CameraMove.PAN_LEFT)
+    s_base.field_edit_counts["still_scene"] = 1
+    proj.save_manifest(m_base)
+    before_dump = s_base.model_dump(mode="json")
+    s_base.video.reset(2, keep_override=False)
+    s_base.field_edit_counts.clear()
+    diff = compute_shot_field_diff(before_dump, s_base.model_dump(mode="json"))
+    merged = proj.merge_shot_updates({s_base.id: diff}, push_assets=False)
+    assert merged.shots[0].video.retry_override is None
+    assert merged.shots[0].field_edit_counts == {}
+
+    spec_only = proj.merge_shot_updates(
+        {s_base.id: {"spec": {"framing": "close_up", "still_scene": "Quiet portrait."}}},
+        push_assets=False,
+    )
+    assert spec_only.shots[0].framing is Framing.CLOSE_UP
+    assert spec_only.shots[0].spec is not None
+    assert spec_only.shots[0].spec.framing is Framing.CLOSE_UP
+
+    # 3. shot_staging_hides_mouth obeys still.retry_override.face_visibility.
+    m_rear, s_rear = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    s_rear.still.retry_override = RetryOverride(face_visibility=FaceVisibilityMode.REAR)
+    assert shot_staging_hides_mouth(s_rear) is True
+
+    # 4. Tier-0 clamp ordering: LIPSYNC + HANDS_DETAIL clamps to FRONTAL with non-NONE identity;
+    #    HANDS_DETAIL + spec.mouth_state=CLOSED clamps to NONE; RetryOverride resets tight insert;
+    #    whitespace still.prompt_override does not wipe still_scene.
+    m_lip, s_lip = _make_manifest(shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP)
+    update_shot_spec(s_lip, face_visibility=FaceVisibilityMode.HANDS_DETAIL)
+    res_lip = resolve_shot_intent(m_lip, s_lip, kind=AssetKind.STILL)
+    assert res_lip.face_visibility is FaceVisibilityMode.FRONTAL
+    assert res_lip.identity_anchor_mode is not IdentityAnchorMode.NONE
+    assert not any(c.constraint == "hands_detail_no_face_anchor" for c in res_lip.clamps)
+
+    m_hd, s_hd = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.CLOSE_UP)
+    s_hd.spec = ShotSpec(
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+        mouth_state=MouthStateMode.CLOSED,
+        still_scene="Performer fingers resting on piano keys.",
+        motion_action="Fingers press gently.",
+        is_tight_insert=True,
+    )
+    s_hd.still.retry_override = RetryOverride(face_visibility=FaceVisibilityMode.HANDS_DETAIL)
+    res_hd = resolve_shot_intent(m_hd, s_hd, kind=AssetKind.VIDEO)
+    assert res_hd.mouth_state is MouthStateMode.NONE
+    assert res_hd.camera_move is CameraMove.STATIC
+    s_hd.still.retry_override = RetryOverride(
+        framing=Framing.MEDIUM, face_visibility=FaceVisibilityMode.FRONTAL
+    )
+    res_wide = resolve_shot_intent(m_hd, s_hd, kind=AssetKind.STILL)
+    assert res_wide.is_tight_insert is False
+
+    m_ws, s_ws = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    s_ws.still.prompt_override = "   "
+    res_ws = resolve_shot_intent(m_ws, s_ws, kind=AssetKind.STILL)
+    assert res_ws.still_scene.strip() != ""
+
+    # 5. render_semantic_qc_prompt suppresses soft-static phrase when prose moves camera.
+    m_cam, s_cam = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    update_shot_spec(s_cam, motion_action="Camera slowly glides around the performer.")
+    s_cam.spec = s_cam.spec.model_copy(update={"camera_move": None}) if s_cam.spec else None
+    res_cam = resolve_shot_intent(m_cam, s_cam, kind=AssetKind.VIDEO)
+    qc_sem = render_semantic_qc_prompt(res_cam, kind=AssetKind.VIDEO)
+    assert "Steady locked-off camera." not in qc_sem
+
+    # 6. RetryAction & RetryPolicy regressions: drop_plate="", hallucinated unbind_props rejected,
+    #    clean_slate drops bad prompt_override in verifier, HANDS_DETAIL blocks PAN_LEFT,
+    #    and can_restart_still=False prevents wasted restart_still budget.
+    assert RetryAction(drop_plate="").drop_plate is None
+    policy = RetryPolicy(RetryConfig(), project_seed=1, llm=None)
+    m_ret, s_ret = _make_manifest(shot_type=ShotType.BROLL, framing=Framing.MEDIUM)
+    s_ret.props = []
+    s_ret.still.prompt_override = "Lead sits on a chair."
+    s_ret.spec = ShotSpec(
+        framing=Framing.MEDIUM,
+        face_visibility=FaceVisibilityMode.NONE,
+        still_scene="Empty weathered bench in quiet fog.",
+        motion_action="Fog drifts gently.",
+    )
+    m_ret.characters = {"lead": m_ret.character}
+    plan_dummy = AttemptPlan(number=2, strategy=RetryStrategy.REWRITE_PROMPT, seed=99)
+    applied = policy._apply_retry_action(
+        s_ret,
+        AssetKind.STILL,
+        s_ret.still,
+        plan_dummy,
+        RetryAction(unbind_props=["hallucinated_prop"], framing=Framing.WIDE),
+        autonomous=True,
+        clean_slate=True,
+        can_restart_still=False,
+        available_escalation=None,
+        estimated_cost_usd=0.0,
+        manifest=m_ret,
+        capabilities=None,
+        content_safety_checker=None,
+    )
+    assert applied.strategy is RetryStrategy.REWRITE_PROMPT
+    assert s_ret.still.retry_override is not None
+    assert s_ret.still.retry_override.unbind_props == []
+    assert s_ret.still.retry_override.framing is Framing.WIDE
+    assert s_ret.still.prompt_override is None
+
+    # Prop name resolution in unbind_props
+    m_prop, s_prop = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    m_prop.visual_bible.props.append(PropDesign(id="brass_compass", name="Worn Brass Compass"))
+    s_prop.props = ["Worn Brass Compass"]
+    policy._apply_retry_action(
+        s_prop,
+        AssetKind.STILL,
+        s_prop.still,
+        plan_dummy,
+        RetryAction(unbind_props=["brass_compass"]),
+        autonomous=True,
+        clean_slate=False,
+        can_restart_still=False,
+        available_escalation=None,
+        estimated_cost_usd=0.0,
+        manifest=m_prop,
+        capabilities=None,
+        content_safety_checker=None,
+    )
+    assert s_prop.still.retry_override is not None
+    assert s_prop.still.retry_override.unbind_props == ["brass_compass"]
+
+    # HANDS_DETAIL video retry blocks PAN_LEFT; soft-static shot with camera-travel prose accepts
+    # explicit CameraMove.STATIC; can_restart_still=False prevents restart_still in both
+    # _deterministic_retry_action and _apply_retry_action; unbind_props >64 chars / >32 cap
+    # never raises ValidationError; update_shot_spec(camera_angle=EYE_LEVEL) clears legacy angle.
+    m_vid_hd, s_vid_hd = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.CLOSE_UP)
+    update_shot_spec(s_vid_hd, face_visibility=FaceVisibilityMode.HANDS_DETAIL)
+    policy._apply_retry_action(
+        s_vid_hd,
+        AssetKind.VIDEO,
+        s_vid_hd.video,
+        plan_dummy,
+        RetryAction(camera_move=CameraMove.PAN_LEFT),
+        autonomous=True,
+        clean_slate=False,
+        can_restart_still=False,
+        available_escalation=None,
+        estimated_cost_usd=0.0,
+        manifest=m_vid_hd,
+        capabilities=None,
+        content_safety_checker=None,
+    )
+    assert s_vid_hd.video.retry_override is None
+
+    m_soft, s_soft = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    update_shot_spec(s_soft, motion_action="Camera slowly glides around the performer.")
+    s_soft.spec = s_soft.spec.model_copy(update={"camera_move": None}) if s_soft.spec else None
+    policy._apply_retry_action(
+        s_soft,
+        AssetKind.VIDEO,
+        s_soft.video,
+        plan_dummy,
+        RetryAction(camera_move=CameraMove.STATIC),
+        autonomous=True,
+        clean_slate=False,
+        can_restart_still=False,
+        available_escalation=None,
+        estimated_cost_usd=0.0,
+        manifest=m_soft,
+        capabilities=None,
+        content_safety_checker=None,
+    )
+    assert s_soft.video.retry_override is not None
+    assert s_soft.video.retry_override.camera_move is CameraMove.STATIC
+
+    m_norest, s_norest = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    det_no_restart = policy._deterministic_retry_action(
+        s_norest,
+        AssetKind.VIDEO,
+        s_norest.video,
+        last_report=None,
+        issues=["Frame 1 plate geometry contradicts motion"],
+        hints=["Keep subject centered on the wet stone step."],
+        manifest=m_norest,
+        base_prose=s_norest.motion_prompt,
+        current_prose=s_norest.motion_prompt,
+        clean_slate=False,
+        can_restart_still=False,
+    )
+    assert det_no_restart.restart_still is False
+    assert det_no_restart.motion_action is not None
+
+    plan_no_restart = policy._apply_retry_action(
+        s_norest,
+        AssetKind.VIDEO,
+        s_norest.video,
+        plan_dummy,
+        RetryAction(restart_still=True, restart_note="Fix frame 1 plate"),
+        autonomous=True,
+        clean_slate=False,
+        can_restart_still=False,
+        available_escalation=None,
+        estimated_cost_usd=0.0,
+        manifest=m_norest,
+        capabilities=None,
+        content_safety_checker=None,
+    )
+    assert plan_no_restart.restart_still is False
+    assert s_norest.field_edit_counts.get("restart_still", 0) == 0
+
+    assert RetryAction(unbind_props=["x" * 65, "valid_id"]).unbind_props == ["valid_id"]
+    assert len(RetryAction(unbind_props=[f"p{i}" for i in range(40)]).unbind_props) == 32
+
+    from mvdirector.models import CameraAnglePreset
+
+    m_ang, s_ang = _make_manifest(shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM)
+    s_ang.camera_angle = "overhead"
+    update_shot_spec(s_ang, camera_angle=CameraAnglePreset.EYE_LEVEL)
+    assert s_ang.camera_angle == ""
+
+    # 7. check_shot_invariants: non-framing clamp never masks framing mismatch, and
+    #    "Medium close-up" does not satisfy CLOSE_UP.
+    m_inv, s_inv = _make_manifest(shot_type=ShotType.LIPSYNC, framing=Framing.CLOSE_UP)
+    ca_inv = compile_shot_for_qc(m_inv, s_inv, kind=AssetKind.STILL)
+    bad_ca = ca_inv.model_copy(
+        update={
+            "framing": Framing.MEDIUM_CLOSE,
+            "clamps": ["lipsync_framing_floor:face_visibility->frontal"],
+        }
+    )
+    inv_rules = {
+        i.rule for i in check_shot_invariants(m_inv, s_inv, bad_ca) if i.severity == "error"
+    }
+    assert "invariant_compiled_framing_mismatch" in inv_rules
+
+    bad_label_ca = ca_inv.model_copy(
+        update={"generator_prompt": "Medium close-up portrait of the performer."}
+    )
+    label_rules = {
+        i.rule for i in check_shot_invariants(m_inv, s_inv, bad_label_ca) if i.severity == "error"
+    }
+    assert "invariant_missing_framing_label" in label_rules

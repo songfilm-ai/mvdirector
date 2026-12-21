@@ -373,10 +373,18 @@ class ProfileRouter:
         )
         if not skip_active:
             return base_requires_audio
+        user_owned = bool(
+            shot.raw_override is not None and shot.raw_override.bypass_structured_render
+        )
+        still_ov = None if user_owned else shot.still.retry_override
         effective_framing = (
-            shot.spec.framing
-            if shot.spec is not None and shot.spec.framing is not None
-            else shot.framing
+            still_ov.framing
+            if still_ov is not None and still_ov.framing is not None
+            else (
+                shot.spec.framing
+                if shot.spec is not None and shot.spec.framing is not None
+                else shot.framing
+            )
         )
         if (
             effective_framing is Framing.WIDE

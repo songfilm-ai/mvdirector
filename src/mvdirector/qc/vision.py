@@ -18,7 +18,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from mvdirector.errors import LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
-from mvdirector.models import AssetKind, Character, Framing, Manifest, Shot, ShotType
+from mvdirector.models import (
+    AssetKind,
+    CameraAnglePreset,
+    Character,
+    Framing,
+    Manifest,
+    Shot,
+    ShotType,
+)
 from mvdirector.planning.compiled import CompiledAttempt, compile_shot_for_qc
 from mvdirector.planning.prompts import (
     _QUOTED_DIEGETIC_TEXT_RE as _QUOTED_DIEGETIC_TEXT_RE,
@@ -967,7 +975,12 @@ def _build_shot_dynamic_spec(
         f"Section of the song: {shot.section or 'n/a'}",
         f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else ""),
     ]
-    camera_angle = " ".join((shot.camera_angle or "").split())[:120]
+    resolved_angle = (
+        eff_compiled.camera_angle.value.replace("_", " ")
+        if eff_compiled.camera_angle is not CameraAnglePreset.EYE_LEVEL
+        else ""
+    )
+    camera_angle = " ".join((resolved_angle or shot.camera_angle or "").split())[:120]
     if camera_angle:
         lines.append(f"Camera angle: {camera_angle}")
     has_subject = shot.type.shows_singer or bool(shot.characters or shot.character)

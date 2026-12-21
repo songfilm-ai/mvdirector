@@ -2474,10 +2474,17 @@ def test_r3_bug2_reconcile_framing_prose_waist_up_and_tight_crop_transitions() -
     assert "head-and-shoulders" not in med_text.lower()
 
     # BROLL (shows_singer=False) renders framing cleanly without injecting human crops into scene.
-    from mvdirector.planning.renderer import _scrub_prose_framing
-
-    for _target in (Framing.WIDE, Framing.MEDIUM, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP):
-        broll_out = _scrub_prose_framing("Close-up of a teacup on the sill.")
+    for target in (Framing.WIDE, Framing.MEDIUM, Framing.MEDIUM_CLOSE, Framing.CLOSE_UP):
+        broll_shot = shots[0].model_copy(
+            deep=True,
+            update={"type": ShotType.BROLL, "character": None, "characters": [], "singers": []},
+        )
+        update_shot_spec(
+            broll_shot,
+            framing=target,
+            still_scene="Close-up of a teacup on the sill.",
+        )
+        broll_out = prompts.compose_still_prompt(manifest, broll_shot)
         for human_crop in ("full-body", "head-and-shoulders", "waist up", "chest up"):
             assert human_crop not in broll_out.lower()
 

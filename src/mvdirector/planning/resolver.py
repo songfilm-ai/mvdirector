@@ -195,6 +195,7 @@ class ClampRecord(StrictModel):
         "lipsync_framing_floor",
         "hands_detail_no_face_anchor",
         "hands_detail_static_camera",
+        "hands_detail_mouth_none",
         "prompt_budget",
     ]
     reason: str
@@ -296,6 +297,7 @@ class ResolveContext:
     pin_character_details: bool = False
     lipsync_widest_framing: Framing = Framing.MEDIUM_CLOSE
     extra_learned_rules: Sequence[str] = field(default_factory=tuple)
+    suppressed_prop_ids: Sequence[str] = field(default_factory=tuple)
     content_safety_checker: Callable[[str], None] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -1102,24 +1104,6 @@ def resolve_shot_intent(
         )
     )
 
-    # Hands-only detail inserts must not widen/tilt out to reveal an unreferenced face or torso.
-    if face_visibility is FaceVisibilityMode.HANDS_DETAIL and camera_move in (
-        CameraMove.SLOW_PULL_BACK,
-        CameraMove.TILT_UP,
-        CameraMove.CRANE_RISE,
-        CameraMove.ORBIT,
-        CameraMove.TRACK_LATERAL,
-    ):
-        camera_move = CameraMove.STATIC
-        trace.append(
-            TraceEntry(
-                axis="camera_move",
-                value=camera_move.value,
-                source="hands_detail_frame_lock",
-                priority=PRIORITY_PROJECT_RULE,
-            )
-        )
-
     # --- 5. Mouth state ---
     mouth_candidates: list[tuple[int, str, MouthStateMode | None]] = [
         (ov.priority, ov.source, ov.mouth_state)
@@ -1182,7 +1166,7 @@ def resolve_shot_intent(
         raw_still_override = shot.raw_override.still
         raw_motion_override = shot.raw_override.motion
 
-    still_base = (shot.still.prompt_override or "") or (spec.still_scene or "")
+    still_base = (shot.still.prompt_override or "").strip() or (spec.still_scene or "")
     using_driving_video_prompt = False
     driving_prompt = (shot.driving_video_prompt or "").strip()
     if kind is AssetKind.VIDEO and (shot.video.prompt_override or "").strip():
@@ -1257,39 +1241,6 @@ def resolve_shot_intent(
         [(ov.priority, ov.source, ov.beat_rest_note) for ov in all_overlays]
     )
     beat_rest_note = str(ov_beat_rest[0]) if ov_beat_rest is not None else ""
-
-    # Identity anchor mode: hands-only inserts and characterless shots NEVER inject facial/hair
-    # identity invariants (even when a workflow dialect requests MINIMAL/FULL), avoiding portrait
-    # leaks onto hands-detail frames.
-    if face_visibility in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.NONE):
-        if (
-            face_visibility is FaceVisibilityMode.HANDS_DETAIL
-            and spec is not None
-            and spec.identity_anchor_mode not in (None, IdentityAnchorMode.NONE)
-        ):
-            clamps.append(
-                ClampRecord(
-                    axis="identity_anchor_mode",
-                    requested=spec.identity_anchor_mode.value,
-                    clamped_to=IdentityAnchorMode.NONE.value,
-                    constraint="hands_detail_no_face_anchor",
-                    reason=(
-                        "Forced identity_anchor_mode=none on hands-only detail insert so "
-                        "facial and hair invariants do not pull a portrait into frame."
-                    ),
-                )
-            )
-        identity_mode = IdentityAnchorMode.NONE
-    elif spec is not None and spec.identity_anchor_mode is not None:
-        identity_mode = spec.identity_anchor_mode
-    elif ctx.dialect is not None and ctx.dialect.identity_anchor_mode is not None:
-        identity_mode = ctx.dialect.identity_anchor_mode
-    elif face_visibility in (FaceVisibilityMode.REAR, FaceVisibilityMode.SILHOUETTE):
-        identity_mode = IdentityAnchorMode.NONE
-    elif ctx.reference_attached and not ctx.pin_character_details:
-        identity_mode = IdentityAnchorMode.MINIMAL
-    else:
-        identity_mode = IdentityAnchorMode.FULL
 
     # Active rules: section-scoped rules + filtered global learned rules (case-insensitive dedup).
     from mvdirector.planning.prompts import filter_learned_rules
@@ -1388,20 +1339,65 @@ def resolve_shot_intent(
             if face_visibility in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.REAR)
             else MouthStateMode.CLOSED
         )
-    if face_visibility is FaceVisibilityMode.HANDS_DETAIL and camera_move is not CameraMove.STATIC:
-        clamps.append(
-            ClampRecord(
-                axis="camera_move",
-                requested=camera_move.value,
-                clamped_to=CameraMove.STATIC.value,
-                constraint="hands_detail_static_camera",
-                reason=(
-                    "Clamped camera motion to static for hands-detail insert so camera "
-                    "travel cannot pull back and reveal a face."
-                ),
+    if face_visibility is FaceVisibilityMode.HANDS_DETAIL:
+        if mouth_state is not MouthStateMode.NONE:
+            clamps.append(
+                ClampRecord(
+                    axis="mouth_state",
+                    requested=mouth_state.value,
+                    clamped_to=MouthStateMode.NONE.value,
+                    constraint="hands_detail_mouth_none",
+                    reason="Clamped mouth state to none for hands-detail insert without a face.",
+                )
             )
-        )
-        camera_move = CameraMove.STATIC
+            mouth_state = MouthStateMode.NONE
+        if camera_move is not CameraMove.STATIC:
+            clamps.append(
+                ClampRecord(
+                    axis="camera_move",
+                    requested=camera_move.value,
+                    clamped_to=CameraMove.STATIC.value,
+                    constraint="hands_detail_static_camera",
+                    reason=(
+                        "Clamped camera motion to static for hands-detail insert so camera "
+                        "travel cannot pull back and reveal a face."
+                    ),
+                )
+            )
+            camera_move = CameraMove.STATIC
+
+    # Identity anchor mode (computed AFTER Tier-0 face_visibility clamp so clamped LIPSYNC
+    # shots retain identity anchoring while true HANDS_DETAIL / NONE inserts never inject facial
+    # or hair invariants).
+    if face_visibility in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.NONE):
+        if (
+            face_visibility is FaceVisibilityMode.HANDS_DETAIL
+            and spec is not None
+            and spec.identity_anchor_mode not in (None, IdentityAnchorMode.NONE)
+        ):
+            clamps.append(
+                ClampRecord(
+                    axis="identity_anchor_mode",
+                    requested=spec.identity_anchor_mode.value,
+                    clamped_to=IdentityAnchorMode.NONE.value,
+                    constraint="hands_detail_no_face_anchor",
+                    reason=(
+                        "Forced identity_anchor_mode=none on hands-only detail insert so "
+                        "facial and hair invariants do not pull a portrait into frame."
+                    ),
+                )
+            )
+        identity_mode = IdentityAnchorMode.NONE
+    elif spec is not None and spec.identity_anchor_mode is not None:
+        identity_mode = spec.identity_anchor_mode
+    elif ctx.dialect is not None and ctx.dialect.identity_anchor_mode is not None:
+        identity_mode = ctx.dialect.identity_anchor_mode
+    elif face_visibility in (FaceVisibilityMode.REAR, FaceVisibilityMode.SILHOUETTE):
+        identity_mode = IdentityAnchorMode.NONE
+    elif ctx.reference_attached and not ctx.pin_character_details:
+        identity_mode = IdentityAnchorMode.MINIMAL
+    else:
+        identity_mode = IdentityAnchorMode.FULL
 
     # 2. Workflow / model physical capability constraints.
     if ctx.capabilities is not None and not ctx.capabilities.supports_camera_motion:
@@ -1452,7 +1448,14 @@ def resolve_shot_intent(
     plate_angle = (
         eff_override.plate_angle if (eff_override is not None and not drop_plate) else None
     )
-    unbind_props = list(eff_override.unbind_props) if eff_override is not None else []
+    unbind_props = list(
+        dict.fromkeys(
+            [
+                *(eff_override.unbind_props if eff_override is not None else ()),
+                *(pid for pid in ctx.suppressed_prop_ids if pid),
+            ]
+        )
+    )
     props = _resolve_props(
         manifest,
         shot,
@@ -1475,6 +1478,7 @@ def resolve_shot_intent(
     # 3. Content safety policy (NEVER bypassed by raw_override or overlays!). Screens every
     # text field the renderer can emit into a still, motion, end-frame or negative prompt.
     atmosphere_cue = spec.atmosphere_cue if spec is not None else ""
+    set_name_for_safety = set_design.name if set_design else (shot.setting or "")
     if ctx.content_safety_checker is not None:
         for text_field in (
             raw_still_override,
@@ -1488,6 +1492,7 @@ def resolve_shot_intent(
             lighting_text,
             atmosphere_cue,
             beat_rest_note,
+            set_name_for_safety,
             set_description,
             palette,
             lyrics,
@@ -1514,10 +1519,14 @@ def resolve_shot_intent(
 
         if is_distant_subject_prompt(shot.still.prompt_override):
             is_distant_subject = True
-    if spec.is_tight_insert is not None:
-        is_tight_insert = bool(spec.is_tight_insert)
-    elif shot.type is ShotType.LIPSYNC:
+    override_changed_insert_axes = bool(
+        eff_override is not None
+        and (eff_override.framing is not None or eff_override.face_visibility is not None)
+    )
+    if shot.type is ShotType.LIPSYNC:
         is_tight_insert = False
+    elif spec.is_tight_insert is not None and not override_changed_insert_axes:
+        is_tight_insert = bool(spec.is_tight_insert)
     else:
         is_tight_insert = bool(
             face_visibility is FaceVisibilityMode.HANDS_DETAIL

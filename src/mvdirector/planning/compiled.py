@@ -13,6 +13,7 @@ Implements the 3-step acyclic prompt pipeline:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -675,6 +676,10 @@ def shot_staging_hides_mouth(shot: Shot) -> bool:
     """Profile-independent mouth-visibility check for router calls without a full manifest."""
     if not shot.type.shows_singer:
         return True
+    user_owned = bool(shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+    still_ov = None if user_owned else shot.still.retry_override
+    if still_ov is not None and still_ov.face_visibility is not None:
+        return still_ov.face_visibility in _MOUTH_HIDDEN_FACES
     if shot.spec is not None and shot.spec.face_visibility is not None:
         return shot.spec.face_visibility in _MOUTH_HIDDEN_FACES
     from mvdirector.planning import prompts
@@ -1028,6 +1033,7 @@ def compile_shot_for_qc(
     dialect: PromptDialectSpec | None = None,
     supports_camera_motion: bool = True,
     bound_prop_ids: Sequence[str] | None = None,
+    lipsync_widest_framing: Framing = Framing.WIDE,
 ) -> CompiledAttempt:
     """Build a ``CompiledAttempt`` on demand for standalone QC/bench/test callers."""
     from mvdirector.comfy.profiles import ProfileCapabilities as _ProfileCapabilities
@@ -1038,7 +1044,7 @@ def compile_shot_for_qc(
     ctx = ResolveContext(
         capabilities=eff_caps,
         dialect=dialect,
-        lipsync_widest_framing=Framing.WIDE,
+        lipsync_widest_framing=lipsync_widest_framing,
     )
     resolved = resolve_shot_intent(
         manifest,
@@ -1208,19 +1214,46 @@ def _safe_outcomes_path(project_root: Path, *, create_parent: bool) -> Path | No
     return dest
 
 
+@contextlib.contextmanager
+def _flock_handle(handle: Any, *, exclusive: bool) -> Iterator[None]:
+    """Acquire an advisory POSIX file lock around JSONL reads/writes when supported."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    try:
+        fcntl.flock(handle.fileno(), mode)
+    except OSError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def append_prompt_outcome(project_root: Path, record: PromptOutcomeRecord) -> None:
-    """Best-effort thread-safe append of ``record`` to the project's local JSONL outcome log."""
+    """Best-effort thread- and cross-process-safe append to the project's JSONL outcome log."""
     try:
         dest = _safe_outcomes_path(project_root, create_parent=True)
         if dest is None:
             _log.warning("Refused to write prompt outcome outside project root: %s", project_root)
             return
         line = record.model_dump_json() + "\n"
-        with _OUTCOME_LOG_LOCK:
-            # Mirror the reader's cap: past it, load_prompt_outcome_tuples refuses the file, so
-            # further appends would only grow local disk usage without ever being readable.
-            current = dest.stat().st_size if dest.exists() else 0
-            if current + len(line.encode("utf-8")) > _MAX_OUTCOME_LOG_BYTES:
+        line_bytes = len(line.encode("utf-8"))
+        with (
+            _OUTCOME_LOG_LOCK,
+            dest.open("a", encoding="utf-8") as handle,
+            _flock_handle(handle, exclusive=True),
+        ):
+            # Mirror the reader's cap atomically under the exclusive flock: past it,
+            # load_prompt_outcome_tuples refuses the file, so further appends would only grow
+            # local disk usage without ever being readable.
+            current = handle.seek(0, 2)
+            if current + line_bytes > _MAX_OUTCOME_LOG_BYTES:
                 _log.warning(
                     "Prompt outcome log at %s reached %d bytes; dropping record for %s.",
                     dest,
@@ -1228,8 +1261,8 @@ def append_prompt_outcome(project_root: Path, record: PromptOutcomeRecord) -> No
                     record.shot_id,
                 )
                 return
-            with dest.open("a", encoding="utf-8") as handle:
-                handle.write(line)
+            handle.write(line)
+            handle.flush()
     except OSError as exc:
         _log.warning("Could not append prompt outcome record for %s: %s", record.shot_id, exc)
 
@@ -1247,28 +1280,88 @@ def load_prompt_outcome_tuples(project_root: Path) -> list[dict[str, Any]]:
             return []
     except OSError:
         return []
-    by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
-    order: list[tuple[str, str, int]] = []
-    with src.open("r", encoding="utf-8") as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                rec = PromptOutcomeRecord.model_validate_json(line)
-            except ValueError:
-                continue
-            key = (rec.shot_id, rec.kind.value, rec.attempt_number)
-            if rec.event == "attempt_qc":
-                entry = {
+    by_key: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+    latest_by_attempt: dict[tuple[str, str, int], tuple[str, str, int, str]] = {}
+    order: list[tuple[str, str, int, str]] = []
+    try:
+        with (
+            _OUTCOME_LOG_LOCK,
+            src.open("rb") as handle,
+            _flock_handle(handle, exclusive=False),
+        ):
+            raw_lines = handle.readlines()
+    except OSError:
+        return []
+    for raw_bytes in raw_lines:
+        try:
+            line = raw_bytes.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            continue
+        if not line:
+            continue
+        try:
+            rec = PromptOutcomeRecord.model_validate_json(line)
+        except ValueError:
+            continue
+        base_key = (rec.shot_id, rec.kind.value, rec.attempt_number)
+        digest = (rec.resolved_intent_digest or "").strip()
+        if rec.event == "attempt_qc":
+            key = (*base_key, digest)
+            entry = {
+                "shot_id": rec.shot_id,
+                "kind": rec.kind.value,
+                "attempt_number": rec.attempt_number,
+                "is_first_pass": rec.is_first_pass,
+                "resolved_intent_digest": rec.resolved_intent_digest,
+                "shot_spec": rec.shot_spec.model_dump(mode="json") if rec.shot_spec else None,
+                "prose": dict(rec.prose),
+                "compiled": rec.compiled.model_dump(mode="json") if rec.compiled else None,
+                "first_pass_qc": (
+                    {
+                        "passed": rec.qc_passed,
+                        "score": rec.qc_score,
+                        "issues": list(rec.qc_issues),
+                        "fix_hints": list(rec.qc_fix_hints),
+                        "checks": dict(rec.qc_checks),
+                    }
+                    if rec.is_first_pass
+                    else None
+                ),
+                "qc": {
+                    "passed": rec.qc_passed,
+                    "score": rec.qc_score,
+                    "issues": list(rec.qc_issues),
+                    "fix_hints": list(rec.qc_fix_hints),
+                    "checks": dict(rec.qc_checks),
+                },
+                "human_approval": rec.human_approval,
+                "review_note": rec.review_note,
+            }
+            if key not in by_key:
+                order.append(key)
+            by_key[key] = entry
+            latest_by_attempt[base_key] = key
+        elif rec.event == "human_review":
+            target_key = (
+                (*base_key, digest)
+                if ((*base_key, digest) in by_key)
+                else latest_by_attempt.get(base_key, (*base_key, digest))
+            )
+            existing = by_key.get(target_key)
+            if existing is not None:
+                existing["human_approval"] = rec.human_approval
+                existing["review_note"] = rec.review_note
+            else:
+                order.append(target_key)
+                by_key[target_key] = {
                     "shot_id": rec.shot_id,
                     "kind": rec.kind.value,
                     "attempt_number": rec.attempt_number,
                     "is_first_pass": rec.is_first_pass,
                     "resolved_intent_digest": rec.resolved_intent_digest,
-                    "shot_spec": rec.shot_spec.model_dump(mode="json") if rec.shot_spec else None,
+                    "shot_spec": (rec.shot_spec.model_dump(mode="json") if rec.shot_spec else None),
                     "prose": dict(rec.prose),
-                    "compiled": rec.compiled.model_dump(mode="json") if rec.compiled else None,
+                    "compiled": None,
                     "first_pass_qc": (
                         {
                             "passed": rec.qc_passed,
@@ -1290,46 +1383,5 @@ def load_prompt_outcome_tuples(project_root: Path) -> list[dict[str, Any]]:
                     "human_approval": rec.human_approval,
                     "review_note": rec.review_note,
                 }
-                if key not in by_key:
-                    order.append(key)
-                by_key[key] = entry
-            elif rec.event == "human_review":
-                existing = by_key.get(key)
-                if existing is not None:
-                    existing["human_approval"] = rec.human_approval
-                    existing["review_note"] = rec.review_note
-                else:
-                    order.append(key)
-                    by_key[key] = {
-                        "shot_id": rec.shot_id,
-                        "kind": rec.kind.value,
-                        "attempt_number": rec.attempt_number,
-                        "is_first_pass": rec.is_first_pass,
-                        "resolved_intent_digest": rec.resolved_intent_digest,
-                        "shot_spec": (
-                            rec.shot_spec.model_dump(mode="json") if rec.shot_spec else None
-                        ),
-                        "prose": dict(rec.prose),
-                        "compiled": None,
-                        "first_pass_qc": (
-                            {
-                                "passed": rec.qc_passed,
-                                "score": rec.qc_score,
-                                "issues": list(rec.qc_issues),
-                                "fix_hints": list(rec.qc_fix_hints),
-                                "checks": dict(rec.qc_checks),
-                            }
-                            if rec.is_first_pass
-                            else None
-                        ),
-                        "qc": {
-                            "passed": rec.qc_passed,
-                            "score": rec.qc_score,
-                            "issues": list(rec.qc_issues),
-                            "fix_hints": list(rec.qc_fix_hints),
-                            "checks": dict(rec.qc_checks),
-                        },
-                        "human_approval": rec.human_approval,
-                        "review_note": rec.review_note,
-                    }
+                latest_by_attempt[base_key] = target_key
     return [by_key[k] for k in order]

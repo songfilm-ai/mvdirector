@@ -230,7 +230,7 @@ _PROSE_FRAMING_INLINE_RE = re.compile(
     r"\b(?:(?:a|an|the)\s+)?" + _FRAMING_LABEL + r"\s+framing\b[,]?\s*", re.IGNORECASE
 )
 # Body-crop clauses owned by Framing; stripped from both still & motion prose (while preserving
-# possessive anatomical references such as "his/her/their/Elena's head and shoulders").
+# possessive anatomical references such as "his/her/their/performer's head and shoulders").
 _PROSE_BODY_CROP_RE = re.compile(
     r"(?:\b(?:framed|cropped)\s+)?\bfrom\s+(?:(?:the|his|her|their)\s+)?"
     r"(?:upper\s+)?(?:waist|chest)\s+up\b[,]?\s*"
@@ -241,7 +241,7 @@ _PROSE_BODY_CROP_RE = re.compile(
 )
 _PROSE_COLLARBONE_CROP_RE = re.compile(
     r"(?:\b(?:framed|cropped)\s+)?\bfrom\s+just\s+above\s+"
-    r"(?:\S+\s+){0,4}(?:head|bob|crown|hair)\s+to\s+"
+    r"(?:\S+\s+){1,5}to\s+"
     r"(?:\S+\s+){0,4}collarbone\b[,]?\s*",
     re.IGNORECASE,
 )
@@ -291,7 +291,7 @@ _DANGLING_TAIL_RE = re.compile(
 # while mist" or "...across the floor when the fog"). Preserves valid participial clauses such as
 # "while singing" and prepositional time phrases such as "before dawn".
 _DANGLING_SUBORDINATE_TAIL_RE = re.compile(
-    r"(?:,\s*|\s+)(?:while|when|where|because|though|although|whereas|unless)\s+"
+    r"(?:,\s*|\s)(?:while|when|where|because|though|although|whereas|unless)\s+"
     r"(?:(?:a|an|the|his|her|their|its|this|that|these|those|my|our|your)\s+)?"
     r"(?!\w+ing\b)[A-Za-z][A-Za-z'-]*\s*\Z",
     re.IGNORECASE,
@@ -1531,18 +1531,29 @@ def render_semantic_qc_prompt(
     header = ", ".join(p for p in (framing_label, angle_phrase, face_phrase) if p)
     if header:
         parts.append(_ensure_period(header))
-    if resolved.raw_still_override and kind is not AssetKind.VIDEO:
+    if resolved.raw_still_override:
         parts.append(_ensure_period(_polish_hygiene(resolved.raw_still_override)))
     elif resolved.still_scene:
         parts.append(_ensure_period(_polish_hygiene(resolved.still_scene)))
     if kind is not AssetKind.STILL:
         if resolved.raw_motion_override:
             parts.append(_ensure_period(_polish_hygiene(resolved.raw_motion_override)))
-        elif resolved.motion_action:
-            parts.append(_ensure_period(_polish_hygiene(resolved.motion_action)))
-        cam_phrase = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
-        if cam_phrase:
-            parts.append(_ensure_period(cam_phrase))
+        else:
+            motion_text = _polish_hygiene(resolved.motion_action) if resolved.motion_action else ""
+            if motion_text:
+                parts.append(_ensure_period(motion_text))
+            cam_phrase = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
+            if (
+                cam_phrase
+                and _camera_move_is_soft_static(resolved)
+                and (
+                    _prose_moves_camera(motion_text)
+                    or _PROSE_STATIC_CAMERA_RE.search(motion_text or "")
+                )
+            ):
+                cam_phrase = ""
+            if cam_phrase:
+                parts.append(_ensure_period(cam_phrase))
     if resolved.diegetic_text:
         parts.append(f'Diegetic text: "{resolved.diegetic_text}".')
     return _polish_hygiene(" ".join(parts))

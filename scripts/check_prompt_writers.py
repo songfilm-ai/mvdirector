@@ -106,33 +106,54 @@ class _PromptWriterVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self._fn_stack.pop()
 
+    @staticmethod
+    def _iter_assign_targets(target: ast.AST) -> list[ast.AST]:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            out: list[ast.AST] = []
+            for elt in target.elts:
+                out.extend(_PromptWriterVisitor._iter_assign_targets(elt))
+            return out
+        if isinstance(target, ast.Starred):
+            return _PromptWriterVisitor._iter_assign_targets(target.value)
+        return [target]
+
+    def _check_target_value(self, target: ast.AST, value: ast.AST | None, lineno: int) -> None:
+        if isinstance(target, ast.Attribute) and target.attr in MIRRORED_FIELDS:
+            self.violations.append(
+                (
+                    self.rel_path,
+                    lineno,
+                    f"direct assignment to '.{target.attr}' (use update_shot_spec instead)",
+                )
+            )
+        if (
+            self.check_runner_concat
+            and value is not None
+            and isinstance(target, ast.Name)
+            and target.id in ("prompt", "still_prompt", "motion_prompt")
+            and (
+                _fstring_references_var(value, target.id) or _binop_references_var(value, target.id)
+            )
+        ):
+            self.violations.append(
+                (
+                    self.rel_path,
+                    lineno,
+                    f"post-render string concatenation onto '{target.id}' in runner.py",
+                )
+            )
+
     def visit_Assign(self, node: ast.Assign) -> None:
         if not self._is_allowed():
-            for target in node.targets:
-                if isinstance(target, ast.Attribute) and target.attr in MIRRORED_FIELDS:
-                    self.violations.append(
-                        (
-                            self.rel_path,
-                            node.lineno,
-                            f"direct assignment to '.{target.attr}' (use update_shot_spec instead)",
-                        )
-                    )
-                if (
-                    self.check_runner_concat
-                    and isinstance(target, ast.Name)
-                    and target.id in ("prompt", "still_prompt", "motion_prompt")
-                    and (
-                        _fstring_references_var(node.value, target.id)
-                        or _binop_references_var(node.value, target.id)
-                    )
-                ):
-                    self.violations.append(
-                        (
-                            self.rel_path,
-                            node.lineno,
-                            f"post-render string concatenation onto '{target.id}' in runner.py",
-                        )
-                    )
+            for raw_target in node.targets:
+                for target in self._iter_assign_targets(raw_target):
+                    self._check_target_value(target, node.value, node.lineno)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None and not self._is_allowed():
+            for target in self._iter_assign_targets(node.target):
+                self._check_target_value(target, node.value, node.lineno)
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
@@ -176,10 +197,10 @@ class _PromptWriterVisitor(ast.NodeVisitor):
         return None
 
     def _requires_explicit_kind(self) -> bool:
-        if self.rel_path.endswith(("generation/runner.py", "qc/video.py")):
+        if self.rel_path.endswith(("generation/runner.py", "qc/video.py", "retry.py")):
             return True
         if self.rel_path.endswith("planning/prompts.py") and self._fn_stack:
-            return self._fn_stack[-1] in VIDEO_PROMPTS_HELPERS
+            return any(fn in VIDEO_PROMPTS_HELPERS for fn in self._fn_stack)
         return False
 
     def visit_Call(self, node: ast.Call) -> None:

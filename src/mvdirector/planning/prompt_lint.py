@@ -1629,9 +1629,12 @@ def check_shot_invariants(
         if (eff_ov is not None and eff_ov.framing is not None and not compiled.user_owned)
         else (spec.framing if spec is not None and spec.framing is not None else shot.framing)
     )
+    has_framing_clamp = any(
+        c.split(":", 1)[1].startswith("framing->") for c in compiled.clamps if ":" in c
+    )
     if (
         expected_framing is not None
-        and not any("framing" in c for c in compiled.clamps)
+        and not has_framing_clamp
         and compiled.framing is not expected_framing
     ):
         issues.append(
@@ -1648,7 +1651,14 @@ def check_shot_invariants(
         )
     if compiled.kind is AssetKind.STILL and not compiled.user_owned and gen_prompt:
         expected_label = _FRAMING_PHRASES[compiled.framing].lower()
-        if expected_label not in gen_low:
+        # Match leading governed shot-size phrase (or exact non-compound token) so "medium close-up"
+        # never satisfies CLOSE_UP ("close-up").
+        label_matched = gen_low.startswith(expected_label) or (
+            compiled.framing is not Framing.CLOSE_UP and expected_label in gen_low
+        )
+        if not label_matched and compiled.framing is Framing.CLOSE_UP:
+            label_matched = bool(re.search(r"(?<!medium\s)(?<!extreme\s)\bclose-up\b", gen_low))
+        if not label_matched:
             issues.append(
                 LintIssue(
                     rule="invariant_missing_framing_label",

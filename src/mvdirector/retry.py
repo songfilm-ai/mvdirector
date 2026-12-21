@@ -75,15 +75,6 @@ _LIPSYNC_FORBIDDEN_FACE_VISIBILITY: frozenset[FaceVisibilityMode] = frozenset(
         FaceVisibilityMode.NONE,
     }
 )
-_HANDS_DETAIL_FORBIDDEN_MOVES: frozenset[CameraMove] = frozenset(
-    {
-        CameraMove.SLOW_PULL_BACK,
-        CameraMove.TILT_UP,
-        CameraMove.CRANE_RISE,
-        CameraMove.ORBIT,
-        CameraMove.TRACK_LATERAL,
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -658,7 +649,7 @@ class RetryAction(BaseModel):
             if not isinstance(item, str):
                 continue
             cand = item.strip()
-            if not cand:
+            if not cand or len(cand) > 64:
                 continue
             try:
                 validate_safe_id(cand, "prop id")
@@ -668,6 +659,8 @@ class RetryAction(BaseModel):
             if key not in seen:
                 seen.add(key)
                 cleaned.append(cand)
+                if len(cleaned) >= 32:
+                    break
         return cleaned
 
     @field_validator("plate_angle", mode="before")
@@ -716,6 +709,11 @@ class RetryAction(BaseModel):
     @classmethod
     def _coerce_bool_flag(cls, value: Any) -> bool:
         return value if isinstance(value, bool) else False
+
+    @field_validator("drop_plate", mode="before")
+    @classmethod
+    def _coerce_optional_bool_flag(cls, value: Any) -> bool | None:
+        return value if isinstance(value, bool) else None
 
 
 def is_conditioning_or_structural_failure(qc: QCReport | None, kind: AssetKind) -> bool:
@@ -999,12 +997,14 @@ class RetryPolicy:
         kind: AssetKind,
         *,
         can_repair: bool = True,
+        can_restart_still: bool = True,
         available_escalation: str | None = None,
         prop_context: Sequence[str] = (),
         estimated_cost_usd: float = 0.0,
         manifest: Manifest | None = None,
         capabilities: ProfileCapabilities | None = None,
         content_safety_checker: Callable[[str], None] | None = None,
+        lipsync_widest_framing: Framing = Framing.MEDIUM_CLOSE,
     ) -> AttemptPlan:
         """Choose the next attempt's strategy and apply typed retry overrides / bounded prose."""
         plan = self.preview_plan(
@@ -1051,7 +1051,11 @@ class RetryPolicy:
                         strategy=RetryStrategy.NEW_SEED,
                         seed=plan.seed,
                     )
-            prior = state.pass_attempts(after_fallback=after_fallback)
+            prior = [
+                a
+                for a in state.pass_attempts(after_fallback=after_fallback)
+                if a.number > state.strategy_reset_through
+            ]
             prior_rewrites = sum(
                 1 for a in prior if a.strategy is RetryStrategy.REWRITE_PROMPT and a.error is None
             )
@@ -1065,6 +1069,7 @@ class RetryPolicy:
                 available_escalation=available_escalation,
                 manifest=manifest,
                 clean_slate=clean_slate,
+                can_restart_still=can_restart_still,
             )
             plan = self._apply_retry_action(
                 shot,
@@ -1074,11 +1079,13 @@ class RetryPolicy:
                 action,
                 autonomous=autonomous,
                 clean_slate=clean_slate,
+                can_restart_still=can_restart_still,
                 available_escalation=available_escalation,
                 estimated_cost_usd=estimated_cost_usd,
                 manifest=manifest,
                 capabilities=capabilities,
                 content_safety_checker=content_safety_checker,
+                lipsync_widest_framing=lipsync_widest_framing,
             )
             state.director_note = None
         elif plan.strategy is RetryStrategy.ADJUST_PARAMS:
@@ -1323,9 +1330,14 @@ class RetryPolicy:
         available_escalation: str | None = None,
         manifest: Manifest | None = None,
         clean_slate: bool = False,
+        can_restart_still: bool = True,
     ) -> RetryAction:
         """Propose a structured ``RetryAction`` via the retry LLM or deterministic fallback."""
-        prior = state.pass_attempts(after_fallback=after_fallback)
+        prior = [
+            a
+            for a in state.pass_attempts(after_fallback=after_fallback)
+            if a.number > state.strategy_reset_through
+        ]
         last_report = next((a.qc for a in reversed(prior) if a.qc is not None), None)
         issues = (
             [
@@ -1409,6 +1421,8 @@ class RetryPolicy:
                 allowed = (
                     "unbind_props, camera_move, restart_still + restart_note, "
                     "motion_action (<= 25 words)"
+                    if can_restart_still
+                    else "unbind_props, camera_move, motion_action (<= 25 words)"
                 )
                 still_ctx = effective_shot_still_scene(shot)
                 if still_ctx:
@@ -1485,6 +1499,7 @@ class RetryPolicy:
             base_prose=base_prose,
             current_prose=current_prose,
             clean_slate=clean_slate,
+            can_restart_still=can_restart_still,
         )
 
     def _deterministic_retry_action(
@@ -1500,6 +1515,7 @@ class RetryPolicy:
         base_prose: str,
         current_prose: str,
         clean_slate: bool,
+        can_restart_still: bool = True,
     ) -> RetryAction:
         """Deterministic structured fallback when the retry LLM is unavailable or errors."""
         blob = " ".join([*issues, *hints]).strip()
@@ -1619,8 +1635,12 @@ class RetryPolicy:
             if not is_moving or staging.is_hands_detail:
                 camera_move = CameraMove.STATIC
             motion_prose = prompts.strict_background_lock_for(travel_ctx)
-        elif "frame 1" in blob_lower and any(
-            tok in blob_lower for tok in ("geometry", "plate", "perspective", "composition")
+        elif (
+            can_restart_still
+            and "frame 1" in blob_lower
+            and any(
+                tok in blob_lower for tok in ("geometry", "plate", "perspective", "composition")
+            )
         ):
             restart_still = True
             restart_note = sanitize_prompt_text(blob, max_chars=220) or "Fix Frame 1 geometry."
@@ -1652,11 +1672,13 @@ class RetryPolicy:
         *,
         autonomous: bool,
         clean_slate: bool,
+        can_restart_still: bool = True,
         available_escalation: str | None,
         estimated_cost_usd: float,
         manifest: Manifest | None,
         capabilities: ProfileCapabilities | None,
         content_safety_checker: Callable[[str], None] | None,
+        lipsync_widest_framing: Framing = Framing.MEDIUM_CLOSE,
     ) -> AttemptPlan:
         """Validate modality, invariants, safety, and budgets, then commit valid levers."""
         # 1. Explicit profile escalation requested by RetryAction (only if eligible).
@@ -1668,8 +1690,8 @@ class RetryPolicy:
                 target_profile_id=available_escalation,
             )
 
-        # 2. Video-only restart_still handoff back to still generation.
-        if kind is AssetKind.VIDEO and action.restart_still:
+        # 2. Video-only restart_still handoff back to still generation (only when runner allows it).
+        if kind is AssetKind.VIDEO and action.restart_still and can_restart_still:
             raw_note = (
                 action.restart_note or action.reason or "Regenerate Frame 1 to fix video defect."
             )
@@ -1716,21 +1738,33 @@ class RetryPolicy:
         staging = shot_staging_without_manifest(shot)
         existing_eff = effective_retry_override(shot, kind=kind)
         already_unbound = {p.lower() for p in (existing_eff.unbind_props if existing_eff else ())}
-        bound_lookup = {pid.lower(): pid for pid in shot.props}
+        bound_lookup: dict[str, str] = {}
+        if shot.props:
+            if manifest is not None:
+                for prop in manifest.visual_bible.resolve_props(shot.props):
+                    if prop.id.strip():
+                        bound_lookup[prop.id.strip().lower()] = prop.id.strip()
+                        if prop.name.strip():
+                            bound_lookup[prop.name.strip().lower()] = prop.id.strip()
+            for raw_pid in shot.props:
+                clean_pid = raw_pid.strip()
+                if clean_pid and clean_pid.lower() not in bound_lookup:
+                    bound_lookup[clean_pid.lower()] = clean_pid
 
         candidate_unbind: list[str] = []
-        for pid in action.unbind_props:
-            key = pid.lower()
-            if key in already_unbound:
-                continue
-            if bound_lookup:
+        max_new_unbind = max(0, 32 - len(already_unbound))
+        if bound_lookup and max_new_unbind > 0:
+            for pid in action.unbind_props:
+                key = pid.lower()
                 if key not in bound_lookup:
                     continue
                 canonical = bound_lookup[key]
-            else:
-                canonical = pid
-            if canonical not in candidate_unbind:
-                candidate_unbind.append(canonical)
+                if len(canonical) > 64 or canonical.lower() in already_unbound:
+                    continue
+                if canonical not in candidate_unbind:
+                    candidate_unbind.append(canonical)
+                    if len(candidate_unbind) >= max_new_unbind:
+                        break
 
         patch_kwargs: dict[str, Any] = {}
         accepted_lever_records: list[tuple[str, str]] = []
@@ -1780,11 +1814,16 @@ class RetryPolicy:
                 patch_kwargs["drop_plate"] = False
                 accepted_lever_records.append(("retry_override.plate_angle", action.plate_angle))
             if action.framing is not None and action.framing is not current_framing:
-                # Never allow LIPSYNC framing wider than medium_close (Tier 0 floor).
-                lipsync_blocked = shot.type is ShotType.LIPSYNC and action.framing in (
+                # Never allow LIPSYNC framing wider than configured lipsync_widest_framing.
+                _scale_order = (
+                    Framing.CLOSE_UP,
+                    Framing.MEDIUM_CLOSE,
                     Framing.MEDIUM,
                     Framing.WIDE,
                 )
+                lipsync_blocked = shot.type is ShotType.LIPSYNC and _scale_order.index(
+                    action.framing
+                ) > _scale_order.index(lipsync_widest_framing)
                 if not lipsync_blocked and _accept_lever(
                     "retry_override.framing", action.framing.value
                 ):
@@ -1813,13 +1852,22 @@ class RetryPolicy:
                     and action.camera_move is not CameraMove.STATIC
                 )
                 hands_blocks_motion = (
-                    staging.is_hands_detail and action.camera_move in _HANDS_DETAIL_FORBIDDEN_MOVES
-                )
-                current_move = (
-                    existing_eff.camera_move
-                    if existing_eff is not None and existing_eff.camera_move is not None
-                    else (shot.spec.camera_move if shot.spec is not None else None)
-                )
+                    staging.is_hands_detail or current_face_vis is FaceVisibilityMode.HANDS_DETAIL
+                ) and action.camera_move is not CameraMove.STATIC
+                if existing_eff is not None and existing_eff.camera_move is not None:
+                    current_move: CameraMove | None = existing_eff.camera_move
+                elif shot.spec is not None and shot.spec.camera_move is not None:
+                    current_move = shot.spec.camera_move
+                else:
+                    from mvdirector.planning.renderer import _prose_moves_camera
+
+                    # Soft-static shots whose motion prose moves the camera accept an explicit
+                    # CameraMove.STATIC override to lock the camera off.
+                    current_move = (
+                        None
+                        if _prose_moves_camera(effective_shot_motion_action(shot))
+                        else CameraMove.STATIC
+                    )
                 if (
                     not cap_blocks_motion
                     and not hands_blocks_motion
@@ -1907,6 +1955,8 @@ class RetryPolicy:
                 candidate_prose=candidate_prose,
                 capabilities=capabilities,
                 content_safety_checker=content_safety_checker,
+                clean_slate=clean_slate,
+                lipsync_widest_framing=lipsync_widest_framing,
             )
 
         # 6. If nothing valid survived, fall back cleanly to NEW_SEED without mutating state.
@@ -1960,6 +2010,8 @@ class RetryPolicy:
         candidate_prose: str | None,
         capabilities: ProfileCapabilities | None,
         content_safety_checker: Callable[[str], None] | None,
+        clean_slate: bool = False,
+        lipsync_widest_framing: Framing = Framing.MEDIUM_CLOSE,
     ) -> tuple[RetryOverride | None, str | None]:
         """Run resolve_shot_intent + check_shot_invariants; keep overrides if prose fails."""
 
@@ -1977,9 +2029,12 @@ class RetryPolicy:
                 )
             if prose is not None:
                 trial_state.prompt_override = prose
+            elif clean_slate and trial_state.prompt_override is not None:
+                trial_state.prompt_override = None
             try:
                 ctx = ResolveContext(
                     capabilities=capabilities,
+                    lipsync_widest_framing=lipsync_widest_framing,
                     content_safety_checker=content_safety_checker,
                 )
                 resolved = resolve_shot_intent(manifest, trial, kind=kind, context=ctx)
@@ -1999,7 +2054,13 @@ class RetryPolicy:
                 return False
             errors = [
                 issue
-                for issue in check_shot_invariants(manifest, trial, compiled, capabilities)
+                for issue in check_shot_invariants(
+                    manifest,
+                    trial,
+                    compiled,
+                    capabilities,
+                    lipsync_widest=lipsync_widest_framing,
+                )
                 if issue.severity == "error"
             ]
             if errors:
