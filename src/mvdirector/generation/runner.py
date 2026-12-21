@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -38,6 +39,7 @@ from mvdirector.comfy.profiles import PromptDialectSpec, ResolvedProfile
 from mvdirector.comfy.provider import (
     ComfyEndpointProvider,
     ProfileAwareComfyProvider,
+    ShotAwareComfyProvider,
     StaticComfyProvider,
 )
 from mvdirector.comfy.router import ProfileRouter
@@ -81,6 +83,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     VideoRole,
+    VideoStyle,
     update_shot_spec,
 )
 from mvdirector.planning import prompts
@@ -208,6 +211,80 @@ def _dedup_repair_phrases(items: Iterable[str]) -> list[str]:
 def _has_unnegated_face_focus(text: str) -> bool:
     """True when ``text`` contains a non-negated, in-frame face/portrait focus cue."""
     return prompts.has_unnegated_face_focus(text)
+
+
+def is_tight_object_insert(
+    manifest: Manifest | None,
+    shot: Shot,
+    raw_still: str = "",
+    *,
+    staging: Any | None = None,
+    resolved: ResolvedShotIntent | None = None,
+    overlay_hook: Any | None = None,
+) -> bool:
+    """True when ``shot`` is a tight prop/object/hands insert with no frontal face focus."""
+    if shot.type is ShotType.LIPSYNC:
+        return False
+    eff_staging = (
+        staging
+        if staging is not None
+        else (
+            staging_from_resolved(shot, resolved)
+            if resolved is not None
+            else (
+                resolve_shot_staging(manifest, shot, overlay_hook=overlay_hook)
+                if manifest is not None
+                else None
+            )
+        )
+    )
+    if eff_staging is None:
+        return False
+    if eff_staging.is_hands_detail or eff_staging.is_tight_insert:
+        return True
+    if (
+        eff_staging.framing is Framing.WIDE
+        or eff_staging.is_distant
+        or eff_staging.is_overhead_wide
+    ):
+        return False
+    raw = (
+        (resolved.still_scene if resolved is not None and resolved.still_scene else "")
+        or raw_still
+        or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
+        or shot.still.prompt_override
+        or shot.still_prompt
+        or ""
+    ).strip()
+    if _has_unnegated_face_focus(raw):
+        return False
+    if shot.type is ShotType.BROLL:
+        return bool(eff_staging.framing is Framing.CLOSE_UP or _OBJECT_INSERT_CUE_RE.search(raw))
+    if eff_staging.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) and (
+        _OBJECT_INSERT_CUE_RE.search(raw) or _FACE_EXPLICITLY_EXCLUDED_RE.search(raw)
+    ):
+        return True
+    if (
+        eff_staging.framing is Framing.CLOSE_UP
+        and shot.props
+        and not _PERSON_SUBJECT_RE.search(raw)
+        and manifest is not None
+    ):
+        char_names = [
+            c.name.strip().casefold()
+            for _, c, _ in manifest.visible_characters(shot)
+            if c.name and c.name.strip()
+        ]
+        low = raw.casefold()
+        if not any(re.search(rf"\b{re.escape(name)}\b", low) for name in char_names):
+            for prop in manifest.visual_bible.resolve_props(shot.props):
+                terms, head_noun = prompts._prop_search_terms(prop.name, prop.id)
+                if any(
+                    re.search(rf"\b{re.escape(t)}\b", low)
+                    for t in (*terms, *([head_noun] if head_noun else []))
+                ):
+                    return True
+    return False
 
 
 _WIDE_ACTION_POSE_RE = re.compile(
@@ -791,6 +868,7 @@ class ShotRunner:
         pre_escalation_tie_breaker: TieBreakerHook | None = None,
         merge_on_save: bool = False,
         content_safety_checker: Callable[[str], None] | None = None,
+        shot_video_profiles: Mapping[str, ResolvedProfile] | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -813,6 +891,9 @@ class ShotRunner:
         self._attempt_cost_estimator = attempt_cost_estimator
         self._qc_llm_cost_estimator = qc_llm_cost_estimator
         self._pre_escalation_tie_breaker = pre_escalation_tie_breaker
+        self._shot_video_profiles: dict[str, ResolvedProfile] = (
+            dict(shot_video_profiles) if shot_video_profiles else {}
+        )
         self._observed_qc_llm_cost_by_key: dict[tuple[str, AssetKind], float] = {}
         self._merge_on_save = bool(merge_on_save)
         self._shot_baselines: dict[str, dict[str, Any]] = (
@@ -1160,6 +1241,7 @@ class ShotRunner:
         shot_id: str | None = None,
         *,
         refresh_reviews_for: Sequence[str] | None = None,
+        return_manifest: bool = False,
     ) -> Manifest | None:
         """Persist runner state; uses field-level shot merge when ``merge_on_save=True``."""
         with self._manifest_lock:
@@ -1194,6 +1276,7 @@ class ShotRunner:
                 updates,
                 total_generations_delta=gen_delta,
                 refresh_reviews_for=refresh_reviews_for,
+                return_manifest=return_manifest,
             )
             for sid, dump in new_dumps.items():
                 self._shot_baselines[sid] = dump
@@ -1211,7 +1294,8 @@ class ShotRunner:
         with self._manifest_lock:
             targets = list(shot_ids) if shot_ids is not None else sorted(self._touched_shot_ids)
             fresh = self._persist_manifest(
-                refresh_reviews_for=(targets if refresh_reviews and targets else None)
+                refresh_reviews_for=(targets if refresh_reviews and targets else None),
+                return_manifest=True,
             )
             if fresh is None:
                 fresh = self._project.load_manifest()
@@ -1373,6 +1457,87 @@ class ShotRunner:
         error_lock = threading.Lock()
         fallback_lock = threading.Lock()
         worker_last_profile: dict[int, str] = {}
+        active_by_pool: dict[str, int] = {}
+        pool_limit_fn = getattr(self._comfy_provider, "shot_pool_limit", None)
+        pool_limit_accepts_kind = False
+        if callable(pool_limit_fn):
+            try:
+                _pl_params = inspect.signature(pool_limit_fn).parameters
+                pool_limit_accepts_kind = "asset_kind" in _pl_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _pl_params.values()
+                )
+            except (TypeError, ValueError):
+                pool_limit_accepts_kind = False
+
+        def _item_pool_limit(work: _WorkItem) -> tuple[str, int] | None:
+            if not callable(pool_limit_fn):
+                return None
+            work_kind = AssetKind.STILL if work.skin_fix is not None else work.kind
+            work_shot_id = (
+                work.skin_fix.prepared.shot.id if work.skin_fix is not None else work.shot.id
+            )
+            try:
+                raw_limit = (
+                    pool_limit_fn(work_shot_id, asset_kind=work_kind.value)
+                    if pool_limit_accepts_kind
+                    else pool_limit_fn(work_shot_id)
+                )
+            except Exception:
+                return None
+            if (
+                isinstance(raw_limit, tuple)
+                and len(raw_limit) == 2
+                and isinstance(raw_limit[0], str)
+                and isinstance(raw_limit[1], int)
+                and raw_limit[1] > 0
+            ):
+                return raw_limit[0], raw_limit[1]
+            return None
+
+        def _pick_ready_item_locked(tid: int) -> tuple[_WorkItem, str | None] | None:
+            if not ready_queue:
+                return None
+            last_pid = worker_last_profile.get(tid)
+            eligible_indices: list[tuple[int, str | None]] = []
+            for idx, cand in enumerate(ready_queue):
+                limit = _item_pool_limit(cand)
+                if limit is None:
+                    eligible_indices.append((idx, None))
+                else:
+                    pool_key, pool_cap = limit
+                    if active_by_pool.get(pool_key, 0) < pool_cap:
+                        eligible_indices.append((idx, pool_key))
+            if not eligible_indices:
+                if active_gpu > 0:
+                    return None
+                first_limit = _item_pool_limit(ready_queue[0])
+                eligible_indices.append((0, first_limit[0] if first_limit is not None else None))
+            picked_idx, picked_pool_key = eligible_indices[0]
+            if last_pid is not None and len(eligible_indices) > 1:
+                for idx, cand_pool_key in eligible_indices:
+                    if _item_profile_id(ready_queue[idx]) == last_pid:
+                        picked_idx, picked_pool_key = idx, cand_pool_key
+                        break
+            if picked_idx == 0:
+                picked_item = ready_queue.popleft()
+            else:
+                picked_item = ready_queue[picked_idx]
+                del ready_queue[picked_idx]
+            picked_pid = _item_profile_id(picked_item)
+            if picked_pid is not None:
+                worker_last_profile[tid] = picked_pid
+            if picked_pool_key is not None:
+                active_by_pool[picked_pool_key] = active_by_pool.get(picked_pool_key, 0) + 1
+            return picked_item, picked_pool_key
+
+        def _release_pool_slot_locked(pool_key: str | None) -> None:
+            if pool_key is None:
+                return
+            remaining = active_by_pool.get(pool_key, 0) - 1
+            if remaining > 0:
+                active_by_pool[pool_key] = remaining
+            else:
+                active_by_pool.pop(pool_key, None)
 
         def _item_profile_id(work: _WorkItem) -> str | None:
             if work.skin_fix is not None:
@@ -1510,7 +1675,7 @@ class ShotRunner:
                 prefer_broll = (
                     self._project.config.retry.lipsync_fallback_mode == "broll"
                     or self._is_lead_vocal_lipsync_shot(shot)
-                )
+                ) and self._can_become_cutaway(shot)
                 if prefer_broll:
                     rescue = self._begin_cutaway_rescue(
                         shot,
@@ -1522,6 +1687,11 @@ class ShotRunner:
                             _WorkItem(shot=shot, kind=AssetKind.STILL, cutaway_rescue=rescue),
                             None,
                         )
+                    if (
+                        self._project.config.planning.max_broll_share is not None
+                        and self._fall_back_to_performance(shot, state)
+                    ):
+                        return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
                 elif self._fall_back_to_performance(shot, state):
                     return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
             inferred_limit = self._infer_exhausted_model_limit(shot, item_kind, state)
@@ -1587,7 +1757,11 @@ class ShotRunner:
                         None,
                     )
                 skin_profile = router.profiles.get("skin_fix") if router is not None else None
-                client, lease_handle = self._acquire_shot_client(profile=skin_profile)
+                client, lease_handle = self._acquire_shot_client(
+                    profile=skin_profile,
+                    shot_id=job.prepared.shot.id,
+                    asset_kind=AssetKind.STILL,
+                )
                 exc_info: tuple[Any, Any, Any] = (None, None, None)
                 try:
                     self._render_skin_fix(job, client=client)
@@ -1774,7 +1948,9 @@ class ShotRunner:
                 self._budget.refund()
                 raise
             try:
-                active_client, lease_handle = self._acquire_shot_client(profile=attempt_profile)
+                active_client, lease_handle = self._acquire_shot_client(
+                    profile=attempt_profile, shot_id=shot.id, asset_kind=item_kind
+                )
             except BaseException:
                 self._budget.refund()
                 raise
@@ -2023,10 +2199,18 @@ class ShotRunner:
 
         def _gpu_worker_loop(qc_pool: ThreadPoolExecutor) -> None:
             nonlocal active_gpu, active_qc
+            tid = threading.get_ident()
             while True:
                 dropped_items: list[_WorkItem] = []
+                item: _WorkItem | None = None
+                picked_pool_key: str | None = None
                 with cond:
-                    while not ready_queue and not done and not self._abort_event.is_set():
+                    while not done and not self._abort_event.is_set():
+                        picked = _pick_ready_item_locked(tid)
+                        if picked is not None:
+                            item, picked_pool_key = picked
+                            active_gpu += 1
+                            break
                         _check_done_locked()
                         if done:
                             cond.notify_all()
@@ -2034,30 +2218,11 @@ class ShotRunner:
                         cond.wait()
                     if done:
                         return
-                    if self._abort_event.is_set():
+                    if item is None and self._abort_event.is_set():
                         while ready_queue:
                             dropped_items.append(ready_queue.popleft())
                         _check_done_locked()
                         cond.notify_all()
-                        item = None
-                    else:
-                        tid = threading.get_ident()
-                        last_pid = worker_last_profile.get(tid)
-                        picked_idx = 0
-                        if last_pid is not None and len(ready_queue) > 1:
-                            for idx, cand in enumerate(ready_queue):
-                                if _item_profile_id(cand) == last_pid:
-                                    picked_idx = idx
-                                    break
-                        if picked_idx == 0:
-                            item = ready_queue.popleft()
-                        else:
-                            item = ready_queue[picked_idx]
-                            del ready_queue[picked_idx]
-                        picked_pid = _item_profile_id(item)
-                        if picked_pid is not None:
-                            worker_last_profile[tid] = picked_pid
-                        active_gpu += 1
                 if item is None:
                     for dropped in dropped_items:
                         _cleanup_aborted_item(dropped)
@@ -2071,6 +2236,7 @@ class ShotRunner:
                     _record_error(exc)
                     _cleanup_aborted_item(item)
                     with cond:
+                        _release_pool_slot_locked(picked_pool_key)
                         active_gpu -= 1
                         _check_done_locked()
                         cond.notify_all()
@@ -2078,8 +2244,10 @@ class ShotRunner:
 
                 if qc_job is not None:
                     with cond:
+                        _release_pool_slot_locked(picked_pool_key)
                         active_qc += 1
                         active_gpu -= 1
+                        cond.notify_all()
                     try:
                         qc_pool.submit(caller_ctx.copy().run, _run_qc_worker, qc_job)
                     except BaseException as exc:
@@ -2093,6 +2261,7 @@ class ShotRunner:
 
                 dropped_next: _WorkItem | None = None
                 with cond:
+                    _release_pool_slot_locked(picked_pool_key)
                     if immediate_next is not None:
                         if not self._abort_event.is_set():
                             ready_queue.appendleft(immediate_next)
@@ -2133,8 +2302,28 @@ class ShotRunner:
         self,
         *,
         profile: ResolvedProfile | None = None,
+        shot_id: str | None = None,
+        asset_kind: AssetKind | None = None,
     ) -> tuple[ComfyClient, AbstractContextManager[ComfyClient] | str | None]:
         """Claim the primary client if idle, else lease an extra client from ``comfy_provider``."""
+        if isinstance(self._comfy_provider, ShotAwareComfyProvider) and shot_id is not None:
+            lease_fn = self._comfy_provider.lease_for_shot
+            lease_kwargs: dict[str, Any] = {
+                "shot_id": shot_id,
+                "profile_id": profile.profile_id if profile is not None else None,
+                "vram_class": profile.metadata.resources.vram_class if profile is not None else "",
+            }
+            try:
+                lease_params = inspect.signature(lease_fn).parameters
+                if "asset_kind" in lease_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in lease_params.values()
+                ):
+                    lease_kwargs["asset_kind"] = asset_kind.value if asset_kind is not None else ""
+            except (TypeError, ValueError):
+                pass
+            cm = lease_fn(self._project, **lease_kwargs)
+            client = cm.__enter__()
+            return client, cm
         if isinstance(self._comfy_provider, ProfileAwareComfyProvider) and profile is not None:
             cm = self._comfy_provider.lease_for_profile(
                 self._project,
@@ -2433,6 +2622,31 @@ class ShotRunner:
                 self._identities[images] = identity
             return identity
 
+    def _resolve_set_plate_path(
+        self,
+        shot: Shot,
+        *,
+        angle_override: str | None = None,
+    ) -> tuple[str, Path] | None:
+        """Resolve the locked/uploaded set plate on disk for ``shot.setting``, if any."""
+        scene = self._manifest.visual_bible.find_set(shot.setting)
+        if scene is None:
+            return None
+        angle = angle_override or plates.select_plate_angle(shot, scene)
+        candidates: list[str] = []
+        if angle and angle in scene.panels:
+            candidates.append(scene.panels[angle])
+        if scene.plate:
+            candidates.append(scene.plate)
+        if "wide" in scene.panels:
+            candidates.append(scene.panels["wide"])
+        candidates.extend(scene.panels.values())
+        for rel in dict.fromkeys(candidates):
+            path = self._project.path(rel)
+            if path.is_file():
+                return (scene.name or shot.setting or "set", path)
+        return None
+
     def _plate_for(
         self,
         shot: Shot,
@@ -2466,28 +2680,13 @@ class ShotRunner:
             return None
         if template is None and not shot.type.shows_singer:
             return None
-        scene = self._manifest.visual_bible.find_set(shot.setting)
-        if scene is None:
-            return None
         angle_override = (
             resolved.plate_angle
             if resolved is not None
             else (shot.still.retry_override.plate_angle if shot.still.retry_override else None)
         )
-        angle = angle_override or plates.select_plate_angle(shot, scene)
-        candidates: list[str] = []
-        if angle and angle in scene.panels:
-            candidates.append(scene.panels[angle])
-        if scene.plate:
-            candidates.append(scene.plate)
-        if "wide" in scene.panels:
-            candidates.append(scene.panels["wide"])
-        candidates.extend(scene.panels.values())
-        for rel in dict.fromkeys(candidates):
-            path = self._project.path(rel)
-            if path.is_file():
-                return path
-        return None
+        found = self._resolve_set_plate_path(shot, angle_override=angle_override)
+        return found[1] if found is not None else None
 
     def _sketch_for(self, shot: Shot) -> Path | None:
         if shot.sketch_image:
@@ -4016,7 +4215,9 @@ class ShotRunner:
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
         if client is None:
             try:
-                leased_client, lease_handle = self._acquire_shot_client(profile=repair_profile)
+                leased_client, lease_handle = self._acquire_shot_client(
+                    profile=repair_profile, shot_id=shot.id, asset_kind=AssetKind.STILL
+                )
             except BaseException:
                 self._budget.refund()
                 raise
@@ -4134,7 +4335,7 @@ class ShotRunner:
                 and not self._still_restart_blocked(shot)
             ):
                 is_profile_aware_client = isinstance(
-                    self._comfy_provider, ProfileAwareComfyProvider
+                    self._comfy_provider, (ProfileAwareComfyProvider, ShotAwareComfyProvider)
                 )
                 self._run_asset(
                     shot,
@@ -4149,7 +4350,9 @@ class ShotRunner:
                 # Never spend video time on a still that has not passed QC or been accepted.
                 log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
                 return False
-        is_profile_aware = isinstance(self._comfy_provider, ProfileAwareComfyProvider)
+        is_profile_aware = isinstance(
+            self._comfy_provider, (ProfileAwareComfyProvider, ShotAwareComfyProvider)
+        )
         active_client: ComfyClient | None = None if is_profile_aware else client
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
         leased_profile_id: str | None = None
@@ -4286,7 +4489,7 @@ class ShotRunner:
                         leased_profile_id = None
                     try:
                         active_client, lease_handle = self._acquire_shot_client(
-                            profile=attempt_profile
+                            profile=attempt_profile, shot_id=shot.id, asset_kind=kind
                         )
                         leased_profile_id = desired_pid
                     except BaseException:
@@ -4677,6 +4880,10 @@ class ShotRunner:
                         ("set_spot_image", "set_spot_image", still_spot_plate),
                     ]
                     still_targets.update(self._targets_for_params(still_tpl, ("set_spot_image",)))
+                # Align prompt role order with the workflow graph's compacted autogrow
+                # ``images.image*`` slot indices so Picture 1..N never scrambles on 2-3 char
+                # shots with set plates or props.
+                still_refs = still_tpl.order_reference_triples(still_refs)
                 bound_ref_roles = [role for _, role, _ in still_refs]
                 plate_attached = any(role == "set_image" for _, role, _ in still_refs)
                 ref_attached = any(role.startswith("reference") for _, role, _ in still_refs)
@@ -4790,11 +4997,15 @@ class ShotRunner:
             video_char_ref_videos = self._collect_character_ref_videos(
                 shot, video_template, effective_requires_audio=effective_requires_audio
             )
-            video_ref_roles: list[str] = [role for _, role, _ in video_refs]
+            video_refs = video_template.order_reference_triples(video_refs)
+            video_role_triples = list(video_refs)
             if video_spot_plate is not None:
-                video_ref_roles.append("set_spot_image")
+                video_role_triples.append(("set_spot_image", "set_spot_image", video_spot_plate))
             if video_grade_ref is not None:
-                video_ref_roles.append("grade_ref_image")
+                video_role_triples.append(("grade_ref_image", "grade_ref_image", video_grade_ref))
+            video_ref_roles: list[str] = [
+                role for _, role, _ in video_template.order_reference_triples(video_role_triples)
+            ]
             previz = self._previz_for(shot, video_template)
             if previz is not None:
                 video_ref_roles.append("previz_video")
@@ -5126,57 +5337,13 @@ class ShotRunner:
         resolved: ResolvedShotIntent | None = None,
     ) -> bool:
         """True when ``shot`` is a tight prop/object/hands insert with no frontal face focus."""
-        if shot.type is ShotType.LIPSYNC:
-            return False
-        staging = (
-            staging_from_resolved(shot, resolved)
-            if resolved is not None
-            else resolve_shot_staging(
-                self._manifest, shot, overlay_hook=getattr(self, "_overlay_hook", None)
-            )
+        return is_tight_object_insert(
+            getattr(self, "_manifest", None),
+            shot,
+            raw_still,
+            resolved=resolved,
+            overlay_hook=getattr(self, "_overlay_hook", None),
         )
-        if staging.is_hands_detail or staging.is_tight_insert:
-            return True
-        if staging.framing is Framing.WIDE or staging.is_distant or staging.is_overhead_wide:
-            return False
-        raw = (
-            (resolved.still_scene if resolved is not None and resolved.still_scene else "")
-            or raw_still
-            or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
-            or shot.still.prompt_override
-            or shot.still_prompt
-            or ""
-        ).strip()
-        if _has_unnegated_face_focus(raw):
-            return False
-        if shot.type is ShotType.BROLL:
-            return bool(staging.framing is Framing.CLOSE_UP or _OBJECT_INSERT_CUE_RE.search(raw))
-        if staging.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) and (
-            _OBJECT_INSERT_CUE_RE.search(raw) or _FACE_EXPLICITLY_EXCLUDED_RE.search(raw)
-        ):
-            return True
-        if (
-            staging.framing is Framing.CLOSE_UP
-            and shot.props
-            and not _PERSON_SUBJECT_RE.search(raw)
-        ):
-            manifest = getattr(self, "_manifest", None)
-            if manifest is not None:
-                char_names = [
-                    c.name.strip().casefold()
-                    for _, c, _ in manifest.visible_characters(shot)
-                    if c.name and c.name.strip()
-                ]
-                low = raw.casefold()
-                if not any(re.search(rf"\b{re.escape(name)}\b", low) for name in char_names):
-                    for prop in manifest.visual_bible.resolve_props(shot.props):
-                        terms, head_noun = prompts._prop_search_terms(prop.name, prop.id)
-                        if any(
-                            re.search(rf"\b{re.escape(t)}\b", low)
-                            for t in (*terms, *([head_noun] if head_noun else []))
-                        ):
-                            return True
-        return False
 
     def _should_drop_wide_plate(
         self,
@@ -5291,7 +5458,7 @@ class ShotRunner:
             visible_chars = self._manifest.visible_characters(shot)
             char_summary = " ".join(f"{c.name} {c.appearance}" for _, c, _ in visible_chars)
             stylized_headroom_cu = (
-                shot.framing is Framing.CLOSE_UP
+                staging.framing is Framing.CLOSE_UP
                 and prompts.has_stylized_proportions(
                     self._manifest.visual_bible.style, char_summary
                 )
@@ -5311,6 +5478,8 @@ class ShotRunner:
                 or is_overhead_wide
             )
             front_path: Path | None = None
+            lead_used_face_as_primary = False
+            lead_ref_idx: int | None = None
 
             def _first_existing_panel(
                 ref_set: ReferenceSet | None, names: tuple[str, ...]
@@ -5334,18 +5503,21 @@ class ShotRunner:
                             "`mvd reference lock <image>` before generating stills."
                         )
                 else:
-                    # Single-reference workflows lose facial detail and pull framing too wide on
-                    # close-ups when given the full-body front panel; prefer the macro face panel
-                    # when available (except stylized headroom close-ups where a tight y=0 face
-                    # crop clips the crown/cap). On rear/profile/three-quarter shots, match the
+                    # Single-reference workflows (and dual-ref close-ups when closeup_face_panel
+                    # is enabled) lose facial detail and pull framing too wide on close-ups when
+                    # given the full-body front panel in slot 1; prefer the macro face panel when
+                    # available (except stylized headroom close-ups where a tight y=0 face crop
+                    # clips the crown/cap). On rear/profile/three-quarter shots, match the
                     # matching angle panel so the model is not anchored to a straight-on stare.
                     face_rel = reference.panel("face")
                     use_face = (
                         not avoid_frontal_face
                         and not stylized_headroom_cu
                         and not effective_wide
+                        and not is_three_quarter
+                        and len(visible_chars) == 1
                         and self._project.config.reference.closeup_face_panel
-                        and shot.framing is Framing.CLOSE_UP
+                        and staging.framing is Framing.CLOSE_UP
                         and not self._has_distinct_ref_target(
                             template, "reference_face", exclude_param=exclude_param
                         )
@@ -5377,6 +5549,7 @@ class ShotRunner:
                         )
                     elif use_face and face_rel is not None:
                         primary_panel = face_rel
+                        lead_used_face_as_primary = True
                     elif is_three_quarter or is_dynamic_action_wide:
                         primary_panel = (
                             _first_existing_panel(reference, ("three_quarter", "front")) or front
@@ -5386,14 +5559,17 @@ class ShotRunner:
                     candidate_front = self._project.path(primary_panel)
                     if require_primary_reference or candidate_front.is_file():
                         front_path = candidate_front
+                        lead_ref_idx = len(refs)
                         _append_ref("reference_image", "reference_image", front_path)
             # Extra angles go only to workflows that bind them, so nothing is uploaded for nothing.
-            has_face_ref = False
+            has_face_ref = lead_used_face_as_primary
             if reference is not None:
                 # On silhouettes, tight inserts, overhead/face-obscured compositions, and wide
                 # set/multi-character/action shots, keep clean single-panel conditioning so extra
                 # front-lit turnaround/face panels do not force stiff front-facing cutout poses or
-                # wash out silhouette contrast.
+                # wash out silhouette contrast. On multi-character shots, avoid Character-1-only
+                # profile/three_quarter dumps; only attach Character 1's face panel when the
+                # workflow also supports secondary face slots (symmetric cast conditioning).
                 if (
                     is_silhouette
                     or is_hands_detail
@@ -5410,8 +5586,24 @@ class ShotRunner:
                     )
                 ):
                     extra_panels: tuple[str, ...] = ()
+                elif len(visible_chars) > 1:
+                    extra_panels = (
+                        ("face",)
+                        if (
+                            not avoid_frontal_face
+                            and not stylized_headroom_cu
+                            and self._has_distinct_ref_target(
+                                template, "reference_image_2_face", exclude_param=exclude_param
+                            )
+                        )
+                        else ()
+                    )
                 elif avoid_frontal_face or effective_wide or stylized_headroom_cu:
                     extra_panels = ("profile", "three_quarter")
+                elif staging.framing is Framing.CLOSE_UP:
+                    # On frontal close-ups, omit strict side profile so it cannot drag frontal
+                    # nose/jaw likeness off-model.
+                    extra_panels = ("three_quarter", "face")
                 else:
                     extra_panels = ("profile", "three_quarter", "face")
                 for name in extra_panels:
@@ -5440,7 +5632,6 @@ class ShotRunner:
                 visible = visible[:MAX_SIMULTANEOUS_MEMBERS]
             if (
                 len(visible) == 1
-                and not has_face_ref
                 and reference is not None
                 and self._has_distinct_ref_target(
                     template,
@@ -5452,14 +5643,28 @@ class ShotRunner:
                 and not stylized_headroom_cu
                 and not effective_wide
             ):
-                face = reference.panel("face")
-                if face:
-                    face_path = self._project.path(face)
-                    same_as_front = (
-                        front_path is not None and face_path.resolve() == front_path.resolve()
+                if lead_used_face_as_primary and front is not None:
+                    # Slot 1 carries the macro face panel; route the full-body front panel into
+                    # slot 2 so upper collar/wardrobe continuity stays locked alongside face detail.
+                    wardrobe_front_path = self._project.path(front)
+                    same_as_primary = (
+                        front_path is not None
+                        and wardrobe_front_path.resolve() == front_path.resolve()
                     )
-                    if not same_as_front and face_path.is_file():
-                        _append_ref("reference_image_2", "reference_face", face_path)
+                    if not same_as_primary and wardrobe_front_path.is_file():
+                        if lead_ref_idx is not None:
+                            p_param, _, p_path = refs[lead_ref_idx]
+                            refs[lead_ref_idx] = (p_param, "reference_face", p_path)
+                        _append_ref("reference_image_2", "reference_image", wardrobe_front_path)
+                elif not has_face_ref:
+                    face = reference.panel("face")
+                    if face:
+                        face_path = self._project.path(face)
+                        same_as_front = (
+                            front_path is not None and face_path.resolve() == front_path.resolve()
+                        )
+                        if not same_as_front and face_path.is_file():
+                            _append_ref("reference_image_2", "reference_face", face_path)
             if not set_first:
                 _append_set_plate()
             if len(visible) > 1:
@@ -5518,7 +5723,7 @@ class ShotRunner:
         else:
             if not set_first:
                 _append_set_plate()
-        return refs
+        return template.order_reference_triples(refs)
 
     def _still_reference_paths(
         self,
@@ -5675,14 +5880,22 @@ class ShotRunner:
                     break
         draft = getattr(self, "_draft", False)
         style_ctx = self._style_tags_context()
-        primary = router.resolve(
-            shot,
-            kind,
-            draft=draft,
-            style_tags_context=style_ctx,
-            target_profile_override=effective_override,
-            manifest=self._manifest,
-        )
+        if (
+            kind is AssetKind.VIDEO
+            and effective_override is None
+            and shot_override is None
+            and shot.id in self._shot_video_profiles
+        ):
+            primary = self._shot_video_profiles[shot.id]
+        else:
+            primary = router.resolve(
+                shot,
+                kind,
+                draft=draft,
+                style_tags_context=style_ctx,
+                target_profile_override=effective_override,
+                manifest=self._manifest,
+            )
         if (
             kind is AssetKind.STILL
             and effective_override is None
@@ -6419,10 +6632,15 @@ class ShotRunner:
         if not self._needs_skin_fix(prepared):
             return
         job = _SkinFixJob(prepared=prepared, cutaway_rescue=None)
-        if isinstance(getattr(self, "_comfy_provider", None), ProfileAwareComfyProvider):
+        if isinstance(
+            getattr(self, "_comfy_provider", None),
+            (ProfileAwareComfyProvider, ShotAwareComfyProvider),
+        ):
             router = self._get_router()
             skin_profile = router.profiles.get("skin_fix") if router is not None else None
-            skin_client, skin_lease = self._acquire_shot_client(profile=skin_profile)
+            skin_client, skin_lease = self._acquire_shot_client(
+                profile=skin_profile, shot_id=shot.id, asset_kind=AssetKind.STILL
+            )
             exc_info: tuple[Any, Any, Any] = (None, None, None)
             try:
                 self._render_skin_fix(job, client=skin_client, sequential=False)
@@ -6970,8 +7188,26 @@ class ShotRunner:
         *,
         prop_refs: Sequence[tuple[str, Path]] | None = None,
     ) -> list[tuple[str, Path]]:
-        """Reference sheets for secondary visible performers and exact bound props in this shot."""
+        """Reference sheets for the set plate, secondary visible performers, and bound props.
+
+        Places the shared set plate first so VLM prompt-cache prefixes stay reusable across
+        consecutive shots in the same physical set, while omitting the plate when a retry or
+        tight object/detail insert explicitly dropped it.
+        """
         extras: list[tuple[str, Path]] = []
+        drop_plate = bool(shot.still.retry_override and shot.still.retry_override.drop_plate)
+        if not drop_plate:
+            set_plate = self._resolve_set_plate_path(
+                shot,
+                angle_override=(
+                    shot.still.retry_override.plate_angle if shot.still.retry_override else None
+                ),
+            )
+            if set_plate is not None:
+                set_label, plate_path = set_plate
+                raw_still = shot.still.prompt_override or shot.still_prompt or ""
+                if not self._should_drop_wide_plate(shot, raw_still, plate_path):
+                    extras.append((f"Set: {set_label}", plate_path))
         if shot.type.shows_singer:
             for sec_id, sec_char, sec_state in self._manifest.visible_characters(shot)[1:]:
                 sec_ref = sec_char.reference_for(sec_state)
@@ -6980,7 +7216,7 @@ class ShotRunner:
                     sec_path = self._project.path(sec_sheet)
                     if sec_path.is_file():
                         label = sec_char.name or sec_id or "performer"
-                        extras.append((label, sec_path))
+                        extras.append((f"Character: {label}", sec_path))
         active_props = (
             list(prop_refs)
             if prop_refs is not None
@@ -7272,11 +7508,24 @@ class ShotRunner:
         return rel if len(rel) >= 2 else None
 
     def _can_become_cutaway(self, shot: Shot) -> bool:
-        """True if turning ``shot`` into ``broll`` keeps consecutive cutaways <= 2."""
+        """True if turning ``shot`` into ``broll`` respects ``max_broll_share`` and run limits."""
         shots = self._manifest.shots
         pos = next((i for i, item in enumerate(shots) if item.id == shot.id), None)
         if pos is None:
             return False
+        planning_cfg = self._project.config.planning
+        if planning_cfg.video_style is not VideoStyle.VISUAL and (
+            planning_cfg.max_broll_share is not None
+        ):
+            if planning_cfg.max_broll_share <= 0.0:
+                return False
+            total_dur = sum(s.duration for s in shots)
+            if total_dur > 0.0:
+                broll_dur = sum(
+                    s.duration for s in shots if s.type is ShotType.BROLL and s.id != shot.id
+                )
+                if (broll_dur + shot.duration) > (planning_cfg.max_broll_share * total_dur + 1e-6):
+                    return False
         run = 1
         for step in (-1, 1):
             at = pos + step
@@ -7417,15 +7666,16 @@ class ShotRunner:
         return None
 
     def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:
-        if (
+        wants_broll = (
             self._project.config.retry.lipsync_fallback_mode == "broll"
             or self._is_lead_vocal_lipsync_shot(shot)
-        ):
-            return (
-                self._can_become_cutaway(shot)
-                and self._can_fall_back_to_broll(shot)
-                and self._can_afford_fallback_conversion(shot, prefer_broll=True)
+        )
+        if wants_broll and self._can_become_cutaway(shot):
+            return self._can_fall_back_to_broll(shot) and self._can_afford_fallback_conversion(
+                shot, prefer_broll=True
             )
+        if wants_broll and self._project.config.planning.max_broll_share is None:
+            return False
         return self._can_fall_back_to_performance(shot) and self._can_afford_fallback_conversion(
             shot, prefer_broll=False
         )
@@ -7694,11 +7944,16 @@ class ShotRunner:
             or not self._can_fall_back_from_lipsync(shot)
         ):
             return False
-        if (
+        prefer_broll = (
             self._project.config.retry.lipsync_fallback_mode == "broll"
             or self._is_lead_vocal_lipsync_shot(shot)
-        ):
-            return self._convert_lipsync_to_broll(shot, state, client=client)
+        ) and self._can_become_cutaway(shot)
+        if prefer_broll:
+            if self._convert_lipsync_to_broll(shot, state, client=client):
+                return True
+            if self._project.config.planning.max_broll_share is not None:
+                return self._fall_back_to_performance(shot, state)
+            return False
         return self._fall_back_to_performance(shot, state)
 
     def _fall_back_to_performance(self, shot: Shot, state: AssetState) -> bool:
@@ -7718,6 +7973,7 @@ class ShotRunner:
         with self._manifest_lock:
             shot.fallback_from, shot.type = shot.type, ShotType.PERFORMANCE
             shot.singers = []
+            shot.lock_mouth = True
             shot.requires_audio_input = False
             shot.video_role = VideoRole.MULTI_REF_PERFORMANCE
             from mvdirector.models import MouthStateMode

@@ -336,7 +336,7 @@ def test_planner_passes_interpretation_and_batch_section_arcs(tmp_path: Path) ->
                     concept="A quiet reckoning between memory and release.",
                 )
             assert schema is ShotBatchReply
-            batch_texts.append(next(b["text"] for b in content if b["type"] == "text"))
+            batch_texts.append("\n".join(b["text"] for b in content if b["type"] == "text"))
             # Parse shot ids from the prompt so we reply for whichever batch was requested.
             shot_ids = [
                 line.split("id=", 1)[1].split()[0]

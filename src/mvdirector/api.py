@@ -20,7 +20,7 @@ import threading
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from importlib import resources
@@ -902,7 +902,16 @@ def plan(
                     "planning without placeholder brief."
                 )
                 style_text = ""
-            with _close_llm(_build_project_llm(project, plan_config.llm)) as llm:
+            shots_llm_cfg = plan_config.planning.shots_llm
+            with ExitStack() as llm_stack:
+                llm = llm_stack.enter_context(
+                    _close_llm(_build_project_llm(project, plan_config.llm))
+                )
+                shots_llm = (
+                    llm_stack.enter_context(_close_llm(_build_project_llm(project, shots_llm_cfg)))
+                    if (shots_llm_cfg is not None and shots_llm_cfg.enabled)
+                    else None
+                )
                 if phase == "shots":
                     existing = project.load_manifest()
                     manifest = direct_manifest_shots(
@@ -911,7 +920,7 @@ def plan(
                         project.load_analysis(),
                         lyrics_text,
                         style_text,
-                        llm,
+                        shots_llm if shots_llm is not None else llm,
                         exclusions=merged_exclusions,
                         on_milestone=on_milestone,
                         prompt_event_sink=prompt_event_sink,
@@ -954,6 +963,7 @@ def plan(
                                 lyrics_text,
                                 style_text,
                                 llm,
+                                shots_llm=shots_llm,
                                 mix_path=mix_path,
                                 audio_llm=audio_llm,
                                 exclusions=merged_exclusions,
@@ -1998,6 +2008,7 @@ def generate(
     qc_llm_cost_estimator: Callable[[CallTelemetry], float] | None = None,
     pre_escalation_tie_breaker: TieBreakerHook | None = None,
     hold_project_lock: bool = True,
+    shot_workflow_overrides: Mapping[str, str] | None = None,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -2021,6 +2032,17 @@ def generate(
 
     if canary and (shots is not None or chapters is not None):
         raise ConfigError("Cannot combine --canary with --shot or --chapter.")
+    if shot_workflow_overrides:
+        for raw_wf in shot_workflow_overrides.values():
+            wf_name = str(raw_wf).strip()
+            if wf_name and (
+                "/" in wf_name
+                or "\\" in wf_name
+                or ".." in wf_name
+                or "\x00" in wf_name
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in wf_name)
+            ):
+                raise ConfigError(f"Unsafe shot workflow override filename: {wf_name!r}")
 
     project = open_project(project_dir, review_mode)
     effective_concurrency = validate_max_concurrency(
@@ -2127,6 +2149,58 @@ def generate(
                 if opt_video_wf not in names and _workflow_bindings_exist(project, opt_video_wf):
                     names.append(opt_video_wf)
         templates, router = _load_templates_and_router(project, names)
+        shot_video_profiles: dict[str, ResolvedProfile] = {}
+        if shot_workflow_overrides and AssetKind.VIDEO in effective_kinds:
+            loaded_override_profiles: dict[str, ResolvedProfile] = {}
+            wf_dir = Path(project.config.comfy.workflows_dir)
+            for raw_sid, raw_wf in shot_workflow_overrides.items():
+                sid = str(raw_sid).strip()
+                wf_name = str(raw_wf).strip()
+                if not sid or not wf_name:
+                    continue
+                if (
+                    "/" in wf_name
+                    or "\\" in wf_name
+                    or ".." in wf_name
+                    or "\x00" in wf_name
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in wf_name)
+                ):
+                    raise ConfigError(f"Unsafe shot workflow override filename: {wf_name!r}")
+                prof = loaded_override_profiles.get(wf_name)
+                if prof is None:
+                    slot_key = wf_name.removesuffix(".bindings.json").removesuffix(".json")
+                    bindings_path = project.path(wf_dir / wf_name)
+                    if bindings_path.is_file():
+                        tpl = WorkflowTemplate.load(
+                            slot_key,
+                            bindings_path,
+                            root=project.root,
+                            environ=project.environ(),
+                        )
+                        meta = (
+                            tpl.effective_profile(profile_id=slot_key)
+                            if hasattr(tpl, "effective_profile")
+                            else ProfileMetadata(id=slot_key)
+                        )
+                        prof = ShotRunner._normalize_legacy_profile(
+                            slot_key,
+                            tpl,
+                            ResolvedProfile(profile_id=slot_key, template=tpl, metadata=meta),
+                            project.config,
+                        )
+                    elif router is not None and slot_key in router.profiles:
+                        prof = router.profiles[slot_key]
+                    else:
+                        log.warning(
+                            "Shot workflow override %r for shot %s not found at %s; "
+                            "falling back to router default.",
+                            wf_name,
+                            sid,
+                            bindings_path,
+                        )
+                        continue
+                    loaded_override_profiles[wf_name] = prof
+                shot_video_profiles[sid] = prof
         if manifest.mode is not ProjectMode.MIX and (
             AssetKind.STILL in effective_kinds or AssetKind.VIDEO in effective_kinds
         ):
@@ -2209,6 +2283,7 @@ def generate(
                     qc_llm_cost_estimator=qc_llm_cost_estimator,
                     pre_escalation_tie_breaker=pre_escalation_tie_breaker,
                     merge_on_save=not hold_project_lock,
+                    shot_video_profiles=shot_video_profiles or None,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
@@ -2468,86 +2543,88 @@ def regenerate_still(
             with lock_cm, effective_provider.lease(project) as comfy:
                 if not hold_project_lock:
                     comfy.ping()
-                prep_lock = (
-                    nullcontext()
-                    if hold_project_lock
-                    else project.acquire_run_lock(wait_seconds=15.0)
-                )
-                with prep_lock:
-                    manifest = result.manifest = project.load_manifest()
-                    target_shot = manifest.shot(shot_id)
-                    if strategy == "repair":
-                        _resolve_still_repair_template(
-                            router, templates, target_shot, manifest, draft=draft
-                        )
-                    else:
-                        router.resolve(target_shot, AssetKind.STILL, draft=draft, manifest=manifest)
-                    shot_index = next(
-                        i for i, item in enumerate(manifest.shots) if item.id == shot_id
+                manifest = result.manifest = project.load_manifest()
+                target_shot = manifest.shot(shot_id)
+                if strategy == "repair":
+                    _resolve_still_repair_template(
+                        router, templates, target_shot, manifest, draft=draft
                     )
-                    shot_snapshot = target_shot.model_copy(deep=True)
-                    attempts_before = len(target_shot.still.attempts)
-                    if strategy == "repair":
-                        locked_source = _resolve_repair_still_source(project, target_shot)
-                        source_number = locked_source.number
-                        target_shot.still.reset(
-                            attempts if attempts is not None else 1, keep_override=True
+                else:
+                    router.resolve(target_shot, AssetKind.STILL, draft=draft, manifest=manifest)
+                shot_index = next(i for i, item in enumerate(manifest.shots) if item.id == shot_id)
+                shot_snapshot = target_shot.model_copy(deep=True)
+                attempts_before = len(target_shot.still.attempts)
+                staged_repair_paths: list[str] = []
+                if strategy == "repair":
+                    locked_source = _resolve_repair_still_source(project, target_shot)
+                    source_number = locked_source.number
+                    target_shot.still.reset(
+                        attempts if attempts is not None else 1, keep_override=True
+                    )
+                    target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
+                    target_shot.still.repair_instruction = cleaned_instruction or None
+                    target_shot.still.repair_source_attempt = source_number
+                    if resolved_mask is not None:
+                        staged_mask = _stage_repair_artifact(
+                            project,
+                            shot_id,
+                            resolved_mask[0],
+                            inside_project=resolved_mask[1],
+                            suffix="mask",
                         )
-                        target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
-                        target_shot.still.repair_instruction = cleaned_instruction or None
-                        target_shot.still.repair_source_attempt = source_number
-                        if resolved_mask is not None:
-                            target_shot.still.param_overrides["repair_mask"] = (
-                                _stage_repair_artifact(
-                                    project,
-                                    shot_id,
-                                    resolved_mask[0],
-                                    inside_project=resolved_mask[1],
-                                    suffix="mask",
-                                )
-                            )
-                        else:
-                            target_shot.still.param_overrides.pop("repair_mask", None)
-                        if resolved_markup is not None:
-                            target_shot.still.param_overrides["repair_markup"] = (
-                                _stage_repair_artifact(
-                                    project,
-                                    shot_id,
-                                    resolved_markup[0],
-                                    inside_project=resolved_markup[1],
-                                    suffix="markup",
-                                )
-                            )
-                        else:
-                            target_shot.still.param_overrides.pop("repair_markup", None)
+                        target_shot.still.param_overrides["repair_mask"] = staged_mask
+                        staged_repair_paths.append(staged_mask)
                     else:
-                        extra = (
-                            attempts
-                            if attempts is not None
-                            else project.config.attempt_budget(target_shot.start)
+                        target_shot.still.param_overrides.pop("repair_mask", None)
+                    if resolved_markup is not None:
+                        staged_markup = _stage_repair_artifact(
+                            project,
+                            shot_id,
+                            resolved_markup[0],
+                            inside_project=resolved_markup[1],
+                            suffix="markup",
                         )
-                        target_shot.still_restarts = 0
-                        target_shot.still.reset(
-                            extra, note=cleaned_instruction or None, supersede=True
-                        )
-                        target_shot.still.prompt_override = None
-                        target_shot.still.param_overrides = {}
-                        target_shot.still.pending_strategy = (
-                            RetryStrategy.REWRITE_PROMPT
-                            if cleaned_instruction
-                            else RetryStrategy.NEW_SEED
-                        )
-                    if prompt_override is not None and prompt_override.strip():
-                        from mvdirector.models import update_shot_spec
+                        target_shot.still.param_overrides["repair_markup"] = staged_markup
+                        staged_repair_paths.append(staged_markup)
+                    else:
+                        target_shot.still.param_overrides.pop("repair_markup", None)
+                else:
+                    extra = (
+                        attempts
+                        if attempts is not None
+                        else project.config.attempt_budget(target_shot.start)
+                    )
+                    target_shot.still_restarts = 0
+                    target_shot.still.reset(extra, note=cleaned_instruction or None, supersede=True)
+                    target_shot.still.prompt_override = None
+                    target_shot.still.param_overrides = {}
+                    target_shot.still.pending_strategy = (
+                        RetryStrategy.REWRITE_PROMPT
+                        if cleaned_instruction
+                        else RetryStrategy.NEW_SEED
+                    )
+                if prompt_override is not None and prompt_override.strip():
+                    from mvdirector.models import update_shot_spec
 
-                        cleaned_override = prompt_override.strip()
-                        update_shot_spec(target_shot, still_scene=cleaned_override)
-                    target_shot.video.reset(
-                        project.config.attempt_budget(target_shot.start), supersede=True
+                    cleaned_override = prompt_override.strip()
+                    update_shot_spec(target_shot, still_scene=cleaned_override)
+                target_shot.video.reset(
+                    project.config.attempt_budget(target_shot.start), supersede=True
+                )
+                target_shot.review = Review()
+                if not hold_project_lock:
+                    from mvdirector.project import compute_shot_field_diff
+
+                    prep_diff = compute_shot_field_diff(
+                        shot_snapshot.model_dump(mode="json"),
+                        target_shot.model_dump(mode="json"),
                     )
-                    target_shot.review = Review()
-                    if not hold_project_lock:
-                        project.save_manifest(manifest)
+                    if prep_diff or staged_repair_paths:
+                        project.merge_shot_updates(
+                            {shot_id: prep_diff} if prep_diff else {},
+                            push_assets=bool(staged_repair_paths),
+                            extra_asset_paths=staged_repair_paths or None,
+                        )
                 if hold_project_lock:
                     comfy.ping()
                 runner = ShotRunner(

@@ -54,6 +54,7 @@ class AnthropicChat(ChatBackend):
         base_url: str | None = None,
         timeout: float = 180.0,
         context_tokens: int | None = None,
+        max_retries: int | None = None,
         client: Any = None,
     ) -> None:
         super().__init__(model=model, max_tokens=max_tokens, context_tokens=context_tokens)
@@ -86,6 +87,8 @@ class AnthropicChat(ChatBackend):
                 options["api_key"] = api_key
             if base_url:
                 options["base_url"] = base_url
+            if max_retries is not None:
+                options["max_retries"] = max(0, int(max_retries))
             try:
                 client = anthropic.Anthropic(**options)
             except BaseException:

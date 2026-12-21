@@ -176,6 +176,7 @@ def build_llm(
             base_url=base_url,
             timeout=config.timeout_seconds,
             context_tokens=config.context_tokens,
+            max_retries=config.max_retries,
         )
 
     if base_url is None:
@@ -185,8 +186,13 @@ def build_llm(
         headers["x-goog-api-key"] = key
     elif key:
         headers["Authorization"] = f"Bearer {key}"
+    http_attempts = (1 + config.max_retries) if config.max_retries is not None else 3
     http = HttpJSON(
-        headers=headers, timeout=config.timeout_seconds, transport=transport, sleep=sleep
+        headers=headers,
+        timeout=config.timeout_seconds,
+        transport=transport,
+        sleep=sleep,
+        retries=http_attempts,
     )
 
     if config.provider == "gemini":

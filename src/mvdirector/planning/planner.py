@@ -43,7 +43,12 @@ from mvdirector.audio.stem_pack import active_stems_in_span
 from mvdirector.comfy.profiles import ProfileCapabilities
 from mvdirector.config import PlanningConfig, ProjectConfig, VideoConfig
 from mvdirector.errors import LLMError, LLMUnavailableError
-from mvdirector.llm import LLMClient, complete_json_with_optional_audio, text_block
+from mvdirector.llm import (
+    LLMClient,
+    call_complete_json,
+    complete_json_with_optional_audio,
+    text_block,
+)
 from mvdirector.models import (
     BOTH_VOICES,
     MAX_SIMULTANEOUS_MEMBERS,
@@ -1489,6 +1494,8 @@ def direct_manifest_shots(
         explicit_sections=explicit_asl_sections if explicit_asl_sections is not None else set(),
         from_llm=llm is not None,
     )
+    if video_style is not VideoStyle.VISUAL and config.planning.max_broll_share is not None:
+        _enforce_max_broll_share(manifest.shots, config.planning.max_broll_share)
     voice_map = (
         _map_voices_to_characters(analysis, manifest)
         if video_style is VideoStyle.LIPSYNC and not solo_vocals
@@ -1511,6 +1518,7 @@ def direct_manifest_shots(
             ),
             allow_action_performance=allow_action_perf,
             verse_min_share=verse_min_share,
+            max_broll_share=config.planning.max_broll_share,
         )
     if config.video.multi_take_coverage:
         before_cov = len(manifest.shots)
@@ -1586,6 +1594,7 @@ def build_manifest(
     style_text: str,
     llm: LLMClient | None,
     *,
+    shots_llm: LLMClient | None = None,
     mix_path: Path | None = None,
     audio_llm: LLMClient | None = None,
     exclusions: Sequence[str] | None = None,
@@ -1609,7 +1618,7 @@ def build_manifest(
         analysis,
         lyrics_text,
         style_text,
-        llm,
+        shots_llm if shots_llm is not None else llm,
         exclusions=exclusions,
         on_milestone=on_milestone,
         explicit_asl_sections=explicit_asl_sections,
@@ -2185,6 +2194,29 @@ def _resolve_lipsync_budget(
     return max_share, verse_min_share
 
 
+def _enforce_max_broll_share(shots: list[Shot], max_broll_share: float) -> None:
+    """Convert excess character-free ``BROLL`` shots to ``PERFORMANCE`` for ``max_broll_share``."""
+    total = sum(s.duration for s in shots)
+    if total <= 0.0:
+        return
+    if max_broll_share <= 0.0:
+        for shot in shots:
+            if shot.type is ShotType.BROLL:
+                shot.type = ShotType.PERFORMANCE
+        return
+    broll_cap = max_broll_share * total
+    broll_shots = [s for s in shots if s.type is ShotType.BROLL]
+    broll_dur = sum(s.duration for s in broll_shots)
+    if broll_dur <= broll_cap + _SHARE_EPS:
+        return
+    # Promote highest-energy cutaways to performance first so quiet atmospheric beats stay b-roll.
+    for shot in sorted(broll_shots, key=lambda s: (-s.intensity, s.duration, s.index)):
+        if broll_dur <= broll_cap + _SHARE_EPS:
+            break
+        shot.type = ShotType.PERFORMANCE
+        broll_dur -= shot.duration
+
+
 def _thin_lipsync(
     shots: list[Shot],
     max_share: float,
@@ -2192,6 +2224,7 @@ def _thin_lipsync(
     *,
     allow_action_performance: bool = False,
     verse_min_share: float = 0.0,
+    max_broll_share: float | None = None,
 ) -> None:
     """Turn excess sung shots into cutaways or narrative action until singing fits ``max_share``.
 
@@ -2248,7 +2281,9 @@ def _thin_lipsync(
             block_floor[bid] = min(count, max(1, math.ceil(count * verse_min_share)))
 
     broll_dur = sum(s.duration for s in shots if s.type is ShotType.BROLL)
-    broll_cap = 0.25 * total
+    broll_forbidden = max_broll_share is not None and max_broll_share <= 0.0
+    broll_cap = (max_broll_share * total) if max_broll_share is not None else (0.25 * total)
+    allow_perf_fallback = allow_action_performance or max_broll_share is not None
     converted_broll = 0
     converted_perf = 0
 
@@ -2355,8 +2390,10 @@ def _thin_lipsync(
                     break
                 if shot.type is not ShotType.LIPSYNC:
                     continue
-                can_broll = _cutaway_run(shots, position) <= _MAX_CUTAWAY_RUN
-                if not can_broll and not allow_action_performance:
+                can_broll = (not broll_forbidden) and (
+                    _cutaway_run(shots, position) <= _MAX_CUTAWAY_RUN
+                )
+                if not can_broll and not allow_perf_fallback:
                     continue
                 singer = singers[position]
                 if singer is not None and singer in floor and on_camera[singer] - 1 < floor[singer]:
@@ -2373,10 +2410,15 @@ def _thin_lipsync(
                     on_camera[singer] -= 1
                 if block_id is not None:
                     block_on_camera[block_id] -= 1
-                use_performance = allow_action_performance and (
+                broll_over_cap = (broll_dur + shot.duration) > (broll_cap + _SHARE_EPS)
+                use_performance = allow_perf_fallback and (
                     not can_broll
-                    or (broll_dur + shot.duration > broll_cap)
-                    or (shot.intensity >= 0.55 and converted_broll > converted_perf)
+                    or broll_over_cap
+                    or (
+                        allow_action_performance
+                        and shot.intensity >= 0.55
+                        and converted_broll > converted_perf
+                    )
                 )
                 if use_performance:
                     shot.type = ShotType.PERFORMANCE
@@ -5071,6 +5113,14 @@ def _direct_shots(
     cast_wardrobes = {
         cid: _Wardrobe(char.wardrobe_ids, monotonic) for cid, char in manifest.characters.items()
     }
+    total_plan_dur = sum(s.duration for s in manifest.shots)
+    max_broll_cfg = (
+        config.planning.max_broll_share
+        if config.planning.video_style is not VideoStyle.VISUAL
+        else None
+    )
+    broll_limit_dur = (max_broll_cfg * total_plan_dur) if max_broll_cfg is not None else None
+    no_empty_cutaways = broll_limit_dur is not None and broll_limit_dur <= 0.0
     size = config.llm.shots_per_request if llm else max(1, len(manifest.shots))
     creative_by_id: dict[str, ShotCreative] = {}
     unavailable_exc: LLMUnavailableError | None = None
@@ -5108,6 +5158,8 @@ def _direct_shots(
                     stationary_lipsync=any(
                         not _shot_profile_supports_camera_motion(s, config, manifest) for s in batch
                     ),
+                    stable_batch_cache_prefix=config.planning.stable_batch_cache_prefix,
+                    no_empty_cutaways=no_empty_cutaways,
                 )
             except LLMUnavailableError as exc:
                 log.warning(
@@ -5137,10 +5189,21 @@ def _direct_shots(
         )
         for shot_pos, shot in enumerate(batch, start=offset):
             item = creative.get(shot.id)
-            can_cutaway = (
-                _is_extended_instrumental_span(manifest.shots, shot_pos)
-                or _cutaway_run(manifest.shots, shot_pos) <= _MAX_CUTAWAY_RUN
-            )
+            if no_empty_cutaways:
+                can_cutaway = False
+            else:
+                broll_budget_allows = True
+                if broll_limit_dur is not None and shot.type is not ShotType.BROLL:
+                    cur_broll_dur = sum(
+                        s.duration for s in manifest.shots if s.type is ShotType.BROLL
+                    )
+                    broll_budget_allows = (cur_broll_dur + shot.duration) <= (
+                        broll_limit_dur + _SHARE_EPS
+                    )
+                can_cutaway = broll_budget_allows and (
+                    _is_extended_instrumental_span(manifest.shots, shot_pos)
+                    or _cutaway_run(manifest.shots, shot_pos) <= _MAX_CUTAWAY_RUN
+                )
             _apply_creative(
                 shot,
                 item,
@@ -5911,6 +5974,8 @@ def _ask_for_batch(
     opening_seconds: float = 8.0,
     extra_learned_rules: Sequence[str] | None = None,
     stationary_lipsync: bool = False,
+    stable_batch_cache_prefix: bool = False,
+    no_empty_cutaways: bool = False,
 ) -> dict[str, ShotCreative]:
     bible, character = manifest.visual_bible, manifest.character
     lines = []
@@ -5942,6 +6007,12 @@ def _ask_for_batch(
         lines.append(f"MUSIC STYLE: {compact_style[:500]}")
     if bible.concept:
         lines.append(f"CONCEPT: {bible.concept}")
+    if no_empty_cutaways:
+        lines.append(
+            "PERFORMER PRESENCE REQUIREMENT: Keep performers on screen in every shot — never "
+            "generate empty-room or character-free b-roll cutaways; stage non-singing beats as "
+            "performance shots featuring cast members on camera."
+        )
     if bible.rules:
         lines.append("PRODUCTION RULES:\n" + "\n".join(f"- {rule}" for rule in bible.rules))
     learned_rules = prompts.merged_learned_rules(manifest, extra_learned_rules)
@@ -6023,6 +6094,7 @@ def _ask_for_batch(
         )
     # Place per-batch sections after all project-static context so repeated batches share a
     # byte-identical leading prefix for KV-cache / prompt-cache reuse across providers.
+    static_end_idx = len(lines)
     scene_arcs_block = _format_scene_arcs_for_batch(bible, batch, all_shots=manifest.shots)
     if scene_arcs_block:
         lines.append(scene_arcs_block)
@@ -6205,21 +6277,26 @@ def _ask_for_batch(
     else:
         shots_system = prompts.SHOTS_SYSTEM
     # Emit structured cache boundaries: static Bible/cast/sets/props prefix is cacheable,
-    # while per-batch shot details remain dynamic (immune to system prompt or text-anchor changes).
-    split_idx = next(
-        (i for i, chunk in enumerate(lines) if chunk.startswith("SHOTS\n")),
-        len(lines),
-    )
+    # while per-batch continuity and shot details remain dynamic.
+    if stable_batch_cache_prefix:
+        split_idx = static_end_idx
+    else:
+        split_idx = next(
+            (i for i, chunk in enumerate(lines) if chunk.startswith("SHOTS\n")),
+            len(lines),
+        )
     static_prefix = "\n\n".join(lines[:split_idx])
     dynamic_suffix = "\n\n".join(lines[split_idx:])
     batch_blocks = [
         *([] if not static_prefix else [text_block(static_prefix, cacheable=True)]),
         *([] if not dynamic_suffix else [text_block(dynamic_suffix, cacheable=False)]),
     ]
-    reply = llm.complete_json(
+    reply = call_complete_json(
+        llm,
         system=shots_system,
         content=batch_blocks or [text_block("\n\n".join(lines))],
         schema=ShotBatchReply,
+        cache_system=stable_batch_cache_prefix,
     )
     return {item.id: item for item in reply.shots}
 
@@ -7085,6 +7162,20 @@ def _apply_creative(
             _apply_rule_based_with_set(shot, bible, creative.setting)
             return
         shot.type = effective_type
+    raw_still_scene = (creative.still_scene or creative.still_prompt or "").strip()
+    raw_motion_action = (creative.motion_action or creative.motion_prompt or "").strip()
+    if (
+        not allow_broll_conversion
+        and shot.type is ShotType.LIPSYNC
+        and is_empty_unoccupied_scene(raw_still_scene, raw_motion_action, characters)
+    ):
+        log.warning(
+            "%s: replacing empty-scene lipsync prompt with rule-based direction because "
+            "b-roll cutaways are disallowed",
+            shot.id,
+        )
+        _apply_rule_based_with_set(shot, bible, creative.setting)
+        return
     if shot.type is ShotType.PERFORMANCE and (shot.lyrics or "").strip():
         shot.lock_mouth = True
     if shot.coverage_group:
@@ -7117,8 +7208,6 @@ def _apply_creative(
     )
     if not shot.type.shows_singer:
         parsed_vis = FaceVisibilityMode.NONE
-    raw_still_scene = (creative.still_scene or creative.still_prompt or "").strip()
-    raw_motion_action = (creative.motion_action or creative.motion_prompt or "").strip()
     clamped_to_tight = (
         shot.type.shows_singer
         and chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
@@ -7180,11 +7269,14 @@ def _apply_creative(
         diegetic_text=creative.diegetic_text,
         is_tight_insert=is_tight_insert,
     )
-    if not reconcile_empty_scene_lipsync_shot(
-        shot,
-        characters=characters,
-        has_other_lipsync=has_other_lipsync,
-        raw_still=raw_still_scene,
+    if not (
+        allow_broll_conversion
+        and reconcile_empty_scene_lipsync_shot(
+            shot,
+            characters=characters,
+            has_other_lipsync=has_other_lipsync,
+            raw_still=raw_still_scene,
+        )
     ):
         reconcile_shot_framing_from_prompt(
             shot,

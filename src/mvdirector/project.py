@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import math
 import os
 import random
@@ -17,12 +18,20 @@ import time
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig, load_config
 from mvdirector.dotenv import read_project_dotenv
 from mvdirector.errors import ConfigError, ProjectLocked
-from mvdirector.models import Analysis, AssetKind, Manifest, Shot, utc_now, validate_safe_id
+from mvdirector.models import (
+    Analysis,
+    AssetKind,
+    Manifest,
+    Shot,
+    ShotType,
+    utc_now,
+    validate_safe_id,
+)
 from mvdirector.store import (
     AssetStorage,
     LocalAssetStorage,
@@ -63,6 +72,59 @@ def require_safe_id(value: str, label: str) -> str:
 
 
 _require_safe_id = require_safe_id
+
+
+def _collect_shot_update_asset_paths(
+    shot_field_updates: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    """Extract unique relative asset paths referenced by ``shot_field_updates``."""
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        if isinstance(raw, str):
+            cleaned = raw.strip().lstrip("/")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                paths.append(cleaned)
+
+    for updates in shot_field_updates.values():
+        if not isinstance(updates, Mapping):
+            continue
+        for direct_key in (
+            "end_frame_path",
+            "driving_video",
+            "previz_video",
+            "previz_depth_video",
+            "previz_frame",
+            "sketch_image",
+            "draft_grid_sheet",
+            "sfx_path",
+            "post_recolor_mask",
+        ):
+            _add(updates.get(direct_key))
+        audio_slice = updates.get("audio_slice")
+        if isinstance(audio_slice, Mapping):
+            _add(audio_slice.get("path"))
+        for kind in ("still", "video"):
+            asset = updates.get(kind)
+            if not isinstance(asset, Mapping):
+                continue
+            _add(asset.get("upscaled_path"))
+            param_overrides = asset.get("param_overrides")
+            if isinstance(param_overrides, Mapping):
+                for param_key in ("repair_mask", "repair_markup"):
+                    _add(param_overrides.get(param_key))
+            attempts = asset.get("attempts")
+            if isinstance(attempts, list):
+                for att in attempts:
+                    if isinstance(att, Mapping):
+                        _add(att.get("path"))
+            param_overrides = asset.get("param_overrides")
+            if isinstance(param_overrides, Mapping):
+                for key in ("repair_mask", "repair_markup"):
+                    _add(param_overrides.get(key))
+    return paths
 
 
 class Project:
@@ -307,29 +369,128 @@ class Project:
             yield manifest
             self.save_manifest(manifest)
 
+    @overload
     def merge_shot_updates(
         self,
         shot_field_updates: Mapping[str, Mapping[str, Any]],
         *,
         total_generations_delta: int = 0,
         refresh_reviews_for: Collection[str] | None = None,
+        add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
+        extra_asset_paths: Collection[str] | None = None,
         lock_wait_seconds: float = 15.0,
-    ) -> Manifest:
+        return_manifest: Literal[True] = True,
+    ) -> Manifest: ...
+
+    @overload
+    def merge_shot_updates(
+        self,
+        shot_field_updates: Mapping[str, Mapping[str, Any]],
+        *,
+        total_generations_delta: int = 0,
+        refresh_reviews_for: Collection[str] | None = None,
+        add_escalated_types: Collection[str | ShotType] | None = None,
+        push_assets: bool = True,
+        extra_asset_paths: Collection[str] | None = None,
+        lock_wait_seconds: float = 15.0,
+        return_manifest: Literal[False],
+    ) -> Manifest | None: ...
+
+    @overload
+    def merge_shot_updates(
+        self,
+        shot_field_updates: Mapping[str, Mapping[str, Any]],
+        *,
+        total_generations_delta: int = 0,
+        refresh_reviews_for: Collection[str] | None = None,
+        add_escalated_types: Collection[str | ShotType] | None = None,
+        push_assets: bool = True,
+        extra_asset_paths: Collection[str] | None = None,
+        lock_wait_seconds: float = 15.0,
+        return_manifest: bool,
+    ) -> Manifest | None: ...
+
+    def merge_shot_updates(
+        self,
+        shot_field_updates: Mapping[str, Mapping[str, Any]],
+        *,
+        total_generations_delta: int = 0,
+        refresh_reviews_for: Collection[str] | None = None,
+        add_escalated_types: Collection[str | ShotType] | None = None,
+        push_assets: bool = True,
+        extra_asset_paths: Collection[str] | None = None,
+        lock_wait_seconds: float = 15.0,
+        return_manifest: bool = True,
+    ) -> Manifest | None:
         """Atomically merge field-level updates for specific shots onto the latest manifest.
 
-        Pushes media assets outside the lock, then holds ``run_lock()`` only long enough to
-        reload the freshest manifest, patch only the changed fields on the named shots, and
-        persist. Unrelated shots and untouched fields (such as concurrent user prompt edits or
-        approvals) are preserved without lost updates.
+        Persists shot-scoped changes first via ``state.patch_shots`` when available (O(1)
+        shot-scoped persistence with lease fencing) or by holding ``run_lock()`` only long enough
+        to reload the freshest manifest, patch only the changed fields on the named shots, and
+        persist. Media assets are then pushed outside the lock only after persistence succeeds, so
+        fenced or lock-rejected writers cannot overwrite remote artifacts. Unrelated shots and
+        untouched fields (such as concurrent user prompt edits or approvals) are preserved without
+        lost updates.
         """
         if isinstance(lock_wait_seconds, bool) or not math.isfinite(float(lock_wait_seconds)):
             raise ValueError("lock_wait_seconds must be a finite number.")
         for sid, updates in shot_field_updates.items():
             if "id" in updates and updates["id"] != sid:
                 raise ValueError(f"Shot id is immutable; refusing to rename {sid!r}.")
-        if push_assets:
-            self.storage.push()
+        escalated_additions: list[ShotType] = []
+        if add_escalated_types:
+            for raw_stype in add_escalated_types:
+                stype = (
+                    raw_stype
+                    if isinstance(raw_stype, ShotType)
+                    else ShotType(str(raw_stype).strip())
+                )
+                if stype not in escalated_additions:
+                    escalated_additions.append(stype)
+
+        def _push_touched_assets() -> None:
+            if not push_assets:
+                return
+            push_paths_fn = getattr(self.storage, "push_paths", None)
+            if callable(push_paths_fn):
+                touched_paths = _collect_shot_update_asset_paths(shot_field_updates)
+                if extra_asset_paths:
+                    seen_touched = set(touched_paths)
+                    for raw_path in extra_asset_paths:
+                        if isinstance(raw_path, str):
+                            cleaned_extra = raw_path.strip().lstrip("/")
+                            if cleaned_extra and cleaned_extra not in seen_touched:
+                                seen_touched.add(cleaned_extra)
+                                touched_paths.append(cleaned_extra)
+                pushed_targeted = push_paths_fn(touched_paths)
+                if pushed_targeted is False:
+                    self.storage.push()
+            else:
+                self.storage.push()
+
+        patch_fn = getattr(self.state, "patch_shots", None)
+        if callable(patch_fn):
+            patch_params = inspect.signature(patch_fn).parameters
+            can_delegate = (not escalated_additions) or ("add_escalated_types" in patch_params)
+            if can_delegate:
+                patch_kwargs: dict[str, Any] = {
+                    "total_generations_delta": total_generations_delta,
+                    "refresh_reviews_for": refresh_reviews_for,
+                    "config": self.config,
+                    "return_manifest": return_manifest,
+                }
+                if escalated_additions:
+                    patch_kwargs["add_escalated_types"] = [t.value for t in escalated_additions]
+                if "lock_wait_seconds" in patch_params:
+                    patch_kwargs["lock_wait_seconds"] = float(lock_wait_seconds)
+                patched_ok, patched_manifest = patch_fn(
+                    shot_field_updates,
+                    **patch_kwargs,
+                )
+                if patched_ok:
+                    _push_touched_assets()
+                    return patched_manifest
         with self.acquire_run_lock(wait_seconds=lock_wait_seconds):
             fresh = self.load_manifest()
             by_id = {s.id: idx for idx, s in enumerate(fresh.shots)}
@@ -389,6 +550,11 @@ class Project:
                 )
                 mutated = True
 
+            for stype in escalated_additions:
+                if stype not in fresh.escalated_types:
+                    fresh.escalated_types.append(stype)
+                    mutated = True
+
             if refresh_reviews_for:
                 from mvdirector.models import Review
                 from mvdirector.review import policy as review_policy
@@ -409,7 +575,8 @@ class Project:
             if mutated:
                 fresh.updated_at = utc_now()
                 self.state.save_manifest(fresh)
-            return fresh
+        _push_touched_assets()
+        return fresh
 
 
 _FIELD_DELETED: Any = object()

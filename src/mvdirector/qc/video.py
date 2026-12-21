@@ -585,6 +585,7 @@ class VideoQC:
             spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
             supports_camera_motion=eff_supports_cam,
             compiled=eff_compiled,
+            transient_retries=self._qc.vision_transient_retries,
         )
         return aggregate(checks, self._qc.weights, effective_pass)
 
@@ -793,12 +794,35 @@ class VideoQC:
         if presence < 0.50 or valid.size < 6:
             return None
         base_open = float(np.median(valid[: min(3, valid.size)]))
-        peak_open = float(np.percentile(valid, 95))
+        # Compute dispersion over a bounded ~1-second sliding window (24 frames at 24fps)
+        # so 4-6s clips do not dilute 0.25-0.35s talking bursts via 1/sqrt(N) averaging.
+        win = min(valid.size, 24)
+        if valid.size <= win:
+            open_std = float(np.std(valid))
+        else:
+            windows = np.lib.stride_tricks.sliding_window_view(valid, win)
+            open_std = float(np.max(np.std(windows, axis=1)))
+        open_threshold = base_open + self._cfg.mouth_leak_delta_max
+        severe_threshold = base_open + (self._cfg.mouth_leak_delta_max * 1.5)
+        open_frames = int(np.sum(valid >= open_threshold))
+        severe_open_frames = int(np.sum(valid >= severe_threshold))
+        # Require sustained mouth opening across multiple frames (3 on short clips, capped at 6
+        # frames = ~0.25s on 97-145 frame 24fps clips) so a brief 1-2 frame natural breath or
+        # micro-smile passes while real sub-second silent-shot talking leaks still hard-fail.
+        min_sustained_frames = min(6, max(3, int(math.ceil(valid.size * 0.06))))
+        sustained_open = open_frames >= min_sustained_frames or severe_open_frames >= 3
+        # Also catch a jaw that opens past threshold early and stays held open across most
+        # of the clip (where per-window std collapses to ~0 once held steady).
+        sustained_held_open = open_frames >= max(min_sustained_frames, valid.size // 2)
+        # Measure peak opening at the sustained-frame order statistic rather than a fixed
+        # 95th percentile so 6-second (145-frame) clips do not dilute 0.25-0.35s talking bursts.
+        peak_k = 3 if severe_open_frames >= 3 else min_sustained_frames
+        peak_open = float(np.sort(valid)[-min(peak_k, valid.size)])
         open_delta = max(0.0, peak_open - base_open)
-        open_std = float(np.std(valid))
         leaked = (
             open_delta >= self._cfg.mouth_leak_delta_max
-            and open_std >= self._cfg.mouth_leak_std_max
+            and (open_std >= self._cfg.mouth_leak_std_max or sustained_held_open)
+            and sustained_open
         )
         return CheckResult(
             name="mouth_leak",
@@ -808,7 +832,7 @@ class VideoQC:
             hard=leaked,
             detail=(
                 f"unwanted mouth opening detected on non-singing shot "
-                f"(delta {open_delta:.3f}, std {open_std:.3f})"
+                f"(delta {open_delta:.3f}, std {open_std:.3f}, {open_frames}/{valid.size} frames)"
                 if leaked
                 else ""
             ),
@@ -820,6 +844,7 @@ class VideoQC:
             metrics={
                 "mouth_open_delta": round(open_delta, 4),
                 "mouth_open_std": round(open_std, 4),
+                "mouth_open_frames": float(open_frames),
                 "mouth_face_presence": round(presence, 4),
             },
         )

@@ -16,7 +16,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -230,6 +231,115 @@ class WorkflowTemplate:
         """True if the workflow has a binding for ``param``."""
         return param in self.bindings.inputs
 
+    def autogrow_image_slot_index(self) -> dict[str, int]:
+        """Map bound input param names to their autogrow ``images.image*`` slot index.
+
+        Collapses constant switch branches first so dead alternate branches never mix
+        incompatible 0-based / 1-based slot numbers into the active encoder, then picks
+        the primary autogrow node with the most mapped bindings. Walks backward from each
+        autogrow multi-image input (``images.image0..N`` or ``images.image_1..N``) through
+        intermediate graph links (such as image resize or scale nodes) back to the loader
+        nodes bound by ``self.bindings.inputs``. Returns an empty dict when the workflow
+        graph does not use autogrow image inputs.
+        """
+        node_to_params: dict[str, list[str]] = {}
+        for param, targets in self.bindings.inputs.items():
+            for target in targets:
+                node_to_params.setdefault(target.node, []).append(param)
+
+        active_graph = self._graph
+        has_switch = any(
+            isinstance(node, dict) and str(node.get("class_type", "")) in _SWITCH_CLASS_TYPES
+            for node in self._graph.values()
+        )
+        if has_switch:
+            active_graph = copy.deepcopy(self._graph)
+            for param, value in self.bindings.defaults.items():
+                for target in self.bindings.inputs.get(param, ()):
+                    if target.node in active_graph and isinstance(active_graph[target.node], dict):
+                        active_graph[target.node].setdefault("inputs", {})[target.field] = value
+            active_graph = prune_switch_branches(
+                active_graph, output_node=self.bindings.output.node
+            )
+
+        best_slots: dict[str, int] = {}
+        best_rank: tuple[int, int, str] = (-1, 0, "")
+        for node_id, node in active_graph.items():
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            for pattern, _, _ in _AUTOGROW_IMAGE_KEY_SPECS:
+                node_slots: dict[str, int] = {}
+                for key, val in inputs.items():
+                    match = pattern.match(key)
+                    if match is None:
+                        continue
+                    slot_idx = int(match.group(1))
+                    if not (isinstance(val, list) and len(val) >= 1 and isinstance(val[0], str)):
+                        continue
+                    # BFS backward through upstream nodes (e.g. ImageScale -> LoadImage).
+                    queue: deque[str] = deque([val[0]])
+                    seen: set[str] = set()
+                    while queue:
+                        cur = queue.popleft()
+                        if cur in seen:
+                            continue
+                        seen.add(cur)
+                        for bound_param in node_to_params.get(cur, ()):
+                            prev = node_slots.get(bound_param)
+                            if prev is None or slot_idx < prev:
+                                node_slots[bound_param] = slot_idx
+                        upstream = active_graph.get(cur)
+                        if not isinstance(upstream, dict):
+                            continue
+                        up_inputs = upstream.get("inputs")
+                        if not isinstance(up_inputs, dict):
+                            continue
+                        for up_val in up_inputs.values():
+                            if (
+                                isinstance(up_val, list)
+                                and len(up_val) >= 1
+                                and isinstance(up_val[0], str)
+                                and up_val[0] not in seen
+                            ):
+                                queue.append(up_val[0])
+                if node_slots:
+                    rank = (len(node_slots), -sum(node_slots.values()), str(node_id))
+                    if rank > best_rank:
+                        best_rank = rank
+                        best_slots = node_slots
+        return best_slots
+
+    def order_reference_triples(
+        self, refs: Sequence[tuple[str, str, Path]]
+    ) -> list[tuple[str, str, Path]]:
+        """Sort autogrow ``(param, role, path)`` triples to match compacted graph slot order.
+
+        Permutes only matched autogrow entries across their existing positions so non-autogrow
+        params (such as dedicated ``set_image`` or ``draft_grid_image`` bindings) retain their
+        declared relative order. Guarantees prompt slot tags (``Picture 1..N`` / ``@image1..N``)
+        match the exact image index order delivered to multi-image nodes after optional loader
+        pruning and compaction. No-op when fewer than 2 triples bind to autogrow image inputs.
+        """
+        if len(refs) < 2:
+            return list(refs)
+        slot_map = self.autogrow_image_slot_index()
+        if not slot_map:
+            return list(refs)
+        matched_positions = [i for i, (param, _, _) in enumerate(refs) if param in slot_map]
+        if len(matched_positions) < 2:
+            return list(refs)
+        sorted_positions = sorted(
+            matched_positions,
+            key=lambda pos: (slot_map[refs[pos][0]], pos),
+        )
+        out = list(refs)
+        for dest_pos, src_pos in zip(matched_positions, sorted_positions, strict=True):
+            out[dest_pos] = refs[src_pos]
+        return out
+
     def effective_profile(self, *, profile_id: str | None = None) -> ProfileMetadata:
         """Return effective ``ProfileMetadata`` combining inferred and explicit metadata."""
         inputs = self.bindings.inputs
@@ -409,6 +519,9 @@ class WorkflowTemplate:
         bound_nodes = {
             target.node for param in values for target in self.bindings.inputs.get(param, ())
         }
+        protected_nodes = set(bound_nodes)
+        if self.bindings.output.node:
+            protected_nodes.add(self.bindings.output.node)
         for param in self.bindings.inputs.keys() - values.keys():
             # On video workflows ("image" supplies the starting still), an unbound optional
             # "reference_image" or "audio" loader (e.g. b-roll or non-lipsync shots) should be
@@ -422,7 +535,7 @@ class WorkflowTemplate:
             if optional_loader and param not in self.bindings.required:
                 for target in self.bindings.inputs[param]:
                     if target.node not in bound_nodes:
-                        _drop_loader(graph, target.node)
+                        _drop_loader(graph, target.node, protected_nodes=protected_nodes)
         _compact_autogrow_image_inputs(graph)
         return prune_switch_branches(graph, output_node=self.bindings.output.node)
 
@@ -671,8 +784,87 @@ def _compact_autogrow_image_inputs(graph: dict[str, Any]) -> None:
                 inputs[f"{prefix}{new_idx}"] = val
 
 
-def _drop_loader(graph: dict[str, Any], node_id: str) -> None:
-    """Remove a ``Load...`` node and the inputs that read from it.
+def _is_autogrow_input_key(key: str) -> bool:
+    return any(pattern.match(key) is not None for pattern, _, _ in _AUTOGROW_IMAGE_KEY_SPECS)
+
+
+def _is_orphaned_unary_image_node(
+    node: dict[str, Any],
+    dropped_fields: Sequence[str],
+    *,
+    ignore_link_fields: set[str] | None = None,
+) -> bool:
+    """True when ``node`` is an intermediate unary image transform left without its image input."""
+    if "image" not in dropped_fields:
+        return False
+    ctype = str(node.get("class_type", ""))
+    if "Load" in ctype or any(hint in ctype for hint in _OUTPUT_CLASS_HINTS):
+        return False
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+        return False
+    # Never prune autogrow multi-image consumers or nodes that still receive other graph links.
+    if any(_is_autogrow_input_key(key) for key in inputs):
+        return False
+    ignored = ignore_link_fields or set()
+    return not any(
+        key not in ignored and isinstance(val, list) and len(val) >= 1 and isinstance(val[0], str)
+        for key, val in inputs.items()
+    )
+
+
+def _node_only_feeds_autogrow_slots(
+    graph: dict[str, Any],
+    node_id: str,
+    *,
+    protected_nodes: set[str],
+    visiting: set[str] | None = None,
+) -> bool:
+    """True when every downstream path from ``node_id`` terminates solely at autogrow slots."""
+    seen = visiting if visiting is not None else set()
+    if node_id in seen:
+        return False
+    seen.add(node_id)
+    found_consumer = False
+    for other_id, other in graph.items():
+        if not isinstance(other, dict):
+            continue
+        inputs = other.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        matched_fields = [
+            name
+            for name, val in inputs.items()
+            if isinstance(val, list) and len(val) >= 1 and val[0] == node_id
+        ]
+        if not matched_fields:
+            continue
+        found_consumer = True
+        for field_name in matched_fields:
+            if _is_autogrow_input_key(field_name):
+                continue
+            if (
+                field_name == "image"
+                and other_id not in protected_nodes
+                and _is_orphaned_unary_image_node(
+                    other, [field_name], ignore_link_fields={field_name}
+                )
+                and _node_only_feeds_autogrow_slots(
+                    graph, other_id, protected_nodes=protected_nodes, visiting=seen
+                )
+            ):
+                continue
+            return False
+    return found_consumer
+
+
+def _drop_loader(
+    graph: dict[str, Any],
+    node_id: str,
+    *,
+    protected_nodes: set[str] | None = None,
+) -> None:
+    """Remove a ``Load...`` node, orphaned autogrow-only unary image transforms, and their links.
 
     The consuming input has to be optional in ComfyUI (for example one slot of a multi-image
     input); a fixed input left without a link is reported by ComfyUI when the job is queued.
@@ -680,12 +872,31 @@ def _drop_loader(graph: dict[str, Any], node_id: str) -> None:
     node = graph.get(node_id)
     if not isinstance(node, dict) or "Load" not in str(node.get("class_type", "")):
         return
-    del graph[node_id]
-    for other in graph.values():
-        if not isinstance(other, dict):
+    protected = protected_nodes or set()
+    to_remove: deque[str] = deque([node_id])
+    removed: set[str] = set()
+    while to_remove:
+        cur_id = to_remove.popleft()
+        if cur_id in removed or cur_id not in graph:
             continue
-        inputs = other.get("inputs")
-        if not isinstance(inputs, dict):
-            continue
-        for name in [n for n, v in inputs.items() if isinstance(v, list) and v[:1] == [node_id]]:
-            del inputs[name]
+        removed.add(cur_id)
+        del graph[cur_id]
+        for other_id, other in list(graph.items()):
+            if other_id in removed or not isinstance(other, dict):
+                continue
+            inputs = other.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            dropped_fields = [
+                n for n, v in inputs.items() if isinstance(v, list) and v[:1] == [cur_id]
+            ]
+            if not dropped_fields:
+                continue
+            for name in dropped_fields:
+                del inputs[name]
+            if (
+                other_id not in protected
+                and _is_orphaned_unary_image_node(other, dropped_fields)
+                and _node_only_feeds_autogrow_slots(graph, other_id, protected_nodes=protected)
+            ):
+                to_remove.append(other_id)

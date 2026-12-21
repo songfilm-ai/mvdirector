@@ -1257,6 +1257,22 @@ class LLMConfig(_Section):
             "planning replies."
         ),
     )
+    max_retries: int | None = Field(
+        default=None,
+        ge=0,
+        le=10,
+        description=(
+            "Maximum transport retry attempts after transient errors (0 disables transport "
+            "retries; null uses the backend default)."
+        ),
+    )
+
+    @field_validator("max_retries", mode="before")
+    @classmethod
+    def _reject_bool_for_max_retries(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("llm.max_retries must be an integer, not a boolean.")
+        return value
 
     @field_validator("json_mode", mode="before")
     @classmethod
@@ -1402,6 +1418,18 @@ class PlanningConfig(_Section):
             "camera."
         ),
     )
+    max_broll_share: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum share of total song duration allowed for character-free b-roll cutaways in "
+            "'lipsync' and 'narrative' styles. Set to 0.0 to keep performers on screen in every "
+            "shot (converting non-singing beats to performance shots instead of empty-room "
+            "cutaways). None uses the default balanced cutaway budget."
+        ),
+    )
     audio_listen: Literal["auto", "always", "never"] = Field(
         default="auto",
         description=(
@@ -1450,6 +1478,20 @@ class PlanningConfig(_Section):
             "planning, prompt composition, and Vision QC without mutating manifest.json."
         ),
     )
+    stable_batch_cache_prefix: bool = Field(
+        default=False,
+        description=(
+            "Place per-batch continuity context outside the cacheable static prefix and enable "
+            "system-prompt caching during batched shot direction."
+        ),
+    )
+    shots_llm: LLMConfig | None = Field(
+        default=None,
+        description=(
+            "Optional secondary language model used for batched shot direction after the "
+            "visual bible and section beats are created."
+        ),
+    )
 
     @field_validator("learned_rules", mode="before")
     @classmethod
@@ -1465,7 +1507,9 @@ class PlanningConfig(_Section):
             return "log" if value else "off"
         return value
 
-    @field_validator("max_props", "opening_seconds", mode="before")
+    @field_validator(
+        "max_props", "opening_seconds", "max_lipsync_share", "max_broll_share", mode="before"
+    )
     @classmethod
     def _reject_bool_for_planning_number(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, bool):
@@ -1834,6 +1878,23 @@ class QCConfig(_Section):
             "recorded a hard failure, saving VLM latency and tokens on doomed takes."
         ),
     )
+    vision_transient_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description=(
+            "Maximum outer retry attempts after transient vision-check transport errors "
+            "(0 disables outer retries so a host fallback client can fail over immediately)."
+        ),
+    )
+
+    @field_validator("vision_transient_retries", mode="before")
+    @classmethod
+    def _reject_bool_for_vision_transient_retries(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("qc.vision_transient_retries must be an integer, not a boolean.")
+        return value
+
     face_backend: Literal["mediapipe", "insightface"] = Field(
         default="mediapipe",
         description=(
