@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from mvdirector.models import (
     AssetKind,
     CheckResult,
     CheckStatus,
+    FaceVisibilityMode,
     Framing,
     Manifest,
     QCReport,
@@ -37,29 +39,123 @@ from mvdirector.qc.common import (
 )
 from mvdirector.qc.faces import Face, FaceAnalyzer, IdentityReference, load_rgb
 from mvdirector.qc.remote import LocalQCBackends, RemoteImageQCResult, RemoteLocalQCExecutor
-from mvdirector.qc.scoring import aggregate, linear_score, skipped
+from mvdirector.qc.scoring import aggregate, floor_passing_score, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge
 
 log = logging.getLogger(__name__)
 
 _SHARPNESS_SIDE = 512
+_SHARPNESS_FOCAL_GRID = 4
 
 
-def sharpness(image: np.ndarray) -> float:
-    """Variance of the Laplacian of a downscaled grayscale copy; low means blurry."""
+def _laplacian_map(image: np.ndarray) -> np.ndarray | None:
+    """Return the discrete Laplacian of a downscaled grayscale copy, or ``None`` if too small."""
     gray = Image.fromarray(image).convert("L")
     gray.thumbnail((_SHARPNESS_SIDE, _SHARPNESS_SIDE))
     pixels = np.asarray(gray, dtype=np.float64)
     if pixels.shape[0] < 3 or pixels.shape[1] < 3:
-        return 0.0
-    laplacian = (
+        return None
+    return (
         -4.0 * pixels[1:-1, 1:-1]
         + pixels[:-2, 1:-1]
         + pixels[2:, 1:-1]
         + pixels[1:-1, :-2]
         + pixels[1:-1, 2:]
     )
-    return float(laplacian.var())
+
+
+def _focal_variance_from_laplacian(
+    laplacian: np.ndarray, *, grid: int = _SHARPNESS_FOCAL_GRID, full: float | None = None
+) -> float:
+    """Top-quartile tile floor of Laplacian variance (at least 25% of frame is this sharp)."""
+    if grid <= 1:
+        return float(laplacian.var()) if full is None else full
+    h, w = laplacian.shape
+    tile_h, tile_w = h // grid, w // grid
+    if tile_h < 2 or tile_w < 2:
+        return float(laplacian.var()) if full is None else full
+    tile_vars = sorted(
+        (
+            float(
+                laplacian[
+                    row * tile_h : (row + 1) * tile_h,
+                    col * tile_w : (col + 1) * tile_w,
+                ].var()
+            )
+            for row in range(grid)
+            for col in range(grid)
+        ),
+        reverse=True,
+    )
+    quartile_idx = max(1, len(tile_vars) // 4) - 1
+    return tile_vars[quartile_idx]
+
+
+def _sharpness_metrics(image: np.ndarray, *, include_focal: bool) -> tuple[float, float | None]:
+    """Compute full-frame (and optionally focal quartile) variance in a single Laplacian pass."""
+    laplacian = _laplacian_map(image)
+    if laplacian is None:
+        return 0.0, (0.0 if include_focal else None)
+    full = float(laplacian.var())
+    if not include_focal:
+        return full, None
+    return full, _focal_variance_from_laplacian(laplacian, full=full)
+
+
+def sharpness(image: np.ndarray) -> float:
+    """Variance of the Laplacian of a downscaled grayscale copy; low means blurry."""
+    full, _ = _sharpness_metrics(image, include_focal=False)
+    return full
+
+
+def focal_sharpness(image: np.ndarray, *, grid: int = _SHARPNESS_FOCAL_GRID) -> float:
+    """Top-quartile spatial tile sharpness floor for shallow depth-of-field compositions.
+
+    Measures the sharpest 25% floor on a ``grid x grid`` partition so crisp macro inserts and
+    close-ups over smooth bokeh backgrounds score accurately while remaining resistant to isolated
+    corner artifacts and genuinely soft/out-of-focus frames.
+    """
+    laplacian = _laplacian_map(image)
+    if laplacian is None:
+        return 0.0
+    return _focal_variance_from_laplacian(laplacian, grid=grid)
+
+
+def _round_metric(value: float) -> float:
+    return round(value, 2) if math.isfinite(value) else 0.0
+
+
+def _allows_shallow_dof_sharpness(compiled: CompiledAttempt) -> bool:
+    """True when intentional shallow depth-of-field bokeh is expected around the focal subject."""
+    return (
+        compiled.is_hands_detail or compiled.is_tight_insert or compiled.framing is Framing.CLOSE_UP
+    )
+
+
+def _expects_visible_face_for_sharpness_hint(
+    shot: Shot, compiled: CompiledAttempt, manifest: Manifest | None = None
+) -> bool:
+    """True when a sharpness failure fix hint may reference focusing on the singer's face."""
+    if not shot.type.shows_singer:
+        return False
+    if (
+        compiled.is_hands_detail
+        or compiled.is_tight_insert
+        or compiled.is_rear
+        or compiled.is_silhouette
+        or compiled.is_lower_body_detail
+    ):
+        return False
+    return not (
+        shot.type is ShotType.PERFORMANCE
+        and (
+            compiled.is_face_obscured
+            or compiled.face_visibility is FaceVisibilityMode.NONE
+            or compiled.is_overhead_wide
+            or compiled.is_distant
+            or (manifest is not None and _has_empty_cast_in_multichar_manifest(manifest, shot))
+        )
+    )
 
 
 _BROLL_MIN_FACE_CONFIDENCE = 0.80
@@ -375,6 +471,7 @@ class ImageQC:
         height, width = rgb.shape[:2]
         target_w, target_h = expected_size or (self._video.width, self._video.height)
         eff_margin = self._opening_margin(shot) if margin is None else margin
+        effective_pass = min(1.0, self._qc.pass_score + eff_margin)
         checks: list[CheckResult] = [
             dimensions_check(
                 width,
@@ -384,7 +481,12 @@ class ImageQC:
                 self._cfg.aspect_tolerance,
                 self._cfg.min_resolution_scale,
             ),
-            self._sharpness_check(rgb),
+            self._sharpness_check(
+                rgb,
+                pass_score=effective_pass,
+                allow_shallow_dof=_allows_shallow_dof_sharpness(eff_compiled),
+                expect_face=_expects_visible_face_for_sharpness_hint(shot, eff_compiled, manifest),
+            ),
         ]
         deferred_faces: list[Face] | None = None
         if shot.type.shows_singer:
@@ -600,17 +702,56 @@ class ImageQC:
             )
         ]
 
-    def _sharpness_check(self, image: np.ndarray) -> CheckResult:
-        value = sharpness(image)
-        score = linear_score(value, self._cfg.sharpness_bad, self._cfg.sharpness_good)
-        failed = value < self._cfg.sharpness_bad
+    def _sharpness_check(
+        self,
+        image: np.ndarray,
+        *,
+        pass_score: float | None = None,
+        allow_shallow_dof: bool = False,
+        expect_face: bool = True,
+    ) -> CheckResult:
+        full_value, focal_value = _sharpness_metrics(image, include_focal=allow_shallow_dof)
+        effective_value = (
+            max(full_value, focal_value)
+            if (allow_shallow_dof and focal_value is not None)
+            else full_value
+        )
+        failed = not math.isfinite(effective_value) or effective_value < self._cfg.sharpness_bad
+        eff_pass = (
+            self._qc.pass_score
+            if (pass_score is None or not math.isfinite(pass_score))
+            else pass_score
+        )
+        score = (
+            0.0
+            if failed
+            else floor_passing_score(
+                effective_value,
+                self._cfg.sharpness_bad,
+                self._cfg.sharpness_good,
+                eff_pass,
+            )
+        )
+        metrics: dict[str, float] = {"laplacian_variance": _round_metric(effective_value)}
+        if allow_shallow_dof and focal_value is not None:
+            metrics["full_frame_laplacian_variance"] = _round_metric(full_value)
+            metrics["focal_laplacian_variance"] = _round_metric(focal_value)
+        fix_hint = (
+            (
+                "Ask for sharp focus on the singer's face."
+                if expect_face
+                else "Ask for crisp, sharp focus on the primary subject and focal details."
+            )
+            if failed
+            else None
+        )
         return CheckResult(
             name="sharpness",
             status=CheckStatus.FAILED if failed else CheckStatus.PASSED,
             score=score,
             detail="image is blurry" if failed else "",
-            fix_hint="Ask for sharp focus on the singer's face." if failed else None,
-            metrics={"laplacian_variance": round(value, 2)},
+            fix_hint=fix_hint,
+            metrics=metrics,
         )
 
     def _face_checks(
