@@ -2554,6 +2554,7 @@ def regenerate_still(
                 shot_index = next(i for i, item in enumerate(manifest.shots) if item.id == shot_id)
                 shot_snapshot = target_shot.model_copy(deep=True)
                 attempts_before = len(target_shot.still.attempts)
+                staged_repair_paths: list[str] = []
                 if strategy == "repair":
                     locked_source = _resolve_repair_still_source(project, target_shot)
                     source_number = locked_source.number
@@ -2564,23 +2565,27 @@ def regenerate_still(
                     target_shot.still.repair_instruction = cleaned_instruction or None
                     target_shot.still.repair_source_attempt = source_number
                     if resolved_mask is not None:
-                        target_shot.still.param_overrides["repair_mask"] = _stage_repair_artifact(
+                        staged_mask = _stage_repair_artifact(
                             project,
                             shot_id,
                             resolved_mask[0],
                             inside_project=resolved_mask[1],
                             suffix="mask",
                         )
+                        target_shot.still.param_overrides["repair_mask"] = staged_mask
+                        staged_repair_paths.append(staged_mask)
                     else:
                         target_shot.still.param_overrides.pop("repair_mask", None)
                     if resolved_markup is not None:
-                        target_shot.still.param_overrides["repair_markup"] = _stage_repair_artifact(
+                        staged_markup = _stage_repair_artifact(
                             project,
                             shot_id,
                             resolved_markup[0],
                             inside_project=resolved_markup[1],
                             suffix="markup",
                         )
+                        target_shot.still.param_overrides["repair_markup"] = staged_markup
+                        staged_repair_paths.append(staged_markup)
                     else:
                         target_shot.still.param_overrides.pop("repair_markup", None)
                 else:
@@ -2614,12 +2619,11 @@ def regenerate_still(
                         shot_snapshot.model_dump(mode="json"),
                         target_shot.model_dump(mode="json"),
                     )
-                    if prep_diff:
+                    if prep_diff or staged_repair_paths:
                         project.merge_shot_updates(
-                            {shot_id: prep_diff},
-                            push_assets=bool(
-                                resolved_mask is not None or resolved_markup is not None
-                            ),
+                            {shot_id: prep_diff} if prep_diff else {},
+                            push_assets=bool(staged_repair_paths),
+                            extra_asset_paths=staged_repair_paths or None,
                         )
                 if hold_project_lock:
                     comfy.ping()

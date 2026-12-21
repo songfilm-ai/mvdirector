@@ -397,6 +397,50 @@ def test_regenerate_still_lock_free_uses_shot_scoped_merge_not_full_save(
     )
     assert ["s001"] in merge_calls
 
+    # R3-H1: Targeted push_paths storage MUST receive staged repair_mask even on lock-free
+    # repair and even when overwriting the same deterministic assets/repairs/s001_mask.png path.
+    pushed_batches: list[list[str]] = []
+
+    class _TargetedStorage:
+        def pull(self) -> None:
+            pass
+
+        def push(self) -> None:
+            pushed_batches.append(["__FULL_PUSH__"])
+
+        def push_paths(self, paths: list[str]) -> bool:
+            pushed_batches.append(list(paths))
+            return True
+
+    proj.storage = _TargetedStorage()  # type: ignore[assignment]
+    ext_mask = tmp_path / "ext_mask.png"
+    ext_mask.write_bytes(still_file.read_bytes())
+    with pytest.raises(RuntimeError, match="stop after prep"):
+        mvd_api.repair_still(
+            proj,
+            "s001",
+            "brighten rim light",
+            mask=ext_mask,
+            skip_preflight=True,
+            hold_project_lock=False,
+        )
+    assert any("assets/repairs/s001_mask.png" in batch for batch in pushed_batches), pushed_batches
+
+    # Retry with a fresh external mask overwriting the same deterministic path
+    pushed_batches.clear()
+    ext_mask2 = tmp_path / "ext_mask_v2.png"
+    ext_mask2.write_bytes(still_file.read_bytes())
+    with pytest.raises(RuntimeError, match="stop after prep"):
+        mvd_api.repair_still(
+            proj,
+            "s001",
+            "brighten rim light",
+            mask=ext_mask2,
+            skip_preflight=True,
+            hold_project_lock=False,
+        )
+    assert any("assets/repairs/s001_mask.png" in batch for batch in pushed_batches), pushed_batches
+
 
 def test_direct_shots_passes_performer_presence_directive_when_zero_broll() -> None:
     captured_prompts: list[str] = []

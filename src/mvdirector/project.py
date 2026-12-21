@@ -120,6 +120,10 @@ def _collect_shot_update_asset_paths(
                 for att in attempts:
                     if isinstance(att, Mapping):
                         _add(att.get("path"))
+            param_overrides = asset.get("param_overrides")
+            if isinstance(param_overrides, Mapping):
+                for key in ("repair_mask", "repair_markup"):
+                    _add(param_overrides.get(key))
     return paths
 
 
@@ -374,6 +378,7 @@ class Project:
         refresh_reviews_for: Collection[str] | None = None,
         add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
+        extra_asset_paths: Collection[str] | None = None,
         lock_wait_seconds: float = 15.0,
         return_manifest: Literal[True] = True,
     ) -> Manifest: ...
@@ -387,6 +392,7 @@ class Project:
         refresh_reviews_for: Collection[str] | None = None,
         add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
+        extra_asset_paths: Collection[str] | None = None,
         lock_wait_seconds: float = 15.0,
         return_manifest: Literal[False],
     ) -> Manifest | None: ...
@@ -400,6 +406,7 @@ class Project:
         refresh_reviews_for: Collection[str] | None = None,
         add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
+        extra_asset_paths: Collection[str] | None = None,
         lock_wait_seconds: float = 15.0,
         return_manifest: bool,
     ) -> Manifest | None: ...
@@ -412,6 +419,7 @@ class Project:
         refresh_reviews_for: Collection[str] | None = None,
         add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
+        extra_asset_paths: Collection[str] | None = None,
         lock_wait_seconds: float = 15.0,
         return_manifest: bool = True,
     ) -> Manifest | None:
@@ -447,6 +455,14 @@ class Project:
             push_paths_fn = getattr(self.storage, "push_paths", None)
             if callable(push_paths_fn):
                 touched_paths = _collect_shot_update_asset_paths(shot_field_updates)
+                if extra_asset_paths:
+                    seen_touched = set(touched_paths)
+                    for raw_path in extra_asset_paths:
+                        if isinstance(raw_path, str):
+                            cleaned_extra = raw_path.strip().lstrip("/")
+                            if cleaned_extra and cleaned_extra not in seen_touched:
+                                seen_touched.add(cleaned_extra)
+                                touched_paths.append(cleaned_extra)
                 pushed_targeted = push_paths_fn(touched_paths)
                 if pushed_targeted is False:
                     self.storage.push()
