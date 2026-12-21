@@ -177,6 +177,46 @@ class TestSectionMarkerOverrides:
         assert updated[3].start == 50.0 and updated[3].end == 62.0
         assert updated[3].timing_source == "manual"
 
+    def test_apply_section_marker_overrides_rejects_markers_out_of_lyric_order(self):
+        def line(section: str, start: float, end: float) -> LyricLine:
+            return LyricLine(
+                text="la la la", section=section, start=start, end=end, timing_source="aligned"
+            )
+
+        lines = [
+            line("Verse", 10.0, 12.0),
+            line("Verse", 12.0, 14.0),
+            line("Chorus", 20.0, 22.0),
+            line("Chorus", 22.0, 24.0),
+        ]
+        # A Chorus marker placed before the (earlier-sung) Verse's marker would scramble lyric
+        # order; it is skipped and reported instead of applied.
+        out_of_order, unmatched = apply_section_marker_overrides_with_report(
+            lines, [("Verse", 50.0, 60.0), ("Chorus", 1.0, 5.0)], duration=100.0
+        )
+        assert unmatched == ["Chorus"]
+        assert [(ln.start, ln.end) for ln in out_of_order[2:]] == [(20.0, 22.0), (22.0, 24.0)]
+        assert out_of_order[0].start == 50.0 and out_of_order[0].timing_source == "manual"
+
+        # Overlapping markers: the later section may not start inside the earlier marked span.
+        overlapping, unmatched_overlap = apply_section_marker_overrides_with_report(
+            lines, [("Verse", 10.0, 30.0), ("Chorus", 15.0, 25.0)], duration=100.0
+        )
+        assert unmatched_overlap == ["Chorus"]
+        starts = [ln.start for ln in overlapping if ln.timing_source == "manual"]
+        assert starts == sorted(starts)
+
+        # Touching boundaries (end == next start) and an unordered marker list for repeated
+        # sections still apply, in time order.
+        repeated = [line("Chorus", 1.0, 2.0), line("Verse", 3.0, 4.0), line("Chorus", 5.0, 6.0)]
+        applied, unmatched_rep = apply_section_marker_overrides_with_report(
+            repeated,
+            [("Chorus", 40.0, 50.0), ("Verse", 20.0, 30.0), ("Chorus", 10.0, 20.0)],
+            duration=100.0,
+        )
+        assert unmatched_rep == []
+        assert [(ln.start, ln.end) for ln in applied] == [(10.0, 20.0), (20.0, 30.0), (40.0, 50.0)]
+
     def test_apply_section_marker_overrides_affine_shift_and_stretch_preserves_gaps(self):
         # Two aligned lines separated by a 2.0s instrumental pause inside a 10.0s Chorus.
         lines = [

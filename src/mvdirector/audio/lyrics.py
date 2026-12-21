@@ -2403,6 +2403,10 @@ def _spread_over_windows(lines: list[LyricLine], windows: list[TimeSpan]) -> lis
     return result
 
 
+# Slack for hand-entered marker boundaries that touch (end of one == start of the next).
+_SECTION_MARKER_ORDER_TOLERANCE_S = 0.05
+
+
 def apply_section_marker_overrides_with_report(
     lines: list[LyricLine],
     markers: Sequence[tuple[str, float, float]],
@@ -2412,7 +2416,10 @@ def apply_section_marker_overrides_with_report(
 
     Consecutive runs of ``LyricLine`` sharing a section label are matched in order against
     ``markers`` (case-insensitive whitespace-normalized label matching, consuming each marker at
-    most once so repeated sections like two Choruses align cleanly).
+    most once so repeated sections like two Choruses align cleanly). Matched spans must follow
+    lyric order: a marker that would start before the end of an earlier-applied marker span (for
+    example a Chorus marker placed before the preceding Verse's marker, or two overlapping
+    markers) is skipped and reported as unmatched rather than producing out-of-order timings.
 
     When a matched section already carries valid, monotonic existing line timings (with positive
     overall span), those timings are affinely shifted and stretched into ``[start, end]`` so
@@ -2502,17 +2509,27 @@ def apply_section_marker_overrides_with_report(
 
     result = list(lines)
     used_orig_indices: set[int] = set()
+    # End of the latest marker span applied so far, in lyric order. A marker that would place a
+    # later lyric section before (or overlapping) an earlier marked one contradicts the lyric
+    # order, so it is skipped and reported as unmatched instead of scrambling line timings.
+    last_marker_end: float | None = None
     for sec_key, run_start, run_end in runs:
         if not sec_key:
             continue
         matched_marker: tuple[int, str, str, float, float] | None = None
         for candidate in clean_markers:
-            orig_idx, _, m_label, _, _ = candidate
-            if orig_idx in used_orig_indices:
+            orig_idx, _, m_label, cand_start, _ = candidate
+            if orig_idx in used_orig_indices or m_label != sec_key:
                 continue
-            if m_label == sec_key:
+            if (
+                last_marker_end is not None
+                and cand_start < last_marker_end - _SECTION_MARKER_ORDER_TOLERANCE_S
+            ):
+                continue
+            # Earliest order-consistent span wins, so an unordered marker list still maps
+            # repeated sections (Chorus 1, Chorus 2) onto their runs in time order.
+            if matched_marker is None or cand_start < matched_marker[3]:
                 matched_marker = candidate
-                break
         if matched_marker is None:
             continue
         orig_idx, _, _, span_start, span_end = matched_marker
@@ -2595,6 +2612,7 @@ def apply_section_marker_overrides_with_report(
 
         if valid_span:
             used_orig_indices.add(orig_idx)
+            last_marker_end = span_end
             for i, updated_line in updated_run:
                 result[i] = updated_line
 

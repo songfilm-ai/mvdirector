@@ -205,7 +205,7 @@ classDiagram
 | `beats[]`, `bars[]` | Beat times and bar start times in seconds. Bars are every `beats_per_bar` beats. |
 | `bar_intensity[]` | Mean loudness of each bar, scaled so the loudest bar is 1.0. |
 | `vocal_windows[]` | Spans where the vocal stem is active (`start`, `end`). |
-| `lyric_lines[]` | Each lyric line with its `section`, `start`, `end` and `timing_source`: `aligned` (from word timestamps), `estimated` or `none`. |
+| `lyric_lines[]` | Each lyric line with its `section`, `start`, `end` and `timing_source`: `aligned` (from word timestamps), `manual` (re-timed by a `music.section_markers` override), `estimated` or `none`. Downstream timing logic treats `manual` like `aligned`. |
 
 ```mermaid
 classDiagram
@@ -318,7 +318,7 @@ classDiagram
 
 1. Load the mix and the vocal stem as mono at 22,050 Hz with `librosa`.
 
-2. Track beats with `librosa.beat.beat_track`, on the drum stem if one is configured and on the mix otherwise. Bars are every `beats_per_bar` beats (default 4), assuming the first beat is a downbeat. `librosa` has no downbeat detector, so the bar phase can be off by a beat or two.
+2. Track beats with `librosa.beat.beat_track`, on the drum stem if one is configured and on the mix otherwise. Bars are every `beats_per_bar` beats (default 4), assuming the first beat is a downbeat. `librosa` has no downbeat detector, so the bar phase can be off by a beat or two. Because `beat_track`'s scalar tempo is quantized to hop-frame lag bins, the reported tempo is refined from the beat grid: the mean of inlier inter-beat intervals (within ±15% of the median), used only when it agrees with the raw tempo within ±15%.
 
 3. Compute an RMS envelope per 512-sample hop. Bar intensity is the mean mix RMS per bar, scaled so the loudest bar is 1.0.
 
@@ -331,6 +331,8 @@ classDiagram
 7. Align lines to words. `difflib.SequenceMatcher` matches lyric tokens to transcribed tokens, so transcription mistakes never change the lyric text. A matched line takes the earliest start and latest end of its words (`aligned`).
 
 8. Estimate the rest. Runs of untimed lines share the gap between their timed neighbors in proportion to text length. If no line was aligned, lines are spread across the vocal windows by length (`estimated`).
+
+9. Apply `music.section_markers`. Each `{label, start, end}` marker re-times the next run of lines under a matching `[Section]` header (case- and whitespace-insensitive; repeated sections consume markers in time order). Lines that already have monotonic timings are shifted and stretched into the span, keeping their relative spacing; otherwise they are spread by syllable weight. Re-timed lines get `timing_source: manual`. A marker that matches no section, falls outside the track, or would place a section before or inside an earlier marked span is skipped and logged as unmatched.
 
 Weak points to know about: the bar phase assumption, vocal-stem bleed that marks instrumental passages as sung, and the lower precision of estimated lyric timing. Check `vocal_windows` and `lyric_lines` in `analysis.json` after a first run.
 
@@ -734,6 +736,7 @@ Configuration lives in `project.yaml` and is validated by pydantic models in `co
 | `video.handle_seconds` | `0.25` | Extra audio and video on each side of a shot. |
 | `video.frame_multiple`, `frame_offset` | `8`, `1` | Frame count rule: `multiple * n + offset` (LTX `8, 1`; Wan/Hunyuan `4, 1`; MiniMax/exact `1, 0`). |
 | `video.beats_per_bar` | `4` | Bar length in beats. |
+| `music.section_markers` | `[]` | Up to 64 `{label, start, end}` section time ranges (seconds, `end > start`, ≤ 24 h) that override automatic lyric timing for the matching `[Section]` header during `mvd analyze`. Labels are stripped of control and bidi characters. |
 | `video.cut_mode` | `bars` | `bars` cuts on musical bar lines; `phrases` cuts on vocal windows and lyric sections (e.g. for 5–15s MiniMax H3 clips). |
 | `video.dynamic_pacing` | `false` | When `true`, cut faster on high-intensity bars and snap cuts to lyric section transitions. |
 | `video.lipsync_min_vocal_fraction` | `0.25` | Share of a shot that must be sung to make it lip-sync. |
