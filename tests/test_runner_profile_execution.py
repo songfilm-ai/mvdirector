@@ -329,7 +329,7 @@ def test_sort_for_cache_batches_by_profile_and_sequential_frees_only_on_switch(
     router = ProfileRouter.from_templates(templates, project.config)
 
     sorted_stills = ShotRunner._sort_for_cache(shots, AssetKind.STILL, router=router)
-    assert [s.id for s in sorted_stills] == ["s002", "s001", "s003"]
+    assert [s.id for s in sorted_stills] == ["s001", "s003", "s002"]
     sorted_vids = ShotRunner._sort_for_cache(
         shots, AssetKind.VIDEO, video=project.config.video, router=router
     )
@@ -348,13 +348,13 @@ def test_sort_for_cache_batches_by_profile_and_sequential_frees_only_on_switch(
     )
     runner.run([AssetKind.STILL, AssetKind.VIDEO])
 
-    # Renders: still_a(s002), still_b(s001), still_b(s003) -> 1 transition;
+    # Renders: still_b(s001), still_b(s003), still_a(s002) -> 1 transition (Shot 1 profile first);
     # phase boundary still->video -> 1 transition (NO double-fire on first video);
     # vid_a(s002), vid_b(s001), vid_b(s003) -> 1 transition. Total = 3.
     assert [dest.name for _, dest, _ in comfy.runs] == [
-        "s002_a01.png",
         "s001_a01.png",
         "s003_a01.png",
+        "s002_a01.png",
         "s002_a01.mp4",
         "s001_a01.mp4",
         "s003_a01.mp4",

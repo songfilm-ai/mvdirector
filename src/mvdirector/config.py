@@ -315,6 +315,45 @@ class PrepareConfig(_Section):
 Genre = Literal["auto", "pop", "ballad", "rock", "dance_pop", "edm", "hiphop"]
 
 
+_SECTION_MARKER_WHITESPACE_CTRL_RE = re.compile(r"[\r\n\t\x85\u2028\u2029]")
+_SECTION_MARKER_STRIP_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+class SectionMarkerOverride(_Section):
+    """User-supplied section time range overriding automatic lyric/section alignment."""
+
+    label: str = Field(min_length=1, max_length=120)
+    start: float = Field(ge=0.0, le=86400.0, allow_inf_nan=False)
+    end: float = Field(gt=0.0, le=86400.0, allow_inf_nan=False)
+
+    @field_validator("label")
+    @classmethod
+    def _clean_label(cls, value: str) -> str:
+        spaced = _SECTION_MARKER_WHITESPACE_CTRL_RE.sub(" ", value)
+        stripped = _SECTION_MARKER_STRIP_RE.sub("", spaced)
+        cleaned = " ".join(stripped.split())
+        if not cleaned:
+            raise ValueError("Section marker label must not be blank.")
+        return cleaned
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _reject_bool_time(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Section marker timestamps must be numbers, not booleans.")
+        return value
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> SectionMarkerOverride:
+        if self.end <= self.start:
+            raise ValueError(
+                f"Section marker {self.label!r} must have end ({self.end}) > start ({self.start})."
+            )
+        return self
+
+
 class MusicConfig(_Section):
     """What the artist knows about the song: genre, tempo and key.
 
@@ -341,6 +380,14 @@ class MusicConfig(_Section):
         default=None,
         description=(
             "Known key such as 'F major', 'A minor', 'Am' or 'Bb' (overrides the detected key)."
+        ),
+    )
+    section_markers: list[SectionMarkerOverride] = Field(
+        default_factory=list,
+        max_length=64,
+        description=(
+            "Optional ordered user-specified section boundaries ({label, start, end} in seconds) "
+            "that override automatic lyric/section timing during analysis and planning."
         ),
     )
 

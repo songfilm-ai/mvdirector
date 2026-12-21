@@ -930,7 +930,7 @@ def _aligned_phrase_lines(analysis: Analysis) -> list[tuple[float, float]]:
         if ln.start is not None
         and ln.end is not None
         and ln.end > ln.start
-        and ln.timing_source == "aligned"
+        and ln.timing_source in ("aligned", "manual")
     )
 
 

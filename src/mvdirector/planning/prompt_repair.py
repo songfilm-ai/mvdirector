@@ -389,7 +389,7 @@ def _run_pass_a_deterministic_repair(
         analysis is not None
         and any(
             ln.text.strip()
-            and ln.timing_source == "aligned"
+            and ln.timing_source in ("aligned", "manual")
             and ln.start is not None
             and ln.end is not None
             and ln.end > ln.start

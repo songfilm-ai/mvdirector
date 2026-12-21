@@ -611,7 +611,7 @@ def _aligned_lyric_spans(analysis: Analysis) -> list[TimeSpan]:
         TimeSpan(start=ln.start, end=ln.end)
         for ln in analysis.lyric_lines
         if (
-            ln.timing_source == "aligned"
+            ln.timing_source in ("aligned", "manual")
             and ln.start is not None
             and ln.end is not None
             and ln.end > ln.start
@@ -636,8 +636,10 @@ def _effective_aligned_lyric_spans(analysis: Analysis) -> list[TimeSpan]:
         for ln in analysis.lyric_lines
         if ln.start is not None and ln.end is not None and ln.end > ln.start
     ]
-    aligned_line_count = sum(1 for ln in timed_lines if ln.timing_source == "aligned")
-    estimated_line_count = sum(1 for ln in timed_lines if ln.timing_source != "aligned")
+    aligned_line_count = sum(1 for ln in timed_lines if ln.timing_source in ("aligned", "manual"))
+    estimated_line_count = sum(
+        1 for ln in timed_lines if ln.timing_source not in ("aligned", "manual")
+    )
     if estimated_line_count > 0 and timed_lines and (aligned_line_count / len(timed_lines)) < 0.50:
         return []
     if not analysis.vocal_windows:
