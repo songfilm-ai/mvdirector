@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-21
+
+Patch release: lyric timing fixes (#216). No config or schema changes.
+
+### Fixed
+
+- **Section markers before estimation:** `analyze_project` now applies `music.section_markers` *before* spreading untimed lyric lines, so estimated lines fill the gaps around the manual sections instead of being computed first and then overwritten.
+- **Untimed-line estimation (`estimate_missing_timings`):** vocal windows are normalized (non-finite/empty spans dropped, overlaps merged) and untimed runs are spread only across genuine vocal activity inside their gap. Short (≤1 s) padding or reverb tails that merely cross a gap boundary are ignored. Out-of-order or straddling anchors no longer collapse unrelated gaps or leapfrog past their neighbours.
+- **Silent intros/outros:** a trailing untimed run after the last word-aligned line stays inside the detected vocal windows instead of being smeared across an instrumental outro. The song `duration` (new keyword argument) bounds the run only when the controlling anchor is a manual section marker or no vocal windows exist.
+- Line ends are cumulative and clamped, so floating-point drift can't push the last line past its gap or produce `end < start`.
+
 ## [2.4.0] - 2026-12-21
 
 Minor release: fixes from the non-QC beta QA report (#212) — user section boundaries, more accurate tempo, multi-singer tuning, cleaner exclusions, and fewer false preflight prop warnings. Adds an optional `music.section_markers` config field and a `manual` lyric `timing_source`; existing projects and `analysis.json` files load unchanged.
