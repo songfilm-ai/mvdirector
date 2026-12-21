@@ -2347,8 +2347,15 @@ def estimate_missing_timings(
         return _spread_over_windows(lines, windows)
 
     result = list(lines)
-    end_candidates = [w.end for w in windows] + [ln.end for ln in lines if ln.end is not None]
-    if not windows and duration is not None and math.isfinite(duration) and duration > 0.0:
+    timed_line_ends = [ln.end for ln in lines if ln.end is not None]
+    end_candidates = [w.end for w in windows] + timed_line_ends
+    max_timed_end = max(timed_line_ends, default=0.0)
+    if (
+        duration is not None
+        and math.isfinite(duration)
+        and duration > 0.0
+        and (not windows or max(end_candidates, default=0.0) <= max_timed_end)
+    ):
         end_candidates.append(float(duration))
     song_end = max(end_candidates)
     index = 0

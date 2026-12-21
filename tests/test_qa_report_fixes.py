@@ -859,3 +859,23 @@ class TestStillCacheSortPreservesTimelineOrder:
         # Shot 1's profile ("z_hero_still") runs first in index order [1, 3],
         # then Shot 2's profile ("a_broll_t2i") runs in index order [2, 4] (1 swap total).
         assert [s.index for s in ordered] == [1, 3, 2, 4]
+
+
+def test_estimate_missing_timings_uses_duration_when_marker_exceeds_vocal_windows():
+    from mvdirector.audio.lyrics import estimate_missing_timings
+    from mvdirector.models import TimeSpan
+
+    lines = [
+        LyricLine(
+            text="First section line",
+            section="Verse",
+            start=0.0,
+            end=25.0,
+            timing_source="manual",
+        ),
+        LyricLine(text="Trailing untimed outro line", section="Outro"),
+    ]
+    out = estimate_missing_timings(lines, [TimeSpan(start=0.0, end=20.0)], duration=60.0)
+    assert out[1].timing_source == "estimated"
+    assert out[1].start == 25.0
+    assert out[1].end == 60.0
