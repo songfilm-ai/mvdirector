@@ -405,7 +405,8 @@ def resolve_still_and_references(
             if sec_sheet:
                 sec_path = project.path(sec_sheet)
                 if sec_path.is_file():
-                    extra_references.append((sec_char.name or sec_id or "performer", sec_path))
+                    label = sec_char.name or sec_id or "performer"
+                    extra_references.append((f"Character: {label}", sec_path))
 
     for prop in manifest.visual_bible.resolve_props(shot.props):
         if prop.plate:

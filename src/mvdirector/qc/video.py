@@ -794,7 +794,14 @@ class VideoQC:
         if presence < 0.50 or valid.size < 6:
             return None
         base_open = float(np.median(valid[: min(3, valid.size)]))
-        open_std = float(np.std(valid))
+        # Compute dispersion over a bounded ~1-second sliding window (24 frames at 24fps)
+        # so 4-6s clips do not dilute 0.25-0.35s talking bursts via 1/sqrt(N) averaging.
+        win = min(valid.size, 24)
+        if valid.size <= win:
+            open_std = float(np.std(valid))
+        else:
+            windows = np.lib.stride_tricks.sliding_window_view(valid, win)
+            open_std = float(np.max(np.std(windows, axis=1)))
         open_threshold = base_open + self._cfg.mouth_leak_delta_max
         severe_threshold = base_open + (self._cfg.mouth_leak_delta_max * 1.5)
         open_frames = int(np.sum(valid >= open_threshold))
@@ -804,6 +811,9 @@ class VideoQC:
         # micro-smile passes while real sub-second silent-shot talking leaks still hard-fail.
         min_sustained_frames = min(6, max(3, int(math.ceil(valid.size * 0.06))))
         sustained_open = open_frames >= min_sustained_frames or severe_open_frames >= 3
+        # Also catch a jaw that opens past threshold early and stays held open across most
+        # of the clip (where per-window std collapses to ~0 once held steady).
+        sustained_held_open = open_frames >= max(min_sustained_frames, valid.size // 2)
         # Measure peak opening at the sustained-frame order statistic rather than a fixed
         # 95th percentile so 6-second (145-frame) clips do not dilute 0.25-0.35s talking bursts.
         peak_k = 3 if severe_open_frames >= 3 else min_sustained_frames
@@ -811,7 +821,7 @@ class VideoQC:
         open_delta = max(0.0, peak_open - base_open)
         leaked = (
             open_delta >= self._cfg.mouth_leak_delta_max
-            and open_std >= self._cfg.mouth_leak_std_max
+            and (open_std >= self._cfg.mouth_leak_std_max or sustained_held_open)
             and sustained_open
         )
         return CheckResult(

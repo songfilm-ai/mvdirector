@@ -519,6 +519,9 @@ class WorkflowTemplate:
         bound_nodes = {
             target.node for param in values for target in self.bindings.inputs.get(param, ())
         }
+        protected_nodes = set(bound_nodes)
+        if self.bindings.output.node:
+            protected_nodes.add(self.bindings.output.node)
         for param in self.bindings.inputs.keys() - values.keys():
             # On video workflows ("image" supplies the starting still), an unbound optional
             # "reference_image" or "audio" loader (e.g. b-roll or non-lipsync shots) should be
@@ -532,7 +535,7 @@ class WorkflowTemplate:
             if optional_loader and param not in self.bindings.required:
                 for target in self.bindings.inputs[param]:
                     if target.node not in bound_nodes:
-                        _drop_loader(graph, target.node)
+                        _drop_loader(graph, target.node, protected_nodes=protected_nodes)
         _compact_autogrow_image_inputs(graph)
         return prune_switch_branches(graph, output_node=self.bindings.output.node)
 
@@ -781,7 +784,16 @@ def _compact_autogrow_image_inputs(graph: dict[str, Any]) -> None:
                 inputs[f"{prefix}{new_idx}"] = val
 
 
-def _is_orphaned_unary_image_node(node: dict[str, Any], dropped_fields: Sequence[str]) -> bool:
+def _is_autogrow_input_key(key: str) -> bool:
+    return any(pattern.match(key) is not None for pattern, _, _ in _AUTOGROW_IMAGE_KEY_SPECS)
+
+
+def _is_orphaned_unary_image_node(
+    node: dict[str, Any],
+    dropped_fields: Sequence[str],
+    *,
+    ignore_link_fields: set[str] | None = None,
+) -> bool:
     """True when ``node`` is an intermediate unary image transform left without its image input."""
     if "image" not in dropped_fields:
         return False
@@ -792,20 +804,67 @@ def _is_orphaned_unary_image_node(node: dict[str, Any], dropped_fields: Sequence
     if not isinstance(inputs, dict):
         return False
     # Never prune autogrow multi-image consumers or nodes that still receive other graph links.
-    if any(
-        pattern.match(key) is not None
-        for key in inputs
-        for pattern, _, _ in _AUTOGROW_IMAGE_KEY_SPECS
-    ):
+    if any(_is_autogrow_input_key(key) for key in inputs):
         return False
+    ignored = ignore_link_fields or set()
     return not any(
-        isinstance(val, list) and len(val) >= 1 and isinstance(val[0], str)
-        for val in inputs.values()
+        key not in ignored and isinstance(val, list) and len(val) >= 1 and isinstance(val[0], str)
+        for key, val in inputs.items()
     )
 
 
-def _drop_loader(graph: dict[str, Any], node_id: str) -> None:
-    """Remove a ``Load...`` node, orphaned unary image transforms, and inputs that read from them.
+def _node_only_feeds_autogrow_slots(
+    graph: dict[str, Any],
+    node_id: str,
+    *,
+    protected_nodes: set[str],
+    visiting: set[str] | None = None,
+) -> bool:
+    """True when every downstream path from ``node_id`` terminates solely at autogrow slots."""
+    seen = visiting if visiting is not None else set()
+    if node_id in seen:
+        return False
+    seen.add(node_id)
+    found_consumer = False
+    for other_id, other in graph.items():
+        if not isinstance(other, dict):
+            continue
+        inputs = other.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        matched_fields = [
+            name
+            for name, val in inputs.items()
+            if isinstance(val, list) and len(val) >= 1 and val[0] == node_id
+        ]
+        if not matched_fields:
+            continue
+        found_consumer = True
+        for field_name in matched_fields:
+            if _is_autogrow_input_key(field_name):
+                continue
+            if (
+                field_name == "image"
+                and other_id not in protected_nodes
+                and _is_orphaned_unary_image_node(
+                    other, [field_name], ignore_link_fields={field_name}
+                )
+                and _node_only_feeds_autogrow_slots(
+                    graph, other_id, protected_nodes=protected_nodes, visiting=seen
+                )
+            ):
+                continue
+            return False
+    return found_consumer
+
+
+def _drop_loader(
+    graph: dict[str, Any],
+    node_id: str,
+    *,
+    protected_nodes: set[str] | None = None,
+) -> None:
+    """Remove a ``Load...`` node, orphaned autogrow-only unary image transforms, and their links.
 
     The consuming input has to be optional in ComfyUI (for example one slot of a multi-image
     input); a fixed input left without a link is reported by ComfyUI when the job is queued.
@@ -813,6 +872,7 @@ def _drop_loader(graph: dict[str, Any], node_id: str) -> None:
     node = graph.get(node_id)
     if not isinstance(node, dict) or "Load" not in str(node.get("class_type", "")):
         return
+    protected = protected_nodes or set()
     to_remove: deque[str] = deque([node_id])
     removed: set[str] = set()
     while to_remove:
@@ -834,5 +894,9 @@ def _drop_loader(graph: dict[str, Any], node_id: str) -> None:
                 continue
             for name in dropped_fields:
                 del inputs[name]
-            if _is_orphaned_unary_image_node(other, dropped_fields):
+            if (
+                other_id not in protected
+                and _is_orphaned_unary_image_node(other, dropped_fields)
+                and _node_only_feeds_autogrow_slots(graph, other_id, protected_nodes=protected)
+            ):
                 to_remove.append(other_id)

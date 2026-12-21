@@ -109,11 +109,24 @@ _CLOSEUP_LOWER_BODY_STAGING_RE = re.compile(
 _BACKGROUND_CROWD_RE = re.compile(
     r"\b(?:"
     r"crowds?"
+    r"|crowded"
     r"|bystanders?"
     r"|passersby"
     r"|onlookers?"
     r"|spectators?"
-    r"|audience"
+    r"|audiences?"
+    r"|patrons?"
+    r"|fans?"
+    r"|partygoers?"
+    r"|clubgoers?"
+    r"|shoppers?"
+    r"|tourists?"
+    r"|choir"
+    r"|bandmates?"
+    r"|bartenders?"
+    r"|waiters?"
+    r"|waitress(?:es)?"
+    r"|baristas?"
     r"|congregations?"
     r"|neighbors?"
     r"|workers?"
@@ -869,10 +882,14 @@ def _condense_appearance_anchor(text: str, *, max_words: int = 14) -> str:
         if picked and used_words + cw > max_words:
             break
         if not picked and cw > max_words:
-            return " ".join(clause.split()[:max_words]).rstrip(",;:")
+            head = " ".join(clause.split()[:max_words]).rstrip(",;:")
+            return _strip_dangling_tail(head) or head
         picked.append(clause)
         used_words += cw
-    return ", ".join(picked) if picked else " ".join(words[:max_words]).rstrip(",;:")
+    if picked:
+        return ", ".join(picked)
+    head = " ".join(words[:max_words]).rstrip(",;:")
+    return _strip_dangling_tail(head) or head
 
 
 def _still_extra_char_words(resolved: ResolvedShotIntent) -> int:
@@ -1045,16 +1062,20 @@ def render_still_prompt_with_report(
     sketch_guidance: str = "",
     prompt_cue: str | None = None,
     aspect: str = "16:9",
+    end_frame_note: str = "",
 ) -> tuple[str, list[ClampRecord]]:
     """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
     base_words = dialect.still_word_budget if dialect is not None else 135
-    max_words = base_words + _still_extra_char_words(resolved)
+    cleaned_end_note = _polish_hygiene(end_frame_note) if end_frame_note else ""
+    max_words = base_words + _still_extra_char_words(resolved) + (25 if cleaned_end_note else 0)
     max_chars = dialect.max_prompt_chars if dialect is not None else None
     weak_at = dialect.weak_at if dialect is not None else ()
 
     # Explicit raw override bypasses structured re-synthesis (still sanitized & char-capped).
     if resolved.raw_still_override:
         raw_out = _polish_hygiene(resolved.raw_still_override)
+        if cleaned_end_note:
+            raw_out = f"{_ensure_period(raw_out)} {_ensure_period(cleaned_end_note)}".strip()
         return (trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out), []
 
     notation = (
@@ -1228,6 +1249,14 @@ def render_still_prompt_with_report(
                     label=key,
                 )
             )
+    if cleaned_end_note:
+        ordered_clauses.append(
+            BudgetClause(
+                text=cleaned_end_note,
+                tier="governed",
+                label="end_frame",
+            )
+        )
 
     return fit_prompt_budget_with_report(ordered_clauses, max_words=max_words, max_chars=max_chars)
 
@@ -1679,25 +1708,20 @@ def render_end_frame_prompt(
     reference_notation: str | None = None,
 ) -> str:
     """Compile a coherent end-frame still prompt for first-last-frame video workflows."""
-    base = render_still_prompt(
-        resolved,
-        dialect=dialect,
-        bound_references=bound_references,
-        bound_prop_names=bound_prop_names,
-        reference_notation=reference_notation,
-    )
     ending_note = (
         f"End-frame moment completing the motion: {resolved.motion_action}"
         if resolved.motion_action
         else "End-frame moment holding consistent wardrobe, lighting, and location."
     )
-    max_words = (
-        (dialect.still_word_budget if dialect is not None else 135)
-        + _still_extra_char_words(resolved)
-        + 15
+    rendered, _ = render_still_prompt_with_report(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        reference_notation=reference_notation,
+        end_frame_note=ending_note,
     )
-    max_chars = dialect.max_prompt_chars if dialect is not None else None
-    return fit_prompt_budget([base, ending_note], max_words=max_words, max_chars=max_chars)
+    return rendered
 
 
 def render_negative_prompt(

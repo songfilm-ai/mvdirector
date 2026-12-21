@@ -1144,7 +1144,14 @@ def _build_shot_dynamic_spec(
             from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
 
             vis_names = join_names([c.name or cid or "performer" for cid, c, _ in visible])
-            if _BACKGROUND_CROWD_RE.search(active_still):
+            if shot.allow_cuts:
+                lines.append(
+                    f"Visible cast parity: across this multi-cut sequence, foreground performers "
+                    f"must match the named cast ({vis_names}) — fail spec_match (<= 0.35) if any "
+                    "named performer is replaced by an unrequested stranger or duplicated onto "
+                    "two bodies within the same cut."
+                )
+            elif _BACKGROUND_CROWD_RE.search(active_still):
                 lines.append(
                     f"Visible cast parity: all {len(visible)} distinct named foreground "
                     f"performers ({vis_names}) must appear clearly — fail spec_match (<= 0.35) "
@@ -1483,7 +1490,7 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif label.startswith("Set:"):
-                    set_name = _sanitize_ref_label(label.removeprefix("Set:").strip() or label)
+                    set_name = _sanitize_ref_label(label.removeprefix("Set:").strip() or "set")
                     content += [
                         text_block(
                             f"REFERENCE SET PLATE for {set_name} (physical location ground "
@@ -1494,9 +1501,12 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif show_singer:
+                    char_label = _sanitize_ref_label(
+                        label.removeprefix("Character:").strip() or "performer"
+                    )
                     content += [
                         text_block(
-                            f"REFERENCE for additional character ({safe_label}):", cacheable=True
+                            f"REFERENCE for additional character ({char_label}):", cacheable=True
                         ),
                         image_block(ref_path, cacheable=True),
                     ]
@@ -1565,7 +1575,7 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif label.startswith("Set:"):
-                    set_name = _sanitize_ref_label(label.removeprefix("Set:").strip() or label)
+                    set_name = _sanitize_ref_label(label.removeprefix("Set:").strip() or "set")
                     obs_content += [
                         text_block(
                             f"REFERENCE SET PLATE for {set_name} (compare location details "
@@ -1577,9 +1587,12 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif shot.type.shows_singer:
+                    char_label = _sanitize_ref_label(
+                        label.removeprefix("Character:").strip() or "performer"
+                    )
                     obs_content += [
                         text_block(
-                            f"REFERENCE for additional character ({safe_label}):", cacheable=True
+                            f"REFERENCE for additional character ({char_label}):", cacheable=True
                         ),
                         image_block(ref_path, cacheable=True),
                     ]

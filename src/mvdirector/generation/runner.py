@@ -5449,6 +5449,7 @@ class ShotRunner:
             )
             front_path: Path | None = None
             lead_used_face_as_primary = False
+            lead_ref_idx: int | None = None
 
             def _first_existing_panel(
                 ref_set: ReferenceSet | None, names: tuple[str, ...]
@@ -5528,26 +5529,8 @@ class ShotRunner:
                     candidate_front = self._project.path(primary_panel)
                     if require_primary_reference or candidate_front.is_file():
                         front_path = candidate_front
-                        ref1_targets = self._targets_for_params(template, ("reference_image",))
-                        has_secondary_slot = front is not None and self._has_distinct_ref_target(
-                            template,
-                            "reference_image_2",
-                            exclude_param=exclude_param,
-                            used_targets=used_targets | ref1_targets,
-                        )
-                        wardrobe_front_distinct = False
-                        if has_secondary_slot and front is not None:
-                            wardrobe_front_path = self._project.path(front)
-                            wardrobe_front_distinct = (
-                                wardrobe_front_path.is_file()
-                                and wardrobe_front_path.resolve() != front_path.resolve()
-                            )
-                        primary_role = (
-                            "reference_face"
-                            if (lead_used_face_as_primary and wardrobe_front_distinct)
-                            else "reference_image"
-                        )
-                        _append_ref("reference_image", primary_role, front_path)
+                        lead_ref_idx = len(refs)
+                        _append_ref("reference_image", "reference_image", front_path)
             # Extra angles go only to workflows that bind them, so nothing is uploaded for nothing.
             has_face_ref = lead_used_face_as_primary
             if reference is not None:
@@ -5639,6 +5622,9 @@ class ShotRunner:
                         and wardrobe_front_path.resolve() == front_path.resolve()
                     )
                     if not same_as_primary and wardrobe_front_path.is_file():
+                        if lead_ref_idx is not None:
+                            p_param, _, p_path = refs[lead_ref_idx]
+                            refs[lead_ref_idx] = (p_param, "reference_face", p_path)
                         _append_ref("reference_image_2", "reference_image", wardrobe_front_path)
                 elif not has_face_ref:
                     face = reference.panel("face")
@@ -7200,7 +7186,7 @@ class ShotRunner:
                     sec_path = self._project.path(sec_sheet)
                     if sec_path.is_file():
                         label = sec_char.name or sec_id or "performer"
-                        extras.append((label, sec_path))
+                        extras.append((f"Character: {label}", sec_path))
         active_props = (
             list(prop_refs)
             if prop_refs is not None

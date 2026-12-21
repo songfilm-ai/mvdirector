@@ -951,8 +951,11 @@ class ImageQC:
             if reference is not None
             else []
         )
+        faces_by_size = sorted(faces, key=lambda f: f.height_fraction, reverse=True)
         singer, similarity = (
-            max(scored_faces, key=lambda pair: pair[1]) if scored_faces else (faces[0], None)
+            max(scored_faces, key=lambda pair: pair[1])
+            if scored_faces
+            else (faces_by_size[0], None)
         )
         stylized_proportions = _uses_stylized_proportions(manifest, shot)
         minimum = self._cfg.min_face_fraction.get(effective_framing, 0.0)
@@ -975,7 +978,7 @@ class ImageQC:
         effective_min = max(0.0, minimum - pixel_slack)
         effective_max = min(1.0, maximum + pixel_slack)
         largest_fraction = (
-            max(singer.height_fraction, faces[0].height_fraction)
+            max(singer.height_fraction, faces_by_size[0].height_fraction)
             if singing_count >= 2
             else singer.height_fraction
         )
@@ -983,9 +986,7 @@ class ImageQC:
         effective_co_min = max(0.0, co_singer_minimum - pixel_slack)
         # Check the top ``singing_count`` detected faces so 2-singer AND 3+-singer shots require
         # every singing performer's mouth to be large enough for clean lip-sync.
-        top_singing_faces = sorted(faces, key=lambda f: f.height_fraction, reverse=True)[
-            : max(2, singing_count)
-        ]
+        top_singing_faces = faces_by_size[: max(2, singing_count)]
         smallest_singing_fraction = (
             min(singer.height_fraction, *(f.height_fraction for f in top_singing_faces))
             if singing_count >= 2 and len(top_singing_faces) >= singing_count

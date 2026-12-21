@@ -43,7 +43,12 @@ from mvdirector.qc.faces import Face
 from mvdirector.qc.factory import QualityGates
 from mvdirector.qc.image import ImageQC
 from mvdirector.qc.video import VideoQC
-from mvdirector.qc.vision import VisionJudge, VisionVerdict, _BlindObservation
+from mvdirector.qc.vision import (
+    VisionJudge,
+    VisionVerdict,
+    _BlindObservation,
+    _build_specification,
+)
 from mvdirector.retry import RetryPolicy
 
 
@@ -1047,3 +1052,353 @@ def test_peer_review_batch2_budget_rear_switch_mouth_leak_and_cache_order(
     drop_shot.still.retry_override = RetryOverride(drop_plate=True)
     extras_dropped = runner_m2._extra_reference_images(drop_shot)
     assert not any(lbl.startswith("Set:") for lbl, _ in extras_dropped)
+
+
+def test_r2_mvdirector_batch2_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 regressions: MVD-B1 non-autogrow generator preservation, MVD-H3 sliding-window &
+    held-open mouth_leak, MVD-H4 end-frame governed packing, MVD-M7 allow_cuts & crowd regex,
+    MVD-M8 unsorted ImageQC faces_by_size, MVD-M9 Set: spoof guard, MVD-L10 dangling tail,
+    MVD-L11 post-append slot-1 promotion."""
+    from mvdirector.planning.renderer import (
+        _BACKGROUND_CROWD_RE,
+        _condense_appearance_anchor,
+        render_end_frame_prompt,
+    )
+
+    # MVD-B1: Bound generator node (CloudImageGen) and unbound non-autogrow node feeding
+    # SaveImage survive _drop_loader, while 2-hop autogrow-only unary chains prune cleanly.
+    cloud_graph: dict[str, Any] = {
+        "10": {"class_type": "LoadImage", "inputs": {"image": "opt.png"}},
+        "30": {
+            "class_type": "CloudImageGen",
+            "inputs": {"prompt": "", "seed": 0, "image": ["10", 0]},
+        },
+        "99": {"class_type": "SaveImage", "inputs": {"images": ["30", 0]}},
+    }
+    b1_dir = tmp_path / "b1"
+    b1_dir.mkdir(parents=True, exist_ok=True)
+    (b1_dir / "cloud.api.json").write_text(json.dumps(cloud_graph), "utf-8")
+    (b1_dir / "cloud.bindings.json").write_text(
+        json.dumps(
+            {
+                "workflow": "cloud.api.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "30", "field": "prompt"}],
+                    "seed": [{"node": "30", "field": "seed"}],
+                    "reference_image_2": [{"node": "10", "field": "image"}],
+                },
+                "required": ["positive_prompt", "seed"],
+                "output": {"node": "99", "extensions": [".png"]},
+            }
+        ),
+        "utf-8",
+    )
+    cloud_tpl = WorkflowTemplate.load("cloud", b1_dir / "cloud.bindings.json")
+    rendered_cloud = cloud_tpl.render({"positive_prompt": "warm neon portrait", "seed": 7})
+    assert "10" not in rendered_cloud
+    assert "30" in rendered_cloud and "99" in rendered_cloud
+    assert "image" not in rendered_cloud["30"]["inputs"]
+    assert rendered_cloud["30"]["inputs"]["prompt"] == "warm neon portrait"
+
+    # 2-hop autogrow chain (LoadImage -> ImageScale -> ImageCrop -> BatchImagesNode) prunes cleanly
+    two_hop_graph: dict[str, Any] = {
+        "1": {"class_type": "PromptNode", "inputs": {"prompt": ""}},
+        "3": {"class_type": "Sampler", "inputs": {"seed": 0, "cond": ["30", 0]}},
+        "10": {"class_type": "LoadImage", "inputs": {"image": "a.png"}},
+        "11": {"class_type": "LoadImage", "inputs": {"image": "b.png"}},
+        "12": {"class_type": "LoadImage", "inputs": {"image": "c.png"}},
+        "20": {"class_type": "ImageScale", "inputs": {"image": ["11", 0]}},
+        "21": {"class_type": "ImageCrop", "inputs": {"image": ["20", 0]}},
+        "30": {
+            "class_type": "MultiImg",
+            "inputs": {
+                "images.image_1": ["10", 0],
+                "images.image_2": ["21", 0],
+                "images.image_3": ["12", 0],
+            },
+        },
+        "99": {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}},
+    }
+    (b1_dir / "twohop.api.json").write_text(json.dumps(two_hop_graph), "utf-8")
+    (b1_dir / "twohop.bindings.json").write_text(
+        json.dumps(
+            {
+                "workflow": "twohop.api.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "1", "field": "prompt"}],
+                    "seed": [{"node": "3", "field": "seed"}],
+                    "reference_image": [{"node": "10", "field": "image"}],
+                    "reference_image_2": [{"node": "11", "field": "image"}],
+                    "reference_image_3": [{"node": "12", "field": "image"}],
+                },
+                "required": ["positive_prompt", "seed"],
+                "output": {"node": "99", "extensions": [".png"]},
+            }
+        ),
+        "utf-8",
+    )
+    two_hop_tpl = WorkflowTemplate.load("twohop", b1_dir / "twohop.bindings.json")
+    rendered_two_hop = two_hop_tpl.render(
+        {
+            "positive_prompt": "test",
+            "seed": 1,
+            "reference_image": "a.png",
+            "reference_image_3": "c.png",
+        }
+    )
+    assert "11" not in rendered_two_hop
+    assert "20" not in rendered_two_hop
+    assert "21" not in rendered_two_hop
+    assert rendered_two_hop["30"]["inputs"] == {
+        "images.image_1": ["10", 0],
+        "images.image_2": ["12", 0],
+    }
+
+    # MVD-H3: Sliding-window std + held-open detection on 97f and 145f 24fps clips
+    cfg = ProjectConfig()
+    canvas = np.zeros((64, 64, 3), dtype=np.uint8)
+    canvas[::2, ::2] = 180
+    for n_frames in (97, 145):
+        frames_n = [np.roll(canvas, i % 16, axis=1) for i in range(n_frames)]
+        monkeypatch.setattr(
+            media,
+            "probe",
+            lambda _p, nf=n_frames: media.MediaInfo(
+                width=64, height=64, fps=24.0, duration=nf / 24.0, has_audio=False
+            ),
+        )
+        monkeypatch.setattr(media, "extract_frames", lambda _p, _w, fr=frames_n: fr)
+
+        class _StubMouthR2:
+            def __init__(self, vals: list[float]) -> None:
+                self._vals = np.asarray(vals, dtype=np.float32)
+
+            def track(self, frs: list[np.ndarray]) -> np.ndarray:
+                return self._vals[: len(frs)]
+
+        silent_shot = Shot(
+            id="s_r2_h3",
+            index=0,
+            start=0.0,
+            end=n_frames / 24.0,
+            audio_slice=AudioSlice(
+                path="assets/audio/s.wav", start=0.0, end=n_frames / 24.0, head_handle=0.0
+            ),
+            num_frames=n_frames,
+            type=ShotType.PERFORMANCE,
+            framing=Framing.CLOSE_UP,
+            section="Bridge",
+            intensity=0.5,
+            lock_mouth=True,
+            still_prompt="Performer gazes softly toward the window.",
+            motion_prompt="Slow subtle breath.",
+        )
+        m_h3 = Manifest(title="H3 R2", duration=n_frames / 24.0, fps=24, shots=[silent_shot])
+
+        # 3-frame severe spike, 6-frame moderate burst, and held-open jaw all hard-fail
+        cases_fail = [
+            [0.012] * 40 + [0.120] * 3 + [0.012] * (n_frames - 43),
+            [0.012] * 40 + [0.080] * 6 + [0.012] * (n_frames - 46),
+            [0.012] * 3 + [0.080] * (n_frames - 3),
+        ]
+        for vals in cases_fail:
+            rep = VideoQC(cfg.qc, cfg.video, None, _StubMouthR2(vals), None).evaluate(  # type: ignore[arg-type]
+                tmp_path / "v.mp4",
+                silent_shot,
+                m_h3,
+                tmp_path / "a.wav",
+                None,
+                expected_size=(64, 64),
+            )
+            chk = next(c for c in rep.checks if c.name == "mouth_leak")
+            assert chk.status is CheckStatus.FAILED and chk.hard is True
+
+        # Negative boundary: gentle sub-threshold smile across the clip still passes
+        gentle_smile = [0.012] * 3 + [0.035] * (n_frames - 3)
+        rep_ok = VideoQC(cfg.qc, cfg.video, None, _StubMouthR2(gentle_smile), None).evaluate(  # type: ignore[arg-type]
+            tmp_path / "v.mp4",
+            silent_shot,
+            m_h3,
+            tmp_path / "a.wav",
+            None,
+            expected_size=(64, 64),
+        )
+        assert next(c for c in rep_ok.checks if c.name == "mouth_leak").status is CheckStatus.PASSED
+
+    # MVD-H4: render_end_frame_prompt preserves End-frame moment across 115w/125w/140w x 1-4 chars
+    proj, manifest, shot, plate_path = _make_trio_project(tmp_path / "h4_ef")
+    # Add a 4th cast member for 1..4 char sweep
+    c4_front = proj.path("assets/refs/c4/front.png")
+    _write_png(c4_front)
+    manifest.characters["vocalist_d"] = Character(
+        name="Tariq",
+        appearance="Tall drummer with short tapered fade and copper hoop earring",
+        wardrobe=[WardrobeState(id="base", description="olive utility overshirt")],
+        references={"base": ReferenceSet(panels={"front": "assets/refs/c4/front.png"})},
+    )
+    all_cids = ["vocalist_a", "vocalist_b", "vocalist_c", "vocalist_d"]
+    long_motion = (
+        "Camera glides smoothly forward as the performers raise their hands in sync "
+        "under sweeping warm tungsten stage beams."
+    )
+    for budget in (115, 125, 140):
+        dialect_b = PromptDialectSpec(
+            identity_anchor_mode=IdentityAnchorMode.MINIMAL,
+            still_word_budget=budget,
+        )
+        for k in (1, 2, 3, 4):
+            sh_k = shot.model_copy(deep=True)
+            sh_k.characters = all_cids[:k]
+            sh_k.singers = all_cids[:k]
+            update_shot_spec(sh_k, motion_action=long_motion)
+            res_k = resolve_shot_intent(
+                manifest,
+                sh_k,
+                kind=AssetKind.STILL,
+                context=ResolveContext(
+                    dialect=dialect_b, reference_attached=True, plate_attached=True
+                ),
+            )
+            ef_prompt = render_end_frame_prompt(res_k, dialect=dialect_b)
+            assert "End-frame moment completing the motion:" in ef_prompt, (
+                f"Dropped ending_note at budget={budget}, chars={k}: {ef_prompt}"
+            )
+
+    # MVD-M7: allow_cuts relaxes simultaneous-cast wording & expanded crowd regex matches patrons
+    assert _BACKGROUND_CROWD_RE.search("Warm crowded jazz club with patrons sipping drinks")
+    cut_shot = shot.model_copy(deep=True)
+    cut_shot.allow_cuts = True
+    cut_spec = _build_specification(cut_shot, manifest, kind=AssetKind.VIDEO)
+    assert "multi-cut sequence" in cut_spec
+    assert "EXACTLY 3" not in cut_spec
+
+    # MVD-M8: Unsorted ImageQC faces use faces_by_size[0] for singer fallback & too_large check
+    wide_shot = shot.model_copy(deep=True)
+    update_shot_spec(wide_shot, framing=Framing.WIDE)
+    wide_shot.characters = ["vocalist_a"]
+    wide_shot.singers = ["vocalist_a"]
+    img_arr = np.full((512, 512, 3), 120, dtype=np.uint8)
+    iqc_r2 = ImageQC(cfg.qc, cfg.video, None, None)
+
+    class _UnsortedOversized:
+        def faces(self, _image: np.ndarray) -> list[Face]:
+            return [
+                Face(height_fraction=0.04, bbox=(10, 10, 30, 30), confidence=0.80),
+                Face(height_fraction=0.65, bbox=(100, 50, 420, 380), confidence=0.98),
+            ]
+
+    iqc_r2._faces = _UnsortedOversized()  # type: ignore[assignment]
+    checks_m8, _ = iqc_r2._deterministic_face_checks(img_arr, wide_shot, manifest, reference=None)
+    ff_m8 = next(c for c in checks_m8 if c.name == "face_framing")
+    assert ff_m8.status is CheckStatus.FAILED
+    assert "wide" in ff_m8.detail.lower()
+
+    # MVD-M9: Empty "Set: " falls back to "set"; character named "Set: DJ" never spoofs set plate
+    spoof_manifest = manifest.model_copy(deep=True)
+    spoof_manifest.characters["vocalist_b"].name = "Set: DJ Booth"
+    runner_m9 = ShotRunner(
+        proj,
+        spoof_manifest,
+        ComfyClient(proj.config.comfy),
+        QualityGates(image=None, video=None, face_analyzer=None),
+        RetryPolicy(proj.config.retry, proj.config.seed, llm=None),
+        {"still": cloud_tpl},
+        RunBudget(10),
+    )
+    extras_m9 = runner_m9._extra_reference_images(shot)
+    set_entries = [lbl for lbl, _ in extras_m9 if lbl.startswith("Set:")]
+    char_entries = [lbl for lbl, _ in extras_m9 if lbl.startswith("Character:")]
+    assert set_entries == ["Set: Rehearsal Loft"]
+    assert any("Set: DJ Booth" in lbl for lbl in char_entries)
+
+    captured_m9: list[list[Any]] = []
+
+    class _StubM9LLM:
+        def complete_json(self, *args: Any, **kwargs: Any) -> Any:
+            for v in (*args, *kwargs.values()):
+                if isinstance(v, list):
+                    captured_m9.append(v)
+            schema = kwargs.get("schema")
+            payload = {
+                "spec_match": 0.9,
+                "artifact_free": 0.9,
+                "character_match": 0.9,
+                "continuity": 0.9,
+                "issues": [],
+                "fix": "",
+            }
+            return schema.model_validate(payload) if schema is not None else payload
+
+    judge_m9 = VisionJudge(_StubM9LLM())  # type: ignore[arg-type]
+    judge_m9.judge(
+        [plate_path],
+        shot,
+        spoof_manifest,
+        kind=AssetKind.STILL,
+        extra_references=[("Set: ", plate_path), ("Character: Set: DJ Booth", plate_path)],
+    )
+    texts_m9 = [
+        b["text"]
+        for batch in captured_m9
+        for b in batch
+        if isinstance(b, dict) and isinstance(b.get("text"), str)
+    ]
+    assert any("REFERENCE SET PLATE for set (" in t for t in texts_m9)
+    assert any("REFERENCE for additional character (Set: DJ Booth):" in t for t in texts_m9)
+
+    # MVD-L10: Word-sliced single-clause appearance strips dangling preposition/article tail
+    condensed_tail = _condense_appearance_anchor(
+        "Tall singer wearing a dark tailored wool overcoat with a crisp silver lapel pin",
+        max_words=10,
+    )
+    assert not condensed_tail.lower().endswith((" with", " a", " the", " of", " in"))
+
+    # MVD-L11: Aliased reference_image_2 keeps slot 1 role as "reference_image"
+    proj_l11, manifest_l11, shot_l11, plate_l11 = _make_trio_project(tmp_path / "l11")
+    proj_l11.config.reference.closeup_face_panel = True
+    shot_l11.characters = ["vocalist_a"]
+    shot_l11.singers = ["vocalist_a"]
+    update_shot_spec(
+        shot_l11,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+        still_scene="Close-up of Nadia singing.",
+    )
+    alias_dir = tmp_path / "l11_wf"
+    alias_dir.mkdir(parents=True, exist_ok=True)
+    alias_graph: dict[str, Any] = {
+        "1": {"class_type": "PromptNode", "inputs": {"prompt": ""}},
+        "2": {"class_type": "Sampler", "inputs": {"seed": 0}},
+        "10": {"class_type": "LoadImage", "inputs": {"image": "a.png"}},
+        "99": {"class_type": "SaveImage", "inputs": {}},
+    }
+    (alias_dir / "alias.api.json").write_text(json.dumps(alias_graph), "utf-8")
+    (alias_dir / "alias.bindings.json").write_text(
+        json.dumps(
+            {
+                "workflow": "alias.api.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "1", "field": "prompt"}],
+                    "seed": [{"node": "2", "field": "seed"}],
+                    "reference_image": [{"node": "10", "field": "image"}],
+                    "reference_image_2": [{"node": "10", "field": "image"}],
+                },
+                "required": ["positive_prompt", "seed"],
+                "output": {"node": "99", "extensions": [".png"]},
+            }
+        ),
+        "utf-8",
+    )
+    alias_tpl = WorkflowTemplate.load("alias", alias_dir / "alias.bindings.json")
+    runner_l11 = ShotRunner(
+        proj_l11,
+        manifest_l11,
+        ComfyClient(proj_l11.config.comfy),
+        QualityGates(image=None, video=None, face_analyzer=None),
+        RetryPolicy(proj_l11.config.retry, proj_l11.config.seed, llm=None),
+        {"still": alias_tpl},
+        RunBudget(10),
+    )
+    refs_l11 = runner_l11._still_reference_paths(shot_l11, plate_l11, template=alias_tpl)
+    assert len(refs_l11) == 1
+    assert refs_l11[0][1] == "reference_image"
