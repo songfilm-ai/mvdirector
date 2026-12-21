@@ -2543,86 +2543,88 @@ def regenerate_still(
             with lock_cm, effective_provider.lease(project) as comfy:
                 if not hold_project_lock:
                     comfy.ping()
-                prep_lock = (
-                    nullcontext()
-                    if hold_project_lock
-                    else project.acquire_run_lock(wait_seconds=15.0)
-                )
-                with prep_lock:
-                    manifest = result.manifest = project.load_manifest()
-                    target_shot = manifest.shot(shot_id)
-                    if strategy == "repair":
-                        _resolve_still_repair_template(
-                            router, templates, target_shot, manifest, draft=draft
-                        )
-                    else:
-                        router.resolve(target_shot, AssetKind.STILL, draft=draft, manifest=manifest)
-                    shot_index = next(
-                        i for i, item in enumerate(manifest.shots) if item.id == shot_id
+                manifest = result.manifest = project.load_manifest()
+                target_shot = manifest.shot(shot_id)
+                if strategy == "repair":
+                    _resolve_still_repair_template(
+                        router, templates, target_shot, manifest, draft=draft
                     )
-                    shot_snapshot = target_shot.model_copy(deep=True)
-                    attempts_before = len(target_shot.still.attempts)
-                    if strategy == "repair":
-                        locked_source = _resolve_repair_still_source(project, target_shot)
-                        source_number = locked_source.number
-                        target_shot.still.reset(
-                            attempts if attempts is not None else 1, keep_override=True
+                else:
+                    router.resolve(target_shot, AssetKind.STILL, draft=draft, manifest=manifest)
+                shot_index = next(i for i, item in enumerate(manifest.shots) if item.id == shot_id)
+                shot_snapshot = target_shot.model_copy(deep=True)
+                attempts_before = len(target_shot.still.attempts)
+                staged_repair_paths: list[str] = []
+                if strategy == "repair":
+                    locked_source = _resolve_repair_still_source(project, target_shot)
+                    source_number = locked_source.number
+                    target_shot.still.reset(
+                        attempts if attempts is not None else 1, keep_override=True
+                    )
+                    target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
+                    target_shot.still.repair_instruction = cleaned_instruction or None
+                    target_shot.still.repair_source_attempt = source_number
+                    if resolved_mask is not None:
+                        staged_mask = _stage_repair_artifact(
+                            project,
+                            shot_id,
+                            resolved_mask[0],
+                            inside_project=resolved_mask[1],
+                            suffix="mask",
                         )
-                        target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
-                        target_shot.still.repair_instruction = cleaned_instruction or None
-                        target_shot.still.repair_source_attempt = source_number
-                        if resolved_mask is not None:
-                            target_shot.still.param_overrides["repair_mask"] = (
-                                _stage_repair_artifact(
-                                    project,
-                                    shot_id,
-                                    resolved_mask[0],
-                                    inside_project=resolved_mask[1],
-                                    suffix="mask",
-                                )
-                            )
-                        else:
-                            target_shot.still.param_overrides.pop("repair_mask", None)
-                        if resolved_markup is not None:
-                            target_shot.still.param_overrides["repair_markup"] = (
-                                _stage_repair_artifact(
-                                    project,
-                                    shot_id,
-                                    resolved_markup[0],
-                                    inside_project=resolved_markup[1],
-                                    suffix="markup",
-                                )
-                            )
-                        else:
-                            target_shot.still.param_overrides.pop("repair_markup", None)
+                        target_shot.still.param_overrides["repair_mask"] = staged_mask
+                        staged_repair_paths.append(staged_mask)
                     else:
-                        extra = (
-                            attempts
-                            if attempts is not None
-                            else project.config.attempt_budget(target_shot.start)
+                        target_shot.still.param_overrides.pop("repair_mask", None)
+                    if resolved_markup is not None:
+                        staged_markup = _stage_repair_artifact(
+                            project,
+                            shot_id,
+                            resolved_markup[0],
+                            inside_project=resolved_markup[1],
+                            suffix="markup",
                         )
-                        target_shot.still_restarts = 0
-                        target_shot.still.reset(
-                            extra, note=cleaned_instruction or None, supersede=True
-                        )
-                        target_shot.still.prompt_override = None
-                        target_shot.still.param_overrides = {}
-                        target_shot.still.pending_strategy = (
-                            RetryStrategy.REWRITE_PROMPT
-                            if cleaned_instruction
-                            else RetryStrategy.NEW_SEED
-                        )
-                    if prompt_override is not None and prompt_override.strip():
-                        from mvdirector.models import update_shot_spec
+                        target_shot.still.param_overrides["repair_markup"] = staged_markup
+                        staged_repair_paths.append(staged_markup)
+                    else:
+                        target_shot.still.param_overrides.pop("repair_markup", None)
+                else:
+                    extra = (
+                        attempts
+                        if attempts is not None
+                        else project.config.attempt_budget(target_shot.start)
+                    )
+                    target_shot.still_restarts = 0
+                    target_shot.still.reset(extra, note=cleaned_instruction or None, supersede=True)
+                    target_shot.still.prompt_override = None
+                    target_shot.still.param_overrides = {}
+                    target_shot.still.pending_strategy = (
+                        RetryStrategy.REWRITE_PROMPT
+                        if cleaned_instruction
+                        else RetryStrategy.NEW_SEED
+                    )
+                if prompt_override is not None and prompt_override.strip():
+                    from mvdirector.models import update_shot_spec
 
-                        cleaned_override = prompt_override.strip()
-                        update_shot_spec(target_shot, still_scene=cleaned_override)
-                    target_shot.video.reset(
-                        project.config.attempt_budget(target_shot.start), supersede=True
+                    cleaned_override = prompt_override.strip()
+                    update_shot_spec(target_shot, still_scene=cleaned_override)
+                target_shot.video.reset(
+                    project.config.attempt_budget(target_shot.start), supersede=True
+                )
+                target_shot.review = Review()
+                if not hold_project_lock:
+                    from mvdirector.project import compute_shot_field_diff
+
+                    prep_diff = compute_shot_field_diff(
+                        shot_snapshot.model_dump(mode="json"),
+                        target_shot.model_dump(mode="json"),
                     )
-                    target_shot.review = Review()
-                    if not hold_project_lock:
-                        project.save_manifest(manifest)
+                    if prep_diff or staged_repair_paths:
+                        project.merge_shot_updates(
+                            {shot_id: prep_diff} if prep_diff else {},
+                            push_assets=bool(staged_repair_paths),
+                            extra_asset_paths=staged_repair_paths or None,
+                        )
                 if hold_project_lock:
                     comfy.ping()
                 runner = ShotRunner(

@@ -1418,6 +1418,18 @@ class PlanningConfig(_Section):
             "camera."
         ),
     )
+    max_broll_share: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum share of total song duration allowed for character-free b-roll cutaways in "
+            "'lipsync' and 'narrative' styles. Set to 0.0 to keep performers on screen in every "
+            "shot (converting non-singing beats to performance shots instead of empty-room "
+            "cutaways). None uses the default balanced cutaway budget."
+        ),
+    )
     audio_listen: Literal["auto", "always", "never"] = Field(
         default="auto",
         description=(
@@ -1495,7 +1507,9 @@ class PlanningConfig(_Section):
             return "log" if value else "off"
         return value
 
-    @field_validator("max_props", "opening_seconds", mode="before")
+    @field_validator(
+        "max_props", "opening_seconds", "max_lipsync_share", "max_broll_share", mode="before"
+    )
     @classmethod
     def _reject_bool_for_planning_number(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, bool):
