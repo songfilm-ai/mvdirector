@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-21
+
+Minor release: fixes from the non-QC beta QA report (#212) — user section boundaries, more accurate tempo, multi-singer tuning, cleaner exclusions, and fewer false preflight prop warnings. Adds an optional `music.section_markers` config field and a `manual` lyric `timing_source`; existing projects and `analysis.json` files load unchanged.
+
+### Added
+
+- **Section markers (`music.section_markers`):** up to 64 `{label, start, end}` time ranges that re-time the lyric lines under a matching `[Section]` header during `mvd analyze`. Lines with monotonic timings are shifted and stretched into the span, otherwise spread by syllable weight, and marked `timing_source: manual`. Downstream lip-sync, vocal-coverage, segmentation, and pacing logic treats `manual` like `aligned`. `apply_section_marker_overrides_with_report` returns the labels that matched nothing.
+- **`TrackProfile.explicit_section_singers`:** set when explicit (non-inferred) section headers name two or more singers, so `mvd tune` no longer recommends acoustic diarization for group vocals the lyrics already assign.
+
+### Changed
+
+- **Tempo:** `detect_beats` refines `beat_track`'s hop-quantized tempo from the beat grid (trimmed mean of inlier inter-beat intervals, used only within ±15% of the raw tempo). On synthetic click tracks the error drops from up to ~1.8% to ≤0.12%.
+- **Render order:** stills are grouped by model profile with groups ordered by their earliest shot, so Shot 1's profile renders first while checkpoint swaps stay at zero.
+- **Exclusions:** `normalize_exclusions` and negative prompts drop compound entries (`"cash and jewelry"`) whose parts are already listed.
+- **Preflight:** the reference-coverage prop lint ignores numbers, gestures, body parts, irregular verbs, predicative adjectives, and abstract music/time nouns.
+
+### Fixed
+
+- Section markers that contradict lyric order (a later section placed before or inside an earlier marked span) are skipped and reported as unmatched instead of scrambling line order.
+- Estimated lines that overlap or contradict a marked section are re-spread into the gap between their anchors, so two lyric lines no longer claim the same moment; aligned lines never move.
+
 ## [2.3.0] - 2026-12-21
 
 Minor release: the Prompt Compiler overhaul (Cuts 1–3). One compiled object per attempt now drives generation, QC, and retries; `ShotSpec` is the single source of truth for shot prose and framing; and QC retries apply typed conditioning levers instead of rewriting prose. Backwards compatible with `2.2.x` manifests: legacy shots (`spec` absent) are migrated on load, and every new manifest field is optional. Manifests written by `2.3.0` that carry the new fields are not readable by older `2.2.x` builds (`StrictModel` forbids unknown fields).
