@@ -7257,6 +7257,18 @@ def _apply_creative(
         diegetic_text=creative.diegetic_text,
         is_tight_insert=is_tight_insert,
     )
+    if (
+        not allow_broll_conversion
+        and shot.type is ShotType.LIPSYNC
+        and is_empty_unoccupied_scene(raw_still_scene, raw_motion_action, characters)
+    ):
+        log.warning(
+            "%s: replacing empty-scene lipsync prompt with rule-based direction because "
+            "b-roll cutaways are disallowed",
+            shot.id,
+        )
+        _apply_rule_based_with_set(shot, bible, creative.setting)
+        return
     if not (
         allow_broll_conversion
         and reconcile_empty_scene_lipsync_shot(

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 
@@ -240,6 +242,131 @@ def test_apply_creative_blocks_broll_and_empty_scene_conversion_when_disallowed(
         has_other_lipsync=True,
     )
     assert lip_shot.type is ShotType.LIPSYNC
+    assert "empty" not in lip_shot.still_prompt.lower()
+    assert "nobody" not in lip_shot.still_prompt.lower()
+
+
+def test_runner_cutaway_rescue_and_fallback_respect_max_broll_share(tmp_path: Any) -> None:
+    from mvdirector.generation.runner import ShotRunner
+    from mvdirector.project import Project
+
+    cfg = ProjectConfig()
+    cfg.planning.video_style = VideoStyle.LIPSYNC
+    cfg.planning.max_broll_share = 0.0
+    shots = [
+        _make_shot(1, shot_type=ShotType.LIPSYNC, start=0.0, end=4.0, lyrics="Lead vocal hook"),
+        _make_shot(2, shot_type=ShotType.PERFORMANCE, start=4.0, end=8.0),
+    ]
+    manifest = Manifest(
+        title="No Cutaway Rescue",
+        duration=8.0,
+        fps=24,
+        character=Character(
+            name="Avery",
+            appearance="Curly dark hair",
+            wardrobe=[WardrobeState(id="base", description="Denim jacket")],
+        ),
+        visual_bible=VisualBible(settings=[SetDesign(name="Studio", description="Warm room")]),
+        shots=shots,
+    )
+    proj = Project(tmp_path, cfg)
+    runner = ShotRunner.__new__(ShotRunner)
+    runner._project = proj
+    runner._manifest = manifest
+
+    assert runner._can_become_cutaway(shots[0]) is False
+
+    # Fractional cap (0.25 of 8s = 2s) rejects converting a 4s shot to broll
+    cfg.planning.max_broll_share = 0.25
+    assert runner._can_become_cutaway(shots[0]) is False
+
+    # Default None allows single cutaway
+    cfg.planning.max_broll_share = None
+    assert runner._can_become_cutaway(shots[0]) is True
+
+
+def test_regenerate_still_lock_free_uses_shot_scoped_merge_not_full_save(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mvdirector import api as mvd_api
+    from mvdirector.models import AssetState, AssetStatus, Attempt, RetryStrategy
+    from mvdirector.project import Project
+
+    proj = Project.open(mvd_api.init_project(tmp_path / "proj"))
+    still_rel = "assets/stills/s001_a01.png"
+    still_file = proj.path(still_rel)
+    still_file.parent.mkdir(parents=True, exist_ok=True)
+    still_file.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    s1 = _make_shot(1, shot_type=ShotType.LIPSYNC, start=0.0, end=4.0, lyrics="Line one")
+    s1.still = AssetState(
+        status=AssetStatus.PASSED,
+        selected_attempt=1,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt="seed",
+                path=still_rel,
+            )
+        ],
+    )
+    s2 = _make_shot(2, shot_type=ShotType.PERFORMANCE, start=4.0, end=8.0)
+    manifest = Manifest(
+        title="Parallel Repair Safety",
+        duration=8.0,
+        fps=24,
+        character=Character(name="Avery", appearance="Short hair"),
+        visual_bible=VisualBible(settings=[SetDesign(name="Room", description="Room")]),
+        shots=[s1, s2],
+    )
+    proj.save_manifest(manifest)
+
+    save_calls: list[str] = []
+    merge_calls: list[list[str]] = []
+    orig_save = Project.save_manifest
+    orig_merge = Project.merge_shot_updates
+
+    def _spy_save(self: Project, m: Manifest) -> None:
+        save_calls.append("save")
+        orig_save(self, m)
+
+    def _spy_merge(self: Project, updates: Any, **kwargs: Any) -> Any:
+        merge_calls.append(sorted(updates.keys()))
+        return orig_merge(self, updates, **kwargs)
+
+    monkeypatch.setattr(Project, "save_manifest", _spy_save)
+    monkeypatch.setattr(Project, "merge_shot_updates", _spy_merge)
+
+    class _AbortRunner:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def run(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("stop after prep")
+
+    monkeypatch.setattr(mvd_api, "ShotRunner", _AbortRunner)
+    monkeypatch.setattr(mvd_api, "_resolve_still_repair_template", lambda *a, **kw: None)
+    monkeypatch.setattr(mvd_api, "load_templates", lambda *a, **kw: {})
+    monkeypatch.setattr(mvd_api.ComfyClient, "ping", lambda self: {})
+
+    with pytest.raises(RuntimeError, match="stop after prep"):
+        mvd_api.repair_still(
+            proj,
+            "s001",
+            "brighten rim light",
+            skip_preflight=True,
+            hold_project_lock=False,
+        )
+
+    assert save_calls == [], (
+        f"lock-free repair_still must never call full save_manifest: {save_calls}"
+    )
+    assert ["s001"] in merge_calls
 
 
 def test_direct_shots_passes_performer_presence_directive_when_zero_broll() -> None:

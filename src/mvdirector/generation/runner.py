@@ -83,6 +83,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     VideoRole,
+    VideoStyle,
     update_shot_spec,
 )
 from mvdirector.planning import prompts
@@ -1600,7 +1601,7 @@ class ShotRunner:
                 prefer_broll = (
                     self._project.config.retry.lipsync_fallback_mode == "broll"
                     or self._is_lead_vocal_lipsync_shot(shot)
-                )
+                ) and self._can_become_cutaway(shot)
                 if prefer_broll:
                     rescue = self._begin_cutaway_rescue(
                         shot,
@@ -7398,11 +7399,24 @@ class ShotRunner:
         return rel if len(rel) >= 2 else None
 
     def _can_become_cutaway(self, shot: Shot) -> bool:
-        """True if turning ``shot`` into ``broll`` keeps consecutive cutaways <= 2."""
+        """True if turning ``shot`` into ``broll`` respects ``max_broll_share`` and run limits."""
         shots = self._manifest.shots
         pos = next((i for i, item in enumerate(shots) if item.id == shot.id), None)
         if pos is None:
             return False
+        planning_cfg = self._project.config.planning
+        if planning_cfg.video_style is not VideoStyle.VISUAL and (
+            planning_cfg.max_broll_share is not None
+        ):
+            if planning_cfg.max_broll_share <= 0.0:
+                return False
+            total_dur = sum(s.duration for s in shots)
+            if total_dur > 0.0:
+                broll_dur = sum(
+                    s.duration for s in shots if s.type is ShotType.BROLL and s.id != shot.id
+                )
+                if (broll_dur + shot.duration) > (planning_cfg.max_broll_share * total_dur + 1e-6):
+                    return False
         run = 1
         for step in (-1, 1):
             at = pos + step
@@ -7543,15 +7557,16 @@ class ShotRunner:
         return None
 
     def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:
-        if (
+        wants_broll = (
             self._project.config.retry.lipsync_fallback_mode == "broll"
             or self._is_lead_vocal_lipsync_shot(shot)
-        ):
-            return (
-                self._can_become_cutaway(shot)
-                and self._can_fall_back_to_broll(shot)
-                and self._can_afford_fallback_conversion(shot, prefer_broll=True)
+        )
+        if wants_broll and self._can_become_cutaway(shot):
+            return self._can_fall_back_to_broll(shot) and self._can_afford_fallback_conversion(
+                shot, prefer_broll=True
             )
+        if wants_broll and self._project.config.planning.max_broll_share is None:
+            return False
         return self._can_fall_back_to_performance(shot) and self._can_afford_fallback_conversion(
             shot, prefer_broll=False
         )
