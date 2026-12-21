@@ -38,6 +38,7 @@ from mvdirector.comfy.profiles import PromptDialectSpec, ResolvedProfile
 from mvdirector.comfy.provider import (
     ComfyEndpointProvider,
     ProfileAwareComfyProvider,
+    ShotAwareComfyProvider,
     StaticComfyProvider,
 )
 from mvdirector.comfy.router import ProfileRouter
@@ -791,6 +792,7 @@ class ShotRunner:
         pre_escalation_tie_breaker: TieBreakerHook | None = None,
         merge_on_save: bool = False,
         content_safety_checker: Callable[[str], None] | None = None,
+        shot_video_profiles: Mapping[str, ResolvedProfile] | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -813,6 +815,9 @@ class ShotRunner:
         self._attempt_cost_estimator = attempt_cost_estimator
         self._qc_llm_cost_estimator = qc_llm_cost_estimator
         self._pre_escalation_tie_breaker = pre_escalation_tie_breaker
+        self._shot_video_profiles: dict[str, ResolvedProfile] = (
+            dict(shot_video_profiles) if shot_video_profiles else {}
+        )
         self._observed_qc_llm_cost_by_key: dict[tuple[str, AssetKind], float] = {}
         self._merge_on_save = bool(merge_on_save)
         self._shot_baselines: dict[str, dict[str, Any]] = (
@@ -1590,7 +1595,9 @@ class ShotRunner:
                         None,
                     )
                 skin_profile = router.profiles.get("skin_fix") if router is not None else None
-                client, lease_handle = self._acquire_shot_client(profile=skin_profile)
+                client, lease_handle = self._acquire_shot_client(
+                    profile=skin_profile, shot_id=job.prepared.shot.id
+                )
                 exc_info: tuple[Any, Any, Any] = (None, None, None)
                 try:
                     self._render_skin_fix(job, client=client)
@@ -1777,7 +1784,9 @@ class ShotRunner:
                 self._budget.refund()
                 raise
             try:
-                active_client, lease_handle = self._acquire_shot_client(profile=attempt_profile)
+                active_client, lease_handle = self._acquire_shot_client(
+                    profile=attempt_profile, shot_id=shot.id
+                )
             except BaseException:
                 self._budget.refund()
                 raise
@@ -2136,8 +2145,18 @@ class ShotRunner:
         self,
         *,
         profile: ResolvedProfile | None = None,
+        shot_id: str | None = None,
     ) -> tuple[ComfyClient, AbstractContextManager[ComfyClient] | str | None]:
         """Claim the primary client if idle, else lease an extra client from ``comfy_provider``."""
+        if isinstance(self._comfy_provider, ShotAwareComfyProvider) and shot_id is not None:
+            cm = self._comfy_provider.lease_for_shot(
+                self._project,
+                shot_id=shot_id,
+                profile_id=profile.profile_id if profile is not None else None,
+                vram_class=profile.metadata.resources.vram_class if profile is not None else "",
+            )
+            client = cm.__enter__()
+            return client, cm
         if isinstance(self._comfy_provider, ProfileAwareComfyProvider) and profile is not None:
             cm = self._comfy_provider.lease_for_profile(
                 self._project,
@@ -4017,7 +4036,9 @@ class ShotRunner:
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
         if client is None:
             try:
-                leased_client, lease_handle = self._acquire_shot_client(profile=repair_profile)
+                leased_client, lease_handle = self._acquire_shot_client(
+                    profile=repair_profile, shot_id=shot.id
+                )
             except BaseException:
                 self._budget.refund()
                 raise
@@ -4135,7 +4156,7 @@ class ShotRunner:
                 and not self._still_restart_blocked(shot)
             ):
                 is_profile_aware_client = isinstance(
-                    self._comfy_provider, ProfileAwareComfyProvider
+                    self._comfy_provider, (ProfileAwareComfyProvider, ShotAwareComfyProvider)
                 )
                 self._run_asset(
                     shot,
@@ -4150,7 +4171,9 @@ class ShotRunner:
                 # Never spend video time on a still that has not passed QC or been accepted.
                 log.info("%s: still is %s; skipping video", shot.id, shot.still.status.value)
                 return False
-        is_profile_aware = isinstance(self._comfy_provider, ProfileAwareComfyProvider)
+        is_profile_aware = isinstance(
+            self._comfy_provider, (ProfileAwareComfyProvider, ShotAwareComfyProvider)
+        )
         active_client: ComfyClient | None = None if is_profile_aware else client
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
         leased_profile_id: str | None = None
@@ -4287,7 +4310,7 @@ class ShotRunner:
                         leased_profile_id = None
                     try:
                         active_client, lease_handle = self._acquire_shot_client(
-                            profile=attempt_profile
+                            profile=attempt_profile, shot_id=shot.id
                         )
                         leased_profile_id = desired_pid
                     except BaseException:
@@ -5649,6 +5672,13 @@ class ShotRunner:
             shot.image_profile_override if kind is AssetKind.STILL else shot.video_profile_override
         )
         effective_override = target_profile_override
+        if (
+            kind is AssetKind.VIDEO
+            and effective_override is None
+            and shot_override is None
+            and shot.id in self._shot_video_profiles
+        ):
+            return self._shot_video_profiles[shot.id]
         if effective_override is None and shot_override is None:
             prior = state.pass_attempts(after_fallback=after_fallback)
             req_audio = router.effective_requires_audio(shot, kind)
@@ -6420,10 +6450,15 @@ class ShotRunner:
         if not self._needs_skin_fix(prepared):
             return
         job = _SkinFixJob(prepared=prepared, cutaway_rescue=None)
-        if isinstance(getattr(self, "_comfy_provider", None), ProfileAwareComfyProvider):
+        if isinstance(
+            getattr(self, "_comfy_provider", None),
+            (ProfileAwareComfyProvider, ShotAwareComfyProvider),
+        ):
             router = self._get_router()
             skin_profile = router.profiles.get("skin_fix") if router is not None else None
-            skin_client, skin_lease = self._acquire_shot_client(profile=skin_profile)
+            skin_client, skin_lease = self._acquire_shot_client(
+                profile=skin_profile, shot_id=shot.id
+            )
             exc_info: tuple[Any, Any, Any] = (None, None, None)
             try:
                 self._render_skin_fix(job, client=skin_client, sequential=False)

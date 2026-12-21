@@ -902,7 +902,16 @@ def plan(
                     "planning without placeholder brief."
                 )
                 style_text = ""
-            with _close_llm(_build_project_llm(project, plan_config.llm)) as llm:
+            shots_llm_cfg = plan_config.planning.shots_llm
+            shots_llm_ctx = (
+                _close_llm(_build_project_llm(project, shots_llm_cfg))
+                if (shots_llm_cfg is not None and shots_llm_cfg.enabled)
+                else nullcontext(None)
+            )
+            with (
+                _close_llm(_build_project_llm(project, plan_config.llm)) as llm,
+                shots_llm_ctx as shots_llm,
+            ):
                 if phase == "shots":
                     existing = project.load_manifest()
                     manifest = direct_manifest_shots(
@@ -911,7 +920,7 @@ def plan(
                         project.load_analysis(),
                         lyrics_text,
                         style_text,
-                        llm,
+                        shots_llm if shots_llm is not None else llm,
                         exclusions=merged_exclusions,
                         on_milestone=on_milestone,
                         prompt_event_sink=prompt_event_sink,
@@ -954,6 +963,7 @@ def plan(
                                 lyrics_text,
                                 style_text,
                                 llm,
+                                shots_llm=shots_llm,
                                 mix_path=mix_path,
                                 audio_llm=audio_llm,
                                 exclusions=merged_exclusions,
@@ -1998,6 +2008,7 @@ def generate(
     qc_llm_cost_estimator: Callable[[CallTelemetry], float] | None = None,
     pre_escalation_tie_breaker: TieBreakerHook | None = None,
     hold_project_lock: bool = True,
+    shot_workflow_overrides: Mapping[str, str] | None = None,
 ) -> GenerateResult:
     """Generate and quality-check stills and/or videos, retrying failures automatically.
 
@@ -2021,6 +2032,17 @@ def generate(
 
     if canary and (shots is not None or chapters is not None):
         raise ConfigError("Cannot combine --canary with --shot or --chapter.")
+    if shot_workflow_overrides:
+        for raw_wf in shot_workflow_overrides.values():
+            wf_name = str(raw_wf).strip()
+            if wf_name and (
+                "/" in wf_name
+                or "\\" in wf_name
+                or ".." in wf_name
+                or "\x00" in wf_name
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in wf_name)
+            ):
+                raise ConfigError(f"Unsafe shot workflow override filename: {wf_name!r}")
 
     project = open_project(project_dir, review_mode)
     effective_concurrency = validate_max_concurrency(
@@ -2127,6 +2149,48 @@ def generate(
                 if opt_video_wf not in names and _workflow_bindings_exist(project, opt_video_wf):
                     names.append(opt_video_wf)
         templates, router = _load_templates_and_router(project, names)
+        shot_video_profiles: dict[str, ResolvedProfile] = {}
+        if shot_workflow_overrides and AssetKind.VIDEO in effective_kinds:
+            loaded_override_profiles: dict[str, ResolvedProfile] = {}
+            wf_dir = Path(project.config.comfy.workflows_dir)
+            for raw_sid, raw_wf in shot_workflow_overrides.items():
+                sid = str(raw_sid).strip()
+                wf_name = str(raw_wf).strip()
+                if not sid or not wf_name:
+                    continue
+                if (
+                    "/" in wf_name
+                    or "\\" in wf_name
+                    or ".." in wf_name
+                    or "\x00" in wf_name
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in wf_name)
+                ):
+                    raise ConfigError(f"Unsafe shot workflow override filename: {wf_name!r}")
+                prof = loaded_override_profiles.get(wf_name)
+                if prof is None:
+                    bindings_path = project.path(wf_dir / wf_name)
+                    if not bindings_path.is_file():
+                        continue
+                    slot_key = wf_name.removesuffix(".bindings.json").removesuffix(".json")
+                    tpl = WorkflowTemplate.load(
+                        slot_key,
+                        bindings_path,
+                        root=project.root,
+                        environ=project.environ(),
+                    )
+                    meta = (
+                        tpl.effective_profile(profile_id=slot_key)
+                        if hasattr(tpl, "effective_profile")
+                        else ProfileMetadata(id=slot_key)
+                    )
+                    prof = ShotRunner._normalize_legacy_profile(
+                        slot_key,
+                        tpl,
+                        ResolvedProfile(profile_id=slot_key, template=tpl, metadata=meta),
+                        project.config,
+                    )
+                    loaded_override_profiles[wf_name] = prof
+                shot_video_profiles[sid] = prof
         if manifest.mode is not ProjectMode.MIX and (
             AssetKind.STILL in effective_kinds or AssetKind.VIDEO in effective_kinds
         ):
@@ -2209,6 +2273,7 @@ def generate(
                     qc_llm_cost_estimator=qc_llm_cost_estimator,
                     pre_escalation_tie_breaker=pre_escalation_tie_breaker,
                     merge_on_save=not hold_project_lock,
+                    shot_video_profiles=shot_video_profiles or None,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)

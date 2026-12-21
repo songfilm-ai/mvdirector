@@ -1426,6 +1426,13 @@ class PlanningConfig(_Section):
             "system-prompt caching during batched shot direction."
         ),
     )
+    shots_llm: LLMConfig | None = Field(
+        default=None,
+        description=(
+            "Optional secondary language model used for batched shot direction after the "
+            "visual bible and section beats are created."
+        ),
+    )
 
     @field_validator("learned_rules", mode="before")
     @classmethod

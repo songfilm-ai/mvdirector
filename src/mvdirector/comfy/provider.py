@@ -38,6 +38,19 @@ class ProfileAwareComfyProvider(ComfyEndpointProvider, Protocol):
         """Lease a ComfyClient compatible with ``profile_id`` and ``vram_class``."""
 
 
+@runtime_checkable
+class ShotAwareComfyProvider(ComfyEndpointProvider, Protocol):
+    def lease_for_shot(
+        self,
+        project: Project,
+        *,
+        shot_id: str,
+        profile_id: str | None = None,
+        vram_class: str = "",
+    ) -> AbstractContextManager[ComfyClient]:
+        """Lease a ComfyClient routed specifically for ``shot_id`` and optional profile metadata."""
+
+
 class StaticComfyProvider:
     """Use the endpoint named in the project's `comfy` config. This is the CLI behavior."""
 
