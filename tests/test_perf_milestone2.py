@@ -317,3 +317,172 @@ def test_collect_shot_update_asset_paths_covers_auxiliary_and_repair_assets() ->
         "assets/videos/s001_up.mp4",
         "assets/videos/s001_a01.mp4",
     ]
+
+
+def test_merge_shot_updates_persists_before_pushing_and_skips_push_on_fenced_error(
+    tmp_path: Path,
+) -> None:
+    """Persist state before storage push so fenced writers cannot overwrite remote assets."""
+    mvd_api.init_project(tmp_path)
+    base_store = LocalStateStore(tmp_path)
+    base_store.save_manifest(_make_manifest())
+
+    events: list[str] = []
+
+    class _OrderedStore(LocalStateStore):
+        def __init__(self, root: Path, *, fail: bool = False) -> None:
+            super().__init__(root)
+            self._fail = fail
+
+        def patch_shots(
+            self,
+            shot_field_updates: Mapping[str, Mapping[str, Any]],
+            *,
+            total_generations_delta: int = 0,
+            refresh_reviews_for: Collection[str] | None = None,
+            add_escalated_types: Collection[str] | None = None,
+            config: Any | None = None,
+            return_manifest: bool = True,
+        ) -> tuple[bool, Manifest | None]:
+            del shot_field_updates, total_generations_delta, refresh_reviews_for
+            del add_escalated_types, config, return_manifest
+            events.append("patch_shots")
+            if self._fail:
+                raise RuntimeError("fenced stale lease")
+            return True, None
+
+    class _OrderedStorage:
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            events.append("push_full")
+
+        def push_paths(self, paths: list[str]) -> bool:
+            events.append(f"push_paths:{','.join(paths)}")
+            return True
+
+    payload = {
+        "s001": {
+            "still": {
+                "status": "passed",
+                "attempts": [{"number": 1, "path": "assets/stills/s001_a01.png"}],
+            }
+        }
+    }
+
+    # 1) Happy path: patch_shots executes strictly before push_paths.
+    proj_ok = Project.open(tmp_path, state=_OrderedStore(tmp_path), storage=_OrderedStorage())
+    proj_ok.merge_shot_updates(payload, push_assets=True, return_manifest=False)
+    assert events == ["patch_shots", "push_paths:assets/stills/s001_a01.png"]
+
+    # 2) Fenced failure: when patch_shots raises, storage push MUST NOT run.
+    events.clear()
+    proj_fenced = Project.open(
+        tmp_path, state=_OrderedStore(tmp_path, fail=True), storage=_OrderedStorage()
+    )
+    with pytest.raises(RuntimeError, match="fenced stale lease"):
+        proj_fenced.merge_shot_updates(payload, push_assets=True, return_manifest=False)
+    assert events == ["patch_shots"]
+
+
+def test_plan_closes_primary_llm_if_shots_llm_build_fails_and_skips_shots_llm_on_primary_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nested LLM context managers must not leak HTTP clients if either builder raises."""
+    from mvdirector.config import LLMConfig
+    from mvdirector.models import Analysis
+
+    mvd_api.init_project(tmp_path)
+    proj = Project.open(tmp_path)
+    proj.save_analysis(
+        Analysis(
+            duration=8.0,
+            tempo_bpm=120.0,
+            beats=[0.0, 2.0, 4.0, 6.0],
+            bars=[0.0, 4.0],
+            bar_intensity=[0.5, 0.8],
+            vocal_windows=[],
+        )
+    )
+    (proj.root / "inputs" / "style.md").write_text("Cinematic wide shots", encoding="utf-8")
+    proj.config.llm = LLMConfig(enabled=True, model="primary-model")
+    proj.config.planning.shots_llm = LLMConfig(enabled=True, model="shots-model")
+
+    built: list[str] = []
+    closed: list[str] = []
+
+    class _FakeLLM:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def close(self) -> None:
+            closed.append(self.label)
+
+    # Case 1: primary LLM raises -> shots_llm is never constructed.
+    def _fail_primary(_project: Project, cfg: LLMConfig) -> Any:
+        built.append(cfg.model)
+        if cfg.model == "primary-model":
+            raise RuntimeError("primary init failed")
+        return _FakeLLM(cfg.model)
+
+    monkeypatch.setattr(mvd_api, "_build_project_llm", _fail_primary)
+    with pytest.raises(RuntimeError, match="primary init failed"):
+        mvd_api.plan(proj)
+    assert built == ["primary-model"]
+    assert closed == []
+
+    # Case 2: shots_llm raises -> primary LLM IS closed cleanly.
+    built.clear()
+    closed.clear()
+
+    def _fail_shots(_project: Project, cfg: LLMConfig) -> Any:
+        built.append(cfg.model)
+        if cfg.model == "shots-model":
+            raise RuntimeError("shots init failed")
+        return _FakeLLM(cfg.model)
+
+    monkeypatch.setattr(mvd_api, "_build_project_llm", _fail_shots)
+    with pytest.raises(RuntimeError, match="shots init failed"):
+        mvd_api.plan(proj)
+    assert built == ["primary-model", "shots-model"]
+    assert closed == ["primary-model"]
+
+
+def test_merge_shot_updates_forwards_lock_wait_seconds_to_patch_shots(tmp_path: Path) -> None:
+    """merge_shot_updates must forward explicit lock_wait_seconds when patch_shots accepts it."""
+    mvd_api.init_project(tmp_path)
+    LocalStateStore(tmp_path).save_manifest(_make_manifest())
+    seen_waits: list[float] = []
+
+    class _WaitAwareStore(LocalStateStore):
+        def patch_shots(
+            self,
+            shot_field_updates: Mapping[str, Mapping[str, Any]],
+            *,
+            total_generations_delta: int = 0,
+            refresh_reviews_for: Collection[str] | None = None,
+            add_escalated_types: Collection[str] | None = None,
+            config: Any | None = None,
+            return_manifest: bool = True,
+            lock_wait_seconds: float = 10.0,
+        ) -> tuple[bool, Manifest | None]:
+            del shot_field_updates, total_generations_delta, refresh_reviews_for
+            del add_escalated_types, config, return_manifest
+            seen_waits.append(lock_wait_seconds)
+            return True, None
+
+    proj = Project.open(tmp_path, state=_WaitAwareStore(tmp_path))
+    proj.merge_shot_updates(
+        {"s001": {"still_prompt": "Fast fail"}},
+        push_assets=False,
+        return_manifest=False,
+        lock_wait_seconds=0.0,
+    )
+    proj.merge_shot_updates(
+        {"s001": {"still_prompt": "Extended wait"}},
+        push_assets=False,
+        return_manifest=False,
+        lock_wait_seconds=22.5,
+    )
+    assert seen_waits == [0.0, 22.5]

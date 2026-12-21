@@ -417,11 +417,13 @@ class Project:
     ) -> Manifest | None:
         """Atomically merge field-level updates for specific shots onto the latest manifest.
 
-        Pushes media assets outside the lock, then delegates to ``state.patch_shots`` when
-        available (O(1) shot-scoped persistence) or holds ``run_lock()`` only long enough to
-        reload the freshest manifest, patch only the changed fields on the named shots, and
-        persist. Unrelated shots and untouched fields (such as concurrent user prompt edits or
-        approvals) are preserved without lost updates.
+        Persists shot-scoped changes first via ``state.patch_shots`` when available (O(1)
+        shot-scoped persistence with lease fencing) or by holding ``run_lock()`` only long enough
+        to reload the freshest manifest, patch only the changed fields on the named shots, and
+        persist. Media assets are then pushed outside the lock only after persistence succeeds, so
+        fenced or lock-rejected writers cannot overwrite remote artifacts. Unrelated shots and
+        untouched fields (such as concurrent user prompt edits or approvals) are preserved without
+        lost updates.
         """
         if isinstance(lock_wait_seconds, bool) or not math.isfinite(float(lock_wait_seconds)):
             raise ValueError("lock_wait_seconds must be a finite number.")
@@ -438,7 +440,10 @@ class Project:
                 )
                 if stype not in escalated_additions:
                     escalated_additions.append(stype)
-        if push_assets:
+
+        def _push_touched_assets() -> None:
+            if not push_assets:
+                return
             push_paths_fn = getattr(self.storage, "push_paths", None)
             if callable(push_paths_fn):
                 touched_paths = _collect_shot_update_asset_paths(shot_field_updates)
@@ -447,6 +452,7 @@ class Project:
                     self.storage.push()
             else:
                 self.storage.push()
+
         patch_fn = getattr(self.state, "patch_shots", None)
         if callable(patch_fn):
             patch_params = inspect.signature(patch_fn).parameters
@@ -460,11 +466,14 @@ class Project:
                 }
                 if escalated_additions:
                     patch_kwargs["add_escalated_types"] = [t.value for t in escalated_additions]
+                if "lock_wait_seconds" in patch_params:
+                    patch_kwargs["lock_wait_seconds"] = float(lock_wait_seconds)
                 patched_ok, patched_manifest = patch_fn(
                     shot_field_updates,
                     **patch_kwargs,
                 )
                 if patched_ok:
+                    _push_touched_assets()
                     return patched_manifest
         with self.acquire_run_lock(wait_seconds=lock_wait_seconds):
             fresh = self.load_manifest()
@@ -550,7 +559,8 @@ class Project:
             if mutated:
                 fresh.updated_at = utc_now()
                 self.state.save_manifest(fresh)
-            return fresh
+        _push_touched_assets()
+        return fresh
 
 
 _FIELD_DELETED: Any = object()

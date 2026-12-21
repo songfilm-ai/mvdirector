@@ -20,7 +20,7 @@ import threading
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from importlib import resources
@@ -903,15 +903,15 @@ def plan(
                 )
                 style_text = ""
             shots_llm_cfg = plan_config.planning.shots_llm
-            shots_llm_ctx = (
-                _close_llm(_build_project_llm(project, shots_llm_cfg))
-                if (shots_llm_cfg is not None and shots_llm_cfg.enabled)
-                else nullcontext(None)
-            )
-            with (
-                _close_llm(_build_project_llm(project, plan_config.llm)) as llm,
-                shots_llm_ctx as shots_llm,
-            ):
+            with ExitStack() as llm_stack:
+                llm = llm_stack.enter_context(
+                    _close_llm(_build_project_llm(project, plan_config.llm))
+                )
+                shots_llm = (
+                    llm_stack.enter_context(_close_llm(_build_project_llm(project, shots_llm_cfg)))
+                    if (shots_llm_cfg is not None and shots_llm_cfg.enabled)
+                    else None
+                )
                 if phase == "shots":
                     existing = project.load_manifest()
                     manifest = direct_manifest_shots(
