@@ -2617,7 +2617,49 @@ def apply_section_marker_overrides_with_report(
                 result[i] = updated_line
 
     unmatched = [lbl for orig_idx, lbl in marker_labels_by_idx if orig_idx not in used_orig_indices]
+    if used_orig_indices:
+        result = _reflow_estimated_around_anchors(result, max_dur)
     return result, unmatched
+
+
+def _reflow_estimated_around_anchors(lines: list[LyricLine], duration: float) -> list[LyricLine]:
+    """Re-estimate ``estimated`` lines that contradict neighboring anchored lines.
+
+    After section markers re-time some lines (``manual``), an untouched neighbor whose timing was
+    only *estimated* can overlap the marked span or sit on the wrong side of it (e.g. a Verse
+    guessed at 6-12 s right after a Chorus the user marked at 10-20 s). Such lines lose their guess
+    and are re-spread into the gap between their anchors (``aligned``/``manual`` lines) by
+    :func:`estimate_missing_timings`. Aligned lines are never moved.
+    """
+    tol = _SECTION_MARKER_ORDER_TOLERANCE_S
+    count = len(lines)
+    prev_anchor_end: list[float | None] = [None] * count
+    running: float | None = None
+    for i, ln in enumerate(lines):
+        prev_anchor_end[i] = running
+        if ln.timing_source in ("aligned", "manual") and ln.end is not None:
+            running = ln.end if running is None else max(running, ln.end)
+    next_anchor_start: list[float | None] = [None] * count
+    running = None
+    for i in range(count - 1, -1, -1):
+        next_anchor_start[i] = running
+        ln = lines[i]
+        if ln.timing_source in ("aligned", "manual") and ln.start is not None:
+            running = ln.start if running is None else min(running, ln.start)
+
+    result = list(lines)
+    changed = False
+    for i, ln in enumerate(lines):
+        if ln.timing_source != "estimated" or ln.start is None or ln.end is None:
+            continue
+        lo, hi = prev_anchor_end[i], next_anchor_start[i]
+        if (lo is not None and ln.start < lo - tol) or (hi is not None and ln.end > hi + tol):
+            result[i] = ln.model_copy(update={"start": None, "end": None, "timing_source": "none"})
+            changed = True
+    if not changed:
+        return result
+    windows = [TimeSpan(start=0.0, end=duration)] if duration > 0.0 else []
+    return estimate_missing_timings(result, windows)
 
 
 def apply_section_marker_overrides(

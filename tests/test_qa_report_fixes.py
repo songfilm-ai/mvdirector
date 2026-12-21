@@ -171,8 +171,11 @@ class TestSectionMarkerOverrides:
         assert updated[0].start == 10.0
         assert updated[1].end == 20.0
         assert updated[0].timing_source == "manual"
-        # Unmatched section keeps existing timing
-        assert updated[2].start == 6.0 and updated[2].end == 12.0
+        # The unmarked Verse was only *estimated* (6-12 s), which now contradicts the Chorus the
+        # user marked at 10-20 s right before it; it is re-spread into the gap between the two
+        # marked Choruses instead of overlapping the first.
+        assert updated[2].start == 20.0 and updated[2].end == 50.0
+        assert updated[2].timing_source == "estimated"
         # Second Chorus gets the second Chorus marker
         assert updated[3].start == 50.0 and updated[3].end == 62.0
         assert updated[3].timing_source == "manual"
@@ -216,6 +219,46 @@ class TestSectionMarkerOverrides:
         )
         assert unmatched_rep == []
         assert [(ln.start, ln.end) for ln in applied] == [(10.0, 20.0), (20.0, 30.0), (40.0, 50.0)]
+
+    def test_section_markers_reflow_only_conflicting_estimated_neighbors(self):
+        lines = [
+            LyricLine(
+                text="intro words", section="Intro", start=0.0, end=4.0, timing_source="aligned"
+            ),
+            LyricLine(
+                text="verse words here",
+                section="Verse",
+                start=5.0,
+                end=9.0,
+                timing_source="estimated",
+            ),
+            LyricLine(
+                text="chorus words",
+                section="Chorus",
+                start=9.0,
+                end=13.0,
+                timing_source="estimated",
+            ),
+            LyricLine(
+                text="bridge words",
+                section="Bridge",
+                start=30.0,
+                end=34.0,
+                timing_source="estimated",
+            ),
+        ]
+        out, unmatched = apply_section_marker_overrides_with_report(
+            lines, [("Chorus", 7.0, 15.0)], duration=60.0
+        )
+        assert unmatched == []
+        # Aligned intro never moves; the estimated Verse overlapped the marked Chorus and is
+        # squeezed into the 4-7 s gap; the non-conflicting estimated Bridge keeps its timing.
+        assert (out[0].start, out[0].end, out[0].timing_source) == (0.0, 4.0, "aligned")
+        assert out[1].start == 4.0 and out[1].end == 7.0 and out[1].timing_source == "estimated"
+        assert (out[2].start, out[2].end, out[2].timing_source) == (7.0, 15.0, "manual")
+        assert (out[3].start, out[3].end) == (30.0, 34.0)
+        starts = [ln.start for ln in out]
+        assert starts == sorted(starts)
 
     def test_apply_section_marker_overrides_affine_shift_and_stretch_preserves_gaps(self):
         # Two aligned lines separated by a 2.0s instrumental pause inside a 10.0s Chorus.
