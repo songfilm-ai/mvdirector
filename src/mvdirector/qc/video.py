@@ -797,9 +797,18 @@ class VideoQC:
         peak_open = float(np.percentile(valid, 95))
         open_delta = max(0.0, peak_open - base_open)
         open_std = float(np.std(valid))
+        open_threshold = base_open + self._cfg.mouth_leak_delta_max
+        severe_threshold = base_open + (self._cfg.mouth_leak_delta_max * 1.5)
+        open_frames = int(np.sum(valid >= open_threshold))
+        severe_open_frames = int(np.sum(valid >= severe_threshold))
+        # Require sustained mouth opening across multiple frames so a brief 1-2 frame natural
+        # breath or slight smile does not false-fail while real silent-shot talking leaks still do.
+        min_sustained_frames = max(3, int(math.ceil(valid.size * 0.15)))
+        sustained_open = open_frames >= min_sustained_frames or severe_open_frames >= 3
         leaked = (
             open_delta >= self._cfg.mouth_leak_delta_max
             and open_std >= self._cfg.mouth_leak_std_max
+            and sustained_open
         )
         return CheckResult(
             name="mouth_leak",
@@ -809,7 +818,7 @@ class VideoQC:
             hard=leaked,
             detail=(
                 f"unwanted mouth opening detected on non-singing shot "
-                f"(delta {open_delta:.3f}, std {open_std:.3f})"
+                f"(delta {open_delta:.3f}, std {open_std:.3f}, {open_frames}/{valid.size} frames)"
                 if leaked
                 else ""
             ),
@@ -821,6 +830,7 @@ class VideoQC:
             metrics={
                 "mouth_open_delta": round(open_delta, 4),
                 "mouth_open_std": round(open_std, 4),
+                "mouth_open_frames": float(open_frames),
                 "mouth_face_presence": round(presence, 4),
             },
         )

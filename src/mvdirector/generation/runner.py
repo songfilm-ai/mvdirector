@@ -2548,6 +2548,31 @@ class ShotRunner:
                 self._identities[images] = identity
             return identity
 
+    def _resolve_set_plate_path(
+        self,
+        shot: Shot,
+        *,
+        angle_override: str | None = None,
+    ) -> tuple[str, Path] | None:
+        """Resolve the locked/uploaded set plate on disk for ``shot.setting``, if any."""
+        scene = self._manifest.visual_bible.find_set(shot.setting)
+        if scene is None:
+            return None
+        angle = angle_override or plates.select_plate_angle(shot, scene)
+        candidates: list[str] = []
+        if angle and angle in scene.panels:
+            candidates.append(scene.panels[angle])
+        if scene.plate:
+            candidates.append(scene.plate)
+        if "wide" in scene.panels:
+            candidates.append(scene.panels["wide"])
+        candidates.extend(scene.panels.values())
+        for rel in dict.fromkeys(candidates):
+            path = self._project.path(rel)
+            if path.is_file():
+                return (scene.name or shot.setting or "set", path)
+        return None
+
     def _plate_for(
         self,
         shot: Shot,
@@ -2581,28 +2606,13 @@ class ShotRunner:
             return None
         if template is None and not shot.type.shows_singer:
             return None
-        scene = self._manifest.visual_bible.find_set(shot.setting)
-        if scene is None:
-            return None
         angle_override = (
             resolved.plate_angle
             if resolved is not None
             else (shot.still.retry_override.plate_angle if shot.still.retry_override else None)
         )
-        angle = angle_override or plates.select_plate_angle(shot, scene)
-        candidates: list[str] = []
-        if angle and angle in scene.panels:
-            candidates.append(scene.panels[angle])
-        if scene.plate:
-            candidates.append(scene.plate)
-        if "wide" in scene.panels:
-            candidates.append(scene.panels["wide"])
-        candidates.extend(scene.panels.values())
-        for rel in dict.fromkeys(candidates):
-            path = self._project.path(rel)
-            if path.is_file():
-                return path
-        return None
+        found = self._resolve_set_plate_path(shot, angle_override=angle_override)
+        return found[1] if found is not None else None
 
     def _sketch_for(self, shot: Shot) -> Path | None:
         if shot.sketch_image:
@@ -4796,6 +4806,10 @@ class ShotRunner:
                         ("set_spot_image", "set_spot_image", still_spot_plate),
                     ]
                     still_targets.update(self._targets_for_params(still_tpl, ("set_spot_image",)))
+                # Align prompt role order with the workflow graph's compacted autogrow
+                # ``images.image*`` slot indices so Picture 1..N never scrambles on 2-3 char
+                # shots with set plates or props.
+                still_refs = still_tpl.order_reference_triples(still_refs)
                 bound_ref_roles = [role for _, role, _ in still_refs]
                 plate_attached = any(role == "set_image" for _, role, _ in still_refs)
                 ref_attached = any(role.startswith("reference") for _, role, _ in still_refs)
@@ -4909,6 +4923,7 @@ class ShotRunner:
             video_char_ref_videos = self._collect_character_ref_videos(
                 shot, video_template, effective_requires_audio=effective_requires_audio
             )
+            video_refs = video_template.order_reference_triples(video_refs)
             video_ref_roles: list[str] = [role for _, role, _ in video_refs]
             if video_spot_plate is not None:
                 video_ref_roles.append("set_spot_image")
@@ -5410,7 +5425,7 @@ class ShotRunner:
             visible_chars = self._manifest.visible_characters(shot)
             char_summary = " ".join(f"{c.name} {c.appearance}" for _, c, _ in visible_chars)
             stylized_headroom_cu = (
-                shot.framing is Framing.CLOSE_UP
+                staging.framing is Framing.CLOSE_UP
                 and prompts.has_stylized_proportions(
                     self._manifest.visual_bible.style, char_summary
                 )
@@ -5430,6 +5445,7 @@ class ShotRunner:
                 or is_overhead_wide
             )
             front_path: Path | None = None
+            lead_used_face_as_primary = False
 
             def _first_existing_panel(
                 ref_set: ReferenceSet | None, names: tuple[str, ...]
@@ -5453,18 +5469,21 @@ class ShotRunner:
                             "`mvd reference lock <image>` before generating stills."
                         )
                 else:
-                    # Single-reference workflows lose facial detail and pull framing too wide on
-                    # close-ups when given the full-body front panel; prefer the macro face panel
-                    # when available (except stylized headroom close-ups where a tight y=0 face
-                    # crop clips the crown/cap). On rear/profile/three-quarter shots, match the
+                    # Single-reference workflows (and dual-ref close-ups when closeup_face_panel
+                    # is enabled) lose facial detail and pull framing too wide on close-ups when
+                    # given the full-body front panel in slot 1; prefer the macro face panel when
+                    # available (except stylized headroom close-ups where a tight y=0 face crop
+                    # clips the crown/cap). On rear/profile/three-quarter shots, match the
                     # matching angle panel so the model is not anchored to a straight-on stare.
                     face_rel = reference.panel("face")
                     use_face = (
                         not avoid_frontal_face
                         and not stylized_headroom_cu
                         and not effective_wide
+                        and not is_three_quarter
+                        and len(visible_chars) == 1
                         and self._project.config.reference.closeup_face_panel
-                        and shot.framing is Framing.CLOSE_UP
+                        and staging.framing is Framing.CLOSE_UP
                         and not self._has_distinct_ref_target(
                             template, "reference_face", exclude_param=exclude_param
                         )
@@ -5496,6 +5515,7 @@ class ShotRunner:
                         )
                     elif use_face and face_rel is not None:
                         primary_panel = face_rel
+                        lead_used_face_as_primary = True
                     elif is_three_quarter or is_dynamic_action_wide:
                         primary_panel = (
                             _first_existing_panel(reference, ("three_quarter", "front")) or front
@@ -5505,14 +5525,27 @@ class ShotRunner:
                     candidate_front = self._project.path(primary_panel)
                     if require_primary_reference or candidate_front.is_file():
                         front_path = candidate_front
-                        _append_ref("reference_image", "reference_image", front_path)
+                        has_secondary_slot = self._has_distinct_ref_target(
+                            template,
+                            "reference_image_2",
+                            exclude_param=exclude_param,
+                            used_targets=used_targets,
+                        )
+                        primary_role = (
+                            "reference_face"
+                            if (lead_used_face_as_primary and has_secondary_slot)
+                            else "reference_image"
+                        )
+                        _append_ref("reference_image", primary_role, front_path)
             # Extra angles go only to workflows that bind them, so nothing is uploaded for nothing.
-            has_face_ref = False
+            has_face_ref = lead_used_face_as_primary
             if reference is not None:
                 # On silhouettes, tight inserts, overhead/face-obscured compositions, and wide
                 # set/multi-character/action shots, keep clean single-panel conditioning so extra
                 # front-lit turnaround/face panels do not force stiff front-facing cutout poses or
-                # wash out silhouette contrast.
+                # wash out silhouette contrast. On multi-character shots, avoid Character-1-only
+                # profile/three_quarter dumps; only attach Character 1's face panel when the
+                # workflow also supports secondary face slots (symmetric cast conditioning).
                 if (
                     is_silhouette
                     or is_hands_detail
@@ -5529,8 +5562,24 @@ class ShotRunner:
                     )
                 ):
                     extra_panels: tuple[str, ...] = ()
+                elif len(visible_chars) > 1:
+                    extra_panels = (
+                        ("face",)
+                        if (
+                            not avoid_frontal_face
+                            and not stylized_headroom_cu
+                            and self._has_distinct_ref_target(
+                                template, "reference_image_2_face", exclude_param=exclude_param
+                            )
+                        )
+                        else ()
+                    )
                 elif avoid_frontal_face or effective_wide or stylized_headroom_cu:
                     extra_panels = ("profile", "three_quarter")
+                elif staging.framing is Framing.CLOSE_UP:
+                    # On frontal close-ups, omit strict side profile so it cannot drag frontal
+                    # nose/jaw likeness off-model.
+                    extra_panels = ("three_quarter", "face")
                 else:
                     extra_panels = ("profile", "three_quarter", "face")
                 for name in extra_panels:
@@ -5559,7 +5608,6 @@ class ShotRunner:
                 visible = visible[:MAX_SIMULTANEOUS_MEMBERS]
             if (
                 len(visible) == 1
-                and not has_face_ref
                 and reference is not None
                 and self._has_distinct_ref_target(
                     template,
@@ -5571,14 +5619,25 @@ class ShotRunner:
                 and not stylized_headroom_cu
                 and not effective_wide
             ):
-                face = reference.panel("face")
-                if face:
-                    face_path = self._project.path(face)
-                    same_as_front = (
-                        front_path is not None and face_path.resolve() == front_path.resolve()
+                if lead_used_face_as_primary and front is not None:
+                    # Slot 1 carries the macro face panel; route the full-body front panel into
+                    # slot 2 so upper collar/wardrobe continuity stays locked alongside face detail.
+                    wardrobe_front_path = self._project.path(front)
+                    same_as_primary = (
+                        front_path is not None
+                        and wardrobe_front_path.resolve() == front_path.resolve()
                     )
-                    if not same_as_front and face_path.is_file():
-                        _append_ref("reference_image_2", "reference_face", face_path)
+                    if not same_as_primary and wardrobe_front_path.is_file():
+                        _append_ref("reference_image_2", "reference_image", wardrobe_front_path)
+                elif not has_face_ref:
+                    face = reference.panel("face")
+                    if face:
+                        face_path = self._project.path(face)
+                        same_as_front = (
+                            front_path is not None and face_path.resolve() == front_path.resolve()
+                        )
+                        if not same_as_front and face_path.is_file():
+                            _append_ref("reference_image_2", "reference_face", face_path)
             if not set_first:
                 _append_set_plate()
             if len(visible) > 1:
@@ -5637,7 +5696,7 @@ class ShotRunner:
         else:
             if not set_first:
                 _append_set_plate()
-        return refs
+        return template.order_reference_triples(refs)
 
     def _still_reference_paths(
         self,
@@ -7102,7 +7161,7 @@ class ShotRunner:
         *,
         prop_refs: Sequence[tuple[str, Path]] | None = None,
     ) -> list[tuple[str, Path]]:
-        """Reference sheets for secondary visible performers and exact bound props in this shot."""
+        """Reference sheets for secondary visible performers, bound props, and the set plate."""
         extras: list[tuple[str, Path]] = []
         if shot.type.shows_singer:
             for sec_id, sec_char, sec_state in self._manifest.visible_characters(shot)[1:]:
@@ -7120,6 +7179,15 @@ class ShotRunner:
         )
         for prop_name, prop_path in active_props:
             extras.append((f"Prop: {prop_name}", prop_path))
+        set_plate = self._resolve_set_plate_path(
+            shot,
+            angle_override=(
+                shot.still.retry_override.plate_angle if shot.still.retry_override else None
+            ),
+        )
+        if set_plate is not None:
+            set_label, plate_path = set_plate
+            extras.append((f"Set: {set_label}", plate_path))
         return extras
 
     def _check(

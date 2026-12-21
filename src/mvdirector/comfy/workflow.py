@@ -16,7 +16,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -229,6 +230,89 @@ class WorkflowTemplate:
     def accepts(self, param: str) -> bool:
         """True if the workflow has a binding for ``param``."""
         return param in self.bindings.inputs
+
+    def autogrow_image_slot_index(self) -> dict[str, int]:
+        """Map bound input param names to their autogrow ``images.image*`` slot index.
+
+        Walks backward from each autogrow multi-image input (``images.image0..N`` or
+        ``images.image_1..N``) through intermediate graph links (such as image resize or
+        scale nodes) back to the loader nodes bound by ``self.bindings.inputs``. Returns
+        an empty dict when the workflow graph does not use autogrow image inputs.
+        """
+        node_to_params: dict[str, list[str]] = {}
+        for param, targets in self.bindings.inputs.items():
+            for target in targets:
+                node_to_params.setdefault(target.node, []).append(param)
+
+        param_slots: dict[str, int] = {}
+        for node in self._graph.values():
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            for pattern, _, _ in _AUTOGROW_IMAGE_KEY_SPECS:
+                for key, val in inputs.items():
+                    match = pattern.match(key)
+                    if match is None:
+                        continue
+                    slot_idx = int(match.group(1))
+                    if not (isinstance(val, list) and len(val) >= 1 and isinstance(val[0], str)):
+                        continue
+                    # BFS backward through upstream nodes (e.g. ImageScale -> LoadImage).
+                    queue: deque[str] = deque([val[0]])
+                    seen: set[str] = set()
+                    while queue:
+                        cur = queue.popleft()
+                        if cur in seen:
+                            continue
+                        seen.add(cur)
+                        for bound_param in node_to_params.get(cur, ()):
+                            prev = param_slots.get(bound_param)
+                            if prev is None or slot_idx < prev:
+                                param_slots[bound_param] = slot_idx
+                        upstream = self._graph.get(cur)
+                        if not isinstance(upstream, dict):
+                            continue
+                        up_inputs = upstream.get("inputs")
+                        if not isinstance(up_inputs, dict):
+                            continue
+                        for up_val in up_inputs.values():
+                            if (
+                                isinstance(up_val, list)
+                                and len(up_val) >= 1
+                                and isinstance(up_val[0], str)
+                                and up_val[0] not in seen
+                            ):
+                                queue.append(up_val[0])
+        return param_slots
+
+    def order_reference_triples(
+        self, refs: Sequence[tuple[str, str, Path]]
+    ) -> list[tuple[str, str, Path]]:
+        """Sort ``(param, role, path)`` triples to match compacted graph ``images.image*`` order.
+
+        Guarantees prompt slot tags (``Picture 1..N`` / ``@image1..N``) match the exact
+        image index order delivered to multi-image nodes after optional loader pruning and
+        compaction. No-op when fewer than 2 triples bind to autogrow image inputs.
+        """
+        if len(refs) < 2:
+            return list(refs)
+        slot_map = self.autogrow_image_slot_index()
+        if not slot_map:
+            return list(refs)
+        matched = sum(1 for param, _, _ in refs if param in slot_map)
+        if matched < 2:
+            return list(refs)
+        indexed = list(enumerate(refs))
+        indexed.sort(
+            key=lambda item: (
+                0 if item[1][0] in slot_map else 1,
+                slot_map.get(item[1][0], 0),
+                item[0],
+            )
+        )
+        return [triple for _, triple in indexed]
 
     def effective_profile(self, *, profile_id: str | None = None) -> ProfileMetadata:
         """Return effective ``ProfileMetadata`` combining inferred and explicit metadata."""

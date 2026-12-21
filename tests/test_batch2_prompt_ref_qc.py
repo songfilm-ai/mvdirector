@@ -1,0 +1,589 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Generalized regression tests for Batch 2: #4, #5, #6, #7, and mouth_leak calibration."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from mvdirector import media
+from mvdirector.comfy.client import ComfyClient
+from mvdirector.comfy.profiles import IdentityAnchorMode, PromptDialectSpec
+from mvdirector.comfy.workflow import WorkflowTemplate
+from mvdirector.config import ProjectConfig
+from mvdirector.generation.runner import RunBudget, ShotRunner
+from mvdirector.models import (
+    AssetKind,
+    AudioSlice,
+    Character,
+    CheckStatus,
+    FaceVisibilityMode,
+    Framing,
+    Manifest,
+    PropDesign,
+    ReferenceSet,
+    SetDesign,
+    Shot,
+    ShotType,
+    VisualBible,
+    WardrobeState,
+    update_shot_spec,
+)
+from mvdirector.planning.renderer import render_still_prompt
+from mvdirector.planning.resolver import ResolveContext, resolve_shot_intent
+from mvdirector.project import Project
+from mvdirector.qc.faces import Face
+from mvdirector.qc.factory import QualityGates
+from mvdirector.qc.image import ImageQC
+from mvdirector.qc.video import VideoQC
+from mvdirector.qc.vision import VisionJudge, VisionVerdict, _BlindObservation
+from mvdirector.retry import RetryPolicy
+
+
+def _write_png(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+
+def _make_autogrow_still_template(
+    tmp_path: Path,
+    name: str = "autogrow_multi",
+    *,
+    with_resize_nodes: bool = False,
+) -> WorkflowTemplate:
+    """Multi-image autogrow workflow (image0..2 = chars, image7 = set, image8 = prop)."""
+    graph: dict[str, Any] = {
+        "1": {"class_type": "PromptNode", "inputs": {"prompt": ""}},
+        "2": {"class_type": "NegNode", "inputs": {"prompt": ""}},
+        "3": {"class_type": "Sampler", "inputs": {"seed": 0}},
+        "10": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "11": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "12": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "17": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "18": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "99": {"class_type": "SaveImage", "inputs": {}},
+    }
+    if with_resize_nodes:
+        graph["20"] = {"class_type": "ImageScale", "inputs": {"image": ["10", 0]}}
+        graph["21"] = {"class_type": "ImageScale", "inputs": {"image": ["11", 0]}}
+        graph["22"] = {"class_type": "ImageScale", "inputs": {"image": ["12", 0]}}
+        graph["27"] = {"class_type": "ImageScale", "inputs": {"image": ["17", 0]}}
+        graph["28"] = {"class_type": "ImageScale", "inputs": {"image": ["18", 0]}}
+        img_inputs = {
+            "images.image0": ["20", 0],
+            "images.image1": ["21", 0],
+            "images.image2": ["22", 0],
+            "images.image7": ["27", 0],
+            "images.image8": ["28", 0],
+        }
+    else:
+        img_inputs = {
+            "images.image0": ["10", 0],
+            "images.image1": ["11", 0],
+            "images.image2": ["12", 0],
+            "images.image7": ["17", 0],
+            "images.image8": ["18", 0],
+        }
+    graph["50"] = {"class_type": "MultiImageGenerator", "inputs": img_inputs}
+    wf_dir = tmp_path / "wf"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / f"{name}.api.json").write_text(json.dumps(graph), "utf-8")
+    bindings = {
+        "workflow": f"{name}.api.json",
+        "inputs": {
+            "positive_prompt": [{"node": "1", "field": "prompt"}],
+            "negative_prompt": [{"node": "2", "field": "prompt"}],
+            "seed": [{"node": "3", "field": "seed"}],
+            "reference_image": [{"node": "10", "field": "image"}],
+            "reference_image_2": [{"node": "11", "field": "image"}],
+            "reference_image_3": [{"node": "12", "field": "image"}],
+            "set_image": [{"node": "17", "field": "image"}],
+            "prop_image": [{"node": "18", "field": "image"}],
+        },
+        "required": ["positive_prompt", "seed"],
+        "output": {"node": "99", "extensions": [".png"]},
+    }
+    bpath = wf_dir / f"{name}.bindings.json"
+    bpath.write_text(json.dumps(bindings), "utf-8")
+    return WorkflowTemplate.load(name, bpath)
+
+
+def _make_trio_project(tmp_path: Path) -> tuple[Project, Manifest, Shot, Path]:
+    root = tmp_path / "trio_proj"
+    root.mkdir(parents=True, exist_ok=True)
+    proj = Project(root, ProjectConfig(title="Jazz Trio Rehearsal"))
+
+    chars: dict[str, Character] = {}
+    specs = [
+        (
+            "vocalist_a",
+            "Nadia",
+            "Woman in her late twenties, braided dark hair, silver hoop earrings, warm smile",
+            "ivory linen blazer over dark olive knit top",
+        ),
+        (
+            "vocalist_b",
+            "Devon",
+            "Tall man in his early thirties, short fade haircut, rectangular eyeglasses, "
+            "neat beard",
+            "burgundy corduroy overshirt over cream tee",
+        ),
+        (
+            "vocalist_c",
+            "Sora",
+            "Person in their mid-twenties, cropped wavy copper hair, subtle freckles",
+            "charcoal denim jacket with brass buttons",
+        ),
+    ]
+    for cid, name, app, wardrobe in specs:
+        front_rel = f"assets/reference/{cid}/front.png"
+        face_rel = f"assets/reference/{cid}/face.png"
+        profile_rel = f"assets/reference/{cid}/profile.png"
+        tq_rel = f"assets/reference/{cid}/three_quarter.png"
+        sheet_rel = f"assets/reference/{cid}/sheet.png"
+        for rel in (front_rel, face_rel, profile_rel, tq_rel, sheet_rel):
+            _write_png(proj.path(rel))
+        chars[cid] = Character(
+            name=name,
+            appearance=app,
+            wardrobe=[WardrobeState(id="base", description=wardrobe)],
+            references={
+                "base": ReferenceSet(
+                    sheet=sheet_rel,
+                    panels={
+                        "front": front_rel,
+                        "face": face_rel,
+                        "profile": profile_rel,
+                        "three_quarter": tq_rel,
+                    },
+                )
+            },
+        )
+
+    plate_rel = "assets/plates/rehearsal_loft.png"
+    _write_png(proj.path(plate_rel))
+    prop_rel = "assets/props/vintage_mic.png"
+    _write_png(proj.path(prop_rel))
+
+    shot = Shot(
+        id="s01",
+        index=0,
+        start=0.0,
+        end=4.0,
+        audio_slice=AudioSlice(path="assets/audio/s01.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM,
+        section="Chorus",
+        intensity=0.8,
+        setting="Rehearsal Loft",
+        characters=["vocalist_a", "vocalist_b", "vocalist_c"],
+        singers=["vocalist_a", "vocalist_b", "vocalist_c"],
+        props=["mic"],
+        still_prompt=(
+            "Nadia, Devon, and Sora stand around the vintage microphone in warm amber light."
+        ),
+        motion_prompt="All three singers harmonize together.",
+    )
+    manifest = Manifest(
+        title="Jazz Trio Rehearsal",
+        duration=4.0,
+        fps=24,
+        character=chars["vocalist_a"],
+        characters=chars,
+        visual_bible=VisualBible(
+            concept="Intimate acoustic session",
+            style="35mm live-action film",
+            palette="warm amber and wood tones",
+            lighting="soft overhead tungsten",
+            exclusions=["text", "logos"],
+            settings=[
+                SetDesign(
+                    name="Rehearsal Loft",
+                    description=(
+                        "Brick studio loft with corkboard posters, whiteboard, and tall windows"
+                    ),
+                    plate=plate_rel,
+                )
+            ],
+            props=[
+                PropDesign(
+                    id="mic",
+                    name="Vintage Microphone",
+                    description="chrome condenser microphone on boom stand",
+                    plate=prop_rel,
+                )
+            ],
+        ),
+        shots=[shot],
+    )
+    return proj, manifest, shot, proj.path(plate_rel)
+
+
+def test_minimal_identity_anchor_carries_appearance_wardrobe_and_exact_cast_count(
+    tmp_path: Path,
+) -> None:
+    _, manifest, shot, _ = _make_trio_project(tmp_path)
+    dialect = PromptDialectSpec(identity_anchor_mode=IdentityAnchorMode.MINIMAL)
+
+    resolved = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        context=ResolveContext(dialect=dialect, reference_attached=True, plate_attached=True),
+    )
+    prompt = render_still_prompt(
+        resolved,
+        dialect=dialect,
+        bound_references=["reference_image", "reference_image_2", "reference_image_3", "set_image"],
+    )
+
+    # All 3 characters keep BOTH distinguishing appearance AND wardrobe in MINIMAL mode (#4)
+    assert "braided dark hair" in prompt
+    assert "ivory linen blazer" in prompt
+    assert "rectangular eyeglasses" in prompt
+    assert "burgundy corduroy overshirt" in prompt
+    assert "cropped wavy copper hair" in prompt
+    assert "charcoal denim jacket" in prompt
+    # Exact cast count prevents strangers or duplicated singers (#4 / #5)
+    assert "Exactly 3 distinct performers in frame" in prompt
+    assert "no extra people or duplicate faces" in prompt
+
+    # Negative boundary: crowd prompt uses foreground-distinct phrasing instead of forbidding extras
+    crowd_shot = shot.model_copy(deep=True)
+    update_shot_spec(
+        crowd_shot,
+        still_scene="Nadia, Devon, and Sora sing onstage before a cheering audience.",
+    )
+    crowd_resolved = resolve_shot_intent(
+        manifest,
+        crowd_shot,
+        kind=AssetKind.STILL,
+        context=ResolveContext(dialect=dialect, reference_attached=True),
+    )
+    crowd_prompt = render_still_prompt(crowd_resolved, dialect=dialect)
+    assert "All 3 distinct named foreground performers" in crowd_prompt
+    assert "no extra people" not in crowd_prompt
+
+
+def test_autogrow_slot_alignment_matches_graph_order_and_balances_multi_char_refs(
+    tmp_path: Path,
+) -> None:
+    proj, manifest, shot, plate_path = _make_trio_project(tmp_path)
+
+    for with_resize in (False, True):
+        tpl = _make_autogrow_still_template(
+            tmp_path,
+            name=f"autogrow_{int(with_resize)}",
+            with_resize_nodes=with_resize,
+        )
+        runner = ShotRunner(
+            proj,
+            manifest,
+            ComfyClient(proj.config.comfy),
+            QualityGates(image=None, video=None, face_analyzer=None),
+            RetryPolicy(proj.config.retry, proj.config.seed, llm=None),
+            {"still": tpl},
+            RunBudget(10),
+        )
+        refs = runner._still_reference_paths(shot, plate_path, template=tpl)
+        # Compacted slot order MUST match graph indices (image0..2 = chars, image7 = set_image)
+        assert [p for p, _, _ in refs] == [
+            "reference_image",
+            "reference_image_2",
+            "reference_image_3",
+            "set_image",
+        ]
+        # Adding prop_image and ordering via template keeps prop_image at the tail (image8)
+        with_prop = tpl.order_reference_triples(
+            [("prop_image", "prop_image", proj.path("assets/props/vintage_mic.png")), *refs]
+        )
+        assert [p for p, _, _ in with_prop] == [
+            "reference_image",
+            "reference_image_2",
+            "reference_image_3",
+            "set_image",
+            "prop_image",
+        ]
+
+    # Balanced conditioning: when a workflow has turnaround panels for Char 1 ONLY (no
+    # reference_image_2_face), multi-character shots must NOT dump Char 1's extra panels.
+    unbalanced_graph: dict[str, Any] = {
+        "1": {"class_type": "PromptNode", "inputs": {"prompt": ""}},
+        "2": {"class_type": "NegNode", "inputs": {"prompt": ""}},
+        "3": {"class_type": "Sampler", "inputs": {"seed": 0}},
+        "10": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "11": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "12": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "13": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "14": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "15": {"class_type": "LoadImage", "inputs": {"image": ""}},
+        "99": {"class_type": "SaveImage", "inputs": {}},
+    }
+    wf_dir = tmp_path / "wf"
+    (wf_dir / "unbal.api.json").write_text(json.dumps(unbalanced_graph), "utf-8")
+    (wf_dir / "unbal.bindings.json").write_text(
+        json.dumps(
+            {
+                "workflow": "unbal.api.json",
+                "inputs": {
+                    "positive_prompt": [{"node": "1", "field": "prompt"}],
+                    "negative_prompt": [{"node": "2", "field": "prompt"}],
+                    "seed": [{"node": "3", "field": "seed"}],
+                    "reference_image": [{"node": "10", "field": "image"}],
+                    "reference_profile": [{"node": "11", "field": "image"}],
+                    "reference_three_quarter": [{"node": "12", "field": "image"}],
+                    "reference_face": [{"node": "13", "field": "image"}],
+                    "reference_image_2": [{"node": "14", "field": "image"}],
+                    "reference_image_3": [{"node": "15", "field": "image"}],
+                },
+                "required": ["positive_prompt", "seed"],
+                "output": {"node": "99", "extensions": [".png"]},
+            }
+        ),
+        "utf-8",
+    )
+    unbal_tpl = WorkflowTemplate.load("unbal", wf_dir / "unbal.bindings.json")
+    runner_unbal = ShotRunner(
+        proj,
+        manifest,
+        ComfyClient(proj.config.comfy),
+        QualityGates(image=None, video=None, face_analyzer=None),
+        RetryPolicy(proj.config.retry, proj.config.seed, llm=None),
+        {"still": unbal_tpl},
+        RunBudget(10),
+    )
+    unbal_refs = runner_unbal._still_reference_paths(shot, None, template=unbal_tpl)
+    assert [p for p, _, _ in unbal_refs] == [
+        "reference_image",
+        "reference_image_2",
+        "reference_image_3",
+    ]
+
+
+def test_closeup_face_slot_priority_pairs_macro_face_slot1_with_front_wardrobe_slot2(
+    tmp_path: Path,
+) -> None:
+    proj, manifest, shot, plate_path = _make_trio_project(tmp_path)
+    proj.config.reference.closeup_face_panel = True
+    shot.characters = ["vocalist_a"]
+    shot.singers = ["vocalist_a"]
+    update_shot_spec(
+        shot,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+        still_scene="Close-up portrait of Nadia singing softly.",
+    )
+    tpl = _make_autogrow_still_template(tmp_path, name="cu_dual")
+    runner = ShotRunner(
+        proj,
+        manifest,
+        ComfyClient(proj.config.comfy),
+        QualityGates(image=None, video=None, face_analyzer=None),
+        RetryPolicy(proj.config.retry, proj.config.seed, llm=None),
+        {"still": tpl},
+        RunBudget(10),
+    )
+    refs = runner._still_reference_paths(shot, plate_path, template=tpl)
+    assert [(p, role, path.name) for p, role, path in refs] == [
+        ("reference_image", "reference_face", "face.png"),
+        ("reference_image_2", "reference_image", "front.png"),
+        ("set_image", "set_image", "rehearsal_loft.png"),
+    ]
+
+
+def test_image_qc_enforces_three_singer_face_count_and_size(tmp_path: Path) -> None:
+    _, manifest, shot, _ = _make_trio_project(tmp_path)
+    img = np.full((512, 512, 3), 120, dtype=np.uint8)
+    cfg = ProjectConfig()
+    qc = ImageQC(cfg.qc, cfg.video, None, None)
+
+    class _StubDetector:
+        def __init__(self, faces_list: list[Face]) -> None:
+            self._faces_list = faces_list
+
+        def faces(self, _image: np.ndarray) -> list[Face]:
+            return list(self._faces_list)
+
+    # Only 2 of 3 singing faces detected -> hard fail face_present
+    qc._faces = _StubDetector(  # type: ignore[assignment]
+        [
+            Face(height_fraction=0.20, bbox=(50, 50, 130, 150), confidence=0.95),
+            Face(height_fraction=0.19, bbox=(220, 50, 300, 150), confidence=0.94),
+        ]
+    )
+    checks_missing, _ = qc._deterministic_face_checks(img, shot, manifest, reference=None)
+    assert checks_missing[0].name == "face_present"
+    assert checks_missing[0].status is CheckStatus.FAILED
+    assert checks_missing[0].hard is True
+    assert "all 3 singing performers" in checks_missing[0].detail
+
+    # 3 faces detected, but 3rd singer is tiny in background -> hard fail face_framing
+    qc._faces = _StubDetector(  # type: ignore[assignment]
+        [
+            Face(height_fraction=0.20, bbox=(50, 50, 130, 150), confidence=0.95),
+            Face(height_fraction=0.19, bbox=(200, 50, 280, 150), confidence=0.94),
+            Face(height_fraction=0.04, bbox=(380, 100, 400, 120), confidence=0.90),
+        ]
+    )
+    checks_small, _ = qc._deterministic_face_checks(img, shot, manifest, reference=None)
+    framing_check = next(c for c in checks_small if c.name == "face_framing")
+    assert framing_check.status is CheckStatus.FAILED
+    assert framing_check.hard is True
+    assert "3-singer shot" in framing_check.detail
+
+
+def test_set_plate_aware_vision_qc_attaches_set_plate_and_exempts_physical_set_signage(
+    tmp_path: Path,
+) -> None:
+    proj, manifest, shot, plate_path = _make_trio_project(tmp_path)
+    tpl = _make_autogrow_still_template(tmp_path, name="qc_set")
+    runner = ShotRunner(
+        proj,
+        manifest,
+        ComfyClient(proj.config.comfy),
+        QualityGates(image=None, video=None, face_analyzer=None),
+        RetryPolicy(proj.config.retry, proj.config.seed, llm=None),
+        {"still": tpl},
+        RunBudget(10),
+    )
+
+    # Runner attaches Set: plate for BOTH singer shots and b-roll shots (#7)
+    singer_extras = runner._extra_reference_images(shot)
+    assert ("Set: Rehearsal Loft", plate_path) in singer_extras
+    broll_shot = shot.model_copy(update={"type": ShotType.BROLL, "characters": [], "singers": []})
+    broll_extras = runner._extra_reference_images(broll_shot)
+    assert ("Set: Rehearsal Loft", plate_path) in broll_extras
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _CapturingLLM:
+        def complete_json(self, system: str, content: Any, schema: Any, **_kwargs: Any) -> Any:
+            captured_calls.append({"system": system, "content": content, "schema": schema})
+            if schema is _BlindObservation:
+                return _BlindObservation(people_count=3, framing="medium")
+            return VisionVerdict(spec_match=0.92, artifact_free=0.92, character_match=0.9)
+
+    # Single-pass VisionJudge includes cacheable REFERENCE SET PLATE + set-plate exemption
+    # + cast parity.
+    judge = VisionJudge(_CapturingLLM(), blind_observer=False)  # type: ignore[arg-type]
+    cand_path = proj.path("assets/stills/s01_a1.png")
+    _write_png(cand_path)
+    judge.judge(
+        [cand_path],
+        shot,
+        manifest,
+        AssetKind.STILL,
+        extra_references=singer_extras,
+    )
+    single_call = captured_calls[-1]
+    text_blocks = [b["text"] for b in single_call["content"] if b.get("type") == "text"]
+    joined_text = "\n".join(text_blocks)
+    assert "REFERENCE SET PLATE for Set: Rehearsal Loft" in joined_text
+    assert "Set-plate ground truth:" in joined_text
+    assert "Exclude background signage, posters, whiteboards" in joined_text
+    assert "Visible cast parity: EXACTLY 3 distinct named performers" in joined_text
+    # Ensure Set: plate was NOT mislabeled as an additional character!
+    assert "additional character (Set:" not in joined_text
+
+    # Blind-observer pass ALSO receives REFERENCE SET PLATE on observer + exemption on auditor
+    captured_calls.clear()
+    blind_judge = VisionJudge(_CapturingLLM(), blind_observer=True)  # type: ignore[arg-type]
+    blind_judge.judge(
+        [cand_path],
+        broll_shot,
+        manifest,
+        AssetKind.STILL,
+        extra_references=broll_extras,
+    )
+    assert len(captured_calls) == 2
+    obs_text = "\n".join(b["text"] for b in captured_calls[0]["content"] if b.get("type") == "text")
+    aud_text = "\n".join(b["text"] for b in captured_calls[1]["content"] if b.get("type") == "text")
+    assert "REFERENCE SET PLATE for Set: Rehearsal Loft" in obs_text
+    assert "Set-plate ground truth:" in aud_text
+
+    # Negative boundary: without a set plate, no set-plate exemption is added
+    captured_calls.clear()
+    judge.judge([cand_path], broll_shot, manifest, AssetKind.STILL, extra_references=[])
+    no_plate_text = "\n".join(
+        b["text"] for b in captured_calls[0]["content"] if b.get("type") == "text"
+    )
+    assert "Set-plate ground truth:" not in no_plate_text
+    assert "Strict no-text / no-logo audit:" in no_plate_text
+
+
+def test_mouth_leak_calibration_tolerates_brief_breath_and_catches_sustained_talking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = ProjectConfig()
+    canvas = np.zeros((64, 64, 3), dtype=np.uint8)
+    canvas[::2, ::2] = 180
+    frames = [np.roll(canvas, i, axis=1) for i in range(24)]
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(width=64, height=64, fps=24.0, duration=4.0, has_audio=False),
+    )
+    monkeypatch.setattr(media, "extract_frames", lambda _p, _w: frames)
+
+    class _StubMouth:
+        def __init__(self, vals: list[float]) -> None:
+            self._vals = np.asarray(vals, dtype=np.float32)
+
+        def track(self, frs: list[np.ndarray]) -> np.ndarray:
+            return self._vals[: len(frs)]
+
+    shot = Shot(
+        id="s_perf",
+        index=0,
+        start=0.0,
+        end=4.0,
+        audio_slice=AudioSlice(path="assets/audio/s.wav", start=0.0, end=4.0, head_handle=0.0),
+        num_frames=97,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.CLOSE_UP,
+        section="Verse",
+        intensity=0.5,
+        lock_mouth=True,
+        still_prompt="Performer listens quietly by the window.",
+        motion_prompt="Performer breathes gently and glances left.",
+    )
+    manifest = Manifest(title="Calibration Track", duration=4.0, fps=24, shots=[shot])
+
+    # Brief 2-frame natural breath/micro-smile (delta=0.068, std=0.019) -> MUST PASS
+    brief_breath = [0.012] * 10 + [0.080, 0.078] + [0.012] * 12
+    rep_breath = VideoQC(cfg.qc, cfg.video, None, _StubMouth(brief_breath), None).evaluate(  # type: ignore[arg-type]
+        tmp_path / "v.mp4",
+        shot,
+        manifest,
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    check_breath = next(c for c in rep_breath.checks if c.name == "mouth_leak")
+    assert check_breath.status is CheckStatus.PASSED
+
+    # Sustained unwanted talking across 6 frames -> MUST HARD FAIL
+    sustained_talk = [0.012] * 6 + [0.088, 0.095, 0.084, 0.018, 0.092, 0.090, 0.085] + [0.012] * 11
+    rep_talk = VideoQC(cfg.qc, cfg.video, None, _StubMouth(sustained_talk), None).evaluate(  # type: ignore[arg-type]
+        tmp_path / "v.mp4",
+        shot,
+        manifest,
+        tmp_path / "a.wav",
+        None,
+        expected_size=(64, 64),
+    )
+    check_talk = next(c for c in rep_talk.checks if c.name == "mouth_leak")
+    assert check_talk.status is CheckStatus.FAILED
+    assert check_talk.hard is True

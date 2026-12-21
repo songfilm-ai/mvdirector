@@ -912,7 +912,7 @@ class ImageQC:
                 )
             ], None
         singing_count = len(manifest.singing_characters(shot))
-        if singing_count >= 2 and len(faces) < 2:
+        if singing_count >= 2 and len(faces) < singing_count:
             if _has_nonhuman_face(manifest, shot, singing_only=True):
                 return [
                     skipped(
@@ -922,17 +922,28 @@ class ImageQC:
                     )
                     for name in ("face_present", "face_framing", "identity")
                 ], None
+            face_noun = "face" if len(faces) == 1 else "faces"
+            group_label = (
+                "both singers" if singing_count == 2 else f"all {singing_count} singing performers"
+            )
+            shot_label = "two-shot" if singing_count == 2 else f"{singing_count}-person group shot"
             return [
                 CheckResult(
                     name="face_present",
                     status=CheckStatus.FAILED,
                     hard=True,
-                    detail="only 1 face detected; shot requires both singers visible",
-                    fix_hint=(
-                        "Show both singers clearly in a medium close-up two-shot with both faces "
-                        "and mouths unobstructed."
+                    detail=(
+                        f"only {len(faces)} {face_noun} detected; "
+                        f"shot requires {group_label} visible"
                     ),
-                    metrics={"detected_faces": float(len(faces))},
+                    fix_hint=(
+                        f"Show {group_label} clearly in a medium close-up {shot_label} with "
+                        "every face and mouth unobstructed."
+                    ),
+                    metrics={
+                        "detected_faces": float(len(faces)),
+                        "expected_singing_faces": float(singing_count),
+                    },
                 )
             ], None
         scored_faces = (
@@ -970,10 +981,17 @@ class ImageQC:
         )
         co_singer_minimum = minimum * 0.75
         effective_co_min = max(0.0, co_singer_minimum - pixel_slack)
-        co_singer_small = (
-            singing_count >= 2
-            and min(singer.height_fraction, faces[1].height_fraction) < effective_co_min
+        # Check the top ``singing_count`` detected faces so 2-singer AND 3+-singer shots require
+        # every singing performer's mouth to be large enough for clean lip-sync.
+        top_singing_faces = sorted(faces, key=lambda f: f.height_fraction, reverse=True)[
+            : max(2, singing_count)
+        ]
+        smallest_singing_fraction = (
+            min(f.height_fraction for f in top_singing_faces)
+            if singing_count >= 2 and len(top_singing_faces) >= singing_count
+            else singer.height_fraction
         )
+        co_singer_small = singing_count >= 2 and smallest_singing_fraction < effective_co_min
         too_small = singer.height_fraction < effective_min if singing_count < 2 else co_singer_small
         too_large = largest_fraction > effective_max
         if too_large:
@@ -1006,7 +1024,9 @@ class ImageQC:
                 metrics={"face_height_fraction": round(largest_fraction, 4)},
             )
         elif co_singer_small:
-            smaller = min(singer.height_fraction, faces[1].height_fraction)
+            smaller = smallest_singing_fraction
+            group_noun = "two-shot" if singing_count == 2 else f"{singing_count}-singer shot"
+            stage_group = "both singers" if singing_count == 2 else f"all {singing_count} singers"
             framing = CheckResult(
                 name="face_framing",
                 status=CheckStatus.FAILED,
@@ -1014,15 +1034,16 @@ class ImageQC:
                 score=linear_score(smaller, co_singer_minimum * 0.5, co_singer_minimum),
                 detail=(
                     f"co-singer face is {smaller:.0%} of frame height; "
-                    f"{effective_framing.value} two-shot needs at least {co_singer_minimum:.0%}"
+                    f"{effective_framing.value} {group_noun} needs at least {co_singer_minimum:.0%}"
                 ),
                 fix_hint=(
-                    "Stage both singers side by side at similar distance in a medium close-up "
-                    "two-shot so both mouths are large enough to lip-sync."
+                    f"Stage {stage_group} side by side at similar distance in a medium close-up "
+                    f"{group_noun} so every mouth is large enough to lip-sync."
                 ),
                 metrics={
                     "face_height_fraction": round(singer.height_fraction, 4),
                     "second_face_height_fraction": round(faces[1].height_fraction, 4),
+                    "smallest_singing_face_height_fraction": round(smaller, 4),
                 },
             )
         elif (

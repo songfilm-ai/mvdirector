@@ -667,8 +667,8 @@ def still_ref_role_description(
     if role_name == "reference_face":
         cname = _char_name(0)
         if cname:
-            return f"{cname}'s close-up facial features"
-        return "the performer's exact facial features"
+            return f"{cname}'s close-up facial features and likeness"
+        return "the performer's exact close-up facial features and likeness"
     if role_name == "reference_profile":
         cname = _char_name(0)
         if cname:
@@ -845,16 +845,46 @@ def _apply_weak_at_degradation(text: str, weak_at: Sequence[str]) -> str:
     return _polish_hygiene(out)
 
 
-def _render_character_clause(resolved: ResolvedShotIntent) -> str:
+def _condense_appearance_anchor(text: str, *, max_words: int = 18) -> str:
+    """Keep concise distinguishing appearance traits without mid-clause truncation."""
+    cleaned = " ".join(text.split()).strip().rstrip(".;,")
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    if len(words) <= max_words:
+        return cleaned
+    # Prefer cutting at a clause boundary (comma/semicolon/period) within the budget.
+    clauses = [c.strip() for c in re.split(r"[;,.]+", cleaned) if c.strip()]
+    picked: list[str] = []
+    used_words = 0
+    for clause in clauses:
+        cw = len(clause.split())
+        if picked and used_words + cw > max_words:
+            break
+        if not picked and cw > max_words:
+            return " ".join(clause.split()[:max_words]).rstrip(",;:")
+        picked.append(clause)
+        used_words += cw
+    return ", ".join(picked) if picked else " ".join(words[:max_words]).rstrip(",;:")
+
+
+def _render_character_clause(
+    resolved: ResolvedShotIntent,
+    *,
+    scene_text: str = "",
+) -> str:
     if not resolved.characters or resolved.identity_anchor_mode is IdentityAnchorMode.NONE:
         return ""
     segments: list[str] = []
+    display_names: list[str] = []
     for char in resolved.characters:
         label = (
             char.name[0].upper() + char.name[1:]
             if char.name and char.name[0].islower()
             else char.name
         )
+        if label:
+            display_names.append(label)
         pieces: list[str] = []
         if resolved.identity_anchor_mode is IdentityAnchorMode.FULL:
             if char.appearance:
@@ -864,18 +894,49 @@ def _render_character_clause(resolved: ResolvedShotIntent) -> str:
             if char.invariants:
                 pieces.append(f"Always: {char.invariants}")
         else:
-            # Minimal mode avoids fighting attached reference images while keeping wardrobe locked.
-            if char.wardrobe:
+            # Minimal mode preserves a concise appearance anchor alongside wardrobe so
+            # attached cast members carry distinguishing traits into fresh renders/rewrites
+            # without overwhelming attached reference images.
+            short_app = _condense_appearance_anchor(char.appearance) if char.appearance else ""
+            if short_app and char.wardrobe:
+                pieces.append(f"{label} ({short_app}), wearing {char.wardrobe}")
+            elif char.wardrobe:
                 pieces.append(f"{label} wearing {char.wardrobe}")
-            elif char.appearance:
-                pieces.append(f"{label}: {char.appearance}")
+            elif short_app:
+                pieces.append(f"{label}: {short_app}")
             if char.invariants:
                 pieces.append(f"Always: {char.invariants}")
         if char.demeanor:
             pieces.append(f"demeanor: {char.demeanor}")
         if pieces:
             segments.append(", ".join(pieces))
-    return "; ".join(segments)
+    joined = "; ".join(segments)
+    if not joined:
+        return ""
+    if (
+        len(resolved.characters) >= 2
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    ):
+        names_str = ", ".join(display_names) if display_names else ""
+        if _BACKGROUND_CROWD_RE.search(scene_text):
+            prefix = (
+                f"All {len(resolved.characters)} distinct named foreground performers "
+                f"({names_str}): "
+                if names_str
+                else f"All {len(resolved.characters)} distinct foreground performers: "
+            )
+        else:
+            prefix = (
+                f"Exactly {len(resolved.characters)} distinct performers in frame "
+                f"({names_str}; no extra people or duplicate faces): "
+                if names_str
+                else (
+                    f"Exactly {len(resolved.characters)} distinct performers in frame "
+                    "(no extra people or duplicate faces): "
+                )
+            )
+        return prefix + joined
+    return joined
 
 
 _DETERMINER_RE = re.compile(
@@ -937,7 +998,9 @@ def render_still_prompt_with_report(
     aspect: str = "16:9",
 ) -> tuple[str, list[ClampRecord]]:
     """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
-    max_words = dialect.still_word_budget if dialect is not None else 135
+    base_words = dialect.still_word_budget if dialect is not None else 135
+    extra_char_words = 25 * (len(resolved.characters) - 1) if len(resolved.characters) >= 2 else 0
+    max_words = base_words + extra_char_words
     max_chars = dialect.max_prompt_chars if dialect is not None else None
     weak_at = dialect.weak_at if dialect is not None else ()
 
@@ -993,7 +1056,7 @@ def render_still_prompt_with_report(
         )
 
     # 3. Character, props, setting, lighting, style/palette, references, diegetic, suffix, cue.
-    character_clause = _render_character_clause(resolved)
+    character_clause = _render_character_clause(resolved, scene_text=scene_text)
     props_unbound_on_closeup = (
         resolved.framing is Framing.CLOSE_UP
         and resolved.shot_type.shows_singer

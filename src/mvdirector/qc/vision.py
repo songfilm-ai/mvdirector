@@ -314,24 +314,37 @@ Score from 0 to 1:
     penalize spec_match for minor text-vs-reference discrepancies (such as an anatomical
     left/right side difference or a skin detail covered by the reference garment) when the shot
     faithfully matches the reference image.
+  * Set-plate ground truth: when a REFERENCE SET PLATE image is provided, treat it as the
+    physical location ground truth: architectural features, windows, posters, wall signage,
+    whiteboards, bulletin boards, wall displays, plaques, and room fixtures that physically
+    appear in the REFERENCE SET PLATE are intentional environmental elements of the user's real
+    set—NEVER penalize spec_match or artifact_free for background signage, posters, whiteboards,
+    windows, or wall text inherited from the REFERENCE SET PLATE (even when generic 'no text' or
+    'no logos' exclusions are active). Still hard-fail overlaid digital typography (subtitles,
+    captions, watermarks, title cards), newly invented foreground text/logos not in the set
+    plate, or severely corrupted/melted foreground gibberish.
 - artifact_free: no malformed hands or fingers, extra or missing limbs, warped faces,
   melted objects, garbled text, watermarks{video_artifacts}.
   * Overlaid text, diegetic text & emblems: any overlaid typography, opening credits,
     title cards, subtitles, captions, logos, or watermarks—even clean, legible, or stylized serif
     text centered or in a corner—MUST score artifact_free <= 0.2 and be named in 'issues' unless
-    the specification explicitly asks for text. Lettering that physically belongs to the scene
-    (a shop sign, a book cover, a print on clothing) is exempt from the overlay rule ONLY when
-    text/letters/writing/logos are NOT forbidden by 'Must NOT appear' or Production rules; in
-    that default case, penalize it only when garbled, and small, distant, or non-focal
-    handwritten pages, documents, or signs that naturally appear as soft illegible ink strokes
-    are NOT garbled-text failures unless the shot is a tight insert explicitly featuring readable
-    text. HOWEVER, whenever 'Must NOT appear' or Production rules forbid text, letters, writing,
-    rendered faux Latin/alphanumeric letters, simulated cursive lines, word-like columns, or
-    emblem/logo marks on focal foreground/midground props, books, pages, or surfaces MUST score
-    both spec_match <= 0.25 and artifact_free <= 0.25 and be named in 'issues' (pure
-    non-linguistic marks such as blank surfaces or simple abstract strokes, plus tiny unreadable
-    far-background bokeh or tiny distant environmental markings such as far-off storefronts or
-    wide-shot vehicle plates/badges, are acceptable).
+    the specification explicitly asks for text. Background signage, posters, whiteboards, bulletin
+    boards, plaques, or wall displays that visibly originate from an attached REFERENCE SET PLATE
+    are physical location ground truth and are ALWAYS exempt (do NOT fail spec_match or
+    artifact_free for set-plate fixtures unless severely melted into foreground gibberish).
+    Other lettering that physically belongs to the scene (a shop sign, a book cover, a print on
+    clothing) is exempt from the overlay rule ONLY when text/letters/writing/logos are NOT
+    forbidden by 'Must NOT appear' or Production rules; in that default case, penalize it only
+    when garbled, and small, distant, or non-focal handwritten pages, documents, or signs that
+    naturally appear as soft illegible ink strokes are NOT garbled-text failures unless the shot
+    is a tight insert explicitly featuring readable text. HOWEVER, whenever 'Must NOT appear' or
+    Production rules forbid text, letters, writing, or logos, newly invented rendered faux
+    Latin/alphanumeric letters, simulated cursive lines, word-like columns, or emblem/logo marks
+    on focal foreground/midground props, books, pages, or surfaces (NOT originating from the
+    REFERENCE SET PLATE) MUST score both spec_match <= 0.25 and artifact_free <= 0.25 and be
+    named in 'issues' (pure non-linguistic marks such as blank surfaces or simple abstract
+    strokes, plus tiny unreadable far-background bokeh or tiny distant environmental markings such
+    as far-off storefronts or wide-shot vehicle plates/badges, are acceptable).
   * Body proportions & height-to-width ratios: when targeting realistic human styles, check human
     head-to-body, torso-to-leg and height-to-width proportions carefully—vertically squashed or
     compressed bodies, dwarf or stubby legs beneath a wide coat or torso, oversized heads, or stiff
@@ -436,9 +449,11 @@ Describe concretely:
   floating seats outside a vehicle), or mirror-reflection pose/identity mismatches, plus
   any typography overlaid on the picture (title cards, opening credits, subtitles, captions, logos,
   watermarks) even when it is clean and legible. Say for each piece of text whether it is overlaid
-  on the picture or physically part of the scene (a sign, a book cover, a page, an emblem, a
-  clothing print) and whether it is focal foreground/midground or tiny distant background. Empty
-  list if none.{video_observer_note}"""
+  on the picture, inherited from the REFERENCE SET PLATE (when a set plate image is provided—such
+  as wall posters, whiteboards, signage, displays, or room fixtures matching the reference set),
+  or newly invented physically in the scene (a sign, a book cover, a page, an emblem, a clothing
+  print) and whether it is focal foreground/midground or tiny distant background. Empty list if
+  none.{video_observer_note}"""
 
 _BLIND_AUDITOR_SYSTEM = (
     """You are a strict continuity auditor comparing neutral visual
@@ -484,15 +499,18 @@ Score from 0 to 1:
   unless explicitly requested; detached/floating seats outside a cabin), or mirror-reflection
   pose/identity mismatches. Any observed overlaid typography (title cards, opening credits,
   subtitles, captions, logos, watermarks), even clean and legible, MUST score artifact_free <= 0.2
-  unless the specification explicitly asks for text; text that physically belongs to the scene is
+  unless the specification explicitly asks for text. Background signage, posters, whiteboards,
+  displays, or fixtures reported as inherited from the REFERENCE SET PLATE are physical location
+  ground truth and are ALWAYS exempt (do NOT fail spec_match or artifact_free for them even when
+  'no text' or 'no logos' rules are active). Other text that physically belongs to the scene is
   exempt ONLY when text/letters/writing/logos are NOT forbidden by 'Must NOT appear' or Production
   rules (in which case penalize only when garbled, and small/non-focal handwritten pages or
   documents that render as soft illegible strokes should not hard-fail unless readable text was
   explicitly requested). Whenever 'Must NOT appear' or Production rules forbid text, letters,
-  writing, or logos (and the shot does not quote literal signage), any visibly rendered faux
-  letters, simulated cursive rows, word-like columns, or logo/emblem marks on focal
-  foreground/midground props, books, pages, or surfaces MUST score both spec_match <= 0.25 and
-  artifact_free <= 0.25.
+  writing, or logos (and the shot does not quote literal signage), any newly invented visibly
+  rendered faux letters, simulated cursive rows, word-like columns, or logo/emblem marks on focal
+  foreground/midground props, books, pages, or surfaces (NOT inherited from the REFERENCE SET
+  PLATE) MUST score both spec_match <= 0.25 and artifact_free <= 0.25.
 - character_match: whether observed appearance, hair, pinned details, chirality, and wardrobe match
   the character specification and reference portrait/sheet (use null when the spec says no singer
   should be visible). If the observer reports a garment-layer or neckline-coverage mismatch
@@ -939,6 +957,7 @@ def _build_shot_dynamic_spec(
     compiled: CompiledAttempt | None = None,
     overlay_hook: PromptOverlayHook | None = None,
     kind: AssetKind | None = None,
+    has_set_plate: bool = False,
 ) -> str:
     """Per-shot specification placed after static project rules and media."""
     bible = manifest.visual_bible
@@ -1121,6 +1140,23 @@ def _build_shot_dynamic_spec(
                     "clothing strictly against the Wardrobe state description for this shot."
                 )
         visible = manifest.visible_characters(shot)
+        if len(visible) >= 2 and not hands_detail:
+            from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
+
+            vis_names = join_names([c.name or cid or "performer" for cid, c, _ in visible])
+            if _BACKGROUND_CROWD_RE.search(active_still):
+                lines.append(
+                    f"Visible cast parity: all {len(visible)} distinct named foreground "
+                    f"performers ({vis_names}) must appear clearly — fail spec_match (<= 0.35) "
+                    "if any named performer is missing or duplicated onto two bodies."
+                )
+            else:
+                lines.append(
+                    f"Visible cast parity: EXACTLY {len(visible)} distinct named performers "
+                    f"({vis_names}) must appear in frame — fail spec_match (<= 0.35) if any "
+                    "named performer is missing, duplicated/cloned onto two bodies, or replaced "
+                    "by an unrequested extra person."
+                )
         for sec_id, sec_char, sec_state in visible[1:]:
             if sec_char.appearance:
                 label = sec_char.name or sec_id or "performer"
@@ -1180,17 +1216,31 @@ def _build_shot_dynamic_spec(
             exclusions.append(cleaned)
     if exclusions:
         lines.append("Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions))
+    if has_set_plate:
+        lines.append(
+            "Set-plate ground truth: an uploaded/locked REFERENCE SET PLATE image is attached for "
+            "this location. Wall signage, posters, whiteboards, displays, plaques, windows, and "
+            "architectural fixtures present in that set photo are intentional elements of the "
+            "physical set — NEVER penalize spec_match or artifact_free for background text or "
+            "fixtures inherited from the set plate."
+        )
     if _forbids_text_or_logo(exclusions, bible.rules) and not (
         eff_compiled.diegetic_text or has_quoted_diegetic_text(active_still)
     ):
+        set_plate_clause = (
+            " Exclude background signage, posters, whiteboards, or displays visibly inherited "
+            "from the attached REFERENCE SET PLATE."
+            if has_set_plate
+            else ""
+        )
         lines.append(
             "Strict no-text / no-logo audit: inspect every focal foreground/midground book, page, "
-            "paper, label, emblem, and surface. Any visibly rendered faux Latin/alphanumeric "
-            "characters, simulated cursive handwriting, pseudo-word rows, or logo/seal emblems "
-            "MUST hard-fail both spec_match (<= 0.25) and artifact_free (<= 0.25). Pure "
-            "non-linguistic marks (blank surfaces, simple abstract strokes, smudges) and tiny "
-            "distant environmental markings (far-off storefronts, wide-shot vehicle plates/badges, "
-            "far-background bokeh) are acceptable."
+            "paper, label, emblem, and surface. Any newly invented visibly rendered faux "
+            "Latin/alphanumeric characters, simulated cursive handwriting, pseudo-word rows, or "
+            "logo/seal emblems MUST hard-fail both spec_match (<= 0.25) and artifact_free "
+            "(<= 0.25). Pure non-linguistic marks (blank surfaces, simple abstract strokes, "
+            "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
+            f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
         )
     return "\n".join(lines)
 
@@ -1392,12 +1442,16 @@ class VisionJudge:
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
         )
+        has_set_plate = bool(
+            extra_references and any(label.startswith("Set:") for label, _ in extra_references)
+        )
         dynamic_spec = _build_shot_dynamic_spec(
             shot,
             manifest,
             supports_camera_motion=effective_cam_motion,
             compiled=compiled,
             kind=kind,
+            has_set_plate=has_set_plate,
         )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
@@ -1418,6 +1472,16 @@ class VisionJudge:
                 if label.startswith("Prop:"):
                     content += [
                         text_block(f"REFERENCE for {label}:", cacheable=True),
+                        image_block(ref_path, cacheable=True),
+                    ]
+                elif label.startswith("Set:"):
+                    content += [
+                        text_block(
+                            f"REFERENCE SET PLATE for {label} (physical location ground truth — "
+                            "wall signage, posters, whiteboards, displays, windows, and fixtures "
+                            "visible here belong to the physical set):",
+                            cacheable=True,
+                        ),
                         image_block(ref_path, cacheable=True),
                     ]
                 elif show_singer:
@@ -1480,11 +1544,24 @@ class VisionJudge:
                 ),
                 image_block(reference_image, cacheable=True),
             ]
+        has_set_plate = bool(
+            extra_references and any(label.startswith("Set:") for label, _ in extra_references)
+        )
         if extra_references:
             for label, ref_path in extra_references:
                 if label.startswith("Prop:"):
                     obs_content += [
                         text_block(f"REFERENCE for {label}:", cacheable=True),
+                        image_block(ref_path, cacheable=True),
+                    ]
+                elif label.startswith("Set:"):
+                    obs_content += [
+                        text_block(
+                            f"REFERENCE SET PLATE for {label} (compare location details neutrally; "
+                            "note explicitly when background signage, posters, whiteboards, "
+                            "displays, or windows originate from this reference set photo):",
+                            cacheable=True,
+                        ),
                         image_block(ref_path, cacheable=True),
                     ]
                 elif shot.type.shows_singer:
@@ -1533,6 +1610,7 @@ class VisionJudge:
             supports_camera_motion=supports_camera_motion,
             compiled=compiled,
             kind=AssetKind.VIDEO if is_video else AssetKind.STILL,
+            has_set_plate=has_set_plate,
         )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
