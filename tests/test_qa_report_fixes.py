@@ -949,3 +949,137 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
     )
     assert out_conflict[1].start == 10.0
     assert out_conflict[1].end is not None and out_conflict[1].end <= 40.0
+
+    # 5. Dual 0.5s boundary overhangs from filter_vocal_windows_by_words(pad=0.5) must NOT crush
+    # an unaligned interior section into slivers + a 29s phantom span across silence.
+    bridge_lines = [
+        LyricLine(
+            text="Verse line", section="Verse 1", start=10.0, end=30.0, timing_source="aligned"
+        ),
+        LyricLine(text="Bridge line one", section="Bridge"),
+        LyricLine(text="Bridge line two", section="Bridge"),
+        LyricLine(text="Bridge line three", section="Bridge"),
+        LyricLine(text="Bridge line four", section="Bridge"),
+        LyricLine(
+            text="Chorus line", section="Chorus", start=60.0, end=80.0, timing_source="aligned"
+        ),
+    ]
+    padded_windows = [TimeSpan(start=9.5, end=30.5), TimeSpan(start=59.5, end=80.5)]
+    out_bridge = estimate_missing_timings(bridge_lines, padded_windows, duration=90.0)
+    for b_line in out_bridge[1:5]:
+        assert b_line.start is not None and b_line.end is not None
+        assert 5.0 <= (b_line.end - b_line.start) <= 10.0, f"crushed/exploded bridge line: {b_line}"
+    assert out_bridge[1].start == 30.0
+    assert out_bridge[4].end == 60.0
+
+    # Single-sided 0.5s overhang on a short 2.0s gap also falls back to linear spread.
+    short_gap_lines = [
+        LyricLine(text="Line A", start=5.0, end=10.0, timing_source="aligned"),
+        LyricLine(text="Missed 1"),
+        LyricLine(text="Missed 2"),
+        LyricLine(text="Line B", start=12.0, end=16.0, timing_source="aligned"),
+    ]
+    out_short = estimate_missing_timings(
+        short_gap_lines, [TimeSpan(start=5.0, end=10.5), TimeSpan(start=12.0, end=16.0)]
+    )
+    assert out_short[1].start == 10.0
+    assert out_short[2].end == 12.0
+    assert out_short[1].end is not None and out_short[1].end > 10.8
+
+    # 6. A single misplaced early trailing anchor must NOT collapse preceding valid gaps to 0s.
+    misplaced_outro = [
+        LyricLine(text="V1 a", section="Verse 1", start=5.0, end=10.0, timing_source="aligned"),
+        LyricLine(text="V1 b", section="Verse 1"),
+        LyricLine(text="V1 c", section="Verse 1", start=15.0, end=20.0, timing_source="aligned"),
+        LyricLine(text="V2 a", section="Verse 2", start=25.0, end=30.0, timing_source="aligned"),
+        LyricLine(text="V2 b", section="Verse 2"),
+        LyricLine(text="V2 c", section="Verse 2", start=35.0, end=40.0, timing_source="aligned"),
+        LyricLine(text="Outro", section="Outro", start=0.0, end=5.0, timing_source="manual"),
+    ]
+    out_misplaced = estimate_missing_timings(misplaced_outro, [], duration=60.0)
+    assert (out_misplaced[1].start, out_misplaced[1].end) == (10.0, 15.0)
+    assert (out_misplaced[4].start, out_misplaced[4].end) == (30.0, 35.0)
+
+    # 7. Symmetric earlier-anchor tightening preserves _reflow_estimated_around_anchors contract.
+    from mvdirector.audio.lyrics import apply_section_marker_overrides_with_report
+
+    reflow_lines = [
+        LyricLine(text="Ch a", section="Chorus", start=5.0, end=10.0, timing_source="aligned"),
+        LyricLine(text="V2 a", section="Verse 2", start=40.0, end=45.0, timing_source="aligned"),
+        LyricLine(text="V2 b", section="Verse 2", start=45.0, end=70.0, timing_source="estimated"),
+        LyricLine(text="Br a", section="Bridge", start=70.0, end=75.0, timing_source="aligned"),
+    ]
+    reflowed, unmatched = apply_section_marker_overrides_with_report(
+        reflow_lines, [("Chorus", 50.0, 60.0)], duration=90.0
+    )
+    assert unmatched == []
+    assert (reflowed[2].start, reflowed[2].end) == (60.0, 70.0)
+
+    # 8. Separated short (<1.0s) interior vocal windows are preserved (not discarded as overhangs),
+    #    both for leading adlibs and trailing outros (with or without duration).
+    adlib_lines = [
+        LyricLine(text="Yeah"),
+        LyricLine(text="Verse 1", start=22.0, end=30.0, timing_source="aligned"),
+    ]
+    out_adlib = estimate_missing_timings(
+        adlib_lines, [TimeSpan(start=20.0, end=20.8), TimeSpan(start=22.0, end=30.0)]
+    )
+    assert (out_adlib[0].start, out_adlib[0].end) == (20.0, 20.8)
+
+    trailing_short = [
+        LyricLine(text="Chorus", section="Chorus", start=10.0, end=25.0, timing_source="manual"),
+        LyricLine(text="Goodbye", section="Outro"),
+    ]
+    for dur_opt in (60.0, None):
+        out_ts = estimate_missing_timings(
+            trailing_short,
+            [TimeSpan(start=10.0, end=25.0), TimeSpan(start=45.0, end=45.8)],
+            duration=dur_opt,
+        )
+        assert (out_ts[1].start, out_ts[1].end) == (45.0, 45.8)
+
+    # 9. Inverted, zero-duration, unsorted, and overlapping TimeSpan windows are normalized cleanly.
+    out_inverted_win = estimate_missing_timings(
+        [
+            LyricLine(text="V1", start=0.0, end=10.0, timing_source="aligned"),
+            LyricLine(text="Outro"),
+        ],
+        [TimeSpan(start=120.0, end=80.0), TimeSpan(start=80.0, end=80.0)],
+        duration=None,
+    )
+    assert (out_inverted_win[1].start, out_inverted_win[1].end) == (10.0, 10.0)
+
+    out_unsorted = estimate_missing_timings(
+        [
+            LyricLine(text="V1", start=0.0, end=5.0, timing_source="aligned"),
+            LyricLine(text="Mid 1"),
+            LyricLine(text="Mid 2"),
+            LyricLine(text="V2", start=60.0, end=65.0, timing_source="aligned"),
+        ],
+        [
+            TimeSpan(start=40.0, end=50.0),
+            TimeSpan(start=10.0, end=20.0),
+            TimeSpan(start=15.0, end=25.0),
+        ],
+    )
+    assert out_unsorted[1].start is not None and out_unsorted[1].end is not None
+    assert out_unsorted[2].start is not None and out_unsorted[2].end is not None
+    assert (
+        out_unsorted[1].start <= out_unsorted[1].end <= out_unsorted[2].start <= out_unsorted[2].end
+    )
+
+    # 10. Extreme finite duration (1e308) must not overflow into float("inf").
+    import math
+
+    out_huge = estimate_missing_timings(
+        [
+            LyricLine(text="Pinned", start=0.0, end=10.0, timing_source="manual"),
+            LyricLine(text="Tail one"),
+            LyricLine(text="Tail two"),
+        ],
+        [],
+        duration=1e308,
+    )
+    for ln in out_huge:
+        assert ln.start is not None and math.isfinite(ln.start)
+        assert ln.end is not None and math.isfinite(ln.end)

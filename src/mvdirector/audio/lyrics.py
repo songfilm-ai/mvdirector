@@ -2329,22 +2329,78 @@ def align_lines_to_words(lines: list[LyricLine], words: list[Word]) -> list[Lyri
     return aligned
 
 
-_MIN_GAP_VOCAL_SPAN_S = 1.0
+_BOUNDARY_OVERHANG_MAX_S = 1.0
 
 
-def _clip_windows_to_span(windows: Sequence[TimeSpan], start: float, end: float) -> list[TimeSpan]:
-    """Return non-empty vocal windows clipped to ``[start, end]``."""
-    if end <= start or not windows:
+def _normalize_vocal_windows(windows: Sequence[TimeSpan]) -> list[TimeSpan]:
+    """Filter non-finite/empty spans, sort chronologically, and merge overlaps."""
+    valid = sorted(
+        (
+            (float(w.start), float(w.end))
+            for w in windows
+            if math.isfinite(w.start) and math.isfinite(w.end) and w.end > w.start
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    merged: list[TimeSpan] = []
+    for start, end in valid:
+        if merged and start <= merged[-1].end:
+            if end > merged[-1].end:
+                merged[-1] = TimeSpan(start=merged[-1].start, end=end)
+        else:
+            merged.append(TimeSpan(start=start, end=end))
+    return merged
+
+
+def _clip_windows_to_span(
+    windows: Sequence[TimeSpan],
+    start: float,
+    end: float,
+    *,
+    exclude_boundary_overhangs: bool = False,
+) -> list[TimeSpan]:
+    """Return non-empty vocal windows clipped to ``[start, end]``.
+
+    When ``exclude_boundary_overhangs`` is True, short (``<= 1.0s``) clipped tails that only enter
+    ``[start, end]`` by crossing one of its boundaries (such as ``filter_vocal_windows_by_words``
+    0.5s padding or reverb tails from adjacent anchored sections) are excluded, while genuine
+    interior vocal windows (even shorter than 1.0s) and long boundary-crossing vocal windows are
+    preserved.
+    """
+    if (
+        not math.isfinite(start)
+        or not (math.isfinite(end) or end == math.inf)
+        or end <= start
+        or not windows
+    ):
         return []
     clipped: list[TimeSpan] = []
     for win in windows:
-        if not (math.isfinite(win.start) and math.isfinite(win.end)):
+        if not (math.isfinite(win.start) and math.isfinite(win.end)) or win.end <= win.start:
             continue
         cs = max(win.start, start)
         ce = min(win.end, end)
-        if ce > cs:
-            clipped.append(TimeSpan(start=cs, end=ce))
+        if ce <= cs:
+            continue
+        if exclude_boundary_overhangs:
+            attached_left = win.start < start and win.end <= end
+            attached_right = win.start >= start and win.end > end
+            if (attached_left or attached_right) and (ce - cs) <= _BOUNDARY_OVERHANG_MAX_S:
+                continue
+        clipped.append(TimeSpan(start=cs, end=ce))
     return clipped
+
+
+def _finite_anchor_start(line: LyricLine) -> float | None:
+    st = line.start
+    return float(st) if st is not None and math.isfinite(st) else None
+
+
+def _finite_anchor_end(line: LyricLine) -> float | None:
+    ed = line.end
+    if ed is not None and math.isfinite(ed):
+        return float(ed)
+    return _finite_anchor_start(line)
 
 
 def estimate_missing_timings(
@@ -2355,23 +2411,24 @@ def estimate_missing_timings(
 ) -> list[LyricLine]:
     """Fill in untimed lines.
 
-    With no aligned or manual lines at all, lines are spread across vocal activity in proportion
-    to their estimated sung length (``duration`` is not used in that branch). Otherwise each run
-    of untimed lines is bounded by its surrounding timed anchors (using the running minimum start
-    across later anchors so non-adjacent aligned lines are never overlapped) and spread across
-    the vocal windows intersecting that gap (falling back to linear distribution across the gap
-    only when vocal windows do not meaningfully cover it).
+    With no aligned or manual lines at all, lines are spread across normalized vocal activity in
+    proportion to their estimated sung length (``duration`` is not used in that branch). Otherwise
+    each run of untimed lines is bounded by its surrounding timed anchors — tightening against
+    non-adjacent anchors that lie within the gap without allowing out-of-range misplaced anchors to
+    collapse unrelated gaps — and spread across genuine vocal windows inside that gap (ignoring
+    short ``<= 1.0s`` boundary-crossing padding/reverb overhangs while keeping separated interior
+    vocal windows).
 
-    For a trailing untimed run after the last timed anchor, vocal windows remain authoritative
-    for word-aligned tracks so silent instrumental outros are never smeared. When the trailing
-    anchor is a ``manual`` section marker (or ``windows`` is empty) and vocal windows leave less
-    than ``1.0s`` after that anchor (e.g., empty windows or a short reverb tail), a finite
-    positive ``duration`` is used as the upper bound instead.
+    For a trailing untimed run after the last timed anchor, normalized vocal windows remain
+    authoritative for word-aligned tracks so silent instrumental outros are never smeared. When the
+    trailing anchor is a ``manual`` section marker (or no valid vocal windows remain after it), a
+    finite positive ``duration`` is used as the upper bound instead.
     """
     if not lines or all(line.timing_source in ("aligned", "manual") for line in lines):
         return lines
+    norm_windows = _normalize_vocal_windows(windows)
     if not any(line.timing_source in ("aligned", "manual") for line in lines):
-        return _spread_over_windows(lines, windows)
+        return _spread_over_windows(lines, norm_windows)
 
     valid_duration: float | None = (
         float(duration)
@@ -2383,15 +2440,7 @@ def estimate_missing_timings(
     )
 
     result = list(lines)
-    suffix_min_start: list[float | None] = [None] * len(result)
-    running_min: float | None = None
-    for i in range(len(result) - 1, -1, -1):
-        st = result[i].start
-        if st is not None and math.isfinite(st):
-            running_min = st if running_min is None else min(running_min, st)
-        suffix_min_start[i] = running_min
-
-    max_window_end = max((w.end for w in windows if math.isfinite(w.end)), default=0.0)
+    max_window_end = norm_windows[-1].end if norm_windows else 0.0
     index = 0
     while index < len(result):
         if result[index].start is not None:
@@ -2402,51 +2451,68 @@ def estimate_missing_timings(
             run_end += 1
 
         prev_anchor = result[index - 1] if index > 0 else None
-        if prev_anchor is not None:
-            raw_gap_start = prev_anchor.end if prev_anchor.end is not None else prev_anchor.start
-            gap_start = (
-                float(raw_gap_start)
-                if raw_gap_start is not None and math.isfinite(raw_gap_start)
-                else 0.0
-            )
-        else:
-            gap_start = 0.0
+        prev_end = _finite_anchor_end(prev_anchor) if prev_anchor is not None else None
+        gap_start = prev_end if prev_end is not None else 0.0
 
         if run_end < len(result):
-            next_start = suffix_min_start[run_end]
-            gap_end = max(next_start if next_start is not None else gap_start, gap_start)
-            gap_span = gap_end - gap_start
-            gap_windows = _clip_windows_to_span(windows, gap_start, gap_end)
-            gap_vocal_dur = sum(w.duration for w in gap_windows)
-            min_meaningful = min(_MIN_GAP_VOCAL_SPAN_S, 0.25 * gap_span)
-            if gap_vocal_dur > 0.0 and gap_vocal_dur >= min_meaningful:
+            # Consider all later anchors that actually start at or after gap_start so non-adjacent
+            # anchors inside the gap are never overlapped, while an out-of-order earlier anchor
+            # (start < gap_start) cannot collapse unrelated preceding gaps to zero duration.
+            later_starts = [
+                st
+                for k in range(run_end, len(result))
+                if (st := _finite_anchor_start(result[k])) is not None and st >= gap_start
+            ]
+            gap_end = min(later_starts) if later_starts else gap_start
+
+            # Symmetrically tighten gap_start against earlier non-adjacent anchors whose end falls
+            # inside (gap_start, gap_end], preserving _reflow_estimated_around_anchors' invariant
+            # without letting an out-of-range earlier anchor (> gap_end) collapse the gap.
+            for k in range(index - 1):
+                earlier_end = _finite_anchor_end(result[k])
+                if earlier_end is not None and gap_start < earlier_end <= gap_end:
+                    gap_start = earlier_end
+
+            gap_windows = _clip_windows_to_span(
+                norm_windows,
+                gap_start,
+                gap_end,
+                exclude_boundary_overhangs=True,
+            )
+            if gap_windows:
                 result[index:run_end] = _spread_over_windows(result[index:run_end], gap_windows)
                 index = run_end
                 continue
         else:
+            for k in range(index - 1):
+                earlier_end = _finite_anchor_end(result[k])
+                if earlier_end is not None and earlier_end > gap_start:
+                    gap_start = earlier_end
+
             trailing_windows = _clip_windows_to_span(
-                windows, gap_start, max(max_window_end, gap_start)
+                norm_windows,
+                gap_start,
+                math.inf,
+                exclude_boundary_overhangs=True,
             )
-            trailing_vocal_dur = sum(w.duration for w in trailing_windows)
             prev_is_manual = prev_anchor is not None and prev_anchor.timing_source == "manual"
-            if trailing_windows and (
-                not prev_is_manual or trailing_vocal_dur >= _MIN_GAP_VOCAL_SPAN_S
-            ):
+            if trailing_windows:
                 result[index:run_end] = _spread_over_windows(
                     result[index:run_end], trailing_windows
                 )
                 index = run_end
                 continue
-            if (prev_is_manual or not windows) and valid_duration is not None:
+            if (prev_is_manual or not norm_windows) and valid_duration is not None:
                 gap_end = max(valid_duration, gap_start)
             else:
-                gap_end = max(max_window_end, gap_start) if windows else gap_start
+                gap_end = max(max_window_end, gap_start) if norm_windows else gap_start
 
         weights = [_sung_weight(result[i].text) for i in range(index, run_end)]
         total_weight = sum(weights)
+        gap_span = gap_end - gap_start
         cursor = gap_start
         for i, weight in zip(range(index, run_end), weights):
-            share = (gap_end - gap_start) * weight / total_weight if total_weight > 0 else 0.0
+            share = gap_span * (weight / total_weight) if total_weight > 0 else 0.0
             result[i] = result[i].model_copy(
                 update={
                     "start": round(cursor, 3),
