@@ -1144,3 +1144,81 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
     assert out_spread_huge[0].end is not None and math.isfinite(out_spread_huge[0].end)
     assert out_spread_huge[0].end < 1e308
     assert out_spread_huge[1].end == 1e308
+
+    # 11. Straddling non-adjacent later anchor (start < gap_start < end) collapses gap instead
+    # of overlapping the straddling anchor — both directly and via apply_section_marker_overrides.
+    out_straddle = estimate_missing_timings(
+        [
+            LyricLine(text="V1", section="Verse 1", start=10.0, end=20.0, timing_source="aligned"),
+            LyricLine(text="V2_a", section="Verse 2"),
+            LyricLine(text="Ch", section="Chorus", start=30.0, end=35.0, timing_source="aligned"),
+            LyricLine(text="Br1", section="Bridge", start=19.99, end=24.0, timing_source="manual"),
+            LyricLine(text="Br2", section="Bridge", start=24.0, end=28.0, timing_source="manual"),
+        ],
+        [],
+        duration=60.0,
+    )
+    assert out_straddle[1].start == pytest.approx(20.0, abs=0.01)
+    assert out_straddle[1].end == pytest.approx(20.0, abs=0.01)
+
+    reflow_straddle, _ = apply_section_marker_overrides_with_report(
+        [
+            LyricLine(text="Intro", section="Intro", start=0.0, end=5.0, timing_source="aligned"),
+            LyricLine(
+                text="V1", section="Verse 1", start=10.0, end=20.04, timing_source="estimated"
+            ),
+            LyricLine(
+                text="V2", section="Verse 2", start=20.04, end=26.0, timing_source="estimated"
+            ),
+            LyricLine(text="Ch", section="Chorus", start=30.0, end=35.0, timing_source="aligned"),
+            LyricLine(
+                text="Br1", section="Bridge", start=36.0, end=40.0, timing_source="estimated"
+            ),
+            LyricLine(
+                text="Br2", section="Bridge", start=40.0, end=44.0, timing_source="estimated"
+            ),
+        ],
+        [("Bridge", 20.0, 28.0)],
+        duration=60.0,
+    )
+    assert reflow_straddle[2].end is not None and reflow_straddle[2].end <= 20.05
+
+    # 12. Reflowing a trailing estimated line within <= 1.0s of duration must spread to duration
+    # (no synthetic [0, duration] vocal window overhang truncation).
+    reflow_tail, _ = apply_section_marker_overrides_with_report(
+        [
+            LyricLine(text="Ch", section="Chorus", start=10.0, end=20.0, timing_source="aligned"),
+            LyricLine(text="Br", section="Bridge", start=95.0, end=99.5, timing_source="aligned"),
+            LyricLine(text="Out", section="Outro", start=50.0, end=60.0, timing_source="estimated"),
+        ],
+        [("Chorus", 40.0, 50.0)],
+        duration=100.0,
+    )
+    assert reflow_tail[2].start == pytest.approx(99.5, abs=0.01)
+    assert reflow_tail[2].end == pytest.approx(100.0, abs=0.01)
+
+    # 13. Controlling anchor classification uses original anchors (not freshly estimated/rounded
+    # runs) and breaks equal-end ties toward the latest anchor in lyric order.
+    out_round_bump = estimate_missing_timings(
+        [
+            LyricLine(text="Ch", start=50.0, end=60.0006, timing_source="manual"),
+            LyricLine(text="Mid"),
+            LyricLine(text="V2", start=30.0, end=35.0, timing_source="aligned"),
+            LyricLine(text="Outro"),
+        ],
+        [TimeSpan(start=30.0, end=35.0)],
+        duration=90.0,
+    )
+    assert out_round_bump[3].end == pytest.approx(90.0, abs=0.05)
+
+    out_tie_manual = estimate_missing_timings(
+        [
+            LyricLine(text="V1", start=50.0, end=60.0, timing_source="aligned"),
+            LyricLine(text="Ch", start=55.0, end=60.0, timing_source="manual"),
+            LyricLine(text="V2", start=30.0, end=35.0, timing_source="aligned"),
+            LyricLine(text="Outro"),
+        ],
+        [TimeSpan(start=30.0, end=35.0)],
+        duration=90.0,
+    )
+    assert out_tie_manual[3].end == pytest.approx(90.0, abs=0.05)

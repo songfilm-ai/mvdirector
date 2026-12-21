@@ -2421,9 +2421,10 @@ def estimate_missing_timings(
     vocal windows).
 
     For a trailing untimed run after the last timed anchor, normalized vocal windows remain
-    authoritative for word-aligned tracks so silent instrumental outros are never smeared. When the
-    trailing anchor is a ``manual`` section marker (or no valid vocal windows remain after it), a
-    finite positive ``duration`` is used as the upper bound instead.
+    authoritative for word-aligned tracks so silent instrumental outros are never smeared. When no
+    valid vocal windows remain after the trailing anchor, a finite positive ``duration`` is used as
+    the upper bound only if the controlling anchor is a ``manual`` section marker or no valid vocal
+    windows were supplied at all; otherwise the trailing run stays anchored at ``gap_start``.
     """
     if not lines or all(line.timing_source in ("aligned", "manual") for line in lines):
         return lines
@@ -2457,18 +2458,25 @@ def estimate_missing_timings(
         if run_end < len(result):
             # Honor an inverted immediate closing anchor (result[run_end].start < gap_start) by
             # collapsing the gap instead of leapfrogging past it; otherwise tighten against all
-            # non-adjacent later anchors at or after gap_start without letting an out-of-order
-            # distant earlier anchor collapse unrelated preceding gaps.
+            # non-adjacent later anchors at or after gap_start — and collapse against any later
+            # anchor that straddles gap_start (start < gap_start < end) — without letting an
+            # out-of-order distant earlier anchor (end <= gap_start) collapse unrelated gaps.
             immediate_next = _finite_anchor_start(result[run_end])
             if immediate_next is not None and immediate_next < gap_start:
                 gap_end = gap_start
             else:
-                later_starts = [
-                    st
-                    for k in range(run_end, len(result))
-                    if (st := _finite_anchor_start(result[k])) is not None and st >= gap_start
-                ]
-                gap_end = min(later_starts) if later_starts else gap_start
+                later_bounds: list[float] = []
+                for k in range(run_end, len(result)):
+                    st = _finite_anchor_start(result[k])
+                    if st is None:
+                        continue
+                    if st >= gap_start:
+                        later_bounds.append(st)
+                    else:
+                        ed = _finite_anchor_end(result[k])
+                        if ed is not None and ed > gap_start:
+                            later_bounds.append(gap_start)
+                gap_end = min(later_bounds) if later_bounds else gap_start
 
             # Symmetrically tighten gap_start against earlier non-adjacent anchors whose end falls
             # inside (gap_start, gap_end], preserving _reflow_estimated_around_anchors' invariant
@@ -2489,12 +2497,26 @@ def estimate_missing_timings(
                 index = run_end
                 continue
         else:
-            controlling_anchor = prev_anchor
             for k in range(index - 1):
                 earlier_end = _finite_anchor_end(result[k])
                 if earlier_end is not None and earlier_end > gap_start:
                     gap_start = earlier_end
-                    controlling_anchor = result[k]
+
+            # Identify the controlling anchor from original pre-existing timed anchors (not
+            # freshly estimated/rounded runs), breaking equal-end ties toward the latest anchor in
+            # lyric order to stay consistent with monotonic prev_anchor semantics.
+            controlling_anchor: LyricLine | None = None
+            controlling_end: float | None = None
+            for k in range(index):
+                orig = lines[k]
+                if orig.start is None:
+                    continue
+                orig_end = _finite_anchor_end(orig)
+                if orig_end is not None and (
+                    controlling_end is None or orig_end >= controlling_end
+                ):
+                    controlling_end = orig_end
+                    controlling_anchor = orig
 
             trailing_windows = _clip_windows_to_span(
                 norm_windows,
@@ -2839,8 +2861,7 @@ def _reflow_estimated_around_anchors(lines: list[LyricLine], duration: float) ->
             changed = True
     if not changed:
         return result
-    windows = [TimeSpan(start=0.0, end=duration)] if duration > 0.0 else []
-    return estimate_missing_timings(result, windows, duration=duration)
+    return estimate_missing_timings(result, [], duration=duration)
 
 
 def apply_section_marker_overrides(
