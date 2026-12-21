@@ -627,7 +627,7 @@ def test_duet_references_preflight_runner_and_vision_spec(project, staged, tmp_p
     assert fake.upload_files == ["elias_coat_front.png", "odalie_gown_front.png"]
     assert gate.kwargs["reference_image"] == project.path("assets/reference/odalie_gown_sheet.png")
     assert gate.kwargs["extra_references"] == [
-        ("Elias", project.path("assets/reference/elias_coat_sheet.png"))
+        ("Character: Elias", project.path("assets/reference/elias_coat_sheet.png"))
     ]
 
     with pytest.raises(ConfigError, match="Unknown character"):

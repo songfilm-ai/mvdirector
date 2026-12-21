@@ -109,11 +109,23 @@ _CLOSEUP_LOWER_BODY_STAGING_RE = re.compile(
 _BACKGROUND_CROWD_RE = re.compile(
     r"\b(?:"
     r"crowds?"
+    r"|crowded"
     r"|bystanders?"
     r"|passersby"
     r"|onlookers?"
     r"|spectators?"
-    r"|audience"
+    r"|audiences?"
+    r"|patrons?"
+    r"|(?:cheering|screaming|adoring|concert|crowd\s+of|rowdy|ecstatic|enthusiastic)\s+fans"
+    r"|partygoers?"
+    r"|clubgoers?"
+    r"|shoppers?"
+    r"|tourists?"
+    r"|choir"
+    r"|bartenders?"
+    r"|waiters?"
+    r"|waitress(?:es)?"
+    r"|baristas?"
     r"|congregations?"
     r"|neighbors?"
     r"|workers?"
@@ -667,8 +679,8 @@ def still_ref_role_description(
     if role_name == "reference_face":
         cname = _char_name(0)
         if cname:
-            return f"{cname}'s close-up facial features"
-        return "the performer's exact facial features"
+            return f"{cname}'s close-up facial features and likeness"
+        return "the performer's exact close-up facial features and likeness"
     if role_name == "reference_profile":
         cname = _char_name(0)
         if cname:
@@ -845,37 +857,181 @@ def _apply_weak_at_degradation(text: str, weak_at: Sequence[str]) -> str:
     return _polish_hygiene(out)
 
 
-def _render_character_clause(resolved: ResolvedShotIntent) -> str:
+_APPEARANCE_ABBREVS = frozenset({"dr.", "mr.", "ms.", "mrs.", "st.", "jr.", "sr."})
+
+
+def _split_appearance_clauses(cleaned: str) -> list[str]:
+    """Split appearance text on commas, semicolons, and sentence periods without regex."""
+    clauses: list[str] = []
+    cur: list[str] = []
+    for raw_tok in cleaned.split():
+        parts = raw_tok.replace(";", ",").split(",")
+        for idx, part in enumerate(parts):
+            if part:
+                cur.append(part)
+            if idx < len(parts) - 1 and cur:
+                clauses.append(" ".join(cur))
+                cur = []
+        if cur and cur[-1].endswith("."):
+            tok = cur[-1]
+            bare = tok.lstrip("([\"'")
+            is_abbrev = bare.lower() in _APPEARANCE_ABBREVS
+            is_initial = (
+                len(bare) >= 2 and bare[-2].isupper() and (len(bare) == 2 or bare[-3] == ".")
+            )
+            if not is_abbrev and not is_initial:
+                stripped = tok.rstrip(".")
+                if stripped:
+                    cur[-1] = stripped
+                else:
+                    cur.pop()
+                if cur:
+                    clauses.append(" ".join(cur))
+                    cur = []
+    if cur:
+        clauses.append(" ".join(cur))
+    return [c.strip() for c in clauses if c.strip()]
+
+
+def _condense_appearance_anchor(text: str, *, max_words: int = 14) -> str:
+    """Keep concise distinguishing appearance traits without mid-clause truncation."""
+    cleaned = " ".join(text.split()).strip().rstrip(".;,")
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    if len(words) <= max_words:
+        return cleaned
+    # Prefer cutting at a clause boundary (comma, semicolon, or sentence period — preserving
+    # decimals like "5.8" and title/initial abbreviations like "Dr." or "J.").
+    clauses = _split_appearance_clauses(cleaned)
+    picked: list[str] = []
+    used_words = 0
+    for clause in clauses:
+        cw = len(clause.split())
+        if picked and used_words + cw > max_words:
+            break
+        if not picked and cw > max_words:
+            head = " ".join(clause.split()[:max_words]).rstrip(",;:")
+            return _strip_dangling_tail(head) or head
+        picked.append(clause)
+        used_words += cw
+    if picked:
+        return ", ".join(picked)
+    head = " ".join(words[:max_words]).rstrip(",;:")
+    return _strip_dangling_tail(head) or head
+
+
+def _still_extra_char_words(resolved: ResolvedShotIntent) -> int:
+    """Scale still word budget for multi-character casts and concise MINIMAL anchors."""
+    n = len(resolved.characters)
+    if n >= 2:
+        return 35 * (n - 1) + 15
+    if (
+        n == 1
+        and resolved.identity_anchor_mode is IdentityAnchorMode.MINIMAL
+        and resolved.face_visibility not in (FaceVisibilityMode.REAR, FaceVisibilityMode.SILHOUETTE)
+        and bool(resolved.characters[0].appearance)
+    ):
+        return 12
+    return 0
+
+
+def _render_character_clause(
+    resolved: ResolvedShotIntent,
+    *,
+    scene_text: str = "",
+) -> str:
     if not resolved.characters or resolved.identity_anchor_mode is IdentityAnchorMode.NONE:
         return ""
+    face_hidden = resolved.face_visibility in (
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+    )
+    is_silhouette = resolved.face_visibility is FaceVisibilityMode.SILHOUETTE
+    max_app_words = 14 if len(resolved.characters) == 1 else 12
     segments: list[str] = []
+    display_names: list[str] = []
     for char in resolved.characters:
+        raw_name = (char.name or "").strip()
         label = (
-            char.name[0].upper() + char.name[1:]
-            if char.name and char.name[0].islower()
-            else char.name
+            raw_name[0].upper() + raw_name[1:] if raw_name and raw_name[0].islower() else raw_name
         )
+        if label:
+            display_names.append(label)
         pieces: list[str] = []
         if resolved.identity_anchor_mode is IdentityAnchorMode.FULL:
-            if char.appearance:
-                pieces.append(f"{label}: {char.appearance}")
-            if char.wardrobe:
-                pieces.append(f"wearing {char.wardrobe}")
-            if char.invariants:
+            if char.appearance and not face_hidden:
+                pieces.append(f"{label}: {char.appearance}" if label else char.appearance)
+            if char.wardrobe and not is_silhouette:
+                pieces.append(
+                    f"{label} wearing {char.wardrobe}"
+                    if (label and not pieces)
+                    else f"wearing {char.wardrobe}"
+                )
+            elif label and not pieces:
+                pieces.append(label)
+            if char.invariants and not face_hidden:
                 pieces.append(f"Always: {char.invariants}")
         else:
-            # Minimal mode avoids fighting attached reference images while keeping wardrobe locked.
-            if char.wardrobe:
-                pieces.append(f"{label} wearing {char.wardrobe}")
-            elif char.appearance:
-                pieces.append(f"{label}: {char.appearance}")
-            if char.invariants:
+            # Minimal mode preserves a concise appearance anchor alongside wardrobe so
+            # attached cast members carry distinguishing traits into fresh renders/rewrites
+            # without overwhelming attached reference images. Suppress facial appearance on
+            # rear/silhouette views so front-facing features never leak onto back-turned shots.
+            short_app = (
+                _condense_appearance_anchor(char.appearance, max_words=max_app_words)
+                if (char.appearance and not face_hidden)
+                else ""
+            )
+            wardrobe_text = char.wardrobe if not is_silhouette else ""
+            if short_app and wardrobe_text:
+                pieces.append(
+                    f"{label} ({short_app}), wearing {wardrobe_text}"
+                    if label
+                    else f"{short_app}, wearing {wardrobe_text}"
+                )
+            elif wardrobe_text:
+                pieces.append(
+                    f"{label} wearing {wardrobe_text}" if label else f"wearing {wardrobe_text}"
+                )
+            elif short_app:
+                pieces.append(f"{label}: {short_app}" if label else short_app)
+            elif label and face_hidden:
+                pieces.append(label)
+            if char.invariants and not face_hidden:
                 pieces.append(f"Always: {char.invariants}")
-        if char.demeanor:
+        if char.demeanor and not is_silhouette:
             pieces.append(f"demeanor: {char.demeanor}")
         if pieces:
             segments.append(", ".join(pieces))
-    return "; ".join(segments)
+    joined = "; ".join(segments)
+    if not joined:
+        return ""
+    if (
+        len(resolved.characters) >= 2
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    ):
+        names_str = ", ".join(display_names) if display_names else ""
+        if _BACKGROUND_CROWD_RE.search(scene_text):
+            prefix = (
+                f"All {len(resolved.characters)} named foreground performers ({names_str}): "
+                if names_str
+                else f"All {len(resolved.characters)} named foreground performers: "
+            )
+        elif face_hidden:
+            prefix = (
+                f"Exactly {len(resolved.characters)} distinct performers ({names_str}, no extras): "
+                if names_str
+                else f"Exactly {len(resolved.characters)} distinct performers (no extras): "
+            )
+        else:
+            prefix = (
+                f"Exactly {len(resolved.characters)} performers "
+                f"({names_str}, no duplicates/extras): "
+                if names_str
+                else (f"Exactly {len(resolved.characters)} performers (no duplicates/extras): ")
+            )
+        return prefix + joined
+    return joined
 
 
 _DETERMINER_RE = re.compile(
@@ -935,15 +1091,20 @@ def render_still_prompt_with_report(
     sketch_guidance: str = "",
     prompt_cue: str | None = None,
     aspect: str = "16:9",
+    end_frame_note: str = "",
 ) -> tuple[str, list[ClampRecord]]:
     """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
-    max_words = dialect.still_word_budget if dialect is not None else 135
+    base_words = dialect.still_word_budget if dialect is not None else 135
+    cleaned_end_note = _polish_hygiene(end_frame_note) if end_frame_note else ""
+    max_words = base_words + _still_extra_char_words(resolved) + (25 if cleaned_end_note else 0)
     max_chars = dialect.max_prompt_chars if dialect is not None else None
     weak_at = dialect.weak_at if dialect is not None else ()
 
     # Explicit raw override bypasses structured re-synthesis (still sanitized & char-capped).
     if resolved.raw_still_override:
         raw_out = _polish_hygiene(resolved.raw_still_override)
+        if cleaned_end_note:
+            raw_out = f"{_ensure_period(raw_out)} {_ensure_period(cleaned_end_note)}".strip()
         return (trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out), []
 
     notation = (
@@ -993,7 +1154,7 @@ def render_still_prompt_with_report(
         )
 
     # 3. Character, props, setting, lighting, style/palette, references, diegetic, suffix, cue.
-    character_clause = _render_character_clause(resolved)
+    character_clause = _render_character_clause(resolved, scene_text=scene_text)
     props_unbound_on_closeup = (
         resolved.framing is Framing.CLOSE_UP
         and resolved.shot_type.shows_singer
@@ -1117,6 +1278,14 @@ def render_still_prompt_with_report(
                     label=key,
                 )
             )
+    if cleaned_end_note:
+        ordered_clauses.append(
+            BudgetClause(
+                text=cleaned_end_note,
+                tier="governed",
+                label="end_frame",
+            )
+        )
 
     return fit_prompt_budget_with_report(ordered_clauses, max_words=max_words, max_chars=max_chars)
 
@@ -1568,21 +1737,20 @@ def render_end_frame_prompt(
     reference_notation: str | None = None,
 ) -> str:
     """Compile a coherent end-frame still prompt for first-last-frame video workflows."""
-    base = render_still_prompt(
-        resolved,
-        dialect=dialect,
-        bound_references=bound_references,
-        bound_prop_names=bound_prop_names,
-        reference_notation=reference_notation,
-    )
     ending_note = (
         f"End-frame moment completing the motion: {resolved.motion_action}"
         if resolved.motion_action
         else "End-frame moment holding consistent wardrobe, lighting, and location."
     )
-    max_words = (dialect.still_word_budget if dialect is not None else 135) + 15
-    max_chars = dialect.max_prompt_chars if dialect is not None else None
-    return fit_prompt_budget([base, ending_note], max_words=max_words, max_chars=max_chars)
+    rendered, _ = render_still_prompt_with_report(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        reference_notation=reference_notation,
+        end_frame_note=ending_note,
+    )
+    return rendered
 
 
 def render_negative_prompt(

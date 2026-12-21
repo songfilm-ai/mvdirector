@@ -405,7 +405,8 @@ def resolve_still_and_references(
             if sec_sheet:
                 sec_path = project.path(sec_sheet)
                 if sec_path.is_file():
-                    extra_references.append((sec_char.name or sec_id or "performer", sec_path))
+                    label = sec_char.name or sec_id or "performer"
+                    extra_references.append((f"Character: {label}", sec_path))
 
     for prop in manifest.visual_bible.resolve_props(shot.props):
         if prop.plate:
@@ -418,6 +419,6 @@ def resolve_still_and_references(
         if scene is not None and scene.plate:
             plate_path = project.path(scene.plate)
             if plate_path.is_file():
-                extra_references.append((f"Prop: Set plate ({scene.name})", plate_path))
+                extra_references.append((f"Set: {scene.name}", plate_path))
 
     return shot, still_path, reference_image, extra_references
