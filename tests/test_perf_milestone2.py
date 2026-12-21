@@ -129,3 +129,55 @@ def test_merge_shot_updates_falls_back_when_patch_shots_declines(tmp_path: Path)
     assert updated.shots[0].still_prompt == "Fallback prompt"
     assert updated.shots[1].still_prompt == "Original prompt 2"
     assert updated.total_generations == 2
+
+
+def test_merge_shot_updates_prefers_storage_push_paths_with_fallback(tmp_path: Path) -> None:
+    mvd_api.init_project(tmp_path)
+    base_store = LocalStateStore(tmp_path)
+    base_store.save_manifest(_make_manifest())
+
+    class _TargetedStorage:
+        def __init__(self, *, accept: bool) -> None:
+            self.accept = accept
+            self.pushed_paths: list[list[str]] = []
+            self.full_pushes = 0
+
+        def pull(self) -> None:
+            return None
+
+        def push(self) -> None:
+            self.full_pushes += 1
+
+        def push_paths(self, paths: list[str]) -> bool:
+            self.pushed_paths.append(list(paths))
+            return self.accept
+
+    update_payload = {
+        "s001": {
+            "still": {
+                "status": "passed",
+                "selected_attempt": 1,
+                "attempts": [
+                    {
+                        "number": 1,
+                        "strategy": "initial",
+                        "seed": 7,
+                        "prompt": "test",
+                        "path": "assets/stills/s001_a01.png",
+                    }
+                ],
+            }
+        }
+    }
+
+    st_ok = _TargetedStorage(accept=True)
+    proj_ok = Project.open(tmp_path, storage=st_ok)
+    proj_ok.merge_shot_updates(update_payload, push_assets=True, return_manifest=False)
+    assert st_ok.pushed_paths == [["assets/stills/s001_a01.png"]]
+    assert st_ok.full_pushes == 0
+
+    st_fallback = _TargetedStorage(accept=False)
+    proj_fb = Project.open(tmp_path, storage=st_fallback)
+    proj_fb.merge_shot_updates(update_payload, push_assets=True, return_manifest=False)
+    assert st_fallback.pushed_paths == [["assets/stills/s001_a01.png"]]
+    assert st_fallback.full_pushes == 1

@@ -65,6 +65,37 @@ def require_safe_id(value: str, label: str) -> str:
 _require_safe_id = require_safe_id
 
 
+def _collect_shot_update_asset_paths(
+    shot_field_updates: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    """Extract unique relative asset paths referenced by ``shot_field_updates``."""
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        if isinstance(raw, str):
+            cleaned = raw.strip().lstrip("/")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                paths.append(cleaned)
+
+    for updates in shot_field_updates.values():
+        if not isinstance(updates, Mapping):
+            continue
+        for direct_key in ("end_frame_path", "driving_video", "previz_video"):
+            _add(updates.get(direct_key))
+        for kind in ("still", "video"):
+            asset = updates.get(kind)
+            if not isinstance(asset, Mapping):
+                continue
+            attempts = asset.get("attempts")
+            if isinstance(attempts, list):
+                for att in attempts:
+                    if isinstance(att, Mapping):
+                        _add(att.get("path"))
+    return paths
+
+
 class Project:
     """Resolves paths inside a project folder and loads/saves its state files."""
 
@@ -367,7 +398,14 @@ class Project:
             if "id" in updates and updates["id"] != sid:
                 raise ValueError(f"Shot id is immutable; refusing to rename {sid!r}.")
         if push_assets:
-            self.storage.push()
+            push_paths_fn = getattr(self.storage, "push_paths", None)
+            if callable(push_paths_fn):
+                touched_paths = _collect_shot_update_asset_paths(shot_field_updates)
+                pushed_targeted = push_paths_fn(touched_paths)
+                if pushed_targeted is False:
+                    self.storage.push()
+            else:
+                self.storage.push()
         patch_fn = getattr(self.state, "patch_shots", None)
         if callable(patch_fn):
             patched_ok, patched_manifest = patch_fn(
