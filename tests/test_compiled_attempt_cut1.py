@@ -46,6 +46,7 @@ from mvdirector.models import (
 from mvdirector.planning import prompts
 from mvdirector.planning.compiled import (
     CompiledAttempt,
+    PromptOutcomeRecord,
     append_prompt_outcome,
     build_attempt_outcome_record,
     build_human_review_outcome_record,
@@ -757,3 +758,27 @@ def test_strip_dangling_tail_trims_incomplete_subordinate_clauses_safely() -> No
         "the warm amber stage lights fade out"
     )
     assert _strip_dangling_tail("she slowly steps back") == "she slowly steps back"
+
+
+def test_append_prompt_outcome_stops_at_reader_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Appends past the reader's cap would grow disk forever while the file stays unreadable."""
+    import mvdirector.planning.compiled as compiled_mod
+
+    monkeypatch.setattr(compiled_mod, "_MAX_OUTCOME_LOG_BYTES", 600)
+    root = tmp_path / "proj"
+    root.mkdir()
+    for n in range(50):
+        append_prompt_outcome(
+            root,
+            PromptOutcomeRecord(
+                event="attempt_qc", shot_id="s001", kind=AssetKind.STILL, attempt_number=n
+            ),
+        )
+    log_path = root / "assets" / "prompt_outcomes.jsonl"
+    size = log_path.stat().st_size
+    assert 0 < size <= 600
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert 1 <= len(lines) < 50
+    assert all(PromptOutcomeRecord.model_validate_json(line) for line in lines)

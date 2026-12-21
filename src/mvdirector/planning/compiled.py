@@ -1216,8 +1216,20 @@ def append_prompt_outcome(project_root: Path, record: PromptOutcomeRecord) -> No
             _log.warning("Refused to write prompt outcome outside project root: %s", project_root)
             return
         line = record.model_dump_json() + "\n"
-        with _OUTCOME_LOG_LOCK, dest.open("a", encoding="utf-8") as handle:
-            handle.write(line)
+        with _OUTCOME_LOG_LOCK:
+            # Mirror the reader's cap: past it, load_prompt_outcome_tuples refuses the file, so
+            # further appends would only grow local disk usage without ever being readable.
+            current = dest.stat().st_size if dest.exists() else 0
+            if current + len(line.encode("utf-8")) > _MAX_OUTCOME_LOG_BYTES:
+                _log.warning(
+                    "Prompt outcome log at %s reached %d bytes; dropping record for %s.",
+                    dest,
+                    _MAX_OUTCOME_LOG_BYTES,
+                    record.shot_id,
+                )
+                return
+            with dest.open("a", encoding="utf-8") as handle:
+                handle.write(line)
     except OSError as exc:
         _log.warning("Could not append prompt outcome record for %s: %s", record.shot_id, exc)
 

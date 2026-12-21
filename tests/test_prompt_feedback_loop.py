@@ -478,11 +478,14 @@ def test_clean_manifest_overhead_under_50ms() -> None:
     ]
     manifest = base.model_copy(deep=True, update={"shots": shots})
 
-    # Warm up imports once, then time clean deterministic pass.
+    # Warm up imports once, then take the best of several runs: a single wall-clock sample
+    # flaked at ~56ms under loaded pytest-xdist runners while the serial median is ~25ms.
     repair_manifest_prompts(manifest, llm=None)
-    t0 = time.perf_counter()
-    report = repair_manifest_prompts(manifest, llm=None)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    elapsed_ms = float("inf")
+    for _ in range(5):
+        t0 = time.perf_counter()
+        report = repair_manifest_prompts(manifest, llm=None)
+        elapsed_ms = min(elapsed_ms, (time.perf_counter() - t0) * 1000.0)
     assert report.final_lint.error_count == 0
     assert report.llm_rounds_used == 0
     budget_ms = 150.0 if os.environ.get("CI") else 50.0
