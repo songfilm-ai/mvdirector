@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.llm.base import call_complete_json
-from mvdirector.models import Framing, Manifest, Shot, ShotType, VisualBible
+from mvdirector.models import Framing, Manifest, Shot, ShotType, VisualBible, update_shot_spec
 from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import CameraMotion, PromptLabels
 
@@ -917,20 +917,20 @@ def rewrite_flagged_shots(
                 continue
             shot, shot_findings = entry
             flagged_fields = {f.field for f in shot_findings}
-            updated = False
+            spec_updates: dict[str, object] = {}
             if "still_prompt" in flagged_fields and item.still_prompt.strip():
-                cleaned_still = item.still_prompt.strip()
-                shot.still_prompt = cleaned_still
-                if shot.spec is not None:
-                    shot.spec = shot.spec.model_copy(update={"still_scene": cleaned_still})
-                updated = True
+                spec_updates["still_scene"] = item.still_prompt.strip()
             if "motion_prompt" in flagged_fields and item.motion_prompt.strip():
                 cleaned_motion = item.motion_prompt.strip()
-                shot.motion_prompt = cleaned_motion
-                if shot.spec is not None:
-                    shot.spec = shot.spec.model_copy(update={"motion_action": cleaned_motion})
-                updated = True
-            if updated:
+                spec_updates["motion_action"] = cleaned_motion
+                if any(f.rule_id == "camera_label_mismatch" for f in shot_findings):
+                    from mvdirector.planning.resolver import parse_camera_move
+
+                    parsed_mv = parse_camera_move(cleaned_motion)
+                    if parsed_mv is not None:
+                        spec_updates["camera_move"] = parsed_mv
+            if spec_updates:
+                update_shot_spec(shot, **spec_updates)
                 rewritten_ids.append(shot.id)
     return rewritten_ids
 

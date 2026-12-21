@@ -551,10 +551,11 @@ def test_vision_unverified_never_reaches_rewrite_drift_or_bench_tags():
     class _CapturingLLM:
         def complete_json(self, *, system, content, schema):
             seen.append(content[0]["text"] if isinstance(content[0], dict) else str(content[0]))
-            return schema(prompt="rewritten prompt")
+            return schema(still_scene="rewritten prompt")
 
     policy = RetryPolicy(RetryConfig(), project_seed=1, llm=_CapturingLLM())  # type: ignore[arg-type]
-    assert policy._rewrite(shot, AssetKind.STILL, shot.still) == "rewritten prompt"
+    action = policy._propose_retry_action(shot, AssetKind.STILL, shot.still)
+    assert action.still_scene == "rewritten prompt"
     assert seen and "malformed hand" in seen[0]
     assert "vision unverified" not in seen[0] and "HTTP 503" not in seen[0]
 

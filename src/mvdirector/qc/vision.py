@@ -10,7 +10,7 @@ import math
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -18,23 +18,26 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from mvdirector.errors import LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
-from mvdirector.models import AssetKind, Character, Framing, Manifest, Shot, ShotType
+from mvdirector.models import (
+    AssetKind,
+    CameraAnglePreset,
+    Character,
+    Framing,
+    Manifest,
+    Shot,
+    ShotType,
+)
+from mvdirector.planning.compiled import CompiledAttempt, compile_shot_for_qc
 from mvdirector.planning.prompts import (
     _QUOTED_DIEGETIC_TEXT_RE as _QUOTED_DIEGETIC_TEXT_RE,
 )
 from mvdirector.planning.prompts import (
     constrain_stationary_lipsync_motion,
-    effective_shot_framing,
     exclusion_core,
     extract_negative_exclusions,
     has_camera_or_subject_travel,
     has_quoted_diegetic_text,
     has_stylized_proportions,
-    is_hands_detail_prompt,
-    is_prop_excluded_or_destroyed,
-    is_rear_view_prompt,
-    is_silhouette_prompt,
-    is_somber_vocal_mood,
     join_names,
     merged_learned_rules,
     scrub_frontal_facial_details,
@@ -44,6 +47,9 @@ from mvdirector.planning.prompts import (
 from mvdirector.planning.prompts import (
     forbids_text_or_logo as _forbids_text_or_logo,
 )
+
+if TYPE_CHECKING:
+    from mvdirector.planning.resolver import PromptOverlayHook
 
 _SCORING_CALIBRATION_TEMPLATE = """Scoring calibration:
 - Score >= {clean:.2f} on a dimension when there are no concrete defects to report in 'issues'.
@@ -827,6 +833,9 @@ class _SpecificationCallable(Protocol):
         *,
         extra_learned_rules: Sequence[str] | None = None,
         supports_camera_motion: bool = True,
+        compiled: CompiledAttempt | None = None,
+        overlay_hook: PromptOverlayHook | None = None,
+        kind: AssetKind | None = None,
     ) -> str:
         """Build a vision QC specification for ``shot``."""
 
@@ -846,6 +855,9 @@ class _SpecificationDescriptor:
             *,
             extra_learned_rules: Sequence[str] | None = None,
             supports_camera_motion: bool = True,
+            compiled: CompiledAttempt | None = None,
+            overlay_hook: PromptOverlayHook | None = None,
+            kind: AssetKind | None = None,
         ) -> str:
             combined: tuple[str, ...] = (
                 (*instance._extra_learned_rules, *extra_learned_rules)
@@ -857,6 +869,9 @@ class _SpecificationDescriptor:
                 manifest,
                 extra_learned_rules=combined,
                 supports_camera_motion=supports_camera_motion,
+                compiled=compiled,
+                overlay_hook=overlay_hook,
+                kind=kind,
             )
 
         return _bound
@@ -921,27 +936,38 @@ def _build_shot_dynamic_spec(
     manifest: Manifest,
     *,
     supports_camera_motion: bool = True,
+    compiled: CompiledAttempt | None = None,
+    overlay_hook: PromptOverlayHook | None = None,
+    kind: AssetKind | None = None,
 ) -> str:
     """Per-shot specification placed after static project rules and media."""
     bible = manifest.visual_bible
     character = manifest.shot_character(shot)
     scene = bible.find_set(shot.setting)
-    active_still = (shot.still.prompt_override or "").strip() or shot.still_prompt
-    active_motion = (shot.video.prompt_override or "").strip() or shot.motion_prompt
-    if not supports_camera_motion and shot.type is ShotType.LIPSYNC:
-        active_motion = constrain_stationary_lipsync_motion(active_motion)
-    rear_view = shot.type is ShotType.PERFORMANCE and is_rear_view_prompt(active_still)
-    hands_detail = shot.type is ShotType.PERFORMANCE and is_hands_detail_prompt(active_still)
-    hide_frontal_facial = rear_view or hands_detail
-    non_portrait = shot.type is ShotType.PERFORMANCE and (
-        rear_view or is_silhouette_prompt(active_still) or hands_detail
-    )
-    effective_framing = effective_shot_framing(
+    eff_kind = kind or (compiled.kind if compiled is not None else AssetKind.STILL)
+    eff_compiled = compiled or compile_shot_for_qc(
+        manifest,
         shot,
-        active_still,
-        secondary_text=active_motion,
-        non_portrait_performance=non_portrait,
+        kind=eff_kind,
+        overlay_hook=overlay_hook,
+        supports_camera_motion=supports_camera_motion,
     )
+    eff_supports_cam = supports_camera_motion and eff_compiled.supports_camera_motion
+    active_still = (
+        eff_compiled.still_scene or (shot.still.prompt_override or "").strip() or shot.still_prompt
+    )
+    active_motion = (
+        eff_compiled.motion_action
+        or (shot.video.prompt_override or "").strip()
+        or shot.motion_prompt
+    )
+    if not eff_supports_cam and shot.type is ShotType.LIPSYNC:
+        active_motion = constrain_stationary_lipsync_motion(active_motion)
+    rear_view = shot.type is ShotType.PERFORMANCE and eff_compiled.is_rear
+    hands_detail = shot.type is ShotType.PERFORMANCE and eff_compiled.is_hands_detail
+    silhouette = shot.type is ShotType.PERFORMANCE and eff_compiled.is_silhouette
+    hide_frontal_facial = rear_view or hands_detail
+    effective_framing = eff_compiled.framing
     lines = [
         "SHOT SPECIFICATION",
         f"Type: {shot.type.value}",
@@ -949,11 +975,18 @@ def _build_shot_dynamic_spec(
         f"Section of the song: {shot.section or 'n/a'}",
         f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else ""),
     ]
-    camera_angle = " ".join((shot.camera_angle or "").split())[:120]
+    resolved_angle = (
+        eff_compiled.camera_angle.value.replace("_", " ")
+        if eff_compiled.camera_angle is not CameraAnglePreset.EYE_LEVEL
+        else ""
+    )
+    camera_angle = " ".join((resolved_angle or shot.camera_angle or "").split())[:120]
     if camera_angle:
         lines.append(f"Camera angle: {camera_angle}")
     has_subject = shot.type.shows_singer or bool(shot.characters or shot.character)
-    look_direction = " ".join((shot.look_direction or "").split())[:32]
+    look_direction = " ".join((eff_compiled.look_direction or shot.look_direction or "").split())[
+        :32
+    ]
     if has_subject and look_direction:
         lines.append(f"Look direction: {look_direction}")
     lines.extend(
@@ -962,6 +995,8 @@ def _build_shot_dynamic_spec(
             f"Action: {active_motion}",
         ]
     )
+    if eff_compiled.qc_semantic_prompt:
+        lines.append(f"Compiled direction: {eff_compiled.qc_semantic_prompt}")
     beat = bible.find_section_beat(shot.section)
     tone_bits = [
         part.strip()
@@ -973,12 +1008,19 @@ def _build_shot_dynamic_spec(
     ]
     if tone_bits:
         lines.append(f"Emotional tone: {' / '.join(dict.fromkeys(tone_bits))}")
-        if shot.type is ShotType.LIPSYNC and is_somber_vocal_mood(manifest, shot):
+    if shot.type is ShotType.LIPSYNC and eff_compiled.somber_vocal_mood:
+        if eff_kind is AssetKind.STILL:
+            lines.append(
+                "Expression register (Frame 1 still): grave/solemn vocal mood — keep the "
+                "subject's resting expression serious, solemn, or focused; avoid cheerful "
+                "toothy smiles or grins that carry into the animated clip."
+            )
+        else:
             lines.append(
                 "Expression register: grave/solemn vocal delivery — avoid cheerful toothy smiles "
                 "or grins that contradict the emotional tone."
             )
-    if not supports_camera_motion:
+    if not eff_supports_cam:
         lines.append(
             "Profile capability note: the active video workflow holds a stationary camera "
             "(supports_camera_motion=false). Do NOT require or penalize camera travel "
@@ -1025,7 +1067,7 @@ def _build_shot_dynamic_spec(
                 "Style proportions: Stylized/non-human character — treat the locked reference "
                 "sheet's head-to-body proportions as intentional ground truth."
             )
-        if shot.type is ShotType.PERFORMANCE and is_silhouette_prompt(active_still):
+        if silhouette:
             lines.append(
                 "Silhouette staging: this shot intentionally stages the character as a dark or "
                 "rim-lit silhouette — judge character_match strictly on silhouette outline, hair "
@@ -1040,9 +1082,11 @@ def _build_shot_dynamic_spec(
             )
         if hands_detail:
             lines.append(
-                "Hands-only detail insert: this shot intentionally frames only the hands/forearms "
+                "Hands-only detail insert: this shot intentionally frames ONLY the hands/forearms "
                 "and focal object — NEVER penalize absent face, hair, or out-of-frame upper-body "
-                "or lower-body garments."
+                "or lower-body garments, AND FAIL shot_spec_match if a performer's face or head "
+                "appears prominently in frame instead of keeping framing tightly on the hands and "
+                "focal object."
             )
         if character.appearance:
             appearance = _qc_character_text(
@@ -1118,8 +1162,9 @@ def _build_shot_dynamic_spec(
             "Multi-angle montage (allow_cuts=true): deliberate camera angle cuts between "
             "frames are expected; verify character, wardrobe, and set consistency across cuts."
         )
+    allowed_prop_ids = set(eff_compiled.bound_prop_ids)
     for prop in bible.resolve_props(shot.props):
-        if is_prop_excluded_or_destroyed(prop.name, prop.id, active_still):
+        if prop.id not in allowed_prop_ids:
             continue
         desc = f": {prop.description}" if prop.description else ""
         lines.append(f"Hero prop ({prop.name}){desc}")
@@ -1135,8 +1180,8 @@ def _build_shot_dynamic_spec(
             exclusions.append(cleaned)
     if exclusions:
         lines.append("Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions))
-    if _forbids_text_or_logo(exclusions, bible.rules) and not has_quoted_diegetic_text(
-        active_still
+    if _forbids_text_or_logo(exclusions, bible.rules) and not (
+        eff_compiled.diegetic_text or has_quoted_diegetic_text(active_still)
     ):
         lines.append(
             "Strict no-text / no-logo audit: inspect every focal foreground/midground book, page, "
@@ -1156,10 +1201,18 @@ def _build_specification(
     *,
     extra_learned_rules: Sequence[str] | None = None,
     supports_camera_motion: bool = True,
+    compiled: CompiledAttempt | None = None,
+    overlay_hook: PromptOverlayHook | None = None,
+    kind: AssetKind | None = None,
 ) -> str:
     static = _build_project_static_spec(manifest, extra_learned_rules=extra_learned_rules)
     dynamic = _build_shot_dynamic_spec(
-        shot, manifest, supports_camera_motion=supports_camera_motion
+        shot,
+        manifest,
+        supports_camera_motion=supports_camera_motion,
+        compiled=compiled,
+        overlay_hook=overlay_hook,
+        kind=kind,
     )
     return f"{static}\n\n{dynamic}" if static else dynamic
 
@@ -1302,9 +1355,14 @@ class VisionJudge:
         *,
         thresholds: Mapping[str, float] | None = None,
         supports_camera_motion: bool = True,
+        compiled: CompiledAttempt | None = None,
     ) -> VisionVerdict:
         is_video = kind is AssetKind.VIDEO
-        effective_cam_motion = supports_camera_motion if is_video else True
+        effective_cam_motion = (
+            (supports_camera_motion and (compiled.supports_camera_motion if compiled else True))
+            if is_video
+            else True
+        )
         if self._blind_observer:
             return self._judge_blind(
                 images,
@@ -1315,6 +1373,7 @@ class VisionJudge:
                 extra_references=extra_references,
                 thresholds=thresholds,
                 supports_camera_motion=effective_cam_motion,
+                compiled=compiled,
             )
         system = _SYSTEM.format(
             subject=(
@@ -1334,7 +1393,11 @@ class VisionJudge:
             manifest, extra_learned_rules=self._extra_learned_rules
         )
         dynamic_spec = _build_shot_dynamic_spec(
-            shot, manifest, supports_camera_motion=effective_cam_motion
+            shot,
+            manifest,
+            supports_camera_motion=effective_cam_motion,
+            compiled=compiled,
+            kind=kind,
         )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
@@ -1392,6 +1455,7 @@ class VisionJudge:
         extra_references: list[tuple[str, Path]] | None = None,
         thresholds: Mapping[str, float] | None = None,
         supports_camera_motion: bool = True,
+        compiled: CompiledAttempt | None = None,
     ) -> VisionVerdict:
         """Two-pass blind-observer / split-auditor VLM check eliminating confirmation bias."""
         subject = (
@@ -1464,7 +1528,11 @@ class VisionJudge:
             manifest, extra_learned_rules=self._extra_learned_rules
         )
         dynamic_spec = _build_shot_dynamic_spec(
-            shot, manifest, supports_camera_motion=supports_camera_motion
+            shot,
+            manifest,
+            supports_camera_motion=supports_camera_motion,
+            compiled=compiled,
+            kind=AssetKind.VIDEO if is_video else AssetKind.STILL,
         )
         if thresholds:
             dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"

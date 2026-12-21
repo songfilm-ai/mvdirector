@@ -12,6 +12,7 @@ be moved between machines.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import unicodedata
@@ -43,6 +44,7 @@ from mvdirector.timebase import (
 ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
+log = logging.getLogger(__name__)
 DEFAULT_OPENING_SECONDS = 8.0
 DEFAULT_MAX_SIMULTANEOUS_MEMBERS = 5
 MAX_SIMULTANEOUS_MEMBERS = 7
@@ -1420,6 +1422,39 @@ class ShotSpec(StrictModel):
         default_factory=list,
         description="Optional shot-scoped negative prompt terms.",
     )
+    smile_intended: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed opt-out/in for smiling expression on vocal shots "
+            "(True overrides somber mood suppression; None inherits song/section mood)."
+        ),
+    )
+    is_tight_insert: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag marking a tight object/hands detail insert with no "
+            "frontal face focus."
+        ),
+    )
+    is_distant_subject: bool | None = Field(
+        default=None,
+        description="Optional typed flag marking a far/tiny distant-figure wide framing.",
+    )
+
+    @field_validator("smile_intended", "is_tight_insert", "is_distant_subject", mode="before")
+    @classmethod
+    def _check_optional_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, info)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for key in ("smile_intended", "is_tight_insert", "is_distant_subject"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
     @field_validator("still_scene", "motion_action", "atmosphere_cue", mode="before")
     @classmethod
@@ -1649,6 +1684,10 @@ class Attempt(StrictModel):
         default=None,
         description="Whether the probed output video contains an audio stream.",
     )
+    resolved_intent_digest: str | None = Field(
+        default=None,
+        description="Short deterministic digest of CompiledAttempt used to render this attempt.",
+    )
     error: str | None = None
     created_at: str = Field(default_factory=utc_now)
 
@@ -1678,6 +1717,7 @@ class Attempt(StrictModel):
             "actual_fps",
             "actual_duration_sec",
             "has_audio",
+            "resolved_intent_digest",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
@@ -1718,6 +1758,173 @@ class ModelLimitInfo(StrictModel):
     suggested_fixes: list[str] = Field(default_factory=list)
 
 
+PlateAngle = Literal["wide", "reverse", "side", "detail"]
+
+
+class RetryOverride(StrictModel):
+    """Typed, modality-validated conditioning & axis overrides proposed by structured retry."""
+
+    unbind_props: list[str] = Field(
+        default_factory=list,
+        description="Prop IDs explicitly unbound from prompt text and reference slots on retry.",
+    )
+    drop_plate: bool = Field(
+        default=False,
+        description="Drop attached set/spot plate references when plate geometry clashes.",
+    )
+    plate_angle: PlateAngle | None = Field(
+        default=None,
+        description="Alternate set turnaround panel angle selected on still retry.",
+    )
+    framing: Framing | None = Field(
+        default=None,
+        description="Adjusted framing scale proposed on still retry.",
+    )
+    face_visibility: FaceVisibilityMode | None = Field(
+        default=None,
+        description="Adjusted face visibility proposed on still retry.",
+    )
+    camera_move: CameraMove | None = Field(
+        default=None,
+        description="Adjusted camera move proposed on video retry.",
+    )
+
+    @field_validator("unbind_props")
+    @classmethod
+    def _validate_unbind_props(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw_pid in value:
+            pid = validate_safe_id(raw_pid, "prop id")
+            if len(pid) > 64:
+                raise ValueError(f"Invalid prop id {pid!r}: must be <= 64 characters.")
+            key = pid.lower()
+            if key not in seen:
+                if len(out) >= 32:
+                    raise ValueError("RetryOverride.unbind_props cannot exceed 32 prop IDs.")
+                seen.add(key)
+                out.append(pid)
+        return out
+
+    @model_validator(mode="after")
+    def _check_plate_exclusivity(self) -> RetryOverride:
+        if self.drop_plate and self.plate_angle is not None:
+            raise ValueError("RetryOverride cannot set both drop_plate=True and plate_angle.")
+        return self
+
+    def is_empty(self) -> bool:
+        return not (
+            self.unbind_props
+            or self.drop_plate
+            or self.plate_angle is not None
+            or self.framing is not None
+            or self.face_visibility is not None
+            or self.camera_move is not None
+        )
+
+    def merge(self, patch: RetryOverride) -> RetryOverride:
+        """Merge ``patch`` additively onto this override without dropping prior fixes."""
+        merged_unbind = list(dict.fromkeys([*self.unbind_props, *patch.unbind_props]))
+        if patch.plate_angle is not None and not patch.drop_plate:
+            drop_plate = False
+            plate_angle: PlateAngle | None = patch.plate_angle
+        elif patch.drop_plate:
+            drop_plate = True
+            plate_angle = None
+        else:
+            drop_plate = self.drop_plate
+            plate_angle = self.plate_angle
+        return RetryOverride(
+            unbind_props=merged_unbind,
+            drop_plate=drop_plate,
+            plate_angle=plate_angle,
+            framing=patch.framing if patch.framing is not None else self.framing,
+            face_visibility=(
+                patch.face_visibility if patch.face_visibility is not None else self.face_visibility
+            ),
+            camera_move=patch.camera_move if patch.camera_move is not None else self.camera_move,
+        )
+
+
+def validate_retry_override_for_kind(
+    kind: AssetKind,
+    override: RetryOverride,
+    *,
+    shot_id: str = "",
+) -> RetryOverride:
+    """Strictly validate ``override`` modality bounds at write time.
+
+    Raises ``ValueError`` if a writer tries to attach ``camera_move`` to a still override or
+    Frame-1 plate/framing/face fields to a video override.
+    """
+    prefix = f"Shot {shot_id!r}: " if shot_id else ""
+    if kind is AssetKind.STILL and override.camera_move is not None:
+        raise ValueError(
+            f"{prefix}still.retry_override must not set camera_move "
+            "(camera motion belongs on video.retry_override)."
+        )
+    if kind is AssetKind.VIDEO and (
+        override.drop_plate
+        or override.plate_angle is not None
+        or override.framing is not None
+        or override.face_visibility is not None
+    ):
+        raise ValueError(
+            f"{prefix}video.retry_override may only set unbind_props and "
+            "camera_move (Frame-1 plate/framing/face_visibility belong on still)."
+        )
+    return override
+
+
+def sanitize_retry_override_for_kind(
+    kind: AssetKind,
+    override: RetryOverride,
+    *,
+    shot_id: str = "",
+) -> RetryOverride | None:
+    """Warn and strip disallowed modality fields when loading a persisted manifest.
+
+    Keeps projects openable across rollbacks or future schema widenings while logging any
+    stripped fields loudly. Returns ``None`` if no valid fields remain after stripping.
+    """
+    if kind is AssetKind.STILL:
+        if override.camera_move is None:
+            return override
+        log.warning(
+            "Shot %r: stripping disallowed still.retry_override field(s) ['camera_move'] on load",
+            shot_id,
+        )
+        cleaned = override.model_copy(update={"camera_move": None})
+        return None if cleaned.is_empty() else cleaned
+
+    if kind is AssetKind.VIDEO:
+        stripped: list[str] = []
+        updates: dict[str, Any] = {}
+        if override.drop_plate:
+            stripped.append("drop_plate")
+            updates["drop_plate"] = False
+        if override.plate_angle is not None:
+            stripped.append("plate_angle")
+            updates["plate_angle"] = None
+        if override.framing is not None:
+            stripped.append("framing")
+            updates["framing"] = None
+        if override.face_visibility is not None:
+            stripped.append("face_visibility")
+            updates["face_visibility"] = None
+        if not stripped:
+            return override
+        log.warning(
+            "Shot %r: stripping disallowed video.retry_override field(s) %s on load",
+            shot_id,
+            stripped,
+        )
+        cleaned = override.model_copy(update=updates)
+        return None if cleaned.is_empty() else cleaned
+
+    return override
+
+
 class AssetState(StrictModel):
     status: AssetStatus = AssetStatus.PENDING
     attempts: list[Attempt] = Field(default_factory=list)
@@ -1725,6 +1932,10 @@ class AssetState(StrictModel):
     selected_attempt: int | None = None
     prompt_override: str | None = Field(
         default=None, description="Rewritten shot prompt, set by the retry policy."
+    )
+    retry_override: RetryOverride | None = Field(
+        default=None,
+        description="Typed conditioning and axis overrides applied by structured retry.",
     )
     param_overrides: dict[str, Any] = Field(default_factory=dict)
     director_note: str | None = Field(
@@ -1797,6 +2008,13 @@ class AssetState(StrictModel):
         default=None,
         description="Structured customer-facing explanation and fix choices on a model limit.",
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.retry_override is None or self.retry_override.is_empty():
+            data.pop("retry_override", None)
+        return data
 
     @property
     def selected(self) -> Attempt | None:
@@ -1915,7 +2133,12 @@ class AssetState(StrictModel):
         return max(usable, key=_rank)
 
     def reset(
-        self, extra_attempts: int, note: str | None = None, *, supersede: bool = False
+        self,
+        extra_attempts: int,
+        note: str | None = None,
+        *,
+        supersede: bool = False,
+        keep_override: bool = False,
     ) -> None:
         """Send the asset back for regeneration, keeping history as an audit trail.
 
@@ -1923,6 +2146,9 @@ class AssetState(StrictModel):
         animated from the old still, so they must never be selected for the new one (on
         exhaustion ``best_attempt`` used to fall back to them, pairing the new still with a clip
         of the old, often rejected, image).
+
+        Always clears ``prompt_override``; clears ``retry_override`` unless ``keep_override=True``
+        (used by autonomous restarts and in-place repairs to retain learned conditioning fixes).
         """
         if self.attempts:
             latest_num = max(a.number for a in self.attempts)
@@ -1938,6 +2164,9 @@ class AssetState(StrictModel):
         self.upscaled_window = None
         self.attempts_allowed = len(self.attempts) + extra_attempts
         self.director_note = note
+        self.prompt_override = None
+        if not keep_override:
+            self.retry_override = None
         self.param_overrides = {}
         self.exhausted_reason = None
         self.model_limit = None
@@ -2267,6 +2496,13 @@ class Shot(StrictModel):
         default=None,
         description="Optional project-relative driving motion video path.",
     )
+    driving_video_prompt: str | None = Field(
+        default=None,
+        description=(
+            "Optional styling/relighting prompt dedicated to driving_video shots, kept separate "
+            "from autonomous retry overrides."
+        ),
+    )
     driving_video_bpm: float | None = Field(
         default=None,
         gt=20.0,
@@ -2470,6 +2706,14 @@ class Shot(StrictModel):
     def _check_driving_video(cls, value: str | None) -> str | None:
         return validate_relative_asset_path(value, "driving_video")
 
+    @field_validator("driving_video_prompt")
+    @classmethod
+    def _sanitize_driving_video_prompt(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = sanitize_prompt_text(value, max_chars=2000)
+        return cleaned or None
+
     @field_validator("palette_mode", mode="before")
     @classmethod
     def _normalize_palette_mode(cls, value: Any) -> Any:
@@ -2540,6 +2784,7 @@ class Shot(StrictModel):
             "driving_video_bpm",
             "driving_video_beat_offset",
             "driving_video_retime",
+            "driving_video_prompt",
             "spec",
             "raw_override",
         ):
@@ -2572,6 +2817,51 @@ class Shot(StrictModel):
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_safe_id(value, "shot id")
+
+    @model_validator(mode="after")
+    def _backfill_legacy_spec(self) -> Shot:
+        """One-way v1 -> v2 backfill so every loaded ``Shot`` carries a typed ``ShotSpec``.
+
+        Fires only when ``spec is None`` (covering both ``Project.load_manifest`` and direct
+        ``Manifest.model_validate`` / ``model_validate_json`` loaders without touching v2 shots).
+        Also enforces modality bounds on ``retry_override`` and backfills legacy relight prompts
+        into ``driving_video_prompt``.
+        """
+        if self.spec is None:
+            self.spec = migrate_legacy_shot(self)
+            if self.spec.framing is not None and self.framing is not self.spec.framing:
+                update_shot_spec(self, framing=self.spec.framing)
+        if self.still.retry_override is not None:
+            self.still.retry_override = sanitize_retry_override_for_kind(
+                AssetKind.STILL, self.still.retry_override, shot_id=self.id
+            )
+        if self.video.retry_override is not None:
+            self.video.retry_override = sanitize_retry_override_for_kind(
+                AssetKind.VIDEO, self.video.retry_override, shot_id=self.id
+            )
+        # Load-time backfill for legacy persisted relit shots using video.prompt_override.
+        if (
+            self.driving_video
+            and self.driving_video_prompt is None
+            and any(
+                isinstance(att.params, dict) and att.params.get("relight_prompt")
+                for att in self.video.attempts
+            )
+        ):
+            legacy_relight = (self.video.prompt_override or "").strip()
+            if not legacy_relight:
+                for att in reversed(self.video.attempts):
+                    val = att.params.get("relight_prompt") if isinstance(att.params, dict) else None
+                    if isinstance(val, str) and val.strip():
+                        legacy_relight = val.strip()
+                        break
+            if legacy_relight:
+                cleaned_relight = sanitize_prompt_text(legacy_relight, max_chars=2000)
+                if cleaned_relight:
+                    self.driving_video_prompt = cleaned_relight
+                    if (self.video.prompt_override or "").strip() == legacy_relight:
+                        self.video.prompt_override = None
+        return self
 
     @model_validator(mode="after")
     def _check_timeline(self) -> Shot:
@@ -2640,6 +2930,43 @@ class Shot(StrictModel):
         return self.still if kind is AssetKind.STILL else self.video
 
 
+def migrate_legacy_shot(shot: Shot) -> ShotSpec:
+    """One-way v1 -> v2 ``ShotSpec`` backfill for legacy shots loaded with ``spec=None``."""
+    from mvdirector.planning.compiled import migrate_legacy_shot as _migrate
+
+    return _migrate(shot)
+
+
+def update_shot_spec(shot: Shot, **updates: Any) -> ShotSpec:
+    """Update ``shot.spec`` and sync legacy export fields strictly one-way.
+
+    Never writes full compiled prompts back into ``still_prompt`` or ``motion_prompt``, and always
+    validates updated fields through ``ShotSpec`` rather than mutating in place.
+    """
+    base = shot.spec if shot.spec is not None else migrate_legacy_shot(shot)
+    clean_updates = dict(updates)
+    if clean_updates:
+        payload = {field: getattr(base, field) for field in ShotSpec.model_fields}
+        payload.update(clean_updates)
+        updated = ShotSpec.model_validate(payload)
+    else:
+        updated = base
+    shot.spec = updated
+    if "framing" in clean_updates and updated.framing is not None:
+        shot.framing = updated.framing
+    if "still_scene" in clean_updates:
+        shot.still_prompt = updated.still_scene
+    if "motion_action" in clean_updates:
+        shot.motion_prompt = updated.motion_action
+    if "camera_angle" in clean_updates:
+        shot.camera_angle = (
+            ""
+            if updated.camera_angle in (None, CameraAnglePreset.EYE_LEVEL)
+            else updated.camera_angle.value.replace("_", " ")
+        )
+    return updated
+
+
 class WardrobeState(StrictModel):
     id: str
     description: str = Field(
@@ -2656,7 +2983,6 @@ PANEL_NAMES = ("front", "profile", "three_quarter", "face")
 COLUMNS_PANEL_NAMES = ("face", "profile", "front", "back")
 HEADLESS_3PANEL_NAMES = ("front", "side", "back")
 PLATE_ANGLE_NAMES = ("wide", "reverse", "side", "detail")
-PlateAngle = Literal["wide", "reverse", "side", "detail"]
 BASE_STATE = "base"  # reference key used when a character has no wardrobe states
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
@@ -333,3 +334,26 @@ def test_runner_binds_optional_r2v_video_references_and_prunes_broll(
         "mvdirector/upload_"
     )
     assert "@image2 shows the location" in broll_shot.video.attempts[0].prompt
+
+
+def test_audio_to_black_video_bounds_output_by_audio_duration(tmp_path, monkeypatch) -> None:
+    """``-shortest`` alone let libx264 lookahead overrun the audio (1.5s clip -> 3.6s MP4 in CI)."""
+    audio = tmp_path / "clip.wav"
+    audio.write_bytes(b"RIFF")
+    seen: list[list[str]] = []
+
+    monkeypatch.setattr(
+        media,
+        "probe",
+        lambda _p: media.MediaInfo(duration=1.5, width=None, height=None, fps=None, has_audio=True),
+    )
+
+    def _fake_run(cmd: list[str], *args: object, **kwargs: object) -> object:
+        seen.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"mp4")
+        return None
+
+    monkeypatch.setattr(media, "run", _fake_run)
+    media.audio_to_black_video(audio, tmp_path / "out.mp4", fps=24)
+    cmd = seen[0]
+    assert "-t" in cmd and cmd[cmd.index("-t") + 1] == "1.500"

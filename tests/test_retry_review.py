@@ -134,7 +134,10 @@ class RewritingLLM:
         )
         if self.fail:
             raise LLMError("api down")
-        return schema(prompt="Rewritten: singer faces camera, hands out of frame.")
+        return schema(
+            still_scene="Rewritten: singer faces camera, hands out of frame.",
+            motion_action="Rewritten: singer faces camera, hands out of frame.",
+        )
 
 
 def test_rewrite_uses_llm_with_failure_reasons(config, manifest):

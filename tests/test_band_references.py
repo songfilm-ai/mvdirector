@@ -245,6 +245,8 @@ def test_resolve_still_size_enforces_1536x864_for_6_to_7_person_wide_shots(
     ids = _populate_band(project, manifest, 7)
     shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
     shot.framing = Framing.WIDE
+    if shot.spec is not None:
+        shot.spec = shot.spec.model_copy(update={"framing": Framing.WIDE})
 
     flux_profile = ResolvedProfile(
         profile_id="multiref_edit",
@@ -285,6 +287,8 @@ def test_resolve_still_size_enforces_1536x864_for_6_to_7_person_wide_shots(
 
     # Non-wide framing does not trigger wide-shot override.
     shot.framing = Framing.MEDIUM
+    if shot.spec is not None:
+        shot.spec = shot.spec.model_copy(update={"framing": Framing.MEDIUM})
     assert resolve_still_size(shot, manifest, video_720, profile=flux_profile, draft=False) == (
         1280,
         720,
@@ -292,6 +296,8 @@ def test_resolve_still_size_enforces_1536x864_for_6_to_7_person_wide_shots(
 
     # Higher-than-1536x864 native resolution (1080p, snapped to profile mod-16) is preserved.
     shot.framing = Framing.WIDE
+    if shot.spec is not None:
+        shot.spec = shot.spec.model_copy(update={"framing": Framing.WIDE})
     video_1080 = VideoConfig(width=1920, height=1080)
     assert resolve_still_size(shot, manifest, video_1080, profile=flux_profile, draft=False) == (
         1920,
@@ -327,6 +333,8 @@ def test_runner_caps_simultaneous_refs_at_7_and_passes_1536x864_to_comfy_and_qc(
     ids = _populate_band(project, manifest, 9)
     shot = next(s for s in manifest.shots if s.type is ShotType.PERFORMANCE)
     shot.framing = Framing.WIDE
+    if shot.spec is not None:
+        shot.spec = shot.spec.model_copy(update={"framing": Framing.WIDE})
     shot.characters = ids  # 9 members exceeds hard ceiling of 7
 
     ref_slots = ["reference_image", *(f"reference_image_{n}" for n in range(2, 10))]

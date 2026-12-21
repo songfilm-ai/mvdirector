@@ -34,7 +34,7 @@ from typing import Any, Literal, NamedTuple
 from mvdirector import assemble, media, plugins
 from mvdirector.comfy.cache import ComfyRenderCache, canonical_graph_key, file_sha256
 from mvdirector.comfy.client import ComfyClient, call_comfy_run
-from mvdirector.comfy.profiles import ResolvedProfile
+from mvdirector.comfy.profiles import PromptDialectSpec, ResolvedProfile
 from mvdirector.comfy.provider import (
     ComfyEndpointProvider,
     ProfileAwareComfyProvider,
@@ -81,10 +81,27 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     VideoRole,
+    update_shot_spec,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.compiled import (
+    CompiledAttempt,
+    append_prompt_outcome,
+    build_attempt_outcome_record,
+    render_compiled_attempt,
+    resolve_shot_staging,
+    staging_from_resolved,
+    use_active_compiled_attempt,
+)
 from mvdirector.planning.planner import apply_rule_based_cutaway
-from mvdirector.planning.resolver import ResolvedShotIntent
+from mvdirector.planning.resolver import (
+    ResolveContext,
+    ResolvedShotIntent,
+    effective_retry_override,
+    effective_shot_motion_action,
+    effective_shot_still_scene,
+    resolve_shot_intent,
+)
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.planning.telemetry import (
     PromptEventSink,
@@ -203,12 +220,45 @@ _WIDE_ACTION_POSE_RE = re.compile(
 )
 
 
-def _is_rear_view_text(raw_still: str) -> bool:
-    """True when ``raw_still`` explicitly stages a rear/behind/back view."""
-    return bool(
-        raw_still
-        and (prompts.is_rear_view_prompt(raw_still) or _EXTRA_REAR_VIEW_RE.search(raw_still))
-    )
+_REPAIR_OVERRIDE_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"pull\s+back\s+to\s+a\s+(?:true\s+)?(?:wide|medium|full)\b|"
+    r"frame\s+tighter\b|"
+    r"(?:switch|change|reframe|crop)\s+(?:to\s+)?(?:a\s+)?"
+    r"(?:close[- ]?up|medium[- ]?close|medium|wide)\s+shot\b|"
+    r"(?:zoom|dolly|pan|tilt|track|orbit|crane)\s+"
+    r"(?:in|out|left|right|up|down|back|forward|around)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _filter_repair_directives(
+    phrases: Sequence[str],
+    compiled: CompiledAttempt | None,
+) -> list[str]:
+    """Filter QC hints/issues for ``REPAIR_STILL`` against ``compiled`` invariants."""
+    cleaned: list[str] = []
+    is_lipsync = compiled is not None and compiled.shot_type is ShotType.LIPSYNC
+    for phrase in phrases:
+        text = phrase.strip()
+        if not text:
+            continue
+        if is_lipsync:
+            text = prompts.strip_closed_mouth_directives_for_lipsync(text).strip()
+        if not text:
+            continue
+        # Strip clauses asking to override composition/framing/camera move during an in-place edit.
+        kept_clauses: list[str] = []
+        for sub in re.split(r"(?<=[.;!?])\s+", text):
+            sub_clean = sub.strip()
+            if not sub_clean or _REPAIR_OVERRIDE_CLAUSE_RE.search(sub_clean):
+                continue
+            kept_clauses.append(sub_clean)
+        rejoined = " ".join(kept_clauses).strip(" ,;")
+        if rejoined:
+            cleaned.append(rejoined)
+    return cleaned
 
 
 def resolve_still_size(
@@ -218,6 +268,7 @@ def resolve_still_size(
     *,
     profile: ResolvedProfile | None = None,
     draft: bool = False,
+    framing: Framing | None = None,
 ) -> tuple[int, int]:
     """Resolve still ``(width, height)``, enforcing 1536x864 on 6-7 person wide shots."""
     if profile is not None:
@@ -227,8 +278,9 @@ def resolve_still_size(
     else:
         width, height = video.generation_size(draft=draft)
 
-    still_text = shot.still.prompt_override or shot.still_prompt
-    effective_framing = prompts.effective_shot_framing(shot, still_text)
+    effective_framing = (
+        framing if framing is not None else resolve_shot_staging(manifest, shot).framing
+    )
     if not shot.type.shows_singer or effective_framing is not Framing.WIDE:
         return (width, height)
     if len(manifest.visible_characters(shot)) < WIDE_ENSEMBLE_MIN_MEMBERS:
@@ -573,6 +625,7 @@ class _PreparedAttempt:
     video_driving: Path | None = None
     video_context_source: tuple[Shot, Path, int] | None = None
     profile: ResolvedProfile | None = None
+    compiled: CompiledAttempt | None = None
 
 
 class _CutawayShotSnapshot(NamedTuple):
@@ -611,7 +664,6 @@ def _apply_cutaway_snapshot(shot: Shot, snap: _CutawayShotSnapshot) -> None:
     shot.type = snap.type
     shot.continuity = snap.continuity
     shot.setting = snap.setting
-    shot.framing = snap.framing
     shot.camera_angle = snap.camera_angle
     shot.look_direction = snap.look_direction
     shot.ots_shoulder = snap.ots_shoulder
@@ -623,9 +675,21 @@ def _apply_cutaway_snapshot(shot: Shot, snap: _CutawayShotSnapshot) -> None:
     shot.singers = list(snap.singers)
     shot.wardrobe = snap.wardrobe
     shot.character_wardrobes = dict(snap.character_wardrobes)
-    shot.still_prompt = snap.still_prompt
-    shot.motion_prompt = snap.motion_prompt
-    shot.spec = snap.spec.model_copy(deep=True) if snap.spec is not None else None
+    if snap.spec is not None:
+        shot.spec = snap.spec.model_copy(deep=True)
+        update_shot_spec(
+            shot,
+            framing=snap.framing,
+            still_scene=snap.spec.still_scene,
+            motion_action=snap.spec.motion_action,
+        )
+    else:
+        update_shot_spec(
+            shot,
+            framing=snap.framing,
+            still_scene=snap.still_prompt,
+            motion_action=snap.motion_prompt,
+        )
     shot.still = snap.still.model_copy(deep=True)
     shot.image_role = snap.image_role
     shot.video_role = snap.video_role
@@ -726,6 +790,7 @@ class ShotRunner:
         qc_llm_cost_estimator: Callable[[CallTelemetry], float] | None = None,
         pre_escalation_tie_breaker: TieBreakerHook | None = None,
         merge_on_save: bool = False,
+        content_safety_checker: Callable[[str], None] | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -743,6 +808,7 @@ class ShotRunner:
         self._draft = draft
         self._force_end_frame = bool(force_end_frame)
         self._overlay_hook = overlay_hook
+        self._content_safety_checker = content_safety_checker
         self._prompt_event_sink = prompt_event_sink
         self._attempt_cost_estimator = attempt_cost_estimator
         self._qc_llm_cost_estimator = qc_llm_cost_estimator
@@ -1668,7 +1734,23 @@ class ShotRunner:
                     can_repair=can_repair,
                     available_escalation=available_escalation,
                     estimated_cost_usd=estimated_cost,
+                    capabilities=(
+                        attempt_profile.capabilities if attempt_profile is not None else None
+                    ),
                 )
+                if (
+                    item.cutaway_rescue is None
+                    and item_kind is AssetKind.VIDEO
+                    and plan.restart_still
+                ):
+                    if self._trigger_retry_still_restart(shot, state, plan.restart_note):
+                        self._budget.refund()
+                        return None, _WorkItem(shot=shot, kind=AssetKind.STILL), None
+                    plan = AttemptPlan(
+                        number=plan.number,
+                        strategy=RetryStrategy.NEW_SEED,
+                        seed=plan.seed,
+                    )
                 attempt_profile = self._profile_for_plan(shot, item_kind, plan, current_profile)
             except (ConfigError, WorkflowBindingError) as exc:
                 self._budget.refund()
@@ -2349,8 +2431,21 @@ class ShotRunner:
                 self._identities[images] = identity
             return identity
 
-    def _plate_for(self, shot: Shot, template: WorkflowTemplate | None = None) -> Path | None:
+    def _plate_for(
+        self,
+        shot: Shot,
+        template: WorkflowTemplate | None = None,
+        *,
+        resolved: ResolvedShotIntent | None = None,
+    ) -> Path | None:
         """The shot's set plate when the target workflow accepts ``set_image`` and one exists."""
+        drop_plate = (
+            bool(resolved.drop_plate)
+            if resolved is not None
+            else bool(shot.still.retry_override and shot.still.retry_override.drop_plate)
+        )
+        if drop_plate:
+            return None
         active_template = template
         if active_template is None:
             router = self._get_router()
@@ -2372,7 +2467,12 @@ class ShotRunner:
         scene = self._manifest.visual_bible.find_set(shot.setting)
         if scene is None:
             return None
-        angle = plates.select_plate_angle(shot, scene)
+        angle_override = (
+            resolved.plate_angle
+            if resolved is not None
+            else (shot.still.retry_override.plate_angle if shot.still.retry_override else None)
+        )
+        angle = angle_override or plates.select_plate_angle(shot, scene)
         candidates: list[str] = []
         if angle and angle in scene.panels:
             candidates.append(scene.panels[angle])
@@ -2508,18 +2608,54 @@ class ShotRunner:
         return suppressed
 
     def _prop_paths(
-        self, shot: Shot, *, for_qc: bool = False, suppress_retry_conflicts: bool = True
+        self,
+        shot: Shot,
+        *,
+        for_qc: bool = False,
+        suppress_retry_conflicts: bool = True,
+        resolved: ResolvedShotIntent | None = None,
+        kind: AssetKind | None = None,
     ) -> list[tuple[str, Path]]:
-        """Locked prop reference images for ``shot.props``, sorted by shot-prompt mention."""
-        still_text = shot.still.prompt_override or shot.still_prompt
-        haystack = (f"{still_text}\n{shot.video.prompt_override or shot.motion_prompt}").casefold()
+        """Locked prop refs for ``shot.props``, sorted by ``prop_focus`` then scene mention."""
+        still_text = (
+            resolved.still_scene
+            if resolved is not None and resolved.still_scene
+            else effective_shot_still_scene(shot)
+        )
+        motion_text = (
+            resolved.motion_action
+            if resolved is not None and resolved.motion_action
+            else effective_shot_motion_action(shot)
+        )
+        haystack = f"{still_text}\n{motion_text}".casefold()
+        focus_tokens = [
+            f.strip().casefold()
+            for f in (
+                resolved.prop_focus
+                if resolved is not None
+                else (shot.spec.prop_focus if shot.spec is not None else ())
+            )
+            if f and f.strip()
+        ]
+        eff_ov = effective_retry_override(shot, kind=kind)
+        explicit_unbound = {
+            pid.strip().lower()
+            for pid in (
+                resolved.unbind_props
+                if resolved is not None
+                else (eff_ov.unbind_props if eff_ov is not None else ())
+            )
+            if pid and pid.strip()
+        }
         suppressed_ids = (
             set()
             if (for_qc or not suppress_retry_conflicts)
             else self._suppressed_prop_ids_from_prior_failures(shot)
         )
-        candidates: list[tuple[tuple[int, int, int], str, Path]] = []
+        candidates: list[tuple[tuple[int, int, int, int], str, Path]] = []
         for orig_idx, prop in enumerate(self._manifest.visual_bible.resolve_props(shot.props)):
+            if prop.id.strip().lower() in explicit_unbound:
+                continue
             if prompts.is_prop_excluded_or_destroyed(prop.name, prop.id, still_text):
                 continue
             if prop.id in suppressed_ids:
@@ -2546,6 +2682,11 @@ class ShotRunner:
                 )
                 if t
             ]
+            focus_pos: int | None = None
+            for idx_f, tok in enumerate(focus_tokens):
+                if tok in terms or any(t in tok or tok in t for t in terms):
+                    focus_pos = idx_f
+                    break
             first_pos: int | None = None
             for term in terms:
                 if term.replace(" ", "").isalnum():
@@ -2555,10 +2696,55 @@ class ShotRunner:
                     pos = haystack.find(term)
                 if pos >= 0 and (first_pos is None or pos < first_pos):
                     first_pos = pos
-            rank = (0 if first_pos is not None else 1, first_pos or 0, orig_idx)
+            rank = (
+                0 if focus_pos is not None else 1,
+                focus_pos or 0,
+                0 if first_pos is not None else 1,
+                first_pos or orig_idx,
+            )
             candidates.append((rank, prop.name, path))
         candidates.sort(key=lambda item: item[0])
         return [(name, path) for _, name, path in candidates]
+
+    def _active_prop_ids(
+        self,
+        shot: Shot,
+        *,
+        resolved: ResolvedShotIntent | None = None,
+        suppress_retry_conflicts: bool = True,
+        kind: AssetKind | None = None,
+    ) -> list[str]:
+        """Active prop IDs for this attempt (including text-only props, excluding unbound ones)."""
+        still_text = (
+            resolved.still_scene
+            if resolved is not None and resolved.still_scene
+            else effective_shot_still_scene(shot)
+        )
+        eff_ov = effective_retry_override(shot, kind=kind)
+        explicit_unbound = {
+            pid.strip().lower()
+            for pid in (
+                resolved.unbind_props
+                if resolved is not None
+                else (eff_ov.unbind_props if eff_ov is not None else ())
+            )
+            if pid and pid.strip()
+        }
+        suppressed_ids = (
+            self._suppressed_prop_ids_from_prior_failures(shot)
+            if suppress_retry_conflicts
+            else set()
+        )
+        active: list[str] = []
+        for prop in self._manifest.visual_bible.resolve_props(shot.props):
+            if prop.id.strip().lower() in explicit_unbound:
+                continue
+            if prompts.is_prop_excluded_or_destroyed(prop.name, prop.id, still_text):
+                continue
+            if prop.id in suppressed_ids:
+                continue
+            active.append(prop.id)
+        return active
 
     @staticmethod
     def _prop_slot_names(template: WorkflowTemplate) -> list[str]:
@@ -2660,7 +2846,15 @@ class ShotRunner:
         *,
         exclude_param: str | None = None,
         used_targets: set[tuple[str, str]] | None = None,
+        resolved: ResolvedShotIntent | None = None,
     ) -> Path | None:
+        drop_plate = (
+            bool(resolved.drop_plate)
+            if resolved is not None
+            else bool(shot.still.retry_override and shot.still.retry_override.drop_plate)
+        )
+        if drop_plate:
+            return None
         if not self._has_distinct_ref_target(
             template, "set_spot_image", exclude_param=exclude_param, used_targets=used_targets
         ):
@@ -3793,7 +3987,22 @@ class ShotRunner:
             if end_dst.exists()
             else end_dst
         )
-        end_prompt = prompts.compose_end_frame_prompt(self._manifest, shot)
+        end_notation = (
+            repair_profile.prompt_dialect.reference_notation
+            if (
+                repair_profile is not None
+                and repair_profile.prompt_dialect.reference_notation is not None
+            )
+            else self._project.config.comfy.reference_notation
+        )
+        end_prompt = prompts.compose_end_frame_prompt(
+            self._manifest,
+            shot,
+            dialect=repair_profile.prompt_dialect if repair_profile is not None else None,
+            capabilities=repair_profile.capabilities if repair_profile is not None else None,
+            reference_notation=end_notation,
+            overlay_hook=getattr(self, "_overlay_hook", None),
+        )
         end_attempt = Attempt(
             number=start_still_attempt.number,
             seed=(start_still_attempt.seed + 10_007) % (2**31 - 1) or 1,
@@ -4018,6 +4227,7 @@ class ShotRunner:
                     self._mark_exhausted(shot, kind, state, qc_cost_limit=True)
                     break
                 generations_used = self._budget.consume()
+                budget_refunded = False
                 try:
                     plan = self._prepare_plan(
                         shot,
@@ -4025,10 +4235,41 @@ class ShotRunner:
                         can_repair=can_repair,
                         available_escalation=available_escalation,
                         estimated_cost_usd=estimated_cost,
+                        capabilities=(
+                            attempt_profile.capabilities if attempt_profile is not None else None
+                        ),
                     )
+                    if kind is AssetKind.VIDEO and plan.restart_still:
+                        if self._trigger_retry_still_restart(shot, state, plan.restart_note):
+                            self._budget.refund()
+                            budget_refunded = True
+                            if (
+                                is_profile_aware
+                                and lease_handle is not None
+                                and active_client is not None
+                            ):
+                                self._release_shot_client(active_client, lease_handle)
+                                active_client = None
+                                lease_handle = None
+                                leased_profile_id = None
+                            self._run_asset(
+                                shot,
+                                AssetKind.STILL,
+                                client=None if is_profile_aware else active_client,
+                            )
+                            if shot.still.status is not AssetStatus.PASSED:
+                                break
+                            attempts_this_call = 0
+                            continue
+                        plan = AttemptPlan(
+                            number=plan.number,
+                            strategy=RetryStrategy.NEW_SEED,
+                            seed=plan.seed,
+                        )
                     attempt_profile = self._profile_for_plan(shot, kind, plan, current_profile)
                 except BaseException:
-                    self._budget.refund()
+                    if not budget_refunded:
+                        self._budget.refund()
                     raise
                 desired_pid = attempt_profile.profile_id if attempt_profile is not None else None
                 if active_client is None or (
@@ -4237,6 +4478,21 @@ class ShotRunner:
             if (profile is not None and profile.prompt_dialect.max_prompt_chars is not None)
             else self._project.config.comfy.max_prompt_chars
         )
+        base_dialect = profile.prompt_dialect if profile is not None else None
+        effective_dialect = (
+            base_dialect.model_copy(update={"max_prompt_chars": max_chars})
+            if (
+                base_dialect is not None
+                and max_chars is not None
+                and base_dialect.max_prompt_chars is None
+            )
+            else (
+                PromptDialectSpec(max_prompt_chars=max_chars)
+                if (base_dialect is None and max_chars is not None)
+                else base_dialect
+            )
+        )
+        capabilities = profile.capabilities if profile is not None else None
         still_refs: list[tuple[str, str, Path]] = []
         still_targets: set[tuple[str, str]] = set()
         video_refs: list[tuple[str, str, Path]] = []
@@ -4246,7 +4502,43 @@ class ShotRunner:
         video_char_ref_videos: list[tuple[str, str, Path, bool]] = []
         video_driving: Path | None = None
         video_context_source: tuple[Shot, Path, int] | None = None
-        prop_refs = self._prop_paths(shot, suppress_retry_conflicts=(kind is AssetKind.STILL))
+
+        # Step 2 (pre-binding): resolve post-profile intent so reference binding obeys clamps.
+        lipsync_widest = self._project.config.planning.lipsync_widest_framing
+        suppressed_prop_ids = (
+            tuple(sorted(self._suppressed_prop_ids_from_prior_failures(shot)))
+            if kind is AssetKind.STILL
+            else ()
+        )
+        pre_ctx = ResolveContext(
+            capabilities=capabilities,
+            dialect=effective_dialect,
+            pin_character_details=self._project.config.planning.pin_character_details,
+            lipsync_widest_framing=lipsync_widest,
+            extra_learned_rules=self._project.config.planning.learned_rules,
+            suppressed_prop_ids=suppressed_prop_ids,
+            content_safety_checker=self._content_safety_checker,
+        )
+        resolved_pre = resolve_shot_intent(
+            self._manifest,
+            shot,
+            kind=kind,
+            overlay_hook=getattr(self, "_overlay_hook", None),
+            context=pre_ctx,
+        )
+        prop_refs = self._prop_paths(
+            shot,
+            suppress_retry_conflicts=(kind is AssetKind.STILL),
+            resolved=resolved_pre,
+            kind=kind,
+        )
+        active_prop_ids = self._active_prop_ids(
+            shot,
+            resolved=resolved_pre,
+            suppress_retry_conflicts=(kind is AssetKind.STILL),
+            kind=kind,
+        )
+        compiled: CompiledAttempt | None = None
         repair_source: Path | None = None
         if kind is AssetKind.STILL:
             repair_tpl = (
@@ -4264,19 +4556,36 @@ class ShotRunner:
                 if candidate.is_file():
                     repair_source = candidate
             if repair_source is not None:
+                compiled = render_compiled_attempt(
+                    self._manifest,
+                    shot,
+                    resolved_pre,
+                    kind=AssetKind.STILL,
+                    bound_prop_ids=active_prop_ids,
+                    dialect=effective_dialect,
+                    capabilities=capabilities,
+                    reference_notation=notation,
+                    prompt_cue=self._project.config.comfy.still_prompt_cue,
+                    extra_negative_terms=self._still_extra_negative_terms(shot, resolved_pre),
+                )
                 cleaned_instruction = (repair_instruction or "").strip()
                 if cleaned_instruction:
+                    filtered_instr = _filter_repair_directives([cleaned_instruction], compiled)
+                    eff_instr = filtered_instr[0] if filtered_instr else cleaned_instruction
                     prompt = (
                         "Keep the exact composition, framing, lighting, pose, and character "
                         "identity from the input image. Apply ONLY this edit: "
-                        f"{cleaned_instruction}"
+                        f"{eff_instr}"
                     )
                 elif (
                     previous_attempt is not None
                     and previous_attempt.qc is not None
                     and (previous_attempt.qc.issues or not previous_attempt.qc.passed)
                 ):
-                    deduped_hints = _dedup_repair_phrases(previous_attempt.qc.fix_hints)
+                    deduped_hints = _filter_repair_directives(
+                        _dedup_repair_phrases(previous_attempt.qc.fix_hints),
+                        compiled,
+                    )
                     if deduped_hints:
                         if len(deduped_hints) == 1:
                             hints_text = deduped_hints[0]
@@ -4291,8 +4600,11 @@ class ShotRunner:
                             f"identity from the input image. Apply ONLY this edit: {hints_text}"
                         ).strip()
                     else:
-                        deduped_issues = _dedup_repair_phrases(previous_attempt.qc.issues)
-                        issues_text = "; ".join(deduped_issues) or "defects"
+                        deduped_issues = _filter_repair_directives(
+                            _dedup_repair_phrases(previous_attempt.qc.issues),
+                            compiled,
+                        )
+                        issues_text = "; ".join(deduped_issues) or "visual defects"
                         prompt = (
                             "Keep the exact composition, framing, lighting, pose, and character "
                             f"identity from the input image. Fix ONLY these defects: {issues_text}."
@@ -4303,16 +4615,22 @@ class ShotRunner:
                         "identity from the input image. Refine image quality and fix any subtle "
                         "visual artifacts."
                     )
+                if self._content_safety_checker is not None:
+                    self._content_safety_checker(prompt)
+                if max_chars is not None:
+                    prompt = prompts.fit_prompt_budget(prompt, max_chars)
+                compiled = compiled.model_copy(update={"generator_prompt": prompt})
             else:
                 still_tpl = (
                     profile.template
                     if profile is not None
                     else self._templates["still" if shot.type.shows_singer else "t2i"]
                 )
-                raw_still_text = (shot.still.prompt_override or shot.still_prompt).strip()
-                is_tight_insert = self._is_tight_object_insert(shot, raw_still_text)
-                plate = self._plate_for(shot, template=still_tpl)
-                still_refs = self._still_reference_paths(shot, plate, template=still_tpl)
+                is_tight_insert = self._is_tight_object_insert(shot, resolved=resolved_pre)
+                plate = self._plate_for(shot, template=still_tpl, resolved=resolved_pre)
+                still_refs = self._still_reference_paths(
+                    shot, plate, template=still_tpl, resolved=resolved_pre
+                )
                 anchors_enforced = self._project.config.routing.enforce_approved_anchors or bool(
                     shot.anchor_asset_ids
                 )
@@ -4344,13 +4662,12 @@ class ShotRunner:
                 still_spot_plate = (
                     None
                     if is_tight_insert
-                    else self._spot_plate_for(shot, still_tpl, used_targets=still_all_targets)
-                )
-                recognized_still_refs = sum(
-                    1
-                    for _, role, _ in still_refs
-                    if prompts._still_ref_role(role, prop_name=(bound_prop_names or {}).get(role))
-                    is not None
+                    else self._spot_plate_for(
+                        shot,
+                        still_tpl,
+                        used_targets=still_all_targets,
+                        resolved=resolved_pre,
+                    )
                 )
                 if still_spot_plate is not None:
                     still_refs = [
@@ -4358,24 +4675,27 @@ class ShotRunner:
                         ("set_spot_image", "set_spot_image", still_spot_plate),
                     ]
                     still_targets.update(self._targets_for_params(still_tpl, ("set_spot_image",)))
-                bound_ref_roles = [role for _, role, _ in still_refs] if still_refs else None
+                bound_ref_roles = [role for _, role, _ in still_refs]
                 plate_attached = any(role == "set_image" for _, role, _ in still_refs)
-                prompt, resolved_still = prompts.compose_still_prompt_with_intent(
-                    self._manifest,
-                    shot,
+                ref_attached = any(role.startswith("reference") for _, role, _ in still_refs)
+                still_ctx = ResolveContext(
+                    capabilities=capabilities,
+                    dialect=effective_dialect,
                     plate_attached=plate_attached,
                     props_attached=bool(bound_props),
-                    reference_notation=notation,
-                    bound_references=bound_ref_roles,
-                    bound_prop_names=bound_prop_names or None,
-                    sketch_attached=sketch_binding is not None,
-                    sketch_guidance=self._sketch_guidance_for(shot, sketch_binding),
+                    reference_attached=ref_attached,
                     pin_character_details=self._project.config.planning.pin_character_details,
-                    prompt_cue=self._project.config.comfy.still_prompt_cue,
+                    lipsync_widest_framing=lipsync_widest,
                     extra_learned_rules=self._project.config.planning.learned_rules,
-                    dialect=profile.prompt_dialect if profile is not None else None,
-                    capabilities=profile.capabilities if profile is not None else None,
-                    overlay_hook=self._overlay_hook,
+                    suppressed_prop_ids=suppressed_prop_ids,
+                    content_safety_checker=self._content_safety_checker,
+                )
+                resolved_still = resolve_shot_intent(
+                    self._manifest,
+                    shot,
+                    kind=AssetKind.STILL,
+                    overlay_hook=getattr(self, "_overlay_hook", None),
+                    context=still_ctx,
                 )
                 self._emit_clamps_telemetry(
                     shot,
@@ -4384,18 +4704,31 @@ class ShotRunner:
                     profile=profile,
                     attempt_n=plan.number,
                 )
-                if still_spot_plate is not None:
-                    spot_idx = recognized_still_refs + 1
-                    if notation == "tags":
-                        prompt = (
-                            f"{prompt} @image{spot_idx} shows the spatial spot plate for the "
-                            "location: match its lighting, atmosphere, and spatial placement."
-                        )
-                    else:
-                        prompt = (
-                            f"{prompt} Picture {spot_idx} defines the location spatial spot plate "
-                            "lighting and placement."
-                        )
+                lead_char = self._manifest.shot_character(shot) if shot.type.shows_singer else None
+                fallback_wardrobe = bool(
+                    lead_char is not None
+                    and prompts.uses_fallback_wardrobe_sheet(lead_char, shot.wardrobe)
+                )
+                sketch_guidance_text = self._sketch_guidance_for(shot, sketch_binding) or ""
+                if sketch_guidance_text and self._content_safety_checker is not None:
+                    self._content_safety_checker(sketch_guidance_text)
+                compiled = render_compiled_attempt(
+                    self._manifest,
+                    shot,
+                    resolved_still,
+                    kind=AssetKind.STILL,
+                    bound_ref_roles=bound_ref_roles,
+                    bound_prop_ids=active_prop_ids,
+                    bound_prop_names=bound_prop_names or None,
+                    dialect=effective_dialect,
+                    capabilities=capabilities,
+                    reference_notation=notation,
+                    fallback_wardrobe=fallback_wardrobe,
+                    sketch_guidance=sketch_guidance_text,
+                    prompt_cue=self._project.config.comfy.still_prompt_cue,
+                    extra_negative_terms=self._still_extra_negative_terms(shot, resolved_still),
+                )
+                prompt = compiled.generator_prompt
         else:
             video_template = profile.template if profile is not None else self._video_template(shot)
             effective_requires_audio = (
@@ -4408,6 +4741,7 @@ class ShotRunner:
                 shot,
                 video_template,
                 drop_wide_set_image=video_context_source is not None,
+                resolved=resolved_pre,
             )
             video_targets = self._targets_for_params(
                 video_template, ("image", *(param for param, _, _ in video_refs))
@@ -4434,7 +4768,11 @@ class ShotRunner:
                 video_template, (p for p, _, _ in bound_props)
             )
             video_spot_plate = self._spot_plate_for(
-                shot, video_template, exclude_param="image", used_targets=video_all_targets
+                shot,
+                video_template,
+                exclude_param="image",
+                used_targets=video_all_targets,
+                resolved=resolved_pre,
             )
             if video_spot_plate is not None:
                 spot_targets = self._targets_for_params(video_template, ("set_spot_image",))
@@ -4450,20 +4788,24 @@ class ShotRunner:
             video_char_ref_videos = self._collect_character_ref_videos(
                 shot, video_template, effective_requires_audio=effective_requires_audio
             )
-            video_ref_roles = [role for _, role, _ in video_refs] if video_refs else None
+            video_ref_roles: list[str] = [role for _, role, _ in video_refs]
+            if video_spot_plate is not None:
+                video_ref_roles.append("set_spot_image")
+            if video_grade_ref is not None:
+                video_ref_roles.append("grade_ref_image")
             previz = self._previz_for(shot, video_template)
+            if previz is not None:
+                video_ref_roles.append("previz_video")
             video_driving = self._driving_video_for(shot, video_template)
+            if video_driving is not None:
+                video_ref_roles.append("driving_video")
+            if video_context_source is not None:
+                video_ref_roles.append("context_video")
             uses_audio_video = self._video_uses_audio_video(
                 shot, video_template, effective_requires_audio=effective_requires_audio
             )
             profile_supports_cuts = (
                 profile.capabilities.supports_internal_cuts if profile is not None else False
-            )
-            profile_supports_camera_motion = (
-                profile.capabilities.supports_camera_motion if profile is not None else True
-            )
-            profile_max_cuts_rate = (
-                profile.capabilities.max_internal_cuts_per_sec if profile is not None else 0.5
             )
             if (
                 profile_supports_cuts
@@ -4472,24 +4814,21 @@ class ShotRunner:
                 and not shot.singers
             ):
                 shot.allow_cuts = True
-            prompt, resolved_motion = prompts.compose_motion_prompt_with_intent(
+            video_ctx = ResolveContext(
+                capabilities=capabilities,
+                dialect=effective_dialect,
+                reference_attached=bool(video_ref_roles),
+                pin_character_details=self._project.config.planning.pin_character_details,
+                lipsync_widest_framing=lipsync_widest,
+                extra_learned_rules=self._project.config.planning.learned_rules,
+                content_safety_checker=self._content_safety_checker,
+            )
+            resolved_motion = resolve_shot_intent(
                 self._manifest,
                 shot,
-                video_config=self._project.config.video,
-                reference_notation=notation,
-                has_audio_video=uses_audio_video,
-                previz_attached=previz is not None,
-                bound_references=video_ref_roles,
-                bound_prop_names=bound_prop_names or None,
-                pin_character_details=self._project.config.planning.pin_character_details,
-                prompt_cue=self._project.config.comfy.motion_prompt_cue,
-                extra_learned_rules=self._project.config.planning.learned_rules,
-                dialect=profile.prompt_dialect if profile is not None else None,
-                supports_internal_cuts=profile_supports_cuts,
-                max_internal_cuts_per_sec=profile_max_cuts_rate,
-                supports_camera_motion=profile_supports_camera_motion,
-                capabilities=profile.capabilities if profile is not None else None,
-                overlay_hook=self._overlay_hook,
+                kind=AssetKind.VIDEO,
+                overlay_hook=getattr(self, "_overlay_hook", None),
+                context=video_ctx,
             )
             self._emit_clamps_telemetry(
                 shot,
@@ -4498,95 +4837,26 @@ class ShotRunner:
                 profile=profile,
                 attempt_n=plan.number,
             )
-            extra_cues: list[str] = []
-            recognized_vid_img_refs = sum(
-                1
-                for role in (video_ref_roles or ())
-                if prompts._still_ref_role(role, prop_name=(bound_prop_names or {}).get(role))
-                is not None
+            compiled = render_compiled_attempt(
+                self._manifest,
+                shot,
+                resolved_motion,
+                kind=AssetKind.VIDEO,
+                bound_ref_roles=video_ref_roles,
+                bound_prop_ids=active_prop_ids,
+                bound_prop_names=bound_prop_names or None,
+                dialect=effective_dialect,
+                capabilities=capabilities,
+                reference_notation=notation,
+                video_config=self._project.config.video,
+                has_audio_video=uses_audio_video,
+                prompt_cue=self._project.config.comfy.motion_prompt_cue,
+                char_ref_videos=[
+                    (char_label, reused_base)
+                    for _, char_label, _, reused_base in video_char_ref_videos
+                ],
             )
-            next_img_idx = 2 + recognized_vid_img_refs
-            if video_spot_plate is not None:
-                if notation == "tags":
-                    extra_cues.append(
-                        f"@image{next_img_idx} shows the spatial spot plate for the location: "
-                        "match its lighting, atmosphere, and spatial placement."
-                    )
-                else:
-                    extra_cues.append(
-                        "Use the attached spatial spot plate to match the location's lighting and "
-                        "spatial placement."
-                    )
-                next_img_idx += 1
-            if video_grade_ref is not None:
-                if notation == "tags":
-                    extra_cues.append(
-                        f"@image{next_img_idx} shows the color grade reference: match its color "
-                        "palette, contrast, and tonal look."
-                    )
-                else:
-                    extra_cues.append(
-                        "Match the color grade, contrast, and tonal look of the attached grade "
-                        "reference image."
-                    )
-                next_img_idx += 1
-
-            next_vid_idx = 2 if uses_audio_video else 1
-            for _slot, char_label, _vpath, reused_base in video_char_ref_videos:
-                if notation == "tags":
-                    if reused_base:
-                        extra_cues.append(
-                            f"@video{next_vid_idx} shows {char_label}'s turnaround reference "
-                            f"video: prioritize facial identity and natural movement from "
-                            f"@video{next_vid_idx} while wearing the outfit shown in the state "
-                            "reference sheet and @image1."
-                        )
-                    else:
-                        extra_cues.append(
-                            f"@video{next_vid_idx} shows {char_label}'s turnaround reference "
-                            "video: match their facial identity, hair, and natural movement."
-                        )
-                elif reused_base:
-                    extra_cues.append(
-                        f"Prioritize {char_label}'s facial identity and natural movement from the "
-                        "base turnaround reference video while wearing the outfit shown in the "
-                        "state reference sheet."
-                    )
-                next_vid_idx += 1
-            if previz is not None:
-                if notation == "tags":
-                    extra_cues.append(
-                        f"@video{next_vid_idx} is the previz blocking video: follow its camera "
-                        "movement, timing, and staging."
-                    )
-                next_vid_idx += 1
-            if video_driving is not None:
-                if notation == "tags":
-                    extra_cues.append(
-                        f"@video{next_vid_idx} is the driving motion video: follow its motion "
-                        "trajectory and timing."
-                    )
-                else:
-                    extra_cues.append(
-                        "Follow the motion trajectory and timing from the attached driving video."
-                    )
-                next_vid_idx += 1
-            if video_context_source is not None:
-                if notation == "tags":
-                    extra_cues.append(
-                        f"@video{next_vid_idx} provides the preceding shot's trailing context "
-                        "video: continue seamlessly from its motion, lighting, and room geometry."
-                    )
-                else:
-                    extra_cues.append(
-                        "Continue seamlessly from the motion, lighting, and room geometry of the "
-                        "preceding context video."
-                    )
-                next_vid_idx += 1
-            if extra_cues:
-                prompt = f"{prompt} {' '.join(extra_cues)}".strip()
-        if max_chars is not None:
-            prompt = prompts.fit_prompt_budget(prompt, max_chars)
+            prompt = compiled.generator_prompt
         profile_id = profile.profile_id if profile is not None else None
         if profile_id is not None:
             with getattr(self, "_manifest_lock", nullcontext()):
@@ -4601,6 +4871,9 @@ class ShotRunner:
             prompt=prompt,
             params=dict(state.param_overrides),
             profile_id=profile_id,
+            resolved_intent_digest=(
+                compiled.resolved_intent_digest if compiled is not None else None
+            ),
         )
         destination = self._project.asset_path(shot, kind, plan.number)
         return _PreparedAttempt(
@@ -4623,6 +4896,7 @@ class ShotRunner:
             video_driving=video_driving,
             video_context_source=video_context_source,
             profile=profile,
+            compiled=compiled,
         )
 
     def _render_prepared_attempt(
@@ -4646,34 +4920,37 @@ class ShotRunner:
         )
         t0 = time.monotonic()
         try:
-            if kind is AssetKind.STILL:
-                self._generate_still(
-                    shot,
-                    attempt,
-                    prepared.destination,
-                    prepared.still_refs,
-                    prepared.prop_refs,
-                    repair_source=prepared.repair_source,
-                    used_targets=prepared.still_targets,
-                    client=client,
-                    profile=profile,
-                )
-            else:
-                self._generate_video(
-                    shot,
-                    attempt,
-                    prepared.destination,
-                    prepared.prop_refs,
-                    video_refs=prepared.video_refs,
-                    used_targets=prepared.video_targets,
-                    spot_plate=prepared.video_spot_plate,
-                    grade_ref=prepared.video_grade_ref,
-                    char_ref_videos=prepared.video_char_ref_videos,
-                    driving_video=prepared.video_driving,
-                    context_source=prepared.video_context_source,
-                    client=client,
-                    profile=profile,
-                )
+            with use_active_compiled_attempt(prepared.compiled):
+                if kind is AssetKind.STILL:
+                    self._generate_still(
+                        shot,
+                        attempt,
+                        prepared.destination,
+                        prepared.still_refs,
+                        prepared.prop_refs,
+                        repair_source=prepared.repair_source,
+                        used_targets=prepared.still_targets,
+                        client=client,
+                        profile=profile,
+                        compiled=prepared.compiled,
+                    )
+                else:
+                    self._generate_video(
+                        shot,
+                        attempt,
+                        prepared.destination,
+                        prepared.prop_refs,
+                        video_refs=prepared.video_refs,
+                        used_targets=prepared.video_targets,
+                        spot_plate=prepared.video_spot_plate,
+                        grade_ref=prepared.video_grade_ref,
+                        char_ref_videos=prepared.video_char_ref_videos,
+                        driving_video=prepared.video_driving,
+                        context_source=prepared.video_context_source,
+                        client=client,
+                        profile=profile,
+                        compiled=prepared.compiled,
+                    )
         except ConfigError:
             if plan.strategy is RetryStrategy.REPAIR_STILL:
                 with self._manifest_lock:
@@ -4702,6 +4979,8 @@ class ShotRunner:
                 prepared.destination,
                 profile=prepared.profile,
                 preroll_seconds=attempt.preroll_seconds,
+                compiled=prepared.compiled,
+                prop_refs=prepared.prop_refs,
             )
         except (ComfyJobError, MediaToolError) as exc:
             log.warning("%s %s attempt %d errored: %s", shot.id, kind.value, plan.number, exc)
@@ -4714,6 +4993,17 @@ class ShotRunner:
                 attempt.qc,
                 attempt_number=plan.number,
                 profile=prepared.profile,
+            )
+        if attempt.qc is not None:
+            append_prompt_outcome(
+                self._project.root,
+                build_attempt_outcome_record(
+                    shot,
+                    kind,
+                    attempt_number=attempt.number,
+                    compiled=prepared.compiled,
+                    qc=attempt.qc,
+                ),
             )
         if kind is AssetKind.VIDEO and attempt.error is None:
             try:
@@ -4826,32 +5116,48 @@ class ShotRunner:
                 return False
         return not (used_targets and not targets.isdisjoint(used_targets))
 
-    def _is_tight_object_insert(self, shot: Shot, raw_still: str) -> bool:
+    def _is_tight_object_insert(
+        self,
+        shot: Shot,
+        raw_still: str = "",
+        *,
+        resolved: ResolvedShotIntent | None = None,
+    ) -> bool:
         """True when ``shot`` is a tight prop/object/hands insert with no frontal face focus."""
         if shot.type is ShotType.LIPSYNC:
             return False
-        raw = (raw_still or "").strip()
-        if (
-            prompts.is_wide_framing_prompt(raw)
-            or prompts.is_distant_subject_prompt(raw)
-            or prompts.is_overhead_wide_prompt(raw)
-        ):
+        staging = (
+            staging_from_resolved(shot, resolved)
+            if resolved is not None
+            else resolve_shot_staging(
+                self._manifest, shot, overlay_hook=getattr(self, "_overlay_hook", None)
+            )
+        )
+        if staging.is_hands_detail or staging.is_tight_insert:
+            return True
+        if staging.framing is Framing.WIDE or staging.is_distant or staging.is_overhead_wide:
             return False
+        raw = (
+            (resolved.still_scene if resolved is not None and resolved.still_scene else "")
+            or raw_still
+            or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
+            or shot.still.prompt_override
+            or shot.still_prompt
+            or ""
+        ).strip()
         if _has_unnegated_face_focus(raw):
             return False
         if shot.type is ShotType.BROLL:
-            return bool(
-                shot.framing is Framing.CLOSE_UP
-                or prompts.is_macro_detail_prompt(raw)
-                or _OBJECT_INSERT_CUE_RE.search(raw)
-            )
-        if prompts.is_hands_detail_prompt(raw) or prompts.is_macro_detail_prompt(raw):
-            return True
-        if shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) and (
+            return bool(staging.framing is Framing.CLOSE_UP or _OBJECT_INSERT_CUE_RE.search(raw))
+        if staging.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) and (
             _OBJECT_INSERT_CUE_RE.search(raw) or _FACE_EXPLICITLY_EXCLUDED_RE.search(raw)
         ):
             return True
-        if shot.framing is Framing.CLOSE_UP and shot.props and not _PERSON_SUBJECT_RE.search(raw):
+        if (
+            staging.framing is Framing.CLOSE_UP
+            and shot.props
+            and not _PERSON_SUBJECT_RE.search(raw)
+        ):
             manifest = getattr(self, "_manifest", None)
             if manifest is not None:
                 char_names = [
@@ -4870,9 +5176,16 @@ class ShotRunner:
                             return True
         return False
 
-    def _should_drop_wide_plate(self, shot: Shot, raw_still: str, plate: Path | None) -> bool:
+    def _should_drop_wide_plate(
+        self,
+        shot: Shot,
+        raw_still: str,
+        plate: Path | None,
+        *,
+        resolved: ResolvedShotIntent | None = None,
+    ) -> bool:
         """True when ``plate`` is a wide establishing room plate on a tight object/detail insert."""
-        if plate is None or not self._is_tight_object_insert(shot, raw_still):
+        if plate is None or not self._is_tight_object_insert(shot, raw_still, resolved=resolved):
             return False
         manifest = getattr(self, "_manifest", None)
         scene = manifest.visual_bible.find_set(shot.setting) if manifest is not None else None
@@ -4894,6 +5207,7 @@ class ShotRunner:
         *,
         require_primary_reference: bool,
         exclude_param: str | None = None,
+        resolved: ResolvedShotIntent | None = None,
     ) -> list[tuple[str, str, Path]]:
         """Ordered ``(binding_param, prompt_role, path)`` triples uploaded to ``template``.
 
@@ -4907,8 +5221,22 @@ class ShotRunner:
         refs: list[tuple[str, str, Path]] = []
         used_targets: set[tuple[str, str]] = set()
 
-        raw_still = (shot.still.prompt_override or shot.still_prompt).strip()
-        effective_plate = None if self._should_drop_wide_plate(shot, raw_still, plate) else plate
+        staging = (
+            staging_from_resolved(shot, resolved)
+            if resolved is not None
+            else resolve_shot_staging(
+                self._manifest, shot, overlay_hook=getattr(self, "_overlay_hook", None)
+            )
+        )
+        raw_still = (
+            (resolved.still_scene if resolved is not None and resolved.still_scene else "")
+            or effective_shot_still_scene(shot)
+        ).strip()
+        effective_plate = (
+            None
+            if self._should_drop_wide_plate(shot, raw_still, plate, resolved=resolved)
+            else plate
+        )
 
         def _append_ref(param: str, role: str, path: Path) -> None:
             refs.append((param, role, path))
@@ -4921,21 +5249,15 @@ class ShotRunner:
                 _append_ref("set_image", "set_image", effective_plate)
 
         singer_text = raw_still if shot.type.shows_singer else ""
-        is_rear_view = shot.type.shows_singer and _is_rear_view_text(singer_text)
-        is_profile_view = (
-            shot.type.shows_singer
-            and not is_rear_view
-            and prompts.is_profile_view_prompt(singer_text)
-        )
+        is_rear_view = shot.type.shows_singer and staging.is_rear
+        is_profile_view = shot.type.shows_singer and not is_rear_view and staging.is_profile
         is_hands_detail = (
-            shot.type.shows_singer
-            and shot.type is not ShotType.LIPSYNC
-            and prompts.is_hands_detail_prompt(singer_text)
+            shot.type.shows_singer and shot.type is not ShotType.LIPSYNC and staging.is_hands_detail
         )
-        is_silhouette = shot.type.shows_singer and prompts.is_silhouette_prompt(singer_text)
-        is_tight_insert = self._is_tight_object_insert(shot, raw_still)
-        is_face_obscured = shot.type.shows_singer and prompts.is_face_obscured_prompt(singer_text)
-        is_overhead_wide = shot.type.shows_singer and prompts.is_overhead_wide_prompt(singer_text)
+        is_silhouette = shot.type.shows_singer and staging.is_silhouette
+        is_tight_insert = self._is_tight_object_insert(shot, raw_still, resolved=resolved)
+        is_face_obscured = shot.type.shows_singer and staging.is_face_obscured
+        is_overhead_wide = shot.type.shows_singer and staging.is_overhead_wide
         is_three_quarter = (
             shot.type.shows_singer
             and not is_rear_view
@@ -4943,21 +5265,9 @@ class ShotRunner:
             and not is_hands_detail
             and not is_silhouette
             and not is_tight_insert
-            and prompts.is_three_quarter_view_prompt(singer_text)
+            and staging.is_three_quarter
         )
-        non_portrait_performance = shot.type.shows_singer and (
-            is_rear_view or is_silhouette or is_hands_detail or is_tight_insert
-        )
-        effective_wide = (
-            prompts.effective_shot_framing(
-                shot,
-                singer_text,
-                non_portrait_performance=non_portrait_performance,
-            )
-            is Framing.WIDE
-            if shot.type.shows_singer
-            else (shot.framing is Framing.WIDE)
-        )
+        effective_wide = staging.framing is Framing.WIDE
         is_dynamic_action_wide = bool(
             shot.type.shows_singer
             and effective_wide
@@ -5011,7 +5321,8 @@ class ShotRunner:
                         return rel
                 return None
 
-            if self._has_distinct_ref_target(
+            skip_portrait_on_hands_detail = is_hands_detail and not require_primary_reference
+            if not skip_portrait_on_hands_detail and self._has_distinct_ref_target(
                 template, "reference_image", exclude_param=exclude_param, used_targets=used_targets
             ):
                 if reference is None or front is None:
@@ -5152,6 +5463,8 @@ class ShotRunner:
             if len(visible) > 1:
                 for idx, (_, sec_char, sec_state) in enumerate(visible[1:], start=2):
                     param = f"reference_image_{idx}"
+                    if is_hands_detail and not require_primary_reference:
+                        continue
                     sec_ref = sec_char.reference_for(sec_state)
                     sec_path: Path | None = None
                     if self._has_distinct_ref_target(
@@ -5211,6 +5524,7 @@ class ShotRunner:
         plate: Path | None,
         *,
         template: WorkflowTemplate | None = None,
+        resolved: ResolvedShotIntent | None = None,
     ) -> list[tuple[str, str, Path]]:
         """Ordered ``(binding_param, prompt_role, path)`` triples uploaded to the still template."""
         active_template = template
@@ -5227,6 +5541,7 @@ class ShotRunner:
             active_template,
             plate,
             require_primary_reference=shot.type.shows_singer,
+            resolved=resolved,
         )
 
     def _video_reference_paths(
@@ -5235,15 +5550,21 @@ class ShotRunner:
         template: WorkflowTemplate,
         *,
         drop_wide_set_image: bool = False,
+        resolved: ResolvedShotIntent | None = None,
     ) -> list[tuple[str, str, Path]]:
         """Optional R2V character/scene reference triples uploaded to ``lipsync`` / ``i2v``."""
-        plate = None if drop_wide_set_image else self._plate_for(shot, template=template)
+        plate = (
+            None
+            if drop_wide_set_image
+            else self._plate_for(shot, template=template, resolved=resolved)
+        )
         refs = self._collect_reference_paths(
             shot,
             template,
             plate,
             require_primary_reference=False,
             exclude_param="image",
+            resolved=resolved,
         )
         if shot.draft_grid_sheet:
             sheet_path = self._project.path(shot.draft_grid_sheet)
@@ -5442,6 +5763,7 @@ class ShotRunner:
         can_repair: bool,
         available_escalation: str | None,
         estimated_cost_usd: float = 0.0,
+        capabilities: Any = None,
     ) -> Any:
         prop_context: tuple[str, ...] = ()
         if kind is AssetKind.STILL and shot.props:
@@ -5456,11 +5778,64 @@ class ShotRunner:
             kwargs["prop_context"] = prop_context
         if estimated_cost_usd > 0.0:
             kwargs["estimated_cost_usd"] = estimated_cost_usd
+        if type(self._policy) is RetryPolicy:
+            retry_cfg = self._project.config.retry
+            can_restart = (
+                kind is AssetKind.VIDEO
+                and not shot.still.accepted_by_reviewer
+                and shot.still_restarts < retry_cfg.max_still_restarts
+                and self._can_afford_still_restart(shot)
+            )
+            kwargs["can_restart_still"] = can_restart
+            kwargs["manifest"] = self._manifest
+            kwargs["capabilities"] = capabilities
+            kwargs["content_safety_checker"] = self._content_safety_checker
+            kwargs["lipsync_widest_framing"] = self._project.config.planning.lipsync_widest_framing
         with collect_call_telemetry() as llm_records:
             try:
                 return self._policy.prepare(shot, kind, **kwargs)
             finally:
                 self._record_qc_llm_spend(shot, kind, llm_records, update_observation=False)
+
+    def _trigger_retry_still_restart(
+        self,
+        shot: Shot,
+        state: AssetState,
+        note: str | None,
+    ) -> bool:
+        """Restart the still from a video RetryAction ``restart_still=True`` handoff."""
+        retry = self._project.config.retry
+        if shot.still.accepted_by_reviewer or shot.still_restarts >= retry.max_still_restarts:
+            return False
+        if not self._can_afford_still_restart(shot):
+            return False
+        with self._manifest_lock:
+            if shot.still.accepted_by_reviewer or shot.still_restarts >= retry.max_still_restarts:
+                return False
+            shot.still_restarts += 1
+            budget = self._project.config.attempt_budget(shot.start)
+            clean_note = (note or "").strip() or "Video retry requested Frame 1 regeneration."
+            shot.still.reset(budget, note=clean_note, keep_override=True)
+            state.reset(budget, supersede=True)
+            self._persist_manifest(shot.id)
+        self._emit(
+            RunEvent(
+                "asset_restarted",
+                asset=AssetKind.VIDEO.value,
+                shot_id=shot.id,
+                attempt=len(state.attempts),
+                generations_used=self._budget.used,
+            )
+        )
+        log.warning(
+            "%s video retry requested still restart (%s); restarting from a new still "
+            "(restart %d/%d)",
+            shot.id,
+            clean_note,
+            shot.still_restarts,
+            retry.max_still_restarts,
+        )
+        return True
 
     def _available_escalation(
         self,
@@ -5634,16 +6009,27 @@ class ShotRunner:
         re.IGNORECASE,
     )
 
-    def _still_negative_prompt(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> str:
-        parts = [self._manifest.visual_bible.negative_prompt]
-        raw_still = shot.still.prompt_override or shot.still_prompt
-        parts.extend(prompts.extract_negative_exclusions(raw_still))
+    def _still_extra_negative_terms(
+        self, shot: Shot, resolved: ResolvedShotIntent | None = None
+    ) -> list[str]:
+        """Still-only structural negative terms appended inside ``render_compiled_attempt``."""
+        staging = (
+            staging_from_resolved(shot, resolved)
+            if resolved is not None
+            else resolve_shot_staging(
+                self._manifest, shot, overlay_hook=getattr(self, "_overlay_hook", None)
+            )
+        )
+        raw_still = (
+            resolved.still_scene if resolved is not None and resolved.still_scene else ""
+        ) or effective_shot_still_scene(shot)
+        parts: list[str] = list(prompts.extract_negative_exclusions(raw_still))
         if shot.type is ShotType.BROLL:
-            parts.append("people, human figures, faces")
+            parts.extend(["people", "human figures", "faces"])
         else:
-            parts.append("vertically squashed body, stubby legs, oversized head")
-            if shot.type is not ShotType.LIPSYNC and prompts.is_rear_view_prompt(raw_still):
-                parts.append("frontal face, looking at camera")
+            parts.extend(["vertically squashed body", "stubby legs", "oversized head"])
+            if shot.type is not ShotType.LIPSYNC and staging.is_rear:
+                parts.extend(["frontal face", "looking at camera"])
             wardrobe_text = ""
             char = self._manifest.character_for(shot.character)
             if char is not None and shot.wardrobe:
@@ -5652,9 +6038,16 @@ class ShotRunner:
                     wardrobe_text = f"{shot.wardrobe} {state.description}"
             combined_wardrobe = f"{wardrobe_text} {raw_still}"
             if self._HAT_OFF_RE.search(combined_wardrobe):
-                parts.append("hat, cap, beanie, fedora, headwear")
+                parts.extend(["hat", "cap", "beanie", "fedora", "headwear"])
             if self._HOOD_DOWN_RE.search(combined_wardrobe):
-                parts.append("raised hood, hood up, hooded head")
+                parts.extend(["raised hood", "hood up", "hooded head"])
+        return parts
+
+    def _still_negative_prompt(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> str:
+        parts = [
+            self._manifest.visual_bible.negative_prompt,
+            *self._still_extra_negative_terms(shot),
+        ]
         combined = ", ".join(p.strip(", ") for p in parts if p and p.strip(", "))
         merged = prompts.merge_negative_prompt(combined, self._manifest.visual_bible.exclusions)
         active_profile = profile
@@ -5712,6 +6105,7 @@ class ShotRunner:
         used_targets: set[tuple[str, str]] | None = None,
         client: ComfyClient | None = None,
         profile: ResolvedProfile | None = None,
+        compiled: CompiledAttempt | None = None,
     ) -> None:
         active_profile = profile
         if active_profile is None:
@@ -5721,10 +6115,17 @@ class ShotRunner:
                 active_profile = self._resolve_profile(
                     shot, AssetKind.STILL, target_profile_override=attempt.profile_id
                 )
-        width, height = self._still_target_size(shot, active_profile)
+        width, height = self._still_target_size(
+            shot, active_profile, framing=compiled.framing if compiled is not None else None
+        )
+        neg_prompt = (
+            compiled.negative_prompt
+            if compiled is not None
+            else self._still_negative_prompt(shot, profile=active_profile)
+        )
         params: dict[str, Any] = {
             "positive_prompt": attempt.prompt,
-            "negative_prompt": self._still_negative_prompt(shot, profile=active_profile),
+            "negative_prompt": neg_prompt,
             "seed": attempt.seed,
             "width": width,
             "height": height,
@@ -5851,6 +6252,8 @@ class ShotRunner:
         self,
         shot: Shot,
         profile: ResolvedProfile | None,
+        *,
+        framing: Framing | None = None,
     ) -> tuple[int, int]:
         return resolve_still_size(
             shot,
@@ -5858,6 +6261,7 @@ class ShotRunner:
             self._project.config.video,
             profile=profile,
             draft=self._draft,
+            framing=framing,
         )
 
     def _render_skin_fix(
@@ -5878,9 +6282,14 @@ class ShotRunner:
         skin_template = (
             skin_profile.template if skin_profile is not None else self._templates["skin_fix"]
         )
-        width, height = self._still_target_size(shot, skin_profile)
-        still_text = shot.still.prompt_override or shot.still_prompt
-        effective_framing = prompts.effective_shot_framing(shot, still_text)
+        effective_framing = (
+            prepared.compiled.framing
+            if prepared.compiled is not None
+            else resolve_shot_staging(
+                self._manifest, shot, overlay_hook=getattr(self, "_overlay_hook", None)
+            ).framing
+        )
+        width, height = self._still_target_size(shot, skin_profile, framing=effective_framing)
         strength = float(skin_cfg.strength_by_framing.get(effective_framing.value, 0.3))
         job.strength = strength
         params: dict[str, Any] = {
@@ -5942,7 +6351,14 @@ class ShotRunner:
         )
         assert attempt.qc is not None
         try:
-            skin_qc = self._check(shot, AssetKind.STILL, skin_dst, profile=skin_profile)
+            skin_qc = self._check(
+                shot,
+                AssetKind.STILL,
+                skin_dst,
+                profile=skin_profile,
+                compiled=prepared.compiled,
+                prop_refs=prepared.prop_refs,
+            )
             orig_qc = attempt.qc
             if skin_qc.passed and (orig_qc.score - skin_qc.score) <= 0.05 + 1e-9:
                 os.replace(skin_dst, destination)
@@ -6202,6 +6618,7 @@ class ShotRunner:
         context_source: tuple[Shot, Path, int] | None = None,
         client: ComfyClient | None = None,
         profile: ResolvedProfile | None = None,
+        compiled: CompiledAttempt | None = None,
     ) -> None:
         video = self._project.config.video
         still = shot.still.selected
@@ -6261,25 +6678,33 @@ class ShotRunner:
             if video.audio_mirror_pad and template.accepts("num_frames")
             else render_duration
         )
-        raw_neg_prompt = prompts.merge_negative_prompt(
-            self._manifest.visual_bible.negative_prompt,
-            self._manifest.visual_bible.exclusions,
-        )
-        if shot.type is ShotType.LIPSYNC and prompts.is_somber_vocal_mood(self._manifest, shot):
-            raw_neg_prompt = prompts.merge_negative_prompt(
-                raw_neg_prompt,
-                [prompts.SOMBER_LIPSYNC_NEGATIVE_TERMS],
-            )
-        if active_profile is not None:
-            allow_nag = active_profile.capabilities.supports_nag
-            neg_prompt = prompts.format_negative_prompt(
-                raw_neg_prompt,
-                dialect=active_profile.prompt_dialect,
-                supports_nag=allow_nag,
-            )
+        allow_nag = active_profile.capabilities.supports_nag if active_profile is not None else True
+        if compiled is not None:
+            neg_prompt = compiled.negative_prompt
         else:
-            allow_nag = True
-            neg_prompt = raw_neg_prompt
+            fallback_compiled = render_compiled_attempt(
+                self._manifest,
+                shot,
+                resolve_shot_intent(
+                    self._manifest,
+                    shot,
+                    kind=AssetKind.VIDEO,
+                    overlay_hook=getattr(self, "_overlay_hook", None),
+                    context=ResolveContext(
+                        capabilities=active_profile.capabilities
+                        if active_profile is not None
+                        else None,
+                        dialect=active_profile.prompt_dialect
+                        if active_profile is not None
+                        else None,
+                        lipsync_widest_framing=self._project.config.planning.lipsync_widest_framing,
+                    ),
+                ),
+                kind=AssetKind.VIDEO,
+                dialect=active_profile.prompt_dialect if active_profile is not None else None,
+                capabilities=active_profile.capabilities if active_profile is not None else None,
+            )
+            neg_prompt = fallback_compiled.negative_prompt
         retry_params = self._sanitize_retry_params(template, attempt)
         params: dict[str, Any] = {
             "positive_prompt": attempt.prompt,
@@ -6537,8 +6962,13 @@ class ShotRunner:
                 log.warning("Could not cache render %s: %s", result.name, exc)
         return result
 
-    def _extra_reference_images(self, shot: Shot) -> list[tuple[str, Path]]:
-        """Reference sheets for secondary visible performers and props in this shot."""
+    def _extra_reference_images(
+        self,
+        shot: Shot,
+        *,
+        prop_refs: Sequence[tuple[str, Path]] | None = None,
+    ) -> list[tuple[str, Path]]:
+        """Reference sheets for secondary visible performers and exact bound props in this shot."""
         extras: list[tuple[str, Path]] = []
         if shot.type.shows_singer:
             for sec_id, sec_char, sec_state in self._manifest.visible_characters(shot)[1:]:
@@ -6549,7 +6979,12 @@ class ShotRunner:
                     if sec_path.is_file():
                         label = sec_char.name or sec_id or "performer"
                         extras.append((label, sec_path))
-        for prop_name, prop_path in self._prop_paths(shot, for_qc=True):
+        active_props = (
+            list(prop_refs)
+            if prop_refs is not None
+            else self._prop_paths(shot, suppress_retry_conflicts=True)
+        )
+        for prop_name, prop_path in active_props:
             extras.append((f"Prop: {prop_name}", prop_path))
         return extras
 
@@ -6561,6 +6996,8 @@ class ShotRunner:
         *,
         profile: ResolvedProfile | None = None,
         preroll_seconds: float = 0.0,
+        compiled: CompiledAttempt | None = None,
+        prop_refs: Sequence[tuple[str, Path]] | None = None,
     ) -> QCReport:
         # The vision judge sees the whole reference sheet (every angle). It gets the image as a
         # path, so it works even when face analysis is unavailable.
@@ -6570,15 +7007,21 @@ class ShotRunner:
         reference_image = (
             ref_candidate if (ref_candidate is not None and ref_candidate.is_file()) else None
         )
-        extra_references = self._extra_reference_images(shot)
+        extra_references = self._extra_reference_images(shot, prop_refs=prop_refs)
         identity = self._identity_for(shot)
         video = self._project.config.video
         if kind is AssetKind.STILL:
-            still_size = self._still_target_size(shot, profile)
-            still_text = shot.still.prompt_override or shot.still_prompt
+            eff_framing = (
+                compiled.framing
+                if compiled is not None
+                else resolve_shot_staging(
+                    self._manifest, shot, overlay_hook=getattr(self, "_overlay_hook", None)
+                ).framing
+            )
+            still_size = self._still_target_size(shot, profile, framing=eff_framing)
             wide_ensemble_override = (
                 shot.type.shows_singer
-                and prompts.effective_shot_framing(shot, still_text) is Framing.WIDE
+                and eff_framing is Framing.WIDE
                 and len(self._manifest.visible_characters(shot)) >= WIDE_ENSEMBLE_MIN_MEMBERS
             )
             expected_size = still_size if (self._draft or wide_ensemble_override) else None
@@ -6603,6 +7046,7 @@ class ShotRunner:
                         reference_image=reference_image,
                         extra_references=extra_references or None,
                         expected_size=expected_size,
+                        compiled=compiled,
                     )
                 finally:
                     self._record_qc_llm_spend(shot, kind, llm_records)
@@ -6633,6 +7077,7 @@ class ShotRunner:
                     tempo_bpm=tempo_bpm,
                     genre=genre_name,
                     supports_camera_motion=profile_supports_camera_motion,
+                    compiled=compiled,
                 )
             finally:
                 self._record_qc_llm_spend(shot, kind, llm_records)
@@ -7273,16 +7718,13 @@ class ShotRunner:
             shot.singers = []
             shot.requires_audio_input = False
             shot.video_role = VideoRole.MULTI_REF_PERFORMANCE
-            shot.motion_prompt = prompts.PERFORMANCE_MOTION
-            if shot.spec is not None:
-                from mvdirector.models import MouthStateMode
+            from mvdirector.models import MouthStateMode
 
-                shot.spec = shot.spec.model_copy(
-                    update={
-                        "motion_action": "The singer moves naturally with the music.",
-                        "mouth_state": MouthStateMode.CLOSED,
-                    }
-                )
+            update_shot_spec(
+                shot,
+                motion_action="The singer moves naturally with the music.",
+                mouth_state=MouthStateMode.CLOSED,
+            )
             # Retire the lip-sync takes: they are not candidates for the performance shot, and
             # an INITIAL take opened after an earlier still replacement would otherwise be read
             # as the fallback boundary, pulling a lip-sync clip into the performance pass.
@@ -7353,7 +7795,7 @@ class ShotRunner:
                 return False
             shot.still_restarts += 1
             budget = self._project.config.attempt_budget(shot.start)
-            shot.still.reset(budget)
+            shot.still.reset(budget, keep_override=True)
             note_parts = [
                 part.strip()
                 for part in (trigger_check.detail, trigger_check.fix_hint or "")
@@ -7622,7 +8064,7 @@ class ShotRunner:
                 # Capped, so a shot that keeps failing goes to review instead of cycling.
                 shot.still_restarts += 1
                 budget = self._project.config.attempt_budget(shot.start)
-                shot.still.reset(budget)
+                shot.still.reset(budget, keep_override=True)
                 state.reset(budget, supersede=True)
             self._persist_manifest(shot.id)
         # A restart is not an exhaustion: the shot is pending again, not queued for review.

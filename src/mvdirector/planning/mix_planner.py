@@ -25,12 +25,17 @@ from mvdirector.models import (
     AnalyzedChapter,
     AssetState,
     AudioSlice,
+    CameraAnglePreset,
+    CameraMove,
+    FaceVisibilityMode,
     Framing,
     Manifest,
     MixChapter,
+    MouthStateMode,
     ProjectMode,
     SetDesign,
     Shot,
+    ShotSpec,
     ShotType,
     VisualBible,
     normalize_exclusions,
@@ -199,17 +204,17 @@ def _motion_for_energy(energy: float, custom: str = "") -> str:
         return f"{base}. Smooth continuous ambient motion, uninhabited space."
     if energy >= 0.72:
         return (
-            "Steady forward camera glide as volumetric light beams, reflections, and atmospheric "
-            "particles flow briskly and continuously through the uninhabited space."
+            "Volumetric light beams, reflections, and atmospheric particles flow briskly and "
+            "continuously through the uninhabited space."
         )
     if energy >= 0.42:
         return (
-            "Gentle, steady camera drift while light, mist, and surface reflections shift "
-            "smoothly and continuously across the uninhabited environment."
+            "Light, mist, and surface reflections shift smoothly and continuously across "
+            "the uninhabited environment."
         )
     return (
-        "Slow, meditative camera drift as soft mist, ambient light, and subtle reflections "
-        "breathe calmly across the uninhabited scene."
+        "Soft mist, ambient light, and subtle reflections breathe calmly across the "
+        "uninhabited scene."
     )
 
 
@@ -524,6 +529,15 @@ def build_mix_manifest(
                     intensity=ch_in.energy,
                     still_prompt=raw_variants[v_idx],
                     motion_prompt=motion_style,
+                    spec=ShotSpec(
+                        framing=framing,
+                        camera_angle=CameraAnglePreset.EYE_LEVEL,
+                        camera_move=CameraMove.SLOW_PUSH_IN,
+                        face_visibility=FaceVisibilityMode.NONE,
+                        mouth_state=MouthStateMode.NONE,
+                        still_scene=raw_variants[v_idx],
+                        motion_action=motion_style,
+                    ),
                     audio_slice=AudioSlice(
                         path=f"assets/audio_slices/{shot_id}.wav",
                         start=sample_start,

@@ -210,7 +210,6 @@ def _consolidate_burst(
                 head_handle=round(t_start - slice_start, 3),
             ),
             "num_frames": max(num_frames, int(round(t_dur * fps_f))),
-            "framing": take_framing,
             "camera_angle": angle,
             "continuity": ContinuityMode.CUT,
             "intensity": round(min(1.0, max(0.0, mean_intensity)), 4),
@@ -220,10 +219,11 @@ def _consolidate_burst(
             "coverage_group": group_id,
             "coverage_cut_times": list(interior_cuts) if k == 0 else [],
         }
-        rep_spec = getattr(rep, "spec", None)
-        if rep_spec is not None and hasattr(rep_spec, "model_copy"):
-            update_fields["spec"] = rep_spec.model_copy(update={"framing": take_framing})
-        takes.append(rep.model_copy(update=update_fields))
+        from mvdirector.models import update_shot_spec
+
+        take = rep.model_copy(update=update_fields)
+        update_shot_spec(take, framing=take_framing)
+        takes.append(take)
     return takes
 
 

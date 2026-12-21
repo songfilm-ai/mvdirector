@@ -225,12 +225,22 @@ def test_cause1_infer_opening_framing_variants_and_boundaries(
 def test_cause1_reconcile_framing_aligns_all_opening_patterns(
     source_text: str, target: Framing
 ) -> None:
-    reconciled = planner._reconcile_tight_framing_prompt(source_text, target, shows_singer=True)
-    assert prompts.infer_opening_framing(reconciled) is target, (
-        f"target={target.value} source={source_text!r} -> reconciled={reconciled!r}"
+    from mvdirector.models import update_shot_spec
+
+    shot = _make_shot(
+        "s001",
+        shot_type=ShotType.PERFORMANCE,
+        framing=target,
+        still_prompt=source_text,
+    )
+    update_shot_spec(shot, framing=target, still_scene=source_text)
+    manifest = _make_manifest([shot])
+    rendered = prompts.compose_still_prompt(manifest, shot)
+    assert prompts.infer_opening_framing(rendered) is target, (
+        f"target={target.value} source={source_text!r} -> rendered={rendered!r}"
     )
     # Never generate broken grammar like "An medium shot" or "An close-up".
-    assert not reconciled.lower().startswith(("an medium", "an close", "an wide"))
+    assert not rendered.lower().startswith(("an medium", "an close", "an wide"))
 
 
 def test_cause1_editorial_rules_override_normal_wides_but_preserve_non_overridable_staging() -> (
@@ -282,8 +292,11 @@ def test_cause1_editorial_rules_override_normal_wides_but_preserve_non_overridab
         [short_normal, short_distant, short_rear, short_sil], Framing.MEDIUM_CLOSE
     )
     assert short_normal.framing is Framing.MEDIUM_CLOSE
-    assert prompts.infer_opening_framing(short_normal.still_prompt) is Framing.MEDIUM_CLOSE
-    assert "wide" not in short_normal.still_prompt.lower()
+    assert short_normal.spec is not None and short_normal.spec.framing is Framing.MEDIUM_CLOSE
+    manifest_normal = _make_manifest([short_normal, short_distant, short_rear, short_sil])
+    rendered_normal = prompts.compose_still_prompt(manifest_normal, short_normal)
+    assert prompts.infer_opening_framing(rendered_normal) is Framing.MEDIUM_CLOSE
+    assert "wide" not in rendered_normal.lower()
     assert short_distant.framing is Framing.WIDE
     assert short_rear.framing is Framing.WIDE
     assert short_sil.framing is Framing.WIDE
@@ -361,7 +374,9 @@ def test_cause1_editorial_rules_override_normal_wides_but_preserve_non_overridab
     planner._enforce_section_scale_progression([s_ov, s_ov2, s_ov3], bible, Framing.MEDIUM_CLOSE)
     assert s_ov2.framing is Framing.WIDE  # overhead wide preserved
     assert s_ov3.framing is Framing.CLOSE_UP
-    assert prompts.infer_opening_framing(s_ov3.still_prompt) is Framing.CLOSE_UP
+    assert s_ov3.spec is not None and s_ov3.spec.framing is Framing.CLOSE_UP
+    rendered_ov3 = prompts.compose_still_prompt(_make_manifest([s_ov, s_ov2, s_ov3]), s_ov3)
+    assert prompts.infer_opening_framing(rendered_ov3) is Framing.CLOSE_UP
 
 
 # ---------------------------------------------------------------------------
@@ -1491,10 +1506,12 @@ def test_pr1_stress_large_manifest_and_redos_safety() -> None:
         ]
 
     def _run_adversarial(scale: int) -> float:
+        from mvdirector.planning.renderer import _scrub_prose_framing
+
         start = time.process_time()
         for text in _adversarial_inputs(scale):
             _ = prompts.infer_opening_framing(text)
-            _ = planner._reconcile_tight_framing_prompt(text, Framing.MEDIUM_CLOSE)
+            _ = _scrub_prose_framing(text)
             _ = prompts.constrain_stationary_lipsync_motion(text)
             s = _make_shot(still_prompt=text, motion_prompt=text)
             _ = glitch_guard.lint_shot_glitches(s, character_names=["Maya", "Elena"])

@@ -129,6 +129,7 @@ def test_seed_from_photos_direct_mode_multi_photo_and_rear_view(
     # Verify ShotRunner uses seeded `back` panel on rear-view shots and preflight passes.
     reloaded.shots[0].type = ShotType.PERFORMANCE
     reloaded.shots[0].still_prompt = "Viewed from behind looking down the street."
+    reloaded.shots[0].spec = None
     templates = load_templates(project, ["still", "t2i", "lipsync", "i2v"])
     fake = FakeComfy(png=sample_png)
     comfy = ComfyClient(project.config.comfy, transport=fake.transport(), sleep=lambda _: None)

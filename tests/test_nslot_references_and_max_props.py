@@ -271,6 +271,14 @@ def test_nslot_binding_priority_order_secondary_faces_and_prompt_tags(
     shot.props = ["watch", "lantern", "compass"]
     shot.still_prompt = "Aria checks the Brass Compass beside Kai while the Brass Lantern glows."
     shot.motion_prompt = "Aria raises the Brass Compass slowly."
+    if shot.spec is not None:
+        shot.spec = shot.spec.model_copy(
+            update={
+                "framing": Framing.MEDIUM_CLOSE,
+                "still_scene": shot.still_prompt,
+                "motion_action": shot.motion_prompt,
+            }
+        )
 
     still_tpl = _make_template(
         "still",
@@ -334,6 +342,7 @@ def test_nslot_binding_priority_order_secondary_faces_and_prompt_tags(
         update={
             "type": ShotType.PERFORMANCE,
             "still_prompt": "Rear view from behind of Aria and Kai walking away.",
+            "spec": None,
         }
     )
     rear_refs = runner._still_reference_paths(rear_shot, set_plate)

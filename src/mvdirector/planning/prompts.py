@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from mvdirector.models import (
+    AssetKind,
     CameraMove,
     Character,
     FaceVisibilityMode,
@@ -154,16 +155,16 @@ Hard ShotSpec rules:
    On stationary lip-sync profiles, use static.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
    none (for b-roll).
-5. still_scene (and still_prompt): <= 40 words describing subject pose, expression, blocking,
-   and focal prop interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves,
-   or global lighting polarity inside still_scene.
-6. motion_action (and motion_prompt): <= 25 words describing ONE continuous physical action matching
-   the song's actual energy (dynamic for high-energy songs, restrained for ballads). NEVER write
-   camera moves ("camera orbits", "locked-off camera") or mouth-state instructions inside
-   motion_action — typed fields render those cleanly without contradiction. Scale motion complexity
-   to shot duration: on ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up,
-   medium_close, or medium framing and write ONE concise instantaneous beat (<= 15 words, 1
-   sentence) with no sequential phases or slow extended camera travel.
+5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
+   interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
+   lighting polarity inside still_scene.
+6. motion_action: <= 25 words describing ONE continuous physical action matching the song's actual
+   energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves
+   ("camera orbits", "locked-off camera") or mouth-state instructions inside motion_action — typed
+   fields render those cleanly without contradiction. Scale motion complexity to shot duration: on
+   ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium
+   framing and write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential
+   phases or slow extended camera travel.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
    flashback shots, populate character_wardrobes for multi-character wardrobe states, and write
@@ -205,16 +206,27 @@ song tone and genre without adding generic dark/neon clichés. Never translate l
 in their original language — and write visual descriptions in English.
 Return strictly valid JSON matching the requested schema."""
 
-REWRITE_SYSTEM = """You fix prompts for a single shot to resolve specific QC defects while
-preserving shot identity, framing, wardrobe, setting, and continuity. Keep the rewritten prompt
-concise (still <= 120 words, motion <= 55 words), concrete, contradiction-free, in English, and
-free of bracketed tags or meta-instructions.
+REWRITE_SYSTEM = """You resolve specific QC defects for a single shot by returning a structured
+RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose:
+- Still levers: unbind_props (prop IDs causing unwanted presence or duplication), drop_plate (true
+  when the location plate geometry contradicts the action), plate_angle (wide|reverse|side|detail),
+  framing (close_up|medium_close|medium|wide), face_visibility
+  (frontal|three_quarter|profile|rear|silhouette|obscured|hands_detail|none), escalate_profile.
+- Video levers: unbind_props, camera_move (static|slow_push_in|slow_pull_back|pan_left|pan_right|
+  tilt_up|tilt_down|track_lateral|crane_rise|crane_drop|orbit|handheld_subtle), restart_still
+  (true only when Frame 1 geometry/plate/composition must be regenerated, paired with a brief
+  restart_note), escalate_profile.
+- Optional prose patch: still_scene (<= 40 words) for stills or motion_action (<= 25 words) for
+  videos. Write concrete physical staging/movement in English only; never add framing labels,
+  camera-move verbs, bracketed tags, meta-instructions, or closed-mouth wording on singing shots.
 Return strictly valid JSON matching the requested schema."""
 
-REWRITE_CLEAN_SLATE_SYSTEM = """You fix prompts from a clean slate using only the core shot intent,
-character/set design, and the QC defect report. Eliminate cluttered clauses, conflicting
-framing/lighting/camera cues, and over-specified phrasing. Keep still prompts <= 100 words and
-motion prompts <= 45 words.
+REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
+intent, reference bindings, and QC defect report, returning a structured RetryAction JSON. Prefer
+conditioning and typed-axis levers (unbind_props, drop_plate, plate_angle, framing, face_visibility,
+camera_move, restart_still, escalate_profile) over prose patches. If prose is needed, write a fresh,
+minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing labels, camera-move
+verbs, bracketed tags, or closed-mouth directives on active lip-sync shots.
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
@@ -659,7 +671,12 @@ def resolve_still_intent(
 ) -> StillIntent:
     """Resolve still intent via ``resolver.resolve_shot_intent`` (legacy StillIntent view)."""
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=context
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=context,
     )
     return StillIntent(
         framing=resolved.framing,
@@ -703,7 +720,12 @@ def resolve_motion_intent(
         )
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     return MotionIntent(
         cut_mode=CutMode.CUTS if resolved.allow_cuts else CutMode.SINGLE_TAKE,
@@ -749,7 +771,12 @@ def compose_still_clauses(
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     lead_char = manifest.shot_character(shot)
     fallback_w = (
@@ -840,7 +867,12 @@ def compose_still_prompt_with_intent(
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     lead_char = manifest.shot_character(shot)
     fallback_w = (
@@ -942,7 +974,12 @@ def compose_motion_clauses(
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     rendered = render_motion_prompt(
         resolved,
@@ -1028,7 +1065,12 @@ def compose_motion_prompt_with_intent(
         extra_learned_rules=tuple(extra_learned_rules or ()),
     )
     resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     rendered = render_motion_prompt(
         resolved,
@@ -1096,12 +1138,34 @@ def compose_end_frame_prompt(
     shot: Shot,
     *,
     dialect: PromptDialectSpec | None = None,
+    capabilities: ProfileCapabilities | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
     overlays: Sequence[PromptOverlay] = (),
     overlay_hook: PromptOverlayHook | None = None,
 ) -> str:
-    """Compile a coherent end-frame still prompt for first-last-frame generation."""
-    resolved = resolve_shot_intent(manifest, shot, overlays=overlays, overlay_hook=overlay_hook)
-    return render_end_frame_prompt(resolved, dialect=dialect)
+    """Compile a coherent end-frame still prompt for first-last-frame video workflows."""
+    ctx = ResolveContext(
+        capabilities=capabilities,
+        dialect=dialect,
+        reference_attached=bool(bound_references),
+    )
+    resolved = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
+    )
+    return render_end_frame_prompt(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=_humanize_bound_prop_names(manifest, bound_prop_names),
+        reference_notation=reference_notation,
+    )
 
 
 def compile_shot_prompts(
@@ -1122,11 +1186,24 @@ def compile_shot_prompts(
         dialect=dialect,
         reference_attached=bool(bound_references),
     )
-    resolved = resolve_shot_intent(
-        manifest, shot, overlays=overlays, overlay_hook=overlay_hook, context=ctx
+    still_resolved = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.STILL,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
+    )
+    video_resolved = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        overlays=overlays,
+        overlay_hook=overlay_hook,
+        context=ctx,
     )
     still_p = render_still_prompt(
-        resolved,
+        still_resolved,
         dialect=dialect or ctx.dialect,
         bound_references=bound_references,
         bound_prop_names=bound_prop_names,
@@ -1134,13 +1211,13 @@ def compile_shot_prompts(
         aspect=aspect,
     )
     motion_p = render_motion_prompt(
-        resolved,
+        video_resolved,
         dialect=dialect or ctx.dialect,
         bound_references=bound_references,
         bound_prop_names=bound_prop_names,
         reference_notation=reference_notation,
     )
-    return resolved, still_p, motion_p
+    return video_resolved, still_p, motion_p
 
 
 # =============================================================================
@@ -2214,7 +2291,10 @@ def _sheet_studio(layout: str, background: str, band: AgeBand = AgeBand.UNKNOWN)
             f"{bg} Three neck-down full-body panels. No face appears in any panel. "
             "No text, no labels, no captions, no watermarks."
         )
-    return f"{bg} Natural skin texture. No text, no labels, no captions, no watermarks."
+    return (
+        f"{bg} Calm, neutral, relaxed facial expression across all panels. "
+        "Natural skin texture. No text, no labels, no captions, no watermarks."
+    )
 
 
 _SHEET_GESTURE_INVARIANT_RE = re.compile(

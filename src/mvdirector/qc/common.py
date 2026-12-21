@@ -32,6 +32,7 @@ from mvdirector.qc.scoring import floor_passing_score, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats
 
 if TYPE_CHECKING:  # faces.py imports this module, so only import its types for checking
+    from mvdirector.planning.compiled import CompiledAttempt
     from mvdirector.qc.faces import Face, IdentityReference
 
 log = logging.getLogger(__name__)
@@ -528,6 +529,7 @@ def vision_checks(
     *,
     spec_hard_min: float | None = None,
     supports_camera_motion: bool = True,
+    compiled: CompiledAttempt | None = None,
 ) -> list[CheckResult]:
     """Three results from one model call: shot spec, artifacts and the character's identity."""
     names = ("vision_spec", "vision_artifacts", "vision_character")
@@ -543,13 +545,18 @@ def vision_checks(
         "artifact_free": hard_min,
         "character_match": character_hard_min,
     }
+    eff_supports_cam = supports_camera_motion and (
+        compiled.supports_camera_motion if compiled is not None else True
+    )
     judge_kwargs: dict[str, Any] = {}
     if extra_references:
         judge_kwargs["extra_references"] = extra_references
     if isinstance(judge, VisionJudge):
         judge_kwargs["thresholds"] = active_thresholds
-        if not supports_camera_motion:
+        if not eff_supports_cam:
             judge_kwargs["supports_camera_motion"] = False
+        if compiled is not None:
+            judge_kwargs["compiled"] = compiled
     verdict = None
     last_exc: LLMError | None = None
     max_attempts = 1 + len(_VISION_TRANSIENT_RETRY_DELAYS)
@@ -591,7 +598,7 @@ def vision_checks(
         verdict,
         kind=kind,
         spec_hard_min=effective_spec_min,
-        supports_camera_motion=supports_camera_motion,
+        supports_camera_motion=eff_supports_cam,
     )
     issues = "; ".join(merged_issues)
     scored = [

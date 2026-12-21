@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -19,6 +19,9 @@ from mvdirector.config import QCConfig, VideoConfig
 from mvdirector.models import CheckResult, Manifest, Shot
 from mvdirector.qc.faces import Face, FaceAnalyzer, MouthTracker
 from mvdirector.qc.lipsync import LipSyncScorer
+
+if TYPE_CHECKING:
+    from mvdirector.planning.compiled import CompiledAttempt
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,7 @@ class RemoteLocalQCExecutor(Protocol):
         effective_pass: float,
         qc_config: QCConfig,
         video_config: VideoConfig,
+        compiled: CompiledAttempt | None = None,
     ) -> RemoteImageQCResult | None: ...
 
     def evaluate_video_local(
@@ -93,6 +97,7 @@ class RemoteLocalQCExecutor(Protocol):
         qc_config: QCConfig,
         video_config: VideoConfig,
         qc_check_plugins: Sequence[str],
+        compiled: CompiledAttempt | None = None,
     ) -> RemoteVideoQCResult | None: ...
 
 

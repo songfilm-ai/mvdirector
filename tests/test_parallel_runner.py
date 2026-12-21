@@ -1273,7 +1273,7 @@ def test_llm_backends_and_retry_policy_are_thread_safe(planned_six) -> None:
         oai.close()
         ol.close()
 
-    # RetryPolicy safely disables unavailable LLM across concurrent _rewrite calls.
+    # RetryPolicy safely disables unavailable LLM across concurrent _propose_retry_action calls.
     project, manifest = planned_six
 
     class _DownLLM:
@@ -1283,13 +1283,13 @@ def test_llm_backends_and_retry_policy_are_thread_safe(planned_six) -> None:
 
     policy = RetryPolicy(project.config.retry, project.config.seed, llm=_DownLLM())
     with ThreadPoolExecutor(max_workers=4) as pool:
-        rewrites = list(
+        actions = list(
             pool.map(
-                lambda s: policy._rewrite(s, AssetKind.STILL, s.still),
+                lambda s: policy._propose_retry_action(s, AssetKind.STILL, s.still),
                 manifest.shots[:4],
             )
         )
-    assert len(rewrites) == 4 and all(rewrites)
+    assert len(actions) == 4 and all(a is not None for a in actions)
     assert policy._llm is None
 
 

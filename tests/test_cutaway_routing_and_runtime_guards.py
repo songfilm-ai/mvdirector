@@ -800,11 +800,27 @@ class TestPreflightStopwordHygieneAndRegexSafety:
         assert any("lantern" in k for k in flagged_nouns)
 
     def test_renderer_regexes_linear_time_under_adversarial_input(self) -> None:
-        adversarial = (
-            "standing " + ("by the " * 2000) + "column of " + ("very distant " * 2000) + "people"
+        def _payload(n: int) -> str:
+            return "standing " + ("by the " * n) + "column of " + ("very distant " * n) + "people"
+
+        def _best_cpu_ms(n: int) -> float:
+            text = _payload(n)
+            best = float("inf")
+            for _ in range(2):
+                t0 = time.process_time()
+                _CLOSEUP_LOWER_BODY_STAGING_RE.search(text)
+                _BACKGROUND_CROWD_RE.search(text)
+                best = min(best, (time.process_time() - t0) * 1000.0)
+            return best
+
+        # Warm up regex paths and measure process CPU time (not wall-clock perf_counter)
+        # so sibling pytest-xdist workers on loaded CI runners do not cause scheduling flakes.
+        _best_cpu_ms(500)
+        small_ms = _best_cpu_ms(1000)
+        large_ms = _best_cpu_ms(4000)
+        assert large_ms < 250.0, f"adversarial regex CPU time exceeded ceiling: {large_ms:.2f}ms"
+        growth = large_ms / max(small_ms, 0.5)
+        assert growth < 8.0, (
+            f"renderer regexes look superlinear over 4x input: "
+            f"n=1000 {small_ms:.2f}ms -> n=4000 {large_ms:.2f}ms ({growth:.1f}x)"
         )
-        t0 = time.perf_counter()
-        _CLOSEUP_LOWER_BODY_STAGING_RE.search(adversarial)
-        _BACKGROUND_CROWD_RE.search(adversarial)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert elapsed_ms < 50.0

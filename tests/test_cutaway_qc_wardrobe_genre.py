@@ -121,7 +121,7 @@ def _make_shot(
         ots_shoulder=ots_shoulder,  # type: ignore[arg-type]
         allow_cuts=allow_cuts,
         lock_mouth=lock_mouth,
-        still_prompt="Close-up of the vocalist singing into the lens.",
+        still_prompt="The vocalist singing into the lens.",
         motion_prompt="Subtle head tilt while delivering the chorus line.",
         image_role=ImageRole.SHEET_EDIT if shot_type.shows_singer else ImageRole.SCENE_STILL,
         video_role=(
@@ -238,8 +238,9 @@ def test_cutaway_rescue_uses_bible_grounding_clears_stale_fields_and_rolls_back_
     assert shot.lock_mouth is False
     assert shot.props == []
     assert shot.character is None and shot.characters == [] and shot.singers == []
-    assert shot.still_prompt.startswith("Medium shot of ")
-    assert "rain-beaded glass panes" in shot.still_prompt
+    assert shot.spec is not None and shot.spec.framing is Framing.MEDIUM
+    assert prompts.compose_still_prompt(manifest, shot).startswith("Medium shot")
+    assert "rain-beaded glass panes" in shot.still_prompt.lower()
     assert "uninhabited Glass Conservatory" in shot.still_prompt
     assert "uninhabited The " not in shot.still_prompt
     assert "quiet longing" in shot.still_prompt.lower()
@@ -299,7 +300,9 @@ def test_cutaway_rescue_selects_section_prop_and_avoids_other_section_props(
     assert ctx is not None
     assert shot.props == ["brass_compass"]
     assert shot.framing is Framing.CLOSE_UP
-    assert shot.still_prompt.startswith("Close-up of the tarnished brass compass resting inside ")
+    assert shot.spec is not None and shot.spec.framing is Framing.CLOSE_UP
+    assert prompts.compose_still_prompt(manifest, shot).startswith("Close-up")
+    assert "the tarnished brass compass resting inside " in shot.still_prompt.lower()
     assert "the a " not in shot.still_prompt.lower()
     assert "mood, restrained mood" not in shot.still_prompt.lower()
     assert "suspended dread" in shot.still_prompt.lower()
@@ -353,7 +356,7 @@ def test_cutaway_builder_screens_adversarial_people_cast_and_negative_fragments(
     )
     assert shot.props == []
     assert shot.framing is Framing.MEDIUM_CLOSE  # high intensity architectural cutaway
-    assert "cracked ceramic station tiles" in shot.still_prompt
+    assert "cracked ceramic station tiles" in shot.still_prompt.lower()
     for forbidden in ("Ronan", "her ", "crowd", "no people", "without hope", "singer"):
         assert forbidden.lower() not in shot.still_prompt.lower()
         assert forbidden.lower() not in shot.motion_prompt.lower()

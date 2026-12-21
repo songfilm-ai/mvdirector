@@ -323,9 +323,16 @@ def test_pace_follows_intensity_and_shifts_are_flagged_across_batches():
     for shot in (quiet, loud):
         shot.type = ShotType.PERFORMANCE
         planner._apply_rule_based(shot)
+    from mvdirector.models import CameraMove
+
     # Scale tightens and the motion note changes as the song builds, with no camera lurch.
     assert quiet.framing is Framing.WIDE and loud.framing is Framing.MEDIUM_CLOSE
-    assert "Little movement" in quiet.motion_prompt and "stable" in loud.motion_prompt
+    assert quiet.spec is not None and quiet.spec.camera_move is CameraMove.STATIC
+    assert loud.spec is not None and loud.spec.camera_move is CameraMove.SLOW_PUSH_IN
+    pace_manifest = Manifest(title="Pace", duration=8.0, fps=24, shots=[quiet, loud])
+    assert prompts.compose_motion_prompt(pace_manifest, quiet) != prompts.compose_motion_prompt(
+        pace_manifest, loud
+    )
 
     # Verify both within-batch and cross-batch pace shift notes in the LLM prompt context.
     captured: list[str] = []
@@ -566,9 +573,14 @@ def test_empty_landscape_performance_prompt_converts_to_broll_or_rule_based_sing
 
 
 def test_wide_still_prompt_scales_singer_and_extracts_negative_exclusions():
+    from mvdirector.models import update_shot_spec
+
     wide_shot = _shot(0, "Intro", 0.3, ShotType.PERFORMANCE)
-    wide_shot.framing = Framing.WIDE
-    wide_shot.still_prompt = "Wide shot of the singer walking up the snowy path toward the manor."
+    update_shot_spec(
+        wide_shot,
+        framing=Framing.WIDE,
+        still_scene="The singer walking up the snowy path toward the manor.",
+    )
     manifest = Manifest(
         title="t",
         duration=4.0,

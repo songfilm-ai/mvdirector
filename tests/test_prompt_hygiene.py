@@ -54,7 +54,7 @@ def _make_shot(
     shot_type: ShotType = ShotType.LIPSYNC,
     framing: Framing = Framing.MEDIUM_CLOSE,
     setting: str = "Alley",
-    still_prompt: str = "Medium close-up of Mara leaning into the doorway.",
+    still_prompt: str = "Mara leaning into the doorway.",
     motion_prompt: str = "Mara shifts weight onto her back heel as camera pushes in slowly.",
     camera_angle: str = "",
     camera_side: str = "",
@@ -341,7 +341,9 @@ def test_planner_batch_context_includes_continuity_camera_motion_and_bans() -> N
         cast_wardrobes=None,
         llm=_CapturingLLM(),  # type: ignore[arg-type]
     )
-    assert out["s002"].camera_angle == "low three-quarter"
+    from mvdirector.models import CameraAnglePreset
+
+    assert out["s002"].camera_angle is CameraAnglePreset.LOW_ANGLE
     assert out["s002"].camera_side == "left"
     prompt_text = captured[0]
     assert "LEARNED PRODUCTION RULES:" in prompt_text
@@ -363,7 +365,9 @@ def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
                     "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b),
                 )
             )
-            return schema(prompt="Affirmative rewritten shot prompt.")
+            return schema(
+                still_scene=f"Performer stands poised under warm lamp light revision {len(calls)}."
+            )
 
     cfg = ProjectConfig()
     cfg.retry.strategies = [RetryStrategy.REWRITE_PROMPT, RetryStrategy.REWRITE_PROMPT]
@@ -398,7 +402,7 @@ def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
     plan1 = policy.prepare(shot, AssetKind.STILL, can_repair=False)
     assert plan1.strategy is RetryStrategy.REWRITE_PROMPT
     assert calls[0][0] == prompts.REWRITE_SYSTEM
-    assert "CURRENT PROMPT:\nPatched v1 prompt." in calls[0][1]
+    assert "CURRENT SCENE:\nPatched v1 prompt." in calls[0][1]
 
     # Second rewrite (prior_rewrites >= 1): resets to original base with REWRITE_CLEAN_SLATE_SYSTEM
     shot.still.attempts.append(
@@ -408,7 +412,7 @@ def test_retry_clean_slate_on_second_rewrite_and_non_llm_dedup() -> None:
     plan2 = policy.prepare(shot, AssetKind.STILL, can_repair=False)
     assert plan2.strategy is RetryStrategy.REWRITE_PROMPT
     assert calls[1][0] == prompts.REWRITE_CLEAN_SLATE_SYSTEM
-    assert "ORIGINAL PROMPT:\nOriginal base still prompt." in calls[1][1]
+    assert "ORIGINAL SCENE:\nOriginal base still prompt." in calls[1][1]
     assert "Patched v1 with stacked" not in calls[1][1]
 
     # Non-LLM fallback resets to base on retry 2+ and deduplicates case-insensitively
@@ -606,6 +610,7 @@ def test_headless_3panel_direct_seed_and_profile_side_panel_resolution(
     shot.characters = ["lead", "co"]
     shot.camera_angle = "side profile"
     shot.still_prompt = "Side profile two-shot walking down the hall."
+    shot.spec = None
 
     from mvdirector.comfy.workflow import Binding
 

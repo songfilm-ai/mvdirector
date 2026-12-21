@@ -329,8 +329,10 @@ def test_a_failed_shot_batch_falls_back_to_rule_based_direction(sectioned, caplo
     with caplog.at_level("WARNING", logger="mvdirector.planning.planner"):
         manifest = build_manifest(config, sectioned, "lyrics", "style", FailingBatches(PLAN))
     assert manifest.visual_bible.concept  # the bible still came from the model
-    assert all(s.still_prompt and s.motion_prompt for s in manifest.shots)
-    assert manifest.shots[0].still_prompt.startswith(("Close-up", "Medium", "Wide"))
+    assert all(s.still_prompt and s.motion_prompt and s.spec is not None for s in manifest.shots)
+    assert prompts.compose_still_prompt(manifest, manifest.shots[0]).startswith(
+        ("Close-up", "Medium", "Wide")
+    )
     assert caplog.text.count("could not direct shots") == 3  # three batches of two shots
     assert "llm.shots_per_request" in caplog.text
 

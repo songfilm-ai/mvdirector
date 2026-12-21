@@ -673,18 +673,23 @@ def test_headroom_anchors_broll_setting_trim_and_style_neutral_prompt_cue() -> N
 
 
 def test_planner_reconciles_closeup_head_to_collarbone_on_wide_shots() -> None:
-    from mvdirector.planning.planner import _reconcile_tight_framing_prompt
+    from mvdirector.models import update_shot_spec
 
+    shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.WIDE)
+    manifest = _make_manifest(shot)
     wide_text = (
         "Wide shot at eye level, centered and framed from just above the head to the collarbone."
     )
-    fixed_wide = _reconcile_tight_framing_prompt(wide_text, Framing.WIDE, shows_singer=True)
-    assert "collarbone" not in fixed_wide.lower()
-    assert "full-body" in fixed_wide.lower()
+    update_shot_spec(shot, framing=Framing.WIDE, still_scene=wide_text)
+    rendered_wide = prompts.compose_still_prompt(manifest, shot)
+    assert "collarbone" not in rendered_wide.lower()
+    assert rendered_wide.startswith("Wide shot")
 
-    # CLOSE_UP keeps the close-up phrase untouched.
+    # CLOSE_UP renders tight framing cleanly.
     cu_text = "Close-up framed from just above the head to the collarbone."
-    assert _reconcile_tight_framing_prompt(cu_text, Framing.CLOSE_UP, shows_singer=True) == cu_text
+    update_shot_spec(shot, framing=Framing.CLOSE_UP, still_scene=cu_text)
+    rendered_cu = prompts.compose_still_prompt(manifest, shot)
+    assert rendered_cu.startswith("Close-up")
 
 
 def test_structural_defect_skips_in_place_repair_and_rewrite_preserves_prop_scale() -> None:
@@ -802,7 +807,11 @@ def test_structural_defect_skips_in_place_repair_and_rewrite_preserves_prop_scal
             captured_requests.append(
                 "\n\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
             )
-            return schema(prompt="Rewritten affirmative wide silhouette prompt.")
+            return schema(
+                still_scene=(
+                    "Protagonist stands as a dark backlit silhouette holding the small ledger."
+                )
+            )
 
     sil_shot = _make_shot(
         shot_type=ShotType.PERFORMANCE,
@@ -1081,14 +1090,20 @@ def test_preflight_stopwords_ignore_rim_and_pulse_and_wide_skips_reference_face(
             "reference_image_2": [{"node": "11", "field": "image"}],
         },
     )
+    from mvdirector.models import FaceVisibilityMode, update_shot_spec
+
     runner = _make_runner(proj, manifest, tpl)
-    shot.framing = Framing.WIDE
+    update_shot_spec(shot, framing=Framing.WIDE)
     wide_refs = runner._still_reference_paths(shot, plate=None)
     assert [role for _, role, _ in wide_refs] == ["reference_image"]
 
-    shot.framing = Framing.MEDIUM
     shot.type = ShotType.PERFORMANCE
-    shot.still_prompt = "Medium shot: character stands as a dark silhouette against neon glow."
+    update_shot_spec(
+        shot,
+        framing=Framing.MEDIUM,
+        face_visibility=FaceVisibilityMode.SILHOUETTE,
+        still_scene="Character stands as a dark silhouette against neon glow.",
+    )
     sil_refs = runner._still_reference_paths(shot, plate=None)
     assert [role for _, role, _ in sil_refs] == ["reference_image"]
 
@@ -1245,9 +1260,15 @@ def test_three_quarter_panel_routing_and_stylized_headroom_face_panel_skip(
     for name in ("front.png", "three_quarter.png", "face.png", "profile.png"):
         (ref_dir / name).write_bytes(sample_png)
 
+    from mvdirector.models import FaceVisibilityMode, update_shot_spec
+
     shot.type = ShotType.PERFORMANCE
-    shot.framing = Framing.MEDIUM
-    shot.still_prompt = "Medium, low left three-quarter angle across the study desk."
+    update_shot_spec(
+        shot,
+        framing=Framing.MEDIUM,
+        face_visibility=FaceVisibilityMode.THREE_QUARTER,
+        still_scene="Medium, low left three-quarter angle across the study desk.",
+    )
     manifest.visual_bible.style = "Stop-motion felt puppet miniature with clean empty upper third."
     manifest.character.appearance = "Hand-stitched felt puppet with button eyes."
     manifest.character.references[shot.wardrobe] = ReferenceSet(
@@ -1295,8 +1316,12 @@ def test_three_quarter_panel_routing_and_stylized_headroom_face_panel_skip(
     # 2. Stylized headroom close-up skips tight y=0 face.png on single-ref (even when
     # closeup_face_panel=True), dual-ref, AND multi-ref.
     proj.config.reference.closeup_face_panel = True
-    shot.framing = Framing.CLOSE_UP
-    shot.still_prompt = "Close-up frontal portrait with clean empty upper third headroom."
+    update_shot_spec(
+        shot,
+        framing=Framing.CLOSE_UP,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+        still_scene="Close-up frontal portrait with clean empty upper third headroom.",
+    )
     refs_cu_single = runner_single._still_reference_paths(shot, plate=None)
     assert [p.name for _, _, p in refs_cu_single] == ["front.png"]
 
@@ -1311,7 +1336,7 @@ def test_three_quarter_panel_routing_and_stylized_headroom_face_panel_skip(
     manifest.visual_bible.style = "35mm live-action cinema"
     manifest.character.appearance = "Woman in her late twenties with dark hair."
     manifest.visual_bible.rules = []
-    shot.still_prompt = "Close-up frontal portrait under warm streetlamp."
+    update_shot_spec(shot, still_scene="Close-up frontal portrait under warm streetlamp.")
     refs_real_cu = runner_single._still_reference_paths(shot, plate=None)
     assert [p.name for _, _, p in refs_real_cu] == ["face.png"]
     proj.config.reference.closeup_face_panel = False
@@ -1321,20 +1346,23 @@ def test_three_quarter_panel_routing_and_stylized_headroom_face_panel_skip(
 
 def test_framing_reconciliation_empty_repair_block_and_fraction_stopwords() -> None:
     from mvdirector.generation import preflight
+    from mvdirector.models import update_shot_spec
     from mvdirector.planning.planner import (
         ShotCreative,
         _apply_creative,
-        _reconcile_tight_framing_prompt,
     )
 
-    # 1. Adjectival (including hyphenated) bob-to-collarbone crop phrases reconcile on WIDE shots.
+    # 1. Adjectival (including hyphenated) bob-to-collarbone crop phrases scrub on WIDE renders.
+    wide_shot = _make_shot(shot_type=ShotType.PERFORMANCE, framing=Framing.WIDE)
+    wide_manifest = _make_manifest(wide_shot)
     for wide_txt in (
         "Wide shot: character centered from just above her yarn bob to her felt collarbone.",
         "Wide shot: character from just above her shoulder-length bob to her wool-felt collarbone.",
     ):
-        fixed_wide = _reconcile_tight_framing_prompt(wide_txt, Framing.WIDE, shows_singer=True)
-        assert "collarbone" not in fixed_wide.lower()
-        assert "full-body" in fixed_wide.lower()
+        update_shot_spec(wide_shot, framing=Framing.WIDE, still_scene=wide_txt)
+        rendered_wide = prompts.compose_still_prompt(wide_manifest, wide_shot)
+        assert "collarbone" not in rendered_wide.lower()
+        assert rendered_wide.startswith("Wide shot")
 
     # 2. Explicit leading "Wide ..." on non-lipsync CLOSE_UP aligns framing to WIDE
     # and compose_still_prompt never prepends CLOSE_UP_HEADROOM_ANCHOR onto an explicit wide prompt.
@@ -1657,15 +1685,25 @@ def test_reset_clears_param_overrides_restarts_retry_ladder_and_macro_prop_and_s
             "set_image": [{"node": "13", "field": "image"}],
         },
     )
+    from mvdirector.models import FaceVisibilityMode, update_shot_spec
+
     runner = _make_runner(proj, r_manifest, multi_tpl)
     r_shot.type = ShotType.PERFORMANCE
-    r_shot.framing = Framing.MEDIUM
-    r_shot.still_prompt = "Medium shot: performer stands as a dark backlit silhouette."
+    update_shot_spec(
+        r_shot,
+        framing=Framing.MEDIUM,
+        face_visibility=FaceVisibilityMode.SILHOUETTE,
+        still_scene="Performer stands as a dark backlit silhouette.",
+    )
     sil_refs = runner._still_reference_paths(r_shot, plate=ref_dir / "plate.png")
     assert [role for _, role, _ in sil_refs] == ["reference_image", "set_image"]
 
-    r_shot.framing = Framing.WIDE
-    r_shot.still_prompt = "Wide architectural shot across the courtyard."
+    update_shot_spec(
+        r_shot,
+        framing=Framing.WIDE,
+        face_visibility=FaceVisibilityMode.FRONTAL,
+        still_scene="Wide architectural shot across the courtyard.",
+    )
     wide_refs = runner._still_reference_paths(r_shot, plate=ref_dir / "plate.png")
     assert [role for _, role, _ in wide_refs] == ["reference_image", "set_image"]
 
@@ -1869,6 +1907,8 @@ def test_lipsync_nonfrontal_and_wide_action_reference_routing_and_vision_calibra
     runner = _make_runner(proj, manifest, tpl)
 
     # 3a. LIPSYNC backlit silhouette drops frontal face & turnaround panels, injects directive.
+    from mvdirector.models import CameraAnglePreset, FaceVisibilityMode, ShotSpec
+
     sil_ls = base_shot.model_copy(
         update={
             "type": ShotType.LIPSYNC,
@@ -1878,6 +1918,11 @@ def test_lipsync_nonfrontal_and_wide_action_reference_routing_and_vision_calibra
             "wardrobe": "w1",
             "still_prompt": (
                 "Medium shot: vocalist stands as a dark backlit silhouette in the doorway."
+            ),
+            "spec": ShotSpec(
+                framing=Framing.MEDIUM,
+                face_visibility=FaceVisibilityMode.SILHOUETTE,
+                still_scene="Vocalist stands as a dark backlit silhouette in the doorway.",
             ),
         }
     )
@@ -1890,7 +1935,14 @@ def test_lipsync_nonfrontal_and_wide_action_reference_routing_and_vision_calibra
 
     # 3b. LIPSYNC rear view & overhead wide route non-front panels and clear extra frontal panels.
     rear_ls = sil_ls.model_copy(
-        update={"still_prompt": "Over-the-shoulder rear view looking toward the lit stage."}
+        update={
+            "still_prompt": "Over-the-shoulder rear view looking toward the lit stage.",
+            "spec": ShotSpec(
+                framing=Framing.MEDIUM,
+                face_visibility=FaceVisibilityMode.REAR,
+                still_scene="Over-the-shoulder rear view looking toward the lit stage.",
+            ),
+        }
     )
     rear_refs = runner._still_reference_paths(rear_ls, plate=ref_dir / "plate.png")
     assert rear_refs[0][2].name == "back.png"
@@ -1900,6 +1952,12 @@ def test_lipsync_nonfrontal_and_wide_action_reference_routing_and_vision_calibra
         update={
             "framing": Framing.WIDE,
             "still_prompt": "Top-down bird's-eye view straight down onto the wet crosswalk.",
+            "spec": ShotSpec(
+                framing=Framing.WIDE,
+                camera_angle=CameraAnglePreset.OVERHEAD,
+                face_visibility=FaceVisibilityMode.FRONTAL,
+                still_scene="Top-down bird's-eye view straight down onto the wet crosswalk.",
+            ),
         }
     )
     ovh_refs = runner._still_reference_paths(ovh_ls, plate=ref_dir / "plate.png")
@@ -1913,6 +1971,11 @@ def test_lipsync_nonfrontal_and_wide_action_reference_routing_and_vision_calibra
             "framing": Framing.WIDE,
             "characters": ["a", "b"],
             "character": "a",
+            "spec": ShotSpec(
+                framing=Framing.WIDE,
+                face_visibility=FaceVisibilityMode.FRONTAL,
+                still_scene="Both performers leap through rain across the brick courtyard.",
+            ),
             "still_prompt": (
                 "Wide shot: both performers leap through rain across the brick courtyard."
             ),

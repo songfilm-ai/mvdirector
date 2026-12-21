@@ -340,17 +340,46 @@ class Project:
                     continue
                 merged_dict = fresh.shots[idx].model_dump(mode="json")
                 for key, val in updates.items():
-                    if (
+                    if val is _FIELD_DELETED:
+                        merged_dict.pop(key, None)
+                    elif (
                         key in ("still", "video")
                         and isinstance(val, Mapping)
                         and isinstance(merged_dict.get(key), dict)
                     ):
                         asset_dict = dict(merged_dict[key])
                         for sub_k, sub_v in val.items():
-                            asset_dict[sub_k] = copy.deepcopy(sub_v)
+                            if sub_v is _FIELD_DELETED:
+                                asset_dict.pop(sub_k, None)
+                            else:
+                                asset_dict[sub_k] = copy.deepcopy(sub_v)
                         merged_dict[key] = asset_dict
                     else:
                         merged_dict[key] = copy.deepcopy(val)
+                # Sync top-level framing/prompts and spec for partial updates in either direction.
+                if "spec" not in updates and isinstance(merged_dict.get("spec"), dict):
+                    spec_dict = dict(merged_dict["spec"])
+                    if "framing" in updates and updates["framing"] not in (None, _FIELD_DELETED):
+                        spec_dict["framing"] = copy.deepcopy(updates["framing"])
+                    if "still_prompt" in updates and updates["still_prompt"] not in (
+                        None,
+                        _FIELD_DELETED,
+                    ):
+                        spec_dict["still_scene"] = copy.deepcopy(updates["still_prompt"])
+                    if "motion_prompt" in updates and updates["motion_prompt"] not in (
+                        None,
+                        _FIELD_DELETED,
+                    ):
+                        spec_dict["motion_action"] = copy.deepcopy(updates["motion_prompt"])
+                    merged_dict["spec"] = spec_dict
+                elif "spec" in updates and isinstance(merged_dict.get("spec"), dict):
+                    spec_dict = merged_dict["spec"]
+                    if "framing" not in updates and spec_dict.get("framing") is not None:
+                        merged_dict["framing"] = copy.deepcopy(spec_dict["framing"])
+                    if "still_prompt" not in updates and spec_dict.get("still_scene"):
+                        merged_dict["still_prompt"] = copy.deepcopy(spec_dict["still_scene"])
+                    if "motion_prompt" not in updates and spec_dict.get("motion_action"):
+                        merged_dict["motion_prompt"] = copy.deepcopy(spec_dict["motion_action"])
                 fresh.shots[idx] = Shot.model_validate(merged_dict)
                 mutated = True
 
@@ -383,13 +412,18 @@ class Project:
             return fresh
 
 
+_FIELD_DELETED: Any = object()
+
+
 def compute_shot_field_diff(
     baseline: Mapping[str, Any], current: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Compute a minimal field diff between two serialized ``Shot`` dicts.
 
-    For ``still`` and ``video`` asset dicts, returns only the sub-keys that actually changed so
-    concurrent edits to untouched subfields or the opposite asset are never clobbered.
+    For ``still`` and ``video`` asset dicts, returns only the sub-keys that actually changed
+    (or were removed relative to ``baseline``, marked with ``_FIELD_DELETED``) so concurrent edits
+    to untouched subfields or the opposite asset are never clobbered while explicit resets
+    (e.g. clearing ``retry_override`` or ``field_edit_counts``) never resurrect stale disk state.
     """
     diff: dict[str, Any] = {}
     for key, cur_val in current.items():
@@ -401,13 +435,19 @@ def compute_shot_field_diff(
             and isinstance(cur_val, Mapping)
             and isinstance(base_val, Mapping)
         ):
-            sub_diff = {
+            sub_diff: dict[str, Any] = {
                 sub_k: copy.deepcopy(sub_v)
                 for sub_k, sub_v in cur_val.items()
                 if base_val.get(sub_k) != sub_v
             }
+            for sub_k in base_val:
+                if sub_k not in cur_val:
+                    sub_diff[sub_k] = _FIELD_DELETED
             if sub_diff:
                 diff[key] = sub_diff
         else:
             diff[key] = copy.deepcopy(cur_val)
+    for key in baseline:
+        if key not in current:
+            diff[key] = _FIELD_DELETED
     return diff

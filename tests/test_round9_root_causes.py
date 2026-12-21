@@ -24,7 +24,6 @@ from mvdirector.models import (
     VisualBible,
     WardrobeState,
 )
-from mvdirector.planning import planner
 
 
 def _make_manifest(*, sets: list[SetDesign] | None = None) -> Manifest:
@@ -120,11 +119,13 @@ def _shot(
 def test_framing_reconcile_preserves_possessive_anatomical_head_and_shoulders(
     pronoun: str, target_framing: Framing
 ) -> None:
+    from mvdirector.planning.renderer import _scrub_prose_framing
+
     raw = (
         "Low-angle medium shot: The vocalist leans beside a lantern. "
         f"Warm tungsten light rims {pronoun} head and shoulders against cool shadow."
     )
-    reconciled = planner._reconcile_tight_framing_prompt(raw, target_framing)
+    reconciled = _scrub_prose_framing(raw)
     assert f"{pronoun} head and shoulders" in reconciled
     assert f"{pronoun} from the chest up" not in reconciled.lower()
     assert f"{pronoun} from the waist up" not in reconciled.lower()
@@ -132,15 +133,24 @@ def test_framing_reconcile_preserves_possessive_anatomical_head_and_shoulders(
 
 
 def test_framing_reconcile_still_rewrites_true_crop_phrases() -> None:
+    from mvdirector.models import update_shot_spec
+    from mvdirector.planning import prompts
+
+    shot = _shot(1, framing=Framing.MEDIUM_CLOSE)
+    manifest = _make_manifest()
+    manifest.shots = [shot]
+
     raw_tight = "Close-up of the vocalist framed head-and-shoulders beside an arched window."
-    reconciled_mc = planner._reconcile_tight_framing_prompt(raw_tight, Framing.MEDIUM_CLOSE)
-    assert "from the chest up" in reconciled_mc.lower()
-    assert "head-and-shoulders" not in reconciled_mc.lower()
+    update_shot_spec(shot, framing=Framing.MEDIUM_CLOSE, still_scene=raw_tight)
+    rendered_mc = prompts.compose_still_prompt(manifest, shot)
+    assert rendered_mc.startswith("Medium close-up")
+    assert "head-and-shoulders" not in rendered_mc.lower()
 
     raw_wide = "Wide-angle head-and-shoulders shot of the drummer singing."
-    reconciled_med = planner._reconcile_tight_framing_prompt(raw_wide, Framing.MEDIUM)
-    assert "head-and-shoulders" not in reconciled_med.lower()
-    assert "from the waist up" in reconciled_med.lower()
+    update_shot_spec(shot, framing=Framing.MEDIUM, still_scene=raw_wide)
+    rendered_med = prompts.compose_still_prompt(manifest, shot)
+    assert "head-and-shoulders" not in rendered_med.lower()
+    assert rendered_med.startswith("Medium shot")
 
 
 # ---------------------------------------------------------------------------

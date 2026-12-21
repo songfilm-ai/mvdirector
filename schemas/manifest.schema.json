@@ -44,6 +44,18 @@
           "description": "Rewritten shot prompt, set by the retry policy.",
           "title": "Prompt Override"
         },
+        "retry_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryOverride"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed conditioning and axis overrides applied by structured retry."
+        },
         "param_overrides": {
           "additionalProperties": true,
           "title": "Param Overrides",
@@ -348,6 +360,19 @@
           "default": null,
           "description": "Whether the probed output video contains an audio stream.",
           "title": "Has Audio"
+        },
+        "resolved_intent_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Short deterministic digest of CompiledAttempt used to render this attempt.",
+          "title": "Resolved Intent Digest"
         },
         "error": {
           "anyOf": [
@@ -1055,6 +1080,83 @@
         }
       },
       "title": "ReferenceSet",
+      "type": "object"
+    },
+    "RetryOverride": {
+      "additionalProperties": false,
+      "description": "Typed, modality-validated conditioning & axis overrides proposed by structured retry.",
+      "properties": {
+        "unbind_props": {
+          "description": "Prop IDs explicitly unbound from prompt text and reference slots on retry.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Unbind Props",
+          "type": "array"
+        },
+        "drop_plate": {
+          "default": false,
+          "description": "Drop attached set/spot plate references when plate geometry clashes.",
+          "title": "Drop Plate",
+          "type": "boolean"
+        },
+        "plate_angle": {
+          "anyOf": [
+            {
+              "enum": [
+                "wide",
+                "reverse",
+                "side",
+                "detail"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alternate set turnaround panel angle selected on still retry.",
+          "title": "Plate Angle"
+        },
+        "framing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Framing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Adjusted framing scale proposed on still retry."
+        },
+        "face_visibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FaceVisibilityMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Adjusted face visibility proposed on still retry."
+        },
+        "camera_move": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CameraMove"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Adjusted camera move proposed on video retry."
+        }
+      },
+      "title": "RetryOverride",
       "type": "object"
     },
     "RetryStrategy": {
@@ -1925,6 +2027,19 @@
           "description": "Optional project-relative driving motion video path.",
           "title": "Driving Video"
         },
+        "driving_video_prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional styling/relighting prompt dedicated to driving_video shots, kept separate from autonomous retry overrides.",
+          "title": "Driving Video Prompt"
+        },
         "driving_video_bpm": {
           "anyOf": [
             {
@@ -2343,6 +2458,45 @@
           },
           "title": "Negative Additions",
           "type": "array"
+        },
+        "smile_intended": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional typed opt-out/in for smiling expression on vocal shots (True overrides somber mood suppression; None inherits song/section mood).",
+          "title": "Smile Intended"
+        },
+        "is_tight_insert": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional typed flag marking a tight object/hands detail insert with no frontal face focus.",
+          "title": "Is Tight Insert"
+        },
+        "is_distant_subject": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional typed flag marking a far/tiny distant-figure wide framing.",
+          "title": "Is Distant Subject"
         }
       },
       "title": "ShotSpec",

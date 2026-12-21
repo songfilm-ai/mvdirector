@@ -61,6 +61,15 @@ jobs:
       - name: Enforce OSS model-agnostic boundary
         run: .venv/bin/python scripts/check_oss_model_agnostic.py
 
+      - name: Enforce single-writer ShotSpec contract
+        run: .venv/bin/python scripts/check_prompt_writers.py
+
+      - name: Verify prompt compiler canary & regression corpus
+        run: .venv/bin/python scripts/verify_prompt_candidate.py
+
+      - name: Enforce prompt-layer regex ceiling
+        run: .venv/bin/python scripts/count_prompt_regexes.py --max-total 327
+
       - name: Cache mypy
         uses: actions/cache@v6
         with:

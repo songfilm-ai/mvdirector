@@ -16,20 +16,30 @@ without committing third-party lyrics into the repository.
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from mvdirector.models import (
     AudioSlice,
+    CameraAnglePreset,
+    CameraMove,
     Character,
     ContinuityMode,
+    FaceVisibilityMode,
     Framing,
+    IdentityAnchorMode,
     Manifest,
+    MixChapter,
+    MouthStateMode,
+    ProjectMode,
     PropDesign,
     SectionBeat,
     SetDesign,
     Shot,
+    ShotSpec,
     ShotType,
     SongInterpretation,
     VisualBible,
@@ -843,6 +853,564 @@ def build_canary_corpus(
     ]
 
 
+def build_compiler_regression_corpus() -> list[tuple[CanaryTrackSpec, Manifest]]:
+    """Return anonymized synthetic regression tracks covering key compiler failure classes.
+
+    Exercises somber vocal lip-sync, B-roll prop cutaways, overlong hands-detail inserts,
+    stale bound-prop conflicts, rear-view crowd staging, secondary/flashback wardrobes,
+    stationary lip-sync profiles, verbose duet budgets, and Mix Mode chapters.
+    """
+
+    def _slice(start: float, end: float) -> AudioSlice:
+        return AudioSlice(path="audio/song.wav", start=start, end=end, head_handle=0.0)
+
+    def _stub_spec(
+        track_id: str,
+        title: str,
+        genre_bucket: str,
+        *,
+        bpm: int = 96,
+        vocal_mix: VocalMix = "solo",
+        cast_size: int = 1,
+        mood: str = "solemn reflective",
+    ) -> CanaryTrackSpec:
+        return CanaryTrackSpec(
+            track_id=track_id,
+            title=title,
+            genre_bucket=genre_bucket,
+            split="held_out",
+            bpm=bpm,
+            vocal_mix=vocal_mix,
+            cast_size=cast_size,
+            is_gothic=False,
+            is_stylized=False,
+            style_desc="naturalistic 35mm cinema, restrained tungsten and overcast contrast",
+            palette="charcoal slate, muted ochre, overcast silver, deep navy",
+            lighting="cool overcast daylight and low practical streetlamps",
+            dominant_hues=("charcoal", "ochre", "silver"),
+            exterior_set_name="Rainy Overpass",
+            exterior_set_desc="Wet concrete pedestrian overpass above evening traffic",
+            interior_set_name="Empty Studio Loft",
+            interior_set_desc="Sparse concrete studio loft with tall north-facing windows",
+            prop_name="Worn Leather Ledger",
+            prop_desc="weathered dark brown leather-bound ledger with blank cream pages",
+            character_appearance="composed adult vocalist in their late 20s with dark cropped hair",
+            wardrobe_desc=(
+                "matte charcoal wool overcoat over a dark knit sweater and black trousers"
+            ),
+            mood=mood,
+            suno_brief_idea="Synthetic compiler regression fixture.",
+        )
+
+    # 1. Somber narrative: solemn lip-sync, overlong hands-detail, rear crowd, secondary wardrobe.
+    reg1_spec = _stub_spec(
+        "reg_01_somber_narrative",
+        "Quiet Meridian",
+        "indie_drama",
+        bpm=84,
+        cast_size=2,
+        mood="somber grief",
+    )
+    lead1 = Character(
+        name="Lead",
+        appearance=reg1_spec.character_appearance,
+        invariants="dark cropped hair and silver signet ring on left hand",
+        wardrobe=[
+            WardrobeState(id="base", description=reg1_spec.wardrobe_desc),
+            WardrobeState(
+                id="flashback",
+                description="faded slate canvas jacket over a plain heather crewneck",
+            ),
+        ],
+    )
+    partner1 = Character(
+        name="Partner",
+        appearance="quiet companion in their late 20s with shoulder-length chestnut hair",
+        invariants="shoulder-length chestnut hair",
+        wardrobe=[
+            WardrobeState(id="base", description="olive utility jacket over a cream knit top"),
+            WardrobeState(id="flashback", description="muted navy cardigan over a white shirt"),
+        ],
+    )
+    bible1 = VisualBible(
+        interpretation=SongInterpretation(
+            meaning="A restrained narrative arc of remembrance and solitude.",
+            tone="somber melancholic grief",
+            visual_motifs=["wet concrete", "passing crowds"],
+            section_beats=[
+                SectionBeat(
+                    section="verse",
+                    emotion="somber grief",
+                    story_function="quiet confession",
+                    visual_beat="Solitary vocal reflection inside the loft",
+                ),
+                SectionBeat(
+                    section="bridge",
+                    emotion="reflective distance",
+                    story_function="memory beat",
+                    visual_beat="Tactile detail and quiet street movement",
+                ),
+            ],
+        ),
+        concept="Restrained dramatic progression across interior loft and wet overpass.",
+        style=reg1_spec.style_desc,
+        palette=reg1_spec.palette,
+        lighting=reg1_spec.lighting,
+        dominant_hues=list(reg1_spec.dominant_hues),
+        negative_prompt="blurry, watermark, distorted hands, extra fingers, text overlay",
+        settings=[
+            SetDesign(
+                name=reg1_spec.interior_set_name,
+                description=reg1_spec.interior_set_desc,
+                is_exterior=False,
+            ),
+            SetDesign(
+                name=reg1_spec.exterior_set_name,
+                description=reg1_spec.exterior_set_desc,
+                is_exterior=True,
+            ),
+        ],
+        props=[
+            PropDesign(
+                id="ledger",
+                name=reg1_spec.prop_name,
+                description=reg1_spec.prop_desc,
+                sections=["verse", "bridge"],
+            )
+        ],
+        rules=["Maintain consistent wardrobe and restrained natural expression across cuts."],
+        exclusions=["watermarks", "readable text"],
+        is_realistic_style=True,
+    )
+    reg1_manifest = Manifest(
+        title=reg1_spec.title,
+        duration=22.0,
+        fps=24,
+        character=lead1,
+        characters={"lead": lead1, "partner": partner1},
+        visual_bible=bible1,
+        shots=[
+            Shot(
+                id="r1_s01",
+                index=0,
+                start=0.0,
+                end=4.0,
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                section="verse",
+                setting=reg1_spec.interior_set_name,
+                character="lead",
+                characters=["lead"],
+                singers=["lead"],
+                wardrobe="base",
+                props=["ledger"],
+                lyrics="Every quiet room still holds the weight of yesterday",
+                intensity=0.45,
+                still_prompt="Lead stands near the north window looking steadily toward lens.",
+                motion_prompt="Lead sings solemnly directly to lens with composed stillness.",
+                spec=ShotSpec(
+                    framing=Framing.CLOSE_UP,
+                    camera_angle=CameraAnglePreset.EYE_LEVEL,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.FRONTAL,
+                    mouth_state=MouthStateMode.SINGING,
+                    still_scene="Lead stands near the north window looking steadily toward lens.",
+                    motion_action="Lead sings solemnly directly to lens with composed stillness.",
+                ),
+                audio_slice=_slice(0.0, 4.0),
+                num_frames=96,
+            ),
+            Shot(
+                id="r1_s02",
+                index=1,
+                start=4.0,
+                end=9.7,
+                type=ShotType.PERFORMANCE,
+                framing=Framing.CLOSE_UP,
+                section="bridge",
+                setting=reg1_spec.interior_set_name,
+                character="lead",
+                characters=["lead"],
+                wardrobe="base",
+                props=["ledger"],
+                intensity=0.35,
+                still_prompt=(
+                    "Hands resting on the weathered dark leather ledger on a wooden table."
+                ),
+                motion_prompt="Fingers slowly trace the stitched spine of the closed ledger.",
+                spec=ShotSpec(
+                    framing=Framing.CLOSE_UP,
+                    camera_angle=CameraAnglePreset.HIGH_ANGLE,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.HANDS_DETAIL,
+                    mouth_state=MouthStateMode.NONE,
+                    identity_anchor_mode=IdentityAnchorMode.NONE,
+                    still_scene=(
+                        "Hands resting on the weathered dark leather ledger on a wooden table."
+                    ),
+                    motion_action="Fingers slowly trace the stitched spine of the closed ledger.",
+                    prop_focus=["ledger"],
+                ),
+                audio_slice=_slice(4.0, 9.7),
+                num_frames=137,
+            ),
+            Shot(
+                id="r1_s03",
+                index=2,
+                start=9.7,
+                end=15.0,
+                type=ShotType.PERFORMANCE,
+                framing=Framing.WIDE,
+                section="bridge",
+                setting=reg1_spec.exterior_set_name,
+                character="lead",
+                characters=["lead"],
+                wardrobe="base",
+                intensity=0.5,
+                still_prompt=(
+                    "Rear view of Lead walking forward across the wet overpass as commuters "
+                    "recede ahead in the mist."
+                ),
+                motion_prompt="Steady forward stride along the wet overpass rails.",
+                spec=ShotSpec(
+                    framing=Framing.WIDE,
+                    camera_angle=CameraAnglePreset.EYE_LEVEL,
+                    camera_move=CameraMove.TRACK_LATERAL,
+                    face_visibility=FaceVisibilityMode.REAR,
+                    mouth_state=MouthStateMode.NONE,
+                    identity_anchor_mode=IdentityAnchorMode.NONE,
+                    still_scene=(
+                        "Lead walks forward across the wet overpass while distant commuters "
+                        "walk away into the mist."
+                    ),
+                    motion_action="Steady forward stride along the wet overpass rails.",
+                ),
+                audio_slice=_slice(9.7, 15.0),
+                num_frames=127,
+            ),
+            Shot(
+                id="r1_s04",
+                index=3,
+                start=15.0,
+                end=22.0,
+                type=ShotType.PERFORMANCE,
+                framing=Framing.MEDIUM,
+                section="bridge",
+                setting=reg1_spec.interior_set_name,
+                character="lead",
+                characters=["lead", "partner"],
+                wardrobe="flashback",
+                character_wardrobes={"lead": "flashback", "partner": "flashback"},
+                intensity=0.4,
+                still_prompt=(
+                    "Lead and Partner stand quietly side by side facing the tall loft window."
+                ),
+                motion_prompt="Partner glances briefly toward Lead while rain slides down glass.",
+                spec=ShotSpec(
+                    framing=Framing.MEDIUM,
+                    camera_angle=CameraAnglePreset.EYE_LEVEL,
+                    camera_move=CameraMove.SLOW_PUSH_IN,
+                    face_visibility=FaceVisibilityMode.THREE_QUARTER,
+                    mouth_state=MouthStateMode.CLOSED,
+                    still_scene=(
+                        "Lead and Partner stand quietly side by side facing the tall loft window."
+                    ),
+                    motion_action=(
+                        "Partner glances briefly toward Lead while rain slides down glass."
+                    ),
+                ),
+                audio_slice=_slice(15.0, 22.0),
+                num_frames=168,
+            ),
+        ],
+    )
+
+    # 2. B-roll resting prop cutaway + silhouette + verbose duet budget stress.
+    reg2_spec = _stub_spec(
+        "reg_02_broll_and_duet_budget",
+        "Static Signal",
+        "alt_rock",
+        bpm=112,
+        vocal_mix="duet",
+        cast_size=2,
+        mood="urgent kinetic",
+    )
+    bible2 = VisualBible(
+        interpretation=SongInterpretation(
+            meaning="Urgent duet trading lines across a dim rehearsal hall.",
+            tone="tense energetic",
+            visual_motifs=["tungsten beams", "resting instruments"],
+            section_beats=[
+                SectionBeat(
+                    section="chorus",
+                    emotion="urgent conviction",
+                    story_function="peak duet",
+                    visual_beat="Both performers deliver the hook under stark overhead beams",
+                )
+            ],
+        ),
+        concept="Tactile rehearsal hall performance interleaved with resting B-roll details.",
+        style=reg2_spec.style_desc,
+        palette=reg2_spec.palette,
+        lighting=reg2_spec.lighting,
+        dominant_hues=list(reg2_spec.dominant_hues),
+        negative_prompt="blurry, watermark, distorted hands, extra fingers, text overlay",
+        settings=[
+            SetDesign(
+                name=reg2_spec.interior_set_name,
+                description=reg2_spec.interior_set_desc,
+                is_exterior=False,
+            )
+        ],
+        props=[
+            PropDesign(
+                id="drumsticks",
+                name="Wooden Drumsticks",
+                description="scuffed hickory drumsticks with taped grips",
+                sections=["chorus"],
+            )
+        ],
+        rules=[
+            "Keep lighting high-contrast with crisp rim separation.",
+            "Keep wardrobe consistent across every angle.",
+            "Avoid stray modern logos or overlays on equipment.",
+        ],
+        exclusions=["watermarks"],
+        is_realistic_style=True,
+    )
+    reg2_manifest = Manifest(
+        title=reg2_spec.title,
+        duration=12.0,
+        fps=24,
+        character=lead1,
+        characters={"lead": lead1, "partner": partner1},
+        visual_bible=bible2,
+        shots=[
+            Shot(
+                id="r2_s01",
+                index=0,
+                start=0.0,
+                end=3.0,
+                type=ShotType.BROLL,
+                framing=Framing.CLOSE_UP,
+                section="chorus",
+                setting=reg2_spec.interior_set_name,
+                props=["drumsticks"],
+                intensity=0.7,
+                still_prompt="Pair of scuffed wooden drumsticks resting untouched on an amp case.",
+                motion_prompt=(
+                    "Subtle dust motes drift through warm beam light over the resting case."
+                ),
+                spec=ShotSpec(
+                    framing=Framing.CLOSE_UP,
+                    camera_angle=CameraAnglePreset.HIGH_ANGLE,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.NONE,
+                    mouth_state=MouthStateMode.NONE,
+                    identity_anchor_mode=IdentityAnchorMode.NONE,
+                    still_scene=(
+                        "Pair of scuffed wooden drumsticks resting untouched on an amp case."
+                    ),
+                    motion_action=(
+                        "Subtle dust motes drift through warm beam light over the resting case."
+                    ),
+                    prop_focus=["drumsticks"],
+                ),
+                audio_slice=_slice(0.0, 3.0),
+                num_frames=72,
+            ),
+            Shot(
+                id="r2_s02",
+                index=1,
+                start=3.0,
+                end=7.5,
+                type=ShotType.LIPSYNC,
+                framing=Framing.MEDIUM_CLOSE,
+                section="chorus",
+                setting=reg2_spec.interior_set_name,
+                character="lead",
+                characters=["lead", "partner"],
+                singers=["lead", "partner"],
+                wardrobe="base",
+                character_wardrobes={"lead": "base", "partner": "base"},
+                lyrics=(
+                    "Hold the frequency steady while the walls shake loose and every signal "
+                    "cuts right through the haze tonight"
+                ),
+                intensity=0.9,
+                still_prompt=(
+                    "Lead and Partner stand shoulder to shoulder beneath overhead tungsten beams "
+                    "facing straight into the lens with intense focus."
+                ),
+                motion_prompt=(
+                    "Both performers sing the driving chorus together with sharp rhythmic head "
+                    "nods and leaning upper-body momentum."
+                ),
+                spec=ShotSpec(
+                    framing=Framing.MEDIUM_CLOSE,
+                    camera_angle=CameraAnglePreset.LOW_ANGLE,
+                    camera_move=CameraMove.SLOW_PUSH_IN,
+                    face_visibility=FaceVisibilityMode.FRONTAL,
+                    mouth_state=MouthStateMode.SINGING,
+                    still_scene=(
+                        "Lead and Partner stand shoulder to shoulder beneath overhead tungsten "
+                        "beams facing straight into the lens with intense focus."
+                    ),
+                    motion_action=(
+                        "Both performers sing the driving chorus together with sharp rhythmic "
+                        "head nods and leaning upper-body momentum."
+                    ),
+                ),
+                audio_slice=_slice(3.0, 7.5),
+                num_frames=108,
+            ),
+            Shot(
+                id="r2_s03",
+                index=2,
+                start=7.5,
+                end=12.0,
+                type=ShotType.PERFORMANCE,
+                framing=Framing.WIDE,
+                section="chorus",
+                setting=reg2_spec.interior_set_name,
+                character="lead",
+                characters=["lead"],
+                wardrobe="base",
+                intensity=0.6,
+                still_prompt=(
+                    "Dark backlit silhouette of Lead centered in the tall loft window doorway."
+                ),
+                motion_prompt="Lead raises shoulders slowly against the bright window haze.",
+                spec=ShotSpec(
+                    framing=Framing.WIDE,
+                    camera_angle=CameraAnglePreset.LOW_ANGLE,
+                    camera_move=CameraMove.SLOW_PULL_BACK,
+                    face_visibility=FaceVisibilityMode.SILHOUETTE,
+                    mouth_state=MouthStateMode.NONE,
+                    identity_anchor_mode=IdentityAnchorMode.NONE,
+                    still_scene=(
+                        "Dark backlit silhouette of Lead centered in the tall loft window doorway."
+                    ),
+                    motion_action="Lead raises shoulders slowly against the bright window haze.",
+                ),
+                audio_slice=_slice(7.5, 12.0),
+                num_frames=108,
+            ),
+        ],
+    )
+
+    # 3. Mix Mode chapters.
+    reg3_spec = _stub_spec(
+        "reg_03_mix_mode_chapters",
+        "Nocturne Set",
+        "electronic_mix",
+        bpm=124,
+        vocal_mix="instrumental",
+        cast_size=0,
+        mood="hypnotic ambient",
+    )
+    reg3_manifest = Manifest(
+        mode=ProjectMode.MIX,
+        title=reg3_spec.title,
+        duration=8.0,
+        fps=24,
+        character=Character(name="", appearance=""),
+        visual_bible=VisualBible(
+            style="clean 35mm nocturnal atmospheric visualizers",
+            palette="deep cobalt, amber sodium, dark concrete",
+            lighting="low sodium streetlamps and faint mist",
+            negative_prompt="blurry, watermark, text overlay",
+            settings=[
+                SetDesign(
+                    name="ch01",
+                    sections=["Opening Drift"],
+                    description="Empty rain-slick tunnel lined with amber sodium light bars",
+                    movement="Slow continuous glide forward along the wet floor",
+                    is_exterior=False,
+                )
+            ],
+            is_realistic_style=True,
+        ),
+        chapters=[
+            MixChapter(
+                id="ch01",
+                index=0,
+                start=0.0,
+                end=8.0,
+                title="Opening Drift",
+                artist="Ensemble",
+                bpm=124.0,
+                energy=0.6,
+                environment="Empty rain-slick tunnel lined with amber sodium light bars",
+                palette="deep cobalt, amber sodium, dark concrete",
+                lighting="low sodium streetlamps and faint mist",
+                motion_style="Slow continuous glide forward along the wet floor",
+                shot_ids=["ch01_c01", "ch01_c02"],
+            )
+        ],
+        shots=[
+            Shot(
+                id="ch01_c01",
+                index=0,
+                start=0.0,
+                end=4.0,
+                type=ShotType.BROLL,
+                framing=Framing.WIDE,
+                section="Opening Drift",
+                chapter_id="ch01",
+                setting="ch01",
+                intensity=0.6,
+                still_prompt="Empty rain-slick tunnel stretching ahead beneath amber sodium bars.",
+                motion_prompt="Slow continuous glide forward along the wet floor.",
+                spec=ShotSpec(
+                    framing=Framing.WIDE,
+                    camera_angle=CameraAnglePreset.EYE_LEVEL,
+                    camera_move=CameraMove.SLOW_PUSH_IN,
+                    face_visibility=FaceVisibilityMode.NONE,
+                    mouth_state=MouthStateMode.NONE,
+                    still_scene=(
+                        "Empty rain-slick tunnel stretching ahead beneath amber sodium bars."
+                    ),
+                    motion_action="Slow continuous glide forward along the wet floor.",
+                ),
+                audio_slice=_slice(0.0, 4.0),
+                num_frames=96,
+            ),
+            Shot(
+                id="ch01_c02",
+                index=1,
+                start=4.0,
+                end=8.0,
+                type=ShotType.BROLL,
+                framing=Framing.CLOSE_UP,
+                section="Opening Drift",
+                chapter_id="ch01",
+                setting="ch01",
+                intensity=0.65,
+                still_prompt="Rippling puddle reflecting amber light bars along wet concrete.",
+                motion_prompt="Gentle ripples shimmer across the dark water surface.",
+                spec=ShotSpec(
+                    framing=Framing.CLOSE_UP,
+                    camera_angle=CameraAnglePreset.HIGH_ANGLE,
+                    camera_move=CameraMove.STATIC,
+                    face_visibility=FaceVisibilityMode.NONE,
+                    mouth_state=MouthStateMode.NONE,
+                    still_scene="Rippling puddle reflecting amber light bars along wet concrete.",
+                    motion_action="Gentle ripples shimmer across the dark water surface.",
+                ),
+                audio_slice=_slice(4.0, 8.0),
+                num_frames=96,
+            ),
+        ],
+    )
+
+    return [
+        (reg1_spec, reg1_manifest),
+        (reg2_spec, reg2_manifest),
+        (reg3_spec, reg3_manifest),
+    ]
+
+
 def build_suno_canary_brief_specs() -> list[dict[str, object]]:
     """Return structured inputs ready for ``mvdirector.planning.brief`` audio synthesis."""
     return [
@@ -876,10 +1444,37 @@ _SONG_HEADER_RE = re.compile(r"^(\d+)\.\s+(.+)$")
 _STYLE_HEADER_RE = re.compile(r"^STYLE PROMPT\s*[·\-:]\s*(.*)$", re.IGNORECASE)
 
 
-def load_song_sheet_tracks(path: Path, *, limit: int | None = None) -> list[ExternalSongEntry]:
-    """Parse songs with style prompts and tagged lyrics from an exported song-sheet text file."""
+_MAX_DOCX_XML_BYTES = 32 * 1024 * 1024
+
+
+def _read_song_sheet_lines(path: Path) -> list[str]:
+    """Read plain text or ``.docx`` paragraph lines from an external song sheet."""
+    if path.suffix.lower() == ".docx":
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        with zipfile.ZipFile(path) as archive:
+            info = archive.getinfo("word/document.xml")
+            if info.file_size > _MAX_DOCX_XML_BYTES:
+                raise ValueError(
+                    f"DOCX document.xml exceeds max allowed size ({_MAX_DOCX_XML_BYTES} bytes)."
+                )
+            with archive.open(info) as stream:
+                xml_bytes = stream.read(_MAX_DOCX_XML_BYTES + 1)
+            if len(xml_bytes) > _MAX_DOCX_XML_BYTES:
+                raise ValueError(
+                    f"DOCX document.xml decompressed size exceeds {_MAX_DOCX_XML_BYTES} bytes."
+                )
+        root = ET.fromstring(xml_bytes)
+        return [
+            "".join(node.text or "" for node in para.findall(".//w:t", ns)).rstrip("\r")
+            for para in root.findall(".//w:p", ns)
+        ]
     raw = path.read_text(encoding="utf-8-sig")
-    lines = [line.rstrip("\r") for line in raw.splitlines()]
+    return [line.rstrip("\r") for line in raw.splitlines()]
+
+
+def load_song_sheet_tracks(path: Path, *, limit: int | None = None) -> list[ExternalSongEntry]:
+    """Parse songs with style prompts and tagged lyrics from an exported ``.txt`` or ``.docx``."""
+    lines = _read_song_sheet_lines(path)
     entries: list[ExternalSongEntry] = []
 
     i = 0

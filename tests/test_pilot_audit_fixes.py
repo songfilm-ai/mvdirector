@@ -841,10 +841,16 @@ def test_clamped_lipsync_reconciles_medium_shot_and_waist_up_prose():
     )
     planner._apply_creative(shot, creative, bible)
     assert shot.framing is Framing.MEDIUM_CLOSE
-    assert "Medium close-up of Kaelen framed from the chest up" in shot.still_prompt
-    assert "Medium shot" not in shot.still_prompt
-    assert "waist up" not in shot.still_prompt
-    assert "bare feet" not in shot.still_prompt
+    assert shot.spec is not None and shot.spec.framing is Framing.MEDIUM_CLOSE
+    rendered = prompts.compose_still_prompt(
+        Manifest(title="Clamp", duration=4.0, fps=24, visual_bible=bible, shots=[shot]),
+        shot,
+    )
+    assert rendered.startswith("Medium close-up")
+    assert "Medium shot" not in rendered
+    assert "waist up" not in shot.still_prompt.lower()
+    assert "waist up" not in rendered.lower()
+    assert "bare feet" not in shot.still_prompt.lower()
 
 
 def test_extract_json_does_not_descend_into_nested_object_of_malformed_outer_json():

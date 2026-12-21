@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 from mvdirector.models import (
+    AssetKind,
     CameraAnglePreset,
     CameraMove,
     FaceVisibilityMode,
@@ -23,7 +25,7 @@ from mvdirector.models import (
     MouthStateMode,
     ShotType,
 )
-from mvdirector.planning.resolver import ResolvedShotIntent
+from mvdirector.planning.resolver import ClampRecord, ResolvedShotIntent
 
 if TYPE_CHECKING:
     from mvdirector.comfy.profiles import PromptDialectSpec
@@ -188,11 +190,29 @@ _DUPLICATE_FRAMING_LEAD_RE = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_START = r"(?:^|(?<=[.!?])\s+)"
+_POSSESSIVE_PRE_RE = re.compile(
+    r"(?:\b(?:his|her|their|my|our|your)|[A-Za-z0-9]['\u2019]s)\s+\Z",
+    re.IGNORECASE,
+)
 _FRAMING_LABEL = (
-    r"(?:(?:extreme|tight|macro)\s+close[- ]up(?:\s+shot)?|medium\s+close[- ]up(?:\s+shot)?|"
-    r"close[- ]up(?:\s+shot)?|extreme\s+wide(?:\s+shot)?|(?:establishing\s+)?wide\s+"
-    r"(?:(?:establishing|static|locked|still|steady|slow|cinematic|aerial)\s+){0,2}shot|"
-    r"establishing\s+shot|full[- ]body\s+shot|long\s+shot|medium\s+(?:wide\s+)?shot)"
+    r"(?:(?:extreme|tight|macro)\s+close[- ]up(?:\s+(?:shot|macro|view|frame))?|"
+    r"close[- ]up(?:\s+(?:macro|shot|view|frame))?|"
+    r"medium\s+close[- ]up(?:\s+(?:shot|view|frame))?|"
+    r"medium\s+close(?:\s+(?:shot|view|frame))?|"
+    r"extreme\s+wide(?:\s+(?:shot|view|frame))?|"
+    r"(?:one[- ]point(?:\s+perspective)?|symmetrical|low[- ]angle|high[- ]angle|"
+    r"static|locked[- ]off|overhead|establishing)\s+wide(?:\s+(?:shot|view|frame))?|"
+    r"wide[- ]angle(?:\s+head[- ]and[- ]shoulders)?\s+(?:shot|view|frame)|"
+    r"(?:establishing\s+)?wide\s+"
+    r"(?:(?:establishing|static|locked|still|steady|slow|cinematic|aerial)\s+){0,2}(?:shot|view|frame)|"
+    r"bird['\u2019]?s[- ]eye\s+(?:view|shot|frame)|"
+    r"vast\s+panoramic\s+(?:vista|view|shot)|"
+    r"establishing\s+(?:shot|view|frame)|"
+    r"full[- ]body(?:\s+(?:shot|view|frame))?|"
+    r"long\s+shot|mid[- ]shot|medium\s+(?:wide\s+)?(?:shot|view|frame)|"
+    r"(?:waist|chest)[- ]up(?:\s+(?:shot|view|frame))?|"
+    r"head[- ]and[- ]shoulders(?:\s+(?:shot|portrait|view|frame))?|"
+    r"tight\s+portrait|detail\s+(?:shot|view)|insert(?:\s+(?:shot|view)|(?=\s+of\b)))"
 )
 # Legacy prose often restates (or contradicts) the governed framing: "Framing is close_up.",
 # "A wide shot of the chamber...". The typed axis owns framing, so these labels are removed.
@@ -206,11 +226,37 @@ _PROSE_FRAMING_LEAD_RE = re.compile(
     + r"(?:\s+(?:of|showing|featuring|on|capturing))?[,:\s-]+",
     re.IGNORECASE,
 )
-
-
 _PROSE_FRAMING_INLINE_RE = re.compile(
     r"\b(?:(?:a|an|the)\s+)?" + _FRAMING_LABEL + r"\s+framing\b[,]?\s*", re.IGNORECASE
 )
+# Body-crop clauses owned by Framing; stripped from both still & motion prose (while preserving
+# possessive anatomical references such as "his/her/their/performer's head and shoulders").
+_PROSE_BODY_CROP_RE = re.compile(
+    r"(?:\b(?:framed|cropped)\s+)?\bfrom\s+(?:(?:the|his|her|their)\s+)?"
+    r"(?:upper\s+)?(?:waist|chest)\s+up\b[,]?\s*"
+    r"|\bframed\s+head[- ]and[- ]shoulders\b[,]?\s*"
+    r"|\bhead[- ]and[- ]shoulders\s+(?:shot|portrait|framing|view|crop)\b[,]?\s*"
+    r"|\bfull[- ]body(?:\s+(?:shot|view|frame|framing))?\b[,]?\s*",
+    re.IGNORECASE,
+)
+_PROSE_COLLARBONE_CROP_RE = re.compile(
+    r"(?:\b(?:framed|cropped)\s+)?\bfrom\s+just\s+above\s+"
+    r"(?:\S+\s+){1,5}to\s+"
+    r"(?:\S+\s+){0,4}collarbone\b[,]?\s*",
+    re.IGNORECASE,
+)
+
+
+def _scrub_prose_body_crops(text: str) -> str:
+    """Drop explicit body-crop phrases owned by ``Framing`` while keeping possessive anatomy."""
+    if not text:
+        return text
+    out = _PROSE_BODY_CROP_RE.sub("", text)
+    if "collarbone" in out.lower():
+        out = _PROSE_COLLARBONE_CROP_RE.sub("", out)
+    out = re.sub(r"\s+([,.;!?])", r"\1", out)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ,;:-")
+    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
 
 
 def _scrub_prose_framing(text: str) -> str:
@@ -220,17 +266,35 @@ def _scrub_prose_framing(text: str) -> str:
     out = _PROSE_FRAMING_SENTENCE_RE.sub(" ", humanize_schema_enums(text))
 
     def _lead(match: re.Match[str]) -> str:
+        # Guard possessive anatomical "His head and shoulders..." if ever at sentence start.
+        if _POSSESSIVE_PRE_RE.search(out[: match.start()]):
+            return match.group(0)
         return " " if match.start() > 0 else ""
 
     out = _PROSE_FRAMING_LEAD_RE.sub(_lead, out)
     out = _PROSE_FRAMING_INLINE_RE.sub("", out)
+    out = _scrub_prose_body_crops(out)
     out = re.sub(r"\s{2,}", " ", out).strip()
     # Re-capitalize sentence starts exposed by the removal.
     return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
 
 
 _DANGLING_TAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:a|an|the|with|of|and|or|to)\s*\Z", re.IGNORECASE
+    r"(?<![A-Za-z0-9-])(?:"
+    r"a|an|the|with|of|and|or|to|from|into|onto|toward|towards|against|beneath|beside|"
+    r"between|during|without|while|when|where|until|because|though|although|whereas|unless|"
+    r"his|her|their|its|my|our|your"
+    r")\s*\Z",
+    re.IGNORECASE,
+)
+# Incomplete trailing subordinate clause left by a mid-clause word cut (e.g. "...to the lens
+# while mist" or "...across the floor when the fog"). Preserves valid participial clauses such as
+# "while singing" and prepositional time phrases such as "before dawn".
+_DANGLING_SUBORDINATE_TAIL_RE = re.compile(
+    r"(?:,\s*|\s)(?:while|when|where|because|though|although|whereas|unless)\s+"
+    r"(?:(?:a|an|the|his|her|their|its|this|that|these|those|my|our|your)\s+)?"
+    r"(?!\w+ing\b)[A-Za-z][A-Za-z'-]*\s*\Z",
+    re.IGNORECASE,
 )
 _WEAK_SPIN_RE = re.compile(r"\b(?:rapid|fast|full[- ]body)\s+spin(?:ning)?\b", re.IGNORECASE)
 _WEAK_HANDOFF_RE = re.compile(r"\b(?:passes?|hands?\s+over|tosses?)\b", re.IGNORECASE)
@@ -315,12 +379,17 @@ def trim_prompt_cleanly(text: str, max_chars: int) -> str:
 
 
 def _strip_dangling_tail(text: str) -> str:
-    """Repeatedly drop trailing function words/punctuation left by a hard cut."""
+    """Repeatedly drop trailing function words and truncated subordinate fragments."""
     prev = None
     out = text.rstrip(" ,;:-")
     while out != prev:
         prev = out
-        out = _DANGLING_TAIL_RE.sub("", out).rstrip(" ,;:-")
+        candidate = _DANGLING_SUBORDINATE_TAIL_RE.sub("", out).rstrip(" ,;:-")
+        if candidate:
+            out = candidate
+        candidate = _DANGLING_TAIL_RE.sub("", out).rstrip(" ,;:-")
+        if candidate:
+            out = candidate
     return out
 
 
@@ -340,30 +409,212 @@ def _trim_words_cleanly(text: str, max_words: int) -> str:
     return _ensure_period(trimmed) if trimmed else _ensure_period(head)
 
 
+BudgetTier = Literal["governed", "refs", "identity", "action", "setting", "flavor"]
+
+_BUDGET_TIER_RANK: dict[BudgetTier, int] = {
+    "governed": 0,
+    "refs": 1,
+    "identity": 2,
+    "action": 3,
+    "setting": 4,
+    "flavor": 5,
+}
+
+
+@dataclass(frozen=True)
+class BudgetClause:
+    """One prompt clause annotated with its eviction priority tier."""
+
+    text: str
+    tier: BudgetTier
+    label: str = ""
+
+
+def fit_prompt_budget_with_report(
+    clauses: Sequence[BudgetClause | str],
+    *,
+    max_words: int,
+    max_chars: int | None = None,
+) -> tuple[str, list[ClampRecord]]:
+    """Pack clauses by priority tier within word and char budgets, reporting every drop.
+
+    Priority order: ``governed`` > ``refs`` > ``identity`` > ``action`` > ``setting`` > ``flavor``.
+    Admitted clauses are emitted in their original natural display order. Governed clauses are
+    never evicted by lower-tier prose; if governed clauses alone exceed ``max_words`` or
+    ``max_chars``, a ``governed_over_budget`` ``ClampRecord`` is emitted without exceeding
+    ``max_chars``.
+    """
+    normalized: list[tuple[int, BudgetTier, str, str, int]] = []
+    has_tiers = False
+    for raw_item in clauses:
+        if isinstance(raw_item, BudgetClause):
+            has_tiers = True
+            raw_text = raw_item.text
+            tier: BudgetTier = raw_item.tier
+            label = raw_item.label or raw_item.tier
+        else:
+            raw_text = raw_item
+            tier = "action"
+            label = "clause"
+        clause = _polish_hygiene(raw_text)
+        if not clause:
+            continue
+        clause = _ensure_period(clause)
+        words = len(clause.split())
+        normalized.append((len(normalized), tier, label, clause, words))
+
+    if not normalized:
+        return "", []
+
+    effective_max_words = max(1, int(max_words))
+    effective_max_chars: int | None = (
+        int(max_chars) if max_chars is not None and int(max_chars) > 0 else None
+    )
+
+    clamps: list[ClampRecord] = []
+    if not has_tiers:
+        # Backward-compatible sequential packing for bare list[str] callers.
+        kept_seq: list[str] = []
+        word_total = 0
+        for _, _, label, clause, words in normalized:
+            if kept_seq and word_total + words > effective_max_words:
+                clamps.append(
+                    ClampRecord(
+                        axis=f"budget:{label}",
+                        requested=f"{words}w",
+                        clamped_to="dropped",
+                        constraint="prompt_budget",
+                        reason=f"Dropped clause ({words}w) to fit {effective_max_words}w budget.",
+                    )
+                )
+                continue
+            kept_seq.append(clause)
+            word_total += words
+        joined = _polish_hygiene(" ".join(kept_seq))
+        if word_total > effective_max_words:
+            joined = _trim_words_cleanly(joined, effective_max_words)
+        if effective_max_chars is not None and len(joined) > effective_max_chars:
+            joined = trim_prompt_cleanly(joined, effective_max_chars)
+        return joined, clamps
+
+    # Priority-ordered admission preserving original display order on output.
+    ordered_by_priority = sorted(
+        normalized,
+        key=lambda item: (_BUDGET_TIER_RANK[item[1]], item[0]),
+    )
+    admitted: list[tuple[int, BudgetTier, str, str, int]] = []
+    word_total = 0
+    char_total = 0
+
+    for item in ordered_by_priority:
+        idx, tier, label, clause, words = item
+        sep_chars = 1 if admitted else 0
+        added_chars = len(clause) + sep_chars
+        fits_words = (word_total + words) <= effective_max_words
+        fits_chars = (
+            effective_max_chars is None or (char_total + added_chars) <= effective_max_chars
+        )
+
+        if fits_words and fits_chars:
+            admitted.append(item)
+            word_total += words
+            char_total += added_chars
+            continue
+
+        if tier == "governed":
+            clamps.append(
+                ClampRecord(
+                    axis=f"budget:{label}",
+                    requested=f"{words}w/{len(clause)}c",
+                    clamped_to="governed_over_budget",
+                    constraint="prompt_budget",
+                    reason=(
+                        f"Governed clause {label!r} ({words}w/{len(clause)}c) exceeded "
+                        f"budget ({effective_max_words}w/{effective_max_chars or 'unbounded'}c)."
+                    ),
+                )
+            )
+            if not admitted:
+                # Never return an empty prompt when even the first governed clause is oversized.
+                trimmed = _trim_words_cleanly(clause, effective_max_words)
+                if effective_max_chars is not None and len(trimmed) > effective_max_chars:
+                    trimmed = trim_prompt_cleanly(trimmed, effective_max_chars)
+                if trimmed:
+                    admitted.append((idx, tier, label, trimmed, len(trimmed.split())))
+                    word_total = len(trimmed.split())
+                    char_total = len(trimmed)
+            continue
+
+        # Trim oversized action clauses (or the sole clause when nothing is admitted yet) to fit the
+        # remaining budget rather than discarding the entire scene/motion description.
+        rem_words = effective_max_words - word_total
+        rem_chars = (
+            (effective_max_chars - char_total - sep_chars)
+            if effective_max_chars is not None
+            else None
+        )
+        can_trim_action = (
+            (tier == "action" or not admitted)
+            and rem_words >= (1 if not admitted else 6)
+            and (rem_chars is None or rem_chars >= (12 if not admitted else 36))
+        )
+        if can_trim_action:
+            trimmed = _trim_words_cleanly(clause, rem_words)
+            if rem_chars is not None and len(trimmed) > rem_chars:
+                trimmed = trim_prompt_cleanly(trimmed, rem_chars)
+            trimmed_words = len(trimmed.split())
+            if (
+                trimmed
+                and trimmed_words <= rem_words
+                and (rem_chars is None or len(trimmed) <= rem_chars)
+            ):
+                admitted.append((idx, tier, label, trimmed, trimmed_words))
+                word_total += trimmed_words
+                char_total += len(trimmed) + sep_chars
+                clamps.append(
+                    ClampRecord(
+                        axis=f"budget:{label}",
+                        requested=f"{words}w",
+                        clamped_to=f"trimmed:{trimmed_words}w",
+                        constraint="prompt_budget",
+                        reason=(
+                            f"Trimmed {tier} clause {label!r} ({words}w -> {trimmed_words}w) "
+                            f"to fit remaining {effective_max_words}w/"
+                            f"{effective_max_chars or 'unbounded'}c budget."
+                        ),
+                    )
+                )
+                continue
+
+        clamps.append(
+            ClampRecord(
+                axis=f"budget:{label}",
+                requested=f"{words}w",
+                clamped_to="dropped",
+                constraint="prompt_budget",
+                reason=(
+                    f"Dropped {tier} clause {label!r} ({words}w) to preserve higher-priority "
+                    f"clauses within {effective_max_words}w/"
+                    f"{effective_max_chars or 'unbounded'}c budget."
+                ),
+            )
+        )
+
+    admitted.sort(key=lambda item: item[0])
+    joined = _polish_hygiene(" ".join(item[3] for item in admitted))
+    if effective_max_chars is not None and len(joined) > effective_max_chars:
+        joined = trim_prompt_cleanly(joined, effective_max_chars)
+    return joined, clamps
+
+
 def fit_prompt_budget(
-    clauses: Sequence[str],
+    clauses: Sequence[BudgetClause | str],
     *,
     max_words: int,
     max_chars: int | None = None,
 ) -> str:
     """Assemble priority-ordered clauses within word and character budgets cleanly."""
-    kept: list[str] = []
-    word_total = 0
-    for raw in clauses:
-        clause = _polish_hygiene(raw)
-        if not clause:
-            continue
-        clause = _ensure_period(clause)
-        words = len(clause.split())
-        if kept and word_total + words > max_words:
-            continue
-        kept.append(clause)
-        word_total += words
-    joined = _polish_hygiene(" ".join(kept))
-    if word_total > max_words:
-        joined = _trim_words_cleanly(joined, max_words)
-    if max_chars is not None and len(joined) > max_chars:
-        joined = trim_prompt_cleanly(joined, max_chars)
+    joined, _ = fit_prompt_budget_with_report(clauses, max_words=max_words, max_chars=max_chars)
     return joined
 
 
@@ -388,6 +639,7 @@ def still_ref_role_description(
     fallback_wardrobe: bool = False,
     shows_performers: bool = True,
     characters: Sequence[object] = (),
+    hands_detail: bool = False,
 ) -> str | None:
     """Describe one attached reference slot using its exact bound workflow role name."""
 
@@ -400,6 +652,12 @@ def still_ref_role_description(
 
     if role_name == "reference_image":
         cname = _char_name(0)
+        if hands_detail:
+            label = f"{cname}'s" if cname else "the subject's"
+            return (
+                f"{label} appearance (skin tone and sleeve/wrist detail only; "
+                "hands-only framing with face and head out of frame)"
+            )
         if fallback_wardrobe:
             label = f"{cname}'s" if cname else "the subject's"
             return f"{label} face and hair (wearing the outfit described above)"
@@ -432,9 +690,9 @@ def still_ref_role_description(
     if role_name == "sketch_image":
         return "the rough spatial composition layout sketch"
     if role_name == "set_spot_image":
-        return "the spatial spot plate"
+        return "the spatial spot plate for location lighting and placement"
     if role_name == "grade_ref_image":
-        return "the color grade reference"
+        return "the color grade reference (match palette, contrast, and tonal look)"
     if role_name.startswith("reference_image_") and role_name.endswith("_face"):
         idx_str = role_name.removeprefix("reference_image_").removesuffix("_face")
         slot_num = int(idx_str) - 1 if idx_str.isdigit() else -1
@@ -446,6 +704,12 @@ def still_ref_role_description(
         idx_str = role_name.removeprefix("reference_image_")
         slot_num = int(idx_str) - 1 if idx_str.isdigit() else -1
         cname = _char_name(slot_num)
+        if hands_detail:
+            label = f"{cname}'s" if cname else f"performer #{idx_str}'s"
+            return (
+                f"{label} appearance (skin tone and sleeve/wrist detail only; "
+                "hands-only framing with face and head out of frame)"
+            )
         if cname:
             return f"{cname}'s appearance and wardrobe"
         return f"performer #{idx_str}'s face, hair, and wardrobe"
@@ -474,6 +738,7 @@ def _render_references(
     characters: Sequence[object] = (),
     for_motion: bool = False,
     plate_attached: bool = False,
+    hands_detail: bool = False,
 ) -> str:
     clean_sketch = sketch_guidance.strip()
     active: list[tuple[str, str]] = []
@@ -492,6 +757,7 @@ def _render_references(
             fallback_wardrobe=fallback_wardrobe,
             shows_performers=shows_performers,
             characters=characters,
+            hands_detail=hands_detail,
         )
         if desc is not None:
             active.append((role, desc))
@@ -642,7 +908,23 @@ def _render_props_clause(resolved: ResolvedShotIntent) -> str:
     return "Featured props: " + "; ".join(items)
 
 
-def render_still_prompt(
+_STILL_SECTION_TIERS: dict[str, BudgetTier] = {
+    "framing": "governed",
+    "diegetic": "governed",
+    "preservation": "governed",
+    "refs": "refs",
+    "character": "identity",
+    "props": "identity",
+    "scene": "action",
+    "setting": "setting",
+    "lighting": "setting",
+    "style": "setting",
+    "rules": "flavor",
+    "cue": "flavor",
+}
+
+
+def render_still_prompt_with_report(
     resolved: ResolvedShotIntent,
     *,
     dialect: PromptDialectSpec | None = None,
@@ -653,8 +935,8 @@ def render_still_prompt(
     sketch_guidance: str = "",
     prompt_cue: str | None = None,
     aspect: str = "16:9",
-) -> str:
-    """Compile a ``ResolvedShotIntent`` into a budgeted, contradiction-free still prompt."""
+) -> tuple[str, list[ClampRecord]]:
+    """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
     max_words = dialect.still_word_budget if dialect is not None else 135
     max_chars = dialect.max_prompt_chars if dialect is not None else None
     weak_at = dialect.weak_at if dialect is not None else ()
@@ -662,7 +944,7 @@ def render_still_prompt(
     # Explicit raw override bypasses structured re-synthesis (still sanitized & char-capped).
     if resolved.raw_still_override:
         raw_out = _polish_hygiene(resolved.raw_still_override)
-        return trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out
+        return (trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out), []
 
     notation = (
         (dialect.reference_notation if dialect is not None and dialect.reference_notation else None)
@@ -729,7 +1011,11 @@ def render_still_prompt(
     )
     setting_clause = ""
     if not has_set_plate:
-        if resolved.framing is Framing.CLOSE_UP and resolved.shot_type is ShotType.BROLL:
+        if resolved.framing is Framing.CLOSE_UP and (
+            resolved.shot_type is ShotType.BROLL
+            or resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL
+            or resolved.is_tight_insert
+        ):
             if resolved.set_name:
                 setting_clause = f"Setting: {resolved.set_name}"
         elif resolved.set_description:
@@ -758,6 +1044,7 @@ def render_still_prompt(
         characters=resolved.characters,
         for_motion=False,
         plate_attached=resolved.plate_attached,
+        hands_detail=(resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL),
     )
     has_character_ref = bool(
         bound_references
@@ -816,19 +1103,52 @@ def render_still_prompt(
         if (dialect and dialect.field_order)
         else DEFAULT_STILL_FIELD_ORDER
     )
-    ordered_clauses: list[str] = []
+    ordered_clauses: list[BudgetClause] = []
     seen_keys: set[str] = set()
     for key in (*order, *DEFAULT_STILL_FIELD_ORDER):
         if key in seen_keys or key not in sections:
             continue
         seen_keys.add(key)
         if sections[key]:
-            ordered_clauses.append(sections[key])
+            ordered_clauses.append(
+                BudgetClause(
+                    text=sections[key],
+                    tier=_STILL_SECTION_TIERS.get(key, "flavor"),
+                    label=key,
+                )
+            )
 
-    return fit_prompt_budget(ordered_clauses, max_words=max_words, max_chars=max_chars)
+    return fit_prompt_budget_with_report(ordered_clauses, max_words=max_words, max_chars=max_chars)
 
 
-def render_motion_prompt(
+def render_still_prompt(
+    resolved: ResolvedShotIntent,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
+    fallback_wardrobe: bool = False,
+    sketch_guidance: str = "",
+    prompt_cue: str | None = None,
+    aspect: str = "16:9",
+) -> str:
+    """Compile a ``ResolvedShotIntent`` into a budgeted, contradiction-free still prompt."""
+    rendered, _ = render_still_prompt_with_report(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        reference_notation=reference_notation,
+        fallback_wardrobe=fallback_wardrobe,
+        sketch_guidance=sketch_guidance,
+        prompt_cue=prompt_cue,
+        aspect=aspect,
+    )
+    return rendered
+
+
+def render_motion_prompt_with_report(
     resolved: ResolvedShotIntent,
     *,
     dialect: PromptDialectSpec | None = None,
@@ -839,41 +1159,61 @@ def render_motion_prompt(
     include_lyrics: bool = False,
     single_take: bool = True,
     prompt_cue: str | None = None,
-) -> str:
-    """Compile a ``ResolvedShotIntent`` into a tight, budgeted (35-70w) motion prompt."""
+    char_ref_videos: Sequence[tuple[str, bool]] = (),
+) -> tuple[str, list[ClampRecord]]:
+    """Compile a ``ResolvedShotIntent`` into a priority-budgeted motion prompt + drop report."""
     base_words = dialect.motion_word_budget if dialect is not None else 60
-    extra_ref_words = (
-        10 * len(bound_references) if (bound_references and len(bound_references) > 3) else 0
-    )
+    total_ref_count = len(bound_references or ()) + len(char_ref_videos)
+    extra_ref_words = 10 * total_ref_count if total_ref_count > 3 else 0
     max_words = base_words + extra_ref_words
     max_chars = dialect.max_prompt_chars if dialect is not None else None
     weak_at = dialect.weak_at if dialect is not None else ()
 
     if resolved.raw_motion_override:
         raw_out = _polish_hygiene(resolved.raw_motion_override)
-        return trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out
+        return (trim_prompt_cleanly(raw_out, max_chars) if max_chars else raw_out), []
 
-    clauses: list[str] = []
+    clauses: list[BudgetClause] = []
 
     # 1. Bounded subject action prose (softened by weak_at capabilities if declared).
-    action = _apply_weak_at_degradation(resolved.motion_action, weak_at)
+    action = _scrub_prose_body_crops(_apply_weak_at_degradation(resolved.motion_action, weak_at))
     if action:
-        clauses.append(action)
+        clauses.append(BudgetClause(text=action, tier="action", label="motion_action"))
 
-    # 2. Typed vocal/mouth clause (no open-vowel mandate, no forced calm pacing, no "No music.").
+    # 2. Typed vocal/mouth clause (governed — never evicted by prose/lyrics).
     if resolved.mouth_state is MouthStateMode.SINGING:
-        clauses.append("Performer sings naturally in sync with the vocal phrasing.")
+        clauses.append(
+            BudgetClause(
+                text="Performer sings naturally in sync with the vocal phrasing.",
+                tier="governed",
+                label="mouth_state",
+            )
+        )
         if resolved.lyrics and (
             has_audio_video
             or include_lyrics
             or (dialect is not None and dialect.append_av_lyrics_tag)
         ):
             safe_lyrics = resolved.lyrics.replace('"', "'").replace(" / ", " ... ")
-            clauses.append(f'The song lyrics are: "{safe_lyrics}".')
+            clauses.append(
+                BudgetClause(
+                    text=f'The song lyrics are: "{safe_lyrics}".',
+                    tier="action",
+                    label="lyrics",
+                )
+            )
         if resolved.beat_rest_note:
-            clauses.append(resolved.beat_rest_note)
+            clauses.append(
+                BudgetClause(text=resolved.beat_rest_note, tier="action", label="beat_rest")
+            )
     elif resolved.mouth_state is MouthStateMode.SUBTLE_HUM:
-        clauses.append("Performer moves gently with subtle relaxed lip phrasing.")
+        clauses.append(
+            BudgetClause(
+                text="Performer moves gently with subtle relaxed lip phrasing.",
+                tier="governed",
+                label="mouth_state",
+            )
+        )
     elif (
         resolved.mouth_state is MouthStateMode.CLOSED
         and resolved.shot_type.shows_singer
@@ -881,19 +1221,43 @@ def render_motion_prompt(
         not in (FaceVisibilityMode.HANDS_DETAIL, FaceVisibilityMode.REAR)
     ):
         if len(resolved.characters) >= 2:
-            clauses.append("Keep all subjects' mouths relaxed and closed throughout.")
+            clauses.append(
+                BudgetClause(
+                    text="Keep all subjects' mouths relaxed and closed throughout.",
+                    tier="governed",
+                    label="mouth_state",
+                )
+            )
         else:
-            clauses.append("Mouth remains closed; no singing.")
+            clauses.append(
+                BudgetClause(
+                    text="Mouth remains closed; no singing.",
+                    tier="governed",
+                    label="mouth_state",
+                )
+            )
 
     if resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL:
         clauses.append(
-            "Keep framing tightly locked on the hands and focal object from the opening frame; "
-            "do not pull back or tilt up to reveal any face or torso."
+            BudgetClause(
+                text=(
+                    "Keep framing tightly locked on the hands and focal object from the opening "
+                    "frame; do not pull back or tilt up to reveal any face or torso."
+                ),
+                tier="governed",
+                label="hands_detail_lock",
+            )
         )
     elif resolved.shot_type is ShotType.BROLL and resolved.props:
         prop_names = ", ".join(p.name.strip() for p in resolved.props[:2] if p.name.strip())
         if prop_names:
-            clauses.append(f"Keep the {prop_names} clearly visible inside the frame throughout.")
+            clauses.append(
+                BudgetClause(
+                    text=f"Keep the {prop_names} clearly visible inside the frame throughout.",
+                    tier="governed",
+                    label="broll_prop_lock",
+                )
+            )
 
     # 3. Single governed camera move clause (never contradicts static/dynamic).
     cam_clause = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
@@ -905,82 +1269,165 @@ def render_motion_prompt(
         # Prose already owns the camera axis: never contradict it or repeat it.
         cam_clause = ""
     if cam_clause:
-        clauses.append(cam_clause)
+        clauses.append(BudgetClause(text=cam_clause, tier="governed", label="camera_move"))
 
-    # 4. Reference bindings if provided (in video tags mode, @image1 is the starting still frame).
+    # 4. Reference bindings (refs priority — includes spot, grade, char turnarounds, previz,
+    #    driving, and trailing context video so runner never concatenates post-render text).
     notation = (
         (dialect.reference_notation if dialect is not None and dialect.reference_notation else None)
         or reference_notation
         or "prose"
     )
-    _video_roles = ("previz_video", "driving_video", "reference_video")
-    if notation == "tags" and (bound_references or has_audio_video):
+    if notation == "tags" and (bound_references or has_audio_video or char_ref_videos):
         if has_audio_video:
-            clauses.append("Animate starting from @image1 in time with the vocal in @video1.")
-        else:
-            clauses.append("Animate starting from @image1.")
-        if bound_references:
-            img_parts: list[str] = []
-            vid_parts: list[str] = []
-            img_slot = 1
-            vid_slot = 1 if has_audio_video else 0
-            for role in bound_references:
-                if role == "previz_video":
-                    vid_slot += 1
-                    vid_parts.append(f"@video{vid_slot} is the previz blocking video")
-                    continue
-                if role == "driving_video":
-                    vid_slot += 1
-                    vid_parts.append(f"@video{vid_slot} is the driving motion video")
-                    continue
-                if role == "reference_video" or role.startswith("reference_video_"):
-                    vid_slot += 1
-                    idx_s = role.removeprefix("reference_video_") if "_" in role else "1"
-                    c_idx = int(idx_s) - 1 if idx_s.isdigit() else 0
-                    cname = (
-                        resolved.characters[c_idx].name
-                        if 0 <= c_idx < len(resolved.characters) and resolved.characters[c_idx].name
-                        else f"performer #{c_idx + 1}"
-                    )
-                    vid_parts.append(f"@video{vid_slot} shows {cname}'s turnaround reference video")
-                    continue
-                desc = still_ref_role_description(
-                    role,
-                    prop_name=(bound_prop_names or {}).get(role),
-                    shows_performers=resolved.shot_type.shows_singer,
-                    characters=resolved.characters,
+            clauses.append(
+                BudgetClause(
+                    text="Animate starting from @image1 in time with the vocal in @video1.",
+                    tier="refs",
+                    label="refs_start",
                 )
-                if desc is None:
-                    continue
-                img_slot += 1
-                img_parts.append(f"@image{img_slot} shows {desc}")
-            if img_parts:
-                clauses.append("; ".join(img_parts))
-            if vid_parts:
-                clauses.append("; ".join(vid_parts))
-            if "previz_video" in bound_references and resolved.previz_mapping:
-                clauses.append(f"Stand-in mapping: {resolved.previz_mapping}")
-    elif bound_references:
+            )
+        else:
+            clauses.append(
+                BudgetClause(
+                    text="Animate starting from @image1.",
+                    tier="refs",
+                    label="refs_start",
+                )
+            )
+        img_parts: list[str] = []
+        vid_parts: list[str] = []
+        img_slot = 1
+        vid_slot = 1 if has_audio_video else 0
+        for char_label, reused_base in char_ref_videos:
+            vid_slot += 1
+            if reused_base:
+                vid_parts.append(
+                    f"@video{vid_slot} shows {char_label}'s turnaround reference video: "
+                    f"prioritize facial identity and natural movement from @video{vid_slot} "
+                    "while wearing the outfit shown in the state reference sheet and @image1"
+                )
+            else:
+                vid_parts.append(
+                    f"@video{vid_slot} shows {char_label}'s turnaround reference video: "
+                    "match their facial identity, hair, and natural movement"
+                )
+        for role in bound_references or ():
+            if role == "previz_video":
+                vid_slot += 1
+                vid_parts.append(
+                    f"@video{vid_slot} is the previz blocking video: follow its camera "
+                    "movement, timing, and staging"
+                )
+                continue
+            if role == "driving_video":
+                vid_slot += 1
+                vid_parts.append(
+                    f"@video{vid_slot} is the driving motion video: follow its motion "
+                    "trajectory and timing"
+                )
+                continue
+            if role == "context_video":
+                vid_slot += 1
+                vid_parts.append(
+                    f"@video{vid_slot} provides the preceding shot's trailing context video: "
+                    "continue seamlessly from its motion, lighting, and room geometry"
+                )
+                continue
+            if role == "reference_video" or role.startswith("reference_video_"):
+                vid_slot += 1
+                idx_s = role.removeprefix("reference_video_") if "_" in role else "1"
+                c_idx = int(idx_s) - 1 if idx_s.isdigit() else 0
+                cname = (
+                    resolved.characters[c_idx].name
+                    if 0 <= c_idx < len(resolved.characters) and resolved.characters[c_idx].name
+                    else f"performer #{c_idx + 1}"
+                )
+                vid_parts.append(f"@video{vid_slot} shows {cname}'s turnaround reference video")
+                continue
+            desc = still_ref_role_description(
+                role,
+                prop_name=(bound_prop_names or {}).get(role),
+                shows_performers=resolved.shot_type.shows_singer,
+                characters=resolved.characters,
+                hands_detail=(resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL),
+            )
+            if desc is None:
+                continue
+            img_slot += 1
+            img_parts.append(f"@image{img_slot} shows {desc}")
+        if img_parts:
+            clauses.append(BudgetClause(text="; ".join(img_parts), tier="refs", label="refs_img"))
+        if vid_parts:
+            clauses.append(BudgetClause(text="; ".join(vid_parts), tier="refs", label="refs_vid"))
+        if bound_references and "previz_video" in bound_references and resolved.previz_mapping:
+            clauses.append(
+                BudgetClause(
+                    text=f"Stand-in mapping: {resolved.previz_mapping}",
+                    tier="refs",
+                    label="previz_mapping",
+                )
+            )
+    elif bound_references or char_ref_videos:
+        extra_video_notes: list[str] = []
+        image_only_roles: list[str] = []
+        for role in bound_references or ():
+            if role == "driving_video":
+                extra_video_notes.append(
+                    "Follow the motion trajectory and timing from the attached driving video."
+                )
+            elif role == "context_video":
+                extra_video_notes.append(
+                    "Continue seamlessly from the motion, lighting, and room geometry of the "
+                    "preceding context video."
+                )
+            else:
+                image_only_roles.append(role)
+        for char_label, reused_base in char_ref_videos:
+            if reused_base:
+                extra_video_notes.append(
+                    f"Prioritize {char_label}'s facial identity and natural movement from the "
+                    "base turnaround reference video while wearing the outfit shown in the "
+                    "state reference sheet."
+                )
         refs_clause = _render_references(
-            bound_references,
+            image_only_roles,
             bound_prop_names=bound_prop_names,
             notation=notation,
             shows_performers=resolved.shot_type.shows_singer,
             characters=resolved.characters,
             for_motion=True,
+            hands_detail=(resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL),
         )
         if refs_clause:
-            clauses.append(refs_clause)
-        if "previz_video" in bound_references and resolved.previz_mapping:
-            clauses.append(f"Stand-in mapping: {resolved.previz_mapping}")
-    del _video_roles
+            clauses.append(BudgetClause(text=refs_clause, tier="refs", label="refs"))
+        if extra_video_notes:
+            clauses.append(
+                BudgetClause(text=" ".join(extra_video_notes), tier="refs", label="refs_video")
+            )
+        if bound_references and "previz_video" in bound_references and resolved.previz_mapping:
+            clauses.append(
+                BudgetClause(
+                    text=f"Stand-in mapping: {resolved.previz_mapping}",
+                    tier="refs",
+                    label="previz_mapping",
+                )
+            )
 
     if resolved.palette_mode_cue:
-        clauses.append(f"Maintain {resolved.palette_mode_cue}.")
+        clauses.append(
+            BudgetClause(
+                text=f"Maintain {resolved.palette_mode_cue}.",
+                tier="flavor",
+                label="palette_mode",
+            )
+        )
 
-    if resolved.shot_type.shows_singer:
+    if (
+        resolved.shot_type.shows_singer
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    ):
         hide_frontal_invariants = resolved.face_visibility in (
-            FaceVisibilityMode.HANDS_DETAIL,
             FaceVisibilityMode.REAR,
             FaceVisibilityMode.SILHOUETTE,
         )
@@ -999,27 +1446,117 @@ def render_motion_prompt(
         else:
             pinned = [c.invariants.strip() for c in resolved.characters if c.invariants.strip()]
         if pinned:
-            clauses.append(f"Always: {'; '.join(dict.fromkeys(pinned))}")
+            clauses.append(
+                BudgetClause(
+                    text=f"Always: {'; '.join(dict.fromkeys(pinned))}",
+                    tier="governed",
+                    label="invariants",
+                )
+            )
 
-    # 5. Optional active rules + continuity + dialect motion cue (compact, within 35-70w budget).
+    # 5. Optional active rules + continuity + dialect motion cue.
     if resolved.active_rules:
-        clauses.append(" ".join(resolved.active_rules[:3]))
+        clauses.append(
+            BudgetClause(text=" ".join(resolved.active_rules[:3]), tier="flavor", label="rules")
+        )
     if resolved.allow_cuts:
         clauses.append(
-            "Hard cuts between distinct camera angles preserving opening frame identity "
-            "and setting."
+            BudgetClause(
+                text=(
+                    "Hard cuts between distinct camera angles preserving opening frame identity "
+                    "and setting."
+                ),
+                tier="setting",
+                label="continuity",
+            )
         )
     elif single_take:
-        clauses.append("Single continuous shot preserving opening frame identity and setting.")
+        clauses.append(
+            BudgetClause(
+                text="Single continuous shot preserving opening frame identity and setting.",
+                tier="setting",
+                label="continuity",
+            )
+        )
     effective_cue = (
         prompt_cue
         if prompt_cue is not None
         else (dialect.motion_cue if dialect is not None else None)
     )
     if effective_cue:
-        clauses.append(effective_cue)
+        clauses.append(BudgetClause(text=effective_cue, tier="flavor", label="cue"))
 
-    return fit_prompt_budget(clauses, max_words=max_words, max_chars=max_chars)
+    return fit_prompt_budget_with_report(clauses, max_words=max_words, max_chars=max_chars)
+
+
+def render_motion_prompt(
+    resolved: ResolvedShotIntent,
+    *,
+    dialect: PromptDialectSpec | None = None,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    reference_notation: str | None = None,
+    has_audio_video: bool = False,
+    include_lyrics: bool = False,
+    single_take: bool = True,
+    prompt_cue: str | None = None,
+    char_ref_videos: Sequence[tuple[str, bool]] = (),
+) -> str:
+    """Compile a ``ResolvedShotIntent`` into a tight, budgeted (35-70w) motion prompt."""
+    rendered, _ = render_motion_prompt_with_report(
+        resolved,
+        dialect=dialect,
+        bound_references=bound_references,
+        bound_prop_names=bound_prop_names,
+        reference_notation=reference_notation,
+        has_audio_video=has_audio_video,
+        include_lyrics=include_lyrics,
+        single_take=single_take,
+        prompt_cue=prompt_cue,
+        char_ref_videos=char_ref_videos,
+    )
+    return rendered
+
+
+def render_semantic_qc_prompt(
+    resolved: ResolvedShotIntent,
+    *,
+    kind: AssetKind | None = None,
+) -> str:
+    """Render a slot-free semantic description for Vision QC (zero ``@imageN`` / ``Picture N``)."""
+    parts: list[str] = []
+    framing_label = _FRAMING_PHRASES.get(resolved.framing, resolved.framing.value)
+    angle_phrase = _ANGLE_PHRASES.get(resolved.camera_angle, "")
+    face_phrase = _FACE_VISIBILITY_PHRASES.get(resolved.face_visibility, "")
+    header = ", ".join(p for p in (framing_label, angle_phrase, face_phrase) if p)
+    if header:
+        parts.append(_ensure_period(header))
+    if resolved.raw_still_override:
+        parts.append(_ensure_period(_polish_hygiene(resolved.raw_still_override)))
+    elif resolved.still_scene:
+        parts.append(_ensure_period(_polish_hygiene(resolved.still_scene)))
+    if kind is not AssetKind.STILL:
+        if resolved.raw_motion_override:
+            parts.append(_ensure_period(_polish_hygiene(resolved.raw_motion_override)))
+        else:
+            motion_text = _polish_hygiene(resolved.motion_action) if resolved.motion_action else ""
+            if motion_text:
+                parts.append(_ensure_period(motion_text))
+            cam_phrase = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
+            if (
+                cam_phrase
+                and _camera_move_is_soft_static(resolved)
+                and (
+                    _prose_moves_camera(motion_text)
+                    or _PROSE_STATIC_CAMERA_RE.search(motion_text or "")
+                )
+            ):
+                cam_phrase = ""
+            if cam_phrase:
+                parts.append(_ensure_period(cam_phrase))
+    if resolved.diegetic_text:
+        parts.append(f'Diegetic text: "{resolved.diegetic_text}".')
+    return _polish_hygiene(" ".join(parts))
 
 
 def render_end_frame_prompt(

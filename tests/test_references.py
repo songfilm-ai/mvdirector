@@ -546,10 +546,22 @@ def test_lock_commands_update_the_manifest(project, staged, tmp_path):
 
 
 def spec_for(staged, framing):
-    shot = staged.shot("s002").model_copy(
+    base = staged.shot("s002")
+    spec = (
+        base.spec.model_copy(
+            update={
+                "framing": framing,
+                "still_scene": "The singer performs directly to camera, restrained mood.",
+            }
+        )
+        if base.spec is not None
+        else None
+    )
+    shot = base.model_copy(
         update={
             "framing": framing,
             "still_prompt": "The singer performs directly to camera, restrained mood.",
+            "spec": spec,
         }
     )
     return vision.VisionJudge.specification(shot, staged)
