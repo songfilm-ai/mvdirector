@@ -239,6 +239,72 @@ def validate_anchor_asset_id(value: str, label: str = "anchor asset id") -> str:
     return validate_safe_id(value, label)
 
 
+_EXCLUSION_CONJUNCTIONS = frozenset({"and", "or", "&"})
+
+
+def _split_exclusion_parts(normalized_lower: str) -> list[str]:
+    """Split a whitespace-normalized lowercase exclusion phrase on interior conjunctions."""
+    tokens = normalized_lower.split()
+    parts: list[str] = []
+    current: list[str] = []
+    last_idx = len(tokens) - 1
+    for idx, tok in enumerate(tokens):
+        if (
+            tok in _EXCLUSION_CONJUNCTIONS
+            and current
+            and current[-1] not in _EXCLUSION_CONJUNCTIONS
+            and idx < last_idx
+            and tokens[idx + 1] not in _EXCLUSION_CONJUNCTIONS
+        ):
+            parts.append(" ".join(current))
+            current = []
+        else:
+            current.append(tok)
+    if current:
+        parts.append(" ".join(current))
+    return parts
+
+
+def dedupe_exclusions(
+    items: Sequence[str],
+    *,
+    core_fn: Any = None,
+) -> list[str]:
+    """Deduplicate exclusion phrases and drop compound entries whose parts already appear.
+
+    Example: ``["cash and jewelry", "cash", "jewelry"]`` -> ``["cash", "jewelry"]``.
+    """
+    normalized: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in items:
+        norm = " ".join(raw.split())
+        if not norm:
+            continue
+        core = core_fn(norm) if core_fn is not None else norm
+        key = " ".join(str(core).split()).casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        normalized.append((norm, key))
+
+    atomic_keys: set[str] = {key for _, key in normalized if len(_split_exclusion_parts(key)) == 1}
+    if not atomic_keys:
+        return [norm for norm, _ in normalized]
+
+    out: list[str] = []
+    for norm, key in normalized:
+        parts = _split_exclusion_parts(key)
+        if len(parts) >= 2:
+            part_keys = [
+                " ".join(str(core_fn(p) if core_fn is not None else p).split()).casefold()
+                for p in parts
+            ]
+            if part_keys and all(pk in atomic_keys for pk in part_keys):
+                continue
+        out.append(norm)
+    return out
+
+
 def normalize_exclusions(raw: Any) -> list[str]:
     """Normalize a string or sequence of exclusion items into deduplicated phrases."""
     if raw is None:
@@ -249,19 +315,12 @@ def normalize_exclusions(raw: Any) -> list[str]:
         items = list(raw)
     else:
         raise ValueError("exclusions must be a string or list of strings.")
-    cleaned: list[str] = []
-    seen: set[str] = set()
+    raw_strings: list[str] = []
     for item in items:
         if not isinstance(item, str):
             raise ValueError("exclusions entries must be strings.")
-        norm = " ".join(item.split())
-        if not norm:
-            continue
-        key = norm.casefold()
-        if key not in seen:
-            seen.add(key)
-            cleaned.append(norm)
-    return cleaned
+        raw_strings.append(item)
+    return dedupe_exclusions(raw_strings)
 
 
 def accept_do_not_show_alias(data: Any) -> Any:
@@ -349,8 +408,8 @@ class LyricLine(StrictModel):
     section: str | None = None
     start: float | None = None
     end: float | None = None
-    # "aligned" = from word timestamps, "estimated" = spread over vocal activity.
-    timing_source: Literal["aligned", "estimated", "none"] = "none"
+    # "aligned" = from word timestamps, "manual" = user section override, "estimated" = spread.
+    timing_source: Literal["aligned", "estimated", "manual", "none"] = "none"
 
 
 class AudioCues(StrictModel):
@@ -450,6 +509,13 @@ class TrackProfile(StrictModel):
     vocal_mode: VocalMode = Field(
         default="solo",
         description="Primary vocal arrangement ('solo', 'duet', 'group', or 'instrumental').",
+    )
+    explicit_section_singers: bool = Field(
+        default=False,
+        description=(
+            "True when explicit (non-inferred) section headers assign named singers across "
+            "multiple voices, removing the need for acoustic speaker diarization."
+        ),
     )
     rap_or_fast_vocal: bool = Field(
         default=False,

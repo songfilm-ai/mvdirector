@@ -2443,25 +2443,27 @@ class ShotRunner:
             return None
 
         if kind is AssetKind.STILL:
-
-            def _still_key(s: Shot) -> tuple[Any, ...]:
+            shot_pids: dict[int, str] = {}
+            first_index_by_pid: dict[str, int] = {}
+            for s in shots:
                 prof = _resolved(s)
                 pid = (
                     prof.profile_id
                     if prof is not None
                     else ("still" if s.type.shows_singer else "t2i")
                 )
-                return (
-                    pid,
-                    0 if s.type.shows_singer else 1,
-                    s.character or "",
-                    s.wardrobe or "",
-                    s.setting,
-                    s.still_prompt[:48],
-                    s.index,
-                )
+                shot_pids[id(s)] = pid
+                prev_first = first_index_by_pid.get(pid)
+                if prev_first is None or s.index < prev_first:
+                    first_index_by_pid[pid] = s.index
 
-            return sorted(shots, key=_still_key)
+            # Group by model profile to keep weights warm (zero extra checkpoint swaps) while
+            # ordering profile groups by their earliest shot index so Shot 1's profile always
+            # renders first, and preserving song/timeline order within each profile.
+            return sorted(
+                shots,
+                key=lambda s: (first_index_by_pid[shot_pids[id(s)]], shot_pids[id(s)], s.index),
+            )
 
         def _video_key(s: Shot) -> tuple[Any, ...]:
             prof = _resolved(s)

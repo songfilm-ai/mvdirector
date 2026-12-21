@@ -2171,14 +2171,14 @@ def format_negative_prompt(
 
 
 def sync_bible_exclusions(bible: VisualBible, extra_exclusions: Sequence[str] = ()) -> VisualBible:
-    merged: list[str] = []
-    seen_cores: set[str] = set()
+    from mvdirector.models import dedupe_exclusions
+
+    sanitized: list[str] = []
     for raw in (*bible.exclusions, *extra_exclusions):
         cleaned = sanitize_prompt_text(raw or "", max_chars=160).strip(" ,;.")
-        core = exclusion_core(cleaned)
-        if core and core.lower() not in seen_cores:
-            seen_cores.add(core.lower())
-            merged.append(cleaned)
+        if cleaned:
+            sanitized.append(cleaned)
+    merged = dedupe_exclusions(sanitized, core_fn=exclusion_core)
     rules = list(bible.rules)
     existing_rules = {r.lower() for r in rules}
     for item in merged:

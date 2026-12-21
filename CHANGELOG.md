@@ -6,6 +6,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-21
+
+Minor release: fixes from the non-QC beta QA report (#212) — user section boundaries, more accurate tempo, multi-singer tuning, cleaner exclusions, and fewer false preflight prop warnings. Adds an optional `music.section_markers` config field and a `manual` lyric `timing_source`; existing projects and `analysis.json` files load unchanged.
+
+### Added
+
+- **Section markers (`music.section_markers`):** up to 64 `{label, start, end}` time ranges that re-time the lyric lines under a matching `[Section]` header during `mvd analyze`. Lines with monotonic timings are shifted and stretched into the span, otherwise spread by syllable weight, and marked `timing_source: manual`. Downstream lip-sync, vocal-coverage, segmentation, and pacing logic treats `manual` like `aligned`. `apply_section_marker_overrides_with_report` returns the labels that matched nothing.
+- **`TrackProfile.explicit_section_singers`:** set when explicit (non-inferred) section headers name two or more singers, so `mvd tune` no longer recommends acoustic diarization for group vocals the lyrics already assign.
+
+### Changed
+
+- **Tempo:** `detect_beats` refines `beat_track`'s hop-quantized tempo from the beat grid (trimmed mean of inlier inter-beat intervals, used only within ±15% of the raw tempo). On synthetic click tracks the error drops from up to ~1.8% to ≤0.12%.
+- **Render order:** stills are grouped by model profile with groups ordered by their earliest shot, so Shot 1's profile renders first while checkpoint swaps stay at zero.
+- **Exclusions:** `normalize_exclusions` and negative prompts drop compound entries (`"cash and jewelry"`) whose parts are already listed.
+- **Preflight:** the reference-coverage prop lint ignores numbers, gestures, body parts, irregular verbs, predicative adjectives, and abstract music/time nouns.
+
+### Fixed
+
+- Section markers that contradict lyric order (a later section placed before or inside an earlier marked span) are skipped and reported as unmatched instead of scrambling line order.
+- Estimated lines that overlap or contradict a marked section are re-spread into the gap between their anchors, so two lyric lines no longer claim the same moment; aligned lines never move.
+
+## [2.3.0] - 2026-12-21
+
+Minor release: the Prompt Compiler overhaul (Cuts 1–3). One compiled object per attempt now drives generation, QC, and retries; `ShotSpec` is the single source of truth for shot prose and framing; and QC retries apply typed conditioning levers instead of rewriting prose. Backwards compatible with `2.2.x` manifests: legacy shots (`spec` absent) are migrated on load, and every new manifest field is optional. Manifests written by `2.3.0` that carry the new fields are not readable by older `2.2.x` builds (`StrictModel` forbids unknown fields).
+
+### Added
+
+- **`CompiledAttempt` single-truth seam (`planning/compiled.py`):** each attempt runs `resolve_shot_staging → resolve_shot_intent(..., kind, capabilities) → render_compiled_attempt` once; generation, local QC, `VisionJudge`, and the remote QC executor read that object (published in flight through `use_active_compiled_attempt()` / `get_active_compiled_attempt()`). `Attempt.resolved_intent_digest` records which compile rendered an attempt.
+- **Prompt outcome log:** `(ShotSpec, prose, CompiledAttempt, first-pass QC, human approval)` tuples are appended to `assets/prompt_outcomes.jsonl` (symlink-safe, advisory-locked, capped at 64 MiB) and read back with `load_prompt_outcome_tuples()`.
+- **One-way `ShotSpec` writes:** `update_shot_spec(shot, **fields)` validates through `ShotSpec` and mirrors `still_scene` / `motion_action` / `framing` / `camera_angle` into the legacy export fields, never the reverse. `scripts/check_prompt_writers.py` enforces it in CI.
+- **Typed `RetryOverride` on `AssetState.retry_override`:** `unbind_props`, `drop_plate`, `plate_angle`, `framing`, `face_visibility` (stills) and `unbind_props`, `camera_move` (videos), merged additively, validated at write time and warn-and-stripped on load. `AssetState.reset(..., keep_override=False)` clears it.
+- **Structured retries:** `RetryPolicy` proposes a `RetryAction` (typed levers plus bounded prose) re-compiled through the resolver/renderer, with a deterministic fallback, conditioning-failure pre-emption of `repair_still` / `new_seed`, per-field edit fingerprints, and a `restart_still` director-note handoff gated by the runner's still-restart budget.
+- **`Shot.driving_video_prompt`:** relight prompts for driving-video shots, separate from retry overrides (legacy relit shots are backfilled on load).
+- Priority-aware prompt budgeting (`fit_prompt_budget_with_report`) that keeps identity, wardrobe, and invariant clauses whole; plan-time duration splits for overlong hands-detail shots; `check_shot_invariants`; typed `ShotCreative` enums; Mix Mode `ShotSpec` generation.
+- Shallow-DOF focal-sharpness QC (4×4 tile top-quartile floor) for hands-detail, tight-insert, and close-up stills, with shot-aware blurry-still fix hints.
+
+### Changed
+
+- Legacy shots migrated on load sync `shot.framing` to the migrated framing (matching the runtime `effective_shot_framing` already used by generation and QC); lip-sync framing is clamped at the configured `planning.lipsync_widest_framing`.
+- Hands-only detail inserts are clamped to a static camera, no face identity anchors, and no mouth cues.
+- Genre audio jargon (for example "on the snare") is replaced with visual cues in motion prompts.
+- Passing still checks score with `floor_passing_score`, matching vision identity, lip-sync, and tie-breaker scoring.
+- `scripts/count_prompt_regexes.py` ratchet lowered to 327.
+
+### Fixed
+
+- Black lip-sync carrier videos are bounded by the audio duration (`-shortest` alone let libx264 overrun the audio).
+- Concurrent manifest merges no longer resurrect fields that an edit explicitly removed (for example a cleared `retry_override`).
+- Auto-unbound props are passed to Vision QC; `HANDS_DETAIL` portrait leaks and redundant Mix Mode camera phrasing are removed.
+
 ## [2.2.2] - 2026-12-20
 
 Patch release: a 1.5 s standalone clip floor for scored cuts, short-clip motion guidance and glitch-guard checks, and no automatic FLF2V on clips under 1.5 s. It is backwards compatible with `2.2.1`: no new parameters, and the manifest schema is unchanged.

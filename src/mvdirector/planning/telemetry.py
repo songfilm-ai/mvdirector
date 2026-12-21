@@ -261,7 +261,7 @@ def compute_vocal_coverage(
         (float(ln.start), float(ln.end))
         for ln in getattr(analysis, "lyric_lines", ())
         if getattr(ln, "text", "").strip()
-        and getattr(ln, "timing_source", None) == "aligned"
+        and getattr(ln, "timing_source", None) in ("aligned", "manual")
         and getattr(ln, "start", None) is not None
         and getattr(ln, "end", None) is not None
         and float(ln.end) > float(ln.start)
