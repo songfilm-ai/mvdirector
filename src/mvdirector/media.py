@@ -450,6 +450,11 @@ def audio_to_black_video(
         raise MediaToolError(f"Video dimensions must be even integers >= 2, got {width}x{height}.")
     if fps <= 0:
         raise MediaToolError(f"FPS must be positive, got {fps}.")
+    # ``-shortest`` alone is not reliable against the endless lavfi color source: libx264's
+    # lookahead buffering can let video run seconds past the audio (1.5s clip -> 3.6s MP4 seen in
+    # CI), handing lip-sync models a mis-timed input. Bound the output by the audio duration.
+    audio_seconds = probe(audio).duration
+    duration_args = ["-t", f"{audio_seconds:.3f}"] if audio_seconds > 0 else []
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".mvd_black_", suffix=".mp4", dir=dst.parent)
     os.close(fd)
@@ -470,6 +475,7 @@ def audio_to_black_video(
                 "-i",
                 str(audio.resolve()),
                 "-shortest",
+                *duration_args,
                 "-c:v",
                 "libx264",
                 "-preset",
