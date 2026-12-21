@@ -1490,7 +1490,7 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif label.startswith("Set:"):
-                    set_name = _sanitize_ref_label(label.removeprefix("Set:").strip() or "set")
+                    set_name = _sanitize_ref_label(label.removeprefix("Set:")) or "set"
                     content += [
                         text_block(
                             f"REFERENCE SET PLATE for {set_name} (physical location ground "
@@ -1501,8 +1501,8 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif show_singer:
-                    char_label = _sanitize_ref_label(
-                        label.removeprefix("Character:").strip() or "performer"
+                    char_label = (
+                        _sanitize_ref_label(label.removeprefix("Character:")) or "performer"
                     )
                     content += [
                         text_block(
@@ -1575,7 +1575,7 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif label.startswith("Set:"):
-                    set_name = _sanitize_ref_label(label.removeprefix("Set:").strip() or "set")
+                    set_name = _sanitize_ref_label(label.removeprefix("Set:")) or "set"
                     obs_content += [
                         text_block(
                             f"REFERENCE SET PLATE for {set_name} (compare location details "
@@ -1587,8 +1587,8 @@ class VisionJudge:
                         image_block(ref_path, cacheable=True),
                     ]
                 elif shot.type.shows_singer:
-                    char_label = _sanitize_ref_label(
-                        label.removeprefix("Character:").strip() or "performer"
+                    char_label = (
+                        _sanitize_ref_label(label.removeprefix("Character:")) or "performer"
                     )
                     obs_content += [
                         text_block(

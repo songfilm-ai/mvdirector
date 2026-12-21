@@ -213,6 +213,80 @@ def _has_unnegated_face_focus(text: str) -> bool:
     return prompts.has_unnegated_face_focus(text)
 
 
+def is_tight_object_insert(
+    manifest: Manifest | None,
+    shot: Shot,
+    raw_still: str = "",
+    *,
+    staging: Any | None = None,
+    resolved: ResolvedShotIntent | None = None,
+    overlay_hook: Any | None = None,
+) -> bool:
+    """True when ``shot`` is a tight prop/object/hands insert with no frontal face focus."""
+    if shot.type is ShotType.LIPSYNC:
+        return False
+    eff_staging = (
+        staging
+        if staging is not None
+        else (
+            staging_from_resolved(shot, resolved)
+            if resolved is not None
+            else (
+                resolve_shot_staging(manifest, shot, overlay_hook=overlay_hook)
+                if manifest is not None
+                else None
+            )
+        )
+    )
+    if eff_staging is None:
+        return False
+    if eff_staging.is_hands_detail or eff_staging.is_tight_insert:
+        return True
+    if (
+        eff_staging.framing is Framing.WIDE
+        or eff_staging.is_distant
+        or eff_staging.is_overhead_wide
+    ):
+        return False
+    raw = (
+        (resolved.still_scene if resolved is not None and resolved.still_scene else "")
+        or raw_still
+        or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
+        or shot.still.prompt_override
+        or shot.still_prompt
+        or ""
+    ).strip()
+    if _has_unnegated_face_focus(raw):
+        return False
+    if shot.type is ShotType.BROLL:
+        return bool(eff_staging.framing is Framing.CLOSE_UP or _OBJECT_INSERT_CUE_RE.search(raw))
+    if eff_staging.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) and (
+        _OBJECT_INSERT_CUE_RE.search(raw) or _FACE_EXPLICITLY_EXCLUDED_RE.search(raw)
+    ):
+        return True
+    if (
+        eff_staging.framing is Framing.CLOSE_UP
+        and shot.props
+        and not _PERSON_SUBJECT_RE.search(raw)
+        and manifest is not None
+    ):
+        char_names = [
+            c.name.strip().casefold()
+            for _, c, _ in manifest.visible_characters(shot)
+            if c.name and c.name.strip()
+        ]
+        low = raw.casefold()
+        if not any(re.search(rf"\b{re.escape(name)}\b", low) for name in char_names):
+            for prop in manifest.visual_bible.resolve_props(shot.props):
+                terms, head_noun = prompts._prop_search_terms(prop.name, prop.id)
+                if any(
+                    re.search(rf"\b{re.escape(t)}\b", low)
+                    for t in (*terms, *([head_noun] if head_noun else []))
+                ):
+                    return True
+    return False
+
+
 _WIDE_ACTION_POSE_RE = re.compile(
     r"\b(?:jump(?:s|ing|ed)?|leap(?:s|ing|ed|t)?|bound(?:s|ing|ed)?|spring(?:s|ing)?|sprang|"
     r"mid[\s-]?air|mid[\s-]?leap|run(?:s|ning)?|ran|sprint(?:s|ing|ed)?|dash(?:es|ing|ed)?|"
@@ -5263,57 +5337,13 @@ class ShotRunner:
         resolved: ResolvedShotIntent | None = None,
     ) -> bool:
         """True when ``shot`` is a tight prop/object/hands insert with no frontal face focus."""
-        if shot.type is ShotType.LIPSYNC:
-            return False
-        staging = (
-            staging_from_resolved(shot, resolved)
-            if resolved is not None
-            else resolve_shot_staging(
-                self._manifest, shot, overlay_hook=getattr(self, "_overlay_hook", None)
-            )
+        return is_tight_object_insert(
+            getattr(self, "_manifest", None),
+            shot,
+            raw_still,
+            resolved=resolved,
+            overlay_hook=getattr(self, "_overlay_hook", None),
         )
-        if staging.is_hands_detail or staging.is_tight_insert:
-            return True
-        if staging.framing is Framing.WIDE or staging.is_distant or staging.is_overhead_wide:
-            return False
-        raw = (
-            (resolved.still_scene if resolved is not None and resolved.still_scene else "")
-            or raw_still
-            or (shot.spec.still_scene if shot.spec is not None and shot.spec.still_scene else "")
-            or shot.still.prompt_override
-            or shot.still_prompt
-            or ""
-        ).strip()
-        if _has_unnegated_face_focus(raw):
-            return False
-        if shot.type is ShotType.BROLL:
-            return bool(staging.framing is Framing.CLOSE_UP or _OBJECT_INSERT_CUE_RE.search(raw))
-        if staging.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE) and (
-            _OBJECT_INSERT_CUE_RE.search(raw) or _FACE_EXPLICITLY_EXCLUDED_RE.search(raw)
-        ):
-            return True
-        if (
-            staging.framing is Framing.CLOSE_UP
-            and shot.props
-            and not _PERSON_SUBJECT_RE.search(raw)
-        ):
-            manifest = getattr(self, "_manifest", None)
-            if manifest is not None:
-                char_names = [
-                    c.name.strip().casefold()
-                    for _, c, _ in manifest.visible_characters(shot)
-                    if c.name and c.name.strip()
-                ]
-                low = raw.casefold()
-                if not any(re.search(rf"\b{re.escape(name)}\b", low) for name in char_names):
-                    for prop in manifest.visual_bible.resolve_props(shot.props):
-                        terms, head_noun = prompts._prop_search_terms(prop.name, prop.id)
-                        if any(
-                            re.search(rf"\b{re.escape(t)}\b", low)
-                            for t in (*terms, *([head_noun] if head_noun else []))
-                        ):
-                            return True
-        return False
 
     def _should_drop_wide_plate(
         self,

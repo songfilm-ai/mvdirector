@@ -1402,3 +1402,86 @@ def test_r2_mvdirector_batch2_hardening(tmp_path: Path, monkeypatch: pytest.Monk
     refs_l11 = runner_l11._still_reference_paths(shot_l11, plate_l11, template=alias_tpl)
     assert len(refs_l11) == 1
     assert refs_l11[0][1] == "reference_image"
+
+    # R3-H2: Everyday appliances ("ceiling fan") and cast nouns ("bandmates") must NOT match
+    # _BACKGROUND_CROWD_RE, inject background figures, or relax exact cast-parity QC.
+    for non_crowd_scene in (
+        "Nadia and Devon lean over the kitchen table beneath a spinning ceiling fan.",
+        "The bandmates trade glances across the quiet rehearsal studio.",
+    ):
+        assert _BACKGROUND_CROWD_RE.search(non_crowd_scene) is None
+        nc_shot = shot.model_copy(deep=True)
+        nc_shot.characters = ["vocalist_a", "vocalist_b"]
+        nc_shot.singers = ["vocalist_a", "vocalist_b"]
+        update_shot_spec(nc_shot, still_scene=non_crowd_scene)
+        nc_res = resolve_shot_intent(
+            manifest,
+            nc_shot,
+            kind=AssetKind.STILL,
+            context=ResolveContext(
+                dialect=PromptDialectSpec(identity_anchor_mode=IdentityAnchorMode.MINIMAL),
+                reference_attached=True,
+            ),
+        )
+        nc_prompt = render_still_prompt(
+            nc_res,
+            dialect=PromptDialectSpec(identity_anchor_mode=IdentityAnchorMode.MINIMAL),
+        )
+        assert "Background figures wear varied" not in nc_prompt
+        assert "Exactly 2 performers" in nc_prompt
+    assert _BACKGROUND_CROWD_RE.search("Nadia and Devon perform before cheering fans in the club.")
+
+    # R3-L1: REAR shots in MINIMAL mode retain exact cast-count prefix even with empty wardrobe
+    from mvdirector.planning.renderer import _render_character_clause
+    from mvdirector.planning.resolver import CharacterRenderInfo, ResolvedShotIntent
+
+    rear_empty_w = ResolvedShotIntent(
+        shot_id="s_rear_empty_w",
+        shot_type=ShotType.PERFORMANCE,
+        framing=Framing.MEDIUM,
+        face_visibility=FaceVisibilityMode.REAR,
+        still_scene="Two performers stand facing away from the camera.",
+        motion_action="Slow turn.",
+        identity_anchor_mode=IdentityAnchorMode.MINIMAL,
+        characters=[
+            CharacterRenderInfo(id="c1", name="Nadia", appearance="Long braids", wardrobe=""),
+            CharacterRenderInfo(id="c2", name="Devon", appearance="Short fade", wardrobe=""),
+        ],
+    )
+    rear_clause = _render_character_clause(rear_empty_w, scene_text=rear_empty_w.still_scene)
+    assert "Exactly 2 distinct performers (Nadia, Devon" in rear_clause
+
+    # R3-L2: Control-char-only Set: / Character: labels sanitize BEFORE fallback
+    captured_r3l2: list[list[Any]] = []
+
+    class _StubR3L2LLM:
+        def complete_json(self, *args: Any, **kwargs: Any) -> Any:
+            for v in (*args, *kwargs.values()):
+                if isinstance(v, list):
+                    captured_r3l2.append(v)
+            schema = kwargs.get("schema")
+            payload = {
+                "spec_match": 0.9,
+                "artifact_free": 0.9,
+                "character_match": 0.9,
+                "continuity": 0.9,
+                "issues": [],
+                "fix": "",
+            }
+            return schema.model_validate(payload) if schema is not None else payload
+
+    VisionJudge(_StubR3L2LLM()).judge(  # type: ignore[arg-type]
+        [plate_path],
+        shot,
+        manifest,
+        kind=AssetKind.STILL,
+        extra_references=[("Set: \x00\x01", plate_path), ("Character: \x00", plate_path)],
+    )
+    texts_r3l2 = [
+        b["text"]
+        for batch in captured_r3l2
+        for b in batch
+        if isinstance(b, dict) and isinstance(b.get("text"), str)
+    ]
+    assert any("REFERENCE SET PLATE for set (" in t for t in texts_r3l2)
+    assert any("REFERENCE for additional character (performer):" in t for t in texts_r3l2)

@@ -116,13 +116,12 @@ _BACKGROUND_CROWD_RE = re.compile(
     r"|spectators?"
     r"|audiences?"
     r"|patrons?"
-    r"|fans?"
+    r"|(?:cheering|screaming|adoring|concert|crowd\s+of|rowdy|ecstatic|enthusiastic)\s+fans"
     r"|partygoers?"
     r"|clubgoers?"
     r"|shoppers?"
     r"|tourists?"
     r"|choir"
-    r"|bandmates?"
     r"|bartenders?"
     r"|waiters?"
     r"|waitress(?:es)?"
@@ -966,7 +965,7 @@ def _render_character_clause(
                 )
             elif short_app:
                 pieces.append(f"{label}: {short_app}" if label else short_app)
-            elif label and is_silhouette:
+            elif label and face_hidden:
                 pieces.append(label)
             if char.invariants and not face_hidden:
                 pieces.append(f"Always: {char.invariants}")
