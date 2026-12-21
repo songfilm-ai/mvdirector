@@ -503,10 +503,9 @@ class TestSectionMarkerOverrides:
     def test_analyze_project_applies_section_markers_before_estimating_missing_timings(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
-        """Partial manual markers must anchor untimed neighbors without section overlap."""
+        """Partial manual markers anchor neighbors while respecting silent intros and breaks."""
         import soundfile as sf
 
-        from mvdirector.audio.lyrics import estimate_missing_timings
         from mvdirector.config import InputsConfig, PlanningConfig
         from mvdirector.models import TimeSpan, VideoStyle
         from mvdirector.project import Project
@@ -521,7 +520,7 @@ class TestSectionMarkerOverrides:
         (inputs_dir / "lyrics.txt").write_text(
             "[Verse 1]\nFirst verse line\nSecond verse line\n"
             "[Chorus]\nHook line one\nHook line two\n"
-            "[Verse 2]\nLater verse line\n",
+            "[Verse 2]\nLater verse line\nClosing verse line\n",
             encoding="utf-8",
         )
         cfg = ProjectConfig(
@@ -533,10 +532,12 @@ class TestSectionMarkerOverrides:
         )
         project = Project(tmp_path, cfg)
 
+        # Realistic song layout: 10s silent intro [0, 10], vocals [10, 35],
+        # 7s instrumental break [35, 42], vocals [42, 55], 5s silent outro [55, 60].
         monkeypatch.setattr(
             analysis_mod,
             "detect_vocal_windows_heuristic",
-            lambda _mix, _sr: [TimeSpan(start=0.0, end=58.0)],
+            lambda _mix, _sr: [TimeSpan(start=10.0, end=35.0), TimeSpan(start=42.0, end=55.0)],
         )
         analysis = analysis_mod.analyze_project(project)
         by_section: dict[str, list[LyricLine]] = {}
@@ -545,36 +546,23 @@ class TestSectionMarkerOverrides:
 
         assert len(by_section["Verse 1"]) == 2
         assert len(by_section["Chorus"]) == 2
-        assert len(by_section["Verse 2"]) == 1
+        assert len(by_section["Verse 2"]) == 2
 
         # Chorus is anchored to [20.0, 35.0] with timing_source="manual".
         assert by_section["Chorus"][0].start == 20.0
         assert by_section["Chorus"][-1].end == 35.0
         assert all(ln.timing_source == "manual" for ln in by_section["Chorus"])
 
-        # Untimed Verse 1 and Verse 2 must fill the gaps around [20.0, 35.0] with zero overlap.
-        assert by_section["Verse 1"][0].start == 0.0
+        # Untimed Verse 1 and Verse 2 must stay strictly inside vocal windows (never smeared
+        # across the 10s silent intro, 7s instrumental break, or 5s silent outro).
+        assert by_section["Verse 1"][0].start == 10.0
         assert by_section["Verse 1"][-1].end == 20.0
+        assert by_section["Verse 1"][0].end == by_section["Verse 1"][1].start
         assert all(ln.timing_source == "estimated" for ln in by_section["Verse 1"])
-        assert by_section["Verse 2"][0].start == 35.0
-        assert by_section["Verse 2"][0].end == 58.0
-        assert by_section["Verse 2"][0].timing_source == "estimated"
-
-        # When windows is empty, passing duration prevents trailing untimed lines from collapsing.
-        empty_win_lines = [
-            LyricLine(
-                text="Pinned opening",
-                section="Verse 1",
-                start=5.0,
-                end=20.0,
-                timing_source="manual",
-            ),
-            LyricLine(text="Trailing untimed chorus", section="Chorus"),
-        ]
-        estimated_tail = estimate_missing_timings(empty_win_lines, [], duration=50.0)
-        assert estimated_tail[1].start == 20.0
-        assert estimated_tail[1].end == 50.0
-        assert estimated_tail[1].timing_source == "estimated"
+        assert by_section["Verse 2"][0].start == 42.0
+        assert by_section["Verse 2"][-1].end == 55.0
+        assert by_section["Verse 2"][0].end == by_section["Verse 2"][1].start
+        assert all(ln.timing_source == "estimated" for ln in by_section["Verse 2"])
 
 
 class TestCompoundExclusionDeduplication:
@@ -861,11 +849,46 @@ class TestStillCacheSortPreservesTimelineOrder:
         assert [s.index for s in ordered] == [1, 3, 2, 4]
 
 
-def test_estimate_missing_timings_uses_duration_when_marker_exceeds_vocal_windows():
+def test_estimate_missing_timings_windows_and_duration_boundaries():
+    from mvdirector.audio.alignment_qa import audit_lyric_alignment
     from mvdirector.audio.lyrics import estimate_missing_timings
     from mvdirector.models import TimeSpan
 
-    lines = [
+    # 1. Normal word-aligned song with a 60s silent outro and NO manual markers must NOT smear
+    # a trailing untranscribed adlib across [120.0, 180.0].
+    aligned_outro = [
+        LyricLine(
+            text="First verse line", section="Verse", start=10.0, end=60.0, timing_source="aligned"
+        ),
+        LyricLine(
+            text="Last chorus line",
+            section="Chorus",
+            start=60.0,
+            end=120.0,
+            timing_source="aligned",
+        ),
+        LyricLine(text="Soft outro adlib", section="Outro"),
+    ]
+    out_aligned = estimate_missing_timings(
+        aligned_outro, [TimeSpan(start=10.0, end=120.0)], duration=180.0
+    )
+    assert (out_aligned[2].start, out_aligned[2].end) == (120.0, 120.0)
+    sr_qa = 8000
+    vocal_audio = np.zeros(int(sr_qa * 180.0), dtype=np.float32)
+    t_voiced = np.linspace(0.0, 110.0, int(sr_qa * 110.0), endpoint=False, dtype=np.float32)
+    vocal_audio[int(sr_qa * 10.0) : int(sr_qa * 120.0)] = (
+        0.3 * np.sin(2.0 * np.pi * 220.0 * t_voiced)
+    ).astype(np.float32)
+    outro_warnings = [
+        w
+        for w in audit_lyric_alignment(vocal_audio, sr_qa, out_aligned)
+        if w.kind == "unvoiced_lyric" and w.start >= 120.0
+    ]
+    assert outro_warnings == []
+
+    # 2. Trailing manual marker falls back to duration when windows is empty, ends before marker,
+    # or only overhangs by a short reverb tail (< 1.0s), but respects real vocal windows (>= 1.0s).
+    manual_base = [
         LyricLine(
             text="First section line",
             section="Verse",
@@ -873,9 +896,56 @@ def test_estimate_missing_timings_uses_duration_when_marker_exceeds_vocal_window
             end=25.0,
             timing_source="manual",
         ),
-        LyricLine(text="Trailing untimed outro line", section="Outro"),
+        LyricLine(text="Outro line one", section="Outro"),
+        LyricLine(text="Outro line two", section="Outro"),
     ]
-    out = estimate_missing_timings(lines, [TimeSpan(start=0.0, end=20.0)], duration=60.0)
-    assert out[1].timing_source == "estimated"
-    assert out[1].start == 25.0
-    assert out[1].end == 60.0
+    for win_list in (
+        [],
+        [TimeSpan(start=0.0, end=20.0)],
+        [TimeSpan(start=0.0, end=25.001)],
+        [TimeSpan(start=0.0, end=25.25)],
+    ):
+        out_m = estimate_missing_timings(manual_base, win_list, duration=60.0)
+        assert out_m[1].timing_source == "estimated"
+        assert out_m[1].start == 25.0
+        assert out_m[2].end == 60.0
+        assert out_m[1].end == out_m[2].start
+
+    out_with_vocals = estimate_missing_timings(
+        manual_base, [TimeSpan(start=0.0, end=50.0)], duration=60.0
+    )
+    assert out_with_vocals[1].start == 25.0
+    assert out_with_vocals[2].end == 50.0
+
+    # 3. Invalid / bool duration and missing anchor end never crash or treat True as 1.0s.
+    no_end_lines = [
+        LyricLine(text="Half anchor", start=5.0, end=None, timing_source="aligned"),
+        LyricLine(text="Trailing untimed"),
+    ]
+    for bad_dur in (None, 0.0, -5.0, float("nan"), float("inf"), True):
+        out_bad = estimate_missing_timings(no_end_lines, [], duration=bad_dur)  # type: ignore[arg-type]
+        assert (out_bad[1].start, out_bad[1].end) == (5.0, 5.0)
+
+    bool_manual = estimate_missing_timings(
+        [
+            LyricLine(text="Pinned", start=0.0, end=0.5, timing_source="manual"),
+            LyricLine(text="Tail"),
+        ],
+        [],
+        duration=True,  # type: ignore[arg-type]
+    )
+    assert (bool_manual[1].start, bool_manual[1].end) == (0.5, 0.5)
+
+    # 4. Running suffix-min anchor prevents an untimed gap from overlapping a later aligned line
+    # even when a manual marker was placed past that aligned line.
+    conflict_lines = [
+        LyricLine(text="V1 a", section="Verse 1", start=5.0, end=10.0, timing_source="aligned"),
+        LyricLine(text="V1 b", section="Verse 1"),
+        LyricLine(text="Ch a", section="Chorus", start=50.0, end=60.0, timing_source="manual"),
+        LyricLine(text="V2 a", section="Verse 2", start=40.0, end=45.0, timing_source="aligned"),
+    ]
+    out_conflict = estimate_missing_timings(
+        conflict_lines, [TimeSpan(start=5.0, end=48.0)], duration=90.0
+    )
+    assert out_conflict[1].start == 10.0
+    assert out_conflict[1].end is not None and out_conflict[1].end <= 40.0

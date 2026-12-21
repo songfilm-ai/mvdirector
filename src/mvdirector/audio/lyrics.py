@@ -2329,6 +2329,24 @@ def align_lines_to_words(lines: list[LyricLine], words: list[Word]) -> list[Lyri
     return aligned
 
 
+_MIN_GAP_VOCAL_SPAN_S = 1.0
+
+
+def _clip_windows_to_span(windows: Sequence[TimeSpan], start: float, end: float) -> list[TimeSpan]:
+    """Return non-empty vocal windows clipped to ``[start, end]``."""
+    if end <= start or not windows:
+        return []
+    clipped: list[TimeSpan] = []
+    for win in windows:
+        if not (math.isfinite(win.start) and math.isfinite(win.end)):
+            continue
+        cs = max(win.start, start)
+        ce = min(win.end, end)
+        if ce > cs:
+            clipped.append(TimeSpan(start=cs, end=ce))
+    return clipped
+
+
 def estimate_missing_timings(
     lines: list[LyricLine],
     windows: list[TimeSpan],
@@ -2337,27 +2355,43 @@ def estimate_missing_timings(
 ) -> list[LyricLine]:
     """Fill in untimed lines.
 
-    With no aligned lines at all, lines are spread across vocal activity in proportion
-    to their estimated sung length. Otherwise each run of untimed lines shares the gap between its
-    timed neighbors.
+    With no aligned or manual lines at all, lines are spread across vocal activity in proportion
+    to their estimated sung length (``duration`` is not used in that branch). Otherwise each run
+    of untimed lines is bounded by its surrounding timed anchors (using the running minimum start
+    across later anchors so non-adjacent aligned lines are never overlapped) and spread across
+    the vocal windows intersecting that gap (falling back to linear distribution across the gap
+    only when vocal windows do not meaningfully cover it).
+
+    For a trailing untimed run after the last timed anchor, vocal windows remain authoritative
+    for word-aligned tracks so silent instrumental outros are never smeared. When the trailing
+    anchor is a ``manual`` section marker (or ``windows`` is empty) and vocal windows leave less
+    than ``1.0s`` after that anchor (e.g., empty windows or a short reverb tail), a finite
+    positive ``duration`` is used as the upper bound instead.
     """
     if not lines or all(line.timing_source in ("aligned", "manual") for line in lines):
         return lines
     if not any(line.timing_source in ("aligned", "manual") for line in lines):
         return _spread_over_windows(lines, windows)
 
+    valid_duration: float | None = (
+        float(duration)
+        if duration is not None
+        and not isinstance(duration, bool)
+        and math.isfinite(float(duration))
+        and float(duration) > 0.0
+        else None
+    )
+
     result = list(lines)
-    timed_line_ends = [ln.end for ln in lines if ln.end is not None]
-    end_candidates = [w.end for w in windows] + timed_line_ends
-    max_timed_end = max(timed_line_ends, default=0.0)
-    if (
-        duration is not None
-        and math.isfinite(duration)
-        and duration > 0.0
-        and (not windows or max(end_candidates, default=0.0) <= max_timed_end)
-    ):
-        end_candidates.append(float(duration))
-    song_end = max(end_candidates)
+    suffix_min_start: list[float | None] = [None] * len(result)
+    running_min: float | None = None
+    for i in range(len(result) - 1, -1, -1):
+        st = result[i].start
+        if st is not None and math.isfinite(st):
+            running_min = st if running_min is None else min(running_min, st)
+        suffix_min_start[i] = running_min
+
+    max_window_end = max((w.end for w in windows if math.isfinite(w.end)), default=0.0)
     index = 0
     while index < len(result):
         if result[index].start is not None:
@@ -2366,14 +2400,53 @@ def estimate_missing_timings(
         run_end = index
         while run_end < len(result) and result[run_end].start is None:
             run_end += 1
-        gap_start = result[index - 1].end if index > 0 else 0.0
-        gap_end = result[run_end].start if run_end < len(result) else song_end
-        gap_start = gap_start or 0.0
-        gap_end = max(gap_end if gap_end is not None else song_end, gap_start)
+
+        prev_anchor = result[index - 1] if index > 0 else None
+        if prev_anchor is not None:
+            raw_gap_start = prev_anchor.end if prev_anchor.end is not None else prev_anchor.start
+            gap_start = (
+                float(raw_gap_start)
+                if raw_gap_start is not None and math.isfinite(raw_gap_start)
+                else 0.0
+            )
+        else:
+            gap_start = 0.0
+
+        if run_end < len(result):
+            next_start = suffix_min_start[run_end]
+            gap_end = max(next_start if next_start is not None else gap_start, gap_start)
+            gap_span = gap_end - gap_start
+            gap_windows = _clip_windows_to_span(windows, gap_start, gap_end)
+            gap_vocal_dur = sum(w.duration for w in gap_windows)
+            min_meaningful = min(_MIN_GAP_VOCAL_SPAN_S, 0.25 * gap_span)
+            if gap_vocal_dur > 0.0 and gap_vocal_dur >= min_meaningful:
+                result[index:run_end] = _spread_over_windows(result[index:run_end], gap_windows)
+                index = run_end
+                continue
+        else:
+            trailing_windows = _clip_windows_to_span(
+                windows, gap_start, max(max_window_end, gap_start)
+            )
+            trailing_vocal_dur = sum(w.duration for w in trailing_windows)
+            prev_is_manual = prev_anchor is not None and prev_anchor.timing_source == "manual"
+            if trailing_windows and (
+                not prev_is_manual or trailing_vocal_dur >= _MIN_GAP_VOCAL_SPAN_S
+            ):
+                result[index:run_end] = _spread_over_windows(
+                    result[index:run_end], trailing_windows
+                )
+                index = run_end
+                continue
+            if (prev_is_manual or not windows) and valid_duration is not None:
+                gap_end = max(valid_duration, gap_start)
+            else:
+                gap_end = max(max_window_end, gap_start) if windows else gap_start
+
         weights = [_sung_weight(result[i].text) for i in range(index, run_end)]
+        total_weight = sum(weights)
         cursor = gap_start
         for i, weight in zip(range(index, run_end), weights):
-            share = (gap_end - gap_start) * weight / sum(weights)
+            share = (gap_end - gap_start) * weight / total_weight if total_weight > 0 else 0.0
             result[i] = result[i].model_copy(
                 update={
                     "start": round(cursor, 3),
