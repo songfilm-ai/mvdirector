@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 """Regression tests for non-QC QA fixes across audio, config, models, tuning, and runner."""
 
 from __future__ import annotations
@@ -6,7 +10,10 @@ import numpy as np
 import pytest
 
 from mvdirector.audio import analysis as analysis_mod
-from mvdirector.audio.lyrics import apply_section_marker_overrides
+from mvdirector.audio.lyrics import (
+    apply_section_marker_overrides,
+    apply_section_marker_overrides_with_report,
+)
 from mvdirector.config import MusicConfig, ProjectConfig, SectionMarkerOverride
 from mvdirector.generation.preflight import _extract_noun_candidates, lint_reference_coverage
 from mvdirector.generation.runner import ShotRunner
@@ -163,11 +170,193 @@ class TestSectionMarkerOverrides:
         )
         assert updated[0].start == 10.0
         assert updated[1].end == 20.0
-        assert updated[0].timing_source == "aligned"
+        assert updated[0].timing_source == "manual"
         # Unmatched section keeps existing timing
         assert updated[2].start == 6.0 and updated[2].end == 12.0
         # Second Chorus gets the second Chorus marker
         assert updated[3].start == 50.0 and updated[3].end == 62.0
+        assert updated[3].timing_source == "manual"
+
+    def test_apply_section_marker_overrides_affine_shift_and_stretch_preserves_gaps(self):
+        # Two aligned lines separated by a 2.0s instrumental pause inside a 10.0s Chorus.
+        lines = [
+            LyricLine(
+                text="Short",
+                section="Chorus",
+                start=10.0,
+                end=12.0,
+                timing_source="aligned",
+            ),
+            LyricLine(
+                text="Much longer second line with many more syllables inside",
+                section="Chorus",
+                start=14.0,
+                end=20.0,
+                timing_source="aligned",
+            ),
+        ]
+        # Nudging the section by +0.3s must preserve exact durations and the 2.0s gap.
+        shifted, unmatched = apply_section_marker_overrides_with_report(
+            lines, [("Chorus", 10.3, 20.3)], duration=60.0
+        )
+        assert unmatched == []
+        assert shifted[0].start == 10.3 and shifted[0].end == 12.3
+        assert shifted[1].start == 14.3 and shifted[1].end == 20.3
+        assert all(ln.timing_source == "manual" for ln in shifted)
+
+        # Stretching 10s -> 20s must double line lengths AND double the 2.0s pause to 4.0s.
+        stretched, unmatched2 = apply_section_marker_overrides_with_report(
+            lines, [("Chorus", 10.0, 30.0)], duration=60.0
+        )
+        assert unmatched2 == []
+        assert stretched[0].start == 10.0 and stretched[0].end == 14.0
+        assert stretched[1].start == 18.0 and stretched[1].end == 30.0
+        assert all(ln.timing_source == "manual" for ln in stretched)
+
+    def test_apply_section_marker_overrides_falls_back_to_syllable_spread_when_untimed(self):
+        untimed = [
+            LyricLine(text="Hi", section="Verse 1", start=None, end=None, timing_source="none"),
+            LyricLine(
+                text="Extraordinary syllabic line goes on much longer",
+                section="Verse 1",
+                start=None,
+                end=None,
+                timing_source="none",
+            ),
+        ]
+        updated, unmatched = apply_section_marker_overrides_with_report(
+            untimed, [("Verse 1", 0.0, 10.0)], duration=30.0
+        )
+        assert unmatched == []
+        assert updated[0].start == 0.0
+        assert updated[1].end == 10.0
+        assert updated[0].end is not None and updated[1].start is not None
+        # Second line has far more syllables so it must receive a larger share.
+        assert (updated[1].end - updated[1].start) > (updated[0].end - updated[0].start)
+        assert all(ln.timing_source == "manual" for ln in updated)
+
+        # Degenerate zero-span existing timings also fall back cleanly.
+        degenerate = [
+            LyricLine(text="One", section="Outro", start=5.0, end=5.0, timing_source="estimated"),
+            LyricLine(text="Two", section="Outro", start=5.0, end=5.0, timing_source="estimated"),
+        ]
+        fixed, unmatched_deg = apply_section_marker_overrides_with_report(
+            degenerate, [("Outro", 20.0, 30.0)], duration=40.0
+        )
+        assert unmatched_deg == []
+        assert fixed[0].start == 20.0 and fixed[1].end == 30.0
+        assert all(ln.timing_source == "manual" for ln in fixed)
+
+        # Partially aligned or estimated lines (e.g. from estimate_missing_timings spanning a
+        # long vocal window gap) must also fall back to syllable weights rather than distorting
+        # line durations via affine stretch.
+        partial = [
+            LyricLine(
+                text="First verse line",
+                section="Verse 1",
+                start=10.0,
+                end=13.0,
+                timing_source="aligned",
+            ),
+            LyricLine(
+                text="Second verse line",
+                section="Verse 1",
+                start=13.0,
+                end=180.0,
+                timing_source="estimated",
+            ),
+        ]
+        rebalanced, _ = apply_section_marker_overrides_with_report(
+            partial, [("Verse 1", 10.0, 16.0)], duration=180.0
+        )
+        assert rebalanced[0].start == 10.0 and rebalanced[1].end == 16.0
+        assert rebalanced[0].end is not None and (rebalanced[0].end - rebalanced[0].start) > 2.0
+        assert all(ln.timing_source == "manual" for ln in rebalanced)
+
+        straddling = [
+            LyricLine(
+                text="First chorus line",
+                section="Chorus",
+                start=0.0,
+                end=9.677,
+                timing_source="estimated",
+            ),
+            LyricLine(
+                text="Second chorus line",
+                section="Chorus",
+                start=9.677,
+                end=60.0,
+                timing_source="estimated",
+            ),
+        ]
+        rebalanced2, _ = apply_section_marker_overrides_with_report(
+            straddling, [("Chorus", 50.0, 60.0)], duration=90.0
+        )
+        assert rebalanced2[0].start == 50.0 and rebalanced2[1].end == 60.0
+        assert rebalanced2[0].end is not None and (rebalanced2[0].end - rebalanced2[0].start) > 3.5
+
+    def test_apply_section_marker_overrides_reports_unmatched_markers(self):
+        # Plain lyrics with no [Section] headers: every marker is reported unmatched.
+        plain_lines = [
+            LyricLine(text="Plain line one", section=None, start=0.0, end=4.0),
+            LyricLine(text="Plain line two", section=None, start=4.0, end=8.0),
+        ]
+        res, unmatched = apply_section_marker_overrides_with_report(
+            plain_lines, [("Chorus", 10.0, 20.0), ("Bridge", 25.0, 35.0)], duration=60.0
+        )
+        assert unmatched == ["Chorus", "Bridge"]
+        assert res[0].start == 0.0 and res[1].end == 8.0
+
+        # Misspelled label or extra repeated marker is reported unmatched.
+        tagged = [
+            LyricLine(text="Line A", section="Chorus", start=2.0, end=6.0, timing_source="aligned")
+        ]
+        res2, unmatched2 = apply_section_marker_overrides_with_report(
+            tagged,
+            [("Chorus", 10.0, 16.0), ("Chorus", 20.0, 26.0), ("Bridge", 30.0, 36.0)],
+            duration=60.0,
+        )
+        assert res2[0].start == 10.0 and res2[0].end == 16.0
+        assert unmatched2 == ["Chorus", "Bridge"]
+
+    def test_manual_timing_source_recognized_by_downstream_planners_and_tuning(self):
+        from mvdirector.models import Analysis, TimeSpan
+        from mvdirector.planning.scored_cutter import _aligned_phrase_lines
+        from mvdirector.planning.segmenter import (
+            _aligned_lyric_spans,
+            _effective_aligned_lyric_spans,
+        )
+        from mvdirector.tuning import measure_syllable_rate
+
+        analysis = Analysis(
+            duration=30.0,
+            tempo_bpm=120.0,
+            beats=[0.5 * i for i in range(60)],
+            bars=[2.0 * i for i in range(15)],
+            bar_intensity=[0.5] * 15,
+            vocal_windows=[TimeSpan(start=2.0, end=20.0)],
+            lyric_lines=[
+                LyricLine(
+                    text="Running through the neon midnight rain",
+                    section="Verse 1",
+                    start=2.0,
+                    end=6.0,
+                    timing_source="manual",
+                ),
+                LyricLine(
+                    text="Chasing every echo on the wire",
+                    section="Verse 1",
+                    start=7.0,
+                    end=11.0,
+                    timing_source="manual",
+                ),
+            ],
+        )
+        rate, _ = measure_syllable_rate(analysis)
+        assert rate is not None and rate > 0.0
+        assert len(_aligned_lyric_spans(analysis)) == 2
+        assert len(_effective_aligned_lyric_spans(analysis)) == 2
+        assert _aligned_phrase_lines(analysis) == [(2.0, 6.0), (7.0, 11.0)]
 
     def test_apply_section_marker_overrides_guards_non_finite_and_extreme_values(self):
         import math
@@ -242,6 +431,24 @@ class TestCompoundExclusionDeduplication:
         result = dedupe_exclusions(["rain and thunder", "rain"])
         assert result == ["rain and thunder", "rain"]
 
+    def test_dedupe_preserves_edge_conjunctions_and_is_linear_on_spaces(self):
+        from mvdirector.models import _split_exclusion_parts
+
+        # Leading/trailing and consecutive conjunction words must not be split erroneously.
+        assert dedupe_exclusions(["and more", "more"]) == ["and more", "more"]
+        assert dedupe_exclusions(["rock and", "rock"]) == ["rock and", "rock"]
+        assert dedupe_exclusions(["and or neon", "and", "neon"]) == ["and or neon", "and", "neon"]
+        assert dedupe_exclusions(["neon and or fog", "neon and", "fog"]) == [
+            "neon and or fog",
+            "neon and",
+            "fog",
+        ]
+        assert _split_exclusion_parts("rock and ") == ["rock and"]
+        assert _split_exclusion_parts("a\tand\nb") == ["a", "b"]
+        # Pathological whitespace string must complete instantaneously.
+        huge = "a" + (" " * 50_000) + "b"
+        assert dedupe_exclusions([huge]) == ["a b"]
+
     def test_sync_bible_exclusions_merges_without_duplicates(self):
         bible = VisualBible(
             style="cinematic dusk",
@@ -261,14 +468,38 @@ class TestPropCoverageFiltering:
     def test_non_prop_tokens_excluded_while_real_props_kept(self):
         text = (
             "The three singers with a wide grin raise a fist at the ready, "
-            "a word thrown by the coach while holding a brass lantern and a vintage megaphone."
+            "a word thrown by the mentor while holding a brass lantern and a vintage megaphone."
         )
         cands, _, loose = _extract_noun_candidates(text)
         all_tokens = cands | loose
-        for noise in ("three", "grin", "fist", "ready", "word", "thrown", "coach"):
+        for noise in ("three", "grin", "fist", "ready", "word", "thrown", "mentor"):
             assert noise not in all_tokens
         assert "lantern" in all_tokens or "brass lantern" in all_tokens
         assert "megaphone" in all_tokens or "vintage megaphone" in all_tokens
+
+    def test_polysemous_physical_prop_nouns_not_filtered_as_stopwords(self):
+        text = (
+            "She holds a handwritten note beside a gold band, a brass hook, "
+            "a plaster cast, a lamp shade, a camera flash, a chess piece, "
+            "a record player, a golden coach, and a silver quarter."
+        )
+        cands, _, loose = _extract_noun_candidates(text)
+        all_tokens = cands | loose
+        for prop_head in (
+            "note",
+            "band",
+            "hook",
+            "cast",
+            "shade",
+            "flash",
+            "piece",
+            "player",
+            "coach",
+            "quarter",
+        ):
+            assert any(tok == prop_head or tok.endswith(f" {prop_head}") for tok in all_tokens), (
+                f"expected physical prop {prop_head!r} in {sorted(all_tokens)}"
+            )
 
     def test_lint_reference_coverage_ignores_non_prop_noise(self):
         shots = [
@@ -290,7 +521,7 @@ class TestPropCoverageFiltering:
                 section=["Intro", "Verse 1", "Chorus 1", "Outro"][i],
                 still_prompt=(
                     "The three vocalists with a grin raise a fist at the ready, "
-                    "a word thrown to the coach beside a brass lantern."
+                    "a word thrown to the mentor beside a brass lantern."
                 ),
             )
             for i in range(4)
@@ -305,7 +536,7 @@ class TestPropCoverageFiltering:
         )
         findings = lint_reference_coverage(manifest, min_shots=3)
         nouns = {f.noun for f in findings}
-        for noise in ("three", "grin", "fist", "ready", "word", "thrown", "coach"):
+        for noise in ("three", "grin", "fist", "ready", "word", "thrown", "mentor"):
             assert noise not in nouns
         assert any("lantern" in n for n in nouns)
 
@@ -395,3 +626,77 @@ class TestStillCacheSortPreservesTimelineOrder:
         ]
         ordered = ShotRunner._sort_for_cache(shots, AssetKind.STILL)
         assert [s.index for s in ordered] == [1, 2, 3]
+
+    def test_multi_profile_stills_order_shot_one_profile_first(self):
+        # Shot 1 uses "still" (shows_singer=True) while Shot 2 uses "t2i" (shows_singer=False).
+        # Even when another profile ID sorts earlier alphabetically, Shot 1's profile comes first.
+        class _FakeResolved:
+            def __init__(self, pid: str) -> None:
+                self.profile_id = pid
+
+        class _FakeRouter:
+            def resolve(self, shot: Shot, *_args, **_kwargs) -> _FakeResolved:
+                return _FakeResolved("z_hero_still" if shot.type.shows_singer else "a_broll_t2i")
+
+        shots = [
+            Shot(
+                id="s004",
+                index=4,
+                type=ShotType.BROLL,
+                framing=Framing.WIDE,
+                start=9.0,
+                end=12.0,
+                num_frames=73,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s004.wav", start=9.0, end=12.0, head_handle=0.0
+                ),
+                setting="street",
+                still_prompt="empty street",
+            ),
+            Shot(
+                id="s003",
+                index=3,
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                start=6.0,
+                end=9.0,
+                num_frames=73,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s003.wav", start=6.0, end=9.0, head_handle=0.0
+                ),
+                setting="stage",
+                still_prompt="singer closeup",
+            ),
+            Shot(
+                id="s002",
+                index=2,
+                type=ShotType.BROLL,
+                framing=Framing.WIDE,
+                start=3.0,
+                end=6.0,
+                num_frames=73,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s002.wav", start=3.0, end=6.0, head_handle=0.0
+                ),
+                setting="alley",
+                still_prompt="alley cutaway",
+            ),
+            Shot(
+                id="s001",
+                index=1,
+                type=ShotType.LIPSYNC,
+                framing=Framing.MEDIUM,
+                start=0.0,
+                end=3.0,
+                num_frames=73,
+                audio_slice=AudioSlice(
+                    path="assets/audio/s001.wav", start=0.0, end=3.0, head_handle=0.0
+                ),
+                setting="rooftop",
+                still_prompt="opening singer shot",
+            ),
+        ]
+        ordered = ShotRunner._sort_for_cache(shots, AssetKind.STILL, router=_FakeRouter())  # type: ignore[arg-type]
+        # Shot 1's profile ("z_hero_still") runs first in index order [1, 3],
+        # then Shot 2's profile ("a_broll_t2i") runs in index order [2, 4] (1 swap total).
+        assert [s.index for s in ordered] == [1, 3, 2, 4]

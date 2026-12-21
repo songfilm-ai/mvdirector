@@ -756,6 +756,7 @@
           "enum": [
             "aligned",
             "estimated",
+            "manual",
             "none"
           ],
           "title": "Timing Source",

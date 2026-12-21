@@ -1836,11 +1836,16 @@ def analyze_project(
         lines = lyrics_mod.align_lines_to_words(lines, words)
     lines = lyrics_mod.estimate_missing_timings(lines, windows)
     if music.section_markers and lines:
-        lines = lyrics_mod.apply_section_marker_overrides(
+        lines, unmatched_markers = lyrics_mod.apply_section_marker_overrides_with_report(
             lines,
             [(m.label, m.start, m.end) for m in music.section_markers],
             duration,
         )
+        if unmatched_markers:
+            log.warning(
+                "Section marker override(s) did not match any [Section] header in lyrics: %s",
+                ", ".join(unmatched_markers),
+            )
 
     pre_align_syl_rate: float | None = None
     pre_align_genre: str | None = None

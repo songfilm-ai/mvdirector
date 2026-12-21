@@ -772,7 +772,11 @@ def measure_syllable_rate(analysis: Analysis | None) -> tuple[float | None, bool
     total_dur = 0.0
     fast_dur = 0.0
     for line in analysis.lyric_lines:
-        if line.timing_source != "aligned" or line.start is None or line.end is None:
+        if (
+            line.timing_source not in ("aligned", "manual")
+            or line.start is None
+            or line.end is None
+        ):
             continue
         dur = line.end - line.start
         if dur < 0.8:

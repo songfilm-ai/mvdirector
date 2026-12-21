@@ -2116,7 +2116,7 @@ def _shot_overlaps_vocals(
             line.start is not None
             and line.end is not None
             and line.end > line.start
-            and line.timing_source == "aligned"
+            and line.timing_source in ("aligned", "manual")
             and min(shot.end, line.end) - max(shot.start, line.start) >= min_overlap
         ):
             return True
@@ -4866,7 +4866,7 @@ def _populate_slice_mutes(
         (ln.start, ln.end)
         for ln in analysis.lyric_lines
         if (
-            ln.timing_source == "aligned"
+            ln.timing_source in ("aligned", "manual")
             and ln.start is not None
             and ln.end is not None
             and ln.end > ln.start
@@ -6477,7 +6477,7 @@ def _shot_overlaps_aligned_lyrics(shot: Shot, analysis: Analysis | None) -> bool
         return False
     return any(
         ln.text.strip()
-        and ln.timing_source == "aligned"
+        and ln.timing_source in ("aligned", "manual")
         and ln.start is not None
         and ln.end is not None
         and ln.end > ln.start
@@ -6526,7 +6526,7 @@ def reconcile_lyricless_lipsync_shot(
         )
     )
     has_aligned_lyrics = analysis is not None and any(
-        ln.text.strip() and ln.timing_source == "aligned" for ln in analysis.lyric_lines
+        ln.text.strip() and ln.timing_source in ("aligned", "manual") for ln in analysis.lyric_lines
     )
     has_vocal_or_lyric_data = analysis is not None and (
         bool(analysis.vocal_windows) or bool(analysis.vocal_turns) or has_aligned_lyrics

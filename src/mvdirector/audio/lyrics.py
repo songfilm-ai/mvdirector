@@ -2336,9 +2336,9 @@ def estimate_missing_timings(lines: list[LyricLine], windows: list[TimeSpan]) ->
     to their estimated sung length. Otherwise each run of untimed lines shares the gap between its
     timed neighbors.
     """
-    if not lines or all(line.timing_source == "aligned" for line in lines):
+    if not lines or all(line.timing_source in ("aligned", "manual") for line in lines):
         return lines
-    if not any(line.timing_source == "aligned" for line in lines):
+    if not any(line.timing_source in ("aligned", "manual") for line in lines):
         return _spread_over_windows(lines, windows)
 
     result = list(lines)
@@ -2403,24 +2403,38 @@ def _spread_over_windows(lines: list[LyricLine], windows: list[TimeSpan]) -> lis
     return result
 
 
-def apply_section_marker_overrides(
+def apply_section_marker_overrides_with_report(
     lines: list[LyricLine],
     markers: Sequence[tuple[str, float, float]],
     duration: float,
-) -> list[LyricLine]:
+) -> tuple[list[LyricLine], list[str]]:
     """Re-time lyric lines inside sections matched by user-defined ``(label, start, end)`` spans.
 
     Consecutive runs of ``LyricLine`` sharing a section label are matched in order against
     ``markers`` (case-insensitive whitespace-normalized label matching, consuming each marker at
-    most once so repeated sections like two Choruses align cleanly). Lines inside a matched
-    section are distributed proportionally by ``_sung_weight`` across ``[start, end]`` and marked
-    ``timing_source="aligned"``. Unmatched sections keep their existing timings.
+    most once so repeated sections like two Choruses align cleanly).
+
+    When a matched section already carries valid, monotonic existing line timings (with positive
+    overall span), those timings are affinely shifted and stretched into ``[start, end]`` so
+    relative line spacing and intra-section pauses/breaths are preserved. Otherwise, lines fall
+    back to proportional ``_sung_weight`` distribution across ``[start, end]``. Every overridden
+    line is labeled ``timing_source="manual"``.
+
+    Returns ``(updated_lines, unmatched_marker_labels)`` where ``unmatched_marker_labels`` lists
+    markers that did not match any lyric section run (for example, lyrics without ``[Section]``
+    headers, misspelled labels, or markers clamped outside ``duration``).
     """
-    if not lines or not markers:
-        return lines
+    if not markers:
+        return list(lines), []
 
     def _norm_label(text: str | None) -> str:
         return " ".join((text or "").split()).casefold()
+
+    if not lines:
+        unmatched_all = [
+            " ".join(str(label).split()) for label, _, _ in markers if _norm_label(str(label))
+        ]
+        return [], unmatched_all
 
     runs: list[tuple[str, int, int]] = []
     idx = 0
@@ -2432,13 +2446,17 @@ def apply_section_marker_overrides(
         runs.append((sec, idx, end_idx))
         idx = end_idx
 
-    clean_markers: list[tuple[str, float, float]] = []
+    # Track every marker with a non-blank label; invalid/clamped markers stay unmatched.
+    clean_markers: list[tuple[int, str, str, float, float]] = []
+    marker_labels_by_idx: list[tuple[int, str]] = []
     duration_f = float(duration)
     max_dur = duration_f if math.isfinite(duration_f) and duration_f > 0.0 else 0.0
-    for label, start, end in markers:
-        nlabel = _norm_label(label)
+    for orig_idx, (label, start, end) in enumerate(markers):
+        display_label = " ".join(str(label).split())
+        nlabel = display_label.casefold()
         if not nlabel:
             continue
+        marker_labels_by_idx.append((orig_idx, display_label))
         if isinstance(start, bool) or isinstance(end, bool):
             continue
         start_f = float(start)
@@ -2451,68 +2469,144 @@ def apply_section_marker_overrides(
             s = min(s, max_dur)
             e = min(e, max_dur)
         if math.isfinite(s) and math.isfinite(e) and e > s:
-            clean_markers.append((nlabel, s, e))
+            clean_markers.append((orig_idx, display_label, nlabel, s, e))
     if not clean_markers:
-        return lines
+        return list(lines), [lbl for _, lbl in marker_labels_by_idx]
+
+    def _has_valid_affine_timings(run_lines: list[LyricLine]) -> tuple[float, float] | None:
+        starts: list[float] = []
+        ends: list[float] = []
+        prev_start: float | None = None
+        for ln in run_lines:
+            if ln.timing_source not in ("aligned", "manual"):
+                return None
+            if ln.start is None or ln.end is None:
+                return None
+            if not (math.isfinite(ln.start) and math.isfinite(ln.end)):
+                return None
+            if ln.end < ln.start:
+                return None
+            if prev_start is not None and ln.start < prev_start:
+                return None
+            prev_start = ln.start
+            starts.append(ln.start)
+            ends.append(ln.end)
+        if not starts:
+            return None
+        old_start = starts[0]
+        old_end = max(ends)
+        old_span = old_end - old_start
+        if not math.isfinite(old_span) or old_span <= 0.0:
+            return None
+        return old_start, old_span
 
     result = list(lines)
-    used_markers: set[int] = set()
+    used_orig_indices: set[int] = set()
     for sec_key, run_start, run_end in runs:
         if not sec_key:
             continue
-        matched_idx: int | None = None
-        for m_idx, (m_label, _, _) in enumerate(clean_markers):
-            if m_idx in used_markers:
+        matched_marker: tuple[int, str, str, float, float] | None = None
+        for candidate in clean_markers:
+            orig_idx, _, m_label, _, _ = candidate
+            if orig_idx in used_orig_indices:
                 continue
             if m_label == sec_key:
-                matched_idx = m_idx
+                matched_marker = candidate
                 break
-        if matched_idx is None:
+        if matched_marker is None:
             continue
-        _, span_start, span_end = clean_markers[matched_idx]
+        orig_idx, _, _, span_start, span_end = matched_marker
         span_dur = span_end - span_start
         if not math.isfinite(span_dur) or span_dur <= 0.0:
             continue
-        weights = [_sung_weight(result[i].text) for i in range(run_start, run_end)]
-        total_w = sum(weights) or float(run_end - run_start)
-        if not math.isfinite(total_w) or total_w <= 0.0:
-            continue
-        cursor = span_start
-        cum_weight = 0.0
+
+        run_slice = result[run_start:run_end]
+        affine_bounds = _has_valid_affine_timings(run_slice)
         updated_run: list[tuple[int, LyricLine]] = []
         valid_span = True
-        for i, weight in zip(range(run_start, run_end), weights, strict=True):
-            cum_weight += weight
-            if i == run_end - 1:
-                next_cursor = span_end
-            else:
-                share = span_dur * (cum_weight / total_w)
-                next_cursor = span_start + share
-            if not (math.isfinite(cursor) and math.isfinite(next_cursor)):
-                valid_span = False
-                break
-            clamped_start = max(span_start, min(span_end, cursor))
-            clamped_end = max(clamped_start, min(span_end, next_cursor))
-            line_start = round(clamped_start, 3)
-            line_end = round(clamped_end, 3)
-            if not (math.isfinite(line_start) and math.isfinite(line_end)):
-                valid_span = False
-                break
-            updated_run.append(
-                (
-                    i,
-                    result[i].model_copy(
-                        update={
-                            "start": line_start,
-                            "end": line_end,
-                            "timing_source": "aligned",
-                        }
-                    ),
+
+        if affine_bounds is not None:
+            old_start, old_span = affine_bounds
+            for offset, ln in enumerate(run_slice):
+                assert ln.start is not None and ln.end is not None
+                rel_start = (ln.start - old_start) / old_span
+                rel_end = (ln.end - old_start) / old_span
+                mapped_start = span_start + span_dur * rel_start
+                mapped_end = span_start + span_dur * rel_end
+                if not (math.isfinite(mapped_start) and math.isfinite(mapped_end)):
+                    valid_span = False
+                    break
+                clamped_start = max(span_start, min(span_end, mapped_start))
+                clamped_end = max(clamped_start, min(span_end, mapped_end))
+                line_start = round(clamped_start, 3)
+                line_end = round(clamped_end, 3)
+                if not (math.isfinite(line_start) and math.isfinite(line_end)):
+                    valid_span = False
+                    break
+                updated_run.append(
+                    (
+                        run_start + offset,
+                        ln.model_copy(
+                            update={
+                                "start": line_start,
+                                "end": line_end,
+                                "timing_source": "manual",
+                            }
+                        ),
+                    )
                 )
-            )
-            cursor = clamped_end
+        else:
+            weights = [_sung_weight(ln.text) for ln in run_slice]
+            total_w = sum(weights) or float(len(run_slice))
+            if not math.isfinite(total_w) or total_w <= 0.0:
+                continue
+            cursor = span_start
+            cum_weight = 0.0
+            for i, weight in zip(range(run_start, run_end), weights, strict=True):
+                cum_weight += weight
+                if i == run_end - 1:
+                    next_cursor = span_end
+                else:
+                    share = span_dur * (cum_weight / total_w)
+                    next_cursor = span_start + share
+                if not (math.isfinite(cursor) and math.isfinite(next_cursor)):
+                    valid_span = False
+                    break
+                clamped_start = max(span_start, min(span_end, cursor))
+                clamped_end = max(clamped_start, min(span_end, next_cursor))
+                line_start = round(clamped_start, 3)
+                line_end = round(clamped_end, 3)
+                if not (math.isfinite(line_start) and math.isfinite(line_end)):
+                    valid_span = False
+                    break
+                updated_run.append(
+                    (
+                        i,
+                        result[i].model_copy(
+                            update={
+                                "start": line_start,
+                                "end": line_end,
+                                "timing_source": "manual",
+                            }
+                        ),
+                    )
+                )
+                cursor = clamped_end
+
         if valid_span:
-            used_markers.add(matched_idx)
+            used_orig_indices.add(orig_idx)
             for i, updated_line in updated_run:
                 result[i] = updated_line
-    return result
+
+    unmatched = [lbl for orig_idx, lbl in marker_labels_by_idx if orig_idx not in used_orig_indices]
+    return result, unmatched
+
+
+def apply_section_marker_overrides(
+    lines: list[LyricLine],
+    markers: Sequence[tuple[str, float, float]],
+    duration: float,
+) -> list[LyricLine]:
+    """Re-time lyric lines inside sections matched by user-defined ``(label, start, end)`` spans."""
+    updated, _ = apply_section_marker_overrides_with_report(lines, markers, duration)
+    return updated

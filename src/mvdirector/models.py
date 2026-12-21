@@ -239,7 +239,30 @@ def validate_anchor_asset_id(value: str, label: str = "anchor asset id") -> str:
     return validate_safe_id(value, label)
 
 
-_EXCLUSION_CONJUNCTION_RE = re.compile(r"\s+(?:and|or|&)\s+", re.IGNORECASE)
+_EXCLUSION_CONJUNCTIONS = frozenset({"and", "or", "&"})
+
+
+def _split_exclusion_parts(normalized_lower: str) -> list[str]:
+    """Split a whitespace-normalized lowercase exclusion phrase on interior conjunctions."""
+    tokens = normalized_lower.split()
+    parts: list[str] = []
+    current: list[str] = []
+    last_idx = len(tokens) - 1
+    for idx, tok in enumerate(tokens):
+        if (
+            tok in _EXCLUSION_CONJUNCTIONS
+            and current
+            and current[-1] not in _EXCLUSION_CONJUNCTIONS
+            and idx < last_idx
+            and tokens[idx + 1] not in _EXCLUSION_CONJUNCTIONS
+        ):
+            parts.append(" ".join(current))
+            current = []
+        else:
+            current.append(tok)
+    if current:
+        parts.append(" ".join(current))
+    return parts
 
 
 def dedupe_exclusions(
@@ -264,15 +287,13 @@ def dedupe_exclusions(
         seen.add(key)
         normalized.append((norm, key))
 
-    atomic_keys: set[str] = {
-        key for _, key in normalized if len(_EXCLUSION_CONJUNCTION_RE.split(key)) == 1
-    }
+    atomic_keys: set[str] = {key for _, key in normalized if len(_split_exclusion_parts(key)) == 1}
     if not atomic_keys:
         return [norm for norm, _ in normalized]
 
     out: list[str] = []
     for norm, key in normalized:
-        parts = [p.strip() for p in _EXCLUSION_CONJUNCTION_RE.split(key) if p.strip()]
+        parts = _split_exclusion_parts(key)
         if len(parts) >= 2:
             part_keys = [
                 " ".join(str(core_fn(p) if core_fn is not None else p).split()).casefold()
@@ -387,8 +408,8 @@ class LyricLine(StrictModel):
     section: str | None = None
     start: float | None = None
     end: float | None = None
-    # "aligned" = from word timestamps, "estimated" = spread over vocal activity.
-    timing_source: Literal["aligned", "estimated", "none"] = "none"
+    # "aligned" = from word timestamps, "manual" = user section override, "estimated" = spread.
+    timing_source: Literal["aligned", "estimated", "manual", "none"] = "none"
 
 
 class AudioCues(StrictModel):
