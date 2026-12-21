@@ -857,10 +857,40 @@ def _apply_weak_at_degradation(text: str, weak_at: Sequence[str]) -> str:
     return _polish_hygiene(out)
 
 
-_SENTENCE_SPLIT_RE = re.compile(
-    r"(?:[;,]+|(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bSt)(?<!\bJr)(?<!\bSr)(?<!\bMrs)"
-    r"(?<!\b[A-Z])\.(?=\s|$))+"
-)
+_APPEARANCE_ABBREVS = frozenset({"dr.", "mr.", "ms.", "mrs.", "st.", "jr.", "sr."})
+
+
+def _split_appearance_clauses(cleaned: str) -> list[str]:
+    """Split appearance text on commas, semicolons, and sentence periods without regex."""
+    clauses: list[str] = []
+    cur: list[str] = []
+    for raw_tok in cleaned.split():
+        parts = raw_tok.replace(";", ",").split(",")
+        for idx, part in enumerate(parts):
+            if part:
+                cur.append(part)
+            if idx < len(parts) - 1 and cur:
+                clauses.append(" ".join(cur))
+                cur = []
+        if cur and cur[-1].endswith("."):
+            tok = cur[-1]
+            bare = tok.lstrip("([\"'")
+            is_abbrev = bare.lower() in _APPEARANCE_ABBREVS
+            is_initial = (
+                len(bare) >= 2 and bare[-2].isupper() and (len(bare) == 2 or bare[-3] == ".")
+            )
+            if not is_abbrev and not is_initial:
+                stripped = tok.rstrip(".")
+                if stripped:
+                    cur[-1] = stripped
+                else:
+                    cur.pop()
+                if cur:
+                    clauses.append(" ".join(cur))
+                    cur = []
+    if cur:
+        clauses.append(" ".join(cur))
+    return [c.strip() for c in clauses if c.strip()]
 
 
 def _condense_appearance_anchor(text: str, *, max_words: int = 14) -> str:
@@ -873,7 +903,7 @@ def _condense_appearance_anchor(text: str, *, max_words: int = 14) -> str:
         return cleaned
     # Prefer cutting at a clause boundary (comma, semicolon, or sentence period — preserving
     # decimals like "5.8" and title/initial abbreviations like "Dr." or "J.").
-    clauses = [c.strip() for c in _SENTENCE_SPLIT_RE.split(cleaned) if c.strip()]
+    clauses = _split_appearance_clauses(cleaned)
     picked: list[str] = []
     used_words = 0
     for clause in clauses:
