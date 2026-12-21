@@ -869,25 +869,26 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
         ),
         LyricLine(text="Soft outro adlib", section="Outro"),
     ]
-    out_aligned = estimate_missing_timings(
-        aligned_outro, [TimeSpan(start=10.0, end=120.0)], duration=180.0
-    )
-    assert (out_aligned[2].start, out_aligned[2].end) == (120.0, 120.0)
+    # Even with production filter_vocal_windows_by_words(pad=0.5) extending to 120.5s, the
+    # rejected <=1.0s overhang must NOT be re-injected onto silent outro [120, 180].
     sr_qa = 8000
     vocal_audio = np.zeros(int(sr_qa * 180.0), dtype=np.float32)
     t_voiced = np.linspace(0.0, 110.0, int(sr_qa * 110.0), endpoint=False, dtype=np.float32)
     vocal_audio[int(sr_qa * 10.0) : int(sr_qa * 120.0)] = (
         0.3 * np.sin(2.0 * np.pi * 220.0 * t_voiced)
     ).astype(np.float32)
-    outro_warnings = [
-        w
-        for w in audit_lyric_alignment(vocal_audio, sr_qa, out_aligned)
-        if w.kind == "unvoiced_lyric" and w.start >= 120.0
-    ]
-    assert outro_warnings == []
+    for trailing_win in ([TimeSpan(start=10.0, end=120.0)], [TimeSpan(start=9.5, end=120.5)]):
+        out_aligned = estimate_missing_timings(aligned_outro, trailing_win, duration=180.0)
+        assert (out_aligned[2].start, out_aligned[2].end) == (120.0, 120.0)
+        outro_warnings = [
+            w
+            for w in audit_lyric_alignment(vocal_audio, sr_qa, out_aligned)
+            if w.kind == "unvoiced_lyric" and w.start >= 120.0
+        ]
+        assert outro_warnings == []
 
     # 2. Trailing manual marker falls back to duration when windows is empty, ends before marker,
-    # or only overhangs by a short reverb tail (< 1.0s), but respects real vocal windows (>= 1.0s).
+    # or only overhangs by a short boundary tail (<= 1.0s), and respects genuine vocals (> 1.0s).
     manual_base = [
         LyricLine(
             text="First section line",
@@ -904,6 +905,7 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
         [TimeSpan(start=0.0, end=20.0)],
         [TimeSpan(start=0.0, end=25.001)],
         [TimeSpan(start=0.0, end=25.25)],
+        [TimeSpan(start=0.0, end=26.0)],
     ):
         out_m = estimate_missing_timings(manual_base, win_list, duration=60.0)
         assert out_m[1].timing_source == "estimated"
@@ -912,10 +914,10 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
         assert out_m[1].end == out_m[2].start
 
     out_with_vocals = estimate_missing_timings(
-        manual_base, [TimeSpan(start=0.0, end=50.0)], duration=60.0
+        manual_base, [TimeSpan(start=0.0, end=26.001)], duration=60.0
     )
     assert out_with_vocals[1].start == 25.0
-    assert out_with_vocals[2].end == 50.0
+    assert out_with_vocals[2].end == 26.001
 
     # 3. Invalid / bool duration and missing anchor end never crash or treat True as 1.0s.
     no_end_lines = [
@@ -1000,7 +1002,8 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
     assert (out_misplaced[1].start, out_misplaced[1].end) == (10.0, 15.0)
     assert (out_misplaced[4].start, out_misplaced[4].end) == (30.0, 35.0)
 
-    # 7. Symmetric earlier-anchor tightening preserves _reflow_estimated_around_anchors contract.
+    # 7. Symmetric earlier-anchor tightening & inverted immediate closing anchor must NEVER
+    # leapfrog an aligned line or steal a valid downstream gap.
     from mvdirector.audio.lyrics import apply_section_marker_overrides_with_report
 
     reflow_lines = [
@@ -1014,6 +1017,42 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
     )
     assert unmatched == []
     assert (reflowed[2].start, reflowed[2].end) == (60.0, 70.0)
+
+    leapfrog_lines = [
+        LyricLine(text="Chorus", section="Chorus", start=5.0, end=10.0, timing_source="aligned"),
+        LyricLine(text="V2 a", section="Verse 2", start=15.0, end=25.0, timing_source="estimated"),
+        LyricLine(text="V2 b", section="Verse 2", start=30.0, end=35.0, timing_source="aligned"),
+        LyricLine(text="V2 c", section="Verse 2", start=40.0, end=65.0, timing_source="estimated"),
+        LyricLine(text="Bridge", section="Bridge", start=70.0, end=75.0, timing_source="aligned"),
+    ]
+    no_leapfrog, _ = apply_section_marker_overrides_with_report(
+        leapfrog_lines, [("Chorus", 50.0, 60.0)], duration=90.0
+    )
+    assert (no_leapfrog[1].start, no_leapfrog[1].end) == (60.0, 60.0)
+    assert (no_leapfrog[3].start, no_leapfrog[3].end) == (60.0, 70.0)
+
+    # Trailing run controlling anchor (not just adjacent prev_anchor) governs duration fallback.
+    ctrl_manual = estimate_missing_timings(
+        [
+            LyricLine(text="Ch", section="Chorus", start=50.0, end=60.0, timing_source="manual"),
+            LyricLine(text="V2", section="Verse 2", start=30.0, end=35.0, timing_source="aligned"),
+            LyricLine(text="Outro", section="Outro"),
+        ],
+        [TimeSpan(start=30.0, end=35.0)],
+        duration=90.0,
+    )
+    assert (ctrl_manual[2].start, ctrl_manual[2].end) == (60.0, 90.0)
+
+    ctrl_aligned = estimate_missing_timings(
+        [
+            LyricLine(text="V1", section="Verse 1", start=50.0, end=60.0, timing_source="aligned"),
+            LyricLine(text="Ch", section="Chorus", start=30.0, end=35.0, timing_source="manual"),
+            LyricLine(text="Outro", section="Outro"),
+        ],
+        [TimeSpan(start=30.0, end=60.0)],
+        duration=180.0,
+    )
+    assert (ctrl_aligned[2].start, ctrl_aligned[2].end) == (60.0, 60.0)
 
     # 8. Separated short (<1.0s) interior vocal windows are preserved (not discarded as overhangs),
     #    both for leading adlibs and trailing outros (with or without duration).
@@ -1068,8 +1107,10 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
         out_unsorted[1].start <= out_unsorted[1].end <= out_unsorted[2].start <= out_unsorted[2].end
     )
 
-    # 10. Extreme finite duration (1e308) must not overflow into float("inf").
+    # 10. Extreme finite durations (1e308, sys.float_info.max with 11 lines, and
+    # _spread_over_windows) must stay strictly finite and never overflow into float("inf").
     import math
+    import sys
 
     out_huge = estimate_missing_timings(
         [
@@ -1083,3 +1124,23 @@ def test_estimate_missing_timings_windows_and_duration_boundaries():
     for ln in out_huge:
         assert ln.start is not None and math.isfinite(ln.start)
         assert ln.end is not None and math.isfinite(ln.end)
+
+    out_max_11 = estimate_missing_timings(
+        [LyricLine(text="Pinned", start=0.0, end=0.0, timing_source="manual")]
+        + [LyricLine(text=f"Line {idx}") for idx in range(11)],
+        [],
+        duration=sys.float_info.max,
+    )
+    for ln in out_max_11:
+        assert ln.start is not None and math.isfinite(ln.start)
+        assert ln.end is not None and math.isfinite(ln.end)
+
+    out_spread_huge = estimate_missing_timings(
+        [LyricLine(text="First long lyric line"), LyricLine(text="Second long lyric line")],
+        [TimeSpan(start=-1e308, end=1e308)],
+        duration=1e308,
+    )
+    assert out_spread_huge[0].start == 0.0
+    assert out_spread_huge[0].end is not None and math.isfinite(out_spread_huge[0].end)
+    assert out_spread_huge[0].end < 1e308
+    assert out_spread_huge[1].end == 1e308
