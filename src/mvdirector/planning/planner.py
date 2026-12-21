@@ -5918,7 +5918,7 @@ def _ask_for_batch(
     opening_seconds: float = 8.0,
     extra_learned_rules: Sequence[str] | None = None,
     stationary_lipsync: bool = False,
-    stable_batch_cache_prefix: bool = True,
+    stable_batch_cache_prefix: bool = False,
 ) -> dict[str, ShotCreative]:
     bible, character = manifest.visual_bible, manifest.character
     lines = []

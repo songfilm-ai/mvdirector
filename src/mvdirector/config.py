@@ -1467,7 +1467,7 @@ class PlanningConfig(_Section):
         ),
     )
     stable_batch_cache_prefix: bool = Field(
-        default=True,
+        default=False,
         description=(
             "Place per-batch continuity context outside the cacheable static prefix and enable "
             "system-prompt caching during batched shot direction."

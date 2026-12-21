@@ -217,7 +217,7 @@ def test_llm_config_and_qc_config_reject_booleans_for_retry_counts() -> None:
         LLMConfig(max_retries=True)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         QCConfig(vision_transient_retries=False)  # type: ignore[arg-type]
-    assert PlanningConfig().stable_batch_cache_prefix is True
+    assert PlanningConfig().stable_batch_cache_prefix is False
 
 
 def test_vision_checks_honors_zero_transient_retries(tmp_path: Path) -> None:
