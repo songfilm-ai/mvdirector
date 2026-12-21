@@ -2329,7 +2329,12 @@ def align_lines_to_words(lines: list[LyricLine], words: list[Word]) -> list[Lyri
     return aligned
 
 
-def estimate_missing_timings(lines: list[LyricLine], windows: list[TimeSpan]) -> list[LyricLine]:
+def estimate_missing_timings(
+    lines: list[LyricLine],
+    windows: list[TimeSpan],
+    *,
+    duration: float | None = None,
+) -> list[LyricLine]:
     """Fill in untimed lines.
 
     With no aligned lines at all, lines are spread across vocal activity in proportion
@@ -2342,7 +2347,10 @@ def estimate_missing_timings(lines: list[LyricLine], windows: list[TimeSpan]) ->
         return _spread_over_windows(lines, windows)
 
     result = list(lines)
-    song_end = max([w.end for w in windows] + [ln.end for ln in lines if ln.end is not None])
+    end_candidates = [w.end for w in windows] + [ln.end for ln in lines if ln.end is not None]
+    if not windows and duration is not None and math.isfinite(duration) and duration > 0.0:
+        end_candidates.append(float(duration))
+    song_end = max(end_candidates)
     index = 0
     while index < len(result):
         if result[index].start is not None:

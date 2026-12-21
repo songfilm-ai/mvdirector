@@ -500,6 +500,82 @@ class TestSectionMarkerOverrides:
             assert math.isfinite(ln.start) and math.isfinite(ln.end)
             assert ln.end >= ln.start
 
+    def test_analyze_project_applies_section_markers_before_estimating_missing_timings(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Partial manual markers must anchor untimed neighbors without section overlap."""
+        import soundfile as sf
+
+        from mvdirector.audio.lyrics import estimate_missing_timings
+        from mvdirector.config import InputsConfig, PlanningConfig
+        from mvdirector.models import TimeSpan, VideoStyle
+        from mvdirector.project import Project
+
+        sr = analysis_mod.ANALYSIS_SR
+        duration = 60.0
+        t = np.linspace(0.0, duration, int(sr * duration), endpoint=False, dtype=np.float32)
+        mix = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        inputs_dir = tmp_path / "inputs"
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        sf.write(inputs_dir / "mix.wav", mix, sr)
+        (inputs_dir / "lyrics.txt").write_text(
+            "[Verse 1]\nFirst verse line\nSecond verse line\n"
+            "[Chorus]\nHook line one\nHook line two\n"
+            "[Verse 2]\nLater verse line\n",
+            encoding="utf-8",
+        )
+        cfg = ProjectConfig(
+            inputs=InputsConfig(mix="inputs/mix.wav", vocals=None, lyrics="inputs/lyrics.txt"),
+            planning=PlanningConfig(video_style=VideoStyle.NARRATIVE),
+            music=MusicConfig(
+                section_markers=[SectionMarkerOverride(label="Chorus", start=20.0, end=35.0)]
+            ),
+        )
+        project = Project(tmp_path, cfg)
+
+        monkeypatch.setattr(
+            analysis_mod,
+            "detect_vocal_windows_heuristic",
+            lambda _mix, _sr: [TimeSpan(start=0.0, end=58.0)],
+        )
+        analysis = analysis_mod.analyze_project(project)
+        by_section: dict[str, list[LyricLine]] = {}
+        for ln in analysis.lyric_lines:
+            by_section.setdefault(ln.section or "", []).append(ln)
+
+        assert len(by_section["Verse 1"]) == 2
+        assert len(by_section["Chorus"]) == 2
+        assert len(by_section["Verse 2"]) == 1
+
+        # Chorus is anchored to [20.0, 35.0] with timing_source="manual".
+        assert by_section["Chorus"][0].start == 20.0
+        assert by_section["Chorus"][-1].end == 35.0
+        assert all(ln.timing_source == "manual" for ln in by_section["Chorus"])
+
+        # Untimed Verse 1 and Verse 2 must fill the gaps around [20.0, 35.0] with zero overlap.
+        assert by_section["Verse 1"][0].start == 0.0
+        assert by_section["Verse 1"][-1].end == 20.0
+        assert all(ln.timing_source == "estimated" for ln in by_section["Verse 1"])
+        assert by_section["Verse 2"][0].start == 35.0
+        assert by_section["Verse 2"][0].end == 58.0
+        assert by_section["Verse 2"][0].timing_source == "estimated"
+
+        # When windows is empty, passing duration prevents trailing untimed lines from collapsing.
+        empty_win_lines = [
+            LyricLine(
+                text="Pinned opening",
+                section="Verse 1",
+                start=5.0,
+                end=20.0,
+                timing_source="manual",
+            ),
+            LyricLine(text="Trailing untimed chorus", section="Chorus"),
+        ]
+        estimated_tail = estimate_missing_timings(empty_win_lines, [], duration=50.0)
+        assert estimated_tail[1].start == 20.0
+        assert estimated_tail[1].end == 50.0
+        assert estimated_tail[1].timing_source == "estimated"
+
 
 class TestCompoundExclusionDeduplication:
     """B14: redundant compound exclusions are dropped when atomic constituents already exist."""
