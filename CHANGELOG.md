@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-21
+
+Minor release: latency redesign hooks (#213, Milestones 1–4) plus workflow/UX (#217) and prompt, reference and QC (#218) batches. All new options are optional and default to the previous behaviour; existing projects, manifests and `analysis.json` files load unchanged.
+
+### Added
+
+- **Latency hooks:** `planning.shots_llm` (separate LLM slot for shot direction), `planning.stable_batch_cache_prefix` (default `false`; byte-stable planner batch prefix for prompt caching), `llm.max_retries` and `qc.vision_transient_retries` (cap nested transient retries when a fallback VLM is active).
+- **Shot-scoped persistence and sync:** `Project.merge_shot_updates()` uses an optional `StateStore.patch_shots(...)` (handles fields the serializer omits, such as a cleared `retry_override`) and then `AssetStorage.push_paths(...)`, so shot edits persist and upload only what changed. `LocalStateStore` keeps the full-save fallback.
+- **Per-shot provider routing:** the `ShotAwareComfyProvider` protocol (`lease_for_shot`, `shot_pool_limit`) and validated `shot_workflow_overrides` in `api.generate()` / `ShotRunner` run multi-pool generation in one DAG pass with per-pool concurrency caps; pool slots are always released on abort.
+- **`planning.max_broll_share`** (`0.0`–`1.0` or `null`): caps character-free cutaways by screen time in `lipsync` and `narrative` styles. `0.0` keeps performers on screen in every shot (plan-time conversion, shot-LLM instruction, and runner fallbacks to performance instead of b-roll).
+- **`closeup_face_panel` routing** for tight close-ups, and `WorkflowTemplate.autogrow_image_slot_index()` / `order_reference_triples()` so `Picture 1..N` prompt tags match the autogrow image order after optional loaders are pruned.
+
+### Changed
+
+- Compiled still prompts carry Visual Bible appearance and wardrobe anchors for every on-screen character plus an exact performer count, with tighter background-crowd guards and word budgets, and rear/silhouette cast kept without wardrobe.
+- Vision QC receives the shot's set plate (validated path, sanitized label) so signage, posters and windows really present in the uploaded set are not flagged.
+- Image QC requires every singing performer's face in 3+-singer shots and checks the smallest singing face, not just the second.
+- `mouth_leak` QC measures mouth movement over a ~1 s sliding window and needs sustained opening, so brief breaths pass while silent-shot talking still fails.
+- Lock-free `repair_still` writes a shot-scoped diff (including staged repair masks/markup) instead of saving the whole manifest under the run lock.
+
+### Fixed
+
+- Dropping an optional image loader also removes resize/scale nodes that only fed autogrow slots, so ComfyUI no longer rejects the pruned graph.
+- Sequential lip-sync fallback to performance sets `lock_mouth`, and empty-scene lip-sync prompts are replaced with rule-based direction when cutaways are disallowed.
+
 ## [2.4.1] - 2026-12-21
 
 Patch release: lyric timing fixes (#216). No config or schema changes.
