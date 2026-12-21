@@ -10,6 +10,8 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from mvdirector import api as mvd_api
 from mvdirector.models import AudioSlice, Manifest, Shot, ShotType
 from mvdirector.project import Project
@@ -181,3 +183,86 @@ def test_merge_shot_updates_prefers_storage_push_paths_with_fallback(tmp_path: P
     proj_fb.merge_shot_updates(update_payload, push_assets=True, return_manifest=False)
     assert st_fallback.pushed_paths == [["assets/stills/s001_a01.png"]]
     assert st_fallback.full_pushes == 1
+
+
+def test_merge_shot_updates_persists_escalated_types_via_patch_shots_and_fallback(
+    tmp_path: Path,
+) -> None:
+    """add_escalated_types must forward to patch_shots and also persist in fallback paths."""
+    mvd_api.init_project(tmp_path)
+    base_manifest = _make_manifest()
+    proj_seed = Project.open(tmp_path)
+    proj_seed.save_manifest(base_manifest)
+
+    # 1) Delegated state store supporting add_escalated_types receives validated values.
+    recorded: list[dict[str, Any]] = []
+
+    class _EscalationPatchStore(LocalStateStore):
+        def patch_shots(
+            self,
+            shot_field_updates: Mapping[str, Mapping[str, Any]],
+            *,
+            total_generations_delta: int = 0,
+            refresh_reviews_for: Collection[str] | None = None,
+            add_escalated_types: Collection[str] | None = None,
+            config: Any | None = None,
+            return_manifest: bool = True,
+        ) -> tuple[bool, Manifest | None]:
+            recorded.append(
+                {
+                    "updates": dict(shot_field_updates),
+                    "escalated": list(add_escalated_types or ()),
+                }
+            )
+            return True, (self.load_manifest() if return_manifest else None)
+
+    proj_fast = Project.open(tmp_path, state=_EscalationPatchStore(tmp_path))
+    proj_fast.merge_shot_updates(
+        {"s001": {"still_prompt": "Updated framing"}},
+        add_escalated_types=[ShotType.LIPSYNC, "lipsync", "performance"],
+        push_assets=False,
+        return_manifest=False,
+    )
+    assert len(recorded) == 1
+    assert recorded[0]["escalated"] == ["lipsync", "performance"]
+
+    # 2) Older patch_shots signature without add_escalated_types falls back cleanly.
+    class _LegacyPatchStore(LocalStateStore):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.called = 0
+
+        def patch_shots(
+            self,
+            shot_field_updates: Mapping[str, Mapping[str, Any]],
+            *,
+            total_generations_delta: int = 0,
+            refresh_reviews_for: Collection[str] | None = None,
+            config: Any | None = None,
+            return_manifest: bool = True,
+        ) -> tuple[bool, Manifest | None]:
+            del shot_field_updates, total_generations_delta, refresh_reviews_for, config
+            self.called += 1
+            return True, (self.load_manifest() if return_manifest else None)
+
+    legacy_store = _LegacyPatchStore(tmp_path)
+    proj_legacy = Project.open(tmp_path, state=legacy_store)
+    updated = proj_legacy.merge_shot_updates(
+        {"s001": {"still_prompt": "Fallback framing"}},
+        add_escalated_types=["lipsync"],
+        push_assets=False,
+    )
+    assert legacy_store.called == 0
+    assert updated is not None
+    assert ShotType.LIPSYNC in updated.escalated_types
+    reloaded = proj_legacy.load_manifest()
+    assert ShotType.LIPSYNC in reloaded.escalated_types
+    assert reloaded.shot("s001").still_prompt == "Fallback framing"
+
+    # 3) Invalid ShotType values are rejected loudly.
+    with pytest.raises(ValueError):
+        proj_legacy.merge_shot_updates(
+            {"s001": {"still_prompt": "Bad"}},
+            add_escalated_types=["invalid_shot_type"],
+            push_assets=False,
+        )

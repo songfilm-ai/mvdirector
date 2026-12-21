@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import math
 import os
 import random
@@ -22,7 +23,15 @@ from typing import Any, Literal, overload
 from mvdirector.config import CONFIG_FILENAME, ProjectConfig, load_config
 from mvdirector.dotenv import read_project_dotenv
 from mvdirector.errors import ConfigError, ProjectLocked
-from mvdirector.models import Analysis, AssetKind, Manifest, Shot, utc_now, validate_safe_id
+from mvdirector.models import (
+    Analysis,
+    AssetKind,
+    Manifest,
+    Shot,
+    ShotType,
+    utc_now,
+    validate_safe_id,
+)
 from mvdirector.store import (
     AssetStorage,
     LocalAssetStorage,
@@ -345,6 +354,7 @@ class Project:
         *,
         total_generations_delta: int = 0,
         refresh_reviews_for: Collection[str] | None = None,
+        add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
         lock_wait_seconds: float = 15.0,
         return_manifest: Literal[True] = True,
@@ -357,6 +367,7 @@ class Project:
         *,
         total_generations_delta: int = 0,
         refresh_reviews_for: Collection[str] | None = None,
+        add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
         lock_wait_seconds: float = 15.0,
         return_manifest: Literal[False],
@@ -369,6 +380,7 @@ class Project:
         *,
         total_generations_delta: int = 0,
         refresh_reviews_for: Collection[str] | None = None,
+        add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
         lock_wait_seconds: float = 15.0,
         return_manifest: bool,
@@ -380,6 +392,7 @@ class Project:
         *,
         total_generations_delta: int = 0,
         refresh_reviews_for: Collection[str] | None = None,
+        add_escalated_types: Collection[str | ShotType] | None = None,
         push_assets: bool = True,
         lock_wait_seconds: float = 15.0,
         return_manifest: bool = True,
@@ -397,6 +410,16 @@ class Project:
         for sid, updates in shot_field_updates.items():
             if "id" in updates and updates["id"] != sid:
                 raise ValueError(f"Shot id is immutable; refusing to rename {sid!r}.")
+        escalated_additions: list[ShotType] = []
+        if add_escalated_types:
+            for raw_stype in add_escalated_types:
+                stype = (
+                    raw_stype
+                    if isinstance(raw_stype, ShotType)
+                    else ShotType(str(raw_stype).strip())
+                )
+                if stype not in escalated_additions:
+                    escalated_additions.append(stype)
         if push_assets:
             push_paths_fn = getattr(self.storage, "push_paths", None)
             if callable(push_paths_fn):
@@ -408,15 +431,23 @@ class Project:
                 self.storage.push()
         patch_fn = getattr(self.state, "patch_shots", None)
         if callable(patch_fn):
-            patched_ok, patched_manifest = patch_fn(
-                shot_field_updates,
-                total_generations_delta=total_generations_delta,
-                refresh_reviews_for=refresh_reviews_for,
-                config=self.config,
-                return_manifest=return_manifest,
-            )
-            if patched_ok:
-                return patched_manifest
+            patch_params = inspect.signature(patch_fn).parameters
+            can_delegate = (not escalated_additions) or ("add_escalated_types" in patch_params)
+            if can_delegate:
+                patch_kwargs: dict[str, Any] = {
+                    "total_generations_delta": total_generations_delta,
+                    "refresh_reviews_for": refresh_reviews_for,
+                    "config": self.config,
+                    "return_manifest": return_manifest,
+                }
+                if escalated_additions:
+                    patch_kwargs["add_escalated_types"] = [t.value for t in escalated_additions]
+                patched_ok, patched_manifest = patch_fn(
+                    shot_field_updates,
+                    **patch_kwargs,
+                )
+                if patched_ok:
+                    return patched_manifest
         with self.acquire_run_lock(wait_seconds=lock_wait_seconds):
             fresh = self.load_manifest()
             by_id = {s.id: idx for idx, s in enumerate(fresh.shots)}
@@ -475,6 +506,11 @@ class Project:
                     0, int(fresh.total_generations) + int(total_generations_delta)
                 )
                 mutated = True
+
+            for stype in escalated_additions:
+                if stype not in fresh.escalated_types:
+                    fresh.escalated_types.append(stype)
+                    mutated = True
 
             if refresh_reviews_for:
                 from mvdirector.models import Review
