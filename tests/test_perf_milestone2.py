@@ -266,3 +266,54 @@ def test_merge_shot_updates_persists_escalated_types_via_patch_shots_and_fallbac
             add_escalated_types=["invalid_shot_type"],
             push_assets=False,
         )
+
+
+def test_collect_shot_update_asset_paths_covers_auxiliary_and_repair_assets() -> None:
+    from mvdirector.project import _collect_shot_update_asset_paths
+
+    paths = _collect_shot_update_asset_paths(
+        {
+            "s001": {
+                "end_frame_path": "assets/stills/s001_end.png",
+                "driving_video": "assets/driving/s001.mp4",
+                "previz_video": "assets/previz/s001.mp4",
+                "previz_depth_video": "assets/previz/s001_depth.mp4",
+                "previz_frame": "assets/previz/s001_frame.png",
+                "sketch_image": "assets/sketches/s001.png",
+                "draft_grid_sheet": "assets/grids/verse.png",
+                "sfx_path": "assets/sfx/s001.wav",
+                "post_recolor_mask": "assets/masks/s001_recolor.png",
+                "audio_slice": {"path": "assets/audio_slices/s001.wav"},
+                "still": {
+                    "upscaled_path": "assets/stills/s001_up.png",
+                    "param_overrides": {
+                        "repair_mask": "assets/masks/s001_mask.png",
+                        "repair_markup": "assets/masks/s001_markup.png",
+                    },
+                    "attempts": [{"path": "assets/stills/s001_a01.png"}],
+                },
+                "video": {
+                    "upscaled_path": "assets/videos/s001_up.mp4",
+                    "attempts": [{"path": "assets/videos/s001_a01.mp4"}],
+                },
+            }
+        }
+    )
+    assert paths == [
+        "assets/stills/s001_end.png",
+        "assets/driving/s001.mp4",
+        "assets/previz/s001.mp4",
+        "assets/previz/s001_depth.mp4",
+        "assets/previz/s001_frame.png",
+        "assets/sketches/s001.png",
+        "assets/grids/verse.png",
+        "assets/sfx/s001.wav",
+        "assets/masks/s001_recolor.png",
+        "assets/audio_slices/s001.wav",
+        "assets/stills/s001_up.png",
+        "assets/masks/s001_mask.png",
+        "assets/masks/s001_markup.png",
+        "assets/stills/s001_a01.png",
+        "assets/videos/s001_up.mp4",
+        "assets/videos/s001_a01.mp4",
+    ]

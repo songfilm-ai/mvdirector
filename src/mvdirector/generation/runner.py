@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -1381,6 +1382,87 @@ class ShotRunner:
         error_lock = threading.Lock()
         fallback_lock = threading.Lock()
         worker_last_profile: dict[int, str] = {}
+        active_by_pool: dict[str, int] = {}
+        pool_limit_fn = getattr(self._comfy_provider, "shot_pool_limit", None)
+        pool_limit_accepts_kind = False
+        if callable(pool_limit_fn):
+            try:
+                _pl_params = inspect.signature(pool_limit_fn).parameters
+                pool_limit_accepts_kind = "asset_kind" in _pl_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _pl_params.values()
+                )
+            except (TypeError, ValueError):
+                pool_limit_accepts_kind = False
+
+        def _item_pool_limit(work: _WorkItem) -> tuple[str, int] | None:
+            if not callable(pool_limit_fn):
+                return None
+            work_kind = AssetKind.STILL if work.skin_fix is not None else work.kind
+            work_shot_id = (
+                work.skin_fix.prepared.shot.id if work.skin_fix is not None else work.shot.id
+            )
+            try:
+                raw_limit = (
+                    pool_limit_fn(work_shot_id, asset_kind=work_kind.value)
+                    if pool_limit_accepts_kind
+                    else pool_limit_fn(work_shot_id)
+                )
+            except Exception:
+                return None
+            if (
+                isinstance(raw_limit, tuple)
+                and len(raw_limit) == 2
+                and isinstance(raw_limit[0], str)
+                and isinstance(raw_limit[1], int)
+                and raw_limit[1] > 0
+            ):
+                return raw_limit[0], raw_limit[1]
+            return None
+
+        def _pick_ready_item_locked(tid: int) -> tuple[_WorkItem, str | None] | None:
+            if not ready_queue:
+                return None
+            last_pid = worker_last_profile.get(tid)
+            eligible_indices: list[tuple[int, str | None]] = []
+            for idx, cand in enumerate(ready_queue):
+                limit = _item_pool_limit(cand)
+                if limit is None:
+                    eligible_indices.append((idx, None))
+                else:
+                    pool_key, pool_cap = limit
+                    if active_by_pool.get(pool_key, 0) < pool_cap:
+                        eligible_indices.append((idx, pool_key))
+            if not eligible_indices:
+                if active_gpu > 0:
+                    return None
+                first_limit = _item_pool_limit(ready_queue[0])
+                eligible_indices.append((0, first_limit[0] if first_limit is not None else None))
+            picked_idx, picked_pool_key = eligible_indices[0]
+            if last_pid is not None and len(eligible_indices) > 1:
+                for idx, cand_pool_key in eligible_indices:
+                    if _item_profile_id(ready_queue[idx]) == last_pid:
+                        picked_idx, picked_pool_key = idx, cand_pool_key
+                        break
+            if picked_idx == 0:
+                picked_item = ready_queue.popleft()
+            else:
+                picked_item = ready_queue[picked_idx]
+                del ready_queue[picked_idx]
+            picked_pid = _item_profile_id(picked_item)
+            if picked_pid is not None:
+                worker_last_profile[tid] = picked_pid
+            if picked_pool_key is not None:
+                active_by_pool[picked_pool_key] = active_by_pool.get(picked_pool_key, 0) + 1
+            return picked_item, picked_pool_key
+
+        def _release_pool_slot_locked(pool_key: str | None) -> None:
+            if pool_key is None:
+                return
+            remaining = active_by_pool.get(pool_key, 0) - 1
+            if remaining > 0:
+                active_by_pool[pool_key] = remaining
+            else:
+                active_by_pool.pop(pool_key, None)
 
         def _item_profile_id(work: _WorkItem) -> str | None:
             if work.skin_fix is not None:
@@ -1596,7 +1678,9 @@ class ShotRunner:
                     )
                 skin_profile = router.profiles.get("skin_fix") if router is not None else None
                 client, lease_handle = self._acquire_shot_client(
-                    profile=skin_profile, shot_id=job.prepared.shot.id
+                    profile=skin_profile,
+                    shot_id=job.prepared.shot.id,
+                    asset_kind=AssetKind.STILL,
                 )
                 exc_info: tuple[Any, Any, Any] = (None, None, None)
                 try:
@@ -1785,7 +1869,7 @@ class ShotRunner:
                 raise
             try:
                 active_client, lease_handle = self._acquire_shot_client(
-                    profile=attempt_profile, shot_id=shot.id
+                    profile=attempt_profile, shot_id=shot.id, asset_kind=item_kind
                 )
             except BaseException:
                 self._budget.refund()
@@ -2035,10 +2119,18 @@ class ShotRunner:
 
         def _gpu_worker_loop(qc_pool: ThreadPoolExecutor) -> None:
             nonlocal active_gpu, active_qc
+            tid = threading.get_ident()
             while True:
                 dropped_items: list[_WorkItem] = []
+                item: _WorkItem | None = None
+                picked_pool_key: str | None = None
                 with cond:
-                    while not ready_queue and not done and not self._abort_event.is_set():
+                    while not done and not self._abort_event.is_set():
+                        picked = _pick_ready_item_locked(tid)
+                        if picked is not None:
+                            item, picked_pool_key = picked
+                            active_gpu += 1
+                            break
                         _check_done_locked()
                         if done:
                             cond.notify_all()
@@ -2046,30 +2138,11 @@ class ShotRunner:
                         cond.wait()
                     if done:
                         return
-                    if self._abort_event.is_set():
+                    if item is None and self._abort_event.is_set():
                         while ready_queue:
                             dropped_items.append(ready_queue.popleft())
                         _check_done_locked()
                         cond.notify_all()
-                        item = None
-                    else:
-                        tid = threading.get_ident()
-                        last_pid = worker_last_profile.get(tid)
-                        picked_idx = 0
-                        if last_pid is not None and len(ready_queue) > 1:
-                            for idx, cand in enumerate(ready_queue):
-                                if _item_profile_id(cand) == last_pid:
-                                    picked_idx = idx
-                                    break
-                        if picked_idx == 0:
-                            item = ready_queue.popleft()
-                        else:
-                            item = ready_queue[picked_idx]
-                            del ready_queue[picked_idx]
-                        picked_pid = _item_profile_id(item)
-                        if picked_pid is not None:
-                            worker_last_profile[tid] = picked_pid
-                        active_gpu += 1
                 if item is None:
                     for dropped in dropped_items:
                         _cleanup_aborted_item(dropped)
@@ -2083,6 +2156,7 @@ class ShotRunner:
                     _record_error(exc)
                     _cleanup_aborted_item(item)
                     with cond:
+                        _release_pool_slot_locked(picked_pool_key)
                         active_gpu -= 1
                         _check_done_locked()
                         cond.notify_all()
@@ -2090,8 +2164,10 @@ class ShotRunner:
 
                 if qc_job is not None:
                     with cond:
+                        _release_pool_slot_locked(picked_pool_key)
                         active_qc += 1
                         active_gpu -= 1
+                        cond.notify_all()
                     try:
                         qc_pool.submit(caller_ctx.copy().run, _run_qc_worker, qc_job)
                     except BaseException as exc:
@@ -2105,6 +2181,7 @@ class ShotRunner:
 
                 dropped_next: _WorkItem | None = None
                 with cond:
+                    _release_pool_slot_locked(picked_pool_key)
                     if immediate_next is not None:
                         if not self._abort_event.is_set():
                             ready_queue.appendleft(immediate_next)
@@ -2146,15 +2223,25 @@ class ShotRunner:
         *,
         profile: ResolvedProfile | None = None,
         shot_id: str | None = None,
+        asset_kind: AssetKind | None = None,
     ) -> tuple[ComfyClient, AbstractContextManager[ComfyClient] | str | None]:
         """Claim the primary client if idle, else lease an extra client from ``comfy_provider``."""
         if isinstance(self._comfy_provider, ShotAwareComfyProvider) and shot_id is not None:
-            cm = self._comfy_provider.lease_for_shot(
-                self._project,
-                shot_id=shot_id,
-                profile_id=profile.profile_id if profile is not None else None,
-                vram_class=profile.metadata.resources.vram_class if profile is not None else "",
-            )
+            lease_fn = self._comfy_provider.lease_for_shot
+            lease_kwargs: dict[str, Any] = {
+                "shot_id": shot_id,
+                "profile_id": profile.profile_id if profile is not None else None,
+                "vram_class": profile.metadata.resources.vram_class if profile is not None else "",
+            }
+            try:
+                lease_params = inspect.signature(lease_fn).parameters
+                if "asset_kind" in lease_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in lease_params.values()
+                ):
+                    lease_kwargs["asset_kind"] = asset_kind.value if asset_kind is not None else ""
+            except (TypeError, ValueError):
+                pass
+            cm = lease_fn(self._project, **lease_kwargs)
             client = cm.__enter__()
             return client, cm
         if isinstance(self._comfy_provider, ProfileAwareComfyProvider) and profile is not None:
@@ -4037,7 +4124,7 @@ class ShotRunner:
         if client is None:
             try:
                 leased_client, lease_handle = self._acquire_shot_client(
-                    profile=repair_profile, shot_id=shot.id
+                    profile=repair_profile, shot_id=shot.id, asset_kind=AssetKind.STILL
                 )
             except BaseException:
                 self._budget.refund()
@@ -4310,7 +4397,7 @@ class ShotRunner:
                         leased_profile_id = None
                     try:
                         active_client, lease_handle = self._acquire_shot_client(
-                            profile=attempt_profile, shot_id=shot.id
+                            profile=attempt_profile, shot_id=shot.id, asset_kind=kind
                         )
                         leased_profile_id = desired_pid
                     except BaseException:
@@ -5672,13 +5759,6 @@ class ShotRunner:
             shot.image_profile_override if kind is AssetKind.STILL else shot.video_profile_override
         )
         effective_override = target_profile_override
-        if (
-            kind is AssetKind.VIDEO
-            and effective_override is None
-            and shot_override is None
-            and shot.id in self._shot_video_profiles
-        ):
-            return self._shot_video_profiles[shot.id]
         if effective_override is None and shot_override is None:
             prior = state.pass_attempts(after_fallback=after_fallback)
             req_audio = router.effective_requires_audio(shot, kind)
@@ -5706,14 +5786,22 @@ class ShotRunner:
                     break
         draft = getattr(self, "_draft", False)
         style_ctx = self._style_tags_context()
-        primary = router.resolve(
-            shot,
-            kind,
-            draft=draft,
-            style_tags_context=style_ctx,
-            target_profile_override=effective_override,
-            manifest=self._manifest,
-        )
+        if (
+            kind is AssetKind.VIDEO
+            and effective_override is None
+            and shot_override is None
+            and shot.id in self._shot_video_profiles
+        ):
+            primary = self._shot_video_profiles[shot.id]
+        else:
+            primary = router.resolve(
+                shot,
+                kind,
+                draft=draft,
+                style_tags_context=style_ctx,
+                target_profile_override=effective_override,
+                manifest=self._manifest,
+            )
         if (
             kind is AssetKind.STILL
             and effective_override is None
@@ -6457,7 +6545,7 @@ class ShotRunner:
             router = self._get_router()
             skin_profile = router.profiles.get("skin_fix") if router is not None else None
             skin_client, skin_lease = self._acquire_shot_client(
-                profile=skin_profile, shot_id=shot.id
+                profile=skin_profile, shot_id=shot.id, asset_kind=AssetKind.STILL
             )
             exc_info: tuple[Any, Any, Any] = (None, None, None)
             try:

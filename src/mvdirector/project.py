@@ -91,12 +91,30 @@ def _collect_shot_update_asset_paths(
     for updates in shot_field_updates.values():
         if not isinstance(updates, Mapping):
             continue
-        for direct_key in ("end_frame_path", "driving_video", "previz_video"):
+        for direct_key in (
+            "end_frame_path",
+            "driving_video",
+            "previz_video",
+            "previz_depth_video",
+            "previz_frame",
+            "sketch_image",
+            "draft_grid_sheet",
+            "sfx_path",
+            "post_recolor_mask",
+        ):
             _add(updates.get(direct_key))
+        audio_slice = updates.get("audio_slice")
+        if isinstance(audio_slice, Mapping):
+            _add(audio_slice.get("path"))
         for kind in ("still", "video"):
             asset = updates.get(kind)
             if not isinstance(asset, Mapping):
                 continue
+            _add(asset.get("upscaled_path"))
+            param_overrides = asset.get("param_overrides")
+            if isinstance(param_overrides, Mapping):
+                for param_key in ("repair_mask", "repair_markup"):
+                    _add(param_overrides.get(param_key))
             attempts = asset.get("attempts")
             if isinstance(attempts, list):
                 for att in attempts:

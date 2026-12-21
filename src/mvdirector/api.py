@@ -2168,27 +2168,37 @@ def generate(
                     raise ConfigError(f"Unsafe shot workflow override filename: {wf_name!r}")
                 prof = loaded_override_profiles.get(wf_name)
                 if prof is None:
-                    bindings_path = project.path(wf_dir / wf_name)
-                    if not bindings_path.is_file():
-                        continue
                     slot_key = wf_name.removesuffix(".bindings.json").removesuffix(".json")
-                    tpl = WorkflowTemplate.load(
-                        slot_key,
-                        bindings_path,
-                        root=project.root,
-                        environ=project.environ(),
-                    )
-                    meta = (
-                        tpl.effective_profile(profile_id=slot_key)
-                        if hasattr(tpl, "effective_profile")
-                        else ProfileMetadata(id=slot_key)
-                    )
-                    prof = ShotRunner._normalize_legacy_profile(
-                        slot_key,
-                        tpl,
-                        ResolvedProfile(profile_id=slot_key, template=tpl, metadata=meta),
-                        project.config,
-                    )
+                    bindings_path = project.path(wf_dir / wf_name)
+                    if bindings_path.is_file():
+                        tpl = WorkflowTemplate.load(
+                            slot_key,
+                            bindings_path,
+                            root=project.root,
+                            environ=project.environ(),
+                        )
+                        meta = (
+                            tpl.effective_profile(profile_id=slot_key)
+                            if hasattr(tpl, "effective_profile")
+                            else ProfileMetadata(id=slot_key)
+                        )
+                        prof = ShotRunner._normalize_legacy_profile(
+                            slot_key,
+                            tpl,
+                            ResolvedProfile(profile_id=slot_key, template=tpl, metadata=meta),
+                            project.config,
+                        )
+                    elif router is not None and slot_key in router.profiles:
+                        prof = router.profiles[slot_key]
+                    else:
+                        log.warning(
+                            "Shot workflow override %r for shot %s not found at %s; "
+                            "falling back to router default.",
+                            wf_name,
+                            sid,
+                            bindings_path,
+                        )
+                        continue
                     loaded_override_profiles[wf_name] = prof
                 shot_video_profiles[sid] = prof
         if manifest.mode is not ProjectMode.MIX and (

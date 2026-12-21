@@ -47,6 +47,7 @@ class ShotAwareComfyProvider(ComfyEndpointProvider, Protocol):
         shot_id: str,
         profile_id: str | None = None,
         vram_class: str = "",
+        asset_kind: str = "",
     ) -> AbstractContextManager[ComfyClient]:
         """Lease a ComfyClient routed specifically for ``shot_id`` and optional profile metadata."""
 
