@@ -24,6 +24,7 @@ from mvdirector.models import (
     IdentityAnchorMode,
     MouthStateMode,
     ShotType,
+    allows_receding_rear_crowd,
 )
 from mvdirector.planning.resolver import ClampRecord, ResolvedShotIntent
 
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "framing",
     "scene",
+    "rear_crowd",
     "refs",
     "character",
     "props",
@@ -1066,6 +1068,7 @@ def _render_props_clause(resolved: ResolvedShotIntent) -> str:
 
 _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "framing": "governed",
+    "rear_crowd": "governed",
     "diegetic": "governed",
     "preservation": "governed",
     "refs": "refs",
@@ -1078,6 +1081,16 @@ _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "rules": "flavor",
     "cue": "flavor",
 }
+
+
+def _should_align_receding_rear_crowd(resolved: ResolvedShotIntent) -> bool:
+    """True when a non-OTS rear-view non-lipsync singer shot opts into receding-crowd alignment."""
+    return resolved.background_crowd_receding and allows_receding_rear_crowd(
+        resolved.shot_type,
+        resolved.face_visibility,
+        resolved.camera_angle,
+        resolved.ots_shoulder,
+    )
 
 
 def render_still_prompt_with_report(
@@ -1244,9 +1257,17 @@ def render_still_prompt_with_report(
         "Production rules: " + "; ".join(resolved.active_rules[:3]) if resolved.active_rules else ""
     )
 
+    rear_crowd_clause = (
+        "Background figures ahead are also seen from behind, facing and moving away in the "
+        "same direction."
+        if _should_align_receding_rear_crowd(resolved)
+        else ""
+    )
+
     sections: dict[str, str] = {
         "framing": framing_clause,
         "scene": scene_text,
+        "rear_crowd": rear_crowd_clause,
         "character": character_clause,
         "props": props_clause,
         "setting": setting_clause,
@@ -1427,6 +1448,17 @@ def render_motion_prompt_with_report(
                     label="broll_prop_lock",
                 )
             )
+    if _should_align_receding_rear_crowd(resolved):
+        clauses.append(
+            BudgetClause(
+                text=(
+                    "Background figures ahead remain seen from behind, moving away in the "
+                    "same direction."
+                ),
+                tier="governed",
+                label="rear_crowd_direction",
+            )
+        )
 
     # 3. Single governed camera move clause (never contradicts static/dynamic).
     cam_clause = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")

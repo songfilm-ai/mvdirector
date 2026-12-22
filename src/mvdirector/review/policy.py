@@ -174,6 +174,18 @@ def pending_review(manifest: Manifest) -> list[Shot]:
     return [s for s in manifest.shots if s.review.required and s.review.decision is None]
 
 
+def _mark_pending_video_reviewer_reset(shot: Shot) -> None:
+    """Unblock a pending superseded video after a reviewer approves or accepts its still."""
+    if shot.video.status is not AssetStatus.PENDING:
+        return
+    if not any(a.error is None for a in shot.video.attempts):
+        shot.video.reviewer_reset = False
+        return
+    reset_floor = max(shot.video.strategy_reset_through, shot.video.superseded_through)
+    if not any(a.error is None and a.number > reset_floor for a in shot.video.attempts):
+        shot.video.reviewer_reset = True
+
+
 def approve(
     manifest: Manifest,
     shot_id: str,
@@ -189,11 +201,14 @@ def approve(
             raise ValueError(f"{shot_id} has no still to approve")
         if shot.still.status is AssetStatus.EXHAUSTED:
             shot.still.accepted_by_reviewer = True
+        shot.still.reviewer_reset = False
+        _mark_pending_video_reviewer_reset(shot)
     else:
         if shot.video.selected is None:
             raise ValueError(f"{shot_id} has no video to approve")
         if shot.video.status is AssetStatus.EXHAUSTED:
             shot.video.accepted_by_reviewer = True
+        shot.video.reviewer_reset = False
     shot.review.required = True
     shot.review.decision = ReviewDecision.APPROVED
     shot.review.note = note
@@ -207,8 +222,10 @@ def accept_still(manifest: Manifest, shot_id: str) -> None:
         raise ValueError(f"{shot_id} has no exhausted still with a usable attempt")
     shot.still.status = AssetStatus.PASSED
     shot.still.accepted_by_reviewer = True
+    shot.still.reviewer_reset = False
     shot.still.exhausted_reason = None
     shot.still.model_limit = None
+    _mark_pending_video_reviewer_reset(shot)
     shot.review = Review()
 
 
@@ -241,15 +258,15 @@ def reject(
         # A reviewer-rejected still starts fresh, like regenerate_still: a stale automatic
         # restart count would otherwise block the new still's own restart.
         shot.still_restarts = 0
-        shot.still.reset(extra, note, supersede=True)
+        shot.still.reset(extra, note, supersede=True, reviewer_reset=True)
         # The old clips animate the rejected still; they must not come back for the new one.
-        shot.video.reset(default_extra, supersede=True)
+        shot.video.reset(default_extra, supersede=True, reviewer_reset=True)
     else:
         replace_still = not config.retry.keep_still_on_video_fail
-        shot.video.reset(extra, note, supersede=replace_still)
+        shot.video.reset(extra, note, supersede=replace_still, reviewer_reset=True)
         if replace_still:
             shot.still_restarts = 0
-            shot.still.reset(default_extra, supersede=True)
+            shot.still.reset(default_extra, supersede=True, reviewer_reset=True)
     # The decision is recorded on the old review; the runner clears it on regeneration, so the
     # durable count is what reports read.
     shot.rejection_count += 1

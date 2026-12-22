@@ -349,7 +349,7 @@ def resolve_still_size(
 ) -> tuple[int, int]:
     """Resolve still ``(width, height)``, enforcing 1536x864 on 6-7 person wide shots."""
     if profile is not None:
-        width, height = profile.resolve_size(
+        width, height = profile.resolve_render_size(
             video.width, video.height, draft=draft, fallback_video_cfg=video
         )
     else:
@@ -379,7 +379,7 @@ def resolve_still_size(
         target_h = max(2, ((math.ceil(video.height * scale - 1e-9) + 1) // 2) * 2)
 
     if profile is not None:
-        return profile.resolve_size(target_w, target_h, draft=False, fallback_video_cfg=None)
+        return profile.resolve_render_size(target_w, target_h, draft=False, fallback_video_cfg=None)
     return (target_w, target_h)
 
 
@@ -3431,6 +3431,7 @@ class ShotRunner:
             state.attempts.append(attempt)
             state.status = AssetStatus.PASSED
             state.selected_attempt = number
+            state.reviewer_reset = False
             self._persist_manifest(shot.id)
         self._emit(
             RunEvent("asset_passed", asset=AssetKind.STILL.value, shot_id=shot.id, attempt=number)
@@ -3570,6 +3571,8 @@ class ShotRunner:
             had_prior_evaluated = any(a.error is None for a in state.attempts)
             if attempt.error is None or plan.strategy is not RetryStrategy.REPAIR_STILL:
                 state.clear_pending_overrides()
+            if attempt.error is None:
+                state.reviewer_reset = False
             state.attempts.append(attempt)
             self._manifest.total_generations += 1
             if self._merge_on_save:
@@ -3674,8 +3677,20 @@ class ShotRunner:
             kind is AssetKind.VIDEO or shot.type is ShotType.BROLL
         )
         live = state.pass_attempts(after_fallback=after_fallback)
-        if shot.review.decision is ReviewDecision.REJECTED and not any(
-            a.error is None and a.number > state.strategy_reset_through for a in live
+        reset_floor = max(state.strategy_reset_through, state.superseded_through)
+        has_post_reset_attempt = any(
+            a.error is None and a.number > reset_floor for a in state.attempts
+        )
+        if state.reviewer_reset and not has_post_reset_attempt:
+            return False
+        if shot.review.decision is ReviewDecision.REJECTED and not has_post_reset_attempt:
+            return False
+        if (
+            kind is AssetKind.VIDEO
+            and shot.still_restarts == 0
+            and state.superseded_through > 0
+            and shot.review.decision is ReviewDecision.APPROVED
+            and not has_post_reset_attempt
         ):
             return False
         if plan.strategy is RetryStrategy.HANDOFF:
@@ -3685,7 +3700,7 @@ class ShotRunner:
                 kind is AssetKind.VIDEO and shot.still_restarts > 0
             ) or shot.fallback_from is not None
             return is_auto_reset and any(a.error is None for a in state.attempts)
-        return any(a.error is None for a in live)
+        return has_post_reset_attempt or any(a.error is None for a in live)
 
     def _preview_plan(
         self,
@@ -6871,7 +6886,7 @@ class ShotRunner:
         )
         render_duration = round(clip_duration + preroll_s, 3)
         if active_profile is not None:
-            width, height = active_profile.resolve_size(
+            width, height = active_profile.resolve_render_size(
                 video.width, video.height, draft=self._draft, fallback_video_cfg=video
             )
             gen_fps = active_profile.effective_fps(video, is_lipsync=effective_requires_audio)
@@ -7265,7 +7280,7 @@ class ShotRunner:
             expected_size = still_size if (self._draft or wide_ensemble_override) else None
         elif self._draft:
             expected_size = (
-                profile.resolve_size(
+                profile.resolve_render_size(
                     video.width, video.height, draft=True, fallback_video_cfg=video
                 )
                 if profile is not None
@@ -7911,6 +7926,7 @@ class ShotRunner:
             state.status = AssetStatus.EXHAUSTED
             state.selected_attempt = take.number
             state.clear_pending_overrides()
+            state.reviewer_reset = False
             self._persist_manifest(shot.id)
         log.warning(
             "%s: lip-sync QC rejected every take, but attempt %d passed Vision QC, so it is kept "
@@ -8200,6 +8216,7 @@ class ShotRunner:
             shot.still.selected_attempt = prior.number
             shot.still.director_note = None
             shot.still.clear_pending_overrides()
+            shot.still.reviewer_reset = False
             shot.still_restarts = max(
                 shot.still_restarts, self._project.config.retry.max_still_restarts
             )
@@ -8309,6 +8326,7 @@ class ShotRunner:
             )
             state.model_limit = model_limit
             state.clear_pending_overrides()
+            state.reviewer_reset = False
             wants_restart = pre_wants_restart
             restart_from_still = (
                 wants_restart

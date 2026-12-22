@@ -147,14 +147,18 @@ Hard ShotSpec rules:
    to its lyric's location and time of day, advancing across planned chapter locations rather than
    parking consecutive verses on one set while another planned set goes unused. In close-ups,
    describe rain-damp skin or mist on shoulders rather than literal liquid streams dripping off a
-   beard or chin.
+   beard or chin. Keep architectural B-roll outer left/right frame edges unobstructed by flush
+   foreground pillars or columns, and when staging stair ascents pair camera_angle=high_angle with
+   upper-landing perspective when upward travel direction needs clear reading.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
    worms_eye.
 3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
    pan_right, tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop).
    On stationary lip-sync profiles, use static.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
-   none (for b-roll).
+   none (for b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots
+   that stage a background crowd or procession moving away in the same direction (leave false on
+   concert audiences, bystanders, confronting/facing crowds, or OTS shots).
 5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
    interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
    lighting polarity inside still_scene.

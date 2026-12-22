@@ -78,6 +78,7 @@ from mvdirector.models import (
     VideoStyle,
     VisualBible,
     WardrobeState,
+    allows_receding_rear_crowd,
     ascii_fold,
     normalize_exclusions,
     sanitize_prompt_text,
@@ -662,6 +663,7 @@ class ShotCreative(_Reply):
     characters: list[str] = Field(default_factory=list)
     is_flashback: bool = False
     allow_cuts: bool = False
+    background_crowd_receding: bool = False
     props: list[str] = Field(default_factory=list)
     camera_angle: CameraAnglePreset | None = None
     camera_side: Literal["", "left", "center", "right"] = ""
@@ -698,7 +700,7 @@ class ShotCreative(_Reply):
                     cleaned[ks] = vs
         return cleaned
 
-    @field_validator("is_flashback", mode="before")
+    @field_validator("is_flashback", "background_crowd_receding", mode="before")
     @classmethod
     def _coerce_shot_flashback(cls, value: object) -> bool:
         if isinstance(value, bool):
@@ -7258,6 +7260,10 @@ def _apply_creative(
         )
         else None
     )
+    background_crowd_receding = bool(
+        creative.background_crowd_receding
+        and allows_receding_rear_crowd(shot.type, parsed_vis, parsed_angle, shot.ots_shoulder or "")
+    )
     update_shot_spec(
         shot,
         framing=chosen_framing,
@@ -7268,6 +7274,7 @@ def _apply_creative(
         motion_action=clean_motion_action,
         diegetic_text=creative.diegetic_text,
         is_tight_insert=is_tight_insert,
+        background_crowd_receding=background_crowd_receding,
     )
     if not (
         allow_broll_conversion

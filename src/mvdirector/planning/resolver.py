@@ -39,6 +39,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     StrictModel,
+    allows_receding_rear_crowd,
     bound_prose,
     migrate_legacy_shot,
     sanitize_prompt_text,
@@ -196,6 +197,7 @@ class ClampRecord(StrictModel):
         "hands_detail_no_face_anchor",
         "hands_detail_static_camera",
         "hands_detail_mouth_none",
+        "rear_crowd_requires_rear_singer",
         "prompt_budget",
     ]
     reason: str
@@ -276,6 +278,7 @@ class ResolvedShotIntent(StrictModel):
     is_tight_insert: bool = False
     is_distant_subject: bool = False
     is_overhead_wide: bool = False
+    background_crowd_receding: bool = False
     is_face_obscured: bool = False
     drop_plate: bool = False
     plate_angle: PlateAngle | None = None
@@ -1533,6 +1536,24 @@ def resolve_shot_intent(
             or (shot.type is ShotType.BROLL and framing is Framing.CLOSE_UP)
         )
 
+    wants_receding_crowd = spec.background_crowd_receding is True
+    background_crowd_receding = wants_receding_crowd and allows_receding_rear_crowd(
+        shot.type, face_visibility, camera_angle, shot.ots_shoulder or ""
+    )
+    if wants_receding_crowd and not background_crowd_receding:
+        clamps.append(
+            ClampRecord(
+                axis="background_crowd_receding",
+                requested="true",
+                clamped_to="false",
+                constraint="rear_crowd_requires_rear_singer",
+                reason=(
+                    "receding rear-crowd alignment requires a non-OTS rear-view shot "
+                    "with a visible non-lipsync singer"
+                ),
+            )
+        )
+
     return ResolvedShotIntent(
         shot_id=shot.id,
         shot_type=shot.type,
@@ -1579,6 +1600,7 @@ def resolve_shot_intent(
         is_tight_insert=is_tight_insert,
         is_distant_subject=is_distant_subject,
         is_overhead_wide=is_overhead_wide,
+        background_crowd_receding=background_crowd_receding,
         is_face_obscured=is_face_obscured,
         drop_plate=drop_plate,
         plate_angle=plate_angle,
