@@ -373,21 +373,83 @@ _FACE_VISIBILITY_MAP: dict[str, FaceVisibilityMode] = {
     "uninhabited": FaceVisibilityMode.NONE,
 }
 
+
+@dataclass(frozen=True, slots=True)
+class CameraMoveMatch:
+    """A detected camera-movement phrase span in prose."""
+
+    start: int
+    end: int
+    move: CameraMove
+    negated: bool = False
+
+
+_ADV = r"(?:\b[a-z]{1,24}ly\s+)?"
+_MOVE_ADV = r"(?:\b[a-z]{1,24}ly\s+)?(?:straight\s+)?"
+_PAN_L = (
+    r"(?:\b[a-z]{1,24}ly\s+)?(?:(?:hard|sharp|far|back|across|over)\s+)?"
+    r"(?:(?:from\s+)?(?:the\s+)?right\s+to\s+(?:the\s+)?|to\s+(?:the\s+)?)?"
+)
+_PAN_R = (
+    r"(?:\b[a-z]{1,24}ly\s+)?(?:(?:hard|sharp|far|back|across|over)\s+)?"
+    r"(?:(?:from\s+)?(?:the\s+)?left\s+to\s+(?:the\s+)?|to\s+(?:the\s+)?)?"
+)
+_CRANE_ADV = r"(?:\b[a-z]{1,24}ly\s+)?(?:(?:straight|back)\s+)?"
+_CAM_ADJ = (
+    r"(?:slow|gentle|smooth|subtle|steady|elastic|brisk|firm|abrupt|sudden|rapid|fast|heavy|"
+    r"wide|tight|low|high|dramatic|sweeping|lateral|vertical|horizontal|handheld|floating|"
+    r"weightless|jerky|shaky|cinematic|intimate|slight|gradual|fluid|measured|rising|descending|"
+    r"ascending|dropping|grounded|continuous|creeping|deliberate|atmospheric|unwanted|further|"
+    r"additional|extra|more|visible|forward|backward|upward|downward|whip|swish|crash|hard|"
+    r"sharp|far|quick|full|half|low[- ]angle|wide[- ]lens|360[- ]degree|360|degree)"
+)
+_CAM_TRAVEL_VERBS = (
+    r"(?:tracks?|tracking|sweeps?|sweeping|glides?|gliding|drifts?|drifting|"
+    r"moves?|moving|travels?|traveling)"
+)
 _CAMERA_MOVE_RE = re.compile(
     r"\b(?:"
-    r"(?P<slow_push_in>push(?:es|ing)?\s+in|push_in|dolly\s+in|dolly_in|zoom\s+in)"
-    r"|(?P<slow_pull_back>pull(?:s|ing)?\s+back|pull_back|dolly\s+out|dolly_out|zoom\s+out)"
-    r"|(?P<orbit>orbit(?:s|ing)?|arc(?:s|ing)?\s+around)"
-    r"|(?P<track_lateral>track(?:s|ing)?\s+(?:lateral(?:ly)?|shot|move|alongside)|lateral\s+track(?:ing)?|lateral\s+move|truck(?:ing)?)"
-    r"|(?P<pan_left>pan(?:s|ning)?\s+left|pan_left)"
-    r"|(?P<pan_right>pan(?:s|ning)?\s+right|pan_right|slow\s+pan|whip\s+pan|swish\s+pan)"
-    r"|(?P<tilt_up>tilt(?:s|ing)?\s+up|tilt_up|tilt\s+upward)"
-    r"|(?P<tilt_down>tilt(?:s|ing)?\s+down|tilt_down|tilt\s+downward)"
-    r"|(?P<crane_drop>crane\s+drop|crane_drop|crane\s+down|jib\s+down)"
-    r"|(?P<crane_rise>crane\s+rise|crane_rise|crane\s+up|crane\s+shot|jib\s+up)"
+    rf"(?P<slow_push_in>push(?:es|ing)?[- ]+{_MOVE_ADV}in(?:wards?)?|push_in|"
+    rf"(?:dolly|dollies|dollying)[- ]+{_MOVE_ADV}(?:in(?:wards?)?|forwards?|push)|"
+    rf"dolly_in|dolly_push|zoom(?:s|ing)?[- ]+{_MOVE_ADV}in|crash[- ]+zoom|"
+    rf"(?:camera|lens)\s+{_ADV}{_CAM_TRAVEL_VERBS}\s+{_MOVE_ADV}(?:in(?:wards?)?|forwards?)|"
+    r"forward[- ]+glide|creeping\s+forward)"
+    rf"|(?P<slow_pull_back>pull(?:s|ing)?[- ]+{_MOVE_ADV}(?:back(?:wards?)?|away)|pull_back|"
+    rf"(?:dolly|dollies|dollying)[- ]+{_MOVE_ADV}(?:out(?:wards?)?|back(?:wards?)?|away)|"
+    rf"dolly_out|dolly_back|zoom(?:s|ing)?[- ]+{_MOVE_ADV}out|"
+    rf"(?:camera|lens)\s+{_ADV}{_CAM_TRAVEL_VERBS}\s+{_MOVE_ADV}(?:out(?:wards?)?|back(?:wards?)?|away))"
+    rf"|(?P<orbit>orbit(?:s|ing)?|arc(?:s|ing)?\s+around|"
+    rf"(?:camera|lens)\s+{_ADV}(?:circles?|circling))"
+    rf"|(?P<track_lateral>track(?:s|ing)?\s+{_ADV}(?:lateral(?:ly)?|shot|move|alongside|left|right)|"
+    r"lateral[- ]+(?:camera[- ]+)?(?:track(?:ing)?|glide|move)|"
+    rf"(?:dolly|dollies|dollying)[- ]+{_ADV}(?:left|right|shot|move|glide)|truck(?:ing)?|"
+    rf"(?:camera|lens)\s+{_ADV}(?:{_CAM_TRAVEL_VERBS}|dolly|dollies|dollying|follows?|following|"
+    rf"glide|drift)(?!\s+{_MOVE_ADV}(?:in(?:wards?)?|forwards?|push|out(?:wards?)?|"
+    r"back(?:wards?)?|away|up(?:wards?)?|down(?:wards?)?)\b))"
+    rf"|(?P<pan_left>pan(?:s|ning)?[- ]+{_PAN_L}left(?:wards?)?"
+    r"(?!\s+to\s+(?:the\s+)?right(?:wards?)?\b)|pan_left)"
+    rf"|(?P<pan_right>pan(?:s|ning)?[- ]+{_PAN_R}right(?:wards?)?"
+    r"(?!\s+to\s+(?:the\s+)?left(?:wards?)?\b)|pan_right|"
+    rf"(?:slow|whip|swish)[- ]+pan(?!\s+{_PAN_L}left(?:wards?)?\b)|"
+    rf"(?:camera|lens)\s+{_ADV}pan(?:s|ning)?(?!\s+{_PAN_L}left(?:wards?)?\b))"
+    rf"|(?P<tilt_up>tilt(?:s|ing)?[- ]+{_ADV}up(?:wards?)?|tilt_up)"
+    rf"|(?P<tilt_down>tilt(?:s|ing)?[- ]+{_ADV}down(?:wards?)?|tilt_down)"
+    r"|(?P<crane_drop>(?:descending|dropping|downward)\s+crane(?:\s+(?:shot|move))?|"
+    rf"(?:(?:camera|lens)\s+{_ADV})?(?:cranes?|craning)[- ]+{_CRANE_ADV}(?:drop|down(?:wards?)?)|"
+    rf"(?:camera|lens)\s+{_ADV}(?:descends?|descending|"
+    rf"(?:moves?|moving|travels?|traveling)\s+{_CRANE_ADV}down(?:wards?)?)|crane_drop|jib[- ]+down)"
+    r"|(?P<crane_rise>(?:rising|ascending|upward)\s+crane(?:\s+(?:shot|move))?|"
+    rf"(?:(?:camera|lens)\s+{_ADV})?(?<!descending )(?<!dropping )(?<!downward )"
+    rf"(?:cranes?|craning)[- ]+{_CRANE_ADV}(?:rise|up(?:wards?)?|shot|move)|"
+    rf"(?:camera|lens)\s+{_ADV}(?:(?:cranes?|craning)(?!\s+{_CRANE_ADV}(?:drop|down(?:wards?)?)\b)|"
+    rf"rises?|rising|(?:moves?|moving|travels?|traveling)\s+{_CRANE_ADV}up(?:wards?)?)|"
+    r"crane_rise|jib[- ]+up)"
     r"|(?P<handheld_subtle>handheld|steadicam)"
-    r"|(?P<static>static|locked(?:_off|\s+off)?|stationary|tripod(?:_locked|\s+locked)?|still\s+camera|camera\s+still)"
-    r")\b"
+    r"|(?P<static>locked(?:_off|[- ]off)|(?:static|stationary)\s+(?:camera|shot|frame|framing)|"
+    r"tripod(?:_locked|[- ]locked)|still\s+camera|camera\s+still|no\s+camera\s+movement|"
+    r"steady\s+camera|camera\s+(?:remains|stays|holds)\s+(?:still|steady|static|locked|stable))"
+    r")\b",
+    re.IGNORECASE,
 )
 _CAMERA_MOVE_GROUP_PRIORITY: dict[str, tuple[int, CameraMove]] = {
     "slow_push_in": (0, CameraMove.SLOW_PUSH_IN),
@@ -403,10 +465,313 @@ _CAMERA_MOVE_GROUP_PRIORITY: dict[str, tuple[int, CameraMove]] = {
     "handheld_subtle": (10, CameraMove.HANDHELD_SUBTLE),
     "static": (11, CameraMove.STATIC),
 }
+_CAM_MOVE_RANK = {move: rank for rank, move in _CAMERA_MOVE_GROUP_PRIORITY.values()}
+_CAM_MOD_TOK = rf"(?:\b(?:{_CAM_ADJ}|[a-z]{{1,24}}ly),?\s+)"
+_CAM_OPT_ITEM_PRE = (
+    rf"(?:(?:a|an|the|any)\s+)?(?:(?:camera|lens)\s+{_CAM_MOD_TOK}{{0,2}}|"
+    rf"{_CAM_MOD_TOK}{{0,2}}(?:(?:camera|lens)\s+)?)$"
+)
+_CAM_NEG_PREFIX_RE = re.compile(
+    r"\b(?:no|without(?:\s+any)?|never|avoid(?:s|ing)?|do(?:es)?\s+not|do(?:n|esn)['\u2019]t)\s+"
+    rf"(?:(?:tilting|panning|dollying|craning|tracking|zooming)(?:,\s*(?:(?:or|nor)\s+)?|\s+(?:or|nor)\s+)){{0,3}}{_CAM_OPT_ITEM_PRE}",
+    re.I,
+)
+_CAM_NEG_LIST_SEP_RE = re.compile(
+    rf"^\s*(?:,\s*(?:(?:or|nor)\s+)?|\s+(?:or|nor)\s+){_CAM_OPT_ITEM_PRE}", re.I
+)
+_CLAUSE_BREAK_WORDS = frozenset(
+    {"as", "while", "when", "where", "and", "but", "then", "during", "through"}
+)
+_SCENIC_FACE_MODS = frozenset(
+    {
+        "cliff",
+        "rock",
+        "stone",
+        "mountain",
+        "glacier",
+        "canyon",
+        "ridge",
+        "wall",
+        "brick",
+        "concrete",
+        "glass",
+        "tower",
+        "building",
+        "clock",
+        "watch",
+        "dial",
+        "north",
+        "south",
+        "east",
+        "west",
+        "front",
+        "outer",
+        "sheer",
+        "steep",
+    }
+)
+_ANATOMY_WORDS = frozenset(
+    {
+        "head",
+        "heads",
+        "chin",
+        "chins",
+        "face",
+        "faces",
+        "jaw",
+        "jaws",
+        "neck",
+        "necks",
+        "shoulder",
+        "shoulders",
+        "brow",
+        "brows",
+        "gaze",
+        "gazes",
+        "eye",
+        "eyes",
+        "torso",
+        "torsos",
+        "posture",
+        "postures",
+    }
+)
+_CAM_ADJ_WORDS = frozenset(
+    {
+        "slow",
+        "gentle",
+        "smooth",
+        "subtle",
+        "steady",
+        "elastic",
+        "brisk",
+        "firm",
+        "abrupt",
+        "sudden",
+        "rapid",
+        "fast",
+        "heavy",
+        "wide",
+        "tight",
+        "low",
+        "high",
+        "dramatic",
+        "sweeping",
+        "lateral",
+        "vertical",
+        "horizontal",
+        "handheld",
+        "floating",
+        "weightless",
+        "jerky",
+        "shaky",
+        "cinematic",
+        "intimate",
+        "slight",
+        "gradual",
+        "fluid",
+        "measured",
+        "rising",
+        "descending",
+        "ascending",
+        "dropping",
+        "grounded",
+        "continuous",
+        "creeping",
+        "deliberate",
+        "atmospheric",
+        "unwanted",
+        "further",
+        "additional",
+        "extra",
+        "more",
+        "visible",
+        "forward",
+        "backward",
+        "upward",
+        "downward",
+        "whip",
+        "swish",
+        "crash",
+        "hard",
+        "sharp",
+        "far",
+        "quick",
+        "full",
+        "half",
+        "low-angle",
+        "wide-lens",
+        "360-degree",
+        "360",
+        "degree",
+        "angle",
+        "lens",
+    }
+)
+_POSSESSIVE_DET = frozenset({"his", "her", "their", "my", "our", "your", "its", "the", "a", "an"})
+_SELF_PRONOUNS = frozenset({"him", "her", "them", "me", "us", "you"})
+
+
+def _clause_before_words(text: str, start: int) -> list[str]:
+    win = text[max(0, start - 80) : start]
+    for sep in ".!?,;:\u2014\u2013()":
+        idx = win.rfind(sep)
+        if idx != -1:
+            win = win[idx + 1 :]
+    dash_idx = win.rfind(" - ")
+    if dash_idx != -1:
+        win = win[dash_idx + 3 :]
+    raw_words = [w.strip(".,;:!?\"'()\u2018\u2019\u201c\u201d").lower() for w in win.split()]
+    words = [w for w in raw_words if w]
+    for i in range(len(words) - 1, -1, -1):
+        if words[i] in _CLAUSE_BREAK_WORDS:
+            return words[i + 1 :]
+    return words
+
+
+def _is_cam_mod_word(word: str) -> bool:
+    return word in _CAM_ADJ_WORDS or (len(word) > 2 and word.endswith("ly") and word.isalpha())
+
+
+def _is_cam_pre_mod_only(words: list[str]) -> bool:
+    i = 0
+    if i < len(words) and words[i] == "with":
+        i += 1
+    if i < len(words) and words[i] in ("a", "an", "the"):
+        i += 1
+    return all(_is_cam_mod_word(w) for w in words[i:])
+
+
+def _ends_with_art_mod(words: list[str]) -> bool:
+    for i in range(len(words) - 1, -1, -1):
+        if words[i] in ("with", "a", "an", "the"):
+            return all(_is_cam_mod_word(w) for w in words[i + 1 :])
+        if not _is_cam_mod_word(words[i]):
+            return False
+    return False
+
+
+def _has_anatomy_not_scenic(words: list[str]) -> bool:
+    for idx, w in enumerate(words):
+        if w in _ANATOMY_WORDS:
+            if w in ("face", "faces") and idx > 0 and words[idx - 1] in _SCENIC_FACE_MODS:
+                continue
+            return True
+    return False
+
+
+def _is_non_camera_phrase(text: str, start: int, end: int, group: str) -> bool:
+    """Filter obvious subject/object prose that shares words with camera moves."""
+    span = text[start:end]
+    before_words = _clause_before_words(text, start)
+    span_words = [w.strip(".,;:!?").lower() for w in span.split() if w.strip(".,;:!?")]
+    if group in ("tilt_up", "tilt_down"):
+        if (before_words and before_words[-1] in ("camera", "lens")) or (
+            len(before_words) >= 2
+            and before_words[-2] in ("camera", "lens")
+            and before_words[-1].endswith("ly")
+        ):
+            return False
+        after_words = [
+            w.strip(".,;:!?\"'()\u2018\u2019\u201c\u201d").lower()
+            for w in text[end : end + 48].split()[:5]
+            if w.strip(".,;:!?\"'()\u2018\u2019\u201c\u201d")
+        ]
+        if after_words:
+            pos = 1 if after_words[0] == "of" else 0
+            if pos < len(after_words) and (
+                after_words[pos] in _POSSESSIVE_DET or after_words[pos].endswith(("'s", "\u2019s"))
+            ):
+                pos += 1
+            for cand in (pos, pos + 1):
+                if cand < len(after_words) and after_words[cand] in _ANATOMY_WORDS:
+                    is_scenic = (
+                        after_words[cand] in ("face", "faces")
+                        and cand > 0
+                        and after_words[cand - 1] in _SCENIC_FACE_MODS
+                    )
+                    followed_by_of = cand + 1 < len(after_words) and after_words[cand + 1] == "of"
+                    if not is_scenic and not followed_by_of:
+                        return True
+        return _has_anatomy_not_scenic(before_words)
+    if any(w in ("camera", "lens") for w in (*before_words, *span_words)):
+        return False
+    if (
+        group in ("slow_push_in", "slow_pull_back")
+        and "-" not in span
+        and span.lower().startswith(("push", "pull"))
+    ):
+        after_words = [
+            w.strip(".,;:!?\"'()").lower()
+            for w in text[end : end + 56].split()[:4]
+            if w.strip(".,;:!?\"'()")
+        ]
+        if len(after_words) >= 2:
+            if (
+                after_words[0] in _POSSESSIVE_DET
+                and after_words[1] not in ("camera", "lens", "frame", "shot")
+                and after_words[1][:1].isalpha()
+            ):
+                return True
+            if after_words[0] == "from" and (
+                after_words[1] in _SELF_PRONOUNS
+                or (
+                    len(after_words) >= 3
+                    and (after_words[1], after_words[2]) in (("each", "other"), ("one", "another"))
+                )
+                or (
+                    after_words[1] in ("his", "her", "their", "my", "our", "your")
+                    and len(after_words) >= 3
+                )
+            ):
+                return True
+        verb = span_words[0] if span_words else ""
+        return bool(
+            verb in ("pushes", "pulls", "push", "pull")
+            and before_words
+            and not _is_cam_pre_mod_only(before_words)
+            and not (verb in ("push", "pull") and _ends_with_art_mod(before_words))
+        )
+    if (group == "orbit" and span.strip().lower() == "orbit") or (
+        group == "pan_left" and span.lower().startswith("pan ")
+    ):
+        return bool(before_words and not _is_cam_pre_mod_only(before_words))
+    return False
+
+
+def find_camera_move_matches(
+    text: str, *, include_static: bool = False, include_negated: bool = False
+) -> list[CameraMoveMatch]:
+    """Single shared camera-phrase detector used by resolver, renderer, and planner."""
+    if not text:
+        return []
+    matches: list[CameraMoveMatch] = []
+    prev_neg, prev_end = False, -1
+    for m in _CAMERA_MOVE_RE.finditer(text):
+        if (group := m.lastgroup) is None:
+            continue
+        move = _CAMERA_MOVE_GROUP_PRIORITY[group][1]
+        if (move is CameraMove.STATIC and not include_static) or _is_non_camera_phrase(
+            text, m.start(), m.end(), group
+        ):
+            prev_neg = False
+            continue
+        is_neg = move is not CameraMove.STATIC and (
+            bool(_CAM_NEG_PREFIX_RE.search(text[max(0, m.start() - 72) : m.start()]))
+            or (
+                prev_neg
+                and prev_end >= 0
+                and bool(_CAM_NEG_LIST_SEP_RE.match(text[prev_end : m.start()]))
+            )
+        )
+        prev_neg, prev_end = is_neg, m.end()
+        if not (is_neg and not include_negated):
+            matches.append(CameraMoveMatch(start=m.start(), end=m.end(), move=move, negated=is_neg))
+    return matches
 
 
 def parse_camera_move(raw: str | CameraMove | None) -> CameraMove | None:
-    """Normalize a string or enum camera move to ``CameraMove`` using word-bounded matching."""
+    """Normalize a string or enum camera move to ``CameraMove`` using shared phrase matching."""
     if isinstance(raw, CameraMove):
         return raw
     if not raw:
@@ -414,18 +779,8 @@ def parse_camera_move(raw: str | CameraMove | None) -> CameraMove | None:
     norm = raw.strip().lower().replace("-", "_")
     if norm in _CAMERA_MOVE_MAP:
         return _CAMERA_MOVE_MAP[norm]
-    spaced = norm.replace("_", " ")
-    best: tuple[int, CameraMove] | None = None
-    for match in _CAMERA_MOVE_RE.finditer(spaced):
-        group_name = match.lastgroup
-        if group_name is None:
-            continue
-        candidate = _CAMERA_MOVE_GROUP_PRIORITY[group_name]
-        if best is None or candidate[0] < best[0]:
-            best = candidate
-            if best[0] == 0:
-                break
-    return best[1] if best is not None else None
+    matches = find_camera_move_matches(raw, include_static=True, include_negated=False)
+    return min(matches, key=lambda m: _CAM_MOVE_RANK[m.move]).move if matches else None
 
 
 def parse_face_visibility(raw: str | FaceVisibilityMode | None) -> FaceVisibilityMode | None:
@@ -544,40 +899,14 @@ def _infer_camera_move_from_text_optional(
     shot: Shot, *, motion_text: str | None = None
 ) -> CameraMove | None:
     """Return an explicit ``CameraMove`` cue found in legacy motion text, or ``None``."""
-    text = (motion_text if motion_text is not None else (shot.motion_prompt or "")).lower()
-    if any(
-        k in text
-        for k in ("locked-off", "static camera", "stationary camera", "camera remains still")
-    ):
+    text = motion_text if motion_text is not None else (shot.motion_prompt or "")
+    matches = find_camera_move_matches(text, include_static=True, include_negated=False)
+    if not matches:
+        return None
+    if any(m.move is CameraMove.STATIC for m in matches):
         return CameraMove.STATIC
-    if any(
-        k in text for k in ("push-in", "push in", "dolly in", "forward glide", "creeping forward")
-    ):
-        return CameraMove.SLOW_PUSH_IN
-    if any(k in text for k in ("pull-back", "pull back", "dolly out", "pulls away")):
-        return CameraMove.SLOW_PULL_BACK
-    if "orbit" in text:
-        return CameraMove.ORBIT
-    if any(
-        k in text
-        for k in ("lateral tracking", "tracking move", "tracks alongside", "tracking shot")
-    ):
-        return CameraMove.TRACK_LATERAL
-    if "pan left" in text:
-        return CameraMove.PAN_LEFT
-    if "pan right" in text or "slow pan" in text:
-        return CameraMove.PAN_RIGHT
-    if "tilt up" in text:
-        return CameraMove.TILT_UP
-    if "tilt down" in text:
-        return CameraMove.TILT_DOWN
-    if "crane drop" in text or "crane down" in text:
-        return CameraMove.CRANE_DROP
-    if "crane" in text:
-        return CameraMove.CRANE_RISE
-    if "handheld" in text:
-        return CameraMove.HANDHELD_SUBTLE
-    return None
+    priority = {move: rank for rank, move in _CAMERA_MOVE_GROUP_PRIORITY.values()}
+    return min(matches, key=lambda m: priority[m.move]).move
 
 
 def _infer_camera_move_from_text(shot: Shot) -> CameraMove:

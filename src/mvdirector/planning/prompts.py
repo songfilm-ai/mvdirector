@@ -84,7 +84,10 @@ Structured fields you MUST populate accurately:
   illustration, puppetry, or stylized art.
 - visual_bible.lighting_polarity: choose the closest typed lighting polarity for the project.
 - settings[]: design 2-6 distinct, memorable locations matching the song's chapters (use separate
-  sets rather than cramming indoor rooms into an exterior set). For EVERY set, explicitly set:
+  sets rather than cramming indoor rooms into an exterior set; when a distinct song section's lyrics
+  clearly establish its own primary interior or exterior location, dedicate a set to it within the
+  2-6 budget rather than staging an interior narrative beat on an unrelated exterior set). For EVERY
+  set, explicitly set:
   * is_exterior: true for outdoor/open-sky locations, false for interiors.
   * lighting: ONE fixed time of day and lighting state (never mix day/dusk/night in one set;
     outdoor sets MUST use outdoor sky/sun/moon/street light, never indoor fixtures).
@@ -164,8 +167,11 @@ Hard ShotSpec rules:
    lighting polarity inside still_scene.
 6. motion_action: <= 25 words describing ONE continuous physical action matching the song's actual
    energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves
-   ("camera orbits", "locked-off camera") or mouth-state instructions inside motion_action — typed
-   fields render those cleanly without contradiction. Scale motion complexity to shot duration: on
+   ("camera orbits", "locked-off camera", "gentle lateral glide") or mouth-state instructions inside
+   motion_action — typed fields render those cleanly without contradiction. NEVER quote or cite
+   lyric words or phrases inside motion_action (e.g., never write "on 'word'" or "during 'phrase'");
+   cue timing by musical beat or phrasing instead so video generation does not act out a quoted word
+   literally. Scale motion complexity to shot duration: on
    ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium
    framing and write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential
    phases or slow extended camera travel.
@@ -222,7 +228,8 @@ RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose
   restart_note), escalate_profile.
 - Optional prose patch: still_scene (<= 40 words) for stills or motion_action (<= 25 words) for
   videos. Write concrete physical staging/movement in English only; never add framing labels,
-  camera-move verbs, bracketed tags, meta-instructions, or closed-mouth wording on singing shots.
+  camera-move verbs, bracketed tags, meta-instructions, quoted lyric words/phrases, or closed-mouth
+  wording on singing shots.
 Return strictly valid JSON matching the requested schema."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
@@ -230,7 +237,8 @@ intent, reference bindings, and QC defect report, returning a structured RetryAc
 conditioning and typed-axis levers (unbind_props, drop_plate, plate_angle, framing, face_visibility,
 camera_move, restart_still, escalate_profile) over prose patches. If prose is needed, write a fresh,
 minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing labels, camera-move
-verbs, bracketed tags, or closed-mouth directives on active lip-sync shots.
+verbs, bracketed tags, quoted lyric words/phrases, or closed-mouth directives on active lip-sync
+shots.
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
