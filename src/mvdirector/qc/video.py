@@ -1136,6 +1136,11 @@ class VideoQC:
         envelope = lipsync.envelope_at_fps(mono, sample_rate, fps, len(frames))
         if lipsync.is_silent(envelope):
             return [skipped(n, "no vocal in this audio slice") for n in names]
+        vocal_ratio = lipsync.active_vocal_ratio(envelope)
+        sparse_vocal = (
+            self._cfg.lipsync_min_active_vocal_ratio > 0.0
+            and vocal_ratio < self._cfg.lipsync_min_active_vocal_ratio
+        )
 
         singing_count = len(manifest.singing_characters(shot))
         needed_singers = min(singing_count, 2) if singing_count >= 2 else 1
@@ -1170,19 +1175,23 @@ class VideoQC:
             prepared_visual=prepared_visual,
         )
         result = self._select_sync_result(measurements, needed_singers, multi_capable)
-        decoy_best = self._decoy_best_correlation(
-            frames,
-            fps,
-            mono,
-            sample_rate,
-            visible_count,
-            max_faces,
-            mouth_tracks,
-            needed_singers,
-            max_lag_seconds=eff_max_lag,
-            smooth_width=smooth_width,
-            decoy_shifts=decoy_shifts,
-            prepared_visual=prepared_visual,
+        decoy_best = (
+            None
+            if sparse_vocal
+            else self._decoy_best_correlation(
+                frames,
+                fps,
+                mono,
+                sample_rate,
+                visible_count,
+                max_faces,
+                mouth_tracks,
+                needed_singers,
+                max_lag_seconds=eff_max_lag,
+                smooth_width=smooth_width,
+                decoy_shifts=decoy_shifts,
+                prepared_visual=prepared_visual,
+            )
         )
 
         presence_ok = result.face_presence >= self._cfg.face_presence_min
@@ -1211,6 +1220,17 @@ class VideoQC:
             fix_hint=presence_hint,
             metrics={"face_presence": round(result.face_presence, 3)},
         )
+        if sparse_vocal:
+            return [
+                presence,
+                CheckResult(
+                    name="lipsync",
+                    status=CheckStatus.SKIPPED,
+                    hard=False,
+                    detail=f"sparse vocal energy in audio slice ({vocal_ratio:.0%} active frames)",
+                    metrics={"active_vocal_ratio": round(vocal_ratio, 3)},
+                ),
+            ]
         in_sync = result.correlation >= self._cfg.lipsync_min
         severe_syncnet_fail = (
             not in_sync

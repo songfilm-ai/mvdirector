@@ -346,8 +346,8 @@ def test_resets_grant_the_opening_bonus_like_planning(project, analysis) -> None
 
     for shot in (opening, later):
         review.reject(manifest, shot.id, "again", AssetKind.STILL, cfg)
-    assert opening.still.attempts_allowed == 6 and opening.video.attempts_allowed == 6
-    assert later.still.attempts_allowed == 4 and later.video.attempts_allowed == 4
+    assert opening.still.attempts_allowed == 6 and opening.video.attempts_allowed == 3
+    assert later.still.attempts_allowed == 4 and later.video.attempts_allowed == 2
 
 
 def test_still_restarts_are_capped_then_the_shot_goes_to_review(

@@ -149,9 +149,9 @@ def test_planner_grants_extra_attempts_and_opening_prompt_guidance(analysis) -> 
     assert len(manifest.shots) == 3
     # s001 starts at 0.0 (< 8.0s), s002 at 8.0s (>= 8.0s), s003 at 16.0s
     assert manifest.shots[0].still.attempts_allowed == 6
-    assert manifest.shots[0].video.attempts_allowed == 6
+    assert manifest.shots[0].video.attempts_allowed == 3
     assert manifest.shots[1].still.attempts_allowed == 4
-    assert manifest.shots[2].video.attempts_allowed == 4
+    assert manifest.shots[2].video.attempts_allowed == 2
 
     # Batch 1 (opening) gets opening=true and OPENING HOOK PRIORITY; Batch 2 & 3 do not
     assert "opening=true" in llm.contents[0]

@@ -189,3 +189,26 @@ def adaptive_lipsync_params(
 def is_silent(envelope: np.ndarray, floor: float = 1e-4) -> bool:
     """True when there is no vocal to sync against."""
     return envelope.size == 0 or float(envelope.max()) < floor
+
+
+def active_vocal_ratio(
+    envelope: np.ndarray,
+    *,
+    floor: float = 1e-3,
+    relative_ratio: float = 0.12,
+) -> float:
+    """Fraction of frames carrying active vocal energy above ``max(floor, ref_peak * ratio)``.
+
+    Uses ``relative_ratio`` against the 95th-percentile frame energy (``ref_peak``) so a single
+    transient plosive or belted peak does not mask an otherwise audible soft vocal phrase, while
+    still skipping sparse breath spikes in instrumental bars.
+    """
+    if envelope.size == 0:
+        return 0.0
+    peak = float(envelope.max())
+    if not math.isfinite(peak) or peak < 1e-4:
+        return 0.0
+    p95 = float(np.percentile(envelope, 95))
+    ref_peak = p95 if (math.isfinite(p95) and p95 > 0.0) else peak
+    threshold = max(float(floor), ref_peak * float(relative_ratio))
+    return float(np.mean(envelope >= threshold))

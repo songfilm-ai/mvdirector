@@ -22,6 +22,7 @@ from mvdirector.models import (
     DEFAULT_MAX_SIMULTANEOUS_MEMBERS,
     MAX_SIMULTANEOUS_MEMBERS,
     AssetKind,
+    FaceVisibilityMode,
     Manifest,
     ShotType,
     ascii_fold,
@@ -280,6 +281,34 @@ def check_assets(
                 "Optional workflow 'broll_video' has neither an 'image' nor a 'positive_prompt' "
                 "binding."
             )
+        non_frontal_faces = frozenset(
+            {
+                FaceVisibilityMode.REAR,
+                FaceVisibilityMode.SILHOUETTE,
+                FaceVisibilityMode.OBSCURED,
+                FaceVisibilityMode.HANDS_DETAIL,
+                FaceVisibilityMode.NONE,
+            }
+        )
+        lipsync_framings = set(project.config.qc.video.lipsync_framings)
+        for s in shots:
+            if s.type is not ShotType.LIPSYNC:
+                continue
+            if len(manifest.characters) > 1 and not s.characters and not s.character:
+                result.warnings.append(
+                    f"Lip-sync shot '{s.id}' has no assigned character binding; video generation "
+                    "will fall back to the primary roster member."
+                )
+            if lipsync_framings and s.framing not in lipsync_framings:
+                result.warnings.append(
+                    f"Lip-sync shot '{s.id}' uses '{s.framing.value}' framing, which is outside "
+                    "measurable lip-sync framings."
+                )
+            if s.spec is not None and s.spec.face_visibility in non_frontal_faces:
+                result.warnings.append(
+                    f"Lip-sync shot '{s.id}' has face_visibility='{s.spec.face_visibility.value}', "
+                    "which obscures the singing mouth."
+                )
     if check_stills:
         if skin_fix is not None and not skin_fix.accepts("image"):
             result.warnings.append(

@@ -596,7 +596,7 @@ def generate_section_sheet(
                         or shot.video.status is not AssetStatus.PENDING
                     ):
                         shot.video.reset(
-                            project.config.attempt_budget(shot.start),
+                            project.config.attempt_budget(shot.start, kind=AssetKind.VIDEO),
                             supersede=True,
                             reviewer_reset=True,
                         )

@@ -319,7 +319,7 @@ def test_review_policy_reject_supports_bounded_interactive_attempts() -> None:
 
     review_policy.reject(manifest, shot.id, "Fix mask", AssetKind.STILL, cfg, attempts=2)
     assert shot.still.attempts_allowed == 3  # 1 existing + 2 interactive attempts (not 1 + 6)
-    assert shot.video.attempts_allowed == cfg.attempt_budget(shot.start)
+    assert shot.video.attempts_allowed == cfg.attempt_budget(shot.start, kind=AssetKind.VIDEO)
 
     with pytest.raises(ValueError, match="positive integer"):
         review_policy.reject(manifest, shot.id, "Fix mask", AssetKind.STILL, cfg, attempts=0)

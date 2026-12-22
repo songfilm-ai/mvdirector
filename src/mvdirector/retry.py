@@ -29,8 +29,10 @@ from mvdirector.llm import LLMClient, text_block
 from mvdirector.models import (
     AssetKind,
     AssetState,
+    Attempt,
     CameraMove,
     CheckResult,
+    CheckStatus,
     FaceVisibilityMode,
     Framing,
     Manifest,
@@ -427,6 +429,70 @@ def detect_model_limit(state: AssetState, *, after_fallback: bool = False) -> Mo
     return None
 
 
+_HERO_EXTRA_SECTION_RE = re.compile(r"\b(?:drop|climax)\b", re.IGNORECASE)
+_PRE_POST_SECTION_RE = re.compile(
+    r"\b(?:pre|post)[\s-]*(?:chorus|hook|refrain|drop|climax)\b", re.IGNORECASE
+)
+_HERO_INTENSITY_MIN = 0.85
+
+
+def is_hero_shot(shot: Shot, *, opening_seconds: float = 0.0) -> bool:
+    """True when ``shot`` qualifies for hero-only profile escalations.
+
+    Matches shots explicitly tagged ``workflow_class='hero'``, opening hook shots inside
+    ``opening_seconds``, high-intensity centerpieces (``intensity >= 0.85``), or close-up /
+    medium-close shots in a chorus, hook, refrain, drop, or climax section (excluding
+    transitional pre-/post-chorus or pre-drop sections).
+    """
+    if shot.workflow_class == "hero":
+        return True
+    if opening_seconds > 0.0 and shot.is_opening_at(opening_seconds):
+        return True
+    raw_intensity = shot.intensity
+    if (
+        not isinstance(raw_intensity, bool)
+        and isinstance(raw_intensity, (int, float))
+        and math.isfinite(float(raw_intensity))
+        and float(raw_intensity) >= _HERO_INTENSITY_MIN
+    ):
+        return True
+    if shot.framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
+        return False
+    sec = (shot.section or "").strip()
+    if not sec or _PRE_POST_SECTION_RE.search(sec):
+        return False
+    from mvdirector.audio.lyrics import is_hook_section
+
+    return bool(is_hook_section(sec) or _HERO_EXTRA_SECTION_RE.search(sec))
+
+
+def _refusal_allowed_targets(
+    prior: Sequence[Attempt],
+    rule_list: Sequence[ProfileEscalationRule],
+) -> set[str] | None:
+    """Return allowed escalation targets constrained by prior explicit refusal-only rules.
+
+    Takes the union of matching refusal-only rules per refused attempt so rule ordering never hides
+    hero targets, then intersects across distinct refused attempts so a later QC failure never
+    bounces back into a same-vendor profile bypassed on refusal.
+    """
+    refusal_allowed: set[str] | None = None
+    for att in prior:
+        if not is_content_refusal_error(att.error) or att.profile_id is None:
+            continue
+        attempt_targets: set[str] = set()
+        for rule in rule_list:
+            if rule.from_profile in ("*", att.profile_id) and list(rule.on_failed_checks) == [
+                "content_refusal"
+            ]:
+                attempt_targets.update(rule.to_profiles)
+        if attempt_targets:
+            refusal_allowed = (
+                attempt_targets if refusal_allowed is None else (refusal_allowed & attempt_targets)
+            )
+    return refusal_allowed
+
+
 def select_escalation_profile(
     state: AssetState,
     rules: Iterable[ProfileEscalationRule],
@@ -436,6 +502,7 @@ def select_escalation_profile(
     after_fallback: bool = False,
     policy_allows: Callable[[str], bool] | None = None,
     capability_check: Callable[[str], bool] | None = None,
+    is_hero: bool = False,
 ) -> str | None:
     """Pick the first eligible escalation profile after matching QC failures or refusals."""
     prior = [
@@ -458,18 +525,21 @@ def select_escalation_profile(
     if current_profile_id is not None:
         visited.add(current_profile_id)
 
+    rule_list = [rule for rule in rules if not (getattr(rule, "hero_only", False) and not is_hero)]
+    refusal_allowed = _refusal_allowed_targets(prior, rule_list)
+
     def _first_eligible(candidates: Iterable[str]) -> str | None:
         for cand in candidates:
             if (
                 cand not in visited
                 and cand in available_profiles
+                and (refusal_allowed is None or cand in refusal_allowed)
                 and (policy_allows is None or policy_allows(cand))
                 and (capability_check is None or capability_check(cand))
             ):
                 return cand
         return None
 
-    rule_list = list(rules)
     if latest_refused:
         refused_pid = latest.profile_id
         for rule in rule_list:
@@ -544,6 +614,7 @@ def is_escalation_chain_exhausted(
     after_fallback: bool = False,
     policy_allows: Callable[[str], bool] | None = None,
     capability_check: Callable[[str], bool] | None = None,
+    is_hero: bool = False,
 ) -> bool:
     """True when an ``exhaust_after_chain`` rule tried every eligible target without passing."""
     prior = [
@@ -567,13 +638,48 @@ def is_escalation_chain_exhausted(
     if current_profile_id is not None:
         visited.add(current_profile_id)
 
-    for rule in rules:
+    rule_list = [rule for rule in rules if not (getattr(rule, "hero_only", False) and not is_hero)]
+    # Never declare the escalation chain exhausted while any eligible rule still offers a next tier.
+    if (
+        select_escalation_profile(
+            state,
+            rule_list,
+            current_profile_id,
+            available_profiles,
+            after_fallback=after_fallback,
+            policy_allows=policy_allows,
+            capability_check=capability_check,
+            is_hero=is_hero,
+        )
+        is not None
+    ):
+        return False
+
+    refusal_allowed = _refusal_allowed_targets(prior, rule_list)
+    latest_refused = is_content_refusal_error(latest.error)
+    last_failed = (
+        {check.name for check in latest.qc.failed_checks if not is_vision_unverified_check(check)}
+        if latest.qc is not None
+        else set()
+    )
+
+    for rule in rule_list:
         if not rule.exhaust_after_chain:
+            continue
+        trigger_checks = set(rule.on_failed_checks)
+        if latest_refused:
+            if (
+                "content_refusal" not in trigger_checks
+                and latest.profile_id not in rule.to_profiles
+            ):
+                continue
+        elif last_failed and not (last_failed & trigger_checks):
             continue
         eligible_targets = [
             cand
             for cand in rule.to_profiles
             if cand in available_profiles
+            and (cand in visited or refusal_allowed is None or cand in refusal_allowed)
             and (policy_allows is None or policy_allows(cand))
             and (capability_check is None or capability_check(cand))
         ]
@@ -739,6 +845,8 @@ _PROMPT_FAILURE_CHECKS = frozenset(
         "no_people",
         "face_framing",
         "face_present",
+        "face_presence",
+        "lipsync",
         "motion_smoothness",
         "color_exposure_drift",
         "mouth_leak",
@@ -1280,6 +1388,64 @@ class RetryPolicy:
             return False
         return (last.qc.score - prev.qc.score) < _PLATEAU_MIN_SCORE_GAIN
 
+    def is_diminishing_return(
+        self,
+        state: AssetState,
+        kind: AssetKind,
+        *,
+        after_fallback: bool = False,
+    ) -> bool:
+        """True when consecutive failed video attempts gained less than the configured delta."""
+        min_delta = float(self._config.diminishing_return_min_delta)
+        if kind is not AssetKind.VIDEO or min_delta <= 0.0:
+            return False
+        prior = state.pass_attempts(after_fallback=after_fallback)
+        cycle_prior = [a for a in prior if a.number > state.strategy_reset_through]
+        evaluated = [a for a in cycle_prior if a.error is None and a.qc is not None]
+        if len(evaluated) < 2:
+            return False
+        prev, last = evaluated[-2], evaluated[-1]
+        assert prev.qc is not None and last.qc is not None
+        if prev.qc.passed or last.qc.passed:
+            return False
+        if not (math.isfinite(prev.qc.score) and math.isfinite(last.qc.score)):
+            return False
+        # Do not abort when the prior attempt fast-failed mechanical QC and the retry reached
+        # deeper evaluation, or when the failing hard-check set changed (real progress).
+        prev_fast_failed = any(
+            c.name == "vision_fast_failed" and c.status is CheckStatus.SKIPPED
+            for c in prev.qc.checks
+        )
+        last_fast_failed = any(
+            c.name == "vision_fast_failed" and c.status is CheckStatus.SKIPPED
+            for c in last.qc.checks
+        )
+        if prev_fast_failed and not last_fast_failed:
+            return False
+        prev_hard = {
+            c.name: c for c in prev.qc.failed_checks if c.hard and not is_vision_unverified_check(c)
+        }
+        last_hard = {
+            c.name: c for c in last.qc.failed_checks if c.hard and not is_vision_unverified_check(c)
+        }
+        if prev_hard and last_hard and set(prev_hard) != set(last_hard):
+            return False
+        agg_delta = last.qc.score - prev.qc.score
+        # Hard failures clamp aggregate qc.score at (pass_score - 0.05), so also inspect the
+        # failed hard checks' own numeric scores to recognize real gains beneath the clamp.
+        if prev_hard and set(prev_hard) == set(last_hard):
+            prev_scores = [c.score for c in prev_hard.values()]
+            last_scores = [last_hard[name].score for name in prev_hard]
+            if all(
+                s is not None and not isinstance(s, bool) and math.isfinite(float(s))
+                for s in (*prev_scores, *last_scores)
+            ):
+                check_delta = (
+                    sum(float(s) for s in last_scores if s is not None) / len(last_scores)
+                ) - (sum(float(s) for s in prev_scores if s is not None) / len(prev_scores))
+                return max(agg_delta, check_delta) < min_delta
+        return agg_delta < min_delta
+
     def _strategy_for(self, state: AssetState, *, after_fallback: bool = False) -> RetryStrategy:
         if _has_actionable_director_note(state.director_note):
             return RetryStrategy.REWRITE_PROMPT
@@ -1375,6 +1541,33 @@ class RetryPolicy:
                 else effective_shot_motion_action(shot)
             )
         )
+
+        # Deterministic motion simplification for first lipsync-only / face-tracking-only retry:
+        # skips the rewrite LLM and calms head/camera motion so mouth sync can lock cleanly.
+        if (
+            kind is AssetKind.VIDEO
+            and shot.type is ShotType.LIPSYNC
+            and not clean_slate
+            and not _has_actionable_director_note(state.director_note)
+            and last_report is not None
+        ):
+            hard_failed = [
+                c for c in last_report.failed_checks if c.hard and not is_vision_unverified_check(c)
+            ]
+            if (
+                hard_failed
+                and all(c.name in ("lipsync", "face_presence") for c in hard_failed)
+                and not is_background_drift_failure(last_report)
+                and not is_conditioning_or_structural_failure(last_report, kind)
+            ):
+                return RetryAction(
+                    camera_move=CameraMove.STATIC,
+                    motion_action=(
+                        "Steady frontal vocal delivery with calm head movement so the mouth "
+                        "stays unobstructed and clear."
+                    ),
+                    reason="deterministic_lipsync_simplification",
+                )
 
         with self._lock:
             llm = self._llm

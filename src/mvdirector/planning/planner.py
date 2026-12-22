@@ -54,6 +54,7 @@ from mvdirector.models import (
     MAX_SIMULTANEOUS_MEMBERS,
     WIDE_ENSEMBLE_MIN_MEMBERS,
     Analysis,
+    AssetKind,
     AssetState,
     AudioSlice,
     CameraAnglePreset,
@@ -2075,7 +2076,8 @@ def _timed_shots(
         num_frames = frames_for(
             slice_end - slice_start, video.fps, video.frame_multiple, video.frame_offset
         )
-        shot_attempts = config.attempt_budget(seg.start)
+        still_attempts = config.attempt_budget(seg.start, kind=AssetKind.STILL)
+        video_attempts = config.attempt_budget(seg.start, kind=AssetKind.VIDEO)
         shots.append(
             Shot(
                 id=shot_id,
@@ -2093,8 +2095,8 @@ def _timed_shots(
                     head_handle=round(seg.start - slice_start, 3),
                 ),
                 num_frames=num_frames,
-                still=AssetState(attempts_allowed=shot_attempts),
-                video=AssetState(attempts_allowed=shot_attempts),
+                still=AssetState(attempts_allowed=still_attempts),
+                video=AssetState(attempts_allowed=video_attempts),
                 transition_in=seg.transition,  # type: ignore[arg-type]
             )
         )
@@ -3081,6 +3083,7 @@ def _build_static_insert_companion(
     comp_duration: float,
     attempt_budget: int,
     next_shot: Shot | None = None,
+    video_attempt_budget: int | None = None,
 ) -> Shot:
     """Build a fresh, contrasting non-singing companion take for a split static detail insert."""
     comp_type = ShotType.BROLL if shot.type is ShotType.BROLL else ShotType.PERFORMANCE
@@ -3156,7 +3159,13 @@ def _build_static_insert_companion(
         ),
         num_frames=shot.num_frames,
         still=AssetState(attempts_allowed=max(1, attempt_budget, shot.still.attempts_allowed)),
-        video=AssetState(attempts_allowed=max(1, attempt_budget, shot.video.attempts_allowed)),
+        video=AssetState(
+            attempts_allowed=max(
+                1,
+                attempt_budget if video_attempt_budget is None else video_attempt_budget,
+                shot.video.attempts_allowed,
+            )
+        ),
     )
     if comp_type is ShotType.BROLL:
         apply_rule_based_cutaway(
@@ -3425,8 +3434,9 @@ def _shorten_overlong_static_inserts(
                     comp_id=comp_id,
                     group_id=group_id,
                     comp_duration=max(0.05, orig_end - split_t),
-                    attempt_budget=config.attempt_budget(split_t),
+                    attempt_budget=config.attempt_budget(split_t, kind=AssetKind.STILL),
                     next_shot=next_shot,
+                    video_attempt_budget=config.attempt_budget(split_t, kind=AssetKind.VIDEO),
                 )
                 _recompute_shot_timing(companion, split_t, orig_end, video_cfg, song_dur)
                 if created_ids is not None:
@@ -8989,8 +8999,8 @@ def _retime_shots_for_section_asl(
         shot.num_frames = frames_for(
             slice_end - slice_start, video.fps, video.frame_multiple, video.frame_offset
         )
-        shot.still.attempts_allowed = config.attempt_budget(shot.start)
-        shot.video.attempts_allowed = config.attempt_budget(shot.start)
+        shot.still.attempts_allowed = config.attempt_budget(shot.start, kind=AssetKind.STILL)
+        shot.video.attempts_allowed = config.attempt_budget(shot.start, kind=AssetKind.VIDEO)
     manifest.shots = new_shots
 
 
