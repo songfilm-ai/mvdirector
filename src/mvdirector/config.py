@@ -1789,6 +1789,7 @@ class VideoQCConfig(_Section):
         "color_drift_chroma_max",
         "mouth_leak_delta_max",
         "mouth_leak_std_max",
+        "vision_spec_soft_pass_min",
         mode="before",
     )
     @classmethod
@@ -1800,6 +1801,17 @@ class VideoQCConfig(_Section):
     vision_frames: int = Field(default=5, ge=1)
     vision_hard_min: float = Field(default=0.70, ge=0.0, le=1.0)
     vision_spec_hard_min: float = Field(default=0.70, ge=0.0, le=1.0)
+    vision_spec_soft_pass_min: float = Field(
+        default=0.60,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Lower floor for softening a marginal video vision_spec miss (e.g. 0.60-0.70) "
+            "into an advisory pass when all mechanical, lip-sync, and artifact checks pass "
+            "and the overall weighted score clears pass_score."
+        ),
+    )
     vision_character_hard_min: float = Field(default=0.65, ge=0.0, le=1.0)
 
 

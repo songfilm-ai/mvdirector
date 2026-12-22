@@ -254,6 +254,61 @@ def _temporal_thresholds(
     return static_min, flicker_max
 
 
+def _maybe_soften_marginal_video_spec(
+    checks: list[CheckResult],
+    *,
+    effective_spec_min: float,
+    effective_soft_min: float,
+    weights: dict[str, float],
+    pass_score: float,
+) -> None:
+    """Soft-pass a marginal video ``vision_spec`` miss when all other checks are healthy.
+
+    Avoids burning another full video render when lip-sync, face tracking, temporal/motion
+    checks, artifacts, and character identity all pass cleanly and the overall weighted score
+    already clears ``pass_score``.
+    """
+    if effective_soft_min >= effective_spec_min:
+        return
+    spec_idx: int | None = None
+    for idx, chk in enumerate(checks):
+        if chk.name == "vision_spec":
+            spec_idx = idx
+            continue
+        if chk.hard and chk.status is CheckStatus.FAILED:
+            return
+    if spec_idx is None:
+        return
+    spec = checks[spec_idx]
+    if (
+        not spec.hard
+        or spec.status is not CheckStatus.FAILED
+        or spec.score is None
+        or not math.isfinite(spec.score)
+        or spec.metrics.get("vision_unverified", 0.0) >= 0.5
+        or spec.metrics.get("frame1_defect", 0.0) >= 0.5
+        or spec.metrics.get("beats_missed", 0.0) >= 0.5
+        or spec.metrics.get("beats_reversed", 0.0) >= 0.5
+    ):
+        return
+    if spec.score < effective_soft_min or spec.score >= effective_spec_min:
+        return
+    softened_metrics = dict(spec.metrics)
+    softened_metrics["soft_passed_marginal_spec"] = 1.0
+    softened = spec.model_copy(
+        update={
+            "status": CheckStatus.PASSED,
+            "hard": False,
+            "metrics": softened_metrics,
+        }
+    )
+    candidate_checks = list(checks)
+    candidate_checks[spec_idx] = softened
+    trial = aggregate([c.model_copy() for c in candidate_checks], weights, pass_score)
+    if trial.passed:
+        checks[spec_idx] = softened
+
+
 class VideoQC:
     def __init__(
         self,
@@ -572,6 +627,7 @@ class VideoQC:
                 )
                 return aggregate(checks, self._qc.weights, effective_pass)
 
+        eff_spec_min = min(1.0, self._cfg.vision_spec_hard_min + margin)
         checks += vision_checks(
             self._vision,
             local_result.vision_frames,
@@ -582,10 +638,17 @@ class VideoQC:
             min(1.0, self._cfg.vision_character_hard_min + margin),
             reference_image,
             extra_references=extra_references,
-            spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
+            spec_hard_min=eff_spec_min,
             supports_camera_motion=eff_supports_cam,
             compiled=eff_compiled,
             transient_retries=self._qc.vision_transient_retries,
+        )
+        _maybe_soften_marginal_video_spec(
+            checks,
+            effective_spec_min=eff_spec_min,
+            effective_soft_min=min(eff_spec_min, self._cfg.vision_spec_soft_pass_min + margin),
+            weights=self._qc.weights,
+            pass_score=effective_pass,
         )
         return aggregate(checks, self._qc.weights, effective_pass)
 

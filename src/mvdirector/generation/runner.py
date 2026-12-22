@@ -669,6 +669,54 @@ def _find_frame1_defect_check(failed_checks: Sequence[CheckResult]) -> CheckResu
     return None
 
 
+_VISION_CHECK_NAMES = frozenset({"vision_spec", "vision_artifacts", "vision_character"})
+
+
+def _is_approved_frame1_only_failure(shot: Shot, kind: AssetKind, attempt: Attempt) -> bool:
+    """True when a video attempt failed solely on a defect baked into a reviewer-approved Frame 1.
+
+    Retrying a video model with new seeds, prompt rewrites, or profile escalations cannot erase
+    static traits locked into an already-approved starting still. Rejects mixed failures that
+    also carry temporal contrast defects, direction-beat misses/reversals, or mechanical failures.
+    """
+    if (
+        kind is not AssetKind.VIDEO
+        or not shot.still.accepted_by_reviewer
+        or shot.continuity is ContinuityMode.CONTINUE
+        or attempt.error is not None
+        or attempt.qc is None
+        or attempt.qc.passed
+    ):
+        return False
+    failed_hard = [c for c in attempt.qc.failed_checks if c.hard]
+    if not failed_hard:
+        return False
+    for check in failed_hard:
+        if check.name not in _VISION_CHECK_NAMES or is_vision_unverified_check(check):
+            return False
+        if (
+            check.metrics.get("beats_missed", 0.0) >= 0.5
+            or check.metrics.get("beats_reversed", 0.0) >= 0.5
+        ):
+            return False
+        for clause in re.split(r"[.;\n]+", (check.detail or "").strip()):
+            cleaned = clause.strip()
+            if cleaned and _FRAME1_TEMPORAL_CONTRAST_RE.search(cleaned):
+                return False
+    has_explicit_flag = any(check.metrics.get("frame1_defect", 0.0) >= 0.5 for check in failed_hard)
+    if has_explicit_flag:
+        return True
+    # Without an explicit frame1_defect flag, require every non-empty detail clause across
+    # failed hard checks to match a static Frame-1 defect (never drop mixed temporal issues).
+    clauses = [
+        clause.strip()
+        for check in failed_hard
+        for clause in re.split(r"[.;\n]+", (check.detail or "").strip())
+        if clause.strip()
+    ]
+    return bool(clauses) and all(_FRAME1_DEFECT_CLAUSE_RE.search(c) is not None for c in clauses)
+
+
 @dataclass
 class _UploadTable:
     """Per-client upload cache and remote-name -> local-file mapping for graph caching."""
@@ -2100,6 +2148,20 @@ class ShotRunner:
                 and self._maybe_restart_still_on_character_fail(shot, state, attempt)
             ):
                 return _WorkItem(shot=shot, kind=AssetKind.STILL), None
+
+            if qc_job.cutaway_rescue is None and _is_approved_frame1_only_failure(
+                shot, item_kind, attempt
+            ):
+                log.info(
+                    "%s %s: failed solely on a defect inherited from reviewer-approved Frame 1; "
+                    "skipping futile video retries.",
+                    shot.id,
+                    item_kind.value,
+                )
+                with self._manifest_lock:
+                    run_attempts.pop((shot.id, item_kind), None)
+                self._mark_exhausted(shot, item_kind, state, approved_frame1_defect=True)
+                return None, shot.id
 
             model_limit = self._detect_model_limit(shot, item_kind, state)
             if model_limit is not None:
@@ -4635,6 +4697,15 @@ class ShotRunner:
                         if shot.still.status is not AssetStatus.PASSED:
                             break
                         continue
+                    if _is_approved_frame1_only_failure(shot, kind, attempt):
+                        log.info(
+                            "%s %s: failed solely on a defect inherited from reviewer-approved "
+                            "Frame 1; skipping futile video retries.",
+                            shot.id,
+                            kind.value,
+                        )
+                        self._mark_exhausted(shot, kind, state, approved_frame1_defect=True)
+                        break
                 model_limit = self._detect_model_limit(shot, kind, state)
                 if model_limit is not None:
                     self._mark_exhausted(shot, kind, state, model_limit=model_limit)
@@ -8285,6 +8356,7 @@ class ShotRunner:
         model_limit: ModelLimitInfo | None = None,
         vision_unverified: bool = False,
         qc_cost_limit: bool = False,
+        approved_frame1_defect: bool = False,
     ) -> None:
         if kind is AssetKind.STILL and self._restore_prior_passing_still(shot):
             return
@@ -8303,8 +8375,10 @@ class ShotRunner:
             model_limit is None
             and not vision_unverified
             and not qc_cost_limit
+            and not approved_frame1_defect
             and kind is AssetKind.VIDEO
             and not retry.keep_still_on_video_fail
+            and not shot.still.accepted_by_reviewer
         )
         can_afford_restart = (
             self._can_afford_still_restart(shot)
@@ -8322,12 +8396,14 @@ class ShotRunner:
                 if vision_unverified
                 else "qc_cost_limit"
                 if qc_cost_limit
+                else "approved_frame1_defect"
+                if approved_frame1_defect
                 else None
             )
             state.model_limit = model_limit
             state.clear_pending_overrides()
             state.reviewer_reset = False
-            wants_restart = pre_wants_restart
+            wants_restart = pre_wants_restart and not shot.still.accepted_by_reviewer
             restart_from_still = (
                 wants_restart
                 and shot.still_restarts < retry.max_still_restarts
@@ -8357,6 +8433,11 @@ class ShotRunner:
             self._emit_qc_retry_telemetry(shot, kind, best, exhausted=True)
         if restart_from_still:
             outcome = "regenerating the still, then the video (retry.keep_still_on_video_fail)"
+        elif approved_frame1_defect and best:
+            outcome = (
+                "defect inherited from reviewer-approved Frame 1; "
+                f"keeping attempt {best.number} for review"
+            )
         elif qc_cost_limit and best:
             outcome = (
                 f"retry.max_qc_cost_per_shot_usd ({retry.max_qc_cost_per_shot_usd:.2f}) reached; "
