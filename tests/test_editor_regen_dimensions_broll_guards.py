@@ -1038,12 +1038,19 @@ def test_regenerate_still_lock_free_rollback_composed_path(
     from mvdirector.comfy.client import ComfyClient
     from mvdirector.comfy.provider import StaticComfyProvider
     from mvdirector.models import RetryOverride
+    from mvdirector.qc.factory import QualityGates
     from tests.conftest import FakeComfy, write_workflows
 
     proj_dir = tmp_path / "composed_rollback_proj"
     project = mvd_api.open_project(mvd_api.init_project(proj_dir))
     project.config.llm.enabled = False
     project.config.qc.vision_enabled = False
+    project.config.qc.on_missing_dependency = "skip"
+    monkeypatch.setattr(
+        mvd_api,
+        "build_quality_gates",
+        lambda _cfg, _llm: QualityGates(image=None, video=None, face_analyzer=None),
+    )
     wf_dir = proj_dir / "workflows"
     write_workflows(wf_dir, {"still": ".png"})
     project.config.comfy.workflows_dir = "workflows"
