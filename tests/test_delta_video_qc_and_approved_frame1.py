@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 """Regression tests for PR 1: delta-only video QC, empty-cast lipsync spec, approved Frame-1
 short-circuit, and marginal vision_spec soft-pass.
 """
