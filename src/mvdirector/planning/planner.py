@@ -2744,6 +2744,16 @@ _NONLINEAR_TIMELINE_RE = re.compile(
 )
 
 
+_LOCATION_WARDROBE_PREPS = frozenset(
+    {"in", "on", "at", "inside", "outside", "outdoor", "outdoors", "indoor", "indoors", "for"}
+)
+
+
+def _norm_words(text: str) -> list[str]:
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("_", "'")) else " " for ch in text.casefold())
+    return [w for w in cleaned.split() if w]
+
+
 def _manifest_has_location_bound_wardrobe(manifest: Manifest) -> bool:
     """True when Visual Bible rules explicitly map distinct wardrobe states to distinct locations.
 
@@ -2768,22 +2778,17 @@ def _manifest_has_location_bound_wardrobe(manifest: Manifest) -> bool:
     if not wardrobe_id_sets:
         return False
 
-    location_cue_re = re.compile(
-        r"\b(?:in|on|at|inside|outside|outdoors?|indoors?|for)\s+[a-z]",
-        re.IGNORECASE,
-    )
     for line in rule_lines:
-        low = line.casefold()
-        if not location_cue_re.search(low):
+        words = _norm_words(line)
+        if not any(w in _LOCATION_WARDROBE_PREPS for w in words):
             continue
+        padded = f" {' '.join(words)} "
+        word_set = set(words)
         for state_ids in wardrobe_id_sets:
             matched_states = 0
             for sid in state_ids:
-                # Match exact state id or human-spaced form ("trench_on" -> "trench on").
-                spaced = sid.replace("_", " ").replace("-", " ")
-                if re.search(rf"\b{re.escape(sid)}\b", low) or (
-                    spaced != sid and re.search(rf"\b{re.escape(spaced)}\b", low)
-                ):
+                spaced = " ".join(_norm_words(sid.replace("_", " ").replace("-", " ")))
+                if sid in word_set or (spaced and f" {spaced} " in padded):
                     matched_states += 1
             if matched_states >= 2:
                 return True

@@ -148,49 +148,217 @@ _BACKGROUND_CROWD_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SILHOUETTE_CROWD_RE = re.compile(
-    r"\b(?:"
-    r"silhouett\w*"
-    r"|faceless\s+(?:crowd|figures?|marchers?|people|audience|bystanders?|onlookers?)"
-    r"|(?:shadowed|backlit)\s+(?:crowd|figures?|marchers?|silhouettes?|people|audience|bystanders?|onlookers?)"
-    r")\b",
-    re.IGNORECASE,
+_CROWD_NOUNS = frozenset(
+    {
+        "crowd",
+        "crowds",
+        "figure",
+        "figures",
+        "marcher",
+        "marchers",
+        "people",
+        "person",
+        "audience",
+        "bystander",
+        "bystanders",
+        "onlooker",
+        "onlookers",
+        "silhouette",
+        "silhouettes",
+        "performer",
+        "performers",
+        "singer",
+        "singers",
+        "dancer",
+        "dancers",
+        "body",
+        "bodies",
+        "man",
+        "men",
+        "woman",
+        "women",
+        "couple",
+        "legs",
+        "torso",
+        "hands",
+    }
+)
+_BROLL_HUMAN_WORDS = frozenset(
+    {
+        "hand",
+        "hands",
+        "finger",
+        "fingers",
+        "wrist",
+        "wrists",
+        "palm",
+        "palms",
+        "fist",
+        "fists",
+        "arm",
+        "arms",
+        "shoulder",
+        "shoulders",
+        "leg",
+        "legs",
+        "feet",
+        "footsteps",
+        "shoe",
+        "shoes",
+        "boot",
+        "boots",
+        "oxford",
+        "oxfords",
+        "sneaker",
+        "sneakers",
+        "heels",
+        "trousers",
+        "pants",
+        "jeans",
+        "skirt",
+        "dress",
+        "people",
+        "person",
+        "persons",
+        "human",
+        "humans",
+        "man",
+        "men",
+        "woman",
+        "women",
+        "child",
+        "children",
+        "boy",
+        "girl",
+        "couple",
+        "singer",
+        "performer",
+        "vocalist",
+        "rapper",
+        "musician",
+        "dancer",
+        "drummer",
+        "guitarist",
+        "pianist",
+        "figure",
+        "figures",
+        "crowd",
+        "crowds",
+        "marcher",
+        "marchers",
+        "audience",
+        "pedestrian",
+        "pedestrians",
+        "commuter",
+        "commuters",
+        "passersby",
+        "bystander",
+        "bystanders",
+        "onlooker",
+        "onlookers",
+        "spectator",
+        "spectators",
+        "patron",
+        "patrons",
+        "congregation",
+        "neighbor",
+        "neighbors",
+        "worker",
+        "workers",
+        "guest",
+        "guests",
+        "villager",
+        "villagers",
+        "tourist",
+        "tourists",
+        "bartender",
+        "waiter",
+        "barista",
+        "face",
+        "faces",
+        "eye",
+        "eyes",
+        "mouth",
+        "lips",
+        "head",
+        "hair",
+        "beard",
+        "body",
+        "torso",
+    }
+)
+_BROLL_PERFORMER_STYLE_WORDS = frozenset(
+    {
+        "perform",
+        "performer",
+        "performers",
+        "performance",
+        "performances",
+        "performing",
+        "singer",
+        "singers",
+        "vocalist",
+        "vocalists",
+        "rapper",
+        "rappers",
+        "rapping",
+        "singing",
+    }
+)
+_BROLL_PERFORMER_STYLE_PHRASES = (
+    "drive the performance",
+    "low-angle power framing",
+    "low angle power framing",
+    "kinetic handheld",
+)
+_BROLL_PALETTE_OBJECT_WORDS = frozenset(
+    {
+        "shirt",
+        "shirts",
+        "jacket",
+        "jackets",
+        "coat",
+        "coats",
+        "overcoat",
+        "overcoats",
+        "dress",
+        "dresses",
+        "wardrobe",
+        "outfit",
+        "outfits",
+        "costume",
+        "costumes",
+        "shoe",
+        "shoes",
+        "snare",
+        "drum",
+        "drums",
+        "drumhead",
+        "guitar",
+        "guitars",
+        "microphone",
+        "microphones",
+        "mic",
+        "mics",
+        "instrument",
+        "instruments",
+    }
 )
 
-_BROLL_HUMAN_PRESENCE_RE = re.compile(
-    r"\b(?:"
-    r"hands?|fingers?|wrists?|palms?|fists?|arms?|shoulders?|legs?|feet|footsteps?|"
-    r"shoes?|boots?|oxfords?|sneakers?|heels?|trousers?|pants?|jeans?|skirt|dress|"
-    r"people|person|persons|human|humans|man|men|woman|women|child|children|boy|girl|"
-    r"couple|singer|performer|vocalist|rapper|musician|dancer|drummer|guitarist|pianist|"
-    r"figure|figures|crowd|crowds|marchers?|audience|pedestrians?|"
-    r"silhouetted\s+(?:people|person|figures?|marchers?|crowd|performers?|singers?|dancers?|bodies|man|men|woman|women|couple|audience|legs|torso|hands)|"
-    r"(?:human|figure|crowd|marcher|performer|person|man|woman)\s+silhouettes?|"
-    r"commuters?|passersby|bystanders?|onlookers?|spectators?|patrons?|congregation|"
-    r"neighbors?|workers?|guests?|villagers?|tourists?|bartender|waiter|barista|"
-    r"face|faces|eyes?|mouth|lips|head|hair|beard|body|torso|back\s+to\s+(?:us|camera)"
-    r")\b",
-    re.IGNORECASE,
-)
 
-_BROLL_PERFORMER_STYLE_SENTENCE_RE = re.compile(
-    r"\b(?:"
-    r"perform(?:er|ers|ance|ances|ing)?"
-    r"|singer|singers|vocalist|vocalists|rapper|rappers|rapping|singing"
-    r"|drive\s+the\s+performance"
-    r"|low[- ]angle\s+power\s+framing"
-    r"|kinetic\s+handheld"
-    r")\b",
-    re.IGNORECASE,
-)
+def _alpha_words(text: str) -> list[str]:
+    cleaned = "".join(ch if ch.isalnum() else " " for ch in (text or "").casefold())
+    return [w for w in cleaned.split() if w]
 
-_BROLL_PALETTE_OBJECT_CLAUSE_RE = re.compile(
-    r",?\s*\b(?:with|and)\s+[^,;.]{0,45}\b(?:"
-    r"shirts?|jackets?|coats?|overcoats?|dresses?|wardrobe|outfits?|costumes?|shoes?|"
-    r"snare(?:\s+head)?|drums?|drumhead|guitars?|microphones?|mics?|instruments?"
-    r")\b[^;.]*",
-    re.IGNORECASE,
-)
+
+def _has_silhouette_crowd_cue(text: str) -> bool:
+    words = _alpha_words(text)
+    if any(w.startswith("silhouett") for w in words):
+        return True
+    for idx, word in enumerate(words[:-1]):
+        if word in ("faceless", "shadowed", "backlit") and words[idx + 1] in _CROWD_NOUNS:
+            return True
+    return False
 
 
 def _is_uninhabited_broll(resolved: ResolvedShotIntent, scene_text: str) -> bool:
@@ -201,15 +369,46 @@ def _is_uninhabited_broll(resolved: ResolvedShotIntent, scene_text: str) -> bool
         return False
     if resolved.characters:
         return False
-    return not bool(_BROLL_HUMAN_PRESENCE_RE.search(scene_text or ""))
+    words = _alpha_words(scene_text)
+    if any(w in _BROLL_HUMAN_WORDS for w in words):
+        return False
+    for idx, word in enumerate(words[:-1]):
+        if word == "silhouetted" and words[idx + 1] in _CROWD_NOUNS:
+            return False
+        if word in _CROWD_NOUNS and words[idx + 1] in ("silhouette", "silhouettes"):
+            return False
+    low = (scene_text or "").casefold()
+    return "back to us" not in low and "back to camera" not in low
+
+
+def _split_simple_sentences(text: str) -> list[str]:
+    out: list[str] = []
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch in ".!?" and (idx + 1 == len(text) or text[idx + 1].isspace()):
+            seg = text[start : idx + 1].strip()
+            if seg:
+                out.append(seg)
+            start = idx + 1
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
 
 
 def _sanitize_uninhabited_broll_style(style: str) -> str:
     """Drop performer/framing-action sentences from Visual Bible style on uninhabited B-roll."""
     if not style:
         return ""
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", style.strip()) if s.strip()]
-    kept = [s for s in sentences if not _BROLL_PERFORMER_STYLE_SENTENCE_RE.search(s)]
+    kept: list[str] = []
+    for sent in _split_simple_sentences(style.strip()):
+        low = sent.casefold()
+        words = set(_alpha_words(sent))
+        if words & _BROLL_PERFORMER_STYLE_WORDS:
+            continue
+        if any(phrase in low for phrase in _BROLL_PERFORMER_STYLE_PHRASES):
+            continue
+        kept.append(sent)
     return _polish_hygiene(" ".join(kept))
 
 
@@ -217,10 +416,18 @@ def _sanitize_uninhabited_broll_palette(palette: str, bound_prop_names: set[str]
     """Drop garment or unbound-instrument clauses from palette text on uninhabited B-roll."""
     if not palette:
         return ""
-    cleaned = palette
-    if not bound_prop_names:
-        cleaned = _BROLL_PALETTE_OBJECT_CLAUSE_RE.sub("", cleaned)
-    return _polish_hygiene(cleaned).rstrip(",; ")
+    if bound_prop_names:
+        return _polish_hygiene(palette).rstrip(",; ")
+    kept_clauses: list[str] = []
+    for raw_clause in palette.split(","):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        words = _alpha_words(clause)
+        if words and words[0] in ("with", "and") and (set(words) & _BROLL_PALETTE_OBJECT_WORDS):
+            continue
+        kept_clauses.append(clause)
+    return _polish_hygiene(", ".join(kept_clauses)).rstrip(",; ")
 
 
 _INFERRED_CAMERA_SOURCES = frozenset({"inferred_motion", "default"})
@@ -1262,10 +1469,10 @@ def render_still_prompt_with_report(
         scene_text = f"{_ensure_period(scene_text)} {resolved.atmosphere_cue}".strip()
 
     uninhabited_broll = _is_uninhabited_broll(resolved, scene_text)
-    if uninhabited_broll and not re.search(
-        r"\b(?:uninhabited|no\s+people|devoid\s+of\s+people|empty\s+of\s+people)\b",
-        scene_text,
-        re.IGNORECASE,
+    scene_low = scene_text.casefold()
+    if uninhabited_broll and not any(
+        marker in scene_low
+        for marker in ("uninhabited", "no people", "devoid of people", "empty of people")
     ):
         framing_clause = f"{framing_clause}, uninhabited empty scene with no people"
 
@@ -1349,8 +1556,8 @@ def render_still_prompt_with_report(
     ):
         is_silhouetted_crowd = (
             resolved.face_visibility is FaceVisibilityMode.SILHOUETTE
-            or bool(_SILHOUETTE_CROWD_RE.search(scene_text))
-            or bool(_SILHOUETTE_CROWD_RE.search(" ".join(resolved.active_rules)))
+            or _has_silhouette_crowd_cue(scene_text)
+            or _has_silhouette_crowd_cue(" ".join(resolved.active_rules))
         )
         anti_clone = (
             "Background figures remain dark, faceless backlit silhouettes distinct from the "
