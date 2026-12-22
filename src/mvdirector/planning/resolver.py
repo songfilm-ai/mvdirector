@@ -466,10 +466,6 @@ _CAMERA_MOVE_GROUP_PRIORITY: dict[str, tuple[int, CameraMove]] = {
     "static": (11, CameraMove.STATIC),
 }
 _CAM_MOVE_RANK = {move: rank for rank, move in _CAMERA_MOVE_GROUP_PRIORITY.values()}
-_CAM_CLAUSE_BREAK_RE = re.compile(
-    r"[.!?,;:\u2014\u2013()]|(?<=\s)-(?=\s)|\b(?:as|while|when|where|and|but|then|during|through)\b",
-    re.I,
-)
 _CAM_MOD_TOK = rf"(?:\b(?:{_CAM_ADJ}|[a-z]{{1,24}}ly),?\s+)"
 _CAM_OPT_ITEM_PRE = (
     rf"(?:(?:a|an|the|any)\s+)?(?:(?:camera|lens)\s+{_CAM_MOD_TOK}{{0,2}}|"
@@ -483,69 +479,263 @@ _CAM_NEG_PREFIX_RE = re.compile(
 _CAM_NEG_LIST_SEP_RE = re.compile(
     rf"^\s*(?:,\s*(?:(?:or|nor)\s+)?|\s+(?:or|nor)\s+){_CAM_OPT_ITEM_PRE}", re.I
 )
-_SCENIC_FACE_RE = re.compile(
-    r"\b(?:cliff|rock|stone|mountain|glacier|canyon|ridge|wall|brick|concrete|glass|tower|"
-    r"building|clock|watch|dial|north|south|east|west|front|outer|sheer|steep)\s+faces?\b",
-    re.I,
+_CLAUSE_BREAK_WORDS = frozenset(
+    {"as", "while", "when", "where", "and", "but", "then", "during", "through"}
 )
-_ANATOMY_RE = re.compile(
-    r"\b(?:heads?|chins?|faces?|jaws?|necks?|shoulders?|brows?|gazes?|eyes?|torsos?|postures?)\b",
-    re.I,
+_SCENIC_FACE_MODS = frozenset(
+    {
+        "cliff",
+        "rock",
+        "stone",
+        "mountain",
+        "glacier",
+        "canyon",
+        "ridge",
+        "wall",
+        "brick",
+        "concrete",
+        "glass",
+        "tower",
+        "building",
+        "clock",
+        "watch",
+        "dial",
+        "north",
+        "south",
+        "east",
+        "west",
+        "front",
+        "outer",
+        "sheer",
+        "steep",
+    }
 )
-_POST_TILT_ANATOMY_RE = re.compile(
-    r"^\s+(?:of\s+)?(?:(?:his|her|their|my|our|your|the|[a-z]{1,24}['\u2019]s)\s+)?"
-    r"(?:[a-z]{1,24}\s+)?"
-    r"(?:heads?|chins?|faces?|jaws?|necks?|shoulders?|brows?|gazes?|eyes?)\b(?!\s+of\b)",
-    re.I,
+_ANATOMY_WORDS = frozenset(
+    {
+        "head",
+        "heads",
+        "chin",
+        "chins",
+        "face",
+        "faces",
+        "jaw",
+        "jaws",
+        "neck",
+        "necks",
+        "shoulder",
+        "shoulders",
+        "brow",
+        "brows",
+        "gaze",
+        "gazes",
+        "eye",
+        "eyes",
+        "torso",
+        "torsos",
+        "posture",
+        "postures",
+    }
 )
-_NON_CAM_OBJ_RE = re.compile(
-    r"^\s+(?:(?:his|her|their|my|our|your|its|the|a|an)\s+(?!(?:camera|lens|frame|shot)\b)[a-z]|"
-    r"from\s+(?:him|her|them|me|us|you|each\s+other|one\s+another|"
-    r"(?:his|her|their|my|our|your)\s+[a-z]{1,24}))",
-    re.I,
+_CAM_ADJ_WORDS = frozenset(
+    {
+        "slow",
+        "gentle",
+        "smooth",
+        "subtle",
+        "steady",
+        "elastic",
+        "brisk",
+        "firm",
+        "abrupt",
+        "sudden",
+        "rapid",
+        "fast",
+        "heavy",
+        "wide",
+        "tight",
+        "low",
+        "high",
+        "dramatic",
+        "sweeping",
+        "lateral",
+        "vertical",
+        "horizontal",
+        "handheld",
+        "floating",
+        "weightless",
+        "jerky",
+        "shaky",
+        "cinematic",
+        "intimate",
+        "slight",
+        "gradual",
+        "fluid",
+        "measured",
+        "rising",
+        "descending",
+        "ascending",
+        "dropping",
+        "grounded",
+        "continuous",
+        "creeping",
+        "deliberate",
+        "atmospheric",
+        "unwanted",
+        "further",
+        "additional",
+        "extra",
+        "more",
+        "visible",
+        "forward",
+        "backward",
+        "upward",
+        "downward",
+        "whip",
+        "swish",
+        "crash",
+        "hard",
+        "sharp",
+        "far",
+        "quick",
+        "full",
+        "half",
+        "low-angle",
+        "wide-lens",
+        "360-degree",
+        "360",
+        "degree",
+        "angle",
+        "lens",
+    }
 )
-_CAM_PRE_MOD_ONLY_RE = re.compile(
-    rf"^(?:(?:with\s+)?(?:(?:a|an|the)\s+)?)?(?:\b(?:{_CAM_ADJ}|[a-z]{{1,24}}ly)(?:,\s*|\s+))*$",
-    re.I,
-)
-_WITH_OR_ART_MOD_END_RE = re.compile(
-    rf"\b(?:with|a|an|the)\s+(?:\b(?:{_CAM_ADJ}|[a-z]{{1,24}}ly)(?:,\s*|\s+))*$", re.I
-)
+_POSSESSIVE_DET = frozenset({"his", "her", "their", "my", "our", "your", "its", "the", "a", "an"})
+_SELF_PRONOUNS = frozenset({"him", "her", "them", "me", "us", "you"})
+
+
+def _clause_before_words(text: str, start: int) -> list[str]:
+    win = text[max(0, start - 80) : start]
+    for sep in ".!?,;:\u2014\u2013()":
+        idx = win.rfind(sep)
+        if idx != -1:
+            win = win[idx + 1 :]
+    dash_idx = win.rfind(" - ")
+    if dash_idx != -1:
+        win = win[dash_idx + 3 :]
+    raw_words = [w.strip(".,;:!?\"'()\u2018\u2019\u201c\u201d").lower() for w in win.split()]
+    words = [w for w in raw_words if w]
+    for i in range(len(words) - 1, -1, -1):
+        if words[i] in _CLAUSE_BREAK_WORDS:
+            return words[i + 1 :]
+    return words
+
+
+def _is_cam_mod_word(word: str) -> bool:
+    return word in _CAM_ADJ_WORDS or (len(word) > 2 and word.endswith("ly") and word.isalpha())
+
+
+def _is_cam_pre_mod_only(words: list[str]) -> bool:
+    i = 0
+    if i < len(words) and words[i] == "with":
+        i += 1
+    if i < len(words) and words[i] in ("a", "an", "the"):
+        i += 1
+    return all(_is_cam_mod_word(w) for w in words[i:])
+
+
+def _ends_with_art_mod(words: list[str]) -> bool:
+    for i in range(len(words) - 1, -1, -1):
+        if words[i] in ("with", "a", "an", "the"):
+            return all(_is_cam_mod_word(w) for w in words[i + 1 :])
+        if not _is_cam_mod_word(words[i]):
+            return False
+    return False
+
+
+def _has_anatomy_not_scenic(words: list[str]) -> bool:
+    for idx, w in enumerate(words):
+        if w in _ANATOMY_WORDS:
+            if w in ("face", "faces") and idx > 0 and words[idx - 1] in _SCENIC_FACE_MODS:
+                continue
+            return True
+    return False
 
 
 def _is_non_camera_phrase(text: str, start: int, end: int, group: str) -> bool:
     """Filter obvious subject/object prose that shares words with camera moves."""
     span = text[start:end]
-    before = _CAM_CLAUSE_BREAK_RE.split(text[max(0, start - 80) : start])[-1]
+    before_words = _clause_before_words(text, start)
+    span_words = [w.strip(".,;:!?").lower() for w in span.split() if w.strip(".,;:!?")]
     if group in ("tilt_up", "tilt_down"):
-        if re.search(rf"\b(?:camera|lens)\s+{_ADV}$", before, re.I):
+        if (before_words and before_words[-1] in ("camera", "lens")) or (
+            len(before_words) >= 2
+            and before_words[-2] in ("camera", "lens")
+            and before_words[-1].endswith("ly")
+        ):
             return False
-        after = text[end : end + 48]
-        return bool(
-            (_POST_TILT_ANATOMY_RE.match(after) and not _SCENIC_FACE_RE.search(after[:36]))
-            or _ANATOMY_RE.search(_SCENIC_FACE_RE.sub(" ", before))
-        )
-    if re.search(r"\b(?:camera|lens)\b", f"{before} {span}", re.I):
+        after_words = [
+            w.strip(".,;:!?\"'()\u2018\u2019\u201c\u201d").lower()
+            for w in text[end : end + 48].split()[:5]
+            if w.strip(".,;:!?\"'()\u2018\u2019\u201c\u201d")
+        ]
+        if after_words:
+            pos = 1 if after_words[0] == "of" else 0
+            if pos < len(after_words) and (
+                after_words[pos] in _POSSESSIVE_DET or after_words[pos].endswith(("'s", "\u2019s"))
+            ):
+                pos += 1
+            for cand in (pos, pos + 1):
+                if cand < len(after_words) and after_words[cand] in _ANATOMY_WORDS:
+                    is_scenic = (
+                        after_words[cand] in ("face", "faces")
+                        and cand > 0
+                        and after_words[cand - 1] in _SCENIC_FACE_MODS
+                    )
+                    followed_by_of = cand + 1 < len(after_words) and after_words[cand + 1] == "of"
+                    if not is_scenic and not followed_by_of:
+                        return True
+        return _has_anatomy_not_scenic(before_words)
+    if any(w in ("camera", "lens") for w in (*before_words, *span_words)):
         return False
-    b = before.strip()
     if (
         group in ("slow_push_in", "slow_pull_back")
         and "-" not in span
         and span.lower().startswith(("push", "pull"))
     ):
-        if _NON_CAM_OBJ_RE.match(text[end : end + 56]):
-            return True
-        verb = span.lower().split(None, 1)[0]
+        after_words = [
+            w.strip(".,;:!?\"'()").lower()
+            for w in text[end : end + 56].split()[:4]
+            if w.strip(".,;:!?\"'()")
+        ]
+        if len(after_words) >= 2:
+            if (
+                after_words[0] in _POSSESSIVE_DET
+                and after_words[1] not in ("camera", "lens", "frame", "shot")
+                and after_words[1][:1].isalpha()
+            ):
+                return True
+            if after_words[0] == "from" and (
+                after_words[1] in _SELF_PRONOUNS
+                or (
+                    len(after_words) >= 3
+                    and (after_words[1], after_words[2]) in (("each", "other"), ("one", "another"))
+                )
+                or (
+                    after_words[1] in ("his", "her", "their", "my", "our", "your")
+                    and len(after_words) >= 3
+                )
+            ):
+                return True
+        verb = span_words[0] if span_words else ""
         return bool(
             verb in ("pushes", "pulls", "push", "pull")
-            and b
-            and not _CAM_PRE_MOD_ONLY_RE.match(b + " ")
-            and not (verb in ("push", "pull") and _WITH_OR_ART_MOD_END_RE.search(b + " "))
+            and before_words
+            and not _is_cam_pre_mod_only(before_words)
+            and not (verb in ("push", "pull") and _ends_with_art_mod(before_words))
         )
     if (group == "orbit" and span.strip().lower() == "orbit") or (
         group == "pan_left" and span.lower().startswith("pan ")
     ):
-        return bool(b and not _CAM_PRE_MOD_ONLY_RE.match(b + " "))
+        return bool(before_words and not _is_cam_pre_mod_only(before_words))
     return False
 
 

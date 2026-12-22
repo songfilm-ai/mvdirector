@@ -7152,7 +7152,6 @@ _SPEC_MOUTH_CLAUSE_RE = re.compile(
     r"(?:(?:,\s*(?:and\s+)?|\s+and\s+)no\s+singing\b)?",
     re.IGNORECASE,
 )
-_SPEC_MOUTH_HINT_RE = re.compile(r"\b(?:lips?|mouth|singing|belting)\b", re.IGNORECASE)
 _LYRIC_CUE_LEAD_RE = re.compile(
     r"\b(?:(?P<verb>accenting|hitting|emphasizing|landing\s+on)\s+(?:the\s+(?:words?|lyrics?|lines?|phrases?)\s+)?|"
     r"(?P<prep>(?:on|at|during)\s+(?:the\s+(?:words?|lyrics?|lines?|phrases?)\s+)?|"
@@ -7162,10 +7161,6 @@ _LYRIC_CUE_LEAD_RE = re.compile(
 _LYRIC_LIST_CONT_RE = re.compile(
     r"(?:,\s+(?P<comma_conj>(?:and|or)\s+)?(?P<comma_prep>(?:on|at|during)\s+)?|"
     r"\s+(?:and|or)\s+(?:(?:on|at|during)\s+)?)(?=['\"\u2018\u201c])",
-    re.IGNORECASE,
-)
-_LEADING_ELISION_SKIP_RE = re.compile(
-    r"(?:[0-9]{2}s?|em|til|round|cause|bout|neath|cept|nuff|fraid)(?![A-Za-z0-9'\u2019])",
     re.IGNORECASE,
 )
 _CAM_PREFIX_RE = re.compile(
@@ -7185,15 +7180,6 @@ _CAM_TAIL_RE = re.compile(
     r"(?:(?!\b(?:as|while|when|where|and|but|then|or|nor)\b)[^,.;:!?\u2014\u2013()])*)?",
     re.IGNORECASE,
 )
-_CAM_NEG_SUBJECT_GUARD_RE = re.compile(
-    r"\b(?:never|avoid(?:s)?|do(?:es)?\s+not|do(?:n|esn)['\u2019]t)\s+$", re.I
-)
-_CAM_LEADING_CONJ_RE = re.compile(
-    r"^[\s,;:()\u2014\u2013-]*(?:as|while|when|where|and|but|then|or|nor)\b\s*", re.I
-)
-_POSSESSIVE_PRE_RE = re.compile(
-    r"(?:\b(?:his|her|their|my|our|your)|[A-Za-z0-9]['\u2019]s)\s+\Z", re.I
-)
 _TIGHT_LOWER_BODY_SENTENCE_RE = re.compile(
     r"\b(?:bare\s+feet|feet|shoes?|boots?|sneakers?|ankles?|knees?|trousers?|pants?|skirts?)\b",
     re.I,
@@ -7202,6 +7188,66 @@ _UPPER_BODY_KEEP_RE = re.compile(
     r"\b(?:face|eyes?|lips?|mouth|jaw|chin|head|hair|cheek|neck|collar|shoulders?|chest|gaze|lens|camera|sing\w*)\b",
     re.I,
 )
+_SPEC_MOUTH_HINTS = ("lip", "mouth", "singing", "belting")
+_ELISION_SKIP_WORDS = frozenset(
+    {"em", "til", "round", "cause", "bout", "neath", "cept", "nuff", "fraid"}
+)
+_LEADING_CONJ_WORDS = frozenset({"as", "while", "when", "where", "and", "but", "then", "or", "nor"})
+_TRAILING_CONJ_WORDS = _LEADING_CONJ_WORDS | {"with"}
+_NEG_SUBJECT_GUARD_WORDS = frozenset(
+    {"never", "avoid", "avoids", "not", "don't", "doesn't", "don\u2019t", "doesn\u2019t"}
+)
+_POSSESSIVE_PRE_WORDS = frozenset({"his", "her", "their", "my", "our", "your"})
+
+
+def _split_sentences(text: str) -> list[str]:
+    out: list[str] = []
+    start = 0
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch in ".!?" and i + 1 < n and text[i + 1].isspace():
+            part = text[start : i + 1].strip()
+            if part:
+                out.append(part)
+            start = i + 1
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _has_possessive_before(text: str, pos: int) -> bool:
+    before = text[max(0, pos - 32) : pos]
+    if not before or not before[-1].isspace():
+        return False
+    words = before.split()
+    if not words:
+        return False
+    last = words[-1].lower()
+    return last in _POSSESSIVE_PRE_WORDS or last.endswith(("'s", "\u2019s"))
+
+
+def _strip_leading_conj(text: str) -> str:
+    s = text.lstrip(" ,;:()\u2014\u2013-")
+    if not s:
+        return text
+    first, _, rest = s.partition(" ")
+    if first.lower() in _LEADING_CONJ_WORDS and rest:
+        return rest
+    return text
+
+
+def _is_elision_token(text: str, pos: int) -> bool:
+    end = pos
+    n = len(text)
+    while end < n and (text[end].isalnum() or text[end] in "'\u2019"):
+        end += 1
+    tok = text[pos:end].lower()
+    if not tok:
+        return False
+    if tok in _ELISION_SKIP_WORDS:
+        return True
+    return len(tok) in (2, 3) and tok[:2].isdigit() and (len(tok) == 2 or tok[2] == "s")
 
 
 def _find_quoted_phrase_end(text: str, start: int) -> int | None:
@@ -7214,7 +7260,7 @@ def _find_quoted_phrase_end(text: str, start: int) -> int | None:
         return None
     open_q = text[start]
     if open_q in ("'", "\u2018") and (
-        (start > 0 and text[start - 1].isalnum()) or _LEADING_ELISION_SKIP_RE.match(text, start + 1)
+        (start > 0 and text[start - 1].isalnum()) or _is_elision_token(text, start + 1)
     ):
         return None
     for i in range(start + 1, min(n, start + 56)):
@@ -7304,13 +7350,21 @@ def _strip_camera_clauses(sent: str) -> str:
         hi = tail_m.end() if tail_m is not None else m.end
         if m.negated:
             span, pre = sent[m.start : m.end].lower(), sent[lo : m.start]
+            pre_words = [w.strip(",;:").lower() for w in pre.split() if w.strip(",;:")]
+            tail_words = [w.strip(",;:.").lower() for w in sent[m.end : hi].split()[:2]]
             if (
                 "-" not in span
                 and span.startswith(("push", "pull"))
-                and not re.search(r"\b(?:camera|lens)\b", pre, re.I)
+                and "camera" not in pre_words
+                and "lens" not in pre_words
                 and (
-                    (lo > 0 and sent[:lo].strip() and _CAM_NEG_SUBJECT_GUARD_RE.search(pre))
-                    or re.match(r"^\s+from\s+(?:the|a|an)\s+", sent[m.end : hi], re.I)
+                    (
+                        lo > 0
+                        and sent[:lo].strip()
+                        and bool(pre_words)
+                        and pre_words[-1] in _NEG_SUBJECT_GUARD_WORDS
+                    )
+                    or tuple(tail_words) in (("from", "the"), ("from", "a"), ("from", "an"))
                 )
             ):
                 continue
@@ -7329,26 +7383,54 @@ def _strip_camera_clauses(sent: str) -> str:
     parts.append(sent[cursor:])
     out = "".join(parts)
     if at_start:
-        out = _CAM_LEADING_CONJ_RE.sub("", _CAM_LEADING_CONJ_RE.sub("", out, count=1), count=1)
+        out = _strip_leading_conj(_strip_leading_conj(out))
     return out
 
 
 def _tidy_spec_prose(text: str) -> str:
-    s = re.sub(r"\([ .,;:!?\u2014\u2013-]*\)", " ", re.sub(r"\s+", " ", text))
-    s = re.sub(r" ([,.;:!?])", r"\1", re.sub(r"\s+", " ", s))
-    s = re.sub(r"([,;:\u2014\u2013])(?: [,\u2014\u2013-]|[,;:\u2014\u2013])+", r"\1", s)
-    s = re.sub(
-        r"(?:^|\.\s+)[,;:]\s*",
-        lambda m: ". " if "." in m.group(0) else "",
-        s.strip(" ,;:\u2014\u2013-"),
-    )
-    s = re.sub(
-        r"\b(?:with|as|while|when|where|and|but|then|or|nor)\s*(?=[,.;!?]|$)", "", s, flags=re.I
-    )
-    s = re.sub(r" ([,.;:!?])", r"\1", re.sub(r"\s+", " ", s)).strip(" ,;:\u2014\u2013-")
+    # Strip empty parentheses and normalize whitespace/punctuation without regex overhead.
+    out_chars: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "(":
+            j = text.find(")", i + 1)
+            if j != -1 and not text[i + 1 : j].strip(" .,;:!?\u2014\u2013-"):
+                out_chars.append(" ")
+                i = j + 1
+                continue
+        out_chars.append(text[i])
+        i += 1
+    s = " ".join("".join(out_chars).split())
+    for p in (",", ".", ";", ":", "!", "?"):
+        s = s.replace(f" {p}", p)
+    for bad, good in ((",,", ","), (",;", ","), (";,", ";"), (":,", ":"), (",.", "."), (";.", ".")):
+        while bad in s:
+            s = s.replace(bad, good)
+    s = s.strip(" ,;:\u2014\u2013-")
+    tokens = s.split()
+    cleaned_tokens: list[str] = []
+    for idx, tok in enumerate(tokens):
+        bare = tok.rstrip(",.;!?")
+        punct = tok[len(bare) :]
+        is_end = idx == len(tokens) - 1 or bool(punct)
+        if bare.lower() in _TRAILING_CONJ_WORDS and is_end:
+            if punct and cleaned_tokens and cleaned_tokens[-1][-1] not in ",.;!?":
+                cleaned_tokens[-1] += punct
+            continue
+        cleaned_tokens.append(tok)
+    s = " ".join(cleaned_tokens).strip(" ,;:\u2014\u2013-")
+    for p in (",", ".", ";", ":", "!", "?"):
+        s = s.replace(f" {p}", p)
     if s and s[0].islower():
         s = s[0].upper() + s[1:]
     return s + "." if s and s[-1] not in ".!?" else s
+
+
+def _strip_framing_preserving_possessive(text: str) -> str:
+    return _SPEC_FRAMING_CLAUSE_RE.sub(
+        lambda m: m.group(0) if _has_possessive_before(text, m.start()) else " ",
+        text,
+    )
 
 
 def _clean_spec_still_scene(text: str, *, drop_lower_body: bool = False) -> str:
@@ -7357,21 +7439,12 @@ def _clean_spec_still_scene(text: str, *, drop_lower_body: bool = False) -> str:
         return raw
     updated = raw
     if _SPEC_FRAMING_CLAUSE_RE.search(updated):
-        stripped = _SPEC_FRAMING_CLAUSE_RE.sub(
-            lambda m: (
-                m.group(0)
-                if _POSSESSIVE_PRE_RE.search(updated[max(0, m.start() - 32) : m.start()])
-                else " "
-            ),
-            updated,
-        )
-        updated = _tidy_spec_prose(stripped) or updated
+        updated = _tidy_spec_prose(_strip_framing_preserving_possessive(updated)) or updated
     if drop_lower_body and _TIGHT_LOWER_BODY_SENTENCE_RE.search(updated):
         kept = [
             s
-            for s in re.split(r"(?<=[.!?])\s+", updated)
-            if s
-            and not (_TIGHT_LOWER_BODY_SENTENCE_RE.search(s) and not _UPPER_BODY_KEEP_RE.search(s))
+            for s in _split_sentences(updated)
+            if not (_TIGHT_LOWER_BODY_SENTENCE_RE.search(s) and not _UPPER_BODY_KEEP_RE.search(s))
         ]
         if kept:
             updated = " ".join(kept)
@@ -7383,30 +7456,20 @@ def _clean_spec_motion_action(text: str) -> str:
     if not raw:
         return ""
     kept: list[str] = []
-    for sent in re.split(r"(?<=[.!?])\s+", raw):
-        if not sent:
-            continue
+    for sent in _split_sentences(raw):
         part = _scrub_quoted_lyric_cues(sent) if _LYRIC_CUE_LEAD_RE.search(sent) else sent
-        for rx, guard_poss in (
-            (_SPEC_FRAMING_CLAUSE_RE, True),
-            *(((_SPEC_MOUTH_CLAUSE_RE, False),) if _SPEC_MOUTH_HINT_RE.search(part) else ()),
+        if (fm := _SPEC_FRAMING_CLAUSE_RE.search(part)) is not None:
+            at_start = not part[: fm.start()].strip(" ,;:\u2014\u2013-()")
+            part = _strip_framing_preserving_possessive(part)
+            if at_start:
+                part = _strip_leading_conj(part)
+        if any(h in part.lower() for h in _SPEC_MOUTH_HINTS) and (
+            mm := _SPEC_MOUTH_CLAUSE_RE.search(part)
         ):
-            if (m := rx.search(part)) is not None:
-                at_start = not part[: m.start()].strip(" ,;:\u2014\u2013-()")
-                part = (
-                    rx.sub(
-                        lambda x, s=part: (
-                            x.group(0)
-                            if _POSSESSIVE_PRE_RE.search(s[max(0, x.start() - 32) : x.start()])
-                            else " "
-                        ),
-                        part,
-                    )
-                    if guard_poss
-                    else rx.sub(" ", part)
-                )
-                if at_start:
-                    part = _CAM_LEADING_CONJ_RE.sub("", part, count=1)
+            at_start = not part[: mm.start()].strip(" ,;:\u2014\u2013-()")
+            part = _SPEC_MOUTH_CLAUSE_RE.sub(" ", part)
+            if at_start:
+                part = _strip_leading_conj(part)
         part = _tidy_spec_prose(_strip_camera_clauses(part))
         if part and len(part.rstrip(".!?").split()) >= 2:
             kept.append(part)
@@ -9382,10 +9445,25 @@ def _enforce_framing_readability_and_cuts(
             too_tight_overall = (tight_perf_count / len(eligible_perf)) > 0.60
 
 
-_CAMERA_OR_FRAMING_HINT_RE = re.compile(
-    r"\b(?:camera|lens|dolly|push[- ]in|pull[- ]back|glide|drift|steady\s+take|"
-    r"eyeline|eye[- ]line|breath\s+intake|low[- ]angle|wide[- ]lens)\b",
-    re.I,
+_CAMERA_OR_FRAMING_HINT_TERMS = (
+    "camera",
+    "lens",
+    "dolly",
+    "push-in",
+    "push in",
+    "pull-back",
+    "pull back",
+    "glide",
+    "drift",
+    "steady take",
+    "eyeline",
+    "eye-line",
+    "eye line",
+    "breath intake",
+    "low-angle",
+    "low angle",
+    "wide-lens",
+    "wide lens",
 )
 
 
@@ -9405,7 +9483,14 @@ def _select_compatible_fallback_motion_hint(shot: Shot, hints: Sequence[str], ba
     ):
         return ""
     return next(
-        (h for h in hints if h and h not in base and not _CAMERA_OR_FRAMING_HINT_RE.search(h)), ""
+        (
+            h
+            for h in hints
+            if h
+            and h not in base
+            and not any(term in h.lower() for term in _CAMERA_OR_FRAMING_HINT_TERMS)
+        ),
+        "",
     )
 
 
