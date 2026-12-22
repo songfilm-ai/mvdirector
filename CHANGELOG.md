@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-22
+
+Patch release: Round 15 planning and prompt fixes (#223). No manifest schema changes; fully backward-compatible with `v2.5.1` manifests.
+
+### Changed
+
+- **Unified camera-phrase detection** (`planning/resolver.py`, `planning/renderer.py`, `planning/planner.py`): the three separate camera-phrase parsers now share one `find_camera_move_matches()` helper with negation propagation, anatomy-tilt guards (e.g. "tilts her head" is not a camera tilt), and bounded, ReDoS-safe quantifiers.
+- **Auto-tuned `planning.max_lipsync_share` is persisted** (`api.py`): after `manifest.json` is saved by a full `mvd plan`, the tuned share is written back to `project.yaml`. Skipped during `phase="treatment"`, for transient `video_style` overrides, for symlinked configs, and when the on-disk config differs from the one used to plan.
+
+### Fixed
+
+- **Static-detail-insert splitter** (`planning/planner.py`): companion takes are now built fresh, as contrasting non-singing shots with exterior/interior grammar parity and angle/framing contrast against parent and neighbor shots, instead of cloning adjacent lip-sync prompts or leaking internal boilerplate.
+- **LLM prose sanitizer and Doc 2 guards** (`planning/planner.py`, `planning/prompts.py`): quoted lyric cues, framing labels, mouth-state prose, and camera clauses are scrubbed in linear time; `hands_detail` is clamped to `STATIC`; Doc 2 fallback guards no longer stack contradictory camera cues onto short or static shots. Quadratic backtracking in `_SPEC_MOUTH_CLAUSE_RE` / `_CAM_PREFIX_RE` on 20 KB adversarial input is fixed (3.9 s → ~10 ms).
+
 ## [2.5.1] - 2026-12-21
 
 Patch release: reviewer-initiated retry accounting, profile-aware render sizing, typed receding rear-crowd alignment (#209), and a temporary CI audit ignore for an unfixed upstream Pillow advisory (#221). All new manifest fields serialize sparsely and remain backward-compatible with `v2.5.0` manifests.
