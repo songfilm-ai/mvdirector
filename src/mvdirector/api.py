@@ -1681,8 +1681,8 @@ def attach_shot_sketch(
             if reset_still:
                 budget = project.config.attempt_budget(shot.start)
                 shot.still_restarts = 0
-                shot.still.reset(budget, supersede=True)
-                shot.video.reset(budget, supersede=True)
+                shot.still.reset(budget, supersede=True, reviewer_reset=True)
+                shot.video.reset(budget, supersede=True, reviewer_reset=True)
         return None
     if image is None:
         raise ConfigError("Provide a sketch image path or pass clear=True.")
@@ -1710,8 +1710,8 @@ def attach_shot_sketch(
         if reset_still:
             budget = project.config.attempt_budget(shot.start)
             shot.still_restarts = 0
-            shot.still.reset(budget, supersede=True)
-            shot.video.reset(budget, supersede=True)
+            shot.still.reset(budget, supersede=True, reviewer_reset=True)
+            shot.video.reset(budget, supersede=True, reviewer_reset=True)
     return dst
 
 
@@ -2559,7 +2559,9 @@ def regenerate_still(
                     locked_source = _resolve_repair_still_source(project, target_shot)
                     source_number = locked_source.number
                     target_shot.still.reset(
-                        attempts if attempts is not None else 1, keep_override=True
+                        attempts if attempts is not None else 1,
+                        keep_override=True,
+                        reviewer_reset=True,
                     )
                     target_shot.still.pending_strategy = RetryStrategy.REPAIR_STILL
                     target_shot.still.repair_instruction = cleaned_instruction or None
@@ -2595,7 +2597,12 @@ def regenerate_still(
                         else project.config.attempt_budget(target_shot.start)
                     )
                     target_shot.still_restarts = 0
-                    target_shot.still.reset(extra, note=cleaned_instruction or None, supersede=True)
+                    target_shot.still.reset(
+                        extra,
+                        note=cleaned_instruction or None,
+                        supersede=True,
+                        reviewer_reset=True,
+                    )
                     target_shot.still.prompt_override = None
                     target_shot.still.param_overrides = {}
                     target_shot.still.pending_strategy = (
@@ -2609,15 +2616,19 @@ def regenerate_still(
                     cleaned_override = prompt_override.strip()
                     update_shot_spec(target_shot, still_scene=cleaned_override)
                 target_shot.video.reset(
-                    project.config.attempt_budget(target_shot.start), supersede=True
+                    project.config.attempt_budget(target_shot.start),
+                    supersede=True,
+                    reviewer_reset=True,
                 )
                 target_shot.review = Review()
+                pre_rollback_dump: dict[str, Any] | None = None
                 if not hold_project_lock:
                     from mvdirector.project import compute_shot_field_diff
 
+                    pre_rollback_dump = target_shot.model_dump(mode="json")
                     prep_diff = compute_shot_field_diff(
                         shot_snapshot.model_dump(mode="json"),
-                        target_shot.model_dump(mode="json"),
+                        pre_rollback_dump,
                     )
                     if prep_diff or staged_repair_paths:
                         project.merge_shot_updates(
@@ -2649,15 +2660,18 @@ def regenerate_still(
                     merge_on_save=not hold_project_lock,
                 )
                 rolled_back = False
+                failed_dump: dict[str, Any] | None = None
                 try:
                     runner.run([AssetKind.STILL], [shot_id])
                 except BudgetExceeded as exc:
                     result.budget_message = str(exc)
                     if len(target_shot.still.attempts) == attempts_before:
+                        failed_dump = target_shot.model_dump(mode="json")
                         manifest.shots[shot_index] = shot_snapshot
                         rolled_back = True
                 except BaseException:
                     if len(target_shot.still.attempts) == attempts_before:
+                        failed_dump = target_shot.model_dump(mode="json")
                         manifest.shots[shot_index] = shot_snapshot
                         rolled_back = True
                     raise
@@ -2665,7 +2679,14 @@ def regenerate_still(
                     if hold_project_lock:
                         _save_after_run(project, manifest)
                     elif rolled_back:
-                        _restore_shot_after_failed_run(project, result, shot_id, shot_snapshot)
+                        baselines = [d for d in (pre_rollback_dump, failed_dump) if d is not None]
+                        _restore_shot_after_failed_run(
+                            project,
+                            result,
+                            shot_id,
+                            shot_snapshot,
+                            rollback_baselines=baselines,
+                        )
                     else:
                         _flush_merged_after_run(runner, result, shot_ids=[shot_id])
         finally:
@@ -2833,12 +2854,32 @@ def _restore_shot_after_failed_run(
     result: GenerateResult,
     shot_id: str,
     shot_snapshot: Shot,
+    *,
+    rollback_baselines: Sequence[Mapping[str, Any]],
 ) -> None:
     """Restore only ``shot_id`` via merge when a lock-free regeneration fails before any attempt."""
+    if not rollback_baselines:
+        raise ValueError("rollback_baselines must contain at least one baseline dump")
     in_flight = sys.exc_info()[1]
     try:
+        from mvdirector.project import compute_shot_field_diff
+
+        snapshot_dump = shot_snapshot.model_dump(mode="json")
+        restore_update: dict[str, Any] = {}
+        for baseline in rollback_baselines:
+            part = compute_shot_field_diff(baseline, snapshot_dump)
+            for key, val in part.items():
+                if (
+                    key in ("still", "video")
+                    and isinstance(val, dict)
+                    and isinstance(restore_update.get(key), dict)
+                ):
+                    restore_update[key].update(val)
+                else:
+                    restore_update[key] = val
+        shot_updates = {shot_id: restore_update} if restore_update else {}
         result.manifest = project.merge_shot_updates(
-            {shot_id: shot_snapshot.model_dump(mode="json")},
+            shot_updates,
             refresh_reviews_for=[shot_id],
             push_assets=False,
         )

@@ -693,6 +693,37 @@ class ResolvedProfile:
             fallback_offset=fallback_offset,
         )
 
+    def _downscale_to_edge_caps(self, w: int, h: int) -> tuple[int, int]:
+        """Proportionally downscale ``(w, h)`` to satisfy ``max_long_edge`` / ``max_short_edge``."""
+        max_long = self.resolution.max_long_edge
+        max_short = self.resolution.max_short_edge
+        downscale = 1.0
+        long_edge = max(w, h)
+        short_edge = min(w, h)
+        if max_long is not None and long_edge > max_long:
+            downscale = min(downscale, max_long / long_edge)
+        if max_short is not None and short_edge > max_short:
+            downscale = min(downscale, max_short / short_edge)
+        if downscale < 1.0:
+            w = max(2, (math.floor(w * downscale) // 2) * 2)
+            h = max(2, (math.floor(h * downscale) // 2) * 2)
+        return (w, h)
+
+    def _snap_to_grid(self, w: int, h: int, snap_mult: int) -> tuple[int, int]:
+        """Snap ``(w, h)`` onto ``snap_mult`` while respecting the profile's edge caps."""
+        if snap_mult > 1 and (w % snap_mult != 0 or h % snap_mult != 0):
+            sw, sh = snap_size(w, h, snap_mult)
+            return _clamp_to_grid(
+                sw,
+                sh,
+                w,
+                h,
+                snap_mult,
+                self.resolution.max_long_edge,
+                self.resolution.max_short_edge,
+            )
+        return (w, h)
+
     def resolve_size(
         self,
         width: int,
@@ -716,16 +747,7 @@ class ResolvedProfile:
 
         max_long = self.resolution.max_long_edge
         max_short = self.resolution.max_short_edge
-        downscale = 1.0
-        long_edge = max(w, h)
-        short_edge = min(w, h)
-        if max_long is not None and long_edge > max_long:
-            downscale = min(downscale, max_long / long_edge)
-        if max_short is not None and short_edge > max_short:
-            downscale = min(downscale, max_short / short_edge)
-        if downscale < 1.0:
-            w = max(2, (math.floor(w * downscale) // 2) * 2)
-            h = max(2, (math.floor(h * downscale) // 2) * 2)
+        w, h = self._downscale_to_edge_caps(w, h)
 
         if (
             not draft
@@ -760,11 +782,32 @@ class ResolvedProfile:
                 fallback_video_cfg.size_multiple if fallback_video_cfg is not None else 1
             )
 
-        if snap_mult > 1 and (w % snap_mult != 0 or h % snap_mult != 0):
-            sw, sh = snap_size(w, h, snap_mult)
-            return _clamp_to_grid(sw, sh, w, h, snap_mult, max_long, max_short)
+        return self._snap_to_grid(w, h, snap_mult)
 
-        return (w, h)
+    def resolve_render_size(
+        self,
+        width: int,
+        height: int,
+        *,
+        draft: bool = False,
+        fallback_video_cfg: VideoConfig | None = None,
+    ) -> tuple[int, int]:
+        """Resolve ``(width, height)`` and enforce the profile's edge bounds & ``size_multiple``.
+
+        Unlike ``resolve_size`` (which returns explicit ``draft_width``/``draft_height``
+        verbatim for backward compatibility), this enforces ``resolution.max_long_edge`` /
+        ``resolution.max_short_edge`` and snaps off-grid dimensions onto the profile's declared
+        ``resolution.size_multiple`` so a coarse-grid workflow does not silently truncate one
+        axis and break aspect-ratio QC.
+        """
+        raw_w, raw_h = self.resolve_size(
+            width, height, draft=draft, fallback_video_cfg=fallback_video_cfg
+        )
+        w, h = self._downscale_to_edge_caps(raw_w, raw_h)
+        snap_mult = self.resolution.size_multiple
+        if snap_mult is None and (w, h) != (raw_w, raw_h) and fallback_video_cfg is not None:
+            snap_mult = fallback_video_cfg.size_multiple
+        return self._snap_to_grid(w, h, snap_mult or 1)
 
     def satisfies(
         self,

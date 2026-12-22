@@ -207,6 +207,12 @@
           ],
           "default": null,
           "description": "Structured customer-facing explanation and fix choices on a model limit."
+        },
+        "reviewer_reset": {
+          "default": false,
+          "description": "True when the latest reset was initiated by a human reviewer (e.g. rejecting a shot, repairing/recreating a still, or swapping takes), so the first subsequent render is never blocked as an autonomous QC retry.",
+          "title": "Reviewer Reset",
+          "type": "boolean"
         }
       },
       "title": "AssetState",
@@ -2497,6 +2503,12 @@
           "default": null,
           "description": "Optional typed flag marking a far/tiny distant-figure wide framing.",
           "title": "Is Distant Subject"
+        },
+        "background_crowd_receding": {
+          "default": false,
+          "description": "Opt-in flag for non-OTS rear-view singer shots staging a background crowd or procession moving away in the same direction (never set for concert audiences, bystanders, confronting/facing crowds, or OTS shots).",
+          "title": "Background Crowd Receding",
+          "type": "boolean"
         }
       },
       "title": "ShotSpec",

@@ -580,6 +580,8 @@ def generate_section_sheet(
                 if apply_to_shots:
                     shot.still.attempts.append(attempt)
                     shot.still.accepted_by_reviewer = False
+                    shot.still.reviewer_reset = False
+                    shot.still_restarts = 0
                     shot.draft_grid_sheet = rel_sheet
                     shot.review = Review()  # an earlier review no longer describes this shot
                     if qc_report.passed:
@@ -587,8 +589,16 @@ def generate_section_sheet(
                         shot.still.selected_attempt = number
                     else:
                         shot.still.status = AssetStatus.PENDING
-                    if shot.video.selected_attempt is not None:
-                        shot.video.reset(project.config.attempt_budget(shot.start))
+                    if (
+                        shot.video.attempts
+                        or shot.video.selected_attempt is not None
+                        or shot.video.status is not AssetStatus.PENDING
+                    ):
+                        shot.video.reset(
+                            project.config.attempt_budget(shot.start),
+                            supersede=True,
+                            reviewer_reset=True,
+                        )
 
         video_path: Path | None = None
         if mode in ("r2v", "both"):
@@ -776,6 +786,7 @@ def generate_section_sheet(
                     shot.video.status = AssetStatus.PASSED
                     shot.video.selected_attempt = next_num
                     shot.video.accepted_by_reviewer = False
+                    shot.video.reviewer_reset = False
                     shot.review = Review()  # an earlier review no longer describes this shot
 
         sheet_record = DraftGridSheet(

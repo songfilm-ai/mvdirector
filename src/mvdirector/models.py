@@ -1506,6 +1506,14 @@ class ShotSpec(StrictModel):
         default=None,
         description="Optional typed flag marking a far/tiny distant-figure wide framing.",
     )
+    background_crowd_receding: bool = Field(
+        default=False,
+        description=(
+            "Opt-in flag for non-OTS rear-view singer shots staging a background crowd or "
+            "procession moving away in the same direction (never set for concert audiences, "
+            "bystanders, confronting/facing crowds, or OTS shots)."
+        ),
+    )
 
     @field_validator("smile_intended", "is_tight_insert", "is_distant_subject", mode="before")
     @classmethod
@@ -1514,12 +1522,19 @@ class ShotSpec(StrictModel):
             return None
         return _reject_non_bool(value, info)
 
+    @field_validator("background_crowd_receding", mode="before")
+    @classmethod
+    def _check_background_crowd_receding(cls, value: Any, info: ValidationInfo) -> bool:
+        return _reject_non_bool(value, info)
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
         for key in ("smile_intended", "is_tight_insert", "is_distant_subject"):
             if data.get(key) is None:
                 data.pop(key, None)
+        if not self.background_crowd_receding:
+            data.pop("background_crowd_receding", None)
         return data
 
     @field_validator("still_scene", "motion_action", "atmosphere_cue", mode="before")
@@ -1543,6 +1558,22 @@ class ShotSpec(StrictModel):
         return sanitize_rule_list(
             value, field_name="negative_additions", max_items=16, max_chars=80
         )
+
+
+def allows_receding_rear_crowd(
+    shot_type: ShotType,
+    face_visibility: FaceVisibilityMode,
+    camera_angle: CameraAnglePreset,
+    ots_shoulder: str,
+) -> bool:
+    """True when shot staging permits receding rear-view background crowd alignment."""
+    return (
+        face_visibility is FaceVisibilityMode.REAR
+        and shot_type.shows_singer
+        and shot_type is not ShotType.LIPSYNC
+        and not ots_shoulder
+        and camera_angle is not CameraAnglePreset.OVER_THE_SHOULDER
+    )
 
 
 class RawPromptOverride(StrictModel):
@@ -2074,12 +2105,27 @@ class AssetState(StrictModel):
         default=None,
         description="Structured customer-facing explanation and fix choices on a model limit.",
     )
+    reviewer_reset: bool = Field(
+        default=False,
+        description=(
+            "True when the latest reset was initiated by a human reviewer (e.g. rejecting a "
+            "shot, repairing/recreating a still, or swapping takes), so the first subsequent "
+            "render is never blocked as an autonomous QC retry."
+        ),
+    )
+
+    @field_validator("reviewer_reset", mode="before")
+    @classmethod
+    def _check_reviewer_reset(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_non_bool(value, info)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
         if self.retry_override is None or self.retry_override.is_empty():
             data.pop("retry_override", None)
+        if not self.reviewer_reset:
+            data.pop("reviewer_reset", None)
         return data
 
     @property
@@ -2205,6 +2251,7 @@ class AssetState(StrictModel):
         *,
         supersede: bool = False,
         keep_override: bool = False,
+        reviewer_reset: bool = False,
     ) -> None:
         """Send the asset back for regeneration, keeping history as an audit trail.
 
@@ -2236,6 +2283,7 @@ class AssetState(StrictModel):
         self.param_overrides = {}
         self.exhausted_reason = None
         self.model_limit = None
+        self.reviewer_reset = bool(reviewer_reset and any(a.error is None for a in self.attempts))
         self.clear_pending_overrides()
 
 
