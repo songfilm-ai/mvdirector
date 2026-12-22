@@ -194,19 +194,19 @@ def is_silent(envelope: np.ndarray, floor: float = 1e-4) -> bool:
 def active_vocal_ratio(
     envelope: np.ndarray,
     *,
-    floor: float = 1e-3,
+    floor: float = 0.01,
     relative_ratio: float = 0.12,
 ) -> float:
     """Fraction of frames carrying active vocal energy above ``max(floor, ref_peak * ratio)``.
 
-    Uses ``relative_ratio`` against the 95th-percentile frame energy (``ref_peak``) so a single
-    transient plosive or belted peak does not mask an otherwise audible soft vocal phrase, while
-    still skipping sparse breath spikes in instrumental bars.
+    Uses an absolute stem-bleed floor (``0.01``, -40 dBFS) paired with ``relative_ratio`` against
+    the 95th-percentile frame energy (``ref_peak``) so low uniform instrumental stem bleed does not
+    register as 100% active singing, while a single belted peak does not mask soft sung phrases.
     """
     if envelope.size == 0:
         return 0.0
     peak = float(envelope.max())
-    if not math.isfinite(peak) or peak < 1e-4:
+    if not math.isfinite(peak) or peak < float(floor):
         return 0.0
     p95 = float(np.percentile(envelope, 95))
     ref_peak = p95 if (math.isfinite(p95) and p95 > 0.0) else peak

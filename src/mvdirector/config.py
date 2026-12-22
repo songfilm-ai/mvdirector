@@ -2182,6 +2182,7 @@ class RetryConfig(_Section):
     max_video_attempts: int | None = Field(
         default=2,
         ge=1,
+        le=10,
         description=(
             "Maximum autonomous generation attempts for video clips (1 initial + 1 smart retry "
             "by default). When null, falls back to max_attempts."

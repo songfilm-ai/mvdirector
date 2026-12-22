@@ -900,3 +900,87 @@ def test_hero_escalation_extension_guards_stills_one_shot_caps_and_pending_strat
     # 5. Clean hero video shot with cycle_budget >= 2 gets the +2 hero-escalation slot.
     cfg.retry.max_video_attempts = 2
     assert runner._asset_attempts_exhausted(hero_shot, AssetKind.VIDEO, hero_shot.video) is False
+
+
+def test_max_video_attempts_upper_bound_and_escalation_applies_lipsync_simplification(
+    tmp_path: Path,
+) -> None:
+    """max_video_attempts enforces le=10, profile escalation still applies deterministic lipsync
+    motion simplification on Attempt 2, uniform low stem bleed is treated as sparse, and sparse
+    vocals skip heavy neural lipsync inference when a face analyzer is present."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        RetryConfig(max_video_attempts=11)
+
+    class _ForbiddenLLM(LLMClient):
+        def complete_json(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("LLM must not be called for lipsync escalation simplification")
+
+        def complete_text(self, *args: Any, **kwargs: Any) -> str:
+            raise AssertionError("LLM must not be called")
+
+        def ping(self) -> None:
+            return None
+
+    policy = RetryPolicy(RetryConfig(), project_seed=7, llm=_ForbiddenLLM())
+    shot = _make_shot(shot_type=ShotType.LIPSYNC)
+    assert shot.spec is not None
+    shot.spec = shot.spec.model_copy(update={"camera_move": CameraMove.SLOW_PUSH_IN})
+    shot.video.attempts = [
+        Attempt(
+            number=1,
+            strategy=RetryStrategy.INITIAL,
+            seed=1,
+            prompt="p1",
+            profile_id="lipsync",
+            qc=QCReport(
+                passed=False,
+                score=0.40,
+                checks=[CheckResult(name="lipsync", status=CheckStatus.FAILED, hard=True)],
+            ),
+        )
+    ]
+    plan = policy.prepare(shot, AssetKind.VIDEO, available_escalation="backup_lipsync")
+    assert plan.strategy is RetryStrategy.ESCALATE_PROFILE
+    assert plan.target_profile_id == "backup_lipsync"
+    assert shot.video.retry_override is not None
+    assert shot.video.retry_override.camera_move is CameraMove.STATIC
+    assert shot.video.prompt_override is not None
+    assert "Steady frontal vocal delivery" in shot.video.prompt_override
+
+    # Uniform low instrumental stem bleed (0.004 RMS across all frames) must NOT read as active.
+    bleed_env = np.full(48, 0.004, dtype=np.float64)
+    assert lipsync_mod.active_vocal_ratio(bleed_env) == 0.0
+
+    # Sparse vocal with a face analyzer present skips heavy neural scorer completely.
+    sr = 16000
+    sparse = np.zeros(int(sr * 4.0), dtype=np.float32)
+    t_spike = np.arange(int(sr * 0.2), dtype=np.float32) / sr
+    sparse[: len(t_spike)] = 0.25 * np.sin(2.0 * math.pi * 220.0 * t_spike)
+    sparse_wav = tmp_path / "bleed_sparse.wav"
+    sf.write(str(sparse_wav), sparse, sr)
+
+    class _ExplodingSyncScorer:
+        def score(self, *args: Any, **kwargs: Any) -> SyncMeasurement:
+            raise AssertionError("Heavy neural scorer must be skipped on sparse vocal")
+
+    class _StubFaceAnalyzer:
+        def faces(self, _frame: np.ndarray) -> list[object]:
+            return [object()]
+
+    cfg = ProjectConfig()
+    cfg.qc.video.lipsync_min_active_vocal_ratio = 0.25
+    vqc = VideoQC(
+        cfg.qc,
+        cfg.video,
+        _StubFaceAnalyzer(),  # type: ignore[arg-type]
+        None,
+        None,
+        lipsync_scorer=_ExplodingSyncScorer(),
+    )
+    manifest = _make_manifest([shot])
+    frames = [np.full((64, 64, 3), 120, dtype=np.uint8) for _ in range(48)]
+    checks = {c.name: c for c in vqc._lipsync_checks(frames, 12.0, shot, manifest, sparse_wav)}
+    assert checks["face_presence"].status is CheckStatus.PASSED
+    assert checks["lipsync"].status is CheckStatus.SKIPPED

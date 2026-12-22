@@ -1000,6 +1000,43 @@ def _has_actionable_director_note(note: str | None) -> bool:
     return bool(cleaned and not _GENERIC_REDO_NOTE_RE.match(cleaned))
 
 
+def _deterministic_lipsync_simplification(
+    shot: Shot,
+    kind: AssetKind,
+    state: AssetState,
+    last_report: QCReport | None,
+    *,
+    clean_slate: bool = False,
+) -> RetryAction | None:
+    """Return a calm static-camera motion simplification for first lipsync/face-only retries."""
+    if (
+        kind is not AssetKind.VIDEO
+        or shot.type is not ShotType.LIPSYNC
+        or clean_slate
+        or _has_actionable_director_note(state.director_note)
+        or last_report is None
+    ):
+        return None
+    hard_failed = [
+        c for c in last_report.failed_checks if c.hard and not is_vision_unverified_check(c)
+    ]
+    if (
+        hard_failed
+        and all(c.name in ("lipsync", "face_presence") for c in hard_failed)
+        and not is_background_drift_failure(last_report)
+        and not is_conditioning_or_structural_failure(last_report, kind)
+    ):
+        return RetryAction(
+            camera_move=CameraMove.STATIC,
+            motion_action=(
+                "Steady frontal vocal delivery with calm head movement so the mouth "
+                "stays unobstructed and clear."
+            ),
+            reason="deterministic_lipsync_simplification",
+        )
+    return None
+
+
 class RetryPolicy:
     def __init__(self, config: RetryConfig, project_seed: int, llm: LLMClient | None) -> None:
         self._config = config
@@ -1196,6 +1233,43 @@ class RetryPolicy:
                 lipsync_widest_framing=lipsync_widest_framing,
             )
             state.director_note = None
+        elif plan.strategy is RetryStrategy.ESCALATE_PROFILE and autonomous and not user_owned:
+            # When profile escalation preempts REWRITE_PROMPT on a lipsync/face-only failure
+            # (e.g., switching to a backup lipsync workflow on Attempt 2), still apply calm motion
+            # simplification alongside the profile switch without calling the retry LLM.
+            prior = [
+                a
+                for a in state.pass_attempts(after_fallback=after_fallback)
+                if a.number > state.strategy_reset_through
+            ]
+            last_report = next((a.qc for a in reversed(prior) if a.qc is not None), None)
+            prior_rewrites = sum(
+                1 for a in prior if a.strategy is RetryStrategy.REWRITE_PROMPT and a.error is None
+            )
+            lipsync_action = _deterministic_lipsync_simplification(
+                shot, kind, state, last_report, clean_slate=prior_rewrites >= 1
+            )
+            if lipsync_action is not None:
+                shot_budget_ok, _ = self._check_shot_retry_budget(
+                    shot, estimated_cost_usd=estimated_cost_usd
+                )
+                if shot_budget_ok:
+                    self._apply_retry_action(
+                        shot,
+                        kind,
+                        state,
+                        plan,
+                        lipsync_action,
+                        autonomous=True,
+                        clean_slate=False,
+                        can_restart_still=False,
+                        available_escalation=None,
+                        estimated_cost_usd=estimated_cost_usd,
+                        manifest=manifest,
+                        capabilities=capabilities,
+                        content_safety_checker=content_safety_checker,
+                        lipsync_widest_framing=lipsync_widest_framing,
+                    )
         elif plan.strategy is RetryStrategy.ADJUST_PARAMS:
             state.param_overrides = {
                 **state.param_overrides,
@@ -1547,30 +1621,11 @@ class RetryPolicy:
 
         # Deterministic motion simplification for first lipsync-only / face-tracking-only retry:
         # skips the rewrite LLM and calms head/camera motion so mouth sync can lock cleanly.
-        if (
-            kind is AssetKind.VIDEO
-            and shot.type is ShotType.LIPSYNC
-            and not clean_slate
-            and not _has_actionable_director_note(state.director_note)
-            and last_report is not None
-        ):
-            hard_failed = [
-                c for c in last_report.failed_checks if c.hard and not is_vision_unverified_check(c)
-            ]
-            if (
-                hard_failed
-                and all(c.name in ("lipsync", "face_presence") for c in hard_failed)
-                and not is_background_drift_failure(last_report)
-                and not is_conditioning_or_structural_failure(last_report, kind)
-            ):
-                return RetryAction(
-                    camera_move=CameraMove.STATIC,
-                    motion_action=(
-                        "Steady frontal vocal delivery with calm head movement so the mouth "
-                        "stays unobstructed and clear."
-                    ),
-                    reason="deterministic_lipsync_simplification",
-                )
+        lipsync_action = _deterministic_lipsync_simplification(
+            shot, kind, state, last_report, clean_slate=clean_slate
+        )
+        if lipsync_action is not None:
+            return lipsync_action
 
         with self._lock:
             llm = self._llm

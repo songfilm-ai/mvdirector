@@ -1154,31 +1154,52 @@ class VideoQC:
             base_decoy_shifts=self._cfg.lipsync_decoy_shifts,
         )
         mouth_tracks: list[list[np.ndarray]] = []  # MediaPipe tracks, reused for decoy audio
-        prepare_visual = (
-            getattr(self._lipsync_scorer, "prepare_visual_features", None)
-            if self._lipsync_scorer is not None
-            else None
-        )
-        prepared_visual = (
-            prepare_visual(frames, fps, max_faces=max_faces) if callable(prepare_visual) else None
-        )
-        measurements, multi_capable = self._sync_measurements(
-            frames,
-            fps,
-            mono,
-            sample_rate,
-            visible_count,
-            max_faces,
-            mouth_tracks,
-            max_lag_seconds=eff_max_lag,
-            smooth_width=smooth_width,
-            prepared_visual=prepared_visual,
-        )
-        result = self._select_sync_result(measurements, needed_singers, multi_capable)
-        decoy_best = (
-            None
-            if sparse_vocal
-            else self._decoy_best_correlation(
+        if sparse_vocal and (self._mouth is not None or self._faces is not None):
+            # Avoid running heavy neural lip-sync inference when the vocal slice is too sparse to
+            # score; measure face_presence with the lightweight mouth/face tracker instead.
+            if self._mouth is not None:
+                track_all = getattr(self._mouth, "track_all", None)
+                multi_capable = visible_count > 1 and callable(track_all)
+                tracks = (
+                    list(track_all(frames, max_faces=max_faces))
+                    if multi_capable and callable(track_all)
+                    else [self._mouth.track(frames)]
+                )
+                measurements = [
+                    lipsync.SyncMeasurement(
+                        correlation=0.0,
+                        lag_frames=0,
+                        face_presence=float(np.mean(~np.isnan(series))) if len(series) else 0.0,
+                    )
+                    for series in tracks
+                ]
+            else:
+                assert self._faces is not None
+                multi_capable = False
+                sample_step = max(1, len(frames) // 12)
+                sampled = frames[::sample_step] if frames else []
+                detected = sum(1 for fr in sampled if len(self._faces.faces(fr)) >= needed_singers)
+                measurements = [
+                    lipsync.SyncMeasurement(
+                        correlation=0.0,
+                        lag_frames=0,
+                        face_presence=(detected / len(sampled)) if sampled else 0.0,
+                    )
+                ]
+            result = self._select_sync_result(measurements, needed_singers, multi_capable)
+            decoy_best = None
+        else:
+            prepare_visual = (
+                getattr(self._lipsync_scorer, "prepare_visual_features", None)
+                if self._lipsync_scorer is not None
+                else None
+            )
+            prepared_visual = (
+                prepare_visual(frames, fps, max_faces=max_faces)
+                if callable(prepare_visual)
+                else None
+            )
+            measurements, multi_capable = self._sync_measurements(
                 frames,
                 fps,
                 mono,
@@ -1186,13 +1207,29 @@ class VideoQC:
                 visible_count,
                 max_faces,
                 mouth_tracks,
-                needed_singers,
                 max_lag_seconds=eff_max_lag,
                 smooth_width=smooth_width,
-                decoy_shifts=decoy_shifts,
                 prepared_visual=prepared_visual,
             )
-        )
+            result = self._select_sync_result(measurements, needed_singers, multi_capable)
+            decoy_best = (
+                None
+                if sparse_vocal
+                else self._decoy_best_correlation(
+                    frames,
+                    fps,
+                    mono,
+                    sample_rate,
+                    visible_count,
+                    max_faces,
+                    mouth_tracks,
+                    needed_singers,
+                    max_lag_seconds=eff_max_lag,
+                    smooth_width=smooth_width,
+                    decoy_shifts=decoy_shifts,
+                    prepared_visual=prepared_visual,
+                )
+            )
 
         presence_ok = result.face_presence >= self._cfg.face_presence_min
         tracked_singers = sum(
