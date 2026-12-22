@@ -1408,6 +1408,9 @@ class RetryPolicy:
         assert prev.qc is not None and last.qc is not None
         if prev.qc.passed or last.qc.passed:
             return False
+        # Switching to a different model/profile starts a fresh baseline, not a stagnant repeat.
+        if prev.profile_id != last.profile_id:
+            return False
         if not (math.isfinite(prev.qc.score) and math.isfinite(last.qc.score)):
             return False
         # Do not abort when the prior attempt fast-failed mechanical QC and the retry reached

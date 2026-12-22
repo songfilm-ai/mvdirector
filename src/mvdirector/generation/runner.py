@@ -8241,8 +8241,24 @@ class ShotRunner:
             return False
         with suppress(ConfigError):
             current_profile = self._resolve_profile(shot, kind, apply_legacy_lipsync_rescue=False)
-            if self._available_escalation(shot, kind, current_profile) is not None:
+            available_escalation = self._available_escalation(shot, kind, current_profile)
+            if available_escalation is not None:
                 return False
+            # Let the hard per-shot USD cap take precedence over soft plateau/diminishing bailout
+            # so exhausted_reason="qc_cost_limit" is recorded and paid fallbacks stay blocked.
+            if self._project.config.retry.max_qc_cost_per_shot_usd is not None:
+                preview_plan = self._preview_plan(
+                    shot,
+                    kind,
+                    can_repair=can_repair,
+                    available_escalation=available_escalation,
+                )
+                attempt_profile = self._profile_for_plan(shot, kind, preview_plan, current_profile)
+                _, cost_block = self._qc_cost_budget_check(
+                    shot, kind, state, preview_plan, attempt_profile
+                )
+                if cost_block is not None:
+                    return False
         diminishing_fn = (
             self._policy.is_diminishing_return
             if isinstance(self._policy, RetryPolicy)
