@@ -2744,6 +2744,52 @@ _NONLINEAR_TIMELINE_RE = re.compile(
 )
 
 
+def _manifest_has_location_bound_wardrobe(manifest: Manifest) -> bool:
+    """True when Visual Bible rules explicitly map distinct wardrobe states to distinct locations.
+
+    Allows location-bound outerwear/indoor transitions (e.g., coat outdoors, shirtsleeves indoors)
+    to switch cleanly across sets even on a linear timeline.
+    """
+    bible = manifest.visual_bible
+    rule_lines: list[str] = [r for r in bible.rules if r]
+    if bible.section_rules:
+        for items in bible.section_rules.values():
+            rule_lines.extend(r for r in items if r)
+    if not rule_lines or len(bible.settings) < 2:
+        return False
+
+    # Collect declared wardrobe states across primary/multi-cast characters.
+    chars = list(manifest.characters.values()) if manifest.characters else [manifest.character]
+    wardrobe_id_sets: list[list[str]] = [
+        [ws.id.strip().casefold() for ws in ch.wardrobe if ws.id and ws.id.strip()]
+        for ch in chars
+        if len(ch.wardrobe) >= 2
+    ]
+    if not wardrobe_id_sets:
+        return False
+
+    location_cue_re = re.compile(
+        r"\b(?:in|on|at|inside|outside|outdoors?|indoors?|for)\s+[a-z]",
+        re.IGNORECASE,
+    )
+    for line in rule_lines:
+        low = line.casefold()
+        if not location_cue_re.search(low):
+            continue
+        for state_ids in wardrobe_id_sets:
+            matched_states = 0
+            for sid in state_ids:
+                # Match exact state id or human-spaced form ("trench_on" -> "trench on").
+                spaced = sid.replace("_", " ").replace("-", " ")
+                if re.search(rf"\b{re.escape(sid)}\b", low) or (
+                    spaced != sid and re.search(rf"\b{re.escape(spaced)}\b", low)
+                ):
+                    matched_states += 1
+            if matched_states >= 2:
+                return True
+    return False
+
+
 def _manifest_has_nonlinear_timeline(manifest: Manifest) -> bool:
     """True when the treatment, sets, or shots establish a flashback/memory/parallel timeline.
 
@@ -3150,7 +3196,7 @@ def _build_static_insert_companion(
         is_flashback=shot.is_flashback,
         lock_mouth=(comp_type is ShotType.PERFORMANCE),
         requires_audio_input=False,
-        props=list(shot.props),
+        props=list(shot.props) if comp_type is ShotType.BROLL else [],
         audio_slice=shot.audio_slice.model_copy(
             update={"path": f"assets/audio_slices/{comp_id}.wav"}
         ),
@@ -3494,6 +3540,7 @@ class _Wardrobe:
         is_flashback: bool = False,
         setting: str = "",
         allow_exclusive_setting: bool = True,
+        allow_location_bound: bool = False,
     ) -> str | None:
         if not self._ids:
             return None
@@ -3504,8 +3551,18 @@ class _Wardrobe:
                 "%s: unknown wardrobe state %r; keeping %s", shot_id, requested, self.current
             )
         if self._monotonic and index < self._current:
-            if is_flashback or (
-                allow_exclusive_setting and self._setting_exclusively_hosted(setting, index)
+            can_return_for_location = (
+                allow_location_bound
+                and bool(setting_key)
+                and (
+                    self._setting_exclusively_hosted(setting, index)
+                    or setting_key not in self._setting_states
+                )
+            )
+            if (
+                is_flashback
+                or can_return_for_location
+                or (allow_exclusive_setting and self._setting_exclusively_hosted(setting, index))
             ):
                 if setting_key:
                     self._setting_states.setdefault(setting_key, set()).add(index)
@@ -5282,6 +5339,7 @@ def _direct_shots(
     )
     monotonic = config.planning.wardrobe_monotonic
     nonlinear_timeline = _manifest_has_nonlinear_timeline(manifest)
+    location_bound_wardrobe = _manifest_has_location_bound_wardrobe(manifest)
     wardrobe = _Wardrobe(manifest.character.wardrobe_ids, monotonic)
     cast_wardrobes = {
         cid: _Wardrobe(char.wardrobe_ids, monotonic) for cid, char in manifest.characters.items()
@@ -5416,6 +5474,7 @@ def _direct_shots(
                     is_flashback=shot_flashback,
                     setting=shot.setting,
                     allow_exclusive_setting=nonlinear_timeline,
+                    allow_location_bound=location_bound_wardrobe,
                 )
                 continue
 
@@ -5637,6 +5696,7 @@ def _direct_shots(
                 is_flashback=shot_flashback,
                 setting=shot.setting,
                 allow_exclusive_setting=nonlinear_timeline,
+                allow_location_bound=location_bound_wardrobe,
             )
             if primary_id == manifest.primary_character_id():
                 wardrobe.assign(
@@ -5645,6 +5705,7 @@ def _direct_shots(
                     is_flashback=shot_flashback,
                     setting=shot.setting,
                     allow_exclusive_setting=nonlinear_timeline,
+                    allow_location_bound=location_bound_wardrobe,
                 )
             char_wardrobes: dict[str, str] = {}
             for cid in visible_ids:
@@ -5669,6 +5730,7 @@ def _direct_shots(
                         is_flashback=shot_flashback,
                         setting=shot.setting,
                         allow_exclusive_setting=nonlinear_timeline,
+                        allow_location_bound=location_bound_wardrobe,
                     )
                 if w is not None:
                     char_wardrobes[cid] = w

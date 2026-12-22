@@ -148,6 +148,81 @@ _BACKGROUND_CROWD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SILHOUETTE_CROWD_RE = re.compile(
+    r"\b(?:"
+    r"silhouett\w*"
+    r"|faceless\s+(?:crowd|figures?|marchers?|people|audience|bystanders?|onlookers?)"
+    r"|(?:shadowed|backlit)\s+(?:crowd|figures?|marchers?|silhouettes?|people|audience|bystanders?|onlookers?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BROLL_HUMAN_PRESENCE_RE = re.compile(
+    r"\b(?:"
+    r"hands?|fingers?|wrists?|palms?|fists?|arms?|shoulders?|legs?|feet|footsteps?|"
+    r"shoes?|boots?|oxfords?|sneakers?|heels?|trousers?|pants?|jeans?|skirt|dress|"
+    r"people|person|persons|human|humans|man|men|woman|women|child|children|boy|girl|"
+    r"couple|singer|performer|vocalist|rapper|musician|dancer|drummer|guitarist|pianist|"
+    r"figure|figures|crowd|crowds|marchers?|audience|pedestrians?|"
+    r"silhouetted\s+(?:people|person|figures?|marchers?|crowd|performers?|singers?|dancers?|bodies|man|men|woman|women|couple|audience|legs|torso|hands)|"
+    r"(?:human|figure|crowd|marcher|performer|person|man|woman)\s+silhouettes?|"
+    r"commuters?|passersby|bystanders?|onlookers?|spectators?|patrons?|congregation|"
+    r"neighbors?|workers?|guests?|villagers?|tourists?|bartender|waiter|barista|"
+    r"face|faces|eyes?|mouth|lips|head|hair|beard|body|torso|back\s+to\s+(?:us|camera)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BROLL_PERFORMER_STYLE_SENTENCE_RE = re.compile(
+    r"\b(?:"
+    r"perform(?:er|ers|ance|ances|ing)?"
+    r"|singer|singers|vocalist|vocalists|rapper|rappers|rapping|singing"
+    r"|drive\s+the\s+performance"
+    r"|low[- ]angle\s+power\s+framing"
+    r"|kinetic\s+handheld"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BROLL_PALETTE_OBJECT_CLAUSE_RE = re.compile(
+    r",?\s*\b(?:with|and)\s+[^,;.]{0,45}\b(?:"
+    r"shirts?|jackets?|coats?|overcoats?|dresses?|wardrobe|outfits?|costumes?|shoes?|"
+    r"snare(?:\s+head)?|drums?|drumhead|guitars?|microphones?|mics?|instruments?"
+    r")\b[^;.]*",
+    re.IGNORECASE,
+)
+
+
+def _is_uninhabited_broll(resolved: ResolvedShotIntent, scene_text: str) -> bool:
+    """True when a B-roll shot depicts an empty/uninhabited environment or object with no people."""
+    if resolved.shot_type is not ShotType.BROLL:
+        return False
+    if resolved.face_visibility is not FaceVisibilityMode.NONE:
+        return False
+    if resolved.characters:
+        return False
+    return not bool(_BROLL_HUMAN_PRESENCE_RE.search(scene_text or ""))
+
+
+def _sanitize_uninhabited_broll_style(style: str) -> str:
+    """Drop performer/framing-action sentences from Visual Bible style on uninhabited B-roll."""
+    if not style:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", style.strip()) if s.strip()]
+    kept = [s for s in sentences if not _BROLL_PERFORMER_STYLE_SENTENCE_RE.search(s)]
+    return _polish_hygiene(" ".join(kept))
+
+
+def _sanitize_uninhabited_broll_palette(palette: str, bound_prop_names: set[str]) -> str:
+    """Drop garment or unbound-instrument clauses from palette text on uninhabited B-roll."""
+    if not palette:
+        return ""
+    cleaned = palette
+    if not bound_prop_names:
+        cleaned = _BROLL_PALETTE_OBJECT_CLAUSE_RE.sub("", cleaned)
+    return _polish_hygiene(cleaned).rstrip(",; ")
+
+
 _INFERRED_CAMERA_SOURCES = frozenset({"inferred_motion", "default"})
 _PROSE_STATIC_CAMERA_RE = re.compile(
     r"\b(?:steady|static|locked[- ]off|stationary|still|fixed|tripod[- ]locked)\s+camera\b"
@@ -553,8 +628,8 @@ def fit_prompt_budget_with_report(
                     char_total = len(trimmed)
             continue
 
-        # Trim oversized action clauses (or the sole clause when nothing is admitted yet) to fit the
-        # remaining budget rather than discarding the entire scene/motion description.
+        # Trim oversized action/setting clauses (or the sole clause when nothing is admitted yet)
+        # to fit the remaining budget rather than discarding the entire scene/setting description.
         rem_words = effective_max_words - word_total
         rem_chars = (
             (effective_max_chars - char_total - sep_chars)
@@ -562,7 +637,11 @@ def fit_prompt_budget_with_report(
             else None
         )
         can_trim_action = (
-            (tier == "action" or not admitted)
+            (
+                tier == "action"
+                or (tier == "setting" and label in ("setting", "lighting"))
+                or not admitted
+            )
             and rem_words >= (1 if not admitted else 6)
             and (rem_chars is None or rem_chars >= (12 if not admitted else 36))
         )
@@ -813,8 +892,20 @@ def _render_references(
             parts.append(f"{tag} {verb} {desc}")
 
     joined = "; ".join(parts)
+    has_char_ref = any(r == "reference_image" or r.startswith("reference_") for r, _ in active)
     if not for_motion and plate_attached and not has_set_ref:
         extra_notes.append("The attached location plate defines the location environment.")
+    elif (
+        not for_motion
+        and has_char_ref
+        and not has_set_ref
+        and not plate_attached
+        and not hands_detail
+    ):
+        extra_notes.append(
+            "Place the subject inside the described setting, "
+            "replacing the reference sheet's plain backdrop."
+        )
     if not for_motion and clean_sketch and not any(r == "sketch_image" for r, _ in active):
         extra_notes.append(f"Framing and blocking guide (from rough sketch): {clean_sketch}.")
     if extra_notes:
@@ -1103,7 +1194,28 @@ def render_still_prompt_with_report(
     """Compile a ``ResolvedShotIntent`` into a priority-budgeted still prompt + drop report."""
     base_words = dialect.still_word_budget if dialect is not None else 135
     cleaned_end_note = _polish_hygiene(end_frame_note) if end_frame_note else ""
-    max_words = base_words + _still_extra_char_words(resolved) + (25 if cleaned_end_note else 0)
+    has_set_plate = resolved.plate_attached or bool(
+        bound_references and "set_image" in bound_references
+    )
+    has_character_ref = bool(
+        bound_references
+        and any(r == "reference_image" or r.startswith("reference_") for r in bound_references)
+    )
+    unplated_env_reserve = (
+        35
+        if (
+            not has_set_plate
+            and has_character_ref
+            and (resolved.set_description or resolved.set_name or resolved.lighting_text)
+        )
+        else 0
+    )
+    max_words = (
+        base_words
+        + _still_extra_char_words(resolved)
+        + unplated_env_reserve
+        + (25 if cleaned_end_note else 0)
+    )
     max_chars = dialect.max_prompt_chars if dialect is not None else None
     weak_at = dialect.weak_at if dialect is not None else ()
 
@@ -1149,6 +1261,14 @@ def render_still_prompt_with_report(
     if resolved.atmosphere_cue:
         scene_text = f"{_ensure_period(scene_text)} {resolved.atmosphere_cue}".strip()
 
+    uninhabited_broll = _is_uninhabited_broll(resolved, scene_text)
+    if uninhabited_broll and not re.search(
+        r"\b(?:uninhabited|no\s+people|devoid\s+of\s+people|empty\s+of\s+people)\b",
+        scene_text,
+        re.IGNORECASE,
+    ):
+        framing_clause = f"{framing_clause}, uninhabited empty scene with no people"
+
     closeup_lower_body_conflict = (
         resolved.framing is Framing.CLOSE_UP
         and resolved.shot_type.shows_singer
@@ -1174,9 +1294,6 @@ def render_still_prompt_with_report(
         else _render_props_clause(resolved)
     )
 
-    has_set_plate = resolved.plate_attached or bool(
-        bound_references and "set_image" in bound_references
-    )
     setting_clause = ""
     if not has_set_plate:
         if resolved.framing is Framing.CLOSE_UP and (
@@ -1194,10 +1311,21 @@ def render_still_prompt_with_report(
     lighting_clause = f"Lighting: {resolved.lighting_text}" if resolved.lighting_text else ""
 
     style_pieces: list[str] = []
-    if resolved.style:
-        style_pieces.append(f"Style: {resolved.style}")
-    if resolved.palette:
-        style_pieces.append(f"Palette: {resolved.palette}")
+    effective_style = (
+        _sanitize_uninhabited_broll_style(resolved.style) if uninhabited_broll else resolved.style
+    )
+    effective_palette = (
+        _sanitize_uninhabited_broll_palette(
+            resolved.palette,
+            {p.name.casefold() for p in resolved.props if p.name},
+        )
+        if uninhabited_broll
+        else resolved.palette
+    )
+    if effective_style:
+        style_pieces.append(f"Style: {effective_style}")
+    if effective_palette:
+        style_pieces.append(f"Palette: {effective_palette}")
     if resolved.palette_mode_cue:
         style_pieces.append(f"Color tone: {resolved.palette_mode_cue}")
     style_clause = ". ".join(style_pieces)
@@ -1214,17 +1342,24 @@ def render_still_prompt_with_report(
         plate_attached=resolved.plate_attached,
         hands_detail=(resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL),
     )
-    has_character_ref = bool(
-        bound_references
-        and any(r == "reference_image" or r.startswith("reference_") for r in bound_references)
-    )
     if (
         resolved.shot_type.shows_singer
         and has_character_ref
         and _BACKGROUND_CROWD_RE.search(scene_text)
     ):
+        is_silhouetted_crowd = (
+            resolved.face_visibility is FaceVisibilityMode.SILHOUETTE
+            or bool(_SILHOUETTE_CROWD_RE.search(scene_text))
+            or bool(_SILHOUETTE_CROWD_RE.search(" ".join(resolved.active_rules)))
+        )
         anti_clone = (
-            "Background figures wear varied everyday attire distinct from the foreground subject."
+            "Background figures remain dark, faceless backlit silhouettes distinct from the "
+            "foreground subject."
+            if is_silhouetted_crowd
+            else (
+                "Background figures wear varied everyday attire distinct from the "
+                "foreground subject."
+            )
         )
         refs_clause = (
             f"{_ensure_period(refs_clause)} {anti_clone}".strip() if refs_clause else anti_clone
@@ -1286,10 +1421,17 @@ def render_still_prompt_with_report(
             continue
         seen_keys.add(key)
         if sections[key]:
+            # When no location plate is attached, text Setting/Lighting is the only grounding
+            # preventing image-edit models from copying the cast sheet's plain studio backdrop.
+            clause_tier: BudgetTier = (
+                "action"
+                if (not has_set_plate and key in ("setting", "lighting"))
+                else _STILL_SECTION_TIERS.get(key, "flavor")
+            )
             ordered_clauses.append(
                 BudgetClause(
                     text=sections[key],
-                    tier=_STILL_SECTION_TIERS.get(key, "flavor"),
+                    tier=clause_tier,
                     label=key,
                 )
             )
@@ -1788,7 +1930,14 @@ def render_negative_prompt(
         resolved.diegetic_text and (dialect is None or dialect.suppress_no_text_when_diegetic)
     )
 
-    for raw in (*resolved.negative_terms, *extra_terms):
+    has_base_neg = any((raw or "").strip() for raw in (*resolved.negative_terms, *extra_terms))
+    extra_broll_neg: tuple[str, ...] = (
+        ("people", "person", "performer", "human figure")
+        if (has_base_neg and _is_uninhabited_broll(resolved, resolved.still_scene))
+        else ()
+    )
+
+    for raw in (*resolved.negative_terms, *extra_broll_neg, *extra_terms):
         cleaned = _polish_hygiene(raw).strip(" ,;.")
         if not cleaned:
             continue

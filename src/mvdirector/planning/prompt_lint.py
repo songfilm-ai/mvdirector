@@ -96,6 +96,15 @@ _MOUTH_SINGING_RE = re.compile(
     r"mouth\s+wide\s+open|open[- ]vowel\s+singing|belting\s+lyrics)\b",
     re.IGNORECASE,
 )
+_CLOSED_MOUTH_VOCAL_LEAK_RE = re.compile(
+    r"\b(?:"
+    r"rapping(?:\s+(?:hard|fast|rapidly|fiercely|intensely|along|out|to|at|into))?"
+    r"|raps?\s+(?:hard|fast|rapidly|fiercely|intensely|the\s+(?:verse|bars?|lines?|chorus|lyrics?))"
+    r"|spitting\s+(?:bars?|rhymes?|verses?|lyrics?)"
+    r"|deliver(?:s|ing)\s+(?:the\s+|each\s+)?(?:line|lines|verse|verses|bar|bars|chorus|lyric|lyrics|hook)"
+    r")\b",
+    re.IGNORECASE,
+)
 
 _DIEGETIC_TEXT_RE = re.compile(
     r"\b(?:diegetic\s+(?:environmental\s+)?typography|physically\s+render\s+the\s+exact\s+quoted\s+text|"
@@ -217,12 +226,16 @@ _WARDROBE_GARMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _WARDROBE_TRANSITION_RE = re.compile(
-    r"\b(?:lifts?|lifting|puts?\s+on|putting\s+on|slips?\s+(?:on|into|off)|"
+    r"\b(?:puts?\s+on|putting\s+on|slips?\s+(?:on|into|off)|"
     r"slipping\s+(?:on|into|off)|shrugs?(?:\s+(?:on|into|off))?|"
     r"shrugging(?:\s+(?:on|into|off))?|takes?\s+off|taking\s+off|"
     r"pulls?\s+(?:on|off)|pulling\s+(?:on|off)|removes?|removing|sheds?|shedding|"
     r"dons?|donning|changes?\s+into|changing\s+into|unbuttons?|unbuttoning|"
     r"unzips?|unzipping|(?:drapes?|draping)\s+(?:a|an|the|his|her|their))\b",
+    re.IGNORECASE,
+)
+_WARDROBE_LIFT_GARMENT_RE = re.compile(
+    r"\b(?:lifts?|lifting)\b(?:\s+[\w'-]+){0,5}\s+" + _WARDROBE_GARMENT_RE.pattern,
     re.IGNORECASE,
 )
 _CLOSEUP_WAIST_PROP_RE = re.compile(
@@ -593,8 +606,13 @@ def _check_prose_axis_trespass(
                     snippet=_excerpt(motion_action, m),
                 )
             )
-        if (m := _MOUTH_CLOSED_RE.search(motion_action)) or (
-            m := _MOUTH_SINGING_RE.search(motion_action)
+        if (
+            (m := _MOUTH_CLOSED_RE.search(motion_action))
+            or (m := _MOUTH_SINGING_RE.search(motion_action))
+            or (
+                (shot.lock_mouth or spec.mouth_state is MouthStateMode.CLOSED)
+                and (m := _CLOSED_MOUTH_VOCAL_LEAK_RE.search(motion_action))
+            )
         ):
             issues.append(
                 LintIssue(
@@ -1053,7 +1071,9 @@ def detect_wardrobe_look_mismatch(
     if not shot.type.shows_singer:
         return None
     if manifest.characters:
-        cid = shot.character
+        cid = shot.character or (
+            manifest.primary_character_id() if len(manifest.characters) == 1 else None
+        )
         if not cid or cid not in manifest.characters:
             return None
         char = manifest.characters[cid]
@@ -1075,7 +1095,11 @@ def detect_wardrobe_look_mismatch(
         if shot.spec is not None and shot.spec.still_scene.strip()
         else shot.still_prompt
     )
-    if not shot_text or _WARDROBE_TRANSITION_RE.search(shot_text):
+    if (
+        not shot_text
+        or _WARDROBE_TRANSITION_RE.search(shot_text)
+        or _WARDROBE_LIFT_GARMENT_RE.search(shot_text)
+    ):
         return None
 
     state_tokens: dict[str, set[str]] = {

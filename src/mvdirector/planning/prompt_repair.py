@@ -60,6 +60,7 @@ from mvdirector.planning.prompt_lint import (
     _BRACKET_META_TAG_RE,
     _CAMERA_DYNAMIC_RE,
     _CAMERA_STATIC_RE,
+    _CLOSED_MOUTH_VOCAL_LEAK_RE,
     _FRAMING_ANY_RE,
     _MID_WORD_TRUNCATION_RE,
     _MOUTH_CLOSED_RE,
@@ -245,7 +246,7 @@ def _strip_still_trespass(text: str, *, is_closeup_singer: bool) -> str:
     return _clean_grammar(updated)
 
 
-def _strip_motion_trespass(text: str) -> str:
+def _strip_motion_trespass(text: str, *, lock_mouth: bool = False) -> str:
     """Remove camera-move and mouth-state trespass from ``motion_action``."""
     if not text:
         return ""
@@ -253,6 +254,19 @@ def _strip_motion_trespass(text: str) -> str:
     updated = _CAMERA_STATIC_RE.sub("", updated)
     updated = _MOUTH_CLOSED_RE.sub("", updated)
     updated = _MOUTH_SINGING_RE.sub("", updated)
+    if lock_mouth:
+        updated = _CLOSED_MOUTH_VOCAL_LEAK_RE.sub("", updated)
+        updated = _clean_grammar(updated)
+        updated = re.sub(
+            r"(?:^|(?<=[.!?])\s+)(?:with|hard|while)\b\s*,?\s*",
+            "",
+            updated,
+            flags=re.IGNORECASE,
+        )
+        updated = _clean_grammar(updated)
+        if updated and updated[0].islower():
+            updated = updated[0].upper() + updated[1:]
+        return updated
     return _clean_grammar(updated)
 
 
@@ -539,7 +553,12 @@ def _run_pass_a_deterministic_repair(
                 if new_scene != shot.spec.still_scene:
                     spec_updates["still_scene"] = new_scene
             if needs_prose_scrub and shot.spec.motion_action:
-                new_action = _strip_motion_trespass(shot.spec.motion_action)
+                new_action = _strip_motion_trespass(
+                    shot.spec.motion_action,
+                    lock_mouth=bool(
+                        shot.lock_mouth or shot.spec.mouth_state is MouthStateMode.CLOSED
+                    ),
+                )
                 new_action = _trim_to_sentence_budget(
                     new_action, max_words=max_motion_words, max_chars=max_prompt_chars
                 )
