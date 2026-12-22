@@ -1011,7 +1011,7 @@ def _build_shot_dynamic_spec(
         lines.append(f"Look direction: {look_direction}")
     approved_frame1_video = (
         eff_kind is AssetKind.VIDEO
-        and bool(shot.still.accepted_by_reviewer)
+        and shot.still.is_reviewer_approved
         and shot.continuity is not ContinuityMode.CONTINUE
     )
     if approved_frame1_video:

@@ -681,7 +681,7 @@ def _is_approved_frame1_only_failure(shot: Shot, kind: AssetKind, attempt: Attem
     """
     if (
         kind is not AssetKind.VIDEO
-        or not shot.still.accepted_by_reviewer
+        or not shot.still.is_reviewer_approved
         or shot.continuity is ContinuityMode.CONTINUE
         or attempt.error is not None
         or attempt.qc is None
@@ -6083,7 +6083,7 @@ class ShotRunner:
             retry_cfg = self._project.config.retry
             can_restart = (
                 kind is AssetKind.VIDEO
-                and not shot.still.accepted_by_reviewer
+                and not shot.still.is_reviewer_approved
                 and shot.still_restarts < retry_cfg.max_still_restarts
                 and self._can_afford_still_restart(shot)
             )
@@ -6106,12 +6106,12 @@ class ShotRunner:
     ) -> bool:
         """Restart the still from a video RetryAction ``restart_still=True`` handoff."""
         retry = self._project.config.retry
-        if shot.still.accepted_by_reviewer or shot.still_restarts >= retry.max_still_restarts:
+        if shot.still.is_reviewer_approved or shot.still_restarts >= retry.max_still_restarts:
             return False
         if not self._can_afford_still_restart(shot):
             return False
         with self._manifest_lock:
-            if shot.still.accepted_by_reviewer or shot.still_restarts >= retry.max_still_restarts:
+            if shot.still.is_reviewer_approved or shot.still_restarts >= retry.max_still_restarts:
                 return False
             shot.still_restarts += 1
             budget = self._project.config.attempt_budget(shot.start)
@@ -8121,7 +8121,7 @@ class ShotRunner:
             if (
                 char_fail is None
                 and retry.restart_still_on_frame1_defect
-                and not shot.still.accepted_by_reviewer
+                and not shot.still.is_reviewer_approved
             )
             else None
         )
@@ -8132,9 +8132,9 @@ class ShotRunner:
         if not self._can_afford_still_restart(shot):
             return False
         with self._manifest_lock:
-            # A reviewer-accepted still is a human decision: never wipe it automatically, even
+            # A reviewer-approved still is a human decision: never wipe it automatically, even
             # when the video fails on character/identity checks.
-            if shot.still.accepted_by_reviewer:
+            if shot.still.is_reviewer_approved:
                 return False
             if shot.still_restarts >= retry.max_still_restarts:
                 return False
@@ -8378,7 +8378,7 @@ class ShotRunner:
             and not approved_frame1_defect
             and kind is AssetKind.VIDEO
             and not retry.keep_still_on_video_fail
-            and not shot.still.accepted_by_reviewer
+            and not shot.still.is_reviewer_approved
         )
         can_afford_restart = (
             self._can_afford_still_restart(shot)
@@ -8403,7 +8403,7 @@ class ShotRunner:
             state.model_limit = model_limit
             state.clear_pending_overrides()
             state.reviewer_reset = False
-            wants_restart = pre_wants_restart and not shot.still.accepted_by_reviewer
+            wants_restart = pre_wants_restart and not shot.still.is_reviewer_approved
             restart_from_still = (
                 wants_restart
                 and shot.still_restarts < retry.max_still_restarts

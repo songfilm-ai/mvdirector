@@ -580,6 +580,7 @@ def generate_section_sheet(
                 if apply_to_shots:
                     shot.still.attempts.append(attempt)
                     shot.still.accepted_by_reviewer = False
+                    shot.still.reviewer_approved = False
                     shot.still.reviewer_reset = False
                     shot.still_restarts = 0
                     shot.draft_grid_sheet = rel_sheet
@@ -786,6 +787,7 @@ def generate_section_sheet(
                     shot.video.status = AssetStatus.PASSED
                     shot.video.selected_attempt = next_num
                     shot.video.accepted_by_reviewer = False
+                    shot.video.reviewer_approved = False
                     shot.video.reviewer_reset = False
                     shot.review = Review()  # an earlier review no longer describes this shot
 

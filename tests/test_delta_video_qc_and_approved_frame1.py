@@ -482,3 +482,65 @@ def test_runner_short_circuits_approved_frame1_video_retries_end_to_end(
     assert shot.still.accepted_by_reviewer is True
     assert shot.still_restarts == 0
     assert shot.type is ShotType.LIPSYNC
+
+
+def test_qc_passed_still_reviewer_approved_triggers_delta_qc_and_short_circuit() -> None:
+    """Approving a QC-passed still sets reviewer_approved (not accepted_by_reviewer) and enables
+    delta-only video QC plus approved Frame-1 short-circuiting without skewing report tallies."""
+    from mvdirector.review import policy as review_policy
+
+    manifest, shot = _make_multi_cast_manifest(shot_type=ShotType.LIPSYNC)
+    shot.characters = ["lead_a"]
+    shot.singers = ["lead_a"]
+    shot.still = AssetState(
+        status=AssetStatus.PASSED,
+        selected_attempt=1,
+        accepted_by_reviewer=False,
+        attempts_allowed=4,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=1,
+                prompt=shot.still_prompt,
+                path="assets/stills/s01_01.png",
+                qc=QCReport(passed=True, score=0.93, checks=[]),
+            )
+        ],
+    )
+
+    review_policy.approve(manifest, shot.id, stills_only=True)
+    assert shot.still.reviewer_approved is True
+    assert shot.still.accepted_by_reviewer is False
+    assert shot.still.is_reviewer_approved is True
+
+    video_spec = VisionJudge.specification(shot, manifest, kind=AssetKind.VIDEO)
+    assert "Approved Frame 1 baseline (locked" in video_spec
+    assert "Temporal exclusions (frames 2 -> N only" in video_spec
+
+    attempt = Attempt(
+        number=1,
+        strategy=RetryStrategy.INITIAL,
+        seed=2,
+        prompt=shot.motion_prompt,
+        qc=QCReport(
+            passed=False,
+            score=0.35,
+            checks=[
+                CheckResult(
+                    name="vision_spec",
+                    status=CheckStatus.FAILED,
+                    hard=True,
+                    score=0.35,
+                    detail="Static background banner visible in Frame 1.",
+                    metrics={"frame1_defect": 1.0},
+                )
+            ],
+        ),
+    )
+    assert _is_approved_frame1_only_failure(shot, AssetKind.VIDEO, attempt) is True
+
+    # Resetting the still clears reviewer_approved so a regenerated still must be re-approved.
+    shot.still.reset(4)
+    assert shot.still.reviewer_approved is False
+    assert shot.still.is_reviewer_approved is False
