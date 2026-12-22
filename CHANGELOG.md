@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-21
+
+Patch release: reviewer-initiated retry accounting, profile-aware render sizing, typed receding rear-crowd alignment (#209), and a temporary CI audit ignore for an unfixed upstream Pillow advisory (#221). All new manifest fields serialize sparsely and remain backward-compatible with `v2.5.0` manifests.
+
+### Added
+
+- **`AssetState.reviewer_reset`** (`schemas/manifest.schema.json`, `models.py`, `api.py`, `review/policy.py`, `generation/runner.py`): sparsely serialized opt-in flag set by human rejections, repairs, recreations, and take swaps (and self-healed on `approve` / `accept_still` for pending superseded videos), ensuring the first subsequent render is never blocked as an autonomous QC retry under `retry.max_qc_cost_per_shot_usd` (`qc_cost_limit`) while keeping automatic retries governed.
+- **`ShotSpec.background_crowd_receding`** (`models.py`, `planning/planner.py`, `planning/prompts.py`, `planning/resolver.py`, `planning/renderer.py`): sparsely serialized opt-in flag gated via `allows_receding_rear_crowd()` to non-OTS rear-view non-lipsync singer shots (with `ClampRecord` enforcement and governed renderer clauses).
+- **`ResolvedProfile.resolve_render_size()`** (`comfy/profiles.py`, `generation/runner.py`, `generation/draft_grid.py`): enforces profile `max_long_edge` / `max_short_edge` bounds and `size_multiple` grid alignment across stills, videos, and draft contact-sheet QC (including when explicit `draft_width` / `draft_height` are configured).
+
+### Fixed
+
+- Lock-free `api.regenerate_still(hold_project_lock=False)` rollback (`_restore_shot_after_failed_run`) now requires explicit `rollback_baselines` so failed runs cleanly delete sparsely omitted fields (`reviewer_reset`, `retry_override`, etc.) without clobbering concurrent sibling shot edits.
+- CI (`pip-audit`) temporarily ignores `CVE-2026-137940` in `pillow==13.0.0` (fixed in unreleased Pillow `13.1.0`; `mvdirector` does not use `PIL.ImageMath`) (#221).
+
 ## [2.5.0] - 2026-12-21
 
 Minor release: latency redesign hooks (#213, Milestones 1–4) plus workflow/UX (#217) and prompt, reference and QC (#218) batches. All new options are optional and default to the previous behaviour; existing projects, manifests and `analysis.json` files load unchanged.

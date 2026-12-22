@@ -174,7 +174,10 @@ Instead of editing Python code or sending every shot through one video workflow,
 `retry.profile_escalations` in `project.yaml`. Each profile points at a bindings file whose
 `profile` block declares its capabilities, grids, hardware resources, and optional `extensions`
 metadata; routing and policy use only that metadata (and external callers can attach custom
-filtering via `mvdirector.api.use_profile_filter`). Run `mvd profiles --dir workflows` to list
+filtering via `mvdirector.api.use_profile_filter`). `ResolvedProfile.resolve_render_size()`
+enforces each profile's `resolution.max_long_edge` / `max_short_edge` bounds and `size_multiple`
+grid alignment consistently across stills, videos, and draft contact-sheet QC (including when
+explicit `draft_width` / `draft_height` overrides are configured). Run `mvd profiles --dir workflows` to list
 every bindings file in a folder with its declared limits and hardware policy status
 (`--max-vram 48gb`, `--modality video`, `--json`).
 

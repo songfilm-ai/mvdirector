@@ -109,7 +109,10 @@ the whole run. Pass `hold_project_lock=False` to hold it only for short manifest
 so other writers (prompt edits, approvals, renders of other shots) can change the project while
 GPU work runs. In this mode each save calls `Project.merge_shot_updates(...)`, which reloads the
 newest manifest and writes back only the shot fields the run changed (using
-`compute_shot_field_diff`). An upscale finished for a take that is no longer selected is thrown
+`compute_shot_field_diff`). On failure before any attempt is recorded, lock-free `regenerate_still`
+rolls back only the target shot via `merge_shot_updates` against explicit rollback baselines so
+concurrent sibling shot edits survive and sparsely omitted keys (such as `reviewer_reset` and
+`retry_override`) are cleanly removed. An upscale finished for a take that is no longer selected is thrown
 away rather than attached. `Project.acquire_run_lock(wait_seconds=...)` is the short-wait lock
 used for these merges.
 
@@ -145,7 +148,9 @@ core internals:
   gates autonomous QC retries (including escalations, pre-escalation tie-breakers, automatic still
   restarts, and lip-sync fallbacks) against `retry.max_qc_cost_per_shot_usd` via
   `RetryPolicy.can_afford_qc_retry()` (exhausting with `exhausted_reason="qc_cost_limit"` while
-  always allowing initial renders and explicit human redos), and attributes incremental
+  always allowing initial renders and explicit human redos — tracked via sparsely serialized
+  `AssetState.reviewer_reset`, set on rejections, repairs, recreations, and take swaps and
+  self-healed on `approve`/`accept_still` for pending superseded videos), and attributes incremental
   `cost_delta_usd` telemetry without double-counting.
 - **Pre-escalation QC tie-breaker (`pre_escalation_tie_breaker`):** Pass a vendor-agnostic
   `PreEscalationTieBreaker` (from `mvdirector.qc.tiebreaker`) to `api.generate` or `ShotRunner` to
