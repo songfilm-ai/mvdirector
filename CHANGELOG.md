@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.3] - 2026-12-22
+
+Patch release: still-prompt budget, silhouette crowd and uninhabited B-roll fixes (#228), companion props, location-bound wardrobe and closed-mouth vocal scrubbing (#229), and single-cast performance face QC (#230). Adds one optional, sparsely serialized manifest field (`ShotSpec.is_uninhabited`); fully backward-compatible with `v2.5.2` manifests.
+
+### Added
+
+- **`ShotSpec.is_uninhabited`** (`models.py`, `schemas/manifest.schema.json`): optional typed flag for B-roll shots (`true` empty scene, `false` anonymous people/hands/footwear, `null` inferred from scene text). One resolved `is_uninhabited_broll` decision now drives the still prompt, negative prompt and `ShotRunner` negatives.
+- **Location-bound wardrobe** (`planning/planner.py`): Visual Bible rules that bind wardrobe states to distinct sets or indoor/outdoor polarity let a character return to that location's costume under `wardrobe_monotonic`. Irreversible ("never returns") rules and chronological/section-ordered progressions keep strict monotonicity; flashbacks don't change present-day location state.
+
+### Fixed
+
+- **Unplated still prompt starvation** (`planning/renderer.py`): new `environment` budget tier keeps setting/lighting ahead of flavor text when no location plate is attached, with clause-boundary trimming (no mid-phrase endings), compacted descriptions for props already bound or named in the scene, and a backdrop-grounding cue when a character reference is attached without an environment reference.
+- **Silhouetted background crowds** (`planning/resolver.py`, `planning/renderer.py`): `background_crowd_silhouetted` (from silhouette visibility, scene text or bible rules, ignoring architectural silhouettes and negations) switches the anti-clone note to anonymous backlit silhouettes instead of "varied everyday attire".
+- **Uninhabited B-roll leakage** (`planning/renderer.py`, `planning/prompts.py`): performer/vocal wording is stripped from style and garment/unbound-instrument wording from palette on empty B-roll; the Visual Bible prompt keeps `style` to medium/texture and `palette` to color.
+- **Static-insert companions** (`planning/planner.py`): synthesized `PERFORMANCE` companions no longer inherit unmentioned detail-insert props (`BROLL` companions keep them).
+- **Wardrobe mismatch lint/repair** (`planning/prompt_lint.py`, `planning/prompt_repair.py`): garment-lift transition suppression is limited to garment objects, with a single-cast `primary_character_id()` fallback when `shot.character` is unset.
+- **Closed-mouth vocal leaks** (`planning/prompt_lint.py`, `planning/prompt_repair.py`): rapping/singing/chanting/"spitting bars" delivery on mouth-locked shots is detected and scrubbed across genres, without touching knocking actions or ambient "singing" subjects (wind, kettles, birds).
+- **Single-cast performance face QC** (`qc/image.py`): the "explicitly empty cast" exemption now applies only to multi-character manifests, so single-cast performance shots always run face checks.
+
 ## [2.5.2] - 2026-12-22
 
 Patch release: Round 15 planning and prompt fixes (#223). No manifest schema changes; fully backward-compatible with `v2.5.1` manifests.
