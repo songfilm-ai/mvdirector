@@ -71,6 +71,7 @@ from mvdirector.models import (
     SetDesign,
     SetupBlueprintSlot,
     Shot,
+    ShotSpec,
     ShotType,
     SongInterpretation,
     TimeSpan,
@@ -90,6 +91,10 @@ from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import PromptLabels
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.resolver import (
+    _CAM_ADJ,
+    _EXTERIOR_SET_RE,
+    _infer_is_exterior,
+    find_camera_move_matches,
     parse_camera_angle_preset,
     parse_camera_move,
     parse_face_visibility,
@@ -3026,10 +3031,229 @@ def _recompute_shot_timing(
     )
 
 
+def _clean_companion_character_name(raw_name: str) -> str:
+    depth, out = 0, []
+    for ch in raw_name or "":
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+    return " ".join("".join(out).split())
+
+
+def _is_exterior_setting(scene_obj: SetDesign | None, setting_label: str) -> bool:
+    return (
+        _infer_is_exterior(scene_obj)
+        if scene_obj is not None
+        else bool(setting_label and _EXTERIOR_SET_RE.search(setting_label))
+    )
+
+
+def _shot_angle_keys(shot: Shot) -> set[str]:
+    raws = (
+        shot.camera_angle,
+        shot.spec.camera_angle.value if shot.spec and shot.spec.camera_angle else "",
+    )
+    keys = {
+        (
+            p.value
+            if (p := parse_camera_angle_preset(r)) is not None
+            else "_".join(r.lower().replace("-", " ").split())
+        )
+        for r in raws
+        if r and r.strip()
+    }
+    if not shot.camera_angle and (
+        shot.spec is None or shot.spec.camera_angle in (None, CameraAnglePreset.EYE_LEVEL)
+    ):
+        keys.add(CameraAnglePreset.EYE_LEVEL.value)
+    return keys
+
+
+def _build_static_insert_companion(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    comp_id: str,
+    group_id: str,
+    comp_duration: float,
+    attempt_budget: int,
+    next_shot: Shot | None = None,
+) -> Shot:
+    """Build a fresh, contrasting non-singing companion take for a split static detail insert."""
+    comp_type = ShotType.BROLL if shot.type is ShotType.BROLL else ShotType.PERFORMANCE
+    visible = (
+        list(shot.characters) if shot.characters else ([shot.character] if shot.character else [])
+    )
+    same_next = next_shot is not None and (
+        not shot.setting
+        or not next_shot.setting
+        or shot.setting.strip().casefold() == next_shot.setting.strip().casefold()
+    )
+    comp_framing = (
+        Framing.MEDIUM_CLOSE
+        if same_next and next_shot and next_shot.framing is Framing.MEDIUM
+        else Framing.MEDIUM
+    )
+    blocked = _shot_angle_keys(shot) | (
+        _shot_angle_keys(next_shot) if same_next and next_shot else set()
+    )
+    comp_angle = next(
+        (
+            a
+            for a in (
+                CameraAnglePreset.EYE_LEVEL,
+                CameraAnglePreset.HIGH_ANGLE,
+                CameraAnglePreset.LOW_ANGLE,
+            )
+            if a.value not in blocked
+        ),
+        CameraAnglePreset.EYE_LEVEL,
+    )
+    next_side = (
+        next_shot.camera_side.strip().casefold()
+        if same_next and next_shot and next_shot.camera_side
+        else ""
+    )
+    comp_side: Literal["", "left", "center", "right"] = (
+        ("right" if next_side == "left" else "left")
+        if len(visible) < 2 and comp_angle.value in blocked and next_side in ("left", "right")
+        else shot.camera_side
+    )
+    comp_move = CameraMove.SLOW_PUSH_IN if comp_duration >= 2.0 else CameraMove.STATIC
+    companion = Shot(
+        id=comp_id,
+        index=shot.index,
+        start=shot.start,
+        end=shot.end,
+        type=comp_type,
+        framing=comp_framing,
+        section=shot.section,
+        chapter_id=shot.chapter_id,
+        setting=shot.setting,
+        character=shot.character if comp_type.shows_singer else None,
+        characters=visible if comp_type.shows_singer else [],
+        singers=[],
+        wardrobe=shot.wardrobe if comp_type.shows_singer else None,
+        character_wardrobes=dict(shot.character_wardrobes) if comp_type.shows_singer else {},
+        lyrics="",
+        visual_setup=shot.visual_setup,
+        palette_mode=shot.palette_mode,
+        intensity=shot.intensity,
+        allow_cuts=False,
+        coverage_group=group_id,
+        coverage_cut_times=[],
+        continuity=ContinuityMode.CUT,
+        camera_side=comp_side,
+        is_flashback=shot.is_flashback,
+        lock_mouth=(comp_type is ShotType.PERFORMANCE),
+        requires_audio_input=False,
+        props=list(shot.props),
+        audio_slice=shot.audio_slice.model_copy(
+            update={"path": f"assets/audio_slices/{comp_id}.wav"}
+        ),
+        num_frames=shot.num_frames,
+        still=AssetState(attempts_allowed=max(1, attempt_budget, shot.still.attempts_allowed)),
+        video=AssetState(attempts_allowed=max(1, attempt_budget, shot.video.attempts_allowed)),
+    )
+    if comp_type is ShotType.BROLL:
+        apply_rule_based_cutaway(
+            companion,
+            manifest.visual_bible,
+            raw_setting=shot.setting,
+            raw_props=shot.props,
+            preferred_framing=comp_framing,
+            characters=manifest.characters,
+        )
+        b_still = companion.spec.still_scene if companion.spec else companion.still_prompt
+        b_motion = _clean_spec_motion_action(
+            companion.spec.motion_action if companion.spec else companion.motion_prompt
+        )
+        b_props = list(companion.spec.prop_focus) if companion.spec else []
+        companion.camera_side, companion.spec = comp_side, ShotSpec()
+        update_shot_spec(
+            companion,
+            framing=comp_framing,
+            camera_angle=comp_angle,
+            camera_move=comp_move,
+            face_visibility=FaceVisibilityMode.NONE,
+            mouth_state=MouthStateMode.NONE,
+            still_scene=b_still,
+            motion_action=b_motion,
+            prop_focus=b_props,
+            is_tight_insert=False,
+        )
+        return companion
+
+    names = list(
+        dict.fromkeys(
+            n
+            for cid in visible
+            if (c := manifest.characters.get(cid))
+            and (n := _clean_companion_character_name(c.name))
+        )
+    )
+    if (
+        not names
+        and not visible
+        and (fb := _clean_companion_character_name(manifest.character.name))
+    ):
+        names = [fb]
+    if len(names) >= 2:
+        subject, plural = (
+            (
+                ", ".join(names[:-1]) + f", and {names[-1]}"
+                if len(names) >= 3
+                else f"{names[0]} and {names[1]}"
+            ),
+            True,
+        )
+    elif names:
+        subject, plural = names[0], False
+    else:
+        subject, plural = (
+            ("The performers", True) if len(visible) >= 2 else ("The performer", False)
+        )
+
+    setting_label = shot.setting.strip()
+    is_ext = _is_exterior_setting(
+        manifest.visual_bible.find_set(setting_label) if setting_label else None, setting_label
+    )
+    place = f" {'at' if is_ext else 'inside'} {setting_label}" if setting_label else ""
+    ambient = "across the open surroundings" if is_ext else "across the space"
+    still_scene = (
+        f"{subject} {'pause' if plural else 'pauses'} in composed focus{place}, posture grounded."
+    )
+    motion_action = (
+        f"{subject} {'hold' if plural else 'holds'} a steady, composed stance with subtle "
+        f"breathing as ambient light shifts {ambient}."
+        if comp_duration <= 2.0 or pace_label(shot.intensity) == "calm"
+        else f"{subject} {'shift' if plural else 'shifts'} posture with measured poise in "
+        f"rhythm with the track while ambient light moves {ambient}."
+    )
+    companion.spec = ShotSpec()
+    update_shot_spec(
+        companion,
+        framing=comp_framing,
+        camera_angle=comp_angle,
+        camera_move=comp_move,
+        face_visibility=FaceVisibilityMode.THREE_QUARTER,
+        mouth_state=MouthStateMode.CLOSED,
+        still_scene=still_scene,
+        motion_action=motion_action,
+        is_tight_insert=False,
+    )
+    return companion
+
+
 def _shorten_overlong_static_inserts(
     manifest: Manifest,
     config: ProjectConfig,
     analysis: Analysis | None,
+    *,
+    created_ids: set[str] | None = None,
 ) -> int:
     """Shorten overlong ``HANDS_DETAIL`` / static macro inserts on beats before GPU spend.
 
@@ -3037,9 +3261,9 @@ def _shorten_overlong_static_inserts(
     1. Extend a contiguous same-section neighbor's boundary to the best interior beat if the
        neighbor stays within ``video.max_clip_seconds``.
     2. If ``capabilities.supports_internal_cuts`` is True, enable internal cuts on the shot.
-    3. Otherwise split on an interior beat into a shared ``coverage_group`` paired with an
-       existing section shot (or widened companion take) so assembly intercuts cleanly without
-       requiring an extra LLM call.
+    3. Otherwise split on an interior beat into a shared ``coverage_group`` paired with a
+       fresh, contrasting non-singing companion take so assembly intercuts cleanly without
+       cloning adjacent shots or lip-sync prompts and without requiring an extra LLM call.
     """
     if not manifest.shots:
         return 0
@@ -3169,7 +3393,7 @@ def _shorten_overlong_static_inserts(
             i += 1
             continue
 
-        # Option 2b: Beat-locked split into a shared coverage_group paired with a section shot.
+        # Option 2b: Beat-locked split into a shared coverage_group paired with a fresh companion.
         if shot.duration >= (2.0 * _STATIC_INSERT_MIN_SECONDS) - 1e-3:
             lo = shot.start + _STATIC_INSERT_MIN_SECONDS
             hi = min(shot.start + cap, shot.end - _STATIC_INSERT_MIN_SECONDS)
@@ -3180,28 +3404,6 @@ def _shorten_overlong_static_inserts(
                     analysis,
                     target=min(shot.start + cap, 0.5 * (shot.start + shot.end)),
                 )
-                companion_src = next(
-                    (
-                        cand
-                        for cand in shots
-                        if cand is not shot
-                        and not _is_static_detail_insert(cand)
-                        and (cand.section or "").casefold() == (shot.section or "").casefold()
-                        and cand.setting == shot.setting
-                    ),
-                    None,
-                )
-                if companion_src is None:
-                    companion_src = next(
-                        (
-                            cand
-                            for cand in shots
-                            if cand is not shot
-                            and not _is_static_detail_insert(cand)
-                            and (cand.section or "").casefold() == (shot.section or "").casefold()
-                        ),
-                        None,
-                    )
                 base_id = shot.id[:48]
                 suffix = 2
                 comp_id = f"{base_id}_b"
@@ -3217,49 +3419,18 @@ def _shorten_overlong_static_inserts(
                 shot.coverage_group = group_id
                 shot.coverage_cut_times = [split_t]
 
-                if companion_src is not None:
-                    companion = companion_src.model_copy(deep=True)
-                    companion.id = comp_id
-                    companion.still = AssetState()
-                    companion.video = AssetState()
-                    companion.type = (
-                        ShotType.PERFORMANCE
-                        if companion.type is ShotType.LIPSYNC
-                        else companion.type
-                    )
-                    companion.singers = []
-                    companion.lyrics = ""
-                    companion.requires_audio_input = False
-                    if companion.type is ShotType.PERFORMANCE and companion.spec is not None:
-                        update_shot_spec(companion, mouth_state=MouthStateMode.CLOSED)
-                else:
-                    companion = shot.model_copy(deep=True)
-                    companion.id = comp_id
-                    companion.still = AssetState()
-                    companion.video = AssetState()
-                    companion.lyrics = ""
-                    update_shot_spec(
-                        companion,
-                        framing=Framing.MEDIUM,
-                        face_visibility=(
-                            FaceVisibilityMode.THREE_QUARTER
-                            if companion.type.shows_singer
-                            else FaceVisibilityMode.NONE
-                        ),
-                        camera_move=CameraMove.SLOW_PUSH_IN,
-                        is_tight_insert=False,
-                    )
-                companion.section = shot.section
-                companion.visual_setup = shot.visual_setup
-                companion.chapter_id = shot.chapter_id
-                companion.intensity = shot.intensity
-                companion.continuity = ContinuityMode.CUT
-                companion.coverage_group = group_id
-                companion.coverage_cut_times = []
-                companion.audio_slice = companion.audio_slice.model_copy(
-                    update={"path": f"assets/audio_slices/{comp_id}.wav"}
+                companion = _build_static_insert_companion(
+                    shot,
+                    manifest,
+                    comp_id=comp_id,
+                    group_id=group_id,
+                    comp_duration=max(0.05, orig_end - split_t),
+                    attempt_budget=config.attempt_budget(split_t),
+                    next_shot=next_shot,
                 )
                 _recompute_shot_timing(companion, split_t, orig_end, video_cfg, song_dur)
+                if created_ids is not None:
+                    created_ids.add(comp_id)
 
                 log.info(
                     "%s: split %.2fs static detail insert at beat %.2fs into coverage_group=%s "
@@ -5511,8 +5682,15 @@ def _direct_shots(
             f"Shot direction aborted: the language model became unavailable for "
             f"{unavailable_fallback_shots}/{len(manifest.shots)} shots ({unavailable_exc})."
         ) from unavailable_exc
-    _shorten_overlong_static_inserts(manifest, config, analysis)
-    _apply_doc2_guards(manifest, config, analysis, creative_by_id)
+    split_companion_ids: set[str] = set()
+    _shorten_overlong_static_inserts(manifest, config, analysis, created_ids=split_companion_ids)
+    _apply_doc2_guards(
+        manifest,
+        config,
+        analysis,
+        creative_by_id,
+        synthetic_ids=split_companion_ids,
+    )
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
         if shot.type is ShotType.LIPSYNC:
@@ -6946,72 +7124,245 @@ def reconcile_shot_framing_from_prompt(
     return shot.framing
 
 
-_SPEC_FRAMING_CLAUSE_RE = re.compile(
-    r"(?:\b(?:framed|cropped)\s+)?\bfrom\s+(?:the|his|her|their)\s+"
-    r"(?:upper\s+)?(?:waist|chest|shoulders?|hips?|knees?)\s+up\b|"
+_FRAMING_NOUN_CORE = (
     r"(?:\b(?:an?|the)\s+)?\b(?:extreme\s+wide|establishing\s+wide|wide\s+(?:establishing\s+)?shot|"
     r"wide\s+establishing|full[- ]body(?:\s+shot)?|medium\s+wide|medium\s+shot|"
     r"waist[- ]up|medium\s+close[- ]up|chest[- ]up|head[- ]and[- ]shoulders|"
-    r"extreme\s+close[- ]up|tight\s+close[- ]up|close[- ]up)\b(?:\s+of\b)?",
-    re.IGNORECASE,
+    r"extreme\s+close[- ]up|tight\s+close[- ]up|close[- ]up)\b"
 )
-_SPEC_CAMERA_CLAUSE_RE = re.compile(
-    r"(?:\b(?:as|while)\s+)?(?:\bthe\s+)?\b(?:"
-    r"locked[- ]off\s+camera|static\s+camera|tripod[- ]locked|stationary\s+camera|"
-    r"camera\s+remains\s+still|no\s+camera\s+movement|steady\s+camera|camera\s+stays\s+stable|"
-    r"(?:gentle|slow|firm,\s+smooth|smooth)\s+push[- ]in|"
-    r"camera\s+(?:orbits?|tracks?|dollies|pans?|sweeps?|pushes?\s+in|pulls?\s+back)"
-    r")\b(?:(?!\b(?:as|while|when|where)\b)[^,.;!?])*(?:\b(?:as|while)\s+)?",
+_SPEC_FRAMING_CLAUSE_RE = re.compile(
+    r"(?:,\s*)?(?:\b(?:framed|cropped)\s+)?\bfrom\s+(?:the|his|her|their)\s+"
+    r"(?:upper\s+)?(?:waist|chest|shoulders?|hips?|knees?)\s+up\b"
+    r"|" + _FRAMING_NOUN_CORE + r"\s+of\b"
+    r"|(?:(?:,\s*|\b)(?:with|in)\s+)?" + _FRAMING_NOUN_CORE + r"(?!\s+of\b)",
     re.IGNORECASE,
 )
 _SPEC_MOUTH_CLAUSE_RE = re.compile(
-    r"\b(?:"
-    r"lips?\s+(?:sealed|closed|pressed\s+shut)|mouth\s+(?:closed|shut)|"
-    r"keep\s+lips?\s+(?:naturally\s+)?closed|silent\s+closed\s+mouth|"
-    r"singing\s+(?:open[- ]mouthed|expressively|lyrics|the\s+chorus|aloud)|"
-    r"mouth\s+wide\s+open|open[- ]vowel\s+singing|belting\s+lyrics"
-    r")\b[^,.;!?]*",
+    r"(?:(?:,\s*|\b)(?:(?:and|but|then|or|nor)(?:,\s*|\s+)(?:(?:as|while|with|during|without|never)\s+)?|"
+    r"(?:with|as|while|during|without|never)\s+)|,\s*)?"
+    r"(?:(?:\b(?:the\s+(?:[a-z]{1,24}\s+){0,2}[a-z]{1,24}|"
+    r"(?!(?:and|but|then|or|nor|as|while|with|during|without|never)\b)[a-z]{1,24})\s+)?"
+    r"(?:\b[a-z]{1,24}ly\s+)?\bkeeps?\s+|\bkeeping\s+)?"
+    r"(?:\b(?:his|her|their|a|an|the)\s+)?"
+    r"\b(?:lips?\s+(?:(?:naturally|tightly|gently|firmly)\s+)?(?:sealed|closed|pressed\s+shut)|"
+    r"mouth\s+(?:(?:naturally|tightly|gently|firmly)\s+)?(?:closed|shut)|"
+    r"silent\s+closed\s+mouth|singing\s+(?:open[- ]mouthed|expressively|lyrics|the\s+chorus|aloud)|"
+    r"mouth\s+wide\s+open|open[- ]vowel\s+singing|belting\s+lyrics)\b"
+    r"(?:(?!\b(?:as|while|when|where)\b)[^,.;:!?\u2014\u2013()])*"
+    r"(?:(?:,\s*(?:and\s+)?|\s+and\s+)no\s+singing\b)?",
     re.IGNORECASE,
 )
-
-
-def _tidy_spec_prose(text: str) -> str:
-    cleaned = re.sub(r"\s+([,.;!?])", r"\1", text)
-    cleaned = re.sub(r"([,;:]){2,}", r"\1", cleaned)
-    cleaned = re.sub(r"(?:^|\.\s+)[,;:]\s*", lambda m: ". " if "." in m.group(0) else "", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;:-")
-    if cleaned and cleaned[0].islower():
-        cleaned = cleaned[0].upper() + cleaned[1:]
-    if cleaned and cleaned[-1] not in ".!?":
-        cleaned += "."
-    return cleaned
-
-
+_SPEC_MOUTH_HINT_RE = re.compile(r"\b(?:lips?|mouth|singing|belting)\b", re.IGNORECASE)
+_LYRIC_CUE_LEAD_RE = re.compile(
+    r"\b(?:(?P<verb>accenting|hitting|emphasizing|landing\s+on)\s+(?:the\s+(?:words?|lyrics?|lines?|phrases?)\s+)?|"
+    r"(?P<prep>(?:on|at|during)\s+(?:the\s+(?:words?|lyrics?|lines?|phrases?)\s+)?|"
+    r"for\s+the\s+(?:words?|lyrics?|lines?|phrases?)\s+))(?=['\"\u2018\u201c])",
+    re.IGNORECASE,
+)
+_LYRIC_LIST_CONT_RE = re.compile(
+    r"(?:,\s+(?P<comma_conj>(?:and|or)\s+)?(?P<comma_prep>(?:on|at|during)\s+)?|"
+    r"\s+(?:and|or)\s+(?:(?:on|at|during)\s+)?)(?=['\"\u2018\u201c])",
+    re.IGNORECASE,
+)
+_LEADING_ELISION_SKIP_RE = re.compile(
+    r"(?:[0-9]{2}s?|em|til|round|cause|bout|neath|cept|nuff|fraid)(?![A-Za-z0-9'\u2019])",
+    re.IGNORECASE,
+)
+_CAM_PREFIX_RE = re.compile(
+    r"(?:(?:,\s*|\b)(?:(?:and|but|then|or|nor)(?:,\s*|\s+)(?:(?:as|while|when|where|with|during)\s+)?|"
+    r"(?:with|as|while|when|where|during|in|on|for|through|into)\s+)|,\s*)?"
+    r"(?:\b(?:no|without(?:\s+any)?|never|avoid(?:s|ing)?|do(?:es)?\s+not|do(?:n|esn)['\u2019]t)\s+)?"
+    r"(?:(?:tilting|panning|dollying|craning|tracking|zooming)(?:,\s*(?:(?:or|nor)\s+)?|\s+(?:or|nor)\s+)){0,3}"
+    r"(?:\b(?:a|an|the|any)\s+)?"
+    r"(?:\b(?:" + _CAM_ADJ + r"|[a-z]{1,24}ly),?\s+){0,3}"
+    r"(?:(?:camera\s+lens|camera|lens)\s+(?:(?:never|avoids?|does\s+not|doesn['\u2019]t)\s+)?"
+    r"(?:\b(?:" + _CAM_ADJ + r"|[a-z]{1,24}ly),?\s+){0,2})?$",
+    re.IGNORECASE,
+)
+_CAM_TAIL_RE = re.compile(
+    r"(?:(?!\b(?:as|while|when|where|and|but|then|or|nor)\b|(?<=\s)-(?=\s))[^,.;:!?\u2014\u2013()])*"
+    r"(?:\band\s+(?:right|left|down|up|forth|out|in)\b"
+    r"(?:(?!\b(?:as|while|when|where|and|but|then|or|nor)\b)[^,.;:!?\u2014\u2013()])*)?",
+    re.IGNORECASE,
+)
+_CAM_NEG_SUBJECT_GUARD_RE = re.compile(
+    r"\b(?:never|avoid(?:s)?|do(?:es)?\s+not|do(?:n|esn)['\u2019]t)\s+$", re.I
+)
+_CAM_LEADING_CONJ_RE = re.compile(
+    r"^[\s,;:()\u2014\u2013-]*(?:as|while|when|where|and|but|then|or|nor)\b\s*", re.I
+)
 _POSSESSIVE_PRE_RE = re.compile(
-    r"(?:\b(?:his|her|their|my|our|your)|[A-Za-z0-9]['\u2019]s)\s+\Z",
-    re.IGNORECASE,
+    r"(?:\b(?:his|her|their|my|our|your)|[A-Za-z0-9]['\u2019]s)\s+\Z", re.I
 )
-
-
 _TIGHT_LOWER_BODY_SENTENCE_RE = re.compile(
     r"\b(?:bare\s+feet|feet|shoes?|boots?|sneakers?|ankles?|knees?|trousers?|pants?|skirts?)\b",
-    re.IGNORECASE,
+    re.I,
 )
 _UPPER_BODY_KEEP_RE = re.compile(
     r"\b(?:face|eyes?|lips?|mouth|jaw|chin|head|hair|cheek|neck|collar|shoulders?|chest|gaze|lens|camera|sing\w*)\b",
-    re.IGNORECASE,
+    re.I,
 )
 
 
+def _find_quoted_phrase_end(text: str, start: int) -> int | None:
+    """Bounded linear scanner for real LLM quoted lyric cues (straight or curly quotes)."""
+    n = len(text)
+    close_q = {'"': '"', "\u201c": "\u201d", "'": "'", "\u2018": "\u2019"}.get(
+        text[start] if start < n else ""
+    )
+    if close_q is None:
+        return None
+    open_q = text[start]
+    if open_q in ("'", "\u2018") and (
+        (start > 0 and text[start - 1].isalnum()) or _LEADING_ELISION_SKIP_RE.match(text, start + 1)
+    ):
+        return None
+    for i in range(start + 1, min(n, start + 56)):
+        ch = text[i]
+        if (
+            ch == "\n"
+            or (open_q == "\u201c" and ch == "\u201c")
+            or (ch in ".!?" and i + 1 < n and text[i + 1].isspace())
+        ):
+            return None
+        if ch == close_q:
+            if i == start + 1:
+                return None
+            if (
+                open_q in ("'", "\u2018")
+                and text[i - 1].isalpha()
+                and i + 1 < n
+                and text[i + 1].isalpha()
+            ):
+                continue
+            if (
+                (text[i - 1].isspace() or text[i - 1] in "([{")
+                and i + 1 < n
+                and text[i + 1].isalnum()
+            ):
+                return None
+            if i + 1 < n and text[i + 1] == close_q and (i + 2 >= n or not text[i + 2].isalnum()):
+                return i + 2
+            return i + 1
+    return None
+
+
+def _scrub_quoted_lyric_cues(sentence: str) -> str:
+    out: list[str] = []
+    pos, n, used_stressed, last_end = 0, len(sentence), False, -1
+    while pos < n:
+        m = _LYRIC_CUE_LEAD_RE.search(sentence, pos)
+        if m is None:
+            out.append(sentence[pos:])
+            break
+        end = _find_quoted_phrase_end(sentence, m.end())
+        if end is None:
+            out.append(sentence[pos : m.end()])
+            pos = m.end()
+            continue
+        items = 1
+        while end < n and (cm := _LYRIC_LIST_CONT_RE.match(sentence, end)):
+            nxt = _find_quoted_phrase_end(sentence, cm.end())
+            if (
+                nxt is None
+                or nxt <= end
+                or (
+                    items == 1
+                    and cm.group("comma_conj")
+                    and cm.group("comma_prep")
+                    and nxt < n
+                    and sentence[nxt] not in ".,;:!?)"
+                )
+            ):
+                break
+            end, items = nxt, items + 1
+        out.append(sentence[pos : m.start()])
+        verb = (m.group("verb") or "").lower()
+        if verb:
+            stem = "landing on" if verb.startswith("landing") else "accenting"
+            out.append(f"{stem} the {'next' if used_stressed else 'stressed'} beat")
+            used_stressed, last_end = True, end
+        elif used_stressed and last_end >= 0 and not sentence[last_end : m.start()].strip():
+            last_end = end
+        else:
+            out.append(f"on the {'next' if used_stressed else 'stressed'} beat")
+            used_stressed, last_end = True, end
+        pos = end
+    return "".join(out)
+
+
+def _strip_camera_clauses(sent: str) -> str:
+    """Strip camera-movement clauses using the shared ``find_camera_move_matches`` helper."""
+    matches = find_camera_move_matches(sent, include_static=True, include_negated=True)
+    if not matches:
+        return sent
+    ranges: list[tuple[int, int]] = []
+    for m in matches:
+        pre_m = _CAM_PREFIX_RE.search(sent, max(0, m.start - 160), m.start)
+        lo = pre_m.start() if pre_m is not None else m.start
+        tail_m = _CAM_TAIL_RE.match(sent, m.end)
+        hi = tail_m.end() if tail_m is not None else m.end
+        if m.negated:
+            span, pre = sent[m.start : m.end].lower(), sent[lo : m.start]
+            if (
+                "-" not in span
+                and span.startswith(("push", "pull"))
+                and not re.search(r"\b(?:camera|lens)\b", pre, re.I)
+                and (
+                    (lo > 0 and sent[:lo].strip() and _CAM_NEG_SUBJECT_GUARD_RE.search(pre))
+                    or re.match(r"^\s+from\s+(?:the|a|an)\s+", sent[m.end : hi], re.I)
+                )
+            ):
+                continue
+        if ranges and lo <= ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+        else:
+            ranges.append((lo, hi))
+    if not ranges:
+        return sent
+    at_start = not sent[: ranges[0][0]].strip(" ,;:\u2014\u2013-()")
+    parts: list[str] = []
+    cursor = 0
+    for lo, hi in ranges:
+        parts.extend((sent[cursor:lo], " "))
+        cursor = hi
+    parts.append(sent[cursor:])
+    out = "".join(parts)
+    if at_start:
+        out = _CAM_LEADING_CONJ_RE.sub("", _CAM_LEADING_CONJ_RE.sub("", out, count=1), count=1)
+    return out
+
+
+def _tidy_spec_prose(text: str) -> str:
+    s = re.sub(r"\([ .,;:!?\u2014\u2013-]*\)", " ", re.sub(r"\s+", " ", text))
+    s = re.sub(r" ([,.;:!?])", r"\1", re.sub(r"\s+", " ", s))
+    s = re.sub(r"([,;:\u2014\u2013])(?: [,\u2014\u2013-]|[,;:\u2014\u2013])+", r"\1", s)
+    s = re.sub(
+        r"(?:^|\.\s+)[,;:]\s*",
+        lambda m: ". " if "." in m.group(0) else "",
+        s.strip(" ,;:\u2014\u2013-"),
+    )
+    s = re.sub(
+        r"\b(?:with|as|while|when|where|and|but|then|or|nor)\s*(?=[,.;!?]|$)", "", s, flags=re.I
+    )
+    s = re.sub(r" ([,.;:!?])", r"\1", re.sub(r"\s+", " ", s)).strip(" ,;:\u2014\u2013-")
+    if s and s[0].islower():
+        s = s[0].upper() + s[1:]
+    return s + "." if s and s[-1] not in ".!?" else s
+
+
 def _clean_spec_still_scene(text: str, *, drop_lower_body: bool = False) -> str:
-    """Strip framing labels owned by typed ``ShotSpec.framing`` from ``still_scene`` prose."""
     raw = (text or "").strip()
     if not raw:
         return raw
     updated = raw
     if _SPEC_FRAMING_CLAUSE_RE.search(updated):
         stripped = _SPEC_FRAMING_CLAUSE_RE.sub(
-            lambda m: m.group(0) if _POSSESSIVE_PRE_RE.search(updated[: m.start()]) else " ",
+            lambda m: (
+                m.group(0)
+                if _POSSESSIVE_PRE_RE.search(updated[max(0, m.start() - 32) : m.start()])
+                else " "
+            ),
             updated,
         )
         updated = _tidy_spec_prose(stripped) or updated
@@ -7028,31 +7379,35 @@ def _clean_spec_still_scene(text: str, *, drop_lower_body: bool = False) -> str:
 
 
 def _clean_spec_motion_action(text: str) -> str:
-    """Strip framing, camera-move, and mouth-state clauses owned by typed ``ShotSpec`` fields."""
     raw = (text or "").strip()
     if not raw:
         return ""
-    if not (
-        _SPEC_FRAMING_CLAUSE_RE.search(raw)
-        or _SPEC_CAMERA_CLAUSE_RE.search(raw)
-        or _SPEC_MOUTH_CLAUSE_RE.search(raw)
-    ):
-        return raw
     kept: list[str] = []
     for sent in re.split(r"(?<=[.!?])\s+", raw):
-        part = _SPEC_FRAMING_CLAUSE_RE.sub(
-            lambda m, s=sent: m.group(0) if _POSSESSIVE_PRE_RE.search(s[: m.start()]) else " ",
-            sent,
-        )
-        part = _SPEC_CAMERA_CLAUSE_RE.sub("", part)
-        part = _SPEC_MOUTH_CLAUSE_RE.sub("", part)
-        part = re.sub(
-            r"\b(?:with|as|while|and)\s*(?=[,.;!?]|$)",
-            "",
-            part,
-            flags=re.IGNORECASE,
-        )
-        part = _tidy_spec_prose(part)
+        if not sent:
+            continue
+        part = _scrub_quoted_lyric_cues(sent) if _LYRIC_CUE_LEAD_RE.search(sent) else sent
+        for rx, guard_poss in (
+            (_SPEC_FRAMING_CLAUSE_RE, True),
+            *(((_SPEC_MOUTH_CLAUSE_RE, False),) if _SPEC_MOUTH_HINT_RE.search(part) else ()),
+        ):
+            if (m := rx.search(part)) is not None:
+                at_start = not part[: m.start()].strip(" ,;:\u2014\u2013-()")
+                part = (
+                    rx.sub(
+                        lambda x, s=part: (
+                            x.group(0)
+                            if _POSSESSIVE_PRE_RE.search(s[max(0, x.start() - 32) : x.start()])
+                            else " "
+                        ),
+                        part,
+                    )
+                    if guard_poss
+                    else rx.sub(" ", part)
+                )
+                if at_start:
+                    part = _CAM_LEADING_CONJ_RE.sub("", part, count=1)
+        part = _tidy_spec_prose(_strip_camera_clauses(part))
         if part and len(part.rstrip(".!?").split()) >= 2:
             kept.append(part)
     return " ".join(kept) if kept else "Natural, subtle movement in frame."
@@ -7210,6 +7565,9 @@ def _apply_creative(
     )
     if not shot.type.shows_singer:
         parsed_vis = FaceVisibilityMode.NONE
+    if shot.type is not ShotType.LIPSYNC and parsed_vis is FaceVisibilityMode.HANDS_DETAIL:
+        # Match Tier-0 resolver clamp so manifest camera_move never fights hands_detail.
+        parsed_move = CameraMove.STATIC
     clamped_to_tight = (
         shot.type.shows_singer
         and chosen_framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
@@ -7624,18 +7982,23 @@ def apply_rule_based_cutaway(
     setting_bare = (
         setting_clean[4:].strip() if setting_clean.lower().startswith("the ") else setting_clean
     ) or "room"
-    space_phrase = (
-        f"in {setting_bare} with anonymous distant silhouettes and cropped background motion, "
-        "no recognizable faces"
-        if collective_atmosphere
-        else f"inside the uninhabited {setting_bare}, empty architectural space"
-    )
-    ambient_space_phrase = (
-        f"in {setting_bare} with anonymous distant silhouettes in the background, "
-        "no recognizable faces"
-        if collective_atmosphere
-        else f"inside the uninhabited {setting_bare}, empty space"
-    )
+    is_exterior = _is_exterior_setting(scene, setting_bare)
+    if collective_atmosphere:
+        loc_prep = "at" if is_exterior else "in"
+        space_phrase = (
+            f"{loc_prep} {setting_bare} with anonymous distant silhouettes and cropped "
+            "background motion, no recognizable faces"
+        )
+        ambient_space_phrase = (
+            f"{loc_prep} {setting_bare} with anonymous distant silhouettes in the background, "
+            "no recognizable faces"
+        )
+    elif is_exterior:
+        space_phrase = f"at the uninhabited {setting_bare}, open exterior setting"
+        ambient_space_phrase = f"at the uninhabited {setting_bare}, open setting"
+    else:
+        space_phrase = f"inside the uninhabited {setting_bare}, empty architectural space"
+        ambient_space_phrase = f"inside the uninhabited {setting_bare}, empty space"
 
     cutaway_move = CameraMove.STATIC if pace == "calm" else CameraMove.SLOW_PUSH_IN
 
@@ -7792,7 +8155,6 @@ class _ShotCueBundle:
     cues: list[str]
     editorial_lock: bool
     in_fatigue_zone: bool
-    still_hints: list[str]
     motion_hints: list[str]
     has_anticipation_cue: bool
     hold_no_anticipation: bool
@@ -8571,10 +8933,9 @@ def _retime_shots_for_section_asl(
 
 def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCueBundle:
     if analysis is None:
-        return _ShotCueBundle([], False, False, [], [], False, False)
+        return _ShotCueBundle([], False, False, [], False, False)
 
     cues: list[str] = []
-    still_hints: list[str] = []
     motion_hints: list[str] = []
     editorial_lock = False
     in_fatigue_zone = False
@@ -8585,13 +8946,10 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
     def _add(
         cue: str,
         *,
-        still_hint: str = "",
         motion_hint: str = "",
     ) -> None:
         if cue not in cues:
             cues.append(cue)
-        if still_hint and still_hint not in still_hints:
-            still_hints.append(still_hint)
         if motion_hint and motion_hint not in motion_hints:
             motion_hints.append(motion_hint)
 
@@ -8613,10 +8971,7 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                 has_anticipation_cue = True
             etype = evt.type
             if etype == "harmonic_pivot_cue":
-                _add(
-                    "harmonic_pivot_cue: color-temperature shift and lighting pivot",
-                    still_hint="Color temperature and lighting pivot at harmonic shift.",
-                )
+                _add("harmonic_pivot_cue: color-temperature shift and lighting pivot")
             elif etype == "harmonic_riser_sweep":
                 _add(
                     "harmonic_riser_sweep: rising tension and tightening light",
@@ -8707,10 +9062,7 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
         cf = analysis.cut_features
         tol = 0.15
         if any(shot.start - tol <= t <= shot.end + tol for t in (*cf.chord_changes, *cf.cadences)):
-            _add(
-                "chord_pivot: color-temperature shift and lighting pivot",
-                still_hint="Color temperature and lighting pivot at harmonic shift.",
-            )
+            _add("chord_pivot: color-temperature shift and lighting pivot")
         if any(shot.start - tol <= t <= shot.end + tol for t in cf.bass_entries):
             _add(
                 "bass_entry: low-angle wide-lens dolly weight",
@@ -8746,10 +9098,7 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                 shot.start, zone.start_sec
             ):
                 in_fatigue_zone = True
-                _add(
-                    "fatigue_zone_escalation: perspective flip and setup shift",
-                    still_hint="Perspective flip and fresh lighting setup to break visual fatigue.",
-                )
+                _add("fatigue_zone_escalation: perspective flip and setup shift")
         for anchor in analysis.blind_gut.emotional_gravity_anchors:
             if shot.start - 0.5 <= anchor.timestamp_sec <= shot.end + 0.5:
                 _add(f"emotional_gravity_anchor: {anchor.role} climax")
@@ -8761,16 +9110,12 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                 shot.start, zone.start_sec
             ):
                 in_fatigue_zone = True
-                _add(
-                    "fatigue_zone_escalation: perspective flip and setup shift",
-                    still_hint="Perspective flip and fresh lighting setup to break visual fatigue.",
-                )
+                _add("fatigue_zone_escalation: perspective flip and setup shift")
 
     return _ShotCueBundle(
         cues=cues,
         editorial_lock=editorial_lock,
         in_fatigue_zone=in_fatigue_zone,
-        still_hints=still_hints,
         motion_hints=motion_hints,
         has_anticipation_cue=has_anticipation_cue,
         hold_no_anticipation=hold_no_anticipation,
@@ -9037,17 +9382,57 @@ def _enforce_framing_readability_and_cuts(
             too_tight_overall = (tight_perf_count / len(eligible_perf)) > 0.60
 
 
+_CAMERA_OR_FRAMING_HINT_RE = re.compile(
+    r"\b(?:camera|lens|dolly|push[- ]in|pull[- ]back|glide|drift|steady\s+take|"
+    r"eyeline|eye[- ]line|breath\s+intake|low[- ]angle|wide[- ]lens)\b",
+    re.I,
+)
+
+
+def _select_compatible_fallback_motion_hint(shot: Shot, hints: Sequence[str], base: str) -> str:
+    """Pick at most one non-camera motion hint for fallback shots > 2.0s."""
+    spec = shot.spec
+    if (
+        not hints
+        or shot.duration <= 2.0
+        or (
+            spec is not None
+            and (
+                spec.face_visibility is FaceVisibilityMode.HANDS_DETAIL
+                or spec.is_tight_insert is True
+            )
+        )
+    ):
+        return ""
+    return next(
+        (h for h in hints if h and h not in base and not _CAMERA_OR_FRAMING_HINT_RE.search(h)), ""
+    )
+
+
+def _join_motion_sentence(base: str, addition: str) -> str:
+    head, tail = (base or "").strip(), (addition or "").strip()
+    if not head or not tail:
+        return head or tail
+    if head[-1] not in ".!?":
+        head = head.rstrip(" ,;:-")
+        return f"{head}. {tail}" if head else tail
+    return f"{head} {tail}"
+
+
 def _apply_doc2_guards(
     manifest: Manifest,
     config: ProjectConfig,
     analysis: Analysis | None,
     creative_by_id: dict[str, ShotCreative],
+    *,
+    synthetic_ids: set[str] | None = None,
 ) -> None:
     bible = manifest.visual_bible
     interp = bible.interpretation
     duration = max(1.0, analysis.duration if analysis is not None else manifest.duration)
+    directed_synthetic = synthetic_ids or set()
 
-    # 1. Cue wiring, hard editorial locks, rule-based prompt weaving, and literal trap scrubbing
+    # 1. Cue wiring, hard editorial locks, bounded fallback motion hints, and literal trap scrubbing
     bundles: dict[str, _ShotCueBundle] = {}
     for shot in manifest.shots:
         creative = creative_by_id.get(shot.id)
@@ -9061,28 +9446,20 @@ def _apply_doc2_guards(
         shot.music_direction_cues = merged_cues
         if bundle.editorial_lock:
             shot.allow_cuts = False
-        if creative is None:
-            cue_updates: dict[str, str] = {}
-            base_still = (
-                shot.spec.still_scene
-                if shot.spec is not None and shot.spec.still_scene
-                else shot.still_prompt
-            )
+        if creative is None and shot.id not in directed_synthetic:
             base_motion = (
                 shot.spec.motion_action
                 if shot.spec is not None and shot.spec.motion_action
                 else shot.motion_prompt
             )
-            if bundle.still_hints:
-                hint_str = " ".join(h for h in bundle.still_hints if h not in base_still)
-                if hint_str:
-                    cue_updates["still_scene"] = f"{base_still.rstrip()} {hint_str}".strip()
-            if bundle.motion_hints:
-                m_hint = " ".join(h for h in bundle.motion_hints if h not in base_motion)
-                if m_hint:
-                    cue_updates["motion_action"] = f"{base_motion.rstrip()} {m_hint}".strip()
-            if cue_updates:
-                update_shot_spec(shot, **cue_updates)
+            chosen_motion_hint = _select_compatible_fallback_motion_hint(
+                shot, bundle.motion_hints, base_motion
+            )
+            if chosen_motion_hint:
+                update_shot_spec(
+                    shot,
+                    motion_action=_join_motion_sentence(base_motion, chosen_motion_hint),
+                )
         if interp is not None and interp.literal_traps:
             replacement = (
                 "uninhabited atmospheric light and shadow"
@@ -9103,7 +9480,24 @@ def _apply_doc2_guards(
             new_motion = _scrub_literal_traps(cur_motion, interp.literal_traps, replacement)
             if new_still != cur_still or new_motion != cur_motion:
                 update_shot_spec(shot, still_scene=new_still, motion_action=new_motion)
-        shot.visual_setup = _resolve_initial_setup(shot, creative, bible, duration)
+        if shot.id not in directed_synthetic:
+            shot.visual_setup = _resolve_initial_setup(shot, creative, bible, duration)
+
+    # Inherit resolved visual_setup from the parent sibling for split coverage-group companions
+    # (in _direct_shots, creative.visual_setup is applied here rather than inside _apply_creative).
+    if directed_synthetic:
+        group_setup: dict[str, str] = {}
+        for s in manifest.shots:
+            grp = (s.coverage_group or "").strip()
+            if grp and s.id not in directed_synthetic and s.visual_setup.strip():
+                group_setup[grp] = s.visual_setup.strip()
+        for s in manifest.shots:
+            if s.id in directed_synthetic:
+                grp = (s.coverage_group or "").strip()
+                if grp and grp in group_setup:
+                    s.visual_setup = group_setup[grp]
+                elif not s.visual_setup.strip():
+                    s.visual_setup = _resolve_initial_setup(s, None, bible, duration)
 
     # 2. Setup A-E <= 45s early-burn rationing guard
     promote_tail: Shot | None = None

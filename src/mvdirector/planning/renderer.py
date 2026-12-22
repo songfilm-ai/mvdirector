@@ -26,7 +26,11 @@ from mvdirector.models import (
     ShotType,
     allows_receding_rear_crowd,
 )
-from mvdirector.planning.resolver import ClampRecord, ResolvedShotIntent
+from mvdirector.planning.resolver import (
+    ClampRecord,
+    ResolvedShotIntent,
+    find_camera_move_matches,
+)
 
 if TYPE_CHECKING:
     from mvdirector.comfy.profiles import PromptDialectSpec
@@ -144,38 +148,17 @@ _BACKGROUND_CROWD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Unnegated camera-travel language in bounded motion prose. When the resolved move is only an
-# inferred/default STATIC (no typed spec, overlay or capability clamp), prose that already moves
-# the camera owns that axis, so the governed "locked-off" clause must not contradict it.
-_PROSE_CAMERA_TRAVEL_RE = re.compile(
-    r"\b(?:camera|lens)\s+(?:slowly\s+|gently\s+|smoothly\s+|steadily\s+)?"
-    r"(?:pan(?:s|ning)?|track(?:s|ing)?|dolly|dollies|dollying|glide(?:s)?|gliding|"
-    r"drift(?:s|ing)?|crane(?:s)?|craning|tilt(?:s|ing)?|orbit(?:s|ing)?|circle(?:s)?|circling|"
-    r"arc(?:s|ing)?|sweep(?:s|ing)?|push(?:es)?\s+in|pull(?:s)?\s+back|follow(?:s|ing)?|"
-    r"rise(?:s)?|rising|descend(?:s|ing)?|move(?:s)?|moving|travel(?:s|ing)?)\b"
-    r"|\b(?:camera|tracking|dolly|crane)\s+(?:pan|shot|move|glide|push(?:-|\s)?in)\b"
-    r"|\b(?:whip|swish)(?:-|\s)?pans?\b|\b(?:crash|dolly)\s+zoom\b|\bhandheld\b|\bsteadicam\b"
-    r"|\b(?:slow|subtle|gentle|smooth)\s+(?:push(?:-|\s)in|pull(?:-|\s)back)\b",
-    re.IGNORECASE,
-)
-_CAMERA_NEGATION_RE = re.compile(
-    r"\b(?:no|without|never|avoid(?:ing)?)\s+(?:any\s+)?(?:camera\s+)?(?:\w+\s+){0,2}$",
-    re.IGNORECASE,
-)
 _INFERRED_CAMERA_SOURCES = frozenset({"inferred_motion", "default"})
 _PROSE_STATIC_CAMERA_RE = re.compile(
     r"\b(?:steady|static|locked[- ]off|stationary|still|fixed|tripod[- ]locked)\s+camera\b"
-    r"|\bcamera\s+(?:holds?|stays?|remains?)\s+(?:steady|still|static|locked)\b",
+    r"|\bcamera\s+(?:holds?|stays?|remains?)\s+(?:steady|still|static|locked|stable)\b",
     re.IGNORECASE,
 )
 
 
 def _prose_moves_camera(action: str) -> bool:
     """True when ``action`` contains unnegated camera-travel wording."""
-    for match in _PROSE_CAMERA_TRAVEL_RE.finditer(action or ""):
-        if not _CAMERA_NEGATION_RE.search(action[max(0, match.start() - 40) : match.start()]):
-            return True
-    return False
+    return bool(find_camera_move_matches(action or "", include_static=False))
 
 
 def _camera_move_is_soft_static(resolved: ResolvedShotIntent) -> bool:
@@ -186,6 +169,17 @@ def _camera_move_is_soft_static(resolved: ResolvedShotIntent) -> bool:
         return False
     source = next((t.source for t in resolved.trace if t.axis == "camera_move"), "default")
     return source in _INFERRED_CAMERA_SOURCES
+
+
+def _should_suppress_camera_clause(resolved: ResolvedShotIntent, text: str) -> bool:
+    """Suppress governed STATIC clause when soft-static meets moving prose or static repeats it."""
+    if resolved.camera_move is not CameraMove.STATIC or any(
+        c.axis == "camera_move" for c in resolved.clamps
+    ):
+        return False
+    if _PROSE_STATIC_CAMERA_RE.search(text or ""):
+        return True
+    return _camera_move_is_soft_static(resolved) and _prose_moves_camera(text)
 
 
 # Tiny permanent prose-hygiene regex floor (strictly bounded, never a patchwork of contradictions).
@@ -1462,11 +1456,7 @@ def render_motion_prompt_with_report(
 
     # 3. Single governed camera move clause (never contradicts static/dynamic).
     cam_clause = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
-    if (
-        cam_clause
-        and _camera_move_is_soft_static(resolved)
-        and (_prose_moves_camera(action) or _PROSE_STATIC_CAMERA_RE.search(action or ""))
-    ):
+    if cam_clause and _should_suppress_camera_clause(resolved, action):
         # Prose already owns the camera axis: never contradict it or repeat it.
         cam_clause = ""
     if cam_clause:
@@ -1744,14 +1734,7 @@ def render_semantic_qc_prompt(
             if motion_text:
                 parts.append(_ensure_period(motion_text))
             cam_phrase = _CAMERA_MOVE_PHRASES.get(resolved.camera_move, "")
-            if (
-                cam_phrase
-                and _camera_move_is_soft_static(resolved)
-                and (
-                    _prose_moves_camera(motion_text)
-                    or _PROSE_STATIC_CAMERA_RE.search(motion_text or "")
-                )
-            ):
+            if cam_phrase and _should_suppress_camera_clause(resolved, motion_text):
                 cam_phrase = ""
             if cam_phrase:
                 parts.append(_ensure_period(cam_phrase))

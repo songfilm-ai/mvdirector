@@ -302,7 +302,10 @@ def test_cutaway_rescue_selects_section_prop_and_avoids_other_section_props(
     assert shot.framing is Framing.CLOSE_UP
     assert shot.spec is not None and shot.spec.framing is Framing.CLOSE_UP
     assert prompts.compose_still_prompt(manifest, shot).startswith("Close-up")
-    assert "the tarnished brass compass resting inside " in shot.still_prompt.lower()
+    assert (
+        "the tarnished brass compass resting at the uninhabited harbor pier"
+        in shot.still_prompt.lower()
+    )
     assert "the a " not in shot.still_prompt.lower()
     assert "mood, restrained mood" not in shot.still_prompt.lower()
     assert "suspended dread" in shot.still_prompt.lower()

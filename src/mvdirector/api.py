@@ -61,6 +61,7 @@ from mvdirector.config import (
     PolicyConfig,
     ProjectConfig,
     ReviewMode,
+    load_config,
     validate_max_concurrency,
 )
 from mvdirector.errors import BudgetExceeded, ConfigError, LLMError, MVDError
@@ -834,6 +835,7 @@ def plan(
         elif project.state.has_manifest() and not overwrite:
             raise MVDError("manifest.json already exists. Pass --overwrite to replace it.")
         inputs = project.config.inputs
+        standard_tune_ctx: tuple[Analysis, str, str] | None = None
         if project.config.mode is ProjectMode.MIX:
             if phase != "full":
                 raise ConfigError(f"Plan phase {phase!r} applies to standard mode, not mix mode.")
@@ -902,6 +904,7 @@ def plan(
                     "planning without placeholder brief."
                 )
                 style_text = ""
+            analysis = project.load_analysis()
             shots_llm_cfg = plan_config.planning.shots_llm
             with ExitStack() as llm_stack:
                 llm = llm_stack.enter_context(
@@ -917,7 +920,7 @@ def plan(
                     manifest = direct_manifest_shots(
                         existing,
                         plan_config,
-                        project.load_analysis(),
+                        analysis,
                         lyrics_text,
                         style_text,
                         shots_llm if shots_llm is not None else llm,
@@ -947,7 +950,7 @@ def plan(
                         if phase == "treatment":
                             manifest = build_treatment(
                                 plan_config,
-                                project.load_analysis(),
+                                analysis,
                                 lyrics_text,
                                 style_text,
                                 llm,
@@ -959,7 +962,7 @@ def plan(
                         else:
                             manifest = build_manifest(
                                 plan_config,
-                                project.load_analysis(),
+                                analysis,
                                 lyrics_text,
                                 style_text,
                                 llm,
@@ -970,7 +973,62 @@ def plan(
                                 on_milestone=on_milestone,
                                 prompt_event_sink=prompt_event_sink,
                             )
+            is_transient_style_override = (
+                video_style is not None and video_style is not project.config.planning.video_style
+            )
+            if phase != "treatment" and not is_transient_style_override and plan_config.auto_tune:
+                standard_tune_ctx = (analysis, lyrics_text, style_text)
         project.save_manifest(manifest)
+        # Persist auto-tuned planning.max_lipsync_share only after manifest.json is safely saved,
+        # only when shots were planned (never during treatment-only), and only without a transient
+        # one-shot video_style override so disk config is never clobbered or prematurely locked.
+        if standard_tune_ctx is not None:
+            tune_analysis, tune_lyrics, tune_style = standard_tune_ctx
+            cfg_path = project.root / CONFIG_FILENAME
+            try:
+                if cfg_path.is_file() and not cfg_path.is_symlink():
+                    disk_cfg = load_config(cfg_path)
+                    same_inputs = (
+                        disk_cfg.auto_tune
+                        and disk_cfg.mode is ProjectMode.STANDARD
+                        and (
+                            disk_cfg.planning.max_lipsync_share,
+                            disk_cfg.planning.video_style,
+                            disk_cfg.music.genre,
+                            disk_cfg.title,
+                            disk_cfg.inputs.lyrics,
+                            disk_cfg.inputs.style,
+                            disk_cfg.inputs.mix,
+                        )
+                        == (
+                            plan_config.planning.max_lipsync_share,
+                            plan_config.planning.video_style,
+                            plan_config.music.genre,
+                            plan_config.title,
+                            plan_config.inputs.lyrics,
+                            plan_config.inputs.style,
+                            plan_config.inputs.mix,
+                        )
+                    )
+                    if same_inputs:
+                        _, disk_tuned = tuning_mod.tune_config_for_planning(
+                            disk_cfg, tune_analysis, lyrics_text=tune_lyrics, style_text=tune_style
+                        )
+                        share_adjs = [
+                            a
+                            for a in disk_tuned
+                            if a.applied and a.key == "planning.max_lipsync_share"
+                        ]
+                        if share_adjs and tuning_mod.apply_adjustments_to_yaml(
+                            cfg_path, share_adjs
+                        ):
+                            project.config.planning.max_lipsync_share = share_adjs[0].recommended
+            except (ConfigError, OSError) as exc:
+                log.warning(
+                    "Could not persist auto-tuned planning.max_lipsync_share to %s: %s",
+                    cfg_path,
+                    exc,
+                )
     return project, manifest
 
 
