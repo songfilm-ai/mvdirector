@@ -133,6 +133,7 @@ from mvdirector.retry import (
     classify_video_lipsync_failure,
     detect_model_limit,
     is_escalation_chain_exhausted,
+    is_hero_shot,
     is_vision_unretryable_failure,
     is_vision_unverified_check,
     model_limit_info,
@@ -3579,7 +3580,33 @@ class ShotRunner:
                 _MAX_INFRA_RETRIES_PER_SHOT,
             )
             return True
-        return qc_consumed >= state.attempts_allowed
+        if qc_consumed < state.attempts_allowed:
+            return False
+        # Allow up to 2 extra hero-escalation VIDEO slots when a hero shot still has an eligible
+        # ``hero_only=True`` profile tier remaining (never overrides explicit 1-attempt caps or
+        # interactive redos, and never steals a slot for pending_strategy / director_note).
+        rules = self._project.config.retry.profile_escalations
+        hero_rules = [r for r in rules if getattr(r, "hero_only", False)]
+        cycle_budget = state.attempts_allowed - state.strategy_reset_through
+        max_vid = self._project.config.retry.max_video_attempts
+        if (
+            kind is AssetKind.VIDEO
+            and hero_rules
+            and self._project.config.retry.max_attempts > 1
+            and (max_vid is None or max_vid > 1)
+            and cycle_budget > 1
+            and state.pending_strategy is None
+            and not (state.director_note and state.director_note.strip())
+            and qc_consumed < state.attempts_allowed + 2
+            and is_hero_shot(shot, opening_seconds=self._project.config.planning.opening_seconds)
+            and not self._escalation_chain_exhausted(shot, kind, state)
+        ):
+            with suppress(ConfigError):
+                cur_prof = self._resolve_profile(shot, kind, apply_legacy_lipsync_rescue=False)
+                nxt_pid = self._available_escalation(shot, kind, cur_prof)
+                if nxt_pid is not None and any(nxt_pid in r.to_profiles for r in hero_rules):
+                    return False
+        return True
 
     @staticmethod
     def _same_error_twice(state: AssetState, attempt: Attempt) -> bool:
@@ -6114,10 +6141,11 @@ class ShotRunner:
             if shot.still.is_reviewer_approved or shot.still_restarts >= retry.max_still_restarts:
                 return False
             shot.still_restarts += 1
-            budget = self._project.config.attempt_budget(shot.start)
+            still_budget = self._project.config.attempt_budget(shot.start, kind=AssetKind.STILL)
+            video_budget = self._project.config.attempt_budget(shot.start, kind=AssetKind.VIDEO)
             clean_note = (note or "").strip() or "Video retry requested Frame 1 regeneration."
-            shot.still.reset(budget, note=clean_note, keep_override=True)
-            state.reset(budget, supersede=True)
+            shot.still.reset(still_budget, note=clean_note, keep_override=True)
+            state.reset(video_budget, supersede=True)
             self._persist_manifest(shot.id)
         self._emit(
             RunEvent(
@@ -6203,6 +6231,9 @@ class ShotRunner:
             after_fallback=after_fallback,
             policy_allows=router.allows,
             capability_check=_escalation_eligible,
+            is_hero=is_hero_shot(
+                shot, opening_seconds=self._project.config.planning.opening_seconds
+            ),
         )
 
     def _escalation_chain_exhausted(
@@ -6245,6 +6276,9 @@ class ShotRunner:
                         effective_requires_audio=req_audio,
                         allow_audio_only=req_audio,
                     )
+                ),
+                is_hero=is_hero_shot(
+                    shot, opening_seconds=self._project.config.planning.opening_seconds
                 ),
             )
         return False
@@ -7868,7 +7902,9 @@ class ShotRunner:
                     allow_bible_prop_lookup=True,
                     avoid_prop_ids=avoid_props or None,
                 )
-                shot.still.reset(self._project.config.attempt_budget(shot.start))
+                shot.still.reset(
+                    self._project.config.attempt_budget(shot.start, kind=AssetKind.STILL)
+                )
                 shot.still.prompt_override = None
                 shot.still.param_overrides = {}
             except BaseException:
@@ -7913,7 +7949,10 @@ class ShotRunner:
         with self._manifest_lock:
             ctx.restored = True  # committed; must not roll back
             # The lip-sync clips animate the replaced singer still, not the new cutaway.
-            state.reset(self._project.config.attempt_budget(shot.start), supersede=True)
+            state.reset(
+                self._project.config.attempt_budget(shot.start, kind=AssetKind.VIDEO),
+                supersede=True,
+            )
             state.prompt_override = None
             state.param_overrides = {}
             shot.review = Review()
@@ -8073,7 +8112,10 @@ class ShotRunner:
             # Retire the lip-sync takes: they are not candidates for the performance shot, and
             # an INITIAL take opened after an earlier still replacement would otherwise be read
             # as the fallback boundary, pulling a lip-sync clip into the performance pass.
-            state.reset(self._project.config.attempt_budget(shot.start), supersede=True)
+            state.reset(
+                self._project.config.attempt_budget(shot.start, kind=AssetKind.VIDEO),
+                supersede=True,
+            )
             state.prompt_override = None
             state.param_overrides = {}
             shot.review = Review()
@@ -8139,8 +8181,9 @@ class ShotRunner:
             if shot.still_restarts >= retry.max_still_restarts:
                 return False
             shot.still_restarts += 1
-            budget = self._project.config.attempt_budget(shot.start)
-            shot.still.reset(budget, keep_override=True)
+            still_budget = self._project.config.attempt_budget(shot.start, kind=AssetKind.STILL)
+            video_budget = self._project.config.attempt_budget(shot.start, kind=AssetKind.VIDEO)
+            shot.still.reset(still_budget, keep_override=True)
             note_parts = [
                 part.strip()
                 for part in (trigger_check.detail, trigger_check.fix_hint or "")
@@ -8154,7 +8197,7 @@ class ShotRunner:
                     "fix in still: "
                 )
                 shot.still.director_note = prefix + " ".join(note_parts)
-            state.reset(budget, supersede=True)
+            state.reset(video_budget, supersede=True)
             self._persist_manifest(shot.id)
         self._emit(
             RunEvent(
@@ -8198,8 +8241,42 @@ class ShotRunner:
             return False
         with suppress(ConfigError):
             current_profile = self._resolve_profile(shot, kind, apply_legacy_lipsync_rescue=False)
-            if self._available_escalation(shot, kind, current_profile) is not None:
+            available_escalation = self._available_escalation(shot, kind, current_profile)
+            if available_escalation is not None:
                 return False
+            # Let the hard per-shot USD cap take precedence over soft plateau/diminishing bailout
+            # so exhausted_reason="qc_cost_limit" is recorded and paid fallbacks stay blocked.
+            if self._project.config.retry.max_qc_cost_per_shot_usd is not None:
+                preview_plan = self._preview_plan(
+                    shot,
+                    kind,
+                    can_repair=can_repair,
+                    available_escalation=available_escalation,
+                )
+                attempt_profile = self._profile_for_plan(shot, kind, preview_plan, current_profile)
+                _, cost_block = self._qc_cost_budget_check(
+                    shot, kind, state, preview_plan, attempt_profile
+                )
+                if cost_block is not None:
+                    return False
+        diminishing_fn = (
+            self._policy.is_diminishing_return
+            if isinstance(self._policy, RetryPolicy)
+            else getattr(self._policy, "is_diminishing_return", None)
+        )
+        if (
+            kind is AssetKind.VIDEO
+            and callable(diminishing_fn)
+            and diminishing_fn(state, kind, after_fallback=after_fallback) is True
+        ):
+            log.warning(
+                "%s %s: diminishing QC return detected after %d attempts (score gain below "
+                "threshold); stopping retries early and selecting best attempt",
+                shot.id,
+                kind.value,
+                len(state.attempts),
+            )
+            return True
         if not self._policy.is_plateaued(state, after_fallback=after_fallback):
             return False
         log.warning(
@@ -8415,9 +8492,10 @@ class ShotRunner:
                 # still passes; left EXHAUSTED, it would never be rendered from the new still.
                 # Capped, so a shot that keeps failing goes to review instead of cycling.
                 shot.still_restarts += 1
-                budget = self._project.config.attempt_budget(shot.start)
-                shot.still.reset(budget, keep_override=True)
-                state.reset(budget, supersede=True)
+                still_budget = self._project.config.attempt_budget(shot.start, kind=AssetKind.STILL)
+                video_budget = self._project.config.attempt_budget(shot.start, kind=AssetKind.VIDEO)
+                shot.still.reset(still_budget, keep_override=True)
+                state.reset(video_budget, supersede=True)
             self._persist_manifest(shot.id)
         # A restart is not an exhaustion: the shot is pending again, not queued for review.
         self._emit(

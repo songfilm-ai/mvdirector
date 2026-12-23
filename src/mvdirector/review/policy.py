@@ -255,21 +255,23 @@ def reject(
     if attempts is not None and (isinstance(attempts, bool) or attempts < 1):
         raise ValueError("attempts must be a positive integer")
     shot = manifest.shot(shot_id)
-    default_extra = config.attempt_budget(shot.start)
-    extra = attempts if attempts is not None else default_extra
+    still_budget = config.attempt_budget(shot.start, kind=AssetKind.STILL)
+    video_budget = config.attempt_budget(shot.start, kind=AssetKind.VIDEO)
     if target is AssetKind.STILL:
+        extra = attempts if attempts is not None else still_budget
         # A reviewer-rejected still starts fresh, like regenerate_still: a stale automatic
         # restart count would otherwise block the new still's own restart.
         shot.still_restarts = 0
         shot.still.reset(extra, note, supersede=True, reviewer_reset=True)
         # The old clips animate the rejected still; they must not come back for the new one.
-        shot.video.reset(default_extra, supersede=True, reviewer_reset=True)
+        shot.video.reset(video_budget, supersede=True, reviewer_reset=True)
     else:
+        extra = attempts if attempts is not None else video_budget
         replace_still = not config.retry.keep_still_on_video_fail
         shot.video.reset(extra, note, supersede=replace_still, reviewer_reset=True)
         if replace_still:
             shot.still_restarts = 0
-            shot.still.reset(default_extra, supersede=True, reviewer_reset=True)
+            shot.still.reset(still_budget, supersede=True, reviewer_reset=True)
     # The decision is recorded on the old review; the runner clears it on regeneration, so the
     # durable count is what reports read.
     shot.rejection_count += 1

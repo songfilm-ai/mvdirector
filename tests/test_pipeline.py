@@ -485,8 +485,11 @@ def test_transient_timeout_errors_retry_up_to_attempts_allowed(planned, sample_p
 def _fallback_run(planned, sample_png, *, fallback):
     project, manifest = planned
     project.config.retry.lipsync_fallback = fallback
+    project.config.retry.max_video_attempts = 4
+    project.config.retry.diminishing_return_min_delta = 0.0
     shot = manifest.shot("s002")
     shot.type = ShotType.LIPSYNC
+    shot.video.attempts_allowed = 4
     fake = FakeComfy(png=sample_png, mp4=b"video")
     video_gate = ScriptedGate([False] * 4 + [True])
     events = []
@@ -565,10 +568,13 @@ def _singing_take(score, *, lipsync_ok=False, vision_ok=True):
 
 def _lipsync_run(planned, sample_png, reports, **retry):
     project, manifest = planned
+    project.config.retry.max_video_attempts = 4
+    project.config.retry.diminishing_return_min_delta = 0.0
     for key, value in retry.items():
         setattr(project.config.retry, key, value)
     shot = manifest.shot("s002")
     shot.type = ShotType.LIPSYNC
+    shot.video.attempts_allowed = 4
     events = []
     runner = _runner(
         project,

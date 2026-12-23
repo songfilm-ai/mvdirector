@@ -251,6 +251,31 @@ def _open_qc_llm(project: Project, primary_llm: LLMClient | None) -> Iterator[LL
         yield qc_llm
 
 
+@contextmanager
+def _open_retry_llm(
+    project: Project,
+    primary_llm: LLMClient | None,
+    qc_llm: LLMClient | None = None,
+) -> Iterator[LLMClient | None]:
+    """Yield dedicated ``retry.llm`` (reusing primary/QC client when identical), else primary."""
+    retry_cfg = project.config.retry.llm
+    if retry_cfg is None:
+        yield primary_llm
+        return
+    if primary_llm is not None and retry_cfg == project.config.llm:
+        yield primary_llm
+        return
+    if (
+        qc_llm is not None
+        and project.config.qc.llm is not None
+        and retry_cfg == project.config.qc.llm
+    ):
+        yield qc_llm
+        return
+    with _close_llm(_build_project_llm(project, retry_cfg)) as retry_llm:
+        yield retry_llm
+
+
 def _resolve_audio_llm_config(config: ProjectConfig) -> LLMConfig | None:
     """Return the audio-capable LLM config for native MP3 listening, or None if not configured."""
     if config.planning.audio_listen == "never":
@@ -553,9 +578,13 @@ def validate_project(
             _check_llm_config,
         )
     qc_extra = project.config.qc.llm if project.config.qc.vision_enabled else None
+    retry_extra = project.config.retry.llm
+    if retry_extra is not None and retry_extra in (llm_config, qc_extra):
+        retry_extra = None
     audio_extra = _resolve_audio_llm_config(project.config)
     extra_llms: list[tuple[str, LLMConfig | None]] = [
         ("Vision QC LLM", qc_extra),
+        ("Retry LLM", retry_extra),
         ("Audio listen LLM", audio_extra if audio_extra is not qc_extra else None),
     ]
     for label_prefix, extra_cfg in extra_llms:
@@ -583,6 +612,9 @@ class LLMCheckOutcome:
     qc_provider: str | None = None
     qc_model: str | None = None
     qc_result: LLMCheckResult | None = None
+    retry_provider: str | None = None
+    retry_model: str | None = None
+    retry_result: LLMCheckResult | None = None
 
     @property
     def vision_failed(self) -> bool:
@@ -593,7 +625,8 @@ class LLMCheckOutcome:
     def ok(self) -> bool:
         primary_ok = not self.enabled or bool(self.result and self.result.json_ok)
         qc_ok = self.qc_result is None or bool(self.qc_result.json_ok)
-        return primary_ok and qc_ok and not self.vision_failed
+        retry_ok = self.retry_result is None or bool(self.retry_result.json_ok)
+        return primary_ok and qc_ok and retry_ok and not self.vision_failed
 
 
 def check_llm(project_dir: ProjectRef, skip_image: bool = False) -> LLMCheckOutcome:
@@ -601,6 +634,7 @@ def check_llm(project_dir: ProjectRef, skip_image: bool = False) -> LLMCheckOutc
     project = open_project(project_dir)
     config = project.config.llm
     qc_cfg = project.config.qc.llm
+    retry_cfg = project.config.retry.llm
     outcome = LLMCheckOutcome(config.provider, config.model, config.enabled)
     qc_explicitly_disabled = qc_cfg is not None and not qc_cfg.enabled
     outcome.vision_needed = project.config.qc.vision_enabled and not qc_explicitly_disabled
@@ -617,6 +651,19 @@ def check_llm(project_dir: ProjectRef, skip_image: bool = False) -> LLMCheckOutc
         with _close_llm(_build_project_llm(project, qc_cfg)) as qc_client:
             if qc_client is not None:
                 outcome.qc_result = run_llm_check(qc_client, check_vision=outcome.tested_images)
+    if (
+        retry_cfg is not None
+        and retry_cfg.enabled
+        and retry_cfg != config
+        and not (
+            qc_cfg is not None and qc_cfg.enabled and outcome.vision_needed and retry_cfg == qc_cfg
+        )
+    ):
+        outcome.retry_provider = retry_cfg.provider
+        outcome.retry_model = retry_cfg.model
+        with _close_llm(_build_project_llm(project, retry_cfg)) as retry_client:
+            if retry_client is not None:
+                outcome.retry_result = run_llm_check(retry_client, check_vision=False)
     return outcome
 
 
@@ -1737,10 +1784,11 @@ def attach_shot_sketch(
             shot.sketch_image = None
             shot.sketch_guidance = ""
             if reset_still:
-                budget = project.config.attempt_budget(shot.start)
+                still_budget = project.config.attempt_budget(shot.start, kind=AssetKind.STILL)
+                video_budget = project.config.attempt_budget(shot.start, kind=AssetKind.VIDEO)
                 shot.still_restarts = 0
-                shot.still.reset(budget, supersede=True, reviewer_reset=True)
-                shot.video.reset(budget, supersede=True, reviewer_reset=True)
+                shot.still.reset(still_budget, supersede=True, reviewer_reset=True)
+                shot.video.reset(video_budget, supersede=True, reviewer_reset=True)
         return None
     if image is None:
         raise ConfigError("Provide a sketch image path or pass clear=True.")
@@ -1766,10 +1814,11 @@ def attach_shot_sketch(
             # The old guidance described the replaced sketch, not this one.
             shot.sketch_guidance = ""
         if reset_still:
-            budget = project.config.attempt_budget(shot.start)
+            still_budget = project.config.attempt_budget(shot.start, kind=AssetKind.STILL)
+            video_budget = project.config.attempt_budget(shot.start, kind=AssetKind.VIDEO)
             shot.still_restarts = 0
-            shot.still.reset(budget, supersede=True, reviewer_reset=True)
-            shot.video.reset(budget, supersede=True, reviewer_reset=True)
+            shot.still.reset(still_budget, supersede=True, reviewer_reset=True)
+            shot.video.reset(video_budget, supersede=True, reviewer_reset=True)
     return dst
 
 
@@ -2122,7 +2171,11 @@ def generate(
             )
         effective_kinds = [k for k in effective_kinds if k is not AssetKind.VIDEO]
 
-    with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
+    with (
+        _close_llm(_build_project_llm(project)) as llm,
+        _open_qc_llm(project, llm) as qc_llm,
+        _open_retry_llm(project, llm, qc_llm) as retry_llm,
+    ):
         active_shots = [
             s for s in manifest.shots if selected_shots is None or s.id in selected_shots
         ]
@@ -2280,6 +2333,11 @@ def generate(
                     qc_llm if qc_llm is not llm else None,
                     "set qc.vision_enabled: false (or remove qc.llm) to run without Vision QC",
                 ),
+                (
+                    "retry language model",
+                    retry_llm if (retry_llm is not llm and retry_llm is not qc_llm) else None,
+                    "remove retry.llm (or set retry.llm.enabled: false) to use default retries",
+                ),
             ):
                 if active_llm is not None:
                     # Fail before any GPU time is spent, not as a stream of skipped checks
@@ -2302,7 +2360,7 @@ def generate(
                     skipped_checks=result.skipped_checks,
                 )
             )
-            policy = RetryPolicy(project.config.retry, project.config.seed, llm)
+            policy = RetryPolicy(project.config.retry, project.config.seed, retry_llm)
             budget = _build_run_budget(
                 project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
             )
@@ -2548,7 +2606,11 @@ def regenerate_still(
     ):
         names.append("flf2v")
 
-    with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
+    with (
+        _close_llm(_build_project_llm(project)) as llm,
+        _open_qc_llm(project, llm) as qc_llm,
+        _open_retry_llm(project, llm, qc_llm) as retry_llm,
+    ):
         templates, router = _load_templates_and_router(project, names)
         if strategy == "repair":
             _resolve_still_repair_template(router, templates, shot, manifest, draft=draft)
@@ -2572,6 +2634,11 @@ def regenerate_still(
                 qc_llm if qc_llm is not llm else None,
                 "set qc.vision_enabled: false (or remove qc.llm) to run without Vision QC",
             ),
+            (
+                "retry language model",
+                retry_llm if (retry_llm is not llm and retry_llm is not qc_llm) else None,
+                "remove retry.llm (or set retry.llm.enabled: false) to use default retries",
+            ),
         ):
             if active_llm is not None:
                 try:
@@ -2592,7 +2659,7 @@ def regenerate_still(
                     skipped_checks=result.skipped_checks,
                 )
             )
-            policy = RetryPolicy(project.config.retry, project.config.seed, llm)
+            policy = RetryPolicy(project.config.retry, project.config.seed, retry_llm)
             budget = _build_run_budget(
                 project, max_gpu_seconds=max_gpu_seconds, max_wall_seconds=max_wall_seconds
             )
@@ -2652,7 +2719,7 @@ def regenerate_still(
                     extra = (
                         attempts
                         if attempts is not None
-                        else project.config.attempt_budget(target_shot.start)
+                        else project.config.attempt_budget(target_shot.start, kind=AssetKind.STILL)
                     )
                     target_shot.still_restarts = 0
                     target_shot.still.reset(
@@ -2674,7 +2741,7 @@ def regenerate_still(
                     cleaned_override = prompt_override.strip()
                     update_shot_spec(target_shot, still_scene=cleaned_override)
                 target_shot.video.reset(
-                    project.config.attempt_budget(target_shot.start),
+                    project.config.attempt_budget(target_shot.start, kind=AssetKind.VIDEO),
                     supersede=True,
                     reviewer_reset=True,
                 )

@@ -37,13 +37,13 @@ def manifest(config, analysis):
     return build_manifest(config, analysis, "lyrics", "style", llm=None)
 
 
-def _report(passed, score, hint=None):
+def _report(passed, score, hint=None, *, check_name="lipsync"):
     checks = (
         []
         if passed
         else [
             CheckResult(
-                name="lipsync",
+                name=check_name,
                 status=CheckStatus.FAILED,
                 hard=True,
                 detail="out of sync",
@@ -54,7 +54,9 @@ def _report(passed, score, hint=None):
     return QCReport(passed=passed, score=score, checks=checks)
 
 
-def _record(state, passed, score=0.9, hint=None, strategy=RetryStrategy.INITIAL):
+def _record(
+    state, passed, score=0.9, hint=None, strategy=RetryStrategy.INITIAL, *, check_name="lipsync"
+):
     number = len(state.attempts) + 1
     state.attempts.append(
         Attempt(
@@ -63,7 +65,7 @@ def _record(state, passed, score=0.9, hint=None, strategy=RetryStrategy.INITIAL)
             seed=number,
             prompt="p",
             path=f"a{number}.mp4",
-            qc=_report(passed, score, hint),
+            qc=_report(passed, score, hint, check_name=check_name),
         )
     )
     if passed:
@@ -84,10 +86,34 @@ def test_strategies_escalate_in_configured_order(config, manifest):
     policy = RetryPolicy(config.retry, config.seed, llm=None)
     shot = manifest.shots[1]
     seen = []
+    # Deterministic lipsync motion simplification bypasses LLM on lipsync-only fails;
+    # this test exercises generic LLM/hint rewrite ordering so use a non-lipsync check.
     for _ in range(5):
         plan = policy.prepare(shot, AssetKind.VIDEO)
         seen.append(plan.strategy)
-        _record(shot.video, False, 0.2, hint="Keep the face frontal.", strategy=plan.strategy)
+        number = len(shot.video.attempts) + 1
+        shot.video.attempts.append(
+            Attempt(
+                number=number,
+                strategy=plan.strategy,
+                seed=number,
+                prompt="p",
+                path=f"a{number}.mp4",
+                qc=QCReport(
+                    passed=False,
+                    score=0.2,
+                    checks=[
+                        CheckResult(
+                            name="temporal",
+                            status=CheckStatus.FAILED,
+                            hard=True,
+                            detail="flicker",
+                            fix_hint="Keep the face frontal.",
+                        )
+                    ],
+                ),
+            )
+        )
     assert seen == [
         RetryStrategy.INITIAL,
         RetryStrategy.NEW_SEED,
@@ -144,6 +170,7 @@ def test_rewrite_uses_llm_with_failure_reasons(config, manifest):
     llm = RewritingLLM()
     policy = RetryPolicy(config.retry, config.seed, llm)
     shot = manifest.shots[1]
+    shot.type = ShotType.PERFORMANCE
     _record(shot.video, False, hint="Keep the face frontal.")
     _record(shot.video, False, hint="Keep the face frontal.")
     plan = policy.prepare(shot, AssetKind.VIDEO)
@@ -155,6 +182,7 @@ def test_rewrite_uses_llm_with_failure_reasons(config, manifest):
 def test_rewrite_falls_back_to_hints_when_llm_fails(config, manifest):
     policy = RetryPolicy(config.retry, config.seed, RewritingLLM(fail=True))
     shot = manifest.shots[1]
+    shot.type = ShotType.PERFORMANCE
     _record(shot.video, False, hint="Keep the face frontal.")
     _record(shot.video, False, hint="Keep the face frontal.")
     policy.prepare(shot, AssetKind.VIDEO)
@@ -240,7 +268,9 @@ def test_reject_video_resets_it_and_escalates_shot_type(config, manifest):
 
     review.reject(manifest, rejected.id, "eyes look wrong", AssetKind.VIDEO, config)
     assert rejected.video.status is AssetStatus.PENDING
-    assert rejected.video.attempts_allowed == 1 + config.attempt_budget(rejected.start)
+    assert rejected.video.attempts_allowed == 1 + config.attempt_budget(
+        rejected.start, kind=AssetKind.VIDEO
+    )
     assert rejected.video.director_note == "eyes look wrong"
     assert rejected.still.status is AssetStatus.PASSED
     assert not review.is_ready(rejected)
@@ -335,7 +365,14 @@ def test_fallback_reset_restarts_the_strategy_ladder_and_scopes_best_attempt(con
         seen.append(plan.strategy)
         if i == 0:
             assert shot.video.param_overrides == {}
-        _record(shot.video, False, 0.4 + i * 0.05, hint="Steady camera.", strategy=plan.strategy)
+        _record(
+            shot.video,
+            False,
+            0.4 + i * 0.05,
+            hint="Steady camera.",
+            strategy=plan.strategy,
+            check_name="temporal",
+        )
 
     assert seen == [
         RetryStrategy.INITIAL,

@@ -23,6 +23,7 @@ from mvdirector.llm import LLMClient, text_block
 from mvdirector.models import (
     Analysis,
     AnalyzedChapter,
+    AssetKind,
     AssetState,
     AudioSlice,
     CameraAnglePreset,
@@ -545,8 +546,12 @@ def build_mix_manifest(
                         head_handle=0.0,
                     ),
                     num_frames=num_frames,
-                    still=AssetState(attempts_allowed=config.attempt_budget(sample_start)),
-                    video=AssetState(attempts_allowed=config.attempt_budget(sample_start)),
+                    still=AssetState(
+                        attempts_allowed=config.attempt_budget(sample_start, kind=AssetKind.STILL)
+                    ),
+                    video=AssetState(
+                        attempts_allowed=config.attempt_budget(sample_start, kind=AssetKind.VIDEO)
+                    ),
                 )
             )
 

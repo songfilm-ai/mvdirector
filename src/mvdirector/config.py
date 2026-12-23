@@ -60,6 +60,7 @@ from mvdirector.dotenv import (
 )
 from mvdirector.errors import ConfigError
 from mvdirector.models import (
+    AssetKind,
     Framing,
     ProjectMode,
     RetryStrategy,
@@ -1713,6 +1714,17 @@ class VideoQCConfig(_Section):
         default_factory=lambda: [Framing.CLOSE_UP, Framing.MEDIUM_CLOSE, Framing.MEDIUM],
         description="Mouths are too small to measure in wider shots.",
     )
+    lipsync_min_active_vocal_ratio: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Minimum share of frames with active vocal energy required before scoring lip-sync; "
+            "below this threshold lip-sync is skipped so instrumental or breath bars do not "
+            "trigger false retries (0 disables)."
+        ),
+    )
     face_presence_min: float = 0.90
     identity_sample_seconds: float = 0.5
     identity_hard_min: float = 0.25
@@ -1789,6 +1801,7 @@ class VideoQCConfig(_Section):
         "color_drift_chroma_max",
         "mouth_leak_delta_max",
         "mouth_leak_std_max",
+        "lipsync_min_active_vocal_ratio",
         "vision_spec_soft_pass_min",
         mode="before",
     )
@@ -2127,6 +2140,13 @@ class ProfileEscalationRule(_Section):
     to_profiles: list[str] = Field(min_length=1)
     min_failures: int = Field(default=1, ge=1)
     exhaust_after_chain: bool = False
+    hero_only: bool = Field(
+        default=False,
+        description=(
+            "When true, only hero shots (opening window, explicit hero class, chorus/hook "
+            "close-up/medium-close, or intensity >= 0.85) escalate through this rule."
+        ),
+    )
 
     @field_validator("min_failures", mode="before")
     @classmethod
@@ -2159,6 +2179,32 @@ class ProfileEscalationRule(_Section):
 
 class RetryConfig(_Section):
     max_attempts: int = Field(default=4, ge=1)
+    max_video_attempts: int | None = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description=(
+            "Maximum autonomous generation attempts for video clips (1 initial + 1 smart retry "
+            "by default). When null, falls back to max_attempts."
+        ),
+    )
+    diminishing_return_min_delta: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Minimum QC score gain required between consecutive failed video attempts to keep "
+            "retrying automatically (0 disables)."
+        ),
+    )
+    llm: LLMConfig | None = Field(
+        default=None,
+        description=(
+            "Optional separate lightweight LLM configuration for structured retry prompt "
+            "rewrites. Defaults to top-level llm when null."
+        ),
+    )
     opening_extra_attempts: int = Field(
         default=2,
         ge=0,
@@ -2307,6 +2353,8 @@ class RetryConfig(_Section):
     profile_escalations: list[ProfileEscalationRule] = Field(default_factory=list)
 
     @field_validator(
+        "max_video_attempts",
+        "diminishing_return_min_delta",
         "opening_extra_attempts",
         "max_still_restarts",
         "max_gpu_seconds_per_run",
@@ -2638,15 +2686,28 @@ class ProjectConfig(_Section):
                 )
         return self
 
-    def attempt_budget(self, start: float) -> int:
-        """Attempts granted to a shot starting at ``start``: retry.max_attempts, plus
-        retry.opening_extra_attempts inside the planning.opening_seconds hook window.
+    def attempt_budget(self, start: float, *, kind: AssetKind | None = None) -> int:
+        """Attempts granted to a shot starting at ``start``.
 
-        Used when a shot is planned and whenever an asset is reset for regeneration, so a
-        rejected opening shot keeps its bonus.
+        Stills (or unspecified ``kind``) use ``retry.max_attempts`` plus
+        ``retry.opening_extra_attempts`` inside ``planning.opening_seconds``. Video clips use
+        ``retry.max_video_attempts`` (falling back to ``retry.max_attempts`` when null) plus at
+        most 1 extra opening attempt when ``opening_extra_attempts > 0``.
         """
         opening = self.planning.opening_seconds
         in_opening = opening > 0.0 and start < opening
+        if kind is AssetKind.VIDEO and self.retry.max_video_attempts is not None:
+            eff_video = (
+                self.retry.max_video_attempts
+                if "max_video_attempts" in self.retry.model_fields_set
+                else min(self.retry.max_video_attempts, self.retry.max_attempts)
+            )
+            bonus = (
+                min(self.retry.opening_extra_attempts, 1)
+                if (in_opening and self.retry.max_attempts > 1)
+                else 0
+            )
+            return eff_video + bonus
         return self.retry.max_attempts + (self.retry.opening_extra_attempts if in_opening else 0)
 
 

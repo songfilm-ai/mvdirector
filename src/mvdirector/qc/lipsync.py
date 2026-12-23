@@ -189,3 +189,32 @@ def adaptive_lipsync_params(
 def is_silent(envelope: np.ndarray, floor: float = 1e-4) -> bool:
     """True when there is no vocal to sync against."""
     return envelope.size == 0 or float(envelope.max()) < floor
+
+
+def active_vocal_ratio(
+    envelope: np.ndarray,
+    *,
+    floor: float = 0.01,
+    relative_ratio: float = 0.12,
+) -> float:
+    """Fraction of frames carrying active vocal energy above ``max(floor, ref_peak * ratio)``.
+
+    Uses an absolute stem-bleed floor (``0.01``, -40 dBFS) paired with ``relative_ratio`` against
+    the 95th-percentile frame energy (``ref_peak``) so low uniform instrumental stem bleed does not
+    register as 100% active singing, while a single belted peak does not mask soft sung phrases.
+    """
+    if envelope.size == 0:
+        return 0.0
+    # Non-finite frames (a corrupt decode) count as inactive; they must not poison the peak and
+    # turn a well-sung slice into "sparse vocal", which would skip lip-sync QC entirely.
+    finite = np.isfinite(envelope)
+    if not finite.any():
+        return 0.0
+    values = envelope[finite]
+    peak = float(values.max())
+    if peak < float(floor):
+        return 0.0
+    p95 = float(np.percentile(values, 95))
+    ref_peak = p95 if p95 > 0.0 else peak
+    threshold = max(float(floor), ref_peak * float(relative_ratio))
+    return float(np.count_nonzero(values >= threshold) / envelope.size)
