@@ -369,6 +369,20 @@ class Project:
             yield manifest
             self.save_manifest(manifest)
 
+    @contextmanager
+    def edit_manifest_metadata(self, *, lock_wait_seconds: float = 0.0) -> Iterator[Manifest]:
+        """Acquire the run lock, load the manifest, and persist JSON metadata without pushing media.
+
+        Use only for metadata-only mutations (such as review decisions or visual-bible text edits)
+        that create no new media files. Asset-writing callers must continue using
+        ``save_manifest()`` / ``edit_manifest()`` so assets are published before the manifest.
+        """
+        with self.acquire_run_lock(wait_seconds=lock_wait_seconds):
+            manifest = self.load_manifest()
+            yield manifest
+            manifest.updated_at = utc_now()
+            self.state.save_manifest(manifest)
+
     @overload
     def merge_shot_updates(
         self,

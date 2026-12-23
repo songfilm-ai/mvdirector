@@ -70,12 +70,15 @@ from mvdirector.models import (
     Character,
     CheckResult,
     ContinuityMode,
+    ConversionLockReason,
     Framing,
     ImageRole,
     Manifest,
     ModelLimitInfo,
     QCReport,
     ReferenceSet,
+    RescueOption,
+    RescueSuggestion,
     RetryStrategy,
     Review,
     ReviewDecision,
@@ -1702,7 +1705,9 @@ class ShotRunner:
                 ):
                     return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
                 return None, shot.id
-            if item_kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(shot, state):
+            if item_kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(
+                shot, state, suggest_rescue=not qc_cost_limit
+            ):
                 return None, shot.id
             if qc_cost_limit:
                 # Per-shot QC retry spend cap reached: stop immediately without paid fallbacks.
@@ -1745,7 +1750,13 @@ class ShotRunner:
                 elif self._fall_back_to_performance(shot, state):
                     return _WorkItem(shot=shot, kind=AssetKind.VIDEO), None
             inferred_limit = self._infer_exhausted_model_limit(shot, item_kind, state)
-            self._mark_exhausted(shot, item_kind, state, model_limit=inferred_limit)
+            self._mark_exhausted(
+                shot,
+                item_kind,
+                state,
+                model_limit=inferred_limit,
+                suggest_rescue=True,
+            )
             if (
                 item_kind is AssetKind.STILL
                 and kind is AssetKind.VIDEO
@@ -3488,6 +3499,7 @@ class ShotRunner:
             params={"handoff_source": prev_video.path, "handoff_frame": frame_index},
             path=self._project.rel(destination),
             qc=QCReport(passed=True, score=1.0),
+            rendered_shot_type=shot.type,
         )
         with self._manifest_lock:
             shot.audio_slice.start = round(shot.start, 3)
@@ -4315,6 +4327,7 @@ class ShotRunner:
             prompt=end_prompt,
             strategy=RetryStrategy.REPAIR_STILL,
             profile_id=repair_profile.profile_id if repair_profile is not None else None,
+            rendered_shot_type=shot.type,
         )
         leased_client: ComfyClient | None = None
         lease_handle: AbstractContextManager[ComfyClient] | str | None = None
@@ -4384,6 +4397,9 @@ class ShotRunner:
         with self._manifest_lock:
             state.status = AssetStatus.PASSED
             state.selected_attempt = attempt.number
+            state.exhausted_reason = None
+            state.model_limit = None
+            state.suggested_rescue = None
             self._persist_manifest(shot.id)
         if kind is AssetKind.STILL:
             end_path = self._maybe_generate_end_frame(
@@ -4504,7 +4520,13 @@ class ShotRunner:
                             attempts_this_call = 0
                             continue
                     inferred_limit = self._infer_exhausted_model_limit(shot, kind, state)
-                    self._mark_exhausted(shot, kind, state, model_limit=inferred_limit)
+                    self._mark_exhausted(
+                        shot,
+                        kind,
+                        state,
+                        model_limit=inferred_limit,
+                        suggest_rescue=True,
+                    )
                     break
                 can_repair = (
                     kind is AssetKind.STILL and self._still_repair_template(shot) is not None
@@ -4531,7 +4553,7 @@ class ShotRunner:
                         cost_block,
                     )
                     if kind is AssetKind.VIDEO and self._keep_vision_passing_singing_take(
-                        shot, state
+                        shot, state, suggest_rescue=False
                     ):
                         break
                     self._mark_exhausted(shot, kind, state, qc_cost_limit=True)
@@ -5356,6 +5378,7 @@ class ShotRunner:
             prompt=prompt,
             params=dict(state.param_overrides),
             profile_id=profile_id,
+            rendered_shot_type=shot.type,
             resolved_intent_digest=(
                 compiled.resolved_intent_digest if compiled is not None else None
             ),
@@ -8013,37 +8036,61 @@ class ShotRunner:
         rel = [round(b - start, 4) for b in beats if start <= b <= end]
         return rel if len(rel) >= 2 else None
 
-    def _can_become_cutaway(self, shot: Shot) -> bool:
+    @staticmethod
+    def _conversion_lock_reason(shot: Shot) -> ConversionLockReason | None:
+        """Return why automatic shot-type conversion is blocked for ``shot``, or ``None``."""
+        still_locked = shot.still.is_reviewer_approved
+        type_locked = shot.user_locked_type
+        if still_locked and type_locked:
+            return "both"
+        if still_locked:
+            return "reviewer_approved_still"
+        if type_locked:
+            return "user_locked_type"
+        return None
+
+    def _cutaway_slot_available(self, shot: Shot) -> bool:
         """True if turning ``shot`` into ``broll`` respects ``max_broll_share`` and run limits."""
-        shots = self._manifest.shots
-        pos = next((i for i, item in enumerate(shots) if item.id == shot.id), None)
-        if pos is None:
-            return False
-        planning_cfg = self._project.config.planning
-        if planning_cfg.video_style is not VideoStyle.VISUAL and (
-            planning_cfg.max_broll_share is not None
-        ):
-            if planning_cfg.max_broll_share <= 0.0:
+        with getattr(self, "_manifest_lock", nullcontext()):
+            shots = self._manifest.shots
+            pos = next((i for i, item in enumerate(shots) if item.id == shot.id), None)
+            if pos is None:
                 return False
-            total_dur = sum(s.duration for s in shots)
-            if total_dur > 0.0:
-                broll_dur = sum(
-                    s.duration for s in shots if s.type is ShotType.BROLL and s.id != shot.id
-                )
-                if (broll_dur + shot.duration) > (planning_cfg.max_broll_share * total_dur + 1e-6):
+            planning_cfg = self._project.config.planning
+            if planning_cfg.video_style is not VideoStyle.VISUAL and (
+                planning_cfg.max_broll_share is not None
+            ):
+                if planning_cfg.max_broll_share <= 0.0:
                     return False
-        run = 1
-        for step in (-1, 1):
-            at = pos + step
-            while 0 <= at < len(shots) and shots[at].type is ShotType.BROLL:
-                run += 1
-                at += step
-        return run <= 2
+                total_dur = sum(s.duration for s in shots)
+                if total_dur > 0.0:
+                    broll_dur = sum(
+                        s.duration for s in shots if s.type is ShotType.BROLL and s.id != shot.id
+                    )
+                    if (broll_dur + shot.duration) > (
+                        planning_cfg.max_broll_share * total_dur + 1e-6
+                    ):
+                        return False
+            run = 1
+            for step in (-1, 1):
+                at = pos + step
+                while 0 <= at < len(shots) and shots[at].type is ShotType.BROLL:
+                    run += 1
+                    at += step
+            return run <= 2
+
+    def _can_become_cutaway(self, shot: Shot) -> bool:
+        """True if turning ``shot`` into ``broll`` is unlocked and respects b-roll limits."""
+        if self._conversion_lock_reason(shot) is not None:
+            return False
+        return self._cutaway_slot_available(shot)
 
     def _should_rescue_weak_lipsync(self, shot: Shot, attempt: Attempt) -> bool:
         """True when smart_cutaway_rescue should replace a weak lip-sync take with a cutaway."""
         retry_cfg = self._project.config.retry
         if not retry_cfg.smart_cutaway_rescue or shot.type is not ShotType.LIPSYNC:
+            return False
+        if self._conversion_lock_reason(shot) is not None:
             return False
         if attempt.qc is None:
             return False
@@ -8172,6 +8219,8 @@ class ShotRunner:
         return None
 
     def _can_fall_back_from_lipsync(self, shot: Shot) -> bool:
+        if self._conversion_lock_reason(shot) is not None:
+            return False
         wants_broll = (
             self._project.config.retry.lipsync_fallback_mode == "broll"
             or self._is_lead_vocal_lipsync_shot(shot)
@@ -8184,6 +8233,64 @@ class ShotRunner:
             return False
         return self._can_fall_back_to_performance(shot) and self._can_afford_fallback_conversion(
             shot, prefer_broll=False
+        )
+
+    def _build_suggested_rescue(
+        self,
+        shot: Shot,
+        kind: AssetKind,
+        state: AssetState,
+        *,
+        best: Attempt | None,
+    ) -> RescueSuggestion | None:
+        """Build an opt-in rescue suggestion when creator locks blocked automatic conversion."""
+        if (
+            kind is not AssetKind.VIDEO
+            or shot.type is not ShotType.LIPSYNC
+            or not self._project.config.retry.lipsync_fallback
+            or self._shot_failed_on_background_drift(shot, state)
+        ):
+            return None
+        lock = self._conversion_lock_reason(shot)
+        if lock is None:
+            return None
+        conversion_options: list[RescueOption] = []
+        if self._can_fall_back_to_performance(shot):
+            conversion_options.append("switch_to_performance")
+        if self._can_fall_back_to_broll(shot):
+            conversion_options.append("convert_to_cutaway")
+        if not conversion_options:
+            return None
+        options: list[RescueOption] = (
+            ["keep_best_take", *conversion_options]
+            if best is not None
+            else list(conversion_options)
+        )
+        wants_broll = (
+            self._project.config.retry.lipsync_fallback_mode == "broll"
+            or self._is_lead_vocal_lipsync_shot(shot)
+        )
+        if best is not None:
+            recommended: RescueOption = "keep_best_take"
+        elif wants_broll and "convert_to_cutaway" in options and self._cutaway_slot_available(shot):
+            recommended = "convert_to_cutaway"
+        elif "switch_to_performance" in options:
+            recommended = "switch_to_performance"
+        else:
+            recommended = options[0]
+        lock_desc = {
+            "reviewer_approved_still": "its storyboard frame is reviewer-approved",
+            "user_locked_type": "its shot type is creator-locked",
+            "both": "both its storyboard frame and shot type are creator-locked",
+        }[lock]
+        return RescueSuggestion(
+            blocked_by=lock,
+            suggested_options=options,
+            recommended=recommended,
+            reason=(
+                f"Automatic shot-type conversion was skipped because {lock_desc}. "
+                "Choose whether to keep the best rendered take or convert explicitly."
+            ),
         )
 
     def _can_restart_still(self, shot: Shot) -> bool:
@@ -8212,10 +8319,16 @@ class ShotRunner:
         passed_attempt: Attempt | None = None,
     ) -> _CutawayRescueContext | None:
         """Reserve a cutaway slot under ``_manifest_lock`` and snapshot ``shot`` for rollback."""
+        if self._conversion_lock_reason(shot) is not None:
+            return None
         if not self._can_afford_fallback_conversion(shot, prefer_broll=True):
             return None
         with self._manifest_lock:
-            if not self._can_become_cutaway(shot) or not self._can_fall_back_to_broll(shot):
+            if (
+                self._conversion_lock_reason(shot) is not None
+                or not self._can_become_cutaway(shot)
+                or not self._can_fall_back_to_broll(shot)
+            ):
                 return None
             # Snapshot mutable shot fields so a failed cutaway still or exception rolls back
             # cleanly. Mutating shot.type to BROLL under _manifest_lock also reserves this
@@ -8392,7 +8505,9 @@ class ShotRunner:
         self._commit_cutaway_rescue(ctx)
         return True
 
-    def _keep_vision_passing_singing_take(self, shot: Shot, state: AssetState) -> bool:
+    def _keep_vision_passing_singing_take(
+        self, shot: Shot, state: AssetState, *, suggest_rescue: bool = True
+    ) -> bool:
         """Keep an exhausted singing shot's best take that failed only the lip-sync check.
 
         The mouth-vs-vocal measurement misreads soft, whispered and reverb-heavy vocals
@@ -8423,6 +8538,11 @@ class ShotRunner:
             state.selected_attempt = take.number
             state.clear_pending_overrides()
             state.reviewer_reset = False
+            state.suggested_rescue = (
+                self._build_suggested_rescue(shot, AssetKind.VIDEO, state, best=take)
+                if suggest_rescue
+                else None
+            )
             self._persist_manifest(shot.id)
         log.warning(
             "%s: lip-sync QC rejected every take, but attempt %d passed Vision QC, so it is kept "
@@ -8478,11 +8598,14 @@ class ShotRunner:
         if (
             not self._project.config.retry.lipsync_fallback
             or shot.type is not ShotType.LIPSYNC
+            or self._conversion_lock_reason(shot) is not None
             or not self._can_fall_back_to_performance(shot)
             or not self._can_afford_fallback_conversion(shot, prefer_broll=False)
         ):
             return False
         with self._manifest_lock:
+            if self._conversion_lock_reason(shot) is not None:
+                return False
             shot.fallback_from, shot.type = shot.type, ShotType.PERFORMANCE
             shot.singers = []
             shot.lock_mouth = True
@@ -8820,6 +8943,7 @@ class ShotRunner:
         vision_unverified: bool = False,
         qc_cost_limit: bool = False,
         approved_frame1_defect: bool = False,
+        suggest_rescue: bool = False,
     ) -> None:
         if kind is AssetKind.STILL and self._restore_prior_passing_still(shot):
             return
@@ -8850,6 +8974,16 @@ class ShotRunner:
         )
         with self._manifest_lock:
             best = state.best_attempt(beat_motion_bonus=bm_bonus)
+            suggested_rescue = (
+                self._build_suggested_rescue(shot, kind, state, best=best)
+                if (
+                    suggest_rescue
+                    and not vision_unverified
+                    and not qc_cost_limit
+                    and not approved_frame1_defect
+                )
+                else None
+            )
             state.status = AssetStatus.EXHAUSTED
             state.selected_attempt = best.number if best else None
             state.exhausted_reason = (
@@ -8861,9 +8995,12 @@ class ShotRunner:
                 if qc_cost_limit
                 else "approved_frame1_defect"
                 if approved_frame1_defect
+                else "creator_locked_conversion"
+                if suggested_rescue is not None
                 else None
             )
             state.model_limit = model_limit
+            state.suggested_rescue = suggested_rescue
             state.clear_pending_overrides()
             state.reviewer_reset = False
             wants_restart = pre_wants_restart and not shot.still.is_reviewer_approved

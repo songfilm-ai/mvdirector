@@ -3179,7 +3179,7 @@ def clean(
 def _decide(project_dir: ProjectRef, action: Callable[[Manifest, Project], object]) -> None:
     project = open_project(project_dir, pull=False)
     try:
-        with project.edit_manifest() as manifest:
+        with project.edit_manifest_metadata() as manifest:
             action(manifest, project)
     except (KeyError, ValueError) as exc:
         raise MVDError(str(exc)) from exc

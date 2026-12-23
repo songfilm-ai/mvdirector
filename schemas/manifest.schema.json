@@ -86,6 +86,32 @@
           "title": "Reviewer Approved",
           "type": "boolean"
         },
+        "reviewer_approved_attempt": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Selected attempt number at the time a reviewer approved or accepted this asset.",
+          "title": "Reviewer Approved Attempt"
+        },
+        "reviewer_approved_shot_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShotType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "ShotType at the time a reviewer approved or accepted this asset."
+        },
         "upscaled_path": {
           "anyOf": [
             {
@@ -214,6 +240,18 @@
           "default": null,
           "description": "Structured customer-facing explanation and fix choices on a model limit."
         },
+        "suggested_rescue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RescueSuggestion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Opt-in rescue hint surfaced when creator approval or type locks block auto-conversion."
+        },
         "reviewer_reset": {
           "default": false,
           "description": "True when the latest reset was initiated by a human reviewer (e.g. rejecting a shot, repairing/recreating a still, or swapping takes), so the first subsequent render is never blocked as an autonomous QC retry.",
@@ -317,6 +355,18 @@
           "default": null,
           "description": "Workflow profile id used to render this attempt.",
           "title": "Profile Id"
+        },
+        "rendered_shot_type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ShotType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "ShotType under which this attempt was rendered (immutable render-time provenance)."
         },
         "render_seconds": {
           "anyOf": [
@@ -1094,6 +1144,55 @@
       "title": "ReferenceSet",
       "type": "object"
     },
+    "RescueSuggestion": {
+      "additionalProperties": false,
+      "description": "Structured opt-in rescue choices surfaced when creator locks block auto-conversion.",
+      "properties": {
+        "blocked_by": {
+          "enum": [
+            "reviewer_approved_still",
+            "user_locked_type",
+            "both"
+          ],
+          "title": "Blocked By",
+          "type": "string"
+        },
+        "suggested_options": {
+          "items": {
+            "enum": [
+              "keep_best_take",
+              "switch_to_performance",
+              "convert_to_cutaway"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Suggested Options",
+          "type": "array"
+        },
+        "recommended": {
+          "enum": [
+            "keep_best_take",
+            "switch_to_performance",
+            "convert_to_cutaway"
+          ],
+          "title": "Recommended",
+          "type": "string"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "blocked_by",
+        "suggested_options",
+        "recommended"
+      ],
+      "title": "RescueSuggestion",
+      "type": "object"
+    },
     "RetryOverride": {
       "additionalProperties": false,
       "description": "Typed, modality-validated conditioning & axis overrides proposed by structured retry.",
@@ -1721,6 +1820,12 @@
           ],
           "default": null,
           "description": "Set when the shot was converted from this type after it could not be made."
+        },
+        "user_locked_type": {
+          "default": false,
+          "description": "True when a creator explicitly chose or switched this shot's type, blocking automatic shot-type conversions.",
+          "title": "User Locked Type",
+          "type": "boolean"
         },
         "intensity": {
           "default": 0.5,
@@ -2991,6 +3096,13 @@
     "schema_version": {
       "default": 2,
       "title": "Schema Version",
+      "type": "integer"
+    },
+    "approval_schema_version": {
+      "default": 0,
+      "description": "Approval tracking schema version (0 = legacy DB-only; 1 = manifest-bound reviewer_approved + attempt + shot_type with filtered v0 backfill).",
+      "minimum": 0,
+      "title": "Approval Schema Version",
       "type": "integer"
     },
     "mode": {

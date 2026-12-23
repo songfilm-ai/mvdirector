@@ -576,11 +576,11 @@ def generate_section_sheet(
                     params={"draft_grid_sheet": rel_sheet, "draft_grid_panel": idx + 1},
                     path=rel_panel,
                     qc=qc_report,
+                    rendered_shot_type=shot.type,
                 )
                 if apply_to_shots:
                     shot.still.attempts.append(attempt)
-                    shot.still.accepted_by_reviewer = False
-                    shot.still.reviewer_approved = False
+                    shot.still.clear_approval()
                     shot.still.reviewer_reset = False
                     shot.still_restarts = 0
                     shot.draft_grid_sheet = rel_sheet
@@ -782,12 +782,12 @@ def generate_section_sheet(
                             },
                             path=rel_clip,
                             qc=QCReport(passed=True, score=1.0, checks=[]),
+                            rendered_shot_type=shot.type,
                         )
                     )
                     shot.video.status = AssetStatus.PASSED
                     shot.video.selected_attempt = next_num
-                    shot.video.accepted_by_reviewer = False
-                    shot.video.reviewer_approved = False
+                    shot.video.clear_approval()
                     shot.video.reviewer_reset = False
                     shot.review = Review()  # an earlier review no longer describes this shot
 

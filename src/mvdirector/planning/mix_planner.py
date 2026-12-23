@@ -21,6 +21,7 @@ from mvdirector.config import ProjectConfig
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.models import (
+    APPROVAL_SCHEMA_VERSION,
     Analysis,
     AnalyzedChapter,
     AssetKind,
@@ -607,6 +608,7 @@ def build_mix_manifest(
         config.mix.visual_source,
     )
     return Manifest(
+        approval_schema_version=APPROVAL_SCHEMA_VERSION,
         mode=ProjectMode.MIX,
         title=config.title,
         duration=analysis.duration,
