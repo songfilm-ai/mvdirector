@@ -7311,23 +7311,21 @@ class ShotRunner:
         """Reference sheets for the set plate, secondary visible performers, and bound props.
 
         Places the shared set plate first so VLM prompt-cache prefixes stay reusable across
-        consecutive shots in the same physical set, while omitting the plate when a retry or
-        tight object/detail insert explicitly dropped it.
+        consecutive shots in the same physical set. Always forwards the locked set plate to
+        Vision QC — even when generation dropped the wide plate on close-ups or via
+        ``drop_plate=True`` retry overrides — so real background fixtures, windows, and signage
+        are verified against the physical location instead of misclassified as hallucinations.
         """
         extras: list[tuple[str, Path]] = []
-        drop_plate = bool(shot.still.retry_override and shot.still.retry_override.drop_plate)
-        if not drop_plate:
-            set_plate = self._resolve_set_plate_path(
-                shot,
-                angle_override=(
-                    shot.still.retry_override.plate_angle if shot.still.retry_override else None
-                ),
-            )
-            if set_plate is not None:
-                set_label, plate_path = set_plate
-                raw_still = shot.still.prompt_override or shot.still_prompt or ""
-                if not self._should_drop_wide_plate(shot, raw_still, plate_path):
-                    extras.append((f"Set: {set_label}", plate_path))
+        set_plate = self._resolve_set_plate_path(
+            shot,
+            angle_override=(
+                shot.still.retry_override.plate_angle if shot.still.retry_override else None
+            ),
+        )
+        if set_plate is not None:
+            set_label, plate_path = set_plate
+            extras.append((f"Set: {set_label}", plate_path))
         if shot.type.shows_singer:
             for sec_id, sec_char, sec_state in self._manifest.visible_characters(shot)[1:]:
                 sec_ref = sec_char.reference_for(sec_state)

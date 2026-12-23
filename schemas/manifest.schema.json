@@ -1452,6 +1452,12 @@
           "description": "Locked image of the empty location, used as a second reference.",
           "title": "Plate"
         },
+        "plate_is_user_photo": {
+          "default": false,
+          "description": "True when the locked set plate is a real location photo uploaded by the creator, taking visual ground-truth precedence over pre-plan text descriptions and conflicting default exclusions during Vision QC.",
+          "title": "Plate Is User Photo",
+          "type": "boolean"
+        },
         "sheet": {
           "anyOf": [
             {
