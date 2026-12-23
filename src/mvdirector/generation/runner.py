@@ -97,6 +97,7 @@ from mvdirector.planning.compiled import (
     use_active_compiled_attempt,
 )
 from mvdirector.planning.planner import apply_rule_based_cutaway
+from mvdirector.planning.renderer import render_reference_legend
 from mvdirector.planning.resolver import (
     ResolveContext,
     ResolvedShotIntent,
@@ -4873,13 +4874,60 @@ class ShotRunner:
                 candidate = self._project.path(previous_attempt.path)
                 if candidate.is_file():
                     repair_source = candidate
-            if repair_source is not None:
+            if repair_source is not None and repair_tpl is not None:
+                repair_plate = self._plate_for(shot, template=repair_tpl, resolved=resolved_pre)
+                repair_excluded_targets: set[tuple[str, str]] = set()
+                raw_mask_pre = shot.still.param_overrides.get("repair_mask")
+                raw_markup_pre = shot.still.param_overrides.get("repair_markup")
+                if (
+                    isinstance(raw_mask_pre, str)
+                    and raw_mask_pre
+                    and repair_tpl.accepts("mask_image")
+                ):
+                    with suppress(ConfigError):
+                        if self._project.path(raw_mask_pre).is_file():
+                            repair_excluded_targets.update(
+                                self._targets_for_params(repair_tpl, ("mask_image",))
+                            )
+                repair_markup_autogrow_path: Path | None = None
+                if (
+                    isinstance(raw_markup_pre, str)
+                    and raw_markup_pre
+                    and repair_tpl.accepts("markup_image")
+                ):
+                    with suppress(ConfigError):
+                        markup_cand = self._project.path(raw_markup_pre)
+                        if markup_cand.is_file():
+                            if "markup_image" in repair_tpl.autogrow_image_slot_index():
+                                repair_markup_autogrow_path = markup_cand
+                            else:
+                                repair_excluded_targets.update(
+                                    self._targets_for_params(repair_tpl, ("markup_image",))
+                                )
+                still_refs, bound_prop_names = self._repair_reference_paths(
+                    shot,
+                    repair_tpl,
+                    repair_source,
+                    plate=repair_plate,
+                    prop_refs=prop_refs,
+                    resolved=resolved_pre,
+                    extra_used_targets=repair_excluded_targets,
+                    markup_ref=repair_markup_autogrow_path,
+                )
+                repair_bound_roles = [role for _, role, _ in still_refs]
+                humanized_prop_names = (
+                    prompts._humanize_bound_prop_names(self._manifest, bound_prop_names)
+                    if bound_prop_names
+                    else None
+                )
                 compiled = render_compiled_attempt(
                     self._manifest,
                     shot,
                     resolved_pre,
                     kind=AssetKind.STILL,
+                    bound_ref_roles=repair_bound_roles,
                     bound_prop_ids=active_prop_ids,
+                    bound_prop_names=humanized_prop_names,
                     dialect=effective_dialect,
                     capabilities=capabilities,
                     reference_notation=notation,
@@ -4890,7 +4938,7 @@ class ShotRunner:
                 if cleaned_instruction:
                     filtered_instr = _filter_repair_directives([cleaned_instruction], compiled)
                     eff_instr = filtered_instr[0] if filtered_instr else cleaned_instruction
-                    prompt = (
+                    base_prompt = (
                         "Keep the exact composition, framing, lighting, pose, and character "
                         "identity from the input image. Apply ONLY this edit: "
                         f"{eff_instr}"
@@ -4913,7 +4961,7 @@ class ShotRunner:
                             )
                         # Always use affirmative fix_hints alone when available so negative
                         # "X instead of Y" issue descriptions do not pollute positive-only edits.
-                        prompt = (
+                        base_prompt = (
                             "Keep the exact composition, framing, lighting, pose, and character "
                             f"identity from the input image. Apply ONLY this edit: {hints_text}"
                         ).strip()
@@ -4923,21 +4971,131 @@ class ShotRunner:
                             compiled,
                         )
                         issues_text = "; ".join(deduped_issues) or "visual defects"
-                        prompt = (
+                        base_prompt = (
                             "Keep the exact composition, framing, lighting, pose, and character "
                             f"identity from the input image. Fix ONLY these defects: {issues_text}."
                         ).strip()
                 else:
-                    prompt = (
+                    base_prompt = (
                         "Keep the exact composition, framing, lighting, pose, and character "
                         "identity from the input image. Refine image quality and fix any subtle "
                         "visual artifacts."
                     )
+                visible_repair_chars = [c for _, c, _ in self._manifest.visible_characters(shot)][
+                    :MAX_SIMULTANEOUS_MEMBERS
+                ]
+                lead_repair_char = (
+                    visible_repair_chars[0]
+                    if visible_repair_chars
+                    else self._manifest.shot_character(shot)
+                )
+                repair_fallback_wardrobe = prompts.uses_fallback_wardrobe_sheet(
+                    lead_repair_char, shot.wardrobe
+                )
+
+                def _build_repair_legend(
+                    active_refs: list[tuple[str, str, Path]],
+                    active_props: dict[str, str],
+                ) -> str:
+                    if len(active_refs) <= 1:
+                        return ""
+                    roles = [role for _, role, _ in active_refs]
+                    h_props = (
+                        prompts._humanize_bound_prop_names(self._manifest, active_props)
+                        if active_props
+                        else None
+                    )
+                    return render_reference_legend(
+                        roles,
+                        bound_prop_names=h_props,
+                        notation=notation,
+                        fallback_wardrobe=repair_fallback_wardrobe,
+                        shows_performers=shot.type.shows_singer,
+                        characters=visible_repair_chars,
+                        plate_attached=any(r == "set_image" for r in roles),
+                    )
+
+                def _join_repair_prompt(directive: str, legend: str) -> str:
+                    if not legend:
+                        return directive.strip()
+                    sep = "" if directive.endswith((".", "!", "?")) else "."
+                    end_p = "" if legend.endswith((".", "!", "?")) else "."
+                    return f"{directive}{sep} {legend}{end_p}".strip()
+
+                def _drop_priority_key(item: tuple[str, str, Path]) -> tuple[int, int]:
+                    """Drop order for max_chars: faces -> props -> set -> trailing chars."""
+                    _p, role, _path = item
+                    if role in ("repair_source", "markup_image"):
+                        return (0, 0)
+                    if role == "reference_face" or role.endswith("_face"):
+                        return (4, 0)
+                    if role == "prop_image" or role.startswith("prop_image_"):
+                        return (3, 0)
+                    if role == "set_image":
+                        return (2, 0)
+                    if role.startswith("reference_image_"):
+                        tail = role.removeprefix("reference_image_")
+                        return (1, int(tail) if tail.isdigit() else 99)
+                    return (1, 0)
+
+                ref_legend = _build_repair_legend(still_refs, bound_prop_names)
+                prompt = _join_repair_prompt(base_prompt, ref_legend)
+                if max_chars is not None and len(prompt) > max_chars:
+                    # Reserve space for the edit directive and full reference legend so
+                    # @imageN / Picture N indices stay strictly 1:1 with uploaded slots.
+                    min_directive_budget = min(len(base_prompt), max(48, max_chars // 2))
+                    fitted = False
+                    while len(still_refs) > 1 and ref_legend:
+                        avail_directive = max_chars - len(ref_legend) - 3
+                        if avail_directive >= min_directive_budget:
+                            trimmed_base = prompts.fit_prompt_budget(base_prompt, avail_directive)
+                            candidate_prompt = _join_repair_prompt(trimmed_base, ref_legend)
+                            if len(candidate_prompt) <= max_chars:
+                                prompt = candidate_prompt
+                                fitted = True
+                                break
+                        # Drop the lowest-priority optional ref (faces -> props -> set -> chars).
+                        droppable = [
+                            (idx, item)
+                            for idx, item in enumerate(still_refs)
+                            if item[1] not in ("repair_source", "markup_image")
+                        ]
+                        if not droppable:
+                            break
+                        drop_idx, dropped_item = max(
+                            droppable, key=lambda pair: (_drop_priority_key(pair[1]), pair[0])
+                        )
+                        still_refs = [
+                            item for idx, item in enumerate(still_refs) if idx != drop_idx
+                        ]
+                        bound_prop_names.pop(dropped_item[1], None)
+                        ref_legend = _build_repair_legend(still_refs, bound_prop_names)
+                    if not fitted:
+                        # Always rebuild from the post-drop ref_legend (never the stale pre-loop
+                        # prompt) so remaining non-droppable refs (e.g. markup_image) stay synced.
+                        if ref_legend and max_chars - len(ref_legend) - 3 >= 24:
+                            trimmed_base = prompts.fit_prompt_budget(
+                                base_prompt, max_chars - len(ref_legend) - 3
+                            )
+                            candidate_prompt = _join_repair_prompt(trimmed_base, ref_legend)
+                            if len(candidate_prompt) <= max_chars:
+                                prompt = candidate_prompt
+                                fitted = True
+                        if not fitted:
+                            prompt = prompts.fit_prompt_budget(
+                                _join_repair_prompt(base_prompt, ref_legend), max_chars
+                            )
                 if self._content_safety_checker is not None:
                     self._content_safety_checker(prompt)
-                if max_chars is not None:
-                    prompt = prompts.fit_prompt_budget(prompt, max_chars)
-                compiled = compiled.model_copy(update={"generator_prompt": prompt})
+                repair_bound_roles = [role for _, role, _ in still_refs]
+                prop_slots = set(self._prop_slot_names(repair_tpl))
+                still_targets = self._targets_for_params(
+                    repair_tpl,
+                    (param for param, _, _ in still_refs if param not in prop_slots),
+                )
+                compiled = compiled.model_copy(
+                    update={"generator_prompt": prompt, "bound_ref_roles": repair_bound_roles}
+                )
             else:
                 still_tpl = (
                     profile.template
@@ -4947,7 +5105,7 @@ class ShotRunner:
                 is_tight_insert = self._is_tight_object_insert(shot, resolved=resolved_pre)
                 plate = self._plate_for(shot, template=still_tpl, resolved=resolved_pre)
                 still_refs = self._still_reference_paths(
-                    shot, plate, template=still_tpl, resolved=resolved_pre
+                    shot, plate, template=still_tpl, resolved=resolved_pre, prop_refs=prop_refs
                 )
                 anchors_enforced = self._project.config.routing.enforce_approved_anchors or bool(
                     shot.anchor_asset_ids
@@ -5064,6 +5222,7 @@ class ShotRunner:
                 video_template,
                 drop_wide_set_image=video_context_source is not None,
                 resolved=resolved_pre,
+                prop_refs=prop_refs,
             )
             video_targets = self._targets_for_params(
                 video_template, ("image", *(param for param, _, _ in video_refs))
@@ -5490,15 +5649,18 @@ class ShotRunner:
         require_primary_reference: bool,
         exclude_param: str | None = None,
         resolved: ResolvedShotIntent | None = None,
+        prop_refs: Sequence[tuple[str, Path]] = (),
     ) -> list[tuple[str, str, Path]]:
         """Ordered ``(binding_param, prompt_role, path)`` triples uploaded to ``template``.
 
-        Priority order: lead character > set plate > secondary characters (with optional face
-        panels). Shared by ``still`` and R2V video workflows (``lipsync`` / ``i2v``). On solo shots
-        where the workflow exposes ``reference_image_2`` (but not a dedicated ``reference_face``
-        slot), the singer's face-detail panel is routed into ``reference_image_2`` with prompt role
-        ``reference_face`` so multi-reference models get both full-body wardrobe continuity and
-        high-resolution facial identity in one pass.
+        Enforces a deterministic 4-tier allocation order so aliased face slots never crowd out
+        character bodies, set plates, or props on 5-7 person shots:
+        1. All visible character bodies (``reference_image``, ``reference_image_2..7``)
+        2. Set plate (``set_image``; or first when ``slot_priority == "set_first"``)
+        3. Props (``prop_image*`` targets reserved before face panels claim remaining slots)
+        4. Character extra & face panels (``reference_face``, ``reference_image_2_face..``)
+        Finally reorders bound triples via ``template.order_reference_triples`` to match the
+        workflow's compacted autogrow image slot order.
         """
         refs: list[tuple[str, str, Path]] = []
         used_targets: set[tuple[str, str]] = set()
@@ -5605,6 +5767,7 @@ class ShotRunner:
                         return rel
                 return None
 
+            # --- Tier 1: ALL visible character bodies (lead + secondaries) ---
             skip_portrait_on_hands_detail = is_hands_detail and not require_primary_reference
             if not skip_portrait_on_hands_detail and self._has_distinct_ref_target(
                 template, "reference_image", exclude_param=exclude_param, used_targets=used_targets
@@ -5616,12 +5779,6 @@ class ShotRunner:
                             "`mvd reference lock <image>` before generating stills."
                         )
                 else:
-                    # Single-reference workflows (and dual-ref close-ups when closeup_face_panel
-                    # is enabled) lose facial detail and pull framing too wide on close-ups when
-                    # given the full-body front panel in slot 1; prefer the macro face panel when
-                    # available (except stylized headroom close-ups where a tight y=0 face crop
-                    # clips the crown/cap). On rear/profile/three-quarter shots, match the
-                    # matching angle panel so the model is not anchored to a straight-on stare.
                     face_rel = reference.panel("face")
                     use_face = (
                         not avoid_frontal_face
@@ -5674,15 +5831,79 @@ class ShotRunner:
                         front_path = candidate_front
                         lead_ref_idx = len(refs)
                         _append_ref("reference_image", "reference_image", front_path)
-            # Extra angles go only to workflows that bind them, so nothing is uploaded for nothing.
+
+            visible = list(visible_chars)
+            if len(visible) > MAX_SIMULTANEOUS_MEMBERS:
+                log.warning(
+                    "%s: shot lists %d visible characters; capping simultaneous bound "
+                    "references at hard ceiling %d",
+                    shot.id,
+                    len(visible),
+                    MAX_SIMULTANEOUS_MEMBERS,
+                )
+                visible = visible[:MAX_SIMULTANEOUS_MEMBERS]
+
+            secondary_bound: list[tuple[int, ReferenceSet | None, Path | None]] = []
+            if len(visible) > 1:
+                for idx, (_, sec_char, sec_state) in enumerate(visible[1:], start=2):
+                    param = f"reference_image_{idx}"
+                    if skip_portrait_on_hands_detail:
+                        continue
+                    sec_ref = sec_char.reference_for(sec_state)
+                    sec_path: Path | None = None
+                    if self._has_distinct_ref_target(
+                        template,
+                        param,
+                        exclude_param=exclude_param,
+                        used_targets=used_targets,
+                    ):
+                        if is_rear_view:
+                            sec_panel = _first_existing_panel(
+                                sec_ref, ("back", "profile", "side", "front")
+                            )
+                        elif is_profile_view:
+                            sec_panel = _first_existing_panel(
+                                sec_ref, ("profile", "side", "three_quarter", "front")
+                            )
+                        elif is_face_obscured or is_overhead_wide or is_dynamic_action_wide:
+                            sec_panel = _first_existing_panel(
+                                sec_ref, ("three_quarter", "profile", "side", "back", "front")
+                            )
+                        else:
+                            sec_panel = sec_ref.panel("front") if sec_ref else None
+                        if sec_panel is not None:
+                            candidate = self._project.path(sec_panel)
+                            if candidate.is_file():
+                                sec_path = candidate
+                                _append_ref(param, param, sec_path)
+                    secondary_bound.append((idx, sec_ref, sec_path))
+
+            # --- Tier 2: Set plate ---
+            if not set_first:
+                _append_set_plate()
+
+            # --- Tier 3: Reserve prop targets so Tier 4 faces never crowd out props ---
+            face_used_targets = set(used_targets)
+            if prop_refs:
+                reserved_props, _ = self._collect_prop_refs(
+                    template,
+                    list(prop_refs),
+                    exclude_param=exclude_param,
+                    used_targets=used_targets,
+                )
+                face_used_targets.update(
+                    self._targets_for_params(template, (p for p, _, _ in reserved_props))
+                )
+
+            def _append_face_ref(param: str, role: str, path: Path) -> None:
+                _append_ref(param, role, path)
+                face_used_targets.update(
+                    (t.node, t.field) for t in template.bindings.inputs.get(param, ())
+                )
+
+            # --- Tier 4: Character extra & face panels into remaining unused targets ---
             has_face_ref = lead_used_face_as_primary
             if reference is not None:
-                # On silhouettes, tight inserts, overhead/face-obscured compositions, and wide
-                # set/multi-character/action shots, keep clean single-panel conditioning so extra
-                # front-lit turnaround/face panels do not force stiff front-facing cutout poses or
-                # wash out silhouette contrast. On multi-character shots, avoid Character-1-only
-                # profile/three_quarter dumps; only attach Character 1's face panel when the
-                # workflow also supports secondary face slots (symmetric cast conditioning).
                 if (
                     is_silhouette
                     or is_hands_detail
@@ -5714,8 +5935,6 @@ class ShotRunner:
                 elif avoid_frontal_face or effective_wide or stylized_headroom_cu:
                     extra_panels = ("profile", "three_quarter")
                 elif staging.framing is Framing.CLOSE_UP:
-                    # On frontal close-ups, omit strict side profile so it cannot drag frontal
-                    # nose/jaw likeness off-model.
                     extra_panels = ("three_quarter", "face")
                 else:
                     extra_panels = ("profile", "three_quarter", "face")
@@ -5723,26 +5942,20 @@ class ShotRunner:
                     path = reference.panel(name)
                     param = f"reference_{name}"
                     if path and self._has_distinct_ref_target(
-                        template, param, exclude_param=exclude_param, used_targets=used_targets
+                        template,
+                        param,
+                        exclude_param=exclude_param,
+                        used_targets=face_used_targets,
                     ):
                         panel_path = self._project.path(path)
                         same_as_primary = (
                             front_path is not None and panel_path.resolve() == front_path.resolve()
                         )
                         if panel_path.is_file() and not same_as_primary:
-                            _append_ref(param, param, panel_path)
+                            _append_face_ref(param, param, panel_path)
                             if name == "face":
                                 has_face_ref = True
-            visible = self._manifest.visible_characters(shot)
-            if len(visible) > MAX_SIMULTANEOUS_MEMBERS:
-                log.warning(
-                    "%s: shot lists %d visible characters; capping simultaneous bound "
-                    "references at hard ceiling %d",
-                    shot.id,
-                    len(visible),
-                    MAX_SIMULTANEOUS_MEMBERS,
-                )
-                visible = visible[:MAX_SIMULTANEOUS_MEMBERS]
+
             if (
                 len(visible) == 1
                 and reference is not None
@@ -5750,15 +5963,13 @@ class ShotRunner:
                     template,
                     "reference_image_2",
                     exclude_param=exclude_param,
-                    used_targets=used_targets,
+                    used_targets=face_used_targets,
                 )
                 and not avoid_frontal_face
                 and not stylized_headroom_cu
                 and not effective_wide
             ):
                 if lead_used_face_as_primary and front is not None:
-                    # Slot 1 carries the macro face panel; route the full-body front panel into
-                    # slot 2 so upper collar/wardrobe continuity stays locked alongside face detail.
                     wardrobe_front_path = self._project.path(front)
                     same_as_primary = (
                         front_path is not None
@@ -5768,7 +5979,9 @@ class ShotRunner:
                         if lead_ref_idx is not None:
                             p_param, _, p_path = refs[lead_ref_idx]
                             refs[lead_ref_idx] = (p_param, "reference_face", p_path)
-                        _append_ref("reference_image_2", "reference_image", wardrobe_front_path)
+                        _append_face_ref(
+                            "reference_image_2", "reference_image", wardrobe_front_path
+                        )
                 elif not has_face_ref:
                     face = reference.panel("face")
                     if face:
@@ -5777,66 +5990,231 @@ class ShotRunner:
                             front_path is not None and face_path.resolve() == front_path.resolve()
                         )
                         if not same_as_front and face_path.is_file():
-                            _append_ref("reference_image_2", "reference_face", face_path)
-            if not set_first:
-                _append_set_plate()
-            if len(visible) > 1:
-                for idx, (_, sec_char, sec_state) in enumerate(visible[1:], start=2):
-                    param = f"reference_image_{idx}"
-                    if is_hands_detail and not require_primary_reference:
-                        continue
-                    sec_ref = sec_char.reference_for(sec_state)
-                    sec_path: Path | None = None
-                    if self._has_distinct_ref_target(
+                            _append_face_ref("reference_image_2", "reference_face", face_path)
+
+            for idx, sec_ref, sec_path in secondary_bound:
+                face_param = f"reference_image_{idx}_face"
+                if (
+                    not avoid_frontal_face
+                    and not effective_wide
+                    and sec_ref is not None
+                    and self._has_distinct_ref_target(
                         template,
-                        param,
+                        face_param,
                         exclude_param=exclude_param,
-                        used_targets=used_targets,
-                    ):
-                        if is_rear_view:
-                            sec_panel = _first_existing_panel(
-                                sec_ref, ("back", "profile", "side", "front")
-                            )
-                        elif is_profile_view:
-                            sec_panel = _first_existing_panel(
-                                sec_ref, ("profile", "side", "three_quarter", "front")
-                            )
-                        elif is_face_obscured or is_overhead_wide or is_dynamic_action_wide:
-                            sec_panel = _first_existing_panel(
-                                sec_ref, ("three_quarter", "profile", "side", "back", "front")
-                            )
-                        else:
-                            sec_panel = sec_ref.panel("front") if sec_ref else None
-                        if sec_panel is not None:
-                            candidate = self._project.path(sec_panel)
-                            if candidate.is_file():
-                                sec_path = candidate
-                                _append_ref(param, param, sec_path)
-                    face_param = f"reference_image_{idx}_face"
-                    if (
-                        not avoid_frontal_face
-                        and not effective_wide
-                        and sec_ref is not None
-                        and self._has_distinct_ref_target(
-                            template,
-                            face_param,
-                            exclude_param=exclude_param,
-                            used_targets=used_targets,
+                        used_targets=face_used_targets,
+                    )
+                ):
+                    sec_face = sec_ref.panel("face")
+                    if sec_face is not None:
+                        sec_face_path = self._project.path(sec_face)
+                        same_as_primary = (
+                            sec_path is not None and sec_face_path.resolve() == sec_path.resolve()
                         )
-                    ):
-                        sec_face = sec_ref.panel("face")
-                        if sec_face is not None:
-                            sec_face_path = self._project.path(sec_face)
-                            same_as_primary = (
-                                sec_path is not None
-                                and sec_face_path.resolve() == sec_path.resolve()
-                            )
-                            if not same_as_primary and sec_face_path.is_file():
-                                _append_ref(face_param, face_param, sec_face_path)
+                        if not same_as_primary and sec_face_path.is_file():
+                            _append_face_ref(face_param, face_param, sec_face_path)
         else:
             if not set_first:
                 _append_set_plate()
-        return template.order_reference_triples(refs)
+
+        # Preserve canonical non-autogrow presentation order (lead + lead panels -> set ->
+        # secondary body + face pairs) while keeping the strict 4-tier target allocation above;
+        # autogrow workflows then re-sort into exact compacted graph slot order.
+        def _presentation_rank(item: tuple[int, tuple[str, str, Path]]) -> tuple[int, int, int]:
+            orig_idx, (param, role, _) = item
+            if param == "set_image":
+                return (0 if set_first else 3, 0, orig_idx)
+            if param == "reference_image":
+                return (1, 0, orig_idx)
+            if param in ("reference_profile", "reference_three_quarter", "reference_face"):
+                return (2, 0, orig_idx)
+            if param == "reference_image_2" and role in ("reference_image", "reference_face"):
+                return (2, 1, orig_idx)
+            if param.startswith("reference_image_"):
+                tail = param.removeprefix("reference_image_")
+                if tail.endswith("_face") and tail[:-5].isdigit():
+                    return (4, int(tail[:-5]) * 2 + 1, orig_idx)
+                if tail.isdigit():
+                    return (4, int(tail) * 2, orig_idx)
+            return (5, 0, orig_idx)
+
+        ordered_refs = [triple for _, triple in sorted(enumerate(refs), key=_presentation_rank)]
+        return template.order_reference_triples(ordered_refs)
+
+    def _repair_reference_paths(
+        self,
+        shot: Shot,
+        template: WorkflowTemplate,
+        repair_source: Path,
+        *,
+        plate: Path | None,
+        prop_refs: Sequence[tuple[str, Path]] = (),
+        resolved: ResolvedShotIntent | None = None,
+        extra_used_targets: set[tuple[str, str]] | None = None,
+        markup_ref: Path | None = None,
+    ) -> tuple[list[tuple[str, str, Path]], dict[str, str]]:
+        """Bind ``repair_source`` in slot 1 plus char, set, prop, and face refs in 4-tier order."""
+        refs: list[tuple[str, str, Path]] = []
+        used_targets: set[tuple[str, str]] = set(extra_used_targets or ())
+
+        primary_param = (
+            "reference_image"
+            if template.accepts("reference_image")
+            else ("image" if template.accepts("image") else None)
+        )
+        slot_map = template.autogrow_image_slot_index()
+        primary_slot_idx = slot_map.get(primary_param) if primary_param is not None else None
+
+        def _slot_allowed(param: str) -> bool:
+            """Prevent secondary refs from preceding ``repair_source`` in autogrow slot order."""
+            if primary_slot_idx is None:
+                return True
+            cand_idx = slot_map.get(param)
+            return cand_idx is None or cand_idx >= primary_slot_idx
+
+        if primary_param is not None:
+            refs.append((primary_param, "repair_source", repair_source))
+        for p_name in ("reference_image", "image"):
+            if template.accepts(p_name):
+                used_targets.update(
+                    (t.node, t.field) for t in template.bindings.inputs.get(p_name, ())
+                )
+
+        def _append_ref(param: str, role: str, path: Path) -> None:
+            refs.append((param, role, path))
+            used_targets.update((t.node, t.field) for t in template.bindings.inputs.get(param, ()))
+
+        if (
+            markup_ref is not None
+            and template.accepts("markup_image")
+            and _slot_allowed("markup_image")
+            and self._has_distinct_ref_target(
+                template, "markup_image", exclude_param="image", used_targets=used_targets
+            )
+        ):
+            _append_ref("markup_image", "markup_image", markup_ref)
+
+        staging = (
+            staging_from_resolved(shot, resolved)
+            if resolved is not None
+            else resolve_shot_staging(
+                self._manifest, shot, overlay_hook=getattr(self, "_overlay_hook", None)
+            )
+        )
+        raw_still = (
+            (resolved.still_scene if resolved is not None and resolved.still_scene else "")
+            or effective_shot_still_scene(shot)
+        ).strip()
+        effective_plate = (
+            None
+            if self._should_drop_wide_plate(shot, raw_still, plate, resolved=resolved)
+            else plate
+        )
+        is_rear_view = shot.type.shows_singer and staging.is_rear
+        is_profile_view = shot.type.shows_singer and not is_rear_view and staging.is_profile
+        is_hands_detail = (
+            shot.type.shows_singer and shot.type is not ShotType.LIPSYNC and staging.is_hands_detail
+        )
+        is_silhouette = shot.type.shows_singer and staging.is_silhouette
+        is_tight_insert = self._is_tight_object_insert(shot, raw_still, resolved=resolved)
+        is_face_obscured = shot.type.shows_singer and staging.is_face_obscured
+        is_overhead_wide = shot.type.shows_singer and staging.is_overhead_wide
+        effective_wide = staging.framing is Framing.WIDE
+        avoid_frontal_face = (
+            is_rear_view
+            or is_profile_view
+            or is_hands_detail
+            or is_silhouette
+            or is_tight_insert
+            or is_face_obscured
+            or is_overhead_wide
+        )
+
+        def _first_panel(ref_set: ReferenceSet | None, names: tuple[str, ...]) -> str | None:
+            if ref_set is None:
+                return None
+            for pname in names:
+                rel = ref_set.panel(pname)
+                if rel is not None and self._project.path(rel).is_file():
+                    return rel
+            return None
+
+        # Tier 1: All visible character bodies into remaining reference_image_2..10 slots.
+        bound_char_bodies: list[tuple[int, ReferenceSet | None, Path | None]] = []
+        if shot.type.shows_singer and not is_hands_detail:
+            visible_chars = self._manifest.visible_characters(shot)[:MAX_SIMULTANEOUS_MEMBERS]
+            candidate_body_slots = [f"reference_image_{i}" for i in range(2, 11)]
+            for idx, (_, ch, st) in enumerate(visible_chars, start=1):
+                ref_set = ch.reference_for(st)
+                if is_rear_view:
+                    panel = _first_panel(ref_set, ("back", "profile", "side", "front"))
+                elif is_profile_view:
+                    panel = _first_panel(ref_set, ("profile", "side", "three_quarter", "front"))
+                elif is_face_obscured or is_overhead_wide:
+                    panel = _first_panel(
+                        ref_set, ("three_quarter", "profile", "side", "back", "front")
+                    )
+                else:
+                    panel = ref_set.panel("front") if ref_set else None
+                body_path: Path | None = None
+                if panel is not None:
+                    cand = self._project.path(panel)
+                    if cand.is_file():
+                        for slot in candidate_body_slots:
+                            if _slot_allowed(slot) and self._has_distinct_ref_target(
+                                template, slot, exclude_param="image", used_targets=used_targets
+                            ):
+                                semantic_role = (
+                                    "reference_image" if idx == 1 else f"reference_image_{idx}"
+                                )
+                                _append_ref(slot, semantic_role, cand)
+                                body_path = cand
+                                break
+                bound_char_bodies.append((idx, ref_set, body_path))
+
+        # Tier 2: Set plate (skip on set_first canvas workflows where set_image precedes slot 1).
+        if (
+            effective_plate is not None
+            and template.bindings.slot_priority != "set_first"
+            and _slot_allowed("set_image")
+            and self._has_distinct_ref_target(
+                template, "set_image", exclude_param="image", used_targets=used_targets
+            )
+        ):
+            _append_ref("set_image", "set_image", effective_plate)
+
+        # Tier 3: Props (restricted to slots that do not precede repair_source).
+        prop_blocked = set(used_targets)
+        for p_slot in self._prop_slot_names(template):
+            if not _slot_allowed(p_slot):
+                prop_blocked.update(
+                    (t.node, t.field) for t in template.bindings.inputs.get(p_slot, ())
+                )
+        bound_props, bound_prop_names = self._collect_prop_refs(
+            template, list(prop_refs), exclude_param="image", used_targets=prop_blocked
+        )
+        for p_param, p_role, p_path in bound_props:
+            _append_ref(p_param, p_role, p_path)
+
+        # Tier 4: Character face panels into any remaining unused targets.
+        if shot.type.shows_singer and not avoid_frontal_face and not effective_wide:
+            for idx, ref_set, body_path in bound_char_bodies:
+                if ref_set is None:
+                    continue
+                face_param = "reference_face" if idx == 1 else f"reference_image_{idx}_face"
+                if not _slot_allowed(face_param) or not self._has_distinct_ref_target(
+                    template, face_param, exclude_param="image", used_targets=used_targets
+                ):
+                    continue
+                face_rel = ref_set.panel("face")
+                if face_rel is None:
+                    continue
+                face_path = self._project.path(face_rel)
+                same_as_body = body_path is not None and face_path.resolve() == body_path.resolve()
+                if face_path.is_file() and not same_as_body:
+                    _append_ref(face_param, face_param, face_path)
+
+        return template.order_reference_triples(refs), bound_prop_names
 
     def _still_reference_paths(
         self,
@@ -5845,6 +6223,7 @@ class ShotRunner:
         *,
         template: WorkflowTemplate | None = None,
         resolved: ResolvedShotIntent | None = None,
+        prop_refs: Sequence[tuple[str, Path]] = (),
     ) -> list[tuple[str, str, Path]]:
         """Ordered ``(binding_param, prompt_role, path)`` triples uploaded to the still template."""
         active_template = template
@@ -5862,6 +6241,7 @@ class ShotRunner:
             plate,
             require_primary_reference=shot.type.shows_singer,
             resolved=resolved,
+            prop_refs=prop_refs,
         )
 
     def _video_reference_paths(
@@ -5871,6 +6251,7 @@ class ShotRunner:
         *,
         drop_wide_set_image: bool = False,
         resolved: ResolvedShotIntent | None = None,
+        prop_refs: Sequence[tuple[str, Path]] = (),
     ) -> list[tuple[str, str, Path]]:
         """Optional R2V character/scene reference triples uploaded to ``lipsync`` / ``i2v``."""
         plate = (
@@ -5885,6 +6266,7 @@ class ShotRunner:
             require_primary_reference=False,
             exclude_param="image",
             resolved=resolved,
+            prop_refs=prop_refs,
         )
         if shot.draft_grid_sheet:
             sheet_path = self._project.path(shot.draft_grid_sheet)
@@ -6521,6 +6903,10 @@ class ShotRunner:
                     params["reference_image"] = uploaded_source
                 if template.accepts("image"):
                     params["image"] = uploaded_source
+            for param, role, ref_path in still_refs:
+                if role == "repair_source" or param in params:
+                    continue
+                params[param] = self._upload(ref_path, client=client)
         else:
             for param, _, ref_path in still_refs:
                 params[param] = self._upload(ref_path, client=client)
