@@ -1506,6 +1506,14 @@ class ShotSpec(StrictModel):
         default=None,
         description="Optional typed flag marking a far/tiny distant-figure wide framing.",
     )
+    is_uninhabited: bool | None = Field(
+        default=None,
+        description=(
+            "Optional typed flag on B-roll shots explicitly marking whether the scene is "
+            "uninhabited (True) or includes anonymous people/crowds/hands/footwear (False); "
+            "None infers from scene text for legacy manifests."
+        ),
+    )
     background_crowd_receding: bool = Field(
         default=False,
         description=(
@@ -1515,7 +1523,13 @@ class ShotSpec(StrictModel):
         ),
     )
 
-    @field_validator("smile_intended", "is_tight_insert", "is_distant_subject", mode="before")
+    @field_validator(
+        "smile_intended",
+        "is_tight_insert",
+        "is_distant_subject",
+        "is_uninhabited",
+        mode="before",
+    )
     @classmethod
     def _check_optional_bool(cls, value: Any, info: ValidationInfo) -> Any:
         if value is None:
@@ -1530,7 +1544,12 @@ class ShotSpec(StrictModel):
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        for key in ("smile_intended", "is_tight_insert", "is_distant_subject"):
+        for key in (
+            "smile_intended",
+            "is_tight_insert",
+            "is_distant_subject",
+            "is_uninhabited",
+        ):
             if data.get(key) is None:
                 data.pop(key, None)
         if not self.background_crowd_receding:

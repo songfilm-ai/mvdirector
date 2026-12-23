@@ -392,7 +392,7 @@ The model's reply is advice that code constrains, so a poor reply cannot break t
 
 * A setting name is mapped onto a set in the bible (exact match, then a loose match, otherwise the first set, with a warning). That mapping is what attaches the set's description or locked plate to the shot's still prompt.
 
-* Wardrobe only moves forward through the list of states (`planning.wardrobe_monotonic`, default `true`). If the model brings back an earlier costume, the shot keeps the current one and a warning is logged. An unknown state id keeps the current state.
+* Wardrobe only moves forward through the list of states (`planning.wardrobe_monotonic`, default `true`). If the model brings back an earlier costume, the shot keeps the current one and a warning is logged, unless the Visual Bible rules bind wardrobe states to distinct locations (sets or indoor/outdoor), in which case returning to that location may restore its costume. An unknown state id keeps the current state.
 
 * A shot's wardrobe state is what is worn in its first frame. A costume change can play out inside a clip, and the next shot then uses the new state.
 

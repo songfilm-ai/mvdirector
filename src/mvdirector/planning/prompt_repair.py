@@ -74,8 +74,10 @@ from mvdirector.planning.prompt_lint import (
     LintIssue,
     LintReport,
     detect_wardrobe_look_mismatch,
+    find_closed_mouth_vocal_leak,
     lint_manifest_prompts,
     lint_shot_prompts,
+    scrub_closed_mouth_vocal_leaks,
 )
 from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE
 from mvdirector.planning.telemetry import (
@@ -109,6 +111,49 @@ _DANGLING_ARTICLE_RE = re.compile(
 )
 _PERIOD_LOWER_RE = re.compile(r"(?<![A-Za-z]\.)(\.\s+)([a-z])")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+_VOCAL_EMPTY_CONNECTOR_CLAUSE_RE = re.compile(
+    r",\s*(?:(?:while|as|when|and|or|but)\s*)?,",
+    re.IGNORECASE,
+)
+_VOCAL_WHILE_WITH_RE = re.compile(r"\b(?:while|as|when)\s+with\b", re.IGNORECASE)
+_VOCAL_DOUBLE_CONNECTOR_ING_RE = re.compile(
+    r"\b(?:(?:while|as|when)\s+(?:and|or)|(?:and|or)\s+(?:while|as|when))(?=\s+[a-z]+ing\b)",
+    re.IGNORECASE,
+)
+_VOCAL_DOUBLE_CONNECTOR_FINITE_RE = re.compile(
+    r"\b(?:(?:while|as|when)\s+(and|or)|(and|or)\s+(?:while|as|when))\b",
+    re.IGNORECASE,
+)
+_VOCAL_COMMA_SUBORD_RE = re.compile(r",\s+(while|as)\b", re.IGNORECASE)
+_VOCAL_LEADING_CONNECTOR_RE = re.compile(
+    r"^(?:[,;:\s]*)(?:(?:while|as|when|and|or|but|with)\s*[,;:]\s*"
+    r"|(?:while|as|when|and|or|but)\s+)+",
+    re.IGNORECASE,
+)
+_VOCAL_SUBJECT_CORE = r"(?:(?:the\s+)?(?:performer|singer|vocalist|lead)|he|she|they)"
+_VOCAL_AUX_OPT = r"(?:\s+(?:is|are|was|were|keeps?))?"
+_VOCAL_TRAILING_CONNECTOR_RE = re.compile(
+    rf"(?:,\s*|\s+)(?:(?:while|as|when|and|or|but)(?:\s+{_VOCAL_SUBJECT_CORE}{_VOCAL_AUX_OPT})?"
+    r"|with|into|to|toward|towards)\s*([.!?]?)\s*$",
+    re.IGNORECASE,
+)
+_VOCAL_COMMA_END_RE = re.compile(r"[,;:]+\s*([.!?]?)$")
+_VOCAL_BARE_SUBJECT_RE = re.compile(
+    rf"^{_VOCAL_SUBJECT_CORE}{_VOCAL_AUX_OPT}\s*[.!?]?$",
+    re.IGNORECASE,
+)
+_VOCAL_SUBJECT_COORD_RE = re.compile(
+    rf"^(?P<subj>{_VOCAL_SUBJECT_CORE})(?P<aux>{_VOCAL_AUX_OPT})\s*"
+    r"(?:,\s*)?(?:and|or|but)\s+(?P<next>[A-Za-z]+)",
+    re.IGNORECASE,
+)
+_VOCAL_SUBJECT_SUBORD_OR_COMMA_RE = re.compile(
+    rf"^{_VOCAL_SUBJECT_CORE}{_VOCAL_AUX_OPT}\s*(?:[,;:]\s*|(?:while|as|when)\s+)",
+    re.IGNORECASE,
+)
+_VOCAL_NEW_CLAUSE_STARTERS = frozenset(
+    {"his", "her", "their", "the", "a", "an", "he", "she", "they", "it", "this", "that"}
+)  # fmt: skip
 
 _REWRITABLE_LINT_RULES: frozenset[str] = frozenset(
     {
@@ -245,14 +290,64 @@ def _strip_still_trespass(text: str, *, is_closeup_singer: bool) -> str:
     return _clean_grammar(updated)
 
 
-def _strip_motion_trespass(text: str) -> str:
+def _repair_subject_coord_seam(match: re.Match[str]) -> str:
+    nxt = match.group("next")
+    if nxt.casefold() in _VOCAL_NEW_CLAUSE_STARTERS:
+        return nxt
+    aux = match.group("aux") or ""
+    if aux and nxt.casefold().endswith("ing"):
+        return f"{match.group('subj')}{aux} {nxt}"
+    return f"{match.group('subj')} {nxt}"
+
+
+def _clean_vocal_scrub_sentence(sentence: str) -> str:
+    """Repair dangling connectors/punctuation inside one sentence after vocal-leak removal."""
+    s = _MULTI_SPACE_RE.sub(" ", sentence).strip()
+    if not s:
+        return ""
+    s = _VOCAL_EMPTY_CONNECTOR_CLAUSE_RE.sub(", ", s)
+    s = _VOCAL_WHILE_WITH_RE.sub("with", s)
+    s = _VOCAL_DOUBLE_CONNECTOR_ING_RE.sub("while", s)
+    s = _VOCAL_DOUBLE_CONNECTOR_FINITE_RE.sub(lambda m: m.group(1) or m.group(2) or "and", s)
+    s = _VOCAL_COMMA_SUBORD_RE.sub(r" \1", s)
+    s = _VOCAL_SUBJECT_COORD_RE.sub(_repair_subject_coord_seam, s)
+    s = _VOCAL_SUBJECT_SUBORD_OR_COMMA_RE.sub("", s)
+    s = _VOCAL_LEADING_CONNECTOR_RE.sub("", s)
+    s = s.lstrip(" ,;:")
+    s = _VOCAL_TRAILING_CONNECTOR_RE.sub(r"\1", s)
+    s = _VOCAL_COMMA_END_RE.sub(r"\1", s)
+    s = _MULTI_SPACE_RE.sub(" ", s).strip()
+    if not s or s in ".!?,;:" or _VOCAL_BARE_SUBJECT_RE.fullmatch(s):
+        return ""
+    if s[0].islower():
+        s = s[0].upper() + s[1:]
+    return s
+
+
+def _strip_motion_trespass(text: str, *, lock_mouth: bool = False) -> str:
     """Remove camera-move and mouth-state trespass from ``motion_action``."""
     if not text:
         return ""
     updated = _CAMERA_DYNAMIC_RE.sub("", text)
     updated = _CAMERA_STATIC_RE.sub("", updated)
     updated = _MOUTH_CLOSED_RE.sub("", updated)
-    updated = _MOUTH_SINGING_RE.sub("", updated)
+    before_vocal = updated
+    has_vocal_leak = bool(
+        (lock_mouth and find_closed_mouth_vocal_leak(before_vocal))
+        or _MOUTH_SINGING_RE.search(before_vocal)
+    )
+    if has_vocal_leak:
+        rebuilt: list[str] = []
+        for sent in _SENTENCE_SPLIT_RE.split(before_vocal):
+            scrubbed = scrub_closed_mouth_vocal_leaks(sent) if lock_mouth else sent
+            scrubbed = _MOUTH_SINGING_RE.sub("", scrubbed)
+            if scrubbed != sent:
+                cleaned_sent = _clean_vocal_scrub_sentence(scrubbed)
+                if cleaned_sent:
+                    rebuilt.append(cleaned_sent)
+            elif sent.strip():
+                rebuilt.append(sent.strip())
+        updated = " ".join(rebuilt)
     return _clean_grammar(updated)
 
 
@@ -294,11 +389,11 @@ def _sync_demoted_performance_spec(shot: Shot) -> None:
     if shot.spec is None:
         return
     updates: dict[str, Any] = {}
+    is_closed_mouth = shot.lock_mouth or shot.spec.mouth_state is MouthStateMode.CLOSED
     if shot.lock_mouth and shot.spec.mouth_state is not MouthStateMode.CLOSED:
         updates["mouth_state"] = MouthStateMode.CLOSED
     if shot.spec.motion_action:
-        cleaned = _MOUTH_SINGING_RE.sub("", shot.spec.motion_action)
-        cleaned = _clean_grammar(cleaned)
+        cleaned = _strip_motion_trespass(shot.spec.motion_action, lock_mouth=is_closed_mouth)
         if cleaned != shot.spec.motion_action:
             updates["motion_action"] = cleaned
     if updates:
@@ -479,7 +574,9 @@ def _run_pass_a_deterministic_repair(
             )
             if w_cid is not None:
                 shot.character_wardrobes[w_cid] = w_target
-                if shot.wardrobe == w_cur:
+                if shot.wardrobe == w_cur or (
+                    shot.wardrobe is None and len(manifest.characters) == 1
+                ):
                     shot.wardrobe = w_target
             else:
                 shot.wardrobe = w_target
@@ -539,7 +636,11 @@ def _run_pass_a_deterministic_repair(
                 if new_scene != shot.spec.still_scene:
                     spec_updates["still_scene"] = new_scene
             if needs_prose_scrub and shot.spec.motion_action:
-                new_action = _strip_motion_trespass(shot.spec.motion_action)
+                is_closed_mouth = shot.lock_mouth or shot.spec.mouth_state is MouthStateMode.CLOSED
+                new_action = _strip_motion_trespass(
+                    shot.spec.motion_action,
+                    lock_mouth=is_closed_mouth,
+                )
                 new_action = _trim_to_sentence_budget(
                     new_action, max_words=max_motion_words, max_chars=max_prompt_chars
                 )
