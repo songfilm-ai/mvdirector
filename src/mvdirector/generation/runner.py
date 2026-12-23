@@ -6359,7 +6359,7 @@ class ShotRunner:
             resolved.still_scene if resolved is not None and resolved.still_scene else ""
         ) or effective_shot_still_scene(shot)
         parts: list[str] = list(prompts.extract_negative_exclusions(raw_still))
-        if shot.type is ShotType.BROLL:
+        if resolved.is_uninhabited_broll if resolved is not None else shot.type is ShotType.BROLL:
             parts.extend(["people", "human figures", "faces"])
         else:
             parts.extend(["vertically squashed body", "stubby legs", "oversized head"])

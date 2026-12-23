@@ -233,7 +233,7 @@ def _is_context_relaxed_wide(
 def _has_empty_cast_in_multichar_manifest(manifest: Manifest, shot: Shot) -> bool:
     """True when a multi-character manifest shot explicitly assigns no visible or singing cast."""
     return (
-        bool(manifest.characters)
+        len(manifest.characters) > 1
         and not shot.characters
         and shot.character is None
         and not shot.singers

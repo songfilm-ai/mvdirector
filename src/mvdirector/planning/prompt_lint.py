@@ -96,6 +96,97 @@ _MOUTH_SINGING_RE = re.compile(
     r"mouth\s+wide\s+open|open[- ]vowel\s+singing|belting\s+lyrics)\b",
     re.IGNORECASE,
 )
+_VOCAL_TARGET_PHRASE = (
+    r"(?:(?:directly|straight)\s+)?(?:(?:in)?to|toward(?:s)?)\s+"
+    r"(?:(?:the|a|an|his|her|their)\s+)?(?:[A-Za-z][A-Za-z-]*\s+){0,3}"
+    r"(?:mic(?:rophone)?|camera|lens|crowd|audience)\b"
+)
+_VOCAL_DELIVERY_OBJECT = (
+    r"(?:(?:the|a|an|each|every|his|her|their)\s+)?"
+    r"(?:(?:opening|closing|final|quiet|soft|loud|fierce|sharp|raw|rapid|driving|"
+    r"soaring|heavy|main|lead|next|last|new|first|second|vocal|spoken)\s+)?"
+    r"(?:lines?|verses?|bars?|chorus(?:es)?|hooks?|lyrics?|refrains?|melod(?:y|ies)|"
+    r"rhymes?|vocals?)\b"
+)
+_VOCAL_MANNER_ADVERB = (
+    r"(?:hard|softly|aloud|along|out|loudly|quietly|fiercely|intensely|aggressively|"
+    r"passionately|expressively|solemnly|earnestly|steadily|rhythmically|rapidly|"
+    r"calmly|gently|tenderly|energetically|together)\b"
+)
+_RAP_KNOCK_LOOKAHEAD = (
+    r"(?!\s+(?:(?:hard|twice|once|[A-Za-z]+ly)\s+)?"
+    r"(?:(?:on|at|against|upon)\s+(?:(?:the|a|an|his|her|their)\s+)?"
+    r"(?:[A-Za-z][A-Za-z-]*\s+){0,2}"
+    r"(?:doors?|window[a-z]*|glass|tables?|desks?|walls?|wood|counters?|bar|knuckles?)\b"
+    r"|(?:his|her|their)\s+(?:[A-Za-z][A-Za-z-]*\s+){0,2}knuckles?\b))"
+)
+_CLOSED_MOUTH_VOCAL_LEAK_RE = re.compile(
+    r"(?:"
+    rf"\brap(?:s|ping)\b{_RAP_KNOCK_LOOKAHEAD}"
+    rf"(?:\s+(?:{_VOCAL_MANNER_ADVERB}|{_VOCAL_DELIVERY_OBJECT}))*"
+    rf"(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    rf"|\brap\b{_RAP_KNOCK_LOOKAHEAD}\s+(?:{_VOCAL_MANNER_ADVERB}(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    rf"|{_VOCAL_DELIVERY_OBJECT}(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    rf"|{_VOCAL_TARGET_PHRASE})"
+    r"|\bspit(?:s|ting)?\s+(?:(?:the|a|an|each|every|his|her|their)\s+)?"
+    r"(?:(?:sharp|fast|rapid|hard|fierce|raw|heavy|relentless|quick)\s+)?"
+    rf"(?:bars?|rhymes?|verses?|lyrics?)\b(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    r"|(?<!\bkettle )(?<!\bwind )(?<!\bbreeze )(?<!\bviolin )(?<!\bcello )"
+    r"(?<!\bguitar )(?<!\bbird )(?<!\bbirds )"
+    rf"\bsing(?:s|ing)?\s+(?:(?:out\s+)?{_VOCAL_DELIVERY_OBJECT}"
+    rf"(?:\s+{_VOCAL_MANNER_ADVERB})?(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    rf"|{_VOCAL_MANNER_ADVERB}(?:\s+{_VOCAL_DELIVERY_OBJECT})?(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    rf"|{_VOCAL_TARGET_PHRASE})"
+    rf"|\bchant(?:s|ing)?\s+(?:(?:out\s+)?{_VOCAL_DELIVERY_OBJECT}(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    rf"|(?:along|out|aloud|softly|loudly|rhythmically|together)\b"
+    rf"(?:\s+{_VOCAL_DELIVERY_OBJECT})?(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    rf"|{_VOCAL_TARGET_PHRASE})"
+    rf"|\bdeliver(?:s|ing)?\s+{_VOCAL_DELIVERY_OBJECT}"
+    rf"(?:\s+{_VOCAL_MANNER_ADVERB})?(?:\s+{_VOCAL_TARGET_PHRASE})?"
+    r"|\b(?:with\s+)?(?:(?:his|her|their)\s+)?mouth\s+(?:wide\s+)?open(?:\s+in\s+song)?\b"
+    r")",
+    re.IGNORECASE,
+)
+_AMBIENT_SINGING_SUBJECTS = frozenset(
+    {
+        "wind", "winds", "breeze", "breezes", "gale", "gales", "gust", "gusts",
+        "wire", "wires", "cable", "cables", "line", "lines", "string", "strings",
+        "kettle", "kettles", "teapot", "steam", "boiler", "pipe", "pipes",
+        "frog", "frogs", "cricket", "crickets", "cicada", "cicadas", "bird", "birds",
+        "leaf", "leaves", "branch", "branches", "pine", "pines", "tree", "trees",
+        "rain", "raindrops", "water", "brook", "creek", "river", "tide", "waves",
+        "engine", "engines", "motor", "motors", "turbine", "turbines", "wheel", "wheels",
+        "tire", "tires", "blade", "blades", "metal", "steel", "glass", "bell", "bells",
+        "violin", "violins", "cello", "cellos", "guitar", "guitars", "chord", "chords",
+    }
+)  # fmt: skip
+_HUMAN_SINGING_SUBJECTS = frozenset(
+    {
+        "he", "she", "they", "i", "we", "you", "performer", "singer", "vocalist",
+        "lead", "rapper", "artist", "musician", "man", "woman", "boy", "girl",
+        "person", "figure", "character", "protagonist", "companion", "partner",
+        "friend", "child", "teen", "crowd", "audience", "choir", "band", "duo", "trio",
+    }
+)  # fmt: skip
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"[.!?;:,]|\b(?:while|as|when|where|before|after|until|though|although|because|since|but)\b",
+    re.IGNORECASE,
+)
+_VOCAL_HUMAN_ONLY_RE = re.compile(
+    r"\b(?:mic(?:rophone)?|camera|lens|crowd|audience|lyrics?|chorus(?:es)?|"
+    r"verses?|bars?|rhymes?|refrains?|vocals?|hooks?|lines?)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_PREPOSITIONS = frozenset(
+    {
+        "in", "on", "at", "to", "into", "onto", "by", "with", "from", "through",
+        "against", "under", "beneath", "over", "beside", "near", "across",
+        "around", "behind", "between", "for", "toward", "towards", "of",
+    }
+)  # fmt: skip
+_CLAUSE_DETERMINERS = frozenset(
+    {"the", "a", "an", "his", "her", "their", "this", "that", "these", "those"}
+)  # fmt: skip
 
 _DIEGETIC_TEXT_RE = re.compile(
     r"\b(?:diegetic\s+(?:environmental\s+)?typography|physically\s+render\s+the\s+exact\s+quoted\s+text|"
@@ -208,21 +299,32 @@ _SHEET_HANDS_FREE_CLOSEUP_RE = re.compile(
     r"\b(?:hands[- ]free|no\s+hands\s+near\s+(?:the\s+)?face)\b",
     re.IGNORECASE,
 )
-_WARDROBE_GARMENT_RE = re.compile(
-    r"\b(?:overcoat|trench\s*coat|raincoat|peacoat|greatcoat|coat|jacket|blazer|parka|"
+_WARDROBE_GARMENT_TERMS = (
+    r"overcoat|trench\s*coat|raincoat|peacoat|greatcoat|coat|jacket|blazer|parka|"
     r"hoodie|sweater|cardigan|turtleneck|vest|waistcoat|suit|tuxedo|gown|dress|"
     r"jumpsuit|robe|cape|cloak|poncho|kimono|flannel|jersey|blouse|shirt|t[- ]?shirt|"
     r"tee|corset|apron|uniform|fedora|beanie|beret|helmet|crown|scarf|shawl|necktie|"
-    r"bowtie|tie)\b",
+    r"bowtie|tie"
+)
+_WARDROBE_GARMENT_RE = re.compile(
+    rf"\b(?:{_WARDROBE_GARMENT_TERMS})\b",
     re.IGNORECASE,
 )
 _WARDROBE_TRANSITION_RE = re.compile(
-    r"\b(?:lifts?|lifting|puts?\s+on|putting\s+on|slips?\s+(?:on|into|off)|"
+    r"\b(?:puts?\s+on|putting\s+on|slips?\s+(?:on|into|off)|"
     r"slipping\s+(?:on|into|off)|shrugs?(?:\s+(?:on|into|off))?|"
     r"shrugging(?:\s+(?:on|into|off))?|takes?\s+off|taking\s+off|"
     r"pulls?\s+(?:on|off)|pulling\s+(?:on|off)|removes?|removing|sheds?|shedding|"
     r"dons?|donning|changes?\s+into|changing\s+into|unbuttons?|unbuttoning|"
     r"unzips?|unzipping|(?:drapes?|draping)\s+(?:a|an|the|his|her|their))\b",
+    re.IGNORECASE,
+)
+_WARDROBE_LIFT_GARMENT_RE = re.compile(
+    r"\b(?:lifts?|lifting)\s+(?:(?:up|off)\s+)?"
+    r"(?:(?!(?:in|on|at|to|into|onto|over|under|beneath|beside|against|with|without|"
+    r"while|as|and|or|wearing|through|across|from|for|by|of|toward|towards)\b)"
+    r"[A-Za-z][A-Za-z'-]*\s+){0,5}"
+    rf"(?P<garment>{_WARDROBE_GARMENT_TERMS})\b",
     re.IGNORECASE,
 )
 _CLOSEUP_WAIST_PROP_RE = re.compile(
@@ -523,6 +625,56 @@ def _check_typed_shot_spec(
         )
 
 
+def _is_ambient_singing_match(text: str, match: re.Match[str]) -> bool:
+    """True when a bare ``sing(s|ing)`` match has an inanimate/ambient local clause subject."""
+    matched = match.group(0)
+    if not matched.casefold().startswith("sing") or _VOCAL_HUMAN_ONLY_RE.search(matched):
+        return False
+    before = text[: match.start()]
+    seps = list(_CLAUSE_BOUNDARY_RE.finditer(before))
+    last_sep = seps[-1] if seps else None
+    clause_prefix = before[last_sep.end() :] if last_sep is not None else before
+    if not clause_prefix.strip() and last_sep is not None and last_sep.group(0) == ",":
+        prev_sep = seps[-2] if len(seps) >= 2 else None
+        clause_prefix = (
+            before[prev_sep.end() : last_sep.start()] if prev_sep else before[: last_sep.start()]
+        )
+    raw_tokens = re.findall(r"[A-Za-z]+", clause_prefix)
+    tokens = [tok.casefold() for tok in raw_tokens]
+    if not tokens or any(tok in _HUMAN_SINGING_SUBJECTS for tok in tokens):
+        return False
+    if any(
+        tok in ("and", "or")
+        and raw_tokens[i + 1][0].isupper()
+        and tokens[i + 1] not in _AMBIENT_SINGING_SUBJECTS
+        for i, tok in enumerate(tokens[:-1])
+    ):
+        return False
+    max_subj_idx = 4 if tokens[0] in _CLAUSE_DETERMINERS else 3
+    for idx, tok in enumerate(tokens[: max_subj_idx + 1]):
+        if tok in _CLAUSE_PREPOSITIONS or (idx > 0 and tok in _CLAUSE_DETERMINERS):
+            return False
+        if tok in _AMBIENT_SINGING_SUBJECTS:
+            return True
+    return False
+
+
+def find_closed_mouth_vocal_leak(text: str) -> re.Match[str] | None:
+    """Return the first non-ambient closed-mouth vocal-leak match in ``text``, if any."""
+    for match in _CLOSED_MOUTH_VOCAL_LEAK_RE.finditer(text or ""):
+        if not _is_ambient_singing_match(text, match):
+            return match
+    return None
+
+
+def scrub_closed_mouth_vocal_leaks(text: str) -> str:
+    """Remove non-ambient closed-mouth vocal-leak matches from ``text``."""
+    return _CLOSED_MOUTH_VOCAL_LEAK_RE.sub(
+        lambda m: m.group(0) if _is_ambient_singing_match(text, m) else "",
+        text,
+    )
+
+
 def _check_prose_axis_trespass(
     shot: Shot,
     issues: list[LintIssue],
@@ -593,8 +745,11 @@ def _check_prose_axis_trespass(
                     snippet=_excerpt(motion_action, m),
                 )
             )
-        if (m := _MOUTH_CLOSED_RE.search(motion_action)) or (
-            m := _MOUTH_SINGING_RE.search(motion_action)
+        is_closed_mouth = shot.lock_mouth or spec.mouth_state is MouthStateMode.CLOSED
+        if (
+            (m := _MOUTH_CLOSED_RE.search(motion_action))
+            or (m := _MOUTH_SINGING_RE.search(motion_action))
+            or (is_closed_mouth and (m := find_closed_mouth_vocal_leak(motion_action)))
         ):
             issues.append(
                 LintIssue(
@@ -676,7 +831,14 @@ def check_retry_prose_trespass(
                     snippet=_excerpt(text, m),
                 )
             )
-        if (m := _MOUTH_CLOSED_RE.search(text)) or (m := _MOUTH_SINGING_RE.search(text)):
+        is_closed_mouth = shot.lock_mouth or (
+            shot.spec is not None and shot.spec.mouth_state is MouthStateMode.CLOSED
+        )
+        if (
+            (m := _MOUTH_CLOSED_RE.search(text))
+            or (m := _MOUTH_SINGING_RE.search(text))
+            or (is_closed_mouth and (m := find_closed_mouth_vocal_leak(text)))
+        ):
             issues.append(
                 LintIssue(
                     rule="prose_axis_trespass",
@@ -989,7 +1151,15 @@ def lint_asset_prompts(
 # Garment words that are also common non-garment words in scene prose ("uniform light",
 # "crown of her head", "kneels to tie", "Cape Town"). Pass A rewrites wardrobe tags from these
 # tokens, so a homograph must never count as a garment.
-_GARMENT_NON_WEAR_SUFFIX_RE = re.compile(r"^\s+(?:of|molding|moulding)\b", re.IGNORECASE)
+_GARMENT_NON_WEAR_SUFFIX_RE = re.compile(
+    r"^(?:[\s-]+(?:of|molding|moulding|dye[ds]?)"
+    r"|-(?:in|out|up|down|break(?:er|ing)?|rack|hanger|hook|rod|beam))\b",
+    re.IGNORECASE,
+)
+_NON_GARMENT_TIE_PREFIX_RE = re.compile(
+    r"\b(?:railway|railroad|rail|track|sleeper|cable|zip|hair|twist|wall|cross)[\s-]+$",
+    re.IGNORECASE,
+)
 _GARMENT_INFINITIVE_PREFIX_RE = re.compile(r"\bto\s+$", re.IGNORECASE)
 _GARMENT_NEXT_WORD_RE = re.compile(r"^\s+([A-Za-z]+)")
 _UNIFORM_NOUN_FOLLOWERS = frozenset(
@@ -1002,7 +1172,10 @@ def _is_non_garment_use(text: str, match: re.Match[str]) -> bool:
     after = text[match.end() :]
     if _GARMENT_NON_WEAR_SUFFIX_RE.match(after):
         return True
-    if _GARMENT_INFINITIVE_PREFIX_RE.search(text[max(0, match.start() - 8) : match.start()]):
+    prefix_window = text[max(0, match.start() - 16) : match.start()]
+    if _GARMENT_INFINITIVE_PREFIX_RE.search(prefix_window):
+        return True
+    if word.casefold() == "tie" and _NON_GARMENT_TIE_PREFIX_RE.search(prefix_window):
         return True
     before = text[: match.start()].rstrip()
     if word[:1].isupper() and before and before[-1] not in ".!?:;\"'(":
@@ -1041,6 +1214,18 @@ def _garment_tokens(text: str) -> set[str]:
     return out
 
 
+def _has_wardrobe_transition(text: str) -> bool:
+    """True when ``text`` depicts putting on, removing, or lifting a garment."""
+    if _WARDROBE_TRANSITION_RE.search(text):
+        return True
+    for m in _WARDROBE_LIFT_GARMENT_RE.finditer(text):
+        g_start, g_end = m.span("garment")
+        garment_match = _WARDROBE_GARMENT_RE.match(text, g_start, g_end)
+        if garment_match is not None and not _is_non_garment_use(text, garment_match):
+            return True
+    return False
+
+
 def detect_wardrobe_look_mismatch(
     manifest: Manifest,
     shot: Shot,
@@ -1054,6 +1239,8 @@ def detect_wardrobe_look_mismatch(
         return None
     if manifest.characters:
         cid = shot.character
+        if cid is None and len(manifest.characters) == 1:
+            cid = manifest.primary_character_id()
         if not cid or cid not in manifest.characters:
             return None
         char = manifest.characters[cid]
@@ -1075,7 +1262,7 @@ def detect_wardrobe_look_mismatch(
         if shot.spec is not None and shot.spec.still_scene.strip()
         else shot.still_prompt
     )
-    if not shot_text or _WARDROBE_TRANSITION_RE.search(shot_text):
+    if not shot_text or _has_wardrobe_transition(shot_text):
         return None
 
     state_tokens: dict[str, set[str]] = {

@@ -90,6 +90,7 @@ from mvdirector.models import (
 from mvdirector.planning import coverage as coverage_mod
 from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import PromptLabels
+from mvdirector.planning.prompt_lint import _garment_tokens
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.resolver import (
     _CAM_ADJ,
@@ -2746,6 +2747,420 @@ _NONLINEAR_TIMELINE_RE = re.compile(
 )
 
 
+_INDOOR_WORDS = frozenset({"indoor", "indoors", "interior", "interiors"})
+_OUTDOOR_WORDS = frozenset({"outdoor", "outdoors", "exterior", "exteriors"})
+_GENERIC_WARDROBE_IDS = frozenset(
+    {"a", "an", "the", "in", "on", "off", "at", "to", "for", "of", "no", "base", "main", "default"}
+)  # fmt: skip
+_SET_ALIAS_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "near", "into", "onto", "over", "under",
+        "set", "scene", "scenes", "shot", "shots", "room", "space", "area", "place", "spot",
+        "side", "back", "front", "open", "dark", "bright", "light", "small", "large", "wide",
+        "close", "main", "empty", "old", "new", "first", "second", "final", "later", "after",
+        "before", "during", "only", "stay", "wear", "keep", "never", "always", "time", "day",
+        "night", "verse", "chorus", "bridge", "intro", "outro", "part",
+    }
+)  # fmt: skip
+_IRREVERSIBLE_WORDS = frozenset(
+    {"permanent", "permanently", "irreversible", "irreversibly", "monotonic"}
+)  # fmt: skip
+_IRREVERSIBLE_PHRASES = (
+    ("one", "way"),
+    ("no", "going", "back"),
+    ("for", "the", "rest", "of"),
+    ("for", "the", "remainder", "of"),
+)
+_NEVER_BACK_WORDS = frozenset(
+    {"return", "returns", "returning", "revert", "reverts", "reverting", "back", "again"}
+)  # fmt: skip
+_NEGATED_WEAR_WORDS = frozenset(
+    {
+        "never", "not", "no", "without", "avoid", "avoiding", "don", "dont",
+        "cannot", "cant", "remove", "removing", "shed", "shedding",
+    }
+)  # fmt: skip
+_NEGATION_BRIDGE_WORDS = frozenset(
+    {
+        "the", "a", "an", "his", "her", "their", "wear", "wearing",
+        "keep", "keeping", "use", "using", "in", "t",
+    }
+)  # fmt: skip
+_START_ORDER_WORDS = frozenset(
+    {"start", "starts", "starting", "begin", "begins", "beginning", "initially", "first"}
+)  # fmt: skip
+_SEQ_ORDER_WORDS = frozenset(
+    {"then", "later", "afterward", "afterwards", "subsequently", "eventually", "finally"}
+)  # fmt: skip
+_SEQ_CHANGE_VERBS = frozenset(
+    {
+        "change", "changes", "changing", "switch", "switches", "switching",
+        "transition", "transitions", "transitioning", "shift", "shifts", "shifting",
+        "remove", "removes", "removing", "shed", "sheds", "shedding",
+        "swap", "swaps", "swapping", "strip", "strips", "stripping",
+    }
+)  # fmt: skip
+_SECTION_HEAD_WORDS = frozenset(
+    {"intro", "verse", "prechorus", "chorus", "bridge", "outro", "hook"}
+)
+_SECTION_NUM_WORDS = frozenset({"one", "two", "three", "four", "i", "ii", "iii"})
+_LAYER_PREPS = frozenset({"over", "under", "underneath", "beneath"})
+_LAYER_STOPS = frozenset(
+    {
+        "wear", "wearing", "keep", "keeping", "use", "using",
+        "in", "and", "or", "while", "whereas", "but",
+    }
+)  # fmt: skip
+_CLAUSE_SPLIT_CONJS = frozenset({"and", "while", "whereas", "but"})
+_LEADING_ARTICLES = frozenset({"the", "a", "an"})
+_RULE_BREAKS = str.maketrans({ch: "\n" for ch in ";.!?\n—–"})
+
+
+def _rule_words(text: str) -> list[str]:
+    """Fold ``text`` to lowercase alphanumeric word tokens without adding regexes."""
+    return "".join(ch if ch.isalnum() else " " for ch in ascii_fold(text).lower()).split()
+
+
+def _find_token_spans(words: Sequence[str], pattern: Sequence[str]) -> list[tuple[int, int]]:
+    """Return all ``(start, end)`` index spans where ``pattern`` occurs in ``words``."""
+    plen = len(pattern)
+    if plen == 0 or plen > len(words):
+        return []
+    first, pat_tuple = pattern[0], tuple(pattern)
+    return [
+        (i, i + plen)
+        for i in range(len(words) - plen + 1)
+        if words[i] == first and tuple(words[i : i + plen]) == pat_tuple
+    ]
+
+
+def _is_irreversible_wardrobe_line(words: Sequence[str]) -> bool:
+    """True when ``words`` declare one-way/irreversible chronological wardrobe progression."""
+    if any(t in _IRREVERSIBLE_WORDS for t in words) or any(
+        _find_token_spans(words, p) for p in _IRREVERSIBLE_PHRASES
+    ):
+        return True
+    return any(
+        (t == "never" and any(w in _NEVER_BACK_WORDS for w in words[i + 1 : i + 5]))
+        or (
+            t in ("not", "dont", "cannot", "cant", "no")
+            and any(w in ("revert", "reverts", "reverting") for w in words[i + 1 : i + 4])
+        )
+        for i, t in enumerate(words)
+    )
+
+
+def _is_chronological_progression_line(words: Sequence[str], set_consumed: set[int]) -> bool:
+    """True when ``words`` describe a sequential or section-ordered wardrobe progression."""
+    first_start = next((i for i, t in enumerate(words) if t in _START_ORDER_WORDS), None)
+    if any(
+        t in _SEQ_ORDER_WORDS
+        and (
+            (first_start is not None and i > first_start)
+            or any(w in _SEQ_CHANGE_VERBS for w in words[i + 1 : i + 4])
+        )
+        for i, t in enumerate(words)
+    ):
+        return True
+    sections: set[tuple[str, str]] = set()
+    for i, t in enumerate(words):
+        if i in set_consumed:
+            continue
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        num = nxt if (nxt.isdigit() or nxt in _SECTION_NUM_WORDS) else ""
+        if t in _SECTION_HEAD_WORDS or (t in ("act", "part") and num):
+            sec = "prechorus" if t == "chorus" and i > 0 and words[i - 1] == "pre" else t
+            sections.add((sec, num))
+            if len(sections) >= 2:
+                return True
+    return False
+
+
+def _character_wardrobe_patterns(
+    char: Character,
+) -> tuple[dict[str, list[tuple[str, ...]]], dict[str, list[tuple[str, ...]]], dict[str, set[str]]]:
+    """Return ``(primary_patterns, fallback_patterns, garments_by_state)`` for ``char``."""
+    garments = {
+        ws.id: _garment_tokens(f"{ws.id.replace('_', ' ')}. {ws.description}")
+        for ws in char.wardrobe
+    }
+
+    def _aliases(tok: str) -> list[tuple[str, ...]]:
+        tw = tuple(_rule_words(tok))
+        return ([tw, ("t", "shirt"), ("tshirt",)] if tok == "tee" else [tw]) if tw else []
+
+    primary: dict[str, list[tuple[str, ...]]] = {}
+    empty_excl: list[str] = []
+    for ws in char.wardrobe:
+        id_w = tuple(_rule_words(ws.id))
+        pats = [id_w] if id_w and not (len(id_w) == 1 and id_w[0] in _GENERIC_WARDROBE_IDS) else []
+        excl = garments[ws.id] - set().union(*(t for sid, t in garments.items() if sid != ws.id))
+        if not excl and garments[ws.id]:
+            empty_excl.append(ws.id)
+        for tok in sorted(excl):
+            pats.extend(p for p in _aliases(tok) if p not in pats)
+        primary[ws.id] = pats
+    empty_counts = Counter(tok for sid in empty_excl for tok in garments[sid])
+    fallback = {
+        sid: fb
+        for sid in empty_excl
+        if (
+            fb := [
+                p
+                for tok in sorted(garments[sid])
+                if empty_counts[tok] == 1
+                for p in _aliases(tok)
+                if p not in primary[sid]
+            ]
+        )
+    }
+    return primary, fallback, garments
+
+
+def _character_has_location_bound_wardrobe(
+    char: Character,
+    bible: VisualBible,
+    *,
+    cast: Mapping[str, Character] | None = None,
+    character_id: str | None = None,
+) -> bool:
+    """True when ``bible`` rules bind >=2 wardrobe states of ``char`` to distinct locations."""
+    rule_lines = [
+        r
+        for src in (bible.rules, *bible.section_rules.values())
+        for r in src
+        if isinstance(r, str) and r.strip()
+    ]
+    if len(char.wardrobe) < 2 or not rule_lines:
+        return False
+    state_pats, fb_pats, garments = _character_wardrobe_patterns(char)
+    if not any(state_pats.values()) and not any(fb_pats.values()):
+        return False
+
+    resolved_cid = character_id or next((k for k, v in (cast or {}).items() if v is char), None)
+    others = [
+        (k, v)
+        for k, v in (cast or {}).items()
+        if v is not char and (resolved_cid is None or k != resolved_cid)
+    ]
+    firsts = Counter(
+        w[0]
+        for _, c in [(resolved_cid, char), *others]
+        if (w := [t for t in _rule_words(c.name or "") if t not in _LEADING_ARTICLES])
+    )
+    skip_single = _GENERIC_WARDROBE_IDS | {t for t, n in firsts.items() if n > 1}
+
+    def _name_pats(c: Character, cid: str | None) -> list[tuple[str, ...]]:
+        nw = _rule_words(c.name or "")
+        while nw and nw[0] in _LEADING_ARTICLES:
+            nw = nw[1:]
+        pats: list[tuple[str, ...]] = []
+        if nw and not (len(nw) == 1 and nw[0] in _GENERIC_WARDROBE_IDS):
+            pats.append(tuple(nw))
+            if len(nw) >= 2 and len(nw[0]) >= 3 and nw[0] not in skip_single:
+                pats.append((nw[0],))
+        cw = _rule_words(cid or "")
+        if (
+            cw
+            and (len(cw) >= 2 or (len(cw[0]) >= 3 and cw[0] not in skip_single))
+            and tuple(cw) not in pats
+        ):
+            pats.append(tuple(cw))
+        return pats
+
+    self_names = _name_pats(char, resolved_cid)
+    self_all = {p for ps in (*state_pats.values(), *fb_pats.values()) for p in ps}
+    other_pats: list[tuple[str, ...]] = []
+    for oid, ochar in others:
+        other_pats.extend(_name_pats(ochar, oid))
+        op, ofb, _ = _character_wardrobe_patterns(ochar)
+        other_pats.extend(
+            p for ps in (*op.values(), *ofb.values()) for p in ps if p not in self_all
+        )
+
+    vocab = frozenset(
+        t for ws in char.wardrobe for t in (*_rule_words(ws.id), *_rule_words(ws.description))
+    )
+    set_words: list[tuple[str, list[str]]] = []
+    set_polarity: dict[str, str] = {}
+    counts: Counter[str] = Counter()
+    for idx, scene in enumerate(bible.settings):
+        key = f"set:{idx}"
+        set_polarity[key] = (
+            "polarity:outdoor" if _is_exterior_setting(scene, scene.name) else "polarity:indoor"
+        )
+        sw = _rule_words(scene.name)
+        while sw and sw[0] in _LEADING_ARTICLES:
+            sw = sw[1:]
+        if sw:
+            set_words.append((key, sw))
+            counts.update(t for t in set(sw) if len(t) >= 4 and t not in _SET_ALIAS_STOPWORDS)
+    set_matchers = sorted(
+        [(k, tuple(w)) for k, w in set_words]
+        + [
+            (k, (t,))
+            for k, w in set_words
+            if len(w) >= 2
+            for t in w
+            if len(t) >= 4 and counts[t] == 1 and t not in _SET_ALIAS_STOPWORDS | vocab
+        ],
+        key=lambda item: -len(item[1]),
+    )
+
+    def _preceded(
+        words: Sequence[str],
+        start: int,
+        targets: frozenset[str],
+        *,
+        bridges: frozenset[str] | None = None,
+        stops: frozenset[str] | None = None,
+        window: int = 4,
+    ) -> bool:
+        for idx in range(start - 1, max(-1, start - window - 1), -1):
+            if words[idx] in targets:
+                return True
+            if (bridges is not None and words[idx] not in bridges) or (
+                stops is not None and words[idx] in stops
+            ):
+                return False
+        return False
+
+    def _match_states(
+        words: Sequence[str], *, skip_negated: bool = True, subsume_fb: bool = False
+    ) -> list[tuple[int, int, str]]:
+        raw = [
+            (s, e, sid, is_fb)
+            for is_fb, pmap in ((False, state_pats), (True, fb_pats))
+            for sid, pats in pmap.items()
+            for pat in pats
+            for s, e in _find_token_spans(words, pat)
+            if not (
+                skip_negated
+                and _preceded(words, s, _NEGATED_WEAR_WORDS, bridges=_NEGATION_BRIDGE_WORDS)
+            )
+            and (not is_fb or not _preceded(words, s, _LAYER_PREPS, stops=_LAYER_STOPS, window=3))
+        ]
+        raw.sort(key=lambda item: (item[0], item[3], -(item[1] - item[0])))
+        acc: list[tuple[int, int, str, bool]] = []
+        last_end = -1
+        for hit in raw:
+            if hit[0] >= last_end:
+                acc.append(hit)
+                last_end = hit[1]
+        if subsume_fb:
+            prim_g = set().union(*(garments.get(sid, set()) for _, _, sid, fb in acc if not fb))
+            if prim_g:
+                acc = [
+                    h
+                    for h in acc
+                    if not h[3]
+                    or (tok := "".join(words[h[0] : h[1]])) not in prim_g
+                    and not (tok == "tshirt" and "tee" in prim_g)
+                ]
+        return [(s, e, sid) for s, e, sid, _ in acc]
+
+    def _match_locs(words: Sequence[str], used: set[int]) -> list[tuple[int, int, str]]:
+        hits: list[tuple[int, int, str]] = []
+        seen = set(used)
+        for loc_key, pat in set_matchers:
+            for s, e in _find_token_spans(words, pat):
+                if not any(idx in seen for idx in range(s, e)):
+                    hits.append((s, e, loc_key))
+                    seen.update(range(s, e))
+        for i, tok in enumerate(words):
+            if i not in seen and tok in _INDOOR_WORDS:
+                hits.append((i, i + 1, "polarity:indoor"))
+            elif i not in seen and tok in _OUTDOOR_WORDS:
+                hits.append((i, i + 1, "polarity:outdoor"))
+        hits.sort(key=lambda item: item[0])
+        return hits
+
+    def _split_clause(clause: str) -> list[list[str]]:
+        parts = [p.strip() for p in clause.split(",") if p.strip()]
+        chunks: list[str] = []
+        if len(parts) >= 2:
+            p_has = [bool(_match_states(_rule_words(p))) for p in parts]
+            if sum(p_has) >= 2:
+                for part, has in zip(parts, p_has, strict=True):
+                    if chunks and not has:
+                        chunks[-1] = f"{chunks[-1]}, {part}"
+                    else:
+                        chunks.append(part)
+        out: list[list[str]] = []
+        for chunk in chunks or [clause]:
+            words = _rule_words(chunk)
+            hits = _match_states(words)
+            if len(dict.fromkeys(sid for _, _, sid in hits)) < 2:
+                out.append(words)
+                continue
+            locs = _match_locs(words, {i for s, e, _ in hits for i in range(s, e)})
+            splits = [
+                conjs[0] if any(le <= s1 for _, le, _ in locs) else conjs[-1]
+                for (s1, e1, sid1), (s2, _, sid2) in zip(hits, hits[1:], strict=False)
+                if locs
+                and sid1 != sid2
+                and (conjs := [p for p in range(e1, s2) if words[p] in _CLAUSE_SPLIT_CONJS])
+            ]
+            if not splits:
+                out.append(words)
+            else:
+                bounds = [0, *splits, len(words)]
+                out.extend(
+                    words[bounds[i] + (1 if i else 0) : bounds[i + 1]]
+                    for i in range(len(bounds) - 1)
+                    if bounds[i + 1] > bounds[i] + (1 if i else 0)
+                )
+        return out
+
+    state_locs: dict[str, set[str]] = {}
+    for line in rule_lines:
+        lw = _rule_words(line)
+        mentions_self_state = bool(_match_states(lw, skip_negated=False))
+        mentions_self_name = any(_find_token_spans(lw, p) for p in self_names)
+        mentions_other = any(_find_token_spans(lw, p) for p in other_pats)
+        has_wardrobe_word = any(
+            t in ("wardrobe", "costume", "outfit", "attire", "garment", "garments", "clothing")
+            for t in lw
+        )
+        if _is_irreversible_wardrobe_line(lw) and (
+            mentions_self_state
+            or (has_wardrobe_word and (mentions_self_name or not mentions_other))
+        ):
+            return False
+        set_used = {
+            i for _, p in set_matchers for s, e in _find_token_spans(lw, p) for i in range(s, e)
+        }
+        if _is_chronological_progression_line(lw, set_used):
+            continue
+        for sent in (
+            p
+            for r in line.replace(" / ", "; ").translate(_RULE_BREAKS).split("\n")
+            if (p := r.strip())
+        ):
+            for seg in _split_clause(sent):
+                hits = _match_states(seg, subsume_fb=True)
+                states = list(dict.fromkeys(sid for _, _, sid in hits))
+                if len(states) != 1:
+                    continue
+                loc_hits = _match_locs(seg, {i for s, e, _ in hits for i in range(s, e)})
+                if loc_hits:
+                    set_locs = {loc for _, _, loc in loc_hits if loc.startswith("set:")}
+                    state_locs.setdefault(states[0], set()).update(
+                        set_locs or {loc for _, _, loc in loc_hits}
+                    )
+
+    def _equiv(a: str, b: str) -> bool:
+        return a == b or set_polarity.get(a) == b or set_polarity.get(b) == a
+
+    bound = [locs for locs in state_locs.values() if locs]
+    return any(
+        any(not any(_equiv(a, b) for b in lb) for a in la)
+        and any(not any(_equiv(b, a) for a in la) for b in lb)
+        for i, la in enumerate(bound)
+        for lb in bound[i + 1 :]
+    )
+
+
 def _manifest_has_nonlinear_timeline(manifest: Manifest) -> bool:
     """True when the treatment, sets, or shots establish a flashback/memory/parallel timeline.
 
@@ -3153,7 +3568,7 @@ def _build_static_insert_companion(
         is_flashback=shot.is_flashback,
         lock_mouth=(comp_type is ShotType.PERFORMANCE),
         requires_audio_input=False,
-        props=list(shot.props),
+        props=list(shot.props) if comp_type is ShotType.BROLL else [],
         audio_slice=shot.audio_slice.model_copy(
             update={"path": f"assets/audio_slices/{comp_id}.wav"}
         ),
@@ -3504,6 +3919,7 @@ class _Wardrobe:
         is_flashback: bool = False,
         setting: str = "",
         allow_exclusive_setting: bool = True,
+        allow_location_bound: bool = False,
     ) -> str | None:
         if not self._ids:
             return None
@@ -3514,9 +3930,21 @@ class _Wardrobe:
                 "%s: unknown wardrobe state %r; keeping %s", shot_id, requested, self.current
             )
         if self._monotonic and index < self._current:
-            if is_flashback or (
-                allow_exclusive_setting and self._setting_exclusively_hosted(setting, index)
-            ):
+            if is_flashback:
+                return self._ids[index]
+            can_return_for_location = (
+                allow_location_bound
+                and bool(setting_key)
+                and (
+                    self._setting_exclusively_hosted(setting, index)
+                    or setting_key not in self._setting_states
+                )
+            )
+            if can_return_for_location:
+                self._current = index
+                self._setting_states.setdefault(setting_key, set()).add(index)
+                return self._ids[index]
+            if allow_exclusive_setting and self._setting_exclusively_hosted(setting, index):
                 if setting_key:
                     self._setting_states.setdefault(setting_key, set()).add(index)
                 return self._ids[index]
@@ -3529,7 +3957,7 @@ class _Wardrobe:
             index = self._current
         if not (self._monotonic and is_flashback and index < self._current):
             self._current = index
-        if setting_key:
+        if setting_key and not is_flashback:
             self._setting_states.setdefault(setting_key, set()).add(index)
         return self._ids[index]
 
@@ -5292,6 +5720,15 @@ def _direct_shots(
     )
     monotonic = config.planning.wardrobe_monotonic
     nonlinear_timeline = _manifest_has_nonlinear_timeline(manifest)
+    solo_location_bound = _character_has_location_bound_wardrobe(
+        manifest.character, manifest.visual_bible
+    )
+    cast_location_bound = {
+        cid: _character_has_location_bound_wardrobe(
+            char, manifest.visual_bible, cast=manifest.characters, character_id=cid
+        )
+        for cid, char in manifest.characters.items()
+    }
     wardrobe = _Wardrobe(manifest.character.wardrobe_ids, monotonic)
     cast_wardrobes = {
         cid: _Wardrobe(char.wardrobe_ids, monotonic) for cid, char in manifest.characters.items()
@@ -5426,6 +5863,7 @@ def _direct_shots(
                     is_flashback=shot_flashback,
                     setting=shot.setting,
                     allow_exclusive_setting=nonlinear_timeline,
+                    allow_location_bound=solo_location_bound,
                 )
                 continue
 
@@ -5647,6 +6085,7 @@ def _direct_shots(
                 is_flashback=shot_flashback,
                 setting=shot.setting,
                 allow_exclusive_setting=nonlinear_timeline,
+                allow_location_bound=cast_location_bound.get(primary_id, False),
             )
             if primary_id == manifest.primary_character_id():
                 wardrobe.assign(
@@ -5655,6 +6094,7 @@ def _direct_shots(
                     is_flashback=shot_flashback,
                     setting=shot.setting,
                     allow_exclusive_setting=nonlinear_timeline,
+                    allow_location_bound=cast_location_bound.get(primary_id, False),
                 )
             char_wardrobes: dict[str, str] = {}
             for cid in visible_ids:
@@ -5679,6 +6119,7 @@ def _direct_shots(
                         is_flashback=shot_flashback,
                         setting=shot.setting,
                         allow_exclusive_setting=nonlinear_timeline,
+                        allow_location_bound=cast_location_bound.get(cid, False),
                     )
                 if w is not None:
                     char_wardrobes[cid] = w

@@ -80,6 +80,10 @@ electronic, rock, jazz, stylized animation, or dark chamber gothic are equally v
 to dark, candlelit, or gothic clichés unless the song itself calls for them.
 
 Structured fields you MUST populate accurately:
+- visual_bible.style: describe photographic medium, film stock, lens craft, and visual texture
+  only — never performer framing, character blocking, or performance action verbs.
+- visual_bible.palette: describe color and tonal relationships only — never cast garments,
+  wardrobe items, or specific props and instruments.
 - visual_bible.is_realistic_style: true for live-action/photographic styles, false for animation,
   illustration, puppetry, or stylized art.
 - visual_bible.lighting_polarity: choose the closest typed lighting polarity for the project.
@@ -120,10 +124,13 @@ Return strictly valid JSON matching the requested schema."""
 
 VISUAL_BIBLE_SYSTEM = """You are a visual music video director. Write the Visual Bible for an
 atmospheric, non-narrative film focused on iconography, lighting choreography, motion, and
-performance spaces matching the song's true genre and energy. Populate is_realistic_style, per-set
-is_exterior, per-set lighting, and up to 3 concrete hero props (with is_plural where
-appropriate). Keep every description tight and concrete (1-2 sentences per field) so the JSON stays
-compact. Never force dark or gothic motifs onto upbeat, bright, or non-gothic songs.
+performance spaces matching the song's true genre and energy. Keep style strictly to photographic
+medium, stock, lens, and texture craft (no performer framing or action verbs), and keep palette
+strictly to color and tonal relationships (no cast garments or specific props/instruments).
+Populate is_realistic_style, per-set is_exterior, per-set lighting, and up to 3 concrete hero
+props (with is_plural where appropriate). Keep every description tight and concrete (1-2 sentences
+per field) so the JSON stays compact. Never force dark or gothic motifs onto upbeat, bright, or
+non-gothic songs.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_BIBLE_ADDENDUM = (

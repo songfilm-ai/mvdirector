@@ -30,6 +30,7 @@ from mvdirector.planning.resolver import (
     ClampRecord,
     ResolvedShotIntent,
     find_camera_move_matches,
+    has_empty_of_people_phrase,
 )
 
 if TYPE_CHECKING:
@@ -143,6 +144,8 @@ _BACKGROUND_CROWD_RE = re.compile(
     r"|pedestrians?"
     r"|extras"
     r"|background\s+(?:figures?|people|silhouettes?)"
+    r"|(?:faceless|shadowed|silhouetted|distant)\s+"
+    r"(?:(?:dark|anonymous|backlit|blurred|dim)\s+)?(?:figures|people|silhouettes)"
     r"|column\s+of\s+(?:people|figures?|neighbors?|workers?|marchers?)"
     r")\b",
     re.IGNORECASE,
@@ -184,6 +187,7 @@ def _should_suppress_camera_clause(resolved: ResolvedShotIntent, text: str) -> b
 
 # Tiny permanent prose-hygiene regex floor (strictly bounded, never a patchwork of contradictions).
 _MULTI_SPACE_RE = re.compile(r"\s+")
+_SENTENCE_CAP_RE = re.compile(r"(^|[.!?]\s+)([a-z])")
 _DOUBLE_PUNCT_RE = re.compile(r"(?<!\.)([,;!?])\s*[,;!?]+|(?<!\.)\.\.(?!\.)")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,;!?]|\.(?!\.\.))")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -263,8 +267,8 @@ def _scrub_prose_body_crops(text: str) -> str:
     if "collarbone" in out.lower():
         out = _PROSE_COLLARBONE_CROP_RE.sub("", out)
     out = re.sub(r"\s+([,.;!?])", r"\1", out)
-    out = re.sub(r"\s{2,}", " ", out).strip(" ,;:-")
-    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
+    out = _MULTI_SPACE_RE.sub(" ", out).strip(" ,;:-")
+    return _SENTENCE_CAP_RE.sub(lambda m: m.group(1) + m.group(2).upper(), out)
 
 
 def _scrub_prose_framing(text: str) -> str:
@@ -282,16 +286,18 @@ def _scrub_prose_framing(text: str) -> str:
     out = _PROSE_FRAMING_LEAD_RE.sub(_lead, out)
     out = _PROSE_FRAMING_INLINE_RE.sub("", out)
     out = _scrub_prose_body_crops(out)
-    out = re.sub(r"\s{2,}", " ", out).strip()
+    out = _MULTI_SPACE_RE.sub(" ", out).strip()
     # Re-capitalize sentence starts exposed by the removal.
-    return re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
+    return _SENTENCE_CAP_RE.sub(lambda m: m.group(1) + m.group(2).upper(), out)
 
 
 _DANGLING_TAIL_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?:"
-    r"a|an|the|with|of|and|or|to|from|into|onto|toward|towards|against|beneath|beside|"
-    r"between|during|without|while|when|where|until|because|though|although|whereas|unless|"
-    r"his|her|their|its|my|our|your"
+    r"a|an|the|in|on|at|by|for|with|of|and|or|but|nor|as|to|from|into|onto|upon|"
+    r"toward|towards|through|throughout|across|along|around|amid|among|against|"
+    r"above|below|beneath|beside|between|beyond|near|under|underneath|over|within|"
+    r"during|without|via|while|when|where|until|because|though|although|whereas|"
+    r"unless|that|which|who|whose|his|her|their|its|my|our|your"
     r")\s*\Z",
     re.IGNORECASE,
 )
@@ -402,30 +408,38 @@ def _strip_dangling_tail(text: str) -> str:
 
 
 def _trim_words_cleanly(text: str, max_words: int) -> str:
-    """Bound ``text`` to ``max_words``, preferring the last complete sentence that fits."""
+    """Bound ``text`` to ``max_words``, preferring complete sentences or clauses that fit."""
     words = text.split()
     if len(words) <= max_words:
         return text
     head = " ".join(words[:max_words])
+    min_keep = max(1, int(max_words * 0.55))
     for sep in (". ", "! ", "? "):
         idx = head.rfind(sep)
-        if idx >= 0 and len(head[: idx + 1].split()) >= max(1, int(max_words * 0.55)):
+        if idx >= 0 and len(head[: idx + 1].split()) >= min_keep:
             return head[: idx + 1].strip()
     if head.endswith((".", "!", "?")) and len(words) > max_words:
         return head
+    for sep in ("; ", ", "):
+        idx = head.rfind(sep)
+        if idx >= 0 and len(head[:idx].split()) >= min_keep:
+            clause_cut = _strip_dangling_tail(head[:idx])
+            if clause_cut:
+                return _ensure_period(clause_cut)
     trimmed = _strip_dangling_tail(head)
     return _ensure_period(trimmed) if trimmed else _ensure_period(head)
 
 
-BudgetTier = Literal["governed", "refs", "identity", "action", "setting", "flavor"]
+BudgetTier = Literal["governed", "refs", "identity", "action", "environment", "setting", "flavor"]
 
 _BUDGET_TIER_RANK: dict[BudgetTier, int] = {
     "governed": 0,
     "refs": 1,
     "identity": 2,
     "action": 3,
-    "setting": 4,
-    "flavor": 5,
+    "environment": 4,
+    "setting": 5,
+    "flavor": 6,
 }
 
 
@@ -553,26 +567,33 @@ def fit_prompt_budget_with_report(
                     char_total = len(trimmed)
             continue
 
-        # Trim oversized action clauses (or the sole clause when nothing is admitted yet) to fit the
-        # remaining budget rather than discarding the entire scene/motion description.
+        # Trim oversized action/environment clauses (or the sole clause when nothing is admitted)
+        # to fit the remaining budget rather than discarding the entire scene or setting/lighting.
         rem_words = effective_max_words - word_total
         rem_chars = (
             (effective_max_chars - char_total - sep_chars)
             if effective_max_chars is not None
             else None
         )
-        can_trim_action = (
-            (tier == "action" or not admitted)
+        can_trim = (
+            (tier in ("action", "environment") or not admitted)
             and rem_words >= (1 if not admitted else 6)
             and (rem_chars is None or rem_chars >= (12 if not admitted else 36))
         )
-        if can_trim_action:
+        if can_trim:
             trimmed = _trim_words_cleanly(clause, rem_words)
             if rem_chars is not None and len(trimmed) > rem_chars:
                 trimmed = trim_prompt_cleanly(trimmed, rem_chars)
             trimmed_words = len(trimmed.split())
+            is_bare_header = bool(admitted) and trimmed.rstrip(".!?").lower() in (
+                "setting:",
+                "setting",
+                "lighting:",
+                "lighting",
+            )
             if (
                 trimmed
+                and not is_bare_header
                 and trimmed_words <= rem_words
                 and (rem_chars is None or len(trimmed) <= rem_chars)
             ):
@@ -735,6 +756,19 @@ def still_ref_role_description(
     return None
 
 
+_ENV_REF_ROLES = frozenset({"set_image", "set_spot_image", "previous_frame"})
+_CHAR_IMAGE_REF_PREFIXES = (
+    "reference_image",
+    "reference_face",
+    "reference_profile",
+    "reference_three_quarter",
+)
+
+
+def _is_char_image_ref(role: str) -> bool:
+    return role.startswith(_CHAR_IMAGE_REF_PREFIXES)
+
+
 def _render_references(
     bound_references: Sequence[str] | None,
     *,
@@ -747,17 +781,24 @@ def _render_references(
     for_motion: bool = False,
     plate_attached: bool = False,
     hands_detail: bool = False,
+    has_setting_clause: bool = False,
 ) -> str:
     clean_sketch = sketch_guidance.strip()
     active: list[tuple[str, str]] = []
     has_previz = False
     has_set_ref = False
+    has_char_ref = False
+    has_env_ref = plate_attached
     for role in bound_references or ():
         if role == "previz_video":
             has_previz = True
             continue
         if role == "set_image":
             has_set_ref = True
+        if role in _ENV_REF_ROLES:
+            has_env_ref = True
+        if _is_char_image_ref(role):
+            has_char_ref = True
         prop_name = (bound_prop_names or {}).get(role)
         desc = still_ref_role_description(
             role,
@@ -815,6 +856,17 @@ def _render_references(
     joined = "; ".join(parts)
     if not for_motion and plate_attached and not has_set_ref:
         extra_notes.append("The attached location plate defines the location environment.")
+    if (
+        not for_motion
+        and has_char_ref
+        and not has_env_ref
+        and not hands_detail
+        and has_setting_clause
+    ):
+        subject_label = "subjects" if len(characters) >= 2 else "subject"
+        extra_notes.append(
+            f"Place {subject_label} in the described setting, not the reference backdrop."
+        )
     if not for_motion and clean_sketch and not any(r == "sketch_image" for r, _ in active):
         extra_notes.append(f"Framing and blocking guide (from rough sketch): {clean_sketch}.")
     if extra_notes:
@@ -926,9 +978,11 @@ def _still_extra_char_words(resolved: ResolvedShotIntent) -> int:
         n == 1
         and resolved.identity_anchor_mode is IdentityAnchorMode.MINIMAL
         and resolved.face_visibility not in (FaceVisibilityMode.REAR, FaceVisibilityMode.SILHOUETTE)
-        and bool(resolved.characters[0].appearance)
     ):
-        return 12
+        extra = 12 if resolved.characters[0].appearance else 0
+        if resolved.characters[0].invariants:
+            extra += min(len(resolved.characters[0].invariants.split()), 10)
+        return extra
     return 0
 
 
@@ -1048,16 +1102,211 @@ def _prop_with_article(name: str, is_plural: bool) -> str:
     return f"{article} {clean}"
 
 
-def _render_props_clause(resolved: ResolvedShotIntent) -> str:
+_PROP_STOP_WORDS = frozenset(
+    {
+        "a", "an", "the", "of", "with", "and", "or", "in", "on", "for", "from", "his", "her",
+        "their", "its", "my", "our", "your", "old", "new", "big", "small", "worn", "plain", "pair",
+    }
+)  # fmt: skip
+
+
+def _word_tokens(text: str) -> list[str]:
+    """Extract lowercase alphanumeric word tokens without adding a regex."""
+    return "".join(ch if ch.isalnum() else " " for ch in text.lower()).split()
+
+
+def _token_matches(token: str, pool: set[str]) -> bool:
+    """Case-insensitive singular/plural token match against ``pool``."""
+    if token in pool:
+        return True
+    if len(token) >= 4:
+        if f"{token}s" in pool or f"{token}es" in pool:
+            return True
+        if token.endswith("s") and len(token) >= 5 and token[:-1] in pool:
+            return True
+        if token.endswith("es") and len(token) >= 6 and token[:-2] in pool:
+            return True
+    return False
+
+
+def _prop_mentioned_in_scene(prop_name: str, prop_id: str, scene_text: str) -> bool:
+    """True when ``scene_text`` already names the prop (by name, id, or head noun)."""
+    if not scene_text:
+        return False
+    scene_low = scene_text.lower()
+    scene_toks = set(_word_tokens(scene_text))
+    for candidate in (prop_name, prop_id.replace("_", " ")):
+        clean = candidate.strip().lower()
+        if not clean:
+            continue
+        if " " in clean and clean in scene_low:
+            return True
+        content = [t for t in _word_tokens(clean) if t not in _PROP_STOP_WORDS]
+        if not content:
+            continue
+        head = content[-1]
+        if len(head) >= 4 and _token_matches(head, scene_toks):
+            return True
+        if len(content) >= 2 and sum(1 for t in content if _token_matches(t, scene_toks)) >= 2:
+            return True
+    return False
+
+
+def _render_props_clause(
+    resolved: ResolvedShotIntent,
+    *,
+    bound_references: Sequence[str] | None = None,
+    bound_prop_names: Mapping[str, str] | None = None,
+    scene_text: str = "",
+) -> str:
     if not resolved.props:
         return ""
+    bound_prop_roles = [
+        r for r in (bound_references or ()) if r == "prop_image" or r.startswith("prop_image_")
+    ]
+    named_bound: set[str] = set()
+    if bound_prop_names:
+        for role in bound_prop_roles:
+            val = (bound_prop_names.get(role) or "").strip().lower()
+            if val:
+                named_bound.add(val)
+    scene_toks = set(_word_tokens(scene_text)) if scene_text else set()
     items: list[str] = []
-    for prop in resolved.props:
-        if prop.description:
-            items.append(f"{_prop_with_article(prop.name, prop.is_plural)} ({prop.description})")
+    for idx, prop in enumerate(resolved.props):
+        prop_keys = {
+            prop.name.strip().lower(),
+            prop.id.strip().lower(),
+            prop.id.replace("_", " ").strip().lower(),
+        }
+        named_in_refs = bool(named_bound and bool(prop_keys & named_bound))
+        has_bound_ref = bool(named_in_refs or (not named_bound and idx < len(bound_prop_roles)))
+        in_scene = _prop_mentioned_in_scene(prop.name, prop.id, scene_text)
+        if named_in_refs and in_scene:
+            continue
+        anchor = _prop_with_article(prop.name, prop.is_plural)
+        if has_bound_ref:
+            items.append(anchor)
+        elif in_scene:
+            if not prop.description:
+                items.append(anchor)
+            else:
+                name_toks = set(_word_tokens(prop.name))
+                desc_toks = [
+                    t
+                    for t in _word_tokens(prop.description)
+                    if len(t) >= 4 and t not in _PROP_STOP_WORDS and t not in name_toks
+                ]
+                overlap = sum(1 for t in set(desc_toks) if _token_matches(t, scene_toks))
+                if overlap >= 2:
+                    items.append(anchor)
+                elif len(prop.description.split()) > 8:
+                    short_desc = _condense_appearance_anchor(prop.description, max_words=8)
+                    items.append(f"{anchor} ({short_desc})" if short_desc else anchor)
+                else:
+                    items.append(f"{anchor} ({prop.description})")
+        elif prop.description:
+            items.append(f"{anchor} ({prop.description})")
         else:
             items.append(prop.name)
-    return "Featured props: " + "; ".join(items)
+    return ("Featured props: " + "; ".join(items)) if items else ""
+
+
+_BROLL_PERF_STYLE_RE = re.compile(
+    r"(?<!high[- ])\b(?:"
+    r"performances?|performers?|vocalists?|singers?|rappers?|dancers?|musicians?|"
+    r"frontm[ae]n|bandmates?|lip[- ]?sync|singing|rapping|vocals?|choreograph\w*|"
+    r"onstage|stage\s+presence|crowds?|audiences?|"
+    r"(?:the\s+|full\s+|ensemble\s+|main\s+)?cast\s+(?:members?|performers?|blocking|wardrobe)|"
+    r"actors?|characters?|protagonists?"
+    r")\b",
+    re.IGNORECASE,
+)
+_BROLL_PALETTE_LEAK_RE = re.compile(
+    r"\b(?:"
+    r"(?P<garment>overcoats?|trench\s*coats?|raincoats?|coats?\b(?!\s+(?:of|the|a|an)\b)|"
+    r"jackets?|blazers?|parkas?|hoodies?|sweaters?|cardigans?|vests?|waistcoats?|suits?|"
+    r"tuxedos?|gowns?|dresses?|skirts?|blouses?|shirts?|shirtsleeves?|t[- ]?shirts?|tees?|"
+    r"jeans?|trousers?|pants?|shoes?|boots?|oxfords?|sneakers?|heels?|hats?|caps?|scarf|"
+    r"scarves|gloves?|neckties?|bow[- ]?ties?|wardrobe|outfits?|attire|costumes?|clothing|"
+    r"garments?|sleeves?|collars?|lapels?)"
+    r"|(?P<instrument>guitars?|pianos?|drums?|snares?|cymbals?|violins?|cellos?|trumpets?|"
+    r"saxophones?|flutes?|harps?|banjos?|ukuleles?|keyboards?|synths?|synthesizers?|"
+    r"microphones?|mics?|tambourines?|accordions?|harmonicas?|trombones?|clarinets?|"
+    r"tubas?|drumsticks?|percussion)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _split_sentences_plain(text: str) -> list[str]:
+    """Split text into sentences on '.', '!', '?' boundaries while preserving punctuation."""
+    out: list[str] = []
+    cur: list[str] = []
+    for idx, ch in enumerate(text):
+        cur.append(ch)
+        if ch in ".!?" and (idx + 1 == len(text) or text[idx + 1].isspace()):
+            seg = "".join(cur).strip()
+            if seg:
+                out.append(seg)
+            cur = []
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _sanitize_uninhabited_style(style: str) -> str:
+    """Drop sentences describing vocal/performance energy from uninhabited B-roll style text."""
+    raw = (style or "").strip()
+    if not raw or not _BROLL_PERF_STYLE_RE.search(raw):
+        return raw
+    kept = [s for s in _split_sentences_plain(raw) if not _BROLL_PERF_STYLE_RE.search(s)]
+    return " ".join(kept).strip()
+
+
+def _sanitize_uninhabited_palette(palette: str, active_prop_tokens: set[str]) -> str:
+    """Drop palette clauses mentioning garments or unbound instruments on uninhabited B-roll."""
+    raw = (palette or "").strip()
+    if not raw or not _BROLL_PALETTE_LEAK_RE.search(raw):
+        return raw
+
+    def _clause_leaks(clause: str) -> bool:
+        for match in _BROLL_PALETTE_LEAK_RE.finditer(clause):
+            sub_toks = _word_tokens(match.group(0))
+            if not sub_toks or not all(_token_matches(sub, active_prop_tokens) for sub in sub_toks):
+                return True
+        return False
+
+    kept_sentences: list[str] = []
+    dropped_any = False
+    for sent in _split_sentences_plain(raw):
+        had_period = sent.endswith(".")
+        body = sent[:-1] if had_period else sent
+        clauses = [c.strip() for c in body.replace(";", ",").split(",") if c.strip()]
+        kept_clauses: list[str] = []
+        for clause in clauses:
+            if _clause_leaks(clause):
+                dropped_any = True
+                continue
+            kept_clauses.append(clause)
+        if not kept_clauses:
+            continue
+        cleaned_clauses: list[str] = []
+        for idx, clause in enumerate(kept_clauses):
+            low = clause.lower()
+            if idx == 0 and (low.startswith("and ") or low.startswith("with ")):
+                clause = clause.split(None, 1)[1].strip()
+                if clause and clause[0].islower() and sent[0].isupper():
+                    clause = clause[0].upper() + clause[1:]
+            cleaned_clauses.append(clause)
+        rebuilt = ", ".join(c for c in cleaned_clauses if c).strip(" ,;:")
+        if rebuilt:
+            if had_period and not rebuilt.endswith("."):
+                rebuilt += "."
+            kept_sentences.append(rebuilt)
+    if not dropped_any:
+        return raw
+    return " ".join(kept_sentences).strip()
 
 
 _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
@@ -1159,6 +1408,8 @@ def render_still_prompt_with_report(
             f"{framing_clause}, tight head-and-shoulders portrait cropped at the upper chest "
             "with the face prominent in the upper frame"
         )
+    if resolved.is_uninhabited_broll and not has_empty_of_people_phrase(scene_text):
+        framing_clause = f"{framing_clause}, uninhabited empty scene with no people"
 
     # 3. Character, props, setting, lighting, style/palette, references, diegetic, suffix, cue.
     character_clause = _render_character_clause(resolved, scene_text=scene_text)
@@ -1171,7 +1422,12 @@ def render_still_prompt_with_report(
     props_clause = (
         ""
         if (closeup_lower_body_conflict and props_unbound_on_closeup)
-        else _render_props_clause(resolved)
+        else _render_props_clause(
+            resolved,
+            bound_references=bound_references,
+            bound_prop_names=bound_prop_names,
+            scene_text=scene_text,
+        )
     )
 
     has_set_plate = resolved.plate_attached or bool(
@@ -1193,15 +1449,39 @@ def render_still_prompt_with_report(
 
     lighting_clause = f"Lighting: {resolved.lighting_text}" if resolved.lighting_text else ""
 
+    effective_style = resolved.style
+    effective_palette = resolved.palette
+    if resolved.is_uninhabited_broll:
+        effective_style = _sanitize_uninhabited_style(effective_style)
+        active_prop_tokens: set[str] = set()
+        bound_prop_roles = [
+            r for r in (bound_references or ()) if r == "prop_image" or r.startswith("prop_image_")
+        ]
+        if bound_prop_names and (bound_prop_roles or bound_references is None):
+            for role, pname in bound_prop_names.items():
+                if (bound_references is None or role in bound_prop_roles) and pname:
+                    active_prop_tokens.update(_word_tokens(pname))
+        elif bound_prop_roles:
+            for prop in resolved.props[: len(bound_prop_roles)]:
+                active_prop_tokens.update(_word_tokens(prop.name))
+                active_prop_tokens.update(_word_tokens(prop.id.replace("_", " ")))
+        else:
+            for prop in resolved.props:
+                active_prop_tokens.update(_word_tokens(prop.name))
+                active_prop_tokens.update(_word_tokens(prop.id.replace("_", " ")))
+        effective_palette = _sanitize_uninhabited_palette(effective_palette, active_prop_tokens)
+
     style_pieces: list[str] = []
-    if resolved.style:
-        style_pieces.append(f"Style: {resolved.style}")
-    if resolved.palette:
-        style_pieces.append(f"Palette: {resolved.palette}")
+    if effective_style:
+        style_pieces.append(f"Style: {effective_style}")
+    if effective_palette:
+        style_pieces.append(f"Palette: {effective_palette}")
     if resolved.palette_mode_cue:
         style_pieces.append(f"Color tone: {resolved.palette_mode_cue}")
     style_clause = ". ".join(style_pieces)
 
+    hands_detail = resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL
+    allow_backdrop_note = bool(setting_clause) and base_words >= 80
     refs_clause = _render_references(
         bound_references,
         bound_prop_names=bound_prop_names,
@@ -1212,11 +1492,17 @@ def render_still_prompt_with_report(
         characters=resolved.characters,
         for_motion=False,
         plate_attached=resolved.plate_attached,
-        hands_detail=(resolved.face_visibility is FaceVisibilityMode.HANDS_DETAIL),
+        hands_detail=hands_detail,
+        has_setting_clause=allow_backdrop_note,
     )
     has_character_ref = bool(
-        bound_references
-        and any(r == "reference_image" or r.startswith("reference_") for r in bound_references)
+        bound_references and any(_is_char_image_ref(r) for r in bound_references)
+    )
+    has_env_ref = resolved.plate_attached or bool(
+        bound_references and any(r in _ENV_REF_ROLES for r in bound_references)
+    )
+    emits_backdrop_note = bool(
+        has_character_ref and not has_env_ref and not hands_detail and allow_backdrop_note
     )
     if (
         resolved.shot_type.shows_singer
@@ -1224,11 +1510,24 @@ def render_still_prompt_with_report(
         and _BACKGROUND_CROWD_RE.search(scene_text)
     ):
         anti_clone = (
-            "Background figures wear varied everyday attire distinct from the foreground subject."
+            "Background figures remain anonymous backlit silhouettes distinct from the "
+            "foreground subject."
+            if resolved.background_crowd_silhouetted
+            else (
+                "Background figures wear varied everyday attire distinct from the foreground "
+                "subject."
+            )
         )
         refs_clause = (
             f"{_ensure_period(refs_clause)} {anti_clone}".strip() if refs_clause else anti_clone
         )
+
+    unplated_reserve = 0
+    if not has_set_plate and setting_clause and base_words >= 80:
+        unplated_reserve = min(len(setting_clause.split()), 24)
+        if emits_backdrop_note:
+            unplated_reserve += 10
+    max_words += unplated_reserve
 
     diegetic_clause = ""
     if resolved.diegetic_text:
@@ -1286,10 +1585,15 @@ def render_still_prompt_with_report(
             continue
         seen_keys.add(key)
         if sections[key]:
+            tier = (
+                "environment"
+                if (not has_set_plate and key in ("setting", "lighting"))
+                else _STILL_SECTION_TIERS.get(key, "flavor")
+            )
             ordered_clauses.append(
                 BudgetClause(
                     text=sections[key],
-                    tier=_STILL_SECTION_TIERS.get(key, "flavor"),
+                    tier=tier,
                     label=key,
                 )
             )
@@ -1801,6 +2105,11 @@ def render_negative_prompt(
 
     if not terms:
         return ""
+    if resolved.is_uninhabited_broll:
+        for term in ("people", "person", "performer", "human figure"):
+            if term not in seen:
+                seen.add(term)
+                terms.append(term)
     if dialect is not None and dialect.negative_style == "sentences":
         out = "Avoid: " + ", ".join(terms) + "."
     else:
