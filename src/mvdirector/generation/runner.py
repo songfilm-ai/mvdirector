@@ -5353,6 +5353,24 @@ class ShotRunner:
                     attempt.actual_duration_sec = float(info.duration)
                 if isinstance(info.has_audio, bool):
                     attempt.has_audio = info.has_audio
+                if (
+                    info.width is not None
+                    and info.height is not None
+                    and not isinstance(info.width, bool)
+                    and not isinstance(info.height, bool)
+                    and info.width > 0
+                    and info.height > 0
+                ):
+                    attempt.output_width = int(info.width)
+                    attempt.output_height = int(info.height)
+                    if attempt.native_width is None:
+                        attempt.native_width = attempt.output_width
+                    if attempt.native_height is None:
+                        attempt.native_height = attempt.output_height
+                    attempt.is_upscaled = bool(
+                        attempt.output_width > attempt.native_width
+                        or attempt.output_height > attempt.native_height
+                    )
         outcome = "passed" if attempt.qc.passed else "failed: " + "; ".join(attempt.qc.issues)
         log.info(
             "%s %s attempt %d QC %.2f %s",
@@ -6778,6 +6796,62 @@ class ShotRunner:
         return template.accepts("audio") or template.accepts("audio_video")
 
     @staticmethod
+    def _profile_latent_max_area(profile: ResolvedProfile | None) -> int:
+        """Resolve optional native-latent pixel-area cap from profile extensions."""
+        if profile is not None:
+            raw = profile.extensions.get("native_latent_max_area")
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 256 * 256:
+                return raw
+        return 832 * 480
+
+    @staticmethod
+    def _profile_latent_multiple(profile: ResolvedProfile | None) -> int:
+        """Grid multiple for native latent dims (at least 16, respecting profile size_multiple)."""
+        if profile is not None:
+            mult = profile.resolution.size_multiple
+            if isinstance(mult, int) and not isinstance(mult, bool) and mult > 1:
+                return math.lcm(16, mult)
+        return 16
+
+    @staticmethod
+    def _profile_emits_native_latent(profile: ResolvedProfile | None) -> bool:
+        """True when a latent-sized workflow outputs directly at native latent dimensions."""
+        if profile is None:
+            return False
+        uses_latent = profile.capabilities.requires_latent_size or (
+            profile.template.accepts("latent_width") and profile.template.accepts("latent_height")
+        )
+        if not uses_latent:
+            return False
+        raw = profile.extensions.get("emit_native_latent")
+        if isinstance(raw, bool):
+            return raw
+        return not (profile.template.accepts("width") and profile.template.accepts("height"))
+
+    def _video_expected_size(self, profile: ResolvedProfile | None) -> tuple[int, int] | None:
+        """Resolve expected rendered video dimensions for VideoQC technical size validation."""
+        video = self._project.config.video
+        if profile is not None and self._profile_emits_native_latent(profile):
+            base_w, base_h = profile.resolve_render_size(
+                video.width, video.height, draft=self._draft, fallback_video_cfg=video
+            )
+            return self._compute_native_latent_size(
+                base_w,
+                base_h,
+                max_area=self._profile_latent_max_area(profile),
+                multiple=self._profile_latent_multiple(profile),
+            )
+        if self._draft:
+            return (
+                profile.resolve_render_size(
+                    video.width, video.height, draft=True, fallback_video_cfg=video
+                )
+                if profile is not None
+                else video.generation_size(draft=True)
+            )
+        return None
+
+    @staticmethod
     def _compute_native_latent_size(
         width: int, height: int, *, max_area: int = 832 * 480, multiple: int = 16
     ) -> tuple[int, int]:
@@ -7065,10 +7139,32 @@ class ShotRunner:
         needs_latent = (
             active_profile is not None and active_profile.capabilities.requires_latent_size
         ) or (template.accepts("latent_width") and template.accepts("latent_height"))
-        if needs_latent and template.accepts("latent_width") and template.accepts("latent_height"):
-            lat_w, lat_h = self._compute_native_latent_size(width, height)
-            params.setdefault("latent_width", lat_w)
-            params.setdefault("latent_height", lat_h)
+        if needs_latent:
+            lat_w, lat_h = self._compute_native_latent_size(
+                width,
+                height,
+                max_area=self._profile_latent_max_area(active_profile),
+                multiple=self._profile_latent_multiple(active_profile),
+            )
+            if template.accepts("latent_width") and template.accepts("latent_height"):
+                params.setdefault("latent_width", lat_w)
+                params.setdefault("latent_height", lat_h)
+            if self._profile_emits_native_latent(active_profile):
+                if "width" not in retry_params:
+                    params["width"] = lat_w
+                if "height" not in retry_params:
+                    params["height"] = lat_h
+        # Record true native diffusion dimensions strictly from bound parameters (never assuming
+        # latent_w/h on workflows that only bind width/height, or draft size on fixed-res graphs).
+        if template.accepts("latent_width") and template.accepts("latent_height"):
+            attempt.native_width = int(params["latent_width"])
+            attempt.native_height = int(params["latent_height"])
+        elif template.accepts("width") and template.accepts("height"):
+            attempt.native_width = int(params["width"])
+            attempt.native_height = int(params["height"])
+        else:
+            attempt.native_width = None
+            attempt.native_height = None
         if shot.motion_speed is not None and template.accepts("motion_speed"):
             params.setdefault("motion_speed", float(shot.motion_speed))
         for param, _, ref_path in video_refs or ():
@@ -7367,7 +7463,6 @@ class ShotRunner:
         )
         extra_references = self._extra_reference_images(shot, prop_refs=prop_refs)
         identity = self._identity_for(shot)
-        video = self._project.config.video
         if kind is AssetKind.STILL:
             eff_framing = (
                 compiled.framing
@@ -7383,16 +7478,8 @@ class ShotRunner:
                 and len(self._manifest.visible_characters(shot)) >= WIDE_ENSEMBLE_MIN_MEMBERS
             )
             expected_size = still_size if (self._draft or wide_ensemble_override) else None
-        elif self._draft:
-            expected_size = (
-                profile.resolve_render_size(
-                    video.width, video.height, draft=True, fallback_video_cfg=video
-                )
-                if profile is not None
-                else video.generation_size(draft=True)
-            )
         else:
-            expected_size = None
+            expected_size = self._video_expected_size(profile)
         if kind is AssetKind.STILL:
             with collect_call_telemetry() as llm_records:
                 try:

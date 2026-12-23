@@ -120,6 +120,24 @@ def _fit_size(
     return reference
 
 
+def _source_meets_target(source_size: tuple[int, int] | None, target_w: int, target_h: int) -> bool:
+    """True when ``source_size`` already meets/exceeds target (including mod-16/32 grid snap)."""
+    if source_size is None:
+        return False
+    src_w, src_h = source_size
+    if src_w <= 0 or src_h <= 0 or target_w <= 0 or target_h <= 0:
+        return False
+    if src_w >= target_w and src_h >= target_h:
+        return True
+    # Grid-snapped native target clips (e.g. 1920x1072, 1072x1920, 3840x2144) sit <=16px
+    # and <=2.5% under target on one axis — skip GPU VSR so assemble.py conforms in one pass.
+    return (
+        src_w >= target_w - 16
+        and src_h >= target_h - 16
+        and max(target_w / src_w, target_h / src_h) <= 1.025
+    )
+
+
 def _compute_scale_multiplier(
     source_size: tuple[int, int] | None,
     target_w: int,
@@ -1037,6 +1055,8 @@ def upscale_videos(
             found["scale_multiplier"] = scale_multiplier
         return found
 
+    stale_cleared_shots: list[tuple[Shot, int]] = []
+
     def _plan(idx: int, shot: Shot) -> _UpscaleJob | None:
         """The job for ``shot``, or ``None`` after reporting why it is skipped."""
         selected = shot.video.selected or (shot.video.best_attempt() if force else None)
@@ -1056,7 +1076,34 @@ def upscale_videos(
         source_info = source_infos.get(shot.id)
         source_size = source_sizes.get(shot.id)
         source_fps = _effective_upscale_fps(source_info, video.fps)
-        fit = _fit_size(source_size, reference_size)
+        accepts_scale = template.accepts("scale_multiplier")
+        # Path (b): under scale_multiplier super-resolution workflows (e.g. dynamic VSR),
+        # clips already meeting target dimensions (native 1080p, mod-16 1920x1072, or 4K) skip
+        # upscaling completely so assemble.py scales selected.path in a single pass with zero
+        # intermediate transcode or OOM risk. Batch-clear any stale upscaled_* pointers safely.
+        if accepts_scale and _source_meets_target(source_size, target_w, target_h):
+            assert source_size is not None
+            log.info(
+                "%s: source clip is already %dx%d (>= target %dx%d); skipping upscale",
+                shot.id,
+                source_size[0],
+                source_size[1],
+                target_w,
+                target_h,
+            )
+            if (
+                shot.video.upscaled_path is not None
+                or shot.video.upscaled_from_attempt is not None
+                or shot.video.upscaled_key is not None
+                or shot.video.upscaled_window is not None
+            ):
+                stale_cleared_shots.append((shot, selected.number))
+            _report(shot.id)
+            return None
+        # Path (a): clips smaller than target skip _fit_size downscaling whenever the
+        # upscale workflow accepts scale_multiplier (preserving native 720p detail in
+        # mixed-resolution projects instead of shrinking to the 544p/480p modal size).
+        fit = None if accepts_scale else _fit_size(source_size, reference_size)
         planned_scale = _compute_scale_multiplier(fit or source_size, target_w, target_h)
         window: UpscaleWindow | None = planned_windows.get(shot.id) if can_trim_project else None
         key = _upscale_key(
@@ -1108,6 +1155,47 @@ def upscale_videos(
     # Plan every shot before leasing any GPU endpoint: if all shots already have valid upscaled
     # outputs, skip leasing/cold-starting a GPU worker completely.
     jobs = [job for idx, shot in enumerate(target_shots, start=1) if (job := _plan(idx, shot))]
+    if stale_cleared_shots:
+        if merge_on_save:
+            cleared_ids: set[str] = set()
+            with project.acquire_run_lock(wait_seconds=15.0):
+                fresh = project.load_manifest()
+                fresh_by_id = {s.id: s for s in fresh.shots}
+                dirty = False
+                for skipped_shot, expected_attempt in stale_cleared_shots:
+                    fresh_s = fresh_by_id.get(skipped_shot.id)
+                    if (
+                        fresh_s is not None
+                        and fresh_s.video.selected_attempt == expected_attempt
+                        and (
+                            fresh_s.video.upscaled_path is not None
+                            or fresh_s.video.upscaled_from_attempt is not None
+                            or fresh_s.video.upscaled_key is not None
+                            or fresh_s.video.upscaled_window is not None
+                        )
+                    ):
+                        fresh_s.video.upscaled_path = None
+                        fresh_s.video.upscaled_from_attempt = None
+                        fresh_s.video.upscaled_key = None
+                        fresh_s.video.upscaled_window = None
+                        cleared_ids.add(skipped_shot.id)
+                        dirty = True
+                if dirty:
+                    fresh.updated_at = utc_now()
+                    project.state.save_manifest(fresh)
+            for skipped_shot, _ in stale_cleared_shots:
+                if skipped_shot.id in cleared_ids:
+                    skipped_shot.video.upscaled_path = None
+                    skipped_shot.video.upscaled_from_attempt = None
+                    skipped_shot.video.upscaled_key = None
+                    skipped_shot.video.upscaled_window = None
+        else:
+            for skipped_shot, _ in stale_cleared_shots:
+                skipped_shot.video.upscaled_path = None
+                skipped_shot.video.upscaled_from_attempt = None
+                skipped_shot.video.upscaled_key = None
+                skipped_shot.video.upscaled_window = None
+            project.save_manifest(manifest)
     if not jobs:
         return []
 

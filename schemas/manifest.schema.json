@@ -373,6 +373,75 @@
           "description": "Whether the probed output video contains an audio stream.",
           "title": "Has Audio"
         },
+        "native_width": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True native diffusion width before any post-decode upscale.",
+          "title": "Native Width"
+        },
+        "native_height": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True native diffusion height before any post-decode upscale.",
+          "title": "Native Height"
+        },
+        "output_width": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Probed output container width of the rendered asset.",
+          "title": "Output Width"
+        },
+        "output_height": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Probed output container height of the rendered asset.",
+          "title": "Output Height"
+        },
+        "is_upscaled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True when output container dimensions exceed native diffusion dimensions.",
+          "title": "Is Upscaled"
+        },
         "resolved_intent_digest": {
           "anyOf": [
             {
