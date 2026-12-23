@@ -79,6 +79,8 @@ from mvdirector.models import (
     VideoRole,
     VideoStyle,
     VisualBible,
+    VocalDeliveryRegime,
+    VocalDynamics,
     WardrobeState,
     allows_receding_rear_crowd,
     ascii_fold,
@@ -8672,6 +8674,7 @@ class _ShotCueBundle:
     motion_hints: list[str]
     has_anticipation_cue: bool
     hold_no_anticipation: bool
+    vocal_dynamics: VocalDynamics | None = None
 
 
 def _is_instrumental_track(analysis: Analysis, lyrics_text: str, video_style: VideoStyle) -> bool:
@@ -9446,8 +9449,9 @@ def _retime_shots_for_section_asl(
 
 
 def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCueBundle:
+    clamped_intensity = round(max(0.0, min(1.0, float(shot.intensity))), 3)
     if analysis is None:
-        return _ShotCueBundle([], False, False, [], False, False)
+        return _ShotCueBundle([], False, False, [], False, False, None)
 
     cues: list[str] = []
     motion_hints: list[str] = []
@@ -9455,6 +9459,9 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
     in_fatigue_zone = False
     has_anticipation_cue = False
     hold_no_anticipation = False
+    has_breath_intake = False
+    has_vulnerability_peak = False
+    regime_overlap: dict[VocalDeliveryRegime, float] = {"whisper": 0.0, "belt": 0.0}
     is_broll = shot.type is ShotType.BROLL
 
     def _add(
@@ -9529,6 +9536,7 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                     motion_hint="Camera height shifts with the bass register change.",
                 )
             elif etype == "vocal_breath_intake":
+                has_breath_intake = True
                 _add(
                     "vocal_breath_intake: push tight eyeline anticipation",
                     motion_hint=(
@@ -9539,17 +9547,31 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                 )
                 has_anticipation_cue = True
             elif etype == "vocal_vulnerability_peak":
+                has_vulnerability_peak = True
                 _add(
                     "vocal_vulnerability_peak: lock unbroken eyeline intimacy",
                     motion_hint=(
-                        "Unbroken intimate lens lock in a single steady take."
-                        if is_broll
-                        else "Unbroken intimate eyeline lock in a single steady take."
+                        "Unbroken intimate lens lock in a single steady take." if is_broll else ""
                     ),
                 )
                 editorial_lock = True
             elif etype == "vocal_delivery_regime":
                 _add("vocal_delivery_regime: delivery distance match")
+                overlap = max(0.0, min(shot.end, ev_e) - max(shot.start, ev_s))
+                cue_low = (evt.director_cue or "").strip().lower()
+                hnr_val = evt.metrics.get("hnr_db")
+                rms_rel = evt.metrics.get("rms_rel_median_db")
+                f0_pct = evt.metrics.get("f0_percentile")
+                # Check explicit director_cue tokens before acoustic-metric fallbacks so raspy
+                # low-HNR belted passages are never misclassified as whisper.
+                if "belt" in cue_low or "hero" in cue_low:
+                    regime_overlap["belt"] += overlap
+                elif "intimate" in cue_low or "whisper" in cue_low:
+                    regime_overlap["whisper"] += overlap
+                elif hnr_val is not None and hnr_val >= 8.0 and (f0_pct is None or f0_pct >= 70.0):
+                    regime_overlap["belt"] += overlap
+                elif hnr_val is not None and hnr_val < 4.5 and (rms_rel is None or rms_rel <= 2.0):
+                    regime_overlap["whisper"] += overlap
             elif etype == "vocal_stereo_stack":
                 _add("vocal_stereo_stack: layered ensemble scale")
             elif etype == "drum_fill_transition":
@@ -9626,6 +9648,44 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
                 in_fatigue_zone = True
                 _add("fatigue_zone_escalation: perspective flip and setup shift")
 
+    belt_ov = regime_overlap["belt"]
+    whisper_ov = regime_overlap["whisper"]
+    has_vocal_window = any(
+        (min(shot.end, w.end) - max(shot.start, w.start)) >= 0.10 for w in analysis.vocal_windows
+    ) or any(
+        (min(shot.end, t.end) - max(shot.start, t.start)) >= 0.10
+        for t in (analysis.vocal_turns or ())
+    )
+    has_vocal_context = bool(
+        has_breath_intake
+        or has_vulnerability_peak
+        or belt_ov > 0.0
+        or whisper_ov > 0.0
+        or (shot.lyrics and shot.lyrics.strip())
+        or has_vocal_window
+    )
+    vocal_dynamics: VocalDynamics | None = None
+    if has_vocal_context:
+        if belt_ov > 0.0 and whisper_ov == 0.0:
+            regime: VocalDeliveryRegime = "belt"
+        elif whisper_ov > 0.0 and belt_ov == 0.0:
+            regime = "whisper"
+        elif belt_ov > 0.0 and whisper_ov > 0.0:
+            if belt_ov > whisper_ov * 1.2:
+                regime = "belt"
+            elif whisper_ov > belt_ov * 1.2:
+                regime = "whisper"
+            else:
+                regime = "belt" if clamped_intensity >= 0.55 else "whisper"
+        else:
+            regime = "normal"
+        vocal_dynamics = VocalDynamics(
+            delivery_regime=regime,
+            breath_intake=has_breath_intake,
+            vulnerability_peak=has_vulnerability_peak,
+            intensity=clamped_intensity,
+        )
+
     return _ShotCueBundle(
         cues=cues,
         editorial_lock=editorial_lock,
@@ -9633,6 +9693,7 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
         motion_hints=motion_hints,
         has_anticipation_cue=has_anticipation_cue,
         hold_no_anticipation=hold_no_anticipation,
+        vocal_dynamics=vocal_dynamics,
     )
 
 
@@ -9980,6 +10041,8 @@ def _apply_doc2_guards(
             if cleaned and cleaned not in merged_cues:
                 merged_cues.append(cleaned)
         shot.music_direction_cues = merged_cues
+        if analysis is not None:
+            shot.vocal_dynamics = bundle.vocal_dynamics
         if bundle.editorial_lock:
             shot.allow_cuts = False
         if creative is None and shot.id not in directed_synthetic:

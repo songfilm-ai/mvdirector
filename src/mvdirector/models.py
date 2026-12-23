@@ -2415,6 +2415,32 @@ class SubCutBlock(StrictModel):
         return self
 
 
+VocalDeliveryRegime = Literal["whisper", "normal", "belt"]
+
+
+class VocalDynamics(StrictModel):
+    """Structured vocal-performance dynamics persisted on a shot at planning time.
+
+    Consumed purely by the prompt compiler and QC rubric without reloading audio analysis,
+    so both fresh plans and post-plan shot-type switches receive energy-matched acting cues.
+    """
+
+    delivery_regime: VocalDeliveryRegime = "normal"
+    breath_intake: bool = False
+    vulnerability_peak: bool = False
+    intensity: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
+
+    @field_validator("intensity", mode="before")
+    @classmethod
+    def _no_bool_intensity(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @field_validator("breath_intake", "vulnerability_peak", mode="before")
+    @classmethod
+    def _strict_bool_flags(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_non_bool(value, info)
+
+
 class Shot(StrictModel):
     id: str
     index: int
@@ -2463,6 +2489,13 @@ class Shot(StrictModel):
         default_factory=list,
         description=(
             "Deterministic musical/stem/CutFeatures/fatigue direction cues active on this shot."
+        ),
+    )
+    vocal_dynamics: VocalDynamics | None = Field(
+        default=None,
+        description=(
+            "Structured vocal-performance dynamics (delivery regime, breath intake, "
+            "vulnerability peak, intensity) persisted at planning time for pure prompt rendering."
         ),
     )
     pre_beat_anticipation_frames: int = Field(
@@ -2935,6 +2968,7 @@ class Shot(StrictModel):
             "driving_video_prompt",
             "spec",
             "raw_override",
+            "vocal_dynamics",
         ):
             if data.get(key) is None:
                 data.pop(key, None)

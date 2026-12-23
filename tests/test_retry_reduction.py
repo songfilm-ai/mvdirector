@@ -132,15 +132,31 @@ def test_near_static_lipsync_clip_with_jump_cut_or_strobe_flicker_is_not_waived(
     cfg = ProjectConfig()
     gate = VideoQC(cfg.qc, cfg.video, None, None, None, lipsync_scorer=GoodSync())
 
-    # 1. Clean near-static singing clip -> static failure is waived when lip-sync passes.
+    # 1. Clean near-static singing clip with subtle living upper-face motion -> waived when
+    # lip-sync passes (whole-frame motion stays below static_max_motion, upper-face clears floor).
     base = np.full((64, 64, 3), 40, dtype=np.uint8)
-    clean_frames = [base.copy() for _ in range(96)]
+    clean_frames = []
+    for idx in range(96):
+        fr = base.copy()
+        # Subtle living eye/brow micro-motion in upper-center band (10%..34% y, 20%..80% x)
+        # keeps whole-frame median diff below 0.0008 while upper-face episodic diff clears floor.
+        fr[14:24, 20:44] = 40 + (idx % 2) * 3
+        clean_frames.append(fr)
     monkeypatch.setattr(media, "extract_frames", lambda *_, **__: clean_frames)
     clean_report = gate.evaluate(clip_path, shot, manifest, wav_path, None)
     clean_temporal = next(c for c in clean_report.checks if c.name == "temporal")
     assert clean_report.passed
     assert clean_temporal.status is CheckStatus.PASSED
     assert clean_temporal.metrics.get("static_waived") == 1.0
+
+    # 1b. Completely frozen statue (zero upper-face motion) -> waiver WITHHELD even with good sync.
+    frozen_frames = [base.copy() for _ in range(96)]
+    monkeypatch.setattr(media, "extract_frames", lambda *_, **__: frozen_frames)
+    frozen_report = gate.evaluate(clip_path, shot, manifest, wav_path, None)
+    frozen_temporal = next(c for c in frozen_report.checks if c.name == "temporal")
+    assert not frozen_report.passed and frozen_report.has_hard_failure
+    assert frozen_temporal.status is CheckStatus.FAILED
+    assert frozen_temporal.metrics.get("upper_face_blocked_waiver") == 1.0
 
     # 2. Near-static clip with a single mid-clip jump cut -> NOT waived, hard fails.
     jump_frames = [base.copy() for _ in range(48)] + [
