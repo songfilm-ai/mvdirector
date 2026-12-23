@@ -981,7 +981,7 @@ class ShotRunner:
             self._upload_tables[comfy] = primary_table
 
         self._file_hashes: dict[tuple[Path, int, int], str] = {}
-        self._identities: dict[tuple[str, ...], IdentityReference] = {}
+        self._identities: dict[tuple[tuple[str, tuple[str, ...]], ...], IdentityReference] = {}
         self._warned: set[str] = set()
         self._analysis_beats: list[float] | None = None
         self._analysis_cache: Analysis | None = None
@@ -2666,23 +2666,57 @@ class ShotRunner:
         return reference
 
     def _identity_for(self, shot: Shot) -> IdentityReference | None:
-        """Identity embedding built from the shot's reference sheet, cached per set of images."""
-        reference = self._reference_set(shot)
-        if reference is None or (
-            self._gates.face_analyzer is None
-            and not getattr(self._gates, "remote_local_qc_active", False)
+        """Identity reference built from every visible character's reference sheet, cached."""
+        if self._gates.face_analyzer is None and not getattr(
+            self._gates, "remote_local_qc_active", False
         ):
             return None
-        images = tuple(reference.identity_images())
-        if not images:
+        char_entries: list[tuple[str, tuple[str, ...]]] = []
+        # Union visible_characters and singing_characters (deduped by cid, preserving visible order)
+        # so multi-singer shots where shot.singers adds a co-singer still check every singer.
+        cast_entries: list[tuple[str | None, Any, str | None]] = []
+        seen_cids: set[str | None] = set()
+        for entry in (
+            *self._manifest.visible_characters(shot),
+            *self._manifest.singing_characters(shot),
+        ):
+            if entry[0] not in seen_cids:
+                seen_cids.add(entry[0])
+                cast_entries.append(entry)
+        if cast_entries:
+            # Keep existing single-character missing-wardrobe warning behavior for the lead.
+            self._reference_set(shot)
+            for idx, (cid, char, wardrobe_id) in enumerate(cast_entries, start=1):
+                ref = char.reference_for(wardrobe_id)
+                if ref is None:
+                    continue
+                imgs = tuple(ref.identity_images())
+                if imgs:
+                    label = (char.name or cid or f"Character {idx}").strip()
+                    char_entries.append((label, imgs))
+        else:
+            reference = self._reference_set(shot)
+            if reference is not None:
+                imgs = tuple(reference.identity_images())
+                if imgs:
+                    char_entries.append(("", imgs))
+        if not char_entries:
             return None
+        cache_key = tuple(char_entries)
         with self._state_lock:
-            identity = self._identities.get(images)
+            identity = self._identities.get(cache_key)
             if identity is None:
+                resolved_chars = [
+                    (label, [self._project.path(path) for path in imgs])
+                    for label, imgs in char_entries
+                ]
+                lead_paths = resolved_chars[0][1]
                 identity = IdentityReference(
-                    self._gates.face_analyzer, [self._project.path(path) for path in images]
+                    self._gates.face_analyzer,
+                    lead_paths,
+                    character_references=resolved_chars if len(resolved_chars) >= 2 else None,
                 )
-                self._identities[images] = identity
+                self._identities[cache_key] = identity
             return identity
 
     def _resolve_set_plate_path(
