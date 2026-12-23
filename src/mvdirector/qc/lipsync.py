@@ -205,10 +205,16 @@ def active_vocal_ratio(
     """
     if envelope.size == 0:
         return 0.0
-    peak = float(envelope.max())
-    if not math.isfinite(peak) or peak < float(floor):
+    # Non-finite frames (a corrupt decode) count as inactive; they must not poison the peak and
+    # turn a well-sung slice into "sparse vocal", which would skip lip-sync QC entirely.
+    finite = np.isfinite(envelope)
+    if not finite.any():
         return 0.0
-    p95 = float(np.percentile(envelope, 95))
-    ref_peak = p95 if (math.isfinite(p95) and p95 > 0.0) else peak
+    values = envelope[finite]
+    peak = float(values.max())
+    if peak < float(floor):
+        return 0.0
+    p95 = float(np.percentile(values, 95))
+    ref_peak = p95 if p95 > 0.0 else peak
     threshold = max(float(floor), ref_peak * float(relative_ratio))
-    return float(np.mean(envelope >= threshold))
+    return float(np.count_nonzero(values >= threshold) / envelope.size)

@@ -429,9 +429,10 @@ def detect_model_limit(state: AssetState, *, after_fallback: bool = False) -> Mo
     return None
 
 
-_HERO_EXTRA_SECTION_RE = re.compile(r"\b(?:drop|climax)\b", re.IGNORECASE)
-_PRE_POST_SECTION_RE = re.compile(
-    r"\b(?:pre|post)[\s-]*(?:chorus|hook|refrain|drop|climax)\b", re.IGNORECASE
+# One pattern serves both section tests: a ``pre``/``post`` prefix marks a transitional section
+# (never hero), while an unprefixed ``drop``/``climax`` marks a hero section.
+_HERO_SECTION_WORD_RE = re.compile(
+    r"\b(?:(pre|post)[\s-]*)?(chorus|hook|refrain|drop|climax)\b", re.IGNORECASE
 )
 _HERO_INTENSITY_MIN = 0.85
 
@@ -459,11 +460,17 @@ def is_hero_shot(shot: Shot, *, opening_seconds: float = 0.0) -> bool:
     if shot.framing not in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
         return False
     sec = (shot.section or "").strip()
-    if not sec or _PRE_POST_SECTION_RE.search(sec):
+    if not sec:
+        return False
+    section_words = list(_HERO_SECTION_WORD_RE.finditer(sec))
+    if any(m.group(1) for m in section_words):
         return False
     from mvdirector.audio.lyrics import is_hook_section
 
-    return bool(is_hook_section(sec) or _HERO_EXTRA_SECTION_RE.search(sec))
+    return bool(
+        is_hook_section(sec)
+        or any(m.group(2).casefold() in ("drop", "climax") for m in section_words)
+    )
 
 
 def _refusal_allowed_targets(

@@ -984,3 +984,15 @@ def test_max_video_attempts_upper_bound_and_escalation_applies_lipsync_simplific
     checks = {c.name: c for c in vqc._lipsync_checks(frames, 12.0, shot, manifest, sparse_wav)}
     assert checks["face_presence"].status is CheckStatus.PASSED
     assert checks["lipsync"].status is CheckStatus.SKIPPED
+
+
+def test_active_vocal_ratio_ignores_non_finite_frames() -> None:
+    """A few NaN/inf frames from a corrupt decode must not mark a sung slice as sparse."""
+    sung = np.full(100, 0.2, dtype=np.float64)
+    sung[:10] = np.nan
+    sung[10] = np.inf
+    ratio = lipsync_mod.active_vocal_ratio(sung)
+    assert ratio == pytest.approx(0.89)
+    assert ratio >= 0.25  # still scored, not skipped as "sparse vocal"
+    assert lipsync_mod.active_vocal_ratio(np.full(20, np.nan)) == 0.0
+    assert lipsync_mod.active_vocal_ratio(np.array([])) == 0.0
