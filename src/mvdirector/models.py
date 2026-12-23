@@ -2060,6 +2060,13 @@ class AssetState(StrictModel):
     accepted_by_reviewer: bool = Field(
         default=False, description="A person accepted an attempt that did not pass QC."
     )
+    reviewer_approved: bool = Field(
+        default=False,
+        description=(
+            "A person explicitly approved the selected attempt in review (whether it passed QC "
+            "or was accepted after exhaustion)."
+        ),
+    )
     upscaled_path: str | None = Field(
         default=None, description="Optional upscaled output derived from the selected attempt."
     )
@@ -2133,10 +2140,15 @@ class AssetState(StrictModel):
         ),
     )
 
-    @field_validator("reviewer_reset", mode="before")
+    @field_validator("reviewer_reset", "reviewer_approved", mode="before")
     @classmethod
     def _check_reviewer_reset(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_non_bool(value, info)
+
+    @property
+    def is_reviewer_approved(self) -> bool:
+        """True when a human explicitly approved or accepted this asset."""
+        return bool(self.accepted_by_reviewer or self.reviewer_approved)
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -2145,6 +2157,8 @@ class AssetState(StrictModel):
             data.pop("retry_override", None)
         if not self.reviewer_reset:
             data.pop("reviewer_reset", None)
+        if not self.reviewer_approved:
+            data.pop("reviewer_approved", None)
         return data
 
     @property
@@ -2290,6 +2304,7 @@ class AssetState(StrictModel):
         self.status = AssetStatus.PENDING
         self.selected_attempt = None
         self.accepted_by_reviewer = False
+        self.reviewer_approved = False
         self.upscaled_path = None
         self.upscaled_from_attempt = None
         self.upscaled_key = None

@@ -22,6 +22,7 @@ from mvdirector.models import (
     AssetKind,
     CameraAnglePreset,
     Character,
+    ContinuityMode,
     Framing,
     Manifest,
     Shot,
@@ -1008,12 +1009,28 @@ def _build_shot_dynamic_spec(
     ]
     if has_subject and look_direction:
         lines.append(f"Look direction: {look_direction}")
-    lines.extend(
-        [
-            f"First frame: {active_still}",
-            f"Action: {active_motion}",
-        ]
+    approved_frame1_video = (
+        eff_kind is AssetKind.VIDEO
+        and shot.still.is_reviewer_approved
+        and shot.continuity is not ContinuityMode.CONTINUE
     )
+    if approved_frame1_video:
+        lines.extend(
+            [
+                "Approved Frame 1 baseline (locked — do NOT re-audit static framing, camera "
+                "angle, lighting, set fixtures, signage, windows, or wardrobe already visible in "
+                "Frame 1; judge frames 2 -> N motion, lip-sync, and temporal fidelity only): "
+                f"{active_still}",
+                f"Action: {active_motion}",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"First frame: {active_still}",
+                f"Action: {active_motion}",
+            ]
+        )
     if eff_compiled.qc_semantic_prompt:
         lines.append(f"Compiled direction: {eff_compiled.qc_semantic_prompt}")
     beat = bible.find_section_beat(shot.section)
@@ -1074,6 +1091,11 @@ def _build_shot_dynamic_spec(
             solo_id, solo_char, _ = singing[0]
             solo_label = solo_char.name or solo_id or "lead"
             lines.append(f"Vocal delivery: Solo — ONLY {solo_label} is singing.")
+        elif shot.type is ShotType.LIPSYNC:
+            lines.append(
+                "Vocal delivery: Active singing/lip-sync shot — normal open-mouth vocal "
+                "articulation is expected."
+            )
         else:
             lines.append("Vocal delivery: Non-singing performance — mouths closed, nobody singing.")
     if shot.type.shows_singer:
@@ -1151,6 +1173,13 @@ def _build_shot_dynamic_spec(
                     "named performer is replaced by an unrequested stranger or duplicated onto "
                     "two bodies within the same cut."
                 )
+            elif approved_frame1_video:
+                lines.append(
+                    "Temporal cast parity (frames 2 -> N only): preserve the performers visible "
+                    f"in the approved Frame 1 ({vis_names}) — fail spec_match (<= 0.35) ONLY if "
+                    "a performer is newly duplicated/cloned onto two bodies, vanishes "
+                    "unexpectedly, or is replaced by an unrequested stranger after Frame 1."
+                )
             elif _BACKGROUND_CROWD_RE.search(active_still):
                 lines.append(
                     f"Visible cast parity: all {len(visible)} distinct named foreground "
@@ -1222,7 +1251,16 @@ def _build_shot_dynamic_spec(
             seen_exclusions.add(cleaned.casefold())
             exclusions.append(cleaned)
     if exclusions:
-        lines.append("Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions))
+        if approved_frame1_video:
+            lines.append(
+                "Temporal exclusions (frames 2 -> N only — Frame 1 is reviewer-approved; "
+                "hard fail ONLY if newly introduced after Frame 1, and ignore static elements "
+                "already present in Frame 1): " + ", ".join(exclusions)
+            )
+        else:
+            lines.append(
+                "Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions)
+            )
     if has_set_plate:
         lines.append(
             "Set-plate ground truth: an uploaded/locked REFERENCE SET PLATE image is attached for "
@@ -1234,21 +1272,29 @@ def _build_shot_dynamic_spec(
     if _forbids_text_or_logo(exclusions, bible.rules) and not (
         eff_compiled.diegetic_text or has_quoted_diegetic_text(active_still)
     ):
-        set_plate_clause = (
-            " Exclude background signage, posters, whiteboards, or displays visibly inherited "
-            "from the attached REFERENCE SET PLATE."
-            if has_set_plate
-            else ""
-        )
-        lines.append(
-            "Strict no-text / no-logo audit: inspect every focal foreground/midground book, page, "
-            "paper, label, emblem, and surface. Any newly invented visibly rendered faux "
-            "Latin/alphanumeric characters, simulated cursive handwriting, pseudo-word rows, or "
-            "logo/seal emblems MUST hard-fail both spec_match (<= 0.25) and artifact_free "
-            "(<= 0.25). Pure non-linguistic marks (blank surfaces, simple abstract strokes, "
-            "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
-            f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
-        )
+        if approved_frame1_video:
+            lines.append(
+                "Temporal overlay audit (frames 2 -> N only): hard fail ONLY newly materialized "
+                "overlaid typography, captions, watermarks, or freshly invented foreground "
+                "gibberish that did not exist in the approved Frame 1; ignore static background "
+                "signage, plaques, posters, or wall text already visible in Frame 1."
+            )
+        else:
+            set_plate_clause = (
+                " Exclude background signage, posters, whiteboards, or displays visibly inherited "
+                "from the attached REFERENCE SET PLATE."
+                if has_set_plate
+                else ""
+            )
+            lines.append(
+                "Strict no-text / no-logo audit: inspect every focal foreground/midground book, "
+                "page, paper, label, emblem, and surface. Any newly invented visibly rendered faux "
+                "Latin/alphanumeric characters, simulated cursive handwriting, pseudo-word rows, "
+                "or logo/seal emblems MUST hard-fail both spec_match (<= 0.25) and artifact_free "
+                "(<= 0.25). Pure non-linguistic marks (blank surfaces, simple abstract strokes, "
+                "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
+                f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
+            )
     return "\n".join(lines)
 
 

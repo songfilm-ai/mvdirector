@@ -80,6 +80,12 @@
           "title": "Accepted By Reviewer",
           "type": "boolean"
         },
+        "reviewer_approved": {
+          "default": false,
+          "description": "A person explicitly approved the selected attempt in review (whether it passed QC or was accepted after exhaustion).",
+          "title": "Reviewer Approved",
+          "type": "boolean"
+        },
         "upscaled_path": {
           "anyOf": [
             {
