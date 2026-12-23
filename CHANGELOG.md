@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.4] - 2026-12-22
+
+Patch release: delta-only video QC on reviewer-approved stills (#225) and a smart video retry budget with hero-only escalations, vocal gating and a dedicated retry LLM (#226). Adds one optional, sparsely serialized manifest field (`AssetState.reviewer_approved`) and new optional config keys; `v2.5.3` manifests and configs load unchanged. **Behaviour change:** new shots get `retry.max_video_attempts` (default `2`) video attempts instead of `retry.max_attempts`; existing shots keep their stored budget until reset.
+
+### Added
+
+- **`AssetState.reviewer_approved`** (`models.py`, `review/policy.py`, `schemas/manifest.schema.json`): set when a person approves an attempt, passed or exhausted, and cleared by `reset()` and draft-grid re-picks. `AssetState.is_reviewer_approved` (approved or accepted) now guards every automatic still restart.
+- **Delta-only video QC on an approved Frame 1** (`qc/vision.py`): when the still is reviewer-approved (and the shot is not a `continue` hand-off), the video spec tells Vision QC to judge frames 2 -> N only: exclusions, overlay text and cast parity fail only when newly introduced after Frame 1.
+- **Approved Frame-1 short-circuit** (`generation/runner.py`): a video attempt that fails solely on a static defect inherited from an approved still is kept for review (`exhausted_reason: approved_frame1_defect`) instead of burning more video retries. Mixed temporal, beat, mechanical or unverified failures still retry.
+- **Marginal `vision_spec` soft pass** (`qc/video.py`, `qc.video.vision_spec_soft_pass_min`, default `0.60`): a video spec score between this floor and the hard minimum passes as advisory when every other check passes and the weighted score clears `pass_score`.
+- **Video retry budget** (`config.py`): `retry.max_video_attempts` (default `2`, `null` falls back to `retry.max_attempts`, capped by `max_attempts` unless set explicitly) with at most one opening-window bonus attempt. `ProjectConfig.attempt_budget(start, kind=...)` returns the still or video budget.
+- **Hero-only escalations** (`retry.py`, `ProfileEscalationRule.hero_only`): rules that only hero shots (explicit `workflow_class: hero`, opening window, intensity >= 0.85, or chorus/hook/drop/climax close-ups) escalate through, with up to two extra video attempts while a hero tier remains. `is_hero_shot()` is public.
+- **Diminishing-return bailout** (`retry.diminishing_return_min_delta`, default `0.05`): stops video retries early when two consecutive failed attempts on the same profile gain less than the delta (including the failed hard checks' own scores).
+- **Vocal gating** (`qc/lipsync.py`, `qc.video.lipsync_min_active_vocal_ratio`, default `0.25`): lip-sync is skipped (face presence still measured, without neural inference) when too few frames carry vocal energy; non-finite envelope frames count as inactive.
+- **Dedicated retry LLM** (`retry.llm`, `api.py`): optional lighter model for retry prompt rewrites, checked by `mvd check-llm` and run preflight; defaults to the main `llm`.
+- **Deterministic lip-sync retry** (`retry.py`): the first lip-sync/face-presence-only video failure on a lip-sync shot calms the camera and head motion without calling the retry LLM, also alongside a profile escalation.
+- **Lip-sync preflight warnings** (`generation/preflight.py`): unbound multi-cast lip-sync shots, framings outside `qc.video.lipsync_framings` and non-frontal `face_visibility`.
+
+### Changed
+
+- **Escalation chain exhaustion** (`retry.py`): never declared while an eligible rule still offers a next tier; refusal-only rules constrain later QC escalations so a refused vendor is not re-entered.
+- **Per-shot QC cost cap first** (`generation/runner.py`): the plateau/diminishing bailout yields to `retry.max_qc_cost_per_shot_usd` so `qc_cost_limit` is recorded.
+
 ## [2.5.3] - 2026-12-22
 
 Patch release: still-prompt budget, silhouette crowd and uninhabited B-roll fixes (#228), companion props, location-bound wardrobe and closed-mouth vocal scrubbing (#229), and single-cast performance face QC (#230). Adds one optional, sparsely serialized manifest field (`ShotSpec.is_uninhabited`); fully backward-compatible with `v2.5.2` manifests.

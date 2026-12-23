@@ -694,7 +694,7 @@ Sampling is a hash and not a random draw, so the queue is stable between runs. `
 | :---- | :---- | :---- | :---- |
 | Approve | `mvd approve s004` | Approve | Records `approved`. The shot is ready for assembly. |
 | Accept a still that failed QC | `mvd approve s004 --still` | Use this still | An exhausted still becomes `passed` with `accepted_by_reviewer`, so its video can be generated. |
-| Redo the video | `mvd reject s004 -n "note"` | Redo video | The video returns to `pending` with `attempts_allowed` raised by `retry.max_attempts`, and the note becomes the direction for the next attempt. |
+| Redo the video | `mvd reject s004 -n "note"` | Redo video | The video returns to `pending` with `attempts_allowed` raised by the video budget (`retry.max_video_attempts`), and the note becomes the direction for the next attempt. |
 | Redo the still and video | `mvd reject s004 -n "note" --target still` | Redo still \+ video | Both assets return to `pending`. The note goes on the still. |
 
 Rejecting a shot also adds its shot type to `escalated_types`, so every other shot of that type is queued from then on. Attempt history is kept, so the audit trail survives a rejection. A shot is ready for assembly when it has a selected video and either needs no review or has been approved. Decisions use `project.edit_manifest()` (acquiring `.run.lock`), and the UI is read-only while a run is writing.
@@ -760,7 +760,10 @@ Configuration lives in `project.yaml` and is validated by pydantic models in `co
 | `qc.on_missing_dependency` | `fail` | `fail` stops the run when required QC extras are missing; `skip` records the check as skipped. |
 | `qc.weights` | See Scoring | Weight per check name. |
 | `qc.image.*`, `qc.video.*` | See the check tables | Thresholds for every check. |
-| `retry.max_attempts` | `4` | Attempts allowed per asset. |
+| `retry.max_attempts` | `4` | Attempts allowed per still (and per video when `retry.max_video_attempts` is `null`). |
+| `retry.max_video_attempts` | `2` | Attempts allowed per video clip; capped by `retry.max_attempts` unless set explicitly. Hero shots may take up to two more while a `hero_only` escalation tier remains. |
+| `retry.diminishing_return_min_delta` | `0.05` | Minimum QC score gain between failed video attempts to keep retrying. |
+| `retry.llm` | `null` | Optional lighter LLM for retry prompt rewrites; defaults to `llm`. |
 | `retry.strategies` | `new_seed`, `rewrite_prompt`, `adjust_params` | The ladder applied from attempt 2\. The last entry repeats. |
 | `retry.max_generations_per_run` | `300` | Total generations allowed in one run. |
 | `retry.adjust_params` | `steps: 40` for stills and videos | Overrides applied by `adjust_params`. |
