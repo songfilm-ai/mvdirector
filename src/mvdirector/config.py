@@ -1903,6 +1903,15 @@ class QCConfig(_Section):
             "inspired by afj176/open-cinema-studio)."
         ),
     )
+    salvage_by_grade: bool = Field(
+        default=True,
+        description=(
+            "Accept a video take whose only Vision QC failure is a global exposure, brightness, "
+            "contrast or white-balance mismatch (the judge sets grade_only_mismatch) instead of "
+            "rerolling it, and color-match it at assembly to the nearest clip in the same "
+            "setting. The take records a zero-weight 'salvage_by_grade' check."
+        ),
+    )
     skip_vision_on_hard_fail: bool = Field(
         default=True,
         description=(

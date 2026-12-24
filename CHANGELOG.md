@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Salvage-by-grade before a video reroll** (`qc/vision.py`, `qc/common.py`, `assemble.py`, `config.py`): a video take that fails only on a global exposure or white-balance mismatch is now accepted and fixed at assembly instead of being rerolled.
+  - The vision judge sets a new `VisionVerdict.grade_only_mismatch` (default `false`) when every issue is a global exposure, brightness, contrast or white-balance mismatch.
+  - On video clips, with artifacts and character passing and no direction-beat cap, `vision_spec` then passes at its threshold with `metrics.salvage_by_grade`, and a zero-weight `salvage_by_grade` check is recorded. The take is accepted instead of rerolled.
+  - `plan_clips` sets `ClipPlan.grade_match`, and assembly color-matches the take (Gaussian optimal transport, bounded `max_matrix_deviation=0.25`, `max_bias=0.15`) to the nearest clean clip of the same `setting`.
+  - Gated by `qc.salvage_by_grade` (default `true`). Stills are never salvaged.
+  - New helpers: `qc.common.report_salvaged_by_grade(report)` and `assemble.grade_match_references(plans, manifest)`.
+  - No manifest schema change.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

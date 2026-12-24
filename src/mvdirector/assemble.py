@@ -48,8 +48,10 @@ from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.color_drift import (
     fit_color_drift_affine,
     fit_live_action_color_and_grain_match,
+    fit_optimal_transport_color_match,
     match_sensor_grain_strength,
 )
+from mvdirector.qc.common import report_salvaged_by_grade
 from mvdirector.review.policy import is_ready, refresh_reviews
 from mvdirector.store import path_is_file
 from mvdirector.timebase import (
@@ -207,6 +209,7 @@ class ClipPlan:
     post_recolor_hex: str | None = None
     is_live_action: bool = False
     source_shot_id: str | None = None
+    grade_match: bool = False  # QC salvaged the take by grade: color-match it to its setting
 
 
 def effective_frame_rate(manifest: Manifest, video_cfg: VideoConfig | None = None) -> Fraction:
@@ -315,6 +318,55 @@ def _sample_plan_frames(
             with Image.open(dst_png) as img:
                 frames.append(np.asarray(img.convert("RGB")))
     return frames
+
+
+def grade_match_references(plans: Sequence[ClipPlan], manifest: Manifest) -> dict[int, int]:
+    """Map each ``grade_match`` clip index to the clip whose color it should be matched to.
+
+    The reference is the nearest earlier clip (else the nearest later one) from the same
+    ``setting`` that is a generated video clip and was not itself salvaged by grade. Clips with no
+    such neighbour are left out and assemble unchanged.
+    """
+    settings = {shot.id: (shot.setting or "").strip().lower() for shot in manifest.shots}
+
+    def _setting(plan: ClipPlan) -> str:
+        return settings.get(plan.source_shot_id or plan.shot_id, "")
+
+    def _usable(plan: ClipPlan) -> bool:
+        return (
+            plan.is_video
+            and plan.source is not None
+            and not plan.grade_match
+            and not plan.is_live_action
+        )
+
+    refs: dict[int, int] = {}
+    for idx, plan in enumerate(plans):
+        if not plan.grade_match or not plan.is_video or plan.source is None:
+            continue
+        setting = _setting(plan)
+        if not setting:
+            continue
+        earlier = next(
+            (
+                j
+                for j in range(idx - 1, -1, -1)
+                if _usable(plans[j]) and _setting(plans[j]) == setting
+            ),
+            None,
+        )
+        later = next(
+            (
+                j
+                for j in range(idx + 1, len(plans))
+                if _usable(plans[j]) and _setting(plans[j]) == setting
+            ),
+            None,
+        )
+        ref = earlier if earlier is not None else later
+        if ref is not None:
+            refs[idx] = ref
+    return refs
 
 
 def frame_counts(shots: list[Shot], fps: int | Fraction) -> list[int]:
@@ -1079,6 +1131,7 @@ def plan_clips(
                 post_recolor_mask=recolor_mask,
                 post_recolor_hex=recolor_hex,
                 is_live_action=is_live_action_attempt(video),
+                grade_match=report_salvaged_by_grade(video.qc),
             )
             if (
                 not draft
@@ -2406,6 +2459,22 @@ def assemble(
                     if sampled:
                         live_action_frames_by_idx[la_idx] = sampled
 
+        # Salvage-by-grade: takes QC accepted despite a global exposure/white-balance mismatch are
+        # color-matched (Gaussian optimal transport) to the nearest clean clip of the same setting.
+        grade_ref_frames: dict[int, list[np.ndarray]] = {}
+        grade_refs = grade_match_references([c[0] for c in clips], manifest)
+        for ref_idx in sorted(set(grade_refs.values())):
+            ref_plan = clips[ref_idx][0]
+            ref_tag = f"grade_ref_{ref_idx:04d}_{require_safe_id(ref_plan.shot_id, 'shot id')}"
+            grade_ref_frames[ref_idx] = _sample_plan_frames(ref_plan, timeline_rate, work, ref_tag)
+        for plan_idx, (g_plan, _, _) in enumerate(clips):
+            if g_plan.grade_match and plan_idx not in grade_refs:
+                log.info(
+                    "%s was accepted for an assembly grade match but no clean clip shares its "
+                    "setting; leaving its color unchanged.",
+                    g_plan.shot_id,
+                )
+
         # Partition clips into independent chains so CONTINUE color-drift joins run sequentially
         # while all independent CUT clips conform in parallel.
         chains: list[list[int]] = []
@@ -2495,6 +2564,30 @@ def assemble(
                                 )
                                 if la_vf := la_match.to_ffmpeg_filter():
                                     vf_parts.append(la_vf)
+                ref_for_grade = grade_refs.get(c_idx)
+                if (
+                    ref_for_grade is not None
+                    and not applied_continue_drift
+                    and not live_action_frames_by_idx
+                    and grade_ref_frames.get(ref_for_grade)
+                ):
+                    src_samples = _sample_plan_frames(
+                        plan, timeline_rate, work, f"grade_src_{c_idx:04d}_{safe_id}"
+                    )
+                    if src_samples:
+                        grade_affine = fit_optimal_transport_color_match(
+                            src_samples,
+                            grade_ref_frames[ref_for_grade],
+                            max_matrix_deviation=0.25,
+                            max_bias=0.15,
+                        )
+                        if grade_mixer := grade_affine.to_ffmpeg_colorchannelmixer():
+                            vf_parts.append(grade_mixer)
+                            log.info(
+                                "Graded %s to match %s (salvage by grade)",
+                                plan.shot_id,
+                                clips[ref_for_grade][0].shot_id,
+                            )
                 # When color_drift_correction is enabled, apply grade_vf once after concat/xfade so
                 # chained CONTINUE clips are never double-graded against already-graded neighbors.
                 if grade_vf and not video_cfg.color_drift_correction:

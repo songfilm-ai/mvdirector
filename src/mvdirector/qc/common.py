@@ -877,8 +877,15 @@ def vision_checks(
     supports_camera_motion: bool = True,
     compiled: CompiledAttempt | None = None,
     transient_retries: int | None = None,
+    salvage_by_grade: bool = False,
 ) -> list[CheckResult]:
-    """Three results from one model call: shot spec, artifacts and the character's identity."""
+    """Three results from one model call: shot spec, artifacts and the character's identity.
+
+    With ``salvage_by_grade`` on a video clip, a ``vision_spec`` failure that the judge marks
+    ``grade_only_mismatch`` (artifacts and character passing, no direction-beat cap) is recorded
+    as passed with ``metrics.salvage_by_grade``, plus a zero-weight ``salvage_by_grade`` check, so
+    assembly color-matches the take instead of the run rerolling it.
+    """
     names = ("vision_spec", "vision_artifacts", "vision_character")
     if judge is None:
         return [skipped(name, "vision check disabled") for name in names]
@@ -960,6 +967,15 @@ def vision_checks(
         ("vision_character", verdict.character_match, True, character_hard_min),
     ]
     results = []
+    salvaged = (
+        salvage_by_grade
+        and kind is AssetKind.VIDEO
+        and bool(getattr(verdict, "grade_only_mismatch", False))
+        and effective_spec_match < effective_spec_min
+        and effective_spec_match >= verdict.spec_match - 1e-9
+        and verdict.artifact_free >= hard_min
+        and (verdict.character_match is None or verdict.character_match >= character_hard_min)
+    )
     structural_defect = getattr(verdict, "defect_scope", None) == "structural"
     frame1_defect = kind is AssetKind.VIDEO and bool(getattr(verdict, "frame1_defect", False))
     for name, value, is_hard, minimum in scored:
@@ -975,6 +991,19 @@ def vision_checks(
             check_metrics["structural_defect"] = 1.0
         if failed and frame1_defect:
             check_metrics["frame1_defect"] = 1.0
+        if salvaged and name == "vision_spec":
+            check_metrics["salvage_by_grade"] = 1.0
+            results.append(
+                CheckResult(
+                    name=name,
+                    status=CheckStatus.PASSED,
+                    hard=is_hard,
+                    score=max(value, minimum),
+                    detail=f"salvaged by grade: {issues or fallback_detail}",
+                    metrics=check_metrics,
+                )
+            )
+            continue
         soft_warning = not failed and value < 0.85 and bool(issues)
         results.append(
             CheckResult(
@@ -987,4 +1016,28 @@ def vision_checks(
                 metrics=check_metrics,
             )
         )
+    if salvaged:
+        results.append(
+            CheckResult(
+                name=SALVAGE_BY_GRADE_CHECK,
+                status=CheckStatus.PASSED,
+                hard=False,
+                weight=0.0,
+                detail=f"exposure/white balance to be matched at assembly: {issues}".rstrip(": "),
+                metrics={"salvage_by_grade": 1.0},
+            )
+        )
     return results
+
+
+SALVAGE_BY_GRADE_CHECK = "salvage_by_grade"
+
+
+def report_salvaged_by_grade(report: Any) -> bool:
+    """True when a QC report accepted its take on the promise of an assembly color match."""
+    checks = getattr(report, "checks", None) or []
+    return any(
+        getattr(c, "name", None) == SALVAGE_BY_GRADE_CHECK
+        and getattr(c, "status", None) is CheckStatus.PASSED
+        for c in checks
+    )

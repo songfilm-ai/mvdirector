@@ -111,6 +111,15 @@ def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) ->
 
 _SCORING_CALIBRATION = format_scoring_calibration()
 
+_GRADE_ONLY_NOTE = """
+
+Grade-only mismatches ('grade_only_mismatch'): set it to true ONLY when every issue you list is a
+global exposure, brightness, contrast or white-balance mismatch (for example 'night interior too
+bright' or 'overall cast too warm for the set') that a uniform color grade of the whole frame
+would fix, and composition, subject, identity, action, wardrobe and artifacts are otherwise
+acceptable. Set it to false whenever any listed issue concerns anything else, including local
+lighting direction or silhouette polarity, and false when 'issues' is empty."""
+
 _DIRECTION_BEATS_RUBRIC = """Structured direction adherence ('direction_beats'):
 - Extract up to 4 explicit direction commitments requested in the shot specification and judge
   each one independently:
@@ -408,6 +417,7 @@ Score from 0 to 1:
     + _DIRECTION_BEATS_RUBRIC
     + "\n"
     + _SCORING_CALIBRATION
+    + _GRADE_ONLY_NOTE
     + """
 
 List each concrete problem in 'issues' (empty if none). In 'fix', give one short,
@@ -557,6 +567,7 @@ Score from 0 to 1:
     + _DIRECTION_BEATS_RUBRIC
     + "\n"
     + _SCORING_CALIBRATION
+    + _GRADE_ONLY_NOTE
     + """
 
 List concrete contradictions in 'issues' (empty if none). In 'fix', give one affirmative prompt
@@ -691,6 +702,7 @@ class VisionVerdict(BaseModel):
     fix: str = ""
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
     frame1_defect: bool = Field(default=False)
+    grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
 
     @field_validator("direction_beats", mode="before")
@@ -731,7 +743,7 @@ class VisionVerdict(BaseModel):
                 return norm
         return None
 
-    @field_validator("frame1_defect", mode="before")
+    @field_validator("frame1_defect", "grade_only_mismatch", mode="before")
     @classmethod
     def _coerce_frame1_defect(cls, value: Any) -> bool:
         if isinstance(value, bool):
