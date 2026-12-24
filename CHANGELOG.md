@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
+
 ## [2.5.6] - 2026-12-24
 
 Patch release: Draft/Final `libx264` encoding presets and public single-chapter Mix Mode helpers (#242). No manifest or config schema changes; `v2.5.5` projects load unchanged. **Behaviour changes:** encodes are faster and Draft exports are smaller and lower quality. `libx264` Draft exports now use `-preset veryfast` and Final exports `-preset fast` (normal songs) or `-preset faster` (Mix Mode chapters), down from `-preset medium`; Mix Mode chapters no longer read the mix audio file unless the HUD spectrum is enabled. Previously cached Final chapter segments stay valid and are reused.
