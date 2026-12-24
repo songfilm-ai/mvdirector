@@ -253,7 +253,7 @@ The manifest holds the creative brief (`character` for solo projects, or `charac
 | `still`, `video` | An `AssetState` each (see below). |
 | `review` | Whether a person must look at the shot, why, and the decision. |
 
-An `AssetState` holds `status` (`pending`, `passed` or `exhausted`), the list of `attempts`, `attempts_allowed`, the `selected_attempt`, and the fields that steer the next attempt: `prompt_override`, `param_overrides`, `director_note` and `retry_override` (a typed `RetryOverride` of conditioning levers proposed by structured retry; still and video accept different fields, and `reset()` clears it unless `keep_override=True`). `accepted_by_reviewer` marks a still that a person accepted after it failed QC.
+An `AssetState` holds `status` (`pending`, `passed` or `exhausted`), the list of `attempts`, `attempts_allowed`, the `selected_attempt`, and the fields that steer the next attempt: `prompt_override`, `param_overrides`, `director_note` and `retry_override` (a typed `RetryOverride` of conditioning levers proposed by structured retry; still and video accept different fields, and `reset()` clears it unless `keep_override=True`). `accepted_by_reviewer` marks a still that a person accepted after it failed QC. `reviewer_approved` is set whenever a person approves an attempt (passed or exhausted), with `reviewer_approved_attempt` and `reviewer_approved_shot_type` recording what was approved; `clear_approval()` (also run by `reset()`) drops them. `suggested_rescue` (a `RescueSuggestion`) carries the conversion a reviewer could choose when an approval or `Shot.user_locked_type` blocked an automatic one. Attempts also record `rendered_shot_type`, and video attempts `native_width/height`, `output_width/height` and `is_upscaled`. `Manifest.approval_schema_version` is `1` on plans made by v2.5.5 or later and `0` on older manifests.
 
 An `Attempt` records its number, strategy, seed, the exact prompt and params used, the output path, its `qc` report or an error string, and a timestamp. A `QCReport` holds `passed`, `score` and a `CheckResult` per check, each with `status`, `hard`, `score`, `weight`, `detail`, `fix_hint` and `metrics`. The metrics are the raw numbers (a correlation, a similarity) used for threshold calibration.
 
@@ -536,7 +536,7 @@ All image and video generation runs through ComfyUI, and the pipeline is not tie
 
 * `mvd validate` loads every workflow and reports bindings that point at a missing node or input, and detects a workflow exported in UI format instead of API format.
 
-* `image`, `reference_image`, `reference_image_2` (optional secondary character panel on two-shots), `reference_profile`, `reference_three_quarter`, `reference_face`, `set_image` and `audio` receive the name of a file the pipeline uploaded to ComfyUI's input folder.
+* `image`, `reference_image`, `reference_image_2` (optional secondary character panel on two-shots), `reference_profile`, `reference_three_quarter`, `reference_face`, `set_image` and `audio` receive the name of a file the pipeline uploaded to ComfyUI's input folder. When a shot has more references than free slots, they are filled in order: every visible character's body panel, then the set plate, then reserved prop slots, then face panels. An Edit Frame (`repair_still`) keeps its source image in the first slot ahead of the same references.
 
 | Workflow | Used for | Parameters the pipeline sends |
 | :---- | :---- | :---- |
