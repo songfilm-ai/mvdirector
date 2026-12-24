@@ -165,7 +165,12 @@ def _checks(verdict, manifest, png, kind=AssetKind.STILL):
 
 def test_good_verdict_passes_all_three_checks(manifest, png):
     checks = _checks(_verdict(), manifest, png)
-    assert set(checks) == {"vision_spec", "vision_artifacts", "vision_character"}
+    assert set(checks) == {
+        "vision_spec",
+        "vision_artifacts",
+        "vision_character",
+        "vision_trademark",
+    }
     assert all(c.status is CheckStatus.PASSED for c in checks.values())
 
 

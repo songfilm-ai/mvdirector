@@ -877,8 +877,13 @@ def vision_checks(
     supports_camera_motion: bool = True,
     compiled: CompiledAttempt | None = None,
     transient_retries: int | None = None,
+    trademark_hard: bool = False,
 ) -> list[CheckResult]:
-    """Three results from one model call: shot spec, artifacts and the character's identity."""
+    """Results from one model call: shot spec, artifacts, the character's identity and marks.
+
+    ``vision_trademark`` is appended when the judge answered; it is advisory (weight 0, not hard)
+    unless ``trademark_hard`` is set.
+    """
     names = ("vision_spec", "vision_artifacts", "vision_character")
     if judge is None:
         return [skipped(name, "vision check disabled") for name in names]
@@ -987,4 +992,126 @@ def vision_checks(
                 metrics=check_metrics,
             )
         )
+    results.append(
+        trademark_check(
+            getattr(verdict, "trademark_bleed", None) or [],
+            allowed_text=requested_marks_text(shot, manifest, compiled=compiled),
+            hard=trademark_hard,
+        )
+    )
     return results
+
+
+# Words that describe a mark rather than name it; they never count as an allow-list match.
+_MARK_GENERIC_WORDS = frozenset(
+    {
+        "logo",
+        "logos",
+        "mark",
+        "marks",
+        "brand",
+        "branded",
+        "branding",
+        "watermark",
+        "watermarks",
+        "corner",
+        "network",
+        "channel",
+        "bug",
+        "badge",
+        "emblem",
+        "icon",
+        "text",
+        "label",
+        "sign",
+        "signage",
+        "the",
+        "and",
+        "with",
+        "visible",
+        "small",
+        "top",
+        "bottom",
+        "left",
+        "right",
+        "screen",
+        "tv",
+        "generator",
+        "streaming",
+        "service",
+        "on",
+        "in",
+        "of",
+        "a",
+        "an",
+    }
+)
+
+
+def requested_marks_text(
+    shot: Shot, manifest: Manifest, *, compiled: CompiledAttempt | None = None
+) -> str:
+    """Lowercased text in which a requested brand or mark would be named.
+
+    Covers the visual bible's style and concept, the shot's still and motion prompts (and any
+    compiled overrides), and the shot's props with their designs.
+    """
+    parts: list[str] = []
+    bible = manifest.visual_bible
+    parts.extend([getattr(bible, "style", "") or "", getattr(bible, "concept", "") or ""])
+    parts.extend(
+        [
+            shot.still_prompt or "",
+            shot.motion_prompt or "",
+            shot.still.prompt_override or "",
+            shot.video.prompt_override or "",
+        ]
+    )
+    if compiled is not None:
+        parts.append(getattr(compiled, "still_scene", "") or "")
+        parts.append(getattr(compiled, "motion_action", "") or "")
+    props = list(shot.props or [])
+    parts.extend(props)
+    wanted = {p.strip().lower() for p in props if p}
+    for design in getattr(bible, "props", None) or []:
+        if design.id.lower() in wanted or design.name.lower() in wanted:
+            parts.extend([design.name, design.description])
+    return " ".join(p for p in parts if p).lower()
+
+
+def _mark_is_requested(mark: str, allowed_text: str) -> bool:
+    if not allowed_text:
+        return False
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9&'+.-]*", mark.lower()) if len(w) >= 3]
+    distinctive = [w for w in words if w not in _MARK_GENERIC_WORDS]
+    if not distinctive:
+        return False
+    return any(
+        re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", allowed_text) for w in distinctive
+    )
+
+
+def trademark_check(marks: list[str], *, allowed_text: str, hard: bool = False) -> CheckResult:
+    """``vision_trademark``: fail on brand logos, network marks or watermarks nobody asked for."""
+    remaining = [m for m in marks if not _mark_is_requested(m, allowed_text)]
+    allowed = len(marks) - len(remaining)
+    metrics = {"trademark_marks": float(len(remaining))}
+    if allowed:
+        metrics["trademark_allowed"] = float(allowed)
+    if not remaining:
+        return CheckResult(
+            name="vision_trademark",
+            status=CheckStatus.PASSED,
+            hard=hard,
+            weight=0.0,
+            metrics=metrics,
+        )
+    return CheckResult(
+        name="vision_trademark",
+        status=CheckStatus.FAILED,
+        hard=hard,
+        weight=0.0,
+        detail="unrequested marks: " + "; ".join(remaining),
+        fix_hint=("Keep every surface plain and unbranded, with clean unmarked frame corners."),
+        metrics=metrics,
+    )

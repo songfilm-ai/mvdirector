@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Trademark / watermark gate** (`qc/vision.py`, `qc/common.py`, `config.py`): the vision judge now lists unrequested brand logos, broadcaster/network marks and AI-generator corner watermarks in a new `VisionVerdict.trademark_bleed` field (at most 5 sanitized entries of up to 60 characters), and `vision_checks` reports them as a new `vision_trademark` check. A mark is allowed when one of its distinctive words appears in the visual bible's style or concept, the shot's still/motion prompts and overrides, or the shot's props and their designs. The check is advisory (weight 0, not hard) unless the new `qc.trademark_bleed_hard` (default `false`) is set, and a failed still is eligible for in-place still repair. No manifest schema change; old verdicts default to an empty list.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
