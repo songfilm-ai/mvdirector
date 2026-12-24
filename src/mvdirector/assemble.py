@@ -2371,7 +2371,7 @@ def assemble(
             active_plans = _apply_upscaled_sources(active_plans, project, manifest, timeline_rate)
 
         encoder = media.resolve_video_encoder(video_cfg.encoder)
-        encode_args = media.encode_args_for(encoder)
+        encode_args = media.encode_args_for(encoder, draft=draft)
         workers = max(1, min(8, video_cfg.assembly_workers))
 
         overlaps = _compute_xfade_overlaps(

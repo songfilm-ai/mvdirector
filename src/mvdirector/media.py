@@ -172,8 +172,12 @@ def probe_color_space(path: Path) -> str | None:
         return None
 
 
-def encode_args_for(encoder: str) -> list[str]:
-    """Return ffmpeg video-encoding flags for ``encoder`` with explicit SDR BT.709 color tags."""
+def encode_args_for(encoder: str, *, draft: bool = False) -> list[str]:
+    """Return ffmpeg video-encoding flags for ``encoder`` with explicit SDR BT.709 color tags.
+
+    When ``draft`` is True, selects faster preview-grade libx264 flags (``veryfast`` / CRF 21);
+    final exports use ``fast`` / CRF 16.
+    """
     if encoder == "h264_nvenc":
         return [
             "-an",
@@ -182,7 +186,7 @@ def encode_args_for(encoder: str) -> list[str]:
             "-preset",
             "p4",
             "-cq",
-            "16",
+            "21" if draft else "16",
             "-pix_fmt",
             "yuv420p",
             *SDR_BT709_COLOR_ARGS,
@@ -193,7 +197,7 @@ def encode_args_for(encoder: str) -> list[str]:
             "-c:v",
             "h264_videotoolbox",
             "-q:v",
-            "75",
+            "65" if draft else "75",
             "-pix_fmt",
             "yuv420p",
             *SDR_BT709_COLOR_ARGS,
@@ -203,9 +207,9 @@ def encode_args_for(encoder: str) -> list[str]:
         "-c:v",
         "libx264",
         "-preset",
-        "medium",
+        "veryfast" if draft else "fast",
         "-crf",
-        "16",
+        "21" if draft else "16",
         "-pix_fmt",
         "yuv420p",
         *SDR_BT709_COLOR_ARGS,
@@ -746,7 +750,7 @@ def _write_with_silent_audio(
         "-c:v",
         "libx264",
         "-preset",
-        "medium",
+        "fast",
         "-crf",
         "16",
         "-pix_fmt",

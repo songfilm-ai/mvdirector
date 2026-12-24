@@ -76,6 +76,25 @@ class HudTiming:
     fade_out_start: float
 
 
+@dataclass(frozen=True)
+class MixChapterPlan:
+    """Resolved inputs, output paths, and cache status for a single mix chapter segment."""
+
+    chapter: MixChapter
+    chapter_id: str
+    frames: int
+    seg_path: Path
+    stamp_path: Path
+    stamp: dict[str, Any]
+    sources: tuple[LoopUnitSource, ...]
+    source_rels: tuple[str, ...]
+    needs_mix_audio: bool
+    is_cached: bool
+    width: int
+    height: int
+    fps: int
+
+
 def hud_window_timing(display_seconds: float | None) -> HudTiming:
     """Compute HUD display window and clamped alpha fade durations for one chapter."""
     if display_seconds is None or not math.isfinite(display_seconds) or display_seconds <= 0.0:
@@ -358,7 +377,7 @@ def _build_chapter_stamp(
     chapter: MixChapter,
     frames: int,
     sources: Sequence[LoopUnitSource],
-    mix_path: Path,
+    mix_path: Path | None,
     *,
     width: int,
     height: int,
@@ -405,6 +424,8 @@ def _build_chapter_stamp(
         "sources": source_entries,
     }
     if hud_cfg.enabled and hud_cfg.show_spectrum:
+        if mix_path is None:
+            raise MVDError("Mix audio file is required when HUD spectrum is enabled.")
         mix_stat = mix_path.stat()
         stamp["mix_audio"] = {
             "name": mix_path.name,
@@ -462,6 +483,7 @@ def _conform_unit_clip(
     width: int,
     height: int,
     fps: int,
+    draft: bool = False,
 ) -> None:
     """Conform one video clip or hero still into an exact ``unit_frames`` MP4."""
     if src.is_video:
@@ -712,7 +734,7 @@ def _render_chapter_segment(
     chapter: MixChapter,
     frames: int,
     sources: Sequence[LoopUnitSource],
-    mix_path: Path,
+    mix_path: Path | None,
     seg_dst: Path,
     stamp_dst: Path,
     stamp: dict[str, Any],
@@ -720,6 +742,7 @@ def _render_chapter_segment(
     width: int,
     height: int,
     fps: int,
+    draft: bool = False,
 ) -> None:
     """Render one chapter MP4 atomically with loop streaming, beat pulse, and HUD."""
     mix_cfg = project.config.mix
@@ -770,6 +793,8 @@ def _render_chapter_segment(
                 ]
             )
             if hud_layout.spec_w > 0 and hud_layout.spec_h > 0:
+                if mix_path is None:
+                    raise MVDError("Mix audio file is required when HUD spectrum is enabled.")
                 spec_input_idx = next_input
                 next_input += 1
                 spec_dur = (
@@ -877,9 +902,9 @@ def _render_chapter_segment(
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "medium",
+                    "veryfast" if draft else "faster",
                     "-crf",
-                    "18",
+                    "22" if draft else "18",
                     "-pix_fmt",
                     "yuv420p",
                     *media.SDR_BT709_COLOR_ARGS,
@@ -904,19 +929,18 @@ def chapters_sidecar_path(output: Path) -> Path:
     return output.with_name(f"{output.stem}.chapters.txt")
 
 
-def assemble_mix(
+def plan_mix_chapters(
     project: Project,
     manifest: Manifest,
-    output: Path,
-    force: bool = False,
     *,
+    force: bool = False,
     draft: bool = False,
     width: int | None = None,
     height: int | None = None,
     chapters: Collection[str] | None = None,
     rebuild_cache: bool = False,
-) -> Path:
-    """Render dirty chapter segments into ``assets/segments/`` and stream-copy mux the mix."""
+) -> list[MixChapterPlan]:
+    """Resolve per-chapter render plans, input paths, and segment cache status for a mix."""
     if not manifest.chapters:
         raise MVDError("Mix manifest contains no chapters to assemble.")
 
@@ -939,21 +963,18 @@ def assemble_mix(
         except KeyError as exc:
             raise MVDError(str(exc)) from exc
 
-    mix_path = project.input_path(project.config.inputs.mix, "mix")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    project.segments_dir.mkdir(parents=True, exist_ok=True)
+    hud_cfg = project.config.mix.hud
+    needs_mix_audio = bool(hud_cfg.enabled and hud_cfg.show_spectrum)
+    mix_path = project.input_path(project.config.inputs.mix, "mix") if needs_mix_audio else None
 
-    rendered_count = 0
-    reused_count = 0
-    concat_entries: list[str] = []
-
+    plans: list[MixChapterPlan] = []
     for ch, frames in zip(manifest.chapters, chapter_frame_counts(manifest.chapters, manifest.fps)):
         if frames <= 0:
             continue
         safe_id = require_safe_id(ch.id, "chapter id")
         seg_path = project.segment_video_path(safe_id, draft=draft)
         stamp_path = project.segment_stamp_path(safe_id, draft=draft)
-        sources = _resolve_chapter_sources(project, manifest, ch, draft=draft)
+        sources = tuple(_resolve_chapter_sources(project, manifest, ch, draft=draft))
         stamp = _build_chapter_stamp(
             project,
             ch,
@@ -965,39 +986,152 @@ def assemble_mix(
             fps=manifest.fps,
             draft=draft,
         )
-
         is_hit = (
             not rebuild_cache
             and safe_id not in forced_ids
             and seg_path.is_file()
             and _read_stamp(stamp_path) == stamp
         )
-        if is_hit:
-            reused_count += 1
-            log.info("Chapter %s: reusing cached segment (%s)", safe_id, seg_path.name)
-        else:
-            log.info(
-                "Chapter %s (%s): rendering %d frames (%.1fs)...",
-                safe_id,
-                ch.title,
-                frames,
-                frames / manifest.fps,
-            )
-            _render_chapter_segment(
-                project,
-                ch,
-                frames,
-                sources,
-                mix_path,
-                seg_path,
-                stamp_path,
-                stamp,
+        source_rels = tuple(dict.fromkeys(project.rel(src.path) for src in sources))
+        plans.append(
+            MixChapterPlan(
+                chapter=ch,
+                chapter_id=safe_id,
+                frames=frames,
+                seg_path=seg_path,
+                stamp_path=stamp_path,
+                stamp=stamp,
+                sources=sources,
+                source_rels=source_rels,
+                needs_mix_audio=needs_mix_audio,
+                is_cached=is_hit,
                 width=out_w,
                 height=out_h,
                 fps=manifest.fps,
             )
+        )
+    return plans
+
+
+def render_mix_chapter_segment(
+    project: Project,
+    manifest: Manifest,
+    chapter_id: str,
+    *,
+    force: bool = False,
+    draft: bool = False,
+    width: int | None = None,
+    height: int | None = None,
+    rebuild_cache: bool = False,
+) -> tuple[Path, Path, bool]:
+    """Render a single mix chapter segment MP4 and stamp atomically.
+
+    Returns ``(seg_path, stamp_path, rendered)`` where ``rendered`` is ``False`` on a cache hit.
+    """
+    safe_target = require_safe_id(chapter_id, "chapter id")
+    plans = plan_mix_chapters(
+        project,
+        manifest,
+        force=force,
+        draft=draft,
+        width=width,
+        height=height,
+        chapters=[safe_target] if rebuild_cache else None,
+        rebuild_cache=rebuild_cache,
+    )
+    plan = next((p for p in plans if p.chapter_id == safe_target), None)
+    if plan is None:
+        raise MVDError(f"Mix chapter '{safe_target}' not found or has zero frames.")
+    if plan.is_cached:
+        return plan.seg_path, plan.stamp_path, False
+
+    mix_path = (
+        project.input_path(project.config.inputs.mix, "mix") if plan.needs_mix_audio else None
+    )
+    project.segments_dir.mkdir(parents=True, exist_ok=True)
+    log.info(
+        "Chapter %s (%s): rendering %d frames (%.1fs)...",
+        plan.chapter_id,
+        plan.chapter.title,
+        plan.frames,
+        plan.frames / plan.fps,
+    )
+    _render_chapter_segment(
+        project,
+        plan.chapter,
+        plan.frames,
+        plan.sources,
+        mix_path,
+        plan.seg_path,
+        plan.stamp_path,
+        plan.stamp,
+        width=plan.width,
+        height=plan.height,
+        fps=plan.fps,
+        draft=draft,
+    )
+    return plan.seg_path, plan.stamp_path, True
+
+
+def assemble_mix(
+    project: Project,
+    manifest: Manifest,
+    output: Path,
+    force: bool = False,
+    *,
+    draft: bool = False,
+    width: int | None = None,
+    height: int | None = None,
+    chapters: Collection[str] | None = None,
+    rebuild_cache: bool = False,
+) -> Path:
+    """Render dirty chapter segments into ``assets/segments/`` and stream-copy mux the mix."""
+    plans = plan_mix_chapters(
+        project,
+        manifest,
+        force=force,
+        draft=draft,
+        width=width,
+        height=height,
+        chapters=chapters,
+        rebuild_cache=rebuild_cache,
+    )
+    mix_path = project.input_path(project.config.inputs.mix, "mix")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    project.segments_dir.mkdir(parents=True, exist_ok=True)
+
+    rendered_count = 0
+    reused_count = 0
+    concat_entries: list[str] = []
+
+    for plan in plans:
+        if plan.is_cached:
+            reused_count += 1
+            log.info("Chapter %s: reusing cached segment (%s)", plan.chapter_id, plan.seg_path.name)
+        else:
+            log.info(
+                "Chapter %s (%s): rendering %d frames (%.1fs)...",
+                plan.chapter_id,
+                plan.chapter.title,
+                plan.frames,
+                plan.frames / plan.fps,
+            )
+            _render_chapter_segment(
+                project,
+                plan.chapter,
+                plan.frames,
+                plan.sources,
+                mix_path,
+                plan.seg_path,
+                plan.stamp_path,
+                plan.stamp,
+                width=plan.width,
+                height=plan.height,
+                fps=plan.fps,
+                draft=draft,
+            )
             rendered_count += 1
-        concat_entries.append(f"file '{seg_path.name}'")
+        concat_entries.append(f"file '{plan.seg_path.name}'")
 
     if not concat_entries:
         raise MVDError("No chapters with frames to assemble.")

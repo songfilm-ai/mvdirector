@@ -551,3 +551,121 @@ def test_mix_hud_timed_window_and_persistent_modes_render_accurately(
 
     luma_persist = _sample_video_luma(persist_mp4, 2.5, hud_box)
     assert luma_persist < 170.0
+
+
+@needs_ffmpeg
+def test_render_mix_chapter_segment_uses_faster_preset_and_enables_parallel_cache_reuse(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-chapter rendering uses x264 -preset faster and warms caches for copy-concat mux."""
+    project = _setup_mix_for_assembly(tmp_path, visual_source="clips")
+    api.analyze(project)
+    _, manifest = api.plan(project)
+    for shot in manifest.shots:
+        _mark_passed(project, shot, AssetKind.STILL, sample_png)
+        _mark_passed(project, shot, AssetKind.VIDEO, sample_mp4)
+    project.save_manifest(manifest)
+
+    # Plan identifies all 3 chapters as dirty with per-chapter source_rels.
+    plans = mix_assemble.plan_mix_chapters(project, manifest, draft=False)
+    assert len(plans) == 3
+    assert all(not p.is_cached for p in plans)
+    assert all(p.needs_mix_audio is True for p in plans)
+    assert all(len(p.source_rels) == 2 for p in plans)
+
+    # Spy on ffmpeg commands while rendering each chapter individually.
+    ffmpeg_cmds: list[list[str]] = []
+    orig_run = media.run
+
+    def _spy(cmd: list[str], *args: object, **kwargs: object) -> object:
+        ffmpeg_cmds.append(list(cmd))
+        return orig_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(media, "run", _spy)
+    for plan in plans:
+        seg_path, stamp_path, rendered = mix_assemble.render_mix_chapter_segment(
+            project, manifest, plan.chapter_id, draft=False
+        )
+        assert rendered is True
+        assert seg_path.is_file() and stamp_path.is_file()
+        # Re-invoking without rebuild_cache is a cache hit.
+        _, _, rendered_again = mix_assemble.render_mix_chapter_segment(
+            project, manifest, plan.chapter_id, draft=False
+        )
+        assert rendered_again is False
+
+    # Verify final chapter segment encode commands use -preset faster at -crf 18 (not medium).
+    seg_cmds = [
+        cmd
+        for cmd in ffmpeg_cmds
+        if "-filter_complex" in cmd and "[vout]" in cmd[cmd.index("-filter_complex") + 1]
+    ]
+    assert len(seg_cmds) == 3
+    for cmd in seg_cmds:
+        preset_idx = cmd.index("-preset")
+        assert cmd[preset_idx + 1] == "faster"
+        crf_idx = cmd.index("-crf")
+        assert cmd[crf_idx + 1] == "18"
+
+    # Normal-song libx264 uses -preset fast/-crf 16 for final and veryfast/-crf 21 for draft.
+    final_args = media.encode_args_for("libx264", draft=False)
+    assert final_args[final_args.index("-preset") + 1] == "fast"
+    assert final_args[final_args.index("-crf") + 1] == "16"
+    draft_args = media.encode_args_for("libx264", draft=True)
+    assert draft_args[draft_args.index("-preset") + 1] == "veryfast"
+    assert draft_args[draft_args.index("-crf") + 1] == "21"
+
+    # Draft mix chapter segments use -preset veryfast at -crf 22.
+    ffmpeg_cmds.clear()
+    seg_draft, _, rendered_draft = mix_assemble.render_mix_chapter_segment(
+        project, manifest, plans[0].chapter_id, draft=True
+    )
+    assert rendered_draft is True and seg_draft.is_file()
+    draft_seg_cmds = [
+        cmd
+        for cmd in ffmpeg_cmds
+        if "-filter_complex" in cmd and "[vout]" in cmd[cmd.index("-filter_complex") + 1]
+    ]
+    assert len(draft_seg_cmds) == 1
+    assert draft_seg_cmds[0][draft_seg_cmds[0].index("-preset") + 1] == "veryfast"
+    assert draft_seg_cmds[0][draft_seg_cmds[0].index("-crf") + 1] == "22"
+
+    # Subsequent assemble_mix sees 3/3 cache hits and only runs stream-copy concat + audio mux.
+    ffmpeg_cmds.clear()
+    out_mp4 = api.assemble(project, draft=False)
+    monkeypatch.undo()
+    assert out_mp4.is_file()
+    assert not any(
+        "-filter_complex" in cmd and "[vout]" in cmd[cmd.index("-filter_complex") + 1]
+        for cmd in ffmpeg_cmds
+    )
+    assert any("-c:v" in cmd and "copy" in cmd for cmd in ffmpeg_cmds)
+
+
+@needs_ffmpeg
+def test_render_mix_chapter_segment_without_spectrum_hud_does_not_require_mix_audio(
+    tmp_path: Path, sample_png: bytes, sample_mp4: bytes
+) -> None:
+    """When HUD spectrum is disabled, remote chapter workers don't need mix audio on disk."""
+    project = _setup_mix_for_assembly(tmp_path, visual_source="clips")
+    api.analyze(project)
+    _, manifest = api.plan(project)
+    for shot in manifest.shots:
+        _mark_passed(project, shot, AssetKind.STILL, sample_png)
+        _mark_passed(project, shot, AssetKind.VIDEO, sample_mp4)
+    project.save_manifest(manifest)
+
+    project.config.mix.hud.show_spectrum = False
+    mix_audio = project.root / "inputs" / "mix.wav"
+    mix_audio.unlink()
+
+    plans = mix_assemble.plan_mix_chapters(project, manifest, draft=False)
+    assert len(plans) == 3
+    assert all(p.needs_mix_audio is False for p in plans)
+    seg_path, stamp_path, rendered = mix_assemble.render_mix_chapter_segment(
+        project, manifest, plans[0].chapter_id, draft=False
+    )
+    assert rendered is True
+    assert seg_path.is_file() and stamp_path.is_file()
+    info = media.probe(seg_path)
+    assert info.width == 320 and info.height == 180 and not info.has_audio
