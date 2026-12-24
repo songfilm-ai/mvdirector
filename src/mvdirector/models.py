@@ -1807,6 +1807,30 @@ class Attempt(StrictModel):
         default=None,
         description="Whether the probed output video contains an audio stream.",
     )
+    native_width: int | None = Field(
+        default=None,
+        ge=1,
+        description="True native diffusion width before any post-decode upscale.",
+    )
+    native_height: int | None = Field(
+        default=None,
+        ge=1,
+        description="True native diffusion height before any post-decode upscale.",
+    )
+    output_width: int | None = Field(
+        default=None,
+        ge=1,
+        description="Probed output container width of the rendered asset.",
+    )
+    output_height: int | None = Field(
+        default=None,
+        ge=1,
+        description="Probed output container height of the rendered asset.",
+    )
+    is_upscaled: bool | None = Field(
+        default=None,
+        description="True when output container dimensions exceed native diffusion dimensions.",
+    )
     resolved_intent_digest: str | None = Field(
         default=None,
         description="Short deterministic digest of CompiledAttempt used to render this attempt.",
@@ -1819,12 +1843,21 @@ class Attempt(StrictModel):
     def _check_profile_id(cls, value: str | None) -> str | None:
         return validate_safe_id(value, "profile id") if value is not None else None
 
-    @field_validator("render_seconds", "actual_fps", "actual_duration_sec", mode="before")
+    @field_validator(
+        "render_seconds",
+        "actual_fps",
+        "actual_duration_sec",
+        "native_width",
+        "native_height",
+        "output_width",
+        "output_height",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_telemetry(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_bool_number(value, info)
 
-    @field_validator("has_audio", mode="before")
+    @field_validator("has_audio", "is_upscaled", mode="before")
     @classmethod
     def _check_has_audio(cls, value: Any, info: ValidationInfo) -> Any:
         if value is None:
@@ -1841,6 +1874,11 @@ class Attempt(StrictModel):
             "actual_fps",
             "actual_duration_sec",
             "has_audio",
+            "native_width",
+            "native_height",
+            "output_width",
+            "output_height",
+            "is_upscaled",
             "resolved_intent_digest",
         ):
             if data.get(key) is None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import tempfile
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -2151,6 +2152,150 @@ def _transition_pieces(
     ]
 
 
+_TRUE_PEAK_SUMMARY_RE = re.compile(
+    r"True\s+peak:\s*[\r\n]+\s*Peak:\s*([+-]?\d+(?:\.\d+)?|-inf|inf)\s*dBFS",
+    re.IGNORECASE,
+)
+_TRUE_PEAK_CEILING_DBTP = -1.0
+_TRUE_PEAK_TARGET_DBTP = -1.2
+_TRUE_PEAK_PASS2_MIN_TRIM_DB = 0.5
+
+
+def _measure_true_peak_dbtp(audio_path: Path) -> float | None:
+    """Measure true peak (dBTP) of an encoded audio file via FFmpeg ``ebur128=peak=true``."""
+    try:
+        res = media.run(
+            [
+                "ffmpeg",
+                "-nostats",
+                "-v",
+                "info",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                str(audio_path.resolve()),
+                "-filter_complex",
+                "ebur128=peak=true",
+                "-f",
+                "null",
+                os.devnull,
+            ]
+        )
+    except MediaToolError as exc:
+        log.warning(
+            "Could not measure post-AAC true peak on %s (%s); skipping trim",
+            audio_path.name,
+            exc,
+        )
+        return None
+    stderr_text = getattr(res, "stderr", None) or ""
+    matches = _TRUE_PEAK_SUMMARY_RE.findall(stderr_text)
+    if not matches:
+        return None
+    raw = matches[-1].strip().lower()
+    if raw == "-inf":
+        return float("-inf")
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _encode_aac_from_source(
+    source_audio: Path, dst_m4a: Path, *, gain_db: float | None = None
+) -> Path:
+    """Encode original PCM/master audio directly to AAC 320k with optional fixed linear gain."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        str(source_audio.resolve()),
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "-1",
+    ]
+    if gain_db is not None and math.isfinite(gain_db) and gain_db < 0.0:
+        cmd.extend(["-af", f"volume={gain_db:.3f}dB"])
+    cmd.extend(["-c:a", "aac", "-b:a", "320k", str(dst_m4a.resolve())])
+    media.run(cmd)
+    return dst_m4a
+
+
+def _encode_guarded_aac(
+    mux_audio: Path,
+    work_dir: Path,
+    *,
+    max_true_peak_dbtp: float = _TRUE_PEAK_CEILING_DBTP,
+    target_dbtp: float = _TRUE_PEAK_TARGET_DBTP,
+) -> Path:
+    """Encode ``mux_audio`` to AAC 320k and keep post-encode true peak <= ``max_true_peak_dbtp``.
+
+    Always re-encodes from the original ``mux_audio`` PCM/master source (zero AAC->AAC
+    generation loss) with a bounded maximum of 2 linear gain trims (preserving artist dynamics).
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    pass0 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass0.m4a")
+    tp0 = _measure_true_peak_dbtp(pass0)
+    if tp0 is None or tp0 <= max_true_peak_dbtp:
+        return pass0
+
+    # Pass 1 trim directly from original PCM source: -(tp0 - target_dbtp), e.g. +0.2 -> -1.4 dB
+    gain1 = min(-0.1, -(tp0 - target_dbtp))
+    pass1 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass1.m4a", gain_db=gain1)
+    tp1 = _measure_true_peak_dbtp(pass1)
+    if tp1 is None or tp1 <= max_true_peak_dbtp:
+        if tp1 is None:
+            log.info(
+                "Post-AAC true-peak guard trimmed %.2f dB on PCM source (%.2f dBTP -> unmeasured)",
+                gain1,
+                tp0,
+            )
+        else:
+            log.info(
+                "Post-AAC true-peak guard trimmed %.2f dB on PCM source (%.2f -> %.2f dBTP)",
+                gain1,
+                tp0,
+                tp1,
+            )
+        return pass1
+
+    # Pass 2 bounded corrective trim (still from original PCM source)
+    extra_trim = max(_TRUE_PEAK_PASS2_MIN_TRIM_DB, tp1 - target_dbtp)
+    gain2 = gain1 - extra_trim
+    pass2 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass2.m4a", gain_db=gain2)
+    tp2 = _measure_true_peak_dbtp(pass2)
+    if tp2 is not None and tp2 > max_true_peak_dbtp:
+        log.warning(
+            "Post-AAC true peak remained %.2f dBTP (> %.1f dBTP) after max 2 PCM gain trims "
+            "(total %.2f dB); shipping trimmed AAC without further loops",
+            tp2,
+            max_true_peak_dbtp,
+            gain2,
+        )
+    elif tp2 is None:
+        log.info(
+            "Post-AAC true-peak guard applied pass-2 trim %.2f dB on PCM source "
+            "(%.2f dBTP -> unmeasured)",
+            gain2,
+            tp0,
+        )
+    else:
+        log.info(
+            "Post-AAC true-peak guard converged on pass 2 with %.2f dB total trim "
+            "(%.2f -> %.2f dBTP)",
+            gain2,
+            tp0,
+            tp2,
+        )
+    return pass2
+
+
 def assemble(
     project: Project,
     manifest: Manifest,
@@ -2508,6 +2653,11 @@ def assemble(
             or (mix_duration is not None and abs(final_video_dur - mix_duration) <= 0.25)
         )
         try:
+            audio_input = mux_audio
+            audio_codec_args = ["-c:a", "aac", "-b:a", "320k"]
+            if video_cfg.audio_true_peak_guard:
+                audio_input = _encode_guarded_aac(mux_audio, work)
+                audio_codec_args = ["-c:a", "copy"]
             mux_cmd = [
                 "ffmpeg",
                 "-y",
@@ -2520,17 +2670,14 @@ def assemble(
                 "-protocol_whitelist",
                 "file",
                 "-i",
-                str(mux_audio.resolve()),
+                str(audio_input.resolve()),
                 "-map",
                 "0:v:0",
                 "-map",
                 "1:a:0",
                 "-c:v",
                 "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "320k",
+                *audio_codec_args,
                 *(["-shortest"] if use_shortest else []),
             ]
             if timescale is not None:

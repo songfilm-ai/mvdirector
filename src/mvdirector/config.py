@@ -704,6 +704,13 @@ class VideoConfig(_Section):
             "(inspired by hexeosis-prime/nightshift)."
         ),
     )
+    audio_true_peak_guard: bool = Field(
+        default=True,
+        description=(
+            "Measure post-AAC true peak via ebur128 and apply bounded linear PCM gain trims "
+            "(max 2 passes, zero AAC-to-AAC transcoding) so final audio stays <= -1.0 dBTP."
+        ),
+    )
     encoder: Literal["libx264", "auto", "h264_nvenc", "h264_videotoolbox"] = Field(
         default="libx264",
         description=(
