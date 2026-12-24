@@ -43,6 +43,7 @@ from mvdirector.timebase import (
 
 ANALYSIS_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 2
+APPROVAL_SCHEMA_VERSION = 1
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
 log = logging.getLogger(__name__)
 DEFAULT_OPENING_SECONDS = 8.0
@@ -1778,6 +1779,12 @@ class Attempt(StrictModel):
         default=None,
         description="Workflow profile id used to render this attempt.",
     )
+    rendered_shot_type: ShotType | None = Field(
+        default=None,
+        description=(
+            "ShotType under which this attempt was rendered (immutable render-time provenance)."
+        ),
+    )
     render_seconds: float | None = Field(
         default=None,
         ge=0.0,
@@ -1862,6 +1869,7 @@ class Attempt(StrictModel):
         data: dict[str, Any] = handler(self)
         for key in (
             "profile_id",
+            "rendered_shot_type",
             "render_seconds",
             "actual_fps",
             "actual_duration_sec",
@@ -1910,6 +1918,27 @@ class ModelLimitInfo(StrictModel):
     label: str = "Model Limit"
     explanation: str
     suggested_fixes: list[str] = Field(default_factory=list)
+
+
+RescueOption = Literal["keep_best_take", "switch_to_performance", "convert_to_cutaway"]
+ConversionLockReason = Literal["reviewer_approved_still", "user_locked_type", "both"]
+
+
+class RescueSuggestion(StrictModel):
+    """Structured opt-in rescue choices surfaced when creator locks block auto-conversion."""
+
+    blocked_by: ConversionLockReason
+    suggested_options: list[RescueOption] = Field(min_length=1)
+    recommended: RescueOption
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def _validate_rescue_options(self) -> RescueSuggestion:
+        if len(set(self.suggested_options)) != len(self.suggested_options):
+            raise ValueError("suggested_options must not contain duplicates.")
+        if self.recommended not in self.suggested_options:
+            raise ValueError("recommended must be one of suggested_options.")
+        return self
 
 
 PlateAngle = Literal["wide", "reverse", "side", "detail"]
@@ -2105,6 +2134,17 @@ class AssetState(StrictModel):
             "or was accepted after exhaustion)."
         ),
     )
+    reviewer_approved_attempt: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Selected attempt number at the time a reviewer approved or accepted this asset."
+        ),
+    )
+    reviewer_approved_shot_type: ShotType | None = Field(
+        default=None,
+        description="ShotType at the time a reviewer approved or accepted this asset.",
+    )
     upscaled_path: str | None = Field(
         default=None, description="Optional upscaled output derived from the selected attempt."
     )
@@ -2169,6 +2209,12 @@ class AssetState(StrictModel):
         default=None,
         description="Structured customer-facing explanation and fix choices on a model limit.",
     )
+    suggested_rescue: RescueSuggestion | None = Field(
+        default=None,
+        description=(
+            "Opt-in rescue hint surfaced when creator approval or type locks block auto-conversion."
+        ),
+    )
     reviewer_reset: bool = Field(
         default=False,
         description=(
@@ -2182,6 +2228,13 @@ class AssetState(StrictModel):
     @classmethod
     def _check_reviewer_reset(cls, value: Any, info: ValidationInfo) -> Any:
         return _reject_non_bool(value, info)
+
+    @field_validator("reviewer_approved_attempt", mode="before")
+    @classmethod
+    def _check_reviewer_approved_attempt(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_number(value, info)
 
     @property
     def is_reviewer_approved(self) -> bool:
@@ -2197,6 +2250,13 @@ class AssetState(StrictModel):
             data.pop("reviewer_reset", None)
         if not self.reviewer_approved:
             data.pop("reviewer_approved", None)
+        for key in (
+            "reviewer_approved_attempt",
+            "reviewer_approved_shot_type",
+            "suggested_rescue",
+        ):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
     @property
@@ -2315,6 +2375,16 @@ class AssetState(StrictModel):
 
         return max(usable, key=_rank)
 
+    def clear_approval(self) -> None:
+        """Clear reviewer approval bindings and stale exhaustion/rescue metadata."""
+        self.accepted_by_reviewer = False
+        self.reviewer_approved = False
+        self.reviewer_approved_attempt = None
+        self.reviewer_approved_shot_type = None
+        self.exhausted_reason = None
+        self.model_limit = None
+        self.suggested_rescue = None
+
     def reset(
         self,
         extra_attempts: int,
@@ -2341,8 +2411,7 @@ class AssetState(StrictModel):
                 self.superseded_through = max(self.superseded_through, latest_num)
         self.status = AssetStatus.PENDING
         self.selected_attempt = None
-        self.accepted_by_reviewer = False
-        self.reviewer_approved = False
+        self.clear_approval()
         self.upscaled_path = None
         self.upscaled_from_attempt = None
         self.upscaled_key = None
@@ -2353,8 +2422,6 @@ class AssetState(StrictModel):
         if not keep_override:
             self.retry_override = None
         self.param_overrides = {}
-        self.exhausted_reason = None
-        self.model_limit = None
         self.reviewer_reset = bool(reviewer_reset and any(a.error is None for a in self.attempts))
         self.clear_pending_overrides()
 
@@ -2514,6 +2581,13 @@ class Shot(StrictModel):
     fallback_from: ShotType | None = Field(
         default=None,
         description="Set when the shot was converted from this type after it could not be made.",
+    )
+    user_locked_type: bool = Field(
+        default=False,
+        description=(
+            "True when a creator explicitly chose or switched this shot's type, blocking "
+            "automatic shot-type conversions."
+        ),
     )
     intensity: float = 0.5
     still_prompt: str = ""
@@ -2989,10 +3063,16 @@ class Shot(StrictModel):
             "requires_multi_image_ref",
             "requires_first_last_frame",
             "requires_layout_sketch",
+            "user_locked_type",
         ):
             if not data.get(key):
                 data.pop(key, None)
         return data
+
+    @field_validator("user_locked_type", mode="before")
+    @classmethod
+    def _reject_non_bool_user_locked_type(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_non_bool(value, info)
 
     @field_validator("pre_beat_anticipation_frames", mode="before")
     @classmethod
@@ -3337,6 +3417,14 @@ class SetDesign(StrictModel):
     )
     plate: str | None = Field(
         default=None, description="Locked image of the empty location, used as a second reference."
+    )
+    plate_is_user_photo: bool = Field(
+        default=False,
+        description=(
+            "True when the locked set plate is a real location photo uploaded by the creator, "
+            "taking visual ground-truth precedence over pre-plan text descriptions and conflicting "
+            "default exclusions during Vision QC."
+        ),
     )
     sheet: str | None = Field(
         default=None,
@@ -3876,6 +3964,14 @@ class DraftGridSheet(StrictModel):
 
 class Manifest(StrictModel):
     schema_version: int = MANIFEST_SCHEMA_VERSION
+    approval_schema_version: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Approval tracking schema version (0 = legacy DB-only; 1 = manifest-bound "
+            "reviewer_approved + attempt + shot_type with filtered v0 backfill)."
+        ),
+    )
     mode: ProjectMode = ProjectMode.STANDARD
     title: str
     duration: float = Field(ge=0.0)
@@ -4004,9 +4100,16 @@ class Manifest(StrictModel):
             self.primary_character = None
         return self
 
+    @field_validator("approval_schema_version", mode="before")
+    @classmethod
+    def _reject_bool_approval_schema_version(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
+        if not self.approval_schema_version:
+            data.pop("approval_schema_version", None)
         if self.characters:
             # Persist multi-character casts in `characters` only; `character` is an in-memory alias.
             data.pop("character", None)

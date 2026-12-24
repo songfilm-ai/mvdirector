@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
 import re
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -243,10 +244,173 @@ def dimensions_check(
     )
 
 
-#: Faces compared per frame by the vision identity check (largest first); covers duets.
-_VISION_IDENTITY_MAX_FACES = 2
-#: Reference panels sent with each comparison (face panel first, then an angled view).
-_VISION_IDENTITY_MAX_REFERENCES = 2
+#: Base faces compared per frame by the vision identity check (largest first).
+#: Multi-character shots automatically expand this to ``max(_VISION_IDENTITY_MAX_FACES, M + 1)``.
+_VISION_IDENTITY_MAX_FACES = 4
+#: Reference panels sent per character (face, front, and three-quarter angle).
+_VISION_IDENTITY_MAX_REFERENCES = 3
+#: Safe per-request image cap (reference panels + face crops) across vision providers.
+_VISION_IDENTITY_MAX_IMAGES_PER_CALL = 16
+
+
+def _max_cardinality_matching(
+    adj: list[list[int]], num_left: int, num_right: int
+) -> list[tuple[int, int]]:
+    """Maximum-cardinality matching on a small bipartite graph via augmenting paths."""
+    match_right = [-1] * num_right
+
+    def _augment(u: int, visited: list[bool]) -> bool:
+        for v in adj[u]:
+            if visited[v]:
+                continue
+            visited[v] = True
+            if match_right[v] == -1 or _augment(match_right[v], visited):
+                match_right[v] = u
+                return True
+        return False
+
+    for u in range(num_left):
+        _augment(u, [False] * num_right)
+    return [(u, v) for v, u in enumerate(match_right) if u != -1]
+
+
+def _hungarian_max_weight(weights: list[list[float]]) -> list[tuple[int, int]]:
+    """Exact maximum-weight assignment on an ``n x m`` (``n <= m``) matrix (Kuhn-Munkres)."""
+    n = len(weights)
+    m = len(weights[0]) if n else 0
+    if n == 0 or m == 0:
+        return []
+    # Convert maximization to minimization on non-negative costs.
+    max_w = max(max(row) for row in weights)
+    cost = [[max_w - w for w in row] for row in weights]
+    u = [0.0] * (n + 1)
+    v = [0.0] * (m + 1)
+    p = [0] * (m + 1)
+    way = [0] * (m + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [float("inf")] * (m + 1)
+        used = [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = float("inf")
+            j1 = 0
+            for j in range(1, m + 1):
+                if used[j]:
+                    continue
+                cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
+                if cur < minv[j]:
+                    minv[j] = cur
+                    way[j] = j0
+                if minv[j] < delta:
+                    delta = minv[j]
+                    j1 = j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    return [(p[j] - 1, j - 1) for j in range(1, m + 1) if p[j] > 0]
+
+
+def _best_bipartite_assignment(
+    score_matrix: Sequence[Sequence[float]],
+) -> tuple[float, list[tuple[int, int, float]]]:
+    """Exact 1-to-1 face-to-character matching maximizing (bottleneck_min, total_sum).
+
+    Returns ``(bottleneck_score, [(face_idx, char_idx, score), ...])`` of cardinality
+    ``min(num_faces, num_chars)`` so every expected character (or every visible face when fewer
+    faces are detected than characters) must map to a distinct partner within the same frame.
+    """
+    num_faces = len(score_matrix)
+    num_chars = len(score_matrix[0]) if num_faces else 0
+    if num_faces == 0 or num_chars == 0:
+        return 0.0, []
+    # Validate rectangular shape and finite entries so non-finite scores can never loop Hungarian.
+    clean_matrix: list[list[float]] = []
+    for row in score_matrix:
+        if len(row) != num_chars:
+            raise ValueError(
+                f"Expected rectangular score matrix with {num_chars} columns, got {len(row)}"
+            )
+        cleaned_row: list[float] = []
+        for raw_val in row:
+            fval = float(raw_val)
+            if not math.isfinite(fval):
+                raise ValueError(f"Score matrix entry must be finite, got {raw_val!r}")
+            cleaned_row.append(fval)
+        clean_matrix.append(cleaned_row)
+    target_k = min(num_faces, num_chars)
+    unique_vals = sorted({val for row in clean_matrix for val in row})
+    lo, hi = 0, len(unique_vals) - 1
+    best_threshold = unique_vals[0]
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        thresh = unique_vals[mid]
+        adj = [
+            [c for c in range(num_chars) if clean_matrix[f][c] >= thresh] for f in range(num_faces)
+        ]
+        if len(_max_cardinality_matching(adj, num_faces, num_chars)) >= target_k:
+            best_threshold = thresh
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    # Tie-break among bottleneck-optimal matchings by maximizing total similarity sum.
+    penalty = -1_000.0
+    if num_faces <= num_chars:
+        weighted = [
+            [
+                clean_matrix[f][c] if clean_matrix[f][c] >= best_threshold else penalty
+                for c in range(num_chars)
+            ]
+            for f in range(num_faces)
+        ]
+        pairs = _hungarian_max_weight(weighted)
+        matched = [(f, c, clean_matrix[f][c]) for f, c in pairs]
+    else:
+        weighted = [
+            [
+                clean_matrix[f][c] if clean_matrix[f][c] >= best_threshold else penalty
+                for f in range(num_faces)
+            ]
+            for c in range(num_chars)
+        ]
+        pairs = _hungarian_max_weight(weighted)
+        matched = [(f, c, clean_matrix[f][c]) for c, f in pairs]
+    matched.sort(key=lambda item: item[1])
+    bottleneck = min(score for _, _, score in matched)
+    return bottleneck, matched
+
+
+def _budget_character_references(
+    char_refs: list[tuple[str, list[Path]]],
+    *,
+    max_frame_crops: int,
+    max_images_per_call: int,
+) -> tuple[list[tuple[str, list[Path]]], int]:
+    """Fit per-character reference panels and at least one crop chunk inside the image cap."""
+    refs_per_char = _VISION_IDENTITY_MAX_REFERENCES
+    while refs_per_char > 1:
+        total_refs = sum(min(len(paths), refs_per_char) for _, paths in char_refs)
+        if total_refs + max(1, max_frame_crops) <= max_images_per_call:
+            break
+        refs_per_char -= 1
+    budgeted = [(label, paths[:refs_per_char]) for label, paths in char_refs]
+    total_refs = sum(len(paths) for _, paths in budgeted)
+    crop_budget = max(1, max_images_per_call - total_refs)
+    return budgeted, crop_budget
 
 
 def crop_face(image: np.ndarray, bbox: tuple[int, int, int, int], pad: float = 0.35) -> np.ndarray:
@@ -350,14 +514,36 @@ def vision_identity_check(
         return skipped("identity", "no face embeddings and no vision model to compare faces")
     if judge.disabled_reason:
         return skipped("identity", judge.disabled_reason)
-    refs: list[Path] = []
-    for path in reference.paths:
-        if _readable_image(path):
-            refs.append(path)
-            if len(refs) >= _VISION_IDENTITY_MAX_REFERENCES:
-                break
-    if not refs:
+    char_refs: list[tuple[str, list[Path]]] = []
+    raw_char_refs = getattr(reference, "character_references", None)
+    if raw_char_refs:
+        for label, char_paths in raw_char_refs:
+            readable: list[Path] = []
+            for path in char_paths:
+                if _readable_image(path):
+                    readable.append(path)
+                    if len(readable) >= _VISION_IDENTITY_MAX_REFERENCES:
+                        break
+            if readable:
+                char_refs.append((label, readable))
+    else:
+        readable = []
+        for path in reference.paths:
+            if _readable_image(path):
+                readable.append(path)
+                if len(readable) >= _VISION_IDENTITY_MAX_REFERENCES:
+                    break
+        if readable:
+            char_refs.append(("", readable))
+    if not char_refs:
         return skipped("identity", "reference face image unavailable")
+    multi_char = len(char_refs) >= 2
+    max_faces_per_frame = (
+        max(_VISION_IDENTITY_MAX_FACES, len(char_refs) + 1)
+        if multi_char
+        else _VISION_IDENTITY_MAX_FACES
+    )
+    refs = char_refs[0][1]
     judgeable: list[list[np.ndarray]] = []
     largest_px = 0
     for frame, faces in samples:
@@ -383,7 +569,7 @@ def vision_identity_check(
         largest_px = max(largest_px, valid[0][0])
         sized = [crop for h, crop in valid if h >= min_face_px]
         if sized:
-            judgeable.append(sized[:_VISION_IDENTITY_MAX_FACES])
+            judgeable.append(sized[:max_faces_per_frame])
     if not judgeable:
         if largest_px == 0:
             return skipped("identity", "no face available to compare")
@@ -398,77 +584,230 @@ def vision_identity_check(
     reasons: list[str] = []
     last_error: LLMError | None = None
     last_image_error: Exception | None = None
-    batch_fn = getattr(judge, "judge_face_identity_batch", None)
-    if callable(batch_fn) and len(all_crops) > 1:
-        try:
-            verdicts = batch_fn([crop for _, crop in all_crops], refs)
-        except ImagesNotSupportedError as exc:
-            reason = _disable_for_unsupported_images(judge, exc)
-            return skipped("identity", reason)
-        except (*_IMAGE_ERRORS, TypeError) as exc:
-            log.warning("Vision identity check could not encode image: %s", exc)
-            return _skip_incomplete_identity(None, exc, judge.disabled_reason)
-        except LLMError as exc:
-            log.warning("Vision identity check failed: %s", exc)
-            _record_vision_unavailable(judge, exc)
-            return _skip_incomplete_identity(exc, None, judge.disabled_reason)
-        if len(verdicts) != len(all_crops):
-            return skipped(
-                "identity",
-                f"vision identity check errored: expected {len(all_crops)} verdicts, "
-                f"got {len(verdicts)}",
-            )
-        per_frame: list[list[Any]] = [[] for _ in judgeable]
-        for (frame_idx, _crop), verdict in zip(all_crops, verdicts):
-            per_frame[frame_idx].append(verdict)
-        for frame_verdicts in per_frame:
-            if not frame_verdicts:
-                continue
-            best_verdict = max(frame_verdicts, key=lambda v: v.same_person)
-            frame_scores.append(best_verdict.same_person)
-            reasons.append(best_verdict.reason)
-    else:
-        for crops in judgeable:
-            best: tuple[float, str] | None = None
-            for crop in crops:
+    extra_metrics: dict[str, float] = {}
+    expected_frames = len(judgeable)
+    if multi_char:
+        max_frame_crops = max(len(crops) for crops in judgeable)
+        budgeted_refs, crop_budget = _budget_character_references(
+            char_refs,
+            max_frame_crops=max_frame_crops,
+            max_images_per_call=_VISION_IDENTITY_MAX_IMAGES_PER_CALL,
+        )
+        total_budgeted_refs = sum(len(paths) for _, paths in budgeted_refs)
+        # Each frame row stores (scores_per_char, shared_or_per_char_reasons).
+        per_frame_rows: list[list[tuple[list[float], str | list[str]]]] = [[] for _ in judgeable]
+        matrix_fn = getattr(judge, "judge_face_identity_matrix", None)
+        if callable(matrix_fn) and total_budgeted_refs < _VISION_IDENTITY_MAX_IMAGES_PER_CALL:
+            # Split across calls only when total refs + crops exceed the provider image cap.
+            for start in range(0, len(all_crops), crop_budget):
                 if judge.disabled_reason:
-                    if best is not None and best[0] < hard_min:
-                        best = None
                     break
+                chunk = all_crops[start : start + crop_budget]
                 try:
-                    verdict = judge.judge_face_identity(crop, refs)
+                    rows = matrix_fn([crop for _, crop in chunk], budgeted_refs)
+                except ImagesNotSupportedError as exc:
+                    reason = _disable_for_unsupported_images(judge, exc)
+                    return skipped("identity", reason)
+                except (*_IMAGE_ERRORS, TypeError) as exc:
+                    log.warning("Vision identity matrix check could not encode image: %s", exc)
+                    last_image_error = exc
+                    break
+                except LLMError as exc:
+                    log.warning("Vision identity matrix check failed: %s", exc)
+                    _record_vision_unavailable(judge, exc)
+                    last_error = exc
+                    break
+                if len(rows) != len(chunk) or any(
+                    len(r.scores) != len(budgeted_refs)
+                    or any(
+                        isinstance(s, bool)
+                        or not isinstance(s, (int, float))
+                        or not math.isfinite(float(s))
+                        for s in r.scores
+                    )
+                    for r in rows
+                ):
+                    return skipped(
+                        "identity",
+                        f"vision identity check errored: invalid matrix shape or non-finite "
+                        f"scores ({len(rows)} rows for {len(chunk)} crops, "
+                        f"{len(budgeted_refs)} chars)",
+                    )
+                for (frame_idx, _crop), row in zip(chunk, rows):
+                    per_frame_rows[frame_idx].append((list(row.scores), row.reason))
+        else:
+            # Legacy custom-judge fallback (or >=16 characters where refs alone hit image cap).
+            batch_fn = getattr(judge, "judge_face_identity_batch", None)
+            num_chars = len(budgeted_refs)
+            col_scores: list[list[float]] = [[0.0] * num_chars for _ in all_crops]
+            col_reasons: list[list[str]] = [[""] * num_chars for _ in all_crops]
+            completed_all = True
+            for char_idx, (_label, c_paths) in enumerate(budgeted_refs):
+                per_call_cap = max(1, _VISION_IDENTITY_MAX_IMAGES_PER_CALL - len(c_paths))
+                if callable(batch_fn) and len(all_crops) > 1:
+                    for start in range(0, len(all_crops), per_call_cap):
+                        chunk = all_crops[start : start + per_call_cap]
+                        try:
+                            verdicts = batch_fn([crop for _, crop in chunk], c_paths)
+                        except ImagesNotSupportedError as exc:
+                            reason = _disable_for_unsupported_images(judge, exc)
+                            return skipped("identity", reason)
+                        except (*_IMAGE_ERRORS, TypeError) as exc:
+                            last_image_error = exc
+                            completed_all = False
+                            break
+                        except LLMError as exc:
+                            _record_vision_unavailable(judge, exc)
+                            last_error = exc
+                            completed_all = False
+                            break
+                        if len(verdicts) != len(chunk):
+                            return skipped(
+                                "identity",
+                                f"vision identity check errored: expected {len(chunk)} verdicts, "
+                                f"got {len(verdicts)}",
+                            )
+                        for offset, verdict in enumerate(verdicts):
+                            col_scores[start + offset][char_idx] = verdict.same_person
+                            col_reasons[start + offset][char_idx] = verdict.reason
+                else:
+                    for crop_i, (_frame_idx, crop) in enumerate(all_crops):
+                        try:
+                            verdict = judge.judge_face_identity(crop, c_paths)
+                        except ImagesNotSupportedError as exc:
+                            reason = _disable_for_unsupported_images(judge, exc)
+                            return skipped("identity", reason)
+                        except (*_IMAGE_ERRORS, TypeError) as exc:
+                            last_image_error = exc
+                            completed_all = False
+                            break
+                        except LLMError as exc:
+                            _record_vision_unavailable(judge, exc)
+                            last_error = exc
+                            completed_all = False
+                            break
+                        col_scores[crop_i][char_idx] = verdict.same_person
+                        col_reasons[crop_i][char_idx] = verdict.reason
+                if not completed_all:
+                    break
+            if completed_all:
+                for crop_i, (frame_idx, _crop) in enumerate(all_crops):
+                    per_frame_rows[frame_idx].append(
+                        (col_scores[crop_i], list(col_reasons[crop_i]))
+                    )
+        # Run 1-to-1 bipartite matching within EACH complete frame independently.
+        # Partition into full-cast frames (F >= M) vs partial frames (F < M) so an occluded
+        # partial frame cannot dilute/rescue a proven full-cast swap or duplicate failure.
+        num_expected_chars = len(budgeted_refs)
+        full_cast_indices = [
+            i
+            for i, expected_crops in enumerate(judgeable)
+            if len(expected_crops) >= num_expected_chars
+        ]
+        active_indices = full_cast_indices if full_cast_indices else list(range(len(judgeable)))
+        expected_frames = len(active_indices)
+        max_matched_chars = 0
+        for frame_idx in active_indices:
+            expected_crops = judgeable[frame_idx]
+            rows_for_frame = per_frame_rows[frame_idx]
+            if len(rows_for_frame) != len(expected_crops):
+                continue
+            matrix = [scores for scores, _ in rows_for_frame]
+            bottleneck, matched = _best_bipartite_assignment(matrix)
+            max_matched_chars = max(max_matched_chars, len(matched))
+            worst_face, worst_char, _ = min(matched, key=lambda item: item[2])
+            char_label = budgeted_refs[worst_char][0] or f"character {worst_char + 1}"
+            raw_reason = rows_for_frame[worst_face][1]
+            row_reason = (
+                raw_reason[worst_char]
+                if isinstance(raw_reason, list) and worst_char < len(raw_reason)
+                else str(raw_reason)
+            )
+            frame_scores.append(bottleneck)
+            reasons.append(f"{char_label}: {row_reason}" if row_reason else char_label)
+        extra_metrics["characters_checked"] = float(max_matched_chars)
+        extra_metrics["characters_expected"] = float(num_expected_chars)
+        extra_metrics["full_cast_frames"] = float(len(full_cast_indices))
+    else:
+        batch_fn = getattr(judge, "judge_face_identity_batch", None)
+        if callable(batch_fn) and len(all_crops) > 1:
+            crop_budget = max(1, _VISION_IDENTITY_MAX_IMAGES_PER_CALL - len(refs))
+            per_frame: list[list[Any]] = [[] for _ in judgeable]
+            for start in range(0, len(all_crops), crop_budget):
+                if judge.disabled_reason:
+                    break
+                chunk = all_crops[start : start + crop_budget]
+                try:
+                    verdicts = batch_fn([crop for _, crop in chunk], refs)
                 except ImagesNotSupportedError as exc:
                     reason = _disable_for_unsupported_images(judge, exc)
                     return skipped("identity", reason)
                 except (*_IMAGE_ERRORS, TypeError) as exc:
                     log.warning("Vision identity check could not encode image: %s", exc)
                     last_image_error = exc
-                    if best is not None and best[0] < hard_min:
-                        best = None
                     break
                 except LLMError as exc:
-                    # A flaky judge must not block the pipeline; the other checks still apply.
                     log.warning("Vision identity check failed: %s", exc)
                     _record_vision_unavailable(judge, exc)
                     last_error = exc
-                    # Keep an already-passing match (e.g. face 1 in a duet), but never hard-fail on
-                    # a non-matching face 1 when face 2 could not be checked.
-                    if best is not None and best[0] < hard_min:
-                        best = None
                     break
-                if best is None or verdict.same_person > best[0]:
-                    best = (verdict.same_person, verdict.reason)
-                if best[0] >= good:
-                    # Already a clear match for this frame; skip remaining duet faces.
+                if len(verdicts) != len(chunk):
+                    return skipped(
+                        "identity",
+                        f"vision identity check errored: expected {len(chunk)} verdicts, "
+                        f"got {len(verdicts)}",
+                    )
+                for (frame_idx, _crop), verdict in zip(chunk, verdicts):
+                    per_frame[frame_idx].append(verdict)
+            for frame_idx, expected_crops in enumerate(judgeable):
+                frame_verdicts = per_frame[frame_idx]
+                if len(frame_verdicts) != len(expected_crops):
+                    continue
+                best_verdict = max(frame_verdicts, key=lambda v: v.same_person)
+                frame_scores.append(best_verdict.same_person)
+                reasons.append(best_verdict.reason)
+        else:
+            for crops in judgeable:
+                best: tuple[float, str] | None = None
+                for crop in crops:
+                    if judge.disabled_reason:
+                        if best is not None and best[0] < hard_min:
+                            best = None
+                        break
+                    try:
+                        verdict = judge.judge_face_identity(crop, refs)
+                    except ImagesNotSupportedError as exc:
+                        reason = _disable_for_unsupported_images(judge, exc)
+                        return skipped("identity", reason)
+                    except (*_IMAGE_ERRORS, TypeError) as exc:
+                        log.warning("Vision identity check could not encode image: %s", exc)
+                        last_image_error = exc
+                        if best is not None and best[0] < hard_min:
+                            best = None
+                        break
+                    except LLMError as exc:
+                        # A flaky judge must not block the pipeline; the other checks still apply.
+                        log.warning("Vision identity check failed: %s", exc)
+                        _record_vision_unavailable(judge, exc)
+                        last_error = exc
+                        # Keep an already-passing match (e.g. face 1 in a duet), but never
+                        # hard-fail on a non-matching face 1 when face 2 could not be checked.
+                        if best is not None and best[0] < hard_min:
+                            best = None
+                        break
+                    if best is None or verdict.same_person > best[0]:
+                        best = (verdict.same_person, verdict.reason)
+                    if best[0] >= good:
+                        # Already a clear match for this frame; skip remaining duet faces.
+                        break
+                if best is not None:
+                    frame_scores.append(best[0])
+                    reasons.append(best[1])
+                if judge.disabled_reason:
                     break
-            if best is not None:
-                frame_scores.append(best[0])
-                reasons.append(best[1])
-            if judge.disabled_reason:
-                break
     if not frame_scores:
         return _skip_incomplete_identity(last_error, last_image_error, judge.disabled_reason)
-    missing = len(judgeable) - len(frame_scores)
+    missing = expected_frames - len(frame_scores)
     score = float(np.median(frame_scores))
     failed = score < hard_min
     if failed and missing > 0:
@@ -486,12 +825,19 @@ def vision_identity_check(
         score=check_score,
         detail=f"face match to reference {score:.2f} (vision): {worst_reason}" if failed else "",
         fix_hint=(
-            "Keep the singer's face matching the reference sheet: same face shape, eyes, brows, "
-            "nose and jaw; avoid extreme angles or anything covering the face."
+            "Keep every visible performer's face matching their own reference sheet with zero "
+            "swaps, duplicates, or stranger substitutions."
+            if multi_char
+            else "Keep the singer's face matching the reference sheet: same face shape, eyes, "
+            "brows, nose and jaw; avoid extreme angles or anything covering the face."
         )
         if failed
         else None,
-        metrics={"vision_identity": round(score, 4), "frames_judged": float(len(frame_scores))},
+        metrics={
+            "vision_identity": round(score, 4),
+            "frames_judged": float(len(frame_scores)),
+            **extra_metrics,
+        },
     )
 
 
