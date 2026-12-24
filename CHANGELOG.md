@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.5] - 2026-12-23
+
+Minor feature release: creator approval and shot-type locks (#233), metadata-only manifest saves (#234), 4-tier reference slot order and Edit Frame reference preservation (#235), multi-character face QC (#236), set-plate QC visibility and a ghosting gate (#237), native-resolution output and an AAC true-peak guard (#238), and vocal acting cues with an upper-face vitality gate (#239). New manifest fields are optional and sparsely serialized; `v2.5.4` manifests and configs load unchanged (legacy manifests report `approval_schema_version: 0`). **Behaviour changes:** reviewer-approved stills and user-locked shot types are never auto-converted to cutaway or performance shots; assembled audio is trimmed to stay at or below -1.0 dBTP after AAC encoding (`video.audio_true_peak_guard`, default `true`).
+
+### Added
+
+- **Creator approval and shot-type locks** (`models.py`, `review/policy.py`, `generation/runner.py`, #233): `Manifest.approval_schema_version` (`APPROVAL_SCHEMA_VERSION = 1` on new plans), `AssetState.reviewer_approved_attempt`, `reviewer_approved_shot_type`, `suggested_rescue` (`RescueSuggestion`) and `clear_approval()`, `Shot.user_locked_type` and `Attempt.rendered_shot_type`. Automatic cutaway rescue and lip-sync-to-performance fallback skip approved or locked shots; exhausted shots blocked by a lock get `exhausted_reason: creator_locked_conversion` and a structured rescue suggestion instead.
+- **`Project.edit_manifest_metadata()`** (`project.py`, #234): locked, metadata-only manifest edit that skips the asset-storage push; `api.approve` / `api.reject` use it.
+- **Multi-character face QC** (`qc/faces.py`, `qc/vision.py`, `qc/video.py`, #236): per-character identity references, one batched crop x character `VisionJudge.judge_face_identity_matrix` call per still or clip with per-frame bipartite matching, a non-biometric head-count upper bound on `face_present` for multi-character shots, a character -> wardrobe binding matrix in `vision_character`, and interior backup frames for video identity sampling.
+- **`SetDesign.plate_is_user_photo`** (`models.py`, `qc/vision.py`, #237): an attached set plate (especially a creator-uploaded photo) is ground truth for Vision QC over conflicting pre-plan text and generic room exclusions; the set plate is always sent to Vision QC at high detail, even when the image prompt drops it.
+- **Ghosting rubric** (`qc/vision.py`, #237): translucent ghost silhouettes and double-exposure echoes across frames 2 -> N fail `artifact_free`.
+- **Native-resolution provenance** (`models.py`, `upscale.py`, #238): `Attempt.native_width/height`, `output_width/height` and `is_upscaled`; the `emit_native_latent` workflow profile extension emits clips at native latent size; `scale_multiplier` upscalers upscale higher-resolution sources directly, and upscaling is skipped when the source already meets the target.
+- **AAC true-peak guard** (`assemble.py`, `video.audio_true_peak_guard`, default `true`, #238): measures true peak after AAC encoding and re-encodes from PCM with a linear gain trim (at most two passes, never AAC-to-AAC) when it exceeds -1.0 dBTP.
+- **`Shot.vocal_dynamics`** (`VocalDynamics`: `delivery_regime`, `intensity`, `breath_intake`, `vulnerability_peak`; `planning/`, `renderer.py`, #239): set at planning time and compiled into energy-matched singing acting cues, including after a later switch to lip-sync, without re-analysing audio.
+- **Upper-face vitality gate** (`qc/video.py`, `qc/vision.py`, #239): plugin checks now run before the static-clip waiver, and the waiver is refused when an `upper_face_vitality` plugin fails or the generic upper-face motion score is too low; Vision QC gains a vocal-vitality rubric line for visible singing close-ups and mediums.
+
+### Changed
+
+- **Reference slot order** (`generation/runner.py`, `renderer.py`, #235): character bodies, then set plate, then reserved prop slots, then face panels, so 5-7 person shots keep every body reference. Edit Frame (`repair_still`) keeps the source in slot 1 alongside the same references, and the repair prompt gets a reference legend (`render_reference_legend`).
+- **Vision identity limits** (`qc/vision.py`, #236): up to three references per character and `max(4, characters + 1)` face crops per call, so single-character shots also send more crops.
+
 ## [2.5.4] - 2026-12-22
 
 Patch release: delta-only video QC on reviewer-approved stills (#225) and a smart video retry budget with hero-only escalations, vocal gating and a dedicated retry LLM (#226). Adds one optional, sparsely serialized manifest field (`AssetState.reviewer_approved`) and new optional config keys; `v2.5.3` manifests and configs load unchanged. **Behaviour change:** new shots get `retry.max_video_attempts` (default `2`) video attempts instead of `retry.max_attempts`; existing shots keep their stored budget until reset.

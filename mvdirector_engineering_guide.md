@@ -740,6 +740,7 @@ Configuration lives in `project.yaml` and is validated by pydantic models in `co
 | `video.cut_mode` | `bars` | `bars` cuts on musical bar lines; `phrases` cuts on vocal windows and lyric sections (e.g. for 5–15s MiniMax H3 clips). |
 | `video.dynamic_pacing` | `false` | When `true`, cut faster on high-intensity bars and snap cuts to lyric section transitions. |
 | `video.lipsync_min_vocal_fraction` | `0.25` | Share of a shot that must be sung to make it lip-sync. |
+| `video.audio_true_peak_guard` | `true` | After AAC encoding, measure true peak and re-encode from PCM with a gain trim so assembled audio stays at or below -1.0 dBTP. |
 | `video.lipsync_audio_source` | `vocals` | Audio sent to the lip-sync workflow: `vocals` or `mix`. |
 | `comfy.base_url` | `${COMFY_URL:-http://127.0.0.1:8188}` | ComfyUI address (local or remote HTTPS URL). |
 | `comfy.headers` | `{}` | Extra HTTP headers, such as an authorization token. |
