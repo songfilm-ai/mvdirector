@@ -132,8 +132,55 @@ def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
     return _default_local_xdist_workers()
 
 
+TEST_DURATIONS_PATH = Path(__file__).with_name(".test_durations.json")
+# Assumed cost of a test missing from the durations file (new tests are usually fast unit tests).
+_DEFAULT_TEST_SECONDS = 0.02
+
+
+def _load_test_durations(path: Path = TEST_DURATIONS_PATH) -> dict[str, float]:
+    """Return ``{nodeid: seconds}`` from the committed durations file, or ``{}`` if unusable."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    durations: dict[str, float] = {}
+    for key, value in raw.items():
+        if isinstance(key, str) and isinstance(value, int | float) and value >= 0:
+            durations[key] = float(value)
+    return durations
+
+
+def _assign_shards(nodeids: list[str], total: int, durations: dict[str, float]) -> list[int]:
+    """Deterministically assign each test to a shard (0-based), balancing recorded durations.
+
+    Longest-processing-time-first greedy packing: tests are placed heaviest first onto the
+    currently lightest shard. Ties break on collection position and shard index, so every
+    xdist worker computes the identical partition. With no recorded durations every test
+    costs the same and this degrades to an even split.
+    """
+    order = sorted(
+        range(len(nodeids)),
+        key=lambda pos: (-durations.get(nodeids[pos], _DEFAULT_TEST_SECONDS), pos),
+    )
+    loads = [0.0] * total
+    counts = [0] * total
+    assignment = [0] * len(nodeids)
+    for pos in order:
+        shard = min(range(total), key=lambda s: (loads[s], counts[s], s))
+        assignment[pos] = shard
+        loads[shard] += durations.get(nodeids[pos], _DEFAULT_TEST_SECONDS)
+        counts[shard] += 1
+    return assignment
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Optionally run a deterministic round-robin shard when ``MVD_TEST_SHARD=i/n`` is set."""
+    """Optionally run a deterministic, duration-balanced shard when ``MVD_TEST_SHARD=i/n`` is set.
+
+    Shards are balanced with ``tests/.test_durations.json``; refresh it with
+    ``MVD_STORE_DURATIONS=1 pytest -n 4 --dist worksteal`` after adding or reshaping slow tests.
+    """
     raw = os.environ.get("MVD_TEST_SHARD", "").strip()
     if not raw:
         return
@@ -145,16 +192,45 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         raise pytest.UsageError(
             f"MVD_TEST_SHARD index must be between 1 and total (got {index}/{total})"
         )
+    nodeids = [getattr(item, "nodeid", str(item)) for item in items]
+    assignment = _assign_shards(nodeids, total, _load_test_durations())
     selected: list[pytest.Item] = []
     deselected: list[pytest.Item] = []
-    for pos, item in enumerate(items):
-        if pos % total == (index - 1):
+    for item, shard in zip(items, assignment):
+        if shard == index - 1:
             selected.append(item)
         else:
             deselected.append(item)
     if deselected:
         config.hook.pytest_deselected(items=deselected)
         items[:] = selected
+
+
+_recorded_durations: dict[str, float] = {}
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    """Accumulate setup + call + teardown time per test when ``MVD_STORE_DURATIONS=1``."""
+    if os.environ.get("MVD_STORE_DURATIONS") == "1":
+        _recorded_durations[report.nodeid] = (
+            _recorded_durations.get(report.nodeid, 0.0) + report.duration
+        )
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Write ``tests/.test_durations.json`` from the controller after a full recorded run."""
+    del exitstatus
+    if os.environ.get("MVD_STORE_DURATIONS") != "1" or hasattr(session.config, "workerinput"):
+        return
+    if not _recorded_durations:
+        return
+    # Fast tests share the default cost, so only record the ones that move shard balance.
+    payload = {
+        nodeid: round(seconds, 2)
+        for nodeid, seconds in sorted(_recorded_durations.items())
+        if seconds >= 0.05
+    }
+    TEST_DURATIONS_PATH.write_text(json.dumps(payload, indent=0) + "\n", encoding="utf-8")
 
 
 @pytest.fixture
