@@ -2195,6 +2195,17 @@ class RetryConfig(_Section):
             "by default). When null, falls back to max_attempts."
         ),
     )
+    max_identical_prompt_attempts: int | None = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description=(
+            "After this many failed video attempts in a row whose motion prompt is identical, "
+            "the next attempt rewrites the prompt with a structural simplification (one "
+            "continuous action by one subject, restrained camera, cause-and-effect reduced to "
+            "the finished effect) instead of re-seeding. Null turns the rule off."
+        ),
+    )
     diminishing_return_min_delta: float = Field(
         default=0.05,
         ge=0.0,
@@ -2361,6 +2372,7 @@ class RetryConfig(_Section):
 
     @field_validator(
         "max_video_attempts",
+        "max_identical_prompt_attempts",
         "diminishing_return_min_delta",
         "opening_extra_attempts",
         "max_still_restarts",

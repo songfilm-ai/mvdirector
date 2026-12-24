@@ -240,6 +240,8 @@ Applied per asset (`retry.strategies`) until one attempt passes or the shot's at
 2. `rewrite_prompt`: the LLM rewrites the prompt from the QC failure reasons and fix hints, replacing backfiring `'no <part>'` phrasing with affirmative visual descriptions (jumped to immediately on Attempt 2 when `vision_spec`, `no_people`, or `face_framing` fails).
 3. `adjust_params`: applies `retry.adjust_params` (for example more steps).
 
+**Two rerolls, then redesign** (`retry.max_identical_prompt_attempts`, default `2`; `null` turns it off): when that many failed video attempts in a row used the same motion prompt (whitespace and case ignored, errored attempts skipped) and the ladder would pick `new_seed` next, the next attempt is a `rewrite_prompt` with a structural simplification instead: the rewrite model is told to reduce the motion to one continuous physical action by one subject with a restrained camera, keeping only the finished effect of any cause-and-effect. It needs a rewrite model, never fires right after another rewrite, and never touches user-owned raw prompts or director notes. `AttemptPlan.structural_simplify` marks such attempts.
+
 ```mermaid
 flowchart TD
     Shot["Pending Shot"] --> OpenCheck{"shot.is_opening\n(start < planning.opening_seconds)?"}

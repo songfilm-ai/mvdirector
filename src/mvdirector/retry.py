@@ -18,7 +18,7 @@ import random
 import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -79,6 +79,36 @@ _LIPSYNC_FORBIDDEN_FACE_VISIBILITY: frozenset[FaceVisibilityMode] = frozenset(
 )
 
 
+STRUCTURAL_SIMPLIFY_DIRECTIVE = (
+    "STRUCTURAL SIMPLIFICATION (required): the same motion prompt has failed repeatedly, so a "
+    "new seed will not fix it. Rewrite motion_action as ONE continuous physical action by ONE "
+    "subject with a restrained camera (static or one slow move). If the failed prompt contains a "
+    "cause and its effect (someone spills, throws, breaks or changes something), keep only the "
+    "effect, already completed at the start of the shot."
+)
+
+
+def _identical_failed_prompt_run(cycle_prior: Sequence[Attempt]) -> int:
+    """Length of the trailing run of failed attempts that share one motion prompt.
+
+    Attempts that errored before producing a take are skipped; a passing take ends the run.
+    """
+    run = 0
+    fingerprint: str | None = None
+    for attempt in reversed(cycle_prior):
+        if attempt.error is not None:
+            continue
+        if attempt.qc is None or attempt.qc.passed:
+            break
+        current = _edit_fingerprint("motion", attempt.prompt or "")
+        if fingerprint is None:
+            fingerprint = current
+        elif current != fingerprint:
+            break
+        run += 1
+    return run
+
+
 @dataclass(frozen=True)
 class AttemptPlan:
     number: int
@@ -87,6 +117,7 @@ class AttemptPlan:
     target_profile_id: str | None = None
     restart_still: bool = False
     restart_note: str | None = None
+    structural_simplify: bool = False
 
 
 _CONTENT_REFUSAL_ERROR_RE = re.compile(
@@ -1141,6 +1172,34 @@ class RetryPolicy:
         strategy = self._strategy_for(state, after_fallback=after_fallback)
         if user_owned and not has_note and strategy is RetryStrategy.REWRITE_PROMPT:
             strategy = RetryStrategy.NEW_SEED
+        identical_limit = self._config.max_identical_prompt_attempts
+        if (
+            kind is AssetKind.VIDEO
+            and identical_limit is not None
+            and strategy is RetryStrategy.NEW_SEED
+            and not user_owned
+            and not has_note
+            and RetryStrategy.REWRITE_PROMPT in self._config.strategies
+            and self._llm is not None
+            and (
+                last_non_error is None
+                or last_non_error.strategy is not RetryStrategy.REWRITE_PROMPT
+            )
+        ):
+            identical_run = _identical_failed_prompt_run(cycle_prior)
+            if identical_run >= identical_limit:
+                log.info(
+                    "%s video: %d failed attempts reused one motion prompt; rewriting with a "
+                    "structural simplification instead of a new seed",
+                    shot.id,
+                    identical_run,
+                )
+                return AttemptPlan(
+                    number=number,
+                    strategy=RetryStrategy.REWRITE_PROMPT,
+                    seed=self.seed_for(shot, kind, number),
+                    structural_simplify=True,
+                )
         return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
 
     def prepare(
@@ -1222,7 +1281,9 @@ class RetryPolicy:
                 manifest=manifest,
                 clean_slate=clean_slate,
                 can_restart_still=can_restart_still,
+                structural_simplify=plan.structural_simplify,
             )
+            structural = plan.structural_simplify
             plan = self._apply_retry_action(
                 shot,
                 kind,
@@ -1239,6 +1300,8 @@ class RetryPolicy:
                 content_safety_checker=content_safety_checker,
                 lipsync_widest_framing=lipsync_widest_framing,
             )
+            if structural and plan.strategy is RetryStrategy.REWRITE_PROMPT:
+                plan = replace(plan, structural_simplify=True)
             state.director_note = None
         elif plan.strategy is RetryStrategy.ESCALATE_PROFILE and autonomous and not user_owned:
             # When profile escalation preempts REWRITE_PROMPT on a lipsync/face-only failure
@@ -1581,6 +1644,7 @@ class RetryPolicy:
         manifest: Manifest | None = None,
         clean_slate: bool = False,
         can_restart_still: bool = True,
+        structural_simplify: bool = False,
     ) -> RetryAction:
         """Propose a structured ``RetryAction`` via the retry LLM or deterministic fallback."""
         prior = [
@@ -1690,6 +1754,8 @@ class RetryPolicy:
             if available_escalation:
                 allowed += f", escalate_profile (next: {available_escalation})"
             extra_sections.append(f"ALLOWED LEVERS:\n{allowed}")
+            if structural_simplify and kind is AssetKind.VIDEO:
+                extra_sections.append(STRUCTURAL_SIMPLIFY_DIRECTIVE)
 
             invariants: list[str] = []
             if kind is AssetKind.STILL and shot.type.shows_singer and staging.is_silhouette:

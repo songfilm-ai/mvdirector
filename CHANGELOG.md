@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **"Two rerolls, then redesign" video retry rule** (`retry.py`, `config.py`): new `retry.max_identical_prompt_attempts` (default `2`; `null` turns it off).
+  - After that many failed video attempts in a row with the same motion prompt, a `new_seed` pick becomes a `rewrite_prompt` with `AttemptPlan.structural_simplify=True`.
+  - The rewrite model then gets a `STRUCTURAL SIMPLIFICATION (required)` section: one continuous action by one subject, a restrained camera, and only the completed effect of any cause-and-effect.
+  - It needs a rewrite model, never fires right after a rewrite, and leaves user-owned raw prompts and director notes alone.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
