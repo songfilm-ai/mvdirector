@@ -679,6 +679,13 @@ def still_ref_role_description(
                 return name.strip()
         return None
 
+    if role_name == "repair_source":
+        return (
+            "the current rendered frame to edit (preserve its composition, framing, "
+            "lighting, and unchanged regions)"
+        )
+    if role_name == "markup_image":
+        return "the annotated edit markup showing the exact regions to modify"
     if role_name == "reference_image":
         cname = _char_name(0)
         if hands_detail:
@@ -872,6 +879,32 @@ def _render_references(
     if extra_notes:
         return f"{_ensure_period(joined)} {' '.join(extra_notes)}".strip()
     return joined
+
+
+def render_reference_legend(
+    bound_references: Sequence[str] | None,
+    *,
+    bound_prop_names: Mapping[str, str] | None = None,
+    notation: str = "prose",
+    shows_performers: bool = True,
+    fallback_wardrobe: bool = False,
+    characters: Sequence[object] = (),
+    plate_attached: bool = False,
+    hands_detail: bool = False,
+) -> str:
+    """Render an index-synchronized reference legend (``Picture 1..N`` or ``@image1..N``)."""
+    return _render_references(
+        bound_references,
+        bound_prop_names=bound_prop_names,
+        notation=notation,
+        shows_performers=shows_performers,
+        fallback_wardrobe=fallback_wardrobe,
+        characters=characters,
+        for_motion=False,
+        plate_attached=plate_attached,
+        hands_detail=hands_detail,
+        has_setting_clause=False,
+    )
 
 
 def _render_frame_suffix(
