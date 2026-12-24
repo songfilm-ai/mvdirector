@@ -1036,7 +1036,8 @@ def test_peer_review_batch2_budget_rear_switch_mouth_leak_and_cache_order(
     refs_m1 = runner_m1._still_reference_paths(shot_m1, plate_m1, template=tpl_m1)
     assert refs_m1[0][1] == "reference_image"
 
-    # M2: Set plate is placed FIRST for VLM cache prefix reuse and omitted when drop_plate=True
+    # M2 (updated by P4): Set plate is placed FIRST for VLM cache prefix reuse and stays
+    # attached for Vision QC even when drop_plate=True omits it from image generation.
     runner_m2 = ShotRunner(
         proj,
         manifest,
@@ -1050,8 +1051,9 @@ def test_peer_review_batch2_budget_rear_switch_mouth_leak_and_cache_order(
     assert extras_ordered[0] == ("Set: Rehearsal Loft", plate_path)
     drop_shot = shot.model_copy(deep=True)
     drop_shot.still.retry_override = RetryOverride(drop_plate=True)
+    assert runner_m2._plate_for(drop_shot) is None
     extras_dropped = runner_m2._extra_reference_images(drop_shot)
-    assert not any(lbl.startswith("Set:") for lbl, _ in extras_dropped)
+    assert extras_dropped[0] == ("Set: Rehearsal Loft", plate_path)
 
 
 def test_r2_mvdirector_batch2_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

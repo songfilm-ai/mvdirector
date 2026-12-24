@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 from collections.abc import Mapping, Sequence
@@ -19,6 +20,7 @@ from mvdirector.errors import LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import (
+    BASE_STATE,
     MOUTH_HIDDEN_VIDEO_ROLES,
     AssetKind,
     CameraAnglePreset,
@@ -54,6 +56,8 @@ from mvdirector.planning.prompts import (
 from mvdirector.planning.prompts import (
     forbids_text_or_logo as _forbids_text_or_logo,
 )
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from mvdirector.planning.resolver import PromptOverlayHook
@@ -230,11 +234,14 @@ _VIDEO_SCOPE_NOTE = """
   radiating from opaque non-luminous surfaces such as skin, fabric, paper, metal, furniture, or
   props that were not self-luminous in frame 1, materialized 3D geometric lines or overlays
   cutting across the face/body/scene, or detached floating/flying garments or objects defying
-  gravity or airflow; score artifact_free <= 0.40), completely frozen statue-like background
-  crowds when active crowd motion is requested (score spec_match <= 0.55), and temporal stability
-  (no flicker, morphing, melting, identity drift, unintended scene cuts, teeth collapse, broken
-  eyelines/blinks, hovering/clipping contact physics, lockstep crowds, shadow pops, waxy plastic
-  skin drift, extra/vanishing handheld props, or mid-clip chirality flips)."""
+  gravity or airflow; score artifact_free <= 0.40), semi-transparent ghost silhouettes,
+  double-exposure subject echoes, or blended translucent duplicate torsos/heads/limbs emerging in
+  frames 2 -> N (score artifact_free <= 0.35 and name the ghosting/double-exposure artifact in
+  'issues'), completely frozen statue-like background crowds when active crowd motion is requested
+  (score spec_match <= 0.55), and temporal stability (no flicker, morphing, melting, identity
+  drift, unintended scene cuts, teeth collapse, broken eyelines/blinks, hovering/clipping contact
+  physics, lockstep crowds, shadow pops, waxy plastic skin drift, extra/vanishing handheld props,
+  or mid-clip chirality flips)."""
 
 _VIDEO_FRAME1_DEFECT_NOTE = (
     " Set 'frame1_defect' to true ONLY when a failing defect (such as a violated explicit "
@@ -258,10 +265,12 @@ _VIDEO_OBSERVER_NOTE = """
   any spontaneous mid-clip exposure darkening/blowout, neon/color-cast shifts, light/energy
   streaks, unrequested internal/emissive/neon glows or blinding halos erupting from opaque
   non-luminous surfaces (skin, fabric, paper, metal, furniture, props) not glowing in frame 1,
-  materialized 3D geometric overlays, or detached flying garments/objects defying physics; and
-  whether background crowds move naturally or remain frozen like statues, and when a subject's
-  mouth moves or appears to sing whether their eyes, brows, and head show living vocal engagement
-  or stay frozen like a wax mannequin while only the mouth moves."""
+  materialized 3D geometric overlays, or detached flying garments/objects defying physics; any
+  semi-transparent ghost silhouettes, double-exposure subject echoes, or blended translucent
+  duplicate torsos/heads/limbs appearing across frames 2 -> N; whether background crowds move
+  naturally or remain frozen like statues; and when a subject's mouth moves or appears to sing,
+  whether their eyes, brows, and head show living vocal engagement or stay frozen like a wax
+  mannequin while only the mouth moves."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
@@ -333,10 +342,13 @@ Score from 0 to 1:
     whiteboards, bulletin boards, wall displays, plaques, and room fixtures that physically
     appear in the REFERENCE SET PLATE are intentional environmental elements of the user's real
     set—NEVER penalize spec_match or artifact_free for background signage, posters, whiteboards,
-    windows, or wall text inherited from the REFERENCE SET PLATE (even when generic 'no text' or
-    'no logos' exclusions are active). Still hard-fail overlaid digital typography (subtitles,
-    captions, watermarks, title cards), newly invented foreground text/logos not in the set
-    plate, or severely corrupted/melted foreground gibberish.
+    windows, or wall text inherited from the REFERENCE SET PLATE (even when generic 'no text',
+    'no windows', 'no posters', or 'no logos' exclusions are active). Natural diffusion softening
+    or slightly melted strokes on small background posters, charts, signage, or whiteboard
+    lettering that spatially correspond to the attached REFERENCE SET PLATE is expected and MUST
+    NOT hard-fail artifact_free; reserve hard-fails for overlaid digital typography (subtitles,
+    captions, watermarks, title cards) or newly invented foreground text/logos/gibberish not
+    present in the set plate.
 - artifact_free: no malformed hands or fingers, extra or missing limbs, warped faces,
   melted objects, garbled text, watermarks{video_artifacts}.
   * Overlaid text, diegetic text & emblems: any overlaid typography, opening credits,
@@ -344,8 +356,11 @@ Score from 0 to 1:
     text centered or in a corner—MUST score artifact_free <= 0.2 and be named in 'issues' unless
     the specification explicitly asks for text. Background signage, posters, whiteboards, bulletin
     boards, plaques, or wall displays that visibly originate from an attached REFERENCE SET PLATE
-    are physical location ground truth and are ALWAYS exempt (do NOT fail spec_match or
-    artifact_free for set-plate fixtures unless severely melted into foreground gibberish).
+    are physical location ground truth and are ALWAYS exempt from hard-failing spec_match or
+    artifact_free (natural diffusion softening or imperfect small background lettering matching the
+    set plate's posters/charts/boards is NOT a garbled-text failure; hard-fail only overlaid
+    typography or newly invented foreground/midground gibberish NOT originating from the set
+    plate).
     Other lettering that physically belongs to the scene (a shop sign, a book cover, a print on
     clothing) is exempt from the overlay rule ONLY when text/letters/writing/logos are NOT
     forbidden by 'Must NOT appear' or Production rules; in that default case, penalize it only
@@ -383,7 +398,10 @@ Score from 0 to 1:
   that layer. For asymmetric identifying marks or accessories, treat the reference image as ground
   truth for anatomical left/right placement; flag a mirror-flipped face, mark, or accessory only
   when it contradicts the reference image (or the text description when no reference image is
-  given).
+  given). When 2+ distinct named performers appear together, verify each character wears strictly
+  their own assigned outfit and signature features (score character_match <= 0.45 if two characters
+  swap outfits/garments, wear a hybrid/blended mix of each other's clothing, or borrow another
+  character's signature wardrobe item).
   Use null if the specification says no singer should be visible.{video_scope}
 
 """
@@ -516,20 +534,24 @@ Score from 0 to 1:
   unless the specification explicitly asks for text. Background signage, posters, whiteboards,
   displays, or fixtures reported as inherited from the REFERENCE SET PLATE are physical location
   ground truth and are ALWAYS exempt (do NOT fail spec_match or artifact_free for them even when
-  'no text' or 'no logos' rules are active). Other text that physically belongs to the scene is
-  exempt ONLY when text/letters/writing/logos are NOT forbidden by 'Must NOT appear' or Production
-  rules (in which case penalize only when garbled, and small/non-focal handwritten pages or
-  documents that render as soft illegible strokes should not hard-fail unless readable text was
-  explicitly requested). Whenever 'Must NOT appear' or Production rules forbid text, letters,
-  writing, or logos (and the shot does not quote literal signage), any newly invented visibly
-  rendered faux letters, simulated cursive rows, word-like columns, or logo/emblem marks on focal
-  foreground/midground props, books, pages, or surfaces (NOT inherited from the REFERENCE SET
-  PLATE) MUST score both spec_match <= 0.25 and artifact_free <= 0.25.
+  'no text', 'no windows', 'no posters', or 'no logos' rules are active, and do NOT hard-fail
+  natural diffusion softening or slightly melted strokes on small background posters, charts, or
+  whiteboard text corresponding spatially to the set plate). Other text that physically belongs to
+  the scene is exempt ONLY when text/letters/writing/logos are NOT forbidden by 'Must NOT appear'
+  or Production rules (in which case penalize only when garbled, and small/non-focal handwritten
+  pages or documents that render as soft illegible strokes should not hard-fail unless readable
+  text was explicitly requested). Whenever 'Must NOT appear' or Production rules forbid text,
+  letters, writing, or logos (and the shot does not quote literal signage), any newly invented
+  visibly rendered faux letters, simulated cursive rows, word-like columns, or logo/emblem marks
+  on focal foreground/midground props, books, pages, or surfaces (NOT inherited from the
+  REFERENCE SET PLATE) MUST score both spec_match <= 0.25 and artifact_free <= 0.25.
 - character_match: whether observed appearance, hair, pinned details, chirality, and wardrobe match
   the character specification and reference portrait/sheet (use null when the spec says no singer
   should be visible). If the observer reports a garment-layer or neckline-coverage mismatch
   against the reference portrait/sheet (such as dropping a turtleneck or undershirt shown in the
-  reference to expose bare skin), score character_match <= 0.4.{video_scope}
+  reference to expose bare skin), score character_match <= 0.4. On multi-character shots, if two
+  named characters swap outfits, wear a blended/hybrid mix of each other's clothing, or borrow
+  another character's signature garment/accessory, score character_match <= 0.45.{video_scope}
 
 """
     + _DIRECTION_BEATS_RUBRIC
@@ -822,6 +844,44 @@ class FaceIdentityBatchVerdict(BaseModel):
     verdicts: list[FaceIdentityVerdict] = Field(default_factory=list)
 
 
+class FaceIdentityMatrixRow(BaseModel):
+    """Face-only similarity of one detected face crop against every expected character in order."""
+
+    model_config = ConfigDict(extra="ignore")
+    scores: list[float] = Field(default_factory=list)
+    reason: str = ""
+
+    @field_validator("scores", mode="before")
+    @classmethod
+    def _validate_scores(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            raise ValueError("scores must be a list of numbers in [0, 1]")
+        cleaned: list[float] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise ValueError("each score must be a number in [0, 1], not a boolean")
+            fval = float(item)
+            if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+                raise ValueError(f"score {fval!r} must be a finite number in [0, 1]")
+            cleaned.append(fval)
+        return cleaned
+
+    @field_validator("reason", mode="after")
+    @classmethod
+    def _truncate_reason(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if len(cleaned) <= _MAX_IDENTITY_REASON_CHARS:
+            return cleaned
+        return cleaned[: _MAX_IDENTITY_REASON_CHARS - 1].rstrip() + "…"
+
+
+class FaceIdentityMatrixVerdict(BaseModel):
+    """Batched crop x character identity similarity matrix returned from one VLM call."""
+
+    model_config = ConfigDict(extra="ignore")
+    rows: list[FaceIdentityMatrixRow] = Field(default_factory=list)
+
+
 _FACE_IDENTITY_SYSTEM = """\
 You compare faces for identity only, like a casting director checking continuity.
 
@@ -852,6 +912,28 @@ color grade, expression, mouth shape (the person may be singing), head angle, an
 
 For each item return same_person from 0 to 1: 1.0 = clearly the same person, 0.5 = cannot tell,
 0.0 = clearly a different person. Give a one-sentence reason naming the features you compared."""
+
+
+_FACE_IDENTITY_MATRIX_SYSTEM = """\
+You compare faces for multi-character identity continuity, like a casting director auditing a group
+shot.
+
+You get M named CHARACTER reference sections (CHARACTER 1, CHARACTER 2, ..., CHARACTER M), each
+with one or more REFERENCE face images for that character, followed by N numbered FACE crops
+(FACE 1, FACE 2, ..., FACE N) extracted from a generated still or clip.
+
+For each numbered FACE crop (index 0 = FACE 1, ..., index N-1 = FACE N), score that crop
+independently against EVERY character in order (CHARACTER 1 .. CHARACTER M), returning a 'rows'
+list of length N where each row has:
+- 'scores': a list of exactly M floats in [0, 1], where scores[j] is the probability that this
+  face crop is CHARACTER j+1 (1.0 = clearly the same person, 0.5 = cannot tell, 0.0 = clearly a
+  different person).
+- 'reason': a concise one-sentence explanation naming the facial features compared and which
+  character (if any) matches best.
+
+Judge only stable facial structure: overall face shape, eye shape and spacing, brow line, nose
+shape, lips, jaw and chin, cheekbones, skin undertone, and permanent marks. Ignore clothing,
+lighting, expression, mouth shape (the person may be singing), head angle, and image quality."""
 
 
 MAX_UNAVAILABLE_IN_A_ROW = 3
@@ -1001,12 +1083,19 @@ def _build_shot_dynamic_spec(
     silhouette = shot.type is ShotType.PERFORMANCE and eff_compiled.is_silhouette
     hide_frontal_facial = rear_view or hands_detail
     effective_framing = eff_compiled.framing
+    user_photo_plate = bool(scene is not None and getattr(scene, "plate_is_user_photo", False))
+    setting_line = f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else "")
+    if has_set_plate and user_photo_plate:
+        setting_line += (
+            " (real uploaded location photo attached — treat the photo as authoritative visual "
+            "ground truth over pre-plan text descriptions)"
+        )
     lines = [
         "SHOT SPECIFICATION",
         f"Type: {shot.type.value}",
         f"Framing: {effective_framing.value}",
         f"Section of the song: {shot.section or 'n/a'}",
-        f"Setting: {shot.setting}" + (f" - {scene.description}" if scene else ""),
+        setting_line,
     ]
     resolved_angle = (
         eff_compiled.camera_angle.value.replace("_", " ")
@@ -1032,7 +1121,10 @@ def _build_shot_dynamic_spec(
             [
                 "Approved Frame 1 baseline (locked — do NOT re-audit static framing, camera "
                 "angle, lighting, set fixtures, signage, windows, or wardrobe already visible in "
-                "Frame 1; judge frames 2 -> N motion, lip-sync, and temporal fidelity only): "
+                "Frame 1; judge frames 2 -> N motion, lip-sync, and temporal fidelity only, "
+                "and HARD-FAIL artifact_free <= 0.35 if semi-transparent ghost silhouettes, "
+                "double-exposure subject echoes, or blended translucent duplicate torsos/heads "
+                "emerge in frames 2 -> N): "
                 f"{active_still}",
                 f"Action: {active_motion}",
             ]
@@ -1269,6 +1361,50 @@ def _build_shot_dynamic_spec(
                     allow_empty_lower_body=True,
                 ):
                     lines.append(f"Pinned details for {label}: {sec_pinned}")
+        if len(visible) >= 2 and not hands_detail and not silhouette and not rear_view:
+            wardrobe_bindings: list[str] = []
+            for vis_id, vis_char, vis_state in visible:
+                vis_label = vis_char.name or vis_id or "performer"
+                vis_w = vis_char.state(vis_state)
+                if vis_w is None and vis_state in (None, BASE_STATE) and vis_char.wardrobe:
+                    vis_w = vis_char.wardrobe[0]
+                vis_w_desc = (
+                    _qc_character_text(
+                        vis_w.description,
+                        effective_framing=effective_framing,
+                        hide_frontal_facial=hide_frontal_facial,
+                        scrub_lower_body=True,
+                    )
+                    if vis_w is not None
+                    else ""
+                )
+                vis_invariants = _qc_character_text(
+                    vis_char.pinned(),
+                    effective_framing=effective_framing,
+                    hide_frontal_facial=hide_frontal_facial,
+                    scrub_lower_body=True,
+                    allow_empty_lower_body=True,
+                )
+                summary = "; ".join(part for part in (vis_w_desc, vis_invariants) if part)
+                if summary:
+                    wardrobe_bindings.append(f"{vis_label} -> {summary}")
+            if len(wardrobe_bindings) >= 2:
+                joined_bindings = " | ".join(wardrobe_bindings)
+                if approved_frame1_video:
+                    lines.append(
+                        "Temporal per-character wardrobe binding (frames 2 -> N only): keep each "
+                        f"performer in their own outfit ({joined_bindings}) — fail "
+                        "character_match (<= 0.45) ONLY if clothing newly swaps, blends into a "
+                        "hybrid garment, or mutates between performers after Frame 1."
+                    )
+                else:
+                    lines.append(
+                        "Per-character wardrobe binding matrix: verify EACH performer wears "
+                        f"strictly their own assigned outfit ({joined_bindings}). Fail "
+                        "character_match (<= 0.45) and name the mismatch in 'issues' if two "
+                        "characters swap outfits/garments, wear a blended/hybrid combination of "
+                        "each other's clothing, or borrow another character's signature item."
+                    )
     else:
         lines.append(
             "No singer should be visible in this shot (no recognizable human faces or named "
@@ -1309,12 +1445,23 @@ def _build_shot_dynamic_spec(
                 "Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions)
             )
     if has_set_plate:
+        precedence_clause = (
+            " Because this set plate is a real creator-uploaded location photograph, it overrides "
+            "pre-plan Setting text descriptions and conflicting generic default exclusions (such "
+            "as 'no windows', 'no text', 'no posters', or 'no logos') for architectural fixtures "
+            "and wall decor visible in the photo."
+            if user_photo_plate
+            else " It takes precedence over conflicting generic default exclusions for "
+            "architectural fixtures and wall decor visible in the plate."
+        )
         lines.append(
             "Set-plate ground truth: an uploaded/locked REFERENCE SET PLATE image is attached for "
-            "this location. Wall signage, posters, whiteboards, displays, plaques, windows, and "
-            "architectural fixtures present in that set photo are intentional elements of the "
-            "physical set — NEVER penalize spec_match or artifact_free for background text or "
-            "fixtures inherited from the set plate."
+            "this location. Wall signage, posters, whiteboards, charts, displays, plaques, "
+            "windows, and architectural fixtures present in that set photo are intentional "
+            "elements of the physical set — NEVER penalize spec_match or artifact_free for "
+            "background text, fixtures, or natural diffusion softening of small lettering on "
+            "background posters/boards spatially inherited from the set plate."
+            f"{precedence_clause}"
         )
     if _forbids_text_or_logo(exclusions, bible.rules) and not (
         eff_compiled.diegetic_text or has_quoted_diegetic_text(active_still)
@@ -1501,6 +1648,111 @@ class VisionJudge:
         self.record_success()
         return list(batch.verdicts)
 
+    @staticmethod
+    def _append_extra_reference_blocks(
+        content: list[dict[str, Any]],
+        extra_references: Sequence[tuple[str, Path]] | None,
+        *,
+        show_singer: bool,
+        blind_observer: bool,
+    ) -> bool:
+        """Append Prop / Set / secondary-Character reference blocks; return True if a Set attached.
+
+        Deduplicates repeated ``Set:`` entries so a set plate is never double-sent at
+        ``detail="high"``, and skips missing or unreadable set-plate files cleanly instead of
+        crashing evaluation or leaving ``has_set_plate=True`` untruthfully.
+        """
+        attached_set_plate = False
+        if not extra_references:
+            return False
+        for label, ref_path in extra_references:
+            safe_label = _sanitize_ref_label(label)
+            if label.startswith("Prop:"):
+                content += [
+                    text_block(f"REFERENCE for {safe_label}:", cacheable=True),
+                    image_block(ref_path, cacheable=True),
+                ]
+            elif label.startswith("Set:"):
+                if attached_set_plate:
+                    continue
+                set_name = _sanitize_ref_label(label.removeprefix("Set:")) or "set"
+                try:
+                    plate_block = image_block(ref_path, cacheable=True, detail="high")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    log.warning(
+                        "Skipping unreadable Set reference '%s' (%s): %s", set_name, ref_path, exc
+                    )
+                    continue
+                prompt_text = (
+                    f"REFERENCE SET PLATE for {set_name} (compare location details "
+                    "neutrally; note explicitly when background signage, posters, "
+                    "whiteboards, displays, or windows originate from this reference "
+                    "set photo):"
+                    if blind_observer
+                    else f"REFERENCE SET PLATE for {set_name} (physical location ground "
+                    "truth — wall signage, posters, whiteboards, displays, windows, and "
+                    "fixtures visible here belong to the physical set):"
+                )
+                content += [
+                    text_block(prompt_text, cacheable=True),
+                    plate_block,
+                ]
+                attached_set_plate = True
+            elif show_singer:
+                char_label = _sanitize_ref_label(label.removeprefix("Character:")) or "performer"
+                content += [
+                    text_block(
+                        f"REFERENCE for additional character ({char_label}):", cacheable=True
+                    ),
+                    image_block(ref_path, cacheable=True),
+                ]
+        return attached_set_plate
+
+    def judge_face_identity_matrix(
+        self,
+        face_crops: Sequence[np.ndarray],
+        character_references: Sequence[tuple[str, Sequence[Path]]],
+    ) -> list[FaceIdentityMatrixRow]:
+        """Score multiple face crops against multiple characters in a single VLM call."""
+        if not face_crops or not character_references:
+            return []
+        num_chars = len(character_references)
+        content: list[dict[str, Any]] = []
+        for char_idx, (label, ref_paths) in enumerate(character_references, start=1):
+            clean_label = _sanitize_ref_label(label, max_len=80) if label else ""
+            header = (
+                f"CHARACTER {char_idx} ({clean_label}) REFERENCE face:"
+                if clean_label
+                else f"CHARACTER {char_idx} REFERENCE face:"
+            )
+            for path in ref_paths:
+                content += [
+                    text_block(header, cacheable=True),
+                    image_block(path, cacheable=True),
+                ]
+        for idx, face in enumerate(face_crops, start=1):
+            content += [text_block(f"FACE {idx}:"), image_block(face)]
+        matrix = call_complete_json(
+            self._llm,
+            system=_FACE_IDENTITY_MATRIX_SYSTEM,
+            content=content,
+            schema=FaceIdentityMatrixVerdict,
+            cache_system=True,
+            max_tokens=max(512, 160 * len(face_crops) + 40 * len(face_crops) * num_chars),
+            reasoning_effort="none",
+        )
+        if len(matrix.rows) != len(face_crops):
+            raise LLMError(
+                f"Expected {len(face_crops)} face identity matrix rows, got {len(matrix.rows)}"
+            )
+        for row_idx, row in enumerate(matrix.rows, start=1):
+            if len(row.scores) != num_chars:
+                raise LLMError(
+                    f"Expected {num_chars} character scores in row {row_idx}, got {len(row.scores)}"
+                )
+        self.record_success()
+        return list(matrix.rows)
+
     def judge(
         self,
         images: list[Path | np.ndarray],
@@ -1549,19 +1801,6 @@ class VisionJudge:
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
         )
-        has_set_plate = bool(
-            extra_references and any(label.startswith("Set:") for label, _ in extra_references)
-        )
-        dynamic_spec = _build_shot_dynamic_spec(
-            shot,
-            manifest,
-            supports_camera_motion=effective_cam_motion,
-            compiled=compiled,
-            kind=kind,
-            has_set_plate=has_set_plate,
-        )
-        if thresholds:
-            dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
         frame_detail: Literal["auto", "low"] = "low" if (is_video and len(images) > 1) else "auto"
         content: list[dict[str, Any]] = []
         if static_spec:
@@ -1574,35 +1813,22 @@ class VisionJudge:
                 ),
                 image_block(reference_image, cacheable=True),
             ]
-        if extra_references:
-            for label, ref_path in extra_references:
-                safe_label = _sanitize_ref_label(label)
-                if label.startswith("Prop:"):
-                    content += [
-                        text_block(f"REFERENCE for {safe_label}:", cacheable=True),
-                        image_block(ref_path, cacheable=True),
-                    ]
-                elif label.startswith("Set:"):
-                    set_name = _sanitize_ref_label(label.removeprefix("Set:")) or "set"
-                    content += [
-                        text_block(
-                            f"REFERENCE SET PLATE for {set_name} (physical location ground "
-                            "truth — wall signage, posters, whiteboards, displays, windows, and "
-                            "fixtures visible here belong to the physical set):",
-                            cacheable=True,
-                        ),
-                        image_block(ref_path, cacheable=True),
-                    ]
-                elif show_singer:
-                    char_label = (
-                        _sanitize_ref_label(label.removeprefix("Character:")) or "performer"
-                    )
-                    content += [
-                        text_block(
-                            f"REFERENCE for additional character ({char_label}):", cacheable=True
-                        ),
-                        image_block(ref_path, cacheable=True),
-                    ]
+        has_set_plate = self._append_extra_reference_blocks(
+            content,
+            extra_references,
+            show_singer=show_singer,
+            blind_observer=False,
+        )
+        dynamic_spec = _build_shot_dynamic_spec(
+            shot,
+            manifest,
+            supports_camera_motion=effective_cam_motion,
+            compiled=compiled,
+            kind=kind,
+            has_set_plate=has_set_plate,
+        )
+        if thresholds:
+            dynamic_spec = f"{dynamic_spec}\n\n{format_scoring_calibration(thresholds)}"
         content += [
             text_block("IMAGE TO JUDGE:" if not is_video else "FRAMES TO JUDGE, in order:"),
             *(image_block(image, detail=frame_detail) for image in images),
@@ -1656,39 +1882,12 @@ class VisionJudge:
                 ),
                 image_block(reference_image, cacheable=True),
             ]
-        has_set_plate = bool(
-            extra_references and any(label.startswith("Set:") for label, _ in extra_references)
+        has_set_plate = self._append_extra_reference_blocks(
+            obs_content,
+            extra_references,
+            show_singer=shot.type.shows_singer,
+            blind_observer=True,
         )
-        if extra_references:
-            for label, ref_path in extra_references:
-                safe_label = _sanitize_ref_label(label)
-                if label.startswith("Prop:"):
-                    obs_content += [
-                        text_block(f"REFERENCE for {safe_label}:", cacheable=True),
-                        image_block(ref_path, cacheable=True),
-                    ]
-                elif label.startswith("Set:"):
-                    set_name = _sanitize_ref_label(label.removeprefix("Set:")) or "set"
-                    obs_content += [
-                        text_block(
-                            f"REFERENCE SET PLATE for {set_name} (compare location details "
-                            "neutrally; note explicitly when background signage, posters, "
-                            "whiteboards, displays, or windows originate from this reference "
-                            "set photo):",
-                            cacheable=True,
-                        ),
-                        image_block(ref_path, cacheable=True),
-                    ]
-                elif shot.type.shows_singer:
-                    char_label = (
-                        _sanitize_ref_label(label.removeprefix("Character:")) or "performer"
-                    )
-                    obs_content += [
-                        text_block(
-                            f"REFERENCE for additional character ({char_label}):", cacheable=True
-                        ),
-                        image_block(ref_path, cacheable=True),
-                    ]
         obs_content += [
             text_block("IMAGE TO OBSERVE:" if not is_video else "FRAMES TO OBSERVE, in order:"),
             *(image_block(img, detail=frame_detail) for img in images),

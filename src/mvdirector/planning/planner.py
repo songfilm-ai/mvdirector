@@ -50,6 +50,7 @@ from mvdirector.llm import (
     text_block,
 )
 from mvdirector.models import (
+    APPROVAL_SCHEMA_VERSION,
     BOTH_VOICES,
     MAX_SIMULTANEOUS_MEMBERS,
     WIDE_ENSEMBLE_MIN_MEMBERS,
@@ -1341,6 +1342,7 @@ def _build_treatment_internal(
         config, analysis, lyrics_text, style_text, exclusions=exclusions
     )
     manifest = Manifest(
+        approval_schema_version=APPROVAL_SCHEMA_VERSION,
         title=config.title,
         duration=analysis.duration,
         fps=config.video.fps,
