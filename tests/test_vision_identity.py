@@ -174,9 +174,9 @@ def test_same_person_passes_and_sends_face_panels_then_the_crop(manifest, still,
     identity = _identity(report)
     assert identity.status is CheckStatus.PASSED
     assert identity.metrics["vision_identity"] == pytest.approx(0.95)
-    # Face panel and one angled view (not all three), then the crop to judge.
+    # Face, front, and three-quarter panels (up to 3), then the crop to judge.
     texts = [b["text"] for b in llm.identity_calls[0] if b["type"] == "text"]
-    assert texts == ["REFERENCE face:", "REFERENCE face:", "FACE TO CHECK:"]
+    assert texts == ["REFERENCE face:", "REFERENCE face:", "REFERENCE face:", "FACE TO CHECK:"]
 
 
 def test_different_person_is_a_hard_identity_failure(manifest, still, ref_faces):
@@ -475,9 +475,9 @@ def test_config_validates_vision_identity_thresholds_and_pass_score():
 
 def test_vision_identity_sorts_unsorted_faces_and_avoids_zero_px_message(ref_faces):
     frame = np.zeros((704, 1280, 3), dtype=np.uint8)
-    # Largest face (300px) is listed last; must be ordered ahead of smaller faces.
+    # Largest face (300px) is listed last; must be ordered ahead of smaller faces (cap is 4).
     faces = [_face(110, x=100), _face(120, x=400), _face(300, x=700)]
-    llm = ScriptedLLM([0.95, 0.2])
+    llm = ScriptedLLM([0.95, 0.2, 0.1])
     res = vision_identity_check(
         VisionJudge(llm),  # type: ignore[arg-type]
         [(frame, faces)],

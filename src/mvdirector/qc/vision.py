@@ -19,6 +19,7 @@ from mvdirector.errors import LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import (
+    BASE_STATE,
     AssetKind,
     CameraAnglePreset,
     Character,
@@ -370,7 +371,10 @@ Score from 0 to 1:
   that layer. For asymmetric identifying marks or accessories, treat the reference image as ground
   truth for anatomical left/right placement; flag a mirror-flipped face, mark, or accessory only
   when it contradicts the reference image (or the text description when no reference image is
-  given).
+  given). When 2+ distinct named performers appear together, verify each character wears strictly
+  their own assigned outfit and signature features (score character_match <= 0.45 if two characters
+  swap outfits/garments, wear a hybrid/blended mix of each other's clothing, or borrow another
+  character's signature wardrobe item).
   Use null if the specification says no singer should be visible.{video_scope}
 
 """
@@ -516,7 +520,9 @@ Score from 0 to 1:
   the character specification and reference portrait/sheet (use null when the spec says no singer
   should be visible). If the observer reports a garment-layer or neckline-coverage mismatch
   against the reference portrait/sheet (such as dropping a turtleneck or undershirt shown in the
-  reference to expose bare skin), score character_match <= 0.4.{video_scope}
+  reference to expose bare skin), score character_match <= 0.4. On multi-character shots, if two
+  named characters swap outfits, wear a blended/hybrid mix of each other's clothing, or borrow
+  another character's signature garment/accessory, score character_match <= 0.45.{video_scope}
 
 """
     + _DIRECTION_BEATS_RUBRIC
@@ -809,6 +815,44 @@ class FaceIdentityBatchVerdict(BaseModel):
     verdicts: list[FaceIdentityVerdict] = Field(default_factory=list)
 
 
+class FaceIdentityMatrixRow(BaseModel):
+    """Face-only similarity of one detected face crop against every expected character in order."""
+
+    model_config = ConfigDict(extra="ignore")
+    scores: list[float] = Field(default_factory=list)
+    reason: str = ""
+
+    @field_validator("scores", mode="before")
+    @classmethod
+    def _validate_scores(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            raise ValueError("scores must be a list of numbers in [0, 1]")
+        cleaned: list[float] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise ValueError("each score must be a number in [0, 1], not a boolean")
+            fval = float(item)
+            if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+                raise ValueError(f"score {fval!r} must be a finite number in [0, 1]")
+            cleaned.append(fval)
+        return cleaned
+
+    @field_validator("reason", mode="after")
+    @classmethod
+    def _truncate_reason(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if len(cleaned) <= _MAX_IDENTITY_REASON_CHARS:
+            return cleaned
+        return cleaned[: _MAX_IDENTITY_REASON_CHARS - 1].rstrip() + "…"
+
+
+class FaceIdentityMatrixVerdict(BaseModel):
+    """Batched crop x character identity similarity matrix returned from one VLM call."""
+
+    model_config = ConfigDict(extra="ignore")
+    rows: list[FaceIdentityMatrixRow] = Field(default_factory=list)
+
+
 _FACE_IDENTITY_SYSTEM = """\
 You compare faces for identity only, like a casting director checking continuity.
 
@@ -839,6 +883,28 @@ color grade, expression, mouth shape (the person may be singing), head angle, an
 
 For each item return same_person from 0 to 1: 1.0 = clearly the same person, 0.5 = cannot tell,
 0.0 = clearly a different person. Give a one-sentence reason naming the features you compared."""
+
+
+_FACE_IDENTITY_MATRIX_SYSTEM = """\
+You compare faces for multi-character identity continuity, like a casting director auditing a group
+shot.
+
+You get M named CHARACTER reference sections (CHARACTER 1, CHARACTER 2, ..., CHARACTER M), each
+with one or more REFERENCE face images for that character, followed by N numbered FACE crops
+(FACE 1, FACE 2, ..., FACE N) extracted from a generated still or clip.
+
+For each numbered FACE crop (index 0 = FACE 1, ..., index N-1 = FACE N), score that crop
+independently against EVERY character in order (CHARACTER 1 .. CHARACTER M), returning a 'rows'
+list of length N where each row has:
+- 'scores': a list of exactly M floats in [0, 1], where scores[j] is the probability that this
+  face crop is CHARACTER j+1 (1.0 = clearly the same person, 0.5 = cannot tell, 0.0 = clearly a
+  different person).
+- 'reason': a concise one-sentence explanation naming the facial features compared and which
+  character (if any) matches best.
+
+Judge only stable facial structure: overall face shape, eye shape and spacing, brow line, nose
+shape, lips, jaw and chin, cheekbones, skin undertone, and permanent marks. Ignore clothing,
+lighting, expression, mouth shape (the person may be singing), head angle, and image quality."""
 
 
 MAX_UNAVAILABLE_IN_A_ROW = 3
@@ -1222,6 +1288,50 @@ def _build_shot_dynamic_spec(
                     allow_empty_lower_body=True,
                 ):
                     lines.append(f"Pinned details for {label}: {sec_pinned}")
+        if len(visible) >= 2 and not hands_detail and not silhouette and not rear_view:
+            wardrobe_bindings: list[str] = []
+            for vis_id, vis_char, vis_state in visible:
+                vis_label = vis_char.name or vis_id or "performer"
+                vis_w = vis_char.state(vis_state)
+                if vis_w is None and vis_state in (None, BASE_STATE) and vis_char.wardrobe:
+                    vis_w = vis_char.wardrobe[0]
+                vis_w_desc = (
+                    _qc_character_text(
+                        vis_w.description,
+                        effective_framing=effective_framing,
+                        hide_frontal_facial=hide_frontal_facial,
+                        scrub_lower_body=True,
+                    )
+                    if vis_w is not None
+                    else ""
+                )
+                vis_invariants = _qc_character_text(
+                    vis_char.pinned(),
+                    effective_framing=effective_framing,
+                    hide_frontal_facial=hide_frontal_facial,
+                    scrub_lower_body=True,
+                    allow_empty_lower_body=True,
+                )
+                summary = "; ".join(part for part in (vis_w_desc, vis_invariants) if part)
+                if summary:
+                    wardrobe_bindings.append(f"{vis_label} -> {summary}")
+            if len(wardrobe_bindings) >= 2:
+                joined_bindings = " | ".join(wardrobe_bindings)
+                if approved_frame1_video:
+                    lines.append(
+                        "Temporal per-character wardrobe binding (frames 2 -> N only): keep each "
+                        f"performer in their own outfit ({joined_bindings}) — fail "
+                        "character_match (<= 0.45) ONLY if clothing newly swaps, blends into a "
+                        "hybrid garment, or mutates between performers after Frame 1."
+                    )
+                else:
+                    lines.append(
+                        "Per-character wardrobe binding matrix: verify EACH performer wears "
+                        f"strictly their own assigned outfit ({joined_bindings}). Fail "
+                        "character_match (<= 0.45) and name the mismatch in 'issues' if two "
+                        "characters swap outfits/garments, wear a blended/hybrid combination of "
+                        "each other's clothing, or borrow another character's signature item."
+                    )
     else:
         lines.append(
             "No singer should be visible in this shot (no recognizable human faces or named "
@@ -1453,6 +1563,51 @@ class VisionJudge:
             )
         self.record_success()
         return list(batch.verdicts)
+
+    def judge_face_identity_matrix(
+        self,
+        face_crops: Sequence[np.ndarray],
+        character_references: Sequence[tuple[str, Sequence[Path]]],
+    ) -> list[FaceIdentityMatrixRow]:
+        """Score multiple face crops against multiple characters in a single VLM call."""
+        if not face_crops or not character_references:
+            return []
+        num_chars = len(character_references)
+        content: list[dict[str, Any]] = []
+        for char_idx, (label, ref_paths) in enumerate(character_references, start=1):
+            clean_label = _sanitize_ref_label(label, max_len=80) if label else ""
+            header = (
+                f"CHARACTER {char_idx} ({clean_label}) REFERENCE face:"
+                if clean_label
+                else f"CHARACTER {char_idx} REFERENCE face:"
+            )
+            for path in ref_paths:
+                content += [
+                    text_block(header, cacheable=True),
+                    image_block(path, cacheable=True),
+                ]
+        for idx, face in enumerate(face_crops, start=1):
+            content += [text_block(f"FACE {idx}:"), image_block(face)]
+        matrix = call_complete_json(
+            self._llm,
+            system=_FACE_IDENTITY_MATRIX_SYSTEM,
+            content=content,
+            schema=FaceIdentityMatrixVerdict,
+            cache_system=True,
+            max_tokens=max(512, 160 * len(face_crops) + 40 * len(face_crops) * num_chars),
+            reasoning_effort="none",
+        )
+        if len(matrix.rows) != len(face_crops):
+            raise LLMError(
+                f"Expected {len(face_crops)} face identity matrix rows, got {len(matrix.rows)}"
+            )
+        for row_idx, row in enumerate(matrix.rows, start=1):
+            if len(row.scores) != num_chars:
+                raise LLMError(
+                    f"Expected {num_chars} character scores in row {row_idx}, got {len(row.scores)}"
+                )
+        self.record_success()
+        return list(matrix.rows)
 
     def judge(
         self,
