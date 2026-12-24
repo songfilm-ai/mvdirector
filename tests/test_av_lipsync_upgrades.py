@@ -1345,6 +1345,7 @@ def test_write_leveled_foley_accepts_compressed_sfx(tmp_path: Path, name: str, c
     assert 0.01 < float(np.max(np.abs(leveled))) <= 10 ** (-6.0 / 20.0) + 1e-3
 
 
+@pytest.mark.usefixtures("skip_stem_and_gut_passes")
 def test_analyze_project_survives_broadcast_qa_failure(
     project: Project, monkeypatch: pytest.MonkeyPatch
 ):

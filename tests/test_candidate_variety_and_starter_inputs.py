@@ -155,6 +155,7 @@ def test_is_starter_input_text_matches_templates_and_allows_real_songs(tmp_path:
     assert is_starter_input_text("Dreamy shoegaze with warm analog tape haze", "style.md") is False
 
 
+@pytest.mark.usefixtures("skip_stem_and_gut_passes")
 def test_analyze_ignores_unmodified_starter_lyrics(project: Any) -> None:
     # Overwrite lyrics.txt back with the unmodified CLI starter template.
     proj = project
@@ -195,6 +196,7 @@ def test_plan_and_build_manifest_strip_starter_placeholder_inputs(
     assert "(none provided" in bible_prompt
 
 
+@pytest.mark.usefixtures("skip_stem_and_gut_passes")
 def test_plan_api_strips_starter_lyrics_on_disk(
     project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

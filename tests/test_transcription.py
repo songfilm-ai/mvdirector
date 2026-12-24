@@ -8,6 +8,7 @@ import sys
 import types
 
 import numpy as np
+import pytest
 
 from mvdirector.audio import lyrics
 
@@ -49,6 +50,7 @@ def test_transcription_failure_falls_back_to_estimated_timing(project, monkeypat
     assert "Transcription failed" in caplog.text
 
 
+@pytest.mark.usefixtures("skip_stem_and_gut_passes")
 def test_injected_transcriber_is_used_and_skips_local_model(project, monkeypatch):
     """Custom Transcriber hook bypasses local transcription model loading."""
     from mvdirector import api as mvd_api
