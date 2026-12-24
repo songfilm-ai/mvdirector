@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.6] - 2026-12-24
+
+Patch release: Draft/Final `libx264` encoding presets and public single-chapter Mix Mode helpers (#242). No manifest or config schema changes; `v2.5.5` projects load unchanged. **Behaviour changes:** encodes are faster and Draft exports are smaller and lower quality. `libx264` Draft exports now use `-preset veryfast` and Final exports `-preset fast` (normal songs) or `-preset faster` (Mix Mode chapters), down from `-preset medium`; Mix Mode chapters no longer read the mix audio file unless the HUD spectrum is enabled. Previously cached Final chapter segments stay valid and are reused.
+
+### Added
+
+- **Single-chapter Mix Mode helpers** (`mix_assemble.py`, #242): `MixChapterPlan`, `plan_mix_chapters(...)` (per-chapter inputs, output paths and segment-cache status) and `render_mix_chapter_segment(...)` (renders and atomically stamps one chapter, returning `(seg_path, stamp_path, rendered)`), so an orchestrator can render dirty chapters in parallel on separate workers and finish with `assemble_mix`'s stream-copy concat. `assemble_mix` is now built on the same helpers.
+
+### Changed
+
+- **`libx264` presets** (`media.py`, `assemble.py`, `mix_assemble.py`, #242): `media.encode_args_for(encoder, draft=...)` selects `-preset veryfast -crf 21` for Draft and `-preset fast -crf 16` for Final 1080p (including the silent-audio re-encode fallback), previously `-preset medium -crf 16` for both; Draft exports with `h264_nvenc` use `-cq 21` (was `16`) and with `h264_videotoolbox` `-q:v 65` (was `75`), and Final keeps the previous values. Mix Mode chapter segments use `-preset veryfast -crf 22` for Draft and `-preset faster -crf 18` for Final (previously `-preset medium -crf 18` for both). The chapter cache stamp already keys on `draft`, so Draft and Final segments never reuse each other.
+- **Mix audio is optional for chapter rendering** (`mix_assemble.py`, #242): chapter planning and rendering only require the mix audio input when `mix.hud.enabled` and `mix.hud.show_spectrum` are both on.
+
 ## [2.5.5] - 2026-12-23
 
 Minor feature release: creator approval and shot-type locks (#233), metadata-only manifest saves (#234), 4-tier reference slot order and Edit Frame reference preservation (#235), multi-character face QC (#236), set-plate QC visibility and a ghosting gate (#237), native-resolution output and an AAC true-peak guard (#238), and vocal acting cues with an upper-face vitality gate (#239). New manifest fields are optional and sparsely serialized; `v2.5.4` manifests and configs load unchanged (legacy manifests report `approval_schema_version: 0`). **Behaviour changes:** reviewer-approved stills and user-locked shot types are never auto-converted to cutaway or performance shots; assembled audio is trimmed to stay at or below -1.0 dBTP after AAC encoding (`video.audio_true_peak_guard`, default `true`).
