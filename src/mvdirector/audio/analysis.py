@@ -1110,6 +1110,42 @@ def _relabel_octave_unison_phrases(
             voice_labels[idx] = BOTH_VOICES
 
 
+POLYPHONY_MERGE_GAP_SECONDS = 0.3
+POLYPHONY_MIN_WINDOW_SECONDS = 0.6
+
+
+def polyphonic_windows_from_turns(
+    turns: Sequence[VocalTurn],
+    *,
+    merge_gap: float = POLYPHONY_MERGE_GAP_SECONDS,
+    min_duration: float = POLYPHONY_MIN_WINDOW_SECONDS,
+) -> list[TimeSpan]:
+    """Merge ``voice == 'both'`` turns into windows where several voices sing at once.
+
+    Turns closer than ``merge_gap`` seconds are joined, and windows shorter than ``min_duration``
+    are dropped so a brief harmony tail does not move a whole shot.
+    """
+    spans = sorted(
+        (float(t.start), float(t.end))
+        for t in turns
+        if t.voice == BOTH_VOICES
+        and math.isfinite(t.start)
+        and math.isfinite(t.end)
+        and t.end > t.start
+    )
+    merged: list[list[float]] = []
+    for start, end in spans:
+        if merged and start - merged[-1][1] < merge_gap:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [
+        TimeSpan(start=round(start, 3), end=round(end, 3))
+        for start, end in merged
+        if end - start >= min_duration
+    ]
+
+
 def detect_vocal_turns(
     samples: np.ndarray,
     sr: int = ANALYSIS_SR,
@@ -1908,6 +1944,22 @@ def analyze_project(
             len(vocal_turns),
             len({t.voice for t in vocal_turns}),
         )
+    polyphony_turns = vocal_turns
+    if vocals is not None and not any(t.voice == BOTH_VOICES for t in vocal_turns):
+        # Single-singer tracks report no turns by default; ask again for stacked harmonies.
+        polyphony_turns = detect_vocal_turns(
+            vocals,
+            ANALYSIS_SR,
+            active_windows=windows if words else None,
+            include_single_voice_polyphony=True,
+        )
+    polyphonic_windows = polyphonic_windows_from_turns(polyphony_turns)
+    if polyphonic_windows:
+        log.info(
+            "Detected %d polyphonic window(s) (%.1fs with overlapping voices)",
+            len(polyphonic_windows),
+            sum(w.duration for w in polyphonic_windows),
+        )
 
     musical_features = analyze_musical_features(
         mix, ANALYSIS_SR, tempo_bpm=tempo, harmonic_mix=harmonic_audio
@@ -2070,6 +2122,7 @@ def analyze_project(
         bar_intensity=bar_intensity(mix_rms, mix_times, bars, duration),
         vocal_windows=windows,
         vocal_turns=vocal_turns,
+        polyphonic_windows=polyphonic_windows,
         lyric_lines=lines,
         lyric_tags_inferred=tags_inferred,
         alignment_warnings=alignment_warnings,

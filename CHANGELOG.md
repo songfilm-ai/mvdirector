@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Overlapping-vocal lip-sync suppression** (`models.py`, `audio/analysis.py`, `planning/planner.py`, `config.py`): one mouth can't sing two voices, so solo lip-sync is now kept out of the stretches where several voices sing at once.
+  - **Analysis:** new `Analysis.polyphonic_windows` field (default empty, so old `analysis.json` files load). It holds the spans where two or more voices sing at once, built by `audio.analysis.polyphonic_windows_from_turns`: `both` turns merged across gaps under 0.3s, windows under 0.6s dropped. Single-singer tracks get a second diarization pass with `include_single_voice_polyphony=True`, so stacked harmonies count.
+  - **Planner:** in `lipsync` videos a new pass after `_thin_lipsync` turns a solo lip-sync shot into a mouth-locked `performance` shot (`fallback_from: lipsync`) when at least `planning.polyphonic_overlap_min` (default `0.4`) of it lies inside those windows. These shots are never converted:
+    - duets with both voices mapped to cast members;
+    - chorus/hook shots;
+    - shots with `user_locked_type`.
+  - **Config:** `planning.suppress_polyphonic_lipsync` (default `true`) turns the pass off. The `shot_planning` milestone reports `polyphonic_demoted`.
+  - **Schema:** `schemas/analysis.schema.json` regenerated.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

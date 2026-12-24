@@ -1411,6 +1411,23 @@ class PlanningConfig(_Section):
             "or the face tracker to find, and clips came back static."
         ),
     )
+    suppress_polyphonic_lipsync: bool = Field(
+        default=True,
+        description=(
+            "Lip-sync videos only: a solo lip-sync shot that spends at least "
+            "polyphonic_overlap_min of its length inside analysis.polyphonic_windows (two or more "
+            "voices singing at once) becomes a mouth-locked performance shot, because one mouth "
+            "cannot sing two voices. Duets with both voices mapped to cast members, chorus/hook "
+            "shots and creator-locked shot types are left alone."
+        ),
+    )
+    polyphonic_overlap_min: float = Field(
+        default=0.4,
+        gt=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Share of a lip-sync shot inside polyphonic windows that moves it off-mouth.",
+    )
     max_lipsync_share: float | None = Field(
         default=0.45,
         ge=0.0,

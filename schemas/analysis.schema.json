@@ -1546,6 +1546,14 @@
       "title": "Vocal Turns",
       "type": "array"
     },
+    "polyphonic_windows": {
+      "description": "Windows where two or more voices sing at once (harmony collisions, overlapping leads, stacked doubles). One mouth cannot sing them, so the planner keeps solo close-up lip-sync out of them.",
+      "items": {
+        "$ref": "#/$defs/TimeSpan"
+      },
+      "title": "Polyphonic Windows",
+      "type": "array"
+    },
     "lyric_lines": {
       "items": {
         "$ref": "#/$defs/LyricLine"

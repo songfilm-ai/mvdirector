@@ -1533,6 +1533,14 @@ def direct_manifest_shots(
             verse_min_share=verse_min_share,
             max_broll_share=config.planning.max_broll_share,
         )
+    polyphonic_demoted = 0
+    if video_style is VideoStyle.LIPSYNC and config.planning.suppress_polyphonic_lipsync:
+        polyphonic_demoted = _route_polyphonic_overlap(
+            manifest.shots,
+            analysis,
+            voice_map,
+            min_overlap=config.planning.polyphonic_overlap_min,
+        )
     if config.video.multi_take_coverage:
         before_cov = len(manifest.shots)
         manifest.shots = coverage_mod.apply_multi_take_coverage(
@@ -1581,6 +1589,7 @@ def direct_manifest_shots(
                 "total_shots": len(manifest.shots),
                 "lipsync_shots": lipsync_count,
                 "broll_shots": sum(1 for s in manifest.shots if s.type != ShotType.LIPSYNC),
+                "polyphonic_demoted": polyphonic_demoted,
             },
         )
     for shot in manifest.shots:
@@ -2229,6 +2238,59 @@ def _enforce_max_broll_share(shots: list[Shot], max_broll_share: float) -> None:
             break
         shot.type = ShotType.PERFORMANCE
         broll_dur -= shot.duration
+
+
+def _route_polyphonic_overlap(
+    shots: list[Shot],
+    analysis: Analysis,
+    voice_map: dict[str, str],
+    *,
+    min_overlap: float,
+) -> int:
+    """Move solo lip-sync shots off-mouth where two or more voices sing at once.
+
+    A shot whose length is at least ``min_overlap`` inside ``analysis.polyphonic_windows`` becomes
+    a mouth-locked ``PERFORMANCE`` shot with ``fallback_from = LIPSYNC``. Duets whose two solo
+    voices map to cast members are left to the singing-together path (both singers on camera), and
+    chorus/hook shots and creator-locked types are never converted. Returns the number converted.
+    """
+    windows = analysis.polyphonic_windows
+    if not windows:
+        return 0
+    mapped_voices = {v for v in voice_map if v != BOTH_VOICES}
+    if len(mapped_voices) >= 2:
+        log.info(
+            "Polyphonic windows left to the duet path: %d voice(s) map to cast members.",
+            len(mapped_voices),
+        )
+        return 0
+    demoted: list[str] = []
+    for shot in shots:
+        if shot.type is not ShotType.LIPSYNC or shot.duration <= 0.0:
+            continue
+        overlap = sum(w.overlap(shot.start, shot.end) for w in windows) / shot.duration
+        if overlap < min_overlap:
+            continue
+        if shot.user_locked_type:
+            log.info(
+                "%s overlaps stacked voices (%.0f%%) but its type is locked.",
+                shot.id,
+                overlap * 100,
+            )
+            continue
+        if _is_hook_section(shot.section):
+            continue
+        shot.type = ShotType.PERFORMANCE
+        shot.lock_mouth = True
+        shot.fallback_from = ShotType.LIPSYNC
+        demoted.append(shot.id)
+    if demoted:
+        log.info(
+            "Moved %d lip-sync shot(s) off-mouth over overlapping voices: %s",
+            len(demoted),
+            ", ".join(demoted[:12]) + (" ..." if len(demoted) > 12 else ""),
+        )
+    return len(demoted)
 
 
 def _thin_lipsync(
