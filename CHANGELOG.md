@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Duplicate-clip guard at assembly** (`qc/dedup.py`, `assemble.py`, `config.py`): `assemble()` takes a 64-bit difference hash of the played middle frame of every generated video clip and reports pairs from different shots within `video.duplicate_clip_max_hamming` bits (default `6`). It skips live-action clips, stills, intercut sub-clips of one shot and shared `coverage_group`s.
+  - Findings are logged as warnings and written to `<output>.duplicates.json`; the file is removed when there are none.
+  - Advisory only: assembly never fails on it. `video.duplicate_clip_guard` (default `true`) turns it off.
+  - New public helpers: `find_duplicate_clip_plans(...)`, `duplicate_clips_sidecar(output)`, `qc.dedup.dhash` and `qc.dedup.find_duplicate_clips`.
+  - No new dependency (Pillow + numpy).
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

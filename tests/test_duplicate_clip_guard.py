@@ -1,0 +1,114 @@
+"""Duplicate-clip guard: middle-frame dHash comparison across shots."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+
+from mvdirector.assemble import (
+    ClipPlan,
+    _write_duplicate_clips_sidecar,
+    duplicate_clips_sidecar,
+    find_duplicate_clip_plans,
+)
+from mvdirector.config import VideoConfig
+from mvdirector.models import Manifest
+from mvdirector.qc.dedup import (
+    ClipFingerprint,
+    DuplicateClipPair,
+    dhash,
+    find_duplicate_clips,
+    hamming,
+)
+from tests.conftest import needs_ffmpeg
+
+
+def _gradient(seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return (rng.random((72, 128, 3)) * 255).astype(np.uint8)
+
+
+def test_dhash_is_stable_and_tolerates_small_noise() -> None:
+    frame = _gradient(1)
+    noisy = np.clip(frame.astype(np.int16) + 2, 0, 255).astype(np.uint8)
+    assert dhash(frame) == dhash(frame)
+    assert hamming(dhash(frame), dhash(noisy)) <= 6
+    assert hamming(dhash(frame), dhash(_gradient(2))) > 6
+    assert 0 <= dhash(frame[..., 0]) < 2**64
+
+
+def test_find_duplicates_skips_same_source_and_coverage_group() -> None:
+    a, b = dhash(_gradient(1)), dhash(_gradient(2))
+    fps = [
+        ClipFingerprint("s001", a),
+        ClipFingerprint("s002", b),
+        ClipFingerprint("s003", a),
+        ClipFingerprint("s001_i1", a, source_shot_id="s001"),
+        ClipFingerprint("s004", b, coverage_group="g1"),
+        ClipFingerprint("s005", b, coverage_group="g1"),
+    ]
+    pairs = find_duplicate_clips(fps)
+    keys = {(p.shot_a, p.shot_b) for p in pairs}
+    assert ("s001", "s003") in keys
+    assert ("s004", "s005") not in keys
+    assert ("s002", "s004") in keys
+    assert all(p.shot_a != p.shot_b for p in pairs)
+    assert len(keys) == len(pairs)
+
+
+def test_sidecar_written_and_cleared(tmp_path: Path) -> None:
+    out = tmp_path / "final.mp4"
+    _write_duplicate_clips_sidecar(out, [DuplicateClipPair("s001", "s003", 2)])
+    sidecar = duplicate_clips_sidecar(out)
+    assert json.loads(sidecar.read_text())["duplicates"] == [
+        {"shot_a": "s001", "shot_b": "s003", "distance": 2}
+    ]
+    _write_duplicate_clips_sidecar(out, [])
+    assert not sidecar.exists()
+
+
+def test_config_defaults() -> None:
+    cfg = VideoConfig()
+    assert cfg.duplicate_clip_guard is True
+    assert cfg.duplicate_clip_max_hamming == 6
+
+
+def _clip(path: Path, source: str) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"{source}=s=128x72:d=1:r=24",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+@needs_ffmpeg
+def test_find_duplicate_clip_plans_on_real_clips(tmp_path: Path) -> None:
+    same = _clip(tmp_path / "a.mp4", "testsrc")
+    copy = _clip(tmp_path / "b.mp4", "testsrc")
+    other = _clip(tmp_path / "c.mp4", "rgbtestsrc")
+    plans = [
+        ClipPlan("s001", 24, same, True, 0.0),
+        ClipPlan("s002", 24, other, True, 0.0),
+        ClipPlan("s003", 24, copy, True, 0.0),
+        ClipPlan("s004", 24, copy, True, 0.0, is_live_action=True),
+        ClipPlan("s005", 24, tmp_path / "still.png", False, 0.0),
+    ]
+    manifest = Manifest(title="t", duration=5.0, fps=24)
+    pairs = find_duplicate_clip_plans(plans, manifest, Fraction(24), tmp_path)
+    assert [(p.shot_a, p.shot_b) for p in pairs] == [("s001", "s003")]

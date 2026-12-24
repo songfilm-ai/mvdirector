@@ -822,6 +822,23 @@ class VideoConfig(_Section):
             "Optional post-concat paper-grain strength applied during assembly (0 disables)."
         ),
     )
+    duplicate_clip_guard: bool = Field(
+        default=True,
+        description=(
+            "At assembly, hash the middle frame of every generated video clip and warn about "
+            "clips from different shots that look the same (advisory; never blocks assembly). "
+            "Findings are logged and written to '<output>.duplicates.json'."
+        ),
+    )
+    duplicate_clip_max_hamming: int = Field(
+        default=6,
+        ge=0,
+        le=32,
+        description=(
+            "Maximum differing bits (of 64) between two clips' middle-frame difference hashes "
+            "for the duplicate-clip guard to report them."
+        ),
+    )
     live_action_color_match: bool = Field(
         default=True,
         description=(
