@@ -1556,6 +1556,17 @@ def direct_manifest_shots(
         solo_vocals=solo_vocals,
         prompt_event_sink=prompt_event_sink,
     )
+    if video_style is not VideoStyle.VISUAL and config.planning.palate_cleanser:
+        anchored = _anchor_hero_vocal_angles(
+            manifest.shots, config.planning.hero_vocal_max_extreme_angle_seconds
+        )
+        inserted = _insert_palate_cleansers(manifest, config, analysis)
+        if anchored or inserted:
+            log.info(
+                "Palate cleansers: %d cutaway(s) inserted, %d hero vocal angle(s) anchored.",
+                inserted,
+                anchored,
+            )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
     lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
     if (
@@ -3450,6 +3461,180 @@ def _recompute_shot_timing(
         video_cfg.frame_multiple,
         video_cfg.frame_offset,
     )
+
+
+_CLOSE_FRAMINGS = (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+_EXTREME_FACE_VIEWS = (FaceVisibilityMode.PROFILE, FaceVisibilityMode.REAR)
+_EXTREME_ANGLES = (
+    CameraAnglePreset.OVERHEAD,
+    CameraAnglePreset.WORMS_EYE,
+    CameraAnglePreset.DUTCH_TILT,
+)
+
+
+def _effective_framing(shot: Shot) -> Framing:
+    if shot.spec is not None and shot.spec.framing is not None:
+        return shot.spec.framing
+    return shot.framing
+
+
+def _angle_signature(shot: Shot) -> tuple[str, str, str]:
+    spec = shot.spec
+    return (
+        spec.camera_angle.value if spec is not None and spec.camera_angle is not None else "",
+        spec.face_visibility.value if spec is not None and spec.face_visibility is not None else "",
+        " ".join((shot.camera_angle or "").lower().split()),
+    )
+
+
+def _anchor_hero_vocal_angles(shots: list[Shot], max_extreme_seconds: float) -> int:
+    """Keep long close lip-sync takes on the strongest (frontal or three-quarter) view.
+
+    A ``LIPSYNC`` close-up or medium close-up longer than ``max_extreme_seconds`` whose spec asks
+    for a profile/rear face view or an overhead, worm's-eye or dutch angle is re-anchored to an
+    eye-level three-quarter view. Shots with a creator-locked type are left alone.
+    """
+    anchored = 0
+    for shot in shots:
+        if (
+            shot.type is not ShotType.LIPSYNC
+            or shot.user_locked_type
+            or shot.spec is None
+            or shot.duration <= max_extreme_seconds
+            or _effective_framing(shot) not in _CLOSE_FRAMINGS
+        ):
+            continue
+        spec = shot.spec
+        extreme_face = spec.face_visibility in _EXTREME_FACE_VIEWS
+        extreme_angle = spec.camera_angle in _EXTREME_ANGLES
+        if not (extreme_face or extreme_angle):
+            continue
+        if extreme_face:
+            spec.face_visibility = FaceVisibilityMode.THREE_QUARTER
+        if extreme_angle:
+            spec.camera_angle = CameraAnglePreset.EYE_LEVEL
+        shot.camera_angle = "eye-level three-quarter"
+        anchored += 1
+    return anchored
+
+
+def _palate_trigger(manifest: Manifest, prev: Shot, cur: Shot) -> str | None:
+    """Why ``cur`` needs a cutaway before it: a wardrobe change or a hard close-up angle switch."""
+    if prev.type is ShotType.BROLL or cur.type is ShotType.BROLL:
+        return None
+    if not (prev.type.shows_singer and cur.type.shows_singer):
+        return None
+    prev_states = {cid: state for cid, _, state in manifest.visible_characters(prev)}
+    for cid, _, state in manifest.visible_characters(cur):
+        if cid in prev_states and prev_states[cid] and state and prev_states[cid] != state:
+            return "wardrobe"
+    if (
+        _effective_framing(prev) in _CLOSE_FRAMINGS
+        and _effective_framing(cur) in _CLOSE_FRAMINGS
+        and manifest.resolve_character_id(prev.character)
+        == manifest.resolve_character_id(cur.character)
+    ):
+        a, b = _angle_signature(prev), _angle_signature(cur)
+        if any(a) and any(b) and a != b:
+            return "angle"
+    return None
+
+
+def _palate_cleanser_shot(manifest: Manifest, cur: Shot, start: float, end: float) -> Shot:
+    scene = manifest.visual_bible.find_set(cur.setting)
+    place = (scene.description if scene is not None and scene.description else cur.setting) or ""
+    place = " ".join(place.split())[:160] or "the set"
+    still = (
+        f"Atmospheric cutaway in {place}: close environmental texture and soft practical light, "
+        "no people in frame."
+    )
+    motion = "Slow drift across the textures of the set; light shifts gently."
+    shot_id = validate_safe_id(f"{cur.id}_pc", "shot id")
+    return cur.model_copy(
+        deep=True,
+        update={
+            "id": shot_id,
+            "start": start,
+            "end": end,
+            "type": ShotType.BROLL,
+            "framing": Framing.WIDE,
+            "character": None,
+            "characters": [],
+            "singers": [],
+            "character_wardrobes": {},
+            "wardrobe": None,
+            "spec": None,
+            "camera_angle": "",
+            "still_prompt": still,
+            "motion_prompt": motion,
+            "visual_setup": "atmospheric cutaway: environmental texture, hands, silhouette or "
+            f"wide plate of {cur.setting or 'the set'}",
+            "lock_mouth": False,
+            "user_locked_type": False,
+            "fallback_from": None,
+            "coverage_group": None,
+            "audio_slice": AudioSlice(
+                path=f"assets/audio_slices/{shot_id}.wav",
+                start=round(start, 3),
+                end=round(end, 3),
+                head_handle=0.0,
+            ),
+            "still": AssetState(attempts_allowed=cur.still.attempts_allowed),
+            "video": AssetState(attempts_allowed=cur.video.attempts_allowed),
+        },
+    )
+
+
+def _insert_palate_cleansers(manifest: Manifest, config: ProjectConfig, analysis: Analysis) -> int:
+    """Split a short b-roll cutaway off the start of shots that follow a hard transition.
+
+    Triggers are a wardrobe change on a character visible in both shots, or a close-up/medium
+    close-up angle switch on the same character. The cutaway takes the first
+    ``palate_cleanser_seconds`` of the shot (snapped back to a beat, never under 1s), so total
+    duration and every other cut stay put. Chorus/hook shots, creator-locked shots and shots too
+    short to keep 1s after the split are skipped, and conversion stops at
+    ``palate_cleanser_max_share`` of the song.
+    """
+    planning = config.planning
+    budget = max(0.0, planning.palate_cleanser_max_share) * max(0.0, analysis.duration)
+    target = planning.palate_cleanser_seconds
+    used = 0.0
+    out: list[Shot] = []
+    inserted = 0
+    shots = manifest.shots
+    for idx, cur in enumerate(shots):
+        prev = shots[idx - 1] if idx > 0 else None
+        reason = _palate_trigger(manifest, prev, cur) if prev is not None else None
+        if (
+            reason is None
+            or cur.user_locked_type
+            or _is_hook_section(cur.section)
+            or cur.duration < target + 1.0
+            or cur.coverage_group
+        ):
+            out.append(cur)
+            continue
+        cut = cur.start + target
+        beats = [b for b in analysis.beats if cur.start + 1.0 <= b <= cur.start + target + 1e-6]
+        if beats:
+            cut = max(beats)
+        length = cut - cur.start
+        if used + length > budget + 1e-6:
+            out.append(cur)
+            continue
+        out.append(_palate_cleanser_shot(manifest, cur, cur.start, cut))
+        _recompute_shot_timing(cur, cut, cur.end, config.video, analysis.duration)
+        out.append(cur)
+        used += length
+        inserted += 1
+        log.debug("Palate cleanser before %s (%s, %.2fs)", cur.id, reason, length)
+    if inserted:
+        for i, shot in enumerate(out):
+            shot.index = i
+            if shot.id.endswith("_pc"):
+                _recompute_shot_timing(shot, shot.start, shot.end, config.video, analysis.duration)
+        manifest.shots = out
+    return inserted
 
 
 def _clean_companion_character_name(raw_name: str) -> str:

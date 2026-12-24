@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Palate-cleanser cutaways and hero vocal anchoring** (`planning/planner.py`, `config.py`), behind a new `planning.palate_cleanser` flag (default `false`).
+  - **Cutaways:** after shot direction, the first `palate_cleanser_seconds` (default `2.0`, beat-snapped) of a shot that follows a wardrobe change or a hard close-up angle switch becomes an atmospheric `broll` cutaway `<id>_pc`. Total duration and the other cuts are unchanged.
+  - **Never touched:** hooks, locked types, coverage groups and short shots. Cutaways are capped at `palate_cleanser_max_share` (default `0.12`).
+  - **Hero anchoring:** long close lip-sync takes (> `hero_vocal_max_extreme_angle_seconds`, default `2.5`) are re-anchored from profile/rear/overhead/worm's-eye/dutch angles to eye-level three-quarter.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

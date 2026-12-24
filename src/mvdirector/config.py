@@ -1411,6 +1411,39 @@ class PlanningConfig(_Section):
             "or the face tracker to find, and clips came back static."
         ),
     )
+    palate_cleanser: bool = Field(
+        default=False,
+        description=(
+            "Insert a short atmospheric b-roll cutaway (environment texture, hands, silhouette "
+            "or a wide plate of the set) at the start of a shot that follows a wardrobe change "
+            "or a hard close-up angle switch on the same character, so small identity and "
+            "lighting shifts hide behind the cut. Not used in visual videos."
+        ),
+    )
+    palate_cleanser_seconds: float = Field(
+        default=2.0,
+        ge=1.0,
+        le=4.0,
+        allow_inf_nan=False,
+        description="Length of each palate-cleanser cutaway, snapped back to the nearest beat.",
+    )
+    palate_cleanser_max_share: float = Field(
+        default=0.12,
+        ge=0.0,
+        le=0.3,
+        allow_inf_nan=False,
+        description="Most of the song's runtime that palate-cleanser cutaways may take.",
+    )
+    hero_vocal_max_extreme_angle_seconds: float = Field(
+        default=2.5,
+        ge=0.5,
+        allow_inf_nan=False,
+        description=(
+            "Close-up and medium close-up lip-sync shots longer than this are anchored to an "
+            "eye-level frontal or three-quarter view when the plan gave them a profile, rear, "
+            "overhead, worm's-eye or dutch angle. Applies with palate_cleanser."
+        ),
+    )
     max_lipsync_share: float | None = Field(
         default=0.45,
         ge=0.0,
