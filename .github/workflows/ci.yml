@@ -36,12 +36,17 @@ jobs:
             constraints.txt
           ignore-nothing-to-cache: true
 
+      - name: Compute dependency cache key
+        id: deps-key
+        # Hash pyproject.toml without its version line so release bumps keep the venv cache.
+        run: echo "hash=$(sed '/^version = /d' pyproject.toml | cat - constraints.txt | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
+
       - name: Cache virtualenv
         id: cache-venv
         uses: actions/cache@v6
         with:
           path: .venv
-          key: venv-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
+          key: venv-v3-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ steps.deps-key.outputs.hash }}
 
       - name: Install dependencies
         run: |
@@ -87,14 +92,14 @@ jobs:
         run: .venv/bin/pip-audit --ignore-vuln CVE-2026-137940
 
   test:
-    name: test (py${{ matrix.python-version }}, shard ${{ matrix.shard }}/3)
+    name: test (py${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
 
     steps:
       - uses: actions/checkout@v7
@@ -154,12 +159,17 @@ jobs:
             constraints.txt
           ignore-nothing-to-cache: true
 
+      - name: Compute dependency cache key
+        id: deps-key
+        # Hash pyproject.toml without its version line so release bumps keep the venv cache.
+        run: echo "hash=$(sed '/^version = /d' pyproject.toml | cat - constraints.txt | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
+
       - name: Cache virtualenv
         id: cache-venv
         uses: actions/cache@v6
         with:
           path: .venv
-          key: venv-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
+          key: venv-v3-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ steps.deps-key.outputs.hash }}
 
       - name: Install dependencies
         run: |
@@ -176,7 +186,8 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .numba_cache
-          key: numba-v2-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('pyproject.toml', 'constraints.txt') }}
+          # constraints.txt pins numba, llvmlite and librosa, the only inputs to the JIT cache.
+          key: numba-v3-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('constraints.txt') }}
 
       - name: Warm Numba JIT cache
         if: steps.cache-numba.outputs.cache-hit != 'true'
@@ -197,5 +208,5 @@ jobs:
           MKL_NUM_THREADS: "1"
           NUMBA_NUM_THREADS: "1"
           MVD_NUMBA_SEED_CACHE: ${{ github.workspace }}/.numba_cache
-          MVD_TEST_SHARD: "${{ matrix.shard }}/3"
+          MVD_TEST_SHARD: "${{ matrix.shard }}/4"
         run: .venv/bin/pytest -n 4 --dist worksteal

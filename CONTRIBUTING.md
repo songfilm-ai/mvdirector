@@ -48,8 +48,10 @@ mypy
   `silero_vad`, `beat_this`, `transformers`) are blocked during tests so local runs match CI's
   deterministic CPU fallbacks, even when they are installed. Set `MVD_TEST_ALLOW_ML=1` to test
   against the real packages.
-- `MVD_TEST_SHARD=i/n` (for example `2/3`) runs a deterministic 1/n slice of the suite; CI runs
-  three shards per Python version.
+- `MVD_TEST_SHARD=i/n` (for example `2/4`) runs a deterministic 1/n slice of the suite, balanced by
+  the per-test timings recorded in `tests/.test_durations.json`; CI runs four shards per Python
+  version. After adding or reshaping slow tests, refresh the timings with a full run:
+  `MVD_STORE_DURATIONS=1 pytest -n 4 --dist worksteal` (tests missing from the file count as fast).
 - `MVD_NUMBA_SEED_CACHE=<dir>` seeds each worker's Numba cache from a pre-warmed directory to skip
   cold JIT compilation.
 
