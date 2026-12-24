@@ -157,6 +157,22 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         items[:] = selected
 
 
+@pytest.fixture
+def skip_stem_and_gut_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send ``analyze_project`` down its logged "skipped" paths for blind gut and stem autopsy.
+
+    Those two DSP passes cost several CPU-seconds per analysis. Use this only in tests that
+    assert nothing about them or about planning decisions derived from them.
+    """
+    from mvdirector.audio import blind_gut, stem_autopsy
+
+    def _skip(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("skipped by the skip_stem_and_gut_passes test fixture")
+
+    monkeypatch.setattr(blind_gut, "analyze_blind_gut", _skip)
+    monkeypatch.setattr(stem_autopsy, "analyze_stem_autopsy", _skip)
+
+
 SR = 22050
 BPM = 120.0
 SONG_SECONDS = 24.0

@@ -61,6 +61,9 @@ class _Probe:
 
 
 class _StubClient:
+    # Long enough for concurrent runs to overlap observably; serial tests can set it to 0.
+    delay_seconds = 0.15
+
     def __init__(
         self, probe: _Probe, mp4: bytes, name: str = "primary", *, fail_first: bool = False
     ) -> None:
@@ -80,7 +83,8 @@ class _StubClient:
                 self._failed = self._failed or should_fail
             if should_fail:
                 raise RuntimeError("comfy exploded")
-            time.sleep(0.15)
+            if self.delay_seconds:
+                time.sleep(self.delay_seconds)
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(self._mp4)
             return destination

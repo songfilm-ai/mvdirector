@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster test suite** (`tests/`): the serial upscale resume/guard tests no longer sleep 0.15s per fake ComfyUI call (the concurrency tests keep the delay they need to observe overlap), and a new opt-in `skip_stem_and_gut_passes` fixture sends `analyze_project` down its logged "skipped" path for the blind-gut and stem-autopsy DSP passes in five tests that assert nothing about them. About 36 fewer CPU-seconds per full run; no assertions changed.
+
 ## [2.5.6] - 2026-12-24
 
 Patch release: Draft/Final `libx264` encoding presets and public single-chapter Mix Mode helpers (#242). No manifest or config schema changes; `v2.5.5` projects load unchanged. **Behaviour changes:** encodes are faster and Draft exports are smaller and lower quality. `libx264` Draft exports now use `-preset veryfast` and Final exports `-preset fast` (normal songs) or `-preset faster` (Mix Mode chapters), down from `-preset medium`; Mix Mode chapters no longer read the mix audio file unless the HUD spectrum is enabled. Previously cached Final chapter segments stay valid and are reused.

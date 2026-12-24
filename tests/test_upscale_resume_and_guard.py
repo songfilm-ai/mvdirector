@@ -20,7 +20,13 @@ from tests.conftest import needs_ffmpeg, write_upscale_workflow
 from tests.test_upscale_concurrency import _Probe, _ready_shots, _StubClient
 
 
-class _RecordingClient(_StubClient):
+class _SerialStubClient(_StubClient):
+    """Every upscale here runs with ``max_concurrency=1``, so there is no overlap to observe."""
+
+    delay_seconds = 0.0
+
+
+class _RecordingClient(_SerialStubClient):
     """Stub that also records the size of every file it was asked to upload."""
 
     def __init__(self, *args: Any, fail_on_call: int | None = None, **kwargs: Any) -> None:
@@ -951,7 +957,7 @@ def test_trim_before_upscale_intercut_and_transitions_frame_exact(
     # Echo upscaler writes back the exact trimmed clip uploaded to it.
     last_uploaded: list[Path] = []
 
-    class _EchoUpscaleClient(_StubClient):
+    class _EchoUpscaleClient(_SerialStubClient):
         def upload(self, path: Path) -> str:
             last_uploaded.append(Path(path))
             return super().upload(path)
@@ -1142,7 +1148,7 @@ def test_trim_before_upscale_per_shot_transition_in_and_i2v_fps(tmp_path: Path) 
 
     last_uploaded: list[Path] = []
 
-    class _EchoClient(_StubClient):
+    class _EchoClient(_SerialStubClient):
         def upload(self, path: Path) -> str:
             last_uploaded.append(Path(path))
             return super().upload(path)

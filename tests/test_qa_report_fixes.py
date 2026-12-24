@@ -500,6 +500,7 @@ class TestSectionMarkerOverrides:
             assert math.isfinite(ln.start) and math.isfinite(ln.end)
             assert ln.end >= ln.start
 
+    @pytest.mark.usefixtures("skip_stem_and_gut_passes")
     def test_analyze_project_applies_section_markers_before_estimating_missing_timings(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
