@@ -3380,6 +3380,14 @@ class SetDesign(StrictModel):
     plate: str | None = Field(
         default=None, description="Locked image of the empty location, used as a second reference."
     )
+    plate_is_user_photo: bool = Field(
+        default=False,
+        description=(
+            "True when the locked set plate is a real location photo uploaded by the creator, "
+            "taking visual ground-truth precedence over pre-plan text descriptions and conflicting "
+            "default exclusions during Vision QC."
+        ),
+    )
     sheet: str | None = Field(
         default=None,
         description="Optional locked 2x2 multi-angle turnaround sheet of the empty location.",
