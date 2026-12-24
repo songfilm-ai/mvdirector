@@ -111,7 +111,9 @@ Structured fields you MUST populate accurately:
 - characters: create original fictional personas with consistent appearance, ONE locked apparent
   age (never depict or label a character as a real living or historical person, and never span
   decades on one sheet), invariants, and distinct wearable wardrobe states (describe ONLY
-  wearable clothing/accessories — never furniture, beds, or scene staging). List the primary
+  wearable clothing/accessories — never furniture, beds, or scene staging; list removable items
+  worn only in that state, such as hairpins, a coat or a hat, in its 'accessories', and keep
+  permanent marks like freckles or scars in invariants). List the primary
   lead vocalist FIRST and match cast count to the song's vocalists (use anonymous background
   crowds in shots rather than extra named characters unless distinct co-vocalists/co-stars are
   needed).

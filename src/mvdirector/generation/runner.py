@@ -90,6 +90,7 @@ from mvdirector.models import (
     update_shot_spec,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.accessories import forbidden_accessories
 from mvdirector.planning.compiled import (
     CompiledAttempt,
     append_prompt_outcome,
@@ -6833,6 +6834,7 @@ class ShotRunner:
                 parts.extend(["hat", "cap", "beanie", "fedora", "headwear"])
             if self._HOOD_DOWN_RE.search(combined_wardrobe):
                 parts.extend(["raised hood", "hood up", "hooded head"])
+            parts.extend(forbidden_accessories(self._manifest, shot))
         return parts
 
     def _still_negative_prompt(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> str:

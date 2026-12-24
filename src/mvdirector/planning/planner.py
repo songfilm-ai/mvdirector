@@ -189,6 +189,13 @@ def _unique_id(base: str, used: set[str]) -> str:
 class WardrobeReply(_Reply):
     id: str
     description: str
+    accessories: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Removable items worn ONLY in this state (hairpins, coat, hat, gloves), listed "
+            "separately so other states can exclude them. Never list permanent traits here."
+        ),
+    )
 
     @field_validator("id", mode="before")
     @classmethod
@@ -1884,6 +1891,7 @@ def _write_bible(
                 WardrobeState(
                     id=_unique_id(w.id, seen_w),
                     description=prompts.sanitize_wardrobe_description(w.description),
+                    accessories=list(w.accessories),
                 )
                 for w in items
             ]

@@ -3164,6 +3164,14 @@
           "description": "Everything worn in this state, including what is absent (e.g. 'no cape').",
           "title": "Description",
           "type": "string"
+        },
+        "accessories": {
+          "description": "Removable items that exist ONLY in this state (hairpins, a coat, a hat). Shots in other states negate them. Permanent traits belong in Character.invariants.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Accessories",
+          "type": "array"
         }
       },
       "required": [
