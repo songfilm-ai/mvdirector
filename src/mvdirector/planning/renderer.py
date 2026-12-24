@@ -1669,6 +1669,51 @@ def render_still_prompt(
     return rendered
 
 
+_HIDDEN_VOCAL_FACE_VISIBILITIES = frozenset(
+    {
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.NONE,
+    }
+)
+
+
+def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
+    """Compact governed singing + energy-matched acting clause derived purely from shot state.
+
+    Kept to 11-12 words so governed clauses never crowd out ``@image1`` / ``@video1`` / ``@image2``
+    reference tags on tight 45-word lipsync dialects even with ``pin_character_details=True``.
+    """
+    base_sync = "Performer sings naturally in sync with the vocal phrasing."
+    if resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES:
+        return base_sync
+    vd = resolved.vocal_dynamics
+    intensity = vd.intensity if vd is not None else resolved.shot_intensity
+    regime = vd.delivery_regime if vd is not None else "normal"
+    if regime == "whisper" or (regime == "normal" and intensity < 0.32):
+        return "Performer sings quietly in sync: soft eyes, gentle brow, subtle breath."
+    if regime == "belt" or (regime == "normal" and intensity >= 0.72):
+        return "Performer belts in sync: lifted brows, expressive eyes, breath, head drive."
+    return f"{base_sync} Engaged eyes, brows."
+
+
+def _render_vocal_acting_modifiers(resolved: ResolvedShotIntent) -> str:
+    """Optional phrase-level vocal cues emitted in ``tier='action'`` after ``motion_action``."""
+    if resolved.face_visibility in _HIDDEN_VOCAL_FACE_VISIBILITIES:
+        return ""
+    vd = resolved.vocal_dynamics
+    if vd is None:
+        return ""
+    parts: list[str] = []
+    if vd.breath_intake:
+        parts.append("Visible breath intake.")
+    if vd.vulnerability_peak:
+        parts.append("Unbroken emotional eye focus.")
+    return " ".join(parts)
+
+
 def render_motion_prompt_with_report(
     resolved: ResolvedShotIntent,
     *,
@@ -1705,11 +1750,14 @@ def render_motion_prompt_with_report(
     if resolved.mouth_state is MouthStateMode.SINGING:
         clauses.append(
             BudgetClause(
-                text="Performer sings naturally in sync with the vocal phrasing.",
+                text=_render_singing_mouth_clause(resolved),
                 tier="governed",
                 label="mouth_state",
             )
         )
+        acting_mods = _render_vocal_acting_modifiers(resolved)
+        if acting_mods:
+            clauses.append(BudgetClause(text=acting_mods, tier="action", label="vocal_acting"))
         if resolved.lyrics and (
             has_audio_video
             or include_lyrics

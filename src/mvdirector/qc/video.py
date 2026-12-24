@@ -27,6 +27,7 @@ from mvdirector.models import (
     AssetKind,
     CheckResult,
     CheckStatus,
+    Framing,
     Manifest,
     QCReport,
     Shot,
@@ -172,16 +173,228 @@ def _vision_skip_triggers(checks: list[CheckResult]) -> list[str]:
     ]
 
 
-def _waive_static_for_passing_lipsync(checks: list[CheckResult]) -> list[CheckResult]:
-    """Accept a near-static singing clip when its lip-sync check passed.
+_UPPER_FACE_SIDE = 32
+_UPPER_FACE_DEFAULT_FLOOR = 0.0008
 
-    In a lip-sync close-up the mouth is most of the motion, so whole-frame motion sits right at
-    ``static_max_motion``; clips with strong lip-sync (correlation 0.8) were retried as "almost
-    static". A truly frozen clip still fails, because a frozen mouth fails the lip-sync check.
+
+def _to_uint8_frame(raw: Any) -> np.ndarray | None:
+    """Safely normalize an image-like frame to a 2D grayscale or 3D RGB uint8 numpy array."""
+    try:
+        arr = np.asarray(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    if arr.ndim == 3 and arr.shape[2] == 0:
+        return None
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[:, :, 0]
+    elif arr.ndim == 3 and arr.shape[2] > 3:
+        arr = arr[:, :, :3]
+    if arr.ndim not in (2, 3) or arr.shape[0] < 8 or arr.shape[1] < 8:
+        return None
+    if arr.dtype == np.uint8:
+        return arr
+    if not np.issubdtype(arr.dtype, np.number) or np.issubdtype(arr.dtype, np.complexfloating):
+        return None
+    is_float = np.issubdtype(arr.dtype, np.floating)
+    f_arr = np.nan_to_num(arr.astype(np.float64, copy=False), nan=0.0, posinf=255.0, neginf=0.0)
+    if is_float and f_arr.size and float(np.max(f_arr)) <= 1.0 and float(np.min(f_arr)) >= 0.0:
+        f_arr = f_arr * 255.0
+    return np.clip(np.rint(f_arr), 0.0, 255.0).astype(np.uint8)
+
+
+def _valid_face_bbox(bbox: Any) -> tuple[float, float, float, float] | None:
+    if not isinstance(bbox, (tuple, list)) or len(bbox) != 4:
+        return None
+    vals: list[float] = []
+    for v in bbox:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            return None
+        vals.append(float(v))
+    if vals[2] <= vals[0] or vals[3] <= vals[1]:
+        return None
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _cluster_upper_face_boxes(
+    frames: list[np.ndarray],
+    face_analyzer: FaceAnalyzer | None = None,
+    *,
+    framing: Framing | None = None,
+) -> list[tuple[int, int, int, int]]:
+    """Resolve one upper-face ``(x1, y1, x2, y2)`` crop per tracked face (or fallback band).
+
+    Spacially clusters detections across sampled frames so multi-face duets never average
+    bboxes across two different singers into empty background wall.
+    """
+    if not frames:
+        return []
+    first = _to_uint8_frame(frames[0])
+    if first is None:
+        return []
+    h, w = first.shape[:2]
+
+    if face_analyzer is not None:
+        n = len(frames)
+        sample_idxs = sorted({n // 4, n // 2, (3 * n) // 4}) if n >= 3 else [0]
+        clusters: list[list[tuple[float, float, float, float]]] = []
+        for idx in sample_idxs:
+            sample_frame = _to_uint8_frame(frames[idx])
+            if sample_frame is None:
+                continue
+            try:
+                detected = face_analyzer.faces(sample_frame)
+            except Exception:  # noqa: BLE001 - fall back to frame band cleanly
+                detected = []
+            for face in detected or ():
+                box = _valid_face_bbox(getattr(face, "bbox", None))
+                if box is None:
+                    continue
+                bx1, by1, bx2, by2 = box
+                bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+                bw, bh = bx2 - bx1, by2 - by1
+                matched = False
+                for cluster in clusters:
+                    rx1, ry1, rx2, ry2 = cluster[0]
+                    rcx, rcy = 0.5 * (rx1 + rx2), 0.5 * (ry1 + ry2)
+                    rw, rh = rx2 - rx1, ry2 - ry1
+                    if abs(bcx - rcx) <= 0.6 * max(bw, rw) and abs(bcy - rcy) <= 0.6 * max(bh, rh):
+                        cluster.append(box)
+                        matched = True
+                        break
+                if not matched:
+                    clusters.append([box])
+
+        # Order clusters largest-area first so multi-singer selection targets foreground singers.
+        upper_boxes: list[tuple[float, tuple[int, int, int, int]]] = []
+        for cluster in clusters:
+            x1 = int(round(float(np.median([b[0] for b in cluster]))))
+            y1 = int(round(float(np.median([b[1] for b in cluster]))))
+            x2 = int(round(float(np.median([b[2] for b in cluster]))))
+            y2 = int(round(float(np.median([b[3] for b in cluster]))))
+            face_h = max(0, y2 - y1)
+            # Upper 52% of the face bbox covers forehead, brows, eyes, and nose bridge while
+            # explicitly excluding mouth/jaw movement in the lower half.
+            uy2 = y1 + int(round(face_h * 0.52))
+            cx1, cy1 = max(0, min(w - 1, x1)), max(0, min(h - 1, y1))
+            cx2, cy2 = max(cx1, min(w, x2)), max(cy1, min(h, uy2))
+            if (cx2 - cx1) >= 8 and (cy2 - cy1) >= 6:
+                area = float((x2 - x1) * face_h)
+                upper_boxes.append((area, (cx1, cy1, cx2, cy2)))
+        if upper_boxes:
+            upper_boxes.sort(key=lambda item: item[0], reverse=True)
+            return [box for _, box in upper_boxes]
+
+    # Generic OSS fallback when no face bbox is available: tight upper-head/eye band that stays
+    # strictly above mouth height even on medium-close and medium framing.
+    if framing in (Framing.MEDIUM_CLOSE, Framing.MEDIUM):
+        fx1, fx2 = int(round(w * 0.22)), int(round(w * 0.78))
+        fy1, fy2 = int(round(h * 0.08)), int(round(h * 0.30))
+    else:
+        fx1, fx2 = int(round(w * 0.20)), int(round(w * 0.80))
+        fy1, fy2 = int(round(h * 0.10)), int(round(h * 0.34))
+    if (fx2 - fx1) >= 8 and (fy2 - fy1) >= 6:
+        return [(fx1, fy1, fx2, fy2)]
+    return []
+
+
+def _crop_episodic_motion(
+    norm_frames: list[np.ndarray], box: tuple[int, int, int, int], *, fps: float
+) -> float | None:
+    """Measure episodic upper-face activity (blinks, brow lifts, phrasing head motion).
+
+    Uses ``max(p85(1-frame diff), p75(~0.25s stride diff))`` so natural blinks and phrase-timed
+    brow lifts (which occupy <50% of 41ms frame pairs) register clearly while completely frozen
+    upper faces still score near ``0.0``.
+    """
+    x1, y1, x2, y2 = box
+    crops: list[np.ndarray] = []
+    for arr in norm_frames:
+        if arr.shape[0] < y2 or arr.shape[1] < x2:
+            return None
+        sub = arr[y1:y2, x1:x2]
+        crops.append(
+            np.asarray(
+                Image.fromarray(sub).convert("L").resize((_UPPER_FACE_SIDE, _UPPER_FACE_SIDE)),
+                dtype=np.float64,
+            )
+        )
+    if len(crops) < 2:
+        return None
+    diffs_1 = np.array([np.abs(b - a).mean() / 255.0 for a, b in zip(crops[:-1], crops[1:])])
+    score = float(np.percentile(diffs_1, 85)) if diffs_1.size else 0.0
+    safe_fps = fps if (math.isfinite(fps) and fps > 0.0) else 24.0
+    stride = max(2, min(len(crops) - 1, int(round(0.25 * safe_fps))))
+    if len(crops) > stride:
+        diffs_s = np.array(
+            [np.abs(b - a).mean() / 255.0 for a, b in zip(crops[:-stride], crops[stride:])]
+        )
+        if diffs_s.size:
+            score = max(score, float(np.percentile(diffs_s, 75)))
+    return score
+
+
+def upper_face_motion_median(
+    frames: list[np.ndarray],
+    *,
+    face_analyzer: FaceAnalyzer | None = None,
+    framing: Framing | None = None,
+    fps: float = 24.0,
+    expected_singers: int = 1,
+    max_candidate_faces: int | None = None,
+) -> float | None:
+    """Upper-face episodic motion score (0-1) across tracked foreground face eye/brow crops."""
+    if len(frames) < 2:
+        return None
+    norm_frames: list[np.ndarray] = []
+    for f in frames:
+        nf = _to_uint8_frame(f)
+        if nf is None:
+            return None
+        norm_frames.append(nf)
+    boxes = _cluster_upper_face_boxes(norm_frames, face_analyzer=face_analyzer, framing=framing)
+    if not boxes:
+        return None
+    scores = [
+        s for box in boxes if (s := _crop_episodic_motion(norm_frames, box, fps=fps)) is not None
+    ]
+    if not scores:
+        return None
+    needed = max(1, int(expected_singers))
+    if needed >= 2 and len(scores) >= needed:
+        # Duet/ensemble singing: require all foreground singers to show living upper-face motion.
+        return float(min(scores[:needed]))
+    # Boxes are ordered largest-area first; restrict solo checks to the foreground subject pool
+    # so a moving small background extra can never rescue a frozen foreground solo singer.
+    pool_limit = max(1, int(max_candidate_faces)) if max_candidate_faces is not None else 1
+    return float(max(scores[:pool_limit]))
+
+
+def _waive_static_for_passing_lipsync(
+    checks: list[CheckResult],
+    *,
+    upper_face_motion: float | None = None,
+    min_upper_face_motion: float = _UPPER_FACE_DEFAULT_FLOOR,
+) -> list[CheckResult]:
+    """Accept a near-static singing clip when lip-sync passes AND the upper face is alive.
+
+    In a lip-sync close-up the background may be locked, keeping whole-frame motion near
+    ``static_max_motion``. However, waiving blindly on mouth-only lip-sync correlation lets
+    "frozen statue / karaoke" takes pass where only the jaw moves. We therefore refuse the waiver
+    when:
+    1. An active ``upper_face_vitality`` plugin check failed, OR
+    2. The generic OSS ``upper_face_motion`` measurement sits below ``min_upper_face_motion``.
     """
     sync = next((c for c in checks if c.name == "lipsync"), None)
     if sync is None or sync.status is not CheckStatus.PASSED:
         return checks
+    vitality_failed = any(
+        c.name == "upper_face_vitality" and c.status is CheckStatus.FAILED for c in checks
+    )
+    upper_frozen = (
+        upper_face_motion is not None
+        and math.isfinite(upper_face_motion)
+        and upper_face_motion < min_upper_face_motion
+    )
     waived: list[CheckResult] = []
     for check in checks:
         if (
@@ -189,14 +402,46 @@ def _waive_static_for_passing_lipsync(checks: list[CheckResult]) -> list[CheckRe
             and check.status is CheckStatus.FAILED
             and check.detail == _STATIC_DETAIL
         ):
+            extra_metrics = dict(check.metrics)
+            if upper_face_motion is not None and math.isfinite(upper_face_motion):
+                extra_metrics["upper_face_motion"] = round(float(upper_face_motion), 5)
+                extra_metrics["upper_face_floor"] = round(float(min_upper_face_motion), 5)
+            if vitality_failed or upper_frozen:
+                if vitality_failed:
+                    extra_metrics["vitality_blocked_waiver"] = 1.0
+                if upper_frozen:
+                    extra_metrics["upper_face_blocked_waiver"] = 1.0
+                reason = (
+                    "upper_face_vitality failed"
+                    if vitality_failed
+                    else (
+                        f"upper face remained frozen ({upper_face_motion:.5f} < "
+                        f"{min_upper_face_motion:.5f})"
+                    )
+                )
+                waived.append(
+                    check.model_copy(
+                        update={
+                            "detail": f"{_STATIC_DETAIL} ({reason}; lip-sync waiver withheld)",
+                            "fix_hint": (
+                                "Add natural eye focus, blinks, brow movement, breath, and "
+                                "subtle head phrasing alongside lip-sync."
+                            ),
+                            "metrics": extra_metrics,
+                        }
+                    )
+                )
+                continue
             waived.append(
                 CheckResult(
                     name="temporal",
                     status=CheckStatus.PASSED,
                     hard=False,
                     score=None,
-                    detail="near-static framing accepted: the mouth movement passed lip-sync",
-                    metrics={**check.metrics, "static_waived": 1.0},
+                    detail=(
+                        "near-static framing accepted: mouth lip-sync and upper-face motion passed"
+                    ),
+                    metrics={**extra_metrics, "static_waived": 1.0},
                 )
             )
         else:
@@ -458,12 +703,13 @@ class VideoQC:
             checks.append(self._join_continuity_check(prev_tail_frames, frames))
         if beat_times and len(beat_times) >= 2:
             checks.append(self._beat_motion_check(frames, fps, beat_times, tempo_bpm=tempo_bpm))
-        if (
+        lipsync_active = (
             shot.type is ShotType.LIPSYNC
             and shot.video_role not in MOUTH_HIDDEN_VIDEO_ROLES
             and not eff_compiled.mouth_hidden
             and not shot_staging_hides_mouth(shot)
-        ):
+        )
+        if lipsync_active:
             checks += self._lipsync_checks(
                 frames,
                 fps,
@@ -474,12 +720,45 @@ class VideoQC:
                 tempo_bpm=tempo_bpm,
                 compiled=eff_compiled,
             )
-            checks = _waive_static_for_passing_lipsync(checks)
         elif self._cfg.mouth_leak_enabled and shot.lock_mouth and shot.type.shows_singer:
             leak_check = self._mouth_leak_check(frames, shot, compiled=eff_compiled)
             if leak_check is not None:
                 checks.append(leak_check)
         checks += self._plugin_checks(frames, fps, shot, manifest, audio_slice)
+        if lipsync_active:
+            needs_static_waiver = any(
+                c.name == "temporal"
+                and c.status is CheckStatus.FAILED
+                and c.detail == _STATIC_DETAIL
+                for c in checks
+            ) and any(c.name == "lipsync" and c.status is CheckStatus.PASSED for c in checks)
+            if needs_static_waiver:
+                static_floor, _ = _temporal_thresholds(
+                    self._cfg, genre=genre, tempo_bpm=tempo_bpm, intensity=shot.intensity
+                )
+                vd = shot.vocal_dynamics
+                eff_intensity = (
+                    vd.intensity if vd is not None else max(0.0, min(1.0, float(shot.intensity)))
+                )
+                v_regime = vd.delivery_regime if vd is not None else "normal"
+                if v_regime == "whisper" or (v_regime == "normal" and eff_intensity < 0.32):
+                    static_floor *= 0.70
+                eff_framing = eff_compiled.framing if eff_compiled is not None else shot.framing
+                expected_singers = max(1, len(manifest.singing_characters(shot)))
+                visible_faces = max(expected_singers, len(manifest.visible_characters(shot)))
+                upper_motion = upper_face_motion_median(
+                    frames,
+                    face_analyzer=self._faces,
+                    framing=eff_framing,
+                    fps=fps,
+                    expected_singers=expected_singers,
+                    max_candidate_faces=visible_faces,
+                )
+                checks = _waive_static_for_passing_lipsync(
+                    checks,
+                    upper_face_motion=upper_motion,
+                    min_upper_face_motion=static_floor,
+                )
 
         pending_vlm_samples: list[tuple[np.ndarray, list[Face]]] | None = None
         if shot.type.shows_singer:

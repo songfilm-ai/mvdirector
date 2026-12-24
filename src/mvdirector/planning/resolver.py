@@ -39,6 +39,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     StrictModel,
+    VocalDynamics,
     allows_receding_rear_crowd,
     bound_prose,
     migrate_legacy_shot,
@@ -275,6 +276,8 @@ class ResolvedShotIntent(StrictModel):
     allow_cuts: bool = False
     lyric_safe_motion: bool = False
     somber_vocal_mood: bool = False
+    vocal_dynamics: VocalDynamics | None = None
+    shot_intensity: float = 0.5
     is_tight_insert: bool = False
     is_distant_subject: bool = False
     is_overhead_wide: bool = False
@@ -2184,6 +2187,8 @@ def resolve_shot_intent(
         allow_cuts=shot.allow_cuts,
         lyric_safe_motion=lyric_safe,
         somber_vocal_mood=somber_vocal_mood,
+        vocal_dynamics=shot.vocal_dynamics,
+        shot_intensity=round(max(0.0, min(1.0, float(shot.intensity))), 3),
         is_tight_insert=is_tight_insert,
         is_distant_subject=is_distant_subject,
         is_overhead_wide=is_overhead_wide,

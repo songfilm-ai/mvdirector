@@ -21,16 +21,22 @@ from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import (
     BASE_STATE,
+    MOUTH_HIDDEN_VIDEO_ROLES,
     AssetKind,
     CameraAnglePreset,
     Character,
     ContinuityMode,
     Framing,
     Manifest,
+    MouthStateMode,
     Shot,
     ShotType,
 )
-from mvdirector.planning.compiled import CompiledAttempt, compile_shot_for_qc
+from mvdirector.planning.compiled import (
+    CompiledAttempt,
+    compile_shot_for_qc,
+    shot_staging_hides_mouth,
+)
 from mvdirector.planning.prompts import (
     _QUOTED_DIEGETIC_TEXT_RE as _QUOTED_DIEGETIC_TEXT_RE,
 )
@@ -213,7 +219,12 @@ _VIDEO_SCOPE_NOTE = """
   shots with an explicitly solemn, grave, resolute, urgent, defiant, angry, or melancholic
   emotional tone penalize any clear warm/cheerful smile or broad toothy grin with upturned mouth
   corners — even on 1-2 frames — as
-  an emotional-tone mismatch; score spec_match <= 0.45), unintended
+  an emotional-tone mismatch; score spec_match <= 0.45; on active lip-sync singing shots also
+  judge expressive vocal engagement across frames 2 -> N — eyes, brows, breath, and subtle head
+  phrasing must match the shot's energy tier; penalize dead/waxen karaoke delivery where only
+  the lower jaw hinges while eyes, brows, and head remain completely frozen like a statue on
+  medium- or high-energy singing shots, scoring spec_match <= 0.45, while permitting quiet
+  restraint on whisper or intimate low-intensity lines), unintended
   camera-path dolly/zoom overshoot or severe unintended zoom-in/scale drift (>~25% tighter framing
   or cropping the subject's head, face, headroom, limbs, footwear, or focal props intact in frame 1
   when a static/locked camera was requested; score spec_match <= 0.40), spontaneous mid-clip
@@ -256,8 +267,10 @@ _VIDEO_OBSERVER_NOTE = """
   non-luminous surfaces (skin, fabric, paper, metal, furniture, props) not glowing in frame 1,
   materialized 3D geometric overlays, or detached flying garments/objects defying physics; any
   semi-transparent ghost silhouettes, double-exposure subject echoes, or blended translucent
-  duplicate torsos/heads/limbs appearing across frames 2 -> N; and whether background crowds move
-  naturally or remain frozen like statues."""
+  duplicate torsos/heads/limbs appearing across frames 2 -> N; whether background crowds move
+  naturally or remain frozen like statues; and when a subject's mouth moves or appears to sing,
+  whether their eyes, brows, and head show living vocal engagement or stay frozen like a wax
+  mannequin while only the mouth moves."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
@@ -1147,6 +1160,40 @@ def _build_shot_dynamic_spec(
             lines.append(
                 "Expression register: grave/solemn vocal delivery — avoid cheerful toothy smiles "
                 "or grins that contradict the emotional tone."
+            )
+    if (
+        shot.type is ShotType.LIPSYNC
+        and eff_kind is AssetKind.VIDEO
+        and eff_compiled.mouth_state is MouthStateMode.SINGING
+        and not shot.lock_mouth
+        and not eff_compiled.mouth_hidden
+        and shot.video_role not in MOUTH_HIDDEN_VIDEO_ROLES
+        and not shot_staging_hides_mouth(shot)
+        and effective_framing is not Framing.WIDE
+    ):
+        vd = shot.vocal_dynamics
+        v_regime = vd.delivery_regime if vd is not None else "normal"
+        v_intensity = vd.intensity if vd is not None else max(0.0, min(1.0, float(shot.intensity)))
+        if v_regime == "whisper" or (v_regime == "normal" and v_intensity < 0.32):
+            lines.append(
+                "Vocal vitality (frames 2 -> N — applies in both full and approved-Frame-1 delta "
+                "audits): intimate/whisper delivery — subtle eye focus, soft blinks, gentle brow "
+                "tension, and calm restraint are appropriate; only penalize completely frozen "
+                "mannequin stiffness."
+            )
+        elif v_regime == "belt" or (v_regime == "normal" and v_intensity >= 0.72):
+            lines.append(
+                "Vocal vitality (frames 2 -> N — applies in both full and approved-Frame-1 delta "
+                "audits): high-energy belted delivery — require expressive eyes, lifted/engaged "
+                "brows, visible breath, and natural head/shoulder phrasing; fail spec_match "
+                "(<= 0.45) if only the mouth hinges while the upper face and head remain frozen."
+            )
+        else:
+            lines.append(
+                "Vocal vitality (frames 2 -> N — applies in both full and approved-Frame-1 delta "
+                "audits): require natural eye focus, brow/facial expression, breath, and subtle "
+                "head phrasing matching the song energy; penalize spec_match (<= 0.45) for dead "
+                "karaoke delivery where only the jaw moves on a frozen upper face."
             )
     if not eff_supports_cam:
         lines.append(

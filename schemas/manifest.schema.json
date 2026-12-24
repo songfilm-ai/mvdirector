@@ -1876,6 +1876,18 @@
           "title": "Music Direction Cues",
           "type": "array"
         },
+        "vocal_dynamics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VocalDynamics"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Structured vocal-performance dynamics (delivery regime, breath intake, vulnerability peak, intensity) persisted at planning time for pure prompt rendering."
+        },
         "pre_beat_anticipation_frames": {
           "default": 0,
           "description": "Step 5/7 pre-beat visual anticipation lead in frames (1-3 ahead of downbeat/impact).",
@@ -3104,6 +3116,41 @@
         }
       },
       "title": "VisualBible",
+      "type": "object"
+    },
+    "VocalDynamics": {
+      "additionalProperties": false,
+      "description": "Structured vocal-performance dynamics persisted on a shot at planning time.\n\nConsumed purely by the prompt compiler and QC rubric without reloading audio analysis,\nso both fresh plans and post-plan shot-type switches receive energy-matched acting cues.",
+      "properties": {
+        "delivery_regime": {
+          "default": "normal",
+          "enum": [
+            "whisper",
+            "normal",
+            "belt"
+          ],
+          "title": "Delivery Regime",
+          "type": "string"
+        },
+        "breath_intake": {
+          "default": false,
+          "title": "Breath Intake",
+          "type": "boolean"
+        },
+        "vulnerability_peak": {
+          "default": false,
+          "title": "Vulnerability Peak",
+          "type": "boolean"
+        },
+        "intensity": {
+          "default": 0.5,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Intensity",
+          "type": "number"
+        }
+      },
+      "title": "VocalDynamics",
       "type": "object"
     },
     "WardrobeState": {
