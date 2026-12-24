@@ -1572,7 +1572,12 @@ class VideoQC:
     def _vision_identity_samples(
         self, frames: list[np.ndarray]
     ) -> list[tuple[np.ndarray, list[Face]]]:
-        """Evenly spaced frames (away from the very first and last) that contain a face."""
+        """Evenly spaced frames (away from the very first and last) that contain a face.
+
+        If a primary interior index has no detected face (for example a brief head turn or motion
+        blur), scan a small bounded set of backup indices so video identity QC still populates
+        reliably instead of silently skipping on a single occluded frame.
+        """
         if self._faces is None or not frames:
             return []
         count = self._cfg.vision_identity_frames
@@ -1582,12 +1587,32 @@ class VideoQC:
             positions = np.array([0.0, 1.0])
         else:
             positions = np.array([0.0])
-        samples: list[tuple[np.ndarray, list[Face]]] = []
-        for index in sorted({int(round(float(p))) for p in positions}):
+        primary = sorted({int(round(float(p))) for p in positions})
+        checked: set[int] = set()
+        found_by_index: dict[int, list[Face]] = {}
+        for index in primary:
+            checked.add(index)
             faces = self._faces.faces(frames[index])
             if faces:
-                samples.append((frames[index], faces))
-        return samples
+                found_by_index[index] = faces
+        if len(found_by_index) < count and len(frames) > 2:
+            # Sample strictly interior backup frames (excluding Frame 0 — the approved I2V still —
+            # and the last frame) so drifted clips cannot false-pass on Frame 0 alone.
+            interior_count = min(len(frames) - 2, max(count * 3, count + 4))
+            backups = [
+                int(round(float(p)))
+                for p in np.linspace(0, len(frames) - 1, interior_count + 2)[1:-1]
+            ]
+            for index in backups:
+                if index in checked or index <= 0 or index >= len(frames) - 1:
+                    continue
+                checked.add(index)
+                faces = self._faces.faces(frames[index])
+                if faces:
+                    found_by_index[index] = faces
+                    if len(found_by_index) >= count:
+                        break
+        return [(frames[idx], found_by_index[idx]) for idx in sorted(found_by_index)]
 
     @staticmethod
     def _sample(frames: list[np.ndarray], count: int) -> list[Path | np.ndarray]:

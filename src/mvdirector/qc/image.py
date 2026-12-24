@@ -159,6 +159,22 @@ def _expects_visible_face_for_sharpness_hint(
 
 
 _BROLL_MIN_FACE_CONFIDENCE = 0.80
+_PROMINENT_EXTRA_FACE_MIN_CONFIDENCE = 0.72
+_PROMINENT_EXTRA_FACE_MIN_HEIGHT = 0.06
+_PROMINENT_EXTRA_FACE_RELATIVE_RATIO = 0.55
+# Scene + shot cues where extra real/reflected faces belong in the scene.
+_SCENE_EXTRA_FACE_EXEMPT_RE = re.compile(
+    r"\b(?:mirrors?|mirrored|reflections?|reflected|crowd|audience|dancers|extras|"
+    r"bystanders|pedestrians|partygoers|spectators|choir|orchestra|bandmates?|ensemble)\b",
+    re.IGNORECASE,
+)
+# Shot-only cues for explicit clones, split screens, or focal depicted faces.
+_SHOT_EXTRA_FACE_EXEMPT_RE = re.compile(
+    r"\b(?:split[\s-]?screen|collage|triptych|diptych|clones?|doppelgangers?|"
+    r"double\s+exposure|holograms?|projections?|multiple\s+versions|"
+    r"portraits?|paintings?|billboards?|statues?|mannequins?|monitors?|tv\s+screens?|television)\b",
+    re.IGNORECASE,
+)
 _MAX_REF_FACE_CACHE_ENTRIES = 256
 _NONHUMAN_FACE_RE = re.compile(
     r"\b(?:skeleton|skeletal|skull|cranium|full[- ]face\s+mask|domino\s+mask|masquerade\s+mask|"
@@ -946,6 +962,83 @@ class ImageQC:
                     },
                 )
             ], None
+        # Non-biometric head-count upper bound for multi-character casts on non-crowd shots:
+        # catches duplicated leads or unrequested foreground extras even when biometric identity
+        # QC is disabled. Background posters/tiny distant faces are filtered out by prominence.
+        if (
+            len(manifest.characters) >= 2
+            and not shot.allow_cuts
+            and not _has_nonhuman_face(manifest, shot)
+            and not _uses_stylized_proportions(manifest, shot)
+        ):
+            # Union visible_characters and singing_characters so expected_cast >= singing_count.
+            expected_entries = []
+            seen_cast_ids: set[str | None] = set()
+            for entry in (*manifest.visible_characters(shot), *manifest.singing_characters(shot)):
+                if entry[0] not in seen_cast_ids:
+                    seen_cast_ids.add(entry[0])
+                    expected_entries.append(entry)
+            expected_cast = len(expected_entries)
+            if expected_cast >= 1 and len(faces) > expected_cast:
+                from mvdirector.planning.renderer import _BACKGROUND_CROWD_RE
+
+                active_still = (
+                    eff_compiled.still_scene
+                    or (shot.still.prompt_override or "").strip()
+                    or shot.still_prompt
+                    or ""
+                )
+                scene = manifest.visual_bible.find_set(shot.setting)
+                scene_text = (
+                    f"{scene.description} {' '.join(scene.set_dressing)}"
+                    if scene is not None
+                    else ""
+                )
+                combined_text = f"{active_still} {scene_text}"
+                if (
+                    not _BACKGROUND_CROWD_RE.search(combined_text)
+                    and not _SCENE_EXTRA_FACE_EXEMPT_RE.search(combined_text)
+                    and not _SHOT_EXTRA_FACE_EXEMPT_RE.search(active_still)
+                ):
+                    largest_h = max(f.height_fraction for f in faces)
+                    prominent_floor = max(
+                        _PROMINENT_EXTRA_FACE_MIN_HEIGHT,
+                        largest_h * _PROMINENT_EXTRA_FACE_RELATIVE_RATIO,
+                    )
+                    prominent_faces = [
+                        f
+                        for f in faces
+                        if f.height_fraction >= prominent_floor
+                        and (
+                            f.confidence is None
+                            or f.confidence >= _PROMINENT_EXTRA_FACE_MIN_CONFIDENCE
+                        )
+                    ]
+                    if len(prominent_faces) > expected_cast:
+                        cast_noun = "performer" if expected_cast == 1 else "performers"
+                        cast_names = ", ".join(
+                            (c.name or cid or "performer") for cid, c, _ in expected_entries
+                        )
+                        return [
+                            CheckResult(
+                                name="face_present",
+                                status=CheckStatus.FAILED,
+                                hard=True,
+                                detail=(
+                                    f"{len(prominent_faces)} prominent faces detected; "
+                                    f"shot specifies exactly {expected_cast} visible {cast_noun}"
+                                ),
+                                fix_hint=(
+                                    f"Show exactly {expected_cast} {cast_noun} in frame "
+                                    f"({cast_names}) with no duplicated characters or extra people."
+                                ),
+                                metrics={
+                                    "detected_faces": float(len(faces)),
+                                    "detected_prominent_faces": float(len(prominent_faces)),
+                                    "expected_visible_faces": float(expected_cast),
+                                },
+                            )
+                        ], None
         scored_faces = (
             [(f, s) for f in faces if (s := reference.similarity(f)) is not None]
             if reference is not None

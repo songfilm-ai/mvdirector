@@ -14,7 +14,7 @@ import contextlib
 import logging
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
@@ -154,18 +154,41 @@ def load_rgb(path: Path) -> np.ndarray:
 
 
 class IdentityReference:
-    """The singer's identity embedding, computed once per run.
+    """Identity anchor images (and averaged lead embedding) for a shot's visible cast.
 
     Given several images (the face and angled panels of a reference sheet), it averages their
     embeddings. A single frontal image under-scores a correct face seen at an angle; the average
-    over several angles is a steadier target.
+    over several angles is a steadier target. For multi-character shots, ``character_references``
+    retains per-character reference panels in visible-cast order so vision identity QC can run
+    per-frame 1-to-1 bipartite matching across every visible performer.
     """
 
-    def __init__(self, analyzer: FaceAnalyzer | None, reference_images: Path | list[Path]) -> None:
+    def __init__(
+        self,
+        analyzer: FaceAnalyzer | None,
+        reference_images: Path | list[Path],
+        *,
+        character_references: Sequence[tuple[str, Sequence[Path]]] | None = None,
+    ) -> None:
         self._analyzer = analyzer
-        self._paths = (
+        base_paths = (
             [reference_images] if isinstance(reference_images, Path) else list(reference_images)
         )
+        normalized_chars: list[tuple[str, list[Path]]] = []
+        if character_references:
+            for label, paths in character_references:
+                cleaned = [p for p in paths]
+                if cleaned:
+                    normalized_chars.append((str(label), cleaned))
+        self._character_references: list[tuple[str, list[Path]]] = normalized_chars
+        # Keep .paths strictly lead-only for backward compatibility with InsightFace embeddings
+        # and RemoteLocalQCExecutor (which reconstructs IdentityReference(faces, reference.paths)).
+        if base_paths:
+            self._paths = base_paths
+        elif normalized_chars:
+            self._paths = list(normalized_chars[0][1])
+        else:
+            self._paths = []
         self._embedding: np.ndarray | None = None
         self._lock = threading.Lock()
 
@@ -183,6 +206,20 @@ class IdentityReference:
         return list(self._paths)
 
     @property
+    def character_references(self) -> list[tuple[str, list[Path]]]:
+        """Per-character reference panels in visible-cast order."""
+        if self._character_references:
+            return [(label, list(paths)) for label, paths in self._character_references]
+        if self._paths:
+            return [("", list(self._paths))]
+        return []
+
+    @property
+    def is_multi_character(self) -> bool:
+        """True when references for 2+ distinct characters are attached to this shot."""
+        return len(self._character_references) >= 2
+
+    @property
     def embedding(self) -> np.ndarray:
         cached = self._embedding
         if cached is not None:
@@ -191,14 +228,17 @@ class IdentityReference:
             if self._embedding is None:
                 if self._analyzer is None:
                     raise ValueError("Face analyzer unavailable for computing identity embeddings")
+                lead_paths = (
+                    self._character_references[0][1] if self._character_references else self._paths
+                )
                 vectors = []
-                for path in self._paths:
+                for path in lead_paths:
                     faces = self._analyzer.faces(load_rgb(path))
                     if faces and faces[0].embedding is not None:
                         vector = np.asarray(faces[0].embedding, dtype=np.float64)
                         vectors.append(vector / max(float(np.linalg.norm(vector)), 1e-12))
                 if not vectors:
-                    names = ", ".join(path.name for path in self._paths)
+                    names = ", ".join(path.name for path in lead_paths)
                     raise ValueError(f"No face found in the reference image(s): {names}")
                 mean = np.mean(vectors, axis=0)
                 self._embedding = mean / max(float(np.linalg.norm(mean)), 1e-12)

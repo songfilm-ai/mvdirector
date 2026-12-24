@@ -200,6 +200,9 @@ def approve(
         if shot.still.selected is None:
             raise ValueError(f"{shot_id} has no still to approve")
         shot.still.reviewer_approved = True
+        shot.still.reviewer_approved_attempt = shot.still.selected_attempt
+        shot.still.reviewer_approved_shot_type = shot.type
+        shot.still.suggested_rescue = None
         if shot.still.status is AssetStatus.EXHAUSTED:
             shot.still.accepted_by_reviewer = True
         shot.still.reviewer_reset = False
@@ -208,6 +211,9 @@ def approve(
         if shot.video.selected is None:
             raise ValueError(f"{shot_id} has no video to approve")
         shot.video.reviewer_approved = True
+        shot.video.reviewer_approved_attempt = shot.video.selected_attempt
+        shot.video.reviewer_approved_shot_type = shot.type
+        shot.video.suggested_rescue = None
         if shot.video.status is AssetStatus.EXHAUSTED:
             shot.video.accepted_by_reviewer = True
         shot.video.reviewer_reset = False
@@ -225,9 +231,12 @@ def accept_still(manifest: Manifest, shot_id: str) -> None:
     shot.still.status = AssetStatus.PASSED
     shot.still.accepted_by_reviewer = True
     shot.still.reviewer_approved = True
+    shot.still.reviewer_approved_attempt = shot.still.selected_attempt
+    shot.still.reviewer_approved_shot_type = shot.type
     shot.still.reviewer_reset = False
     shot.still.exhausted_reason = None
     shot.still.model_limit = None
+    shot.still.suggested_rescue = None
     _mark_pending_video_reviewer_reset(shot)
     shot.review = Review()
 
