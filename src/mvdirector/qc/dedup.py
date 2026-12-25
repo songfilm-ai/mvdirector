@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 """Duplicate-clip guard: find generated clips from different shots that look the same.
 
 A difference hash (dHash) of each clip's middle frame is compared pairwise. Two clips from
