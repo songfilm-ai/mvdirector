@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Close-up vocal video prompts no longer drag hands into frame** (`planning/renderer.py`, `planning/prompts.py`): on `close_up` / `medium_close` singer shots with a visible face, the motion prompt's `Always:` invariants drop hand-, wrist- and ring-bound clauses ("small silver ring on his right hand") unless `motion_action` itself involves the hands, and a short "Hands relaxed, out of frame." cue is added. Rhythmic hand gestures ("hands chopping below his chin", "hands ticking each beat", "fist pumping") and garment fiddling ("buttons the coat", "smooths the lapel") are scrubbed from non-user-owned motion prose on these shots, and the belt-regime vocal clause omits "head drive" when the action already moves the head. `BIBLE_SYSTEM` and `SHOTS_SYSTEM` now ask for composed stillness on vocal close-ups and physical-only invariants. Previously these combinations turned 2–3s vocal close-ups into jerky fist-pumping.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
