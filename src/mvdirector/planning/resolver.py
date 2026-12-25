@@ -29,6 +29,7 @@ from mvdirector.models import (
     IdentityAnchorMode,
     LightingPolarity,
     Manifest,
+    MotionFacts,
     MouthStateMode,
     PaletteMode,
     PlateAngle,
@@ -42,7 +43,9 @@ from mvdirector.models import (
     VocalDynamics,
     allows_receding_rear_crowd,
     bound_prose,
+    current_motion_facts,
     migrate_legacy_shot,
+    motion_facts_rule_out_travel,
     sanitize_prompt_text,
 )
 
@@ -289,6 +292,7 @@ class ResolvedShotIntent(StrictModel):
     plate_angle: PlateAngle | None = None
     unbind_props: list[str] = Field(default_factory=list)
     user_owned: bool = False
+    motion_facts: MotionFacts | None = None
     clamps: list[ClampRecord] = Field(default_factory=list)
     trace: list[TraceEntry] = Field(default_factory=list)
 
@@ -1360,6 +1364,7 @@ def _resolve_characters(
     *,
     framing: Framing,
     pin_character_details: bool = False,
+    hands_in_frame: bool = True,
 ) -> list[CharacterRenderInfo]:
     if not shot.type.shows_singer:
         return []
@@ -1381,6 +1386,9 @@ def _resolve_characters(
             if (pin_character_details and appearance)
             else ""
         )
+        hand_marks = char.hand_invariants.strip().rstrip(".;:, ")
+        if hand_marks and hands_in_frame and pin_character_details and appearance:
+            invariants = "; ".join(p for p in (invariants.rstrip(".;:, "), hand_marks) if p)
         out.append(
             CharacterRenderInfo(
                 id=cid_str,
@@ -1774,6 +1782,14 @@ def resolve_shot_intent(
         if ov.motion_action_append:
             motion_base = _merge_prose(motion_base, ov.motion_action_append, motion_char_limit)
 
+    # Planner-reported facts apply only while the rendered prose is exactly what they describe.
+    motion_facts = current_motion_facts(spec)
+    if motion_facts is not None and (
+        " ".join(still_base.split()) != " ".join(spec.still_scene.split())
+        or " ".join(motion_base.split()) != " ".join(spec.motion_action.split())
+    ):
+        motion_facts = None
+
     # --- 8. Diegetic text, style, demeanor, preservation, beat rest, negatives ---
     ov_diegetic = _pick_highest_priority(
         [(ov.priority, ov.source, ov.diegetic_text) for ov in all_overlays]
@@ -1999,7 +2015,9 @@ def resolve_shot_intent(
                 has_camera_or_subject_travel,
             )
 
-            if has_camera_or_subject_travel(motion_base):
+            if not motion_facts_rule_out_travel(spec, motion_base) and (
+                has_camera_or_subject_travel(motion_base)
+            ):
                 constrained = constrain_stationary_lipsync_motion(motion_base)
                 # Renderer appends CameraMove.STATIC phrase separately; avoid duplicating it.
                 motion_base = constrained.removesuffix(" Steady locked-off camera.").strip()
@@ -2021,6 +2039,7 @@ def resolve_shot_intent(
         demeanor,
         framing=framing,
         pin_character_details=ctx.pin_character_details,
+        hands_in_frame=not (motion_facts is not None and motion_facts.hands_in_frame is False),
     )
     drop_plate = bool(eff_override.drop_plate) if eff_override is not None else False
     plate_angle = (
@@ -2196,6 +2215,7 @@ def resolve_shot_intent(
         background_crowd_silhouetted=background_crowd_silhouetted,
         is_uninhabited_broll=is_uninhabited_broll,
         is_face_obscured=is_face_obscured,
+        motion_facts=motion_facts,
         drop_plate=drop_plate,
         plate_angle=plate_angle,
         unbind_props=unbind_props,

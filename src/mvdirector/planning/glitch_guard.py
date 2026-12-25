@@ -30,7 +30,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.llm.base import call_complete_json
-from mvdirector.models import Framing, Manifest, Shot, ShotType, VisualBible, update_shot_spec
+from mvdirector.models import (
+    FaceVisibilityMode,
+    Framing,
+    Manifest,
+    MouthStateMode,
+    Shot,
+    ShotType,
+    VisualBible,
+    current_motion_facts,
+    update_shot_spec,
+)
 from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import CameraMotion, PromptLabels
 
@@ -748,6 +758,75 @@ def _lipsync_face_hidden_cue(still_prompt: str) -> str | None:
     return None
 
 
+_HIDDEN_FACE_VISIBILITIES = frozenset(
+    {
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.NONE,
+    }
+)
+
+
+def _lint_motion_facts(shot: Shot) -> list[GlitchFinding]:
+    """Flag prose whose planner-reported facts contradict the shot's typed mouth/framing plan.
+
+    The facts say *what* the prose stages, so no word list is needed; the targeted LLM rewrite
+    then fixes the wording, which also retires the facts (they no longer match the prose).
+    """
+    facts = current_motion_facts(shot.spec)
+    if (
+        facts is None
+        or shot.spec is None
+        or (shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+    ):
+        return []
+    findings: list[GlitchFinding] = []
+    closed_mouth = shot.lock_mouth or shot.spec.mouth_state is MouthStateMode.CLOSED
+    if closed_mouth and facts.speaks:
+        findings.append(
+            GlitchFinding(
+                shot_id=shot.id,
+                field="motion_prompt",
+                rule_id="closed_mouth_speech",
+                matched="planner reports the subject speaking",
+                reason=(
+                    "The shot keeps the mouth closed, but motion_prompt has the subject speak or "
+                    "whisper, so the video model opens the mouth and reads as off-sync."
+                ),
+                rewrite_guidance=(
+                    "Replace the speaking or whispering with a silent physical beat (a look, a "
+                    "breath, a small gesture) and keep the mouth closed."
+                ),
+            )
+        )
+    tight_vocal = (
+        shot.type.shows_singer
+        and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and shot.spec.face_visibility not in _HIDDEN_FACE_VISIBILITIES
+    )
+    if tight_vocal and facts.rhythmic_gesture:
+        findings.append(
+            GlitchFinding(
+                shot_id=shot.id,
+                field="motion_prompt",
+                rule_id="tight_vocal_rhythmic_gesture",
+                matched="planner reports a repeated on-beat gesture",
+                reason=(
+                    "A close vocal frame with a gesture repeated on every beat (hand chops, taps, "
+                    "garment fiddling) renders as jerky fist-pumping on short clips."
+                ),
+                rewrite_guidance=(
+                    "Rewrite motion_prompt as composed stillness: hands relaxed and out of frame, "
+                    "emotion carried by the face and breath, with at most one deliberate accent "
+                    "gesture."
+                ),
+            )
+        )
+    return findings
+
+
 def lint_shot_intent(
     manifest: Manifest,
     shot: Shot,
@@ -784,6 +863,7 @@ def lint_shot_intent(
                     ),
                 )
             )
+    findings.extend(_lint_motion_facts(shot))
     if labels is None:
         return findings
     if labels.still_framing is not None and shot.type is not ShotType.BROLL:

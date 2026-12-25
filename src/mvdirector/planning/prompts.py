@@ -110,7 +110,9 @@ Structured fields you MUST populate accurately:
   policy-trigger phrasing).
 - characters: create original fictional personas with consistent appearance, ONE locked apparent
   age (never depict or label a character as a real living or historical person, and never span
-  decades on one sheet), invariants, and distinct wearable wardrobe states (describe ONLY
+  decades on one sheet), invariants (permanent physical traits only, never habitual gestures;
+  put rings, hand tattoos and nail art in hand_invariants instead), and distinct wearable
+  wardrobe states (describe ONLY
   wearable clothing/accessories — never furniture, beds, or scene staging). List the primary
   lead vocalist FIRST and match cast count to the song's vocalists (use anonymous background
   crowds in shots rather than extra named characters unless distinct co-vocalists/co-stars are
@@ -181,11 +183,15 @@ Hard ShotSpec rules:
    literally. Scale motion complexity to shot duration: on
    ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium
    framing and write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential
-   phases or slow extended camera travel.
+   phases or slow extended camera travel. On close_up/medium_close vocal shots default to composed
+   stillness: hands relaxed and out of frame, no rhythmic hand chops or garment fiddling; keep a
+   deliberate gesture for an occasional accent beat only.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
    flashback shots, populate character_wardrobes for multi-character wardrobe states, and write
    visual descriptions in English.
+8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
+   framing and mouth checks.
 
 Return strictly valid JSON matching the requested schema."""
 
@@ -195,7 +201,7 @@ lighting changes, kinetic choreography, and varied framing across beats. Keep st
 words and motion_action <= 25 words without duplicating typed framing, camera_move, or mouth_state
 inside prose. On ultra-short clips (<= 1.5s, marked short_clip=true), prefer tight or medium
 framing and write ONE concise instantaneous motion beat (<= 15 words, 1 sentence) with no
-multi-phase splits.
+multi-phase splits. Fill motion_facts truthfully for the prose you wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -2347,7 +2353,7 @@ def _character_sheet_desc(character: Character, state_id: str | None, *, pin_det
         appearance = appearance[0].upper() + appearance[1:]
     parts = [p for p in (appearance, f"Wearing {wear}" if wear else "") if p]
     if pin_details:
-        sheet_inv = _sheet_invariants(character.invariants)
+        sheet_inv = _sheet_invariants(character.all_invariants)
         if sheet_inv:
             parts.append(f"Keep {sheet_inv}")
     return ". ".join(parts)
@@ -2400,7 +2406,7 @@ def state_sheet_prompt(
     state = character.state(state_id)
     wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
     studio = _sheet_studio(layout, background, character_age_band(character))
-    sheet_inv = _sheet_invariants(character.invariants)
+    sheet_inv = _sheet_invariants(character.all_invariants)
     invariants = f" Keep {sheet_inv}." if sheet_inv else ""
     layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
     panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")
