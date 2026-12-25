@@ -168,7 +168,10 @@ Hard ShotSpec rules:
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
    none (for b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots
    that stage a background crowd or procession moving away in the same direction (leave false on
-   concert audiences, bystanders, confronting/facing crowds, or OTS shots).
+   concert audiences, bystanders, confronting/facing crowds, or OTS shots). Set
+   mirror_staging=true whenever the performer stands before, faces or touches a mirror or large
+   reflective surface, and prefer face_visibility three_quarter or rear so both the performer and
+   their reflection read; leave mirrors out when they are not essential to the moment.
 5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
    interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
    lighting polarity inside still_scene.

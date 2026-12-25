@@ -568,6 +568,9 @@ def lint_shot_glitches(
     """Deterministically detect known AI video/image glitch triggers on a single shot."""
     findings: list[GlitchFinding] = []
     found_keys: set[tuple[str, str]] = set()
+    # A typed mirror-staged shot gets paired optical staging and a reflection-physics QC check,
+    # so the mirror-avoidance rewrite would only undo a deliberate staging choice.
+    mirror_staged = shot.spec is not None and shot.spec.mirror_staging
     for rule in GLITCH_RULES:
         if rule.lipsync_only and shot.type is not ShotType.LIPSYNC:
             continue
@@ -575,7 +578,7 @@ def lint_shot_glitches(
             continue
         if rule.single_take_only and shot.allow_cuts:
             continue
-        if rule.skip_if_mirror_motif and mirror_motif_allowed:
+        if rule.skip_if_mirror_motif and (mirror_motif_allowed or mirror_staged):
             continue
         for field_name in rule.fields:
             text = shot.still_prompt if field_name == "still_prompt" else shot.motion_prompt

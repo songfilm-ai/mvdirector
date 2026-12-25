@@ -26,11 +26,14 @@ from mvdirector.models import (
     CameraAnglePreset,
     Character,
     ContinuityMode,
+    FaceVisibilityMode,
     Framing,
     Manifest,
+    MirrorDefect,
     MouthStateMode,
     Shot,
     ShotType,
+    reflected_view,
 )
 from mvdirector.planning.compiled import (
     CompiledAttempt,
@@ -692,6 +695,23 @@ class VisionVerdict(BaseModel):
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
     frame1_defect: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
+    mirror_defects: list[MirrorDefect] = Field(default_factory=list)
+
+    @field_validator("mirror_defects", mode="before")
+    @classmethod
+    def _coerce_mirror_defects(cls, value: Any) -> list[MirrorDefect]:
+        if not isinstance(value, list):
+            return []
+        valid: list[MirrorDefect] = []
+        for item in value:
+            raw = item.value if isinstance(item, MirrorDefect) else str(item).strip().lower()
+            try:
+                defect = MirrorDefect(raw.replace(" ", "_").replace("-", "_"))
+            except ValueError:
+                continue
+            if defect not in valid:
+                valid.append(defect)
+        return valid
 
     @field_validator("direction_beats", mode="before")
     @classmethod
@@ -1489,7 +1509,36 @@ def _build_shot_dynamic_spec(
                 "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
                 f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
             )
+    mirror_view = mirror_reflection_expectation(shot, eff_compiled.face_visibility)
+    if mirror_view:
+        lines.append(mirror_physics_rubric(mirror_view, video=eff_kind is AssetKind.VIDEO))
     return "\n".join(lines)
+
+
+def mirror_reflection_expectation(shot: Shot, face_visibility: FaceVisibilityMode) -> str:
+    """The reflection a mirror-staged shot should show ("" when it is not mirror-staged)."""
+    if shot.spec is None or not shot.spec.mirror_staging:
+        return ""
+    return reflected_view(face_visibility) or ""
+
+
+def mirror_physics_rubric(expected_view: str, *, video: bool) -> str:
+    """Reflection-physics audit appended to a mirror-staged shot's judge specification."""
+    motion = (
+        ", reflection_motion_decoupled (the reflection freezes, lags, vanishes or moves "
+        "differently from the performer in frames 2 -> N)"
+        if video
+        else ""
+    )
+    return (
+        "Mirror & reflection physics audit: the performer stands in front of a mirror and the "
+        f"glass should show {expected_view}, left-right reversed. In 'mirror_defects' list each "
+        "that applies: missing_reflection (the glass the performer faces shows no reflection of "
+        "them), subject_inside_mirror (the performer is rendered inside the mirror frame instead "
+        "of standing before it), reflection_pose_mismatch (the reflected pose or angle "
+        f"contradicts the performer's){motion}. Use an empty list when the reflection is "
+        "physically consistent."
+    )
 
 
 def _build_specification(

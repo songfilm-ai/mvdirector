@@ -28,7 +28,14 @@ from mvdirector.errors import (
     LLMQuotaError,
     LLMUnavailableError,
 )
-from mvdirector.models import AssetKind, CheckResult, CheckStatus, Manifest, Shot
+from mvdirector.models import (
+    AssetKind,
+    CheckResult,
+    CheckStatus,
+    Manifest,
+    MirrorDefect,
+    Shot,
+)
 from mvdirector.qc.scoring import floor_passing_score, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats
 
@@ -862,6 +869,26 @@ def identity_check(similarity: float | None, hard_min: float, good: float) -> Ch
     )
 
 
+MIRROR_RESTAGE_FIX = (
+    "Re-stage at a clear oblique three-quarter angle to the mirror: the performer stands in "
+    "front of the glass, outside its frame, and the mirror shows their reflection left-right "
+    "reversed, matching their pose and moving in sync with them."
+)
+
+
+def mirror_physics_failures(
+    shot: Shot, defects: list[MirrorDefect], kind: AssetKind
+) -> list[MirrorDefect]:
+    """Reflection defects that fail a mirror-staged shot (motion decoupling only for video)."""
+    if shot.spec is None or not shot.spec.mirror_staging:
+        return []
+    return [
+        d
+        for d in defects
+        if kind is AssetKind.VIDEO or d is not MirrorDefect.REFLECTION_MOTION_DECOUPLED
+    ]
+
+
 def vision_checks(
     judge: VisionJudge | None,
     images: list[Path | np.ndarray],
@@ -953,6 +980,13 @@ def vision_checks(
         spec_hard_min=effective_spec_min,
         supports_camera_motion=eff_supports_cam,
     )
+    mirror_defects = mirror_physics_failures(shot, verdict.mirror_defects, kind)
+    if mirror_defects:
+        effective_spec_match = min(effective_spec_match, max(0.0, effective_spec_min - 0.05))
+        merged_issues = [
+            *merged_issues,
+            "Mirror physics: " + ", ".join(d.value.replace("_", " ") for d in mirror_defects),
+        ]
     issues = "; ".join(merged_issues)
     scored = [
         ("vision_spec", effective_spec_match, True, effective_spec_min),
@@ -975,6 +1009,12 @@ def vision_checks(
             check_metrics["structural_defect"] = 1.0
         if failed and frame1_defect:
             check_metrics["frame1_defect"] = 1.0
+        fix_hint = verdict.fix or None
+        if failed and name == "vision_spec" and mirror_defects:
+            # Reflection physics fails need fresh staging, not an in-place edit.
+            check_metrics["mirror_defect"] = 1.0
+            check_metrics["structural_defect"] = 1.0
+            fix_hint = MIRROR_RESTAGE_FIX
         soft_warning = not failed and value < 0.85 and bool(issues)
         results.append(
             CheckResult(
@@ -983,7 +1023,7 @@ def vision_checks(
                 hard=is_hard,
                 score=value,
                 detail=(issues or fallback_detail) if failed else (issues if soft_warning else ""),
-                fix_hint=(verdict.fix or None) if (failed or soft_warning) else None,
+                fix_hint=fix_hint if (failed or soft_warning) else None,
                 metrics=check_metrics,
             )
         )
