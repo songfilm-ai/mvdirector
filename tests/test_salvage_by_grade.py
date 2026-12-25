@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 """Salvage-by-grade: accept grade-only Vision QC misses and color-match them at assembly."""
 
 from __future__ import annotations
