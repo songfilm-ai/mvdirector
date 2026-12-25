@@ -1912,6 +1912,16 @@ class QCConfig(_Section):
             "setting. The take records a zero-weight 'salvage_by_grade' check."
         ),
     )
+    grade_salvage_max_margin: float = Field(
+        default=0.20,
+        ge=0.0,
+        le=0.30,
+        description=(
+            "How far below the video vision_spec bar a grade-only take may score and still be "
+            "salvaged (also never below 60% of the bar). Every other QC check must pass, and the "
+            "take must still clear the overall pass score."
+        ),
+    )
     skip_vision_on_hard_fail: bool = Field(
         default=True,
         description=(

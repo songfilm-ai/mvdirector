@@ -323,9 +323,9 @@ def _sample_plan_frames(
 def grade_match_references(plans: Sequence[ClipPlan], manifest: Manifest) -> dict[int, int]:
     """Map each ``grade_match`` clip index to the clip whose color it should be matched to.
 
-    The reference is the nearest earlier clip (else the nearest later one) from the same
+    The reference is the nearest clip (by position, ties going to the earlier one) from the same
     ``setting`` that is a generated video clip and was not itself salvaged by grade. Clips with no
-    such neighbour are left out and assemble unchanged.
+    such neighbor are left out and assemble unchanged.
     """
     settings = {shot.id: (shot.setting or "").strip().lower() for shot in manifest.shots}
 
@@ -363,7 +363,10 @@ def grade_match_references(plans: Sequence[ClipPlan], manifest: Manifest) -> dic
             ),
             None,
         )
-        ref = earlier if earlier is not None else later
+        if earlier is None or later is None:
+            ref = earlier if earlier is not None else later
+        else:
+            ref = earlier if idx - earlier <= later - idx else later
         if ref is not None:
             refs[idx] = ref
     return refs
@@ -1424,6 +1427,9 @@ def _intercut_window(
                 post_recolor_hex=src_plan.post_recolor_hex,
                 is_live_action=src_plan.is_live_action,
                 source_shot_id=src_plan.source_shot_id or src_plan.shot_id,
+                # A salvaged take's sub-clips still need their grade, and must not become a
+                # "clean" reference for other salvaged clips.
+                grade_match=src_plan.grade_match,
             )
         )
         sub_sources.append(src_idx)
@@ -2527,7 +2533,9 @@ def assemble(
                     # When live-action color matching is active, the preceding conformed clip may
                     # already carry a larger live-action exposure/white-balance shift than normal
                     # VAE drift; widen the boundary affine bounds so CONTINUE seams stay seamless.
-                    if live_action_frames_by_idx:
+                    # A salvaged-by-grade CONTINUE clip only gets this boundary match (the
+                    # setting grade is skipped below), so it gets the same wider bounds.
+                    if live_action_frames_by_idx or plan.grade_match:
                         affine = fit_color_drift_affine(
                             [curr_arr],
                             [prev_arr],

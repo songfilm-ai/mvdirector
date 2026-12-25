@@ -417,8 +417,7 @@ Score from 0 to 1:
     + _DIRECTION_BEATS_RUBRIC
     + "\n"
     + _SCORING_CALIBRATION
-    + _GRADE_ONLY_NOTE
-    + """
+    + """{grade_note}
 
 List each concrete problem in 'issues' (empty if none). In 'fix', give one short,
 practical, purely AFFIRMATIVE instruction for the prompt describing what SHOULD appear instead
@@ -567,8 +566,7 @@ Score from 0 to 1:
     + _DIRECTION_BEATS_RUBRIC
     + "\n"
     + _SCORING_CALIBRATION
-    + _GRADE_ONLY_NOTE
-    + """
+    + """{grade_note}
 
 List concrete contradictions in 'issues' (empty if none). In 'fix', give one affirmative prompt
 instruction describing what SHOULD appear instead without repeating 'no <part>'. Set 'defect_scope'
@@ -1808,6 +1806,7 @@ class VisionJudge:
             else "",
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
             frame1_note=_VIDEO_FRAME1_DEFECT_NOTE if is_video else "",
+            grade_note=_GRADE_ONLY_NOTE if is_video else "",
         )
         show_singer = shot.type.shows_singer
         static_spec = _build_project_static_spec(
@@ -1929,6 +1928,7 @@ class VisionJudge:
         auditor_system = _BLIND_AUDITOR_SYSTEM.format(
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
             frame1_note=_VIDEO_FRAME1_DEFECT_NOTE if is_video else "",
+            grade_note=_GRADE_ONLY_NOTE if is_video else "",
         )
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules

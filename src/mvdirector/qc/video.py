@@ -42,6 +42,8 @@ from mvdirector.planning.compiled import (
 from mvdirector.qc import continuity as continuity_mod
 from mvdirector.qc import lipsync
 from mvdirector.qc.common import (
+    SALVAGE_BY_GRADE_CHECK,
+    SALVAGE_MIN_SPEC_FRACTION,
     dimensions_check,
     identity_check,
     vision_checks,
@@ -499,6 +501,82 @@ def _temporal_thresholds(
     return static_min, flicker_max
 
 
+def _maybe_salvage_grade_only_video_spec(
+    checks: list[CheckResult],
+    *,
+    max_margin: float,
+    weights: dict[str, float],
+    pass_score: float,
+) -> None:
+    """Accept a take whose only failure is a grade-only ``vision_spec`` miss (exposure/WB).
+
+    Runs in ``VideoQC.evaluate`` with every check in view, before the marginal soft pass (so a
+    marginal grade-only miss is tagged and color-matched rather than soft-passed ungraded).
+    Refuses when any other weighted check failed (lip-sync, temporal, color drift, identity,
+    artifacts...), when the judge also reported a frame-1, direction-beat or structural defect,
+    when vision was unverified, or when the score is more than ``max_margin`` (and more than
+    40%) below the bar. The raw score is kept, and the salvage is committed only when the take
+    then clears the overall pass score. A zero-weight ``salvage_by_grade`` check is appended so
+    assembly color-matches the take.
+    """
+    spec_idx: int | None = None
+    for idx, chk in enumerate(checks):
+        if chk.name == "vision_spec":
+            spec_idx = idx
+        elif chk.status is CheckStatus.FAILED and (chk.hard or chk.weight != 0.0):
+            return
+    if spec_idx is None:
+        return
+    spec = checks[spec_idx]
+    m = spec.metrics
+    if (
+        spec.status is not CheckStatus.FAILED
+        or spec.score is None
+        or not math.isfinite(spec.score)
+        or m.get("grade_only_mismatch", 0.0) < 0.5
+        or any(
+            m.get(key, 0.0) >= 0.5
+            for key in (
+                "vision_unverified",
+                "frame1_defect",
+                "beats_missed",
+                "beats_reversed",
+                "structural_defect",
+            )
+        )
+    ):
+        return
+    bar = float(m.get("spec_min", 0.0))
+    if bar <= 0.0 or spec.score >= bar:
+        return
+    floor = max(bar - max(0.0, max_margin), bar * SALVAGE_MIN_SPEC_FRACTION)
+    if spec.score < floor:
+        return
+    metrics = dict(spec.metrics)
+    metrics["salvage_by_grade"] = 1.0
+    salvaged = spec.model_copy(
+        update={
+            "status": CheckStatus.PASSED,
+            "detail": f"salvaged by grade: {spec.detail}".rstrip(": "),
+            "metrics": metrics,
+        }
+    )
+    marker = CheckResult(
+        name=SALVAGE_BY_GRADE_CHECK,
+        status=CheckStatus.PASSED,
+        hard=False,
+        weight=0.0,
+        detail=f"exposure/white balance to be matched at assembly: {spec.detail}".rstrip(": "),
+        metrics={"salvage_by_grade": 1.0},
+    )
+    candidate = list(checks)
+    candidate[spec_idx] = salvaged
+    candidate.append(marker)
+    if aggregate([c.model_copy() for c in candidate], weights, pass_score).passed:
+        checks[spec_idx] = salvaged
+        checks.append(marker)
+
+
 def _maybe_soften_marginal_video_spec(
     checks: list[CheckResult],
     *,
@@ -923,6 +1001,13 @@ class VideoQC:
             transient_retries=self._qc.vision_transient_retries,
             salvage_by_grade=self._qc.salvage_by_grade,
         )
+        if self._qc.salvage_by_grade:
+            _maybe_salvage_grade_only_video_spec(
+                checks,
+                max_margin=self._qc.grade_salvage_max_margin,
+                weights=self._qc.weights,
+                pass_score=effective_pass,
+            )
         _maybe_soften_marginal_video_spec(
             checks,
             effective_spec_min=eff_spec_min,

@@ -35,7 +35,14 @@ from mvdirector.models import (
 )
 from mvdirector.project import Project
 from mvdirector.qc.common import report_salvaged_by_grade, vision_checks
-from mvdirector.qc.vision import _BLIND_AUDITOR_SYSTEM, _SYSTEM, VisionJudge, VisionVerdict
+from mvdirector.qc.video import _maybe_salvage_grade_only_video_spec
+from mvdirector.qc.vision import (
+    _BLIND_AUDITOR_SYSTEM,
+    _GRADE_ONLY_NOTE,
+    _SYSTEM,
+    VisionJudge,
+    VisionVerdict,
+)
 from tests.conftest import needs_ffmpeg
 
 
@@ -82,6 +89,11 @@ def _run(verdict: VisionVerdict, png: Path, kind: AssetKind, *, salvage: bool = 
         spec_hard_min=0.5,
         salvage_by_grade=salvage,
     )
+    if salvage and kind is AssetKind.VIDEO:
+        # What VideoQC.evaluate does once every check is known.
+        _maybe_salvage_grade_only_video_spec(
+            results, max_margin=0.2, weights=QCConfig().weights, pass_score=0.0
+        )
     return {c.name: c for c in results}
 
 
@@ -108,16 +120,18 @@ def test_verdict_coerces_grade_only_flag() -> None:
     assert not VisionVerdict(spec_match=1, artifact_free=1).grade_only_mismatch
 
 
-def test_prompts_explain_grade_only_mismatch() -> None:
-    assert "'grade_only_mismatch'" in _SYSTEM
-    assert "'grade_only_mismatch'" in _BLIND_AUDITOR_SYSTEM
+def test_prompts_explain_grade_only_mismatch_for_video_only() -> None:
+    assert "'grade_only_mismatch'" in _GRADE_ONLY_NOTE
+    # Injected per call, and only for video (like the frame-1 note): no tokens spent on stills.
+    assert "{grade_note}" in _SYSTEM and "{grade_note}" in _BLIND_AUDITOR_SYSTEM
+    assert "'grade_only_mismatch'" not in _SYSTEM
 
 
 def test_grade_only_video_spec_failure_is_salvaged(png: Path) -> None:
     checks = _run(_grade_only(), png, AssetKind.VIDEO)
     spec = checks["vision_spec"]
     assert spec.status is CheckStatus.PASSED
-    assert spec.score == pytest.approx(0.5)
+    assert spec.score == pytest.approx(0.3)  # the raw score stays honest
     assert spec.metrics["salvage_by_grade"] == 1.0
     assert spec.detail.startswith("salvaged by grade:")
     salvage = checks["salvage_by_grade"]
@@ -151,6 +165,61 @@ def test_flag_off_or_config_off_keeps_failure(png: Path) -> None:
     checks = _run(_grade_only(), png, AssetKind.VIDEO, salvage=False)
     assert checks["vision_spec"].status is CheckStatus.FAILED
     assert QCConfig().salvage_by_grade is True
+
+
+def _spec_check(score: float, bar: float, **metrics: float) -> CheckResult:
+    return CheckResult(
+        name="vision_spec",
+        status=CheckStatus.FAILED,
+        hard=True,
+        score=score,
+        detail="too bright",
+        metrics={"vision_spec": score, "grade_only_mismatch": 1.0, "spec_min": bar, **metrics},
+    )
+
+
+def _salvage(checks: list[CheckResult], pass_score: float = 0.0) -> bool:
+    _maybe_salvage_grade_only_video_spec(
+        checks, max_margin=0.2, weights=QCConfig().weights, pass_score=pass_score
+    )
+    return any(c.name == "salvage_by_grade" for c in checks)
+
+
+def test_missed_or_reversed_direction_beats_are_never_salvaged() -> None:
+    for key in ("beats_missed", "beats_reversed", "frame1_defect", "structural_defect"):
+        assert not _salvage([_spec_check(0.6, 0.7, **{key: 1.0})]), key
+    assert _salvage([_spec_check(0.6, 0.7)])
+
+
+def test_any_other_failed_check_blocks_salvage() -> None:
+    lipsync = CheckResult(name="lipsync", status=CheckStatus.FAILED, hard=True, score=0.2)
+    drift = CheckResult(name="color_exposure_drift", status=CheckStatus.FAILED, score=0.1)
+    assert not _salvage([_spec_check(0.6, 0.7), lipsync])
+    assert not _salvage([_spec_check(0.6, 0.7), drift])
+    advisory = CheckResult(name="sf_flow", status=CheckStatus.FAILED, weight=0.0, score=0.1)
+    assert _salvage([_spec_check(0.6, 0.7), advisory])
+
+
+def test_salvage_margin_scales_with_the_bar() -> None:
+    assert not _salvage([_spec_check(0.25, 0.5)])  # half the bar
+    assert not _salvage([_spec_check(0.45, 0.7)])  # beyond the 0.20 margin
+    assert _salvage([_spec_check(0.52, 0.7)])
+
+
+def test_salvage_needs_the_take_to_clear_the_pass_score() -> None:
+    assert not _salvage([_spec_check(0.6, 0.7)], pass_score=0.99)
+
+
+def test_reference_prefers_the_nearest_clean_clip() -> None:
+    manifest = Manifest(
+        title="t",
+        duration=10.0,
+        fps=24,
+        shots=[_shot(f"s{i:03d}", "Kitchen") for i in range(1, 7)],
+    )
+    plans = [_plan("s001"), *[_plan(f"s{i:03d}", live=True) for i in range(2, 5)]]
+    plans += [_plan("s005", grade=True), _plan("s006")]
+    assert grade_match_references(plans, manifest) == {4: 5}
 
 
 def _plan(sid: str, *, grade: bool = False, video: bool = True, live: bool = False) -> ClipPlan:
