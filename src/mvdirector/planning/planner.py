@@ -3550,38 +3550,35 @@ def _palate_cleanser_shot(manifest: Manifest, cur: Shot, start: float, end: floa
     )
     motion = "Slow drift across the textures of the set; light shifts gently."
     shot_id = validate_safe_id(f"{cur.id}_pc", "shot id")
-    return cur.model_copy(
-        deep=True,
-        update={
-            "id": shot_id,
-            "start": start,
-            "end": end,
-            "type": ShotType.BROLL,
-            "framing": Framing.WIDE,
-            "character": None,
-            "characters": [],
-            "singers": [],
-            "character_wardrobes": {},
-            "wardrobe": None,
-            "spec": None,
-            "camera_angle": "",
-            "still_prompt": still,
-            "motion_prompt": motion,
-            "visual_setup": "atmospheric cutaway: environmental texture, hands, silhouette or "
-            f"wide plate of {cur.setting or 'the set'}",
-            "lock_mouth": False,
-            "user_locked_type": False,
-            "fallback_from": None,
-            "coverage_group": None,
-            "audio_slice": AudioSlice(
-                path=f"assets/audio_slices/{shot_id}.wav",
-                start=round(start, 3),
-                end=round(end, 3),
-                head_handle=0.0,
-            ),
-            "still": AssetState(attempts_allowed=cur.still.attempts_allowed),
-            "video": AssetState(attempts_allowed=cur.video.attempts_allowed),
-        },
+    # Built from an allow-list, never copied: the cutaway must not inherit the singer shot's
+    # lyrics, end-frame lock, SFX, raw prompt override, vocal dynamics or review state.
+    return Shot(
+        id=shot_id,
+        index=cur.index,
+        start=start,
+        end=end,
+        num_frames=cur.num_frames,
+        type=ShotType.BROLL,
+        framing=Framing.WIDE,
+        section=cur.section,
+        setting=cur.setting,
+        chapter_id=cur.chapter_id,
+        intensity=cur.intensity,
+        palette_mode=cur.palette_mode,
+        is_flashback=cur.is_flashback,
+        transition_in=cur.transition_in,
+        still_prompt=still,
+        motion_prompt=motion,
+        visual_setup="atmospheric cutaway: environmental texture, hands, silhouette or "
+        f"wide plate of {cur.setting or 'the set'}",
+        audio_slice=AudioSlice(
+            path=f"assets/audio_slices/{shot_id}.wav",
+            start=round(start, 3),
+            end=round(end, 3),
+            head_handle=0.0,
+        ),
+        still=AssetState(attempts_allowed=cur.still.attempts_allowed),
+        video=AssetState(attempts_allowed=cur.video.attempts_allowed),
     )
 
 
@@ -3624,6 +3621,10 @@ def _insert_palate_cleansers(manifest: Manifest, config: ProjectConfig, analysis
             continue
         out.append(_palate_cleanser_shot(manifest, cur, cur.start, cut))
         _recompute_shot_timing(cur, cut, cur.end, config.video, analysis.duration)
+        # The boundary transition now belongs to the cutaway, and the shot no longer follows
+        # its old neighbour, so it must not chain from (or end-lock against) a b-roll plate.
+        cur.transition_in = None
+        cur.continuity = ContinuityMode.CUT
         out.append(cur)
         used += length
         inserted += 1

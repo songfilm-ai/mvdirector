@@ -112,6 +112,36 @@ def test_wardrobe_change_inserts_a_two_second_cutaway_before_the_new_state() -> 
     assert manifest.shots[-1].end == 12.0
 
 
+def test_cutaway_inherits_no_singer_state_and_takes_the_boundary_transition() -> None:
+    from mvdirector.models import ContinuityMode
+
+    shots = [
+        _shot("s001", 0.0, 6.0),
+        _shot(
+            "s002",
+            6.0,
+            12.0,
+            wardrobe="night",
+            lyrics="I walk alone tonight",
+            sfx_path="assets/sfx/door.wav",
+            end_frame_path="assets/frames/s002_end.png",
+            raw_override={"motion": "hand-written prompt"},
+            transition_in="flash",
+            continuity=ContinuityMode.CONTINUE,
+        ),
+    ]
+    manifest = _manifest(shots)
+    assert planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0)) == 1
+    pc, cur = manifest.shots[1], manifest.shots[2]
+    assert not pc.lyrics and pc.sfx_path is None and pc.end_frame_path is None
+    assert pc.raw_override is None and pc.vocal_dynamics is None and pc.wardrobe is None
+    assert pc.transition_in == "flash" and cur.transition_in is None
+    assert cur.continuity is ContinuityMode.CUT
+    # The singer's own state stays on the singer shot.
+    assert cur.lyrics == "I walk alone tonight" and cur.sfx_path == "assets/sfx/door.wav"
+    assert cur.raw_override is not None and cur.raw_override.motion == "hand-written prompt"
+
+
 def test_cut_snaps_back_to_a_beat() -> None:
     shots = [_shot("s001", 0.0, 6.0), _shot("s002", 6.0, 12.0, wardrobe="night")]
     manifest = _manifest(shots)
