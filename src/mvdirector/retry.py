@@ -1181,6 +1181,9 @@ class RetryPolicy:
             and not has_note
             and RetryStrategy.REWRITE_PROMPT in self._config.strategies
             and self._llm is not None
+            # "One subject" would erase a duet partner, and a driving video sets its own motion.
+            and len({s for s in (shot.singers or []) if s}) < 2
+            and not shot.driving_video
             and (
                 last_non_error is None
                 or last_non_error.strategy is not RetryStrategy.REWRITE_PROMPT

@@ -70,6 +70,19 @@ def test_without_the_rule_the_ladder_reseeds() -> None:
     assert not plan.structural_simplify
 
 
+def test_duets_and_driving_video_shots_keep_the_ladder() -> None:
+    # "One subject" would erase a duet partner; a driving video owns the motion.
+    for update in ({"singers": ["ana", "ben"]}, {"driving_video": "assets/drive/s001.mp4"}):
+        _, shot = _make_manifest()
+        for key, value in update.items():
+            setattr(shot, key, value)
+        _add(shot, 1, "they sing together and sway")
+        _add(shot, 2, "they sing together and sway")
+        plan = _policy().preview_plan(shot, AssetKind.VIDEO)
+        assert plan.strategy is RetryStrategy.NEW_SEED, update
+        assert not plan.structural_simplify
+
+
 def test_different_prompts_keep_the_ladder() -> None:
     _, shot = _make_manifest()
     _add(shot, 1, "first motion")
