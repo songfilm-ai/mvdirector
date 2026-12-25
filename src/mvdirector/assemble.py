@@ -1589,6 +1589,19 @@ def _intercut_run(
     return out
 
 
+# Sections that resolve or frame the story (an outro's last strike, laying the sticks down, the
+# empty stage) play as a sequence of events; beat-intercutting them scrambles cause and effect.
+_SEQUENTIAL_SECTION_WORDS = frozenset({"intro", "outro", "coda", "ending", "epilogue", "prologue"})
+
+
+def _is_sequential_section(section: str | None) -> bool:
+    """True for intro/outro-style sections (``outro``, ``Outro 2``, ``coda_1``)."""
+    normalized = (section or "").casefold().replace("_", " ").replace("-", " ")
+    return any(
+        word.rstrip("0123456789") in _SEQUENTIAL_SECTION_WORDS for word in normalized.split()
+    )
+
+
 def intercut_plans(
     plans: list[ClipPlan],
     manifest: Manifest,
@@ -1700,8 +1713,12 @@ def intercut_plans(
         is_closing_finale = idx == last_idx and (len(manifest.shots) >= 4 or len(run) >= 2)
         allow_cuts_locked = has_explicit_allow_cuts and not shot.allow_cuts
         cur_cov_group = (shot.coverage_group or "").strip()
+        # Intro/outro shots keep their planned order unless explicitly planned as A/B/C coverage
+        # of one moment (a coverage group), so a resolution sequence never plays out of order.
+        sequential_section = not cur_cov_group and _is_sequential_section(shot.section)
         eligible = (
             shot.type is not ShotType.LIPSYNC
+            and not sequential_section
             and not dense_narrative_lyrics
             and not has_flf_anchor
             and not is_closing_finale

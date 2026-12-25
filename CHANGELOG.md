@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Assembly intercut no longer scrambles intro/outro sequences:** with `video.assembly_intercut` on, a run of high-intensity non-lip-sync shots in an Outro (e.g. final strike → lay the sticks down → stand beside the drum) was beat-sliced and re-ordered A/B/C, so the resolution played out of order. Shots in intro/outro/coda/ending/prologue/epilogue sections now keep their planned order unless they are explicit multi-take coverage of one moment (`coverage_group`).
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
