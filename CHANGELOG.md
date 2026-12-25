@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Somber vocal-mood smile gate & typed `smile_intended` planner flow** (`planning/prompts.py`, `planning/resolver.py`, `planning/compiled.py`, `planning/planner.py`, `qc/vision.py`, `models.py`): unified somber-mood resolution behind `prompts.resolve_somber_vocal_mood` with strict precedence (`ShotSpec.smile_intended` -> minimal per-field legacy smile-cue fallback -> exact `find_section_beat` emotion -> song interpretation tone), wired optional `smile_intended` onto planner `ShotCreative` (ignored on B-roll), stopped `migrate_legacy_shot` from freezing regex-inferred `smile_intended=True`, recorded a `somber_vocal_mood` resolver `TraceEntry` over effective overrides/overlays, and aligned Vision QC's `_VIDEO_SCOPE_NOTE` and `_SYSTEM` rubrics so smile penalties apply only when a somber `'Expression register'` gate is active.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

@@ -184,7 +184,9 @@ Hard ShotSpec rules:
    phases or slow extended camera travel.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
-   flashback shots, populate character_wardrobes for multi-character wardrobe states, and write
+   flashback shots, populate character_wardrobes for multi-character wardrobe states, leave
+   smile_intended null by default (set true for an intentional visible smile/grin on a vocal
+   shot, false for a suppressed/forbidden smile such as fighting back a smile), and write
    visual descriptions in English.
 
 Return strictly valid JSON matching the requested schema."""
@@ -1636,39 +1638,148 @@ _UPBEAT_MOOD_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_UPBEAT_RE = re.compile(
-    r"\b(?:no|without|never|not)\s+(?:joy|joyful|happy|cheerful|smiling|smiles?|laughing)\b",
+    r"\b(?:no|without|never|not)\s+(?:(?:a|an|the|any|even|much|real|true|hint\s+of|trace\s+of)\s+){0,2}"
+    r"(?:joy|joyful|happy|happiness|cheerful|euphoric|jubilant|celebratory|playful|upbeat|"
+    r"smiling|smiles?|grins?|grinning|laughing)\b",
     re.IGNORECASE,
 )
-_SMILE_RE = re.compile(r"\bsmil(?:e|es|ing)\b", re.IGNORECASE)
+_SMILE_RE = re.compile(
+    r"\b(?:smil(?:e[ds]?|ing)|grin(?:s|ned|ning)?)\b",
+    re.IGNORECASE,
+)
+_SMILE_CLAUSE_BREAKS = str.maketrans({ch: "\n" for ch in ".!?;,\n"})
+_SMILE_NEGATION_WORDS: frozenset[str] = frozenset(
+    {"no", "not", "never", "without", "cannot", "non", "back"}
+)
+_SMILE_NON_EXPRESSION_SUFFIXES: frozenset[str] = frozenset({"free", "less", "line", "lines"})
 
 
-def is_somber_vocal_mood(manifest: Manifest, shot: Shot) -> bool:
-    shot_text = f"{shot.still_prompt or ''} {shot.motion_prompt or ''}"
-    # Explicit unnegated smile in shot prose opts out of somber smile suppression.
-    cleaned_shot = _NEGATED_UPBEAT_RE.sub("", shot_text)
-    if _SMILE_RE.search(cleaned_shot):
+def has_intended_smile_cue(text: str) -> bool:
+    """Minimal legacy prose fallback for unnegated smile/grin cues.
+
+    Typed ``ShotSpec.smile_intended`` is the authoritative mechanism for planner-generated
+    shots. This fallback exists only for legacy or manually authored shots where
+    ``smile_intended is None`` and is evaluated per field so negation cannot bleed across fields.
+    """
+    if not text or not _SMILE_RE.search(text):
         return False
+    normalized = (
+        text.lower()
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("-", " ")
+        .replace("\u2013", " ")
+        .replace("\u2014", " ")
+    )
+    for clause in normalized.translate(_SMILE_CLAUSE_BREAKS).split("\n"):
+        if not _SMILE_RE.search(clause):
+            continue
+        words = [w for raw in clause.split() if (w := raw.strip("':()\"[]{}*\u201c\u201d"))]
+        for idx, word in enumerate(words):
+            if word in _SMILE_NEGATION_WORDS or word.endswith("n't") or word.startswith("suppress"):
+                break
+            if _SMILE_RE.search(word):
+                next_word = words[idx + 1] if idx + 1 < len(words) else ""
+                if next_word not in _SMILE_NON_EXPRESSION_SUFFIXES:
+                    return True
+    return False
 
-    # Check shot's own section beat emotion first (supports dark-to-light arcs).
+
+def resolve_somber_vocal_mood(
+    manifest: Manifest,
+    shot: Shot,
+    *,
+    smile_intended: bool | None = None,
+    still_text: str | None = None,
+    motion_text: str | None = None,
+) -> tuple[bool, str]:
+    """Resolve whether a shot carries a somber vocal mood and the winning source.
+
+    Precedence:
+    1. Explicit typed ``smile_intended`` (authoritative: True -> False, False -> True).
+    2. Minimal per-field legacy smile-cue fallback over effective still or motion prose
+       (used only when ``smile_intended is None``).
+    3. Matching section beat emotion via ``VisualBible.find_section_beat`` (exact/base first,
+       substring fallback only when ``find_section_beat`` returns None).
+    4. Song interpretation tone + shot section.
+    """
+    if smile_intended is True:
+        return False, "shot.spec.smile_intended"
+    if smile_intended is False:
+        return True, "shot.spec.smile_intended"
+
+    raw_still = (
+        shot.raw_override.still
+        if (shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+        else None
+    )
+    raw_motion = (
+        shot.raw_override.motion
+        if (shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+        else None
+    )
+    eff_still = (
+        still_text
+        if still_text is not None
+        else (
+            (raw_still or "").strip()
+            or (shot.still.prompt_override or "").strip()
+            or (shot.spec.still_scene.strip() if shot.spec is not None else "")
+            or (shot.still_prompt or "").strip()
+        )
+    )
+    eff_motion = (
+        motion_text
+        if motion_text is not None
+        else (
+            (raw_motion or "").strip()
+            or (shot.video.prompt_override or "").strip()
+            or (shot.spec.motion_action.strip() if shot.spec is not None else "")
+            or (shot.motion_prompt or "").strip()
+        )
+    )
+    if has_intended_smile_cue(eff_still) or has_intended_smile_cue(eff_motion):
+        return False, "shot.prose.smile_cue"
+
     interp = manifest.visual_bible.interpretation
     sec_norm = (shot.section or "").strip().lower()
     if interp is not None and sec_norm and interp.section_beats:
-        for beat in interp.section_beats:
-            b_sec = (beat.section or "").strip().lower()
-            if b_sec and (b_sec == sec_norm or b_sec in sec_norm or sec_norm in b_sec):
-                emo_clean = _NEGATED_UPBEAT_RE.sub("", beat.emotion or "")
-                if _UPBEAT_MOOD_RE.search(emo_clean):
-                    return False
-                if _SOMBER_MOOD_RE.search(emo_clean):
-                    return True
+        beat = manifest.visual_bible.find_section_beat(shot.section)
+        beats_to_check = (
+            [beat]
+            if beat is not None
+            else [
+                b
+                for b in interp.section_beats
+                if (b_sec := (b.section or "").strip().lower())
+                and (b_sec in sec_norm or sec_norm in b_sec)
+            ]
+        )
+        for cand in beats_to_check:
+            emo_clean = _NEGATED_UPBEAT_RE.sub("", cand.emotion or "")
+            if _UPBEAT_MOOD_RE.search(emo_clean):
+                return False, "section_beat"
+            if _SOMBER_MOOD_RE.search(emo_clean):
+                return True, "section_beat"
 
-    mood_parts = [shot.section or "", shot_text]
+    mood_parts: list[str] = [shot.section or ""]
     if interp is not None:
         tone_clean = _NEGATED_UPBEAT_RE.sub("", interp.tone or "")
         if _UPBEAT_MOOD_RE.search(tone_clean):
-            return False
+            return False, "interpretation.tone"
         mood_parts.append(tone_clean)
-    return bool(_SOMBER_MOOD_RE.search(" ".join(mood_parts)))
+    if _SOMBER_MOOD_RE.search(" ".join(mood_parts)):
+        return True, "interpretation.tone"
+    return False, "default"
+
+
+def is_somber_vocal_mood(manifest: Manifest, shot: Shot) -> bool:
+    somber, _ = resolve_somber_vocal_mood(
+        manifest,
+        shot,
+        smile_intended=shot.spec.smile_intended if shot.spec is not None else None,
+    )
+    return somber
 
 
 _NEGATED_FRAMING_RE = re.compile(

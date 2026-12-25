@@ -1438,48 +1438,33 @@ def _pick_highest_priority(
     return val, src, prio
 
 
+_SOMBER_SOURCE_PRIORITY: dict[str, int] = {
+    "shot.spec.smile_intended": PRIORITY_SHOT_SPEC,
+    "shot.prose.smile_cue": PRIORITY_SHOT_SPEC,
+    "section_beat": PRIORITY_SECTION_ARC,
+    "interpretation.tone": PRIORITY_PROJECT_RULE,
+    "default": PRIORITY_GLOBAL_DEFAULT,
+}
+
+
 def _resolve_somber_vocal_mood(
     manifest: Manifest,
     shot: Shot,
     spec: ShotSpec,
-) -> bool:
-    """Resolve whether a shot carries a somber vocal mood from typed spec + section/song tone.
+    *,
+    still_text: str = "",
+    motion_text: str = "",
+) -> tuple[bool, str]:
+    """Resolve somber vocal mood via the single planning-layer source of truth."""
+    from mvdirector.planning.prompts import resolve_somber_vocal_mood
 
-    Precedence:
-    1. Explicit ``spec.smile_intended`` typed boolean (True opts out; False forces somber).
-    2. Section beat emotion (supports dark-to-light arcs).
-    3. Song interpretation tone.
-    """
-    from mvdirector.planning.prompts import (
-        _NEGATED_UPBEAT_RE,
-        _SOMBER_MOOD_RE,
-        _UPBEAT_MOOD_RE,
+    return resolve_somber_vocal_mood(
+        manifest,
+        shot,
+        smile_intended=spec.smile_intended,
+        still_text=still_text,
+        motion_text=motion_text,
     )
-
-    if spec.smile_intended is True:
-        return False
-    if spec.smile_intended is False:
-        return True
-
-    interp = manifest.visual_bible.interpretation
-    sec_norm = (shot.section or "").strip().lower()
-    if interp is not None and sec_norm and interp.section_beats:
-        for beat in interp.section_beats:
-            b_sec = (beat.section or "").strip().lower()
-            if b_sec and (b_sec == sec_norm or b_sec in sec_norm or sec_norm in b_sec):
-                emo_clean = _NEGATED_UPBEAT_RE.sub("", beat.emotion or "")
-                if _UPBEAT_MOOD_RE.search(emo_clean):
-                    return False
-                if _SOMBER_MOOD_RE.search(emo_clean):
-                    return True
-
-    mood_parts: list[str] = [shot.section or ""]
-    if interp is not None:
-        tone_clean = _NEGATED_UPBEAT_RE.sub("", interp.tone or "")
-        if _UPBEAT_MOOD_RE.search(tone_clean):
-            return False
-        mood_parts.append(tone_clean)
-    return bool(_SOMBER_MOOD_RE.search(" ".join(mood_parts)))
 
 
 def effective_retry_override(
@@ -1837,7 +1822,31 @@ def resolve_shot_intent(
             active_rules.append(clean_rule)
 
     # Negative terms: bible negative + exclusions + shot spec + overlays + somber lipsync guard.
-    somber_vocal_mood = _resolve_somber_vocal_mood(manifest, shot, spec)
+    effective_still_for_mood = (
+        (raw_still_override or "").strip()
+        or still_base.strip()
+        or (shot.still_prompt or "").strip()
+    )
+    effective_motion_for_mood = (
+        (raw_motion_override or "").strip()
+        or motion_base.strip()
+        or (shot.motion_prompt or "").strip()
+    )
+    somber_vocal_mood, somber_source = _resolve_somber_vocal_mood(
+        manifest,
+        shot,
+        spec,
+        still_text=effective_still_for_mood,
+        motion_text=effective_motion_for_mood,
+    )
+    trace.append(
+        TraceEntry(
+            axis="somber_vocal_mood",
+            value=str(somber_vocal_mood).lower(),
+            source=somber_source,
+            priority=_SOMBER_SOURCE_PRIORITY.get(somber_source, PRIORITY_GLOBAL_DEFAULT),
+        )
+    )
     negative_terms: list[str] = []
 
     def _add_neg(term: str) -> None:

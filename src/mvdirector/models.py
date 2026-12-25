@@ -1492,8 +1492,10 @@ class ShotSpec(StrictModel):
     smile_intended: bool | None = Field(
         default=None,
         description=(
-            "Optional typed opt-out/in for smiling expression on vocal shots "
-            "(True overrides somber mood suppression; None inherits song/section mood)."
+            "Optional typed override for smiling expression on vocal shots "
+            "(True opts out of somber smile suppression; False enforces somber/unsmiling "
+            "suppression over prose heuristics; None infers from shot prose then inherits "
+            "song/section mood)."
         ),
     )
     is_tight_insert: bool | None = Field(

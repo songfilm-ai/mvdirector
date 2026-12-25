@@ -215,11 +215,13 @@ _VIDEO_SCOPE_NOTE = """
   or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
   (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots; on active
   lip-sync shots normal open-mouth singing/rapping articulation is expected and must NEVER be
-  penalized as a violation, whereas on singing
-  shots with an explicitly solemn, grave, resolute, urgent, defiant, angry, or melancholic
-  emotional tone penalize any clear warm/cheerful smile or broad toothy grin with upturned mouth
-  corners — even on 1-2 frames — as
-  an emotional-tone mismatch; score spec_match <= 0.45; on active lip-sync singing shots also
+  penalized as a violation, whereas when 'Expression register' calls for a grave, solemn,
+  resolute, urgent, defiant, angry, or melancholic vocal delivery penalize any clear warm/cheerful
+  smile or broad toothy grin with upturned mouth corners — even on 1-2 frames — as an
+  emotional-tone mismatch (score spec_match <= 0.45); when no somber 'Expression register'
+  restriction is present, or when 'First frame', 'Action', or 'Expression register' explicitly
+  asks for a faint, bittersweet, or warm smile, honor that requested expression instead of
+  penalizing it against 'Emotional tone'; on active lip-sync singing shots also
   judge expressive vocal engagement across frames 2 -> N — eyes, brows, breath, and subtle head
   phrasing must match the shot's energy tier; penalize dead/waxen karaoke delivery where only
   the lower jaw hinges while eyes, brows, and head remain completely frozen like a statue on
@@ -331,6 +333,9 @@ Score from 0 to 1:
     melancholic vocal delivery, penalize a broad cheerful toothy smile or grin (upturned mouth
     corners / raised cheeks) as an emotional-tone mismatch (score spec_match <= 0.45) on both
     opening stills and video frames, while never penalizing normal open-mouth singing articulation.
+    When no somber 'Expression register' restriction is present — or when 'First frame' or
+    'Action' explicitly asks for a faint, bittersweet, or warm smile — honor that requested
+    expression rather than penalizing it against 'Emotional tone'.
   * Reference-image priority: when a character reference image is provided, treat the reference
     image as the visual ground truth for character appearance, garment construction/coverage
     (neckline, collar, undershirt/turtleneck, sleeves, coat), and accessory placement; do not
