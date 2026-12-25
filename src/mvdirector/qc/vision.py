@@ -272,6 +272,11 @@ _VIDEO_OBSERVER_NOTE = """
   whether their eyes, brows, and head show living vocal engagement or stay frozen like a wax
   mannequin while only the mouth moves."""
 
+_TRADEMARK_BLEED_NOTE = """List in 'trademark_bleed' each real-world brand logo, broadcaster or
+network mark (such as a music-TV or streaming-service bug) or AI-generator corner watermark visible
+in the frame that the specification does NOT request, naming each mark briefly (empty if none).
+Overlay text and faux lettering are judged elsewhere; list only identifiable marks."""
+
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
 shown {subject}. First fill 'observed_summary' with a 1-2 sentence factual inventory of what is
@@ -420,7 +425,9 @@ framing or headroom, subject scale/distance, reversed facing (front vs. back), o
 lighting/silhouette mode, plain studio backdrop replacing the scene environment, wardrobe state
 (e.g. jacket worn vs. removed), character pose, or
 adding/relocating a missing or grossly misplaced focal object/furniture (null when 'issues' is
-empty).{frame1_note}"""
+empty). """
+    + _TRADEMARK_BLEED_NOTE
+    + """{frame1_note}"""
 )
 
 
@@ -564,7 +571,9 @@ instruction describing what SHOULD appear instead without repeating 'no <part>'.
 to 'localized' for small in-place edits keeping framing/angle/lighting/pose, 'structural' when
 camera angle, framing/headroom, subject scale, overall lighting/silhouette mode, plain studio
 backdrop replacing the scene environment, or pose/prop
-placement must change, or null when 'issues' is empty.{frame1_note}"""
+placement must change, or null when 'issues' is empty. """
+    + _TRADEMARK_BLEED_NOTE
+    + """{frame1_note}"""
 )
 
 _TURNAROUND_VIDEO_SYSTEM = (
@@ -638,6 +647,8 @@ _VALID_BEAT_ASPECTS = frozenset(
 _VALID_BEAT_STATUSES = frozenset({"matched", "partial", "missed", "reversed"})
 _MAX_BEAT_TEXT_CHARS = 180
 _MAX_DIRECTION_BEATS = 6
+_MAX_TRADEMARK_MARKS = 5
+_MAX_TRADEMARK_MARK_CHARS = 60
 
 
 class DirectionBeatCheck(BaseModel):
@@ -692,6 +703,28 @@ class VisionVerdict(BaseModel):
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
     frame1_defect: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
+    trademark_bleed: list[str] = Field(default_factory=list)
+
+    @field_validator("trademark_bleed", mode="before")
+    @classmethod
+    def _coerce_trademark_bleed(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        marks: list[str] = []
+        for item in value:
+            if len(marks) >= _MAX_TRADEMARK_MARKS:
+                break
+            if not isinstance(item, str):
+                continue
+            cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+            cleaned = " ".join(cleaned.split())[:_MAX_TRADEMARK_MARK_CHARS].strip()
+            if cleaned and cleaned.lower() not in ("none", "n/a", "null"):
+                marks.append(cleaned)
+        return marks
 
     @field_validator("direction_beats", mode="before")
     @classmethod

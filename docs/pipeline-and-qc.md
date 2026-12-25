@@ -218,6 +218,7 @@ A failed **hard** check rejects the attempt outright. Otherwise the attempt pass
 | `vision_spec` | yes | Observe-first Vision LLM (`vision_spec_hard_min`, emitting `observed_summary` and `defect_scope` `localized`/`structural` with static `PROJECT BIBLE & RULES` hoisted first for prompt caching): framing, set, environmental scale, action, production rules, and explicit exclusions (`no minute hand`, `no people`) |
 | `vision_artifacts` | yes | Vision LLM (`vision_hard_min`): hands, limbs, faces, anatomical height-to-width / head-to-body proportions (scoped to realistic styles), prop fusion/duplication/malformed focal geometry, garbled text, watermarks, and overlaid typography (title cards, opening credits, subtitles, captions) even when clean and legible; exempts requested synchronized choreography and intentional strobe/stage lighting |
 | `vision_character` | yes | Vision LLM, shown the reference sheet: same person, correct costume for the shot's wardrobe state, marks on the correct side (detail expectations scaled by framing) |
+| `vision_trademark` | no (advisory; `qc.trademark_bleed_hard: true` makes it hard) | Same Vision LLM call: real-world brand logos, broadcaster/network marks and AI-generator corner watermarks the shot did not ask for (`VisionVerdict.trademark_bleed`). A mark whose distinctive word appears in the bible style/concept, the shot's prompts or its props (and their prop designs) is treated as requested and dropped. Weight 0; a failed still is eligible for in-place still repair. |
 
 **Videos**
 

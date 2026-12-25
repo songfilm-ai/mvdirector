@@ -1903,6 +1903,14 @@ class QCConfig(_Section):
             "inspired by afj176/open-cinema-studio)."
         ),
     )
+    trademark_bleed_hard: bool = Field(
+        default=False,
+        description=(
+            "Make the vision_trademark check (unrequested brand logos, network marks or "
+            "generator watermarks named by the vision judge) a hard failure. Off by default: the "
+            "check is advisory and only reported until calibrated."
+        ),
+    )
     skip_vision_on_hard_fail: bool = Field(
         default=True,
         description=(
