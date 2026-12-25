@@ -32,6 +32,7 @@ from mvdirector.models import (
     Shot,
     ShotType,
 )
+from mvdirector.planning.accessories import forbidden_accessories
 from mvdirector.planning.compiled import (
     CompiledAttempt,
     compile_shot_for_qc,
@@ -1444,6 +1445,14 @@ def _build_shot_dynamic_spec(
             lines.append(
                 "Must NOT appear in frame (hard fail if visible): " + ", ".join(exclusions)
             )
+    bleed = [
+        a for a in forbidden_accessories(manifest, shot) if a.casefold() not in seen_exclusions
+    ]
+    if bleed:
+        lines.append(
+            "Must NOT be visible (accessories of another wardrobe state; accessory bleed): "
+            + ", ".join(bleed)
+        )
     if has_set_plate:
         precedence_clause = (
             " Because this set plate is a real creator-uploaded location photograph, it overrides "

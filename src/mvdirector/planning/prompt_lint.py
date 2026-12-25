@@ -1226,6 +1226,169 @@ def _has_wardrobe_transition(text: str) -> bool:
     return False
 
 
+_TOKEN_COLORS = frozenset(
+    {
+        "black",
+        "white",
+        "red",
+        "crimson",
+        "scarlet",
+        "burgundy",
+        "maroon",
+        "pink",
+        "orange",
+        "yellow",
+        "gold",
+        "golden",
+        "green",
+        "emerald",
+        "olive",
+        "teal",
+        "blue",
+        "navy",
+        "cobalt",
+        "purple",
+        "violet",
+        "lavender",
+        "brown",
+        "tan",
+        "beige",
+        "cream",
+        "ivory",
+        "grey",
+        "gray",
+        "silver",
+        "charcoal",
+        "bronze",
+        "copper",
+    }
+)
+_TOKEN_WIDTHS = frozenset(
+    {"thin", "thick", "wide", "narrow", "slim", "chunky", "broad", "skinny", "fine", "heavy"}
+)
+_TOKEN_MEASURE_RE = re.compile(r"^\d+(?:\.\d+)?(?:mm|cm|in|inch|inches)$")
+_TOKEN_SKIP = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "of",
+        "with",
+        "her",
+        "his",
+        "their",
+        "its",
+        "leather",
+        "silk",
+        "satin",
+        "velvet",
+        "cotton",
+        "wool",
+        "metal",
+        "glossy",
+        "matte",
+        "shiny",
+        "very",
+        "light",
+        "dark",
+        "pale",
+        "deep",
+        "bright",
+        "-",
+    }
+)
+_TOKEN_WORD_RE = re.compile(r"\d+(?:\.\d+)?\s?(?:mm|cm|in|inch|inches)\b|[a-z]+", re.IGNORECASE)
+
+
+def _modifier_kind(token: str) -> str | None:
+    if token in _TOKEN_COLORS:
+        return "color"
+    if token in _TOKEN_WIDTHS:
+        return "width"
+    if _TOKEN_MEASURE_RE.match(token):
+        return "measure"
+    return None
+
+
+def _identity_modifiers(text: str) -> dict[str, dict[str, set[str]]]:
+    """``noun -> kind -> modifiers`` for color/width/measurement words that precede a noun."""
+    tokens = [t.lower().replace(" ", "") for t in _TOKEN_WORD_RE.findall(text or "")]
+    result: dict[str, dict[str, set[str]]] = {}
+    for i, token in enumerate(tokens):
+        kind = _modifier_kind(token)
+        if kind is None:
+            continue
+        for nxt in tokens[i + 1 : i + 4]:
+            if _modifier_kind(nxt) is not None or nxt in _TOKEN_SKIP:
+                continue
+            if len(nxt) >= 3:
+                result.setdefault(nxt, {}).setdefault(kind, set()).add(token)
+            break
+    return result
+
+
+def check_identity_token_lock(manifest: Manifest, shot: Shot) -> list[LintIssue]:
+    """Flag still prose that paraphrases a locked identity token with a conflicting modifier.
+
+    Locked tokens come from each visible character's ``invariants`` and current wardrobe state
+    (description and accessories). When the still prose names the same item (``strap``) with a
+    color, width or measurement that contradicts the locked one (``thin black strap`` vs ``wide
+    red strap``), the generator is likely to drift; the shot should repeat the token verbatim.
+    Dressing/undressing beats are skipped.
+    """
+    if not shot.type.shows_singer:
+        return []
+    text = (
+        shot.spec.still_scene
+        if shot.spec is not None and shot.spec.still_scene.strip()
+        else shot.still_prompt
+    )
+    if not text or _has_wardrobe_transition(text):
+        return []
+    prose = _identity_modifiers(text)
+    if not prose:
+        return []
+    issues: list[LintIssue] = []
+    for char_id, char, state_id in manifest.visible_characters(shot):
+        state = char.state(state_id) if state_id else None
+        locked_text = " . ".join(
+            part
+            for part in (
+                char.invariants,
+                state.description if state is not None else "",
+                " . ".join(state.accessories) if state is not None else "",
+            )
+            if part
+        )
+        locked = _identity_modifiers(locked_text)
+        for noun, kinds in locked.items():
+            seen = prose.get(noun)
+            if not seen:
+                continue
+            for kind, values in kinds.items():
+                said = seen.get(kind)
+                if said and not (said & values):
+                    locked_words = "/".join(sorted(values))
+                    said_words = "/".join(sorted(said))
+                    who = char.name or char_id or "character"
+                    issues.append(
+                        LintIssue(
+                            rule="identity_token_drift",
+                            severity="warning",
+                            shot_id=shot.id,
+                            modality="still",
+                            message=(
+                                f"{who}'s locked {noun!r} is {locked_words} but the "
+                                f"still prose says {said_words}; repeat the locked "
+                                "wording verbatim."
+                            ),
+                            snippet=f"{noun}: {locked_words} -> {said_words}",
+                        )
+                    )
+    return issues
+
+
 def detect_wardrobe_look_mismatch(
     manifest: Manifest,
     shot: Shot,
@@ -1566,6 +1729,8 @@ def lint_shot_prompts(
                 snippet=f"{cur_wardrobe}->{target_wardrobe} ({garment})",
             )
         )
+
+    issues.extend(check_identity_token_lock(manifest, shot))
 
     eff_framing = (
         shot.spec.framing

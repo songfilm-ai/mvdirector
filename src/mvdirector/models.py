@@ -3272,11 +3272,39 @@ class WardrobeState(StrictModel):
     description: str = Field(
         description="Everything worn in this state, including what is absent (e.g. 'no cape')."
     )
+    accessories: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Removable items that exist ONLY in this state (hairpins, a coat, a hat). Shots in "
+            "other states negate them. Permanent traits belong in Character.invariants."
+        ),
+    )
 
     @field_validator("id")
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_safe_id(value, "wardrobe state id")
+
+    @field_validator("accessories", mode="before")
+    @classmethod
+    def _clean_accessories(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            text = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+            text = " ".join(text.split())[:60].strip(" ,.;")
+            if text and text.casefold() not in seen and len(cleaned) < 8:
+                seen.add(text.casefold())
+                cleaned.append(text)
+        return cleaned
 
 
 PANEL_NAMES = ("front", "profile", "three_quarter", "face")

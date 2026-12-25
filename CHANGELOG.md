@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **State-bound wardrobe accessories** (`models.py`, `planning/accessories.py`, `planning/planner.py`, `planning/prompts.py`, `generation/runner.py`, `qc/vision.py`, `planning/prompt_lint.py`): `WardrobeState.accessories` is a new field (default empty; `schemas/manifest.schema.json` regenerated) for removable items worn only in one state. Permanent traits stay in `Character.invariants`.
+  - **Planning:** the bible LLM fills `accessories` through `WardrobeReply.accessories`.
+  - **Still negatives:** these include other states' accessories, with the previous shot's state first and at most 6.
+  - **Vision QC:** the spec gains an "accessory bleed" `Must NOT be visible` line.
+  - **Lint:** the new `identity_token_drift` rule (warning, via `check_identity_token_lock`) flags still prose that contradicts a locked identity token's color, width or measurement.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
