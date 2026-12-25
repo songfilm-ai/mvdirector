@@ -2240,6 +2240,10 @@ def _enforce_max_broll_share(shots: list[Shot], max_broll_share: float) -> None:
         broll_dur -= shot.duration
 
 
+# Above this share of lip-sync shots, "polyphony" is stacked production on one lead vocal.
+_POLYPHONY_MAX_DEMOTE_SHARE = 0.5
+
+
 def _route_polyphonic_overlap(
     shots: list[Shot],
     analysis: Analysis,
@@ -2265,6 +2269,7 @@ def _route_polyphonic_overlap(
         )
         return 0
     demoted: list[str] = []
+    candidates: list[Shot] = []
     for shot in shots:
         if shot.type is not ShotType.LIPSYNC or shot.duration <= 0.0:
             continue
@@ -2280,6 +2285,19 @@ def _route_polyphonic_overlap(
             continue
         if _is_hook_section(shot.section):
             continue
+        candidates.append(shot)
+    lipsync_total = sum(1 for s in shots if s.type is ShotType.LIPSYNC)
+    if candidates and len(candidates) > _POLYPHONY_MAX_DEMOTE_SHARE * lipsync_total:
+        # Overlap over most of the vocal is a production choice (stacked doubles/harmonies on one
+        # lead), not two singers trading lines: keep the performance on-mouth.
+        log.info(
+            "Polyphonic overlap on %d of %d lip-sync shots reads as stacked vocals of one lead; "
+            "keeping them on-mouth.",
+            len(candidates),
+            lipsync_total,
+        )
+        return 0
+    for shot in candidates:
         shot.type = ShotType.PERFORMANCE
         shot.lock_mouth = True
         shot.fallback_from = ShotType.LIPSYNC

@@ -103,6 +103,15 @@ def test_solo_lipsync_over_overlap_becomes_mouth_locked_performance() -> None:
         assert by_id[sid].type is ShotType.LIPSYNC, sid
 
 
+def test_overlap_across_most_of_the_vocal_is_stacked_production_not_demoted() -> None:
+    # Doubled/stacked lead vocals register as polyphony almost everywhere; one singer still
+    # sings, so the performance must stay on-mouth instead of losing most lip-sync shots.
+    shots = [_shot(f"s{i:03d}", i * 4.0, i * 4.0 + 4.0, section=f"Verse {i}") for i in range(5)]
+    analysis = _analysis([TimeSpan(start=0.0, end=20.0)])
+    assert planner._route_polyphonic_overlap(shots, analysis, {}, min_overlap=0.4) == 0
+    assert all(s.type is ShotType.LIPSYNC for s in shots)
+
+
 def test_mapped_duet_is_left_to_the_singing_together_path() -> None:
     shots = [_shot("s001", 0.0, 4.0, section="Bridge")]
     analysis = _analysis([TimeSpan(start=0.0, end=4.0)])
