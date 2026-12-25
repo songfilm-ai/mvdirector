@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Section continuity lock** (`planning/section_lock.py`, `planning.section_continuity_lock`, default on): after shots are directed, consecutive shots of one section hold one bible-declared set, one key-light color temperature and, on exterior sets, one camera side. Typed fields only (`SetDesign.sections`, `LightingPolarity` → `ColorTemperature`, `Shot.camera_side`); flashbacks and sets declared for any section are untouched. New prompt-lint warnings `section_set_teleport`, `section_lighting_whiplash` and `section_weather_mismatch` report what the lock cannot decide.
+- **`SetDesign.weather`** (`dry`, `post_rain_wet`, `raining`, `snowing`, `foggy`): rendered identically on every shot of an exterior set, with its effect on the performer on close-ups. The bible reply now also carries each set's typed `lighting_polarity` (loose values such as "Golden Hour" are coerced; unknown values become `null`).
+
+### Changed
+
+- **Unplated face-led close-ups** render `Setting: <set name>, background softly out of focus` instead of the set's full wide description. Medium close-ups and wider are unchanged.
+- **Bible prompt** asks for per-set `lighting_polarity` and exterior `weather`, one set per section unless intercut, and real-world shootable scale with fixed landmarks on one screen side for realistic styles.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

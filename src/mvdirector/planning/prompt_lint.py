@@ -30,6 +30,7 @@ from mvdirector.models import (
 )
 from mvdirector.planning.age import AgeBand, age_band_from_text
 from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE, _FRAMING_PHRASES
+from mvdirector.planning.section_lock import find_section_continuity_breaks
 from mvdirector.planning.telemetry import compute_vocal_coverage
 
 if TYPE_CHECKING:
@@ -1680,6 +1681,17 @@ def lint_manifest_prompts(
                             snippet=f"{cursor:.1f}s-{vw_end:.1f}s",
                         )
                     )
+
+    for brk in find_section_continuity_breaks(manifest):
+        report.issues.append(
+            LintIssue(
+                rule=brk.rule,
+                severity="warning",
+                shot_id=brk.shot_id,
+                modality="manifest",
+                message=brk.message,
+            )
+        )
 
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
 
