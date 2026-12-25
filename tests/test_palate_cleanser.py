@@ -94,29 +94,36 @@ def _contiguous(shots: list[Shot]) -> bool:
     return all(abs(a.end - b.start) < 1e-6 for a, b in zip(shots, shots[1:]))
 
 
-def test_wardrobe_change_inserts_a_two_second_cutaway_before_the_new_state() -> None:
+def test_wardrobe_change_carves_the_cutaway_from_the_previous_performance_tail() -> None:
     shots = [_shot("s001", 0.0, 6.0), _shot("s002", 6.0, 12.0, wardrobe="night")]
     manifest = _manifest(shots)
     inserted = planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0))
     assert inserted == 1
-    ids = [s.id for s in manifest.shots]
-    assert ids == ["s001", "s002_pc", "s002"]
+    assert [s.id for s in manifest.shots] == ["s001", "s002_pc", "s002"]
     pc = manifest.shots[1]
     assert pc.type is ShotType.BROLL and pc.characters == [] and pc.character is None
-    assert (pc.start, pc.end) == (6.0, 8.0)
-    assert "brick loft" in pc.still_prompt
+    assert (pc.start, pc.end) == (4.0, 6.0)
+    assert manifest.shots[0].end == 4.0 and manifest.shots[2].start == 6.0
     assert pc.audio_slice.path == "assets/audio_slices/s002_pc.wav"
-    assert manifest.shots[2].start == 8.0 and manifest.shots[2].end == 12.0
     assert [s.index for s in manifest.shots] == [0, 1, 2]
-    assert _contiguous(manifest.shots)
-    assert manifest.shots[-1].end == 12.0
+    assert _contiguous(manifest.shots) and manifest.shots[-1].end == 12.0
 
 
-def test_cutaway_inherits_no_singer_state_and_takes_the_boundary_transition() -> None:
-    from mvdirector.models import ContinuityMode
-
+def test_after_a_lipsync_shot_the_cutaway_takes_the_next_shot_head() -> None:
     shots = [
-        _shot("s001", 0.0, 6.0),
+        _shot("s001", 0.0, 6.0, type=ShotType.LIPSYNC),
+        _shot("s002", 6.0, 12.0, wardrobe="night"),
+    ]
+    manifest = _manifest(shots)
+    assert planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0)) == 1
+    pc = manifest.shots[1]
+    assert (pc.start, pc.end) == (6.0, 8.0)
+    assert manifest.shots[0].end == 6.0 and manifest.shots[2].start == 8.0
+
+
+def test_cutaway_is_a_clean_set_plate_and_inherits_no_singer_state() -> None:
+    shots = [
+        _shot("s001", 0.0, 6.0, type=ShotType.LIPSYNC),
         _shot(
             "s002",
             6.0,
@@ -124,10 +131,8 @@ def test_cutaway_inherits_no_singer_state_and_takes_the_boundary_transition() ->
             wardrobe="night",
             lyrics="I walk alone tonight",
             sfx_path="assets/sfx/door.wav",
-            end_frame_path="assets/frames/s002_end.png",
             raw_override={"motion": "hand-written prompt"},
-            transition_in="flash",
-            continuity=ContinuityMode.CONTINUE,
+            visual_setup="B",
         ),
     ]
     manifest = _manifest(shots)
@@ -135,15 +140,83 @@ def test_cutaway_inherits_no_singer_state_and_takes_the_boundary_transition() ->
     pc, cur = manifest.shots[1], manifest.shots[2]
     assert not pc.lyrics and pc.sfx_path is None and pc.end_frame_path is None
     assert pc.raw_override is None and pc.vocal_dynamics is None and pc.wardrobe is None
-    assert pc.transition_in == "flash" and cur.transition_in is None
-    assert cur.continuity is ContinuityMode.CUT
-    # The singer's own state stays on the singer shot.
+    # Step-6 setup tier, not prose (the early-setup burnout check counts these).
+    assert pc.visual_setup == "B"
+    assert pc.framing is Framing.MEDIUM and pc.spec is not None
+    assert pc.spec.face_visibility is FaceVisibilityMode.NONE
+    assert pc.still_prompt and pc.still_prompt == pc.spec.still_scene
+    assert cur.continuity.value == "cut"
     assert cur.lyrics == "I walk alone tonight" and cur.sfx_path == "assets/sfx/door.wav"
     assert cur.raw_override is not None and cur.raw_override.motion == "hand-written prompt"
 
 
-def test_cut_snaps_back_to_a_beat() -> None:
+def test_chained_soft_and_media_locked_boundaries_are_skipped() -> None:
+    from mvdirector.models import ContinuityMode
+
+    for kw in (
+        {"transition_in": "flash"},
+        {"continuity": ContinuityMode.CONTINUE},
+    ):
+        shots = [_shot("s001", 0.0, 6.0), _shot("s002", 6.0, 12.0, wardrobe="night", **kw)]
+        assert planner._insert_palate_cleansers(_manifest(shots), _config(), _analysis(60.0)) == 0
+    # A donor pinned to a first-last frame or driving video keeps its full span.
+    shots = [
+        _shot("s001", 0.0, 6.0, end_frame_path="assets/frames/s001_end.png"),
+        _shot("s002", 6.0, 12.0, wardrobe="night", driving_video="assets/drive/s002.mp4"),
+    ]
+    assert planner._insert_palate_cleansers(_manifest(shots), _config(), _analysis(60.0)) == 0
+    # A gap between the shots is not a hard cut.
+    shots = [_shot("s001", 0.0, 5.0), _shot("s002", 6.0, 12.0, wardrobe="night")]
+    assert planner._insert_palate_cleansers(_manifest(shots), _config(), _analysis(60.0)) == 0
+
+
+def test_respects_max_broll_share_and_dedups_ids() -> None:
     shots = [_shot("s001", 0.0, 6.0), _shot("s002", 6.0, 12.0, wardrobe="night")]
+    assert (
+        planner._insert_palate_cleansers(
+            _manifest(shots), _config(max_broll_share=0.0), _analysis(60.0)
+        )
+        == 0
+    )
+    shots = [
+        _shot("s001", 0.0, 6.0),
+        _shot("s002", 6.0, 12.0, wardrobe="night"),
+        _shot("s002_pc", 12.0, 18.0),
+    ]
+    manifest = _manifest(shots)
+    assert planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0)) >= 1
+    ids = [s.id for s in manifest.shots]
+    assert len(ids) == len(set(ids)) and "s002_pc2" in ids
+
+
+def test_lipsync_donor_keeps_a_vocal_floor_and_its_timed_lyrics() -> None:
+    from mvdirector.models import LyricLine
+
+    shots = [
+        _shot("s001", 0.0, 6.0, type=ShotType.LIPSYNC),
+        _shot("s002", 6.0, 9.5, type=ShotType.LIPSYNC, wardrobe="night"),
+    ]
+    # 3.5s - 2s leaves 1.5s of singing: under the 2s floor, so no cutaway.
+    assert planner._insert_palate_cleansers(_manifest(shots), _config(), _analysis(60.0)) == 0
+    shots = [
+        _shot("s001", 0.0, 6.0, type=ShotType.LIPSYNC),
+        _shot("s002", 6.0, 12.0, type=ShotType.LIPSYNC, wardrobe="night", lyrics="a / b"),
+    ]
+    analysis = _analysis(60.0)
+    analysis.lyric_lines = [
+        LyricLine(text="a", start=6.2, end=7.4),
+        LyricLine(text="b", start=9.0, end=11.0),
+    ]
+    manifest = _manifest(shots)
+    assert planner._insert_palate_cleansers(manifest, _config(), analysis) == 1
+    assert manifest.shots[2].lyrics == "b"
+
+
+def test_cut_snaps_back_to_a_beat() -> None:
+    shots = [
+        _shot("s001", 0.0, 6.0, type=ShotType.LIPSYNC),
+        _shot("s002", 6.0, 12.0, wardrobe="night"),
+    ]
     manifest = _manifest(shots)
     planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0, beats=[6.0, 7.3, 9.0]))
     assert manifest.shots[1].end == 7.3
@@ -170,7 +243,7 @@ def test_hard_close_up_angle_switch_triggers() -> None:
 
 def test_locked_hook_and_short_shots_are_untouched() -> None:
     shots = [
-        _shot("s001", 0.0, 6.0),
+        _shot("s001", 0.0, 6.0, type=ShotType.LIPSYNC),
         _shot("s002", 6.0, 12.0, wardrobe="night", section="Chorus"),
         _shot("s003", 12.0, 18.0, wardrobe="day", user_locked_type=True),
         _shot("s004", 18.0, 20.5, wardrobe="night"),
@@ -178,6 +251,37 @@ def test_locked_hook_and_short_shots_are_untouched() -> None:
     manifest = _manifest(shots)
     assert planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0)) == 0
     assert [s.id for s in manifest.shots] == ["s001", "s002", "s003", "s004"]
+
+
+def test_ordinary_coverage_cuts_do_not_trigger() -> None:
+    def pair(fa, fb, va=None, vb=None):
+        a = _shot(
+            "s001",
+            0.0,
+            6.0,
+            framing=Framing.CLOSE_UP,
+            spec=ShotSpec(face_visibility=fa, camera_angle=va),
+        )
+        b = _shot(
+            "s002",
+            6.0,
+            12.0,
+            framing=Framing.CLOSE_UP,
+            spec=ShotSpec(face_visibility=fb, camera_angle=vb),
+        )
+        return planner._insert_palate_cleansers(_manifest([a, b]), _config(), _analysis(60.0))
+
+    F, T = FaceVisibilityMode.FRONTAL, FaceVisibilityMode.THREE_QUARTER
+    assert pair(F, T) == 0  # a 45-degree cut is normal close-up coverage
+    assert pair(T, T, CameraAnglePreset.EYE_LEVEL, None) == 0
+    assert pair(F, FaceVisibilityMode.REAR) == 1
+    assert pair(FaceVisibilityMode.SILHOUETTE, F) == 1
+    assert pair(T, T, CameraAnglePreset.LOW_ANGLE, CameraAnglePreset.OVERHEAD) == 1
+
+
+def test_unset_wardrobe_reads_as_the_first_declared_state() -> None:
+    shots = [_shot("s001", 0.0, 6.0, wardrobe=None), _shot("s002", 6.0, 12.0, wardrobe="night")]
+    assert planner._insert_palate_cleansers(_manifest(shots), _config(), _analysis(60.0)) == 1
 
 
 def test_share_cap_limits_conversions() -> None:
@@ -230,6 +334,59 @@ def test_hero_vocal_extreme_angles_are_anchored() -> None:
     assert locked.spec is not None and locked.spec.face_visibility is FaceVisibilityMode.REAR
 
 
+def test_anchoring_only_changes_the_extreme_part_and_frontal_for_duets() -> None:
+    angle_only = _shot(
+        "s001",
+        0.0,
+        5.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        spec=ShotSpec(
+            face_visibility=FaceVisibilityMode.FRONTAL,
+            camera_angle=CameraAnglePreset.OVER_THE_SHOULDER,
+        ),
+    )
+    duet = _shot(
+        "s002",
+        5.0,
+        10.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.MEDIUM_CLOSE,
+        singers=["a", "b"],
+        spec=ShotSpec(face_visibility=FaceVisibilityMode.PROFILE),
+    )
+    raw = _shot(
+        "s003",
+        10.0,
+        15.0,
+        type=ShotType.LIPSYNC,
+        framing=Framing.CLOSE_UP,
+        raw_override={"still": "my own prompt", "bypass_structured_render": True},
+        spec=ShotSpec(face_visibility=FaceVisibilityMode.REAR),
+    )
+    assert planner._anchor_hero_vocal_angles([angle_only, duet, raw], 2.5) == 2
+    assert angle_only.spec is not None
+    assert angle_only.spec.face_visibility is FaceVisibilityMode.FRONTAL
+    assert angle_only.camera_angle == "eye-level frontal"
+    assert duet.spec is not None and duet.spec.face_visibility is FaceVisibilityMode.FRONTAL
+    assert raw.spec is not None and raw.spec.face_visibility is FaceVisibilityMode.REAR
+
+
+def test_config_rejects_booleans_for_numbers_and_strings_for_the_flag() -> None:
+    import pydantic
+    import pytest
+
+    for field in (
+        "palate_cleanser_seconds",
+        "palate_cleanser_max_share",
+        "hero_vocal_max_extreme_angle_seconds",
+    ):
+        with pytest.raises(pydantic.ValidationError):
+            PlanningConfig(**{field: True})
+    with pytest.raises(pydantic.ValidationError):
+        PlanningConfig(palate_cleanser="yes")
+
+
 def test_config_is_off_by_default() -> None:
     cfg = PlanningConfig()
     assert cfg.palate_cleanser is False
@@ -243,3 +400,28 @@ def test_manifest_with_cutaway_round_trips() -> None:
     planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0))
     again = Manifest.model_validate_json(manifest.model_dump_json())
     assert [s.id for s in again.shots] == ["s001", "s002_pc", "s002"]
+
+
+def test_direct_manifest_shots_gives_cutaways_roles_and_lint_clean_prompts(
+    analysis: Analysis, monkeypatch: Any
+) -> None:
+    """End to end: the pass runs inside shot direction, before role inference and prompt lint."""
+    from mvdirector.planning.planner import build_treatment, direct_manifest_shots
+    from mvdirector.planning.prompt_lint import lint_manifest_prompts
+
+    config = ProjectConfig()
+    config.planning = PlanningConfig(palate_cleanser=True, palate_cleanser_max_share=0.3)
+    # Force a trigger at every eligible boundary: this test is about where the pass runs.
+    monkeypatch.setattr(planner, "_palate_trigger", lambda *_: "wardrobe")
+    lyrics = "[Verse 1]\nwalking through the rain\n[Chorus]\nlights across the water"
+    treatment = build_treatment(config, analysis, lyrics, "Moody film", llm=None)
+    manifest = direct_manifest_shots(treatment, config, analysis, lyrics, "Moody film", llm=None)
+    cutaways = [s for s in manifest.shots if "_pc" in s.id]
+    assert cutaways, [(s.id, s.type, s.duration) for s in manifest.shots]
+    for pc in cutaways:
+        assert pc.type is ShotType.BROLL
+        assert pc.image_role is not None and pc.video_role is not None
+    assert _contiguous(manifest.shots)
+    report = lint_manifest_prompts(manifest, analysis=analysis)
+    pc_errors = [i for i in report.issues if i.severity == "error" and "_pc" in (i.shot_id or "")]
+    assert pc_errors == []

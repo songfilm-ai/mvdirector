@@ -105,6 +105,7 @@ from mvdirector.planning.resolver import (
     parse_face_visibility,
 )
 from mvdirector.planning.segmenter import (
+    _lyrics_between,
     dominant_voice,
     editorial_lock_spans,
     frames_for,
@@ -1556,17 +1557,6 @@ def direct_manifest_shots(
         solo_vocals=solo_vocals,
         prompt_event_sink=prompt_event_sink,
     )
-    if video_style is not VideoStyle.VISUAL and config.planning.palate_cleanser:
-        anchored = _anchor_hero_vocal_angles(
-            manifest.shots, config.planning.hero_vocal_max_extreme_angle_seconds
-        )
-        inserted = _insert_palate_cleansers(manifest, config, analysis)
-        if anchored or inserted:
-            log.info(
-                "Palate cleansers: %d cutaway(s) inserted, %d hero vocal angle(s) anchored.",
-                inserted,
-                anchored,
-            )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
     lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
     if (
@@ -3464,12 +3454,32 @@ def _recompute_shot_timing(
 
 
 _CLOSE_FRAMINGS = (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
-_EXTREME_FACE_VIEWS = (FaceVisibilityMode.PROFILE, FaceVisibilityMode.REAR)
+# Hero-vocal views worth re-anchoring. SILHOUETTE is a deliberate look, so it is left alone.
+_ANCHOR_FACE_VIEWS = (
+    FaceVisibilityMode.PROFILE,
+    FaceVisibilityMode.REAR,
+    FaceVisibilityMode.OBSCURED,
+)
 _EXTREME_ANGLES = (
     CameraAnglePreset.OVERHEAD,
     CameraAnglePreset.WORMS_EYE,
     CameraAnglePreset.DUTCH_TILT,
+    CameraAnglePreset.OVER_THE_SHOULDER,
 )
+# Yaw of each readable face view; a switch of 90 degrees or more is a hard cut for identity.
+_FACE_YAW = {
+    FaceVisibilityMode.FRONTAL: 0,
+    FaceVisibilityMode.THREE_QUARTER: 45,
+    FaceVisibilityMode.PROFILE: 90,
+    FaceVisibilityMode.REAR: 180,
+}
+_HIDDEN_FACES = (FaceVisibilityMode.SILHOUETTE, FaceVisibilityMode.OBSCURED)
+_LOW_ANGLES = (CameraAnglePreset.LOW_ANGLE, CameraAnglePreset.WORMS_EYE)
+_HIGH_ANGLES = (CameraAnglePreset.HIGH_ANGLE, CameraAnglePreset.OVERHEAD)
+# A lip-sync shot that donates its head to a cutaway keeps at least this much singing.
+_PALATE_LIPSYNC_FLOOR_SECONDS = 2.0
+# Below this a cutaway reads better tight than wide.
+_PALATE_WIDE_MIN_SECONDS = 1.5
 
 
 def _effective_framing(shot: Shot) -> Framing:
@@ -3478,164 +3488,246 @@ def _effective_framing(shot: Shot) -> Framing:
     return shot.framing
 
 
-def _angle_signature(shot: Shot) -> tuple[str, str, str]:
+def _anchor_hero_vocal_angle(shot: Shot, max_extreme_seconds: float) -> bool:
+    """Keep one long close lip-sync take on the strongest (frontal or three-quarter) view.
+
+    A ``LIPSYNC`` close-up or medium close-up longer than ``max_extreme_seconds`` whose spec asks
+    for a profile, rear or obscured face, or an overhead, worm's-eye, dutch or over-the-shoulder
+    angle, is re-anchored: the face view becomes three-quarter (frontal for a duet) and the angle
+    eye-level, each only when it was the extreme part. Creator-locked types and user-owned raw
+    prompts are left alone.
+    """
+    if (
+        shot.type is not ShotType.LIPSYNC
+        or shot.user_locked_type
+        or shot.spec is None
+        or (shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+        or shot.duration <= max_extreme_seconds
+        or _effective_framing(shot) not in _CLOSE_FRAMINGS
+    ):
+        return False
     spec = shot.spec
-    return (
-        spec.camera_angle.value if spec is not None and spec.camera_angle is not None else "",
-        spec.face_visibility.value if spec is not None and spec.face_visibility is not None else "",
-        " ".join((shot.camera_angle or "").lower().split()),
-    )
+    extreme_face = spec.face_visibility in _ANCHOR_FACE_VIEWS
+    extreme_angle = spec.camera_angle in _EXTREME_ANGLES
+    if not (extreme_face or extreme_angle):
+        return False
+    duet = len({s for s in shot.singers if s}) >= 2
+    face = spec.face_visibility
+    if extreme_face:
+        face = FaceVisibilityMode.FRONTAL if duet else FaceVisibilityMode.THREE_QUARTER
+    angle = CameraAnglePreset.EYE_LEVEL if extreme_angle else spec.camera_angle
+    update_shot_spec(shot, face_visibility=face, camera_angle=angle)
+    words = []
+    if angle is not None:
+        words.append("eye-level" if angle is CameraAnglePreset.EYE_LEVEL else angle.value)
+    if face is FaceVisibilityMode.FRONTAL:
+        words.append("frontal")
+    elif face is FaceVisibilityMode.THREE_QUARTER:
+        words.append("three-quarter")
+    if words:
+        shot.camera_angle = " ".join(w.replace("_", " ") for w in words)
+    return True
 
 
 def _anchor_hero_vocal_angles(shots: list[Shot], max_extreme_seconds: float) -> int:
-    """Keep long close lip-sync takes on the strongest (frontal or three-quarter) view.
+    """``_anchor_hero_vocal_angle`` over ``shots``; returns how many were anchored."""
+    return sum(_anchor_hero_vocal_angle(shot, max_extreme_seconds) for shot in shots)
 
-    A ``LIPSYNC`` close-up or medium close-up longer than ``max_extreme_seconds`` whose spec asks
-    for a profile/rear face view or an overhead, worm's-eye or dutch angle is re-anchored to an
-    eye-level three-quarter view. Shots with a creator-locked type are left alone.
+
+def _sharp_angle_switch(prev: Shot, cur: Shot) -> bool:
+    """A view change the eye reads as a jump: 90+ degrees of yaw, a face appearing from
+    silhouette/obscured, or a low angle against a high one. A 45-degree frontal to
+    three-quarter cut is ordinary coverage and does not count.
     """
-    anchored = 0
-    for shot in shots:
-        if (
-            shot.type is not ShotType.LIPSYNC
-            or shot.user_locked_type
-            or shot.spec is None
-            or shot.duration <= max_extreme_seconds
-            or _effective_framing(shot) not in _CLOSE_FRAMINGS
-        ):
-            continue
-        spec = shot.spec
-        extreme_face = spec.face_visibility in _EXTREME_FACE_VIEWS
-        extreme_angle = spec.camera_angle in _EXTREME_ANGLES
-        if not (extreme_face or extreme_angle):
-            continue
-        if extreme_face:
-            spec.face_visibility = FaceVisibilityMode.THREE_QUARTER
-        if extreme_angle:
-            spec.camera_angle = CameraAnglePreset.EYE_LEVEL
-        shot.camera_angle = "eye-level three-quarter"
-        anchored += 1
-    return anchored
+    fa = prev.spec.face_visibility if prev.spec is not None else None
+    fb = cur.spec.face_visibility if cur.spec is not None else None
+    if fa in _FACE_YAW and fb in _FACE_YAW and abs(_FACE_YAW[fa] - _FACE_YAW[fb]) >= 90:
+        return True
+    readable = (FaceVisibilityMode.FRONTAL, FaceVisibilityMode.THREE_QUARTER)
+    if (fa in _HIDDEN_FACES and fb in readable) or (fb in _HIDDEN_FACES and fa in readable):
+        return True
+    va = prev.spec.camera_angle if prev.spec is not None else None
+    vb = cur.spec.camera_angle if cur.spec is not None else None
+    return (va in _LOW_ANGLES and vb in _HIGH_ANGLES) or (va in _HIGH_ANGLES and vb in _LOW_ANGLES)
+
+
+def _palate_wardrobe_states(manifest: Manifest, shot: Shot) -> dict[str | None, str | None]:
+    """Visible character -> wardrobe state, with an unset state read as the first declared one."""
+    states: dict[str | None, str | None] = {}
+    for cid, char, state in manifest.visible_characters(shot):
+        states[cid] = state or (char.wardrobe_ids[0] if char.wardrobe_ids else None)
+    return states
 
 
 def _palate_trigger(manifest: Manifest, prev: Shot, cur: Shot) -> str | None:
-    """Why ``cur`` needs a cutaway before it: a wardrobe change or a hard close-up angle switch."""
+    """Why ``cur`` needs a cutaway before it: a wardrobe change or a sharp close angle switch."""
     if prev.type is ShotType.BROLL or cur.type is ShotType.BROLL:
         return None
     if not (prev.type.shows_singer and cur.type.shows_singer):
         return None
-    prev_states = {cid: state for cid, _, state in manifest.visible_characters(prev)}
-    for cid, _, state in manifest.visible_characters(cur):
-        if cid in prev_states and prev_states[cid] and state and prev_states[cid] != state:
+    prev_states = _palate_wardrobe_states(manifest, prev)
+    for cid, state in _palate_wardrobe_states(manifest, cur).items():
+        before = prev_states.get(cid)
+        if cid in prev_states and before and state and before != state:
             return "wardrobe"
     if (
         _effective_framing(prev) in _CLOSE_FRAMINGS
         and _effective_framing(cur) in _CLOSE_FRAMINGS
         and manifest.resolve_character_id(prev.character)
         == manifest.resolve_character_id(cur.character)
+        and _sharp_angle_switch(prev, cur)
     ):
-        a, b = _angle_signature(prev), _angle_signature(cur)
-        if any(a) and any(b) and a != b:
-            return "angle"
+        return "angle"
     return None
 
 
-def _palate_cleanser_shot(manifest: Manifest, cur: Shot, start: float, end: float) -> Shot:
-    scene = manifest.visual_bible.find_set(cur.setting)
-    place = (scene.description if scene is not None and scene.description else cur.setting) or ""
-    place = " ".join(place.split())[:160] or "the set"
-    still = (
-        f"Atmospheric cutaway in {place}: close environmental texture and soft practical light, "
-        "no people in frame."
+def _palate_media_locked(shot: Shot) -> bool:
+    """Shots whose motion is pinned to their full span (driving/previz video, first-last frame)."""
+    return bool(
+        shot.driving_video
+        or shot.previz_video
+        or shot.end_frame_path
+        or shot.requires_first_last_frame
     )
-    motion = "Slow drift across the textures of the set; light shifts gently."
-    shot_id = validate_safe_id(f"{cur.id}_pc", "shot id")
+
+
+def _palate_cleanser_shot(
+    manifest: Manifest, donor: Shot, start: float, end: float, shot_id: str
+) -> Shot:
+    """An uninhabited cutaway of ``donor``'s set, built from an allow-list of its fields."""
+    framing = Framing.MEDIUM_CLOSE if end - start < _PALATE_WIDE_MIN_SECONDS else Framing.MEDIUM
     # Built from an allow-list, never copied: the cutaway must not inherit the singer shot's
     # lyrics, end-frame lock, SFX, raw prompt override, vocal dynamics or review state.
-    return Shot(
+    shot = Shot(
         id=shot_id,
-        index=cur.index,
+        index=donor.index,
         start=start,
         end=end,
-        num_frames=cur.num_frames,
+        num_frames=donor.num_frames,
         type=ShotType.BROLL,
-        framing=Framing.WIDE,
-        section=cur.section,
-        setting=cur.setting,
-        chapter_id=cur.chapter_id,
-        intensity=cur.intensity,
-        palette_mode=cur.palette_mode,
-        is_flashback=cur.is_flashback,
-        transition_in=cur.transition_in,
-        still_prompt=still,
-        motion_prompt=motion,
-        visual_setup="atmospheric cutaway: environmental texture, hands, silhouette or "
-        f"wide plate of {cur.setting or 'the set'}",
+        framing=framing,
+        section=donor.section,
+        setting=donor.setting,
+        chapter_id=donor.chapter_id,
+        intensity=donor.intensity,
+        palette_mode=donor.palette_mode,
+        is_flashback=donor.is_flashback,
+        visual_setup=donor.visual_setup,
+        still_prompt="",
+        motion_prompt="",
         audio_slice=AudioSlice(
             path=f"assets/audio_slices/{shot_id}.wav",
             start=round(start, 3),
             end=round(end, 3),
             head_handle=0.0,
         ),
-        still=AssetState(attempts_allowed=cur.still.attempts_allowed),
-        video=AssetState(attempts_allowed=cur.video.attempts_allowed),
+        still=AssetState(attempts_allowed=donor.still.attempts_allowed),
+        video=AssetState(attempts_allowed=donor.video.attempts_allowed),
+    )
+    apply_rule_based_cutaway(
+        shot, manifest.visual_bible, preferred_framing=framing, characters=manifest.characters
+    )
+    # update_shot_spec keeps shot.framing and the rendered prompts in step with the spec.
+    update_shot_spec(shot, framing=framing, is_tight_insert=False)
+    return shot
+
+
+def _palate_donor_ok(shot: Shot, target: float) -> bool:
+    floor = _PALATE_LIPSYNC_FLOOR_SECONDS if shot.type is ShotType.LIPSYNC else 1.0
+    return (
+        not shot.user_locked_type
+        and not _is_hook_section(shot.section)
+        and not shot.coverage_group
+        and not _palate_media_locked(shot)
+        and shot.duration >= target + floor
     )
 
 
 def _insert_palate_cleansers(manifest: Manifest, config: ProjectConfig, analysis: Analysis) -> int:
-    """Split a short b-roll cutaway off the start of shots that follow a hard transition.
+    """Insert a short b-roll cutaway at hard transitions (wardrobe change, sharp angle switch).
 
-    Triggers are a wardrobe change on a character visible in both shots, or a close-up/medium
-    close-up angle switch on the same character. The cutaway takes the first
-    ``palate_cleanser_seconds`` of the shot (snapped back to a beat, never under 1s), so total
-    duration and every other cut stay put. Chorus/hook shots, creator-locked shots and shots too
-    short to keep 1s after the split are skipped, and conversion stops at
-    ``palate_cleanser_max_share`` of the song.
+    The cutaway is carved out of a neighbour so total duration and every other cut stay put:
+    the tail of the previous shot when it is a non-lip-sync performance (no singing lost),
+    otherwise the head of the next shot (a lip-sync shot keeps at least 2s). The cut snaps to a
+    beat and leaves the donor at least 1s. Only contiguous hard cuts qualify: chained
+    (``continue``) shots, blend/flash transitions, chorus/hook shots, creator-locked and
+    coverage shots, and shots pinned to driving/previz video or first-last frames are skipped.
+    Conversion stops at ``palate_cleanser_max_share`` of the song and never pushes b-roll past
+    ``max_broll_share``. Timed lyrics are re-read for the shortened shot.
     """
     planning = config.planning
-    budget = max(0.0, planning.palate_cleanser_max_share) * max(0.0, analysis.duration)
+    song = max(0.0, analysis.duration)
+    budget = max(0.0, planning.palate_cleanser_max_share) * song
+    broll_cap = (
+        planning.max_broll_share * song if planning.max_broll_share is not None else float("inf")
+    )
+    broll_used = sum(s.duration for s in manifest.shots if s.type is ShotType.BROLL)
     target = planning.palate_cleanser_seconds
+    timed_lyrics = any(line.start is not None for line in analysis.lyric_lines)
+    taken_ids = {s.id for s in manifest.shots}
+    created: list[Shot] = []
     used = 0.0
     out: list[Shot] = []
-    inserted = 0
     shots = manifest.shots
     for idx, cur in enumerate(shots):
-        prev = shots[idx - 1] if idx > 0 else None
-        reason = _palate_trigger(manifest, prev, cur) if prev is not None else None
+        prev = out[-1] if out else None
         if (
-            reason is None
-            or cur.user_locked_type
-            or _is_hook_section(cur.section)
-            or cur.duration < target + 1.0
-            or cur.coverage_group
+            prev is None
+            or idx == 0
+            or abs(prev.end - cur.start) > 1e-3
+            or cur.continuity is ContinuityMode.CONTINUE
+            or (cur.transition_in not in (None, "", "cut"))
+            or _palate_trigger(manifest, prev, cur) is None
         ):
             out.append(cur)
             continue
-        cut = cur.start + target
-        beats = [b for b in analysis.beats if cur.start + 1.0 <= b <= cur.start + target + 1e-6]
-        if beats:
-            cut = max(beats)
-        length = cut - cur.start
-        if used + length > budget + 1e-6:
+        from_prev = prev.type is ShotType.PERFORMANCE and _palate_donor_ok(prev, target)
+        donor = prev if from_prev else cur
+        if not from_prev and not _palate_donor_ok(cur, target):
             out.append(cur)
             continue
-        out.append(_palate_cleanser_shot(manifest, cur, cur.start, cut))
-        _recompute_shot_timing(cur, cut, cur.end, config.video, analysis.duration)
-        # The boundary transition now belongs to the cutaway, and the shot no longer follows
-        # its old neighbour, so it must not chain from (or end-lock against) a b-roll plate.
-        cur.transition_in = None
-        cur.continuity = ContinuityMode.CUT
-        out.append(cur)
+        if from_prev:
+            lo, hi = donor.end - target, donor.end - 1.0
+            beats = [b for b in analysis.beats if lo - 1e-6 <= b <= hi]
+            start, end = (min(beats) if beats else lo), donor.end
+        else:
+            lo, hi = donor.start + 1.0, donor.start + target
+            beats = [b for b in analysis.beats if lo <= b <= hi + 1e-6]
+            start, end = donor.start, (max(beats) if beats else hi)
+        length = end - start
+        if used + length > budget + 1e-6 or broll_used + length > broll_cap + 1e-6:
+            out.append(cur)
+            continue
+        base_id = f"{cur.id}_pc"
+        shot_id, n = base_id, 2
+        while shot_id in taken_ids:
+            shot_id, n = f"{base_id}{n}", n + 1
+        shot_id = validate_safe_id(shot_id, "shot id")
+        taken_ids.add(shot_id)
+        pc = _palate_cleanser_shot(manifest, donor, start, end, shot_id)
+        if from_prev:
+            _recompute_shot_timing(prev, prev.start, start, config.video, analysis.duration)
+        else:
+            _recompute_shot_timing(cur, end, cur.end, config.video, analysis.duration)
+            # The boundary now belongs to the cutaway; the shot no longer follows its old
+            # neighbour, so it must not chain from (or end-lock against) a b-roll plate.
+            pc.transition_in = cur.transition_in
+            cur.transition_in = None
+            cur.continuity = ContinuityMode.CUT
+        if timed_lyrics:
+            donor.lyrics = _lyrics_between(analysis, donor.start, donor.end)
+        out.extend([pc, cur])
+        created.append(pc)
         used += length
-        inserted += 1
-        log.debug("Palate cleanser before %s (%s, %.2fs)", cur.id, reason, length)
-    if inserted:
+        broll_used += length
+        log.debug("Palate cleanser %s (%.2fs, from %s)", shot_id, length, donor.id)
+    if created:
         for i, shot in enumerate(out):
             shot.index = i
-            if shot.id.endswith("_pc"):
-                _recompute_shot_timing(shot, shot.start, shot.end, config.video, analysis.duration)
+        for pc in created:
+            _recompute_shot_timing(pc, pc.start, pc.end, config.video, analysis.duration)
         manifest.shots = out
-    return inserted
+    return len(created)
 
 
 def _clean_companion_character_name(raw_name: str) -> str:
@@ -6142,6 +6234,17 @@ def _direct_shots(
                 if mentioned_id not in visible_ids:
                     visible_ids.append(mentioned_id)
 
+            if (
+                shot.type is ShotType.LIPSYNC
+                and config.planning.palate_cleanser
+                and config.planning.video_style is not VideoStyle.VISUAL
+                and _anchor_hero_vocal_angle(
+                    shot, config.planning.hero_vocal_max_extreme_angle_seconds
+                )
+            ):
+                # Before the non-facial demotion below: an anchored hero take is facial again.
+                log.info("%s: hero vocal anchored to a frontal/three-quarter view", shot.id)
+
             if shot.type is ShotType.LIPSYNC:
                 other_lipsync = any(
                     s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
@@ -6332,6 +6435,15 @@ def _direct_shots(
         creative_by_id,
         synthetic_ids=split_companion_ids,
     )
+    if (
+        config.planning.palate_cleanser
+        and config.planning.video_style is not VideoStyle.VISUAL
+        and analysis is not None
+    ):
+        # Before role inference and prompt repair/lint, so the cutaways get both.
+        inserted = _insert_palate_cleansers(manifest, config, analysis)
+        if inserted:
+            log.info("Palate cleansers: %d cutaway(s) inserted.", inserted)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
         if shot.type is ShotType.LIPSYNC:
