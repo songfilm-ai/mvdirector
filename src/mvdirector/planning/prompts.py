@@ -1636,17 +1636,43 @@ _UPBEAT_MOOD_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_UPBEAT_RE = re.compile(
-    r"\b(?:no|without|never|not)\s+(?:joy|joyful|happy|cheerful|smiling|smiles?|laughing)\b",
+    r"\b(?:no|without|never|not|nor)\s+(?:(?:a|any|even\s+a)\s+)?"
+    r"(?:(?:faint|slight|small|wide|big|broad|toothy|forced|bright|cheerful)\s+)?"
+    r"(?:joy|joyful|happy|cheerful|smiling|smiles?|grins?|grinning|laughing)\b",
     re.IGNORECASE,
 )
-_SMILE_RE = re.compile(r"\bsmil(?:e|es|ing)\b", re.IGNORECASE)
+_SMILE_RE = re.compile(r"\bsmil(?:e|es|ed|ing)\b|\bgrin(?:s|ned|ning)?\b", re.IGNORECASE)
+
+
+def prose_requests_smile(*texts: str | None) -> bool:
+    """True when any shot prose asks for an unnegated smile or grin ("a faint smile")."""
+    joined = " ".join(t for t in texts if t)
+    if not joined.strip():
+        return False
+    return bool(_SMILE_RE.search(_NEGATED_UPBEAT_RE.sub("", joined)))
+
+
+def shot_requests_smile(shot: Shot) -> bool:
+    """Whether the shot asks for a smile: the typed ``spec.smile_intended`` decides when set.
+
+    Prose is only a fallback for unset specs, because phrasings like "fights back a smile" or
+    "the smile fades" mention a smile without asking for one.
+    """
+    spec = shot.spec
+    if spec is not None and spec.smile_intended is not None:
+        return bool(spec.smile_intended)
+    return prose_requests_smile(
+        shot.still_prompt,
+        shot.motion_prompt,
+        spec.still_scene if spec is not None else "",
+        spec.motion_action if spec is not None else "",
+    )
 
 
 def is_somber_vocal_mood(manifest: Manifest, shot: Shot) -> bool:
     shot_text = f"{shot.still_prompt or ''} {shot.motion_prompt or ''}"
-    # Explicit unnegated smile in shot prose opts out of somber smile suppression.
-    cleaned_shot = _NEGATED_UPBEAT_RE.sub("", shot_text)
-    if _SMILE_RE.search(cleaned_shot):
+    # An explicit smile request opts out of somber smile suppression.
+    if shot_requests_smile(shot):
         return False
 
     # Check shot's own section beat emotion first (supports dark-to-light arcs).

@@ -51,6 +51,7 @@ from mvdirector.planning.prompts import (
     merged_learned_rules,
     scrub_frontal_facial_details,
     scrub_lower_body_wardrobe,
+    shot_requests_smile,
     uses_fallback_wardrobe_sheet,
 )
 from mvdirector.planning.prompts import (
@@ -1149,7 +1150,8 @@ def _build_shot_dynamic_spec(
     ]
     if tone_bits:
         lines.append(f"Emotional tone: {' / '.join(dict.fromkeys(tone_bits))}")
-    if shot.type is ShotType.LIPSYNC and eff_compiled.somber_vocal_mood:
+    smile_requested = shot_requests_smile(shot)
+    if shot.type is ShotType.LIPSYNC and eff_compiled.somber_vocal_mood and not smile_requested:
         if eff_kind is AssetKind.STILL:
             lines.append(
                 "Expression register (Frame 1 still): grave/solemn vocal mood — keep the "
