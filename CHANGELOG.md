@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Empty-scene `performance` shots become b-roll** (`planning/planner.py`): new `reconcile_empty_performance_shot` converts a `performance` shot with `face_visibility: none` and no performer, cast member or person in its still or motion prompt to uninhabited `broll`, clearing cast, singers, wardrobe and the mouth lock. Previously only still prompts that passed the narrower empty-scene heuristic were converted, so some faceless, empty shots still rendered with an invented singer. User-locked types and the cutaway-run limit are respected.
+- **Close-ups no longer crop marching or hip-level instruments** (`planning/planner.py`): `reconcile_shot_framing_from_prompt` widens a `close_up` singer shot that stages marching/parading/high-stepping or waist/hip-level instrument playing to `medium` (lip-sync shots up to `lipsync_widest_framing`). `detect_framing_contradictions` reports these as `closeup_spatial_locomotion`. Explicit close-up prompts are kept.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

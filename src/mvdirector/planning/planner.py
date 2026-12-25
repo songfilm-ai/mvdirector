@@ -7132,6 +7132,65 @@ def reconcile_empty_scene_lipsync_shot(
     return True
 
 
+_EMPTY_PERFORMANCE_PEOPLE_RE = re.compile(
+    r"\b(?:dancers?|figures?|silhouettes?|someone|somebody|people|crowd|audience|"
+    r"onlookers?|bodies|body|hands?|arms?|feet|legs?|faces?|shadow\s+of\s+(?:a|the)\s+\w+)\b",
+    re.IGNORECASE,
+)
+
+
+def reconcile_empty_performance_shot(
+    shot: Shot,
+    *,
+    characters: dict[str, Character] | None = None,
+    raw_still: str | None = None,
+    raw_motion: str | None = None,
+) -> bool:
+    """Convert a faceless ``PERFORMANCE`` shot that names no performer into uninhabited ``BROLL``.
+
+    The planner can return a PERFORMANCE shot whose ``face_visibility`` is ``none`` and whose
+    still and motion prose never mention a performer, cast member, or person (an empty stage, a
+    rain-streaked window). Rendering that as a performance still forces the image model to invent
+    a singer, so convert it deterministically and drop the cast, wardrobe and mouth lock.
+    """
+    if shot.type is not ShotType.PERFORMANCE or shot.user_locked_type:
+        return False
+    spec = getattr(shot, "spec", None)
+    if spec is None or spec.face_visibility is not FaceVisibilityMode.NONE:
+        return False
+    still = (raw_still if raw_still is not None else shot.still_prompt or "").strip()
+    motion = (raw_motion if raw_motion is not None else shot.motion_prompt or "").strip()
+    if not still:
+        return False
+    for text in (still, motion):
+        if not text:
+            continue
+        positive = _strip_possessive_object_owners(_strip_negated_cast_phrases(text))
+        if (
+            _broll_mentions_people(text, characters, framing=shot.framing)
+            or _broll_mentions_cast(text, characters)
+            or _PERFORMER_CUE_RE.search(positive)
+            or _PLURAL_PEOPLE_CUE_RE.search(positive)
+            or _EMPTY_PERFORMANCE_PEOPLE_RE.search(_INANIMATE_FIGURE_RE.sub("", positive))
+        ):
+            return False
+    log.info(
+        "%s: performance shot has no visible face and no performer in its prompts; "
+        "converting to uninhabited broll",
+        shot.id,
+    )
+    shot.type = ShotType.BROLL
+    shot.character = None
+    shot.characters = []
+    shot.singers = []
+    shot.wardrobe = None
+    shot.character_wardrobes = {}
+    shot.lock_mouth = False
+    shot.requires_audio_input = False
+    update_shot_spec(shot, face_visibility=FaceVisibilityMode.NONE, mouth_state=MouthStateMode.NONE)
+    return True
+
+
 def reconcile_lipsync_non_face_shot(shot: Shot, *, has_other_lipsync: bool) -> bool:
     """Demote an impossible non-facial ``LIPSYNC`` shot to mouth-locked ``PERFORMANCE``.
 
@@ -7357,6 +7416,51 @@ _FULL_BODY_LOCOMOTION_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+# Marching / parading and waist- or hip-level instrument playing need the body in frame; a
+# close-up crops them into a jerky torso fragment (Round 17 UAT #7).
+_MARCHING_LOCOMOTION_RE = re.compile(
+    r"(?<!\bnot )(?<!\bno )(?<!\bnever )\b(?:"
+    r"march(?:es|ing)?(?!\s+(?:band|music|beat|rhythm|tempo|drum|anthem)\b)|"
+    r"parad(?:es|ing)|high[\s-]?step(?:s|ping)?|goose[\s-]?step(?:s|ping)?|"
+    r"strut(?:s|ting)|"
+    r"(?:walking|striding|stepping)\s+in\s+(?:step|formation|time|lockstep)"
+    r")\b",
+    re.IGNORECASE,
+)
+_HIP_INSTRUMENT = (
+    r"(?:guitar|bass|banjo|ukulele|uke|mandolin|keytar|accordion|snare(?:\s+drum)?|"
+    r"bass\s+drum|tenor\s+drums?|marching\s+drum|drums?|tuba|sousaphone|cymbals?|"
+    r"glockenspiel|lyre|tambourine|concertina)"
+)
+_HIP_LEVEL_INSTRUMENT_RE = re.compile(
+    r"\b(?:"
+    r"(?:strum(?:s|ming)?|pluck(?:s|ing)?|slap(?:s|ping)?|thump(?:s|ing)?|"
+    r"pound(?:s|ing)?|beat(?:s|ing)?|drum(?:s|ming)?|bang(?:s|ing)?|"
+    r"rattl(?:es|ing)|squeez(?:es|ing))\s+(?:on\s+)?"
+    r"(?:(?:the|a|an|his|her|their)\s+)?(?:[a-z-]+\s+){0,2}?"
+    rf"{_HIP_INSTRUMENT}"
+    rf"|{_HIP_INSTRUMENT}\s+(?:[a-z-]+\s+){{0,2}}?"
+    r"(?:slung|strapped|held|resting|hanging|harnessed|braced)\s+(?:low\s+)?"
+    r"(?:at|on|across|against|over|around|from)\s+(?:(?:his|her|their|the)\s+)?"
+    r"(?:hips?|waist|belly|stomach|torso|thigh)"
+    rf"|{_HIP_INSTRUMENT}\s+(?:[a-z-]+\s+){{0,2}}?at\s+(?:his|her|their|the)\s+(?:hips?|waist)"
+    r")\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_TIGHT_ANCHOR_RE = re.compile(
+    r"\b(?:close[\s-]?up|head[\s-]+and[\s-]+shoulders|portrait|face\s+fills|"
+    r"tight\s+on\s+(?:his|her|their|the)\s+face)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_body_level_action(raw_prompt: str) -> bool:
+    """True when the prompt stages marching or waist/hip-level instrument playing."""
+    return bool(
+        _MARCHING_LOCOMOTION_RE.search(raw_prompt) or _HIP_LEVEL_INSTRUMENT_RE.search(raw_prompt)
+    )
+
+
 _CLOSEUP_FACE_ANCHOR_RE = re.compile(
     r"\b(?:close[\s-]?up|head[\s-]+and[\s-]+shoulders|portrait|face\s+fills|"
     r"eyes?|lips?|cheek|chin|eyelashes|jawline)\b",
@@ -7438,7 +7542,33 @@ def _closeup_spatial_target(shot: Shot, raw_prompt: str) -> Framing | None:
         raw_prompt
     ):
         return Framing.MEDIUM
+    if _has_body_level_action(raw_prompt) and not _EXPLICIT_TIGHT_ANCHOR_RE.search(raw_prompt):
+        return Framing.MEDIUM
     return None
+
+
+def _lipsync_closeup_body_action_target(
+    shot: Shot, raw_prompt: str, lipsync_widest: Framing | None
+) -> Framing | None:
+    """Widen a CLOSE_UP singing shot that stages marching or hip-level instrument playing.
+
+    Lip-sync shots stay within ``lipsync_widest`` (default ``medium_close``) and never go wider
+    than ``medium`` so the mouth stays drivable.
+    """
+    if (
+        shot.type is not ShotType.LIPSYNC
+        or shot.framing is not Framing.CLOSE_UP
+        or not raw_prompt
+        or prompts.infer_opening_framing(raw_prompt) is not None
+        or prompts.is_hands_detail_prompt(raw_prompt)
+        or _EXPLICIT_TIGHT_ANCHOR_RE.search(raw_prompt)
+        or not _has_body_level_action(raw_prompt)
+    ):
+        return None
+    ceiling = lipsync_widest or Framing.MEDIUM_CLOSE
+    if _TIGHT_TO_WIDE.index(ceiling) > _TIGHT_TO_WIDE.index(Framing.MEDIUM):
+        ceiling = Framing.MEDIUM
+    return ceiling if ceiling is not Framing.CLOSE_UP else None
 
 
 def detect_framing_contradictions(shot: Shot) -> list[str]:
@@ -7450,7 +7580,10 @@ def detect_framing_contradictions(shot: Shot) -> list[str]:
     if _has_wide_facial_microdetail_contradiction(shot, raw):
         findings.append("wide_facial_microdetail")
 
-    if _closeup_spatial_target(shot, raw) is not None:
+    if (
+        _closeup_spatial_target(shot, raw) is not None
+        or _lipsync_closeup_body_action_target(shot, raw, None) is not None
+    ):
         findings.append("closeup_spatial_locomotion")
 
     if (
@@ -7557,6 +7690,15 @@ def reconcile_shot_framing_from_prompt(
             spatial_target.value,
         )
         new_framing = spatial_target
+        update_shot_spec(shot, framing=new_framing)
+    lipsync_body_target = _lipsync_closeup_body_action_target(shot, raw, lipsync_widest)
+    if lipsync_body_target is not None:
+        log.info(
+            "%s: widening lip-sync close_up -> %s for marching / hip-level instrument action",
+            shot.id,
+            lipsync_body_target.value,
+        )
+        new_framing = lipsync_body_target
         update_shot_spec(shot, framing=new_framing)
 
     # Contradiction 3: aerial/overhead wide camera_angle paired with tight non-lipsync framing.
@@ -8152,6 +8294,13 @@ def _apply_creative(
         is_tight_insert=is_tight_insert,
         background_crowd_receding=background_crowd_receding,
     )
+    if allow_broll_conversion:
+        reconcile_empty_performance_shot(
+            shot,
+            characters=characters,
+            raw_still=raw_still_scene,
+            raw_motion=raw_motion_action,
+        )
     if not (
         allow_broll_conversion
         and reconcile_empty_scene_lipsync_shot(
