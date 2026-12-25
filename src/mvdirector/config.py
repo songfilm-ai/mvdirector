@@ -825,18 +825,21 @@ class VideoConfig(_Section):
     duplicate_clip_guard: bool = Field(
         default=True,
         description=(
-            "At assembly, hash the middle frame of every generated video clip and warn about "
-            "clips from different shots that look the same (advisory; never blocks assembly). "
+            "At assembly, hash three interior frames of every generated video clip and warn "
+            "about clips from different shots that look the same (advisory; never blocks "
+            "assembly). "
             "Findings are logged and written to '<output>.duplicates.json'."
         ),
     )
     duplicate_clip_max_hamming: int = Field(
-        default=6,
+        default=12,
         ge=0,
-        le=32,
+        le=64,
+        strict=True,
         description=(
-            "Maximum differing bits (of 64) between two clips' middle-frame difference hashes "
-            "for the duplicate-clip guard to report them."
+            "Maximum differing bits (of 128, horizontal + vertical gradients) between two "
+            "clips' frame hashes, at every compared sample point, for the duplicate-clip guard "
+            "to report them."
         ),
     )
     live_action_color_match: bool = Field(

@@ -692,6 +692,48 @@ def extract_frame_at_index(video: Path, frame_index: int, dst: Path) -> Path:
     return dst
 
 
+def extract_frame_at_seconds(
+    video: Path, seconds: float, dst: Path, *, timeout: float = 30.0
+) -> Path:
+    """Grab one frame near ``seconds`` with an input ``-ss`` seek (fast; not frame-exact).
+
+    For sampling only (fingerprints, previews): it seeks instead of decoding from frame 0, and
+    gives up after ``timeout`` seconds. Use ``extract_frame_at_index`` for exact handoff frames.
+    """
+    if not video.is_file() or video.stat().st_size < 64:
+        raise MediaToolError(f"Video file not found or empty: {video}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".mvd_frame_", suffix=".png", dir=dst.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-ss",
+                f"{max(0.0, float(seconds)):.4f}",
+                "-i",
+                str(video.resolve()),
+                "-frames:v",
+                "1",
+                str(tmp_path.resolve()),
+            ],
+            timeout=timeout,
+        )
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise MediaToolError(f"Could not extract a frame at {seconds:.3f}s from {video}")
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dst
+
+
 def zoom_crop_image(src: Path, dst: Path, *, zoom_factor: float = 1.4) -> Path:
     """Generate a Lanczos-zoomed center crop of ``src`` for empty-wide camera-path end guides.
 

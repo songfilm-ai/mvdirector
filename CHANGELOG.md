@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **Duplicate-clip guard at assembly** (`qc/dedup.py`, `assemble.py`, `config.py`): `assemble()` takes a 64-bit difference hash of the played middle frame of every generated video clip and reports pairs from different shots within `video.duplicate_clip_max_hamming` bits (default `6`). It skips live-action clips, stills, intercut sub-clips of one shot and shared `coverage_group`s.
+- **Duplicate-clip guard at assembly** (`qc/dedup.py`, `assemble.py`, `config.py`): `assemble()` takes a 128-bit difference hash (horizontal + vertical gradients, on a box-downsampled frame) of three played interior frames (25/50/75%) of every generated video clip and reports pairs from different shots that match within `video.duplicate_clip_max_hamming` bits (default `12`) at every sample where both frames carry detail (at least two). Flat frames (fades, black or grainy cards) are never compared. It skips live-action clips, stills, intercut sub-clips of one shot and shared `coverage_group`s.
   - Findings are logged as warnings and written to `<output>.duplicates.json`; the file is removed when there are none.
   - Advisory only: assembly never fails on it. `video.duplicate_clip_guard` (default `true`) turns it off.
   - New public helpers: `find_duplicate_clip_plans(...)`, `duplicate_clips_sidecar(output)`, `qc.dedup.dhash` and `qc.dedup.find_duplicate_clips`.

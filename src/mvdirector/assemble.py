@@ -53,7 +53,7 @@ from mvdirector.qc.color_drift import (
     match_sensor_grain_strength,
 )
 from mvdirector.review.policy import is_ready, refresh_reviews
-from mvdirector.store import path_is_file
+from mvdirector.store import atomic_write, path_is_file
 from mvdirector.timebase import (
     as_frame_rate,
     ffmpeg_fps_expr,
@@ -319,23 +319,27 @@ def _sample_plan_frames(
     return frames
 
 
-def _sample_plan_middle_frame(
+def _sample_plan_dedup_frames(
     plan: ClipPlan, timeline_rate: Fraction, work: Path, tag: str
-) -> np.ndarray | None:
-    """The played middle frame of a video clip, or None when it cannot be read."""
+) -> list[np.ndarray | None]:
+    """Played frames at ``dedup.SAMPLE_FRACTIONS`` of a video clip (``None`` when unreadable)."""
     if plan.source is None or not plan.is_video or not path_is_file(plan.source):
-        return None
+        return []
     source_fps = _resolve_plan_source_fps(plan, timeline_rate)
     in_pt = max(0.0, plan.head_handle + plan.sync_delay)
     total = max(1, plan.frames)
-    pos = max(0, min(total - 1, total // 2))
-    src_idx = source_frame_index(in_pt, plan.drop_first_frame, pos, timeline_rate, source_fps)
-    dst_png = work / f"{tag}_dedup_{pos:04d}.png"
-    with suppress(MediaToolError, OSError, ValueError):
-        media.extract_frame_at_index(plan.source, src_idx, dst_png)
-        with Image.open(dst_png) as img:
-            return np.asarray(img.convert("RGB"))
-    return None
+    frames: list[np.ndarray | None] = []
+    for k, frac in enumerate(dedup_mod.SAMPLE_FRACTIONS):
+        pos = max(0, min(total - 1, int(total * frac)))
+        src_idx = source_frame_index(in_pt, plan.drop_first_frame, pos, timeline_rate, source_fps)
+        dst_png = work / f"{tag}_dedup_{k}.png"
+        frame: np.ndarray | None = None
+        with suppress(MediaToolError, OSError, ValueError):
+            media.extract_frame_at_seconds(plan.source, src_idx / float(source_fps), dst_png)
+            with Image.open(dst_png) as img:
+                frame = np.asarray(img.convert("RGB"))
+        frames.append(frame)
+    return frames
 
 
 def find_duplicate_clip_plans(
@@ -347,26 +351,37 @@ def find_duplicate_clip_plans(
     max_hamming: int = dedup_mod.DEFAULT_MAX_HAMMING,
     workers: int = 4,
 ) -> list[dedup_mod.DuplicateClipPair]:
-    """Likely duplicate generated clips among ``plans`` (video, non-live-action clips only)."""
+    """Likely duplicate generated clips among ``plans`` (video, non-live-action clips only).
+
+    One clip per source shot is fingerprinted: intercut sub-clips of one take are the same take,
+    so sampling each of them again only repeats decodes.
+    """
     groups = {shot.id: shot.coverage_group for shot in manifest.shots}
-    candidates = [
-        (idx, plan)
-        for idx, plan in enumerate(plans)
-        if plan.is_video and not plan.is_live_action and plan.source is not None and plan.frames > 0
-    ]
+    candidates: list[tuple[int, ClipPlan]] = []
+    seen_sources: set[str] = set()
+    for idx, plan in enumerate(plans):
+        if not (plan.is_video and not plan.is_live_action and plan.source is not None):
+            continue
+        source_id = plan.source_shot_id or plan.shot_id
+        if plan.frames <= 0 or source_id in seen_sources:
+            continue
+        seen_sources.add(source_id)
+        candidates.append((idx, plan))
     if len(candidates) < 2:
         return []
 
     def _hash(item: tuple[int, ClipPlan]) -> dedup_mod.ClipFingerprint | None:
         idx, plan = item
         tag = f"{idx:04d}_{require_safe_id(plan.shot_id, 'shot id')}"
-        frame = _sample_plan_middle_frame(plan, timeline_rate, work, tag)
-        if frame is None or not dedup_mod.has_hashable_detail(frame):
+        hashes = dedup_mod.fingerprint_hashes(
+            _sample_plan_dedup_frames(plan, timeline_rate, work, tag)
+        )
+        if sum(h is not None for h in hashes) < dedup_mod.MIN_INFORMATIVE_SAMPLES:
             return None
         source_id = plan.source_shot_id or plan.shot_id
         return dedup_mod.ClipFingerprint(
             shot_id=plan.shot_id,
-            dhash=dedup_mod.dhash(frame),
+            hashes=hashes,
             source_shot_id=source_id,
             coverage_group=groups.get(source_id),
         )
@@ -389,9 +404,7 @@ def _write_duplicate_clips_sidecar(
         sidecar.unlink(missing_ok=True)
         return
     payload = {"duplicates": [pair.to_dict() for pair in pairs]}
-    tmp = sidecar.with_name(sidecar.name + ".part")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, sidecar)
+    atomic_write(sidecar, json.dumps(payload, indent=2) + "\n")
 
 
 def frame_counts(shots: list[Shot], fps: int | Fraction) -> list[int]:
