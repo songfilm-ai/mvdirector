@@ -862,6 +862,20 @@ def identity_check(similarity: float | None, hard_min: float, good: float) -> Ch
     )
 
 
+def prop_drift_failures(manifest: Manifest, shot: Shot, reported: list[str]) -> list[str]:
+    """Reported drifting props that are hero props of this shot (unknown names are ignored)."""
+    from mvdirector.qc.vision import hero_prop_names
+
+    heroes = {n.casefold(): n for n in hero_prop_names(manifest, shot)}
+    out: list[str] = []
+    for name in reported:
+        prop = manifest.visual_bible.find_prop(name)
+        canonical = heroes.get((prop.name if prop else name).casefold())
+        if canonical and canonical not in out:
+            out.append(canonical)
+    return out
+
+
 def vision_checks(
     judge: VisionJudge | None,
     images: list[Path | np.ndarray],
@@ -953,6 +967,10 @@ def vision_checks(
         spec_hard_min=effective_spec_min,
         supports_camera_motion=eff_supports_cam,
     )
+    drifted = prop_drift_failures(manifest, shot, verdict.prop_drift)
+    if drifted:
+        effective_spec_match = min(effective_spec_match, max(0.0, effective_spec_min - 0.05))
+        merged_issues = [*merged_issues, "Hero prop drift: " + ", ".join(drifted)]
     issues = "; ".join(merged_issues)
     scored = [
         ("vision_spec", effective_spec_match, True, effective_spec_min),
@@ -975,6 +993,13 @@ def vision_checks(
             check_metrics["structural_defect"] = 1.0
         if failed and frame1_defect:
             check_metrics["frame1_defect"] = 1.0
+        fix_hint = verdict.fix or None
+        if failed and name == "vision_spec" and drifted:
+            check_metrics["prop_drift"] = 1.0
+            fix_hint = (
+                f"Match the {', '.join(drifted)} to its reference: same silhouette, proportions, "
+                "scale relative to the performer and resting surface; change only its state."
+            )
         soft_warning = not failed and value < 0.85 and bool(issues)
         results.append(
             CheckResult(
@@ -983,7 +1008,7 @@ def vision_checks(
                 hard=is_hard,
                 score=value,
                 detail=(issues or fallback_detail) if failed else (issues if soft_warning else ""),
-                fix_hint=(verdict.fix or None) if (failed or soft_warning) else None,
+                fix_hint=fix_hint if (failed or soft_warning) else None,
                 metrics=check_metrics,
             )
         )

@@ -7881,7 +7881,41 @@ class ShotRunner:
         )
         for prop_name, prop_path in active_props:
             extras.append((f"Prop: {prop_name}", prop_path))
+        referenced = {name for name, _ in active_props}
+        for prop in self._manifest.visual_bible.resolve_props(shot.props):
+            if prop.plate or prop.name in referenced:
+                continue
+            establishing = self._establishing_prop_still(shot, prop.id)
+            if establishing is not None:
+                extras.append((f"Prop: {prop.name} (establishing still)", establishing))
         return extras
+
+    def _establishing_prop_still(self, shot: Shot, prop_id: str) -> Path | None:
+        """The first reviewer-approved still showing ``prop_id`` before ``shot`` (QC-only ref).
+
+        A hero prop without a locked plate is checked against the frame that established it, so
+        Vision QC can catch a reinvented silhouette or scale on later cuts.
+        """
+        earlier = sorted(
+            (
+                s
+                for s in self._manifest.shots
+                if s.id != shot.id
+                and (s.start, s.index) < (shot.start, shot.index)
+                and prop_id in s.props
+                and not s.is_flashback
+                and s.still.is_reviewer_approved
+            ),
+            key=lambda s: (s.start, s.index),
+        )
+        for candidate in earlier:
+            attempt = candidate.still.active_attempt()
+            if attempt is None or not attempt.path:
+                continue
+            path = self._project.path(attempt.path)
+            if path.is_file():
+                return path
+        return None
 
     def _check(
         self,

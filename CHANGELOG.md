@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Hero-prop state progression** (`PropDesign.states`, `Shot.prop_states`, `planning/prop_continuity.py`): transforming props move forward through typed states only (flashbacks exempt); unstated shots inherit the latest state; intermediate-state b-roll cutaways after the prop is established become close-up detail inserts. Prompts name the state; the lint reports `prop_state_regression`.
+- **Hero-prop drift QC** (`VisionVerdict.prop_drift`): the judge checks hero props against their attached reference for silhouette, scale and supporting surface; a drifting hero prop fails `vision_spec`. Unplated props fall back to the first reviewer-approved establishing still as a QC-only reference.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

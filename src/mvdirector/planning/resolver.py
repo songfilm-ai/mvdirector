@@ -231,6 +231,7 @@ class PropRenderInfo(StrictModel):
     name: str
     description: str = ""
     is_plural: bool = False
+    state: str = ""
 
 
 class ResolvedShotIntent(StrictModel):
@@ -1415,12 +1416,15 @@ def _resolve_props(
             continue
         if effective_still and is_prop_excluded_or_destroyed(prop.name, prop.id, effective_still):
             continue
+        state_idx = prop.state_index(shot.prop_states.get(prop.id))
+        state = prop.states[state_idx] if state_idx is not None else None
         out.append(
             PropRenderInfo(
                 id=prop.id,
                 name=prop.name.strip(),
                 description=prop.description.strip(),
                 is_plural=prop.is_plural,
+                state=(state.description or state.id.replace("_", " ")).strip() if state else "",
             )
         )
     return out

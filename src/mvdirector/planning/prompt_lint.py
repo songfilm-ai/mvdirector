@@ -1721,6 +1721,19 @@ def lint_manifest_prompts(
                     )
                 )
 
+    from mvdirector.planning.prop_continuity import find_prop_state_regressions
+
+    for regression in find_prop_state_regressions(manifest):
+        report.issues.append(
+            LintIssue(
+                rule="prop_state_regression",
+                severity="warning",
+                shot_id=regression.shot_id,
+                modality="manifest",
+                message=regression.message,
+            )
+        )
+
     return report
 
 
