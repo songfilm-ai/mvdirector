@@ -83,6 +83,8 @@ def _finish(shot, video_score=0.9, video_attempts=1):
 
 
 def test_strategies_escalate_in_configured_order(config, manifest):
+    # Replays one prompt on every attempt; the identical-prompt rule has its own tests.
+    config.retry.max_identical_prompt_attempts = None
     policy = RetryPolicy(config.retry, config.seed, llm=None)
     shot = manifest.shots[1]
     seen = []
@@ -180,6 +182,8 @@ def test_rewrite_uses_llm_with_failure_reasons(config, manifest):
 
 
 def test_rewrite_falls_back_to_hints_when_llm_fails(config, manifest):
+    # Replays one prompt on every attempt; the identical-prompt rule has its own tests.
+    config.retry.max_identical_prompt_attempts = None
     policy = RetryPolicy(config.retry, config.seed, RewritingLLM(fail=True))
     shot = manifest.shots[1]
     shot.type = ShotType.PERFORMANCE
@@ -345,6 +349,8 @@ def test_blocking_lipsync_failure_is_not_also_queued_for_review(config, manifest
 
 
 def test_fallback_reset_restarts_the_strategy_ladder_and_scopes_best_attempt(config, manifest):
+    # Replays one prompt on every attempt; the identical-prompt rule has its own tests.
+    config.retry.max_identical_prompt_attempts = None
     policy = RetryPolicy(config.retry, config.seed, llm=None)
     shot = manifest.shots[1]
     for _ in range(4):

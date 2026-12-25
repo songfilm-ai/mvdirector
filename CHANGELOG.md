@@ -9,9 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **"Two rerolls, then redesign" video retry rule** (`retry.py`, `config.py`): new `retry.max_identical_prompt_attempts` (default `2`; `null` turns it off).
-  - After that many failed video attempts in a row with the same motion prompt, a `new_seed` pick becomes a `rewrite_prompt` with `AttemptPlan.structural_simplify=True`.
-  - The rewrite model then gets a `STRUCTURAL SIMPLIFICATION (required)` section: one continuous action by one subject, a restrained camera, and only the completed effect of any cause-and-effect.
-  - It needs a rewrite model, never fires right after a rewrite, and leaves user-owned raw prompts and director notes alone.
+  - After that many failed video attempts in a row with the same motion prompt (blank prompts, errored and vision-unverified attempts skipped; a profile escalation or a rewrite starts a new run), a `new_seed`, `rewrite_prompt` or `adjust_params` pick becomes a `rewrite_prompt` with `AttemptPlan.structural_simplify=True`. It works on the default `[new_seed, rewrite_prompt, adjust_params]` ladder, at most twice per cycle, within `max_qc_retries_per_shot`.
+  - The rewrite model gets a `STRUCTURAL SIMPLIFICATION (required)` section: one continuous action consistent with the opening frame, cause-and-effect collapsed into one movement, and camera calming through the `camera_move` lever (not motion prose). The subject line follows the shot: the one subject for solo shots, every staged performer kept for duets and groups (cast read from singers, characters and wardrobes), and no added people for an uninhabited B-roll.
+  - With no rewrite model, or when the model's rewrite is rejected, a deterministic structural rewrite (static camera, one plain continuous movement) is used instead of a third reroll.
+  - Skipped for ladders without `rewrite_prompt`, driving-video shots, pending user strategies, user-owned raw prompts and director notes.
 
 ### Changed
 

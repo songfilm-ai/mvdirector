@@ -12,6 +12,7 @@ from mvdirector.config import RetryConfig
 from mvdirector.models import (
     AssetKind,
     Attempt,
+    CameraMove,
     RawPromptOverride,
     RetryStrategy,
     ShotType,
@@ -21,6 +22,7 @@ from mvdirector.retry import (
     RetryAction,
     RetryPolicy,
     _identical_failed_prompt_run,
+    structural_simplify_directive,
 )
 from tests.test_retry_override import _failed_qc, _make_manifest
 
@@ -70,17 +72,33 @@ def test_without_the_rule_the_ladder_reseeds() -> None:
     assert not plan.structural_simplify
 
 
-def test_duets_and_driving_video_shots_keep_the_ladder() -> None:
-    # "One subject" would erase a duet partner; a driving video owns the motion.
-    for update in ({"singers": ["ana", "ben"]}, {"driving_video": "assets/drive/s001.mp4"}):
-        _, shot = _make_manifest()
-        for key, value in update.items():
-            setattr(shot, key, value)
-        _add(shot, 1, "they sing together and sway")
-        _add(shot, 2, "they sing together and sway")
-        plan = _policy().preview_plan(shot, AssetKind.VIDEO)
-        assert plan.strategy is RetryStrategy.NEW_SEED, update
-        assert not plan.structural_simplify
+def test_driving_video_shots_keep_the_ladder() -> None:
+    _, shot = _make_manifest()
+    shot.driving_video = "assets/drive/s001.mp4"
+    _add(shot, 1, "they sing together and sway")
+    _add(shot, 2, "they sing together and sway")
+    plan = _policy().preview_plan(shot, AssetKind.VIDEO)
+    assert plan.strategy is RetryStrategy.NEW_SEED
+    assert not plan.structural_simplify
+
+
+def test_directive_is_worded_for_who_the_shot_stages() -> None:
+    manifest, shot = _make_manifest()
+    solo = structural_simplify_directive(shot, manifest)
+    assert "one subject" in solo and "EVERY staged performer" not in solo
+    # A demoted duet: no singers left, but two characters on screen.
+    shot.characters = ["lead", "ben"]
+    shot.singers = []
+    group = structural_simplify_directive(shot, manifest)
+    assert "EVERY staged performer" in group and "one subject" not in group
+    _, broll = _make_manifest(shot_type=ShotType.BROLL)
+    empty = structural_simplify_directive(broll, None)
+    assert "add no people" in empty
+    # Camera calm-down goes to the typed lever; no "keep only the effect" against Frame 1.
+    assert "camera_move" in solo and "already completed" not in solo
+    assert "restart_still" not in structural_simplify_directive(
+        shot, manifest, can_restart_still=False
+    )
 
 
 def test_different_prompts_keep_the_ladder() -> None:
@@ -149,18 +167,74 @@ def test_config_default() -> None:
     assert RetryConfig().max_identical_prompt_attempts == 2
 
 
-def test_no_rewrite_model_means_no_structural_rewrite() -> None:
+def test_no_rewrite_model_uses_the_deterministic_structural_rewrite() -> None:
+    manifest, shot = _make_manifest()
+    _add(shot, 1, "same")
+    _add(shot, 2, "same")
+    plan = _policy(no_llm=True).prepare(shot, AssetKind.VIDEO, manifest=manifest)
+    assert plan.strategy is RetryStrategy.REWRITE_PROMPT and plan.structural_simplify
+    assert shot.video.prompt_override and shot.video.prompt_override != "same"
+    assert shot.video.retry_override is not None
+    assert shot.video.retry_override.camera_move is CameraMove.STATIC
+
+
+def test_rejected_rewrite_falls_back_instead_of_a_third_reroll() -> None:
+    manifest, shot = _make_manifest()
+    _add(shot, 1, "same")
+    _add(shot, 2, "same")
+    llm = MagicMock()
+    llm.complete_json.return_value = RetryAction(motion_action="A rejected rewrite.")
+
+    def _reject_model_prose(text: str) -> None:
+        if "rejected" in text:
+            raise ValueError("policy")
+
+    plan = _policy(llm=llm).prepare(
+        shot, AssetKind.VIDEO, manifest=manifest, content_safety_checker=_reject_model_prose
+    )
+    assert plan.strategy is RetryStrategy.REWRITE_PROMPT and plan.structural_simplify
+    assert shot.video.prompt_override and "rejected" not in shot.video.prompt_override
+
+
+def test_default_ladder_reaches_the_structural_rewrite() -> None:
     _, shot = _make_manifest()
     _add(shot, 1, "same")
     _add(shot, 2, "same")
-    plan = _policy(no_llm=True).preview_plan(shot, AssetKind.VIDEO)
-    assert plan.strategy is RetryStrategy.NEW_SEED
+    policy = RetryPolicy(RetryConfig(), project_seed=3, llm=MagicMock())
+    plan = policy.preview_plan(shot, AssetKind.VIDEO)
+    assert plan.strategy is RetryStrategy.REWRITE_PROMPT
+    assert plan.structural_simplify
+
+
+def test_run_resets_on_profile_escalation_blank_prompts_and_unverified_vision() -> None:
+    _, shot = _make_manifest()
+    _add(shot, 1, "same")
+    _add(shot, 2, "same")
+    shot.video.attempts[-1].profile_id = "backup_video"
+    assert _identical_failed_prompt_run(shot.video.attempts) == 1
+    _, shot = _make_manifest()
+    _add(shot, 1, "")
+    _add(shot, 2, "")
+    assert _identical_failed_prompt_run(shot.video.attempts) == 0
+    _, shot = _make_manifest()
+    _add(shot, 1, "same")
+    _add(shot, 2, "same")
+    _add(shot, 3, "same")
+    assert shot.video.attempts[-1].qc is not None
+    shot.video.attempts[-1].qc = _failed_qc("vision_spec", "judge unavailable").model_copy(
+        deep=True
+    )
+    for check in shot.video.attempts[-1].qc.checks:
+        check.metrics["vision_unverified"] = 1.0
+    assert _identical_failed_prompt_run(shot.video.attempts) == 2
 
 
 def test_does_not_fire_right_after_a_rewrite() -> None:
+    # The rewrite starts a new run: one failure of the rewritten prompt is not two rerolls.
     _, shot = _make_manifest()
     _add(shot, 1, "same")
     _add(shot, 2, "same")
     shot.video.attempts[-1].strategy = RetryStrategy.REWRITE_PROMPT
+    assert _identical_failed_prompt_run(shot.video.attempts) == 1
     plan = _policy().preview_plan(shot, AssetKind.VIDEO)
     assert not plan.structural_simplify
