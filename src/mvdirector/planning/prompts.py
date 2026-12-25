@@ -95,6 +95,11 @@ Structured fields you MUST populate accurately:
   * is_exterior: true for outdoor/open-sky locations, false for interiors.
   * lighting: ONE fixed time of day and lighting state (never mix day/dusk/night in one set;
     outdoor sets MUST use outdoor sky/sun/moon/street light, never indoor fixtures).
+  * lighting_polarity, and for exteriors ONE weather (realistic styles: prefer post_rain_wet
+    over falling rain); both hold on every shot of the set.
+  * sections: give each section ONE set unless two are deliberately intercut there.
+  * Realistic styles: shootable real-world scale (finite objects, natural depth, no endless
+    identical rows), fixed landmarks on one screen side.
   * description & set_dressing: commit to ONE camera vantage (interior OR exterior, never mixing
     outer hull and full interior of an enclosed vehicle/building), map sections to the exact
     song sections staged there, and describe ONLY empty physical architecture, terrain, and fixed
@@ -127,7 +132,8 @@ atmospheric, non-narrative film focused on iconography, lighting choreography, m
 performance spaces matching the song's true genre and energy. Keep style strictly to photographic
 medium, stock, lens, and texture craft (no performer framing or action verbs), and keep palette
 strictly to color and tonal relationships (no cast garments or specific props/instruments).
-Populate is_realistic_style, per-set is_exterior, per-set lighting, and up to 3 concrete hero
+Populate is_realistic_style, per-set is_exterior, lighting, lighting_polarity and (exterior)
+weather, the exact sections each set stages, and up to 3 concrete hero
 props (with is_plural where appropriate). Keep every description tight and concrete (1-2 sentences
 per field) so the JSON stays compact. Never force dark or gothic motifs onto upbeat, bright, or
 non-gothic songs.

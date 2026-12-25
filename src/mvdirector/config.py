@@ -1438,6 +1438,17 @@ class PlanningConfig(_Section):
             "cutaways). None uses the default balanced cutaway budget."
         ),
     )
+    section_continuity_lock: bool = Field(
+        default=True,
+        description=(
+            "After shots are directed, hold one set, one key-light color temperature and one "
+            "screen direction across consecutive shots of a section: a shot placed on a set the "
+            "bible declares for other sections moves to this section's declared set, a shot-level "
+            "lighting override that flips warm/cool against the section's lighting is dropped, and "
+            "camera_side stays on one side of the action on exterior sets. Flashback shots, sets "
+            "declared for any section and over-the-shoulder coverage are left alone."
+        ),
+    )
     audio_listen: Literal["auto", "always", "never"] = Field(
         default="auto",
         description=(

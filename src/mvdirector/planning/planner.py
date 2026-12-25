@@ -65,6 +65,7 @@ from mvdirector.models import (
     FaceVisibilityMode,
     Framing,
     ImageRole,
+    LightingPolarity,
     Manifest,
     MouthStateMode,
     PaletteMode,
@@ -72,6 +73,7 @@ from mvdirector.models import (
     SectionBeat,
     SetDesign,
     SetupBlueprintSlot,
+    SetWeather,
     Shot,
     ShotSpec,
     ShotType,
@@ -85,8 +87,10 @@ from mvdirector.models import (
     WardrobeState,
     allows_receding_rear_crowd,
     ascii_fold,
+    coerce_enum_value,
     normalize_exclusions,
     sanitize_prompt_text,
+    section_listed,
     update_shot_spec,
     validate_safe_id,
 )
@@ -104,6 +108,7 @@ from mvdirector.planning.resolver import (
     parse_camera_move,
     parse_face_visibility,
 )
+from mvdirector.planning.section_lock import apply_section_continuity_lock
 from mvdirector.planning.segmenter import (
     dominant_voice,
     editorial_lock_spans,
@@ -249,11 +254,32 @@ class SetReply(_Reply):
         default="",
         description="ONE fixed lighting state and time of day (never mix day/dusk/night).",
     )
+    lighting_polarity: LightingPolarity | None = Field(
+        default=None,
+        description="Closest typed lighting polarity for this set's ONE lighting state.",
+    )
+    weather: SetWeather | None = Field(
+        default=None,
+        description=(
+            "Exterior sets: ONE weather/wetness state held on every shot (dry, post_rain_wet, "
+            "raining, snowing, foggy)."
+        ),
+    )
 
     @field_validator("set_dressing", mode="before")
     @classmethod
     def _coerce_set_dressing(cls, value: object) -> object:
         return _none_to_list(value)
+
+    @field_validator("lighting_polarity", mode="before")
+    @classmethod
+    def _coerce_set_polarity(cls, value: object) -> object:
+        return coerce_enum_value(LightingPolarity, value)
+
+    @field_validator("weather", mode="before")
+    @classmethod
+    def _coerce_set_weather(cls, value: object) -> object:
+        return coerce_enum_value(SetWeather, value)
 
     @field_validator("lighting", mode="before")
     @classmethod
@@ -1556,6 +1582,17 @@ def direct_manifest_shots(
         solo_vocals=solo_vocals,
         prompt_event_sink=prompt_event_sink,
     )
+    if config.planning.section_continuity_lock:
+        lock_stats = apply_section_continuity_lock(manifest)
+        if lock_stats.changed:
+            log.info(
+                "Section continuity lock: %d set(s), %d lighting override(s), %d camera side(s) "
+                "re-locked (%s).",
+                lock_stats.sets_relocked,
+                lock_stats.lighting_overrides_dropped,
+                lock_stats.camera_sides_relocked,
+                ", ".join(dict.fromkeys(lock_stats.shot_ids)),
+            )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
     lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
     if (
@@ -8274,17 +8311,7 @@ def _sanitize_cutaway_fragment(
 
 def _prop_matches_section(prop: PropDesign, section: str | None) -> bool:
     """True when ``prop.sections`` explicitly lists ``section`` (exact or base without singer)."""
-    if not section or not prop.sections:
-        return False
-    wanted = unicodedata.normalize("NFKC", section).strip().casefold()
-    if not wanted:
-        return False
-    wanted_base = wanted.split(":", 1)[0].strip()
-    for raw_sec in prop.sections:
-        norm = unicodedata.normalize("NFKC", raw_sec).strip().casefold()
-        if norm == wanted or (wanted_base and norm.split(":", 1)[0].strip() == wanted_base):
-            return True
-    return False
+    return section_listed(prop.sections, section)
 
 
 def _select_cutaway_prop(

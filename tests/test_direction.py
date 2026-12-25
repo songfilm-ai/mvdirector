@@ -235,10 +235,23 @@ def test_wardrobe_may_regress_when_configured(sectioned):
 
 
 def test_settings_are_mapped_onto_bible_sets(sectioned):
-    manifest, _ = _build(sectioned)
+    manifest, _ = _build(sectioned, section_continuity_lock=False)
     assert [s.setting for s in manifest.shots] == [
         "Corridor", "Corridor", "Stage", "Corridor", "Corridor", "Stage",
     ]  # fmt: skip
+
+
+def test_section_lock_keeps_the_chorus_on_its_declared_set(sectioned):
+    # The bible stages Verse on Corridor and Chorus on Stage; directed shots follow that.
+    manifest, _ = _build(sectioned)
+    assert [(s.section, s.setting) for s in manifest.shots] == [
+        (None, "Corridor"),
+        ("Verse 1", "Corridor"),
+        ("Verse 1", "Corridor"),  # was Stage, which the bible keeps for the Chorus
+        ("Chorus", "Stage"),  # was Corridor
+        ("Chorus", "Stage"),  # was Corridor
+        ("Chorus", "Stage"),
+    ]
 
 
 def test_rule_based_plan_has_no_wardrobe(sectioned):
@@ -255,7 +268,8 @@ def test_still_prompt_applies_set_and_the_wardrobe_for_the_shot(sectioned):
     early, late = manifest.shots[0], manifest.shots[3]
     early_prompt = prompts.compose_still_prompt(manifest, early)
     late_prompt = prompts.compose_still_prompt(manifest, late)
-    assert "Setting: a narrow black corridor" in early_prompt
+    # Face-led close-ups name the set rather than repeating its wide description.
+    assert "Setting: Corridor, background softly out of focus" in early_prompt
     assert (
         "beauty mark under her left eye" in early_prompt
         and "wearing a floor-length" in early_prompt

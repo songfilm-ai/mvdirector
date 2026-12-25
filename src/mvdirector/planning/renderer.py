@@ -23,6 +23,7 @@ from mvdirector.models import (
     Framing,
     IdentityAnchorMode,
     MouthStateMode,
+    SetWeather,
     ShotType,
     allows_receding_rear_crowd,
 )
@@ -1124,6 +1125,33 @@ _DETERMINER_RE = re.compile(
 )
 
 
+CLOSE_UP_BACKGROUND_CUE = "background softly out of focus behind the subject"
+
+# One weather/wetness state per set, worded the same on wide shots and close-ups so a rainy wide
+# never cuts to a dry-haired close-up. ``people`` adds what the weather does to the performer.
+_WEATHER_TEXT: dict[SetWeather, tuple[str, str]] = {
+    SetWeather.DRY: ("dry weather, no rain or wet surfaces", ""),
+    SetWeather.POST_RAIN_WET: (
+        "just after rain: wet reflective ground under an overcast sky, no falling rain",
+        "hair and shoulders lightly damp",
+    ),
+    SetWeather.RAINING: (
+        "steady rain falling",
+        "hair wet with sheen, clothing darkened and damp at the shoulders",
+    ),
+    SetWeather.SNOWING: ("light snow falling", "snowflakes settling on hair and shoulders"),
+    SetWeather.FOGGY: ("low fog hanging in the air", ""),
+}
+
+
+def weather_clause_text(weather: SetWeather | None, *, shows_people: bool) -> str:
+    """Fixed weather wording for a set, plus its effect on people when they are in frame."""
+    if weather is None:
+        return ""
+    scene, people = _WEATHER_TEXT[weather]
+    return f"{scene}, {people}" if shows_people and people else scene
+
+
 def _prop_with_article(name: str, is_plural: bool) -> str:
     """Prefix a prop name with a grammatical article unless it already carries a determiner."""
     clean = name.strip()
@@ -1475,12 +1503,27 @@ def render_still_prompt_with_report(
         ):
             if resolved.set_name:
                 setting_clause = f"Setting: {resolved.set_name}"
+        elif (
+            resolved.framing is Framing.CLOSE_UP
+            and resolved.shot_type.shows_singer
+            and resolved.set_name
+        ):
+            # A face-led close-up only needs the place, not the wide vista's whole layout,
+            # which pushes models to flatten depth and cram far rows behind the face.
+            setting_clause = f"Setting: {resolved.set_name}, {CLOSE_UP_BACKGROUND_CUE}"
         elif resolved.set_description:
             setting_clause = f"Setting: {resolved.set_description}"
         elif resolved.set_name:
             setting_clause = f"Setting: {resolved.set_name}"
 
     lighting_clause = f"Lighting: {resolved.lighting_text}" if resolved.lighting_text else ""
+    weather_text = weather_clause_text(
+        resolved.set_weather, shows_people=resolved.shot_type.shows_singer
+    )
+    if weather_text:
+        lighting_clause = (
+            f"{lighting_clause}; {weather_text}" if lighting_clause else f"Weather: {weather_text}"
+        )
 
     effective_style = resolved.style
     effective_palette = resolved.palette

@@ -1438,6 +1438,74 @@ class LightingPolarity(str, Enum):
     CANDLELIT_WARM = "candlelit_warm"
     SILHOUETTE_BACKLIT = "silhouette_backlit"
 
+    @property
+    def color_temperature(self) -> ColorTemperature:
+        """Warm, cool, neutral or mixed key light, for section lighting-continuity checks."""
+        return _POLARITY_COLOR_TEMPERATURE[self]
+
+
+class ColorTemperature(str, Enum):
+    """Coarse key-light color temperature. Only warm against cool counts as a clash."""
+
+    WARM = "warm"
+    NEUTRAL = "neutral"
+    COOL = "cool"
+    MIXED = "mixed"
+
+
+_POLARITY_COLOR_TEMPERATURE: dict[LightingPolarity, ColorTemperature] = {
+    LightingPolarity.NATURAL_DAYLIGHT: ColorTemperature.NEUTRAL,
+    LightingPolarity.GOLDEN_HOUR: ColorTemperature.WARM,
+    LightingPolarity.OVERCAST_SOFT: ColorTemperature.COOL,
+    LightingPolarity.HIGH_KEY_STUDIO: ColorTemperature.NEUTRAL,
+    LightingPolarity.NEON_PRACTICAL: ColorTemperature.MIXED,
+    LightingPolarity.LOW_KEY_MOODY: ColorTemperature.NEUTRAL,
+    LightingPolarity.MOONLIT_NIGHT: ColorTemperature.COOL,
+    LightingPolarity.CANDLELIT_WARM: ColorTemperature.WARM,
+    LightingPolarity.SILHOUETTE_BACKLIT: ColorTemperature.NEUTRAL,
+}
+
+
+def color_temperatures_clash(a: ColorTemperature | None, b: ColorTemperature | None) -> bool:
+    """True for warm against cool key light (e.g. amber tungsten cut against blue moonlight)."""
+    return {a, b} == {ColorTemperature.WARM, ColorTemperature.COOL}
+
+
+class SetWeather(str, Enum):
+    """Typed weather and wetness of a set, held identically on its wide shots and close-ups."""
+
+    DRY = "dry"
+    POST_RAIN_WET = "post_rain_wet"
+    RAINING = "raining"
+    SNOWING = "snowing"
+    FOGGY = "foggy"
+
+
+def coerce_enum_value(enum_type: type[Enum], value: Any) -> Any:
+    """Map loose model output ("Post-rain wet", "golden hour") onto an enum value, else None."""
+    if value is None or isinstance(value, enum_type):
+        return value
+    if not isinstance(value, str):
+        return None
+    key = "_".join(value.strip().casefold().replace("-", " ").split())
+    valid = {str(member.value) for member in enum_type}
+    return key if key in valid else None
+
+
+def section_listed(sections: Sequence[str], section: str | None) -> bool:
+    """True when ``sections`` names ``section`` exactly or by its base before a ``:`` tag."""
+    if not section or not sections:
+        return False
+    wanted = unicodedata.normalize("NFKC", section).strip().casefold()
+    if not wanted:
+        return False
+    wanted_base = wanted.split(":", 1)[0].strip()
+    for raw in sections:
+        norm = unicodedata.normalize("NFKC", raw).strip().casefold()
+        if norm == wanted or (wanted_base and norm.split(":", 1)[0].strip() == wanted_base):
+            return True
+    return False
+
 
 class IdentityAnchorMode(str, Enum):
     """How strongly character identity text is repeated alongside visual references."""
@@ -3437,6 +3505,13 @@ class SetDesign(StrictModel):
         default=None,
         description="Typed lighting polarity for this set.",
     )
+    weather: SetWeather | None = Field(
+        default=None,
+        description=(
+            "Typed weather and wetness state for exterior sets, rendered identically on wide shots "
+            "and close-ups (e.g. post_rain_wet: wet ground, no falling rain, damp hair)."
+        ),
+    )
     set_dressing: list[str] = Field(
         default_factory=list,
         description=(
@@ -3472,6 +3547,14 @@ class SetDesign(StrictModel):
         default=None,
         description="Optional project-relative spatial/relighting spot plate path.",
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize_weather(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Omit an unset weather so manifests stay readable by workers without the field.
+        data: dict[str, Any] = handler(self)
+        if data.get("weather") is None:
+            data.pop("weather", None)
+        return data
 
     @field_validator("spot_path")
     @classmethod
