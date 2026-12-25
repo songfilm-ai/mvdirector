@@ -40,6 +40,7 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     VideoRole,
+    motion_facts_rule_out_travel,
     update_shot_spec,
 )
 from mvdirector.planning import prompts
@@ -373,7 +374,11 @@ def _apply_stationary_lipsync_constraint(shot: Shot) -> bool:
     spec_updates: dict[str, Any] = {}
     if spec.camera_move is not CameraMove.STATIC:
         spec_updates["camera_move"] = CameraMove.STATIC
-    if spec.motion_action and prompts.has_camera_or_subject_travel(spec.motion_action):
+    if (
+        spec.motion_action
+        and not motion_facts_rule_out_travel(spec)
+        and prompts.has_camera_or_subject_travel(spec.motion_action)
+    ):
         clean_action = prompts.constrain_stationary_lipsync_motion(spec.motion_action)
         clean_action = _strip_motion_trespass(clean_action)
         if clean_action != spec.motion_action:

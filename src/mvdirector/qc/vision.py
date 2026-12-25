@@ -31,6 +31,7 @@ from mvdirector.models import (
     MouthStateMode,
     Shot,
     ShotType,
+    motion_facts_rule_out_travel,
 )
 from mvdirector.planning.compiled import (
     CompiledAttempt,
@@ -1076,7 +1077,11 @@ def _build_shot_dynamic_spec(
         or (shot.video.prompt_override or "").strip()
         or shot.motion_prompt
     )
-    if not eff_supports_cam and shot.type is ShotType.LIPSYNC:
+    if (
+        not eff_supports_cam
+        and shot.type is ShotType.LIPSYNC
+        and not motion_facts_rule_out_travel(shot.spec, active_motion)
+    ):
         active_motion = constrain_stationary_lipsync_motion(active_motion)
     rear_view = shot.type is ShotType.PERFORMANCE and eff_compiled.is_rear
     hands_detail = shot.type is ShotType.PERFORMANCE and eff_compiled.is_hands_detail

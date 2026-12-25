@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Typed motion facts** (`ShotSpec.motion_facts`, `Character.hand_invariants`): the shot-writing LLM now reports, next to its prose, what that prose stages: whether anyone is in frame, the body region the action needs (`face` / `upper_body` / `hands` / `waist` / `full_body`), whether the hands show, whether the head moves, whether a gesture repeats on the beat, whether the subject travels (`none` / `in_place` / `travels`), and whether they speak. The facts carry a fingerprint of the prose they describe and stop applying as soon as that prose is edited (user edit, retry rewrite, repair pass). Guards read them instead of growing word lists. A faceless `performance` shot that reports nobody in frame becomes uninhabited `broll`. A close-up whose action needs the waist or full body widens to `medium` (lip-sync stays within `lipsync_widest`). Stationary lip-sync skips word-list travel rewriting when the facts say the subject stays put, which fixes prose like "leans on the running board" being turned into "the swaying subtly in place board". Closed-mouth shots whose action speaks, and tight vocal shots with a repeated on-beat gesture, go to the glitch guard's targeted LLM rewrite. Tight vocal shots with no hands in frame add "Hands relaxed, out of frame." and leave `hand_invariants` (rings, hand tattoos) out of the prompt. Belt cues skip "head drive" when the action already moves the head. Without facts (older manifests, rule-based shots, edited prose) behaviour is unchanged, and the prompt-regex count stays at 327.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
