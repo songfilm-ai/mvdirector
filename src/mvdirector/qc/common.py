@@ -972,6 +972,7 @@ def vision_checks(
         and kind is AssetKind.VIDEO
         and bool(getattr(verdict, "grade_only_mismatch", False))
         and effective_spec_match < effective_spec_min
+        and effective_spec_match >= effective_spec_min - SALVAGE_MAX_SPEC_SHORTFALL
         and effective_spec_match >= verdict.spec_match - 1e-9
         and verdict.artifact_free >= hard_min
         and (verdict.character_match is None or verdict.character_match >= character_hard_min)
@@ -1031,6 +1032,9 @@ def vision_checks(
 
 
 SALVAGE_BY_GRADE_CHECK = "salvage_by_grade"
+# A pure exposure/white-balance miss costs a few spec points, not most of them. Far below the
+# bar, a grade_only_mismatch flag is more likely a judge slip than a gradeable take.
+SALVAGE_MAX_SPEC_SHORTFALL = 0.25
 
 
 def report_salvaged_by_grade(report: Any) -> bool:

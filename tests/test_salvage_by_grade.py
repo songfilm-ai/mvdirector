@@ -126,6 +126,13 @@ def test_grade_only_video_spec_failure_is_salvaged(png: Path) -> None:
     assert report_salvaged_by_grade(report)
 
 
+def test_far_below_the_spec_bar_is_never_salvaged(png: Path) -> None:
+    # spec 0.1 vs a 0.5 bar: a mislabelled flag must not pass a take that misses the brief.
+    checks = _run(_grade_only(spec_match=0.1), png, AssetKind.VIDEO)
+    assert checks["vision_spec"].status is CheckStatus.FAILED
+    assert "salvage_by_grade" not in checks
+
+
 def test_stills_are_not_salvaged(png: Path) -> None:
     checks = _run(_grade_only(), png, AssetKind.STILL)
     assert checks["vision_spec"].status is CheckStatus.FAILED
