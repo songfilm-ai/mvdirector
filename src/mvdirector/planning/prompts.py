@@ -110,7 +110,8 @@ Structured fields you MUST populate accurately:
   policy-trigger phrasing).
 - characters: create original fictional personas with consistent appearance, ONE locked apparent
   age (never depict or label a character as a real living or historical person, and never span
-  decades on one sheet), invariants, and distinct wearable wardrobe states (describe ONLY
+  decades on one sheet), invariants (physical traits only; never habitual gestures such as "hands
+  ticking each beat"), and distinct wearable wardrobe states (describe ONLY
   wearable clothing/accessories — never furniture, beds, or scene staging). List the primary
   lead vocalist FIRST and match cast count to the song's vocalists (use anonymous background
   crowds in shots rather than extra named characters unless distinct co-vocalists/co-stars are
@@ -181,7 +182,10 @@ Hard ShotSpec rules:
    literally. Scale motion complexity to shot duration: on
    ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium
    framing and write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential
-   phases or slow extended camera travel.
+   phases or slow extended camera travel. On close_up/medium_close vocal shots default to composed
+   stillness: hands relaxed and out of frame, no rhythmic hand chops/ticks or garment fiddling
+   (buttoning, smoothing lapels); keep a deliberate hand gesture for an occasional accent beat
+   only, and do not stack extra head bounces on top of a head movement you already wrote.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
    flashback shots, populate character_wardrobes for multi-character wardrobe states, and write

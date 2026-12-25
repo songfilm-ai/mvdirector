@@ -1680,7 +1680,102 @@ _HIDDEN_VOCAL_FACE_VISIBILITIES = frozenset(
 )
 
 
-def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
+_TIGHT_VOCAL_FRAMINGS = frozenset({Framing.CLOSE_UP, Framing.MEDIUM_CLOSE})
+# Hand/wrist-bound invariant clauses ("small silver ring on his right hand"). On a tight vocal
+# frame with no hand in Frame 1, pinning them makes I2V/avatar models yank a ringed fist into shot.
+_HAND_INVARIANT_TERM_RE = re.compile(
+    r"\b(?:hands?|wrists?|fingers?|fingernails?|nails|knuckles?|palms?|forearms?|thumbs?|"
+    r"bracelets?|bangles?|wristbands?|wrist\s*watch(?:es)?|watch(?:es)?|gloves?|signet|"
+    r"(?<!nose\s)(?<!ear\s)(?<!lip\s)(?<!brow\s)(?<!septum\s)(?<!belly\s)rings?)\b",
+    re.IGNORECASE,
+)
+_MOTION_INVOLVES_HANDS_RE = re.compile(
+    r"\b(?:hands?|fingers?|fists?|palms?|wrists?|arms?|claps?|clapping|gestur\w*|points?|"
+    r"pointing|waves?|waving|reach(?:es|ing)?|grips?|gripping|holds?|holding|clutch\w*|"
+    r"raises?\s+(?:his|her|their|a|one|both)|touch\w*|strum\w*|plays?|playing|"
+    r"mic(?:rophone)?\s+stand)\b",
+    re.IGNORECASE,
+)
+# Rhythmic hand gestures and garment fiddling read as jerky fist-pumping on 2-3s vocal close-ups.
+_VOCAL_FIDGET_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:hands?|fingers?|fists?|palms?)\s+(?:\w+\s+){0,2}?"
+    r"(?:chop\w*|tick\w*|tap\w*|pump\w*|punch\w*|jab\w*|slic\w*|bounc\w*|"
+    r"keep\w*\s+time|mark\w*\s+(?:the|each)\s+beat)|"
+    r"(?:chop\w*|tick\w*|pump\w*|jab\w*)\s+(?:his|her|their|a|the)?\s*(?:hands?|fists?)|"
+    r"fist[\s-]?pump\w*|"
+    r"(?:button\w*|unbutton\w*|smooth\w*|adjust\w*|tug\w*|straighten\w*|fix\w*|"
+    r"fiddl\w*|fidget\w*|zip\w*|tighten\w*|pull\w*\s+(?:at|on))\s+"
+    r"(?:(?:his|her|their|the|a)\s+)?(?:\w+\s+)?"
+    r"(?:coat|jacket|lapels?|collar|cuffs?|sleeves?|tie|scarf|shirt|blazer|hoodie|zipper|"
+    r"buttons?|hem|vest|gloves?)"
+    r")\b",
+    re.IGNORECASE,
+)
+_FIDGET_SPAN_RE = re.compile(
+    r"(?:\s*\bwith\b)?\s*(?:"
+    + _VOCAL_FIDGET_CLAUSE_RE.pattern
+    + r")(?:\s+(?:to\s+|on\s+)?(?:each|every|the)\s+(?:beat|bar|downbeat)s?)?"
+    r"(?:\s+(?:below|under|at|on|by|near|beside|to|in\s+time\s+with|with)\s+"
+    r"(?:(?:his|her|their|the|each|every|a)\s+)?\w+)?",
+    re.IGNORECASE,
+)
+_HEAD_DIRECTED_MOTION_RE = re.compile(
+    r"\b(?:head|nod\w*|tilts?|tilting|tosses|tossing|snaps?|snapping|bounc\w*|shakes?|"
+    r"shaking|bobs?|bobbing|chin)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_tight_vocal_frame(resolved: ResolvedShotIntent) -> bool:
+    """True for close-up / medium-close singer frames with a visible face."""
+    return (
+        resolved.shot_type.shows_singer
+        and resolved.framing in _TIGHT_VOCAL_FRAMINGS
+        and resolved.face_visibility not in _HIDDEN_VOCAL_FACE_VISIBILITIES
+    )
+
+
+def _split_prose_clauses(text: str) -> list[str]:
+    return [part.strip() for part in re.split(r"(?<=[.;!?])\s+|;\s*", text or "") if part.strip()]
+
+
+def _strip_hand_invariant_clauses(invariants: str) -> str:
+    """Drop hand/wrist/ring-bound clauses from a character's invariant text."""
+    kept: list[str] = []
+    for sentence in _split_prose_clauses(invariants):
+        parts = [p.strip() for p in sentence.rstrip(".;").split(",")]
+        parts = [p for p in parts if p and not _HAND_INVARIANT_TERM_RE.search(p)]
+        if parts:
+            kept.append(", ".join(parts))
+    return "; ".join(kept)
+
+
+def _scrub_vocal_fidgets(action: str) -> str:
+    """Remove rhythmic hand-gesture and garment-fiddling clauses from tight vocal motion prose."""
+    if not action or not _VOCAL_FIDGET_CLAUSE_RE.search(action):
+        return action
+    out: list[str] = []
+    for sentence in _split_prose_clauses(action):
+        end = sentence[-1] if sentence[-1] in ".!?;" else "."
+        parts = re.split(r",\s*|\s+(?:and|while|as)\s+", sentence.rstrip(".!?;"))
+        kept = []
+        for part in parts:
+            if _VOCAL_FIDGET_CLAUSE_RE.search(part):
+                part = _FIDGET_SPAN_RE.sub("", part).strip()
+                if len(part.split()) < 2 or _VOCAL_FIDGET_CLAUSE_RE.search(part):
+                    continue
+            if part.strip():
+                kept.append(part.strip())
+        if kept:
+            joined = ", ".join(kept)
+            out.append(joined[0].upper() + joined[1:] + (end if end != ";" else "."))
+    return " ".join(out)
+
+
+def _render_singing_mouth_clause(
+    resolved: ResolvedShotIntent, *, motion_action: str | None = None
+) -> str:
     """Compact governed singing + energy-matched acting clause derived purely from shot state.
 
     Kept to 11-12 words so governed clauses never crowd out ``@image1`` / ``@video1`` / ``@image2``
@@ -1695,6 +1790,10 @@ def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
     if regime == "whisper" or (regime == "normal" and intensity < 0.32):
         return "Performer sings quietly in sync: soft eyes, gentle brow, subtle breath."
     if regime == "belt" or (regime == "normal" and intensity >= 0.72):
+        action = resolved.motion_action if motion_action is None else motion_action
+        if _HEAD_DIRECTED_MOTION_RE.search(action or ""):
+            # The action already moves the head; stacking "head drive" amplifies gesture pops.
+            return "Performer belts in sync: lifted brows, expressive eyes, breath."
         return "Performer belts in sync: lifted brows, expressive eyes, breath, head drive."
     return f"{base_sync} Engaged eyes, brows."
 
@@ -1743,6 +1842,10 @@ def render_motion_prompt_with_report(
 
     # 1. Bounded subject action prose (softened by weak_at capabilities if declared).
     action = _scrub_prose_body_crops(_apply_weak_at_degradation(resolved.motion_action, weak_at))
+    tight_vocal = _is_tight_vocal_frame(resolved)
+    if tight_vocal and not resolved.user_owned:
+        action = _scrub_vocal_fidgets(action)
+    hands_in_action = bool(_MOTION_INVOLVES_HANDS_RE.search(action or ""))
     if action:
         clauses.append(BudgetClause(text=action, tier="action", label="motion_action"))
 
@@ -1750,11 +1853,18 @@ def render_motion_prompt_with_report(
     if resolved.mouth_state is MouthStateMode.SINGING:
         clauses.append(
             BudgetClause(
-                text=_render_singing_mouth_clause(resolved),
+                text=_render_singing_mouth_clause(resolved, motion_action=action),
                 tier="governed",
                 label="mouth_state",
             )
         )
+        if tight_vocal and not hands_in_action:
+            # Composed stillness: deliberate gestures belong to occasional accent beats only.
+            clauses.append(
+                BudgetClause(
+                    text="Hands relaxed, out of frame.", tier="action", label="composed_hands"
+                )
+            )
         acting_mods = _render_vocal_acting_modifiers(resolved)
         if acting_mods:
             clauses.append(BudgetClause(text=acting_mods, tier="action", label="vocal_acting"))
@@ -2021,6 +2131,8 @@ def render_motion_prompt_with_report(
                     pinned.append(scrubbed)
         else:
             pinned = [c.invariants.strip() for c in resolved.characters if c.invariants.strip()]
+        if tight_vocal and not hands_in_action:
+            pinned = [p for p in (_strip_hand_invariant_clauses(p) for p in pinned) if p]
         if pinned:
             clauses.append(
                 BudgetClause(
