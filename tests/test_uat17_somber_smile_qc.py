@@ -122,3 +122,21 @@ def test_somber_gate_still_applies_without_a_requested_smile(still: str) -> None
     assert shot.spec is not None
     assert _resolve_somber_vocal_mood(manifest, shot, shot.spec)
     assert GATE in VisionJudge.specification(shot, manifest, kind=AssetKind.STILL)
+
+
+@pytest.mark.parametrize(
+    "still",
+    [
+        "Aria fights back a smile by the brick wall.",
+        "Aria tries not to smile, the smile fades.",
+    ],
+)
+def test_typed_smile_intended_false_beats_prose_that_mentions_a_smile(still: str) -> None:
+    # The planner's typed fact decides; prose only mentions a smile it does not want.
+    shot = _shot(still=still, motion="Aria sings earnestly.", smile_intended=False)
+    manifest = _manifest(shot)
+    assert shot.spec is not None
+    assert _resolve_somber_vocal_mood(manifest, shot, shot.spec)
+    assert not prompts.shot_requests_smile(shot)
+    for kind in (AssetKind.STILL, AssetKind.VIDEO):
+        assert GATE in VisionJudge.specification(shot, manifest, kind=kind)

@@ -1652,17 +1652,27 @@ def prose_requests_smile(*texts: str | None) -> bool:
     return bool(_SMILE_RE.search(_NEGATED_UPBEAT_RE.sub("", joined)))
 
 
-def is_somber_vocal_mood(manifest: Manifest, shot: Shot) -> bool:
-    shot_text = f"{shot.still_prompt or ''} {shot.motion_prompt or ''}"
-    # Explicit unnegated smile in shot prose opts out of somber smile suppression.
+def shot_requests_smile(shot: Shot) -> bool:
+    """Whether the shot asks for a smile: the typed ``spec.smile_intended`` decides when set.
+
+    Prose is only a fallback for unset specs, because phrasings like "fights back a smile" or
+    "the smile fades" mention a smile without asking for one.
+    """
     spec = shot.spec
-    if spec is not None and spec.smile_intended is True:
-        return False
-    if prose_requests_smile(
-        shot_text,
+    if spec is not None and spec.smile_intended is not None:
+        return bool(spec.smile_intended)
+    return prose_requests_smile(
+        shot.still_prompt,
+        shot.motion_prompt,
         spec.still_scene if spec is not None else "",
         spec.motion_action if spec is not None else "",
-    ):
+    )
+
+
+def is_somber_vocal_mood(manifest: Manifest, shot: Shot) -> bool:
+    shot_text = f"{shot.still_prompt or ''} {shot.motion_prompt or ''}"
+    # An explicit smile request opts out of somber smile suppression.
+    if shot_requests_smile(shot):
         return False
 
     # Check shot's own section beat emotion first (supports dark-to-light arcs).

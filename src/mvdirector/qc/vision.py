@@ -49,9 +49,9 @@ from mvdirector.planning.prompts import (
     has_stylized_proportions,
     join_names,
     merged_learned_rules,
-    prose_requests_smile,
     scrub_frontal_facial_details,
     scrub_lower_body_wardrobe,
+    shot_requests_smile,
     uses_fallback_wardrobe_sheet,
 )
 from mvdirector.planning.prompts import (
@@ -1150,15 +1150,7 @@ def _build_shot_dynamic_spec(
     ]
     if tone_bits:
         lines.append(f"Emotional tone: {' / '.join(dict.fromkeys(tone_bits))}")
-    shot_spec = shot.spec
-    smile_requested = (shot_spec is not None and shot_spec.smile_intended is True) or (
-        prose_requests_smile(
-            shot_spec.still_scene if shot_spec is not None else "",
-            shot_spec.motion_action if shot_spec is not None else "",
-            shot.still_prompt,
-            shot.motion_prompt,
-        )
-    )
+    smile_requested = shot_requests_smile(shot)
     if shot.type is ShotType.LIPSYNC and eff_compiled.somber_vocal_mood and not smile_requested:
         if eff_kind is AssetKind.STILL:
             lines.append(
