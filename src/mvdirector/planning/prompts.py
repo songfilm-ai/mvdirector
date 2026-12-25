@@ -103,7 +103,8 @@ Structured fields you MUST populate accurately:
   paper, books, or placards affirmatively as clean unmarked pages, blank covers, or weathered
   plain leather/cloth (avoid child-like scribbles, readable text, or handwriting) unless readable
   text is strictly central. Set is_plural=true for pairs/sets (gloves, boots, earrings,
-  drumsticks, glasses).
+  drumsticks, glasses). A prop that transforms on screen lists states[] earliest first (id plus
+  a one-line look, e.g. intact, igniting, ash).
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
 - rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
@@ -184,8 +185,9 @@ Hard ShotSpec rules:
    phases or slow extended camera travel.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
-   flashback shots, populate character_wardrobes for multi-character wardrobe states, and write
-   visual descriptions in English.
+   flashback shots, populate character_wardrobes for multi-character wardrobe states, set
+   prop_states {prop id: state id} whenever a transforming prop is shown (never an earlier state
+   than already shown, except in flashbacks), and write visual descriptions in English.
 
 Return strictly valid JSON matching the requested schema."""
 

@@ -1099,6 +1099,14 @@
           "default": null,
           "description": "Locked two-angle reference image of the prop.",
           "title": "Plate"
+        },
+        "states": {
+          "description": "Chronological states of a transforming hero prop, earliest first (e.g. intact, igniting, burning, ash). Empty for a prop that never changes.",
+          "items": {
+            "$ref": "#/$defs/PropState"
+          },
+          "title": "States",
+          "type": "array"
         }
       },
       "required": [
@@ -1106,6 +1114,27 @@
         "name"
       ],
       "title": "PropDesign",
+      "type": "object"
+    },
+    "PropState": {
+      "additionalProperties": false,
+      "description": "One look of a transforming hero prop (e.g. intact, igniting, burning, ash remnant).",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "description": "Affirmative look of the prop in this state (form, surface, light).",
+          "title": "Description",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "PropState",
       "type": "object"
     },
     "QCReport": {
@@ -1849,6 +1878,14 @@
           },
           "description": "Wardrobe state id per visible character in multi-character shots.",
           "title": "Character Wardrobes",
+          "type": "object"
+        },
+        "prop_states": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Hero prop id -> PropDesign.states id shown in this shot.",
+          "title": "Prop States",
           "type": "object"
         },
         "lyrics": {

@@ -69,6 +69,7 @@ from mvdirector.models import (
     MouthStateMode,
     PaletteMode,
     PropDesign,
+    PropState,
     SectionBeat,
     SetDesign,
     SetupBlueprintSlot,
@@ -95,6 +96,7 @@ from mvdirector.planning import prompts
 from mvdirector.planning.prompt_intent import PromptLabels
 from mvdirector.planning.prompt_lint import _garment_tokens
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
+from mvdirector.planning.prop_continuity import apply_prop_state_progression
 from mvdirector.planning.resolver import (
     _CAM_ADJ,
     _EXTERIOR_SET_RE,
@@ -261,6 +263,19 @@ class SetReply(_Reply):
         return _coerce_text(value)
 
 
+_MAX_PROP_STATES = 5
+
+
+class PropStateReply(_Reply):
+    id: str
+    description: str = ""
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _check_id(cls, value: object) -> str:
+        return _slug_id(value, "prop state id", "state")
+
+
 class PropReply(_Reply):
     id: str
     name: str
@@ -272,11 +287,28 @@ class PropReply(_Reply):
     )
     is_plural: bool = False
     sections: list[str] = Field(default_factory=list)
+    states: list[PropStateReply] = Field(
+        default_factory=list,
+        description="Chronological looks of a transforming prop, earliest first; empty if static.",
+    )
 
     @field_validator("id", mode="before")
     @classmethod
     def _check_id(cls, value: object) -> str:
         return _slug_id(value, "prop id", "prop")
+
+    @field_validator("states", mode="before")
+    @classmethod
+    def _coerce_states(cls, value: object) -> list[object]:
+        if not isinstance(value, list):
+            return []
+        out: list[object] = []
+        for item in value[:_MAX_PROP_STATES]:
+            if isinstance(item, str) and item.strip():
+                out.append({"id": item, "description": item.strip()})
+            elif isinstance(item, dict) and (item.get("id") or item.get("description")):
+                out.append({"id": item.get("id") or item.get("description"), **item})
+        return out
 
 
 def _none_to_str(value: object) -> object:
@@ -669,6 +701,7 @@ class ShotCreative(_Reply):
     diegetic_text: str | None = None
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
+    prop_states: dict[str, str] = Field(default_factory=dict)
     character: str | None = None
     characters: list[str] = Field(default_factory=list)
     is_flashback: bool = False
@@ -696,7 +729,7 @@ class ShotCreative(_Reply):
             self.motion_prompt = self.motion_action.strip()
         return self
 
-    @field_validator("character_wardrobes", mode="before")
+    @field_validator("character_wardrobes", "prop_states", mode="before")
     @classmethod
     def _coerce_character_wardrobes(cls, value: object) -> dict[str, str]:
         if not isinstance(value, dict):
@@ -1556,6 +1589,16 @@ def direct_manifest_shots(
         solo_vocals=solo_vocals,
         prompt_event_sink=prompt_event_sink,
     )
+    prop_stats = apply_prop_state_progression(manifest)
+    if prop_stats.regressions_fixed or prop_stats.tightened_to_detail:
+        log.info(
+            "Hero prop progression: %d state regression(s) held forward (%s), %d intermediate "
+            "cutaway(s) tightened to detail (%s).",
+            len(prop_stats.regressions_fixed),
+            ", ".join(prop_stats.regressions_fixed) or "-",
+            len(prop_stats.tightened_to_detail),
+            ", ".join(prop_stats.tightened_to_detail) or "-",
+        )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
     lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
     if (
@@ -1942,6 +1985,7 @@ def _write_bible(
             description=p.description,
             is_plural=bool(p.is_plural),
             sections=p.sections,
+            states=_unique_prop_states(p.states),
         )
         for p in bible.props[:max_props]
     ]
@@ -8065,6 +8109,7 @@ def _apply_creative(
     shot.setting = _resolve_set(bible, creative.setting, shot.id)
     shot.allow_cuts = bool(allow_multicut and creative.allow_cuts)
     shot.props = _resolve_props(bible, creative.props, shot.id)
+    shot.prop_states = _resolve_prop_states(bible, creative.prop_states, shot.props, shot.id)
     shot.camera_angle = creative.camera_angle.value if creative.camera_angle is not None else ""
     shot.camera_side = creative.camera_side
     shot.look_direction = creative.look_direction
@@ -8166,6 +8211,34 @@ def _apply_creative(
             lipsync_widest=lipsync_widest if shot.type is ShotType.LIPSYNC else None,
             raw_still=raw_still_scene,
         )
+
+
+def _unique_prop_states(states: list[PropStateReply]) -> list[PropState]:
+    seen: set[str] = set()
+    out: list[PropState] = []
+    for state in states:
+        if state.id in seen:
+            continue
+        seen.add(state.id)
+        out.append(PropState(id=state.id, description=state.description.strip()))
+    return out if len(out) >= 2 else []
+
+
+def _resolve_prop_states(
+    bible: VisualBible, raw: dict[str, str], prop_ids: list[str], shot_id: str
+) -> dict[str, str]:
+    """Map the model's {prop: state} onto bible prop ids and declared state ids."""
+    resolved: dict[str, str] = {}
+    for raw_prop, raw_state in raw.items():
+        prop = bible.find_prop(raw_prop)
+        if prop is None or prop.id not in prop_ids or not prop.states:
+            continue
+        idx = prop.state_index(raw_state)
+        if idx is None:
+            log.warning("%s: prop %r has no state %r; ignoring", shot_id, prop.id, raw_state)
+            continue
+        resolved[prop.id] = prop.states[idx].id
+    return resolved
 
 
 def _resolve_props(bible: VisualBible, raw_props: list[str], shot_id: str) -> list[str]:

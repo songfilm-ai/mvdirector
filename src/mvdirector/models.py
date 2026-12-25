@@ -2581,6 +2581,10 @@ class Shot(StrictModel):
         default_factory=dict,
         description="Wardrobe state id per visible character in multi-character shots.",
     )
+    prop_states: dict[str, str] = Field(
+        default_factory=dict,
+        description="Hero prop id -> PropDesign.states id shown in this shot.",
+    )
     lyrics: str = ""
     anchor_line: str = Field(
         default="",
@@ -3092,6 +3096,8 @@ class Shot(StrictModel):
             data.pop("qc_retry_cost_usd", None)
         if not data.get("anchor_asset_ids"):
             data.pop("anchor_asset_ids", None)
+        if not data.get("prop_states"):
+            data.pop("prop_states", None)
         for key in (
             "requires_audio_input",
             "requires_multi_image_ref",
@@ -3509,6 +3515,20 @@ class SetDesign(StrictModel):
         return next(iter(self.panels.values()), None)
 
 
+class PropState(StrictModel):
+    """One look of a transforming hero prop (e.g. intact, igniting, burning, ash remnant)."""
+
+    id: str
+    description: str = Field(
+        default="", description="Affirmative look of the prop in this state (form, surface, light)."
+    )
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return validate_safe_id(value, "prop state id")
+
+
 class PropDesign(StrictModel):
     id: str
     name: str
@@ -3529,11 +3549,39 @@ class PropDesign(StrictModel):
     plate: str | None = Field(
         default=None, description="Locked two-angle reference image of the prop."
     )
+    states: list[PropState] = Field(
+        default_factory=list,
+        description=(
+            "Chronological states of a transforming hero prop, earliest first "
+            "(e.g. intact, igniting, burning, ash). Empty for a prop that never changes."
+        ),
+    )
 
     @field_validator("id")
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_safe_id(value, "prop id")
+
+    def state_index(self, state_id: str | None) -> int | None:
+        """Chronological position of ``state_id`` (id or loosely spelled id), or None."""
+        key = _loose_key(state_id or "")
+        if not key:
+            return None
+        for idx, state in enumerate(self.states):
+            if _loose_key(state.id) == key:
+                return idx
+        return None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not data.get("states"):
+            data.pop("states", None)
+        return data
+
+
+def _loose_key(value: str) -> str:
+    return "_".join(value.strip().lower().replace("-", " ").replace("_", " ").split())
 
 
 class SectionBeat(StrictModel):

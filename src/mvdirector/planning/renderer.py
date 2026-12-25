@@ -1214,9 +1214,20 @@ def _render_props_clause(
         named_in_refs = bool(named_bound and bool(prop_keys & named_bound))
         has_bound_ref = bool(named_in_refs or (not named_bound and idx < len(bound_prop_roles)))
         in_scene = _prop_mentioned_in_scene(prop.name, prop.id, scene_text)
+        anchor = _prop_with_article(prop.name, prop.is_plural)
+        if prop.state:
+            # A transforming hero prop: hold the reference's silhouette and scale, change only
+            # its state, so the generator never reinvents the object between cuts.
+            items.append(
+                f"{anchor}, now {prop.state}, same silhouette, scale and resting surface"
+                if has_bound_ref
+                else f"{anchor} ({prop.description}), now {prop.state}"
+                if prop.description
+                else f"{anchor}, now {prop.state}"
+            )
+            continue
         if named_in_refs and in_scene:
             continue
-        anchor = _prop_with_article(prop.name, prop.is_plural)
         if has_bound_ref:
             items.append(anchor)
         elif in_scene:
