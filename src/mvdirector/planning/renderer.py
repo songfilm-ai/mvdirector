@@ -40,6 +40,7 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "framing",
     "scene",
     "rear_crowd",
+    "mirror",
     "refs",
     "character",
     "props",
@@ -1345,6 +1346,7 @@ def _sanitize_uninhabited_palette(palette: str, active_prop_tokens: set[str]) ->
 _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "framing": "governed",
     "rear_crowd": "governed",
+    "mirror": "governed",
     "diegetic": "governed",
     "preservation": "governed",
     "refs": "refs",
@@ -1366,6 +1368,22 @@ def _should_align_receding_rear_crowd(resolved: ResolvedShotIntent) -> bool:
         resolved.face_visibility,
         resolved.camera_angle,
         resolved.ots_shoulder,
+    )
+
+
+def mirror_staging_clause(reflection_view: str, *, video: bool) -> str:
+    """Paired optical staging for a performer before a mirror: foreground, glass and reflection."""
+    if not reflection_view:
+        return ""
+    if video:
+        return (
+            "The reflection in the mirror moves exactly in sync with the performer, left-right "
+            "reversed, and stays inside the mirror frame throughout."
+        )
+    return (
+        "Mirror staging: the performer stands in front of the mirror, outside its frame, with "
+        f"the mirror's edges visible; the glass holds their reflection, left-right reversed, "
+        f"showing {reflection_view}, matching their pose and light."
     )
 
 
@@ -1594,6 +1612,7 @@ def render_still_prompt_with_report(
         "framing": framing_clause,
         "scene": scene_text,
         "rear_crowd": rear_crowd_clause,
+        "mirror": mirror_staging_clause(resolved.mirror_reflection_view, video=False),
         "character": character_clause,
         "props": props_clause,
         "setting": setting_clause,
@@ -1827,6 +1846,14 @@ def render_motion_prompt_with_report(
                     label="broll_prop_lock",
                 )
             )
+    if resolved.mirror_reflection_view:
+        clauses.append(
+            BudgetClause(
+                text=mirror_staging_clause(resolved.mirror_reflection_view, video=True),
+                tier="governed",
+                label="mirror_reflection_sync",
+            )
+        )
     if _should_align_receding_rear_crowd(resolved):
         clauses.append(
             BudgetClause(
