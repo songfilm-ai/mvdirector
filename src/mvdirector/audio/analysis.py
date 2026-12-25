@@ -799,10 +799,10 @@ def _mask_to_windows(
     return np.where(mask, samples, samples.dtype.type(0))
 
 
-def _comb_pitch_and_polyphony(
+def _comb_pitch_and_polyphony_detail(
     stft_mag: np.ndarray, freqs: np.ndarray, voiced: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(primary_f0_hz, second_voice_ratio)`` per frame using a gated harmonic comb."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(primary_f0_hz, second_voice_ratio, secondary_f0_hz)`` per frame."""
     n_frames = stft_mag.shape[1]
     cand_f = np.geomspace(80.0, 540.0, 96)
     m_f0 = _interp_matrix(cand_f, freqs).astype(np.float32)
@@ -839,6 +839,7 @@ def _comb_pitch_and_polyphony(
             m1[demoted_frames] = sub_sal[demote].astype(np.float64)
 
     r2 = np.zeros(n_frames, dtype=np.float64)
+    f0_secondary = np.zeros(n_frames, dtype=np.float64)
     v_idx = np.flatnonzero(voiced & (m1 > 1e-6))
     # Process in frame chunks so long songs stay bounded in peak RAM.
     chunk_size = 2048
@@ -851,7 +852,18 @@ def _comb_pitch_and_polyphony(
             bw = np.maximum(center * np.float32(0.09), np.float32(27.0))
             res[np.abs(freqs32[:, None] - center) <= bw] = 0.0
         sal2 = np.sqrt(np.maximum(m_f0 @ res, 0.0) * np.maximum(m_harm @ res, 0.0))
-        r2[chunk] = np.max(sal2, axis=0) / m1[chunk]
+        best2_idx = np.argmax(sal2, axis=0)
+        max_sal2 = sal2[best2_idx, np.arange(chunk.size)]
+        r2[chunk] = max_sal2 / m1[chunk]
+        f0_secondary[chunk] = np.where(max_sal2 > 1e-6, cand_f[best2_idx], 0.0)
+    return f0, r2, f0_secondary
+
+
+def _comb_pitch_and_polyphony(
+    stft_mag: np.ndarray, freqs: np.ndarray, voiced: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(primary_f0_hz, second_voice_ratio)`` per frame using a gated harmonic comb."""
+    f0, r2, _ = _comb_pitch_and_polyphony_detail(stft_mag, freqs, voiced)
     return f0, r2
 
 
@@ -1110,27 +1122,259 @@ def _relabel_octave_unison_phrases(
             voice_labels[idx] = BOTH_VOICES
 
 
-def detect_vocal_turns(
-    samples: np.ndarray,
-    sr: int = ANALYSIS_SR,
-    *,
-    force_two_voices: bool = False,
-    active_windows: Sequence[TimeSpan] | None = None,
-    include_single_voice_polyphony: bool = False,
-) -> list[VocalTurn]:
-    """Diarize singing into ``voice_1`` (solo low), ``voice_2`` (solo high), and ``both``.
-
-    Combines a gated harmonic-comb pitch & polyphony detector (catching simultaneous harmony and
-    counter-melody) with vocal-tract MFCC clustering and non-negative spectral mixture fitting
-    (catching octave unison). When ``active_windows`` is given (e.g. word-filtered vocal windows),
-    audio outside those spans is masked out so instrumental stem bleed (strings, erhu, synth leads)
-    cannot be clustered as a second vocalist. Returns ``[]`` on single-singer or silent tracks:
-    when only one solo vocalist is found (no ``voice_2`` cluster), mixed solo/polyphonic phrases
-    reflect layered harmonies, vocal doubles, or stem bleed on a solo singer unless
-    ``force_two_voices`` or ``include_single_voice_polyphony`` is set.
-    """
-    if samples.ndim != 1 or samples.size < 2048 or isinstance(sr, bool) or sr < 4000:
+def _merge_spans_with_gap(
+    spans: Sequence[TimeSpan], *, merge_gap: float, min_duration: float
+) -> list[TimeSpan]:
+    """Sort and merge positive-length ``TimeSpan``s across ``merge_gap`` and drop short spans."""
+    ordered = sorted(
+        (
+            (float(s.start), float(s.end))
+            for s in spans
+            if math.isfinite(s.start) and math.isfinite(s.end) and s.end > s.start
+        ),
+        key=lambda pair: (pair[0], pair[1]),
+    )
+    if not ordered:
         return []
+    merged: list[list[float]] = [[ordered[0][0], ordered[0][1]]]
+    for start_s, end_s in ordered[1:]:
+        if start_s <= merged[-1][1] + merge_gap:
+            merged[-1][1] = max(merged[-1][1], end_s)
+        else:
+            merged.append([start_s, end_s])
+    return [
+        TimeSpan(start=round(max(0.0, s), 3), end=round(e, 3))
+        for s, e in merged
+        if (e - max(0.0, s)) >= min_duration
+    ]
+
+
+def _polyphonic_spans_from_turns(
+    vocal_turns: Sequence[VocalTurn],
+    *,
+    min_duration: float = 0.75,
+    merge_gap: float = 0.30,
+) -> list[TimeSpan]:
+    """Extract sustained overlapping-voice spans from ``BOTH_VOICES`` and overlapping solo turns."""
+    raw: list[TimeSpan] = []
+    solo_turns: list[VocalTurn] = []
+    for turn in vocal_turns:
+        if not (math.isfinite(turn.start) and math.isfinite(turn.end)) or turn.end <= turn.start:
+            continue
+        if turn.voice == BOTH_VOICES:
+            raw.append(TimeSpan(start=turn.start, end=turn.end))
+        else:
+            solo_turns.append(turn)
+    solo_turns.sort(key=lambda t: (t.start, t.end))
+    for i, t1 in enumerate(solo_turns):
+        for t2 in solo_turns[i + 1 :]:
+            if t2.start >= t1.end:
+                break
+            if t1.voice == t2.voice:
+                continue
+            ov_s = max(t1.start, t2.start)
+            ov_e = min(t1.end, t2.end)
+            if ov_e > ov_s:
+                raw.append(TimeSpan(start=ov_s, end=ov_e))
+    return _merge_spans_with_gap(raw, merge_gap=merge_gap, min_duration=min_duration)
+
+
+def _extract_polyphonic_spans(
+    r2_smooth: np.ndarray,
+    voiced: np.ndarray,
+    times: np.ndarray,
+    hop: float,
+    *,
+    threshold: float,
+    min_duration: float,
+    merge_gap: float,
+    min_voiced_frames: int,
+    min_poly_ratio: float,
+) -> list[TimeSpan]:
+    """Convert smoothed polyphony frames into sustained, gap-merged ``TimeSpan``s."""
+    poly_frame = voiced & (r2_smooth >= threshold)
+    idx = np.flatnonzero(poly_frame)
+    if idx.size == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(idx) > 1)
+    run_starts = np.concatenate(([idx[0]], idx[breaks + 1]))
+    run_ends = np.concatenate((idx[breaks] + 1, [idx[-1] + 1]))
+
+    merged_runs: list[list[int]] = [[int(run_starts[0]), int(run_ends[0])]]
+    for rs, re_idx in zip(run_starts[1:].tolist(), run_ends[1:].tolist()):
+        prev_end_t = float(times[merged_runs[-1][1] - 1]) + hop / 2.0
+        next_start_t = float(times[rs]) - hop / 2.0
+        if next_start_t - prev_end_t <= merge_gap:
+            merged_runs[-1][1] = re_idx
+        else:
+            merged_runs.append([rs, re_idx])
+
+    spans: list[TimeSpan] = []
+    for s_idx, e_idx in merged_runs:
+        start_t = max(0.0, float(times[s_idx]) - hop / 2.0)
+        end_t = float(times[e_idx - 1]) + hop / 2.0
+        if end_t - start_t < min_duration:
+            continue
+        v_count = int(voiced[s_idx:e_idx].sum())
+        if v_count < min_voiced_frames:
+            continue
+        p_count = int(poly_frame[s_idx:e_idx].sum())
+        if p_count / float(v_count) < min_poly_ratio:
+            continue
+        spans.append(TimeSpan(start=round(start_t, 3), end=round(end_t, 3)))
+    return spans
+
+
+def _voiced_coverage_fraction(
+    spans: Sequence[TimeSpan], voiced: np.ndarray, times: np.ndarray
+) -> float:
+    """Fraction of voiced frames falling inside ``spans`` (bounded in ``[0.0, 1.0]``)."""
+    total_voiced = int(voiced.sum())
+    if total_voiced == 0 or not spans:
+        return 0.0
+    in_span = np.zeros(len(times), dtype=bool)
+    for span in spans:
+        lo = max(0, int(np.searchsorted(times, span.start, side="left")))
+        hi = min(len(times), int(np.searchsorted(times, span.end, side="right")))
+        if hi > lo:
+            in_span[lo:hi] = True
+    return float((voiced & in_span).sum()) / float(total_voiced)
+
+
+def _polyphonic_windows_from_comb_frames(
+    times: np.ndarray,
+    voiced: np.ndarray,
+    f0: np.ndarray,
+    r2: np.ndarray,
+    f0_secondary: np.ndarray,
+    *,
+    vocal_turns: Sequence[VocalTurn] = (),
+    has_multiple_voices: bool = False,
+    min_duration: float = 0.75,
+    merge_gap: float = 0.30,
+    base_threshold: float = 0.35,
+    min_voiced_frames: int = 6,
+    min_poly_ratio: float = 0.55,
+) -> list[TimeSpan]:
+    """Derive sustained polyphonic vocal windows from harmonic-comb frames and turns."""
+    if not (
+        math.isfinite(min_duration)
+        and math.isfinite(merge_gap)
+        and math.isfinite(base_threshold)
+        and math.isfinite(min_poly_ratio)
+    ):
+        return []
+    min_duration = max(0.0, float(min_duration))
+    merge_gap = max(0.0, float(merge_gap))
+    min_voiced_frames = max(1, int(min_voiced_frames))
+    turn_spans = (
+        _polyphonic_spans_from_turns(vocal_turns, min_duration=min_duration, merge_gap=merge_gap)
+        if has_multiple_voices
+        else []
+    )
+    acoustic_spans: list[TimeSpan] = []
+    if len(times) >= 2 and int(voiced.sum()) >= min_voiced_frames:
+        hop = float(times[1] - times[0])
+        if hop > 0.0:
+            safe_f0 = np.where(voiced & (f0 > 0.0), f0, 1.0)
+            safe_sec = np.where(voiced & (f0_secondary > 0.0), f0_secondary, safe_f0)
+            interval_st = np.abs(12.0 * np.log2(safe_sec / safe_f0))
+            # Reject unison/chorus/vibrato (<2 st) and octave doubles (+/-1.2 st of 12 or 24 st).
+            valid_interval = (
+                voiced
+                & (f0 > 0.0)
+                & (f0_secondary > 0.0)
+                & (interval_st >= 2.0)
+                & (np.abs(interval_st - 12.0) >= 1.2)
+                & (np.abs(interval_st - 24.0) >= 1.2)
+            )
+            eff_r2 = np.where(valid_interval, r2, 0.0)
+            win_frames = max(3, int(round(0.25 / hop)))
+            if win_frames % 2 == 0:
+                win_frames += 1
+            if win_frames > eff_r2.size:
+                win_frames = eff_r2.size if eff_r2.size % 2 == 1 else max(1, eff_r2.size - 1)
+            half = win_frames // 2
+            padded = np.pad(eff_r2, (half, half), mode="edge")
+            r2_smooth = np.median(
+                np.lib.stride_tricks.sliding_window_view(padded, win_frames), axis=1
+            )
+
+            if has_multiple_voices:
+                acoustic_spans = _extract_polyphonic_spans(
+                    r2_smooth,
+                    voiced,
+                    times,
+                    hop,
+                    threshold=base_threshold,
+                    min_duration=min_duration,
+                    merge_gap=merge_gap,
+                    min_voiced_frames=min_voiced_frames,
+                    min_poly_ratio=min_poly_ratio,
+                )
+            else:
+                # Single-singer stacked-vocal protection: anchor against the song's own vocal
+                # baseline (p25, then median if coverage >50%) so uniformly stacked pop/rock/R&B
+                # mixes stay protected while localized harmony collisions still surface.
+                voiced_r2 = r2_smooth[voiced]
+                p25 = float(np.percentile(voiced_r2, 25))
+                thresh_1 = max(base_threshold, p25 + 0.15)
+                acoustic_spans = _extract_polyphonic_spans(
+                    r2_smooth,
+                    voiced,
+                    times,
+                    hop,
+                    threshold=thresh_1,
+                    min_duration=min_duration,
+                    merge_gap=merge_gap,
+                    min_voiced_frames=min_voiced_frames,
+                    min_poly_ratio=min_poly_ratio,
+                )
+                if _voiced_coverage_fraction(acoustic_spans, voiced, times) > 0.50:
+                    med = float(np.median(voiced_r2))
+                    thresh_2 = max(base_threshold, med + 0.15)
+                    acoustic_spans = _extract_polyphonic_spans(
+                        r2_smooth,
+                        voiced,
+                        times,
+                        hop,
+                        threshold=thresh_2,
+                        min_duration=min_duration,
+                        merge_gap=merge_gap,
+                        min_voiced_frames=min_voiced_frames,
+                        min_poly_ratio=min_poly_ratio,
+                    )
+                    if _voiced_coverage_fraction(acoustic_spans, voiced, times) > 0.50:
+                        acoustic_spans = []
+
+    if has_multiple_voices and turn_spans:
+        return _merge_spans_with_gap(
+            [*acoustic_spans, *turn_spans], merge_gap=merge_gap, min_duration=min_duration
+        )
+    return acoustic_spans
+
+
+def _prepare_vocal_comb_frames(
+    samples: np.ndarray,
+    sr: int,
+    active_windows: Sequence[TimeSpan] | None,
+) -> (
+    tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        list[TimeSpan],
+    ]
+    | None
+):
+    """Run one shared STFT + harmonic-comb pass for diarization and polyphony detection."""
+    if samples.ndim != 1 or samples.size < 2048 or isinstance(sr, bool) or sr < 4000:
+        return None
     clean_samples = np.nan_to_num(
         np.asarray(samples, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
     )
@@ -1138,40 +1382,65 @@ def detect_vocal_turns(
     rms, times = rms_envelope(clean_samples, sr)
     peak = float(rms.max()) if rms.size else 0.0
     if not math.isfinite(peak) or peak <= 0.0:
-        return []
-
+        return None
     raw_phrases = detect_vocal_windows(
         rms, times, threshold_db=-32.0, min_duration=0.25, merge_gap=0.12
     )
     if not raw_phrases:
-        return []
-    if len(raw_phrases) == 1 and raw_phrases[0].duration < 1.2 and not force_two_voices:
-        return []
+        return None
 
     import librosa
 
     stft_mag = np.abs(librosa.stft(clean_samples, n_fft=2048, hop_length=HOP_LENGTH))
     freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
     flatness = librosa.feature.spectral_flatness(S=stft_mag)[0]
+    n = min(len(rms), len(times), stft_mag.shape[1], len(flatness))
+    if n < 8:
+        return None
+    rms_n, times_n = rms[:n], times[:n]
+    stft_n = stft_mag[:, :n]
+    voiced = (rms_n > peak * (10.0 ** (-32.0 / 20.0))) & (flatness[:n] < 0.35)
+    f0_n, r2_n, f0_sec_n = _comb_pitch_and_polyphony_detail(stft_n, freqs, voiced)
+    voiced &= (f0_n >= 75.0) & (f0_n <= 550.0)
+    return rms_n, times_n, stft_n, freqs, voiced, f0_n, r2_n, f0_sec_n, raw_phrases
+
+
+def _diarize_vocal_turns_from_frames(
+    rms_n: np.ndarray,
+    times_n: np.ndarray,
+    stft_n: np.ndarray,
+    voiced: np.ndarray,
+    f0_n: np.ndarray,
+    r2_n: np.ndarray,
+    raw_phrases: Sequence[TimeSpan],
+    sr: int,
+    *,
+    force_two_voices: bool,
+    include_single_voice_polyphony: bool,
+) -> list[VocalTurn]:
+    """Cluster vocal phrases into ``voice_1``, ``voice_2``, and ``both`` using shared STFT/comb."""
+    if len(raw_phrases) == 1 and raw_phrases[0].duration < 1.2 and not force_two_voices:
+        return []
+
+    import librosa
+
     mel_fmax = min(5000.0, sr * 0.45)
     mel = np.sqrt(
-        librosa.feature.melspectrogram(S=stft_mag**2, sr=sr, n_mels=40, fmin=70.0, fmax=mel_fmax)
+        librosa.feature.melspectrogram(S=stft_n**2, sr=sr, n_mels=40, fmin=70.0, fmax=mel_fmax)
     )
-    mfcc_all = librosa.feature.mfcc(S=librosa.power_to_db(stft_mag**2 + 1e-12), n_mfcc=13)
+    mfcc_all = librosa.feature.mfcc(S=librosa.power_to_db(stft_n**2 + 1e-12), n_mfcc=13)
     mfcc = mfcc_all[1:9]
     formant_mfcc = mfcc_all[3:13]
 
-    n = min(len(rms), len(times), stft_mag.shape[1], len(flatness), mel.shape[1], mfcc.shape[1])
+    n = min(len(rms_n), len(times_n), stft_n.shape[1], mel.shape[1], mfcc.shape[1])
     if n < 8:
         return []
-    rms_n, times_n = rms[:n], times[:n]
-    stft_n, mfcc_n, formant_n, mel_n = stft_mag[:, :n], mfcc[:, :n], formant_mfcc[:, :n], mel[:, :n]
+    rms_n, times_n, voiced = rms_n[:n], times_n[:n], voiced[:n]
+    f0_n, r2_n = f0_n[:n], r2_n[:n]
+    mfcc_n, formant_n, mel_n = mfcc[:, :n], formant_mfcc[:, :n], mel[:, :n]
     mel_norms = np.maximum(np.linalg.norm(mel_n, axis=0, keepdims=True), 1e-12)
     mel_unit = mel_n / mel_norms
 
-    voiced = (rms_n > peak * (10.0 ** (-32.0 / 20.0))) & (flatness[:n] < 0.35)
-    f0_n, r2_n = _comb_pitch_and_polyphony(stft_n, freqs, voiced)
-    voiced &= (f0_n >= 75.0) & (f0_n <= 550.0)
     log_f0 = np.log2(np.clip(f0_n, 75.0, 550.0))
     hop = float(times_n[1] - times_n[0])
 
@@ -1289,6 +1558,140 @@ def detect_vocal_turns(
         )
         for s, e, v, hw in merged
     ]
+
+
+def detect_vocal_turns(
+    samples: np.ndarray,
+    sr: int = ANALYSIS_SR,
+    *,
+    force_two_voices: bool = False,
+    active_windows: Sequence[TimeSpan] | None = None,
+    include_single_voice_polyphony: bool = False,
+) -> list[VocalTurn]:
+    """Diarize singing into ``voice_1`` (solo low), ``voice_2`` (solo high), and ``both``.
+
+    Combines a gated harmonic-comb pitch & polyphony detector (catching simultaneous harmony and
+    counter-melody) with vocal-tract MFCC clustering and non-negative spectral mixture fitting
+    (catching octave unison). When ``active_windows`` is given (e.g. word-filtered vocal windows),
+    audio outside those spans is masked out so instrumental stem bleed (strings, erhu, synth leads)
+    cannot be clustered as a second vocalist. Returns ``[]`` on single-singer or silent tracks:
+    when only one solo vocalist is found (no ``voice_2`` cluster), mixed solo/polyphonic phrases
+    reflect layered harmonies, vocal doubles, or stem bleed on a solo singer unless
+    ``force_two_voices`` or ``include_single_voice_polyphony`` is set.
+    """
+    prepared = _prepare_vocal_comb_frames(samples, sr, active_windows)
+    if prepared is None:
+        return []
+    rms_n, times_n, stft_n, _freqs, voiced, f0_n, r2_n, _f0_sec_n, raw_phrases = prepared
+    return _diarize_vocal_turns_from_frames(
+        rms_n,
+        times_n,
+        stft_n,
+        voiced,
+        f0_n,
+        r2_n,
+        raw_phrases,
+        sr,
+        force_two_voices=force_two_voices,
+        include_single_voice_polyphony=include_single_voice_polyphony,
+    )
+
+
+def detect_polyphonic_vocal_windows(
+    samples: np.ndarray,
+    sr: int = ANALYSIS_SR,
+    *,
+    active_windows: Sequence[TimeSpan] | None = None,
+    vocal_turns: Sequence[VocalTurn] = (),
+    has_multiple_voices: bool = False,
+    min_duration: float = 0.75,
+    merge_gap: float = 0.30,
+    base_threshold: float = 0.35,
+    min_voiced_frames: int = 6,
+    min_poly_ratio: float = 0.55,
+) -> list[TimeSpan]:
+    """Detect sustained overlapping-voice windows while protecting stacked single-singer mixes.
+
+    Uses the gated harmonic comb's secondary pitch to reject unison/chorus detuning (``< 2.0 st``)
+    and octave doubles (``12 +/- 1.2 st``, ``24 +/- 1.2 st``), smooths ``r2`` with a ~0.25 s
+    rolling median, and enforces sustained duration and voiced-frame consistency. On single-singer
+    tracks (``has_multiple_voices=False``), thresholds adapt to the track's own ``p25``/``median``
+    vocal baseline so uniformly double-tracked or harmony-stacked songs do not lose lip-sync.
+    On multi-voice tracks, merges acoustic windows with ``BOTH_VOICES`` turns and overlapping
+    distinct solo turns.
+    """
+    if not (
+        math.isfinite(min_duration)
+        and math.isfinite(merge_gap)
+        and math.isfinite(base_threshold)
+        and math.isfinite(min_poly_ratio)
+    ):
+        return []
+    safe_min_dur = max(0.0, float(min_duration))
+    safe_merge_gap = max(0.0, float(merge_gap))
+    prepared = _prepare_vocal_comb_frames(samples, sr, active_windows)
+    if prepared is None:
+        return (
+            _polyphonic_spans_from_turns(
+                vocal_turns, min_duration=safe_min_dur, merge_gap=safe_merge_gap
+            )
+            if has_multiple_voices
+            else []
+        )
+    _rms_n, times_n, _stft_n, _freqs, voiced, f0_n, r2_n, f0_sec_n, _raw_phrases = prepared
+    return _polyphonic_windows_from_comb_frames(
+        times_n,
+        voiced,
+        f0_n,
+        r2_n,
+        f0_sec_n,
+        vocal_turns=vocal_turns,
+        has_multiple_voices=has_multiple_voices,
+        min_duration=min_duration,
+        merge_gap=merge_gap,
+        base_threshold=base_threshold,
+        min_voiced_frames=min_voiced_frames,
+        min_poly_ratio=min_poly_ratio,
+    )
+
+
+def _detect_vocal_turns_and_polyphonic_windows(
+    samples: np.ndarray,
+    sr: int = ANALYSIS_SR,
+    *,
+    force_two_voices: bool = False,
+    active_windows: Sequence[TimeSpan] | None = None,
+) -> tuple[list[VocalTurn], list[TimeSpan]]:
+    """Compute diarized ``vocal_turns`` and ``polyphonic_windows`` in one shared STFT/comb pass."""
+    prepared = _prepare_vocal_comb_frames(samples, sr, active_windows)
+    if prepared is None:
+        return [], []
+    rms_n, times_n, stft_n, _freqs, voiced, f0_n, r2_n, f0_sec_n, raw_phrases = prepared
+    vocal_turns = _diarize_vocal_turns_from_frames(
+        rms_n,
+        times_n,
+        stft_n,
+        voiced,
+        f0_n,
+        r2_n,
+        raw_phrases,
+        sr,
+        force_two_voices=force_two_voices,
+        include_single_voice_polyphony=False,
+    )
+    solo_voices = {t.voice for t in vocal_turns if t.voice != BOTH_VOICES}
+    is_pure_ensemble = bool(vocal_turns) and not solo_voices
+    has_multiple_voices = force_two_voices or len(solo_voices) >= 2 or is_pure_ensemble
+    polyphonic_windows = _polyphonic_windows_from_comb_frames(
+        times_n,
+        voiced,
+        f0_n,
+        r2_n,
+        f0_sec_n,
+        vocal_turns=vocal_turns,
+        has_multiple_voices=has_multiple_voices,
+    )
+    return vocal_turns, polyphonic_windows
 
 
 def estimate_vocal_pitch_hz(
@@ -1892,21 +2295,27 @@ def analyze_project(
     multi_singer_hint = not tags_inferred and lyrics_mod.labels_have_multiple_singers(
         line.section for line in lines
     )
-    vocal_turns = (
-        detect_vocal_turns(
+    vocal_turns, polyphonic_windows = (
+        _detect_vocal_turns_and_polyphonic_windows(
             vocals,
             ANALYSIS_SR,
             force_two_voices=multi_singer_hint,
             active_windows=windows if words else None,
         )
         if vocals is not None
-        else []
+        else ([], [])
     )
     if vocal_turns:
         log.info(
             "Detected %d vocal turns across %d distinct voice(s)",
             len(vocal_turns),
             len({t.voice for t in vocal_turns}),
+        )
+    if polyphonic_windows:
+        log.info(
+            "Detected %d polyphonic vocal window(s) (%.1fs total)",
+            len(polyphonic_windows),
+            sum(w.duration for w in polyphonic_windows),
         )
 
     musical_features = analyze_musical_features(
@@ -2070,6 +2479,7 @@ def analyze_project(
         bar_intensity=bar_intensity(mix_rms, mix_times, bars, duration),
         vocal_windows=windows,
         vocal_turns=vocal_turns,
+        polyphonic_windows=polyphonic_windows,
         lyric_lines=lines,
         lyric_tags_inferred=tags_inferred,
         alignment_warnings=alignment_warnings,
