@@ -57,6 +57,7 @@ from mvdirector.planning.resolver import (
     resolve_shot_intent,
 )
 from mvdirector.planning.resolver import filter_lighting_for_set as _filter_lighting_for_set
+from mvdirector.planning.wardrobe import merge_active_accessories_into_description
 
 if TYPE_CHECKING:
     from mvdirector.comfy.profiles import ProfileCapabilities, PromptDialectSpec
@@ -110,8 +111,11 @@ Structured fields you MUST populate accurately:
   policy-trigger phrasing).
 - characters: create original fictional personas with consistent appearance, ONE locked apparent
   age (never depict or label a character as a real living or historical person, and never span
-  decades on one sheet), invariants, and distinct wearable wardrobe states (describe ONLY
-  wearable clothing/accessories — never furniture, beds, or scene staging). List the primary
+  decades on one sheet), invariants (ONLY permanent physical traits retained across ALL wardrobe
+  states — scars, freckles, eye color, tattoos, base hair/build), and distinct wearable wardrobe
+  states (describe ONLY wearable clothing/accessories — never furniture, beds, or scene staging;
+  list removable headwear, hair ornaments, eyewear, jewelry, or outerwear worn only in a subset
+  of states in wardrobe[].accessories, never in invariants). List the primary
   lead vocalist FIRST and match cast count to the song's vocalists (use anonymous background
   crowds in shots rather than extra named characters unless distinct co-vocalists/co-stars are
   needed).
@@ -151,7 +155,9 @@ Hard ShotSpec rules:
    Reserve bulky waist-, hip-, or floor-level carried props for medium or wide shots rather than
    close_up/medium_close lip-sync frames, never place a second prop-carrying figure directly beside
    the lead's shoulder in close_up or medium_close portraits, keep each shot's wardrobe tag aligned
-   with the garments described in still_scene, and specify grounded floor/deck/walkway footing
+   with the garments described in still_scene (reusing canonical Visual Bible garment and accessory
+   terms verbatim rather than paraphrasing strap widths, necklines, colors, or fabrics), and specify
+   grounded floor/deck/walkway footing
    beside railings or parapets (never "paces the rail" or "walks the ledge"). If a
    shot lists required_framing (coverage take), keep that exact framing. Match each shot's setting
    to its lyric's location and time of day, advancing across planned chapter locations rather than
@@ -2342,6 +2348,8 @@ def _character_sheet_desc(character: Character, state_id: str | None, *, pin_det
         else (character.wardrobe[0] if character.wardrobe else None)
     )
     wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
+    if state is not None and state.accessories:
+        wear = merge_active_accessories_into_description(wear, state.accessories).rstrip(".")
     appearance = character.appearance.strip().rstrip(".")
     if appearance and appearance[0].islower():
         appearance = appearance[0].upper() + appearance[1:]
@@ -2399,6 +2407,8 @@ def state_sheet_prompt(
     character = manifest.character_for(character_id)
     state = character.state(state_id)
     wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
+    if state is not None and state.accessories:
+        wear = merge_active_accessories_into_description(wear, state.accessories).rstrip(".")
     studio = _sheet_studio(layout, background, character_age_band(character))
     sheet_inv = _sheet_invariants(character.invariants)
     invariants = f" Keep {sheet_inv}." if sheet_inv else ""

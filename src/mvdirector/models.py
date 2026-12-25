@@ -3272,11 +3272,29 @@ class WardrobeState(StrictModel):
     description: str = Field(
         description="Everything worn in this state, including what is absent (e.g. 'no cape')."
     )
+    accessories: list[str] = Field(
+        default_factory=list,
+        description=(
+            "State-bound removable accessories, hair ornaments, headwear, eyewear, or outerwear "
+            "worn ONLY in states that declare them (never permanent physical traits)."
+        ),
+    )
 
     @field_validator("id")
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_safe_id(value, "wardrobe state id")
+
+    @field_validator("accessories", mode="before")
+    @classmethod
+    def _clean_accessories(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw: Any = [part for part in re.split(r"[,;\n\r]+", value) if part.strip()]
+        else:
+            raw = value
+        return sanitize_rule_list(raw, field_name="accessories", max_items=16, max_chars=80)
 
 
 PANEL_NAMES = ("front", "profile", "three_quarter", "face")
@@ -3325,10 +3343,11 @@ class Character(StrictModel):
     invariants: str = Field(
         default="",
         description=(
-            "Permanent physical traits written into every still of this character and kept across "
-            "wardrobe changes (hair, scars, glasses, small jewelry). Never list handheld hero "
-            "props, instruments, or items declared in visual_bible.props so turnaround sheets "
-            "stay prop-free."
+            "Permanent physical traits written into every still of this character and retained "
+            "across ALL wardrobe states (scars, freckles, eye color, tattoos, base hair/build — "
+            "never removable outerwear or state-bound accessories, which belong in "
+            "wardrobe[].accessories, and never handheld hero props or instruments declared in "
+            "visual_bible.props so turnaround sheets stay prop-free)."
         ),
     )
     parent_character: str | None = Field(
@@ -3362,12 +3381,26 @@ class Character(StrictModel):
     def state(self, state_id: str | None) -> WardrobeState | None:
         return next((w for w in self.wardrobe if w.id == state_id), None)
 
+    def state_accessories(self, state_id: str | None) -> list[str]:
+        """Return active state-bound accessories for ``state_id`` (defaulting to first state)."""
+        state = (
+            self.state(state_id)
+            if state_id and state_id != BASE_STATE
+            else (self.wardrobe[0] if self.wardrobe else None)
+        )
+        return list(state.accessories) if state is not None else []
+
     def describe(self, state_id: str | None) -> str:
         """Appearance plus the costume for ``state_id``, as sent in generation prompts."""
         state = self.state(state_id)
         if state is None:
             return self.appearance
-        return f"{self.appearance} Wearing: {state.description}".strip()
+        desc = state.description
+        if state.accessories:
+            from mvdirector.planning.wardrobe import merge_active_accessories_into_description
+
+            desc = merge_active_accessories_into_description(desc, state.accessories)
+        return f"{self.appearance} Wearing: {desc}".strip()
 
     def pinned(self) -> str:
         """``invariants`` trimmed of surrounding space and trailing sentence punctuation."""

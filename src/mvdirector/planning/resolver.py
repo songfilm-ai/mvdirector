@@ -220,6 +220,8 @@ class CharacterRenderInfo(StrictModel):
     name: str
     appearance: str = ""
     wardrobe: str = ""
+    wardrobe_id: str = ""
+    accessories: list[str] = Field(default_factory=list)
     invariants: str = ""
     demeanor: str = ""
 
@@ -1365,9 +1367,19 @@ def _resolve_characters(
         return []
     visible = manifest.visible_characters(shot)
     out: list[CharacterRenderInfo] = []
+    from mvdirector.planning.wardrobe import (
+        merge_active_accessories_into_description,
+        resolve_character_state,
+    )
+
     for cid, char, wid in visible:
-        wardrobe_obj = char.state(wid) or (char.wardrobe[0] if char.wardrobe else None)
+        wardrobe_obj = resolve_character_state(char, wid)
         wardrobe_desc = wardrobe_obj.description.strip() if wardrobe_obj else ""
+        active_accessories = list(wardrobe_obj.accessories) if wardrobe_obj else []
+        if active_accessories:
+            wardrobe_desc = merge_active_accessories_into_description(
+                wardrobe_desc, active_accessories
+            )
         if wardrobe_desc and framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
             from mvdirector.planning.prompts import scrub_lower_body_wardrobe
 
@@ -1387,6 +1399,8 @@ def _resolve_characters(
                 name=_clean_character_name(char.name, cid_str),
                 appearance=appearance,
                 wardrobe=wardrobe_desc,
+                wardrobe_id=wardrobe_obj.id if wardrobe_obj else "",
+                accessories=active_accessories,
                 invariants=invariants,
                 demeanor=(demeanor_override or "").strip(),
             )
@@ -2053,6 +2067,26 @@ def resolve_shot_intent(
     lyrics = sanitize_prompt_text(shot.lyrics or "", max_chars=240)
     previz_mapping = (shot.previz_mapping or "").strip()
 
+    # Wardrobe transition negatives (computed at the single-compiler boundary before Tier 0
+    # content safety so stills, QC compilation, and Studio previews share one guarded set).
+    from mvdirector.planning.wardrobe import compute_transition_negative_terms
+
+    active_prop_designs = [
+        prop
+        for prop in manifest.visual_bible.resolve_props(shot.props)
+        if prop.id.strip().lower() not in unbound_lower
+    ]
+    for trans_neg in compute_transition_negative_terms(
+        manifest,
+        shot,
+        props=active_prop_designs,
+        still_text=still_base,
+        motion_text=motion_base,
+        raw_still_override=raw_still_override,
+        raw_motion_override=raw_motion_override,
+    ):
+        _add_neg(trans_neg)
+
     # 3. Content safety policy (NEVER bypassed by raw_override or overlays!). Screens every
     # text field the renderer can emit into a still, motion, end-frame or negative prompt.
     atmosphere_cue = spec.atmosphere_cue if spec is not None else ""
@@ -2078,7 +2112,13 @@ def resolve_shot_intent(
             *(
                 piece
                 for char in characters
-                for piece in (char.name, char.appearance, char.wardrobe, char.invariants)
+                for piece in (
+                    char.name,
+                    char.appearance,
+                    char.wardrobe,
+                    char.invariants,
+                    *char.accessories,
+                )
             ),
             *(piece for prop in props for piece in (prop.name, prop.description)),
             *active_rules,

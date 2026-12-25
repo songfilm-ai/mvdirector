@@ -50,6 +50,7 @@ from mvdirector.models import (
 )
 from mvdirector.planning import prompts
 from mvdirector.planning.segmenter import frames_for
+from mvdirector.planning.wardrobe import compute_state_sheet_negative_terms
 from mvdirector.project import Project, require_safe_id
 from mvdirector.store import atomic_write, path_is_file
 
@@ -545,7 +546,10 @@ def generate_candidates(
             "manifest.json, or run `mvd plan` with the LLM enabled."
         )
     width, height = config.size()
-    negative = f"{manifest.visual_bible.negative_prompt}, {prompts.SHEET_NEGATIVE}".strip(", ")
+    negative = prompts.merge_negative_prompt(
+        f"{manifest.visual_bible.negative_prompt}, {prompts.SHEET_NEGATIVE}".strip(", "),
+        compute_state_sheet_negative_terms(character, key),
+    )
     base_params: dict[str, Any] = {
         "negative_prompt": negative,
         "width": width,
@@ -994,7 +998,10 @@ def generate_video_candidates(
         clip_seconds, video_cfg.fps, video_cfg.frame_multiple, video_cfg.frame_offset
     )
     chained = False
-    negative = f"{manifest.visual_bible.negative_prompt}, {prompts.SHEET_NEGATIVE}".strip(", ")
+    negative = prompts.merge_negative_prompt(
+        f"{manifest.visual_bible.negative_prompt}, {prompts.SHEET_NEGATIVE}".strip(", "),
+        compute_state_sheet_negative_terms(character, key),
+    )
     params: dict[str, Any] = {
         "negative_prompt": negative,
         "image": comfy.upload(sheet_path),
@@ -1492,7 +1499,10 @@ def seed_from_photos(
     )
     negative = prompts.merge_negative_prompt(
         f"{manifest.visual_bible.negative_prompt}, {prompts.SHEET_NEGATIVE}".strip(", "),
-        manifest.visual_bible.exclusions,
+        [
+            *manifest.visual_bible.exclusions,
+            *compute_state_sheet_negative_terms(character, key),
+        ],
     )
     params: dict[str, Any] = {
         "positive_prompt": prompts.seed_sheet_prompt(
