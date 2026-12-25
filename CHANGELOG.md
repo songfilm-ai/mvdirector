@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Somber vocal-mood gate no longer penalizes prompted smiles** (`planning/resolver.py`, `planning/prompts.py`, `qc/vision.py`): the resolver's `somber_vocal_mood` (which adds smile negatives and the Vision QC "Expression register" gate) now turns off when the shot's `still_scene`, `motion_action`, still prompt or motion prompt asks for an unnegated smile or grin, not only when `smile_intended` is set. Vision QC also skips the gate whenever the shot sets `smile_intended` or its prose requests a smile. Negation detection now covers "without a toothy grin" and "no faint smile". Previously a lip-sync shot that deliberately smiled in a somber section failed `vision_spec` and was rerolled.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

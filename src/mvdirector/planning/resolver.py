@@ -1454,12 +1454,18 @@ def _resolve_somber_vocal_mood(
         _NEGATED_UPBEAT_RE,
         _SOMBER_MOOD_RE,
         _UPBEAT_MOOD_RE,
+        prose_requests_smile,
     )
 
     if spec.smile_intended is True:
         return False
     if spec.smile_intended is False:
         return True
+    # An unnegated smile written into the shot's own prose is a deliberate expression choice.
+    if prose_requests_smile(
+        spec.still_scene, spec.motion_action, shot.still_prompt, shot.motion_prompt
+    ):
+        return False
 
     interp = manifest.visual_bible.interpretation
     sec_norm = (shot.section or "").strip().lower()
