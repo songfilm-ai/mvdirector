@@ -20,7 +20,6 @@ from mvdirector.errors import LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import (
-    BASE_STATE,
     MOUTH_HIDDEN_VIDEO_ROLES,
     AssetKind,
     CameraAnglePreset,
@@ -55,6 +54,12 @@ from mvdirector.planning.prompts import (
 )
 from mvdirector.planning.prompts import (
     forbids_text_or_logo as _forbids_text_or_logo,
+)
+from mvdirector.planning.wardrobe import (
+    absent_accessories_for_state,
+    compute_per_character_absent_accessories,
+    merge_active_accessories_into_description,
+    resolve_character_state,
 )
 
 log = logging.getLogger(__name__)
@@ -401,7 +406,9 @@ Score from 0 to 1:
   given). When 2+ distinct named performers appear together, verify each character wears strictly
   their own assigned outfit and signature features (score character_match <= 0.45 if two characters
   swap outfits/garments, wear a hybrid/blended mix of each other's clothing, or borrow another
-  character's signature wardrobe item).
+  character's signature wardrobe item). When the specification lists absent wardrobe-state
+  accessories for a character, score character_match <= 0.4 and name the bleed in 'issues' if any
+  declared absent accessory appears on that character at a framing where it resolves.
   Use null if the specification says no singer should be visible.{video_scope}
 
 """
@@ -551,7 +558,10 @@ Score from 0 to 1:
   against the reference portrait/sheet (such as dropping a turtleneck or undershirt shown in the
   reference to expose bare skin), score character_match <= 0.4. On multi-character shots, if two
   named characters swap outfits, wear a blended/hybrid mix of each other's clothing, or borrow
-  another character's signature garment/accessory, score character_match <= 0.45.{video_scope}
+  another character's signature garment/accessory, score character_match <= 0.45. If the
+  specification lists absent wardrobe-state accessories for a character and the observer reports
+  any of those items on that character at a framing where they resolve, score character_match
+  <= 0.4.{video_scope}
 
 """
     + _DIRECTION_BEATS_RUBRIC
@@ -582,7 +592,8 @@ Score from 0 to 1:
   construction (collar, sleeves, outerwear layers, hemlines, footwear), neckwear/jewelry/pendants,
   and exact left/right chirality of asymmetric marks or accessories stay locked consistently across
   EVERY turnaround angle. Score <= 0.4 if identity, headwear/hood state, wardrobe layers,
-  accessories, or left/right chirality drift between angles.
+  accessories, or left/right chirality drift between angles, or if any declared absent
+  wardrobe-state accessory bleeds into any turnaround angle.
 
 """
     + _SCORING_CALIBRATION
@@ -610,7 +621,8 @@ Score from 0 to 1:
   and faithful to the character specification. Score <= 0.4 and name the exact contradicting panels
   in 'issues' if ANY panel contradicts another on headwear or hoods (for example, bareheaded in
   front/close-up panels while wearing a raised hood, hat, or cap in profile or three-quarter
-  panels), outerwear layers, neckwear/pendant shape, hair length, or facial identity.
+  panels), outerwear layers, neckwear/pendant shape, hair length, or facial identity, or if any
+  declared absent accessory from another wardrobe state bleeds into any panel.
 
 """
     + _SCORING_CALIBRATION
@@ -1285,10 +1297,13 @@ def _build_shot_dynamic_spec(
             lines.append(
                 f"Pinned details (expected wherever the framing and angle show them): {pinned}"
             )
-        state = character.state(shot.wardrobe)
+        state = resolve_character_state(character, shot.wardrobe)
         if state is not None:
+            raw_wardrobe = merge_active_accessories_into_description(
+                state.description, state.accessories
+            )
             wardrobe_desc = _qc_character_text(
-                state.description,
+                raw_wardrobe,
                 effective_framing=effective_framing,
                 hide_frontal_facial=hide_frontal_facial,
                 scrub_lower_body=True,
@@ -1340,10 +1355,12 @@ def _build_shot_dynamic_spec(
                     effective_framing=effective_framing,
                     hide_frontal_facial=hide_frontal_facial,
                 )
-                sec_w = sec_char.state(sec_state)
+                sec_w = resolve_character_state(sec_char, sec_state)
                 sec_w_desc = (
                     _qc_character_text(
-                        sec_w.description,
+                        merge_active_accessories_into_description(
+                            sec_w.description, sec_w.accessories
+                        ),
                         effective_framing=effective_framing,
                         hide_frontal_facial=hide_frontal_facial,
                         scrub_lower_body=True,
@@ -1365,12 +1382,12 @@ def _build_shot_dynamic_spec(
             wardrobe_bindings: list[str] = []
             for vis_id, vis_char, vis_state in visible:
                 vis_label = vis_char.name or vis_id or "performer"
-                vis_w = vis_char.state(vis_state)
-                if vis_w is None and vis_state in (None, BASE_STATE) and vis_char.wardrobe:
-                    vis_w = vis_char.wardrobe[0]
+                vis_w = resolve_character_state(vis_char, vis_state)
                 vis_w_desc = (
                     _qc_character_text(
-                        vis_w.description,
+                        merge_active_accessories_into_description(
+                            vis_w.description, vis_w.accessories
+                        ),
                         effective_framing=effective_framing,
                         hide_frontal_facial=hide_frontal_facial,
                         scrub_lower_body=True,
@@ -1405,6 +1422,25 @@ def _build_shot_dynamic_spec(
                         "characters swap outfits/garments, wear a blended/hybrid combination of "
                         "each other's clothing, or borrow another character's signature item."
                     )
+        bound_ids = set(eff_compiled.bound_prop_ids)
+        bound_props = [p for p in bible.resolve_props(shot.props) if p.id in bound_ids]
+        for label, sid, absent in compute_per_character_absent_accessories(
+            manifest,
+            shot,
+            active_still=active_still,
+            active_motion=active_motion,
+            props=bound_props,
+        ):
+            items_txt = ", ".join(absent)
+            lines.append(
+                f"Temporal absent accessories for {label} in wardrobe '{sid}' "
+                "(frames 2 -> N only — Frame 1 is reviewer-approved; fail character_match "
+                f"<= 0.4 ONLY if newly appearing after Frame 1): {items_txt}"
+                if approved_frame1_video
+                else f"Absent accessories for {label} in wardrobe '{sid}' "
+                f"(must NOT appear on {label}; fail character_match <= 0.4 if visible "
+                f"at this framing): {items_txt}"
+            )
     else:
         lines.append(
             "No singer should be visible in this shot (no recognizable human faces or named "
@@ -1957,6 +1993,7 @@ class VisionJudge:
         manifest: Manifest,
         *,
         reference_image: Path | None = None,
+        state_id: str | None = None,
     ) -> VisionVerdict:
         """Audit multi-angle character turnaround video frames for cross-angle consistency."""
         if not frames_by_angle:
@@ -1984,10 +2021,21 @@ class VisionJudge:
         if pinned := character.pinned():
             spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
         if character.wardrobe:
-            spec_lines.append(
-                "Wardrobe states: "
-                + "; ".join(f"{w.id}: {w.description}" for w in character.wardrobe)
-            )
+            w_items = [
+                f"{w.id}: {merge_active_accessories_into_description(w.description, w.accessories)}"
+                for w in character.wardrobe
+            ]
+            spec_lines.append("Wardrobe states: " + "; ".join(w_items))
+            if (
+                state_id is not None
+                and (active_w := resolve_character_state(character, state_id)) is not None
+                and (absent_w := absent_accessories_for_state(character, active_w.id))
+            ):
+                spec_lines.append(
+                    f"Absent accessories for state '{active_w.id}' (must NOT appear in "
+                    "ANY turnaround angle; fail character_match <= 0.4 if visible): "
+                    + ", ".join(absent_w)
+                )
         if bible.style:
             spec_lines.append(f"Look: {bible.style}")
         if bible.camera_bans:
@@ -2023,14 +2071,11 @@ class VisionJudge:
     ) -> VisionVerdict:
         """Audit a multi-panel character reference sheet for cross-panel continuity defects."""
         bible = manifest.visual_bible
-        wardrobe_desc = ""
-        if state_id:
-            for state in character.wardrobe:
-                if state.id == state_id:
-                    wardrobe_desc = state.description
-                    break
-        elif character.wardrobe:
-            wardrobe_desc = character.wardrobe[0].description
+        st = resolve_character_state(character, state_id)
+        wardrobe_desc = (
+            merge_active_accessories_into_description(st.description, st.accessories) if st else ""
+        )
+        absent_items = absent_accessories_for_state(character, st.id) if st else []
 
         spec_lines = [
             "CHARACTER REFERENCE SHEET SPECIFICATION",
@@ -2041,6 +2086,11 @@ class VisionJudge:
             spec_lines.append(f"Appearance: {character.appearance}")
         if wardrobe_desc:
             spec_lines.append(f"Wardrobe (must be identical in EVERY panel): {wardrobe_desc}")
+        if absent_items:
+            spec_lines.append(
+                "Absent accessories for this state (must NOT appear in ANY panel; fail "
+                "character_match <= 0.4 if visible): " + ", ".join(absent_items)
+            )
         if pinned := character.pinned():
             spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
         if bible.style:

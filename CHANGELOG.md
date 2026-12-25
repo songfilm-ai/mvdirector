@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **State-bound wardrobe accessories, compiler transition negatives, accessory-bleed QC, and token-drift lint** (`models.py`, `planning/wardrobe.py`, `planning/resolver.py`, `planning/planner.py`, `planning/prompts.py`, `generation/reference.py`, `generation/runner.py`, `qc/vision.py`, `planning/prompt_lint.py`, `schemas/manifest.schema.json`):
+  - `WardrobeState.accessories` separates removable state-specific items from permanent `Character.invariants`; validated via `sanitize_rule_list`, merged positively into character/sheet prompts when omitted from `description`, and backward-compatible with existing manifests.
+  - Pure `planning/wardrobe.py` computes previous-state-first, capped (`MAX_TRANSITION_NEGATIVE_TERMS = 6`) transition negatives with negation-aware word-boundary/head-noun matching, default-state resolution, same-noun replacement handling, and self-negation/co-star/prop guards, wired into `resolve_shot_intent` (before Tier 0 `content_safety_checker`), reference-sheet generation (`reference.py`), and `ShotRunner` fallbacks.
+  - Vision QC (`qc/vision.py`) audits absent accessories per character (with `approved_frame1_video` temporal-delta compliance) and on turnaround sheets/videos (`judge_reference_sheet`, `judge_turnaround_video`).
+  - Static linter (`prompt_lint.py`) adds `bible_invariant_wardrobe_accessory_conflict`, clause-bounded synonym-bucketed `wardrobe_token_drift` (canonical + cross-shot), and `self_negated_prompt_item` invariant enforcement.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

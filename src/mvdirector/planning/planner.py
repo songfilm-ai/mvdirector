@@ -189,11 +189,23 @@ def _unique_id(base: str, used: set[str]) -> str:
 class WardrobeReply(_Reply):
     id: str
     description: str
+    accessories: list[str] = Field(
+        default_factory=list,
+        description="Removable state-bound accessories worn ONLY in this state (empty if none).",
+    )
 
     @field_validator("id", mode="before")
     @classmethod
     def _check_id(cls, value: object) -> str:
         return _slug_id(value, "wardrobe state id", "state")
+
+    @field_validator("accessories", mode="before")
+    @classmethod
+    def _coerce_accessories(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = value.replace(";", ",").replace("\n", ",")
+            return [p.strip() for p in normalized.split(",") if p.strip()]
+        return _none_to_list(value)
 
 
 class CharacterReply(_Reply):
@@ -1884,6 +1896,7 @@ def _write_bible(
                 WardrobeState(
                     id=_unique_id(w.id, seen_w),
                     description=prompts.sanitize_wardrobe_description(w.description),
+                    accessories=w.accessories,
                 )
                 for w in items
             ]
@@ -6690,7 +6703,14 @@ def _ask_for_batch(
     if len(manifest.characters) > 1:
         char_lines = ["CHARACTERS (use these exact character ids):"]
         for cid, char in manifest.characters.items():
-            w_summary = "; ".join(f"{w.id}: {w.description}" for w in char.wardrobe) or "base"
+            w_summary = (
+                "; ".join(
+                    f"{w.id}: {w.description}"
+                    + (f" [accessories: {', '.join(w.accessories)}]" if w.accessories else "")
+                    for w in char.wardrobe
+                )
+                or "base"
+            )
             always = f" | always: {pinned}" if (pinned := char.pinned()) else ""
             char_lines.append(
                 f"- id={cid} ({char.name or cid}) | appearance: {char.appearance} "
@@ -6706,7 +6726,11 @@ def _ask_for_batch(
     if character.wardrobe:
         lines.append(
             "WARDROBE STATES (in order of appearance):\n"
-            + "\n".join(f"- {w.id}: {w.description}" for w in character.wardrobe)
+            + "\n".join(
+                f"- {w.id}: {w.description}"
+                + (f" | accessories: {', '.join(w.accessories)}" if w.accessories else "")
+                for w in character.wardrobe
+            )
         )
     if bible.settings:
         lines.append(

@@ -6822,23 +6822,43 @@ class ShotRunner:
             parts.extend(["vertically squashed body", "stubby legs", "oversized head"])
             if shot.type is not ShotType.LIPSYNC and staging.is_rear:
                 parts.extend(["frontal face", "looking at camera"])
-            wardrobe_text = ""
+            from mvdirector.planning.wardrobe import (
+                is_accessory_affirmatively_mentioned,
+                resolve_character_state,
+                shot_affirmative_context,
+            )
+
             char = self._manifest.character_for(shot.character)
-            if char is not None and shot.wardrobe:
-                state = char.state(shot.wardrobe)
-                if state is not None:
-                    wardrobe_text = f"{shot.wardrobe} {state.description}"
-            combined_wardrobe = f"{wardrobe_text} {raw_still}"
-            if self._HAT_OFF_RE.search(combined_wardrobe):
-                parts.extend(["hat", "cap", "beanie", "fedora", "headwear"])
-            if self._HOOD_DOWN_RE.search(combined_wardrobe):
+            state = resolve_character_state(char, shot.wardrobe) if char is not None else None
+            combined_wardrobe = (
+                f"{state.id} {state.description} {raw_still}" if state else raw_still
+            )
+            affirmative_ctx = shot_affirmative_context(
+                self._manifest,
+                shot,
+                still=raw_still,
+                motion=resolved.motion_action if resolved is not None else "",
+                include_characters=True,
+            )
+            hat_terms = ("hat", "cap", "beanie", "fedora", "headwear")
+            if self._HAT_OFF_RE.search(combined_wardrobe) and not any(
+                is_accessory_affirmatively_mentioned(t, affirmative_ctx, match_head_noun=False)
+                for t in hat_terms
+            ):
+                parts.extend(hat_terms)
+            if self._HOOD_DOWN_RE.search(combined_wardrobe) and not (
+                is_accessory_affirmatively_mentioned("hood", affirmative_ctx, match_head_noun=False)
+            ):
                 parts.extend(["raised hood", "hood up", "hooded head"])
         return parts
 
     def _still_negative_prompt(self, shot: Shot, *, profile: ResolvedProfile | None = None) -> str:
+        from mvdirector.planning.wardrobe import compute_transition_negative_terms
+
         parts = [
             self._manifest.visual_bible.negative_prompt,
             *self._still_extra_negative_terms(shot),
+            *compute_transition_negative_terms(self._manifest, shot),
         ]
         combined = ", ".join(p.strip(", ") for p in parts if p and p.strip(", "))
         merged = prompts.merge_negative_prompt(combined, self._manifest.visual_bible.exclusions)
