@@ -555,6 +555,67 @@ def _nominal_locomotion_is_subject_travel(
     return bool(_LOCOMOTION_PATH_FOLLOW_RE.match(follow))
 
 
+# A determiner (plus at most one adjective) before a lone travel word, with a plain noun after
+# it, makes the word a modifier inside a noun phrase ("the running board", "a walking stick",
+# "his pacing clock"), not the subject travelling. Followers that keep it a move or a path stay
+# excluded so "a walk across the roof" and "a slow dolly toward her" still count as travel.
+_NOUN_PHRASE_DETERMINERS = _LOCOMOTION_ARTICLE_PRECEDERS | frozenset(
+    {"that", "these", "those", "your", "some", "one", "another"}
+)
+_NOUN_PHRASE_NON_HEAD_WORDS = frozenset(
+    {
+        "and", "or", "but", "as", "while", "with", "then", "to", "toward", "towards",
+        "across", "along", "down", "up", "through", "past", "around", "over", "into",
+        "onto", "out", "off", "away", "back", "forward", "backward", "ahead", "in", "on",
+        "from", "of", "left", "right", "shot", "move", "movement", "motion", "slowly",
+        "is", "are", "was", "were", "the", "a", "an", "that", "this", "behind", "beside",
+        "camera", "lens", "until", "before", "after", "for", "at", "by", "so",
+    }
+)  # fmt: skip
+_CAMERA_RIG_NOUNS = frozenset({"truck", "trucks", "crane", "track", "tracks", "dolly", "pan"})
+_CAMERA_MOVE_FOLLOWERS = frozenset(
+    {
+        "left", "right", "in", "out", "toward", "towards", "across", "along", "around",
+        "past", "back", "forward", "backward", "up", "down", "away", "shot", "move",
+        "movement", "motion", "with", "alongside", "behind", "over", "through", "into",
+    }
+)  # fmt: skip
+_RIG_NOUN_LOCATIVE_PRECEDERS = frozenset(
+    {"of", "on", "in", "inside", "beside", "behind", "near", "atop", "from", "against", "under"}
+)
+_NEXT_WORD_RE = re.compile(r"^[ \t]+([a-z][a-z'-]*)", re.IGNORECASE)
+
+
+def _is_noun_phrase_travel_word(text: str, match: re.Match[str], prev_words: list[str]) -> bool:
+    """True when a single travel token sits inside a determiner-led noun phrase."""
+    raw = match.group(0).strip().lower()
+    if " " in raw or "-" in raw or not prev_words:
+        return False
+    nxt_m = _NEXT_WORD_RE.match(text[match.end() :])
+    nxt = nxt_m.group(1).lower() if nxt_m else ""
+    if raw in _CAMERA_RIG_NOUNS:
+        # "board of the truck", "perched on the crane": a prop, not a camera move.
+        return (
+            len(prev_words) >= 2
+            and prev_words[-1] in _NOUN_PHRASE_DETERMINERS
+            and prev_words[-2] in _RIG_NOUN_LOCATIVE_PRECEDERS
+            and nxt not in _CAMERA_MOVE_FOLLOWERS
+            and not nxt.endswith("ly")
+        )
+    if not nxt or nxt in _NOUN_PHRASE_NON_HEAD_WORDS or nxt.endswith("ly"):
+        return False
+    if nxt.endswith("ing"):
+        return False
+    if prev_words[-1] in _NOUN_PHRASE_DETERMINERS:
+        return True
+    return (
+        len(prev_words) >= 2
+        and prev_words[-2] in _NOUN_PHRASE_DETERMINERS
+        and prev_words[-1] not in _NOUN_PHRASE_NON_HEAD_WORDS
+        and not prev_words[-1].endswith("ly")
+    )
+
+
 def _is_non_locomotion_match(text: str, match: re.Match[str]) -> bool:
     """True when a travel hit is negated, ambient, nominal, transitive run, or attributive."""
     if _is_negated_travel_span(text, match.start()):
@@ -567,6 +628,8 @@ def _is_non_locomotion_match(text: str, match: re.Match[str]) -> bool:
     first_word = raw.split()[0].lower()
     prev_words = re.findall(r"[a-z]+", clause.lower())
     if raw.lower() == "pace" and prev_words and prev_words[-1] in _PACE_NOUN_PRECEDERS:
+        return True
+    if _is_noun_phrase_travel_word(text, match, prev_words):
         return True
     if (
         first_word in _BARE_LOCOMOTION_NOUNS
@@ -1988,8 +2051,25 @@ def constrain_stationary_lipsync_motion(motion_text: str) -> str:
                 return match.group(0)
             raw_tok = match.group(0).strip()
             first = raw_tok.split()[0].lower()
-            repl = "swaying subtly in place" if first.endswith("ing") else "sways subtly in place"
             after = text[match.end() :]
+            before_words = re.findall(r"[a-z]+", text[: match.start()].lower())
+            if before_words and (
+                before_words[-1] in _NOUN_PHRASE_DETERMINERS
+                or (
+                    len(before_words) >= 2
+                    and before_words[-2] in _NOUN_PHRASE_DETERMINERS
+                    and before_words[-1] not in _NOUN_PHRASE_NON_HEAD_WORDS
+                    and not first.endswith("ing")
+                )
+            ):
+                # Nominal travel ("takes a long walk", "breaks into a run"): keep it a noun.
+                repl = "gentle sway in place"
+            elif first.endswith("ing"):
+                repl = "swaying subtly in place"
+            else:
+                repl = "sways subtly in place"
+            if re.match(r"\s+in\s+place\b", after, re.IGNORECASE):
+                repl = repl.removesuffix(" in place")
             if after[:1].isspace():
                 rest = after.lstrip()
                 if rest:

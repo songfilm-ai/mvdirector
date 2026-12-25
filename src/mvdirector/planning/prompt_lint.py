@@ -120,8 +120,31 @@ _RAP_KNOCK_LOOKAHEAD = (
     r"(?:doors?|window[a-z]*|glass|tables?|desks?|walls?|wood|counters?|bar|knuckles?)\b"
     r"|(?:his|her|their)\s+(?:[A-Za-z][A-Za-z-]*\s+){0,2}knuckles?\b))"
 )
+# Speech verbs open the mouth just like singing. Figurative uses ("her eyes speak volumes",
+# "talks of home", "speaks for itself") are excluded here; inanimate subjects ("the wind
+# whispers") are excluded by ``_is_ambient_singing_match``.
+_SPEECH_VERB = (
+    r"(?:speak(?:s|ing)?|spoke|talk(?:s|ed|ing)?|whisper(?:s|ed|ing)?|"
+    r"murmur(?:s|ed|ing)?|utter(?:s|ed|ing)?)"
+)
+_SPEECH_FIGURATIVE_LOOKAHEAD = (
+    r"(?!\s+(?:volumes|of|about|for\s+(?:itself|himself|herself|themselves))\b)"
+)
+_SPEECH_OBJECT = (
+    rf"(?:{_VOCAL_DELIVERY_OBJECT}|(?:(?:the|a|an|his|her|their|soft|quiet|low|few|"
+    r"some|silent)\s+){0,2}(?:words?|names?|prayers?|secrets?|promises?|something)\b)"
+)
+_SPEECH_LEAK = (
+    rf"\b{_SPEECH_VERB}\b{_SPEECH_FIGURATIVE_LOOKAHEAD}"
+    rf"(?:\s+(?:{_VOCAL_MANNER_ADVERB}|{_SPEECH_OBJECT}))*"
+    rf"(?:\s+{_VOCAL_TARGET_PHRASE}|\s+(?:to|into)\s+(?:(?:the|a|an|his|her|their)\s+)?"
+    r"(?:[A-Za-z][A-Za-z-]*\s+){0,2}?(?:him|her|them|someone|lens|camera|ear|phone|mic|"
+    r"microphone|friend|partner|companion)\b)?"
+)
+_SPEECH_VERB_START_RE = re.compile(rf"^{_SPEECH_VERB}\b", re.IGNORECASE)
 _CLOSED_MOUTH_VOCAL_LEAK_RE = re.compile(
     r"(?:"
+    rf"{_SPEECH_LEAK}|"
     rf"\brap(?:s|ping)\b{_RAP_KNOCK_LOOKAHEAD}"
     rf"(?:\s+(?:{_VOCAL_MANNER_ADVERB}|{_VOCAL_DELIVERY_OBJECT}))*"
     rf"(?:\s+{_VOCAL_TARGET_PHRASE})?"
@@ -158,6 +181,9 @@ _AMBIENT_SINGING_SUBJECTS = frozenset(
         "engine", "engines", "motor", "motors", "turbine", "turbines", "wheel", "wheels",
         "tire", "tires", "blade", "blades", "metal", "steel", "glass", "bell", "bells",
         "violin", "violins", "cello", "cellos", "guitar", "guitars", "chord", "chords",
+        "silk", "fabric", "curtain", "curtains", "page", "pages", "paper", "grass", "reeds",
+        "sea", "ocean", "surf", "fire", "flames", "static", "radio", "radios", "speaker",
+        "speakers", "television", "tv", "voices", "voice", "machine", "machines",
     }
 )  # fmt: skip
 _HUMAN_SINGING_SUBJECTS = frozenset(
@@ -628,7 +654,10 @@ def _check_typed_shot_spec(
 def _is_ambient_singing_match(text: str, match: re.Match[str]) -> bool:
     """True when a bare ``sing(s|ing)`` match has an inanimate/ambient local clause subject."""
     matched = match.group(0)
-    if not matched.casefold().startswith("sing") or _VOCAL_HUMAN_ONLY_RE.search(matched):
+    is_speech = bool(_SPEECH_VERB_START_RE.match(matched))
+    if not (matched.casefold().startswith("sing") or is_speech) or (
+        not is_speech and _VOCAL_HUMAN_ONLY_RE.search(matched)
+    ):
         return False
     before = text[: match.start()]
     seps = list(_CLAUSE_BOUNDARY_RE.finditer(before))
@@ -659,10 +688,26 @@ def _is_ambient_singing_match(text: str, match: re.Match[str]) -> bool:
     return False
 
 
+_SPEECH_NEGATION_RE = re.compile(
+    r"\b(?:no|not|never|without|nor|stops?|stopped|stopping|quits?|"
+    r"(?:does|do|did|is|are|was|were)n't|cannot|can't|won't)\s+(?:[A-Za-z]+ly\s+)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_exempt_vocal_match(text: str, match: re.Match[str]) -> bool:
+    """True for ambient/inanimate singing or speech, and for negated speech ("never speaking")."""
+    if _is_ambient_singing_match(text, match):
+        return True
+    if _SPEECH_VERB_START_RE.match(match.group(0)):
+        return bool(_SPEECH_NEGATION_RE.search(text[max(0, match.start() - 32) : match.start()]))
+    return False
+
+
 def find_closed_mouth_vocal_leak(text: str) -> re.Match[str] | None:
     """Return the first non-ambient closed-mouth vocal-leak match in ``text``, if any."""
     for match in _CLOSED_MOUTH_VOCAL_LEAK_RE.finditer(text or ""):
-        if not _is_ambient_singing_match(text, match):
+        if not _is_exempt_vocal_match(text, match):
             return match
     return None
 
@@ -670,7 +715,7 @@ def find_closed_mouth_vocal_leak(text: str) -> re.Match[str] | None:
 def scrub_closed_mouth_vocal_leaks(text: str) -> str:
     """Remove non-ambient closed-mouth vocal-leak matches from ``text``."""
     return _CLOSED_MOUTH_VOCAL_LEAK_RE.sub(
-        lambda m: m.group(0) if _is_ambient_singing_match(text, m) else "",
+        lambda m: m.group(0) if _is_exempt_vocal_match(text, m) else "",
         text,
     )
 

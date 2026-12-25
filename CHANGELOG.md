@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stationary lip-sync motion no longer corrupts noun phrases** (`planning/prompts.py`): `constrain_stationary_lipsync_motion` and `has_camera_or_subject_travel` treat a lone travel word inside a determiner-led noun phrase as a modifier, not subject travel ("the running board of the truck", "a walking stick", "a strolling cane", "perched on the crane"). Previously these became "the swaying subtly in place board of the and sings". Nominal travel that is still the subject's own ("breaks into a run", "takes a long walk") is replaced with the noun "gentle sway in place", and "running in place" no longer becomes "swaying subtly in place in place". Camera moves ("slow dolly toward her", "the camera trucks left") are still stripped.
+- **Closed-mouth vocal-leak scrubber catches speech verbs** (`planning/prompt_lint.py`): `find_closed_mouth_vocal_leak` / `scrub_closed_mouth_vocal_leaks` now flag speak/speaking/spoke, talk/talking, whisper/whispering, murmur/murmuring and utter/uttering (with their objects and "to/into <listener|lens|mic>" targets) on closed-mouth shots. Inanimate subjects ("the wind whispers", "silk curtains whisper", "the radio talks"), figurative uses ("her eyes speak volumes", "speaks of", "speaks for itself") and negated speech ("never speaking", "does not speak", "stops talking") are exempt.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
