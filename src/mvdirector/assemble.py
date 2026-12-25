@@ -361,7 +361,7 @@ def find_duplicate_clip_plans(
         idx, plan = item
         tag = f"{idx:04d}_{require_safe_id(plan.shot_id, 'shot id')}"
         frame = _sample_plan_middle_frame(plan, timeline_rate, work, tag)
-        if frame is None:
+        if frame is None or not dedup_mod.has_hashable_detail(frame):
             return None
         source_id = plan.source_shot_id or plan.shot_id
         return dedup_mod.ClipFingerprint(

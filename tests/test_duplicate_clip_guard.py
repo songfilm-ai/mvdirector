@@ -116,3 +116,19 @@ def test_find_duplicate_clip_plans_on_real_clips(tmp_path: Path) -> None:
     manifest = Manifest(title="t", duration=5.0, fps=24)
     pairs = find_duplicate_clip_plans(plans, manifest, Fraction(24), tmp_path)
     assert [(p.shot_a, p.shot_b) for p in pairs] == [("s001", "s003")]
+
+
+def test_flat_frames_are_not_fingerprinted() -> None:
+    import numpy as np
+
+    from mvdirector.qc import dedup
+
+    black = np.zeros((720, 1280, 3), np.uint8)
+    near_black = np.full((720, 1280, 3), 3, np.uint8)
+    # Two flat cards hash identically, so they must never be compared as "duplicates".
+    assert dedup.hamming(dedup.dhash(black), dedup.dhash(near_black)) == 0
+    assert not dedup.has_hashable_detail(black)
+    assert not dedup.has_hashable_detail(near_black)
+    rng = np.random.default_rng(0)
+    textured = rng.integers(0, 255, (720, 1280, 3), dtype=np.uint8)
+    assert dedup.has_hashable_detail(textured)

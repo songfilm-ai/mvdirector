@@ -59,6 +59,22 @@ def dhash(frame: np.ndarray) -> int:
     return value
 
 
+# Grayscale std (0-255) below which a frame is too flat to fingerprint: fades, black or white
+# cards and blown-out frames all hash to near-identical values without being the same clip.
+MIN_DETAIL_STD = 4.0
+
+
+def has_hashable_detail(frame: np.ndarray, *, min_std: float = MIN_DETAIL_STD) -> bool:
+    """True when ``frame`` has enough tonal variation for its dHash to identify it."""
+    arr = np.asarray(frame, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[..., :3].mean(axis=2)
+    if arr.ndim != 2 or arr.size == 0:
+        return False
+    step = max(1, min(arr.shape) // 64)
+    return float(arr[::step, ::step].std()) >= min_std
+
+
 def hamming(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
