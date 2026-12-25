@@ -186,6 +186,21 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
    10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
        facing, clothing, or identity (ignore normal optical left-right mirror reversal).
+   11. Unprompted living beings: animals, pets, birds, or extra people that the specification
+       does not ask for (count every figure against the requested cast and setting), and cloned
+       crowd poses where background figures repeat the identical pose, outfit, or face (do NOT
+       penalize deliberate synchronized choreography the specification requests).
+   12. Non-human body invariants: when the character description gives a non-human, robotic,
+       cyborg, prosthetic, or creature body part (e.g. metal legs, a chrome arm, hooves, scales),
+       a plain human version of that part rendered instead (bare human feet on metal legs, a
+       flesh hand on a chrome arm) breaks the character and must be penalized in
+       character_match.
+   13. Micro-accent drift (close-up and medium close-up only): small invariant details from the
+       reference (freckle clusters, gold-leaf or glitter flecks, piercings, small scars, beauty
+       marks) missing, multiplied, moved, or changed noticeably in scale.
+   14. Close-up face seams (close-up and medium close-up only): a vertical seam or symmetry split
+       down the center of the face, white or grey smudges under the nose or along the lip line,
+       or eye color or iris shape drifting from the reference.
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
     hovering, impossible footing on top of a narrow railing/parapet, unnatural liquid stream
     pouring from face/chin, shadow pop, extra or vanishing handheld prop, prop-to-prop or
@@ -193,9 +208,10 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     duplication of a singular focal prop, wrong/severely malformed focal prop geometry, implausible
     prop scale, extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or
     impossible physical containment, impossible vehicle light/steering or backward neck/joint
-    orientation, or mirror-reflection pose/identity mismatch) or a cluster of 2+ simultaneous tells
-    MUST be named in 'issues' and penalized clearly in artifact_free (<= 0.40) or
-    character_match."""
+    orientation, mirror-reflection pose/identity mismatch, an unprompted animal or extra person,
+    a human body part replacing a described non-human one, or a center-face seam) or a cluster
+    of 2+ simultaneous tells MUST be named in 'issues' and penalized clearly in artifact_free
+    (<= 0.40) or character_match."""
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
@@ -428,8 +444,10 @@ empty).{frame1_note}"""
 # shots, so asking for them there causes false failures.
 DETAIL_BY_FRAMING = {
     Framing.CLOSE_UP: "Fine details (identifying marks, jewelry, cuffs, hair texture) are visible "
-    "and must be correct.",
-    Framing.MEDIUM_CLOSE: "Check face, hair, makeup and costume. The finest details may be soft.",
+    "and must be correct. Check the face for center seams or symmetry splits, smudges under the "
+    "nose or along the lip line, and eye color or iris shape against the reference.",
+    Framing.MEDIUM_CLOSE: "Check face, hair, makeup and costume. The finest details may be soft. "
+    "Check the face for center seams, smudges at the nose or lip line, and eye color drift.",
     Framing.MEDIUM: "Check face shape, hair, costume and build. Fine marks, small jewelry, and "
     "tiny fasteners such as small coat buttons may not resolve, so do not penalize their absence.",
     Framing.WIDE: "Check silhouette, setting, hair, costume colors, build, and bold signature "

@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Vision QC forensic rubric** (`qc/vision.py`): four new tells feed `artifact_free` / `character_match` (no new score field). They cover:
+  - unprompted animals or extra people, and cloned crowd poses (deliberate synchronized choreography stays exempt);
+  - a plain human body part rendered in place of a described non-human one (e.g. bare human feet on metal legs);
+  - micro-accent drift on close-ups (freckle clusters, gold-leaf flecks, piercings, small scars);
+  - close-up face seams (center seams or symmetry splits, smudges under the nose or along the lip line, eye-color or iris drift).
+
+  `DETAIL_BY_FRAMING` asks for the face-seam check on close-up and medium close-up framings only.
+
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
 - **Faster test suite** (`tests/`): the serial upscale resume/guard tests no longer sleep 0.15s per fake ComfyUI call (the concurrency tests keep the delay they need to observe overlap), and a new opt-in `skip_stem_and_gut_passes` fixture sends `analyze_project` down its logged "skipped" path for the blind-gut and stem-autopsy DSP passes in five tests that assert nothing about them. About 36 fewer CPU-seconds per full run; no assertions changed.
 
