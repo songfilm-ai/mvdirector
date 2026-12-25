@@ -64,6 +64,25 @@ def forbidden_accessories(
         if len(char.wardrobe) < 2:
             continue
         current = {_norm(a) for a in _state_accessories(char, state_id)}
+        # Anything this shot already shows (its state's description or its own prompts) is
+        # allowed even when another state lists it: never prompt and negate the same item.
+        state = char.state(state_id) if state_id else None
+        shown = _norm(
+            " ".join(
+                str(x or "")
+                for x in (
+                    getattr(state, "description", ""),
+                    shot.still_prompt,
+                    shot.motion_prompt,
+                )
+            )
+        )
+        current |= {
+            _norm(a)
+            for other in char.wardrobe
+            for a in other.accessories
+            if _norm(a) and _norm(a) in shown
+        }
         prev_state = _previous_state(manifest, shot, char_id)
         if prev_state and prev_state != state_id:
             _add(_state_accessories(char, prev_state), current)

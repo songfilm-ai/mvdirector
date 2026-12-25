@@ -102,6 +102,18 @@ def test_current_state_items_are_never_forbidden_and_cap_holds() -> None:
     assert "camel coat" not in forbidden_accessories(manifest, shots[1])
 
 
+def test_items_the_shot_already_shows_are_never_negated() -> None:
+    # The prompt asks for the gloves (or a state description names them): negating them would
+    # contradict the shot, whichever state lists them as an accessory.
+    shots = [
+        _shot("s001", 0, "coat"),
+        _shot("s002", 1, "hair_down", still_prompt="She pulls on leather gloves by the window."),
+    ]
+    forbidden = forbidden_accessories(_manifest(shots), shots[1])
+    assert "leather gloves" not in forbidden
+    assert "camel coat" in forbidden
+
+
 def test_uninhabited_broll_gets_nothing() -> None:
     shots = [_shot("s001", 0, "coat"), _shot("s002", 1, "hair_down", type=ShotType.BROLL)]
     assert forbidden_accessories(_manifest(shots), shots[1]) == []
