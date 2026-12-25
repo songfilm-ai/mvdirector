@@ -3548,6 +3548,14 @@ class SetDesign(StrictModel):
         description="Optional project-relative spatial/relighting spot plate path.",
     )
 
+    @model_serializer(mode="wrap")
+    def _serialize_weather(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Omit an unset weather so manifests stay readable by workers without the field.
+        data: dict[str, Any] = handler(self)
+        if data.get("weather") is None:
+            data.pop("weather", None)
+        return data
+
     @field_validator("spot_path")
     @classmethod
     def _check_spot_path(cls, value: str | None) -> str | None:

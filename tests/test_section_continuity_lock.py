@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 """Section-level set, lighting and screen-direction continuity (typed fields only)."""
 
 from __future__ import annotations
@@ -239,3 +243,8 @@ def test_old_manifests_without_weather_still_load_and_the_lock_is_on_by_default(
     legacy = SetDesign.model_validate({"name": "Room", "description": "Room"})
     assert legacy.weather is None
     assert PlanningConfig().section_continuity_lock is True
+
+
+def test_unset_weather_is_omitted_from_disk() -> None:
+    assert "weather" not in SetDesign(name="A").model_dump(mode="json")
+    assert ROAD.model_dump(mode="json")["weather"] == "post_rain_wet"

@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 """Section-level set, lighting and screen-direction continuity.
 
 Shots are directed a few at a time, so consecutive shots inside one section can drift onto an
