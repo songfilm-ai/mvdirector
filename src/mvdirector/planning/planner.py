@@ -667,6 +667,7 @@ class ShotCreative(_Reply):
     camera_move: CameraMove | None = None
     face_visibility: FaceVisibilityMode | None = None
     diegetic_text: str | None = None
+    smile_intended: bool | None = None
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
     character: str | None = None
@@ -718,6 +719,23 @@ class ShotCreative(_Reply):
         if isinstance(value, str):
             return value.strip().lower() in ("true", "1", "yes")
         return False
+
+    @field_validator("smile_intended", mode="before")
+    @classmethod
+    def _coerce_optional_bool(cls, value: object) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("", "null", "none"):
+                return None
+            if norm in ("true", "yes", "1"):
+                return True
+            if norm in ("false", "no", "0"):
+                return False
+        return None
 
     @field_validator("prompt_labels", mode="before")
     @classmethod
@@ -7127,7 +7145,12 @@ def reconcile_empty_scene_lipsync_shot(
     shot.character_wardrobes = {}
     shot.lock_mouth = False
     shot.requires_audio_input = False
-    update_shot_spec(shot, face_visibility=FaceVisibilityMode.NONE, mouth_state=MouthStateMode.NONE)
+    update_shot_spec(
+        shot,
+        face_visibility=FaceVisibilityMode.NONE,
+        mouth_state=MouthStateMode.NONE,
+        smile_intended=None,
+    )
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None, raw_still=check_still)
     return True
 
@@ -8140,6 +8163,7 @@ def _apply_creative(
         creative.background_crowd_receding
         and allows_receding_rear_crowd(shot.type, parsed_vis, parsed_angle, shot.ots_shoulder or "")
     )
+    smile_intended = creative.smile_intended if shot.type.shows_singer else None
     update_shot_spec(
         shot,
         framing=chosen_framing,
@@ -8149,6 +8173,7 @@ def _apply_creative(
         still_scene=clean_still_scene,
         motion_action=clean_motion_action,
         diegetic_text=creative.diegetic_text,
+        smile_intended=smile_intended,
         is_tight_insert=is_tight_insert,
         background_crowd_receding=background_crowd_receding,
     )
