@@ -2202,8 +2202,8 @@ class RetryConfig(_Section):
         description=(
             "After this many failed video attempts in a row whose motion prompt is identical, "
             "the next attempt rewrites the prompt with a structural simplification (one "
-            "continuous action by one subject, restrained camera, cause-and-effect reduced to "
-            "the finished effect) instead of re-seeding. Null turns the rule off."
+            "continuous action consistent with the opening frame, cast-aware staging, and "
+            "restrained camera_move) instead of re-seeding. Null turns the rule off."
         ),
     )
     diminishing_return_min_delta: float = Field(

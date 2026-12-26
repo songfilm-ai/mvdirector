@@ -117,6 +117,18 @@ def _shot_subject_class(shot: Shot, manifest: Manifest | None = None) -> str:
     """'empty', 'solo' or 'group': how many people the shot stages (cast, singers, wardrobes)."""
     ids: set[str] = set()
     collective = False
+
+    def _canonical_id(raw: str) -> str:
+        cleaned = raw.strip()
+        if not cleaned:
+            return ""
+        if manifest is not None and manifest.characters:
+            with suppress(Exception):
+                resolved = manifest.resolve_character_id(cleaned)
+                if resolved:
+                    return resolved.casefold()
+        return cleaned.casefold()
+
     for raw in [shot.character or "", *shot.characters, *shot.singers, *shot.character_wardrobes]:
         key = raw.strip().casefold()
         if not key:
@@ -124,8 +136,8 @@ def _shot_subject_class(shot: Shot, manifest: Manifest | None = None) -> str:
         if key == BOTH_VOICES:
             collective = True
             continue
-        ids.add(key)
-    if manifest is not None and (manifest.characters or shot.type.shows_singer):
+        ids.add(_canonical_id(raw))
+    if manifest is not None and shot.type.shows_singer and manifest.characters:
         with suppress(Exception):
             visible = manifest.visible_characters(shot)
             ids.update(cid.casefold() for cid, _, _ in visible if cid)
