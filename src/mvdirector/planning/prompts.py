@@ -1649,8 +1649,13 @@ _SMILE_RE = re.compile(
 )
 _SMILE_CLAUSE_BREAKS = str.maketrans({ch: "\n" for ch in ".!?;,\n"})
 _SMILE_NEGATION_WORDS: frozenset[str] = frozenset(
-    {"no", "not", "never", "without", "cannot", "non", "back"}
+    {"no", "not", "never", "without", "cannot", "non"}
 )
+# A negator only governs a smile token this many words later ("no warm smile", "never once
+# smiling"); further away it belongs to another phrase ("never looks away ... and smiles").
+_SMILE_NEGATION_WINDOW = 4
+# Articles/possessives that may sit between "back" and the smile ("fights back a smile").
+_SMILE_BACK_GAP_WORDS: frozenset[str] = frozenset({"a", "an", "the", "her", "his", "their"})
 _SMILE_NON_EXPRESSION_SUFFIXES: frozenset[str] = frozenset({"free", "less", "line", "lines"})
 
 
@@ -1676,12 +1681,24 @@ def has_intended_smile_cue(text: str) -> bool:
             continue
         words = [w for raw in clause.split() if (w := raw.strip("':()\"[]{}*\u201c\u201d"))]
         for idx, word in enumerate(words):
-            if word in _SMILE_NEGATION_WORDS or word.endswith("n't") or word.startswith("suppress"):
-                break
-            if _SMILE_RE.search(word):
-                next_word = words[idx + 1] if idx + 1 < len(words) else ""
-                if next_word not in _SMILE_NON_EXPRESSION_SUFFIXES:
-                    return True
+            if not _SMILE_RE.search(word):
+                continue
+            next_word = words[idx + 1] if idx + 1 < len(words) else ""
+            if next_word in _SMILE_NON_EXPRESSION_SUFFIXES:
+                continue
+            before = words[max(0, idx - _SMILE_NEGATION_WINDOW) : idx]
+            if any(
+                w in _SMILE_NEGATION_WORDS or w.endswith("n't") or w.startswith("suppress")
+                for w in before
+            ):
+                continue
+            # "fights/holds back a smile": "back" suppresses only right before the smile (one
+            # article/possessive allowed), not "glances back and smiles".
+            if before[-1:] == ["back"] or (
+                len(before) >= 2 and before[-2] == "back" and before[-1] in _SMILE_BACK_GAP_WORDS
+            ):
+                continue
+            return True
     return False
 
 

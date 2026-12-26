@@ -638,3 +638,24 @@ def test_has_intended_smile_cue_linear_time_on_adversarial_long_input() -> None:
     elapsed = time.perf_counter() - t0
     assert result is False
     assert elapsed < 0.25, f"Expected O(n) runtime, took {elapsed:.3f}s"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Negation only governs a nearby smile token.
+        ("she glances back and smiles", True),
+        ("looks back over her shoulder with a warm smile", True),
+        ("she never looks away from the camera and smiles", True),
+        ("fights back the urge, then smiles", True),
+        ("not even a faint smile", False),
+        ("no warm smile", False),
+        ("never once smiling", False),
+        # "back" suppresses only in the "fights/holds back a smile" construction.
+        ("fights back a smile", False),
+        ("holds back her smile", False),
+        ("suppressing a grin", False),
+    ],
+)
+def test_smile_cue_negation_is_local_to_the_smile(text: str, expected: bool) -> None:
+    assert prompts.has_intended_smile_cue(text) is expected
