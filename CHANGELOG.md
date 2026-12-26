@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **"Two rerolls, then redesign" video retry rule** (`retry.py`, `config.py`): new `retry.max_identical_prompt_attempts` (default `2`; `null` turns it off).
+  - After that many failed video attempts in a row with the same motion prompt (blank prompts, errored and vision-unverified attempts skipped; a profile escalation or a rewrite starts a new run), a `new_seed`, `rewrite_prompt` or `adjust_params` pick becomes a `rewrite_prompt` with `AttemptPlan.structural_simplify=True`. It works on the default `[new_seed, rewrite_prompt, adjust_params]` ladder, at most twice per cycle, within `max_qc_retries_per_shot`.
+  - The rewrite model gets a `STRUCTURAL SIMPLIFICATION (required)` section: one continuous action consistent with the opening frame, cause-and-effect collapsed into one movement, and camera calming through the `camera_move` lever (not motion prose). The subject line follows the shot: the one subject for solo shots, every staged performer kept for duets and groups (cast read from singers, characters and wardrobes), and no added people for an uninhabited B-roll.
+  - With no rewrite model, or when the model's rewrite is rejected, a deterministic structural rewrite (static camera, one plain continuous movement) is used instead of a third reroll.
+  - Skipped for ladders without `rewrite_prompt`, driving-video shots, pending user strategies, user-owned raw prompts and director notes.
 - **Salvage-by-grade before a video reroll** (`qc/vision.py`, `qc/common.py`, `qc/video.py`, `assemble.py`, `config.py`, `calibrate.py`): a video take that fails only on a global exposure or white-balance mismatch is now accepted and fixed at assembly instead of being rerolled.
   - The vision judge sets a new `VisionVerdict.grade_only_mismatch` (default `false`) when every issue is a global exposure, brightness, contrast or white-balance mismatch.
   - In `VideoQC.evaluate` (with every other hard or weighted check passing, no missed/reversed direction beats, no frame-1 or structural defect, and the score within `qc.grade_salvage_max_margin` and >= 60% of the `vision_spec` bar), `vision_spec` keeps its raw score and is marked passed with `metrics.salvage_by_grade` if the take clears `pass_score`, recording a zero-weight `salvage_by_grade` check.
