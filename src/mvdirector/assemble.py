@@ -2479,10 +2479,11 @@ def assemble(
                 log.warning("Duplicate-clip guard skipped: %s", exc)
             for pair in duplicate_pairs:
                 log.warning(
-                    "Possible duplicate clips: %s looks like %s (hash distance %d/64)",
+                    "Possible duplicate clips: %s looks like %s (hash distance %d/%d)",
                     pair.shot_a,
                     pair.shot_b,
                     pair.distance,
+                    dedup_mod.HASH_BITS,
                 )
 
         overlaps = _compute_xfade_overlaps(
@@ -2801,10 +2802,9 @@ def assemble(
         except BaseException:
             out_part.unlink(missing_ok=True)
             raise
-    if video_cfg.duplicate_clip_guard:
-        try:
-            _write_duplicate_clips_sidecar(output, duplicate_pairs)
-        except OSError as exc:
-            log.warning("Could not write duplicate-clip findings for %s: %s", output, exc)
+    try:
+        _write_duplicate_clips_sidecar(output, duplicate_pairs)
+    except OSError as exc:
+        log.warning("Could not write duplicate-clip findings for %s: %s", output, exc)
     log.info("Wrote %s (%d shots)", output, len(plans))
     return output

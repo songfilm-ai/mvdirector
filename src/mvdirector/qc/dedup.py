@@ -50,9 +50,15 @@ class DuplicateClipPair:
 
 def _gray(frame: np.ndarray) -> Image.Image:
     arr = np.asarray(frame)
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[..., 0]
     if arr.ndim == 3:
+        if arr.shape[0] == 0 or arr.shape[1] == 0 or arr.shape[2] < 3:
+            raise ValueError(f"expected a non-empty 2-D or 3-channel frame, got shape {arr.shape}")
         return Image.fromarray(arr[..., :3].astype(np.uint8), mode="RGB").convert("L")
     if arr.ndim == 2:
+        if arr.shape[0] == 0 or arr.shape[1] == 0:
+            raise ValueError(f"expected a non-empty 2-D or 3-channel frame, got shape {arr.shape}")
         return Image.fromarray(arr.astype(np.uint8), mode="L")
     raise ValueError(f"expected a 2-D or 3-D frame, got shape {arr.shape}")
 
@@ -80,7 +86,9 @@ MIN_DYNAMIC_RANGE = 0.08 * 255
 def has_hashable_detail(frame: np.ndarray) -> bool:
     """True when ``frame`` has enough structure (not grain) for its hash to identify it."""
     arr = np.asarray(frame)
-    if arr.ndim not in (2, 3) or arr.size == 0:
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        arr = arr[..., 0]
+    if arr.ndim not in (2, 3) or arr.size == 0 or (arr.ndim == 3 and arr.shape[2] < 3):
         return False
     rgb = np.stack([arr] * 3, axis=-1) if arr.ndim == 2 else arr[..., :3]
     small = np.asarray(
@@ -89,7 +97,7 @@ def has_hashable_detail(frame: np.ndarray) -> bool:
     )
     if float(small.reshape(-1, 3).std(axis=0).max()) < MIN_CHANNEL_STD:
         return False
-    luma = small.mean(axis=2)
+    luma = 0.299 * small[..., 0] + 0.587 * small[..., 1] + 0.114 * small[..., 2]
     p05, p95 = np.percentile(luma, [5, 95])
     return float(p95 - p05) >= MIN_DYNAMIC_RANGE
 
@@ -109,9 +117,11 @@ def clip_distance(a: Sequence[int | None], b: Sequence[int | None]) -> int | Non
     ``None`` when the clips cannot be compared (fewer than ``MIN_INFORMATIVE_SAMPLES`` such
     points); ``HASH_BITS`` when one clip is flat where the other is not.
     """
+    if len(a) != len(b):
+        return None
     compared = 0
     worst = 0
-    for ha, hb in zip(a, b, strict=False):
+    for ha, hb in zip(a, b, strict=True):
         if ha is None and hb is None:
             continue
         if ha is None or hb is None:

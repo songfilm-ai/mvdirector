@@ -2,25 +2,43 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Duplicate-clip guard: middle-frame dHash comparison across shots."""
+"""Duplicate-clip guard: 128-bit H+V dHash comparison across played interior frames."""
 
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
+import pydantic
+import pytest
 
+from mvdirector import assemble as assemble_mod
+from mvdirector import media
 from mvdirector.assemble import (
     ClipPlan,
     _write_duplicate_clips_sidecar,
+    assemble,
     duplicate_clips_sidecar,
     find_duplicate_clip_plans,
 )
-from mvdirector.config import VideoConfig
-from mvdirector.models import Manifest
+from mvdirector.config import ReviewMode, VideoConfig
+from mvdirector.errors import ConfigError
+from mvdirector.models import (
+    AssetState,
+    AssetStatus,
+    Attempt,
+    AudioSlice,
+    Manifest,
+    QCReport,
+    RetryStrategy,
+    Shot,
+    ShotType,
+)
+from mvdirector.project import Project
 from mvdirector.qc.dedup import (
     ClipFingerprint,
     DuplicateClipPair,
@@ -86,11 +104,10 @@ def test_config_defaults() -> None:
     cfg = VideoConfig()
     assert cfg.duplicate_clip_guard is True
     assert cfg.duplicate_clip_max_hamming == 12
-    import pydantic
-    import pytest
-
-    with pytest.raises(pydantic.ValidationError):
-        VideoConfig(duplicate_clip_max_hamming=True)
+    assert VideoConfig(duplicate_clip_max_hamming="12").duplicate_clip_max_hamming == 12
+    for bad in (True, False, -1, 65, 12.5):
+        with pytest.raises(pydantic.ValidationError):
+            VideoConfig(duplicate_clip_max_hamming=bad)  # type: ignore[arg-type]
 
 
 def _clip(path: Path, source: str) -> Path:
@@ -182,3 +199,146 @@ def test_intercut_pairs_are_reported_once() -> None:
     fps.append(_fp("s002_i1", b, source_shot_id="s002"))
     pairs = find_duplicate_clips(fps)
     assert [(p.shot_a, p.shot_b) for p in pairs] == [("s001", "s002")]
+
+
+def test_frame_shape_and_luma_edge_cases() -> None:
+    from mvdirector.qc import dedup
+
+    grad_2d = _gradient(3)[..., 0]
+    grad_hw1 = grad_2d[..., None]
+    assert dedup.has_hashable_detail(grad_hw1)
+    assert dedup.dhash(grad_hw1) == dedup.dhash(grad_2d)
+
+    # Unsupported 2-channel or empty shapes return False / raise cleanly.
+    assert not dedup.has_hashable_detail(np.zeros((72, 128, 2), np.uint8))
+    assert not dedup.has_hashable_detail(np.zeros((0, 0, 3), np.uint8))
+    with pytest.raises(ValueError, match="expected"):
+        dedup.dhash(np.zeros((72, 128, 2), np.uint8))
+    with pytest.raises(ValueError, match="expected"):
+        dedup.dhash(np.zeros((0, 0, 3), np.uint8))
+
+    # Pure red vs pure green split has equal RGB mean (85) but strong ITU-R 601 luma contrast.
+    split = np.zeros((72, 128, 3), dtype=np.uint8)
+    split[:, :64] = [255, 0, 0]
+    split[:, 64:] = [0, 255, 0]
+    assert dedup.has_hashable_detail(split)
+
+    # Mismatched sample lengths are not silently truncated.
+    h1 = dhash(_gradient(1))
+    assert dedup.clip_distance((h1, h1), (h1, h1, h1)) is None
+
+
+@needs_ffmpeg
+def test_extract_frame_at_seconds_rejects_non_finite_and_traversal(tmp_path: Path) -> None:
+    vid = _clip(tmp_path / "a.mp4", "testsrc")
+    for bad_sec in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="seconds"):
+            media.extract_frame_at_seconds(vid, bad_sec, tmp_path / "out.png")
+    for bad_timeout in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="timeout"):
+            media.extract_frame_at_seconds(vid, 0.5, tmp_path / "out.png", timeout=bad_timeout)
+
+    plans = [
+        ClipPlan("../escape", 24, vid, True, 0.0),
+        ClipPlan("s002", 24, vid, True, 0.0),
+    ]
+    manifest = Manifest(title="t", duration=2.0, fps=24)
+    with pytest.raises(ConfigError):
+        find_duplicate_clip_plans(plans, manifest, Fraction(24), tmp_path)
+
+
+def _video_shot(shot_id: str, index: int, start: float, end: float, rel_video: str) -> Shot:
+    return Shot(
+        id=shot_id,
+        index=index,
+        start=start,
+        end=end,
+        type=ShotType.BROLL,
+        audio_slice=AudioSlice(
+            path=f"assets/audio_slices/{shot_id}.wav", start=start, end=end, head_handle=0.0
+        ),
+        num_frames=int(round((end - start) * 24)),
+        video=AssetState(
+            status=AssetStatus.PASSED,
+            selected_attempt=1,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=10 + index,
+                    prompt="Test scene.",
+                    path=rel_video,
+                    qc=QCReport(passed=True, score=0.9, checks=[]),
+                )
+            ],
+        ),
+    )
+
+
+@needs_ffmpeg
+def test_assemble_end_to_end_duplicate_clip_guard(
+    project: Project,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project.config.video.width = 128
+    project.config.video.height = 72
+    project.config.video.fps = 24
+    project.config.video.handle_seconds = 0.0
+    project.config.video.color_drift_correction = False
+    project.config.video.audio_true_peak_guard = False
+    project.config.video.assembly_intercut = False
+    project.config.video.assembly_workers = 2
+    project.config.review.mode = ReviewMode.STRICT
+
+    videos_dir = project.path("assets/videos")
+    videos_dir.mkdir(parents=True, exist_ok=True)
+    _clip(videos_dir / "s001_a01.mp4", "testsrc")
+    _clip(videos_dir / "s002_a01.mp4", "rgbtestsrc")
+    _clip(videos_dir / "s003_a01.mp4", "testsrc")
+
+    manifest = Manifest(
+        title="DupE2E",
+        duration=3.0,
+        fps=24,
+        shots=[
+            _video_shot("s001", 0, 0.0, 1.0, "assets/videos/s001_a01.mp4"),
+            _video_shot("s002", 1, 1.0, 2.0, "assets/videos/s002_a01.mp4"),
+            _video_shot("s003", 2, 2.0, 3.0, "assets/videos/s003_a01.mp4"),
+        ],
+    )
+    output = project.path("output/final.mp4")
+    sidecar = duplicate_clips_sidecar(output)
+
+    # 1. Duplicate clips are logged with /128 scale and written to sidecar; assembly succeeds.
+    with caplog.at_level(logging.WARNING, logger="mvdirector.assemble"):
+        assemble(project, manifest, output, force=True, draft=True)
+    assert output.is_file() and output.stat().st_size > 0
+    assert sidecar.is_file()
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert [(d["shot_a"], d["shot_b"]) for d in payload["duplicates"]] == [("s001", "s003")]
+    assert any(
+        "s001 looks like s003" in rec.message and "/128)" in rec.message for rec in caplog.records
+    )
+
+    # 2. Re-assembling with guard disabled clears any stale sidecar from the previous render.
+    project.config.video.duplicate_clip_guard = False
+    assemble(project, manifest, output, force=True, draft=True)
+    assert not sidecar.exists()
+
+    # 3. Replacing the duplicate clip and re-enabling the guard leaves no sidecar.
+    project.config.video.duplicate_clip_guard = True
+    _clip(videos_dir / "s003_a01.mp4", "smptebars")
+    assemble(project, manifest, output, force=True, draft=True)
+    assert not sidecar.exists()
+
+    # 4. Guard failure is advisory: unexpected exceptions never abort assembly.
+    def _boom(*args: object, **kwargs: object) -> list[DuplicateClipPair]:
+        raise RuntimeError("simulated guard failure")
+
+    monkeypatch.setattr(assemble_mod, "find_duplicate_clip_plans", _boom)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="mvdirector.assemble"):
+        assemble(project, manifest, output, force=True, draft=True)
+    assert output.is_file()
+    assert any("Duplicate-clip guard skipped" in rec.message for rec in caplog.records)

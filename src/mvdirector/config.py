@@ -835,7 +835,6 @@ class VideoConfig(_Section):
         default=12,
         ge=0,
         le=64,
-        strict=True,
         description=(
             "Maximum differing bits (of 128, horizontal + vertical gradients) between two "
             "clips' frame hashes, at every compared sample point, for the duplicate-clip guard "
@@ -960,6 +959,7 @@ class VideoConfig(_Section):
         "continue_context_seconds",
         "step_down_fps",
         "paper_grain_strength",
+        "duplicate_clip_max_hamming",
         "driving_video_min_tempo_ratio",
         "driving_video_max_tempo_ratio",
         mode="before",

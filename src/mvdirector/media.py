@@ -700,6 +700,10 @@ def extract_frame_at_seconds(
     For sampling only (fingerprints, previews): it seeks instead of decoding from frame 0, and
     gives up after ``timeout`` seconds. Use ``extract_frame_at_index`` for exact handoff frames.
     """
+    if isinstance(seconds, bool) or not math.isfinite(seconds):
+        raise ValueError(f"seconds must be a finite number, got {seconds!r}")
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0.0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
     if not video.is_file() or video.stat().st_size < 64:
         raise MediaToolError(f"Video file not found or empty: {video}")
     dst.parent.mkdir(parents=True, exist_ok=True)
