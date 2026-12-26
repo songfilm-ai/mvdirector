@@ -385,6 +385,7 @@ def test_m3_m4_assemble_uses_state_store_and_unique_temp_filenames(
             assembly_intercut=True,
             assembly_intercut_min_intensity=0.70,
             assembly_workers=2,
+            duplicate_clip_guard=False,
             min_clip_seconds=2.5,
             max_clip_seconds=8.0,
         ),

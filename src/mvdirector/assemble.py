@@ -10,6 +10,7 @@ never accumulates and the picture stays locked to the music from start to finish
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -45,13 +46,14 @@ from mvdirector.models import (
 )
 from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
+from mvdirector.qc import dedup as dedup_mod
 from mvdirector.qc.color_drift import (
     fit_color_drift_affine,
     fit_live_action_color_and_grain_match,
     match_sensor_grain_strength,
 )
 from mvdirector.review.policy import is_ready, refresh_reviews
-from mvdirector.store import path_is_file
+from mvdirector.store import atomic_write, path_is_file
 from mvdirector.timebase import (
     as_frame_rate,
     ffmpeg_fps_expr,
@@ -315,6 +317,94 @@ def _sample_plan_frames(
             with Image.open(dst_png) as img:
                 frames.append(np.asarray(img.convert("RGB")))
     return frames
+
+
+def _sample_plan_dedup_frames(
+    plan: ClipPlan, timeline_rate: Fraction, work: Path, tag: str
+) -> list[np.ndarray | None]:
+    """Played frames at ``dedup.SAMPLE_FRACTIONS`` of a video clip (``None`` when unreadable)."""
+    if plan.source is None or not plan.is_video or not path_is_file(plan.source):
+        return []
+    source_fps = _resolve_plan_source_fps(plan, timeline_rate)
+    in_pt = max(0.0, plan.head_handle + plan.sync_delay)
+    total = max(1, plan.frames)
+    frames: list[np.ndarray | None] = []
+    for k, frac in enumerate(dedup_mod.SAMPLE_FRACTIONS):
+        pos = max(0, min(total - 1, int(total * frac)))
+        src_idx = source_frame_index(in_pt, plan.drop_first_frame, pos, timeline_rate, source_fps)
+        dst_png = work / f"{tag}_dedup_{k}.png"
+        frame: np.ndarray | None = None
+        with suppress(MediaToolError, OSError, ValueError):
+            media.extract_frame_at_seconds(plan.source, src_idx / float(source_fps), dst_png)
+            with Image.open(dst_png) as img:
+                frame = np.asarray(img.convert("RGB"))
+        frames.append(frame)
+    return frames
+
+
+def find_duplicate_clip_plans(
+    plans: Sequence[ClipPlan],
+    manifest: Manifest,
+    timeline_rate: Fraction,
+    work: Path,
+    *,
+    max_hamming: int = dedup_mod.DEFAULT_MAX_HAMMING,
+    workers: int = 4,
+) -> list[dedup_mod.DuplicateClipPair]:
+    """Likely duplicate generated clips among ``plans`` (video, non-live-action clips only).
+
+    One clip per source shot is fingerprinted: intercut sub-clips of one take are the same take,
+    so sampling each of them again only repeats decodes.
+    """
+    groups = {shot.id: shot.coverage_group for shot in manifest.shots}
+    candidates: list[tuple[int, ClipPlan]] = []
+    seen_sources: set[str] = set()
+    for idx, plan in enumerate(plans):
+        if not (plan.is_video and not plan.is_live_action and plan.source is not None):
+            continue
+        source_id = plan.source_shot_id or plan.shot_id
+        if plan.frames <= 0 or source_id in seen_sources:
+            continue
+        seen_sources.add(source_id)
+        candidates.append((idx, plan))
+    if len(candidates) < 2:
+        return []
+
+    def _hash(item: tuple[int, ClipPlan]) -> dedup_mod.ClipFingerprint | None:
+        idx, plan = item
+        tag = f"{idx:04d}_{require_safe_id(plan.shot_id, 'shot id')}"
+        hashes = dedup_mod.fingerprint_hashes(
+            _sample_plan_dedup_frames(plan, timeline_rate, work, tag)
+        )
+        if sum(h is not None for h in hashes) < dedup_mod.MIN_INFORMATIVE_SAMPLES:
+            return None
+        source_id = plan.source_shot_id or plan.shot_id
+        return dedup_mod.ClipFingerprint(
+            shot_id=plan.shot_id,
+            hashes=hashes,
+            source_shot_id=source_id,
+            coverage_group=groups.get(source_id),
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, min(8, workers))) as pool:
+        fingerprints = [fp for fp in pool.map(_hash, candidates) if fp is not None]
+    return dedup_mod.find_duplicate_clips(fingerprints, max_hamming=max_hamming)
+
+
+def duplicate_clips_sidecar(output: Path) -> Path:
+    """Where assembly writes the duplicate-clip guard's findings for ``output``."""
+    return output.with_name(output.name + ".duplicates.json")
+
+
+def _write_duplicate_clips_sidecar(
+    output: Path, pairs: Sequence[dedup_mod.DuplicateClipPair]
+) -> None:
+    sidecar = duplicate_clips_sidecar(output)
+    if not pairs:
+        sidecar.unlink(missing_ok=True)
+        return
+    payload = {"duplicates": [pair.to_dict() for pair in pairs]}
+    atomic_write(sidecar, json.dumps(payload, indent=2) + "\n")
 
 
 def frame_counts(shots: list[Shot], fps: int | Fraction) -> list[int]:
@@ -2374,6 +2464,28 @@ def assemble(
         encode_args = media.encode_args_for(encoder, draft=draft)
         workers = max(1, min(8, video_cfg.assembly_workers))
 
+        duplicate_pairs: list[dedup_mod.DuplicateClipPair] = []
+        if video_cfg.duplicate_clip_guard:
+            try:
+                duplicate_pairs = find_duplicate_clip_plans(
+                    active_plans,
+                    manifest,
+                    timeline_rate,
+                    work,
+                    max_hamming=video_cfg.duplicate_clip_max_hamming,
+                    workers=workers,
+                )
+            except Exception as exc:  # noqa: BLE001 - advisory guard must never block assembly
+                log.warning("Duplicate-clip guard skipped: %s", exc)
+            for pair in duplicate_pairs:
+                log.warning(
+                    "Possible duplicate clips: %s looks like %s (hash distance %d/%d)",
+                    pair.shot_a,
+                    pair.shot_b,
+                    pair.distance,
+                    dedup_mod.HASH_BITS,
+                )
+
         overlaps = _compute_xfade_overlaps(
             active_plans,
             video_cfg,
@@ -2690,5 +2802,9 @@ def assemble(
         except BaseException:
             out_part.unlink(missing_ok=True)
             raise
+    try:
+        _write_duplicate_clips_sidecar(output, duplicate_pairs)
+    except OSError as exc:
+        log.warning("Could not write duplicate-clip findings for %s: %s", output, exc)
     log.info("Wrote %s (%d shots)", output, len(plans))
     return output
