@@ -1431,6 +1431,43 @@ class PlanningConfig(_Section):
             "or the face tracker to find, and clips came back static."
         ),
     )
+    palate_cleanser: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Insert a short uninhabited b-roll cutaway of the set at a hard cut that follows a "
+            "wardrobe change, or a sharp close-up angle switch (90+ degrees of face yaw, a face "
+            "out of silhouette, low against high angle) on the same character, so small "
+            "identity and lighting shifts hide behind the cut. It is carved from the previous "
+            "non-lip-sync performance shot's tail, else the next shot's head. Not used in "
+            "visual videos."
+        ),
+    )
+    palate_cleanser_seconds: float = Field(
+        default=2.0,
+        ge=1.0,
+        le=4.0,
+        allow_inf_nan=False,
+        description="Length of each palate-cleanser cutaway, snapped back to the nearest beat.",
+    )
+    palate_cleanser_max_share: float = Field(
+        default=0.12,
+        ge=0.0,
+        le=0.3,
+        allow_inf_nan=False,
+        description="Most of the song's runtime that palate-cleanser cutaways may take.",
+    )
+    hero_vocal_max_extreme_angle_seconds: float = Field(
+        default=2.5,
+        ge=0.5,
+        allow_inf_nan=False,
+        description=(
+            "Close-up and medium close-up lip-sync shots longer than this are anchored to an "
+            "eye-level frontal or three-quarter view when the plan gave them a profile, rear or "
+            "obscured face, or an overhead, worm's-eye, dutch or over-the-shoulder angle. "
+            "Applies with palate_cleanser."
+        ),
+    )
     max_lipsync_share: float | None = Field(
         default=0.45,
         ge=0.0,
@@ -1536,7 +1573,14 @@ class PlanningConfig(_Section):
         return value
 
     @field_validator(
-        "max_props", "opening_seconds", "max_lipsync_share", "max_broll_share", mode="before"
+        "max_props",
+        "opening_seconds",
+        "max_lipsync_share",
+        "max_broll_share",
+        "palate_cleanser_seconds",
+        "palate_cleanser_max_share",
+        "hero_vocal_max_extreme_angle_seconds",
+        mode="before",
     )
     @classmethod
     def _reject_bool_for_planning_number(cls, value: Any, info: ValidationInfo) -> Any:
