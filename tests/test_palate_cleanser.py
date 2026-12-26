@@ -425,3 +425,225 @@ def test_direct_manifest_shots_gives_cutaways_roles_and_lint_clean_prompts(
     report = lint_manifest_prompts(manifest, analysis=analysis)
     pc_errors = [i for i in report.issues if i.severity == "error" and "_pc" in (i.shot_id or "")]
     assert pc_errors == []
+
+
+def test_reframe_continuity_resets_to_cut_when_carving_from_previous_shot() -> None:
+    from mvdirector.models import ContinuityMode
+
+    shots = [
+        _shot("s001", 0.0, 6.0, type=ShotType.PERFORMANCE, wardrobe="day"),
+        _shot(
+            "s002",
+            6.0,
+            12.0,
+            type=ShotType.PERFORMANCE,
+            wardrobe="night",
+            continuity=ContinuityMode.REFRAME,
+        ),
+    ]
+    manifest = _manifest(shots)
+    assert planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0)) == 1
+    assert [s.id for s in manifest.shots] == ["s001", "s002_pc", "s002"]
+    assert manifest.shots[2].continuity is ContinuityMode.CUT
+
+
+def test_solo_character_name_is_stripped_from_uninhabited_palate_cutaway() -> None:
+    shots = [_shot("s001", 0.0, 6.0), _shot("s002", 6.0, 12.0, wardrobe="night")]
+    manifest = Manifest(
+        title="solo",
+        duration=12.0,
+        fps=24,
+        character=Character(
+            name="Zephyr",
+            appearance="short dark hair",
+            wardrobe=[
+                WardrobeState(id="day", description="denim jacket"),
+                WardrobeState(id="night", description="black coat"),
+            ],
+        ),
+        visual_bible=VisualBible(
+            settings=[
+                SetDesign(
+                    name="Loft",
+                    description="Zephyr standing beside tall brick arches",
+                    set_dressing=["Zephyr holding a lantern", "weathered oak table"],
+                )
+            ]
+        ),
+        shots=shots,
+    )
+    assert planner._insert_palate_cleansers(manifest, _config(), _analysis(60.0)) == 1
+    pc = manifest.shots[1]
+    assert "zephyr" not in pc.still_prompt.lower()
+    assert "weathered oak table" in pc.still_prompt.lower()
+
+
+def test_direct_shots_anchors_solo_and_duet_hero_vocals_and_clears_ots_shoulder(
+    monkeypatch: Any,
+) -> None:
+    from mvdirector.models import LyricLine, VocalTurn
+    from mvdirector.planning import prompts
+    from mvdirector.planning.planner import ShotCreative, _direct_shots
+
+    cfg = _config(hero_vocal_max_extreme_angle_seconds=2.5)
+    base_analysis = _analysis(30.0)
+    base_analysis.lyric_lines = [LyricLine(text="singing through the storm", start=0.2, end=10.0)]
+
+    # 1. Single-character manifest (manifest.characters empty): must still anchor & clear OTS.
+    solo_manifest = Manifest(
+        title="solo",
+        duration=30.0,
+        fps=24,
+        character=Character(
+            name="Maya",
+            appearance="short dark hair",
+            wardrobe=[WardrobeState(id="day", description="jacket")],
+        ),
+        visual_bible=VisualBible(settings=[SetDesign(name="Loft", description="brick loft")]),
+        shots=[
+            _shot(
+                "s001",
+                0.0,
+                5.0,
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                lyrics="singing through the storm",
+            ),
+            _shot(
+                "s002",
+                5.0,
+                10.0,
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                lyrics="singing through the storm",
+            ),
+        ],
+    )
+    monkeypatch.setattr(
+        planner,
+        "_ask_for_batch",
+        lambda *a, **kw: {
+            "s001": ShotCreative(
+                id="s001",
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                setting="Loft",
+                camera_angle=CameraAnglePreset.OVER_THE_SHOULDER,
+                ots_shoulder="left",
+                face_visibility=FaceVisibilityMode.PROFILE,
+                still_prompt="Maya singing intensely in the loft.",
+                motion_prompt="Maya sings the line with subtle head motion.",
+            ),
+            "s002": ShotCreative(
+                id="s002",
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                setting="Loft",
+                camera_angle=CameraAnglePreset.EYE_LEVEL,
+                face_visibility=FaceVisibilityMode.FRONTAL,
+                still_prompt="Maya singing in the loft.",
+                motion_prompt="Maya sings smoothly.",
+            ),
+        },
+    )
+    _direct_shots(solo_manifest, cfg, llm=object(), analysis=base_analysis, solo_vocals=True)
+    solo_s1 = solo_manifest.shots[0]
+    assert solo_s1.spec is not None
+    assert solo_s1.spec.face_visibility is FaceVisibilityMode.THREE_QUARTER
+    assert solo_s1.spec.camera_angle is CameraAnglePreset.EYE_LEVEL
+    assert solo_s1.ots_shoulder == ""
+    assert (
+        "over-the-left-shoulder" not in prompts.compose_still_prompt(solo_manifest, solo_s1).lower()
+    )
+
+    # 2. Multi-character duet: must resolve FRONTAL (not THREE_QUARTER) and clear ots_shoulder.
+    duet_manifest = Manifest(
+        title="duet",
+        duration=30.0,
+        fps=24,
+        character=Character(name="Maya", appearance="short dark hair"),
+        characters={
+            "maya": Character(
+                name="Maya",
+                appearance="short dark hair",
+                wardrobe=[WardrobeState(id="day", description="jacket")],
+            ),
+            "leo": Character(
+                name="Leo",
+                appearance="tall curly hair",
+                wardrobe=[WardrobeState(id="day", description="coat")],
+            ),
+        },
+        visual_bible=VisualBible(settings=[SetDesign(name="Loft", description="brick loft")]),
+        shots=[
+            _shot(
+                "s001",
+                0.0,
+                5.0,
+                type=ShotType.LIPSYNC,
+                framing=Framing.MEDIUM_CLOSE,
+                lyrics="singing through the storm",
+            ),
+            _shot(
+                "s002",
+                5.0,
+                10.0,
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                lyrics="singing through the storm",
+            ),
+        ],
+    )
+    duet_analysis = _analysis(30.0)
+    duet_analysis.lyric_lines = [LyricLine(text="singing through the storm", start=0.2, end=10.0)]
+    duet_analysis.vocal_turns = [
+        VocalTurn(start=0.0, end=5.0, voice="both"),
+        VocalTurn(start=5.0, end=10.0, voice="voice_1"),
+    ]
+    monkeypatch.setattr(
+        planner,
+        "_ask_for_batch",
+        lambda *a, **kw: {
+            "s001": ShotCreative(
+                id="s001",
+                type=ShotType.LIPSYNC,
+                framing=Framing.MEDIUM_CLOSE,
+                setting="Loft",
+                character="maya",
+                characters=["maya", "leo"],
+                camera_angle=CameraAnglePreset.OVER_THE_SHOULDER,
+                ots_shoulder="right",
+                face_visibility=FaceVisibilityMode.PROFILE,
+                still_prompt="Maya and Leo singing together in the loft.",
+                motion_prompt="Maya and Leo sing in harmony.",
+            ),
+            "s002": ShotCreative(
+                id="s002",
+                type=ShotType.LIPSYNC,
+                framing=Framing.CLOSE_UP,
+                setting="Loft",
+                character="maya",
+                camera_angle=CameraAnglePreset.EYE_LEVEL,
+                face_visibility=FaceVisibilityMode.FRONTAL,
+                still_prompt="Maya singing in the loft.",
+                motion_prompt="Maya sings smoothly.",
+            ),
+        },
+    )
+    _direct_shots(
+        duet_manifest,
+        cfg,
+        llm=object(),
+        analysis=duet_analysis,
+        voice_map={"voice_1": "maya", "voice_2": "leo"},
+        solo_vocals=False,
+    )
+    duet_s1 = duet_manifest.shots[0]
+    assert duet_s1.spec is not None
+    assert duet_s1.spec.face_visibility is FaceVisibilityMode.FRONTAL
+    assert duet_s1.spec.camera_angle is CameraAnglePreset.EYE_LEVEL
+    assert duet_s1.ots_shoulder == ""
+    assert (
+        "over-the-right-shoulder"
+        not in prompts.compose_still_prompt(duet_manifest, duet_s1).lower()
+    )

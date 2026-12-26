@@ -3488,7 +3488,9 @@ def _effective_framing(shot: Shot) -> Framing:
     return shot.framing
 
 
-def _anchor_hero_vocal_angle(shot: Shot, max_extreme_seconds: float) -> bool:
+def _anchor_hero_vocal_angle(
+    shot: Shot, max_extreme_seconds: float, *, is_duet: bool | None = None
+) -> bool:
     """Keep one long close lip-sync take on the strongest (frontal or three-quarter) view.
 
     A ``LIPSYNC`` close-up or medium close-up longer than ``max_extreme_seconds`` whose spec asks
@@ -3511,11 +3513,13 @@ def _anchor_hero_vocal_angle(shot: Shot, max_extreme_seconds: float) -> bool:
     extreme_angle = spec.camera_angle in _EXTREME_ANGLES
     if not (extreme_face or extreme_angle):
         return False
-    duet = len({s for s in shot.singers if s}) >= 2
+    duet = is_duet if is_duet is not None else len({s for s in shot.singers if s}) >= 2
     face = spec.face_visibility
     if extreme_face:
         face = FaceVisibilityMode.FRONTAL if duet else FaceVisibilityMode.THREE_QUARTER
     angle = CameraAnglePreset.EYE_LEVEL if extreme_angle else spec.camera_angle
+    if extreme_angle:
+        shot.ots_shoulder = ""
     update_shot_spec(shot, face_visibility=face, camera_angle=angle)
     words = []
     if angle is not None:
@@ -3624,8 +3628,11 @@ def _palate_cleanser_shot(
         still=AssetState(attempts_allowed=donor.still.attempts_allowed),
         video=AssetState(attempts_allowed=donor.video.attempts_allowed),
     )
+    cast_for_guards = manifest.characters or (
+        {"_solo": manifest.character} if manifest.character.name else {}
+    )
     apply_rule_based_cutaway(
-        shot, manifest.visual_bible, preferred_framing=framing, characters=manifest.characters
+        shot, manifest.visual_bible, preferred_framing=framing, characters=cast_for_guards
     )
     # update_shot_spec keeps shot.framing and the rendered prompts in step with the spec.
     update_shot_spec(shot, framing=framing, is_tight_insert=False)
@@ -3646,7 +3653,7 @@ def _palate_donor_ok(shot: Shot, target: float) -> bool:
 def _insert_palate_cleansers(manifest: Manifest, config: ProjectConfig, analysis: Analysis) -> int:
     """Insert a short b-roll cutaway at hard transitions (wardrobe change, sharp angle switch).
 
-    The cutaway is carved out of a neighbour so total duration and every other cut stay put:
+    The cutaway is carved out of a neighbor so total duration and every other cut stay put:
     the tail of the previous shot when it is a non-lip-sync performance (no singing lost),
     otherwise the head of the next shot (a lip-sync shot keeps at least 2s). The cut snaps to a
     beat and leaves the donor at least 1s. Only contiguous hard cuts qualify: chained
@@ -3709,11 +3716,11 @@ def _insert_palate_cleansers(manifest: Manifest, config: ProjectConfig, analysis
             _recompute_shot_timing(prev, prev.start, start, config.video, analysis.duration)
         else:
             _recompute_shot_timing(cur, end, cur.end, config.video, analysis.duration)
-            # The boundary now belongs to the cutaway; the shot no longer follows its old
-            # neighbour, so it must not chain from (or end-lock against) a b-roll plate.
             pc.transition_in = cur.transition_in
             cur.transition_in = None
-            cur.continuity = ContinuityMode.CUT
+        # The boundary now belongs to the cutaway; cur no longer follows its old neighbor,
+        # so it must not reframe from or chain against an uninhabited b-roll plate.
+        cur.continuity = ContinuityMode.CUT
         if timed_lyrics:
             donor.lyrics = _lyrics_between(analysis, donor.start, donor.end)
         out.extend([pc, cur])
@@ -6138,6 +6145,17 @@ def _direct_shots(
                 shot.character_wardrobes = {}
                 continue
             if not manifest.characters:
+                if (
+                    shot.type is ShotType.LIPSYNC
+                    and config.planning.palate_cleanser
+                    and config.planning.video_style is not VideoStyle.VISUAL
+                    and _anchor_hero_vocal_angle(
+                        shot,
+                        config.planning.hero_vocal_max_extreme_angle_seconds,
+                        is_duet=False,
+                    )
+                ):
+                    log.info("%s: hero vocal anchored to a frontal/three-quarter view", shot.id)
                 shot.singers = []
                 shot.wardrobe = wardrobe.assign(
                     item.wardrobe if item else None,
@@ -6238,12 +6256,21 @@ def _direct_shots(
                 shot.type is ShotType.LIPSYNC
                 and config.planning.palate_cleanser
                 and config.planning.video_style is not VideoStyle.VISUAL
-                and _anchor_hero_vocal_angle(
-                    shot, config.planning.hero_vocal_max_extreme_angle_seconds
-                )
             ):
-                # Before the non-facial demotion below: an anchored hero take is facial again.
-                log.info("%s: hero vocal anchored to a frontal/three-quarter view", shot.id)
+                duet_vocal = is_together or (
+                    not enforced_singers
+                    and len(visible_ids) >= 2
+                    and bool(
+                        _TOGETHER_PROMPT_RE.search(f"{shot.still_prompt} {shot.motion_prompt}")
+                    )
+                )
+                if _anchor_hero_vocal_angle(
+                    shot,
+                    config.planning.hero_vocal_max_extreme_angle_seconds,
+                    is_duet=duet_vocal,
+                ):
+                    # Before the non-facial demotion below: an anchored hero take is facial again.
+                    log.info("%s: hero vocal anchored to a frontal/three-quarter view", shot.id)
 
             if shot.type is ShotType.LIPSYNC:
                 other_lipsync = any(
