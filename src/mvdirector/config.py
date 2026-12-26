@@ -822,6 +822,25 @@ class VideoConfig(_Section):
             "Optional post-concat paper-grain strength applied during assembly (0 disables)."
         ),
     )
+    duplicate_clip_guard: bool = Field(
+        default=True,
+        description=(
+            "At assembly, hash three interior frames of every generated video clip and warn "
+            "about clips from different shots that look the same (advisory; never blocks "
+            "assembly). "
+            "Findings are logged and written to '<output>.duplicates.json'."
+        ),
+    )
+    duplicate_clip_max_hamming: int = Field(
+        default=12,
+        ge=0,
+        le=64,
+        description=(
+            "Maximum differing bits (of 128, horizontal + vertical gradients) between two "
+            "clips' frame hashes, at every compared sample point, for the duplicate-clip guard "
+            "to report them."
+        ),
+    )
     live_action_color_match: bool = Field(
         default=True,
         description=(
@@ -940,6 +959,7 @@ class VideoConfig(_Section):
         "continue_context_seconds",
         "step_down_fps",
         "paper_grain_strength",
+        "duplicate_clip_max_hamming",
         "driving_video_min_tempo_ratio",
         "driving_video_max_tempo_ratio",
         mode="before",
@@ -1903,6 +1923,26 @@ class QCConfig(_Section):
             "inspired by afj176/open-cinema-studio)."
         ),
     )
+    salvage_by_grade: bool = Field(
+        default=True,
+        description=(
+            "Accept a video take whose only Vision QC failure is a global exposure, brightness, "
+            "contrast or white-balance mismatch (the judge sets grade_only_mismatch) instead of "
+            "rerolling it, and color-match it at assembly to the nearest clip in the same "
+            "setting. The take records a zero-weight 'salvage_by_grade' check."
+        ),
+    )
+    grade_salvage_max_margin: float = Field(
+        default=0.20,
+        ge=0.0,
+        le=0.30,
+        allow_inf_nan=False,
+        description=(
+            "How far below the video vision_spec bar a grade-only take may score and still be "
+            "salvaged (also never below 60% of the bar). Every other QC check must pass, and the "
+            "take must still clear the overall pass score."
+        ),
+    )
     skip_vision_on_hard_fail: bool = Field(
         default=True,
         description=(
@@ -1992,6 +2032,7 @@ class QCConfig(_Section):
         "vision_artifacts",
         "vision_character",
         "opening_threshold_margin",
+        "grade_salvage_max_margin",
         mode="before",
     )
     @classmethod

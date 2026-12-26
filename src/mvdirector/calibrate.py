@@ -47,6 +47,9 @@ METRIC_CONFIG: dict[str, tuple[str, bool]] = {
 }
 # Measurements with no threshold to fit: dimensions, lags, and advisory telemetry.
 _IGNORED_METRICS = {
+    "salvage_by_grade",
+    "grade_only_mismatch",
+    "spec_min",
     "width",
     "height",
     "duration",

@@ -111,6 +111,15 @@ def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) ->
 
 _SCORING_CALIBRATION = format_scoring_calibration()
 
+_GRADE_ONLY_NOTE = """
+
+Grade-only mismatches ('grade_only_mismatch'): set it to true ONLY when every issue you list is a
+global exposure, brightness, contrast or white-balance mismatch (for example 'night interior too
+bright' or 'overall cast too warm for the set') that a uniform color grade of the whole frame
+would fix, and composition, subject, identity, action, wardrobe and artifacts are otherwise
+acceptable. Set it to false whenever any listed issue concerns anything else, including local
+lighting direction or silhouette polarity, and false when 'issues' is empty."""
+
 _DIRECTION_BEATS_RUBRIC = """Structured direction adherence ('direction_beats'):
 - Extract up to 4 explicit direction commitments requested in the shot specification and judge
   each one independently:
@@ -408,7 +417,7 @@ Score from 0 to 1:
     + _DIRECTION_BEATS_RUBRIC
     + "\n"
     + _SCORING_CALIBRATION
-    + """
+    + """{grade_note}
 
 List each concrete problem in 'issues' (empty if none). In 'fix', give one short,
 practical, purely AFFIRMATIVE instruction for the prompt describing what SHOULD appear instead
@@ -557,7 +566,7 @@ Score from 0 to 1:
     + _DIRECTION_BEATS_RUBRIC
     + "\n"
     + _SCORING_CALIBRATION
-    + """
+    + """{grade_note}
 
 List concrete contradictions in 'issues' (empty if none). In 'fix', give one affirmative prompt
 instruction describing what SHOULD appear instead without repeating 'no <part>'. Set 'defect_scope'
@@ -691,6 +700,7 @@ class VisionVerdict(BaseModel):
     fix: str = ""
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
     frame1_defect: bool = Field(default=False)
+    grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
 
     @field_validator("direction_beats", mode="before")
@@ -731,7 +741,7 @@ class VisionVerdict(BaseModel):
                 return norm
         return None
 
-    @field_validator("frame1_defect", mode="before")
+    @field_validator("frame1_defect", "grade_only_mismatch", mode="before")
     @classmethod
     def _coerce_frame1_defect(cls, value: Any) -> bool:
         if isinstance(value, bool):
@@ -1796,6 +1806,7 @@ class VisionJudge:
             else "",
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
             frame1_note=_VIDEO_FRAME1_DEFECT_NOTE if is_video else "",
+            grade_note=_GRADE_ONLY_NOTE if is_video else "",
         )
         show_singer = shot.type.shows_singer
         static_spec = _build_project_static_spec(
@@ -1917,6 +1928,7 @@ class VisionJudge:
         auditor_system = _BLIND_AUDITOR_SYSTEM.format(
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
             frame1_note=_VIDEO_FRAME1_DEFECT_NOTE if is_video else "",
+            grade_note=_GRADE_ONLY_NOTE if is_video else "",
         )
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
