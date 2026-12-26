@@ -1651,11 +1651,10 @@ _SMILE_CLAUSE_BREAKS = str.maketrans({ch: "\n" for ch in ".!?;,\n"})
 _SMILE_NEGATION_WORDS: frozenset[str] = frozenset(
     {"no", "not", "never", "without", "cannot", "non"}
 )
-# A negator only governs a smile token this many words later ("no warm smile", "never once
-# smiling"); further away it belongs to another phrase ("never looks away ... and smiles").
-_SMILE_NEGATION_WINDOW = 4
-# Articles/possessives that may sit between "back" and the smile ("fights back a smile").
-_SMILE_BACK_GAP_WORDS: frozenset[str] = frozenset({"a", "an", "the", "her", "his", "their"})
+# Coordinating conjunctions end a negator's scope like punctuation does ("never looks away and
+# smiles"); "back" negates only a smile within a few words ("fights back a faint smile").
+_SMILE_SCOPE_BREAK_WORDS: frozenset[str] = frozenset({"and", "but", "then", "while", "yet"})
+_SMILE_BACK_WINDOW = 3
 _SMILE_NON_EXPRESSION_SUFFIXES: frozenset[str] = frozenset({"free", "less", "line", "lines"})
 
 
@@ -1680,23 +1679,24 @@ def has_intended_smile_cue(text: str) -> bool:
         if not _SMILE_RE.search(clause):
             continue
         words = [w for raw in clause.split() if (w := raw.strip("':()\"[]{}*\u201c\u201d"))]
+        negated = False
+        back_at: int | None = None
         for idx, word in enumerate(words):
+            if word in _SMILE_SCOPE_BREAK_WORDS:
+                negated, back_at = False, None
+                continue
+            if word in _SMILE_NEGATION_WORDS or word.endswith("n't") or word.startswith("suppress"):
+                negated = True
+                continue
+            if word == "back":
+                back_at = idx
+                continue
             if not _SMILE_RE.search(word):
                 continue
             next_word = words[idx + 1] if idx + 1 < len(words) else ""
             if next_word in _SMILE_NON_EXPRESSION_SUFFIXES:
                 continue
-            before = words[max(0, idx - _SMILE_NEGATION_WINDOW) : idx]
-            if any(
-                w in _SMILE_NEGATION_WORDS or w.endswith("n't") or w.startswith("suppress")
-                for w in before
-            ):
-                continue
-            # "fights/holds back a smile": "back" suppresses only right before the smile (one
-            # article/possessive allowed), not "glances back and smiles".
-            if before[-1:] == ["back"] or (
-                len(before) >= 2 and before[-2] == "back" and before[-1] in _SMILE_BACK_GAP_WORDS
-            ):
+            if negated or (back_at is not None and idx - back_at <= _SMILE_BACK_WINDOW):
                 continue
             return True
     return False
