@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Salvage-by-grade before a video reroll** (`qc/vision.py`, `qc/common.py`, `qc/video.py`, `assemble.py`, `config.py`, `calibrate.py`): a video take that fails only on a global exposure or white-balance mismatch is now accepted and fixed at assembly instead of being rerolled.
+  - The vision judge sets a new `VisionVerdict.grade_only_mismatch` (default `false`) when every issue is a global exposure, brightness, contrast or white-balance mismatch.
+  - In `VideoQC.evaluate` (with every other hard or weighted check passing, no missed/reversed direction beats, no frame-1 or structural defect, and the score within `qc.grade_salvage_max_margin` and >= 60% of the `vision_spec` bar), `vision_spec` keeps its raw score and is marked passed with `metrics.salvage_by_grade` if the take clears `pass_score`, recording a zero-weight `salvage_by_grade` check.
+  - `plan_clips` sets `ClipPlan.grade_match` (preserved across `intercut_plans`), and assembly color-matches the take (Gaussian optimal transport, bounded `max_matrix_deviation=0.25`, `max_bias=0.15`) to the nearest clean clip of the same `setting` (ties going earlier); salvaged `CONTINUE` joins use the boundary-affine match with the same wider bounds.
+  - Gated by `qc.salvage_by_grade` (default `true`) and `qc.grade_salvage_max_margin` (default `0.20`, max `0.30`). Stills are never salvaged.
+  - New helpers: `qc.common.report_salvaged_by_grade(report)` and `assemble.grade_match_references(plans, manifest)`.
+  - No manifest schema change.
 - **Duplicate-clip guard at assembly** (`qc/dedup.py`, `assemble.py`, `config.py`): `assemble()` takes a 128-bit difference hash (horizontal + vertical gradients, on a box-downsampled frame) of three played interior frames (25/50/75%) of every generated video clip and reports pairs from different shots that match within `video.duplicate_clip_max_hamming` bits (default `12`) at every sample where both frames carry detail (at least two). Flat frames (fades, black or grainy cards) are never compared. It skips live-action clips, stills, intercut sub-clips of one shot and shared `coverage_group`s.
   - Findings are logged as warnings and written to `<output>.duplicates.json`; the file is removed when there are none.
   - Advisory only: assembly never fails on it. `video.duplicate_clip_guard` (default `true`) turns it off.
