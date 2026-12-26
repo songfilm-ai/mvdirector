@@ -822,6 +822,25 @@ class VideoConfig(_Section):
             "Optional post-concat paper-grain strength applied during assembly (0 disables)."
         ),
     )
+    duplicate_clip_guard: bool = Field(
+        default=True,
+        description=(
+            "At assembly, hash three interior frames of every generated video clip and warn "
+            "about clips from different shots that look the same (advisory; never blocks "
+            "assembly). "
+            "Findings are logged and written to '<output>.duplicates.json'."
+        ),
+    )
+    duplicate_clip_max_hamming: int = Field(
+        default=12,
+        ge=0,
+        le=64,
+        description=(
+            "Maximum differing bits (of 128, horizontal + vertical gradients) between two "
+            "clips' frame hashes, at every compared sample point, for the duplicate-clip guard "
+            "to report them."
+        ),
+    )
     live_action_color_match: bool = Field(
         default=True,
         description=(
@@ -940,6 +959,7 @@ class VideoConfig(_Section):
         "continue_context_seconds",
         "step_down_fps",
         "paper_grain_strength",
+        "duplicate_clip_max_hamming",
         "driving_video_min_tempo_ratio",
         "driving_video_max_tempo_ratio",
         mode="before",
@@ -1411,6 +1431,43 @@ class PlanningConfig(_Section):
             "or the face tracker to find, and clips came back static."
         ),
     )
+    palate_cleanser: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Insert a short uninhabited b-roll cutaway of the set at a hard cut that follows a "
+            "wardrobe change, or a sharp close-up angle switch (90+ degrees of face yaw, a face "
+            "out of silhouette, low against high angle) on the same character, so small "
+            "identity and lighting shifts hide behind the cut. It is carved from the previous "
+            "non-lip-sync performance shot's tail, else the next shot's head. Not used in "
+            "visual videos."
+        ),
+    )
+    palate_cleanser_seconds: float = Field(
+        default=2.0,
+        ge=1.0,
+        le=4.0,
+        allow_inf_nan=False,
+        description="Length of each palate-cleanser cutaway, snapped back to the nearest beat.",
+    )
+    palate_cleanser_max_share: float = Field(
+        default=0.12,
+        ge=0.0,
+        le=0.3,
+        allow_inf_nan=False,
+        description="Most of the song's runtime that palate-cleanser cutaways may take.",
+    )
+    hero_vocal_max_extreme_angle_seconds: float = Field(
+        default=2.5,
+        ge=0.5,
+        allow_inf_nan=False,
+        description=(
+            "Close-up and medium close-up lip-sync shots longer than this are anchored to an "
+            "eye-level frontal or three-quarter view when the plan gave them a profile, rear or "
+            "obscured face, or an overhead, worm's-eye, dutch or over-the-shoulder angle. "
+            "Applies with palate_cleanser."
+        ),
+    )
     max_lipsync_share: float | None = Field(
         default=0.45,
         ge=0.0,
@@ -1516,7 +1573,14 @@ class PlanningConfig(_Section):
         return value
 
     @field_validator(
-        "max_props", "opening_seconds", "max_lipsync_share", "max_broll_share", mode="before"
+        "max_props",
+        "opening_seconds",
+        "max_lipsync_share",
+        "max_broll_share",
+        "palate_cleanser_seconds",
+        "palate_cleanser_max_share",
+        "hero_vocal_max_extreme_angle_seconds",
+        mode="before",
     )
     @classmethod
     def _reject_bool_for_planning_number(cls, value: Any, info: ValidationInfo) -> Any:
@@ -1903,6 +1967,26 @@ class QCConfig(_Section):
             "inspired by afj176/open-cinema-studio)."
         ),
     )
+    salvage_by_grade: bool = Field(
+        default=True,
+        description=(
+            "Accept a video take whose only Vision QC failure is a global exposure, brightness, "
+            "contrast or white-balance mismatch (the judge sets grade_only_mismatch) instead of "
+            "rerolling it, and color-match it at assembly to the nearest clip in the same "
+            "setting. The take records a zero-weight 'salvage_by_grade' check."
+        ),
+    )
+    grade_salvage_max_margin: float = Field(
+        default=0.20,
+        ge=0.0,
+        le=0.30,
+        allow_inf_nan=False,
+        description=(
+            "How far below the video vision_spec bar a grade-only take may score and still be "
+            "salvaged (also never below 60% of the bar). Every other QC check must pass, and the "
+            "take must still clear the overall pass score."
+        ),
+    )
     skip_vision_on_hard_fail: bool = Field(
         default=True,
         description=(
@@ -1992,6 +2076,7 @@ class QCConfig(_Section):
         "vision_artifacts",
         "vision_character",
         "opening_threshold_margin",
+        "grade_salvage_max_margin",
         mode="before",
     )
     @classmethod
@@ -2195,6 +2280,17 @@ class RetryConfig(_Section):
             "by default). When null, falls back to max_attempts."
         ),
     )
+    max_identical_prompt_attempts: int | None = Field(
+        default=2,
+        ge=1,
+        le=10,
+        description=(
+            "After this many failed video attempts in a row whose motion prompt is identical, "
+            "the next attempt rewrites the prompt with a structural simplification (one "
+            "continuous action consistent with the opening frame, cast-aware staging, and "
+            "restrained camera_move) instead of re-seeding. Null turns the rule off."
+        ),
+    )
     diminishing_return_min_delta: float = Field(
         default=0.05,
         ge=0.0,
@@ -2361,6 +2457,7 @@ class RetryConfig(_Section):
 
     @field_validator(
         "max_video_attempts",
+        "max_identical_prompt_attempts",
         "diminishing_return_min_delta",
         "opening_extra_attempts",
         "max_still_restarts",

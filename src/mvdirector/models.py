@@ -1229,6 +1229,13 @@ class Analysis(StrictModel):
         default_factory=list,
         description="Diarized vocal turns grouped by acoustic voice pitch and timbre.",
     )
+    polyphonic_windows: list[TimeSpan] = Field(
+        default_factory=list,
+        description=(
+            "Sustained overlapping-voice windows (harmony collisions, counterpoint, or "
+            "simultaneous leads) where solo lip-sync close-ups should defer to performance."
+        ),
+    )
     lyric_lines: list[LyricLine] = Field(default_factory=list)
     lyric_tags_inferred: bool = Field(
         default=False,
