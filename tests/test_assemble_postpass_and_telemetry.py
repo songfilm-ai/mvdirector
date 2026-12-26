@@ -175,6 +175,7 @@ def test_assemble_conform_chain_uses_mixed_fps_without_i2v_fps(
     project.config.video.i2v_fps = None
     project.config.video.color_drift_correction = True
     project.config.video.assembly_workers = 1
+    project.config.video.duplicate_clip_guard = False  # counts frame extractions
     project.config.review.mode = ReviewMode.STRICT
     (project.path("assets/videos")).mkdir(parents=True, exist_ok=True)
     v1_rel = "assets/videos/s001_a01.mp4"

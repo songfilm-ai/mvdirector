@@ -15,6 +15,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Gated by `qc.salvage_by_grade` (default `true`) and `qc.grade_salvage_max_margin` (default `0.20`, max `0.30`). Stills are never salvaged.
   - New helpers: `qc.common.report_salvaged_by_grade(report)` and `assemble.grade_match_references(plans, manifest)`.
   - No manifest schema change.
+- **Duplicate-clip guard at assembly** (`qc/dedup.py`, `assemble.py`, `config.py`): `assemble()` takes a 128-bit difference hash (horizontal + vertical gradients, on a box-downsampled frame) of three played interior frames (25/50/75%) of every generated video clip and reports pairs from different shots that match within `video.duplicate_clip_max_hamming` bits (default `12`) at every sample where both frames carry detail (at least two). Flat frames (fades, black or grainy cards) are never compared. It skips live-action clips, stills, intercut sub-clips of one shot and shared `coverage_group`s.
+  - Findings are logged as warnings and written to `<output>.duplicates.json`; the file is removed when there are none.
+  - Advisory only: assembly never fails on it. `video.duplicate_clip_guard` (default `true`) turns it off.
+  - New public helpers: `find_duplicate_clip_plans(...)`, `duplicate_clips_sidecar(output)`, `qc.dedup.dhash` and `qc.dedup.find_duplicate_clips`.
+  - No new dependency (Pillow + numpy).
+- **Vocal polyphony detection and pre-thinning solo lip-sync routing** (`models.py`, `schemas/analysis.schema.json`, `audio/analysis.py`, `planning/planner.py`): `Analysis.polyphonic_windows` persists sustained overlapping-voice windows computed in the same STFT/harmonic-comb pass as `vocal_turns` (`detect_polyphonic_vocal_windows`), rejecting unison/chorus detuning (`< 2.0 st`), octave doubles (`12/24 +/- 1.2 st`), brief reverb tails, quiet backing pads (`r2 < 0.35`), and uniformly stacked single-singer mixes via track-baseline (`p25`/`median`) contrast tightening. In `direct_manifest_shots`, `_demote_polyphonic_solo_lipsync` runs ahead of `_thin_lipsync` so `max_lipsync_share` stays allocated to clean monophonic vocal shots, demotes solo `LIPSYNC` shots to mouth-locked `PERFORMANCE` without polluting `fallback_from`, preserves duet two-shots and `user_locked_type` shots, enforces a single-singer `> 50%` stacked-vocal cap and a non-zero lip-sync floor, adds a `_direct_shots` backstop (`reconcile_polyphonic_solo_lipsync_shot`) and `vocal_polyphony` cue, and reports `polyphonic_demoted` in the `shot_planning` milestone.
 
 ### Changed
 
