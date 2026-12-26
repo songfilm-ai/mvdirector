@@ -263,6 +263,7 @@ def test_i2v_fps_played_tail_and_color_drift_extract_at_source_fps(
     cfg = ProjectConfig(
         title="HalfFPS",
         video=VideoConfig(
+            duplicate_clip_guard=False,
             width=64,
             height=64,
             fps=24,
