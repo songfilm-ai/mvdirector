@@ -14,10 +14,18 @@ from typing import Any
 import numpy as np
 import pytest
 from PIL import Image
+from pydantic import ValidationError
 
-from mvdirector.assemble import ClipPlan, assemble, grade_match_references, plan_clips
+from mvdirector.assemble import (
+    ClipPlan,
+    assemble,
+    grade_match_references,
+    intercut_plans,
+    plan_clips,
+)
 from mvdirector.config import ProjectConfig, QCConfig, VideoConfig
 from mvdirector.models import (
+    Analysis,
     AssetKind,
     AssetState,
     AssetStatus,
@@ -26,6 +34,7 @@ from mvdirector.models import (
     Character,
     CheckResult,
     CheckStatus,
+    ContinuityMode,
     Framing,
     Manifest,
     QCReport,
@@ -35,7 +44,7 @@ from mvdirector.models import (
 )
 from mvdirector.project import Project
 from mvdirector.qc.common import report_salvaged_by_grade, vision_checks
-from mvdirector.qc.video import _maybe_salvage_grade_only_video_spec
+from mvdirector.qc.video import VideoQC, _maybe_salvage_grade_only_video_spec
 from mvdirector.qc.vision import (
     _BLIND_AUDITOR_SYSTEM,
     _GRADE_ONLY_NOTE,
@@ -141,7 +150,7 @@ def test_grade_only_video_spec_failure_is_salvaged(png: Path) -> None:
 
 
 def test_far_below_the_spec_bar_is_never_salvaged(png: Path) -> None:
-    # spec 0.1 vs a 0.5 bar: a mislabelled flag must not pass a take that misses the brief.
+    # spec 0.1 vs a 0.5 bar: a mislabeled flag must not pass a take that misses the brief.
     checks = _run(_grade_only(spec_match=0.1), png, AssetKind.VIDEO)
     assert checks["vision_spec"].status is CheckStatus.FAILED
     assert "salvage_by_grade" not in checks
@@ -399,3 +408,255 @@ def test_assembly_grades_salvaged_clip_to_its_setting(tmp_path: Path, salvaged: 
         assert abs(hot_luma - ref_luma) / ref_luma <= 0.05, (ref_luma, hot_luma)
     else:
         assert hot_luma > ref_luma * 1.25, (ref_luma, hot_luma)
+
+
+def test_salvage_respects_configured_weights_and_exact_margin_boundary() -> None:
+    # A non-hard plugin check promoted via qc.weights must block salvage.
+    plugin = CheckResult(
+        name="custom_plugin", status=CheckStatus.FAILED, hard=False, weight=0.0, score=0.1
+    )
+    checks = [_spec_check(0.6, 0.7), plugin]
+    _maybe_salvage_grade_only_video_spec(
+        checks, max_margin=0.2, weights={**QCConfig().weights, "custom_plugin": 2.0}, pass_score=0.2
+    )
+    assert not any(c.name == "salvage_by_grade" for c in checks)
+
+    # A non-hard check explicitly zero-weighted in qc.weights does not block salvage.
+    temporal = CheckResult(
+        name="temporal", status=CheckStatus.FAILED, hard=False, weight=1.0, score=0.1
+    )
+    checks_zero = [_spec_check(0.6, 0.7), temporal]
+    _maybe_salvage_grade_only_video_spec(
+        checks_zero, max_margin=0.2, weights={**QCConfig().weights, "temporal": 0.0}, pass_score=0.5
+    )
+    assert any(c.name == "salvage_by_grade" for c in checks_zero)
+
+    # Exact boundary bar=0.80, max_margin=0.20, score=0.60 must not fail due to IEEE-754 drift.
+    checks_boundary = [_spec_check(0.60, 0.80)]
+    _maybe_salvage_grade_only_video_spec(
+        checks_boundary, max_margin=0.20, weights=QCConfig().weights, pass_score=0.0
+    )
+    assert any(c.name == "salvage_by_grade" for c in checks_boundary)
+
+    # Non-finite max_margin must never salvage.
+    checks_inf = [_spec_check(0.4, 0.5)]
+    _maybe_salvage_grade_only_video_spec(
+        checks_inf, max_margin=float("inf"), weights=QCConfig().weights, pass_score=0.0
+    )
+    assert not any(c.name == "salvage_by_grade" for c in checks_inf)
+
+
+def test_grade_salvage_max_margin_rejects_bool_and_non_finite() -> None:
+    for bad in (False, True, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            QCConfig(grade_salvage_max_margin=bad)  # type: ignore[arg-type]
+
+
+def test_grade_match_references_never_grades_live_action() -> None:
+    manifest = Manifest(
+        title="t",
+        duration=4.0,
+        fps=24,
+        shots=[_shot("s001", "Kitchen"), _shot("s002", "Kitchen")],
+    )
+    plans = [_plan("s001"), _plan("s002", grade=True, live=True)]
+    assert grade_match_references(plans, manifest) == {}
+
+
+def test_intercut_plans_preserves_grade_match_and_keeps_salvaged_out_of_refs() -> None:
+    shots = [
+        Shot(
+            id="s001",
+            index=0,
+            start=0.0,
+            end=4.0,
+            type=ShotType.BROLL,
+            framing=Framing.WIDE,
+            setting="Kitchen",
+            intensity=0.9,
+            audio_slice=AudioSlice(path="inputs/mix.wav", start=0.0, end=4.0, head_handle=0.0),
+            num_frames=96,
+        ),
+        Shot(
+            id="s002",
+            index=1,
+            start=4.0,
+            end=8.0,
+            type=ShotType.BROLL,
+            framing=Framing.WIDE,
+            setting="Kitchen",
+            intensity=0.9,
+            audio_slice=AudioSlice(path="inputs/mix.wav", start=4.0, end=8.0, head_handle=0.0),
+            num_frames=96,
+        ),
+    ]
+    manifest = Manifest(title="t", duration=8.0, fps=24, shots=shots)
+    analysis = Analysis(
+        duration=8.0,
+        tempo_bpm=120.0,
+        beats=[0.5 * i for i in range(16)],
+        bars=[0.0, 2.0, 4.0, 6.0],
+        bar_intensity=[0.9, 0.9, 0.9, 0.9],
+        vocal_windows=[],
+    )
+    plans = [
+        ClipPlan("s001", 96, Path("s001.mp4"), True, 0.0, grade_match=False),
+        ClipPlan("s002", 96, Path("s002.mp4"), True, 0.0, grade_match=True),
+    ]
+    cut = intercut_plans(plans, manifest, analysis, min_intensity=0.7)
+    assert len(cut) > 2
+    s2_subs = [p for p in cut if p.source_shot_id == "s002"]
+    assert s2_subs and all(p.grade_match for p in s2_subs)
+    refs = grade_match_references(cut, manifest)
+    assert refs
+    for src_idx, ref_idx in refs.items():
+        assert cut[src_idx].grade_match
+        assert not cut[ref_idx].grade_match
+
+
+def _make_moving_clip(path: Path, rgb: tuple[int, int, int], n_frames: int = 48) -> None:
+    frames = []
+    for f in range(n_frames):
+        arr = np.full((64, 64, 3), rgb, dtype=np.uint8)
+        x = (f * 2) % 56
+        hi = tuple(min(255, c + 30) for c in rgb)
+        arr[20:44, x : x + 8] = hi
+        frames.append(arr)
+    raw = np.stack(frames, axis=0).tobytes()
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            "64x64",
+            "-r",
+            "24",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        input=raw,
+        check=True,
+    )
+
+
+@needs_ffmpeg
+def test_video_qc_evaluate_salvages_before_soft_pass_and_assembles_continue(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "inputs").mkdir()
+    mix = tmp_path / "inputs" / "mix.wav"
+    with wave.open(str(mix), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b"\x00\x00" * 24000 * 6)
+    (tmp_path / "clips").mkdir()
+    _make_moving_clip(tmp_path / "clips" / "s1.mp4", (90, 90, 90))
+    _make_moving_clip(tmp_path / "clips" / "s2.mp4", (126, 126, 126))
+    _make_moving_clip(tmp_path / "clips" / "s3.mp4", (126, 126, 126))
+
+    qc_cfg = QCConfig(pass_score=0.70, salvage_by_grade=True, grade_salvage_max_margin=0.20)
+    vid_cfg = VideoConfig(
+        width=64, height=64, fps=24, encoder="libx264", color_drift_correction=True
+    )
+    shots = [
+        Shot(
+            id="s001",
+            index=0,
+            start=0.0,
+            end=2.0,
+            type=ShotType.BROLL,
+            framing=Framing.WIDE,
+            setting="Kitchen",
+            audio_slice=AudioSlice(path="inputs/mix.wav", start=0.0, end=2.0, head_handle=0.0),
+            num_frames=48,
+        ),
+        Shot(
+            id="s002",
+            index=1,
+            start=2.0,
+            end=4.0,
+            type=ShotType.BROLL,
+            framing=Framing.WIDE,
+            setting="Kitchen",
+            audio_slice=AudioSlice(path="inputs/mix.wav", start=2.0, end=4.0, head_handle=0.0),
+            num_frames=48,
+        ),
+        Shot(
+            id="s003",
+            index=2,
+            start=4.0,
+            end=6.0,
+            type=ShotType.BROLL,
+            framing=Framing.WIDE,
+            setting="Kitchen",
+            continuity=ContinuityMode.CONTINUE,
+            audio_slice=AudioSlice(path="inputs/mix.wav", start=4.0, end=6.0, head_handle=0.0),
+            num_frames=48,
+        ),
+    ]
+    manifest = Manifest(
+        title="E2E", duration=6.0, fps=24, character=Character(appearance="x"), shots=shots
+    )
+    # 0.67 is inside the marginal soft-pass band [0.65, 0.70): salvage must claim it first.
+    salvage_vqc = VideoQC(
+        qc_cfg,
+        vid_cfg,
+        None,
+        None,
+        VisionJudge(FakeLLM(_grade_only(spec_match=0.67, artifact_free=0.95))),
+    )
+    clean_vqc = VideoQC(
+        qc_cfg,
+        vid_cfg,
+        None,
+        None,
+        VisionJudge(FakeLLM(VisionVerdict(spec_match=0.95, artifact_free=0.95))),
+    )
+    rep1 = clean_vqc.evaluate(tmp_path / "clips" / "s1.mp4", shots[0], manifest, mix, None)
+    rep2 = salvage_vqc.evaluate(tmp_path / "clips" / "s2.mp4", shots[1], manifest, mix, None)
+    rep3 = salvage_vqc.evaluate(tmp_path / "clips" / "s3.mp4", shots[2], manifest, mix, None)
+
+    assert rep2.passed and report_salvaged_by_grade(rep2)
+    spec2 = next(c for c in rep2.checks if c.name == "vision_spec")
+    assert spec2.score == pytest.approx(0.67)
+    assert "soft_passed_marginal_spec" not in spec2.metrics
+
+    for shot, fname, rep in zip(
+        shots, ("clips/s1.mp4", "clips/s2.mp4", "clips/s3.mp4"), (rep1, rep2, rep3)
+    ):
+        shot.video = AssetState(
+            status=AssetStatus.PASSED,
+            attempts=[
+                Attempt(
+                    number=1,
+                    strategy=RetryStrategy.INITIAL,
+                    seed=1,
+                    prompt="p",
+                    path=fname,
+                    qc=rep,
+                )
+            ],
+            selected_attempt=1,
+        )
+    project = Project(root=tmp_path, config=ProjectConfig(title="E2E", video=vid_cfg, qc=qc_cfg))
+    out = tmp_path / "out.mp4"
+    assemble(project, manifest, out, force=True)
+    l1 = _luma_at(out, 1.0, tmp_path)
+    l2 = _luma_at(out, 3.0, tmp_path)
+    l3 = _luma_at(out, 5.0, tmp_path)
+    assert abs(l2 - l1) / l1 <= 0.06, (l1, l2, l3)
+    assert abs(l3 - l1) / l1 <= 0.06, (l1, l2, l3)

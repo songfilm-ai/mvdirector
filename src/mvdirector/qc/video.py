@@ -523,8 +523,11 @@ def _maybe_salvage_grade_only_video_spec(
     for idx, chk in enumerate(checks):
         if chk.name == "vision_spec":
             spec_idx = idx
-        elif chk.status is CheckStatus.FAILED and (chk.hard or chk.weight != 0.0):
-            return
+            continue
+        if chk.status is CheckStatus.FAILED:
+            eff_weight = weights.get(chk.name, chk.weight)
+            if chk.hard or (math.isfinite(eff_weight) and eff_weight > 0.0):
+                return
     if spec_idx is None:
         return
     spec = checks[spec_idx]
@@ -547,10 +550,10 @@ def _maybe_salvage_grade_only_video_spec(
     ):
         return
     bar = float(m.get("spec_min", 0.0))
-    if bar <= 0.0 or spec.score >= bar:
+    if not math.isfinite(bar) or not math.isfinite(max_margin) or bar <= 0.0 or spec.score >= bar:
         return
     floor = max(bar - max(0.0, max_margin), bar * SALVAGE_MIN_SPEC_FRACTION)
-    if spec.score < floor:
+    if spec.score + 1e-9 < floor:
         return
     metrics = dict(spec.metrics)
     metrics["salvage_by_grade"] = 1.0

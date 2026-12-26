@@ -342,7 +342,7 @@ def grade_match_references(plans: Sequence[ClipPlan], manifest: Manifest) -> dic
 
     refs: dict[int, int] = {}
     for idx, plan in enumerate(plans):
-        if not plan.grade_match or not plan.is_video or plan.source is None:
+        if not plan.grade_match or not plan.is_video or plan.source is None or plan.is_live_action:
             continue
         setting = _setting(plan)
         if not setting:
@@ -2467,19 +2467,24 @@ def assemble(
 
         # Salvage-by-grade: takes QC accepted despite a global exposure/white-balance mismatch are
         # color-matched (Gaussian optimal transport) to the nearest clean clip of the same setting.
+        # When live-action color matching is active, AI clips already match live-action footage.
         grade_ref_frames: dict[int, list[np.ndarray]] = {}
-        grade_refs = grade_match_references([c[0] for c in clips], manifest)
-        for ref_idx in sorted(set(grade_refs.values())):
-            ref_plan = clips[ref_idx][0]
-            ref_tag = f"grade_ref_{ref_idx:04d}_{require_safe_id(ref_plan.shot_id, 'shot id')}"
-            grade_ref_frames[ref_idx] = _sample_plan_frames(ref_plan, timeline_rate, work, ref_tag)
-        for plan_idx, (g_plan, _, _) in enumerate(clips):
-            if g_plan.grade_match and plan_idx not in grade_refs:
-                log.info(
-                    "%s was accepted for an assembly grade match but no clean clip shares its "
-                    "setting; leaving its color unchanged.",
-                    g_plan.shot_id,
+        grade_refs: dict[int, int] = {}
+        if not live_action_frames_by_idx:
+            grade_refs = grade_match_references([c[0] for c in clips], manifest)
+            for ref_idx in sorted(set(grade_refs.values())):
+                ref_plan = clips[ref_idx][0]
+                ref_tag = f"grade_ref_{ref_idx:04d}_{require_safe_id(ref_plan.shot_id, 'shot id')}"
+                grade_ref_frames[ref_idx] = _sample_plan_frames(
+                    ref_plan, timeline_rate, work, ref_tag
                 )
+            for plan_idx, (g_plan, _, _) in enumerate(clips):
+                if g_plan.grade_match and not g_plan.is_live_action and plan_idx not in grade_refs:
+                    log.info(
+                        "%s was accepted for an assembly grade match but no clean clip shares its "
+                        "setting; leaving its color unchanged.",
+                        g_plan.shot_id,
+                    )
 
         # Partition clips into independent chains so CONTINUE color-drift joins run sequentially
         # while all independent CUT clips conform in parallel.
@@ -2505,6 +2510,7 @@ def assemble(
                 safe_id = require_safe_id(plan.shot_id, "shot id")
                 vf_parts: list[str] = []
                 applied_continue_drift = False
+                handled_continue_boundary = False
                 if (
                     video_cfg.color_drift_correction
                     and not plan.is_live_action
@@ -2513,6 +2519,7 @@ def assemble(
                     and plan.is_video
                     and plan.source is not None
                 ):
+                    handled_continue_boundary = True
                     # Clean-room VAE color-drift affine match using exact boundary frames only
                     # (inspired by SonderSaid/ComfyUI-Sonder-Editor color_correction.py).
                     prev_path, prev_last_idx = prev_clip_info
@@ -2575,7 +2582,7 @@ def assemble(
                 ref_for_grade = grade_refs.get(c_idx)
                 if (
                     ref_for_grade is not None
-                    and not applied_continue_drift
+                    and not handled_continue_boundary
                     and not live_action_frames_by_idx
                     and grade_ref_frames.get(ref_for_grade)
                 ):

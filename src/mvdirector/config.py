@@ -1916,6 +1916,7 @@ class QCConfig(_Section):
         default=0.20,
         ge=0.0,
         le=0.30,
+        allow_inf_nan=False,
         description=(
             "How far below the video vision_spec bar a grade-only take may score and still be "
             "salvaged (also never below 60% of the bar). Every other QC check must pass, and the "
@@ -2011,6 +2012,7 @@ class QCConfig(_Section):
         "vision_artifacts",
         "vision_character",
         "opening_threshold_margin",
+        "grade_salvage_max_margin",
         mode="before",
     )
     @classmethod

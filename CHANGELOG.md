@@ -8,11 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **Salvage-by-grade before a video reroll** (`qc/vision.py`, `qc/common.py`, `assemble.py`, `config.py`): a video take that fails only on a global exposure or white-balance mismatch is now accepted and fixed at assembly instead of being rerolled.
+- **Salvage-by-grade before a video reroll** (`qc/vision.py`, `qc/common.py`, `qc/video.py`, `assemble.py`, `config.py`, `calibrate.py`): a video take that fails only on a global exposure or white-balance mismatch is now accepted and fixed at assembly instead of being rerolled.
   - The vision judge sets a new `VisionVerdict.grade_only_mismatch` (default `false`) when every issue is a global exposure, brightness, contrast or white-balance mismatch.
-  - On video clips, with artifacts and character passing and no direction-beat cap, `vision_spec` then passes at its threshold with `metrics.salvage_by_grade`, and a zero-weight `salvage_by_grade` check is recorded. The take is accepted instead of rerolled.
-  - `plan_clips` sets `ClipPlan.grade_match`, and assembly color-matches the take (Gaussian optimal transport, bounded `max_matrix_deviation=0.25`, `max_bias=0.15`) to the nearest clean clip of the same `setting`.
-  - Gated by `qc.salvage_by_grade` (default `true`). Stills are never salvaged.
+  - In `VideoQC.evaluate` (with every other hard or weighted check passing, no missed/reversed direction beats, no frame-1 or structural defect, and the score within `qc.grade_salvage_max_margin` and >= 60% of the `vision_spec` bar), `vision_spec` keeps its raw score and is marked passed with `metrics.salvage_by_grade` if the take clears `pass_score`, recording a zero-weight `salvage_by_grade` check.
+  - `plan_clips` sets `ClipPlan.grade_match` (preserved across `intercut_plans`), and assembly color-matches the take (Gaussian optimal transport, bounded `max_matrix_deviation=0.25`, `max_bias=0.15`) to the nearest clean clip of the same `setting` (ties going earlier); salvaged `CONTINUE` joins use the boundary-affine match with the same wider bounds.
+  - Gated by `qc.salvage_by_grade` (default `true`) and `qc.grade_salvage_max_margin` (default `0.20`, max `0.30`). Stills are never salvaged.
   - New helpers: `qc.common.report_salvaged_by_grade(report)` and `assemble.grade_match_references(plans, manifest)`.
   - No manifest schema change.
 
