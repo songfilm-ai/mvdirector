@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Vocal polyphony detection and pre-thinning solo lip-sync routing** (`models.py`, `schemas/analysis.schema.json`, `audio/analysis.py`, `planning/planner.py`): `Analysis.polyphonic_windows` persists sustained overlapping-voice windows computed in the same STFT/harmonic-comb pass as `vocal_turns` (`detect_polyphonic_vocal_windows`), rejecting unison/chorus detuning (`< 2.0 st`), octave doubles (`12/24 +/- 1.2 st`), brief reverb tails, quiet backing pads (`r2 < 0.35`), and uniformly stacked single-singer mixes via track-baseline (`p25`/`median`) contrast tightening. In `direct_manifest_shots`, `_demote_polyphonic_solo_lipsync` runs ahead of `_thin_lipsync` so `max_lipsync_share` stays allocated to clean monophonic vocal shots, demotes solo `LIPSYNC` shots to mouth-locked `PERFORMANCE` without polluting `fallback_from`, preserves duet two-shots and `user_locked_type` shots, enforces a single-singer `> 50%` stacked-vocal cap and a non-zero lip-sync floor, adds a `_direct_shots` backstop (`reconcile_polyphonic_solo_lipsync_shot`) and `vocal_polyphony` cue, and reports `polyphonic_demoted` in the `shot_planning` milestone.
+
 ### Changed
 
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.

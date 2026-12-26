@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from mvdirector import tuning as tuning_mod
 from mvdirector.audio import genre as genre_mod
-from mvdirector.audio.analysis import describe_vocal_register
+from mvdirector.audio.analysis import _polyphonic_spans_from_turns, describe_vocal_register
 from mvdirector.audio.cues import format_cues_summary
 from mvdirector.audio.lyrics import (
     is_hook_section,
@@ -105,6 +105,8 @@ from mvdirector.planning.resolver import (
     parse_face_visibility,
 )
 from mvdirector.planning.segmenter import (
+    _merge_time_spans,
+    _span_overlap_total,
     dominant_voice,
     editorial_lock_spans,
     frames_for,
@@ -1514,8 +1516,20 @@ def direct_manifest_shots(
         if video_style is VideoStyle.LIPSYNC and not solo_vocals
         else {}
     )
+    polyphonic_demoted = 0
+    polyphonic_guard_active: bool | None = None
+    if video_style is VideoStyle.LIPSYNC:
+        polyphonic_demoted, polyphonic_guard_active = _demote_polyphonic_solo_lipsync(
+            manifest.shots,
+            analysis,
+            manifest.characters,
+            voice_map,
+            lyrics_text=lyrics_text,
+            solo_vocals=solo_vocals,
+        )
     if video_style is VideoStyle.LIPSYNC and config.planning.max_lipsync_share is not None:
-        # After the bible, so each shot can be matched to its section or acoustic singer.
+        # After the bible and polyphonic demotion, so max_lipsync_share goes to clean
+        # monophonic vocal shots rather than polyphonic windows.
         allow_action_perf = len(manifest.shots) >= 12
         effective_max_share, verse_min_share = _resolve_lipsync_budget(
             config,
@@ -1546,7 +1560,7 @@ def direct_manifest_shots(
                 before_cov,
                 len(manifest.shots),
             )
-    _direct_shots(
+    polyphonic_demoted += _direct_shots(
         manifest,
         config,
         llm,
@@ -1554,6 +1568,8 @@ def direct_manifest_shots(
         voice_map=voice_map,
         style_text=style_text,
         solo_vocals=solo_vocals,
+        lyrics_text=lyrics_text,
+        polyphonic_guard_active=polyphonic_guard_active,
         prompt_event_sink=prompt_event_sink,
     )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
@@ -1581,6 +1597,7 @@ def direct_manifest_shots(
                 "total_shots": len(manifest.shots),
                 "lipsync_shots": lipsync_count,
                 "broll_shots": sum(1 for s in manifest.shots if s.type != ShotType.LIPSYNC),
+                "polyphonic_demoted": polyphonic_demoted,
             },
         )
     for shot in manifest.shots:
@@ -2229,6 +2246,183 @@ def _enforce_max_broll_share(shots: list[Shot], max_broll_share: float) -> None:
             break
         shot.type = ShotType.PERFORMANCE
         broll_dur -= shot.duration
+
+
+def _has_multi_voice_evidence(analysis: Analysis | None, lyrics_text: str = "") -> bool:
+    """True when acoustic diarization or explicit (non-inferred) lyric tags show 2+ voices."""
+    if analysis is None:
+        return False
+    solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    if len(solo_voices) >= 2:
+        return True
+    if analysis.vocal_turns and not solo_voices:
+        return True
+    return not analysis.lyric_tags_inferred and has_multiple_section_singers(analysis, lyrics_text)
+
+
+def _polyphonic_vocal_spans(analysis: Analysis | None, lyrics_text: str = "") -> list[TimeSpan]:
+    """Return disjoint overlapping-voice spans from ``polyphonic_windows`` and multi-voice turns."""
+    if analysis is None:
+        return []
+    raw: list[TimeSpan] = [
+        s
+        for s in analysis.polyphonic_windows
+        if math.isfinite(s.start) and math.isfinite(s.end) and s.end > s.start
+    ]
+    if _has_multi_voice_evidence(analysis, lyrics_text) and analysis.vocal_turns:
+        raw.extend(
+            _polyphonic_spans_from_turns(
+                analysis.vocal_turns,
+                min_duration=0.50,
+                merge_gap=0.30,
+            )
+        )
+    return _merge_time_spans(raw) if raw else []
+
+
+def _shot_polyphony_metrics(
+    shot: Shot,
+    analysis: Analysis | None,
+    poly_spans: Sequence[TimeSpan],
+) -> tuple[float, float, float, bool]:
+    """Return ``(poly_overlap_s, poly_shot_ratio, poly_sung_ratio, is_polyphonic)`` for ``shot``."""
+    if shot.duration <= 0.0 or not poly_spans:
+        return 0.0, 0.0, 0.0, False
+    poly_overlap = _span_overlap_total(poly_spans, shot.start, shot.end)
+    if poly_overlap <= 0.0:
+        return 0.0, 0.0, 0.0, False
+    poly_shot_ratio = poly_overlap / shot.duration
+    if analysis is not None and analysis.vocal_windows:
+        sung_overlap = _span_overlap_total(analysis.vocal_windows, shot.start, shot.end)
+    elif analysis is not None and analysis.vocal_turns:
+        turn_spans = [
+            TimeSpan(start=t.start, end=t.end) for t in analysis.vocal_turns if t.end > t.start
+        ]
+        sung_overlap = _span_overlap_total(turn_spans, shot.start, shot.end)
+    else:
+        sung_overlap = shot.duration
+    sung_overlap = max(sung_overlap, poly_overlap)
+    poly_sung_ratio = poly_overlap / sung_overlap if sung_overlap > 1e-6 else 0.0
+    min_abs = min(0.50, 0.35 * shot.duration)
+    is_poly = poly_overlap >= min_abs and (poly_shot_ratio >= 0.30 or poly_sung_ratio >= 0.45)
+    return poly_overlap, poly_shot_ratio, poly_sung_ratio, is_poly
+
+
+def _demote_shot_for_polyphony(shot: Shot) -> None:
+    """Demote a solo ``LIPSYNC`` shot to mouth-locked ``PERFORMANCE`` without fallback pollution."""
+    shot.type = ShotType.PERFORMANCE
+    shot.singers = []
+    shot.lock_mouth = True
+    shot.requires_audio_input = False
+    if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
+        shot.video_role = None
+    if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
+        update_shot_spec(shot, mouth_state=MouthStateMode.CLOSED)
+
+
+def _should_enforce_polyphonic_demotion(
+    shots: Sequence[Shot],
+    analysis: Analysis | None,
+    poly_spans: Sequence[TimeSpan],
+    *,
+    lyrics_text: str = "",
+) -> bool:
+    """Return False on single-singer tracks where >50% of ``LIPSYNC`` duration is polyphonic."""
+    if not poly_spans:
+        return False
+    if _has_multi_voice_evidence(analysis, lyrics_text):
+        return True
+    lipsync_shots = [s for s in shots if s.type is ShotType.LIPSYNC]
+    total_dur = sum(s.duration for s in lipsync_shots)
+    if total_dur <= 0.0:
+        return False
+    poly_dur = sum(
+        s.duration for s in lipsync_shots if _shot_polyphony_metrics(s, analysis, poly_spans)[3]
+    )
+    if poly_dur > 0.50 * total_dur:
+        log.info(
+            "Skipping polyphonic lip-sync demotion on single-singer track "
+            "(polyphonic share %.0f%% > 50%% indicates stacked/double-tracked vocals)",
+            100.0 * poly_dur / total_dur,
+        )
+        return False
+    return True
+
+
+def _demote_polyphonic_solo_lipsync(
+    shots: list[Shot],
+    analysis: Analysis | None,
+    characters: dict[str, Character],
+    voice_map: dict[str, str] | None = None,
+    *,
+    lyrics_text: str = "",
+    solo_vocals: bool = False,
+) -> tuple[int, bool]:
+    """Demote solo ``LIPSYNC`` shots on polyphonic windows before ``_thin_lipsync``.
+
+    Returns ``(demoted_count, guard_active)`` where ``guard_active`` tells ``_direct_shots``
+    whether its post-direction backstop should enforce polyphony demotion (False when
+    single-singer stacked-vocal protection suppressed demotion for the track).
+    """
+    poly_spans = _polyphonic_vocal_spans(analysis, lyrics_text)
+    if not poly_spans:
+        return 0, False
+    lipsync_shots = [s for s in shots if s.type is ShotType.LIPSYNC]
+    if len(lipsync_shots) <= 1:
+        return 0, False
+    if not _should_enforce_polyphonic_demotion(
+        shots, analysis, poly_spans, lyrics_text=lyrics_text
+    ):
+        return 0, False
+
+    candidates: list[tuple[Shot, float, float]] = []
+    for shot in lipsync_shots:
+        poly_overlap, poly_shot_ratio, _poly_sung_ratio, is_poly = _shot_polyphony_metrics(
+            shot, analysis, poly_spans
+        )
+        if not is_poly:
+            continue
+        if shot.user_locked_type:
+            log.info(
+                "%s: keeping user-locked LIPSYNC shot despite %.2fs polyphonic overlap",
+                shot.id,
+                poly_overlap,
+            )
+            continue
+        resolved_singers = _resolve_shot_singers(
+            shot,
+            analysis,
+            characters,
+            voice_map,
+            solo_vocals=solo_vocals,
+        )
+        if len(resolved_singers) >= 2:
+            continue
+        candidates.append((shot, poly_shot_ratio, poly_overlap))
+
+    if not candidates:
+        return 0, True
+
+    # Never reduce a vocal track to 0 LIPSYNC shots; keep the least-polyphonic shot if all qualify.
+    if len(candidates) >= len(lipsync_shots):
+        candidates.sort(key=lambda item: (item[1], item[2], item[0].index))
+        kept_shot = candidates.pop(0)[0]
+        log.info(
+            "%s: preserving least-polyphonic LIPSYNC shot so the track retains lip-sync coverage",
+            kept_shot.id,
+        )
+
+    for shot, poly_shot_ratio, poly_overlap in candidates:
+        log.info(
+            "%s: demoting solo LIPSYNC shot to mouth-locked PERFORMANCE due to vocal polyphony "
+            "(overlap=%.2fs, %.0f%% of shot)",
+            shot.id,
+            poly_overlap,
+            100.0 * poly_shot_ratio,
+        )
+        _demote_shot_for_polyphony(shot)
+
+    return len(candidates), True
 
 
 def _thin_lipsync(
@@ -5715,8 +5909,10 @@ def _direct_shots(
     voice_map: dict[str, str] | None = None,
     style_text: str = "",
     solo_vocals: bool | None = None,
+    lyrics_text: str = "",
+    polyphonic_guard_active: bool | None = None,
     prompt_event_sink: PromptEventSink | None = None,
-) -> None:
+) -> int:
     effective_solo_vocals = (
         solo_vocals
         if solo_vocals is not None
@@ -5745,6 +5941,27 @@ def _direct_shots(
     )
     broll_limit_dur = (max_broll_cfg * total_plan_dur) if max_broll_cfg is not None else None
     no_empty_cutaways = broll_limit_dur is not None and broll_limit_dur <= 0.0
+    poly_spans = (
+        _polyphonic_vocal_spans(analysis, lyrics_text)
+        if config.planning.video_style is VideoStyle.LIPSYNC
+        else []
+    )
+    enforce_polyphony = (
+        polyphonic_guard_active
+        if (
+            config.planning.video_style is VideoStyle.LIPSYNC
+            and poly_spans
+            and polyphonic_guard_active is not None
+        )
+        else (
+            _should_enforce_polyphonic_demotion(
+                manifest.shots, analysis, poly_spans, lyrics_text=lyrics_text
+            )
+            if config.planning.video_style is VideoStyle.LIPSYNC and poly_spans
+            else False
+        )
+    )
+    polyphonic_backstop_demoted = 0
     size = config.llm.shots_per_request if llm else max(1, len(manifest.shots))
     creative_by_id: dict[str, ShotCreative] = {}
     unavailable_exc: LLMUnavailableError | None = None
@@ -5861,6 +6078,18 @@ def _direct_shots(
                 continue
             if not manifest.characters:
                 shot.singers = []
+                if enforce_polyphony and shot.type is ShotType.LIPSYNC:
+                    other_lipsync = any(
+                        s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                    )
+                    if reconcile_polyphonic_solo_lipsync_shot(
+                        shot,
+                        analysis=analysis,
+                        poly_spans=poly_spans,
+                        has_other_lipsync=other_lipsync,
+                        lyrics_text=lyrics_text,
+                    ):
+                        polyphonic_backstop_demoted += 1
                 shot.wardrobe = wardrobe.assign(
                     item.wardrobe if item else None,
                     shot.id,
@@ -6041,6 +6270,22 @@ def _direct_shots(
                             shot.requires_audio_input = False
                         else:
                             visible_ids = [primary_id]
+                    if (
+                        enforce_polyphony
+                        and shot.type is ShotType.LIPSYNC
+                        and len(shot.singers) <= 1
+                    ):
+                        other_lipsync = any(
+                            s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                        )
+                        if reconcile_polyphonic_solo_lipsync_shot(
+                            shot,
+                            analysis=analysis,
+                            poly_spans=poly_spans,
+                            has_other_lipsync=other_lipsync,
+                            lyrics_text=lyrics_text,
+                        ):
+                            polyphonic_backstop_demoted += 1
             else:
                 shot.singers = []
 
@@ -6193,6 +6438,7 @@ def _direct_shots(
         log.info("Camera 180-degree axis auto-repaired: %s", repair_note)
     for warning in check_axis_continuity(manifest.shots):
         log.warning("Camera 180-degree axis: %s", warning)
+    return polyphonic_backstop_demoted
 
 
 def _motion_summary(motion_prompt: str, max_chars: int = 96) -> str:
@@ -7129,6 +7375,45 @@ def reconcile_empty_scene_lipsync_shot(
     shot.requires_audio_input = False
     update_shot_spec(shot, face_visibility=FaceVisibilityMode.NONE, mouth_state=MouthStateMode.NONE)
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None, raw_still=check_still)
+    return True
+
+
+def reconcile_polyphonic_solo_lipsync_shot(
+    shot: Shot,
+    *,
+    analysis: Analysis | None = None,
+    poly_spans: Sequence[TimeSpan] | None = None,
+    has_other_lipsync: bool = True,
+    lyrics_text: str = "",
+) -> bool:
+    """Backstop: demote a solo ``LIPSYNC`` shot on a polyphonic window to ``PERFORMANCE``.
+
+    Preserves ``LIPSYNC`` when ``user_locked_type`` is True, when 2+ singers are assigned
+    (duet two-shot), or when ``has_other_lipsync`` is False so a vocal track never drops to
+    zero lip-sync shots.
+    """
+    if (
+        shot.type is not ShotType.LIPSYNC
+        or not has_other_lipsync
+        or shot.user_locked_type
+        or len(shot.singers) >= 2
+    ):
+        return False
+    spans = poly_spans if poly_spans is not None else _polyphonic_vocal_spans(analysis, lyrics_text)
+    poly_overlap, poly_shot_ratio, _poly_sung_ratio, is_poly = _shot_polyphony_metrics(
+        shot, analysis, spans
+    )
+    if not is_poly:
+        return False
+    log.info(
+        "%s: backstop demoting solo LIPSYNC shot to mouth-locked PERFORMANCE due to vocal "
+        "polyphony (overlap=%.2fs, %.0f%% of shot)",
+        shot.id,
+        poly_overlap,
+        100.0 * poly_shot_ratio,
+    )
+    _demote_shot_for_polyphony(shot)
+    reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 
 
@@ -9649,6 +9934,14 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
             ):
                 in_fatigue_zone = True
                 _add("fatigue_zone_escalation: perspective flip and setup shift")
+
+    if shot.type is ShotType.PERFORMANCE:
+        poly_spans = _polyphonic_vocal_spans(analysis)
+        if poly_spans and _shot_polyphony_metrics(shot, analysis, poly_spans)[3]:
+            _add(
+                "vocal_polyphony: overlapping voices — stage physical performance, "
+                "reaction, or wide movement with mouth closed"
+            )
 
     belt_ov = regime_overlap["belt"]
     whisper_ov = regime_overlap["whisper"]
