@@ -87,7 +87,6 @@ from mvdirector.models import (
     allows_receding_rear_crowd,
     ascii_fold,
     current_motion_facts,
-    motion_facts_rule_out_travel,
     normalize_exclusions,
     sanitize_prompt_text,
     update_shot_spec,
@@ -6179,19 +6178,25 @@ def _direct_shots(
                 or any(t.overlap(shot.start, shot.end) > 0.0 for t in analysis.vocal_turns)
             )
         infer_shot_roles(shot, has_vocals=shot_has_vocals, has_anchors=has_anchors)
-        if (
-            shot.type is ShotType.LIPSYNC
-            and not motion_facts_rule_out_travel(shot.spec)
-            and not _shot_profile_supports_camera_motion(shot, config, manifest)
+        if shot.type is ShotType.LIPSYNC and not _shot_profile_supports_camera_motion(
+            shot, config, manifest
         ):
             base_action = (
                 shot.spec.motion_action
                 if shot.spec is not None and shot.spec.motion_action
                 else shot.motion_prompt
             )
-            constrained = prompts.constrain_stationary_lipsync_motion(base_action)
-            clean_action = constrained.removesuffix(" Steady locked-off camera.").strip()
-            update_shot_spec(shot, camera_move=CameraMove.STATIC, motion_action=clean_action)
+            if not prompts.motion_facts_bypass_travel_guard(
+                shot.spec,
+                base_action,
+                shot_id=shot.id,
+                shot_type=shot.type.value,
+                source="planner",
+                prompt_event_sink=prompt_event_sink,
+            ):
+                constrained = prompts.constrain_stationary_lipsync_motion(base_action)
+                clean_action = constrained.removesuffix(" Steady locked-off camera.").strip()
+                update_shot_spec(shot, camera_move=CameraMove.STATIC, motion_action=clean_action)
     repair_manifest_prompts(
         manifest,
         config=config,

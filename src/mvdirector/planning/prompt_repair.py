@@ -40,7 +40,6 @@ from mvdirector.models import (
     ShotSpec,
     ShotType,
     VideoRole,
-    motion_facts_rule_out_travel,
     update_shot_spec,
 )
 from mvdirector.planning import prompts
@@ -366,7 +365,11 @@ def _dedup_tokens(items: Sequence[str]) -> list[str]:
     return out
 
 
-def _apply_stationary_lipsync_constraint(shot: Shot) -> bool:
+def _apply_stationary_lipsync_constraint(
+    shot: Shot,
+    *,
+    prompt_event_sink: PromptEventSink | None = None,
+) -> bool:
     """Apply stationary lip-sync motion constraint via ``update_shot_spec``."""
     spec = shot.spec
     if spec is None:
@@ -376,7 +379,14 @@ def _apply_stationary_lipsync_constraint(shot: Shot) -> bool:
         spec_updates["camera_move"] = CameraMove.STATIC
     if (
         spec.motion_action
-        and not motion_facts_rule_out_travel(spec)
+        and not prompts.motion_facts_bypass_travel_guard(
+            spec,
+            spec.motion_action,
+            shot_id=shot.id,
+            shot_type=shot.type.value,
+            source="prompt_repair",
+            prompt_event_sink=prompt_event_sink,
+        )
         and prompts.has_camera_or_subject_travel(spec.motion_action)
     ):
         clean_action = prompts.constrain_stationary_lipsync_motion(spec.motion_action)
@@ -462,6 +472,7 @@ def _run_pass_a_deterministic_repair(
     max_motion_words: int = MOTION_MAX_WORDS,
     max_prompt_chars: int | None = None,
     initial_lint_issues: Sequence[LintIssue] | None = None,
+    prompt_event_sink: PromptEventSink | None = None,
 ) -> list[str]:
     """Pass A deterministic repair (zero LLM tokens). Returns repaired shot IDs."""
     from mvdirector.planning import planner as _planner
@@ -616,7 +627,7 @@ def _run_pass_a_deterministic_repair(
             and not _planner._shot_profile_supports_camera_motion(shot, config, manifest)
         ):
             stationary_lipsync_ids.add(shot.id)
-            if _apply_stationary_lipsync_constraint(shot):
+            if _apply_stationary_lipsync_constraint(shot, prompt_event_sink=prompt_event_sink):
                 _mark(shot.id)
 
         # 4. Strip prose-axis trespass, fix grammar hygiene, dedup negatives, trim budgets.
@@ -811,6 +822,7 @@ def repair_manifest_prompts(
             max_motion_words=max_motion_words,
             max_prompt_chars=max_prompt_chars,
             initial_lint_issues=initial_lint.issues,
+            prompt_event_sink=prompt_event_sink,
         )
 
     # Skip redundant re-compose/re-lint on clean plans where Pass A made zero changes.
@@ -953,7 +965,7 @@ def repair_manifest_prompts(
                     and config is not None
                     and not _planner._shot_profile_supports_camera_motion(shot, config, manifest)
                 ):
-                    _apply_stationary_lipsync_constraint(shot)
+                    _apply_stationary_lipsync_constraint(shot, prompt_event_sink=prompt_event_sink)
 
                 post_err = _shot_error_count(
                     manifest,

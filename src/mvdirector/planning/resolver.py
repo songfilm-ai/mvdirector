@@ -45,7 +45,6 @@ from mvdirector.models import (
     bound_prose,
     current_motion_facts,
     migrate_legacy_shot,
-    motion_facts_rule_out_travel,
     sanitize_prompt_text,
 )
 
@@ -1783,12 +1782,7 @@ def resolve_shot_intent(
             motion_base = _merge_prose(motion_base, ov.motion_action_append, motion_char_limit)
 
     # Planner-reported facts apply only while the rendered prose is exactly what they describe.
-    motion_facts = current_motion_facts(spec)
-    if motion_facts is not None and (
-        " ".join(still_base.split()) != " ".join(spec.still_scene.split())
-        or " ".join(motion_base.split()) != " ".join(spec.motion_action.split())
-    ):
-        motion_facts = None
+    motion_facts = current_motion_facts(spec, still_scene=still_base, motion_action=motion_base)
 
     # --- 8. Diegetic text, style, demeanor, preservation, beat rest, negatives ---
     ov_diegetic = _pick_highest_priority(
@@ -2013,11 +2007,17 @@ def resolve_shot_intent(
             from mvdirector.planning.prompts import (
                 constrain_stationary_lipsync_motion,
                 has_camera_or_subject_travel,
+                motion_facts_bypass_travel_guard,
             )
 
-            if not motion_facts_rule_out_travel(spec, motion_base) and (
-                has_camera_or_subject_travel(motion_base)
-            ):
+            if not motion_facts_bypass_travel_guard(
+                spec,
+                motion_base,
+                still_text=still_base,
+                shot_id=shot.id,
+                shot_type=shot.type.value,
+                source="resolver",
+            ) and has_camera_or_subject_travel(motion_base):
                 constrained = constrain_stationary_lipsync_motion(motion_base)
                 # Renderer appends CameraMove.STATIC phrase separately; avoid duplicating it.
                 motion_base = constrained.removesuffix(" Steady locked-off camera.").strip()

@@ -3323,30 +3323,38 @@ def migrate_legacy_shot(shot: Shot) -> ShotSpec:
     return _migrate(shot)
 
 
-def current_motion_facts(spec: ShotSpec | None) -> MotionFacts | None:
-    """Return ``spec.motion_facts`` only while they still describe the spec's own prose."""
+def current_motion_facts(
+    spec: ShotSpec | None,
+    *,
+    still_scene: str | None = None,
+    motion_action: str | None = None,
+) -> MotionFacts | None:
+    """Return ``spec.motion_facts`` only while they still describe the given (or spec's) prose."""
     if spec is None or spec.motion_facts is None:
         return None
-    if not spec.motion_facts.describes(spec.still_scene, spec.motion_action):
+    eff_still = spec.still_scene if still_scene is None else still_scene
+    eff_motion = spec.motion_action if motion_action is None else motion_action
+    if not spec.motion_facts.describes(eff_still, eff_motion):
         return None
     return spec.motion_facts
 
 
-def motion_facts_rule_out_travel(spec: ShotSpec | None, motion_text: str | None = None) -> bool:
+def motion_facts_rule_out_travel(
+    spec: ShotSpec | None,
+    motion_text: str | None = None,
+    *,
+    still_text: str | None = None,
+) -> bool:
     """True when current facts say the subject stays put in ``motion_text`` (default: the spec's).
 
     Lets stationary lip-sync guards skip word-list travel detection, which misreads nouns such as
     "running board" as the subject running. Facts that report travel, or describe other prose,
     leave the legacy detection in charge.
     """
-    facts = current_motion_facts(spec)
-    if spec is None or facts is None:
+    facts = current_motion_facts(spec, still_scene=still_text, motion_action=motion_text)
+    if facts is None:
         return False
-    if facts.travel not in (SubjectTravel.NONE, SubjectTravel.IN_PLACE):
-        return False
-    if motion_text is None:
-        return True
-    return " ".join(motion_text.split()) == " ".join(spec.motion_action.split())
+    return facts.travel in (SubjectTravel.NONE, SubjectTravel.IN_PLACE)
 
 
 def update_shot_spec(shot: Shot, **updates: Any) -> ShotSpec:

@@ -10,7 +10,9 @@ Shot still/motion/end-frame composition delegates strictly to the v2.0 compiler:
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
@@ -23,8 +25,11 @@ from mvdirector.models import (
     Manifest,
     MouthStateMode,
     Shot,
+    ShotSpec,
     ShotType,
     VisualBible,
+    current_motion_facts,
+    motion_facts_rule_out_travel,
     sanitize_prompt_text,
 )
 from mvdirector.planning.age import AgeBand, character_age_band
@@ -57,10 +62,20 @@ from mvdirector.planning.resolver import (
     resolve_shot_intent,
 )
 from mvdirector.planning.resolver import filter_lighting_for_set as _filter_lighting_for_set
+from mvdirector.planning.telemetry import (
+    PromptEventSink,
+    PromptQualityEvent,
+    emit_prompt_event,
+    sanitize_enum_token,
+)
 
 if TYPE_CHECKING:
     from mvdirector.comfy.profiles import ProfileCapabilities, PromptDialectSpec
     from mvdirector.config import VideoConfig
+
+_log = logging.getLogger(__name__)
+_TRAVEL_DISAGREEMENT_LOCK = threading.Lock()
+_TRAVEL_FACT_DISAGREEMENTS = 0
 
 # =============================================================================
 # Compact, De-Biased v2.0 LLM System Prompts (<1,500w each, genre-neutral)
@@ -243,6 +258,9 @@ RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose
   videos. Write concrete physical staging/movement in English only; never add framing labels,
   camera-move verbs, bracketed tags, meta-instructions, quoted lyric words/phrases, or closed-mouth
   wording on singing shots.
+- When returning still_scene or motion_action, also return motion_facts reporting truthfully what
+  the rewritten prose stages (people_visible, action_zone, hands_in_frame, head_moves,
+  rhythmic_gesture, travel: none|in_place|travels, speaks).
 Return strictly valid JSON matching the requested schema."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
@@ -251,7 +269,8 @@ conditioning and typed-axis levers (unbind_props, drop_plate, plate_angle, frami
 camera_move, restart_still, escalate_profile) over prose patches. If prose is needed, write a fresh,
 minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing labels, camera-move
 verbs, bracketed tags, quoted lyric words/phrases, or closed-mouth directives on active lip-sync
-shots.
+shots, and include motion_facts truthfully describing the rewritten prose (people_visible,
+action_zone, hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks).
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
@@ -1963,6 +1982,75 @@ _LOCOMOTION_PHRASE_RE = re.compile(
     r")){0,3}",
     re.IGNORECASE,
 )
+
+
+def get_travel_fact_disagreement_count() -> int:
+    """Return cumulative count of log-only motion_facts vs legacy travel disagreements."""
+    with _TRAVEL_DISAGREEMENT_LOCK:
+        return _TRAVEL_FACT_DISAGREEMENTS
+
+
+def reset_travel_fact_disagreement_count() -> None:
+    """Reset the cumulative travel-fact disagreement counter (for tests)."""
+    global _TRAVEL_FACT_DISAGREEMENTS
+    with _TRAVEL_DISAGREEMENT_LOCK:
+        _TRAVEL_FACT_DISAGREEMENTS = 0
+
+
+def motion_facts_bypass_travel_guard(
+    spec: ShotSpec | None,
+    motion_text: str | None = None,
+    *,
+    still_text: str | None = None,
+    shot_id: str = "",
+    shot_type: str = "",
+    source: str = "",
+    prompt_event_sink: PromptEventSink | None = None,
+) -> bool:
+    """True when current motion_facts rule out travel, logging legacy-detector disagreements.
+
+    Runs the legacy travel detector in log-only mode whenever typed facts bypass the stationary
+    lip-sync travel guard, recording calibration telemetry without changing guard behavior.
+    """
+    if not motion_facts_rule_out_travel(spec, motion_text, still_text=still_text):
+        return False
+    probe_text = (
+        motion_text if motion_text is not None else (spec.motion_action if spec is not None else "")
+    )
+    if probe_text and has_camera_or_subject_travel(probe_text):
+        facts = current_motion_facts(spec, still_scene=still_text, motion_action=motion_text)
+        travel_val = (
+            facts.travel.value if facts is not None and facts.travel is not None else "none"
+        )
+        global _TRAVEL_FACT_DISAGREEMENTS
+        with _TRAVEL_DISAGREEMENT_LOCK:
+            _TRAVEL_FACT_DISAGREEMENTS += 1
+            count = _TRAVEL_FACT_DISAGREEMENTS
+        _log.info(
+            "motion_facts travel disagreement (log-only): shot=%s source=%s "
+            "reported_travel=%s legacy_travel_detected=true total_disagreements=%d",
+            shot_id or "unknown",
+            source or "unspecified",
+            travel_val,
+            count,
+        )
+        if prompt_event_sink is not None:
+            emit_prompt_event(
+                prompt_event_sink,
+                PromptQualityEvent(
+                    stage="plan_lint",
+                    modality="motion",
+                    shot_id=sanitize_enum_token(shot_id) or "unknown",
+                    shot_type=sanitize_enum_token(shot_type),
+                    rule_or_check="motion_facts_travel_disagreement",
+                    severity="info",
+                    action_taken="reported",
+                    before_value=sanitize_enum_token(travel_val),
+                    after_value="legacy_travel_detected",
+                    metadata={"source": sanitize_enum_token(source) or "unspecified"},
+                ),
+            )
+    return True
 
 
 def constrain_stationary_lipsync_motion(motion_text: str) -> str:

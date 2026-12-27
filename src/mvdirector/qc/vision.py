@@ -31,7 +31,6 @@ from mvdirector.models import (
     MouthStateMode,
     Shot,
     ShotType,
-    motion_facts_rule_out_travel,
 )
 from mvdirector.planning.compiled import (
     CompiledAttempt,
@@ -50,6 +49,7 @@ from mvdirector.planning.prompts import (
     has_stylized_proportions,
     join_names,
     merged_learned_rules,
+    motion_facts_bypass_travel_guard,
     scrub_frontal_facial_details,
     scrub_lower_body_wardrobe,
     uses_fallback_wardrobe_sheet,
@@ -1080,7 +1080,14 @@ def _build_shot_dynamic_spec(
     if (
         not eff_supports_cam
         and shot.type is ShotType.LIPSYNC
-        and not motion_facts_rule_out_travel(shot.spec, active_motion)
+        and not motion_facts_bypass_travel_guard(
+            shot.spec,
+            active_motion,
+            still_text=active_still,
+            shot_id=shot.id,
+            shot_type=shot.type.value,
+            source="vision_qc",
+        )
     ):
         active_motion = constrain_stationary_lipsync_motion(active_motion)
     rear_view = shot.type is ShotType.PERFORMANCE and eff_compiled.is_rear

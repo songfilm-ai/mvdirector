@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
@@ -42,7 +42,7 @@ from mvdirector.models import (
     update_shot_spec,
 )
 from mvdirector.planning import prompts
-from mvdirector.planning.prompt_intent import CameraMotion, PromptLabels
+from mvdirector.planning.prompt_intent import CameraMotion, MotionFactsReply, PromptLabels
 
 log = logging.getLogger(__name__)
 
@@ -477,8 +477,11 @@ Rules:
    camera movement (do not re-describe locked wardrobe or static room decor). For single-take
    clips <= 4.0s, limit motion_prompt to at most ONE continuous camera move and ONE primary
    subject action with no timestamp splits.
-4. Return a JSON object with a 'shots' list containing one entry per input shot with its exact 'id',
-   updated 'still_prompt', and updated 'motion_prompt'."""
+4. For each rewritten shot, include an optional 'motion_facts' object reporting truthfully what
+   YOUR rewritten still_prompt and motion_prompt stage (people_visible, action_zone,
+   hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks).
+5. Return a JSON object with a 'shots' list containing one entry per input shot with its exact 'id',
+   updated 'still_prompt', updated 'motion_prompt', and optional 'motion_facts'."""
 
 
 class _GlitchRewriteItem(BaseModel):
@@ -486,6 +489,12 @@ class _GlitchRewriteItem(BaseModel):
     id: str
     still_prompt: str
     motion_prompt: str
+    motion_facts: MotionFactsReply | None = None
+
+    @field_validator("motion_facts", mode="before")
+    @classmethod
+    def _tolerate_motion_facts(cls, value: object) -> object:
+        return value if isinstance(value, (dict, MotionFactsReply)) else None
 
 
 class _GlitchRewriteReply(BaseModel):
@@ -1010,6 +1019,22 @@ def rewrite_flagged_shots(
                     if parsed_mv is not None:
                         spec_updates["camera_move"] = parsed_mv
             if spec_updates:
+                new_still = str(
+                    spec_updates.get(
+                        "still_scene",
+                        shot.spec.still_scene if shot.spec is not None else shot.still_prompt,
+                    )
+                )
+                new_motion = str(
+                    spec_updates.get(
+                        "motion_action",
+                        shot.spec.motion_action if shot.spec is not None else shot.motion_prompt,
+                    )
+                )
+                if item.motion_facts is not None:
+                    stamped = item.motion_facts.to_facts(new_still, new_motion)
+                    if stamped is not None:
+                        spec_updates["motion_facts"] = stamped
                 update_shot_spec(shot, **spec_updates)
                 rewritten_ids.append(shot.id)
     return rewritten_ids

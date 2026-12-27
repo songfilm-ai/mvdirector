@@ -6,20 +6,29 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import pytest
 
+from mvdirector.comfy.profiles import ProfileCapabilities
+from mvdirector.config import ProjectConfig, RetryConfig
 from mvdirector.models import (
     ActionZone,
+    AssetKind,
+    Attempt,
     AudioSlice,
     CameraMove,
     Character,
+    CheckResult,
+    CheckStatus,
     FaceVisibilityMode,
     Framing,
     Manifest,
     MotionFacts,
     MouthStateMode,
+    QCReport,
+    RetryStrategy,
     SetDesign,
     Shot,
     ShotSpec,
@@ -33,12 +42,17 @@ from mvdirector.models import (
     shot_prose_fingerprint,
     update_shot_spec,
 )
-from mvdirector.planning import planner
-from mvdirector.planning.glitch_guard import lint_shot_intent
+from mvdirector.planning import planner, prompts
+from mvdirector.planning.glitch_guard import lint_shot_intent, rewrite_flagged_shots
 from mvdirector.planning.prompt_intent import MotionFactsReply
-from mvdirector.planning.prompt_repair import _apply_stationary_lipsync_constraint
+from mvdirector.planning.prompt_repair import (
+    _apply_stationary_lipsync_constraint,
+    repair_manifest_prompts,
+)
 from mvdirector.planning.renderer import render_motion_prompt_with_report
 from mvdirector.planning.resolver import ResolveContext, resolve_shot_intent
+from mvdirector.planning.telemetry import PromptQualityEvent
+from mvdirector.retry import RetryAction, RetryPolicy
 
 STILL = "The singer stands at the edge of the stage under a single spotlight."
 MOTION = "He leans on the running board of the old truck and sings to the lens."
@@ -351,3 +365,213 @@ def test_rhythmic_gesture_on_tight_vocal_frame_routes_to_rewrite() -> None:
     assert "tight_vocal_rhythmic_gesture" not in {
         f.rule_id for f in lint_shot_intent(_manifest(wide), wide)
     }
+
+
+# --- Re-stamping motion_facts across rewrite/repair/retry paths --------------------------------
+
+
+class _StubLLM:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._payload = payload
+
+    def complete_json(self, *, system: str, content: Any, schema: Any, **kwargs: Any) -> Any:
+        return schema.model_validate(self._payload)
+
+
+def test_glitch_guard_rewrite_restamps_motion_facts_and_tolerates_malformed() -> None:
+    rewritten_motion = "He leans by the running board and sings softly."
+    shot = _shot(motion="He chops his hand on every beat.", rhythmic_gesture=True)
+    manifest = _manifest(shot)
+    findings = lint_shot_intent(manifest, shot)
+    assert findings
+
+    llm = _StubLLM(
+        {
+            "shots": [
+                {
+                    "id": shot.id,
+                    "still_prompt": STILL,
+                    "motion_prompt": rewritten_motion,
+                    "motion_facts": {
+                        "travel": "none",
+                        "hands_in_frame": False,
+                        "rhythmic_gesture": False,
+                    },
+                }
+            ]
+        }
+    )
+    rewritten_ids = rewrite_flagged_shots([(shot, findings)], llm)  # type: ignore[arg-type]
+    assert rewritten_ids == [shot.id]
+    facts = current_motion_facts(shot.spec)
+    assert facts is not None
+    assert facts.prose_hash == shot_prose_fingerprint(STILL, rewritten_motion)
+    assert facts.travel is SubjectTravel.NONE
+    assert facts.hands_in_frame is False
+    # Re-stamped travel=none keeps the rewritten shot off the legacy word-list scrubber.
+    _apply_stationary_lipsync_constraint(shot)
+    assert shot.spec is not None and shot.spec.motion_action == rewritten_motion
+
+    # Missing or malformed motion_facts stays backward-compatible and retires old facts cleanly.
+    shot2 = _shot(motion="He chops his hand on every beat.", rhythmic_gesture=True)
+    findings2 = lint_shot_intent(_manifest(shot2), shot2)
+    malformed_llm = _StubLLM(
+        {
+            "shots": [
+                {
+                    "id": shot2.id,
+                    "still_prompt": STILL,
+                    "motion_prompt": "He sings calmly without hand motion.",
+                    "motion_facts": "not-an-object",
+                }
+            ]
+        }
+    )
+    assert rewrite_flagged_shots([(shot2, findings2)], malformed_llm) == [shot2.id]  # type: ignore[arg-type]
+    assert current_motion_facts(shot2.spec) is None
+
+
+def test_prompt_repair_pass_b_keeps_fresh_motion_facts_off_legacy_scrubber(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rewritten_motion = "He leans on the running board and sings calmly."
+    shot = _shot(motion="He chops his hand on every beat.", rhythmic_gesture=True)
+    manifest = _manifest(shot)
+    cfg = ProjectConfig()
+    monkeypatch.setattr(planner, "_shot_profile_supports_camera_motion", lambda *a, **kw: False)
+
+    llm = _StubLLM(
+        {
+            "shots": [
+                {
+                    "id": shot.id,
+                    "still_prompt": STILL,
+                    "motion_prompt": rewritten_motion,
+                    "motion_facts": {
+                        "travel": "none",
+                        "hands_in_frame": False,
+                        "rhythmic_gesture": False,
+                    },
+                }
+            ]
+        }
+    )
+    report = repair_manifest_prompts(manifest, config=cfg, llm=llm)  # type: ignore[arg-type]
+    assert shot.id in report.pass_b_repaired_shot_ids
+    assert shot.spec is not None
+    assert shot.spec.motion_action == rewritten_motion
+    facts = current_motion_facts(shot.spec)
+    assert facts is not None
+    assert facts.travel is SubjectTravel.NONE
+    assert facts.prose_hash == shot_prose_fingerprint(STILL, rewritten_motion)
+
+
+def test_retry_rewrite_restamps_motion_facts_and_skips_legacy_scrubber() -> None:
+    shot = _shot(motion="He sings softly to the lens.", travel="none")
+    manifest = _manifest(shot)
+    shot.video.attempts.append(
+        Attempt(
+            number=1,
+            seed=1,
+            prompt="He sings softly to the lens.",
+            strategy=RetryStrategy.INITIAL,
+            qc=QCReport(
+                passed=False,
+                score=0.4,
+                checks=[
+                    CheckResult(
+                        name="vision_spec",
+                        status=CheckStatus.FAILED,
+                        hard=True,
+                        detail="Expression felt stiff.",
+                        fix_hint="Soften vocal delivery.",
+                    )
+                ],
+            ),
+        )
+    )
+    rewritten = "He rests on the running board and sings gently."
+    llm = _StubLLM(
+        {
+            "motion_action": rewritten,
+            "motion_facts": {"travel": "none", "hands_in_frame": False},
+            "reason": "relax delivery",
+        }
+    )
+    policy = RetryPolicy(
+        RetryConfig(strategies=[RetryStrategy.REWRITE_PROMPT]),
+        project_seed=42,
+        llm=llm,  # type: ignore[arg-type]
+    )
+    caps = ProfileCapabilities(modality="video", supports_camera_motion=False)
+    plan = policy.prepare(
+        shot,
+        AssetKind.VIDEO,
+        manifest=manifest,
+        capabilities=caps,
+    )
+    assert plan is not None and plan.strategy is RetryStrategy.REWRITE_PROMPT
+    assert shot.video.prompt_override == rewritten
+    assert shot.spec is not None and shot.spec.motion_facts is not None
+    assert shot.spec.motion_facts.prose_hash == shot_prose_fingerprint(STILL, rewritten)
+
+    resolved = resolve_shot_intent(
+        manifest,
+        shot,
+        kind=AssetKind.VIDEO,
+        context=ResolveContext(capabilities=caps, pin_character_details=True),
+    )
+    assert resolved.motion_facts is not None
+    assert resolved.motion_facts.travel is SubjectTravel.NONE
+    assert resolved.motion_facts.hands_in_frame is False
+    # Legacy word-list scrubber did not rewrite "running board".
+    assert "running board" in resolved.motion_action
+    assert "sways subtly in place" not in resolved.motion_action
+    assert "silver ring" not in resolved.characters[0].invariants
+
+
+def test_retry_action_tolerates_missing_or_malformed_motion_facts() -> None:
+    parsed_missing = RetryAction.model_validate({"motion_action": "He nods softly."})
+    assert parsed_missing.motion_facts is None
+    parsed_bad = RetryAction.model_validate(
+        {"motion_action": "He nods softly.", "motion_facts": ["bad"]}
+    )
+    assert parsed_bad.motion_facts is None
+    parsed_unknown = RetryAction.model_validate(
+        {"motion_action": "He nods softly.", "motion_facts": {"travel": "teleports"}}
+    )
+    assert parsed_unknown.motion_facts is not None
+    assert parsed_unknown.motion_facts.to_facts(STILL, "He nods softly.") is None
+
+
+# --- Log-only telemetry for motion_facts vs legacy travel disagreements -----------------------
+
+
+def test_travel_fact_bypass_logs_disagreement_without_altering_behavior(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    prompts.reset_travel_fact_disagreement_count()
+    events: list[PromptQualityEvent] = []
+    # Prose trips the legacy travel detector ("walks toward") while motion_facts claims travel=none.
+    shot = _shot(motion="He walks toward the camera while singing.", travel="none")
+    with caplog.at_level(logging.INFO, logger="mvdirector.planning.prompts"):
+        _apply_stationary_lipsync_constraint(shot, prompt_event_sink=events.append)
+
+    # Behavior unchanged: legacy scrubber was still bypassed.
+    assert shot.spec is not None
+    assert shot.spec.motion_action == "He walks toward the camera while singing."
+    assert prompts.get_travel_fact_disagreement_count() == 1
+    assert any(
+        "motion_facts travel disagreement (log-only)" in rec.message for rec in caplog.records
+    )
+    assert len(events) == 1
+    assert events[0].rule_or_check == "motion_facts_travel_disagreement"
+    assert events[0].before_value == "none"
+    assert events[0].after_value == "legacy_travel_detected"
+    assert events[0].action_taken == "reported"
+
+    # Non-disagreeing stationary prose does not log or increment the counter.
+    clean_shot = _shot(motion="He sings softly to the lens.", travel="none")
+    _apply_stationary_lipsync_constraint(clean_shot, prompt_event_sink=events.append)
+    assert prompts.get_travel_fact_disagreement_count() == 1
+    assert len(events) == 1
