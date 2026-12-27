@@ -185,7 +185,7 @@ def test_blank_screen_and_sign_suppress_diegetic_text_end_to_end_through_qc() ->
 
 
 # ---------------------------------------------------------------------------
-# 2. Pre-calibrated QC baseline profiles (calibration, isolation, YAML merge, CLI)
+# 2. Starting QC profiles (calibration, isolation, YAML merge, CLI)
 # ---------------------------------------------------------------------------
 
 

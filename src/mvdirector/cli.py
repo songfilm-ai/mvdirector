@@ -153,7 +153,10 @@ def init(
     qc_profile: str | None = typer.Option(
         None,
         "--qc-profile",
-        help="Optional model-agnostic QC baseline profile: balanced | strict | lenient | stylized.",
+        help=(
+            "Optional starting QC profile: balanced (defaults) | strict | lenient | stylized."
+            " Hand-set starting points; tune per project."
+        ),
     ),
 ) -> None:
     """Create a project folder with a starter config and workflow binding examples."""

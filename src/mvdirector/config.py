@@ -2782,8 +2782,9 @@ class UpscaleConfig(_Section):
 
 QCProfileName = Literal["balanced", "strict", "lenient", "stylized"]
 
-# Model-agnostic baseline QC calibration profiles for `mvd init --qc-profile <name>`.
-# Calibrated consistently against ImageQCConfig / VideoQCConfig defaults (including
+# Model-agnostic starting QC profiles for `mvd init --qc-profile <name>`. `balanced` equals the
+# defaults; the others are hand-set starting points (not fitted to data), kept consistent with
+# ImageQCConfig / VideoQCConfig invariants (including
 # `vision_identity_hard_min` for default MediaPipe face_backend and `lipsync_min >= lipsync_bad`).
 QC_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
     "balanced": {
