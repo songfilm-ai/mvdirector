@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-27
+
+Minor release: sustained-note lip-sync cutaways with a 35% hybrid default, an opt-in assembly glue pass, a hand-crop anatomy gate, comparative scale anchors, cross-shot contact-sheet QC, blank composited surfaces with starting QC profiles, and a declarative `timeline.json` with post-assembly hooks.
+
+### Changed
+
+- **Default lip-sync share is now `0.35`** (`planning.max_lipsync_share`, hybrid/narrative mix). Projects that still carry the previous stock `0.45` keep genre auto-tuning (rap/hip-hop lifts to `0.60`, instrumentals drop to `0.0`) as before (#268).
+- **Sustained-note cap on by default** (`planning.cap_sustained_lipsync: true`, `planning.sustained_lipsync_max_seconds: 2.5`). Existing projects whose `project.yaml` has no such key pick it up on their next re-plan; set it to `false` to keep the old behaviour (#268).
+
+### Added
+
+- **Vocal sustain detection and sustained-note cutaways** (`Analysis.vocal_sustains`, `audio/analysis.py`, `planning/planner.py`): held vowels (>= 2 s of continuous vocal energy, low articulation) are found on the vocal stem. A lip-sync hold over the cap keeps its articulated head on camera and cuts the held tail away on a beat; mostly-held shots become mouth-locked `performance`. The final sung shot is never touched, hook/chorus shots are never fully demoted, and mouth-locked tails are staged wide (#268).
+- **Assembly glue pass** (`video.same_set_color_match`, `video.halation_strength`, `video.static_micro_push`, `video.section_transition`; all opt-in): same-set colour matching, post-concat halation and grain, a supersampled sub-pixel micro push on static clips, and transitions only on song-section boundaries. With grade, halation or grain on, the timeline is re-encoded once after concat (#267).
+- **Hand-crop anatomy gate** (`qc.image.hand_crop_check`, opt-in): hands are found with MediaPipe (full frame plus overlapping 2x2 tiles for small hands), cropped at native resolution, enlarged to >= 448 px, and traced by the vision judge in one batched call (`hand_anatomy_crop`) before video spend (#269).
+- **Comparative scale anchors** (`PropDesign.scale_anchor`, `Character.scale_anchor`, `SetDesign.scale_bounds`, `VisualBible.scale_intimate_to_massive`): rendered once per prompt where they apply, with monumental depth cues only on exterior wides; the hero-prop rubric checks scale against hands and body and exempts deliberately stylized scale (#271).
+- **Cross-shot contact-sheet scale QC** (`qc.cross_shot_continuity`, `api.audit_cross_shot_stills()`): approved stills are grouped by setting and recurring prop into labelled contact sheets and audited in one batched call per cohort for scale outliers; advisory only (#274).
+- **Blank composited surfaces** (`Shot.composited_surface`: `screen`, `mirror`, `sign`) reserve a surface as clean blank glass or signage for later compositing; nothing in the planner sets it yet (#273).
+- **Starting QC profiles** (`mvd init --qc-profile balanced|strict|lenient|stylized`): `balanced` equals the defaults; the others are hand-set starting points to tune per project (#273).
+- **Declarative `timeline.json` and post-assembly hooks** (`mvd timeline`, `video.emit_timeline`, `mvd post`, `mvdirector.post_assemble` entry points, `schemas/timeline.schema.json`): the timeline is built from the same resolved edit plan as `mvd assemble`. Sidecars record a `source_video` fingerprint, and `mvd post` rebuilds a sidecar that no longer matches the input video (#272).
+
+### Fixed
+
+- **Final mux could run past the last video frame:** the stream-copy muxes in `assemble` and mix mode relied on `-shortest`, which FFmpeg 7/8 does not honour reliably for copied video (outputs several seconds too long under load). Both now also cap at the exact video length with `-t` (#268).
+
 ## [2.6.0] - 2026-12-27
 
 Minor release: typed shot facts and section/prop/mirror continuity in planning, state-bound wardrobe accessories, new advisory Vision QC checks (trademark, mirror physics, hero-prop drift), salvage-by-grade, a duplicate-clip guard, palate-cleanser cutaways, polyphony-aware lip-sync routing and the "two rerolls, then redesign" retry rule (#246-#266). New manifest/analysis fields all have defaults, so older files still load. Every new QC check is advisory (weight 0) unless its `qc.*_hard` flag is set, and the new planning passes that change default behaviour (`planning.palate_cleanser`, `planning.section_continuity_lock`) are off by default.

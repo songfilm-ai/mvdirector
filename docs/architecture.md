@@ -25,9 +25,9 @@ flowchart TB
         Audio["audio/ (prepare, analyze, stems, lyrics, diarization, cues, broadcast_qa)"]
         Plan["planning/ (segmenter, planner, mix_planner, prompts, resolver, renderer, prompt_lint, prompt_repair, prompt_audit, glitch_guard, telemetry, coverage, wardrobe, section_lock, prop_continuity, brief, previz)"]
         Gen["generation/ (runner, preflight, reference, plates, props, previz, draft_grid, upscale)"]
-        QC["qc/ (ImageQC, VideoQC, VisionJudge, faces, lipsync, syncnet, color_drift, continuity, remote)"]
+        QC["qc/ (ImageQC, VideoQC, VisionJudge, faces, hands, lipsync, syncnet, color_drift, continuity, cross_shot, remote)"]
         Rev["review/policy.py + report.py + calibrate.py + cleanup.py + tuning.py"]
-        Asm["assemble.py / mix_assemble.py (FFmpeg conform, intercut, grade, loops, mux)"]
+        Asm["assemble.py / mix_assemble.py / timeline.py / post.py (FFmpeg conform, intercut, grade, glue pass, loops, mux, timeline.json, post hooks)"]
         Bench["bench/ (planning, vision QC, lipsync, prompt lint & canary ship gate)"]
     end
 
@@ -208,6 +208,9 @@ src/mvdirector/
   calibrate.py        QC threshold suggestions from review labels (`mvd calibrate`)
   assemble.py         standard-mode FFmpeg frame-exact conform, intercut, grade, and mux
   mix_assemble.py     long-form mix circular loop synthesis, HUD cards, and chapter segment cache
+  timeline.py         declarative timeline.json built from the resolved edit plan (source_video
+                      fingerprint, staleness check)
+  post.py             post-assembly hook runner (`mvd post`, `mvdirector.post_assemble` entry points)
   audio/              analysis.py (beats, vocals, diarization, key/Camelot), genre.py (song genre
                       resolution), cut_features.py, blind_gut.py, stem_autopsy.py, cues.py,
                       lyrics.py, alignment_qa.py, broadcast_qa.py, foley.py, stems.py (Demucs),
@@ -236,8 +239,9 @@ src/mvdirector/
                       preflight.py (asset checks + zero-LLM lint_reference_coverage)
   qc/                 scoring.py, common.py, image.py, video.py, continuity.py, color_drift.py,
                       lipsync.py, syncnet.py (LatentSync StableSyncNet + MediaPipe), faces.py,
-                      vision.py (VisionJudge + prompts), remote.py (RemoteLocalQCExecutor),
-                      factory.py
+                      vision.py (VisionJudge + prompts), hands.py (tiled MediaPipe hand crops
+                      for the hand-anatomy gate), cross_shot.py (contact-sheet scale continuity),
+                      remote.py (RemoteLocalQCExecutor), factory.py
   llm/                base.py (LLMClient protocol, ChatBackend loop, circuit breaker), http.py
                       (shared HTTP/retry/SSE), anthropic_backend.py, gemini_backend.py,
                       openai_backend.py, ollama_backend.py, factory.py (build_llm), check.py
