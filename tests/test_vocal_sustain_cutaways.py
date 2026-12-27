@@ -79,7 +79,8 @@ def test_vocal_sustain_span_and_planning_config_validation() -> None:
         VocalSustainSpan(start=5.0, end=4.0)
 
     cfg = PlanningConfig()
-    assert cfg.cap_sustained_lipsync is False
+    assert cfg.max_lipsync_share == pytest.approx(0.35)
+    assert cfg.cap_sustained_lipsync is True
     assert cfg.sustained_lipsync_max_seconds == 2.5
 
     for bad in (True, False, 0.5, 9.0, math.nan, math.inf):
@@ -255,7 +256,7 @@ def test_cap_sustained_lipsync_respects_zero_broll_cap_and_locks() -> None:
     assert manifest.shots[3].type is ShotType.LIPSYNC and manifest.shots[3].duration == 6.5
 
 
-def test_build_manifest_runs_sustained_cap_only_when_opted_in() -> None:
+def test_build_manifest_runs_sustained_cap_by_default_and_respects_opt_out() -> None:
     analysis = Analysis(
         duration=12.0,
         tempo_bpm=120.0,
@@ -274,15 +275,15 @@ def test_build_manifest_runs_sustained_cap_only_when_opted_in() -> None:
         video=VideoConfig(cut_mode="bars", max_clip_seconds=6.0, min_clip_seconds=2.5),
         planning=PlanningConfig(max_lipsync_share=1.0, cap_sustained_lipsync=False),
     )
-    cfg_on = ProjectConfig(
-        title="On",
+    cfg_default = ProjectConfig(
+        title="DefaultOn",
         video=VideoConfig(cut_mode="bars", max_clip_seconds=6.0, min_clip_seconds=2.5),
-        planning=PlanningConfig(
-            max_lipsync_share=1.0, cap_sustained_lipsync=True, sustained_lipsync_max_seconds=2.5
-        ),
+        planning=PlanningConfig(max_lipsync_share=1.0),
     )
     m_off = build_manifest(cfg_off, analysis, "[Chorus]\nStay right here\nSing again", "pop", None)
-    m_on = build_manifest(cfg_on, analysis, "[Chorus]\nStay right here\nSing again", "pop", None)
+    m_on = build_manifest(
+        cfg_default, analysis, "[Chorus]\nStay right here\nSing again", "pop", None
+    )
     assert not any(s.id.endswith("_sc") for s in m_off.shots)
     sc_shots = [s for s in m_on.shots if s.id.endswith("_sc")]
     assert sc_shots
@@ -293,6 +294,65 @@ def test_build_manifest_runs_sustained_cap_only_when_opted_in() -> None:
         assert sc.audio_slice.path == f"assets/audio_slices/{sc.id}.wav"
     assert len({s.audio_slice.path for s in m_on.shots}) == len(m_on.shots)
     assert sum(s.duration for s in m_on.shots) == pytest.approx(12.0)
+
+
+def test_build_manifest_defaults_combine_35pct_share_and_sustained_cutaways() -> None:
+    """Default PlanningConfig caps sustained notes at 2.5s AND trims lip-sync to the 35% range."""
+    # 48s song: Verse 1 (24s) + Chorus (12s, with a 4.5s sustained belt) + Verse 2 (12s)
+    analysis = Analysis(
+        duration=48.0,
+        tempo_bpm=120.0,
+        beats=[i * 0.5 for i in range(97)],
+        bars=[i * 2.0 for i in range(24)],
+        bar_intensity=[0.4] * 12 + [0.85] * 6 + [0.45] * 6,
+        vocal_windows=[TimeSpan(start=0.0, end=48.0)],
+        vocal_sustains=[VocalSustainSpan(start=25.0, end=29.5, peak_energy=0.92, word="hold")],
+        lyric_lines=[
+            LyricLine(text="Verse one line one", section="Verse 1", start=0.0, end=6.0),
+            LyricLine(text="Verse one line two", section="Verse 1", start=6.0, end=12.0),
+            LyricLine(text="Verse one line three", section="Verse 1", start=12.0, end=18.0),
+            LyricLine(text="Verse one line four", section="Verse 1", start=18.0, end=24.0),
+            LyricLine(text="Hold the light tonight", section="Chorus", start=24.0, end=30.0),
+            LyricLine(text="Carry through the rain", section="Chorus", start=30.0, end=36.0),
+            LyricLine(text="Verse two line one", section="Verse 2", start=36.0, end=42.0),
+            LyricLine(text="Verse two line two", section="Verse 2", start=42.0, end=48.0),
+        ],
+    )
+    cfg = ProjectConfig(
+        title="Default Hybrid Pacing",
+        video=VideoConfig(cut_mode="bars", max_clip_seconds=6.0, min_clip_seconds=2.5),
+    )
+    assert cfg.planning.max_lipsync_share == pytest.approx(0.35)
+    assert cfg.planning.cap_sustained_lipsync is True
+
+    lyrics = "\n".join(
+        [
+            "[Verse 1]",
+            "Verse one line one",
+            "Verse one line two",
+            "Verse one line three",
+            "Verse one line four",
+            "[Chorus]",
+            "Hold the light tonight",
+            "Carry through the rain",
+            "[Verse 2]",
+            "Verse two line one",
+            "Verse two line two",
+        ]
+    )
+    manifest = build_manifest(cfg, analysis, lyrics, "ballad", None)
+    # Sustained chorus hold [24.0, 30.0] was cut away on the tail by default
+    sc_shots = [s for s in manifest.shots if s.id.endswith("_sc")]
+    assert sc_shots
+    head_before_sc = next(s for s in manifest.shots if abs(s.end - sc_shots[0].start) < 1e-3)
+    assert head_before_sc.type is ShotType.LIPSYNC
+    assert head_before_sc.duration <= cfg.planning.sustained_lipsync_max_seconds + 0.51
+    # Overall lip-sync screen time stays within the hybrid/narrative budget (<= 35% + final-shot)
+    total_dur = sum(s.duration for s in manifest.shots)
+    lipsync_dur = sum(s.duration for s in manifest.shots if s.type is ShotType.LIPSYNC)
+    assert total_dur == pytest.approx(48.0)
+    assert lipsync_dur / total_dur <= 0.40
+    assert lipsync_dur > 0.0
 
 
 # ---------------------------------------------------------------------------

@@ -281,7 +281,7 @@ def test_yaml_persistence_preserves_comments_env_vars_and_custom_settings(tmp_pa
 
     # Customize max_lipsync_share to 0.70 so default `mvd tune --apply` preserves it.
     raw_before = yaml_path.read_text(encoding="utf-8").replace(
-        "max_lipsync_share: 0.45", "max_lipsync_share: 0.70"
+        "max_lipsync_share: 0.35", "max_lipsync_share: 0.70"
     )
     yaml_path.write_text(raw_before, encoding="utf-8")
 
@@ -355,7 +355,7 @@ def test_cli_analyze_with_tune_flag_persists_profile_and_config(project: Project
     raw = (
         yaml_path.read_text(encoding="utf-8")
         .replace("word_timestamps: null", "word_timestamps: inputs/word_timestamps.json")
-        .replace("max_lipsync_share: null", "max_lipsync_share: 0.45")
+        .replace("max_lipsync_share: null", "max_lipsync_share: 0.35")
     )
     yaml_path.write_text(raw, encoding="utf-8")
 
