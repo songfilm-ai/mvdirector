@@ -30,7 +30,7 @@ from mvdirector.models import (
     VisualBible,
 )
 from mvdirector.qc.common import hand_crop_check
-from mvdirector.qc.hands import HandBox, crop_hand_boxes
+from mvdirector.qc.hands import HandBox, MediaPipeHandDetector, crop_hand_boxes
 from mvdirector.qc.image import ImageQC
 from mvdirector.qc.vision import (
     _FORENSIC_TELLS_RUBRIC,
@@ -333,3 +333,309 @@ def test_image_qc_skips_hand_crop_when_full_frame_vision_already_hard_failed(
     assert detector.calls == 0
     hand_check = next(c for c in report.checks if c.name == "hand_anatomy_crop")
     assert hand_check.status is CheckStatus.SKIPPED
+
+
+# ---------------------------------------------------------------------------
+# 5. Blind peer review & QA audit regression tests (H1-H3, M1-M5, LOW-1..6)
+# ---------------------------------------------------------------------------
+
+
+def test_h1_hand_anatomy_crop_enables_in_place_still_repair(tmp_path: Path) -> None:
+    from mvdirector.config import RetryConfig
+    from mvdirector.models import AssetState, Attempt, RetryStrategy
+    from mvdirector.retry import RetryPolicy
+
+    still_path, _ = _make_still(tmp_path)
+    manifest = Manifest(
+        title="Repair",
+        duration=3.0,
+        fps=24,
+        character=Character(name="Lead", appearance="singer"),
+        shots=[],
+    )
+    qc_cfg = QCConfig(image=ImageQCConfig(hand_crop_check=True, hand_crop_hard=True))
+    video_cfg = VideoConfig(width=1280, height=720, fps=24)
+    llm = _FakeVisionLLM(
+        hand_verdicts=[
+            HandCropVerdict(
+                handedness="right",
+                surface="back",
+                thumb_and_fingers_valid=False,
+                passed=False,
+                score=0.30,
+                issue="fused fingers",
+                fix="Separate fingers cleanly.",
+            )
+        ]
+    )
+    detector = _StubHandDetector(boxes=[HandBox(200, 200, 320, 320)])
+    iqc = ImageQC(
+        qc_cfg, video_cfg, face_analyzer=None, vision=VisionJudge(llm), hand_detector=detector
+    )
+    shot = _make_shot(hands_detail=False)
+    report = iqc.evaluate(still_path, shot, manifest, reference=None)
+    assert not report.passed
+
+    state = AssetState(
+        attempts_allowed=3,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.INITIAL,
+                seed=7,
+                prompt="singer holding mic",
+                path=str(still_path),
+                qc=report,
+            )
+        ],
+    )
+    policy = RetryPolicy(RetryConfig(in_place_repair=True), project_seed=42, llm=None)
+    assert policy.can_repair_still(state) is True
+
+
+def test_h2_mediapipe_hand_detector_lifecycle_and_thread_safe_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import threading
+    import types
+
+    closed_count = 0
+    detect_calls = 0
+
+    class _FakeLandmark:
+        def __init__(self, x: float, y: float) -> None:
+            self.x = x
+            self.y = y
+
+    class _FakeLandmarker:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def detect(self, _mp_img: object) -> object:
+            nonlocal detect_calls
+            if self.closed:
+                raise RuntimeError("use-after-close")
+            detect_calls += 1
+            return types.SimpleNamespace(
+                hand_landmarks=[
+                    # Valid hand + offscreen hand (M4)
+                    [_FakeLandmark(0.2, 0.2), _FakeLandmark(0.4, 0.5)],
+                    [_FakeLandmark(1.05, 0.4), _FakeLandmark(1.2, 0.6)],
+                ],
+                handedness=[
+                    [types.SimpleNamespace(score=0.91)],
+                    [types.SimpleNamespace(score=0.80)],
+                ],
+            )
+
+        def close(self) -> None:
+            nonlocal closed_count
+            self.closed = True
+            closed_count += 1
+
+    fake_mp = types.ModuleType("mediapipe")
+    fake_mp.Image = lambda image_format, data: (image_format, data)  # type: ignore[attr-defined]
+    fake_mp.ImageFormat = types.SimpleNamespace(SRGB="SRGB")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+
+    det = MediaPipeHandDetector(max_hands=4)
+    fake_lm = _FakeLandmarker()
+    det._landmarker = fake_lm
+
+    img = np.zeros((400, 600, 3), dtype=np.uint8)
+    boxes = det.detect(img)
+    # M4: offscreen landmarks (>1.0) dropped; only in-bounds hand kept
+    assert len(boxes) == 1
+    assert (boxes[0].x1, boxes[0].y1, boxes[0].x2, boxes[0].y2) == (120, 80, 240, 200)
+    assert boxes[0].confidence == pytest.approx(0.91)
+
+    # Concurrent detect() + close() stress: never raises use-after-close
+    errors: list[Exception] = []
+
+    def _worker() -> None:
+        try:
+            for _ in range(25):
+                det.detect(img)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    det.close()
+    t1.join()
+    t2.join()
+    assert not errors
+    assert closed_count == 1
+    assert det.detect(img) == []  # no zombie re-init after close()
+
+
+def test_h2_image_qc_and_quality_gates_close_owned_hand_detector() -> None:
+    from mvdirector.qc.factory import QualityGates
+    from mvdirector.qc.video import VideoQC
+
+    closed_external = 0
+    closed_internal = 0
+
+    class _TrackableDetector:
+        def __init__(self, *, is_external: bool) -> None:
+            self._ext = is_external
+
+        def detect(self, image: np.ndarray) -> list[HandBox]:
+            return []
+
+        def close(self) -> None:
+            nonlocal closed_external, closed_internal
+            if self._ext:
+                closed_external += 1
+            else:
+                closed_internal += 1
+
+    qc_cfg = QCConfig(image=ImageQCConfig(hand_crop_check=True))
+    video_cfg = VideoConfig()
+    ext = _TrackableDetector(is_external=True)
+    iqc_ext = ImageQC(qc_cfg, video_cfg, None, None, hand_detector=ext)
+    iqc_ext.close()
+    assert closed_external == 0  # caller-owned detector not closed by ImageQC
+
+    iqc_int = ImageQC(qc_cfg, video_cfg, None, None)
+    iqc_int._hand_detector = _TrackableDetector(is_external=False)  # type: ignore[assignment]
+    gates = QualityGates(
+        image=iqc_int,
+        video=VideoQC(qc_cfg, video_cfg, None, None, None),
+        face_analyzer=None,
+        hand_detector=ext,
+        hand_crop_enabled=True,
+        vision_enabled=True,
+    )
+    active, skipped_list = gates.check_summary()
+    assert "hand_anatomy_crop" in active
+    assert not any(name == "hand_anatomy_crop" for name, _ in skipped_list)
+    gates.close()
+    assert closed_internal == 1
+    assert closed_external == 1
+
+
+def test_h3_m2_m3_m5_escape_hatches_short_circuit_and_verdict_coercion(tmp_path: Path) -> None:
+    import base64
+    import io
+
+    from PIL import Image as PILImage
+
+    # M5: null issue/fix, uppercase enums, control characters, bool finger_count
+    coerced = HandCropVerdict.model_validate(
+        {
+            "handedness": "Left",
+            "surface": "PALM",
+            "finger_count": True,
+            "issue": None,
+            "fix": "Clean\x00fix\x1btext",
+            "passed": True,
+            "score": 0.92,
+        }
+    )
+    assert coerced.handedness == "left"
+    assert coerced.surface == "palm"
+    assert coerced.finger_count is None
+    assert coerced.issue == ""
+    assert coerced.fix == "Clean fix text"
+
+    # M5: boolean failure with contradictory high score caps CheckResult.score below hard_min
+    img = np.zeros((1400, 1400, 3), dtype=np.uint8)
+    llm_contradict = _FakeVisionLLM(
+        hand_verdicts=[
+            HandCropVerdict(
+                hand_visible=False,
+                passed=True,
+                score=0.20,  # H3: non-hand false positive must be ignored
+            ),
+            HandCropVerdict(
+                hand_visible=True,
+                thumb_and_fingers_valid=False,
+                passed=False,
+                score=0.90,  # contradictory high score
+            ),
+        ]
+    )
+    res_cap = hand_crop_check(
+        VisionJudge(llm_contradict),
+        img,
+        [HandBox(50, 50, 250, 250), HandBox(500, 500, 1100, 1100)],
+        hard=False,
+        hard_min=0.60,
+        stylized=True,
+    )
+    assert res_cap.status is CheckStatus.FAILED
+    assert res_cap.score is not None and res_cap.score <= 0.45
+    assert res_cap.metrics["hand_crops_checked"] == 1.0
+    assert "nails" not in (res_cap.fix_hint or "").lower()  # stylized fallback fix hint
+
+    # M1: large crop (600px box * 1.9 pad = 1140px) encoded above MAX_IMAGE_SIDE=1024
+    img_blocks = [b for b in llm_contradict.last_hand_content if b.get("type") == "image"]
+    raw_bytes = base64.standard_b64decode(img_blocks[0]["source"]["data"])
+    with PILImage.open(io.BytesIO(raw_bytes)) as decoded:
+        assert max(decoded.size) > 1024
+
+    # H3: all crops marked hand_visible=False -> SKIPPED cleanly (no false fail)
+    llm_fp = _FakeVisionLLM(hand_verdicts=[HandCropVerdict(hand_visible=False, passed=False)])
+    res_fp = hand_crop_check(VisionJudge(llm_fp), img, [HandBox(100, 100, 220, 220)])
+    assert res_fp.status is CheckStatus.SKIPPED
+
+    # M3: unavailable detector reports real reason instead of "no hands large enough"
+    res_unavail = hand_crop_check(
+        VisionJudge(_FakeVisionLLM()),
+        img,
+        [],
+        unavailable_reason="mediapipe missing",
+    )
+    assert res_unavail.status is CheckStatus.SKIPPED
+    assert "mediapipe missing" in res_unavail.detail
+
+    # M2: vision=None short-circuits before calling hand detector
+    still_path, _ = _make_still(tmp_path)
+    manifest = Manifest(
+        title="NoVision",
+        duration=3.0,
+        fps=24,
+        character=Character(name="Lead", appearance="singer"),
+        shots=[],
+    )
+    det = _StubHandDetector(boxes=[HandBox(100, 100, 220, 220)])
+    iqc_nov = ImageQC(
+        QCConfig(image=ImageQCConfig(hand_crop_check=True)),
+        VideoConfig(width=1280, height=720, fps=24),
+        face_analyzer=None,
+        vision=None,
+        hand_detector=det,
+    )
+    rep = iqc_nov.evaluate(still_path, _make_shot(hands_detail=False), manifest, reference=None)
+    assert det.calls == 0
+    hc = next(c for c in rep.checks if c.name == "hand_anatomy_crop")
+    assert hc.status is CheckStatus.SKIPPED
+
+
+def test_qa_sliver_adversarial_and_telemetry_integration() -> None:
+    from mvdirector import calibrate, report
+    from mvdirector.qc.vision import _BLIND_AUDITOR_SYSTEM, _BLIND_OBSERVER_SYSTEM
+
+    img = np.zeros((400, 600, 3), dtype=np.uint8)
+    # M4: 2px-wide border sliver rejected even when height >= min_box_px
+    assert crop_hand_boxes(img, [HandBox(598, 100, 600, 250)], min_box_px=32) == []
+    # LOW-5: invalid dedup_iou & NaN confidence handled safely
+    assert crop_hand_boxes(img, [HandBox(50, 50, 150, 150)], dedup_iou=0.0) == []
+    assert crop_hand_boxes(img, [HandBox(50, 50, 150, 150)], dedup_iou=float("nan")) == []
+    nan_boxes = [
+        HandBox(50, 50, 150, 150, confidence=float("nan")),
+        HandBox(250, 50, 350, 150, confidence=0.8),
+    ]
+    assert len(crop_hand_boxes(img, nan_boxes, min_box_px=32)) == 2
+
+    # LOW-1 & LOW-4: blind rubric parity + calibrate/report telemetry wiring
+    assert "pause-test hand-anatomy" in _BLIND_OBSERVER_SYSTEM
+    assert "pause-test hand-anatomy" in _BLIND_AUDITOR_SYSTEM
+    assert "hand_crops_checked" in calibrate._IGNORED_METRICS
+    assert "hand_crops_failed" in calibrate._IGNORED_METRICS
+    assert "min_hand_score" in calibrate.METRIC_CONFIG
+    assert "hand_anatomy_crop" in report._CHECK_ORDER

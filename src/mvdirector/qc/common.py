@@ -1221,6 +1221,7 @@ def hand_crop_check(
     max_crops: int = 4,
     transient_retries: int = 2,
     fallback_full_frame: bool = False,
+    unavailable_reason: str | None = None,
 ) -> CheckResult:
     """Run a batched 100% native-resolution hand-crop anatomy trace via ``VisionJudge``."""
     from mvdirector.qc.hands import HandBox as _HandBox
@@ -1252,6 +1253,8 @@ def hand_crop_check(
             )
         ]
     if not pairs:
+        if unavailable_reason:
+            return skipped("hand_anatomy_crop", f"hand detector unavailable: {unavailable_reason}")
         return skipped("hand_anatomy_crop", "no hands large enough to inspect")
 
     crops = [crop for _, crop in pairs]
@@ -1290,16 +1293,20 @@ def hand_crop_check(
     failures: list[str] = []
     fixes: list[str] = []
     scores: list[float] = []
+    visible_count = 0
     for idx, v in enumerate(verdicts, start=1):
-        scores.append(v.score)
-        anatomy_bad = (
+        if not v.hand_visible:
+            continue
+        visible_count += 1
+        bool_failed = (
             not v.passed
             or not v.thumb_and_fingers_valid
             or not v.nails_and_knuckles_valid
             or not v.natural_grip
-            or v.score < hard_min
         )
-        if anatomy_bad:
+        eff_score = min(v.score, max(0.0, hard_min - 0.15)) if bool_failed else v.score
+        scores.append(eff_score)
+        if bool_failed or eff_score < hard_min:
             parts: list[str] = []
             if v.issue:
                 parts.append(v.issue)
@@ -1311,14 +1318,17 @@ def hand_crop_check(
                 if not v.natural_grip:
                     parts.append("unnatural or cramped grip")
                 if not parts:
-                    parts.append(f"score {v.score:.2f} below {hard_min:.2f}")
+                    parts.append(f"score {eff_score:.2f} below {hard_min:.2f}")
             failures.append(f"hand {idx} ({v.handedness}/{v.surface}): {', '.join(parts)}")
             if v.fix:
                 fixes.append(v.fix)
 
+    if visible_count == 0:
+        return skipped("hand_anatomy_crop", "no visible hands in detected crops")
+
     min_score = round(min(scores), 4)
     metrics = {
-        "hand_crops_checked": float(len(verdicts)),
+        "hand_crops_checked": float(visible_count),
         "hand_crops_failed": float(len(failures)),
         "min_hand_score": min_score,
     }
@@ -1331,14 +1341,16 @@ def hand_crop_check(
             score=min_score,
             metrics=metrics,
         )
-    fix_hint = (
-        "; ".join(dict.fromkeys(fixes))
-        if fixes
+    default_fix = (
+        "Repair hands in place with clean finger separation, anatomically placed thumb, "
+        "and consistent natural digit structure."
+        if stylized
         else (
             "Repair hands in place with five clearly separated natural fingers, anatomically "
             "placed thumb, distinct knuckles, and nails only on the backs of the fingers."
         )
     )
+    fix_hint = "; ".join(dict.fromkeys(fixes)) if fixes else default_fix
     return CheckResult(
         name="hand_anatomy_crop",
         status=CheckStatus.FAILED,

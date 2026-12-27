@@ -308,9 +308,20 @@ class ImageQC:
         self._remote_local_qc = remote_local_qc
         self._local_fallback = local_fallback
         self._hand_detector = hand_detector
+        self._owns_hand_detector = hand_detector is None
         self._hand_detector_lock = threading.Lock()
         self._ref_face_cache: dict[tuple[str, int, int], bool] = {}
         self._ref_face_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Release any internally-owned hand detector resources."""
+        with self._hand_detector_lock:
+            detector = self._hand_detector if self._owns_hand_detector else None
+            if self._owns_hand_detector:
+                self._hand_detector = None
+        closer = getattr(detector, "close", None)
+        if callable(closer):
+            closer()
 
     def _reference_has_detectable_face(self, reference_image: Path | None) -> bool | None:
         """Probe whether the active face detector recognizes a face on the locked reference image.
@@ -653,7 +664,11 @@ class ImageQC:
             mirror_hard=self._qc.mirror_qc_hard,
             trademark_hard=self._qc.trademark_bleed_hard,
         )
-        if self._cfg.hand_crop_check and (shot.type.shows_singer or eff_compiled.is_hands_detail):
+        if (
+            self._cfg.hand_crop_check
+            and (shot.type.shows_singer or eff_compiled.is_hands_detail)
+            and (not eff_compiled.is_silhouette or eff_compiled.is_hands_detail)
+        ):
             vision_already_failed = self._qc.skip_vision_on_hard_fail and any(
                 c.status is CheckStatus.FAILED
                 and c.hard
@@ -662,7 +677,16 @@ class ImageQC:
                 )
                 for c in checks
             )
-            if vision_already_failed:
+            if self._vision is None:
+                checks.append(skipped("hand_anatomy_crop", "no vision judge configured"))
+            elif self._vision.disabled_reason:
+                checks.append(
+                    skipped(
+                        "hand_anatomy_crop",
+                        f"vision judge disabled: {self._vision.disabled_reason}",
+                    )
+                )
+            elif vision_already_failed:
                 checks.append(
                     skipped(
                         "hand_anatomy_crop",
@@ -675,22 +699,29 @@ class ImageQC:
                 with self._hand_detector_lock:
                     if self._hand_detector is None:
                         self._hand_detector = MediaPipeHandDetector(
-                            max_hands=self._cfg.hand_crop_max_crops
+                            max_hands=min(8, max(4, self._cfg.hand_crop_max_crops))
                         )
+                        self._owns_hand_detector = True
                     detector = self._hand_detector
                 hand_boxes = detector.detect(image)
+                stylized_hands = (
+                    _uses_stylized_proportions(manifest, shot)
+                    or manifest.visual_bible.is_realistic_style is False
+                    or _has_nonhuman_face(manifest, shot)
+                )
                 checks.append(
                     hand_crop_check(
                         self._vision,
                         image,
                         hand_boxes,
-                        stylized=_uses_stylized_proportions(manifest, shot),
+                        stylized=stylized_hands,
                         hard=self._cfg.hand_crop_hard,
                         hard_min=min(1.0, self._cfg.hand_crop_hard_min + margin),
                         min_box_px=self._cfg.hand_crop_min_box_px,
                         max_crops=self._cfg.hand_crop_max_crops,
                         transient_retries=self._qc.vision_transient_retries,
                         fallback_full_frame=eff_compiled.is_hands_detail,
+                        unavailable_reason=getattr(detector, "unavailable_reason", None),
                     )
                 )
         # Soften borderline oversize face_framing (WIDE/MEDIUM/MEDIUM_CLOSE) when Vision QC

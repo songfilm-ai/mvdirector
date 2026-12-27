@@ -1013,7 +1013,14 @@ def _is_prompt_failure_check(check: CheckResult) -> bool:
 
 
 _REPAIRABLE_STILL_CHECKS = frozenset(
-    {"vision_spec", "vision_artifacts", "no_people", "vision_character", "vision_trademark"}
+    {
+        "vision_spec",
+        "vision_artifacts",
+        "no_people",
+        "vision_character",
+        "vision_trademark",
+        "hand_anatomy_crop",
+    }
 )
 _REPAIRABLE_CHARACTER_MIN_SCORE = 0.25
 _PLATEAU_MIN_SCORE_GAIN = 0.03

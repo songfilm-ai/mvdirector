@@ -105,13 +105,19 @@ def crop_hand_boxes(
         isinstance(min_box_px, bool)
         or isinstance(max_crops, bool)
         or isinstance(pad_ratio, bool)
+        or isinstance(dedup_iou, bool)
         or not math.isfinite(pad_ratio)
+        or not math.isfinite(dedup_iou)
         or pad_ratio < 0.0
+        or dedup_iou <= 0.0
+        or dedup_iou > 1.0
         or max_crops < 1
     ):
         return []
 
     img_h, img_w = int(image.shape[0]), int(image.shape[1])
+    min_side = max(1, int(min_box_px))
+    min_short_side = max(8, min_side // 4)
     clamped: list[HandBox] = []
     for box in boxes:
         x1 = max(0, min(img_w, int(box.x1)))
@@ -121,10 +127,18 @@ def crop_hand_boxes(
         if x2 <= x1 or y2 <= y1:
             continue
         cbox = HandBox(x1=x1, y1=y1, x2=x2, y2=y2, confidence=box.confidence, source=box.source)
-        if cbox.max_side >= max(1, int(min_box_px)):
+        if cbox.max_side >= min_side and min(cbox.width, cbox.height) >= min_short_side:
             clamped.append(cbox)
 
-    clamped.sort(key=lambda b: (b.area, b.confidence or 0.0), reverse=True)
+    def _sort_key(b: HandBox) -> tuple[int, float]:
+        conf = (
+            float(b.confidence)
+            if (b.confidence is not None and math.isfinite(float(b.confidence)))
+            else -1.0
+        )
+        return (b.area, conf)
+
+    clamped.sort(key=_sort_key, reverse=True)
     kept: list[HandBox] = []
     for cand in clamped:
         if any(_box_iou(cand, prev) >= dedup_iou for prev in kept):
@@ -159,7 +173,8 @@ class MediaPipeHandDetector:
         *,
         model_path: Path | None = None,
         max_hands: int = 4,
-        min_confidence: float = 0.35,
+        min_confidence: float = 0.45,
+        require_available: bool = False,
     ) -> None:
         self._model_path = model_path
         self._max_hands = max(1, min(8, int(max_hands)))
@@ -167,6 +182,17 @@ class MediaPipeHandDetector:
         self._lock = threading.Lock()
         self._landmarker: Any = None
         self._unavailable_reason: str | None = None
+        self._closed = False
+        if require_available and self._ensure_landmarker() is None:
+            raise DependencyMissing(
+                self._unavailable_reason or "mediapipe HandLandmarker unavailable"
+            )
+
+    def __enter__(self) -> MediaPipeHandDetector:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @property
     def unavailable_reason(self) -> str | None:
@@ -175,6 +201,8 @@ class MediaPipeHandDetector:
 
     def _ensure_landmarker(self) -> Any | None:
         with self._lock:
+            if self._closed:
+                return None
             if self._landmarker is not None:
                 return self._landmarker
             if self._unavailable_reason is not None:
@@ -186,6 +214,7 @@ class MediaPipeHandDetector:
                 _ = mp.Image, mp.ImageFormat, vision.HandLandmarker, vision.HandLandmarkerOptions
             except (ImportError, AttributeError) as exc:
                 self._unavailable_reason = f"mediapipe HandLandmarker unavailable: {exc}"
+                log.warning("Hand-crop detector disabled: %s", self._unavailable_reason)
                 return None
 
             def _create(resolved: Path) -> Any:
@@ -213,15 +242,20 @@ class MediaPipeHandDetector:
     def detect(self, image: np.ndarray) -> list[HandBox]:
         if not _validate_rgb_image(image):
             return []
-        landmarker = self._ensure_landmarker()
-        if landmarker is None:
+        if self._ensure_landmarker() is None:
             return []
         import mediapipe as mp
 
         rgb = np.ascontiguousarray(image, dtype=np.uint8)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         with self._lock:
-            result = landmarker.detect(mp_img)
+            if self._closed or self._landmarker is None:
+                return []
+            try:
+                result = self._landmarker.detect(mp_img)
+            except (RuntimeError, ValueError) as exc:
+                log.warning("Hand-crop detector failed on frame: %s", exc)
+                return []
         hand_lms_list = getattr(result, "hand_landmarks", None) or []
         handedness_list = getattr(result, "handedness", None) or []
         img_h, img_w = int(rgb.shape[0]), int(rgb.shape[1])
@@ -231,10 +265,12 @@ class MediaPipeHandDetector:
             ys = [float(lm.y) * img_h for lm in lms if math.isfinite(float(lm.y))]
             if not xs or not ys:
                 continue
-            x1 = max(0, min(img_w - 1, int(math.floor(min(xs)))))
-            y1 = max(0, min(img_h - 1, int(math.floor(min(ys)))))
-            x2 = max(x1 + 1, min(img_w, int(math.ceil(max(xs)))))
-            y2 = max(y1 + 1, min(img_h, int(math.ceil(max(ys)))))
+            x1 = max(0, min(img_w, int(math.floor(min(xs)))))
+            y1 = max(0, min(img_h, int(math.floor(min(ys)))))
+            x2 = max(0, min(img_w, int(math.ceil(max(xs)))))
+            y2 = max(0, min(img_h, int(math.ceil(max(ys)))))
+            if x2 <= x1 or y2 <= y1:
+                continue
             conf: float | None = None
             if idx < len(handedness_list) and handedness_list[idx]:
                 raw_score = getattr(handedness_list[idx][0], "score", None)
@@ -245,6 +281,7 @@ class MediaPipeHandDetector:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             if self._landmarker is not None:
                 with contextlib.suppress(Exception):
                     self._landmarker.close()

@@ -236,7 +236,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     duplication of a singular focal prop, wrong/severely malformed focal prop geometry, implausible
     prop scale, extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or
     impossible physical containment, impossible vehicle light/steering or backward neck/joint
-    orientation, mirror-reflection pose/identity mismatch, a prominent or foreground unprompted
+    orientation, mirror-reflection pose/identity mismatch or reflection motion lag,
+    pause-test hand-anatomy defect (fused/featureless fingers, palm-side nails, wrong-side thumb,
+    or cramped/unnatural grip), a prominent or foreground unprompted
     animal or extra person, a human body part replacing a described non-human one, or a
     center-face seam) or a cluster of 2+ simultaneous tells MUST be named in 'issues' and
     penalized clearly in artifact_free (<= 0.40) or character_match."""
@@ -538,7 +540,9 @@ Describe concretely:
   contact hovering/clipping, lockstep crowds, shadow pops, waxy plastic skin, extra handheld props,
   prop-to-prop fusion, unrequested prop duplication, implausible prop scale, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors/wheels/halves or
-  floating seats outside a vehicle), or mirror-reflection pose/identity mismatches, plus
+  floating seats outside a vehicle), mirror-reflection pose/identity mismatches or reflection
+  motion lag, or pause-test hand-anatomy defects (fused/featureless fingers lacking knuckles,
+  palm-side nails, wrong-side thumbs, stub hands, or cramped/unnatural grips), plus
   any typography overlaid on the picture (title cards, opening credits, subtitles, captions, logos,
   watermarks) even when it is clean and legible. Say for each piece of text whether it is overlaid
   on the picture, inherited from the REFERENCE SET PLATE (when a set plate image is provided—such
@@ -588,8 +592,10 @@ Score from 0 to 1:
   of a singular focal prop, wrong/severely malformed focal prop geometry, grossly implausible prop
   scale, extra deformed figures in b-roll, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors, wheels, or halves
-  unless explicitly requested; detached/floating seats outside a cabin), or mirror-reflection
-  pose/identity mismatches. Any observed overlaid typography (title cards, opening credits,
+  unless explicitly requested; detached/floating seats outside a cabin), mirror-reflection
+  pose/identity mismatches or reflection motion lag, or pause-test hand-anatomy defects
+  (fused/featureless fingers, palm-side nails, wrong-side thumbs, or cramped/unnatural grips). Any
+  observed overlaid typography (title cards, opening credits,
   subtitles, captions, logos, watermarks), even clean and legible, MUST score artifact_free <= 0.2
   unless the specification explicitly asks for text. Background signage, posters, whiteboards,
   displays, or fixtures reported as inherited from the REFERENCE SET PLATE are physical location
@@ -1064,6 +1070,7 @@ class HandCropVerdict(BaseModel):
     """Structured 4-point pause-test anatomy trace for one native-resolution hand crop."""
 
     model_config = ConfigDict(extra="ignore")
+    hand_visible: bool = True
     handedness: Literal["left", "right", "unclear"] = "unclear"
     surface: Literal["palm", "back", "side", "unclear"] = "unclear"
     finger_count: int | None = Field(default=None, ge=0, le=12)
@@ -1075,6 +1082,34 @@ class HandCropVerdict(BaseModel):
     issue: str = ""
     fix: str = ""
 
+    @field_validator("handedness", mode="before")
+    @classmethod
+    def _coerce_handedness(cls, value: Any) -> str:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("left", "right", "unclear"):
+                return norm
+        return "unclear"
+
+    @field_validator("surface", mode="before")
+    @classmethod
+    def _coerce_surface(cls, value: Any) -> str:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("palm", "back", "side", "unclear"):
+                return norm
+        return "unclear"
+
+    @field_validator("finger_count", mode="before")
+    @classmethod
+    def _coerce_finger_count(cls, value: Any) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            iv = int(round(float(value)))
+            return iv if 0 <= iv <= 12 else None
+        return None
+
     @field_validator("score", mode="before")
     @classmethod
     def _validate_score(cls, value: Any) -> Any:
@@ -1084,6 +1119,16 @@ class HandCropVerdict(BaseModel):
         if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
             raise ValueError(f"score {fval!r} must be a finite number in [0, 1]")
         return fval
+
+    @field_validator("issue", "fix", mode="before")
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        text = str(value)
+        # Strip non-whitespace ASCII control characters (e.g. NUL, ESC).
+        text = "".join(ch if (ch >= " " and ch != "\x7f") or ch in "\t\n\r" else " " for ch in text)
+        return text
 
     @field_validator("issue", "fix", mode="after")
     @classmethod
@@ -1107,8 +1152,11 @@ a still frame before it enters video generation.
 
 You receive N numbered full-resolution HAND crops (HAND 1 .. HAND N). Trace EVERY hand
 independently and return a 'verdicts' list of length N in exact order (index 0 = HAND 1, etc.).
+Inspect the centered primary hand in each crop; ignore partially visible adjacent hands at crop
+edges. If a crop is a detector false positive containing no actual hand (e.g. fabric, collar,
+hair, or prop only), set 'hand_visible' to false and 'passed' to true.
 
-For each hand, trace all four anatomical checks:
+For each visible hand, trace all four anatomical checks:
 1. handedness: which hand is it ('left', 'right', or 'unclear').
 2. surface: are we seeing the 'palm', the 'back', 'side', or 'unclear'.
 3. thumb_and_fingers_valid & finger_count: verify the thumb sits on the anatomically correct side
@@ -1118,10 +1166,13 @@ For each hand, trace all four anatomical checks:
 4. nails_and_knuckles_valid & natural_grip: check for distinct joints/knuckles and realistic grip
    or surface contact. Nails must appear ONLY on the back of fingers (NEVER on palm pads). Fail
    smooth featureless 'bread-roll' or melted/fused fingers lacking knuckles/structure, cramped or
-   impossibly twisted grips, or objects fused through fingers.
+   impossibly twisted grips, or objects fused through fingers. Exempt gloved/mittened hands and
+   deep backlit silhouettes from requiring visible bare-skin nails or knuckles (still check clean
+   finger separation and silhouette contour).
 
 Set 'passed' to false and score <= 0.40 whenever thumb_and_fingers_valid, nails_and_knuckles_valid,
-or natural_grip fails. Keep 'issue' concrete and 'fix' a short affirmative repair instruction."""
+or natural_grip fails on a visible hand. Keep 'issue' concrete and 'fix' a short affirmative
+repair instruction."""
 
 
 MAX_UNAVAILABLE_IN_A_ROW = 3
@@ -1987,7 +2038,10 @@ class VisionJudge:
                 )
             )
         for idx, crop in enumerate(hand_crops, start=1):
-            content += [text_block(f"HAND {idx}:"), image_block(crop, detail="high")]
+            content += [
+                text_block(f"HAND {idx}:"),
+                image_block(crop, detail="high", max_side=2048),
+            ]
         batch = call_complete_json(
             self._llm,
             system=_HAND_CROP_BATCH_SYSTEM,
