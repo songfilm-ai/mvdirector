@@ -1379,9 +1379,13 @@ def requested_marks(
     """
     raw: list[str] = []
     diegetic = (
-        compiled.diegetic_text
-        if compiled is not None
-        else (shot.spec.diegetic_text if shot.spec is not None else None)
+        None
+        if shot.composited_surface in ("screen", "sign")
+        else (
+            compiled.diegetic_text
+            if compiled is not None
+            else (shot.spec.diegetic_text if shot.spec is not None else None)
+        )
     )
     if diegetic:
         raw.append(diegetic.strip().strip("\"'“”‘’"))
@@ -1889,6 +1893,10 @@ def _build_shot_dynamic_spec(
     mirror_view = mirror_reflection_expectation(shot, eff_compiled.face_visibility)
     if mirror_view:
         lines.append(mirror_physics_rubric(mirror_view, video=eff_kind is AssetKind.VIDEO))
+    if shot.composited_surface is not None:
+        lines.append(
+            composited_surface_rubric(shot.composited_surface, video=eff_kind is AssetKind.VIDEO)
+        )
     explicit_marks = requested_marks(shot, manifest, compiled=eff_compiled)
     if explicit_marks:
         lines.append(
@@ -1921,8 +1929,29 @@ def hero_prop_rubric(names: Sequence[str]) -> str:
     )
 
 
+def composited_surface_rubric(
+    surface: Literal["screen", "mirror", "sign"], *, video: bool = False
+) -> str:
+    """Vision QC rubric for intentionally blank surfaces reserved for post compositing."""
+    temporal = (
+        " Across frames 2 -> N, also fail if flickering text, phantom UI, or stray reflections "
+        "materialize on the blank surface mid-clip."
+        if video
+        else ""
+    )
+    return (
+        f"Reserved blank {surface} surface (post-production compositing): the visible {surface} "
+        "is INTENTIONALLY blank/neutral glass or unmarked surface. Do NOT penalize spec_match or "
+        "artifact_free because the surface is empty/unlit/blank; DO penalize if the generator "
+        f"hallucinated gibberish text, fake UI graphics, or an unwanted figure onto that "
+        f"{surface}.{temporal}"
+    )
+
+
 def mirror_reflection_expectation(shot: Shot, face_visibility: FaceVisibilityMode) -> str:
     """The reflection a mirror-staged shot should show ("" when it is not mirror-staged)."""
+    if shot.composited_surface == "mirror":
+        return ""
     if shot.spec is None or not shot.spec.mirror_staging:
         return ""
     return reflected_view(face_visibility) or ""

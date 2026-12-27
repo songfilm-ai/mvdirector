@@ -588,8 +588,11 @@ def lint_shot_glitches(
     findings: list[GlitchFinding] = []
     found_keys: set[tuple[str, str]] = set()
     # A typed mirror-staged shot gets paired optical staging and a reflection-physics QC check,
+    # and a blank composited mirror intentionally keeps a clean neutral mirror plane for post,
     # so the mirror-avoidance rewrite would only undo a deliberate staging choice.
-    mirror_staged = shot.spec is not None and shot.spec.mirror_staging
+    mirror_staged = shot.composited_surface == "mirror" or (
+        shot.spec is not None and shot.spec.mirror_staging
+    )
     for rule in GLITCH_RULES:
         if rule.lipsync_only and shot.type is not ShotType.LIPSYNC:
             continue
