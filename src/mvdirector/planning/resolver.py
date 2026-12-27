@@ -46,6 +46,7 @@ from mvdirector.models import (
     bound_prose,
     current_motion_facts,
     migrate_legacy_shot,
+    reflected_view,
     sanitize_prompt_text,
 )
 
@@ -289,6 +290,7 @@ class ResolvedShotIntent(StrictModel):
     is_distant_subject: bool = False
     is_overhead_wide: bool = False
     background_crowd_receding: bool = False
+    mirror_reflection_view: str = ""
     background_crowd_silhouetted: bool = False
     is_uninhabited_broll: bool = False
     is_face_obscured: bool = False
@@ -2185,6 +2187,10 @@ def resolve_shot_intent(
             or (shot.type is ShotType.BROLL and framing is Framing.CLOSE_UP)
         )
 
+    mirror_reflection_view = ""
+    if spec.mirror_staging is True and (shot.type.shows_singer or bool(shot.characters)):
+        mirror_reflection_view = reflected_view(face_visibility) or ""
+
     wants_receding_crowd = spec.background_crowd_receding is True
     background_crowd_receding = wants_receding_crowd and allows_receding_rear_crowd(
         shot.type, face_visibility, camera_angle, shot.ots_shoulder or ""
@@ -2272,6 +2278,7 @@ def resolve_shot_intent(
         is_distant_subject=is_distant_subject,
         is_overhead_wide=is_overhead_wide,
         background_crowd_receding=background_crowd_receding,
+        mirror_reflection_view=mirror_reflection_view,
         background_crowd_silhouetted=background_crowd_silhouetted,
         is_uninhabited_broll=is_uninhabited_broll,
         is_face_obscured=is_face_obscured,

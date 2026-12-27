@@ -25,11 +25,14 @@ from mvdirector.models import (
     CameraAnglePreset,
     Character,
     ContinuityMode,
+    FaceVisibilityMode,
     Framing,
     Manifest,
+    MirrorDefect,
     MouthStateMode,
     Shot,
     ShotType,
+    reflected_view,
 )
 from mvdirector.planning.compiled import (
     CompiledAttempt,
@@ -764,6 +767,24 @@ class VisionVerdict(BaseModel):
             if name and name not in names:
                 names.append(name)
         return names[:3]
+
+    mirror_defects: list[MirrorDefect] = Field(default_factory=list)
+
+    @field_validator("mirror_defects", mode="before")
+    @classmethod
+    def _coerce_mirror_defects(cls, value: Any) -> list[MirrorDefect]:
+        if not isinstance(value, list):
+            return []
+        valid: list[MirrorDefect] = []
+        for item in value:
+            raw = item.value if isinstance(item, MirrorDefect) else str(item).strip().lower()
+            try:
+                defect = MirrorDefect(raw.replace(" ", "_").replace("-", "_"))
+            except ValueError:
+                continue
+            if defect not in valid:
+                valid.append(defect)
+        return valid
 
     trademark_bleed: list[str] = Field(default_factory=list)
 
@@ -1664,6 +1685,9 @@ def _build_shot_dynamic_spec(
     hero_props = hero_prop_names(manifest, shot)
     if hero_props:
         lines.append(hero_prop_rubric(hero_props))
+    mirror_view = mirror_reflection_expectation(shot, eff_compiled.face_visibility)
+    if mirror_view:
+        lines.append(mirror_physics_rubric(mirror_view, video=eff_kind is AssetKind.VIDEO))
     explicit_marks = requested_marks(shot, manifest, compiled=eff_compiled)
     if explicit_marks:
         lines.append(
@@ -1690,6 +1714,32 @@ def hero_prop_rubric(names: Sequence[str]) -> str:
         "performer and the surface it rests on must match; only the state named in the "
         "specification may change. List in 'prop_drift' the name of each hero prop whose "
         "geometry, scale or support was reinvented (empty when consistent or not attached)."
+    )
+
+
+def mirror_reflection_expectation(shot: Shot, face_visibility: FaceVisibilityMode) -> str:
+    """The reflection a mirror-staged shot should show ("" when it is not mirror-staged)."""
+    if shot.spec is None or not shot.spec.mirror_staging:
+        return ""
+    return reflected_view(face_visibility) or ""
+
+
+def mirror_physics_rubric(expected_view: str, *, video: bool) -> str:
+    """Reflection-physics audit appended to a mirror-staged shot's judge specification."""
+    motion = (
+        ", reflection_motion_decoupled (the reflection freezes, lags, vanishes or moves "
+        "differently from the performer in frames 2 -> N)"
+        if video
+        else ""
+    )
+    return (
+        "Mirror & reflection physics audit: the performer stands in front of a mirror and the "
+        f"glass should show {expected_view}, left-right reversed. In 'mirror_defects' list each "
+        "that applies: missing_reflection (the glass the performer faces shows no reflection of "
+        "them), subject_inside_mirror (the performer is rendered inside the mirror frame instead "
+        "of standing before it), reflection_pose_mismatch (the reflected pose or angle "
+        f"contradicts the performer's){motion}. Use an empty list when the reflection is "
+        "physically consistent."
     )
 
 

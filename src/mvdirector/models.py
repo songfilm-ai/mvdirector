@@ -1425,6 +1425,30 @@ class FaceVisibilityMode(str, Enum):
     NONE = "none"
 
 
+class MirrorDefect(str, Enum):
+    """Typed reflection-physics failure a vision judge reports on a mirror-staged shot."""
+
+    MISSING_REFLECTION = "missing_reflection"
+    SUBJECT_INSIDE_MIRROR = "subject_inside_mirror"
+    REFLECTION_POSE_MISMATCH = "reflection_pose_mismatch"
+    REFLECTION_MOTION_DECOUPLED = "reflection_motion_decoupled"
+
+
+_REFLECTED_VIEW: dict[FaceVisibilityMode, str] = {
+    FaceVisibilityMode.REAR: "their face, seen from the front",
+    FaceVisibilityMode.THREE_QUARTER: "their face in three-quarter view, turned the opposite way",
+    FaceVisibilityMode.PROFILE: "their other profile, facing the opposite direction",
+    FaceVisibilityMode.FRONTAL: "the back of their head and shoulders",
+    FaceVisibilityMode.SILHOUETTE: "the same dark silhouette",
+    FaceVisibilityMode.OBSCURED: "the same partly hidden pose",
+}
+
+
+def reflected_view(face_visibility: FaceVisibilityMode) -> str | None:
+    """What a plane mirror shows of a subject posed ``face_visibility`` to camera."""
+    return _REFLECTED_VIEW.get(face_visibility)
+
+
 class MouthStateMode(str, Enum):
     """Typed performer mouth state for v2.0 hybrid ShotSpec."""
 
@@ -1694,6 +1718,15 @@ class ShotSpec(StrictModel):
         ),
     )
 
+    mirror_staging: bool = Field(
+        default=False,
+        description=(
+            "Typed flag: the performer stands before, faces or touches a mirror or large "
+            "reflective surface, so prompts pair the foreground pose with its reflection and "
+            "vision QC checks reflection physics."
+        ),
+    )
+
     @field_validator(
         "smile_intended",
         "is_tight_insert",
@@ -1707,7 +1740,9 @@ class ShotSpec(StrictModel):
             return None
         return _reject_non_bool(value, info)
 
-    @field_validator("background_crowd_receding", "lighting_override_user_owned", mode="before")
+    @field_validator(
+        "background_crowd_receding", "mirror_staging", "lighting_override_user_owned", mode="before"
+    )
     @classmethod
     def _check_background_crowd_receding(cls, value: Any, info: ValidationInfo) -> bool:
         return _reject_non_bool(value, info)
@@ -1726,6 +1761,8 @@ class ShotSpec(StrictModel):
                 data.pop(key, None)
         if not self.background_crowd_receding:
             data.pop("background_crowd_receding", None)
+        if not self.mirror_staging:
+            data.pop("mirror_staging", None)
         if not self.lighting_override_user_owned:
             data.pop("lighting_override_user_owned", None)
         return data

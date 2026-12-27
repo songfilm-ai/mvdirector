@@ -768,6 +768,7 @@ class ShotCreative(_Reply):
     is_flashback: bool = False
     allow_cuts: bool = False
     background_crowd_receding: bool = False
+    mirror_staging: bool = False
     props: list[str] = Field(default_factory=list)
     camera_angle: CameraAnglePreset | None = None
     camera_side: Literal["", "left", "center", "right"] = ""
@@ -808,7 +809,7 @@ class ShotCreative(_Reply):
                     cleaned[ks] = vs
         return cleaned
 
-    @field_validator("is_flashback", "background_crowd_receding", mode="before")
+    @field_validator("is_flashback", "background_crowd_receding", "mirror_staging", mode="before")
     @classmethod
     def _coerce_shot_flashback(cls, value: object) -> bool:
         if isinstance(value, bool):
@@ -9034,6 +9035,7 @@ def _apply_creative(
         smile_intended=smile_intended,
         is_tight_insert=is_tight_insert,
         background_crowd_receding=background_crowd_receding,
+        mirror_staging=bool(creative.mirror_staging and parsed_vis is not FaceVisibilityMode.NONE),
     )
     if reported_facts is not None and shot.spec is not None:
         # Stamp against the stored (validated) prose so the fingerprint matches exactly.

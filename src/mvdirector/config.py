@@ -1989,6 +1989,14 @@ class QCConfig(_Section):
             "(weight 0) and only reported until calibrated."
         ),
     )
+    mirror_qc_hard: bool = Field(
+        default=False,
+        description=(
+            "Make the vision_mirror check (reflection-physics defects named by the vision judge "
+            "on mirror-staged shots) a hard structural failure. Off by default: the check is "
+            "advisory (weight 0) and only reported until calibrated."
+        ),
+    )
     trademark_bleed_hard: bool = Field(
         default=False,
         description=(

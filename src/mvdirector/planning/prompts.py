@@ -100,8 +100,8 @@ Structured fields you MUST populate accurately:
   only — never performer framing, character blocking, or performance action verbs.
 - visual_bible.palette: describe color and tonal relationships only — never cast garments,
   wardrobe items, or specific props and instruments.
-- visual_bible.is_realistic_style: true for live-action/photographic styles, false for animation,
-  illustration, puppetry, or stylized art.
+- visual_bible.is_realistic_style: true for live-action/photographic styles, false for animation or
+  stylized art.
 - visual_bible.lighting_polarity: choose the closest typed lighting polarity for the project.
 - settings[]: design 2-6 distinct, memorable locations matching the song's chapters (never cram
   indoor rooms into an exterior set; when a section's lyrics establish its own interior or exterior
@@ -119,30 +119,27 @@ Structured fields you MUST populate accurately:
     outer hull and full interior of an enclosed vehicle/building), and describe ONLY empty
     physical architecture, terrain, and fixed set dressing inside that vantage — never people,
     crowds, performers, or character blocking.
-- props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe
-  paper, books, or placards affirmatively as clean unmarked pages, blank covers, or weathered
-  plain leather/cloth (avoid child-like scribbles, readable text, or handwriting) unless readable
-  text is strictly central. Set is_plural=true for pairs/sets (gloves, boots, earrings,
-  drumsticks, glasses). A prop that transforms on screen lists states[] earliest first (id plus
-  a one-line look, e.g. intact, igniting, ash).
+- props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe paper,
+  books, or placards as clean unmarked pages or blank covers (no scribbles, readable text, or
+  handwriting) unless readable text is central. Set is_plural=true for pairs/sets (gloves, boots,
+  earrings, drumsticks, glasses). A transforming prop lists states[] earliest first (id plus
+  one-line look, e.g. intact, igniting, ash).
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
 - rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
   policy-trigger phrasing).
-- characters: create original fictional personas with consistent appearance, ONE locked apparent
-  age (never depict or label a character as a real living or historical person, and never span
-  decades on one sheet), invariants (ONLY permanent physical traits retained across ALL wardrobe
-  states — scars, freckles, eye color, tattoos, base hair/build; never habitual gestures; put
-  rings, hand tattoos and nail art in hand_invariants instead), and distinct wearable wardrobe
-  states (describe ONLY wearable clothing/accessories — never furniture, beds, or scene staging;
-  list removable headwear, hair ornaments, eyewear, jewelry, or outerwear worn only in a subset
-  of states in wardrobe[].accessories, never in invariants). List the primary
-  lead vocalist FIRST and match cast count to the song's vocalists (use anonymous background
-  crowds in shots rather than extra named characters unless distinct co-vocalists/co-stars are
-  needed).
+- characters: create original fictional personas with consistent appearance, ONE locked apparent age
+  (never depict or label a character as a real living or historical person, and never span decades
+  on one sheet), invariants (ONLY permanent physical traits retained across ALL wardrobe states —
+  scars, freckles, eye color, tattoos, base hair/build; never habitual gestures; put rings, hand
+  tattoos and nail art in hand_invariants instead), and distinct wearable wardrobe states (describe
+  ONLY wearable clothing/accessories — never furniture, beds, or scene staging; list removable items
+  (headwear, hair ornaments, eyewear, jewelry, outerwear) worn in only some states in
+  wardrobe[].accessories, never in invariants). List the primary lead vocalist FIRST and match cast
+  count to the song's vocalists (use anonymous crowds rather than extra named characters unless
+  co-vocalists/co-stars are needed).
 - section_beats: mark flashback or memory beats with is_flashback=true where appropriate.
-- Keep every description tight and concrete (1-2 sentences per field, 1-2 wardrobe states per
-  character, concise section_beats).
+- Keep descriptions tight (1-2 sentences per field, 1-2 wardrobe states per character).
 - Write all visual descriptions in English.
 
 Return strictly valid JSON matching the requested schema."""
@@ -173,50 +170,47 @@ concise creative scene/action detail.
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
    consecutive shots (avoid back-to-back identical framings on the same character). Lip-sync shots
-   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed.
-   Reserve bulky waist-, hip-, or floor-level carried props for medium or wide shots rather than
-   close_up/medium_close lip-sync frames, never place a second prop-carrying figure directly beside
-   the lead's shoulder in close_up or medium_close portraits, keep each shot's wardrobe tag aligned
-   with the garments described in still_scene, and specify grounded floor/deck/walkway footing
-   beside railings or parapets (never "paces the rail" or "walks the ledge"). If a
-   shot lists required_framing (coverage take), keep that exact framing. Match each shot's setting
-   to its lyric's location and time of day, advancing across planned chapter locations rather than
-   parking consecutive verses on one set while another planned set goes unused. In close-ups,
-   describe rain-damp skin or mist on shoulders rather than literal liquid streams dripping off a
-   beard or chin. Keep architectural B-roll outer left/right frame edges unobstructed by flush
-   foreground pillars or columns, and when staging stair ascents pair camera_angle=high_angle with
-   upper-landing perspective when upward travel direction needs clear reading.
+   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed. Keep
+   bulky waist-, hip-, or floor-level props to medium or wide shots, never place a second
+   prop-carrying figure directly beside the lead's shoulder in close_up or medium_close portraits,
+   keep each shot's wardrobe tag aligned with the garments described in still_scene, and specify
+   grounded floor/deck/walkway footing beside railings or parapets (never "paces the rail" or "walks
+   the ledge"). If a shot lists required_framing (coverage take), keep that exact framing.
+   Match each shot's setting to its lyric's location and time of day, using every planned chapter
+   location rather than parking consecutive verses on one set. In close-ups, show rain as damp skin
+   or mist, never streams dripping off a beard or chin. Keep architectural B-roll outer left/right
+   frame edges unobstructed by flush foreground pillars or columns, and stage stair ascents with
+   camera_angle=high_angle from the upper landing.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
    worms_eye.
 3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
    pan_right, tilt_up, tilt_down, track_lateral, orbit, handheld_subtle, crane_rise, crane_drop).
    On stationary lip-sync profiles, use static.
 4. face_visibility: frontal, three_quarter, profile, rear, silhouette, obscured, hands_detail, or
-   none (for b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots
-   that stage a background crowd or procession moving away in the same direction (leave false on
-   concert audiences, bystanders, confronting/facing crowds, or OTS shots).
+   none (for b-roll). Set background_crowd_receding=true ONLY on non-OTS rear-view singer shots that
+   stage a background crowd or procession moving away in the same direction (false for audiences,
+   bystanders, facing crowds, or OTS shots). Set mirror_staging=true when a performer faces or
+   touches a mirror/reflective surface; prefer three_quarter or rear on non-lipsync shots (keep
+   frontal/three_quarter on lipsync shots); omit non-essential mirrors.
 5. still_scene: <= 40 words describing subject pose, expression, blocking, and focal prop
    interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
    lighting polarity inside still_scene.
 6. motion_action: <= 25 words describing ONE continuous physical action matching the song's actual
-   energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves
-   ("camera orbits", "locked-off camera", "gentle lateral glide") or mouth-state instructions inside
-   motion_action — typed fields render those cleanly without contradiction. NEVER quote or cite
-   lyric words or phrases inside motion_action (e.g., never write "on 'word'" or "during 'phrase'");
-   cue timing by musical beat or phrasing instead so video generation does not act out a quoted word
-   literally. Scale motion complexity to shot duration: on
-   ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium
-   framing and write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential
-   phases or slow extended camera travel. On close_up/medium_close vocal shots default to composed
-   stillness: hands relaxed and out of frame, no rhythmic hand chops or garment fiddling; keep a
-   deliberate gesture for an occasional accent beat only.
+   energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
+   orbits", "locked-off camera", "gentle lateral glide") or mouth-state instructions inside
+   motion_action. NEVER quote or cite lyric words inside motion_action (never "on 'word'"); cue
+   timing by musical beat or phrasing so video never acts out a quoted word. Scale motion complexity
+   to shot duration: on ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up,
+   medium_close, or medium framing and write ONE concise instantaneous beat (<= 15 words, 1
+   sentence) with no sequential phases or slow extended camera travel. On close_up/medium_close
+   vocal shots default to composed stillness: hands relaxed and out of frame, no rhythmic hand chops
+   or garment fiddling; keep a deliberate gesture for an occasional accent beat only.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
-   diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
-   flashback shots, populate character_wardrobes for multi-character wardrobe states, set
-   prop_states {prop id: state id} whenever a transforming prop is shown (never an earlier state
-   than already shown, except in flashbacks), leave smile_intended null by default (set true for
-   an intentional visible smile/grin on a vocal shot, false for a suppressed/forbidden smile such
-   as fighting back a smile), and write visual descriptions in English.
+   diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on flashback
+   shots, populate character_wardrobes for multi-character wardrobe states, set prop_states {prop
+   id: state id} on shots showing a transforming prop (never an earlier state except in flashbacks),
+   leave smile_intended null unless a vocal shot intends a visible smile (true) or a suppressed one
+   (false), and write visual descriptions in English.
 8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
    framing and mouth checks.
 
