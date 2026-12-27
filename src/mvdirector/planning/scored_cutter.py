@@ -1341,8 +1341,10 @@ def auto_transition_seconds(
     genre_key = (genre or "").strip().lower()
     if kind == "flash":
         return round(max(0.10, min(0.25, 0.30 * beat_s)), 3)
-    if kind == "whip":
+    if kind in ("whip", "whip_right"):
         return round(max(0.15, min(0.35, 0.45 * beat_s)), 3)
+    if kind == "dip_black":
+        return round(max(0.25, min(0.80, 0.75 * beat_s)), 3)
     if kind == "blend":
         if genre_key == "ballad":
             return round(max(0.35, min(1.00, 1.25 * beat_s)), 3)

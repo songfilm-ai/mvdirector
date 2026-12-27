@@ -658,7 +658,16 @@ class VideoConfig(_Section):
             "shots during assembly (clean-room concept inspired by ComfyUI-Sonder-Editor)."
         ),
     )
-    transition: Literal["cut", "blend", "whip", "flash"] = Field(
+    same_set_color_match: bool = Field(
+        default=False,
+        description=(
+            "Normalize exposure and white balance across generated clips sharing the same "
+            "setting toward that set's median-luminance clean clip before global grading "
+            "(leaves live-action footage, CONTINUE boundary matches, and grade-salvaged takes "
+            "untouched)."
+        ),
+    )
+    transition: Literal["cut", "blend", "whip", "whip_right", "flash", "dip_black"] = Field(
         default="cut",
         description=(
             "Standard-mode transition between shots; non-'cut' values borrow spare tail handle "
@@ -671,6 +680,16 @@ class VideoConfig(_Section):
         le=1.0,
         allow_inf_nan=False,
         description="Overlap duration in seconds for beat-preserving xfade transitions.",
+    )
+    section_transition: Literal[
+        "none", "auto", "blend", "dip_black", "whip", "whip_right", "flash"
+    ] = Field(
+        default="none",
+        description=(
+            "Optional transition applied at structural song-section boundaries while keeping "
+            "intra-section cuts hard ('none' disables; 'auto' picks dip_black, flash, whip, or "
+            "blend from section energy and genre)."
+        ),
     )
     color_grade: Literal[
         "none",
@@ -696,6 +715,26 @@ class VideoConfig(_Section):
         le=25.0,
         allow_inf_nan=False,
         description="Optional subtle film grain strength applied during assembly (0 disables).",
+    )
+    halation_strength: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional subtle warm highlight halation bloom applied post-concat in RGB space "
+            "(0 disables)."
+        ),
+    )
+    static_micro_push: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.10,
+        allow_inf_nan=False,
+        description=(
+            "Optional smooth cosine-eased centered push-in zoom ratio (e.g. 0.04 for 100% -> "
+            "104%) applied at assembly to eligible static-camera video clips (0 disables)."
+        ),
     )
     strip_metadata: bool = Field(
         default=True,
@@ -947,6 +986,8 @@ class VideoConfig(_Section):
         "audio_vae_offset_seconds",
         "transition_seconds",
         "film_grain",
+        "halation_strength",
+        "static_micro_push",
         "assembly_workers",
         "assembly_intercut_min_intensity",
         "assembly_intercut_anticipation_frames",

@@ -2166,6 +2166,13 @@ _SHORT_HARD_CUT_HEAD_FRACTION = 0.15
 _SHORT_HARD_CUT_MIN_HEAD_SECONDS = 0.10
 
 
+def _is_section_boundary_for_handles(curr_section: str | None, next_section: str | None) -> bool:
+    """True when adjacent shots cross base song sections (ignoring ``': <singer>'`` suffixes)."""
+    a = (curr_section or "").split(":", 1)[0].strip().lower()
+    b = (next_section or "").split(":", 1)[0].strip().lower()
+    return bool(a and b and a != b)
+
+
 def _shot_handles(
     duration: float,
     handle_seconds: float,
@@ -2173,13 +2180,14 @@ def _shot_handles(
     transition_in: str | None = None,
     transition_out: str | None = None,
     default_transition: str = "cut",
+    keep_tail_handle: bool = False,
 ) -> tuple[float, float]:
     """Compute ``(head_handle, tail_handle)`` in seconds, trimming waste on short hard cuts.
 
-    Non-cut transitions (``blend``, ``flash``, ``whip``) always retain full ``handle_seconds``
-    on their active side so assembly crossfades never starve. Short hard-cut shots (< 1.5 s)
-    scale the head handle down and drop the unused tail handle to avoid generating excessive
-    throwaway frames.
+    Non-cut transitions (``blend``, ``flash``, ``whip``, ``whip_right``, ``dip_black``) and
+    section-transition boundaries always retain full ``handle_seconds`` on their active side so
+    assembly crossfades never starve. Short hard-cut shots (< 1.5 s) scale the head handle down
+    and drop the unused tail handle to avoid generating excessive throwaway frames.
     """
     base = max(0.0, float(handle_seconds))
     if base <= 0.0 or duration >= _SHORT_HARD_CUT_SECONDS:
@@ -2197,7 +2205,7 @@ def _shot_handles(
             ),
         )
     )
-    tail = base if eff_out != "cut" else 0.0
+    tail = base if (keep_tail_handle or eff_out != "cut") else 0.0
     return head, tail
 
 
@@ -2214,13 +2222,20 @@ def _timed_shots(
     )
     for index, seg in enumerate(segments):
         shot_id = f"s{index + 1:03d}"
-        next_trans = segments[index + 1].transition if index + 1 < len(segments) else "cut"
+        next_seg = segments[index + 1] if index + 1 < len(segments) else None
+        next_trans = next_seg.transition if next_seg is not None else "cut"
+        keep_tail = (
+            video.section_transition != "none"
+            and next_seg is not None
+            and _is_section_boundary_for_handles(seg.section, next_seg.section)
+        )
         head_h, tail_h = _shot_handles(
             seg.duration,
             video.handle_seconds,
             transition_in=seg.transition,
             transition_out=next_trans,
             default_transition=video.transition,
+            keep_tail_handle=keep_tail,
         )
         slice_start = max(0.0, seg.start - head_h)
         slice_end = min(analysis.duration, seg.end + tail_h)
@@ -10589,13 +10604,22 @@ def _retime_shots_for_section_asl(
         return
     for idx, shot in enumerate(new_shots):
         shot_id = f"s{idx + 1:03d}"
-        next_trans = new_shots[idx + 1].transition_in if idx + 1 < len(new_shots) else "cut"
+        next_shot = new_shots[idx + 1] if idx + 1 < len(new_shots) else None
+        next_trans = next_shot.transition_in if next_shot is not None else "cut"
+        keep_tail = (
+            video.section_transition != "none"
+            and next_shot is not None
+            and next_shot.continuity is not ContinuityMode.CONTINUE
+            and not (shot.end_frame_path or shot.requires_first_last_frame)
+            and _is_section_boundary_for_handles(shot.section, next_shot.section)
+        )
         head_h, tail_h = _shot_handles(
             shot.duration,
             video.handle_seconds,
             transition_in=shot.transition_in,
             transition_out=next_trans,
             default_transition=video.transition,
+            keep_tail_handle=keep_tail,
         )
         slice_start = max(0.0, shot.start - head_h)
         slice_end = min(analysis.duration, shot.end + tail_h)
