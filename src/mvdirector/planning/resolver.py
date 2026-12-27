@@ -2067,9 +2067,11 @@ def resolve_shot_intent(
     )
     set_scale_bounds = set_design.scale_bounds.strip() if set_design else ""
     bible_scale = manifest.visual_bible.scale_intimate_to_massive
-    # Gate monumental exterior depth cues so intimate interiors (is_exterior is False) never
-    # receive atmospheric haze & vast depth contradicting their scale_bounds.
-    allow_monumental_env = set_design is None or set_design.is_exterior is not False
+    # Gate monumental exterior depth cues so interiors never receive atmospheric haze & vast
+    # depth contradicting their scale_bounds. A set with no is_exterior flag uses the same
+    # inference as the rest of the resolver (name/description), so an unflagged "workshop" set
+    # stays intimate.
+    allow_monumental_env = set_design is None or is_exterior
     monumental_scale = bool(
         bible_scale is not None
         and bible_scale >= 0.7

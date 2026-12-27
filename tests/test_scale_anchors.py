@@ -364,3 +364,38 @@ def test_hero_prop_rubric_respects_project_visual_style() -> None:
     assert "project's visual style" in text
     assert "real-world" not in text
     assert "oversized/undersized" in text
+
+
+def test_monumental_scale_infers_unflagged_interiors_and_keeps_inferred_exteriors() -> None:
+    """Review fix: an is_exterior=None set is classified by name/description, not as exterior."""
+    shot = Shot(
+        id="s001",
+        index=0,
+        start=0.0,
+        end=4.0,
+        audio_slice=AudioSlice(
+            path="assets/audio_slices/s001.wav", start=0.0, end=4.0, head_handle=0.0
+        ),
+        num_frames=97,
+        type=ShotType.PERFORMANCE,
+        framing=Framing.WIDE,
+        setting="Workshop",
+        still_prompt="Mara stands beside the workbench.",
+        motion_prompt="She lifts her gaze slowly.",
+    )
+    unflagged = _base_manifest(is_exterior=None, scale_intimate_to_massive=0.92)
+    resolved = resolve_shot_intent(unflagged, shot, context=ResolveContext())
+    assert resolved.monumental_scale is False
+    assert "vast spatial depth" not in render_still_prompt_with_report(resolved)[0]
+
+    outdoor = _base_manifest(is_exterior=None, scale_intimate_to_massive=0.92)
+    outdoor.visual_bible.settings[0].description = "A vast open desert canyon under the sky."
+    resolved_out = resolve_shot_intent(outdoor, shot, context=ResolveContext())
+    assert resolved_out.monumental_scale is True
+
+
+def test_hero_prop_rubric_exempts_deliberately_stylized_scale() -> None:
+    from mvdirector.qc.vision import hero_prop_rubric
+
+    text = hero_prop_rubric(["compass"])
+    assert "deliberately stylized or exaggerated" in text

@@ -116,12 +116,13 @@ Structured fields you MUST populate accurately:
   * Realistic styles: shootable real-world scale (finite objects, natural depth, no endless
     identical rows), fixed landmarks on one screen side.
   * description, scale_bounds & set_dressing: ONE camera vantage (interior OR exterior, never
-    mixing hull and interior), lock room/fixture proportions in scale_bounds, and describe empty
-    architecture and fixed dressing only — never people or blocking.
+    mixing outer hull and full interior of an enclosed vehicle/building), lock room/fixture
+    proportions in scale_bounds, and describe empty architecture and fixed dressing only — never
+    people, crowds, performers, or character blocking.
 - props[]: up to 3 concrete, physically grounded hero props with material and comparative
   scale_anchor (size vs. hand/body). Keep paper/books unmarked (no child-like scribbles or text)
-  unless text is central. Set is_plural=true for pairs/sets (gloves, boots, drumsticks).
-  Transforming props list states[] earliest first.
+  unless text is central. Set is_plural=true for pairs/sets (gloves, boots, earrings, drumsticks,
+  glasses). Transforming props list states[] earliest first (e.g. intact, igniting, ash).
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
 - rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
