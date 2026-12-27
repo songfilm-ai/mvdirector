@@ -1732,6 +1732,50 @@ class ImageQCConfig(_Section):
     vision_hard_min: float = Field(default=0.50, ge=0.0, le=1.0)
     vision_spec_hard_min: float = Field(default=0.70, ge=0.0, le=1.0)
     vision_character_hard_min: float = Field(default=0.40, ge=0.0, le=1.0)
+    hand_crop_check: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Run a native-resolution 100% hand-crop VLM anatomy trace (handedness, palm/back, "
+            "thumb side, finger count, knuckles/nails) on still frames before spending video GPU."
+        ),
+    )
+    hand_crop_hard: bool = Field(
+        default=True,
+        strict=True,
+        description="Treat a failed 100% hand-crop anatomy trace as a hard still QC gate.",
+    )
+    hand_crop_hard_min: float = Field(
+        default=0.60,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Minimum per-hand anatomy score required to pass hand_anatomy_crop.",
+    )
+    hand_crop_min_box_px: int = Field(
+        default=32,
+        ge=16,
+        le=512,
+        description="Minimum native-pixel hand bounding-box side inspected by hand_anatomy_crop.",
+    )
+    hand_crop_max_crops: int = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description="Maximum native-resolution hand crops batched per still check.",
+    )
+
+    @field_validator(
+        "hand_crop_hard_min",
+        "hand_crop_min_box_px",
+        "hand_crop_max_crops",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_for_hand_crop_number(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(f"qc.image.{info.field_name} must be a number, not a boolean.")
+        return value
 
 
 class VideoQCConfig(_Section):

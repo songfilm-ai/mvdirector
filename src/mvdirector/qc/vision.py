@@ -162,7 +162,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     2. Eyelines & blink physics: dead glassy stare, asymmetric/desynchronized blinks, drifting
        pupils, or wandering gaze.
     3. Contact physics, footing & biomechanics: feet, hands, or props hovering, sliding, or clipping
-       through floors, tables, rails, or fingers without weight transfer; physically impossible or
+       through floors, tables, rails, or fingers without weight transfer; hands, fingers, or tools
+       hovering or gliding across musical instrument keys, strings, drums, or mechanical controls
+       without physically depressing or engaging them; physically impossible or
        absurd footing where a walking/standing subject is perched ON TOP OF a narrow railing,
        handrail, guardrail, or thin elevated parapet edge instead of grounded on the floor, deck,
        or walkway beside it (unless the specification explicitly asks for balancing on a ledge);
@@ -203,7 +205,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        a b-roll cutaway. Do not penalize normal camera-edge framing crops.
    10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
-       facing, clothing, or identity (ignore normal optical left-right mirror reversal).
+       facing, clothing, or identity (ignore normal optical left-right mirror reversal), or on
+       video clips the reflection's hand, arm, head, or gaze movement lags behind or moves
+       independently of the foreground performer across frames 2 -> N.
    11. Unprompted living beings: prominent or foreground animals, pets, birds, or extra people
        that the specification does not ask for, and cloned crowd poses where background figures
        repeat the identical pose, outfit, or face (do NOT penalize deliberate
@@ -221,6 +225,10 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
    14. Close-up face seams (close-up and medium close-up only): a vertical seam or symmetry split
        down the center of the face, white or grey smudges under the nose or along the lip line,
        or eye color or iris shape drifting from the reference.
+   15. Pause-test hand structure: fused featureless "bread-roll" fingers lacking distinct knuckles
+       or nail beds, thumb-only/stub hands missing remaining fingers, wrong-side thumbs,
+       fingernails rendered on the palm side, or unnaturally elongated/cramped finger grips
+       (inspect especially closely on stylized or non-human characters).
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
     hovering, impossible footing on top of a narrow railing/parapet, unnatural liquid stream
     pouring from face/chin, shadow pop, extra or vanishing handheld prop, prop-to-prop or
@@ -1050,6 +1058,70 @@ list of length N where each row has:
 Judge only stable facial structure: overall face shape, eye shape and spacing, brow line, nose
 shape, lips, jaw and chin, cheekbones, skin undertone, and permanent marks. Ignore clothing,
 lighting, expression, mouth shape (the person may be singing), head angle, and image quality."""
+
+
+class HandCropVerdict(BaseModel):
+    """Structured 4-point pause-test anatomy trace for one native-resolution hand crop."""
+
+    model_config = ConfigDict(extra="ignore")
+    handedness: Literal["left", "right", "unclear"] = "unclear"
+    surface: Literal["palm", "back", "side", "unclear"] = "unclear"
+    finger_count: int | None = Field(default=None, ge=0, le=12)
+    thumb_and_fingers_valid: bool = True
+    nails_and_knuckles_valid: bool = True
+    natural_grip: bool = True
+    passed: bool = True
+    score: float = Field(default=1.0, ge=0.0, le=1.0)
+    issue: str = ""
+    fix: str = ""
+
+    @field_validator("score", mode="before")
+    @classmethod
+    def _validate_score(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("score must be a finite number in [0, 1], not a boolean")
+        fval = float(value)
+        if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+            raise ValueError(f"score {fval!r} must be a finite number in [0, 1]")
+        return fval
+
+    @field_validator("issue", "fix", mode="after")
+    @classmethod
+    def _truncate_text(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if len(cleaned) <= _MAX_IDENTITY_REASON_CHARS:
+            return cleaned
+        return cleaned[: _MAX_IDENTITY_REASON_CHARS - 1].rstrip() + "…"
+
+
+class HandCropBatchVerdict(BaseModel):
+    """Batched pause-test hand anatomy verdicts matching each numbered hand crop in order."""
+
+    model_config = ConfigDict(extra="ignore")
+    verdicts: list[HandCropVerdict] = Field(default_factory=list)
+
+
+_HAND_CROP_BATCH_SYSTEM = """\
+You are a strict hand-anatomy QC auditor performing a 100%-zoom pause test on cropped hands from
+a still frame before it enters video generation.
+
+You receive N numbered full-resolution HAND crops (HAND 1 .. HAND N). Trace EVERY hand
+independently and return a 'verdicts' list of length N in exact order (index 0 = HAND 1, etc.).
+
+For each hand, trace all four anatomical checks:
+1. handedness: which hand is it ('left', 'right', or 'unclear').
+2. surface: are we seeing the 'palm', the 'back', 'side', or 'unclear'.
+3. thumb_and_fingers_valid & finger_count: verify the thumb sits on the anatomically correct side
+   with natural finger count (1 thumb + 4 fingers when fully visible; naturally occluded fingers
+   behind an object or curl are fine — NEVER fail normal occlusion, ONLY fail extra fingers,
+   thumb-only/stub hands missing the rest of the hand, or wrong-side thumbs).
+4. nails_and_knuckles_valid & natural_grip: check for distinct joints/knuckles and realistic grip
+   or surface contact. Nails must appear ONLY on the back of fingers (NEVER on palm pads). Fail
+   smooth featureless 'bread-roll' or melted/fused fingers lacking knuckles/structure, cramped or
+   impossibly twisted grips, or objects fused through fingers.
+
+Set 'passed' to false and score <= 0.40 whenever thumb_and_fingers_valid, nails_and_knuckles_valid,
+or natural_grip fails. Keep 'issue' concrete and 'fix' a short affirmative repair instruction."""
 
 
 MAX_UNAVAILABLE_IN_A_ROW = 3
@@ -1895,6 +1967,39 @@ class VisionJudge:
         if len(batch.verdicts) != len(face_crops):
             raise LLMError(
                 f"Expected {len(face_crops)} face identity verdicts, got {len(batch.verdicts)}"
+            )
+        self.record_success()
+        return list(batch.verdicts)
+
+    def judge_hand_crops(
+        self, hand_crops: Sequence[np.ndarray], *, stylized: bool = False
+    ) -> list[HandCropVerdict]:
+        """Trace native-resolution cropped hands in one batched VLM call."""
+        if not hand_crops:
+            return []
+        content: list[dict[str, Any]] = []
+        if stylized:
+            content.append(
+                text_block(
+                    "Note: this character is stylized or non-human; allow stylized material "
+                    "texture while still enforcing clean finger separation, correct thumb side, "
+                    "and consistent non-fused digit anatomy."
+                )
+            )
+        for idx, crop in enumerate(hand_crops, start=1):
+            content += [text_block(f"HAND {idx}:"), image_block(crop, detail="high")]
+        batch = call_complete_json(
+            self._llm,
+            system=_HAND_CROP_BATCH_SYSTEM,
+            content=content,
+            schema=HandCropBatchVerdict,
+            cache_system=True,
+            max_tokens=max(512, 220 * len(hand_crops)),
+            reasoning_effort="none",
+        )
+        if len(batch.verdicts) != len(hand_crops):
+            raise LLMError(
+                f"Expected {len(hand_crops)} hand crop verdicts, got {len(batch.verdicts)}"
             )
         self.record_success()
         return list(batch.verdicts)
