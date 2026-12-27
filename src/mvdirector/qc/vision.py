@@ -116,6 +116,15 @@ def format_scoring_calibration(thresholds: Mapping[str, float] | None = None) ->
 
 _SCORING_CALIBRATION = format_scoring_calibration()
 
+_GRADE_ONLY_NOTE = """
+
+Grade-only mismatches ('grade_only_mismatch'): set it to true ONLY when every issue you list is a
+global exposure, brightness, contrast or white-balance mismatch (for example 'night interior too
+bright' or 'overall cast too warm for the set') that a uniform color grade of the whole frame
+would fix, and composition, subject, identity, action, wardrobe and artifacts are otherwise
+acceptable. Set it to false whenever any listed issue concerns anything else, including local
+lighting direction or silhouette polarity, and false when 'issues' is empty."""
+
 _DIRECTION_BEATS_RUBRIC = """Structured direction adherence ('direction_beats'):
 - Extract up to 4 explicit direction commitments requested in the shot specification and judge
   each one independently:
@@ -220,11 +229,13 @@ _VIDEO_SCOPE_NOTE = """
   or abrupt unintended 180-degree orientation flips; score spec_match <= 0.45), lip-sync/expression
   (penalize unwanted jaw drops or talking/singing mouth flaps on non-singing shots; on active
   lip-sync shots normal open-mouth singing/rapping articulation is expected and must NEVER be
-  penalized as a violation, whereas on singing
-  shots with an explicitly solemn, grave, resolute, urgent, defiant, angry, or melancholic
-  emotional tone penalize any clear warm/cheerful smile or broad toothy grin with upturned mouth
-  corners — even on 1-2 frames — as
-  an emotional-tone mismatch; score spec_match <= 0.45; on active lip-sync singing shots also
+  penalized as a violation, whereas when 'Expression register' calls for a grave, solemn,
+  resolute, urgent, defiant, angry, or melancholic vocal delivery penalize any clear warm/cheerful
+  smile or broad toothy grin with upturned mouth corners — even on 1-2 frames — as an
+  emotional-tone mismatch (score spec_match <= 0.45); when no somber 'Expression register'
+  restriction is present, or when 'First frame', 'Action', or 'Expression register' explicitly
+  asks for a faint, bittersweet, or warm smile, honor that requested expression instead of
+  penalizing it against 'Emotional tone'; on active lip-sync singing shots also
   judge expressive vocal engagement across frames 2 -> N — eyes, brows, breath, and subtle head
   phrasing must match the shot's energy tier; penalize dead/waxen karaoke delivery where only
   the lower jaw hinges while eyes, brows, and head remain completely frozen like a statue on
@@ -336,6 +347,9 @@ Score from 0 to 1:
     melancholic vocal delivery, penalize a broad cheerful toothy smile or grin (upturned mouth
     corners / raised cheeks) as an emotional-tone mismatch (score spec_match <= 0.45) on both
     opening stills and video frames, while never penalizing normal open-mouth singing articulation.
+    When no somber 'Expression register' restriction is present — or when 'First frame' or
+    'Action' explicitly asks for a faint, bittersweet, or warm smile — honor that requested
+    expression rather than penalizing it against 'Emotional tone'.
   * Reference-image priority: when a character reference image is provided, treat the reference
     image as the visual ground truth for character appearance, garment construction/coverage
     (neckline, collar, undershirt/turtleneck, sleeves, coat), and accessory placement; do not
@@ -415,7 +429,7 @@ Score from 0 to 1:
     + _DIRECTION_BEATS_RUBRIC
     + "\n"
     + _SCORING_CALIBRATION
-    + """
+    + """{grade_note}
 
 List each concrete problem in 'issues' (empty if none). In 'fix', give one short,
 practical, purely AFFIRMATIVE instruction for the prompt describing what SHOULD appear instead
@@ -567,7 +581,7 @@ Score from 0 to 1:
     + _DIRECTION_BEATS_RUBRIC
     + "\n"
     + _SCORING_CALIBRATION
-    + """
+    + """{grade_note}
 
 List concrete contradictions in 'issues' (empty if none). In 'fix', give one affirmative prompt
 instruction describing what SHOULD appear instead without repeating 'no <part>'. Set 'defect_scope'
@@ -703,6 +717,7 @@ class VisionVerdict(BaseModel):
     fix: str = ""
     defect_scope: Literal["localized", "structural"] | None = Field(default=None)
     frame1_defect: bool = Field(default=False)
+    grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
 
     @field_validator("direction_beats", mode="before")
@@ -743,7 +758,7 @@ class VisionVerdict(BaseModel):
                 return norm
         return None
 
-    @field_validator("frame1_defect", mode="before")
+    @field_validator("frame1_defect", "grade_only_mismatch", mode="before")
     @classmethod
     def _coerce_frame1_defect(cls, value: Any) -> bool:
         if isinstance(value, bool):
@@ -1832,6 +1847,7 @@ class VisionJudge:
             else "",
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
             frame1_note=_VIDEO_FRAME1_DEFECT_NOTE if is_video else "",
+            grade_note=_GRADE_ONLY_NOTE if is_video else "",
         )
         show_singer = shot.type.shows_singer
         static_spec = _build_project_static_spec(
@@ -1953,6 +1969,7 @@ class VisionJudge:
         auditor_system = _BLIND_AUDITOR_SYSTEM.format(
             video_scope=_VIDEO_SCOPE_NOTE if is_video else "",
             frame1_note=_VIDEO_FRAME1_DEFECT_NOTE if is_video else "",
+            grade_note=_GRADE_ONLY_NOTE if is_video else "",
         )
         static_spec = _build_project_static_spec(
             manifest, extra_learned_rules=self._extra_learned_rules
