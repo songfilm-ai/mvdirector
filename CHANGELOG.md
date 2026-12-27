@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-27
+
+Minor release: typed shot facts and section/prop/mirror continuity in planning, state-bound wardrobe accessories, new advisory Vision QC checks (trademark, mirror physics, hero-prop drift), salvage-by-grade, a duplicate-clip guard, palate-cleanser cutaways, polyphony-aware lip-sync routing and the "two rerolls, then redesign" retry rule (#246-#266). New manifest/analysis fields all have defaults, so older files still load. Every new QC check is advisory (weight 0) unless its `qc.*_hard` flag is set, and the new planning passes that change default behaviour (`planning.palate_cleanser`, `planning.section_continuity_lock`) are off by default.
+
 ### Fixed
 
 - **Grid turnaround panels bound by content** (`generation/reference.py`): `assign_grid_panels_by_content()` runs the face analyzer on each 2x2 crop and rebinds slots by what they show, instead of trusting quadrant position. `face` takes the single-figure crop with the largest face (re-cropped head-and-shoulders from the front figure when there is no close-up, dropped when no face is found), `back` takes a faceless crop, multi-figure crops never bind to an identity slot, and a multi-figure `front` rejects the sheet. Image models often put the back or a profile+back figure in the face quadrant, which fed back-of-head crops into face identity slots. `seed_from_photos` applies it to grid sheets; if no analyzer is available or no face is detected in any crop, panels are unchanged.
@@ -63,6 +67,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
   `DETAIL_BY_FRAMING` asks for the face-seam check on close-up and medium close-up framings only.
 
+- **System prompt budgets:** the Visual Bible and shot-writer system prompts were reworded to stay under their 600-word budgets with the new continuity, mirror and hero-prop rules (same rules, fewer words).
 - **CI test sharding** (`tests/conftest.py`, `.github/workflows/ci.yml`): `MVD_TEST_SHARD=i/n` now balances shards by the per-test timings in `tests/.test_durations.json` (longest-first greedy packing, deterministic across xdist workers) instead of round-robin, and CI runs four shards per Python version instead of three. `MVD_STORE_DURATIONS=1` records fresh timings on a full run. The virtualenv and Numba JIT caches no longer key on the `pyproject.toml` version line, so release bumps keep warm caches.
 - **Faster test suite** (`tests/`): the serial upscale resume/guard tests no longer sleep 0.15s per fake ComfyUI call (the concurrency tests keep the delay they need to observe overlap), and a new opt-in `skip_stem_and_gut_passes` fixture sends `analyze_project` down its logged "skipped" path for the blind-gut and stem-autopsy DSP passes in five tests that assert nothing about them. About 36 fewer CPU-seconds per full run; no assertions changed.
 
