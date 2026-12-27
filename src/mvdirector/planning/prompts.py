@@ -117,7 +117,8 @@ Structured fields you MUST populate accurately:
     identical rows), fixed landmarks on one screen side.
   * description & set_dressing: commit to ONE camera vantage (interior OR exterior, never mixing
     outer hull and full interior of an enclosed vehicle/building), and describe ONLY empty
-    physical architecture, terrain, and fixed set dressing inside that vantage — never people, crowds, performers, or character blocking.
+    physical architecture, terrain, and fixed set dressing inside that vantage — never people,
+    crowds, performers, or character blocking.
 - props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe
   paper, books, or placards affirmatively as clean unmarked pages, blank covers, or weathered
   plain leather/cloth (avoid child-like scribbles, readable text, or handwriting) unless readable
