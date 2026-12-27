@@ -62,6 +62,7 @@ from mvdirector.config import (
     ProjectConfig,
     ReviewMode,
     load_config,
+    resolve_qc_profile_preset,
     validate_max_concurrency,
 )
 from mvdirector.errors import BudgetExceeded, ConfigError, LLMError, MVDError
@@ -389,13 +390,95 @@ def _ignore_junk_files(_directory: str, names: list[str]) -> set[str]:
     }
 
 
-def init_project(directory: Path, *, mode: ProjectMode = ProjectMode.STANDARD) -> Path:
+def _patch_qc_profile_yaml(cfg_text: str, qc_preset: Mapping[str, Any]) -> str:
+    """Apply a QC baseline profile to starter ``project.yaml`` while preserving all comments."""
+    import re
+
+    lines = cfg_text.splitlines(keepends=True)
+    qc_start: int | None = None
+    qc_end = len(lines)
+    for idx, line in enumerate(lines):
+        if line.startswith("qc:"):
+            qc_start = idx
+            continue
+        if qc_start is not None and line and not line[0].isspace() and not line.startswith("#"):
+            qc_end = idx
+            break
+    if qc_start is None:
+        raise ConfigError("Starter project.yaml is missing a top-level 'qc:' section.")
+
+    scalar_keys = {k: v for k, v in qc_preset.items() if not isinstance(v, Mapping)}
+    nested_keys = {k: v for k, v in qc_preset.items() if isinstance(v, Mapping)}
+
+    updated_qc: list[str] = []
+    seen_scalars: set[str] = set()
+    for line in lines[qc_start:qc_end]:
+        replaced = False
+        for key, val in scalar_keys.items():
+            m = re.match(rf"^(\s*{re.escape(key)}:\s*)([^#\r\n]*)(.*)$", line)
+            if m and not line.lstrip().startswith("#"):
+                prefix, _old_val, suffix = m.groups()
+                newline = "\n" if line.endswith("\n") else ""
+                suffix_clean = suffix.rstrip("\r\n")
+                pad = "  " if suffix_clean and not suffix_clean.startswith(" ") else ""
+                updated_qc.append(f"{prefix}{val}{pad}{suffix_clean}{newline}")
+                seen_scalars.add(key)
+                replaced = True
+                break
+        if not replaced:
+            updated_qc.append(line)
+
+    insert_at = len(updated_qc)
+    while insert_at > 1 and not updated_qc[insert_at - 1].strip():
+        insert_at -= 1
+    extra_lines: list[str] = []
+    for key, val in scalar_keys.items():
+        if key not in seen_scalars:
+            extra_lines.append(f"  {key}: {val}\n")
+    for section_key, submap in nested_keys.items():
+        extra_lines.append(f"  {section_key}:\n")
+        for sub_k, sub_v in submap.items():
+            extra_lines.append(f"    {sub_k}: {sub_v}\n")
+    updated_qc[insert_at:insert_at] = extra_lines
+    return "".join([*lines[:qc_start], *updated_qc, *lines[qc_end:]])
+
+
+def init_project(
+    directory: Path,
+    *,
+    mode: ProjectMode = ProjectMode.STANDARD,
+    qc_profile: str | None = None,
+) -> Path:
     """Create a project folder with a starter config and workflow binding examples."""
+    qc_preset = resolve_qc_profile_preset(qc_profile) if qc_profile is not None else None
     if directory.exists() and not directory.is_dir():
         raise MVDError(f"{directory} already exists and is not a directory")
     if os.path.lexists(directory / CONFIG_FILENAME):
         raise MVDError(f"{directory} already contains {CONFIG_FILENAME}")
     template_root = resources.files("mvdirector") / "templates"
+
+    # Pre-validate patched starter YAML in memory (without ambient env expansion) BEFORE
+    # creating any folders or files on disk so a bad preset never leaves a partial project.
+    patched_cfg_text: str | None = None
+    if qc_preset is not None or mode is ProjectMode.MIX:
+        import yaml
+        from pydantic import ValidationError
+
+        starter_text = (template_root / CONFIG_FILENAME).read_text(encoding="utf-8")
+        if mode is ProjectMode.MIX:
+            starter_text = starter_text.replace("mode: standard", "mode: mix", 1)
+            starter_text = starter_text.replace(
+                "tracklist: null", "tracklist: inputs/tracklist.json", 1
+            )
+        if qc_preset is not None:
+            starter_text = _patch_qc_profile_yaml(starter_text, qc_preset)
+            parsed = yaml.safe_load(starter_text) or {}
+            try:
+                ProjectConfig.model_validate(parsed)
+            except ValidationError as exc:
+                raise ConfigError(f"Invalid QC profile configuration:\n{exc}") from exc
+        patched_cfg_text = starter_text
+
     kept: list[str] = []
 
     def _copy_unless_present(src: str, dst: str) -> str:
@@ -419,12 +502,9 @@ def init_project(directory: Path, *, mode: ProjectMode = ProjectMode.STANDARD) -
         log.info("Kept existing file(s) instead of the starter template: %s", ", ".join(kept))
     for folder in ("inputs", "assets", "output"):
         (directory / folder).mkdir(exist_ok=True)
+    if patched_cfg_text is not None:
+        (directory / CONFIG_FILENAME).write_text(patched_cfg_text, encoding="utf-8")
     if mode is ProjectMode.MIX:
-        cfg_file = directory / CONFIG_FILENAME
-        cfg_text = cfg_file.read_text(encoding="utf-8")
-        cfg_text = cfg_text.replace("mode: standard", "mode: mix", 1)
-        cfg_text = cfg_text.replace("tracklist: null", "tracklist: inputs/tracklist.json", 1)
-        cfg_file.write_text(cfg_text, encoding="utf-8")
         tracklist_file = directory / "inputs" / "tracklist.json"
         if not os.path.lexists(tracklist_file):
             tracklist_file.write_text(

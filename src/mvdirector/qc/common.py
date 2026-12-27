@@ -933,7 +933,7 @@ def mirror_physics_failures(
     shot: Shot, defects: list[MirrorDefect], kind: AssetKind
 ) -> list[MirrorDefect]:
     """Reflection defects that fail a mirror-staged shot (motion decoupling only for video)."""
-    if shot.spec is None or not shot.spec.mirror_staging:
+    if shot.composited_surface == "mirror" or shot.spec is None or not shot.spec.mirror_staging:
         return []
     return [
         d
@@ -954,7 +954,7 @@ def mirror_check(
     Returns ``None`` on shots without ``mirror_staging=true``. Advisory (weight 0, not hard)
     unless ``hard`` is set, which promotes defects to a hard structural restage failure.
     """
-    if shot.spec is None or not shot.spec.mirror_staging:
+    if shot.composited_surface == "mirror" or shot.spec is None or not shot.spec.mirror_staging:
         return None
     active = mirror_physics_failures(shot, defects, kind)
     if not active:
