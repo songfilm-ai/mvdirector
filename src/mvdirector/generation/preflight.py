@@ -1895,7 +1895,7 @@ def _extract_inputs(
             desc_parts = [
                 char.name,
                 char.appearance,
-                char.invariants,
+                char.all_invariants,
                 *(part for w in char.wardrobe for part in (w.id, w.description) if part),
             ]
             tokens = set(aliases)

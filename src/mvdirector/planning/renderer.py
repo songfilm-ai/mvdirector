@@ -1680,6 +1680,23 @@ _HIDDEN_VOCAL_FACE_VISIBILITIES = frozenset(
 )
 
 
+def _hands_reported_out_of_tight_vocal_frame(resolved: ResolvedShotIntent) -> bool:
+    """True when facts report no hands in a close-up / medium-close singer frame.
+
+    Without an explicit hands-out cue, I2V and avatar models tend to raise a fist or gesture
+    into a tight vocal frame on the beat.
+    """
+    facts = resolved.motion_facts
+    return (
+        facts is not None
+        and facts.hands_in_frame is False
+        and not resolved.user_owned
+        and resolved.shot_type.shows_singer
+        and resolved.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and resolved.face_visibility not in _HIDDEN_VOCAL_FACE_VISIBILITIES
+    )
+
+
 def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
     """Compact governed singing + energy-matched acting clause derived purely from shot state.
 
@@ -1695,6 +1712,10 @@ def _render_singing_mouth_clause(resolved: ResolvedShotIntent) -> str:
     if regime == "whisper" or (regime == "normal" and intensity < 0.32):
         return "Performer sings quietly in sync: soft eyes, gentle brow, subtle breath."
     if regime == "belt" or (regime == "normal" and intensity >= 0.72):
+        facts = resolved.motion_facts
+        if facts is not None and facts.head_moves:
+            # The action already moves the head; stacking "head drive" amplifies gesture pops.
+            return "Performer belts in sync: lifted brows, expressive eyes, breath."
         return "Performer belts in sync: lifted brows, expressive eyes, breath, head drive."
     return f"{base_sync} Engaged eyes, brows."
 
@@ -1755,6 +1776,12 @@ def render_motion_prompt_with_report(
                 label="mouth_state",
             )
         )
+        if _hands_reported_out_of_tight_vocal_frame(resolved):
+            clauses.append(
+                BudgetClause(
+                    text="Hands relaxed, out of frame.", tier="action", label="composed_hands"
+                )
+            )
         acting_mods = _render_vocal_acting_modifiers(resolved)
         if acting_mods:
             clauses.append(BudgetClause(text=acting_mods, tier="action", label="vocal_acting"))
