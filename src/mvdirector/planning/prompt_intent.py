@@ -25,9 +25,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from mvdirector.models import Framing
+from mvdirector.models import Framing, MotionFacts, shot_prose_fingerprint
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -217,3 +217,90 @@ class PromptLabels(BaseModel):
     @classmethod
     def _tolerate_bool(cls, value: object) -> object:
         return value if isinstance(value, bool) else None
+
+
+def _tolerant_choice(value: object, choices: frozenset[str]) -> str | None:
+    if not isinstance(value, str):
+        return None
+    key = "_".join(value.strip().lower().replace("-", " ").split())
+    return key if key in choices else None
+
+
+class MotionFactsReply(BaseModel):
+    """The planner's typed report of what its ``still_scene`` / ``motion_action`` stage.
+
+    The shot writer fills this alongside the prose so guards can read typed facts instead of
+    inferring meaning from wording. Malformed values become ``None`` (unreported) rather than
+    failing the batch; ``to_facts`` stamps the result with the prose it describes.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    people_visible: bool | None = Field(
+        default=None,
+        description="true if any person, performer or body part (hands, feet) is in frame.",
+    )
+    action_zone: Literal["face", "upper_body", "hands", "waist", "full_body"] | None = Field(
+        default=None,
+        description=(
+            "Smallest body region that holds the WHOLE action: face (expression only), "
+            "upper_body (head, shoulders, chest-level gestures), hands (a hands/object insert), "
+            "waist (hip- or waist-level props or instruments), full_body (walking, marching, "
+            "dancing, footwork)."
+        ),
+    )
+    hands_in_frame: bool | None = Field(
+        default=None, description="true if the subject's hands are visible or used."
+    )
+    head_moves: bool | None = Field(
+        default=None, description="true if motion_action already moves the head (nod, tilt)."
+    )
+    rhythmic_gesture: bool | None = Field(
+        default=None,
+        description=(
+            "true if motion_action repeats a gesture on the beat (hand chops, taps, garment "
+            "fiddling)."
+        ),
+    )
+    travel: Literal["none", "in_place", "travels"] | None = Field(
+        default=None,
+        description=(
+            "Subject movement through the set: none (stays put), in_place (sways, turns, "
+            "dances on the spot), travels (walks, runs, marches across the set). Nouns such as "
+            "'running board' or 'walking stick' are not travel."
+        ),
+    )
+    speaks: bool | None = Field(
+        default=None, description="true if the subject speaks, talks or whispers."
+    )
+
+    @field_validator(
+        "people_visible", "hands_in_frame", "head_moves", "rhythmic_gesture", "speaks",
+        mode="before",
+    )  # fmt: skip
+    @classmethod
+    def _tolerate_bool(cls, value: object) -> object:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+            return value.strip().lower() == "true"
+        return None
+
+    @field_validator("action_zone", mode="before")
+    @classmethod
+    def _tolerate_zone(cls, value: object) -> object:
+        return _tolerant_choice(
+            value, frozenset({"face", "upper_body", "hands", "waist", "full_body"})
+        )
+
+    @field_validator("travel", mode="before")
+    @classmethod
+    def _tolerate_travel(cls, value: object) -> object:
+        return _tolerant_choice(value, frozenset({"none", "in_place", "travels"}))
+
+    def to_facts(self, still_scene: str, motion_action: str) -> MotionFacts | None:
+        """Stamp these facts with the prose they describe; ``None`` when nothing was reported."""
+        data = self.model_dump(exclude_none=True)
+        if not data:
+            return None
+        return MotionFacts(prose_hash=shot_prose_fingerprint(still_scene, motion_action), **data)

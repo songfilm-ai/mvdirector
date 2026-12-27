@@ -1,5 +1,17 @@
 {
   "$defs": {
+    "ActionZone": {
+      "description": "The smallest body region that contains a shot's whole subject action.",
+      "enum": [
+        "face",
+        "upper_body",
+        "hands",
+        "waist",
+        "full_body"
+      ],
+      "title": "ActionZone",
+      "type": "string"
+    },
     "AssetState": {
       "additionalProperties": false,
       "properties": {
@@ -631,6 +643,12 @@
           "title": "Invariants",
           "type": "string"
         },
+        "hand_invariants": {
+          "default": "",
+          "description": "Permanent marks on the hands or wrists (rings, hand tattoos, nail art), kept apart from invariants so face-only shots never pull the hands into frame to show them.",
+          "title": "Hand Invariants",
+          "type": "string"
+        },
         "parent_character": {
           "anyOf": [
             {
@@ -1025,6 +1043,111 @@
         "explanation"
       ],
       "title": "ModelLimitInfo",
+      "type": "object"
+    },
+    "MotionFacts": {
+      "additionalProperties": false,
+      "description": "Typed facts the planner reports about its own ``still_scene`` / ``motion_action`` prose.\n\nGuards read these instead of re-deriving meaning from prose with word lists. ``prose_hash``\npins the facts to the exact prose they describe: once the prose is edited (by a user, a retry\nrewrite or a repair pass) the facts no longer apply and callers fall back to legacy behaviour.\nEvery field is optional; ``None`` means \"not reported\".",
+      "properties": {
+        "prose_hash": {
+          "description": "shot_prose_fingerprint() of the described prose.",
+          "title": "Prose Hash",
+          "type": "string"
+        },
+        "people_visible": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Any person, performer or body part appears in the frame.",
+          "title": "People Visible"
+        },
+        "action_zone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionZone"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Smallest body region that contains the whole action."
+        },
+        "hands_in_frame": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The subject's hands are visible or used in the action.",
+          "title": "Hands In Frame"
+        },
+        "head_moves": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The action already moves the head (nods, tilts, turns).",
+          "title": "Head Moves"
+        },
+        "rhythmic_gesture": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The action repeats a gesture on the beat (hand chops, taps, fiddling).",
+          "title": "Rhythmic Gesture"
+        },
+        "travel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubjectTravel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether the subject moves through the set."
+        },
+        "speaks": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The subject speaks, talks or whispers (mouth opens).",
+          "title": "Speaks"
+        }
+      },
+      "required": [
+        "prose_hash"
+      ],
+      "title": "MotionFacts",
       "type": "object"
     },
     "MouthStateMode": {
@@ -2720,6 +2843,18 @@
           "description": "Opt-in flag for non-OTS rear-view singer shots staging a background crowd or procession moving away in the same direction (never set for concert audiences, bystanders, confronting/facing crowds, or OTS shots).",
           "title": "Background Crowd Receding",
           "type": "boolean"
+        },
+        "motion_facts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MotionFacts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Planner-reported typed facts about still_scene/motion_action, valid only while the prose still matches their prose_hash (see current_motion_facts)."
         }
       },
       "title": "ShotSpec",
@@ -2847,6 +2982,16 @@
       ],
       "title": "SubCutBlock",
       "type": "object"
+    },
+    "SubjectTravel": {
+      "description": "Whether the subject moves through the set during ``motion_action``.",
+      "enum": [
+        "none",
+        "in_place",
+        "travels"
+      ],
+      "title": "SubjectTravel",
+      "type": "string"
     },
     "TimeSpan": {
       "additionalProperties": false,
