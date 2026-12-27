@@ -2368,6 +2368,7 @@ def clip_command(
         source = [
             "-protocol_whitelist",
             "file",
+            *thread_args,
             "-loop",
             "1",
             "-framerate",
@@ -2410,6 +2411,7 @@ def clip_command(
             *source,
             "-protocol_whitelist",
             "file",
+            *thread_args,
             "-loop",
             "1",
             "-framerate",

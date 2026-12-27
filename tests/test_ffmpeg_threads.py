@@ -126,6 +126,10 @@ def test_clip_command_threads_flag_and_backward_compat(tmp_path: Path) -> None:
         # Output encoder thread cap is placed after -i.
         last_i = max(i for i, tok in enumerate(cmd_capped) if tok == "-i")
         assert "-threads" in cmd_capped[last_i:]
+        # File-backed inputs (video, still, and recolor mask) also cap decoder threads before -i.
+        if plan.source is not None:
+            expected_inputs = 2 if plan.post_recolor_mask is not None else 1
+            assert len(_flag_values(cmd_capped[:last_i], "-threads")) == expected_inputs
 
     for bad in (0, -1, 65, True):
         with pytest.raises(ConfigError, match="video.ffmpeg_threads"):
