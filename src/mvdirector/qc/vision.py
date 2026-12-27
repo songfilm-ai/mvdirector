@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -1078,6 +1079,104 @@ def _qc_character_text(
     return cleaned.strip()
 
 
+_MARK_DESIGNATOR_RE = (
+    r"(?:logo|brand|trademark|watermark|wordmark|monogram|emblem|insignia|"
+    r"(?:corner|network|channel)\s+bug)"
+)
+_EXPLICIT_MARK_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?P<name>[A-Z0-9][A-Za-z0-9&'+.-]*(?:\s+[A-Z0-9][A-Za-z0-9&'+.-]*){0,2})"
+    r"\s+"
+    r"(?P<kind>(?i:" + _MARK_DESIGNATOR_RE + r"))(?![A-Za-z0-9-])"
+)
+_PRECEDING_NEGATION_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:no|not|without|never|avoid|zero|free\s+of)"
+    r"(?:\s+(?:a|an|the|any|all))?\s*$",
+    re.IGNORECASE,
+)
+_MAX_REQUESTED_MARKS = 10
+_MARK_NEGATION_STARTERS = frozenset({"no", "not", "without", "never", "avoid", "zero", "none"})
+_MARK_ARTICLE_STARTERS = frozenset({"a", "an", "the", "any", "every", "some", "this", "that"})
+_LEADING_NUMERIC_MODIFIER_RE = re.compile(r"^\d{1,4}s?$", re.IGNORECASE)
+
+
+def _extract_explicit_marks(text: str) -> list[str]:
+    """Extract explicit ``<Name> <mark-kind>`` phrases from a structured/explicit field."""
+    found: list[str] = []
+    for match in _EXPLICIT_MARK_RE.finditer(text):
+        prefix = text[max(0, match.start("name") - 24) : match.start("name")]
+        if _PRECEDING_NEGATION_RE.search(prefix):
+            continue
+        tokens = match.group("name").split()
+        if tokens and tokens[0].lower() in _MARK_NEGATION_STARTERS:
+            continue
+        while tokens and tokens[0].lower() in _MARK_ARTICLE_STARTERS:
+            tokens.pop(0)
+        while len(tokens) > 1 and _LEADING_NUMERIC_MODIFIER_RE.match(tokens[0]):
+            tokens.pop(0)
+        if not tokens:
+            continue
+        # Only accept proper/branded names (every retained token starts uppercase or digit).
+        if not all(t[0].isupper() or t[0].isdigit() for t in tokens):
+            continue
+        kind = " ".join(match.group("kind").split())
+        found.append(f"{' '.join(tokens)} {kind}")
+    return found
+
+
+def requested_marks(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    compiled: CompiledAttempt | None = None,
+) -> list[str]:
+    """Explicitly requested brand/mark names from structured or user-authored sources only.
+
+    Draws strictly from typed ``diegetic_text``, active ``PropDesign`` entries for ``shot.props``,
+    visual-bible ``style``/``concept``, and explicit user ``prompt_override`` fields — never from
+    general shot prompt prose.
+    """
+    raw: list[str] = []
+    diegetic = (
+        compiled.diegetic_text
+        if compiled is not None
+        else (shot.spec.diegetic_text if shot.spec is not None else None)
+    )
+    if diegetic:
+        cleaned = " ".join(diegetic.strip().strip("\"'“”‘’").split())
+        if cleaned:
+            raw.append(cleaned)
+
+    bible = manifest.visual_bible
+    structured_texts: list[str] = [
+        getattr(bible, "style", "") or "",
+        getattr(bible, "concept", "") or "",
+        shot.still.prompt_override or "",
+        shot.video.prompt_override or "",
+    ]
+    wanted = {p.strip().casefold() for p in (shot.props or []) if p}
+    for design in getattr(bible, "props", None) or []:
+        if design.id.casefold() in wanted or design.name.casefold() in wanted:
+            structured_texts.extend([design.name, design.description])
+
+    for source in structured_texts:
+        if source:
+            raw.extend(_extract_explicit_marks(source))
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(deduped) >= _MAX_REQUESTED_MARKS:
+            break
+        cleaned_item = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+        cleaned_item = " ".join(cleaned_item.split())[:_MAX_TRADEMARK_MARK_CHARS].strip()
+        key = cleaned_item.casefold()
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(cleaned_item)
+    return deduped
+
+
 def _build_shot_dynamic_spec(
     shot: Shot,
     manifest: Manifest,
@@ -1522,6 +1621,12 @@ def _build_shot_dynamic_spec(
                 "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
                 f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
             )
+    explicit_marks = requested_marks(shot, manifest, compiled=eff_compiled)
+    if explicit_marks:
+        lines.append(
+            "Requested brands/marks (intentional — do NOT list in 'trademark_bleed'): "
+            + ", ".join(explicit_marks)
+        )
     return "\n".join(lines)
 
 

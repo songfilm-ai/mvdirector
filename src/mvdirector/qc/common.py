@@ -30,7 +30,7 @@ from mvdirector.errors import (
 )
 from mvdirector.models import AssetKind, CheckResult, CheckStatus, Manifest, Shot
 from mvdirector.qc.scoring import floor_passing_score, linear_score, skipped
-from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats
+from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats, requested_marks
 
 if TYPE_CHECKING:  # faces.py imports this module, so only import its types for checking
     from mvdirector.planning.compiled import CompiledAttempt
@@ -995,105 +995,30 @@ def vision_checks(
     results.append(
         trademark_check(
             getattr(verdict, "trademark_bleed", None) or [],
-            allowed_text=requested_marks_text(shot, manifest, compiled=compiled),
+            allowed_marks=requested_marks(shot, manifest, compiled=compiled),
             hard=trademark_hard,
         )
     )
     return results
 
 
-# Words that describe a mark rather than name it; they never count as an allow-list match.
-_MARK_GENERIC_WORDS = frozenset(
-    {
-        "logo",
-        "logos",
-        "mark",
-        "marks",
-        "brand",
-        "branded",
-        "branding",
-        "watermark",
-        "watermarks",
-        "corner",
-        "network",
-        "channel",
-        "bug",
-        "badge",
-        "emblem",
-        "icon",
-        "text",
-        "label",
-        "sign",
-        "signage",
-        "the",
-        "and",
-        "with",
-        "visible",
-        "small",
-        "top",
-        "bottom",
-        "left",
-        "right",
-        "screen",
-        "tv",
-        "generator",
-        "streaming",
-        "service",
-        "on",
-        "in",
-        "of",
-        "a",
-        "an",
-    }
-)
+def _normalize_mark(value: str) -> str:
+    return " ".join(value.split()).casefold()
 
 
-def requested_marks_text(
-    shot: Shot, manifest: Manifest, *, compiled: CompiledAttempt | None = None
-) -> str:
-    """Lowercased text in which a requested brand or mark would be named.
+def trademark_check(
+    marks: Sequence[str],
+    *,
+    allowed_marks: Sequence[str] = (),
+    hard: bool = False,
+) -> CheckResult:
+    """``vision_trademark``: fail on brand logos, network marks or watermarks nobody asked for.
 
-    Covers the visual bible's style and concept, the shot's still and motion prompts (and any
-    compiled overrides), and the shot's props with their designs.
+    Deterministic backstop matches only the whole mark string (case-insensitive) against explicit
+    requested brand/mark names; contextual disambiguation happens inside the Vision judge.
     """
-    parts: list[str] = []
-    bible = manifest.visual_bible
-    parts.extend([getattr(bible, "style", "") or "", getattr(bible, "concept", "") or ""])
-    parts.extend(
-        [
-            shot.still_prompt or "",
-            shot.motion_prompt or "",
-            shot.still.prompt_override or "",
-            shot.video.prompt_override or "",
-        ]
-    )
-    if compiled is not None:
-        parts.append(getattr(compiled, "still_scene", "") or "")
-        parts.append(getattr(compiled, "motion_action", "") or "")
-    props = list(shot.props or [])
-    parts.extend(props)
-    wanted = {p.strip().lower() for p in props if p}
-    for design in getattr(bible, "props", None) or []:
-        if design.id.lower() in wanted or design.name.lower() in wanted:
-            parts.extend([design.name, design.description])
-    return " ".join(p for p in parts if p).lower()
-
-
-def _mark_is_requested(mark: str, allowed_text: str) -> bool:
-    if not allowed_text:
-        return False
-    words = [w for w in re.findall(r"[a-z0-9][a-z0-9&'+.-]*", mark.lower()) if len(w) >= 3]
-    distinctive = [w for w in words if w not in _MARK_GENERIC_WORDS]
-    if not distinctive:
-        return False
-    return any(
-        re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", allowed_text) for w in distinctive
-    )
-
-
-def trademark_check(marks: list[str], *, allowed_text: str, hard: bool = False) -> CheckResult:
-    """``vision_trademark``: fail on brand logos, network marks or watermarks nobody asked for."""
-    remaining = [m for m in marks if not _mark_is_requested(m, allowed_text)]
+    allowed_set = {_normalize_mark(m) for m in allowed_marks if m and m.strip()}
+    remaining = [m for m in marks if _normalize_mark(m) not in allowed_set]
     allowed = len(marks) - len(remaining)
     metrics = {"trademark_marks": float(len(remaining))}
     if allowed:
