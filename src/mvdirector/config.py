@@ -1483,6 +1483,26 @@ class PlanningConfig(_Section):
             "camera."
         ),
     )
+    cap_sustained_lipsync: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Cap tight frontal lip-sync duration during long sustained belted notes "
+            "(analysis.vocal_sustains) by splitting the tail onto a beat as a cutaway "
+            "(or demoting fully sustained holds to non-frontal performance) while keeping "
+            "opening consonant attacks on camera."
+        ),
+    )
+    sustained_lipsync_max_seconds: float = Field(
+        default=2.5,
+        ge=1.0,
+        le=6.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum frontal lip-sync hold (seconds) before cutting away on the tail of a "
+            "detected sustained vocal note when planning.cap_sustained_lipsync is enabled."
+        ),
+    )
     max_broll_share: float | None = Field(
         default=None,
         ge=0.0,
@@ -1590,6 +1610,7 @@ class PlanningConfig(_Section):
         "max_props",
         "opening_seconds",
         "max_lipsync_share",
+        "sustained_lipsync_max_seconds",
         "max_broll_share",
         "palate_cleanser_seconds",
         "palate_cleanser_max_share",

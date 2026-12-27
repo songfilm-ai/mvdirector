@@ -1641,6 +1641,18 @@ def direct_manifest_shots(
             lyrics_text=lyrics_text,
             solo_vocals=solo_vocals,
         )
+    if (
+        video_style is VideoStyle.LIPSYNC
+        and config.planning.cap_sustained_lipsync
+        and analysis.vocal_sustains
+    ):
+        sustain_cutaways = _cap_sustained_lipsync(manifest, config, analysis)
+        if sustain_cutaways:
+            log.info(
+                "Sustained-note lip-sync cap adjusted %d shot(s) across %d held vocal span(s).",
+                sustain_cutaways,
+                len(analysis.vocal_sustains),
+            )
     if video_style is VideoStyle.LIPSYNC and config.planning.max_lipsync_share is not None:
         # After the bible and polyphonic demotion, so max_lipsync_share goes to clean
         # monophonic vocal shots rather than polyphonic windows.
@@ -3903,6 +3915,166 @@ def _palate_media_locked(shot: Shot) -> bool:
         or shot.end_frame_path
         or shot.requires_first_last_frame
     )
+
+
+def _cap_sustained_lipsync(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis,
+) -> int:
+    """Cap frontal ``LIPSYNC`` duration on long held vocal notes by cutting away on the tail.
+
+    For each eligible ``LIPSYNC`` shot overlapping a detected ``analysis.vocal_sustains`` span:
+    - When the shot is long enough to keep an opening articulated head (>= ``min_head``) AND a
+      readable cutaway tail (>= ``min_tail``), splits on a beat near ``shot.start + max_hold``
+      into the opening ``LIPSYNC`` clip plus a tail cutaway (``BROLL`` if ``max_broll_share`` and
+      the 2-cutaway run guard allow, otherwise non-frontal ``PERFORMANCE``).
+    - When the shot cannot be cleanly split but >= 65% of its duration is covered by a held note
+      (and at least one other ``LIPSYNC`` shot remains in the manifest), demotes the shot to
+      ``PERFORMANCE`` so the held vowel plays over expressive non-frontal acting instead of a
+      stiff frontal mouth hold.
+    """
+    sustains = analysis.vocal_sustains
+    if not sustains or not manifest.shots:
+        return 0
+    planning = config.planning
+    video = config.video
+    max_hold = float(planning.sustained_lipsync_max_seconds)
+    min_head = min(max_hold, max(1.5, float(video.min_clip_seconds) * 0.75))
+    min_tail = max(1.5, float(video.broll_min_clip_seconds or 1.5))
+    song_dur = max(0.0, float(analysis.duration))
+    broll_cap = (
+        planning.max_broll_share * song_dur
+        if planning.max_broll_share is not None
+        else float("inf")
+    )
+    broll_used = sum(s.duration for s in manifest.shots if s.type is ShotType.BROLL)
+    lipsync_remaining = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
+    timed_lyrics = any(line.start is not None for line in analysis.lyric_lines)
+    taken_ids = {s.id for s in manifest.shots}
+
+    def _sustain_overlap(shot_start: float, shot_end: float) -> float:
+        total = 0.0
+        for sp in sustains:
+            ov = min(shot_end, sp.end) - max(shot_start, sp.start)
+            if ov > 0.0:
+                total += ov
+        return total
+
+    def _has_tail_sustain(shot_start: float, shot_end: float, cut_t: float) -> bool:
+        return any(sp.end > cut_t + 0.5 and sp.start < shot_end - 0.25 for sp in sustains)
+
+    out: list[Shot] = []
+    adjusted = 0
+    shots = manifest.shots
+    for idx, shot in enumerate(shots):
+        next_is_continue = (
+            idx + 1 < len(shots) and shots[idx + 1].continuity is ContinuityMode.CONTINUE
+        )
+        if (
+            shot.type is not ShotType.LIPSYNC
+            or shot.user_locked_type
+            or shot.coverage_group
+            or shot.continuity is ContinuityMode.CONTINUE
+            or next_is_continue
+            or _palate_media_locked(shot)
+            or len(shot.singers) >= 2
+        ):
+            out.append(shot)
+            continue
+
+        ov = _sustain_overlap(shot.start, shot.end)
+        if ov < 1.5:
+            out.append(shot)
+            continue
+
+        # Option A: split on a musical beat so opening consonants stay lip-synced and the sustained
+        # vowel tail cuts away to B-roll or non-frontal performance.
+        if shot.duration >= (min_head + min_tail) and shot.duration > max_hold + 0.25:
+            lo = shot.start + min_head
+            hi = min(shot.start + max_hold, shot.end - min_tail)
+            if hi >= lo - 1e-6:
+                beat_cands = [b for b in analysis.beats if lo <= b <= hi + 1e-6]
+                cut_t = round(max(beat_cands) if beat_cands else hi, 3)
+                if (
+                    (cut_t - shot.start) >= min_head - 1e-3
+                    and (shot.end - cut_t) >= min_tail - 1e-3
+                    and _has_tail_sustain(shot.start, shot.end, cut_t)
+                ):
+                    tail_dur = shot.end - cut_t
+                    trailing_brolls = 0
+                    for prev in reversed(out):
+                        if prev.type is ShotType.BROLL:
+                            trailing_brolls += 1
+                        else:
+                            break
+                    use_broll = (
+                        (planning.max_broll_share is None or planning.max_broll_share > 0.0)
+                        and trailing_brolls < 2
+                        and (broll_used + tail_dur) <= broll_cap + 1e-6
+                    )
+                    base_id = f"{shot.id}_sc"
+                    tail_id, seq = base_id, 2
+                    while tail_id in taken_ids:
+                        tail_id, seq = f"{base_id}{seq}", seq + 1
+                    tail_id = validate_safe_id(tail_id, "shot id")
+                    taken_ids.add(tail_id)
+
+                    orig_end = shot.end
+                    _recompute_shot_timing(shot, shot.start, cut_t, video, analysis.duration)
+                    if timed_lyrics:
+                        shot.lyrics = _lyrics_between(analysis, shot.start, shot.end)
+                    tail_lyrics = _lyrics_between(analysis, cut_t, orig_end) if timed_lyrics else ""
+                    tail_type = ShotType.BROLL if use_broll else ShotType.PERFORMANCE
+                    tail_framing = Framing.MEDIUM if tail_dur >= 2.0 else Framing.MEDIUM_CLOSE
+                    tail_shot = Shot(
+                        id=tail_id,
+                        index=shot.index + 1,
+                        start=cut_t,
+                        end=orig_end,
+                        type=tail_type,
+                        framing=tail_framing,
+                        section=shot.section,
+                        setting=shot.setting,
+                        character=None if use_broll else shot.character,
+                        characters=[] if use_broll else list(shot.characters),
+                        singers=[],
+                        wardrobe=None if use_broll else shot.wardrobe,
+                        character_wardrobes={} if use_broll else dict(shot.character_wardrobes),
+                        lyrics=tail_lyrics,
+                        visual_setup=shot.visual_setup,
+                        intensity=shot.intensity,
+                        continuity=ContinuityMode.CUT,
+                        audio_slice=AudioSlice(
+                            path=shot.audio_slice.path,
+                            start=cut_t,
+                            end=orig_end,
+                            head_handle=0.0,
+                        ),
+                        num_frames=max(1, round((orig_end - cut_t) * video.fps)),
+                    )
+                    _recompute_shot_timing(tail_shot, cut_t, orig_end, video, analysis.duration)
+                    out.extend([shot, tail_shot])
+                    if use_broll:
+                        broll_used += tail_dur
+                    adjusted += 1
+                    continue
+
+        # Option B: shot is mostly a held sustained note and cannot be cleanly split -> demote to
+        # non-frontal performance while keeping at least one LIPSYNC shot in the manifest.
+        sustain_frac = ov / max(shot.duration, 1e-6)
+        if sustain_frac >= 0.65 and lipsync_remaining > 1:
+            shot.type = ShotType.PERFORMANCE
+            shot.singers = []
+            lipsync_remaining -= 1
+            adjusted += 1
+        out.append(shot)
+
+    if adjusted:
+        for i, s in enumerate(out):
+            s.index = i
+        manifest.shots = out
+    return adjusted
 
 
 def _palate_cleanser_shot(
