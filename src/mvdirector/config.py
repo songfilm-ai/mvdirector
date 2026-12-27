@@ -1903,6 +1903,14 @@ class QCConfig(_Section):
             "inspired by afj176/open-cinema-studio)."
         ),
     )
+    prop_drift_hard: bool = Field(
+        default=False,
+        description=(
+            "Make the vision_prop_drift check (hero-prop silhouette, scale or support drift "
+            "named by the vision judge) a hard failure. Off by default: the check is advisory "
+            "(weight 0) and only reported until calibrated."
+        ),
+    )
     skip_vision_on_hard_fail: bool = Field(
         default=True,
         description=(

@@ -25,6 +25,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     SerializerFunctionWrapHandler,
     ValidationInfo,
     field_validator,
@@ -2585,6 +2586,7 @@ class Shot(StrictModel):
         default_factory=dict,
         description="Hero prop id -> PropDesign.states id shown in this shot.",
     )
+    _held_prop_regressions: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
     lyrics: str = ""
     anchor_line: str = Field(
         default="",

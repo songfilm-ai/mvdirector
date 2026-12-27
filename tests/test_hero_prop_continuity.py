@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from mvdirector.config import QCConfig
 from mvdirector.models import (
     AssetKind,
     AudioSlice,
@@ -25,13 +26,21 @@ from mvdirector.models import (
     WardrobeState,
 )
 from mvdirector.planning import prompts
+from mvdirector.planning.glitch_guard import (
+    _GlitchRewriteItem,
+    _GlitchRewriteReply,
+    guard_manifest_glitches,
+    lint_manifest_glitches,
+)
 from mvdirector.planning.planner import PropReply, ShotCreative, _resolve_prop_states
 from mvdirector.planning.prompt_lint import lint_manifest_prompts
+from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.prop_continuity import (
     apply_prop_state_progression,
     find_prop_state_regressions,
 )
 from mvdirector.qc.common import vision_checks
+from mvdirector.qc.scoring import aggregate
 from mvdirector.qc.vision import VisionVerdict, _build_shot_dynamic_spec
 
 CANDLE = PropDesign(
@@ -119,11 +128,91 @@ def test_backward_state_is_held_forward_and_unstated_shots_inherit() -> None:
             _shot(4, state="snuffed"),
         ]
     )
-    assert [r.shot_id for r in find_prop_state_regressions(m)] == ["s002"]
+    unheld = find_prop_state_regressions(m)
+    assert [r.shot_id for r in unheld] == ["s002"]
+    assert not unheld[0].held
     stats = apply_prop_state_progression(m)
     assert _states(m) == ["unlit", "guttering", "guttering", "guttering", "snuffed"]
     assert stats.regressions_fixed == ["s002"] and stats.states_inherited == ["s003"]
+    # Held regression remains surfaced in lint until prose is rewritten to match the held state.
+    held = find_prop_state_regressions(m)
+    assert [r.shot_id for r in held] == ["s002"]
+    assert held[0].held and "held at 'guttering'" in held[0].message
+    lint_rules = [(i.shot_id, i.rule) for i in lint_manifest_prompts(m).issues]
+    assert ("s002", "prop_state_regression") in lint_rules
+
+
+class _RewriteLLM:
+    def __init__(self, still_prompt: str, motion_prompt: str = "") -> None:
+        self.still_prompt = still_prompt
+        self.motion_prompt = motion_prompt
+        self.calls = 0
+
+    def complete_json(self, *, system: str, content: list, schema: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        return _GlitchRewriteReply(
+            shots=[
+                _GlitchRewriteItem(
+                    id="s002",
+                    still_prompt=self.still_prompt,
+                    motion_prompt=self.motion_prompt,
+                )
+            ]
+        )
+
+
+def test_held_regression_routes_through_glitch_guard_and_repair() -> None:
+    # 1. guard_manifest_glitches standalone: rewrites stale prose and clears lint warning.
+    s2 = _shot(2, state="unlit", shot_type=ShotType.PERFORMANCE)
+    s2.still_prompt = "The unlit tall candle stands clean on the attic floor."
+    assert s2.spec is not None
+    s2.spec.still_scene = s2.still_prompt
+    m = _manifest(
+        [
+            _shot(0, state="unlit"),
+            _shot(1, state="guttering", shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM),
+            s2,
+        ]
+    )
+    apply_prop_state_progression(m)
+    glitches = lint_manifest_glitches(m)
+    assert any(g.shot_id == "s002" and g.rule_id == "prop_state_regression" for g in glitches)
+
+    llm = _RewriteLLM("The guttering candle drips melted wax across the brass dish.")
+    guard_report = guard_manifest_glitches(m, llm=llm)  # type: ignore[arg-type]
+    assert llm.calls == 1
+    assert guard_report.rewritten_shot_ids == ["s002"]
+    assert "guttering candle" in m.shots[2].still_prompt
     assert find_prop_state_regressions(m) == []
+    assert guard_report.remaining_findings == []
+
+    # 2. repair_manifest_prompts without LLM keeps prop_state_regression visible; with LLM
+    #    Pass B rewrites and clears it.
+    s2b = _shot(2, state="unlit", shot_type=ShotType.PERFORMANCE)
+    s2b.still_prompt = "The unlit tall candle stands clean on the attic floor."
+    assert s2b.spec is not None
+    s2b.spec.still_scene = s2b.still_prompt
+    m2 = _manifest(
+        [
+            _shot(0, state="unlit"),
+            _shot(1, state="guttering", shot_type=ShotType.PERFORMANCE, framing=Framing.MEDIUM),
+            s2b,
+        ]
+    )
+    apply_prop_state_progression(m2)
+    no_llm_rep = repair_manifest_prompts(m2, llm=None)
+    assert any(
+        i.shot_id == "s002" and i.rule == "prop_state_regression"
+        for i in no_llm_rep.final_lint.issues
+    )
+
+    llm2 = _RewriteLLM("The guttering low candle drips wax over the brass dish.")
+    llm_rep = repair_manifest_prompts(m2, llm=llm2)  # type: ignore[arg-type]
+    assert "s002" in llm_rep.pass_b_repaired_shot_ids
+    assert "guttering low candle" in m2.shots[2].still_prompt
+    assert not any(
+        i.shot_id == "s002" and i.rule == "prop_state_regression" for i in llm_rep.final_lint.issues
+    )
 
 
 def test_flashbacks_may_show_an_earlier_state_without_resetting_progress() -> None:
@@ -201,8 +290,14 @@ class _Judge:
         return self.verdict
 
 
-def _spec_check(m: Manifest, shot: Shot, verdict: VisionVerdict):  # type: ignore[no-untyped-def]
-    results = vision_checks(
+def _check_list(
+    m: Manifest,
+    shot: Shot,
+    verdict: VisionVerdict,
+    *,
+    prop_drift_hard: bool = False,
+):  # type: ignore[no-untyped-def]
+    return vision_checks(
         _Judge(verdict),  # type: ignore[arg-type]
         [np.zeros((16, 16, 3), dtype=np.uint8)],
         shot,
@@ -211,8 +306,8 @@ def _spec_check(m: Manifest, shot: Shot, verdict: VisionVerdict):  # type: ignor
         hard_min=0.5,
         spec_hard_min=0.7,
         character_hard_min=0.4,
+        prop_drift_hard=prop_drift_hard,
     )
-    return next(c for c in results if c.name == "vision_spec")
 
 
 def test_judge_spec_has_prop_rubric_only_for_hero_props() -> None:
@@ -226,19 +321,42 @@ def test_judge_spec_has_prop_rubric_only_for_hero_props() -> None:
     )
 
 
-def test_prop_drift_fails_spec_with_a_match_reference_hint() -> None:
+def test_prop_drift_is_advisory_by_default_and_hard_when_promoted() -> None:
+    assert QCConfig().prop_drift_hard is False
     m = _manifest([_shot(0, state="burning")])
     verdict = VisionVerdict(
         spec_match=0.95, artifact_free=0.95, prop_drift=["candle", "Unknown Vase"]
     )
-    check = _spec_check(m, m.shots[0], verdict)
-    assert check.status is CheckStatus.FAILED
-    assert "Hero prop drift: Candle" in check.detail
-    assert "Vase" not in check.detail
-    assert check.metrics["prop_drift"] == 1.0
-    assert check.fix_hint and "same silhouette, proportions, scale" in check.fix_hint
+    # Default advisory mode: vision_spec passes; vision_prop_drift is weight=0, hard=False.
+    advisory_results = _check_list(m, m.shots[0], verdict)
+    advisory = {c.name: c for c in advisory_results}
+    assert advisory["vision_spec"].status is CheckStatus.PASSED
+    drift = advisory["vision_prop_drift"]
+    assert drift.status is CheckStatus.FAILED
+    assert not drift.hard and drift.weight == 0.0
+    assert "Hero prop drift: Candle" in drift.detail
+    assert "Vase" not in drift.detail
+    assert drift.metrics["prop_drift"] == 1.0
+    assert drift.fix_hint and "same silhouette, proportions, scale" in drift.fix_hint
+    assert aggregate(advisory_results, {}, 0.7).passed
+
+    # Promoted hard mode: vision_prop_drift blocks cleanly.
+    hard_results = _check_list(m, m.shots[0], verdict, prop_drift_hard=True)
+    hard_drift = next(c for c in hard_results if c.name == "vision_prop_drift")
+    assert hard_drift.status is CheckStatus.FAILED
+    assert hard_drift.hard and hard_drift.weight == 0.0
+    assert not aggregate(hard_results, {}, 0.7).passed
+
+    # Unknown / non-hero prop name does not fail vision_prop_drift; non-hero shots omit check.
     clean = VisionVerdict(spec_match=0.95, artifact_free=0.95, prop_drift=["Unknown Vase"])
-    assert _spec_check(m, m.shots[0], clean).status is CheckStatus.PASSED
+    clean_drift = next(
+        c
+        for c in _check_list(m, m.shots[0], clean, prop_drift_hard=True)
+        if c.name == "vision_prop_drift"
+    )
+    assert clean_drift.status is CheckStatus.PASSED
+    plain = _manifest([_shot(0, state=None)], prop=PropDesign(id="candle", name="Candle"))
+    assert "vision_prop_drift" not in {c.name for c in _check_list(plain, plain.shots[0], verdict)}
 
 
 def test_unplated_prop_falls_back_to_the_first_approved_establishing_still(tmp_path) -> None:  # type: ignore[no-untyped-def]

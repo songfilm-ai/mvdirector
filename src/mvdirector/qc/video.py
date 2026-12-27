@@ -921,6 +921,7 @@ class VideoQC:
             supports_camera_motion=eff_supports_cam,
             compiled=eff_compiled,
             transient_retries=self._qc.vision_transient_retries,
+            prop_drift_hard=self._qc.prop_drift_hard,
         )
         _maybe_soften_marginal_video_spec(
             checks,

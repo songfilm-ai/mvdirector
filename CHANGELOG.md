@@ -8,8 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **Hero-prop state progression** (`PropDesign.states`, `Shot.prop_states`, `planning/prop_continuity.py`): transforming props move forward through typed states only (flashbacks exempt); unstated shots inherit the latest state; intermediate-state b-roll cutaways after the prop is established become close-up detail inserts. Prompts name the state; the lint reports `prop_state_regression`.
-- **Hero-prop drift QC** (`VisionVerdict.prop_drift`): the judge checks hero props against their attached reference for silhouette, scale and supporting surface; a drifting hero prop fails `vision_spec`. Unplated props fall back to the first reviewer-approved establishing still as a QC-only reference.
+- **Hero-prop state progression** (`PropDesign.states`, `Shot.prop_states`, `planning/prop_continuity.py`): transforming props move forward through typed states only (flashbacks exempt); unstated shots inherit the latest state; intermediate-state b-roll cutaways after the prop is established become close-up detail inserts. Prompts name the state; both unheld and held regressions surface in `prop_state_regression` lint output and route through the targeted `glitch_guard` rewrite pass so prose aligns with the held state.
+- **Hero-prop drift QC** (`VisionVerdict.prop_drift`, `qc.prop_drift_hard`): the judge checks hero props against their attached reference for silhouette, scale and supporting surface and reports results in a separate `vision_prop_drift` check that is advisory (weight 0, not hard) by default; setting `qc.prop_drift_hard: true` promotes listed hero-prop drift to a blocking failure. Unplated props fall back to the first reviewer-approved establishing still as a QC-only reference.
 
 ### Changed
 

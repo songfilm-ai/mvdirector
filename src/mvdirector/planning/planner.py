@@ -1589,16 +1589,6 @@ def direct_manifest_shots(
         solo_vocals=solo_vocals,
         prompt_event_sink=prompt_event_sink,
     )
-    prop_stats = apply_prop_state_progression(manifest)
-    if prop_stats.regressions_fixed or prop_stats.tightened_to_detail:
-        log.info(
-            "Hero prop progression: %d state regression(s) held forward (%s), %d intermediate "
-            "cutaway(s) tightened to detail (%s).",
-            len(prop_stats.regressions_fixed),
-            ", ".join(prop_stats.regressions_fixed) or "-",
-            len(prop_stats.tightened_to_detail),
-            ", ".join(prop_stats.tightened_to_detail) or "-",
-        )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
     lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
     if (
@@ -6219,6 +6209,16 @@ def _direct_shots(
             constrained = prompts.constrain_stationary_lipsync_motion(base_action)
             clean_action = constrained.removesuffix(" Steady locked-off camera.").strip()
             update_shot_spec(shot, camera_move=CameraMove.STATIC, motion_action=clean_action)
+    prop_stats = apply_prop_state_progression(manifest)
+    if prop_stats.regressions_fixed or prop_stats.tightened_to_detail:
+        log.info(
+            "Hero prop progression: %d state regression(s) held forward (%s), %d intermediate "
+            "cutaway(s) tightened to detail (%s).",
+            len(prop_stats.regressions_fixed),
+            ", ".join(prop_stats.regressions_fixed) or "-",
+            len(prop_stats.tightened_to_detail),
+            ", ".join(prop_stats.tightened_to_detail) or "-",
+        )
     repair_manifest_prompts(
         manifest,
         config=config,

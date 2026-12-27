@@ -876,6 +876,45 @@ def prop_drift_failures(manifest: Manifest, shot: Shot, reported: list[str]) -> 
     return out
 
 
+def prop_drift_check(
+    manifest: Manifest,
+    shot: Shot,
+    reported: list[str],
+    *,
+    hard: bool = False,
+) -> CheckResult | None:
+    """``vision_prop_drift``: hero-prop geometry/scale/support continuity check.
+
+    Returns ``None`` when ``shot`` has no hero props. Advisory (weight 0, not hard) unless
+    ``hard`` is set, which promotes reported hero-prop drift to a blocking failure.
+    """
+    from mvdirector.qc.vision import hero_prop_names
+
+    if not hero_prop_names(manifest, shot):
+        return None
+    drifted = prop_drift_failures(manifest, shot, reported)
+    if not drifted:
+        return CheckResult(
+            name="vision_prop_drift",
+            status=CheckStatus.PASSED,
+            hard=hard,
+            weight=0.0,
+            metrics={"prop_drift": 0.0},
+        )
+    return CheckResult(
+        name="vision_prop_drift",
+        status=CheckStatus.FAILED,
+        hard=hard,
+        weight=0.0,
+        detail="Hero prop drift: " + ", ".join(drifted),
+        fix_hint=(
+            f"Match the {', '.join(drifted)} to its reference: same silhouette, proportions, "
+            "scale relative to the performer and resting surface; change only its state."
+        ),
+        metrics={"prop_drift": float(len(drifted))},
+    )
+
+
 def vision_checks(
     judge: VisionJudge | None,
     images: list[Path | np.ndarray],
@@ -891,8 +930,13 @@ def vision_checks(
     supports_camera_motion: bool = True,
     compiled: CompiledAttempt | None = None,
     transient_retries: int | None = None,
+    prop_drift_hard: bool = False,
 ) -> list[CheckResult]:
-    """Three results from one model call: shot spec, artifacts and the character's identity."""
+    """Results from one model call: shot spec, artifacts, character identity, and prop drift.
+
+    ``vision_prop_drift`` is appended on shots with hero props; it is advisory (weight 0, not
+    hard) unless ``prop_drift_hard`` is set.
+    """
     names = ("vision_spec", "vision_artifacts", "vision_character")
     if judge is None:
         return [skipped(name, "vision check disabled") for name in names]
@@ -967,10 +1011,6 @@ def vision_checks(
         spec_hard_min=effective_spec_min,
         supports_camera_motion=eff_supports_cam,
     )
-    drifted = prop_drift_failures(manifest, shot, verdict.prop_drift)
-    if drifted:
-        effective_spec_match = min(effective_spec_match, max(0.0, effective_spec_min - 0.05))
-        merged_issues = [*merged_issues, "Hero prop drift: " + ", ".join(drifted)]
     issues = "; ".join(merged_issues)
     scored = [
         ("vision_spec", effective_spec_match, True, effective_spec_min),
@@ -993,13 +1033,6 @@ def vision_checks(
             check_metrics["structural_defect"] = 1.0
         if failed and frame1_defect:
             check_metrics["frame1_defect"] = 1.0
-        fix_hint = verdict.fix or None
-        if failed and name == "vision_spec" and drifted:
-            check_metrics["prop_drift"] = 1.0
-            fix_hint = (
-                f"Match the {', '.join(drifted)} to its reference: same silhouette, proportions, "
-                "scale relative to the performer and resting surface; change only its state."
-            )
         soft_warning = not failed and value < 0.85 and bool(issues)
         results.append(
             CheckResult(
@@ -1008,8 +1041,16 @@ def vision_checks(
                 hard=is_hard,
                 score=value,
                 detail=(issues or fallback_detail) if failed else (issues if soft_warning else ""),
-                fix_hint=fix_hint if (failed or soft_warning) else None,
+                fix_hint=(verdict.fix or None) if (failed or soft_warning) else None,
                 metrics=check_metrics,
             )
         )
+    drift_result = prop_drift_check(
+        manifest,
+        shot,
+        getattr(verdict, "prop_drift", None) or [],
+        hard=prop_drift_hard,
+    )
+    if drift_result is not None:
+        results.append(drift_result)
     return results
