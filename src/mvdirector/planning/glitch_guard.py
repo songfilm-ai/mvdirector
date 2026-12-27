@@ -25,14 +25,24 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mvdirector.errors import LLMError, LLMUnavailableError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.llm.base import call_complete_json
-from mvdirector.models import Framing, Manifest, Shot, ShotType, VisualBible, update_shot_spec
+from mvdirector.models import (
+    FaceVisibilityMode,
+    Framing,
+    Manifest,
+    MouthStateMode,
+    Shot,
+    ShotType,
+    VisualBible,
+    current_motion_facts,
+    update_shot_spec,
+)
 from mvdirector.planning import prompts
-from mvdirector.planning.prompt_intent import CameraMotion, PromptLabels
+from mvdirector.planning.prompt_intent import CameraMotion, MotionFactsReply, PromptLabels
 
 log = logging.getLogger(__name__)
 
@@ -467,8 +477,11 @@ Rules:
    camera movement (do not re-describe locked wardrobe or static room decor). For single-take
    clips <= 4.0s, limit motion_prompt to at most ONE continuous camera move and ONE primary
    subject action with no timestamp splits.
-4. Return a JSON object with a 'shots' list containing one entry per input shot with its exact 'id',
-   updated 'still_prompt', and updated 'motion_prompt'."""
+4. For each rewritten shot, include an optional 'motion_facts' object reporting truthfully what
+   YOUR rewritten still_prompt and motion_prompt stage (people_visible, action_zone,
+   hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks).
+5. Return a JSON object with a 'shots' list containing one entry per input shot with its exact 'id',
+   updated 'still_prompt', updated 'motion_prompt', and optional 'motion_facts'."""
 
 
 class _GlitchRewriteItem(BaseModel):
@@ -476,6 +489,12 @@ class _GlitchRewriteItem(BaseModel):
     id: str
     still_prompt: str
     motion_prompt: str
+    motion_facts: MotionFactsReply | None = None
+
+    @field_validator("motion_facts", mode="before")
+    @classmethod
+    def _tolerate_motion_facts(cls, value: object) -> object:
+        return value if isinstance(value, (dict, MotionFactsReply)) else None
 
 
 class _GlitchRewriteReply(BaseModel):
@@ -748,6 +767,75 @@ def _lipsync_face_hidden_cue(still_prompt: str) -> str | None:
     return None
 
 
+_HIDDEN_FACE_VISIBILITIES = frozenset(
+    {
+        FaceVisibilityMode.REAR,
+        FaceVisibilityMode.SILHOUETTE,
+        FaceVisibilityMode.HANDS_DETAIL,
+        FaceVisibilityMode.OBSCURED,
+        FaceVisibilityMode.NONE,
+    }
+)
+
+
+def _lint_motion_facts(shot: Shot) -> list[GlitchFinding]:
+    """Flag prose whose planner-reported facts contradict the shot's typed mouth/framing plan.
+
+    The facts say *what* the prose stages, so no word list is needed; the targeted LLM rewrite
+    then fixes the wording, which also retires the facts (they no longer match the prose).
+    """
+    facts = current_motion_facts(shot.spec)
+    if (
+        facts is None
+        or shot.spec is None
+        or (shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+    ):
+        return []
+    findings: list[GlitchFinding] = []
+    closed_mouth = shot.lock_mouth or shot.spec.mouth_state is MouthStateMode.CLOSED
+    if closed_mouth and facts.speaks:
+        findings.append(
+            GlitchFinding(
+                shot_id=shot.id,
+                field="motion_prompt",
+                rule_id="closed_mouth_speech",
+                matched="planner reports the subject speaking",
+                reason=(
+                    "The shot keeps the mouth closed, but motion_prompt has the subject speak or "
+                    "whisper, so the video model opens the mouth and reads as off-sync."
+                ),
+                rewrite_guidance=(
+                    "Replace the speaking or whispering with a silent physical beat (a look, a "
+                    "breath, a small gesture) and keep the mouth closed."
+                ),
+            )
+        )
+    tight_vocal = (
+        shot.type.shows_singer
+        and shot.framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+        and shot.spec.face_visibility not in _HIDDEN_FACE_VISIBILITIES
+    )
+    if tight_vocal and facts.rhythmic_gesture:
+        findings.append(
+            GlitchFinding(
+                shot_id=shot.id,
+                field="motion_prompt",
+                rule_id="tight_vocal_rhythmic_gesture",
+                matched="planner reports a repeated on-beat gesture",
+                reason=(
+                    "A close vocal frame with a gesture repeated on every beat (hand chops, taps, "
+                    "garment fiddling) renders as jerky fist-pumping on short clips."
+                ),
+                rewrite_guidance=(
+                    "Rewrite motion_prompt as composed stillness: hands relaxed and out of frame, "
+                    "emotion carried by the face and breath, with at most one deliberate accent "
+                    "gesture."
+                ),
+            )
+        )
+    return findings
+
+
 def lint_shot_intent(
     manifest: Manifest,
     shot: Shot,
@@ -784,6 +872,7 @@ def lint_shot_intent(
                     ),
                 )
             )
+    findings.extend(_lint_motion_facts(shot))
     if labels is None:
         return findings
     if labels.still_framing is not None and shot.type is not ShotType.BROLL:
@@ -933,6 +1022,22 @@ def rewrite_flagged_shots(
                     if parsed_mv is not None:
                         spec_updates["camera_move"] = parsed_mv
             if spec_updates:
+                new_still = str(
+                    spec_updates.get(
+                        "still_scene",
+                        shot.spec.still_scene if shot.spec is not None else shot.still_prompt,
+                    )
+                )
+                new_motion = str(
+                    spec_updates.get(
+                        "motion_action",
+                        shot.spec.motion_action if shot.spec is not None else shot.motion_prompt,
+                    )
+                )
+                if item.motion_facts is not None:
+                    stamped = item.motion_facts.to_facts(new_still, new_motion)
+                    if stamped is not None:
+                        spec_updates["motion_facts"] = stamped
                 update_shot_spec(shot, **spec_updates)
                 rewritten_ids.append(shot.id)
     return rewritten_ids

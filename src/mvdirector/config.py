@@ -1495,6 +1495,20 @@ class PlanningConfig(_Section):
             "cutaways). None uses the default balanced cutaway budget."
         ),
     )
+    section_continuity_lock: bool = Field(
+        default=False,
+        description=(
+            "Opt-in section continuity lock (default false in OSS so existing projects are "
+            "unchanged on re-plan). When enabled, after shots are directed, consecutive shots of "
+            "a section hold one set, one key-light color temperature and one screen direction: a "
+            "shot placed on a set the bible declares for other sections moves to this section's "
+            "declared set (and routes through targeted rewrite so prose matches the anchor set), "
+            "a planner-generated lighting override that flips warm/cool against the section's "
+            "lighting is dropped (user-owned overrides are preserved), and camera_side stays on "
+            "one side of the action on exterior sets. Flashback shots, sets declared for any "
+            "section and over-the-shoulder coverage are left alone."
+        ),
+    )
     audio_listen: Literal["auto", "always", "never"] = Field(
         default="auto",
         description=(
@@ -1973,6 +1987,14 @@ class QCConfig(_Section):
             "Make the vision_prop_drift check (hero-prop silhouette, scale or support drift "
             "named by the vision judge) a hard failure. Off by default: the check is advisory "
             "(weight 0) and only reported until calibrated."
+        ),
+    )
+    trademark_bleed_hard: bool = Field(
+        default=False,
+        description=(
+            "Make the vision_trademark check (unrequested brand logos, network marks or "
+            "generator watermarks named by the vision judge) a hard failure. Off by default: the "
+            "check is advisory and only reported until calibrated."
         ),
     )
     salvage_by_grade: bool = Field(

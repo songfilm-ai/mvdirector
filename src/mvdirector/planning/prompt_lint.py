@@ -30,6 +30,7 @@ from mvdirector.models import (
 )
 from mvdirector.planning.age import AgeBand, age_band_from_text
 from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE, _FRAMING_PHRASES
+from mvdirector.planning.section_lock import SetRelockRecord, find_section_continuity_breaks
 from mvdirector.planning.telemetry import compute_vocal_coverage
 
 if TYPE_CHECKING:
@@ -1046,6 +1047,27 @@ def lint_visual_bible(manifest: Manifest) -> list[LintIssue]:
                     )
                 )
 
+    # 4. Permanent character invariants must not claim state-bound removable accessories.
+    from mvdirector.planning.wardrobe import find_invariant_accessory_conflicts
+
+    for cid, char in characters:
+        for c in find_invariant_accessory_conflicts(char):
+            msg = (
+                f"Character {cid!r} invariants claim state-bound accessory {c.accessory!r} "
+                f"(present={list(c.present_states)}, absent={list(c.absent_states)}); "
+                "move removable items to wardrobe[].accessories."
+            )
+            issues.append(
+                LintIssue(
+                    "bible_invariant_wardrobe_accessory_conflict",
+                    "warning",
+                    f"char_{cid}",
+                    "bible",
+                    msg,
+                    c.accessory[:80],
+                )
+            )
+
     return issues
 
 
@@ -1612,6 +1634,7 @@ def lint_manifest_prompts(
     analysis: Analysis | None = None,
     include_bible: bool = False,
     include_asset_prompts: bool = False,
+    relocked_sets: Sequence[SetRelockRecord] = (),
 ) -> LintReport:
     """Lint every shot's prompts plus optional visual-bible, asset, and vocal-coverage surfaces."""
     if composed_by_shot is None and (compose_still is None or compose_motion is None):
@@ -1680,6 +1703,17 @@ def lint_manifest_prompts(
                             snippet=f"{cursor:.1f}s-{vw_end:.1f}s",
                         )
                     )
+
+    for brk in find_section_continuity_breaks(manifest, relocked_sets=relocked_sets):
+        report.issues.append(
+            LintIssue(
+                rule=brk.rule,
+                severity="warning",
+                shot_id=brk.shot_id,
+                modality="still" if brk.rule == "section_set_relocked" else "manifest",
+                message=brk.message,
+            )
+        )
 
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
 
