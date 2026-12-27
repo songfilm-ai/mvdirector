@@ -115,15 +115,12 @@ Structured fields you MUST populate accurately:
     deliberately intercut.
   * Realistic styles: shootable real-world scale (finite objects, natural depth, no endless
     identical rows), fixed landmarks on one screen side.
-  * description & set_dressing: commit to ONE camera vantage (interior OR exterior, never mixing
-    outer hull and full interior of an enclosed vehicle/building), and describe ONLY empty
-    physical architecture, terrain, and fixed set dressing inside that vantage — never people,
-    crowds, performers, or character blocking.
-- props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe paper,
-  books, or placards as clean unmarked pages or blank covers (no child-like scribbles, readable
-  text, or handwriting) unless readable text is central. Set is_plural=true for pairs/sets (gloves,
-  boots, earrings, drumsticks, glasses). A transforming prop lists states[] earliest first (id plus
-  one-line look, e.g. intact, igniting, ash).
+  * description, scale_bounds & set_dressing: ONE camera vantage (interior OR exterior, never
+    mixing hull and interior), lock room/fixture proportions in scale_bounds, and describe empty
+    architecture and fixed dressing only — never people or blocking.
+- props[]: up to 3 concrete hero props with material and comparative scale_anchor (size vs. human
+  hand/body). Keep paper/books unmarked unless text is central. Set is_plural=true for pairs/sets
+  (gloves, boots, drumsticks). Transforming props list states[] earliest first.
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
 - rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
@@ -149,10 +146,10 @@ atmospheric, non-narrative film focused on iconography, lighting choreography, m
 performance spaces matching the song's true genre and energy. Keep style strictly to photographic
 medium, stock, lens, and texture craft (no performer framing or action verbs), and keep palette
 strictly to color and tonal relationships (no cast garments or specific props/instruments).
-Populate is_realistic_style, per-set is_exterior, lighting, lighting_polarity and (exterior)
-weather, the exact sections each set stages, and up to 3 concrete hero
-props (with is_plural where appropriate). Keep every description tight and concrete (1-2 sentences
-per field) so the JSON stays compact. Never force dark or gothic motifs onto upbeat, bright, or
+Populate is_realistic_style, per-set is_exterior, scale_bounds, lighting, lighting_polarity and
+(exterior) weather, the exact sections each set stages, and up to 3 concrete hero
+props (with scale_anchor and is_plural where appropriate). Keep every description tight and concrete
+(1-2 sentences per field) so the JSON stays compact. Never force dark or gothic motifs onto upbeat,
 non-gothic songs.
 Return strictly valid JSON matching the requested schema."""
 

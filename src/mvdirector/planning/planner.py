@@ -10141,6 +10141,10 @@ def _finalize_visual_bible(
     from_llm: bool,
 ) -> None:
     bible = manifest.visual_bible
+    if bible.scale_intimate_to_massive is None and analysis.blind_gut is not None:
+        bible.scale_intimate_to_massive = (
+            analysis.blind_gut.physical_temperature.sensory_coordinates.scale_intimate_to_massive
+        )
     bible.dominant_hues = _normalize_dominant_hues(
         bible.dominant_hues, bible.palette, style_text, analysis
     )

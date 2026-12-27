@@ -3608,6 +3608,13 @@ class Character(StrictModel):
             "from invariants so face-only shots never pull the hands into frame to show them."
         ),
     )
+    scale_anchor: str = Field(
+        default="",
+        description=(
+            "Comparative stature/build anchor relative to doorways, furniture, or co-stars "
+            "(e.g. 'compact child stature reaching adult waist height')."
+        ),
+    )
     parent_character: str | None = Field(
         default=None,
         description="Optional character id whose locked base sheet this base sheet edits.",
@@ -3620,11 +3627,21 @@ class Character(StrictModel):
         description="Locked reference sheets, keyed by wardrobe state id ('base' if none).",
     )
 
+    @field_validator("scale_anchor", mode="before")
+    @classmethod
+    def _normalize_scale_anchor(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
+        return " ".join(text.split())[:160]
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
         if not self.hand_invariants:
             data.pop("hand_invariants", None)
+        if not self.scale_anchor:
+            data.pop("scale_anchor", None)
         return data
 
     @field_validator("parent_character")
@@ -3726,6 +3743,13 @@ class SetDesign(StrictModel):
             "mixing both outer hull and full interior of an enclosed vehicle or building)."
         ),
     )
+    scale_bounds: str = Field(
+        default="",
+        description=(
+            "Spatial volume and fixed-fixture scale bounds relative to a standing performer "
+            "(e.g. 'compact 4m x 5m room with low 2.6m ceiling and waist-high workbench')."
+        ),
+    )
     is_exterior: bool | None = Field(
         default=None,
         description="Typed exterior/interior flag so exterior sets never inherit indoor lighting.",
@@ -3784,12 +3808,22 @@ class SetDesign(StrictModel):
         description="Optional project-relative spatial/relighting spot plate path.",
     )
 
+    @field_validator("scale_bounds", mode="before")
+    @classmethod
+    def _normalize_scale_bounds(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
+        return " ".join(text.split())[:200]
+
     @model_serializer(mode="wrap")
     def _serialize_weather(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        # Omit an unset weather so manifests stay readable by workers without the field.
+        # Omit unset optional fields so manifests stay readable by workers without them.
         data: dict[str, Any] = handler(self)
         if data.get("weather") is None:
             data.pop("weather", None)
+        if not data.get("scale_bounds"):
+            data.pop("scale_bounds", None)
         return data
 
     @field_validator("spot_path")
@@ -3852,6 +3886,13 @@ class PropDesign(StrictModel):
             "or placards as unmarked or abstract marks unless readable text is strictly essential."
         ),
     )
+    scale_anchor: str = Field(
+        default="",
+        description=(
+            "Comparative physical size relative to a human hand, body, or resting surface "
+            "(e.g. 'fits in one palm, roughly 5 cm wide' or 'shoulder-height standing frame')."
+        ),
+    )
     is_plural: bool = Field(
         default=False,
         description="Whether this prop is naturally plural (e.g. gloves, boots) for clean grammar.",
@@ -3885,11 +3926,21 @@ class PropDesign(StrictModel):
                 return idx
         return None
 
+    @field_validator("scale_anchor", mode="before")
+    @classmethod
+    def _normalize_prop_scale_anchor(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
+        return " ".join(text.split())[:160]
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
         if not data.get("states"):
             data.pop("states", None)
+        if not data.get("scale_anchor"):
+            data.pop("scale_anchor", None)
         return data
 
 
@@ -4147,6 +4198,16 @@ class VisualBible(StrictModel):
         allow_inf_nan=False,
         description="Step 2/6 90-second slump escalation anchor timestamp (<=90s on tracks >=90s).",
     )
+    scale_intimate_to_massive: float | None = Field(
+        default=None,
+        ge=-1.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional spatial scale coordinate (-1.0 intimate -> +1.0 monumental); values >= 0.7 "
+            "inject atmospheric depth and monumental motion cues on wide shots."
+        ),
+    )
     negative_prompt: str = ""
     settings: list[SetDesign] = Field(default_factory=list)
     props: list[PropDesign] = Field(default_factory=list)
@@ -4188,10 +4249,19 @@ class VisualBible(StrictModel):
         ),
     )
 
-    @field_validator("escalation_anchor_sec", mode="before")
+    @field_validator("escalation_anchor_sec", "scale_intimate_to_massive", mode="before")
     @classmethod
     def _no_bool_escalation(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
         return _reject_bool_number(value, info)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("scale_intimate_to_massive") is None:
+            data.pop("scale_intimate_to_massive", None)
+        return data
 
     @model_validator(mode="before")
     @classmethod
