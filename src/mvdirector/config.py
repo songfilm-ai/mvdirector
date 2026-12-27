@@ -2113,6 +2113,18 @@ class QCConfig(_Section):
             "check is advisory and only reported until calibrated."
         ),
     )
+    cross_shot_continuity: bool = Field(
+        default=False,
+        strict=True,
+        description="Opt-in post-stills contact-sheet scale continuity QC before video spend.",
+    )
+    cross_shot_hard_min: float = Field(
+        default=0.65,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Minimum cross-shot scale consistency score [0, 1] per contact-sheet group.",
+    )
     salvage_by_grade: bool = Field(
         default=True,
         description=(
@@ -2149,6 +2161,13 @@ class QCConfig(_Section):
             "(0 disables outer retries so a host fallback client can fail over immediately)."
         ),
     )
+
+    @field_validator("cross_shot_hard_min", mode="before")
+    @classmethod
+    def _reject_bool_cross_shot_hard_min(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("qc.cross_shot_hard_min must be a number, not a boolean.")
+        return value
 
     @field_validator("vision_transient_retries", mode="before")
     @classmethod
