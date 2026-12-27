@@ -301,6 +301,11 @@ _VIDEO_OBSERVER_NOTE = """
   whether their eyes, brows, and head show living vocal engagement or stay frozen like a wax
   mannequin while only the mouth moves."""
 
+_TRADEMARK_BLEED_NOTE = """List in 'trademark_bleed' each real-world brand logo, broadcaster or
+network mark (such as a music-TV or streaming-service bug) or AI-generator corner watermark visible
+in the frame that the specification does NOT request, naming each mark briefly (empty if none).
+Overlay text and faux lettering are judged elsewhere; list only identifiable marks."""
+
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
 shown {subject}. First fill 'observed_summary' with a 1-2 sentence factual inventory of what is
@@ -452,7 +457,9 @@ framing or headroom, subject scale/distance, reversed facing (front vs. back), o
 lighting/silhouette mode, plain studio backdrop replacing the scene environment, wardrobe state
 (e.g. jacket worn vs. removed), character pose, or
 adding/relocating a missing or grossly misplaced focal object/furniture (null when 'issues' is
-empty).{frame1_note}"""
+empty). """
+    + _TRADEMARK_BLEED_NOTE
+    + """{frame1_note}"""
 )
 
 
@@ -598,7 +605,9 @@ instruction describing what SHOULD appear instead without repeating 'no <part>'.
 to 'localized' for small in-place edits keeping framing/angle/lighting/pose, 'structural' when
 camera angle, framing/headroom, subject scale, overall lighting/silhouette mode, plain studio
 backdrop replacing the scene environment, or pose/prop
-placement must change, or null when 'issues' is empty.{frame1_note}"""
+placement must change, or null when 'issues' is empty. """
+    + _TRADEMARK_BLEED_NOTE
+    + """{frame1_note}"""
 )
 
 _TURNAROUND_VIDEO_SYSTEM = (
@@ -672,6 +681,8 @@ _VALID_BEAT_ASPECTS = frozenset(
 _VALID_BEAT_STATUSES = frozenset({"matched", "partial", "missed", "reversed"})
 _MAX_BEAT_TEXT_CHARS = 180
 _MAX_DIRECTION_BEATS = 6
+_MAX_TRADEMARK_MARKS = 5
+_MAX_TRADEMARK_MARK_CHARS = 60
 
 
 class DirectionBeatCheck(BaseModel):
@@ -727,6 +738,28 @@ class VisionVerdict(BaseModel):
     frame1_defect: bool = Field(default=False)
     grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
+    trademark_bleed: list[str] = Field(default_factory=list)
+
+    @field_validator("trademark_bleed", mode="before")
+    @classmethod
+    def _coerce_trademark_bleed(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        marks: list[str] = []
+        for item in value:
+            if len(marks) >= _MAX_TRADEMARK_MARKS:
+                break
+            if not isinstance(item, str):
+                continue
+            cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+            cleaned = " ".join(cleaned.split())[:_MAX_TRADEMARK_MARK_CHARS].strip()
+            if cleaned and cleaned.lower() not in ("none", "n/a", "null"):
+                marks.append(cleaned)
+        return marks
 
     @field_validator("direction_beats", mode="before")
     @classmethod
@@ -1078,6 +1111,48 @@ def _qc_character_text(
     if cleaned and hide_frontal_facial:
         cleaned = scrub_frontal_facial_details(cleaned, preserve_accessories=False)
     return cleaned.strip()
+
+
+_MAX_REQUESTED_MARKS = 10
+
+
+def requested_marks(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    compiled: CompiledAttempt | None = None,
+) -> list[str]:
+    """Brand/mark names the shot explicitly requests, from typed fields only.
+
+    Sources are the shot's typed ``diegetic_text`` and the names of the ``PropDesign`` entries
+    bound to ``shot.props``. Free prose (bible style/concept, prompts, overrides) is never parsed
+    for names: the Vision judge already sees it in the specification and decides in context.
+    """
+    raw: list[str] = []
+    diegetic = (
+        compiled.diegetic_text
+        if compiled is not None
+        else (shot.spec.diegetic_text if shot.spec is not None else None)
+    )
+    if diegetic:
+        raw.append(diegetic.strip().strip("\"'“”‘’"))
+    wanted = {p.strip().casefold() for p in (shot.props or []) if p}
+    for design in getattr(manifest.visual_bible, "props", None) or []:
+        if design.id.casefold() in wanted or design.name.casefold() in wanted:
+            raw.append(design.name)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(deduped) >= _MAX_REQUESTED_MARKS:
+            break
+        cleaned_item = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+        cleaned_item = " ".join(cleaned_item.split())[:_MAX_TRADEMARK_MARK_CHARS].strip()
+        key = cleaned_item.casefold()
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(cleaned_item)
+    return deduped
 
 
 def _build_shot_dynamic_spec(
@@ -1524,6 +1599,12 @@ def _build_shot_dynamic_spec(
                 "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
                 f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
             )
+    explicit_marks = requested_marks(shot, manifest, compiled=eff_compiled)
+    if explicit_marks:
+        lines.append(
+            "Requested brands/marks (intentional — do NOT list in 'trademark_bleed'): "
+            + ", ".join(explicit_marks)
+        )
     return "\n".join(lines)
 
 

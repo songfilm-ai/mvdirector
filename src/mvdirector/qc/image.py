@@ -644,6 +644,7 @@ class ImageQC:
             spec_hard_min=min(1.0, self._cfg.vision_spec_hard_min + margin),
             compiled=eff_compiled,
             transient_retries=self._qc.vision_transient_retries,
+            trademark_hard=self._qc.trademark_bleed_hard,
         )
         # Soften borderline oversize face_framing (WIDE/MEDIUM/MEDIUM_CLOSE) when Vision QC
         # confirms spec and artifacts pass, and soften narrow near-miss undersize face_framing
