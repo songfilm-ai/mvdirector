@@ -504,7 +504,7 @@ def _make_rap_project_dir(tmp_path: Path, name: str, *, auto_tune: bool = True) 
         f"auto_tune: {'true' if auto_tune else 'false'}\n"
         f"llm:\n  enabled: false\n"
         f"inputs:\n  lyrics: inputs/lyrics.txt\n  style: inputs/style.md\n"
-        f"planning:\n  max_lipsync_share: 0.45\n",
+        f"planning:\n  max_lipsync_share: 0.35\n",
         encoding="utf-8",
     )
     cfg = load_config(proj_dir / CONFIG_FILENAME)
@@ -541,7 +541,7 @@ def test_plan_autotune_writeback_scopes_and_failure_safety(
     treat_dir = _make_rap_project_dir(tmp_path, "rap_treatment")
     mvd_api.plan(treat_dir, overwrite=True, phase="treatment")
     assert load_config(treat_dir / CONFIG_FILENAME).planning.max_lipsync_share == pytest.approx(
-        0.45
+        0.35
     )
 
     planned_proj, _ = mvd_api.plan(treat_dir, overwrite=True, phase="shots")
@@ -560,14 +560,14 @@ def test_plan_autotune_writeback_scopes_and_failure_safety(
     override_dir = _make_rap_project_dir(tmp_path, "rap_override")
     mvd_api.plan(override_dir, overwrite=True, video_style=VideoStyle.NARRATIVE)
     assert load_config(override_dir / CONFIG_FILENAME).planning.max_lipsync_share == pytest.approx(
-        0.45
+        0.35
     )
 
     # 3. auto_tune=False, custom user share, in-memory override, and symlink do not mutate disk.
     notune_dir = _make_rap_project_dir(tmp_path, "rap_notune", auto_tune=False)
     mvd_api.plan(notune_dir, overwrite=True)
     assert load_config(notune_dir / CONFIG_FILENAME).planning.max_lipsync_share == pytest.approx(
-        0.45
+        0.35
     )
 
     inmem_dir = _make_rap_project_dir(tmp_path, "rap_inmem")
@@ -575,7 +575,7 @@ def test_plan_autotune_writeback_scopes_and_failure_safety(
     inmem_proj.config.planning.max_lipsync_share = 0.25
     mvd_api.plan(inmem_proj, overwrite=True)
     assert load_config(inmem_dir / CONFIG_FILENAME).planning.max_lipsync_share == pytest.approx(
-        0.45
+        0.35
     )
 
     sym_dir = _make_rap_project_dir(tmp_path, "rap_symlink")
@@ -584,7 +584,7 @@ def test_plan_autotune_writeback_scopes_and_failure_safety(
     (sym_dir / CONFIG_FILENAME).unlink()
     (sym_dir / CONFIG_FILENAME).symlink_to(real_yaml)
     mvd_api.plan(sym_dir, overwrite=True)
-    assert load_config(real_yaml).planning.max_lipsync_share == pytest.approx(0.45)
+    assert load_config(real_yaml).planning.max_lipsync_share == pytest.approx(0.35)
 
     # 4. Failing project.yaml writeback never discards saved manifest.json.
     fail_dir = _make_rap_project_dir(tmp_path, "rap_write_fail")
@@ -598,7 +598,7 @@ def test_plan_autotune_writeback_scopes_and_failure_safety(
     out_proj, manifest = mvd_api.plan(fail_dir, overwrite=True)
     assert len(manifest.shots) > 0
     assert out_proj.manifest_path.exists()
-    assert load_config(fail_dir / CONFIG_FILENAME).planning.max_lipsync_share == pytest.approx(0.45)
+    assert load_config(fail_dir / CONFIG_FILENAME).planning.max_lipsync_share == pytest.approx(0.35)
 
 
 def test_doc2_guards_do_not_stack_multiple_or_contradictory_cues() -> None:

@@ -23,6 +23,7 @@ from mvdirector.qc.faces import (
     MediaPipeMouthTracker,
     MouthTracker,
 )
+from mvdirector.qc.hands import HandDetector, MediaPipeHandDetector
 from mvdirector.qc.image import ImageQC
 from mvdirector.qc.lipsync import LipSyncScorer
 from mvdirector.qc.remote import LocalQCBackends, RemoteLocalQCExecutor, get_remote_local_qc
@@ -42,6 +43,8 @@ class QualityGates:
     face_analyzer: FaceAnalyzer | None
     mouth_tracker: MouthTracker | None = None
     lipsync_scorer: LipSyncScorer | None = None
+    hand_detector: HandDetector | None = None
+    hand_crop_enabled: bool = False
     vision_enabled: bool = False
     vision_identity_enabled: bool = False
     face_backend: str = "mediapipe"
@@ -53,11 +56,13 @@ class QualityGates:
     local_fallback: _LazyLocalBackends | None = None
 
     def close(self) -> None:
-        """Release native resources held by the face and lip-sync backends (a no-op for fakes)."""
+        """Release native resources held by the QC backends (a no-op for fakes)."""
         for component in (
             self.lipsync_scorer,
             self.face_analyzer,
             self.mouth_tracker,
+            self.hand_detector,
+            self.image,
             self.remote_local_qc,
             self.local_fallback,
         ):
@@ -121,6 +126,15 @@ class QualityGates:
                     self.vision_reason or "vision checks disabled",
                 )
             )
+        if self.hand_crop_enabled:
+            if not self.vision_enabled:
+                skipped.append(
+                    ("hand_anatomy_crop", self.vision_reason or "vision checks disabled")
+                )
+            elif self.hand_detector is not None or self.remote_local_qc_active:
+                active.append("hand_anatomy_crop")
+            else:
+                skipped.append(("hand_anatomy_crop", "mediapipe hand landmarker unavailable"))
         if self.qc_check_plugins:
             active.extend(self.qc_check_plugins)
         return active, skipped
@@ -229,6 +243,22 @@ def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> Quality
     if vision is None:
         vision_reason = "llm.enabled is false" if llm is None else "qc.vision_enabled is false"
         log.warning("Vision checks are off (%s).", vision_reason)
+    hand_detector: HandDetector | None = None
+    if config.qc.image.hand_crop_check and vision is not None and remote is None:
+        try:
+            hand_detector = _optional(
+                lambda: MediaPipeHandDetector(
+                    max_hands=min(8, max(4, config.qc.image.hand_crop_max_crops)),
+                    require_available=True,
+                ),
+                config.qc.on_missing_dependency,
+            )
+        except Exception:
+            for component in (scorer, faces, mouth):
+                closer = getattr(component, "close", None)
+                if callable(closer):
+                    closer()
+            raise
     return QualityGates(
         image=ImageQC(
             config.qc,
@@ -238,6 +268,7 @@ def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> Quality
             opening_seconds=config.planning.opening_seconds,
             remote_local_qc=remote,
             local_fallback=lazy_local.get if lazy_local is not None else None,
+            hand_detector=hand_detector,
         ),
         video=VideoQC(
             config.qc,
@@ -254,6 +285,8 @@ def build_quality_gates(config: ProjectConfig, llm: LLMClient | None) -> Quality
         face_analyzer=faces,
         mouth_tracker=mouth,
         lipsync_scorer=scorer,
+        hand_detector=hand_detector,
+        hand_crop_enabled=config.qc.image.hand_crop_check,
         vision_enabled=vision is not None,
         vision_identity_enabled=config.qc.vision_identity,
         face_backend=config.qc.face_backend,

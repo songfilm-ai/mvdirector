@@ -173,8 +173,9 @@ def text_block(text: str, *, cacheable: bool = False) -> ContentBlock:
     return block
 
 
-def _encode_pil_jpeg(pil: Image.Image) -> str:
-    pil.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+def _encode_pil_jpeg(pil: Image.Image, *, max_side: int = MAX_IMAGE_SIDE) -> str:
+    limit = max(64, min(4096, int(max_side)))
+    pil.thumbnail((limit, limit))
     buffer = io.BytesIO()
     pil.save(buffer, format="JPEG", quality=85)
     return base64.standard_b64encode(buffer.getvalue()).decode("ascii")
@@ -185,14 +186,20 @@ def image_block(
     *,
     cacheable: bool = False,
     detail: ImageDetail = "auto",
+    max_side: int | None = None,
 ) -> ContentBlock:
     """Encode an image file or RGB array as a JPEG block, downscaled to save tokens."""
     if detail not in _VALID_IMAGE_DETAILS:
         raise ValueError(f"Invalid image detail {detail!r}; expected 'auto', 'low', or 'high'.")
+    eff_max_side = (
+        max(64, min(4096, int(max_side)))
+        if (max_side is not None and not isinstance(max_side, bool))
+        else MAX_IMAGE_SIDE
+    )
     if isinstance(image, Path):
         resolved = image.resolve()
         st = resolved.stat()
-        key = (str(resolved), st.st_mtime_ns, st.st_size, MAX_IMAGE_SIDE)
+        key = (str(resolved), st.st_mtime_ns, st.st_size, eff_max_side)
         with _IMAGE_CACHE_LOCK:
             cached = _IMAGE_CACHE.get(key)
             if cached is not None:
@@ -200,7 +207,7 @@ def image_block(
         if cached is None:
             with Image.open(resolved) as opened:
                 pil = opened.convert("RGB")
-            encoded = _encode_pil_jpeg(pil)
+            encoded = _encode_pil_jpeg(pil, max_side=eff_max_side)
             with _IMAGE_CACHE_LOCK:
                 _IMAGE_CACHE[key] = encoded
                 _IMAGE_CACHE.move_to_end(key)
@@ -210,7 +217,7 @@ def image_block(
         else:
             data = cached
     else:
-        data = _encode_pil_jpeg(Image.fromarray(image).convert("RGB"))
+        data = _encode_pil_jpeg(Image.fromarray(image).convert("RGB"), max_side=eff_max_side)
     block: ContentBlock = {
         "type": "image",
         "source": {"type": "base64", "media_type": "image/jpeg", "data": data},
