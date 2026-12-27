@@ -196,6 +196,23 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
    10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
        facing, clothing, or identity (ignore normal optical left-right mirror reversal).
+   11. Unprompted living beings: prominent or foreground animals, pets, birds, or extra people
+       that the specification does not ask for, and cloned crowd poses where background figures
+       repeat the identical pose, outfit, or face (do NOT penalize deliberate
+       synchronized choreography requested by the specification). Incidental background extras
+       consistent with a populated setting (e.g., street, bar, crowd, stadium) are not a tell;
+       only flag prominent/foreground unprompted figures or duplicate/cloned subjects.
+   12. Non-human body invariants: when the character description gives a non-human, robotic,
+       cyborg, prosthetic, or creature body part (e.g. metal legs, a chrome arm, hooves, scales),
+       a plain human version of that part rendered instead (bare human feet on metal legs, a
+       flesh hand on a chrome arm) breaks the character and must be penalized in
+       character_match.
+   13. Micro-accent drift (close-up and medium close-up only): small invariant details from the
+       reference (freckle clusters, gold-leaf or glitter flecks, piercings, small scars, beauty
+       marks) missing, multiplied, moved, or changed noticeably in scale.
+   14. Close-up face seams (close-up and medium close-up only): a vertical seam or symmetry split
+       down the center of the face, white or grey smudges under the nose or along the lip line,
+       or eye color or iris shape drifting from the reference.
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
     hovering, impossible footing on top of a narrow railing/parapet, unnatural liquid stream
     pouring from face/chin, shadow pop, extra or vanishing handheld prop, prop-to-prop or
@@ -203,9 +220,10 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     duplication of a singular focal prop, wrong/severely malformed focal prop geometry, implausible
     prop scale, extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or
     impossible physical containment, impossible vehicle light/steering or backward neck/joint
-    orientation, or mirror-reflection pose/identity mismatch) or a cluster of 2+ simultaneous tells
-    MUST be named in 'issues' and penalized clearly in artifact_free (<= 0.40) or
-    character_match."""
+    orientation, mirror-reflection pose/identity mismatch, a prominent or foreground unprompted
+    animal or extra person, a human body part replacing a described non-human one, or a
+    center-face seam) or a cluster of 2+ simultaneous tells MUST be named in 'issues' and
+    penalized clearly in artifact_free (<= 0.40) or character_match."""
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
@@ -283,6 +301,11 @@ _VIDEO_OBSERVER_NOTE = """
   naturally or remain frozen like statues; and when a subject's mouth moves or appears to sing,
   whether their eyes, brows, and head show living vocal engagement or stay frozen like a wax
   mannequin while only the mouth moves."""
+
+_TRADEMARK_BLEED_NOTE = """List in 'trademark_bleed' each real-world brand logo, broadcaster or
+network mark (such as a music-TV or streaming-service bug) or AI-generator corner watermark visible
+in the frame that the specification does NOT request, naming each mark briefly (empty if none).
+Overlay text and faux lettering are judged elsewhere; list only identifiable marks."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
@@ -435,7 +458,9 @@ framing or headroom, subject scale/distance, reversed facing (front vs. back), o
 lighting/silhouette mode, plain studio backdrop replacing the scene environment, wardrobe state
 (e.g. jacket worn vs. removed), character pose, or
 adding/relocating a missing or grossly misplaced focal object/furniture (null when 'issues' is
-empty).{frame1_note}"""
+empty). """
+    + _TRADEMARK_BLEED_NOTE
+    + """{frame1_note}"""
 )
 
 
@@ -443,8 +468,10 @@ empty).{frame1_note}"""
 # shots, so asking for them there causes false failures.
 DETAIL_BY_FRAMING = {
     Framing.CLOSE_UP: "Fine details (identifying marks, jewelry, cuffs, hair texture) are visible "
-    "and must be correct.",
-    Framing.MEDIUM_CLOSE: "Check face, hair, makeup and costume. The finest details may be soft.",
+    "and must be correct. Check the face for center seams or symmetry splits, smudges under the "
+    "nose or along the lip line, and eye color or iris shape against the reference.",
+    Framing.MEDIUM_CLOSE: "Check face, hair, makeup and costume. The finest details may be soft. "
+    "Check the face for center seams, smudges at the nose or lip line, and eye color drift.",
     Framing.MEDIUM: "Check face shape, hair, costume and build. Fine marks, small jewelry, and "
     "tiny fasteners such as small coat buttons may not resolve, so do not penalize their absence.",
     Framing.WIDE: "Check silhouette, setting, hair, costume colors, build, and bold signature "
@@ -579,7 +606,9 @@ instruction describing what SHOULD appear instead without repeating 'no <part>'.
 to 'localized' for small in-place edits keeping framing/angle/lighting/pose, 'structural' when
 camera angle, framing/headroom, subject scale, overall lighting/silhouette mode, plain studio
 backdrop replacing the scene environment, or pose/prop
-placement must change, or null when 'issues' is empty.{frame1_note}"""
+placement must change, or null when 'issues' is empty. """
+    + _TRADEMARK_BLEED_NOTE
+    + """{frame1_note}"""
 )
 
 _TURNAROUND_VIDEO_SYSTEM = (
@@ -653,6 +682,8 @@ _VALID_BEAT_ASPECTS = frozenset(
 _VALID_BEAT_STATUSES = frozenset({"matched", "partial", "missed", "reversed"})
 _MAX_BEAT_TEXT_CHARS = 180
 _MAX_DIRECTION_BEATS = 6
+_MAX_TRADEMARK_MARKS = 5
+_MAX_TRADEMARK_MARK_CHARS = 60
 
 
 class DirectionBeatCheck(BaseModel):
@@ -708,6 +739,28 @@ class VisionVerdict(BaseModel):
     frame1_defect: bool = Field(default=False)
     grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
+    trademark_bleed: list[str] = Field(default_factory=list)
+
+    @field_validator("trademark_bleed", mode="before")
+    @classmethod
+    def _coerce_trademark_bleed(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        marks: list[str] = []
+        for item in value:
+            if len(marks) >= _MAX_TRADEMARK_MARKS:
+                break
+            if not isinstance(item, str):
+                continue
+            cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+            cleaned = " ".join(cleaned.split())[:_MAX_TRADEMARK_MARK_CHARS].strip()
+            if cleaned and cleaned.lower() not in ("none", "n/a", "null"):
+                marks.append(cleaned)
+        return marks
 
     @field_validator("direction_beats", mode="before")
     @classmethod
@@ -1059,6 +1112,48 @@ def _qc_character_text(
     if cleaned and hide_frontal_facial:
         cleaned = scrub_frontal_facial_details(cleaned, preserve_accessories=False)
     return cleaned.strip()
+
+
+_MAX_REQUESTED_MARKS = 10
+
+
+def requested_marks(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    compiled: CompiledAttempt | None = None,
+) -> list[str]:
+    """Brand/mark names the shot explicitly requests, from typed fields only.
+
+    Sources are the shot's typed ``diegetic_text`` and the names of the ``PropDesign`` entries
+    bound to ``shot.props``. Free prose (bible style/concept, prompts, overrides) is never parsed
+    for names: the Vision judge already sees it in the specification and decides in context.
+    """
+    raw: list[str] = []
+    diegetic = (
+        compiled.diegetic_text
+        if compiled is not None
+        else (shot.spec.diegetic_text if shot.spec is not None else None)
+    )
+    if diegetic:
+        raw.append(diegetic.strip().strip("\"'“”‘’"))
+    wanted = {p.strip().casefold() for p in (shot.props or []) if p}
+    for design in getattr(manifest.visual_bible, "props", None) or []:
+        if design.id.casefold() in wanted or design.name.casefold() in wanted:
+            raw.append(design.name)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(deduped) >= _MAX_REQUESTED_MARKS:
+            break
+        cleaned_item = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+        cleaned_item = " ".join(cleaned_item.split())[:_MAX_TRADEMARK_MARK_CHARS].strip()
+        key = cleaned_item.casefold()
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(cleaned_item)
+    return deduped
 
 
 def _build_shot_dynamic_spec(
@@ -1516,6 +1611,12 @@ def _build_shot_dynamic_spec(
                 "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
                 f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
             )
+    explicit_marks = requested_marks(shot, manifest, compiled=eff_compiled)
+    if explicit_marks:
+        lines.append(
+            "Requested brands/marks (intentional — do NOT list in 'trademark_bleed'): "
+            + ", ".join(explicit_marks)
+        )
     return "\n".join(lines)
 
 
