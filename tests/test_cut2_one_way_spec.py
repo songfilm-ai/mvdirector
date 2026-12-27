@@ -777,16 +777,28 @@ def test_qa_cut2_split_unique_audio_slice_no_lipsync_stretch_long_id_and_redos()
     with pytest.raises(ValueError):
         update_shot_spec(solo, injected_field="evil")
 
-    # 4. Adversarial ReDoS inputs against new renderer scrubbing regexes execute in <0.1s linearly.
+    # 4. Adversarial ReDoS inputs against the renderer scrubbing regexes scale linearly. Compare
+    # best-of-3 timings at 1x and 8x input size instead of one absolute wall-clock limit, which
+    # flaked on stalled CI runners: linear work grows ~8x, quadratic backtracking ~64x.
     adversarial = [
-        "from just above " + "soft-spun " * 1500 + "collar",
-        "wide " * 2000 + "smile",
-        "full-body " * 1500 + "silhouette",
-        "framed from the " + "upper " * 1500 + "edge",
-        "Elena's " + "head and shoulders " * 500 + "glow.",
+        ("from just above ", "soft-spun ", "collar", 1500),
+        ("", "wide ", "smile", 2000),
+        ("", "full-body ", "silhouette", 1500),
+        ("framed from the ", "upper ", "edge", 1500),
+        ("Elena's ", "head and shoulders ", "glow.", 500),
     ]
-    t0 = time.perf_counter()
-    for text in adversarial:
-        _ = _scrub_prose_framing(text)
-        _ = _scrub_prose_body_crops(text)
-    assert (time.perf_counter() - t0) < 0.25
+
+    def _best_of_3(text: str) -> float:
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            _ = _scrub_prose_framing(text)
+            _ = _scrub_prose_body_crops(text)
+            best = min(best, time.perf_counter() - t0)
+        return best
+
+    for prefix, unit, suffix, reps in adversarial:
+        small = _best_of_3(prefix + unit * reps + suffix)
+        large = _best_of_3(prefix + unit * (reps * 8) + suffix)
+        assert small < 2.0, f"{unit!r}: {small:.3f}s at 1x"
+        assert large < 24 * small + 0.05, f"{unit!r}: {small:.4f}s -> {large:.4f}s (superlinear)"
