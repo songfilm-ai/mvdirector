@@ -2266,7 +2266,9 @@
                 "cut",
                 "blend",
                 "whip",
-                "flash"
+                "whip_right",
+                "flash",
+                "dip_black"
               ],
               "type": "string"
             },

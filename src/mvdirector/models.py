@@ -2924,12 +2924,14 @@ class Shot(StrictModel):
         default=ContinuityMode.CUT,
         description="Shot continuity link to the preceding shot ('cut', 'reframe', or 'continue').",
     )
-    transition_in: Literal["cut", "blend", "whip", "flash"] | None = Field(
-        default=None,
-        description=(
-            "Transition from the previous shot into this one; null uses video.transition. Set "
-            "per cut by the scored cutter's transition typing."
-        ),
+    transition_in: Literal["cut", "blend", "whip", "whip_right", "flash", "dip_black"] | None = (
+        Field(
+            default=None,
+            description=(
+                "Transition from the previous shot into this one; null uses video.transition. Set "
+                "per cut by the scored cutter's transition typing."
+            ),
+        )
     )
     end_frame_path: str | None = Field(
         default=None,

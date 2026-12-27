@@ -37,6 +37,7 @@ from mvdirector.models import (
     _HEX_COLOR_RE,
     Analysis,
     Attempt,
+    CameraMove,
     ContinuityMode,
     Manifest,
     RetryStrategy,
@@ -44,6 +45,7 @@ from mvdirector.models import (
     ShotType,
     UpscaleWindow,
 )
+from mvdirector.planning.resolver import _infer_camera_move_from_text_optional
 from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc import dedup as dedup_mod
@@ -72,8 +74,24 @@ _ENCODE = media.encode_args_for("libx264")
 _XFADE_MAP = {
     "blend": "fade",
     "whip": "smoothleft",
+    "whip_right": "smoothright",
     "flash": "fadewhite",
+    "dip_black": "fadeblack",
 }
+_MIN_STATIC_MICRO_PUSH_FRAMES = 12
+_SAME_SET_MAX_MATRIX_DEVIATION = 0.14
+_SAME_SET_MAX_BIAS = 0.08
+_OUTRO_SECTION_RE = re.compile(
+    r"(?:\b(?:outro|coda|ending|finale|epilogue)\b|(?:尾声|尾聲|アウトロ|아웃트로))",
+    re.IGNORECASE,
+)
+_HIGH_ENERGY_SECTION_RE = re.compile(
+    r"(?:\b(?:chorus|hook|drop|refrain|soneo|estribillo|ritornello|refrão|refrao|"
+    r"припев|хук)\b|(?:副歌|高潮|サビ|후렴|코러스))",
+    re.IGNORECASE,
+)
+_FLASH_GENRES = frozenset({"edm", "electronic", "pop", "rock", "metal", "punk", "dance", "club"})
+_WHIP_GENRES = frozenset({"hiphop", "rap", "trap"})
 
 
 _LETTERBOX_ASPECT_RATIOS: dict[str, float] = {
@@ -189,6 +207,86 @@ def paper_grain_filter(strength: float) -> str | None:
     return f"noise=alls={clamped:.2f}:allf=t+u"
 
 
+def halation_filter(strength: float, *, width: int = 0, height: int = 0) -> str | None:
+    """Build an RGB-space (``gbrp``) warm highlight halation bloom filter for post-concat glue.
+
+    Thresholds bright highlights (>200/255) with red-weighted film backing roll-off, blurs at a
+    resolution-proportional sigma, screen-blends onto the base image, and converts back to
+    limited-range BT.709 ``yuv420p``.
+    """
+    if (
+        isinstance(strength, bool)
+        or not math.isfinite(strength)
+        or strength <= 0.0
+        or isinstance(width, bool)
+        or isinstance(height, bool)
+    ):
+        return None
+    clamped = max(0.0, min(1.0, float(strength)))
+    opacity = round(0.55 * clamped, 3)
+    if opacity <= 0.0:
+        return None
+    sigma = (
+        max(1.5, min(24.0, round(min(width, height) * 0.015, 2)))
+        if width > 0 and height > 0
+        else 8.0
+    )
+    return (
+        f"format=gbrp,split[mvd_hb][mvd_hg];"
+        f"[mvd_hg]lutrgb=r='clip((val-200)*3.2,0,255)':"
+        f"g='clip((val-205)*2.0,0,255)':"
+        f"b='clip((val-215)*0.9,0,255)',"
+        f"gblur=sigma={sigma:.2f}[mvd_hblur];"
+        f"[mvd_hb][mvd_hblur]blend=all_mode=screen:all_opacity={opacity:.3f},"
+        f"{media.SDR_BT709_RGB_TO_YUV_FILTER}"
+    )
+
+
+def static_micro_push_filter(
+    push: float,
+    *,
+    frames: int,
+    width: int,
+    height: int,
+    fps_expr: str,
+) -> str | None:
+    """Build a smooth cosine-eased centered push-in ``zoompan`` filter for static video clips."""
+    if (
+        isinstance(push, bool)
+        or not math.isfinite(push)
+        or push <= 0.0
+        or isinstance(frames, bool)
+        or isinstance(width, bool)
+        or isinstance(height, bool)
+        or frames < _MIN_STATIC_MICRO_PUSH_FRAMES
+        or width < 2
+        or height < 2
+    ):
+        return None
+    clamped = max(0.0, min(0.10, float(push)))
+    denom = max(1, frames - 1)
+    return (
+        f"zoompan=z='1+{clamped:.4f}*0.5*(1-cos(PI*min(on/{denom},1)))':d=1:"
+        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"s={width}x{height}:fps={fps_expr},setsar=1"
+    )
+
+
+def _shot_has_static_camera(shot: Shot) -> bool:
+    """True when ``shot`` is staged with a static camera eligible for gentle micro-push-in."""
+    if shot.previz_video:
+        return False
+    override = shot.video.retry_override
+    if override is not None and override.camera_move is not None:
+        return override.camera_move is CameraMove.STATIC
+    if shot.spec is not None and shot.spec.camera_move is not None:
+        return shot.spec.camera_move is CameraMove.STATIC
+    inferred = _infer_camera_move_from_text_optional(shot, motion_text=shot.motion_prompt)
+    if shot.type is ShotType.LIPSYNC:
+        return inferred is None or inferred is CameraMove.STATIC
+    return inferred is CameraMove.STATIC
+
+
 class NotReadyError(MVDError):
     """Some shots are unfinished or awaiting review."""
 
@@ -204,7 +302,7 @@ class ClipPlan:
     drop_first_frame: bool = False
     continuity: ContinuityMode = ContinuityMode.CUT
     tail_handle: float = 0.0
-    transition_in: str | None = None  # 'cut' | 'blend' | 'whip' | 'flash'; None = video.transition
+    transition_in: str | None = None  # 'cut'|'blend'|'whip'|'whip_right'|'flash'|'dip_black'
     actual_fps: float | None = None
     step_down_fps: int | None = None
     post_recolor_mask: Path | None = None
@@ -212,6 +310,10 @@ class ClipPlan:
     is_live_action: bool = False
     source_shot_id: str | None = None
     grade_match: bool = False  # QC salvaged the take by grade: color-match it to its setting
+    section: str | None = None
+    intensity: float = 0.5
+    static_camera: bool = False
+    has_end_frame: bool = False
 
 
 def effective_frame_rate(manifest: Manifest, video_cfg: VideoConfig | None = None) -> Fraction:
@@ -320,6 +422,83 @@ def _sample_plan_frames(
             with Image.open(dst_png) as img:
                 frames.append(np.asarray(img.convert("RGB")))
     return frames
+
+
+def _mean_frames_luma(frames: Sequence[np.ndarray]) -> float | None:
+    """Compute BT.709 mean luminance across sampled RGB frames, or ``None`` if empty."""
+    vals: list[float] = []
+    for frame in frames:
+        arr = np.asarray(frame, dtype=np.float64)
+        if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
+            continue
+        if arr.ndim == 3 and arr.shape[-1] >= 3:
+            luma = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+        else:
+            luma = arr
+        mean_val = float(np.mean(luma))
+        if math.isfinite(mean_val):
+            vals.append(mean_val)
+    if not vals:
+        return None
+    return float(np.mean(vals))
+
+
+def same_set_color_references(
+    plans: Sequence[ClipPlan],
+    manifest: Manifest,
+    sampled_frames_by_source: Mapping[str, Sequence[np.ndarray]],
+) -> dict[int, int]:
+    """Map each eligible clip index to its setting's canonical color-anchor clip index.
+
+    Groups generated non-live-action, non-``grade_match`` video clips by normalized ``setting``
+    and deduplicates by ``source_shot_id`` so intercut sub-clips of one take do not bias anchor
+    selection. Settings with 2 distinct source clips anchor on the earliest clip; settings with
+    3+ source clips anchor on the clip whose mean BT.709 luminance is closest to the set's
+    median (tie-breaking by earliest timeline index). Anchor clips and clips sharing the anchor's
+    source shot are omitted from the returned mapping.
+    """
+    settings = {shot.id: (shot.setting or "").strip().lower() for shot in manifest.shots}
+
+    # Per setting -> ordered unique (source_key, first_plan_idx, mean_luma)
+    by_setting_sources: dict[str, list[tuple[str, int, float]]] = {}
+    seen_sources: dict[str, set[str]] = {}
+    eligible_by_setting: dict[str, list[tuple[int, str]]] = {}
+
+    for idx, plan in enumerate(plans):
+        if not plan.is_video or plan.source is None or plan.is_live_action or plan.grade_match:
+            continue
+        source_key = plan.source_shot_id or plan.shot_id
+        setting = settings.get(source_key, "")
+        if not setting:
+            continue
+        frames = sampled_frames_by_source.get(source_key)
+        if not frames:
+            continue
+        eligible_by_setting.setdefault(setting, []).append((idx, source_key))
+        seen = seen_sources.setdefault(setting, set())
+        if source_key in seen:
+            continue
+        luma = _mean_frames_luma(frames)
+        if luma is None:
+            continue
+        seen.add(source_key)
+        by_setting_sources.setdefault(setting, []).append((source_key, idx, luma))
+
+    refs: dict[int, int] = {}
+    for setting, sources in by_setting_sources.items():
+        if len(sources) < 2:
+            continue
+        if len(sources) == 2:
+            anchor_source, anchor_idx, _ = sources[0]
+        else:
+            median_luma = float(np.median([luma for _, _, luma in sources]))
+            anchor_source, anchor_idx, _ = min(
+                sources, key=lambda item: (abs(item[2] - median_luma), item[1])
+            )
+        for idx, source_key in eligible_by_setting.get(setting, ()):
+            if source_key != anchor_source:
+                refs[idx] = anchor_idx
+    return refs
 
 
 def grade_match_references(plans: Sequence[ClipPlan], manifest: Manifest) -> dict[int, int]:
@@ -945,6 +1124,54 @@ def _apply_mix_tail_extension(
     return plans, extra_tail_frames, mix_duration
 
 
+def resolve_section_transition(
+    prev_plan: ClipPlan,
+    next_plan: ClipPlan,
+    video_cfg: VideoConfig,
+    *,
+    assembly_genre: str | None = None,
+) -> str | None:
+    """Resolve an elevated transition on structural song-section boundaries when enabled.
+
+    Returns ``None`` inside the same section, on ``CONTINUE`` seams, after FLF2V end-frame shots,
+    when ``video_cfg.section_transition == 'none'``, or when ``next_plan`` already carries an
+    explicit non-cut ``transition_in``.
+    """
+    mode = video_cfg.section_transition
+    if mode == "none":
+        return None
+    if next_plan.continuity is ContinuityMode.CONTINUE or prev_plan.has_end_frame:
+        return None
+    if next_plan.transition_in not in (None, "cut"):
+        return None
+    prev_sec = (prev_plan.section or "").strip().lower()
+    next_sec = (next_plan.section or "").strip().lower()
+    if not prev_sec or not next_sec or prev_sec == next_sec:
+        return None
+    if mode != "auto":
+        return mode
+
+    genre_key = (assembly_genre or "").strip().lower()
+    energy_delta = next_plan.intensity - prev_plan.intensity
+    if _OUTRO_SECTION_RE.search(next_sec) or (
+        energy_delta <= -0.25 and next_plan.intensity <= 0.45
+    ):
+        return "dip_black"
+    if _HIGH_ENERGY_SECTION_RE.search(next_sec) or (
+        energy_delta >= 0.20 and next_plan.intensity >= 0.65
+    ):
+        if genre_key in _FLASH_GENRES:
+            return "flash"
+        if genre_key in _WHIP_GENRES:
+            return "whip"
+        return "blend"
+    if next_plan.intensity < 0.55:
+        return "blend"
+    if genre_key in _WHIP_GENRES or genre_key in _FLASH_GENRES:
+        return "whip"
+    return "blend"
+
+
 def _compute_xfade_overlaps(
     active_plans: Sequence[ClipPlan],
     video_cfg: VideoConfig,
@@ -956,27 +1183,32 @@ def _compute_xfade_overlaps(
     """Compute beat-preserving xfade tail overlap frames and transition name for each clip."""
     timeline_fps_f = float(timeline_rate)
 
-    def _pair_transition(plan: ClipPlan) -> str | None:
-        return _XFADE_MAP.get(plan.transition_in or video_cfg.transition)
-
-    def _pair_seconds(plan: ClipPlan) -> float:
-        if plan.transition_in is not None:
-            return auto_transition_seconds(
-                video_cfg,
-                transition=plan.transition_in,
-                tempo_bpm=assembly_tempo,
-                genre=assembly_genre,
-            )
-        return video_cfg.transition_seconds
-
     overlaps: list[tuple[int, str | None]] = []
     for idx, plan in enumerate(active_plans):
         is_last = idx == len(active_plans) - 1
         next_plan = active_plans[idx + 1] if not is_last else None
         next_frames = next_plan.frames if next_plan is not None else 0
         next_is_continue = next_plan is not None and next_plan.continuity is ContinuityMode.CONTINUE
-        pair_name = _pair_transition(next_plan) if next_plan is not None else None
-        pair_seconds = _pair_seconds(next_plan) if next_plan is not None else 0.0
+        section_t = (
+            resolve_section_transition(plan, next_plan, video_cfg, assembly_genre=assembly_genre)
+            if next_plan is not None
+            else None
+        )
+        if next_plan is not None:
+            eff_transition = section_t or next_plan.transition_in or video_cfg.transition
+            pair_name = _XFADE_MAP.get(eff_transition)
+            if section_t is not None or next_plan.transition_in is not None:
+                pair_seconds = auto_transition_seconds(
+                    video_cfg,
+                    transition=eff_transition,
+                    tempo_bpm=assembly_tempo,
+                    genre=assembly_genre,
+                )
+            else:
+                pair_seconds = video_cfg.transition_seconds
+        else:
+            pair_name = None
+            pair_seconds = 0.0
         if (
             pair_name is not None
             and pair_seconds > 0.0
@@ -1165,8 +1397,18 @@ def plan_clips(
     step_down_fps = project.config.video.step_down_fps
     rate = effective_frame_rate(manifest, project.config.video)
     plans = []
-    for shot, frames in zip(manifest.shots, frame_counts(manifest.shots, rate)):
+    shots_list = manifest.shots
+    for idx, (shot, frames) in enumerate(zip(shots_list, frame_counts(shots_list, rate))):
         shot_id = require_safe_id(shot.id, "shot id")
+        next_is_continue = (
+            idx + 1 < len(shots_list) and shots_list[idx + 1].continuity is ContinuityMode.CONTINUE
+        )
+        shot_static_camera = (
+            not next_is_continue
+            and shot.continuity is not ContinuityMode.CONTINUE
+            and _shot_has_static_camera(shot)
+        )
+        shot_has_end_frame = bool(shot.end_frame_path or shot.requires_first_last_frame)
         if (shot.post_recolor_mask is None) != (shot.post_recolor_hex is None):
             raise ConfigError(
                 f"{shot.id}: post_recolor_mask and post_recolor_hex must both be set or both "
@@ -1225,6 +1467,10 @@ def plan_clips(
                 post_recolor_hex=recolor_hex,
                 is_live_action=is_live_action_attempt(video),
                 grade_match=report_salvaged_by_grade(video.qc),
+                section=shot.section,
+                intensity=shot.intensity,
+                static_camera=shot_static_camera,
+                has_end_frame=shot_has_end_frame,
             )
             if (
                 not draft
@@ -1250,11 +1496,24 @@ def plan_clips(
                     transition_in=shot.transition_in,
                     post_recolor_mask=recolor_mask,
                     post_recolor_hex=recolor_hex,
+                    section=shot.section,
+                    intensity=shot.intensity,
+                    has_end_frame=shot_has_end_frame,
                 )
             )
         else:  # draft: black placeholder
             plans.append(
-                ClipPlan(shot_id, frames, None, False, 0.0, transition_in=shot.transition_in)
+                ClipPlan(
+                    shot_id,
+                    frames,
+                    None,
+                    False,
+                    0.0,
+                    transition_in=shot.transition_in,
+                    section=shot.section,
+                    intensity=shot.intensity,
+                    has_end_frame=shot_has_end_frame,
+                )
             )
     return plans
 
@@ -1520,6 +1779,10 @@ def _intercut_window(
                 # A salvaged take's sub-clips still need their grade, and must not become a
                 # "clean" reference for other salvaged clips.
                 grade_match=src_plan.grade_match,
+                section=src_plan.section,
+                intensity=src_plan.intensity,
+                static_camera=src_plan.static_camera,
+                has_end_frame=False,
             )
         )
         sub_sources.append(src_idx)
@@ -1696,10 +1959,14 @@ def _intercut_window(
         for pos, plan in enumerate(sub_plans)
     ]
     for pos, (plan, src_idx) in enumerate(zip(sub_plans, sub_sources)):
-        if pos == last_pos[src_idx] and remaining_frames[src_idx] > 0:
-            final_plans.append(
-                replace(plan, tail_handle=round(remaining_frames[src_idx] / fps_f, 4))
-            )
+        new_tail = (
+            round(remaining_frames[src_idx] / fps_f, 4)
+            if pos == last_pos[src_idx] and remaining_frames[src_idx] > 0
+            else plan.tail_handle
+        )
+        new_end_frame = pos == len(sub_plans) - 1 and originals[-1].has_end_frame
+        if new_tail != plan.tail_handle or new_end_frame != plan.has_end_frame:
+            final_plans.append(replace(plan, tail_handle=new_tail, has_end_frame=new_end_frame))
         else:
             final_plans.append(plan)
     return final_plans
@@ -1928,6 +2195,7 @@ def clip_command(
     encode_args: list[str] | None = None,
     step_down_fps: int | None = None,
     source_color_space: str | None = None,
+    static_micro_push: float = 0.0,
 ) -> list[str]:
     """ffmpeg command that conforms one source to ``plan.frames + extra_frames`` frames.
 
@@ -1990,6 +2258,21 @@ def clip_command(
             chain.append(f"fps={eff_step_down},fps={fps_expr}")
         chain.append("tpad=stop_mode=clone:stop_duration=2")
         chain.append(fit)
+        if (
+            plan.static_camera
+            and plan.continuity is not ContinuityMode.CONTINUE
+            and not plan.is_live_action
+            and plan.post_recolor_mask is None
+        ):
+            push_vf = static_micro_push_filter(
+                static_micro_push,
+                frames=target_frames,
+                width=width,
+                height=height,
+                fps_expr=fps_expr,
+            )
+            if push_vf:
+                chain.append(push_vf)
         filters = ",".join(chain)
     else:
         source = [
@@ -2522,8 +2805,21 @@ def assemble(
     mix = project.input_path(project.config.inputs.mix, "mix")
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    grade_vf = color_grade_filter(video_cfg.color_grade, video_cfg.film_grain)
+    color_lut_vf = color_grade_filter(video_cfg.color_grade, 0.0)
+    halation_vf = halation_filter(video_cfg.halation_strength, width=out_w, height=out_h)
+    film_grain_vf = paper_grain_filter(video_cfg.film_grain)
+    paper_grain_vf = paper_grain_filter(video_cfg.paper_grain_strength)
     letterbox_vf = letterbox_filter(out_w, out_h, video_cfg.letterbox_aspect)
+    # Apply global LUT/halation/grain once post-concat whenever cross-shot color matching,
+    # halation, or timeline grain is enabled so color matching runs in native space and optical
+    # bloom/grain flow uninterrupted across cuts and xfade transitions.
+    use_post_grade = bool(
+        video_cfg.color_drift_correction
+        or video_cfg.same_set_color_match
+        or halation_vf
+        or film_grain_vf
+        or paper_grain_vf
+    )
 
     with tempfile.TemporaryDirectory(prefix="mvd_assemble_") as tmp:
         work = Path(tmp)
@@ -2578,7 +2874,7 @@ def assemble(
             pair_names.append(pair_name)
 
         has_any_xfade = len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
-        defer_letterbox = bool(letterbox_vf) and (video_cfg.color_drift_correction or has_any_xfade)
+        defer_letterbox = bool(letterbox_vf) and (use_post_grade or has_any_xfade)
 
         # Pre-sample live-action camera clips once so AI cutaways can non-destructively match
         # their exposure, white balance, black floor, and sensor grain while leaving camera
@@ -2594,18 +2890,55 @@ def assemble(
                     if sampled:
                         live_action_frames_by_idx[la_idx] = sampled
 
+        # Cache sampled representative frames per source shot across salvage-by-grade and
+        # same-set color matching so each clip is decoded at most once.
+        sampled_frames_by_source: dict[str, list[np.ndarray]] = {}
+
+        def _get_source_samples(
+            plan_idx: int, target_plan: ClipPlan, prefix: str
+        ) -> list[np.ndarray]:
+            src_key = target_plan.source_shot_id or target_plan.shot_id
+            cached = sampled_frames_by_source.get(src_key)
+            if cached is not None:
+                return cached
+            safe_tag = f"{prefix}_{plan_idx:04d}_{require_safe_id(target_plan.shot_id, 'shot id')}"
+            samples = _sample_plan_frames(target_plan, timeline_rate, work, safe_tag)
+            sampled_frames_by_source[src_key] = samples
+            return samples
+
         # Salvage-by-grade: takes QC accepted despite a global exposure/white-balance mismatch are
         # color-matched (Gaussian optimal transport) to the nearest clean clip of the same setting.
         # When live-action color matching is active, AI clips already match live-action footage.
         grade_ref_frames: dict[int, list[np.ndarray]] = {}
         grade_refs: dict[int, int] = {}
+        same_set_refs: dict[int, int] = {}
         if not live_action_frames_by_idx:
-            grade_refs = grade_match_references([c[0] for c in clips], manifest)
+            clip_plans_only = [c[0] for c in clips]
+            if video_cfg.same_set_color_match:
+                settings_by_shot = {s.id: (s.setting or "").strip().lower() for s in manifest.shots}
+                for plan_idx, (s_plan, _, _) in enumerate(clips):
+                    if (
+                        not s_plan.is_video
+                        or s_plan.source is None
+                        or s_plan.is_live_action
+                        or s_plan.grade_match
+                    ):
+                        continue
+                    src_key = s_plan.source_shot_id or s_plan.shot_id
+                    if settings_by_shot.get(src_key):
+                        _get_source_samples(plan_idx, s_plan, "set_ref")
+                same_set_refs = same_set_color_references(
+                    clip_plans_only, manifest, sampled_frames_by_source
+                )
+            raw_grade_refs = grade_match_references(clip_plans_only, manifest)
+            # When same_set_color_match normalizes a setting toward one canonical anchor, point
+            # grade-salvaged clips in that setting at the same anchor so every clip converges.
+            grade_refs = {
+                idx: same_set_refs.get(ref_idx, ref_idx) for idx, ref_idx in raw_grade_refs.items()
+            }
             for ref_idx in sorted(set(grade_refs.values())):
-                ref_plan = clips[ref_idx][0]
-                ref_tag = f"grade_ref_{ref_idx:04d}_{require_safe_id(ref_plan.shot_id, 'shot id')}"
-                grade_ref_frames[ref_idx] = _sample_plan_frames(
-                    ref_plan, timeline_rate, work, ref_tag
+                grade_ref_frames[ref_idx] = _get_source_samples(
+                    ref_idx, clips[ref_idx][0], "grade_ref"
                 )
             for plan_idx, (g_plan, _, _) in enumerate(clips):
                 if g_plan.grade_match and not g_plan.is_live_action and plan_idx not in grade_refs:
@@ -2709,6 +3042,7 @@ def assemble(
                                 if la_vf := la_match.to_ffmpeg_filter():
                                     vf_parts.append(la_vf)
                 ref_for_grade = grade_refs.get(c_idx)
+                applied_setting_grade = False
                 if (
                     ref_for_grade is not None
                     and not handled_continue_boundary
@@ -2727,15 +3061,42 @@ def assemble(
                         )
                         if grade_mixer := grade_affine.to_ffmpeg_colorchannelmixer():
                             vf_parts.append(grade_mixer)
+                            applied_setting_grade = True
                             log.info(
                                 "Graded %s to match %s (salvage by grade)",
                                 plan.shot_id,
                                 clips[ref_for_grade][0].shot_id,
                             )
-                # When color_drift_correction is enabled, apply grade_vf once after concat/xfade so
-                # chained CONTINUE clips are never double-graded against already-graded neighbors.
-                if grade_vf and not video_cfg.color_drift_correction:
-                    vf_parts.append(grade_vf)
+                anchor_for_set = same_set_refs.get(c_idx)
+                if (
+                    anchor_for_set is not None
+                    and not applied_setting_grade
+                    and not handled_continue_boundary
+                    and not live_action_frames_by_idx
+                ):
+                    anchor_plan = clips[anchor_for_set][0]
+                    anchor_key = anchor_plan.source_shot_id or anchor_plan.shot_id
+                    src_key = plan.source_shot_id or plan.shot_id
+                    anchor_samples = sampled_frames_by_source.get(anchor_key)
+                    set_src_samples = sampled_frames_by_source.get(src_key)
+                    if anchor_samples and set_src_samples:
+                        set_affine = fit_optimal_transport_color_match(
+                            set_src_samples,
+                            anchor_samples,
+                            max_matrix_deviation=_SAME_SET_MAX_MATRIX_DEVIATION,
+                            max_bias=_SAME_SET_MAX_BIAS,
+                        )
+                        if set_mixer := set_affine.to_ffmpeg_colorchannelmixer():
+                            vf_parts.append(set_mixer)
+                            log.info(
+                                "Color-matched %s to setting anchor %s (same-set glue)",
+                                plan.shot_id,
+                                anchor_plan.shot_id,
+                            )
+                # When no post-concat grading pass runs, apply color_lut_vf per-clip so concat
+                # stays stream-copy (-c copy) without an extra full-timeline re-encode.
+                if color_lut_vf and not use_post_grade:
+                    vf_parts.append(color_lut_vf)
                 media.run(
                     clip_command(
                         plan,
@@ -2752,6 +3113,7 @@ def assemble(
                             if plan.is_video and plan.source is not None
                             else None
                         ),
+                        static_micro_push=video_cfg.static_micro_push,
                     )
                 )
                 prev_clip_info = (
@@ -2766,12 +3128,12 @@ def assemble(
                 _conform_chain(chain)
 
         silent = work / "picture.mp4"
-        post_grade_vf = grade_vf if video_cfg.color_drift_correction else None
-        paper_grain_vf = paper_grain_filter(video_cfg.paper_grain_strength)
         post_vf_parts = [
             part
             for part in (
-                post_grade_vf,
+                color_lut_vf if use_post_grade else None,
+                halation_vf,
+                film_grain_vf,
                 paper_grain_vf,
                 letterbox_vf if defer_letterbox else None,
             )
