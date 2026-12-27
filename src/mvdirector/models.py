@@ -3097,6 +3097,13 @@ class Shot(StrictModel):
         default=None,
         description="Optional '#RRGGBB' target tint color for assembly-time masked recoloring.",
     )
+    composited_surface: Literal["screen", "mirror", "sign"] | None = Field(
+        default=None,
+        description=(
+            "Reserve a visible screen, mirror, or sign surface as cleanly blank/neutral for "
+            "downstream 4-corner planar post-production compositing."
+        ),
+    )
     audio_slice: AudioSlice
     num_frames: int = Field(ge=0)
     still: AssetState = Field(default_factory=AssetState)

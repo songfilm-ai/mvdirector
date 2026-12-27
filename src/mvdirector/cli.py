@@ -150,10 +150,15 @@ def init(
         "--mode",
         help="Pipeline mode: 'standard' (single track) or 'mix' (long-form continuous mix).",
     ),
+    qc_profile: str | None = typer.Option(
+        None,
+        "--qc-profile",
+        help="Optional model-agnostic QC baseline profile: balanced | strict | lenient | stylized.",
+    ),
 ) -> None:
     """Create a project folder with a starter config and workflow binding examples."""
     try:
-        api.init_project(directory, mode=mode)
+        api.init_project(directory, mode=mode, qc_profile=qc_profile)
     except MVDError as exc:
         raise _fail(exc) from exc
     next_hint = (
@@ -161,7 +166,8 @@ def init(
         if mode is ProjectMode.MIX
         else "add your audio to inputs/, then read workflows/README.md."
     )
-    typer.echo(f"Created {mode.value} project in {directory}. Next: {next_hint}")
+    profile_note = f" (QC profile: {qc_profile})" if qc_profile else ""
+    typer.echo(f"Created {mode.value} project in {directory}{profile_note}. Next: {next_hint}")
 
 
 _VALID_SETUP_PROVIDERS = ("ollama", "openai", "anthropic", "gemini", "openai_compatible", "none")
@@ -2164,6 +2170,71 @@ def assemble(
     sidecar = mix_assemble.chapters_sidecar_path(result)
     if sidecar.is_file():
         typer.echo(f"Wrote {sidecar}")
+
+
+@app.command()
+def timeline(
+    project_dir: Path = ProjectDir,
+    output: Path | None = typer.Option(
+        None, help="Output JSON path. Defaults to output/<title>.timeline.json."
+    ),
+    force: bool = typer.Option(False, help="Export a draft timeline even if shots are unfinished."),
+    draft: bool = typer.Option(False, "--draft", help="Use draft resolution and ignore upscales."),
+    width: int | None = typer.Option(None, help="Override timeline width (even, 64-8192)."),
+    height: int | None = typer.Option(None, help="Override timeline height (even, 64-8192)."),
+    review_mode: ReviewMode = ModeOption,
+) -> None:
+    """Export a versioned, framework-independent declarative timeline.json."""
+    try:
+        written = api.export_timeline(
+            project_dir,
+            output,
+            force=force,
+            draft=draft,
+            width=width,
+            height=height,
+            review_mode=review_mode,
+        )
+    except MVDError as exc:
+        raise _fail(exc) from exc
+    typer.echo(f"Wrote {written}")
+
+
+@app.command()
+def post(
+    project_dir: Path = ProjectDir,
+    input_video: Path | None = typer.Option(
+        None, "--input", help="Assembled video to post-process (defaults to output/<title>.mp4)."
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", help="Output video path (defaults to output/<title>_post.mp4)."
+    ),
+    timeline_path: Path | None = typer.Option(
+        None, "--timeline", help="Existing timeline.json to pass to post hooks."
+    ),
+    hook: list[str] = typer.Option(
+        [], "--hook", help="Registered mvdirector.post_assemble plugin name(s) to run in order."
+    ),
+    force: bool = typer.Option(False, help="Allow exporting a draft timeline when unfinished."),
+    draft: bool = typer.Option(False, "--draft", help="Target the _draft assembled output."),
+    review_mode: ReviewMode = ModeOption,
+) -> None:
+    """Run registered post-assembly hooks over an assembled video and declarative timeline.json."""
+    try:
+        res = api.post_assemble(
+            project_dir,
+            input_video=input_video,
+            output=output,
+            timeline_path=timeline_path,
+            hooks=hook or None,
+            force=force,
+            draft=draft,
+            review_mode=review_mode,
+        )
+    except MVDError as exc:
+        raise _fail(exc) from exc
+    ran = ", ".join(res.hooks_run) if res.hooks_run else "none (passthrough)"
+    typer.echo(f"Wrote {res.output_video} (hooks: {ran}; timeline: {res.timeline_path})")
 
 
 @app.command("audio-qc")

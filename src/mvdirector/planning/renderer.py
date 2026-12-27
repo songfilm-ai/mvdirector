@@ -42,6 +42,7 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "scene",
     "rear_crowd",
     "mirror",
+    "composited_surface",
     "refs",
     "character",
     "props",
@@ -1386,6 +1387,7 @@ _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "framing": "governed",
     "rear_crowd": "governed",
     "mirror": "governed",
+    "composited_surface": "governed",
     "diegetic": "governed",
     "preservation": "governed",
     "refs": "refs",
@@ -1408,6 +1410,38 @@ def _should_align_receding_rear_crowd(resolved: ResolvedShotIntent) -> bool:
         resolved.camera_angle,
         resolved.ots_shoulder,
     )
+
+
+def composited_surface_clause(
+    surface: Literal["screen", "mirror", "sign"] | None, *, video: bool = False
+) -> str:
+    """Keep a designated surface blank/neutral for downstream 4-corner planar compositing."""
+    if surface == "screen":
+        return (
+            "Keep the display or screen surface cleanly blank and unlit (smooth dark neutral "
+            "glass with no text, UI, or graphics) throughout the shot."
+            if video
+            else "Leave the visible monitor, phone, or display glass cleanly blank and unlit "
+            "(smooth dark neutral glass with no baked UI, text, or graphics) for post compositing."
+        )
+    if surface == "mirror":
+        return (
+            "Keep the mirror glass smooth, clean, and blank with no painted figure or baked "
+            "reflection inside the frame throughout the shot."
+            if video
+            else "Keep the visible mirror glass clean, neutral, and blank (smooth matte/darkened "
+            "glass plane with no baked reflection or figure inside the frame) for post compositing."
+        )
+    if surface == "sign":
+        return (
+            "Keep the sign or board surface cleanly blank and unmarked with no letters or "
+            "graphics appearing throughout the shot."
+            if video
+            else "Keep the visible sign, placard, or board surface cleanly blank and unmarked "
+            "(plain empty background with no baked letters, symbols, or graphics) for post "
+            "compositing."
+        )
+    return ""
 
 
 def mirror_staging_clause(reflection_view: str, *, video: bool) -> str:
@@ -1666,7 +1700,12 @@ def render_still_prompt_with_report(
         "framing": framing_clause,
         "scene": scene_text,
         "rear_crowd": rear_crowd_clause,
-        "mirror": mirror_staging_clause(resolved.mirror_reflection_view, video=False),
+        "mirror": (
+            ""
+            if resolved.composited_surface == "mirror"
+            else mirror_staging_clause(resolved.mirror_reflection_view, video=False)
+        ),
+        "composited_surface": composited_surface_clause(resolved.composited_surface, video=False),
         "character": character_clause,
         "props": props_clause,
         "setting": setting_clause,
@@ -1927,12 +1966,20 @@ def render_motion_prompt_with_report(
                     label="broll_prop_lock",
                 )
             )
-    if resolved.mirror_reflection_view:
+    if resolved.mirror_reflection_view and resolved.composited_surface != "mirror":
         clauses.append(
             BudgetClause(
                 text=mirror_staging_clause(resolved.mirror_reflection_view, video=True),
                 tier="governed",
                 label="mirror_reflection_sync",
+            )
+        )
+    if resolved.composited_surface is not None:
+        clauses.append(
+            BudgetClause(
+                text=composited_surface_clause(resolved.composited_surface, video=True),
+                tier="governed",
+                label="composited_surface",
             )
         )
     if _should_align_receding_rear_crowd(resolved):

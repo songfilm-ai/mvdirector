@@ -2931,5 +2931,25 @@ def assemble(
         _write_duplicate_clips_sidecar(output, duplicate_pairs)
     except OSError as exc:
         log.warning("Could not write duplicate-clip findings for %s: %s", output, exc)
+    if video_cfg.emit_timeline:
+        from mvdirector.timeline import build_timeline, timeline_sidecar_path, write_timeline
+
+        tl_analysis = analysis
+        if tl_analysis is None:
+            with suppress(MVDError):
+                tl_analysis = project.load_analysis()
+        try:
+            tl = build_timeline(
+                project,
+                manifest,
+                tl_analysis,
+                force=force,
+                draft=draft,
+                width=width,
+                height=height,
+            )
+            write_timeline(tl, timeline_sidecar_path(output))
+        except (MVDError, OSError) as exc:
+            log.warning("Could not write timeline sidecar for %s: %s", output, exc)
     log.info("Wrote %s (%d shots)", output, len(plans))
     return output

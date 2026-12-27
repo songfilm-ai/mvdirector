@@ -62,6 +62,7 @@ from mvdirector.config import (
     ProjectConfig,
     ReviewMode,
     load_config,
+    resolve_qc_profile_preset,
     validate_max_concurrency,
 )
 from mvdirector.errors import BudgetExceeded, ConfigError, LLMError, MVDError
@@ -116,6 +117,12 @@ from mvdirector.planning.planner import (
 )
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.telemetry import PromptEventSink
+from mvdirector.post import (
+    PostAssembleCallable,
+    PostAssembleHook,
+    PostAssembleResult,
+    run_post_assemble_hooks,
+)
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc.factory import build_quality_gates
 from mvdirector.qc.tiebreaker import TieBreakerHook
@@ -124,6 +131,12 @@ from mvdirector.report import AttemptBucketStats, AttemptStatsSummary
 from mvdirector.retry import RetryPolicy
 from mvdirector.review import policy as review_policy
 from mvdirector.store import path_is_file
+from mvdirector.timeline import (
+    Timeline,
+    build_timeline,
+    timeline_sidecar_path,
+    write_timeline,
+)
 
 __all__ = [
     # types
@@ -163,6 +176,7 @@ __all__ = [
     "check_llm",
     "clean",
     "export_schemas",
+    "export_timeline",
     "edit_plate",
     "generate",
     "generate_draft_grid",
@@ -191,6 +205,7 @@ __all__ = [
     "plan",
     "plan_shots_from_treatment",
     "plan_treatment",
+    "post_assemble",
     "prepare",
     "qc_report",
     "refine_previz",
@@ -389,8 +404,22 @@ def _ignore_junk_files(_directory: str, names: list[str]) -> set[str]:
     }
 
 
-def init_project(directory: Path, *, mode: ProjectMode = ProjectMode.STANDARD) -> Path:
+def _deep_merge_dict(base: dict[str, Any], updates: Mapping[str, Any]) -> None:
+    for key, val in updates.items():
+        if isinstance(val, Mapping) and isinstance(base.get(key), dict):
+            _deep_merge_dict(base[key], val)
+        else:
+            base[key] = val
+
+
+def init_project(
+    directory: Path,
+    *,
+    mode: ProjectMode = ProjectMode.STANDARD,
+    qc_profile: str | None = None,
+) -> Path:
     """Create a project folder with a starter config and workflow binding examples."""
+    qc_preset = resolve_qc_profile_preset(qc_profile) if qc_profile is not None else None
     if directory.exists() and not directory.is_dir():
         raise MVDError(f"{directory} already exists and is not a directory")
     if os.path.lexists(directory / CONFIG_FILENAME):
@@ -419,8 +448,8 @@ def init_project(directory: Path, *, mode: ProjectMode = ProjectMode.STANDARD) -
         log.info("Kept existing file(s) instead of the starter template: %s", ", ".join(kept))
     for folder in ("inputs", "assets", "output"):
         (directory / folder).mkdir(exist_ok=True)
+    cfg_file = directory / CONFIG_FILENAME
     if mode is ProjectMode.MIX:
-        cfg_file = directory / CONFIG_FILENAME
         cfg_text = cfg_file.read_text(encoding="utf-8")
         cfg_text = cfg_text.replace("mode: standard", "mode: mix", 1)
         cfg_text = cfg_text.replace("tracklist: null", "tracklist: inputs/tracklist.json", 1)
@@ -430,6 +459,20 @@ def init_project(directory: Path, *, mode: ProjectMode = ProjectMode.STANDARD) -
             tracklist_file.write_text(
                 json.dumps(_STARTER_MIX_TRACKLIST, indent=2) + "\n", encoding="utf-8"
             )
+    if qc_preset is not None:
+        import yaml
+
+        raw_cfg = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw_cfg, dict):
+            raise ConfigError(f"Starter config {cfg_file} is not a YAML mapping.")
+        qc_section = raw_cfg.setdefault("qc", {})
+        if not isinstance(qc_section, dict):
+            qc_section = {}
+            raw_cfg["qc"] = qc_section
+        _deep_merge_dict(qc_section, qc_preset)
+        cfg_file.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+        # Validate immediately so malformed presets can never produce broken project.yaml files.
+        load_config(cfg_file)
     return directory
 
 
@@ -3288,6 +3331,91 @@ def assemble(
     return result
 
 
+def export_timeline(
+    project_dir: ProjectRef,
+    output: Path | None = None,
+    *,
+    force: bool = False,
+    draft: bool = False,
+    width: int | None = None,
+    height: int | None = None,
+    review_mode: ReviewMode | None = None,
+) -> Path:
+    """Export a versioned, framework-independent ``timeline.json`` matching ``mvd assemble``."""
+    project = open_project(project_dir, review_mode, pull=False)
+    manifest = project.load_manifest()
+    analysis: Analysis | None = None
+    with suppress(MVDError):
+        analysis = project.load_analysis()
+    safe_title = _safe_title(manifest.title)
+    suffix = "_draft" if (force or draft) else ""
+    target = output or project.output_dir / f"{safe_title}{suffix}.timeline.json"
+    timeline = build_timeline(
+        project,
+        manifest,
+        analysis,
+        force=force,
+        draft=draft,
+        width=width,
+        height=height,
+    )
+    return write_timeline(timeline, target, project_root=project.root)
+
+
+def post_assemble(
+    project_dir: ProjectRef,
+    *,
+    input_video: Path | None = None,
+    output: Path | None = None,
+    timeline_path: Path | None = None,
+    hooks: Sequence[str] | None = None,
+    hook_callables: Sequence[tuple[str, PostAssembleHook | PostAssembleCallable]] = (),
+    options: Mapping[str, Any] | None = None,
+    force: bool = False,
+    draft: bool = False,
+    review_mode: ReviewMode | None = None,
+) -> PostAssembleResult:
+    """Run registered ``mvdirector.post_assemble`` hooks using the exported ``timeline.json``."""
+    project = open_project(project_dir, review_mode, pull=False)
+    manifest = project.load_manifest()
+    analysis: Analysis | None = None
+    with suppress(MVDError):
+        analysis = project.load_analysis()
+    safe_title = _safe_title(manifest.title)
+    suffix = "_draft" if (force or draft) else ""
+    in_video = input_video or (project.output_dir / f"{safe_title}{suffix}.mp4")
+    out_video = output or (project.output_dir / f"{safe_title}{suffix}_post.mp4")
+
+    if timeline_path is not None:
+        tl_resolved = timeline_path.resolve()
+        if not tl_resolved.is_relative_to(project.root.resolve()):
+            raise ConfigError(
+                f"timeline_path {timeline_path!r} must stay inside project root {project.root}."
+            )
+        timeline = Timeline.model_validate_json(tl_resolved.read_text(encoding="utf-8"))
+        tl_path = tl_resolved
+    else:
+        tl_target = timeline_sidecar_path(in_video)
+        timeline = build_timeline(project, manifest, analysis, force=force, draft=draft)
+        tl_path = write_timeline(timeline, tl_target, project_root=project.root)
+
+    active_hook_names = (
+        list(hooks) if hooks is not None else list(project.config.plugins.post_assemble)
+    )
+    return run_post_assemble_hooks(
+        project_root=project.root,
+        timeline=timeline,
+        timeline_path=tl_path,
+        input_video=in_video,
+        output_video=out_video,
+        manifest=manifest,
+        analysis=analysis,
+        hook_names=active_hook_names,
+        hooks=hook_callables,
+        options=options,
+    )
+
+
 # --- reports ----------------------------------------------------------------------------------
 
 
@@ -3376,10 +3504,10 @@ def calibrate(
 
 
 def export_schemas(directory: Path) -> list[Path]:
-    """Write JSON Schemas for manifest.json and analysis.json."""
+    """Write JSON Schemas for manifest.json, analysis.json, and timeline.json."""
     directory.mkdir(parents=True, exist_ok=True)
     written = []
-    for name, model in (("manifest", Manifest), ("analysis", Analysis)):
+    for name, model in (("manifest", Manifest), ("analysis", Analysis), ("timeline", Timeline)):
         path = directory / f"{name}.schema.json"
         path.write_text(json.dumps(model.model_json_schema(), indent=2) + "\n", encoding="utf-8")
         written.append(path)
