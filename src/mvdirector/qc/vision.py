@@ -1178,9 +1178,13 @@ def requested_marks(
     """
     raw: list[str] = []
     diegetic = (
-        compiled.diegetic_text
-        if compiled is not None
-        else (shot.spec.diegetic_text if shot.spec is not None else None)
+        None
+        if shot.composited_surface in ("screen", "sign")
+        else (
+            compiled.diegetic_text
+            if compiled is not None
+            else (shot.spec.diegetic_text if shot.spec is not None else None)
+        )
     )
     if diegetic:
         raw.append(diegetic.strip().strip("\"'“”‘’"))

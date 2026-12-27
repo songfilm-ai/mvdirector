@@ -3303,6 +3303,7 @@ class Shot(StrictModel):
             "spec",
             "raw_override",
             "vocal_dynamics",
+            "composited_surface",
         ):
             if data.get(key) is None:
                 data.pop(key, None)

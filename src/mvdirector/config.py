@@ -2799,9 +2799,12 @@ QC_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
         "video": {
             "vision_hard_min": 0.70,
             "vision_spec_hard_min": 0.70,
+            "vision_spec_soft_pass_min": 0.60,
             "vision_character_hard_min": 0.65,
-            "lipsync_min": 0.40,
+            "identity_hard_min": 0.25,
             "vision_identity_hard_min": 0.50,
+            "lipsync_min": 0.40,
+            "lipsync_severe_hard_min": 0.35,
         },
     },
     "strict": {
@@ -2817,9 +2820,12 @@ QC_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
         "video": {
             "vision_hard_min": 0.78,
             "vision_spec_hard_min": 0.78,
+            "vision_spec_soft_pass_min": 0.72,
             "vision_character_hard_min": 0.74,
-            "lipsync_min": 0.48,
+            "identity_hard_min": 0.35,
             "vision_identity_hard_min": 0.65,
+            "lipsync_min": 0.48,
+            "lipsync_severe_hard_min": 0.42,
         },
     },
     "lenient": {
@@ -2835,9 +2841,12 @@ QC_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
         "video": {
             "vision_hard_min": 0.58,
             "vision_spec_hard_min": 0.58,
+            "vision_spec_soft_pass_min": 0.50,
             "vision_character_hard_min": 0.52,
-            "lipsync_min": 0.28,
+            "identity_hard_min": 0.18,
             "vision_identity_hard_min": 0.40,
+            "lipsync_min": 0.28,
+            "lipsync_severe_hard_min": 0.25,
         },
     },
     "stylized": {
@@ -2854,9 +2863,12 @@ QC_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
         "video": {
             "vision_hard_min": 0.62,
             "vision_spec_hard_min": 0.65,
+            "vision_spec_soft_pass_min": 0.56,
             "vision_character_hard_min": 0.58,
-            "lipsync_min": 0.32,
+            "identity_hard_min": 0.16,
             "vision_identity_hard_min": 0.35,
+            "lipsync_min": 0.32,
+            "lipsync_severe_hard_min": 0.26,
         },
     },
 }

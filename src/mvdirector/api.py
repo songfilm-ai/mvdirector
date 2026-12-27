@@ -390,57 +390,94 @@ def _ignore_junk_files(_directory: str, names: list[str]) -> set[str]:
     }
 
 
+def _patch_nested_yaml_section(
+    text: str, section: str, subsection: str, updates: Mapping[str, Any]
+) -> str:
+    """Merge ``updates`` into ``section.subsection`` preserving comments, CRLF, and YAML scalars."""
+    lines = text.splitlines(keepends=True)
+    sec_start: int | None = None
+    sec_end = len(lines)
+    for idx, raw in enumerate(lines):
+        stripped = raw.rstrip("\r\n")
+        if sec_start is None:
+            m = tuning_mod._TOP_SECTION_HEADER_RE.match(stripped)
+            if m and m.group(1) == section:
+                sec_start = idx
+        elif tuning_mod._TOP_LEVEL_KEY_RE.match(stripped):
+            sec_end = idx
+            break
+    if sec_start is None:
+        raise ConfigError(f"Starter project.yaml is missing a top-level '{section}:' section.")
+
+    # Locate direct-child subsection inside `section:` (e.g. `  image:` or `  video:`).
+    indent = "  "
+    sub_prefix = f"{indent}{subsection}:"
+    sub_start: int | None = None
+    sub_end = sec_end
+    for idx in range(sec_start + 1, sec_end):
+        body, _ = tuning_mod._split_line_ending(lines[idx])
+        if sub_start is None:
+            if body.startswith(sub_prefix) and (
+                len(body) == len(sub_prefix) or body[len(sub_prefix)] in (" ", "\t", "#")
+            ):
+                sub_start = idx
+        else:
+            s = body.strip()
+            if s and not s.startswith("#"):
+                lead = body[: len(body) - len(body.lstrip(" \t"))]
+                if len(lead) <= len(indent):
+                    sub_end = idx
+                    break
+
+    sub_indent = f"{indent}  "
+    if sub_start is not None:
+        # Update existing keys in place and insert missing ones at the end of the subsection.
+        seen: set[str] = set()
+        for idx in range(sub_start + 1, sub_end):
+            body, nl = tuning_mod._split_line_ending(lines[idx])
+            for key, val in updates.items():
+                kp = f"{sub_indent}{key}:"
+                if body.startswith(kp) and (len(body) == len(kp) or body[len(kp)] in (" ", "\t")):
+                    _, comment = tuning_mod._split_yaml_inline_comment(body[len(kp) :])
+                    fmt = tuning_mod.format_yaml_scalar(val)
+                    lines[idx] = (
+                        f"{sub_indent}{key}: {fmt}{tuning_mod._format_comment_suffix(comment)}{nl}"
+                    )
+                    seen.add(key)
+                    break
+        insert_at = sub_end
+        while insert_at > sub_start + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        missing = [
+            f"{sub_indent}{k}: {tuning_mod.format_yaml_scalar(v)}\n"
+            for k, v in updates.items()
+            if k not in seen
+        ]
+        lines[insert_at:insert_at] = missing
+        return "".join(lines)
+
+    # Subsection absent: append cleanly before trailing blank lines of `section:`.
+    insert_at = sec_end
+    while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    block = [f"{indent}{subsection}:\n"] + [
+        f"{sub_indent}{k}: {tuning_mod.format_yaml_scalar(v)}\n" for k, v in updates.items()
+    ]
+    lines[insert_at:insert_at] = block
+    return "".join(lines)
+
+
 def _patch_qc_profile_yaml(cfg_text: str, qc_preset: Mapping[str, Any]) -> str:
     """Apply a QC baseline profile to starter ``project.yaml`` while preserving all comments."""
-    import re
-
-    lines = cfg_text.splitlines(keepends=True)
-    qc_start: int | None = None
-    qc_end = len(lines)
-    for idx, line in enumerate(lines):
-        if line.startswith("qc:"):
-            qc_start = idx
-            continue
-        if qc_start is not None and line and not line[0].isspace() and not line.startswith("#"):
-            qc_end = idx
-            break
-    if qc_start is None:
-        raise ConfigError("Starter project.yaml is missing a top-level 'qc:' section.")
-
-    scalar_keys = {k: v for k, v in qc_preset.items() if not isinstance(v, Mapping)}
-    nested_keys = {k: v for k, v in qc_preset.items() if isinstance(v, Mapping)}
-
-    updated_qc: list[str] = []
-    seen_scalars: set[str] = set()
-    for line in lines[qc_start:qc_end]:
-        replaced = False
-        for key, val in scalar_keys.items():
-            m = re.match(rf"^(\s*{re.escape(key)}:\s*)([^#\r\n]*)(.*)$", line)
-            if m and not line.lstrip().startswith("#"):
-                prefix, _old_val, suffix = m.groups()
-                newline = "\n" if line.endswith("\n") else ""
-                suffix_clean = suffix.rstrip("\r\n")
-                pad = "  " if suffix_clean and not suffix_clean.startswith(" ") else ""
-                updated_qc.append(f"{prefix}{val}{pad}{suffix_clean}{newline}")
-                seen_scalars.add(key)
-                replaced = True
-                break
-        if not replaced:
-            updated_qc.append(line)
-
-    insert_at = len(updated_qc)
-    while insert_at > 1 and not updated_qc[insert_at - 1].strip():
-        insert_at -= 1
-    extra_lines: list[str] = []
-    for key, val in scalar_keys.items():
-        if key not in seen_scalars:
-            extra_lines.append(f"  {key}: {val}\n")
-    for section_key, submap in nested_keys.items():
-        extra_lines.append(f"  {section_key}:\n")
-        for sub_k, sub_v in submap.items():
-            extra_lines.append(f"    {sub_k}: {sub_v}\n")
-    updated_qc[insert_at:insert_at] = extra_lines
-    return "".join([*lines[:qc_start], *updated_qc, *lines[qc_end:]])
+    updated = cfg_text
+    for key, val in qc_preset.items():
+        if isinstance(val, Mapping):
+            updated = _patch_nested_yaml_section(updated, "qc", key, val)
+        else:
+            updated = tuning_mod.update_yaml_scalar(
+                updated, "qc", key, tuning_mod.format_yaml_scalar(val)
+            )
+    return updated
 
 
 def init_project(
@@ -457,8 +494,8 @@ def init_project(
         raise MVDError(f"{directory} already contains {CONFIG_FILENAME}")
     template_root = resources.files("mvdirector") / "templates"
 
-    # Pre-validate patched starter YAML in memory (without ambient env expansion) BEFORE
-    # creating any folders or files on disk so a bad preset never leaves a partial project.
+    # Pre-validate patched starter YAML in memory (strictly isolated from ambient os.environ)
+    # BEFORE creating any folders or files on disk so a bad preset never leaves a partial project.
     patched_cfg_text: str | None = None
     if qc_preset is not None or mode is ProjectMode.MIX:
         import yaml
@@ -474,7 +511,7 @@ def init_project(
             starter_text = _patch_qc_profile_yaml(starter_text, qc_preset)
             parsed = yaml.safe_load(starter_text) or {}
             try:
-                ProjectConfig.model_validate(parsed)
+                ProjectConfig.model_validate(parsed, context={"environ": {}})
             except ValidationError as exc:
                 raise ConfigError(f"Invalid QC profile configuration:\n{exc}") from exc
         patched_cfg_text = starter_text

@@ -1797,9 +1797,13 @@ def resolve_shot_intent(
         [(ov.priority, ov.source, ov.diegetic_text) for ov in all_overlays]
     )
     diegetic_text: str | None = (
-        str(ov_diegetic[0])
-        if ov_diegetic is not None
-        else (spec.diegetic_text if spec is not None else None)
+        None
+        if shot.composited_surface in ("screen", "sign")
+        else (
+            str(ov_diegetic[0])
+            if ov_diegetic is not None
+            else (spec.diegetic_text if spec is not None else None)
+        )
     )
 
     ov_style = _pick_highest_priority(
