@@ -10,6 +10,7 @@ never accumulates and the picture stays locked to the music from start to finish
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -45,13 +46,16 @@ from mvdirector.models import (
 )
 from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
+from mvdirector.qc import dedup as dedup_mod
 from mvdirector.qc.color_drift import (
     fit_color_drift_affine,
     fit_live_action_color_and_grain_match,
+    fit_optimal_transport_color_match,
     match_sensor_grain_strength,
 )
+from mvdirector.qc.common import report_salvaged_by_grade
 from mvdirector.review.policy import is_ready, refresh_reviews
-from mvdirector.store import path_is_file
+from mvdirector.store import atomic_write, path_is_file
 from mvdirector.timebase import (
     as_frame_rate,
     ffmpeg_fps_expr,
@@ -207,6 +211,7 @@ class ClipPlan:
     post_recolor_hex: str | None = None
     is_live_action: bool = False
     source_shot_id: str | None = None
+    grade_match: bool = False  # QC salvaged the take by grade: color-match it to its setting
 
 
 def effective_frame_rate(manifest: Manifest, video_cfg: VideoConfig | None = None) -> Fraction:
@@ -315,6 +320,146 @@ def _sample_plan_frames(
             with Image.open(dst_png) as img:
                 frames.append(np.asarray(img.convert("RGB")))
     return frames
+
+
+def grade_match_references(plans: Sequence[ClipPlan], manifest: Manifest) -> dict[int, int]:
+    """Map each ``grade_match`` clip index to the clip whose color it should be matched to.
+
+    The reference is the nearest clip (by position, ties going to the earlier one) from the same
+    ``setting`` that is a generated video clip and was not itself salvaged by grade. Clips with no
+    such neighbor are left out and assemble unchanged.
+    """
+    settings = {shot.id: (shot.setting or "").strip().lower() for shot in manifest.shots}
+
+    def _setting(plan: ClipPlan) -> str:
+        return settings.get(plan.source_shot_id or plan.shot_id, "")
+
+    def _usable(plan: ClipPlan) -> bool:
+        return (
+            plan.is_video
+            and plan.source is not None
+            and not plan.grade_match
+            and not plan.is_live_action
+        )
+
+    refs: dict[int, int] = {}
+    for idx, plan in enumerate(plans):
+        if not plan.grade_match or not plan.is_video or plan.source is None or plan.is_live_action:
+            continue
+        setting = _setting(plan)
+        if not setting:
+            continue
+        earlier = next(
+            (
+                j
+                for j in range(idx - 1, -1, -1)
+                if _usable(plans[j]) and _setting(plans[j]) == setting
+            ),
+            None,
+        )
+        later = next(
+            (
+                j
+                for j in range(idx + 1, len(plans))
+                if _usable(plans[j]) and _setting(plans[j]) == setting
+            ),
+            None,
+        )
+        if earlier is None or later is None:
+            ref = earlier if earlier is not None else later
+        else:
+            ref = earlier if idx - earlier <= later - idx else later
+        if ref is not None:
+            refs[idx] = ref
+    return refs
+
+
+def _sample_plan_dedup_frames(
+    plan: ClipPlan, timeline_rate: Fraction, work: Path, tag: str
+) -> list[np.ndarray | None]:
+    """Played frames at ``dedup.SAMPLE_FRACTIONS`` of a video clip (``None`` when unreadable)."""
+    if plan.source is None or not plan.is_video or not path_is_file(plan.source):
+        return []
+    source_fps = _resolve_plan_source_fps(plan, timeline_rate)
+    in_pt = max(0.0, plan.head_handle + plan.sync_delay)
+    total = max(1, plan.frames)
+    frames: list[np.ndarray | None] = []
+    for k, frac in enumerate(dedup_mod.SAMPLE_FRACTIONS):
+        pos = max(0, min(total - 1, int(total * frac)))
+        src_idx = source_frame_index(in_pt, plan.drop_first_frame, pos, timeline_rate, source_fps)
+        dst_png = work / f"{tag}_dedup_{k}.png"
+        frame: np.ndarray | None = None
+        with suppress(MediaToolError, OSError, ValueError):
+            media.extract_frame_at_seconds(plan.source, src_idx / float(source_fps), dst_png)
+            with Image.open(dst_png) as img:
+                frame = np.asarray(img.convert("RGB"))
+        frames.append(frame)
+    return frames
+
+
+def find_duplicate_clip_plans(
+    plans: Sequence[ClipPlan],
+    manifest: Manifest,
+    timeline_rate: Fraction,
+    work: Path,
+    *,
+    max_hamming: int = dedup_mod.DEFAULT_MAX_HAMMING,
+    workers: int = 4,
+) -> list[dedup_mod.DuplicateClipPair]:
+    """Likely duplicate generated clips among ``plans`` (video, non-live-action clips only).
+
+    One clip per source shot is fingerprinted: intercut sub-clips of one take are the same take,
+    so sampling each of them again only repeats decodes.
+    """
+    groups = {shot.id: shot.coverage_group for shot in manifest.shots}
+    candidates: list[tuple[int, ClipPlan]] = []
+    seen_sources: set[str] = set()
+    for idx, plan in enumerate(plans):
+        if not (plan.is_video and not plan.is_live_action and plan.source is not None):
+            continue
+        source_id = plan.source_shot_id or plan.shot_id
+        if plan.frames <= 0 or source_id in seen_sources:
+            continue
+        seen_sources.add(source_id)
+        candidates.append((idx, plan))
+    if len(candidates) < 2:
+        return []
+
+    def _hash(item: tuple[int, ClipPlan]) -> dedup_mod.ClipFingerprint | None:
+        idx, plan = item
+        tag = f"{idx:04d}_{require_safe_id(plan.shot_id, 'shot id')}"
+        hashes = dedup_mod.fingerprint_hashes(
+            _sample_plan_dedup_frames(plan, timeline_rate, work, tag)
+        )
+        if sum(h is not None for h in hashes) < dedup_mod.MIN_INFORMATIVE_SAMPLES:
+            return None
+        source_id = plan.source_shot_id or plan.shot_id
+        return dedup_mod.ClipFingerprint(
+            shot_id=plan.shot_id,
+            hashes=hashes,
+            source_shot_id=source_id,
+            coverage_group=groups.get(source_id),
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, min(8, workers))) as pool:
+        fingerprints = [fp for fp in pool.map(_hash, candidates) if fp is not None]
+    return dedup_mod.find_duplicate_clips(fingerprints, max_hamming=max_hamming)
+
+
+def duplicate_clips_sidecar(output: Path) -> Path:
+    """Where assembly writes the duplicate-clip guard's findings for ``output``."""
+    return output.with_name(output.name + ".duplicates.json")
+
+
+def _write_duplicate_clips_sidecar(
+    output: Path, pairs: Sequence[dedup_mod.DuplicateClipPair]
+) -> None:
+    sidecar = duplicate_clips_sidecar(output)
+    if not pairs:
+        sidecar.unlink(missing_ok=True)
+        return
+    payload = {"duplicates": [pair.to_dict() for pair in pairs]}
+    atomic_write(sidecar, json.dumps(payload, indent=2) + "\n")
 
 
 def frame_counts(shots: list[Shot], fps: int | Fraction) -> list[int]:
@@ -1079,6 +1224,7 @@ def plan_clips(
                 post_recolor_mask=recolor_mask,
                 post_recolor_hex=recolor_hex,
                 is_live_action=is_live_action_attempt(video),
+                grade_match=report_salvaged_by_grade(video.qc),
             )
             if (
                 not draft
@@ -1371,6 +1517,9 @@ def _intercut_window(
                 post_recolor_hex=src_plan.post_recolor_hex,
                 is_live_action=src_plan.is_live_action,
                 source_shot_id=src_plan.source_shot_id or src_plan.shot_id,
+                # A salvaged take's sub-clips still need their grade, and must not become a
+                # "clean" reference for other salvaged clips.
+                grade_match=src_plan.grade_match,
             )
         )
         sub_sources.append(src_idx)
@@ -2374,6 +2523,28 @@ def assemble(
         encode_args = media.encode_args_for(encoder, draft=draft)
         workers = max(1, min(8, video_cfg.assembly_workers))
 
+        duplicate_pairs: list[dedup_mod.DuplicateClipPair] = []
+        if video_cfg.duplicate_clip_guard:
+            try:
+                duplicate_pairs = find_duplicate_clip_plans(
+                    active_plans,
+                    manifest,
+                    timeline_rate,
+                    work,
+                    max_hamming=video_cfg.duplicate_clip_max_hamming,
+                    workers=workers,
+                )
+            except Exception as exc:  # noqa: BLE001 - advisory guard must never block assembly
+                log.warning("Duplicate-clip guard skipped: %s", exc)
+            for pair in duplicate_pairs:
+                log.warning(
+                    "Possible duplicate clips: %s looks like %s (hash distance %d/%d)",
+                    pair.shot_a,
+                    pair.shot_b,
+                    pair.distance,
+                    dedup_mod.HASH_BITS,
+                )
+
         overlaps = _compute_xfade_overlaps(
             active_plans,
             video_cfg,
@@ -2406,6 +2577,27 @@ def assemble(
                     if sampled:
                         live_action_frames_by_idx[la_idx] = sampled
 
+        # Salvage-by-grade: takes QC accepted despite a global exposure/white-balance mismatch are
+        # color-matched (Gaussian optimal transport) to the nearest clean clip of the same setting.
+        # When live-action color matching is active, AI clips already match live-action footage.
+        grade_ref_frames: dict[int, list[np.ndarray]] = {}
+        grade_refs: dict[int, int] = {}
+        if not live_action_frames_by_idx:
+            grade_refs = grade_match_references([c[0] for c in clips], manifest)
+            for ref_idx in sorted(set(grade_refs.values())):
+                ref_plan = clips[ref_idx][0]
+                ref_tag = f"grade_ref_{ref_idx:04d}_{require_safe_id(ref_plan.shot_id, 'shot id')}"
+                grade_ref_frames[ref_idx] = _sample_plan_frames(
+                    ref_plan, timeline_rate, work, ref_tag
+                )
+            for plan_idx, (g_plan, _, _) in enumerate(clips):
+                if g_plan.grade_match and not g_plan.is_live_action and plan_idx not in grade_refs:
+                    log.info(
+                        "%s was accepted for an assembly grade match but no clean clip shares its "
+                        "setting; leaving its color unchanged.",
+                        g_plan.shot_id,
+                    )
+
         # Partition clips into independent chains so CONTINUE color-drift joins run sequentially
         # while all independent CUT clips conform in parallel.
         chains: list[list[int]] = []
@@ -2430,6 +2622,7 @@ def assemble(
                 safe_id = require_safe_id(plan.shot_id, "shot id")
                 vf_parts: list[str] = []
                 applied_continue_drift = False
+                handled_continue_boundary = False
                 if (
                     video_cfg.color_drift_correction
                     and not plan.is_live_action
@@ -2438,6 +2631,7 @@ def assemble(
                     and plan.is_video
                     and plan.source is not None
                 ):
+                    handled_continue_boundary = True
                     # Clean-room VAE color-drift affine match using exact boundary frames only
                     # (inspired by SonderSaid/ComfyUI-Sonder-Editor color_correction.py).
                     prev_path, prev_last_idx = prev_clip_info
@@ -2458,7 +2652,9 @@ def assemble(
                     # When live-action color matching is active, the preceding conformed clip may
                     # already carry a larger live-action exposure/white-balance shift than normal
                     # VAE drift; widen the boundary affine bounds so CONTINUE seams stay seamless.
-                    if live_action_frames_by_idx:
+                    # A salvaged-by-grade CONTINUE clip only gets this boundary match (the
+                    # setting grade is skipped below), so it gets the same wider bounds.
+                    if live_action_frames_by_idx or plan.grade_match:
                         affine = fit_color_drift_affine(
                             [curr_arr],
                             [prev_arr],
@@ -2495,6 +2691,30 @@ def assemble(
                                 )
                                 if la_vf := la_match.to_ffmpeg_filter():
                                     vf_parts.append(la_vf)
+                ref_for_grade = grade_refs.get(c_idx)
+                if (
+                    ref_for_grade is not None
+                    and not handled_continue_boundary
+                    and not live_action_frames_by_idx
+                    and grade_ref_frames.get(ref_for_grade)
+                ):
+                    src_samples = _sample_plan_frames(
+                        plan, timeline_rate, work, f"grade_src_{c_idx:04d}_{safe_id}"
+                    )
+                    if src_samples:
+                        grade_affine = fit_optimal_transport_color_match(
+                            src_samples,
+                            grade_ref_frames[ref_for_grade],
+                            max_matrix_deviation=0.25,
+                            max_bias=0.15,
+                        )
+                        if grade_mixer := grade_affine.to_ffmpeg_colorchannelmixer():
+                            vf_parts.append(grade_mixer)
+                            log.info(
+                                "Graded %s to match %s (salvage by grade)",
+                                plan.shot_id,
+                                clips[ref_for_grade][0].shot_id,
+                            )
                 # When color_drift_correction is enabled, apply grade_vf once after concat/xfade so
                 # chained CONTINUE clips are never double-graded against already-graded neighbors.
                 if grade_vf and not video_cfg.color_drift_correction:
@@ -2690,5 +2910,9 @@ def assemble(
         except BaseException:
             out_part.unlink(missing_ok=True)
             raise
+    try:
+        _write_duplicate_clips_sidecar(output, duplicate_pairs)
+    except OSError as exc:
+        log.warning("Could not write duplicate-clip findings for %s: %s", output, exc)
     log.info("Wrote %s (%d shots)", output, len(plans))
     return output
