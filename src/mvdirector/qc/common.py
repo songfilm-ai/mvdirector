@@ -889,6 +889,44 @@ def mirror_physics_failures(
     ]
 
 
+def mirror_check(
+    shot: Shot,
+    defects: list[MirrorDefect],
+    kind: AssetKind,
+    *,
+    hard: bool = False,
+) -> CheckResult | None:
+    """``vision_mirror``: reflection-physics check for mirror-staged shots.
+
+    Returns ``None`` on shots without ``mirror_staging=true``. Advisory (weight 0, not hard)
+    unless ``hard`` is set, which promotes defects to a hard structural restage failure.
+    """
+    if shot.spec is None or not shot.spec.mirror_staging:
+        return None
+    active = mirror_physics_failures(shot, defects, kind)
+    if not active:
+        return CheckResult(
+            name="vision_mirror",
+            status=CheckStatus.PASSED,
+            hard=hard,
+            weight=0.0,
+            metrics={"mirror_defect": 0.0},
+        )
+    metrics: dict[str, float] = {"mirror_defect": 1.0}
+    if hard:
+        # Reflection physics fails need fresh staging, not an in-place edit.
+        metrics["structural_defect"] = 1.0
+    return CheckResult(
+        name="vision_mirror",
+        status=CheckStatus.FAILED,
+        hard=hard,
+        weight=0.0,
+        detail="Mirror physics: " + ", ".join(d.value.replace("_", " ") for d in active),
+        fix_hint=MIRROR_RESTAGE_FIX,
+        metrics=metrics,
+    )
+
+
 def vision_checks(
     judge: VisionJudge | None,
     images: list[Path | np.ndarray],
@@ -904,8 +942,13 @@ def vision_checks(
     supports_camera_motion: bool = True,
     compiled: CompiledAttempt | None = None,
     transient_retries: int | None = None,
+    mirror_hard: bool = False,
 ) -> list[CheckResult]:
-    """Three results from one model call: shot spec, artifacts and the character's identity."""
+    """Results from one model call: shot spec, artifacts, character identity, and mirror check.
+
+    ``vision_mirror`` is appended on mirror-staged shots; it is advisory (weight 0, not hard)
+    unless ``mirror_hard`` is set.
+    """
     names = ("vision_spec", "vision_artifacts", "vision_character")
     if judge is None:
         return [skipped(name, "vision check disabled") for name in names]
@@ -980,13 +1023,6 @@ def vision_checks(
         spec_hard_min=effective_spec_min,
         supports_camera_motion=eff_supports_cam,
     )
-    mirror_defects = mirror_physics_failures(shot, verdict.mirror_defects, kind)
-    if mirror_defects:
-        effective_spec_match = min(effective_spec_match, max(0.0, effective_spec_min - 0.05))
-        merged_issues = [
-            *merged_issues,
-            "Mirror physics: " + ", ".join(d.value.replace("_", " ") for d in mirror_defects),
-        ]
     issues = "; ".join(merged_issues)
     scored = [
         ("vision_spec", effective_spec_match, True, effective_spec_min),
@@ -1009,12 +1045,6 @@ def vision_checks(
             check_metrics["structural_defect"] = 1.0
         if failed and frame1_defect:
             check_metrics["frame1_defect"] = 1.0
-        fix_hint = verdict.fix or None
-        if failed and name == "vision_spec" and mirror_defects:
-            # Reflection physics fails need fresh staging, not an in-place edit.
-            check_metrics["mirror_defect"] = 1.0
-            check_metrics["structural_defect"] = 1.0
-            fix_hint = MIRROR_RESTAGE_FIX
         soft_warning = not failed and value < 0.85 and bool(issues)
         results.append(
             CheckResult(
@@ -1023,8 +1053,16 @@ def vision_checks(
                 hard=is_hard,
                 score=value,
                 detail=(issues or fallback_detail) if failed else (issues if soft_warning else ""),
-                fix_hint=fix_hint if (failed or soft_warning) else None,
+                fix_hint=(verdict.fix or None) if (failed or soft_warning) else None,
                 metrics=check_metrics,
             )
         )
+    mirror_result = mirror_check(
+        shot,
+        getattr(verdict, "mirror_defects", None) or [],
+        kind,
+        hard=mirror_hard,
+    )
+    if mirror_result is not None:
+        results.append(mirror_result)
     return results

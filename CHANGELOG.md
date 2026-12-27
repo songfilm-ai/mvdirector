@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **Mirror staging** (`ShotSpec.mirror_staging`, `MirrorDefect`): shots where a performer faces a mirror get paired optical staging in still and motion prompts (foreground pose, mirror boundary and the reflected pose derived from typed `face_visibility`), and a reflection-physics Vision QC audit. A reported `missing_reflection`, `subject_inside_mirror`, `reflection_pose_mismatch` or (video) `reflection_motion_decoupled` fails `vision_spec` as structural with a re-stage hint. Typed fields only, no new prompt regexes.
+- **Mirror staging** (`ShotSpec.mirror_staging`, `MirrorDefect`, `qc.mirror_qc_hard`): shots where a performer faces a mirror get paired optical staging in still and motion prompts (foreground pose, mirror boundary and the reflected pose derived from typed `face_visibility`), and a reflection-physics Vision QC audit reported as a separate `vision_mirror` check (`missing_reflection`, `subject_inside_mirror`, `reflection_pose_mismatch` or, for video, `reflection_motion_decoupled`). The check is advisory (weight 0, not hard) by default; setting `qc.mirror_qc_hard: true` promotes it to a hard structural failure with a re-stage hint. Typed fields only, no new prompt regexes.
 
 ### Changed
 
