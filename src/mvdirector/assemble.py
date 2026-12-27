@@ -2241,13 +2241,12 @@ def _resolve_ffmpeg_threads(project: Project) -> int | None:
     raw_env = project.environ().get("MVD_FFMPEG_THREADS", "").strip()
     if not raw_env:
         return None
-    try:
-        parsed = int(raw_env) if raw_env.isascii() else -1
-    except ValueError as exc:
+    if not raw_env.isascii() or not raw_env.isdigit():
         raise ConfigError(
             f"MVD_FFMPEG_THREADS must be an integer between 1 and {_MAX_FFMPEG_THREADS}, "
             f"got {raw_env!r}."
-        ) from exc
+        )
+    parsed = int(raw_env)
     if parsed < 1 or parsed > _MAX_FFMPEG_THREADS:
         raise ConfigError(
             f"MVD_FFMPEG_THREADS must be an integer between 1 and {_MAX_FFMPEG_THREADS}, "
@@ -3439,6 +3438,7 @@ def assemble(
                 *(filter_thread_args if post_vf else []),
                 "-protocol_whitelist",
                 "file",
+                *(thread_args if post_vf else []),
                 "-f",
                 "concat",
                 "-i",

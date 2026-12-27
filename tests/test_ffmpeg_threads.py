@@ -306,15 +306,31 @@ def test_assemble_wires_ffmpeg_threads_from_config_and_env(
         assert vals and all(v == "1" for v in vals), cmd
 
     # 5. Invalid MVD_FFMPEG_THREADS raises ConfigError cleanly.
-    monkeypatch.setenv("MVD_FFMPEG_THREADS", "0")
     proj_bad_env = _build_two_shot_project(tmp_path / "bad_env", ffmpeg_threads=None)
-    with pytest.raises(ConfigError, match="MVD_FFMPEG_THREADS"):
-        api.assemble(proj_bad_env, force=True)
+    for bad_env in ("0", "-1", "abc", "9999", "1_0"):
+        monkeypatch.setenv("MVD_FFMPEG_THREADS", bad_env)
+        with pytest.raises(ConfigError, match="MVD_FFMPEG_THREADS"):
+            api.assemble(proj_bad_env, force=True)
+
+    # 6. Post-pass concat re-encode passes decoder -threads before -f concat -i.
+    captured.clear()
+    monkeypatch.delenv("MVD_FFMPEG_THREADS", raising=False)
+    proj_grade = _build_two_shot_project(tmp_path / "grade", ffmpeg_threads=2)
+    proj_grade.config.video.film_grain = 0.2
+    api.assemble(proj_grade, force=True)
+    concat_cmds = [cmd for cmd in captured if "-f" in cmd and "concat" in cmd]
+    assert len(concat_cmds) == 1
+    c_cmd = concat_cmds[0]
+    i_idx = c_cmd.index("-i")
+    assert _flag_values(c_cmd[:i_idx], "-threads") == ["2"], c_cmd
+    assert _flag_values(c_cmd[i_idx:], "-threads") == ["2"], c_cmd
+    assert _flag_values(c_cmd[:i_idx], "-filter_threads") == ["2"], c_cmd
 
 
 @needs_ffmpeg
 def test_assemble_real_ffmpeg_with_ffmpeg_threads_cap(tmp_path: Path) -> None:
     proj = _build_two_shot_project(tmp_path / "real", ffmpeg_threads=2)
+    proj.config.video.film_grain = 0.2
     out = api.assemble(proj, force=True)
     assert out.is_file()
     info = media.probe(out)
