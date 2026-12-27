@@ -120,9 +120,9 @@ Structured fields you MUST populate accurately:
     physical architecture, terrain, and fixed set dressing inside that vantage — never people,
     crowds, performers, or character blocking.
 - props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe paper,
-  books, or placards as clean unmarked pages or blank covers (no scribbles, readable text, or
-  handwriting) unless readable text is central. Set is_plural=true for pairs/sets (gloves, boots,
-  earrings, drumsticks, glasses). A transforming prop lists states[] earliest first (id plus
+  books, or placards as clean unmarked pages or blank covers (no child-like scribbles, readable
+  text, or handwriting) unless readable text is central. Set is_plural=true for pairs/sets (gloves,
+  boots, earrings, drumsticks, glasses). A transforming prop lists states[] earliest first (id plus
   one-line look, e.g. intact, igniting, ash).
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
 - rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
