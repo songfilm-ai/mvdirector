@@ -235,15 +235,15 @@ def test_wardrobe_may_regress_when_configured(sectioned):
 
 
 def test_settings_are_mapped_onto_bible_sets(sectioned):
-    manifest, _ = _build(sectioned, section_continuity_lock=False)
+    manifest, _ = _build(sectioned)
     assert [s.setting for s in manifest.shots] == [
         "Corridor", "Corridor", "Stage", "Corridor", "Corridor", "Stage",
     ]  # fmt: skip
 
 
 def test_section_lock_keeps_the_chorus_on_its_declared_set(sectioned):
-    # The bible stages Verse on Corridor and Chorus on Stage; directed shots follow that.
-    manifest, _ = _build(sectioned)
+    # The bible stages Verse on Corridor and Chorus on Stage; opt-in lock enforces that.
+    manifest, _ = _build(sectioned, section_continuity_lock=True)
     assert [(s.section, s.setting) for s in manifest.shots] == [
         (None, "Corridor"),
         ("Verse 1", "Corridor"),

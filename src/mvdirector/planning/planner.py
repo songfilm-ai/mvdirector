@@ -108,7 +108,12 @@ from mvdirector.planning.resolver import (
     parse_camera_move,
     parse_face_visibility,
 )
-from mvdirector.planning.section_lock import apply_section_continuity_lock
+from mvdirector.planning.section_lock import (
+    allowed_sets_for_section,
+    apply_section_continuity_lock,
+    relock_lint_breaks,
+    rewrite_relocked_shots,
+)
 from mvdirector.planning.segmenter import (
     dominant_voice,
     editorial_lock_spans,
@@ -117,7 +122,12 @@ from mvdirector.planning.segmenter import (
     segment,
     voice_activity_in_span,
 )
-from mvdirector.planning.telemetry import PromptEventSink
+from mvdirector.planning.telemetry import (
+    PromptEventSink,
+    PromptQualityEvent,
+    emit_prompt_event,
+    sanitize_enum_token,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1582,17 +1592,6 @@ def direct_manifest_shots(
         solo_vocals=solo_vocals,
         prompt_event_sink=prompt_event_sink,
     )
-    if config.planning.section_continuity_lock:
-        lock_stats = apply_section_continuity_lock(manifest)
-        if lock_stats.changed:
-            log.info(
-                "Section continuity lock: %d set(s), %d lighting override(s), %d camera side(s) "
-                "re-locked (%s).",
-                lock_stats.sets_relocked,
-                lock_stats.lighting_overrides_dropped,
-                lock_stats.camera_sides_relocked,
-                ", ".join(dict.fromkeys(lock_stats.shot_ids)),
-            )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
     lyric_shot_count = sum(1 for s in manifest.shots if (s.lyrics or "").strip())
     if (
@@ -6212,6 +6211,38 @@ def _direct_shots(
             constrained = prompts.constrain_stationary_lipsync_motion(base_action)
             clean_action = constrained.removesuffix(" Steady locked-off camera.").strip()
             update_shot_spec(shot, camera_move=CameraMove.STATIC, motion_action=clean_action)
+    relock_rewritten_ids: set[str] = set()
+    if config.planning.section_continuity_lock:
+        lock_stats = apply_section_continuity_lock(manifest)
+        if lock_stats.changed:
+            log.info(
+                "Section continuity lock: %d set(s), %d lighting override(s), %d camera side(s) "
+                "re-locked (%s).",
+                lock_stats.sets_relocked,
+                lock_stats.lighting_overrides_dropped,
+                lock_stats.camera_sides_relocked,
+                ", ".join(dict.fromkeys(lock_stats.shot_ids)),
+            )
+        if lock_stats.relocked_sets:
+            relock_rewritten_ids = set(rewrite_relocked_shots(manifest, lock_stats, llm))
+            shots_by_id = {s.id: s for s in manifest.shots}
+            for brk in relock_lint_breaks(lock_stats.relocked_sets):
+                was_rewritten = brk.shot_id in relock_rewritten_ids
+                if not was_rewritten:
+                    log.warning("section_set_relocked (%s): %s", brk.shot_id, brk.message)
+                shot_obj = shots_by_id.get(brk.shot_id)
+                emit_prompt_event(
+                    prompt_event_sink,
+                    PromptQualityEvent(
+                        stage="plan_lint",
+                        modality="both",
+                        shot_id=sanitize_enum_token(brk.shot_id) or "manifest",
+                        shot_type=shot_obj.type.value if shot_obj is not None else "",
+                        rule_or_check="section_set_relocked",
+                        severity="warning",
+                        action_taken="llm_repaired" if was_rewritten else "reported",
+                    ),
+                )
     repair_manifest_prompts(
         manifest,
         config=config,
@@ -6220,7 +6251,7 @@ def _direct_shots(
         prompt_labels={
             sid: creative.prompt_labels
             for sid, creative in creative_by_id.items()
-            if creative.prompt_labels is not None
+            if creative.prompt_labels is not None and sid not in relock_rewritten_ids
         },
         prompt_event_sink=prompt_event_sink,
     )
@@ -6827,6 +6858,7 @@ def _ask_for_batch(
         else None
     )
     has_fast_lipsync = False
+    has_section_set_constraints = False
     for s in batch:
         pace = pace_label(s.intensity, tempo_bpm=shot_tempo, genre=shot_genre)
         pace_note = f"pace={pace}" + (
@@ -6881,6 +6913,10 @@ def _ask_for_batch(
             extra_tail += f" coverage_group={s.coverage_group} required_framing={s.framing.value}"
         if s.duration <= prompts.MIN_AUTO_FLF2V_SECONDS + 1e-6:
             extra_tail += " short_clip=true (<=1.5s: 1 instant beat, <=15 words, avoid wide)"
+        allowed_sets = allowed_sets_for_section(manifest, s.section)
+        if allowed_sets:
+            has_section_set_constraints = True
+            extra_tail += " allowed_sets=[" + ", ".join(repr(n) for n in allowed_sets) + "]"
         shot_lines.append(
             f"- id={s.id} {opening_flag}section={s.section or '(instrumental lead-in)'!r} "
             f"{scene_hint}{singer_hint}at={_clock(s.start)} "
@@ -6890,6 +6926,12 @@ def _ask_for_batch(
             f"lyrics={s.lyrics or '(instrumental)'!r}{extra_tail}"
         )
     lines.append("SHOTS\n" + "\n".join(shot_lines))
+    if has_section_set_constraints:
+        lines.append(
+            "SECTION SET CONTINUITY: For shots listing allowed_sets=[...], stage the shot and "
+            "write still_scene and motion_action inside one of those declared sets (unless "
+            "is_flashback=true) so prose and Setting stay consistent."
+        )
     if any(s.duration <= prompts.MIN_AUTO_FLF2V_SECONDS + 1e-6 for s in batch):
         lines.append(
             "SHORT-CLIP MOTION GUIDANCE (shots marked short_clip=true, <= 1.5s): "

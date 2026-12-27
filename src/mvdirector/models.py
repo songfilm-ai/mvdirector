@@ -1530,6 +1530,13 @@ class ShotSpec(StrictModel):
     face_visibility: FaceVisibilityMode | None = None
     mouth_state: MouthStateMode | None = None
     lighting_override: LightingPolarity | None = None
+    lighting_override_user_owned: bool = Field(
+        default=False,
+        description=(
+            "True when lighting_override was explicitly set by a user or Co-Director edit "
+            "(preserved by section_continuity_lock instead of dropped as a planner clash)."
+        ),
+    )
     identity_anchor_mode: IdentityAnchorMode | None = None
     still_scene: str = Field(
         default="",
@@ -1605,7 +1612,7 @@ class ShotSpec(StrictModel):
             return None
         return _reject_non_bool(value, info)
 
-    @field_validator("background_crowd_receding", mode="before")
+    @field_validator("background_crowd_receding", "lighting_override_user_owned", mode="before")
     @classmethod
     def _check_background_crowd_receding(cls, value: Any, info: ValidationInfo) -> bool:
         return _reject_non_bool(value, info)
@@ -1623,6 +1630,8 @@ class ShotSpec(StrictModel):
                 data.pop(key, None)
         if not self.background_crowd_receding:
             data.pop("background_crowd_receding", None)
+        if not self.lighting_override_user_owned:
+            data.pop("lighting_override_user_owned", None)
         return data
 
     @field_validator("still_scene", "motion_action", "atmosphere_cue", mode="before")

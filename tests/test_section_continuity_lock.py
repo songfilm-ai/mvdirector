@@ -6,31 +6,46 @@
 
 from __future__ import annotations
 
-from mvdirector.config import PlanningConfig
+from typing import Any
+
+from mvdirector.config import PlanningConfig, ProjectConfig
 from mvdirector.models import (
+    Analysis,
     AudioSlice,
     Character,
     ColorTemperature,
     Framing,
     LightingPolarity,
+    LyricLine,
     Manifest,
+    RawPromptOverride,
     SetDesign,
     SetWeather,
     Shot,
     ShotSpec,
     ShotType,
+    TimeSpan,
     VisualBible,
     WardrobeState,
     color_temperatures_clash,
     section_listed,
 )
 from mvdirector.planning import prompts
-from mvdirector.planning.planner import SetReply
+from mvdirector.planning.planner import (
+    SetReply,
+    ShotBatchReply,
+    ShotCreative,
+    direct_manifest_shots,
+)
 from mvdirector.planning.prompt_lint import lint_manifest_prompts
 from mvdirector.planning.section_lock import (
+    allowed_sets_for_section,
     apply_section_continuity_lock,
     find_section_continuity_breaks,
+    relock_lint_breaks,
+    rewrite_relocked_shots,
 )
+from mvdirector.planning.telemetry import PromptQualityEvent
 
 
 def _shot(
@@ -40,9 +55,13 @@ def _shot(
     setting: str,
     side: str = "",
     lighting: LightingPolarity | None = None,
+    lighting_user_owned: bool = False,
+    raw_override: RawPromptOverride | None = None,
     shot_type: ShotType = ShotType.PERFORMANCE,
     framing: Framing = Framing.MEDIUM,
     flashback: bool = False,
+    still_scene: str = "She stands still, looking down the road.",
+    motion_action: str = "She turns slowly toward the horizon.",
 ) -> Shot:
     start = float(idx * 3)
     return Shot(
@@ -56,14 +75,19 @@ def _shot(
         setting=setting,
         camera_side=side,  # type: ignore[arg-type]
         is_flashback=flashback,
+        still_prompt=still_scene,
+        motion_prompt=motion_action,
+        raw_override=raw_override,
         audio_slice=AudioSlice(
             path=f"assets/audio_slices/s{idx:03d}.wav", start=start, end=start + 3, head_handle=0
         ),
         num_frames=49,
         spec=ShotSpec(
             framing=framing,
-            still_scene="She stands still, looking down the road.",
+            still_scene=still_scene,
+            motion_action=motion_action,
             lighting_override=lighting,
+            lighting_override_user_owned=lighting_user_owned,
         ),
     )
 
@@ -239,12 +263,222 @@ def test_set_reply_coerces_loose_polarity_and_weather() -> None:
     assert unknown.weather is None
 
 
-def test_old_manifests_without_weather_still_load_and_the_lock_is_on_by_default() -> None:
+def test_old_manifests_without_weather_still_load_and_lock_defaults_off_in_oss() -> None:
     legacy = SetDesign.model_validate({"name": "Room", "description": "Room"})
     assert legacy.weather is None
-    assert PlanningConfig().section_continuity_lock is True
+    assert PlanningConfig().section_continuity_lock is False
 
 
 def test_unset_weather_is_omitted_from_disk() -> None:
     assert "weather" not in SetDesign(name="A").model_dump(mode="json")
     assert ROAD.model_dump(mode="json")["weather"] == "post_rain_wet"
+    assert "lighting_override_user_owned" not in ShotSpec(still_scene="x").model_dump(mode="json")
+    owned = ShotSpec(
+        still_scene="x",
+        lighting_override=LightingPolarity.MOONLIT_NIGHT,
+        lighting_override_user_owned=True,
+    )
+    assert owned.model_dump(mode="json")["lighting_override_user_owned"] is True
+
+
+def test_user_owned_lighting_overrides_are_preserved_while_planner_clashes_drop() -> None:
+    shots = [
+        _shot(0, section="Outro", setting="Coastal Road"),  # golden hour: warm
+        _shot(
+            1,
+            section="Outro",
+            setting="Coastal Road",
+            lighting=LightingPolarity.MOONLIT_NIGHT,
+            lighting_user_owned=True,
+        ),
+        _shot(
+            2,
+            section="Outro",
+            setting="Coastal Road",
+            lighting=LightingPolarity.MOONLIT_NIGHT,
+            raw_override=RawPromptOverride(still="Moonlit flash across the wet road."),
+        ),
+        _shot(
+            3,
+            section="Outro",
+            setting="Coastal Road",
+            lighting=LightingPolarity.MOONLIT_NIGHT,
+            lighting_user_owned=False,
+        ),
+    ]
+    m = _manifest(shots, [ROAD])
+    stats = apply_section_continuity_lock(m)
+    assert m.shots[1].spec is not None
+    assert m.shots[1].spec.lighting_override is LightingPolarity.MOONLIT_NIGHT
+    assert m.shots[2].spec is not None
+    assert m.shots[2].spec.lighting_override is LightingPolarity.MOONLIT_NIGHT
+    assert m.shots[3].spec is not None and m.shots[3].spec.lighting_override is None
+    assert stats.lighting_overrides_dropped == 1
+    assert stats.shot_ids == ["s003"]
+
+
+def test_user_owned_shot_is_not_set_relocked() -> None:
+    shots = [
+        _shot(0, section="Chorus", setting="Coastal Road"),
+        _shot(
+            1,
+            section="Chorus",
+            setting="Chapel",
+            raw_override=RawPromptOverride(still="Ana leans against a chapel pillar."),
+        ),
+    ]
+    m = _manifest(shots, [ROAD, CHAPEL])
+    stats = apply_section_continuity_lock(m)
+    assert m.shots[1].setting == "Chapel"
+    assert stats.sets_relocked == 0
+
+
+def test_section_set_relocked_emits_lint_and_routes_through_glitch_guard_rewrite() -> None:
+    shots = [
+        _shot(0, section="Chorus", setting="Coastal Road"),
+        _shot(
+            1,
+            section="Chorus",
+            setting="Chapel",
+            still_scene="Ana leans against the stone chapel pillar beside wooden pews.",
+            motion_action="She turns from the wooden pew toward the aisle.",
+        ),
+    ]
+    m = _manifest(shots, [ROAD, CHAPEL])
+    stats = apply_section_continuity_lock(m)
+    assert stats.sets_relocked == 1
+    assert len(stats.relocked_sets) == 1
+    rec = stats.relocked_sets[0]
+    assert (rec.shot_id, rec.previous_setting, rec.anchor_setting) == (
+        "s001",
+        "Chapel",
+        "Coastal Road",
+    )
+
+    # Lint surfaces section_set_relocked directly and via lint_manifest_prompts.
+    assert [b.rule for b in relock_lint_breaks(stats.relocked_sets)] == ["section_set_relocked"]
+    assert "section_set_relocked" in {
+        b.rule for b in find_section_continuity_breaks(m, relocked_sets=stats.relocked_sets)
+    }
+    report = lint_manifest_prompts(m, relocked_sets=stats.relocked_sets)
+    assert "section_set_relocked" in report.by_rule
+
+    # Targeted glitch_guard rewrite receives the anchor-set hint and rewrites prose onto the road.
+    captured_requests: list[str] = []
+
+    class _RewriteLLM:
+        def complete_json(self, *, system: str, content: Any, schema: Any, **kwargs: Any) -> Any:
+            captured_requests.append(
+                "\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            )
+            return schema.model_validate(
+                {
+                    "shots": [
+                        {
+                            "id": "s001",
+                            "still_prompt": "Ana leans on the low stone wall by the coastal road.",
+                            "motion_action": "unused",
+                            "motion_prompt": "She turns from the stone wall toward the headland.",
+                        }
+                    ]
+                }
+            )
+
+    rewritten = rewrite_relocked_shots(m, stats, _RewriteLLM())  # type: ignore[arg-type]
+    assert rewritten == ["s001"]
+    assert captured_requests and "Coastal Road" in captured_requests[0]
+    assert "section_set_relocked" in captured_requests[0]
+    assert m.shots[1].spec is not None
+    assert "stone wall" in m.shots[1].spec.still_scene
+    assert "chapel" not in m.shots[1].spec.still_scene.lower()
+    assert "headland" in m.shots[1].spec.motion_action
+    assert "pew" not in m.shots[1].spec.motion_action.lower()
+
+
+def test_direct_manifest_shots_constrains_batch_sets_and_rewrites_relocked_prose() -> None:
+    beats = [round(0.5 * i, 3) for i in range(16)]
+    analysis = Analysis(
+        duration=8.0,
+        tempo_bpm=120,
+        beats=beats,
+        bars=beats[::4],
+        bar_intensity=[0.6] * 4,
+        vocal_windows=[TimeSpan(start=0.0, end=8.0)],
+        lyric_lines=[
+            LyricLine(
+                text="line one", section="Chorus", start=0.0, end=4.0, timing_source="aligned"
+            ),
+            LyricLine(
+                text="line two", section="Chorus", start=4.0, end=8.0, timing_source="aligned"
+            ),
+        ],
+    )
+    manifest = _manifest([], [ROAD, CHAPEL, STUDIO])
+    assert allowed_sets_for_section(manifest, "Chorus") == ["Coastal Road", "Rehearsal Room"]
+    assert allowed_sets_for_section(manifest, "Bridge") == []
+
+    batch_prompts: list[str] = []
+    rewrite_prompts: list[str] = []
+
+    class _DirectAndRewriteLLM:
+        def complete_json(self, *, system: str, content: Any, schema: Any, **kwargs: Any) -> Any:
+            text = "\n".join(b["text"] for b in content if isinstance(b, dict) and "text" in b)
+            if schema is ShotBatchReply:
+                batch_prompts.append(text)
+                return ShotBatchReply(
+                    shots=[
+                        ShotCreative(
+                            id="s001",
+                            type=ShotType.LIPSYNC,
+                            framing=Framing.MEDIUM_CLOSE,
+                            setting="Coastal Road",
+                            still_scene="Ana stands by the low stone wall looking down the road.",
+                            motion_action="She sings into the sea breeze.",
+                        ),
+                        ShotCreative(
+                            id="s002",
+                            type=ShotType.LIPSYNC,
+                            framing=Framing.MEDIUM_CLOSE,
+                            setting="Chapel",  # drifted off Chorus's declared set despite prompt
+                            still_scene="Ana leans against a wooden chapel pew.",
+                            motion_action="She sings beside the chapel pillar.",
+                        ),
+                    ]
+                )
+            rewrite_prompts.append(text)
+            return schema.model_validate(
+                {
+                    "shots": [
+                        {
+                            "id": "s002",
+                            "still_prompt": "Ana leans by the wet stone wall on the coastal road.",
+                            "motion_prompt": "She sings calmly along the coastal road.",
+                        }
+                    ]
+                }
+            )
+
+    cfg = ProjectConfig()
+    cfg.video.max_clip_seconds = 4.0
+    cfg.planning.max_lipsync_share = None
+    cfg.planning.section_continuity_lock = True
+    events: list[PromptQualityEvent] = []
+    direct_manifest_shots(
+        manifest,
+        cfg,
+        analysis,
+        "[Chorus]\nline one\nline two\n",
+        "brief",
+        _DirectAndRewriteLLM(),  # type: ignore[arg-type]
+        prompt_event_sink=events.append,
+    )
+    assert batch_prompts and "allowed_sets=['Coastal Road', 'Rehearsal Room']" in batch_prompts[0]
+    assert "SECTION SET CONTINUITY" in batch_prompts[0]
+    assert rewrite_prompts and "Move this beat onto Coastal Road" in rewrite_prompts[0]
+    assert [s.setting for s in manifest.shots] == ["Coastal Road", "Coastal Road"]
+    assert "coastal road" in manifest.shots[1].still_prompt.lower()
+    assert "chapel" not in manifest.shots[1].still_prompt.lower()
+    assert any(
+        ev.rule_or_check == "section_set_relocked" and ev.action_taken == "llm_repaired"
+        for ev in events
+    )

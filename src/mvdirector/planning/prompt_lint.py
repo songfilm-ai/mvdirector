@@ -30,7 +30,7 @@ from mvdirector.models import (
 )
 from mvdirector.planning.age import AgeBand, age_band_from_text
 from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE, _FRAMING_PHRASES
-from mvdirector.planning.section_lock import find_section_continuity_breaks
+from mvdirector.planning.section_lock import SetRelockRecord, find_section_continuity_breaks
 from mvdirector.planning.telemetry import compute_vocal_coverage
 
 if TYPE_CHECKING:
@@ -1613,6 +1613,7 @@ def lint_manifest_prompts(
     analysis: Analysis | None = None,
     include_bible: bool = False,
     include_asset_prompts: bool = False,
+    relocked_sets: Sequence[SetRelockRecord] = (),
 ) -> LintReport:
     """Lint every shot's prompts plus optional visual-bible, asset, and vocal-coverage surfaces."""
     if composed_by_shot is None and (compose_still is None or compose_motion is None):
@@ -1682,13 +1683,13 @@ def lint_manifest_prompts(
                         )
                     )
 
-    for brk in find_section_continuity_breaks(manifest):
+    for brk in find_section_continuity_breaks(manifest, relocked_sets=relocked_sets):
         report.issues.append(
             LintIssue(
                 rule=brk.rule,
                 severity="warning",
                 shot_id=brk.shot_id,
-                modality="manifest",
+                modality="still" if brk.rule == "section_set_relocked" else "manifest",
                 message=brk.message,
             )
         )

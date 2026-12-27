@@ -2629,6 +2629,12 @@
           ],
           "default": null
         },
+        "lighting_override_user_owned": {
+          "default": false,
+          "description": "True when lighting_override was explicitly set by a user or Co-Director edit (preserved by section_continuity_lock instead of dropped as a planner clash).",
+          "title": "Lighting Override User Owned",
+          "type": "boolean"
+        },
         "identity_anchor_mode": {
           "anyOf": [
             {
