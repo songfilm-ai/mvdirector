@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - **Vision QC forensic rubric** (`qc/vision.py`): four new tells feed `artifact_free` / `character_match` (no new score field). They cover:
-  - unprompted animals or extra people, and cloned crowd poses (deliberate synchronized choreography stays exempt);
+  - prominent or foreground unprompted animals or extra people, and cloned crowd poses (incidental background extras consistent with populated settings and deliberate synchronized choreography stay exempt);
   - a plain human body part rendered in place of a described non-human one (e.g. bare human feet on metal legs);
   - micro-accent drift on close-ups (freckle clusters, gold-leaf flecks, piercings, small scars);
   - close-up face seams (center seams or symmetry splits, smudges under the nose or along the lip line, eye-color or iris drift).

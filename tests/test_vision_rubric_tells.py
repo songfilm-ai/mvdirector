@@ -20,6 +20,15 @@ def test_rubric_lists_new_tells() -> None:
     assert "14. Close-up face seams" in rubric
 
 
+def test_tell_11_exempts_incidental_background_extras_and_scopes_severe_list() -> None:
+    rubric = " ".join(_FORENSIC_TELLS_RUBRIC.split())
+    assert "a prominent or foreground unprompted animal or extra person" in rubric
+    assert ", an unprompted animal or extra person," not in rubric
+    assert "incidental background extras consistent with a populated setting" in rubric.lower()
+    assert "street, bar, crowd, stadium" in rubric
+    assert "prominent/foreground unprompted figures or duplicate/cloned subjects" in rubric
+
+
 def test_choreography_exemption_is_kept() -> None:
     assert "synchronized choreography" in _FORENSIC_TELLS_RUBRIC
 

@@ -186,10 +186,12 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
    10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
        facing, clothing, or identity (ignore normal optical left-right mirror reversal).
-   11. Unprompted living beings: animals, pets, birds, or extra people that the specification
-       does not ask for (count every figure against the requested cast and setting), and cloned
-       crowd poses where background figures repeat the identical pose, outfit, or face (do NOT
-       penalize deliberate synchronized choreography the specification requests).
+   11. Unprompted living beings: prominent or foreground animals, pets, birds, or extra people
+       that the specification does not ask for, and cloned crowd poses where background figures
+       repeat the identical pose, outfit, or face (do NOT penalize deliberate
+       synchronized choreography requested by the specification). Incidental background extras
+       consistent with a populated setting (e.g., street, bar, crowd, stadium) are not a tell;
+       only flag prominent/foreground unprompted figures or duplicate/cloned subjects.
    12. Non-human body invariants: when the character description gives a non-human, robotic,
        cyborg, prosthetic, or creature body part (e.g. metal legs, a chrome arm, hooves, scales),
        a plain human version of that part rendered instead (bare human feet on metal legs, a
@@ -208,10 +210,10 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     duplication of a singular focal prop, wrong/severely malformed focal prop geometry, implausible
     prop scale, extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or
     impossible physical containment, impossible vehicle light/steering or backward neck/joint
-    orientation, mirror-reflection pose/identity mismatch, an unprompted animal or extra person,
-    a human body part replacing a described non-human one, or a center-face seam) or a cluster
-    of 2+ simultaneous tells MUST be named in 'issues' and penalized clearly in artifact_free
-    (<= 0.40) or character_match."""
+    orientation, mirror-reflection pose/identity mismatch, a prominent or foreground unprompted
+    animal or extra person, a human body part replacing a described non-human one, or a
+    center-face seam) or a cluster of 2+ simultaneous tells MUST be named in 'issues' and
+    penalized clearly in artifact_free (<= 0.40) or character_match."""
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
