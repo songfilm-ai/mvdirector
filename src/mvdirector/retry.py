@@ -39,6 +39,7 @@ from mvdirector.models import (
     Framing,
     Manifest,
     ModelLimitInfo,
+    MotionFacts,
     PlateAngle,
     QCReport,
     RetryOverride,
@@ -46,11 +47,13 @@ from mvdirector.models import (
     Shot,
     ShotType,
     sanitize_prompt_text,
+    update_shot_spec,
     validate_retry_override_for_kind,
     validate_safe_id,
 )
 from mvdirector.planning import prompts
 from mvdirector.planning.compiled import render_compiled_attempt, shot_staging_without_manifest
+from mvdirector.planning.prompt_intent import MotionFactsReply
 from mvdirector.planning.prompt_lint import check_retry_prose_trespass, check_shot_invariants
 from mvdirector.planning.resolver import (
     ResolveContext,
@@ -866,7 +869,18 @@ class RetryAction(BaseModel):
     escalate_profile: bool = False
     still_scene: str | None = None
     motion_action: str | None = None
+    motion_facts: MotionFactsReply | None = Field(
+        default=None,
+        description=(
+            "Optional typed facts describing what the rewritten still_scene / motion_action stages."
+        ),
+    )
     reason: str = ""
+
+    @field_validator("motion_facts", mode="before")
+    @classmethod
+    def _tolerate_motion_facts(cls, value: object) -> object:
+        return value if isinstance(value, (dict, MotionFactsReply)) else None
 
     @field_validator("unbind_props", mode="before")
     @classmethod
@@ -999,7 +1013,7 @@ def _is_prompt_failure_check(check: CheckResult) -> bool:
 
 
 _REPAIRABLE_STILL_CHECKS = frozenset(
-    {"vision_spec", "vision_artifacts", "no_people", "vision_character"}
+    {"vision_spec", "vision_artifacts", "no_people", "vision_character", "vision_trademark"}
 )
 _REPAIRABLE_CHARACTER_MIN_SCORE = 0.25
 _PLATEAU_MIN_SCORE_GAIN = 0.03
@@ -1857,14 +1871,14 @@ class RetryPolicy:
             if kind is AssetKind.STILL:
                 allowed = (
                     "unbind_props, drop_plate, plate_angle (wide|reverse|side|detail), "
-                    "framing, face_visibility, still_scene (<= 40 words)"
+                    "framing, face_visibility, still_scene (<= 40 words), motion_facts"
                 )
             else:
                 allowed = (
                     "unbind_props, camera_move, restart_still + restart_note, "
-                    "motion_action (<= 25 words)"
+                    "motion_action (<= 25 words), motion_facts"
                     if can_restart_still
-                    else "unbind_props, camera_move, motion_action (<= 25 words)"
+                    else "unbind_props, camera_move, motion_action (<= 25 words), motion_facts"
                 )
                 still_ctx = effective_shot_still_scene(shot)
                 if still_ctx:
@@ -2403,6 +2417,24 @@ class RetryPolicy:
                     if prose_safe and _accept_lever(prose_field, cleaned_prose):
                         candidate_prose = cleaned_prose
 
+        candidate_facts: MotionFacts | None = None
+        if candidate_prose is not None and action.motion_facts is not None:
+            if kind is AssetKind.STILL:
+                driving_prompt = (shot.driving_video_prompt or "").strip()
+                eff_motion = (
+                    driving_prompt
+                    if (shot.driving_video and driving_prompt)
+                    else (
+                        (shot.spec.motion_action if shot.spec is not None else shot.motion_prompt)
+                        or ""
+                    )
+                )
+                candidate_facts = action.motion_facts.to_facts(candidate_prose, eff_motion)
+            else:
+                candidate_facts = action.motion_facts.to_facts(
+                    effective_shot_still_scene(shot), candidate_prose
+                )
+
         # 5. Full compiler & invariant verification (when manifest is available). If prose fails
         #    invariants or safety, drop ONLY the prose and preserve valid RetryOverride levers.
         if manifest is not None and (candidate_patch is not None or candidate_prose is not None):
@@ -2412,11 +2444,14 @@ class RetryPolicy:
                 kind,
                 candidate_patch=candidate_patch,
                 candidate_prose=candidate_prose,
+                candidate_facts=candidate_facts,
                 capabilities=capabilities,
                 content_safety_checker=content_safety_checker,
                 clean_slate=clean_slate,
                 lipsync_widest_framing=lipsync_widest_framing,
             )
+            if candidate_prose is None:
+                candidate_facts = None
 
         # 6. If nothing valid survived, fall back cleanly to NEW_SEED without mutating state.
         if candidate_patch is None and candidate_prose is None:
@@ -2448,6 +2483,8 @@ class RetryPolicy:
 
         if candidate_prose is not None:
             state.prompt_override = candidate_prose
+            if candidate_facts is not None:
+                update_shot_spec(shot, motion_facts=candidate_facts)
             if autonomous:
                 shot.field_edit_counts[prose_field] = shot.field_edit_counts.get(prose_field, 0) + 1
                 shot.applied_edit_fingerprints.append(
@@ -2467,6 +2504,7 @@ class RetryPolicy:
         *,
         candidate_patch: RetryOverride | None,
         candidate_prose: str | None,
+        candidate_facts: MotionFacts | None = None,
         capabilities: ProfileCapabilities | None,
         content_safety_checker: Callable[[str], None] | None,
         clean_slate: bool = False,
@@ -2474,7 +2512,11 @@ class RetryPolicy:
     ) -> tuple[RetryOverride | None, str | None]:
         """Run resolve_shot_intent + check_shot_invariants; keep overrides if prose fails."""
 
-        def _evaluate(patch: RetryOverride | None, prose: str | None) -> bool:
+        def _evaluate(
+            patch: RetryOverride | None,
+            prose: str | None,
+            facts: MotionFacts | None,
+        ) -> bool:
             trial = shot.model_copy(deep=True)
             trial_state = trial.asset(kind)
             if patch is not None and not patch.is_empty():
@@ -2488,6 +2530,8 @@ class RetryPolicy:
                 )
             if prose is not None:
                 trial_state.prompt_override = prose
+                if facts is not None:
+                    update_shot_spec(trial, motion_facts=facts)
             elif clean_slate and trial_state.prompt_override is not None:
                 trial_state.prompt_override = None
             try:
@@ -2532,13 +2576,13 @@ class RetryPolicy:
                 return False
             return True
 
-        if _evaluate(candidate_patch, candidate_prose):
+        if _evaluate(candidate_patch, candidate_prose, candidate_facts):
             return candidate_patch, candidate_prose
         # If prose + patch failed, retry with patch alone so valid conditioning levers survive.
         if (
             candidate_prose is not None
             and candidate_patch is not None
-            and _evaluate(candidate_patch, None)
+            and _evaluate(candidate_patch, None, None)
         ):
             log.info(
                 "%s %s: dropped failing retry prose while preserving RetryOverride",

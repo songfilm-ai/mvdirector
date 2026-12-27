@@ -54,6 +54,7 @@ from mvdirector.models import (
     BOTH_VOICES,
     MAX_SIMULTANEOUS_MEMBERS,
     WIDE_ENSEMBLE_MIN_MEMBERS,
+    ActionZone,
     Analysis,
     AssetKind,
     AssetState,
@@ -88,6 +89,7 @@ from mvdirector.models import (
     allows_receding_rear_crowd,
     ascii_fold,
     coerce_enum_value,
+    current_motion_facts,
     normalize_exclusions,
     sanitize_prompt_text,
     section_listed,
@@ -96,7 +98,7 @@ from mvdirector.models import (
 )
 from mvdirector.planning import coverage as coverage_mod
 from mvdirector.planning import prompts
-from mvdirector.planning.prompt_intent import PromptLabels
+from mvdirector.planning.prompt_intent import MotionFactsReply, PromptLabels
 from mvdirector.planning.prompt_lint import _garment_tokens
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.resolver import (
@@ -207,11 +209,23 @@ def _unique_id(base: str, used: set[str]) -> str:
 class WardrobeReply(_Reply):
     id: str
     description: str
+    accessories: list[str] = Field(
+        default_factory=list,
+        description="Removable state-bound accessories worn ONLY in this state (empty if none).",
+    )
 
     @field_validator("id", mode="before")
     @classmethod
     def _check_id(cls, value: object) -> str:
         return _slug_id(value, "wardrobe state id", "state")
+
+    @field_validator("accessories", mode="before")
+    @classmethod
+    def _coerce_accessories(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = value.replace(";", ",").replace("\n", ",")
+            return [p.strip() for p in normalized.split(",") if p.strip()]
+        return _none_to_list(value)
 
 
 class CharacterReply(_Reply):
@@ -226,6 +240,13 @@ class CharacterReply(_Reply):
     )
     appearance: str
     invariants: str = ""
+    hand_invariants: str = Field(
+        default="",
+        description=(
+            "Permanent marks on the hands or wrists only (rings, hand tattoos, nail art); keep "
+            "them out of invariants."
+        ),
+    )
     wardrobe: list[WardrobeReply] = Field(default_factory=list)
 
     @field_validator("id", mode="before")
@@ -233,7 +254,7 @@ class CharacterReply(_Reply):
     def _check_id(cls, value: object) -> str:
         return _slug_id(value, "character id", "char")
 
-    @field_validator("invariants", "name", mode="before")
+    @field_validator("invariants", "hand_invariants", "name", mode="before")
     @classmethod
     def _coerce_char_text(cls, value: object) -> object:
         return _coerce_text(value)
@@ -723,6 +744,10 @@ class ShotCreative(_Reply):
     visual_setup: str = ""
     music_direction_cues: list[str] = Field(default_factory=list)
     prompt_labels: PromptLabels | None = None
+    motion_facts: MotionFactsReply | None = Field(
+        default=None,
+        description="Typed facts about what still_scene and motion_action stage.",
+    )
 
     @model_validator(mode="after")
     def _sync_scene_action_aliases(self) -> ShotCreative:
@@ -776,7 +801,7 @@ class ShotCreative(_Reply):
                 return False
         return None
 
-    @field_validator("prompt_labels", mode="before")
+    @field_validator("prompt_labels", "motion_facts", mode="before")
     @classmethod
     def _tolerate_prompt_labels(cls, value: object) -> object:
         return value if isinstance(value, dict) else None
@@ -1956,6 +1981,7 @@ def _write_bible(
                 WardrobeState(
                     id=_unique_id(w.id, seen_w),
                     description=prompts.sanitize_wardrobe_description(w.description),
+                    accessories=w.accessories,
                 )
                 for w in items
             ]
@@ -1971,6 +1997,7 @@ def _write_bible(
                 age=item.age.strip(),
                 appearance=item.appearance,
                 invariants=item.invariants,
+                hand_invariants=item.hand_invariants.strip(),
                 wardrobe=_dedup_wardrobe(item.wardrobe),
             )
         if len(characters) > 1:
@@ -6796,9 +6823,17 @@ def _direct_shots(
                 if shot.spec is not None and shot.spec.motion_action
                 else shot.motion_prompt
             )
-            constrained = prompts.constrain_stationary_lipsync_motion(base_action)
-            clean_action = constrained.removesuffix(" Steady locked-off camera.").strip()
-            update_shot_spec(shot, camera_move=CameraMove.STATIC, motion_action=clean_action)
+            if not prompts.motion_facts_bypass_travel_guard(
+                shot.spec,
+                base_action,
+                shot_id=shot.id,
+                shot_type=shot.type.value,
+                source="planner",
+                prompt_event_sink=prompt_event_sink,
+            ):
+                constrained = prompts.constrain_stationary_lipsync_motion(base_action)
+                clean_action = constrained.removesuffix(" Steady locked-off camera.").strip()
+                update_shot_spec(shot, camera_move=CameraMove.STATIC, motion_action=clean_action)
     relock_rewritten_ids: set[str] = set()
     if config.planning.section_continuity_lock:
         lock_stats = apply_section_continuity_lock(manifest)
@@ -7347,7 +7382,14 @@ def _ask_for_batch(
     if len(manifest.characters) > 1:
         char_lines = ["CHARACTERS (use these exact character ids):"]
         for cid, char in manifest.characters.items():
-            w_summary = "; ".join(f"{w.id}: {w.description}" for w in char.wardrobe) or "base"
+            w_summary = (
+                "; ".join(
+                    f"{w.id}: {w.description}"
+                    + (f" [accessories: {', '.join(w.accessories)}]" if w.accessories else "")
+                    for w in char.wardrobe
+                )
+                or "base"
+            )
             always = f" | always: {pinned}" if (pinned := char.pinned()) else ""
             char_lines.append(
                 f"- id={cid} ({char.name or cid}) | appearance: {char.appearance} "
@@ -7363,7 +7405,11 @@ def _ask_for_batch(
     if character.wardrobe:
         lines.append(
             "WARDROBE STATES (in order of appearance):\n"
-            + "\n".join(f"- {w.id}: {w.description}" for w in character.wardrobe)
+            + "\n".join(
+                f"- {w.id}: {w.description}"
+                + (f" | accessories: {', '.join(w.accessories)}" if w.accessories else "")
+                for w in character.wardrobe
+            )
         )
     if bible.settings:
         lines.append(
@@ -7803,6 +7849,72 @@ def reconcile_empty_scene_lipsync_shot(
     )
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None, raw_still=check_still)
     return True
+
+
+# Typed motion facts (``ShotSpec.motion_facts``) answer what the prose stages; these guards read
+# them instead of word lists, and do nothing when the facts are missing or describe older prose.
+_ZONE_MIN_FRAMING: dict[ActionZone, Framing] = {
+    ActionZone.WAIST: Framing.MEDIUM,
+    ActionZone.FULL_BODY: Framing.MEDIUM,
+}
+
+
+def reconcile_empty_performance_shot(shot: Shot) -> bool:
+    """Convert a faceless ``PERFORMANCE`` shot whose facts report nobody in frame into ``BROLL``.
+
+    Rendering it as a performance still would force the image model to invent a singer, so the
+    cast, wardrobe and mouth lock are dropped and the shot is marked uninhabited.
+    """
+    if shot.type is not ShotType.PERFORMANCE or shot.user_locked_type:
+        return False
+    spec = shot.spec
+    facts = current_motion_facts(spec)
+    if (
+        spec is None
+        or facts is None
+        or facts.people_visible is not False
+        or spec.face_visibility is not FaceVisibilityMode.NONE
+    ):
+        return False
+    log.info("%s: performance shot reports no one in frame; converting to broll", shot.id)
+    shot.type = ShotType.BROLL
+    shot.character = None
+    shot.characters = []
+    shot.singers = []
+    shot.wardrobe = None
+    shot.character_wardrobes = {}
+    shot.lock_mouth = False
+    shot.requires_audio_input = False
+    update_shot_spec(
+        shot,
+        face_visibility=FaceVisibilityMode.NONE,
+        mouth_state=MouthStateMode.NONE,
+        is_uninhabited=True,
+        smile_intended=None,
+    )
+    return True
+
+
+def _motion_facts_framing_target(shot: Shot, lipsync_widest: Framing | None) -> Framing | None:
+    """Framing the reported action zone needs, or ``None`` when the current framing already fits.
+
+    Waist-level instruments and marching crop into jerky torso fragments in a close-up. Lip-sync
+    shots never widen past ``lipsync_widest`` (default ``medium_close``) so the mouth stays
+    drivable, and coverage takes keep their required framing.
+    """
+    facts = current_motion_facts(shot.spec)
+    if facts is None or facts.action_zone is None or shot.coverage_group:
+        return None
+    target = _ZONE_MIN_FRAMING.get(facts.action_zone)
+    if target is None:
+        return None
+    if shot.type is ShotType.LIPSYNC:
+        ceiling = lipsync_widest or Framing.MEDIUM_CLOSE
+        if _TIGHT_TO_WIDE.index(ceiling) < _TIGHT_TO_WIDE.index(target):
+            target = ceiling
+    if _TIGHT_TO_WIDE.index(target) <= _TIGHT_TO_WIDE.index(shot.framing):
+        return None
+    return target
 
 
 def reconcile_polyphonic_solo_lipsync_shot(
@@ -8269,6 +8381,16 @@ def reconcile_shot_framing_from_prompt(
             spatial_target.value,
         )
         new_framing = spatial_target
+        update_shot_spec(shot, framing=new_framing)
+    facts_target = _motion_facts_framing_target(shot, lipsync_widest)
+    if facts_target is not None:
+        log.info(
+            "%s: widening shot.framing %s -> %s for the reported waist/full-body action",
+            shot.id,
+            new_framing.value,
+            facts_target.value,
+        )
+        new_framing = facts_target
         update_shot_spec(shot, framing=new_framing)
 
     # Contradiction 3: aerial/overhead wide camera_angle paired with tight non-lipsync framing.
@@ -8806,6 +8928,7 @@ def _apply_creative(
     )
     clean_still_scene = _clean_spec_still_scene(raw_still_scene, drop_lower_body=clamped_to_tight)
     clean_motion_action = _clean_spec_motion_action(raw_motion_action)
+    reported_facts = creative.motion_facts
 
     if shot.props:
         kept_props: list[str] = []
@@ -8836,6 +8959,7 @@ def _apply_creative(
         parsed_vis = FaceVisibilityMode.NONE
         parsed_move = CameraMove.STATIC if broll_pace == "calm" else CameraMove.SLOW_PUSH_IN
         clean_motion_action = _clean_spec_motion_action(_BROLL_PACE_MOTION[broll_pace])
+        reported_facts = None
 
     is_tight_insert = (
         True
@@ -8866,6 +8990,14 @@ def _apply_creative(
         is_tight_insert=is_tight_insert,
         background_crowd_receding=background_crowd_receding,
     )
+    if reported_facts is not None and shot.spec is not None:
+        # Stamp against the stored (validated) prose so the fingerprint matches exactly.
+        update_shot_spec(
+            shot,
+            motion_facts=reported_facts.to_facts(shot.spec.still_scene, shot.spec.motion_action),
+        )
+    if allow_broll_conversion:
+        reconcile_empty_performance_shot(shot)
     if not (
         allow_broll_conversion
         and reconcile_empty_scene_lipsync_shot(

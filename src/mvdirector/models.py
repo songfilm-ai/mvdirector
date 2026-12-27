@@ -12,6 +12,7 @@ be moved between machines.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
@@ -1522,6 +1523,83 @@ class IdentityAnchorMode(str, Enum):
     NONE = "none"
 
 
+class ActionZone(str, Enum):
+    """The smallest body region that contains a shot's whole subject action."""
+
+    FACE = "face"
+    UPPER_BODY = "upper_body"
+    HANDS = "hands"
+    WAIST = "waist"
+    FULL_BODY = "full_body"
+
+
+class SubjectTravel(str, Enum):
+    """Whether the subject moves through the set during ``motion_action``."""
+
+    NONE = "none"
+    IN_PLACE = "in_place"
+    TRAVELS = "travels"
+
+
+def shot_prose_fingerprint(still_scene: str, motion_action: str) -> str:
+    """Stable fingerprint of the prose that ``MotionFacts`` describe (whitespace/case-folded)."""
+    norm = "\x1f".join(" ".join((t or "").split()).casefold() for t in (still_scene, motion_action))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+class MotionFacts(StrictModel):
+    """Typed facts the planner reports about its own ``still_scene`` / ``motion_action`` prose.
+
+    Guards read these instead of re-deriving meaning from prose with word lists. ``prose_hash``
+    pins the facts to the exact prose they describe: once the prose is edited (by a user, a retry
+    rewrite or a repair pass) the facts no longer apply and callers fall back to legacy behaviour.
+    Every field is optional; ``None`` means "not reported".
+    """
+
+    prose_hash: str = Field(description="shot_prose_fingerprint() of the described prose.")
+    people_visible: bool | None = Field(
+        default=None, description="Any person, performer or body part appears in the frame."
+    )
+    action_zone: ActionZone | None = Field(
+        default=None, description="Smallest body region that contains the whole action."
+    )
+    hands_in_frame: bool | None = Field(
+        default=None, description="The subject's hands are visible or used in the action."
+    )
+    head_moves: bool | None = Field(
+        default=None, description="The action already moves the head (nods, tilts, turns)."
+    )
+    rhythmic_gesture: bool | None = Field(
+        default=None,
+        description="The action repeats a gesture on the beat (hand chops, taps, fiddling).",
+    )
+    travel: SubjectTravel | None = Field(
+        default=None, description="Whether the subject moves through the set."
+    )
+    speaks: bool | None = Field(
+        default=None, description="The subject speaks, talks or whispers (mouth opens)."
+    )
+
+    @field_validator(
+        "people_visible", "hands_in_frame", "head_moves", "rhythmic_gesture", "speaks",
+        mode="before",
+    )  # fmt: skip
+    @classmethod
+    def _check_optional_bool(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        return _reject_non_bool(value, info)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        return {k: v for k, v in data.items() if v is not None}
+
+    def describes(self, still_scene: str, motion_action: str) -> bool:
+        """True when these facts were reported for exactly this prose."""
+        return self.prose_hash == shot_prose_fingerprint(still_scene, motion_action)
+
+
 class ShotSpec(StrictModel):
     """Hybrid v2.0 shot specification: governed typed axes + bounded creative prose.
 
@@ -1607,6 +1685,13 @@ class ShotSpec(StrictModel):
             "bystanders, confronting/facing crowds, or OTS shots)."
         ),
     )
+    motion_facts: MotionFacts | None = Field(
+        default=None,
+        description=(
+            "Planner-reported typed facts about still_scene/motion_action, valid only while "
+            "the prose still matches their prose_hash (see current_motion_facts)."
+        ),
+    )
 
     @field_validator(
         "smile_intended",
@@ -1634,6 +1719,7 @@ class ShotSpec(StrictModel):
             "is_tight_insert",
             "is_distant_subject",
             "is_uninhabited",
+            "motion_facts",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
@@ -3323,6 +3409,40 @@ def migrate_legacy_shot(shot: Shot) -> ShotSpec:
     return _migrate(shot)
 
 
+def current_motion_facts(
+    spec: ShotSpec | None,
+    *,
+    still_scene: str | None = None,
+    motion_action: str | None = None,
+) -> MotionFacts | None:
+    """Return ``spec.motion_facts`` only while they still describe the given (or spec's) prose."""
+    if spec is None or spec.motion_facts is None:
+        return None
+    eff_still = spec.still_scene if still_scene is None else still_scene
+    eff_motion = spec.motion_action if motion_action is None else motion_action
+    if not spec.motion_facts.describes(eff_still, eff_motion):
+        return None
+    return spec.motion_facts
+
+
+def motion_facts_rule_out_travel(
+    spec: ShotSpec | None,
+    motion_text: str | None = None,
+    *,
+    still_text: str | None = None,
+) -> bool:
+    """True when current facts say the subject stays put in ``motion_text`` (default: the spec's).
+
+    Lets stationary lip-sync guards skip word-list travel detection, which misreads nouns such as
+    "running board" as the subject running. Facts that report travel, or describe other prose,
+    leave the legacy detection in charge.
+    """
+    facts = current_motion_facts(spec, still_scene=still_text, motion_action=motion_text)
+    if facts is None:
+        return False
+    return facts.travel in (SubjectTravel.NONE, SubjectTravel.IN_PLACE)
+
+
 def update_shot_spec(shot: Shot, **updates: Any) -> ShotSpec:
     """Update ``shot.spec`` and sync legacy export fields strictly one-way.
 
@@ -3358,11 +3478,29 @@ class WardrobeState(StrictModel):
     description: str = Field(
         description="Everything worn in this state, including what is absent (e.g. 'no cape')."
     )
+    accessories: list[str] = Field(
+        default_factory=list,
+        description=(
+            "State-bound removable accessories, hair ornaments, headwear, eyewear, or outerwear "
+            "worn ONLY in states that declare them (never permanent physical traits)."
+        ),
+    )
 
     @field_validator("id")
     @classmethod
     def _check_id(cls, value: str) -> str:
         return validate_safe_id(value, "wardrobe state id")
+
+    @field_validator("accessories", mode="before")
+    @classmethod
+    def _clean_accessories(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw: Any = [part for part in re.split(r"[,;\n\r]+", value) if part.strip()]
+        else:
+            raw = value
+        return sanitize_rule_list(raw, field_name="accessories", max_items=16, max_chars=80)
 
 
 PANEL_NAMES = ("front", "profile", "three_quarter", "face")
@@ -3411,10 +3549,18 @@ class Character(StrictModel):
     invariants: str = Field(
         default="",
         description=(
-            "Permanent physical traits written into every still of this character and kept across "
-            "wardrobe changes (hair, scars, glasses, small jewelry). Never list handheld hero "
-            "props, instruments, or items declared in visual_bible.props so turnaround sheets "
-            "stay prop-free."
+            "Permanent physical traits written into every still of this character and retained "
+            "across ALL wardrobe states (scars, freckles, eye color, tattoos, base hair/build — "
+            "never removable outerwear or state-bound accessories, which belong in "
+            "wardrobe[].accessories, and never handheld hero props or instruments declared in "
+            "visual_bible.props so turnaround sheets stay prop-free)."
+        ),
+    )
+    hand_invariants: str = Field(
+        default="",
+        description=(
+            "Permanent marks on the hands or wrists (rings, hand tattoos, nail art), kept apart "
+            "from invariants so face-only shots never pull the hands into frame to show them."
         ),
     )
     parent_character: str | None = Field(
@@ -3428,6 +3574,13 @@ class Character(StrictModel):
         default_factory=dict,
         description="Locked reference sheets, keyed by wardrobe state id ('base' if none).",
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not self.hand_invariants:
+            data.pop("hand_invariants", None)
+        return data
 
     @field_validator("parent_character")
     @classmethod
@@ -3448,12 +3601,32 @@ class Character(StrictModel):
     def state(self, state_id: str | None) -> WardrobeState | None:
         return next((w for w in self.wardrobe if w.id == state_id), None)
 
+    def state_accessories(self, state_id: str | None) -> list[str]:
+        """Return active state-bound accessories for ``state_id`` (defaulting to first state)."""
+        state = (
+            self.state(state_id)
+            if state_id and state_id != BASE_STATE
+            else (self.wardrobe[0] if self.wardrobe else None)
+        )
+        return list(state.accessories) if state is not None else []
+
     def describe(self, state_id: str | None) -> str:
         """Appearance plus the costume for ``state_id``, as sent in generation prompts."""
         state = self.state(state_id)
         if state is None:
             return self.appearance
-        return f"{self.appearance} Wearing: {state.description}".strip()
+        desc = state.description
+        if state.accessories:
+            from mvdirector.planning.wardrobe import merge_active_accessories_into_description
+
+            desc = merge_active_accessories_into_description(desc, state.accessories)
+        return f"{self.appearance} Wearing: {desc}".strip()
+
+    @property
+    def all_invariants(self) -> str:
+        """``invariants`` plus ``hand_invariants``, for prompts that always show the hands."""
+        parts = [t.strip().rstrip(".;:, ") for t in (self.invariants, self.hand_invariants)]
+        return "; ".join(p for p in parts if p)
 
     def pinned(self) -> str:
         """``invariants`` trimmed of surrounding space and trailing sentence punctuation."""

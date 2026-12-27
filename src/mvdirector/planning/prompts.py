@@ -10,7 +10,9 @@ Shot still/motion/end-frame composition delegates strictly to the v2.0 compiler:
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
@@ -23,8 +25,11 @@ from mvdirector.models import (
     Manifest,
     MouthStateMode,
     Shot,
+    ShotSpec,
     ShotType,
     VisualBible,
+    current_motion_facts,
+    motion_facts_rule_out_travel,
     sanitize_prompt_text,
 )
 from mvdirector.planning.age import AgeBand, character_age_band
@@ -57,10 +62,21 @@ from mvdirector.planning.resolver import (
     resolve_shot_intent,
 )
 from mvdirector.planning.resolver import filter_lighting_for_set as _filter_lighting_for_set
+from mvdirector.planning.telemetry import (
+    PromptEventSink,
+    PromptQualityEvent,
+    emit_prompt_event,
+    sanitize_enum_token,
+)
+from mvdirector.planning.wardrobe import merge_active_accessories_into_description
 
 if TYPE_CHECKING:
     from mvdirector.comfy.profiles import ProfileCapabilities, PromptDialectSpec
     from mvdirector.config import VideoConfig
+
+_log = logging.getLogger(__name__)
+_TRAVEL_DISAGREEMENT_LOCK = threading.Lock()
+_TRAVEL_FACT_DISAGREEMENTS = 0
 
 # =============================================================================
 # Compact, De-Biased v2.0 LLM System Prompts (<1,500w each, genre-neutral)
@@ -115,8 +131,12 @@ Structured fields you MUST populate accurately:
   policy-trigger phrasing).
 - characters: create original fictional personas with consistent appearance, ONE locked apparent
   age (never depict or label a character as a real living or historical person, and never span
-  decades on one sheet), invariants, and distinct wearable wardrobe states (describe ONLY
-  wearable clothing/accessories — never furniture, beds, or scene staging). List the primary
+  decades on one sheet), invariants (ONLY permanent physical traits retained across ALL wardrobe
+  states — scars, freckles, eye color, tattoos, base hair/build; never habitual gestures; put
+  rings, hand tattoos and nail art in hand_invariants instead), and distinct wearable wardrobe
+  states (describe ONLY wearable clothing/accessories — never furniture, beds, or scene staging;
+  list removable headwear, hair ornaments, eyewear, jewelry, or outerwear worn only in a subset
+  of states in wardrobe[].accessories, never in invariants). List the primary
   lead vocalist FIRST and match cast count to the song's vocalists (use anonymous background
   crowds in shots rather than extra named characters unless distinct co-vocalists/co-stars are
   needed).
@@ -187,13 +207,17 @@ Hard ShotSpec rules:
    literally. Scale motion complexity to shot duration: on
    ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium
    framing and write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential
-   phases or slow extended camera travel.
+   phases or slow extended camera travel. On close_up/medium_close vocal shots default to composed
+   stillness: hands relaxed and out of frame, no rhythmic hand chops or garment fiddling; keep a
+   deliberate gesture for an occasional accent beat only.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
    flashback shots, populate character_wardrobes for multi-character wardrobe states, leave
    smile_intended null by default (set true for an intentional visible smile/grin on a vocal
    shot, false for a suppressed/forbidden smile such as fighting back a smile), and write
    visual descriptions in English.
+8. motion_facts: report truthfully what YOUR still_scene and motion_action stage; they drive
+   framing and mouth checks.
 
 Return strictly valid JSON matching the requested schema."""
 
@@ -203,7 +227,7 @@ lighting changes, kinetic choreography, and varied framing across beats. Keep st
 words and motion_action <= 25 words without duplicating typed framing, camera_move, or mouth_state
 inside prose. On ultra-short clips (<= 1.5s, marked short_clip=true), prefer tight or medium
 framing and write ONE concise instantaneous motion beat (<= 15 words, 1 sentence) with no
-multi-phase splits.
+multi-phase splits. Fill motion_facts truthfully for the prose you wrote.
 Return strictly valid JSON matching the requested schema."""
 
 NARRATIVE_SHOTS_ADDENDUM = (
@@ -245,6 +269,9 @@ RetryAction JSON. Prefer conditioning and typed-axis levers before editing prose
   videos. Write concrete physical staging/movement in English only; never add framing labels,
   camera-move verbs, bracketed tags, meta-instructions, quoted lyric words/phrases, or closed-mouth
   wording on singing shots.
+- When returning still_scene or motion_action, also return motion_facts reporting truthfully what
+  the rewritten prose stages (people_visible, action_zone, hands_in_frame, head_moves,
+  rhythmic_gesture, travel: none|in_place|travels, speaks).
 Return strictly valid JSON matching the requested schema."""
 
 REWRITE_CLEAN_SLATE_SYSTEM = """You resolve QC defects from a clean slate using only the core shot
@@ -253,7 +280,8 @@ conditioning and typed-axis levers (unbind_props, drop_plate, plate_angle, frami
 camera_move, restart_still, escalate_profile) over prose patches. If prose is needed, write a fresh,
 minimal still_scene (<= 35 words) or motion_action (<= 20 words) free of framing labels, camera-move
 verbs, bracketed tags, quoted lyric words/phrases, or closed-mouth directives on active lip-sync
-shots.
+shots, and include motion_facts truthfully describing the rewritten prose (people_visible,
+action_zone, hands_in_frame, head_moves, rhythmic_gesture, travel: none|in_place|travels, speaks).
 Return strictly valid JSON matching the requested schema."""
 
 # =============================================================================
@@ -2093,6 +2121,75 @@ _LOCOMOTION_PHRASE_RE = re.compile(
 )
 
 
+def get_travel_fact_disagreement_count() -> int:
+    """Return cumulative count of log-only motion_facts vs legacy travel disagreements."""
+    with _TRAVEL_DISAGREEMENT_LOCK:
+        return _TRAVEL_FACT_DISAGREEMENTS
+
+
+def reset_travel_fact_disagreement_count() -> None:
+    """Reset the cumulative travel-fact disagreement counter (for tests)."""
+    global _TRAVEL_FACT_DISAGREEMENTS
+    with _TRAVEL_DISAGREEMENT_LOCK:
+        _TRAVEL_FACT_DISAGREEMENTS = 0
+
+
+def motion_facts_bypass_travel_guard(
+    spec: ShotSpec | None,
+    motion_text: str | None = None,
+    *,
+    still_text: str | None = None,
+    shot_id: str = "",
+    shot_type: str = "",
+    source: str = "",
+    prompt_event_sink: PromptEventSink | None = None,
+) -> bool:
+    """True when current motion_facts rule out travel, logging legacy-detector disagreements.
+
+    Runs the legacy travel detector in log-only mode whenever typed facts bypass the stationary
+    lip-sync travel guard, recording calibration telemetry without changing guard behavior.
+    """
+    if not motion_facts_rule_out_travel(spec, motion_text, still_text=still_text):
+        return False
+    probe_text = (
+        motion_text if motion_text is not None else (spec.motion_action if spec is not None else "")
+    )
+    if probe_text and has_camera_or_subject_travel(probe_text):
+        facts = current_motion_facts(spec, still_scene=still_text, motion_action=motion_text)
+        travel_val = (
+            facts.travel.value if facts is not None and facts.travel is not None else "none"
+        )
+        global _TRAVEL_FACT_DISAGREEMENTS
+        with _TRAVEL_DISAGREEMENT_LOCK:
+            _TRAVEL_FACT_DISAGREEMENTS += 1
+            count = _TRAVEL_FACT_DISAGREEMENTS
+        _log.info(
+            "motion_facts travel disagreement (log-only): shot=%s source=%s "
+            "reported_travel=%s legacy_travel_detected=true total_disagreements=%d",
+            shot_id or "unknown",
+            source or "unspecified",
+            travel_val,
+            count,
+        )
+        if prompt_event_sink is not None:
+            emit_prompt_event(
+                prompt_event_sink,
+                PromptQualityEvent(
+                    stage="plan_lint",
+                    modality="motion",
+                    shot_id=sanitize_enum_token(shot_id) or "unknown",
+                    shot_type=sanitize_enum_token(shot_type),
+                    rule_or_check="motion_facts_travel_disagreement",
+                    severity="info",
+                    action_taken="reported",
+                    before_value=sanitize_enum_token(travel_val),
+                    after_value="legacy_travel_detected",
+                    metadata={"source": sanitize_enum_token(source) or "unspecified"},
+                ),
+            )
+    return True
+
+
 def constrain_stationary_lipsync_motion(motion_text: str) -> str:
     """Strip active camera travel and locomotion for stationary lip-sync profiles."""
     cleaned = sanitize_prompt_text(motion_text or "", max_chars=360)
@@ -2476,12 +2573,14 @@ def _character_sheet_desc(character: Character, state_id: str | None, *, pin_det
         else (character.wardrobe[0] if character.wardrobe else None)
     )
     wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
+    if state is not None and state.accessories:
+        wear = merge_active_accessories_into_description(wear, state.accessories).rstrip(".")
     appearance = character.appearance.strip().rstrip(".")
     if appearance and appearance[0].islower():
         appearance = appearance[0].upper() + appearance[1:]
     parts = [p for p in (appearance, f"Wearing {wear}" if wear else "") if p]
     if pin_details:
-        sheet_inv = _sheet_invariants(character.invariants)
+        sheet_inv = _sheet_invariants(character.all_invariants)
         if sheet_inv:
             parts.append(f"Keep {sheet_inv}")
     return ". ".join(parts)
@@ -2533,8 +2632,10 @@ def state_sheet_prompt(
     character = manifest.character_for(character_id)
     state = character.state(state_id)
     wear = sanitize_wardrobe_description(state.description).strip().rstrip(".") if state else ""
+    if state is not None and state.accessories:
+        wear = merge_active_accessories_into_description(wear, state.accessories).rstrip(".")
     studio = _sheet_studio(layout, background, character_age_band(character))
-    sheet_inv = _sheet_invariants(character.invariants)
+    sheet_inv = _sheet_invariants(character.all_invariants)
     invariants = f" Keep {sheet_inv}." if sheet_inv else ""
     layout_label = PANEL_LAYOUT.get(layout, PANEL_LAYOUT["grid"])
     panel_desc = _PANEL_DESCRIPTIONS.get(layout, "")

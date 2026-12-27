@@ -20,7 +20,6 @@ from mvdirector.errors import LLMError
 from mvdirector.llm import LLMClient, image_block, text_block
 from mvdirector.llm.base import call_complete_json
 from mvdirector.models import (
-    BASE_STATE,
     MOUTH_HIDDEN_VIDEO_ROLES,
     AssetKind,
     CameraAnglePreset,
@@ -49,12 +48,19 @@ from mvdirector.planning.prompts import (
     has_stylized_proportions,
     join_names,
     merged_learned_rules,
+    motion_facts_bypass_travel_guard,
     scrub_frontal_facial_details,
     scrub_lower_body_wardrobe,
     uses_fallback_wardrobe_sheet,
 )
 from mvdirector.planning.prompts import (
     forbids_text_or_logo as _forbids_text_or_logo,
+)
+from mvdirector.planning.wardrobe import (
+    absent_accessories_for_state,
+    compute_per_character_absent_accessories,
+    merge_active_accessories_into_description,
+    resolve_character_state,
 )
 
 log = logging.getLogger(__name__)
@@ -195,6 +201,23 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
    10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
        facing, clothing, or identity (ignore normal optical left-right mirror reversal).
+   11. Unprompted living beings: prominent or foreground animals, pets, birds, or extra people
+       that the specification does not ask for, and cloned crowd poses where background figures
+       repeat the identical pose, outfit, or face (do NOT penalize deliberate
+       synchronized choreography requested by the specification). Incidental background extras
+       consistent with a populated setting (e.g., street, bar, crowd, stadium) are not a tell;
+       only flag prominent/foreground unprompted figures or duplicate/cloned subjects.
+   12. Non-human body invariants: when the character description gives a non-human, robotic,
+       cyborg, prosthetic, or creature body part (e.g. metal legs, a chrome arm, hooves, scales),
+       a plain human version of that part rendered instead (bare human feet on metal legs, a
+       flesh hand on a chrome arm) breaks the character and must be penalized in
+       character_match.
+   13. Micro-accent drift (close-up and medium close-up only): small invariant details from the
+       reference (freckle clusters, gold-leaf or glitter flecks, piercings, small scars, beauty
+       marks) missing, multiplied, moved, or changed noticeably in scale.
+   14. Close-up face seams (close-up and medium close-up only): a vertical seam or symmetry split
+       down the center of the face, white or grey smudges under the nose or along the lip line,
+       or eye color or iris shape drifting from the reference.
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
     hovering, impossible footing on top of a narrow railing/parapet, unnatural liquid stream
     pouring from face/chin, shadow pop, extra or vanishing handheld prop, prop-to-prop or
@@ -202,9 +225,10 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     duplication of a singular focal prop, wrong/severely malformed focal prop geometry, implausible
     prop scale, extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or
     impossible physical containment, impossible vehicle light/steering or backward neck/joint
-    orientation, or mirror-reflection pose/identity mismatch) or a cluster of 2+ simultaneous tells
-    MUST be named in 'issues' and penalized clearly in artifact_free (<= 0.40) or
-    character_match."""
+    orientation, mirror-reflection pose/identity mismatch, a prominent or foreground unprompted
+    animal or extra person, a human body part replacing a described non-human one, or a
+    center-face seam) or a cluster of 2+ simultaneous tells MUST be named in 'issues' and
+    penalized clearly in artifact_free (<= 0.40) or character_match."""
 
 _VIDEO_SCOPE_NOTE = """
 - Video scope: these frames were animated from an already-approved first frame, so video
@@ -282,6 +306,11 @@ _VIDEO_OBSERVER_NOTE = """
   naturally or remain frozen like statues; and when a subject's mouth moves or appears to sing,
   whether their eyes, brows, and head show living vocal engagement or stay frozen like a wax
   mannequin while only the mouth moves."""
+
+_TRADEMARK_BLEED_NOTE = """List in 'trademark_bleed' each real-world brand logo, broadcaster or
+network mark (such as a music-TV or streaming-service bug) or AI-generator corner watermark visible
+in the frame that the specification does NOT request, naming each mark briefly (empty if none).
+Overlay text and faux lettering are judged elsewhere; list only identifiable marks."""
 
 _SYSTEM = (
     """You are the quality-control supervisor on an AI-generated music video. You are
@@ -415,7 +444,9 @@ Score from 0 to 1:
   given). When 2+ distinct named performers appear together, verify each character wears strictly
   their own assigned outfit and signature features (score character_match <= 0.45 if two characters
   swap outfits/garments, wear a hybrid/blended mix of each other's clothing, or borrow another
-  character's signature wardrobe item).
+  character's signature wardrobe item). When the specification lists absent wardrobe-state
+  accessories for a character, score character_match <= 0.4 and name the bleed in 'issues' if any
+  declared absent accessory appears on that character at a framing where it resolves.
   Use null if the specification says no singer should be visible.{video_scope}
 
 """
@@ -434,7 +465,9 @@ framing or headroom, subject scale/distance, reversed facing (front vs. back), o
 lighting/silhouette mode, plain studio backdrop replacing the scene environment, wardrobe state
 (e.g. jacket worn vs. removed), character pose, or
 adding/relocating a missing or grossly misplaced focal object/furniture (null when 'issues' is
-empty).{frame1_note}"""
+empty). """
+    + _TRADEMARK_BLEED_NOTE
+    + """{frame1_note}"""
 )
 
 
@@ -442,8 +475,10 @@ empty).{frame1_note}"""
 # shots, so asking for them there causes false failures.
 DETAIL_BY_FRAMING = {
     Framing.CLOSE_UP: "Fine details (identifying marks, jewelry, cuffs, hair texture) are visible "
-    "and must be correct.",
-    Framing.MEDIUM_CLOSE: "Check face, hair, makeup and costume. The finest details may be soft.",
+    "and must be correct. Check the face for center seams or symmetry splits, smudges under the "
+    "nose or along the lip line, and eye color or iris shape against the reference.",
+    Framing.MEDIUM_CLOSE: "Check face, hair, makeup and costume. The finest details may be soft. "
+    "Check the face for center seams, smudges at the nose or lip line, and eye color drift.",
     Framing.MEDIUM: "Check face shape, hair, costume and build. Fine marks, small jewelry, and "
     "tiny fasteners such as small coat buttons may not resolve, so do not penalize their absence.",
     Framing.WIDE: "Check silhouette, setting, hair, costume colors, build, and bold signature "
@@ -565,7 +600,10 @@ Score from 0 to 1:
   against the reference portrait/sheet (such as dropping a turtleneck or undershirt shown in the
   reference to expose bare skin), score character_match <= 0.4. On multi-character shots, if two
   named characters swap outfits, wear a blended/hybrid mix of each other's clothing, or borrow
-  another character's signature garment/accessory, score character_match <= 0.45.{video_scope}
+  another character's signature garment/accessory, score character_match <= 0.45. If the
+  specification lists absent wardrobe-state accessories for a character and the observer reports
+  any of those items on that character at a framing where they resolve, score character_match
+  <= 0.4.{video_scope}
 
 """
     + _DIRECTION_BEATS_RUBRIC
@@ -578,7 +616,9 @@ instruction describing what SHOULD appear instead without repeating 'no <part>'.
 to 'localized' for small in-place edits keeping framing/angle/lighting/pose, 'structural' when
 camera angle, framing/headroom, subject scale, overall lighting/silhouette mode, plain studio
 backdrop replacing the scene environment, or pose/prop
-placement must change, or null when 'issues' is empty.{frame1_note}"""
+placement must change, or null when 'issues' is empty. """
+    + _TRADEMARK_BLEED_NOTE
+    + """{frame1_note}"""
 )
 
 _TURNAROUND_VIDEO_SYSTEM = (
@@ -596,7 +636,8 @@ Score from 0 to 1:
   construction (collar, sleeves, outerwear layers, hemlines, footwear), neckwear/jewelry/pendants,
   and exact left/right chirality of asymmetric marks or accessories stay locked consistently across
   EVERY turnaround angle. Score <= 0.4 if identity, headwear/hood state, wardrobe layers,
-  accessories, or left/right chirality drift between angles.
+  accessories, or left/right chirality drift between angles, or if any declared absent
+  wardrobe-state accessory bleeds into any turnaround angle.
 
 """
     + _SCORING_CALIBRATION
@@ -624,7 +665,8 @@ Score from 0 to 1:
   and faithful to the character specification. Score <= 0.4 and name the exact contradicting panels
   in 'issues' if ANY panel contradicts another on headwear or hoods (for example, bareheaded in
   front/close-up panels while wearing a raised hood, hat, or cap in profile or three-quarter
-  panels), outerwear layers, neckwear/pendant shape, hair length, or facial identity.
+  panels), outerwear layers, neckwear/pendant shape, hair length, or facial identity, or if any
+  declared absent accessory from another wardrobe state bleeds into any panel.
 
 """
     + _SCORING_CALIBRATION
@@ -652,6 +694,8 @@ _VALID_BEAT_ASPECTS = frozenset(
 _VALID_BEAT_STATUSES = frozenset({"matched", "partial", "missed", "reversed"})
 _MAX_BEAT_TEXT_CHARS = 180
 _MAX_DIRECTION_BEATS = 6
+_MAX_TRADEMARK_MARKS = 5
+_MAX_TRADEMARK_MARK_CHARS = 60
 
 
 class DirectionBeatCheck(BaseModel):
@@ -707,6 +751,28 @@ class VisionVerdict(BaseModel):
     frame1_defect: bool = Field(default=False)
     grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
+    trademark_bleed: list[str] = Field(default_factory=list)
+
+    @field_validator("trademark_bleed", mode="before")
+    @classmethod
+    def _coerce_trademark_bleed(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        marks: list[str] = []
+        for item in value:
+            if len(marks) >= _MAX_TRADEMARK_MARKS:
+                break
+            if not isinstance(item, str):
+                continue
+            cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+            cleaned = " ".join(cleaned.split())[:_MAX_TRADEMARK_MARK_CHARS].strip()
+            if cleaned and cleaned.lower() not in ("none", "n/a", "null"):
+                marks.append(cleaned)
+        return marks
 
     @field_validator("direction_beats", mode="before")
     @classmethod
@@ -1060,6 +1126,48 @@ def _qc_character_text(
     return cleaned.strip()
 
 
+_MAX_REQUESTED_MARKS = 10
+
+
+def requested_marks(
+    shot: Shot,
+    manifest: Manifest,
+    *,
+    compiled: CompiledAttempt | None = None,
+) -> list[str]:
+    """Brand/mark names the shot explicitly requests, from typed fields only.
+
+    Sources are the shot's typed ``diegetic_text`` and the names of the ``PropDesign`` entries
+    bound to ``shot.props``. Free prose (bible style/concept, prompts, overrides) is never parsed
+    for names: the Vision judge already sees it in the specification and decides in context.
+    """
+    raw: list[str] = []
+    diegetic = (
+        compiled.diegetic_text
+        if compiled is not None
+        else (shot.spec.diegetic_text if shot.spec is not None else None)
+    )
+    if diegetic:
+        raw.append(diegetic.strip().strip("\"'“”‘’"))
+    wanted = {p.strip().casefold() for p in (shot.props or []) if p}
+    for design in getattr(manifest.visual_bible, "props", None) or []:
+        if design.id.casefold() in wanted or design.name.casefold() in wanted:
+            raw.append(design.name)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(deduped) >= _MAX_REQUESTED_MARKS:
+            break
+        cleaned_item = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in item)
+        cleaned_item = " ".join(cleaned_item.split())[:_MAX_TRADEMARK_MARK_CHARS].strip()
+        key = cleaned_item.casefold()
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(cleaned_item)
+    return deduped
+
+
 def _build_shot_dynamic_spec(
     shot: Shot,
     manifest: Manifest,
@@ -1091,7 +1199,18 @@ def _build_shot_dynamic_spec(
         or (shot.video.prompt_override or "").strip()
         or shot.motion_prompt
     )
-    if not eff_supports_cam and shot.type is ShotType.LIPSYNC:
+    if (
+        not eff_supports_cam
+        and shot.type is ShotType.LIPSYNC
+        and not motion_facts_bypass_travel_guard(
+            shot.spec,
+            active_motion,
+            still_text=active_still,
+            shot_id=shot.id,
+            shot_type=shot.type.value,
+            source="vision_qc",
+        )
+    ):
         active_motion = constrain_stationary_lipsync_motion(active_motion)
     rear_view = shot.type is ShotType.PERFORMANCE and eff_compiled.is_rear
     hands_detail = shot.type is ShotType.PERFORMANCE and eff_compiled.is_hands_detail
@@ -1300,10 +1419,13 @@ def _build_shot_dynamic_spec(
             lines.append(
                 f"Pinned details (expected wherever the framing and angle show them): {pinned}"
             )
-        state = character.state(shot.wardrobe)
+        state = resolve_character_state(character, shot.wardrobe)
         if state is not None:
+            raw_wardrobe = merge_active_accessories_into_description(
+                state.description, state.accessories
+            )
             wardrobe_desc = _qc_character_text(
-                state.description,
+                raw_wardrobe,
                 effective_framing=effective_framing,
                 hide_frontal_facial=hide_frontal_facial,
                 scrub_lower_body=True,
@@ -1355,10 +1477,12 @@ def _build_shot_dynamic_spec(
                     effective_framing=effective_framing,
                     hide_frontal_facial=hide_frontal_facial,
                 )
-                sec_w = sec_char.state(sec_state)
+                sec_w = resolve_character_state(sec_char, sec_state)
                 sec_w_desc = (
                     _qc_character_text(
-                        sec_w.description,
+                        merge_active_accessories_into_description(
+                            sec_w.description, sec_w.accessories
+                        ),
                         effective_framing=effective_framing,
                         hide_frontal_facial=hide_frontal_facial,
                         scrub_lower_body=True,
@@ -1380,12 +1504,12 @@ def _build_shot_dynamic_spec(
             wardrobe_bindings: list[str] = []
             for vis_id, vis_char, vis_state in visible:
                 vis_label = vis_char.name or vis_id or "performer"
-                vis_w = vis_char.state(vis_state)
-                if vis_w is None and vis_state in (None, BASE_STATE) and vis_char.wardrobe:
-                    vis_w = vis_char.wardrobe[0]
+                vis_w = resolve_character_state(vis_char, vis_state)
                 vis_w_desc = (
                     _qc_character_text(
-                        vis_w.description,
+                        merge_active_accessories_into_description(
+                            vis_w.description, vis_w.accessories
+                        ),
                         effective_framing=effective_framing,
                         hide_frontal_facial=hide_frontal_facial,
                         scrub_lower_body=True,
@@ -1420,6 +1544,25 @@ def _build_shot_dynamic_spec(
                         "characters swap outfits/garments, wear a blended/hybrid combination of "
                         "each other's clothing, or borrow another character's signature item."
                     )
+        bound_ids = set(eff_compiled.bound_prop_ids)
+        bound_props = [p for p in bible.resolve_props(shot.props) if p.id in bound_ids]
+        for label, sid, absent in compute_per_character_absent_accessories(
+            manifest,
+            shot,
+            active_still=active_still,
+            active_motion=active_motion,
+            props=bound_props,
+        ):
+            items_txt = ", ".join(absent)
+            lines.append(
+                f"Temporal absent accessories for {label} in wardrobe '{sid}' "
+                "(frames 2 -> N only — Frame 1 is reviewer-approved; fail character_match "
+                f"<= 0.4 ONLY if newly appearing after Frame 1): {items_txt}"
+                if approved_frame1_video
+                else f"Absent accessories for {label} in wardrobe '{sid}' "
+                f"(must NOT appear on {label}; fail character_match <= 0.4 if visible "
+                f"at this framing): {items_txt}"
+            )
     else:
         lines.append(
             "No singer should be visible in this shot (no recognizable human faces or named "
@@ -1504,6 +1647,12 @@ def _build_shot_dynamic_spec(
                 "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
                 f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
             )
+    explicit_marks = requested_marks(shot, manifest, compiled=eff_compiled)
+    if explicit_marks:
+        lines.append(
+            "Requested brands/marks (intentional — do NOT list in 'trademark_bleed'): "
+            + ", ".join(explicit_marks)
+        )
     return "\n".join(lines)
 
 
@@ -1974,6 +2123,7 @@ class VisionJudge:
         manifest: Manifest,
         *,
         reference_image: Path | None = None,
+        state_id: str | None = None,
     ) -> VisionVerdict:
         """Audit multi-angle character turnaround video frames for cross-angle consistency."""
         if not frames_by_angle:
@@ -2001,10 +2151,21 @@ class VisionJudge:
         if pinned := character.pinned():
             spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
         if character.wardrobe:
-            spec_lines.append(
-                "Wardrobe states: "
-                + "; ".join(f"{w.id}: {w.description}" for w in character.wardrobe)
-            )
+            w_items = [
+                f"{w.id}: {merge_active_accessories_into_description(w.description, w.accessories)}"
+                for w in character.wardrobe
+            ]
+            spec_lines.append("Wardrobe states: " + "; ".join(w_items))
+            if (
+                state_id is not None
+                and (active_w := resolve_character_state(character, state_id)) is not None
+                and (absent_w := absent_accessories_for_state(character, active_w.id))
+            ):
+                spec_lines.append(
+                    f"Absent accessories for state '{active_w.id}' (must NOT appear in "
+                    "ANY turnaround angle; fail character_match <= 0.4 if visible): "
+                    + ", ".join(absent_w)
+                )
         if bible.style:
             spec_lines.append(f"Look: {bible.style}")
         if bible.camera_bans:
@@ -2040,14 +2201,11 @@ class VisionJudge:
     ) -> VisionVerdict:
         """Audit a multi-panel character reference sheet for cross-panel continuity defects."""
         bible = manifest.visual_bible
-        wardrobe_desc = ""
-        if state_id:
-            for state in character.wardrobe:
-                if state.id == state_id:
-                    wardrobe_desc = state.description
-                    break
-        elif character.wardrobe:
-            wardrobe_desc = character.wardrobe[0].description
+        st = resolve_character_state(character, state_id)
+        wardrobe_desc = (
+            merge_active_accessories_into_description(st.description, st.accessories) if st else ""
+        )
+        absent_items = absent_accessories_for_state(character, st.id) if st else []
 
         spec_lines = [
             "CHARACTER REFERENCE SHEET SPECIFICATION",
@@ -2058,6 +2216,11 @@ class VisionJudge:
             spec_lines.append(f"Appearance: {character.appearance}")
         if wardrobe_desc:
             spec_lines.append(f"Wardrobe (must be identical in EVERY panel): {wardrobe_desc}")
+        if absent_items:
+            spec_lines.append(
+                "Absent accessories for this state (must NOT appear in ANY panel; fail "
+                "character_match <= 0.4 if visible): " + ", ".join(absent_items)
+            )
         if pinned := character.pinned():
             spec_lines.append(f"Pinned invariants (preserve left/right chirality): {pinned}")
         if bible.style:
