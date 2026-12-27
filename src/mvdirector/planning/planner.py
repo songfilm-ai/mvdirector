@@ -3992,6 +3992,10 @@ def _cap_sustained_lipsync(
     out: list[Shot] = []
     adjusted = 0
     shots = manifest.shots
+    # Like _thin_lipsync, the song's final sung shot always stays on camera, and hook/chorus shots
+    # are never fully demoted (Option B): at most their held tail cuts away (Option A keeps the
+    # articulated head lip-synced). Those held notes are the money notes the video is built on.
+    last_sung_id = next((s.id for s in reversed(shots) if s.type is ShotType.LIPSYNC), None)
     for idx, shot in enumerate(shots):
         next_is_continue = (
             idx + 1 < len(shots) and shots[idx + 1].continuity is ContinuityMode.CONTINUE
@@ -4006,6 +4010,7 @@ def _cap_sustained_lipsync(
         if (
             shot.type is not ShotType.LIPSYNC
             or shot.user_locked_type
+            or shot.id == last_sung_id
             or shot.coverage_group
             or shot.continuity is ContinuityMode.CONTINUE
             or next_is_continue
@@ -4087,10 +4092,12 @@ def _cap_sustained_lipsync(
                         else ""
                     )
                     tail_type = ShotType.BROLL if use_broll else ShotType.PERFORMANCE
+                    # A mouth-locked PERFORMANCE tail keeps the singer on screen while their held
+                    # note plays, so stage it WIDE where the closed mouth is not readable.
                     tail_framing = (
                         (Framing.MEDIUM if tail_dur >= 2.0 else Framing.MEDIUM_CLOSE)
                         if use_broll
-                        else Framing.MEDIUM
+                        else Framing.WIDE
                     )
                     tail_shot = Shot(
                         id=tail_id,
@@ -4136,8 +4143,11 @@ def _cap_sustained_lipsync(
         # Option B: shot is mostly a held sustained note and cannot be cleanly split -> demote to
         # mouth-locked performance while keeping at least one LIPSYNC shot in the manifest.
         sustain_frac = ov / max(shot.duration, 1e-6)
-        if sustain_frac >= 0.65 and lipsync_remaining > 1:
+        if sustain_frac >= 0.65 and lipsync_remaining > 1 and not _is_hook_section(shot.section):
             _demote_shot_for_polyphony(shot)
+            # The singer stays on screen with a locked mouth during the held note: widen so the
+            # closed mouth never reads as a missed lip-sync.
+            update_shot_spec(shot, framing=Framing.WIDE)
             lipsync_remaining -= 1
             adjusted += 1
         out.append(shot)

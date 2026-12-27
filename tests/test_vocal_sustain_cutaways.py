@@ -231,7 +231,7 @@ def test_cap_sustained_lipsync_respects_zero_broll_cap_and_locks() -> None:
     )
     shots = [
         _lipsync_shot("s001", 0, 0.0, 6.0),  # splittable -> PERFORMANCE tail when max_broll=0
-        _lipsync_shot("s002", 1, 6.0, 8.5),  # too short to split, >65% sustained -> demote
+        _lipsync_shot("s002", 1, 6.0, 8.5, section="Verse"),  # unsplittable, >65% held -> demote
         _lipsync_shot("s003", 2, 8.5, 15.0, user_locked_type=True),  # creator-locked -> untouched
     ]
     manifest = Manifest(title="Locks", duration=15.0, fps=24, shots=shots)
@@ -460,16 +460,18 @@ def test_cap_sustained_lipsync_cutaway_run_guard_looks_ahead_and_preserves_head_
     b2.type = ShotType.BROLL
     s_preceded = _lipsync_shot("s003", 2, 4.0, 10.0)
     s_followed = _lipsync_shot("s004", 3, 10.0, 16.0)
-    b3 = _lipsync_shot("s005", 4, 16.0, 18.0)
+    b3 = _lipsync_shot("s005", 4, 16.0, 17.5)
     b3.type = ShotType.BROLL
-    b4 = _lipsync_shot("s006", 5, 18.0, 20.0)
+    b4 = _lipsync_shot("s006", 5, 17.5, 19.0)
     b4.type = ShotType.BROLL
+    # The song's final sung shot is always protected, so end on a short un-held lip-sync line.
+    outro = _lipsync_shot("s007", 6, 19.0, 20.0)
 
     manifest = Manifest(
         title="RunGuard",
         duration=20.0,
         fps=24,
-        shots=[b1, b2, s_preceded, s_followed, b3, b4],
+        shots=[b1, b2, s_preceded, s_followed, b3, b4, outro],
     )
     cfg = ProjectConfig(
         title="RunGuard",
@@ -480,11 +482,12 @@ def test_cap_sustained_lipsync_cutaway_run_guard_looks_ahead_and_preserves_head_
     by_id = {s.id: s for s in manifest.shots}
     # H1: s003_sc is followed by LIPSYNC s004 -> allowed to be BROLL despite b1,b2 before s003
     assert by_id["s003_sc"].type is ShotType.BROLL
-    # H1 + M2: s004_sc is followed by b3,b4 -> must become mouth-locked MEDIUM PERFORMANCE
+    # H1 + M2: s004_sc is followed by b3,b4 -> mouth-locked PERFORMANCE staged WIDE so the
+    # closed mouth is not readable while the held note plays
     assert by_id["s004_sc"].type is ShotType.PERFORMANCE
     assert by_id["s004_sc"].lock_mouth is True
     assert by_id["s004_sc"].requires_audio_input is False
-    assert by_id["s004_sc"].framing is Framing.MEDIUM
+    assert by_id["s004_sc"].framing is Framing.WIDE
     # H2: kept LIPSYNC heads retain their opening lyric line (never wiped)
     assert by_id["s003"].lyrics == "Hold the note right now"
     assert by_id["s004"].lyrics == "Second sustained phrase"
@@ -553,22 +556,23 @@ def test_cap_sustained_lipsync_option_b_locks_mouth_and_handles_short_max_hold()
     # M2 + LOW-1 + LOW-3: Option B sets lock_mouth=True + requires_audio_input=False; overlapping
     # sustains merge cleanly; max_hold=1.0s still splits cleanly.
     analysis = Analysis(
-        duration=8.0,
+        duration=9.0,
         tempo_bpm=120.0,
-        beats=[i * 0.5 for i in range(17)],
-        bars=[0.0, 2.0, 4.0, 6.0],
-        bar_intensity=[0.6] * 4,
-        vocal_windows=[TimeSpan(start=0.0, end=8.0)],
+        beats=[i * 0.5 for i in range(19)],
+        bars=[0.0, 2.0, 4.0, 6.0, 8.0],
+        bar_intensity=[0.6] * 5,
+        vocal_windows=[TimeSpan(start=0.0, end=9.0)],
         vocal_sustains=[
             VocalSustainSpan(start=0.0, end=1.6, peak_energy=0.9),
             VocalSustainSpan(start=0.4, end=1.9, peak_energy=0.8),  # overlapping duplicate
             VocalSustainSpan(start=2.0, end=7.5, peak_energy=0.95),
         ],
     )
-    s1 = _lipsync_shot("s001", 0, 0.0, 2.0)  # < min_head(0.75)+min_tail(1.5) -> Option B
+    s1 = _lipsync_shot("s001", 0, 0.0, 2.0, section="Verse")  # too short to split -> Option B
     s1.requires_audio_input = True
     s2 = _lipsync_shot("s002", 1, 2.0, 8.0)  # splits cleanly even with max_hold=1.0
-    manifest = Manifest(title="OptB", duration=8.0, fps=24, shots=[s1, s2])
+    s3 = _lipsync_shot("s003", 2, 8.0, 9.0)  # final sung shot (protected, no held note)
+    manifest = Manifest(title="OptB", duration=9.0, fps=24, shots=[s1, s2, s3])
     cfg = ProjectConfig(
         title="OptB",
         planning=PlanningConfig(cap_sustained_lipsync=True, sustained_lipsync_max_seconds=1.0),
@@ -612,3 +616,34 @@ def test_qa_adversarial_and_stress_sustains() -> None:
     assert len(found) == 3
     for sp in found:
         assert 3.2 <= sp.duration <= 4.3
+
+
+def test_cap_sustained_lipsync_keeps_final_sung_shot_and_never_demotes_hooks() -> None:
+    # Review fix: the final sung shot stays fully on camera, a hook shot that cannot be split is
+    # never demoted (only verse shots are), and a demoted verse shot is staged WIDE.
+    analysis = Analysis(
+        duration=8.0,
+        tempo_bpm=120.0,
+        beats=[i * 0.5 for i in range(17)],
+        bars=[0.0, 2.0, 4.0, 6.0],
+        bar_intensity=[0.6] * 4,
+        vocal_windows=[TimeSpan(start=0.0, end=8.0)],
+        vocal_sustains=[VocalSustainSpan(start=0.0, end=8.0, peak_energy=0.9)],
+    )
+    verse = _lipsync_shot("s001", 0, 0.0, 2.0, section="Verse 1")
+    hook = _lipsync_shot("s002", 1, 2.0, 4.0, section="Chorus")
+    final = _lipsync_shot("s003", 2, 4.0, 8.0, section="Outro")
+    manifest = Manifest(title="Protect", duration=8.0, fps=24, shots=[verse, hook, final])
+    cfg = ProjectConfig(
+        title="Protect",
+        planning=PlanningConfig(cap_sustained_lipsync=True, sustained_lipsync_max_seconds=2.5),
+    )
+    adjusted = _cap_sustained_lipsync(manifest, cfg, analysis)
+    by_id = {s.id: s for s in manifest.shots}
+    assert adjusted == 1
+    assert by_id["s001"].type is ShotType.PERFORMANCE
+    assert by_id["s001"].framing is Framing.WIDE
+    assert by_id["s002"].type is ShotType.LIPSYNC
+    assert by_id["s003"].type is ShotType.LIPSYNC
+    assert by_id["s003"].end == pytest.approx(8.0)
+    assert [s.id for s in manifest.shots] == ["s001", "s002", "s003"]
