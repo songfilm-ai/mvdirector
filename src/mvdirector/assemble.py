@@ -2915,7 +2915,10 @@ def assemble(
                 "-c:v",
                 "copy",
                 *audio_codec_args,
-                *(["-shortest"] if use_shortest else []),
+                # -shortest alone is not reliable with a stream-copied video (FFmpeg 7/8 can keep
+                # muxing audio seconds past the last video packet under load), so the exact
+                # video length also caps the output.
+                *(["-shortest", "-t", f"{final_video_dur:.6f}"] if use_shortest else []),
             ]
             if timescale is not None:
                 mux_cmd.extend(["-video_track_timescale", str(timescale)])

@@ -1453,6 +1453,42 @@
       "title": "TrackProfile",
       "type": "object"
     },
+    "VocalSustainSpan": {
+      "additionalProperties": false,
+      "description": "A sustained held vocal note/vowel span where frontal lip-sync looks stiffest.",
+      "properties": {
+        "start": {
+          "minimum": 0.0,
+          "title": "Start",
+          "type": "number"
+        },
+        "end": {
+          "exclusiveMinimum": 0.0,
+          "title": "End",
+          "type": "number"
+        },
+        "peak_energy": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Peak Energy",
+          "type": "number"
+        },
+        "word": {
+          "default": "",
+          "description": "Optional timed lyric word covering the held vocal note.",
+          "maxLength": 80,
+          "title": "Word",
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "title": "VocalSustainSpan",
+      "type": "object"
+    },
     "VocalTurn": {
       "additionalProperties": false,
       "description": "A contiguous vocal phrase attributed to one acoustic voice cluster or simultaneous duet.",
@@ -1552,6 +1588,14 @@
         "$ref": "#/$defs/TimeSpan"
       },
       "title": "Polyphonic Windows",
+      "type": "array"
+    },
+    "vocal_sustains": {
+      "description": "Sustained held vocal notes (>= ~2.0s continuous vowel energy with low articulation onset density) where tight frontal lip-sync may cut away on the tail.",
+      "items": {
+        "$ref": "#/$defs/VocalSustainSpan"
+      },
+      "title": "Vocal Sustains",
       "type": "array"
     },
     "lyric_lines": {

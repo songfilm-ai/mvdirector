@@ -1219,6 +1219,34 @@ class CutFeatures(StrictModel):
     )
 
 
+class VocalSustainSpan(StrictModel):
+    """A sustained held vocal note/vowel span where frontal lip-sync looks stiffest."""
+
+    start: float = Field(ge=0.0, allow_inf_nan=False)
+    end: float = Field(gt=0.0, allow_inf_nan=False)
+    peak_energy: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    word: str = Field(
+        default="",
+        max_length=80,
+        description="Optional timed lyric word covering the held vocal note.",
+    )
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+    @field_validator("start", "end", "peak_energy", mode="before")
+    @classmethod
+    def _no_bool_numbers(cls, value: Any, info: ValidationInfo) -> Any:
+        return _reject_bool_number(value, info)
+
+    @model_validator(mode="after")
+    def _check_span_order(self) -> VocalSustainSpan:
+        if self.end <= self.start:
+            raise ValueError(f"VocalSustainSpan end ({self.end}) must exceed start ({self.start}).")
+        return self
+
+
 class Analysis(StrictModel):
     schema_version: int = ANALYSIS_SCHEMA_VERSION
     duration: float
@@ -1236,6 +1264,13 @@ class Analysis(StrictModel):
         description=(
             "Sustained overlapping-voice windows (harmony collisions, counterpoint, or "
             "simultaneous leads) where solo lip-sync close-ups should defer to performance."
+        ),
+    )
+    vocal_sustains: list[VocalSustainSpan] = Field(
+        default_factory=list,
+        description=(
+            "Sustained held vocal notes (>= ~2.0s continuous vowel energy with low articulation "
+            "onset density) where tight frontal lip-sync may cut away on the tail."
         ),
     )
     lyric_lines: list[LyricLine] = Field(default_factory=list)

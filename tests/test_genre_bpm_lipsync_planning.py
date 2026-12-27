@@ -120,7 +120,7 @@ def test_resolve_lipsync_budget_lifts_default_for_hiphop_and_respects_user_overr
         _shot(i, "verse" if i < 10 else "chorus", intensity=0.45 + 0.02 * i) for i in range(16)
     ]
 
-    # Stock default (0.45) lifts to 0.60 for hiphop with 0.45 verse floor.
+    # Stock default (0.35) AND legacy pre-v2.7 default (0.45) lift to 0.60 for hiphop.
     cfg_default = ProjectConfig()
     max_share, verse_floor = _resolve_lipsync_budget(
         cfg_default,
@@ -130,6 +130,23 @@ def test_resolve_lipsync_budget_lifts_default_for_hiphop_and_respects_user_overr
     )
     assert max_share == pytest.approx(0.60)
     assert verse_floor == pytest.approx(0.45)
+
+    cfg_legacy = ProjectConfig()
+    cfg_legacy.planning.max_lipsync_share = 0.45
+    max_legacy_hiphop, _ = _resolve_lipsync_budget(
+        cfg_legacy,
+        _analysis_for(genre="hiphop"),
+        dense_verse_shots,
+        allow_action_performance=True,
+    )
+    assert max_legacy_hiphop == pytest.approx(0.60)
+    max_legacy_ballad, _ = _resolve_lipsync_budget(
+        cfg_legacy,
+        _analysis_for(genre="ballad"),
+        dense_verse_shots,
+        allow_action_performance=True,
+    )
+    assert max_legacy_ballad == pytest.approx(0.45)
 
     # Explicit user override (e.g. 0.25 or 0.0) is never silently raised.
     cfg_explicit = ProjectConfig()
@@ -159,8 +176,17 @@ def test_resolve_lipsync_budget_lifts_default_for_hiphop_and_respects_user_overr
         dense_verse_shots,
         allow_action_performance=True,
     )
-    assert max_pop == pytest.approx(0.45)
+    assert max_pop == pytest.approx(0.35)
     assert floor_pop == pytest.approx(0.35)
+
+    # Ballads stay at the 0.35 hybrid/narrative default (never auto-lifted to 0.60).
+    max_ballad, _ = _resolve_lipsync_budget(
+        cfg_default,
+        _analysis_for(genre="ballad"),
+        dense_verse_shots,
+        allow_action_performance=True,
+    )
+    assert max_ballad == pytest.approx(0.35)
 
     # Negative boundary: EDM keeps 0.0 verse floor even when non-hook shots have vocals.
     max_edm, floor_edm = _resolve_lipsync_budget(
@@ -169,7 +195,7 @@ def test_resolve_lipsync_budget_lifts_default_for_hiphop_and_respects_user_overr
         dense_verse_shots,
         allow_action_performance=True,
     )
-    assert max_edm == pytest.approx(0.45)
+    assert max_edm == pytest.approx(0.35)
     assert floor_edm == 0.0
 
 

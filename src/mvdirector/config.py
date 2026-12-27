@@ -1469,7 +1469,7 @@ class PlanningConfig(_Section):
         ),
     )
     max_lipsync_share: float | None = Field(
-        default=0.45,
+        default=0.35,
         ge=0.0,
         le=1.0,
         allow_inf_nan=False,
@@ -1478,9 +1478,30 @@ class PlanningConfig(_Section):
             "camera. Sung shots over the budget become cutaways (no singer, the vocal plays over "
             "them), starting with the quietest non-chorus/non-hook shots; chorus, hook and "
             "final-line shots stay, and in a duet each singer keeps at least half of their sung "
-            "shots on camera. Rough guide: 0.7 for a performance video, 0.45 for a hybrid, 0.2 "
-            "for a narrative one. The default is the hybrid mix. None leaves every sung shot on "
-            "camera."
+            "shots on camera. Rough guide: 0.7 for a performance video, 0.35 for a hybrid/"
+            "narrative mix (default), 0.2 for a story-first narrative video. None leaves every "
+            "sung shot on camera."
+        ),
+    )
+    cap_sustained_lipsync: bool = Field(
+        default=True,
+        strict=True,
+        description=(
+            "Cap tight frontal lip-sync duration during long sustained belted notes "
+            "(analysis.vocal_sustains) by splitting the tail onto a beat as a cutaway "
+            "(or demoting fully sustained holds to mouth-locked performance) while keeping "
+            "opening consonant attacks on camera. Enabled by default; set false to hold "
+            "frontal lip-sync across entire sustained notes."
+        ),
+    )
+    sustained_lipsync_max_seconds: float = Field(
+        default=2.5,
+        ge=1.0,
+        le=6.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum frontal lip-sync hold (seconds) before cutting away on the tail of a "
+            "detected sustained vocal note when planning.cap_sustained_lipsync is enabled."
         ),
     )
     max_broll_share: float | None = Field(
@@ -1590,6 +1611,7 @@ class PlanningConfig(_Section):
         "max_props",
         "opening_seconds",
         "max_lipsync_share",
+        "sustained_lipsync_max_seconds",
         "max_broll_share",
         "palate_cleanser_seconds",
         "palate_cleanser_max_share",

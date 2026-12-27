@@ -653,7 +653,7 @@ def test_previz_renders_linear_depth_pass_alongside_rgb(project: Project, analys
 
 
 def test_assemble_sync_delay_xfade_grade_and_mix_smoothstep(
-    project: Project, tmp_path: Path, sample_png: bytes
+    project: Project, tmp_path: Path, sample_png: bytes, monkeypatch: pytest.MonkeyPatch
 ):
     c1 = project.root / "assets" / "videos" / "s001_a01.mp4"
     c2 = project.root / "assets" / "videos" / "s002_a01.mp4"
@@ -752,7 +752,20 @@ def test_assemble_sync_delay_xfade_grade_and_mix_smoothstep(
     assert legacy_plans[1].drop_first_frame is False
 
     out_mp4 = tmp_path / "final.mp4"
+    mux_cmds: list[list[str]] = []
+    real_run = media.run
+
+    def _spy_run(cmd: Any, *a: Any, **kw: Any) -> Any:
+        if isinstance(cmd, list) and "-shortest" in cmd:
+            mux_cmds.append([str(c) for c in cmd])
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(media, "run", _spy_run)
     assemble.assemble(proj, manifest, out_mp4, force=True)
+    # -shortest is unreliable with stream-copied video on FFmpeg 7/8 (CI saw 5.5 s and 13.4 s
+    # outputs for this 2 s cut), so the final mux must also cap the exact video length.
+    assert mux_cmds and "-t" in mux_cmds[-1]
+    assert float(mux_cmds[-1][mux_cmds[-1].index("-t") + 1]) == pytest.approx(2.0, abs=0.05)
     info = media.probe(out_mp4)
     # Beat-preserving xfade must preserve exact 2.0s total duration!
     assert info.duration == pytest.approx(2.0, abs=0.12)
