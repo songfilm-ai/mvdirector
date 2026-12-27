@@ -1230,6 +1230,13 @@ class Analysis(StrictModel):
         default_factory=list,
         description="Diarized vocal turns grouped by acoustic voice pitch and timbre.",
     )
+    polyphonic_windows: list[TimeSpan] = Field(
+        default_factory=list,
+        description=(
+            "Sustained overlapping-voice windows (harmony collisions, counterpoint, or "
+            "simultaneous leads) where solo lip-sync close-ups should defer to performance."
+        ),
+    )
     lyric_lines: list[LyricLine] = Field(default_factory=list)
     lyric_tags_inferred: bool = Field(
         default=False,
@@ -1493,8 +1500,10 @@ class ShotSpec(StrictModel):
     smile_intended: bool | None = Field(
         default=None,
         description=(
-            "Optional typed opt-out/in for smiling expression on vocal shots "
-            "(True overrides somber mood suppression; None inherits song/section mood)."
+            "Optional typed override for smiling expression on vocal shots "
+            "(True opts out of somber smile suppression; False enforces somber/unsmiling "
+            "suppression over prose heuristics; None infers from shot prose then inherits "
+            "song/section mood)."
         ),
     )
     is_tight_insert: bool | None = Field(

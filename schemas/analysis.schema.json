@@ -1546,6 +1546,14 @@
       "title": "Vocal Turns",
       "type": "array"
     },
+    "polyphonic_windows": {
+      "description": "Sustained overlapping-voice windows (harmony collisions, counterpoint, or simultaneous leads) where solo lip-sync close-ups should defer to performance.",
+      "items": {
+        "$ref": "#/$defs/TimeSpan"
+      },
+      "title": "Polyphonic Windows",
+      "type": "array"
+    },
     "lyric_lines": {
       "items": {
         "$ref": "#/$defs/LyricLine"

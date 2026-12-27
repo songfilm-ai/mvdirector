@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from mvdirector import tuning as tuning_mod
 from mvdirector.audio import genre as genre_mod
-from mvdirector.audio.analysis import describe_vocal_register
+from mvdirector.audio.analysis import _polyphonic_spans_from_turns, describe_vocal_register
 from mvdirector.audio.cues import format_cues_summary
 from mvdirector.audio.lyrics import (
     is_hook_section,
@@ -107,6 +107,9 @@ from mvdirector.planning.resolver import (
     parse_face_visibility,
 )
 from mvdirector.planning.segmenter import (
+    _lyrics_between,
+    _merge_time_spans,
+    _span_overlap_total,
     dominant_voice,
     editorial_lock_spans,
     frames_for,
@@ -699,6 +702,7 @@ class ShotCreative(_Reply):
     camera_move: CameraMove | None = None
     face_visibility: FaceVisibilityMode | None = None
     diegetic_text: str | None = None
+    smile_intended: bool | None = None
     wardrobe: str | None = None
     character_wardrobes: dict[str, str] = Field(default_factory=dict)
     prop_states: dict[str, str] = Field(default_factory=dict)
@@ -751,6 +755,23 @@ class ShotCreative(_Reply):
         if isinstance(value, str):
             return value.strip().lower() in ("true", "1", "yes")
         return False
+
+    @field_validator("smile_intended", mode="before")
+    @classmethod
+    def _coerce_optional_bool(cls, value: object) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("", "null", "none"):
+                return None
+            if norm in ("true", "yes", "1"):
+                return True
+            if norm in ("false", "no", "0"):
+                return False
+        return None
 
     @field_validator("prompt_labels", mode="before")
     @classmethod
@@ -1547,8 +1568,20 @@ def direct_manifest_shots(
         if video_style is VideoStyle.LIPSYNC and not solo_vocals
         else {}
     )
+    polyphonic_demoted = 0
+    polyphonic_guard_active: bool | None = None
+    if video_style is VideoStyle.LIPSYNC:
+        polyphonic_demoted, polyphonic_guard_active = _demote_polyphonic_solo_lipsync(
+            manifest.shots,
+            analysis,
+            manifest.characters,
+            voice_map,
+            lyrics_text=lyrics_text,
+            solo_vocals=solo_vocals,
+        )
     if video_style is VideoStyle.LIPSYNC and config.planning.max_lipsync_share is not None:
-        # After the bible, so each shot can be matched to its section or acoustic singer.
+        # After the bible and polyphonic demotion, so max_lipsync_share goes to clean
+        # monophonic vocal shots rather than polyphonic windows.
         allow_action_perf = len(manifest.shots) >= 12
         effective_max_share, verse_min_share = _resolve_lipsync_budget(
             config,
@@ -1579,7 +1612,7 @@ def direct_manifest_shots(
                 before_cov,
                 len(manifest.shots),
             )
-    _direct_shots(
+    polyphonic_demoted += _direct_shots(
         manifest,
         config,
         llm,
@@ -1587,6 +1620,8 @@ def direct_manifest_shots(
         voice_map=voice_map,
         style_text=style_text,
         solo_vocals=solo_vocals,
+        lyrics_text=lyrics_text,
+        polyphonic_guard_active=polyphonic_guard_active,
         prompt_event_sink=prompt_event_sink,
     )
     lipsync_count = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
@@ -1614,6 +1649,7 @@ def direct_manifest_shots(
                 "total_shots": len(manifest.shots),
                 "lipsync_shots": lipsync_count,
                 "broll_shots": sum(1 for s in manifest.shots if s.type != ShotType.LIPSYNC),
+                "polyphonic_demoted": polyphonic_demoted,
             },
         )
     for shot in manifest.shots:
@@ -2263,6 +2299,183 @@ def _enforce_max_broll_share(shots: list[Shot], max_broll_share: float) -> None:
             break
         shot.type = ShotType.PERFORMANCE
         broll_dur -= shot.duration
+
+
+def _has_multi_voice_evidence(analysis: Analysis | None, lyrics_text: str = "") -> bool:
+    """True when acoustic diarization or explicit (non-inferred) lyric tags show 2+ voices."""
+    if analysis is None:
+        return False
+    solo_voices = {t.voice for t in analysis.vocal_turns if t.voice != BOTH_VOICES}
+    if len(solo_voices) >= 2:
+        return True
+    if analysis.vocal_turns and not solo_voices:
+        return True
+    return not analysis.lyric_tags_inferred and has_multiple_section_singers(analysis, lyrics_text)
+
+
+def _polyphonic_vocal_spans(analysis: Analysis | None, lyrics_text: str = "") -> list[TimeSpan]:
+    """Return disjoint overlapping-voice spans from ``polyphonic_windows`` and multi-voice turns."""
+    if analysis is None:
+        return []
+    raw: list[TimeSpan] = [
+        s
+        for s in analysis.polyphonic_windows
+        if math.isfinite(s.start) and math.isfinite(s.end) and s.end > s.start
+    ]
+    if _has_multi_voice_evidence(analysis, lyrics_text) and analysis.vocal_turns:
+        raw.extend(
+            _polyphonic_spans_from_turns(
+                analysis.vocal_turns,
+                min_duration=0.50,
+                merge_gap=0.30,
+            )
+        )
+    return _merge_time_spans(raw) if raw else []
+
+
+def _shot_polyphony_metrics(
+    shot: Shot,
+    analysis: Analysis | None,
+    poly_spans: Sequence[TimeSpan],
+) -> tuple[float, float, float, bool]:
+    """Return ``(poly_overlap_s, poly_shot_ratio, poly_sung_ratio, is_polyphonic)`` for ``shot``."""
+    if shot.duration <= 0.0 or not poly_spans:
+        return 0.0, 0.0, 0.0, False
+    poly_overlap = _span_overlap_total(poly_spans, shot.start, shot.end)
+    if poly_overlap <= 0.0:
+        return 0.0, 0.0, 0.0, False
+    poly_shot_ratio = poly_overlap / shot.duration
+    if analysis is not None and analysis.vocal_windows:
+        sung_overlap = _span_overlap_total(analysis.vocal_windows, shot.start, shot.end)
+    elif analysis is not None and analysis.vocal_turns:
+        turn_spans = [
+            TimeSpan(start=t.start, end=t.end) for t in analysis.vocal_turns if t.end > t.start
+        ]
+        sung_overlap = _span_overlap_total(turn_spans, shot.start, shot.end)
+    else:
+        sung_overlap = shot.duration
+    sung_overlap = max(sung_overlap, poly_overlap)
+    poly_sung_ratio = poly_overlap / sung_overlap if sung_overlap > 1e-6 else 0.0
+    min_abs = min(0.50, 0.35 * shot.duration)
+    is_poly = poly_overlap >= min_abs and (poly_shot_ratio >= 0.30 or poly_sung_ratio >= 0.45)
+    return poly_overlap, poly_shot_ratio, poly_sung_ratio, is_poly
+
+
+def _demote_shot_for_polyphony(shot: Shot) -> None:
+    """Demote a solo ``LIPSYNC`` shot to mouth-locked ``PERFORMANCE`` without fallback pollution."""
+    shot.type = ShotType.PERFORMANCE
+    shot.singers = []
+    shot.lock_mouth = True
+    shot.requires_audio_input = False
+    if shot.video_role is VideoRole.VOCAL_LIPSYNC_CLOSEUP:
+        shot.video_role = None
+    if shot.spec is not None and shot.spec.mouth_state is not MouthStateMode.CLOSED:
+        update_shot_spec(shot, mouth_state=MouthStateMode.CLOSED)
+
+
+def _should_enforce_polyphonic_demotion(
+    shots: Sequence[Shot],
+    analysis: Analysis | None,
+    poly_spans: Sequence[TimeSpan],
+    *,
+    lyrics_text: str = "",
+) -> bool:
+    """Return False on single-singer tracks where >50% of ``LIPSYNC`` duration is polyphonic."""
+    if not poly_spans:
+        return False
+    if _has_multi_voice_evidence(analysis, lyrics_text):
+        return True
+    lipsync_shots = [s for s in shots if s.type is ShotType.LIPSYNC]
+    total_dur = sum(s.duration for s in lipsync_shots)
+    if total_dur <= 0.0:
+        return False
+    poly_dur = sum(
+        s.duration for s in lipsync_shots if _shot_polyphony_metrics(s, analysis, poly_spans)[3]
+    )
+    if poly_dur > 0.50 * total_dur:
+        log.info(
+            "Skipping polyphonic lip-sync demotion on single-singer track "
+            "(polyphonic share %.0f%% > 50%% indicates stacked/double-tracked vocals)",
+            100.0 * poly_dur / total_dur,
+        )
+        return False
+    return True
+
+
+def _demote_polyphonic_solo_lipsync(
+    shots: list[Shot],
+    analysis: Analysis | None,
+    characters: dict[str, Character],
+    voice_map: dict[str, str] | None = None,
+    *,
+    lyrics_text: str = "",
+    solo_vocals: bool = False,
+) -> tuple[int, bool]:
+    """Demote solo ``LIPSYNC`` shots on polyphonic windows before ``_thin_lipsync``.
+
+    Returns ``(demoted_count, guard_active)`` where ``guard_active`` tells ``_direct_shots``
+    whether its post-direction backstop should enforce polyphony demotion (False when
+    single-singer stacked-vocal protection suppressed demotion for the track).
+    """
+    poly_spans = _polyphonic_vocal_spans(analysis, lyrics_text)
+    if not poly_spans:
+        return 0, False
+    lipsync_shots = [s for s in shots if s.type is ShotType.LIPSYNC]
+    if len(lipsync_shots) <= 1:
+        return 0, False
+    if not _should_enforce_polyphonic_demotion(
+        shots, analysis, poly_spans, lyrics_text=lyrics_text
+    ):
+        return 0, False
+
+    candidates: list[tuple[Shot, float, float]] = []
+    for shot in lipsync_shots:
+        poly_overlap, poly_shot_ratio, _poly_sung_ratio, is_poly = _shot_polyphony_metrics(
+            shot, analysis, poly_spans
+        )
+        if not is_poly:
+            continue
+        if shot.user_locked_type:
+            log.info(
+                "%s: keeping user-locked LIPSYNC shot despite %.2fs polyphonic overlap",
+                shot.id,
+                poly_overlap,
+            )
+            continue
+        resolved_singers = _resolve_shot_singers(
+            shot,
+            analysis,
+            characters,
+            voice_map,
+            solo_vocals=solo_vocals,
+        )
+        if len(resolved_singers) >= 2:
+            continue
+        candidates.append((shot, poly_shot_ratio, poly_overlap))
+
+    if not candidates:
+        return 0, True
+
+    # Never reduce a vocal track to 0 LIPSYNC shots; keep the least-polyphonic shot if all qualify.
+    if len(candidates) >= len(lipsync_shots):
+        candidates.sort(key=lambda item: (item[1], item[2], item[0].index))
+        kept_shot = candidates.pop(0)[0]
+        log.info(
+            "%s: preserving least-polyphonic LIPSYNC shot so the track retains lip-sync coverage",
+            kept_shot.id,
+        )
+
+    for shot, poly_shot_ratio, poly_overlap in candidates:
+        log.info(
+            "%s: demoting solo LIPSYNC shot to mouth-locked PERFORMANCE due to vocal polyphony "
+            "(overlap=%.2fs, %.0f%% of shot)",
+            shot.id,
+            poly_overlap,
+            100.0 * poly_shot_ratio,
+        )
+        _demote_shot_for_polyphony(shot)
+
+    return len(candidates), True
 
 
 def _thin_lipsync(
@@ -3484,6 +3697,290 @@ def _recompute_shot_timing(
         video_cfg.frame_multiple,
         video_cfg.frame_offset,
     )
+
+
+_CLOSE_FRAMINGS = (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE)
+# Hero-vocal views worth re-anchoring. SILHOUETTE is a deliberate look, so it is left alone.
+_ANCHOR_FACE_VIEWS = (
+    FaceVisibilityMode.PROFILE,
+    FaceVisibilityMode.REAR,
+    FaceVisibilityMode.OBSCURED,
+)
+_EXTREME_ANGLES = (
+    CameraAnglePreset.OVERHEAD,
+    CameraAnglePreset.WORMS_EYE,
+    CameraAnglePreset.DUTCH_TILT,
+    CameraAnglePreset.OVER_THE_SHOULDER,
+)
+# Yaw of each readable face view; a switch of 90 degrees or more is a hard cut for identity.
+_FACE_YAW = {
+    FaceVisibilityMode.FRONTAL: 0,
+    FaceVisibilityMode.THREE_QUARTER: 45,
+    FaceVisibilityMode.PROFILE: 90,
+    FaceVisibilityMode.REAR: 180,
+}
+_HIDDEN_FACES = (FaceVisibilityMode.SILHOUETTE, FaceVisibilityMode.OBSCURED)
+_LOW_ANGLES = (CameraAnglePreset.LOW_ANGLE, CameraAnglePreset.WORMS_EYE)
+_HIGH_ANGLES = (CameraAnglePreset.HIGH_ANGLE, CameraAnglePreset.OVERHEAD)
+# A lip-sync shot that donates its head to a cutaway keeps at least this much singing.
+_PALATE_LIPSYNC_FLOOR_SECONDS = 2.0
+# Below this a cutaway reads better tight than wide.
+_PALATE_WIDE_MIN_SECONDS = 1.5
+
+
+def _effective_framing(shot: Shot) -> Framing:
+    if shot.spec is not None and shot.spec.framing is not None:
+        return shot.spec.framing
+    return shot.framing
+
+
+def _anchor_hero_vocal_angle(
+    shot: Shot, max_extreme_seconds: float, *, is_duet: bool | None = None
+) -> bool:
+    """Keep one long close lip-sync take on the strongest (frontal or three-quarter) view.
+
+    A ``LIPSYNC`` close-up or medium close-up longer than ``max_extreme_seconds`` whose spec asks
+    for a profile, rear or obscured face, or an overhead, worm's-eye, dutch or over-the-shoulder
+    angle, is re-anchored: the face view becomes three-quarter (frontal for a duet) and the angle
+    eye-level, each only when it was the extreme part. Creator-locked types and user-owned raw
+    prompts are left alone.
+    """
+    if (
+        shot.type is not ShotType.LIPSYNC
+        or shot.user_locked_type
+        or shot.spec is None
+        or (shot.raw_override is not None and shot.raw_override.bypass_structured_render)
+        or shot.duration <= max_extreme_seconds
+        or _effective_framing(shot) not in _CLOSE_FRAMINGS
+    ):
+        return False
+    spec = shot.spec
+    extreme_face = spec.face_visibility in _ANCHOR_FACE_VIEWS
+    extreme_angle = spec.camera_angle in _EXTREME_ANGLES
+    if not (extreme_face or extreme_angle):
+        return False
+    duet = is_duet if is_duet is not None else len({s for s in shot.singers if s}) >= 2
+    face = spec.face_visibility
+    if extreme_face:
+        face = FaceVisibilityMode.FRONTAL if duet else FaceVisibilityMode.THREE_QUARTER
+    angle = CameraAnglePreset.EYE_LEVEL if extreme_angle else spec.camera_angle
+    if extreme_angle:
+        shot.ots_shoulder = ""
+    update_shot_spec(shot, face_visibility=face, camera_angle=angle)
+    words = []
+    if angle is not None:
+        words.append("eye-level" if angle is CameraAnglePreset.EYE_LEVEL else angle.value)
+    if face is FaceVisibilityMode.FRONTAL:
+        words.append("frontal")
+    elif face is FaceVisibilityMode.THREE_QUARTER:
+        words.append("three-quarter")
+    if words:
+        shot.camera_angle = " ".join(w.replace("_", " ") for w in words)
+    return True
+
+
+def _anchor_hero_vocal_angles(shots: list[Shot], max_extreme_seconds: float) -> int:
+    """``_anchor_hero_vocal_angle`` over ``shots``; returns how many were anchored."""
+    return sum(_anchor_hero_vocal_angle(shot, max_extreme_seconds) for shot in shots)
+
+
+def _sharp_angle_switch(prev: Shot, cur: Shot) -> bool:
+    """A view change the eye reads as a jump: 90+ degrees of yaw, a face appearing from
+    silhouette/obscured, or a low angle against a high one. A 45-degree frontal to
+    three-quarter cut is ordinary coverage and does not count.
+    """
+    fa = prev.spec.face_visibility if prev.spec is not None else None
+    fb = cur.spec.face_visibility if cur.spec is not None else None
+    if fa in _FACE_YAW and fb in _FACE_YAW and abs(_FACE_YAW[fa] - _FACE_YAW[fb]) >= 90:
+        return True
+    readable = (FaceVisibilityMode.FRONTAL, FaceVisibilityMode.THREE_QUARTER)
+    if (fa in _HIDDEN_FACES and fb in readable) or (fb in _HIDDEN_FACES and fa in readable):
+        return True
+    va = prev.spec.camera_angle if prev.spec is not None else None
+    vb = cur.spec.camera_angle if cur.spec is not None else None
+    return (va in _LOW_ANGLES and vb in _HIGH_ANGLES) or (va in _HIGH_ANGLES and vb in _LOW_ANGLES)
+
+
+def _palate_wardrobe_states(manifest: Manifest, shot: Shot) -> dict[str | None, str | None]:
+    """Visible character -> wardrobe state, with an unset state read as the first declared one."""
+    states: dict[str | None, str | None] = {}
+    for cid, char, state in manifest.visible_characters(shot):
+        states[cid] = state or (char.wardrobe_ids[0] if char.wardrobe_ids else None)
+    return states
+
+
+def _palate_trigger(manifest: Manifest, prev: Shot, cur: Shot) -> str | None:
+    """Why ``cur`` needs a cutaway before it: a wardrobe change or a sharp close angle switch."""
+    if prev.type is ShotType.BROLL or cur.type is ShotType.BROLL:
+        return None
+    if not (prev.type.shows_singer and cur.type.shows_singer):
+        return None
+    prev_states = _palate_wardrobe_states(manifest, prev)
+    for cid, state in _palate_wardrobe_states(manifest, cur).items():
+        before = prev_states.get(cid)
+        if cid in prev_states and before and state and before != state:
+            return "wardrobe"
+    if (
+        _effective_framing(prev) in _CLOSE_FRAMINGS
+        and _effective_framing(cur) in _CLOSE_FRAMINGS
+        and manifest.resolve_character_id(prev.character)
+        == manifest.resolve_character_id(cur.character)
+        and _sharp_angle_switch(prev, cur)
+    ):
+        return "angle"
+    return None
+
+
+def _palate_media_locked(shot: Shot) -> bool:
+    """Shots whose motion is pinned to their full span (driving/previz video, first-last frame)."""
+    return bool(
+        shot.driving_video
+        or shot.previz_video
+        or shot.end_frame_path
+        or shot.requires_first_last_frame
+    )
+
+
+def _palate_cleanser_shot(
+    manifest: Manifest, donor: Shot, start: float, end: float, shot_id: str
+) -> Shot:
+    """An uninhabited cutaway of ``donor``'s set, built from an allow-list of its fields."""
+    framing = Framing.MEDIUM_CLOSE if end - start < _PALATE_WIDE_MIN_SECONDS else Framing.MEDIUM
+    # Built from an allow-list, never copied: the cutaway must not inherit the singer shot's
+    # lyrics, end-frame lock, SFX, raw prompt override, vocal dynamics or review state.
+    shot = Shot(
+        id=shot_id,
+        index=donor.index,
+        start=start,
+        end=end,
+        num_frames=donor.num_frames,
+        type=ShotType.BROLL,
+        framing=framing,
+        section=donor.section,
+        setting=donor.setting,
+        chapter_id=donor.chapter_id,
+        intensity=donor.intensity,
+        palette_mode=donor.palette_mode,
+        is_flashback=donor.is_flashback,
+        visual_setup=donor.visual_setup,
+        still_prompt="",
+        motion_prompt="",
+        audio_slice=AudioSlice(
+            path=f"assets/audio_slices/{shot_id}.wav",
+            start=round(start, 3),
+            end=round(end, 3),
+            head_handle=0.0,
+        ),
+        still=AssetState(attempts_allowed=donor.still.attempts_allowed),
+        video=AssetState(attempts_allowed=donor.video.attempts_allowed),
+    )
+    cast_for_guards = manifest.characters or (
+        {"_solo": manifest.character} if manifest.character.name else {}
+    )
+    apply_rule_based_cutaway(
+        shot, manifest.visual_bible, preferred_framing=framing, characters=cast_for_guards
+    )
+    # update_shot_spec keeps shot.framing and the rendered prompts in step with the spec.
+    update_shot_spec(shot, framing=framing, is_tight_insert=False)
+    return shot
+
+
+def _palate_donor_ok(shot: Shot, target: float) -> bool:
+    floor = _PALATE_LIPSYNC_FLOOR_SECONDS if shot.type is ShotType.LIPSYNC else 1.0
+    return (
+        not shot.user_locked_type
+        and not _is_hook_section(shot.section)
+        and not shot.coverage_group
+        and not _palate_media_locked(shot)
+        and shot.duration >= target + floor
+    )
+
+
+def _insert_palate_cleansers(manifest: Manifest, config: ProjectConfig, analysis: Analysis) -> int:
+    """Insert a short b-roll cutaway at hard transitions (wardrobe change, sharp angle switch).
+
+    The cutaway is carved out of a neighbor so total duration and every other cut stay put:
+    the tail of the previous shot when it is a non-lip-sync performance (no singing lost),
+    otherwise the head of the next shot (a lip-sync shot keeps at least 2s). The cut snaps to a
+    beat and leaves the donor at least 1s. Only contiguous hard cuts qualify: chained
+    (``continue``) shots, blend/flash transitions, chorus/hook shots, creator-locked and
+    coverage shots, and shots pinned to driving/previz video or first-last frames are skipped.
+    Conversion stops at ``palate_cleanser_max_share`` of the song and never pushes b-roll past
+    ``max_broll_share``. Timed lyrics are re-read for the shortened shot.
+    """
+    planning = config.planning
+    song = max(0.0, analysis.duration)
+    budget = max(0.0, planning.palate_cleanser_max_share) * song
+    broll_cap = (
+        planning.max_broll_share * song if planning.max_broll_share is not None else float("inf")
+    )
+    broll_used = sum(s.duration for s in manifest.shots if s.type is ShotType.BROLL)
+    target = planning.palate_cleanser_seconds
+    timed_lyrics = any(line.start is not None for line in analysis.lyric_lines)
+    taken_ids = {s.id for s in manifest.shots}
+    created: list[Shot] = []
+    used = 0.0
+    out: list[Shot] = []
+    shots = manifest.shots
+    for idx, cur in enumerate(shots):
+        prev = out[-1] if out else None
+        if (
+            prev is None
+            or idx == 0
+            or abs(prev.end - cur.start) > 1e-3
+            or cur.continuity is ContinuityMode.CONTINUE
+            or (cur.transition_in not in (None, "", "cut"))
+            or _palate_trigger(manifest, prev, cur) is None
+        ):
+            out.append(cur)
+            continue
+        from_prev = prev.type is ShotType.PERFORMANCE and _palate_donor_ok(prev, target)
+        donor = prev if from_prev else cur
+        if not from_prev and not _palate_donor_ok(cur, target):
+            out.append(cur)
+            continue
+        if from_prev:
+            lo, hi = donor.end - target, donor.end - 1.0
+            beats = [b for b in analysis.beats if lo - 1e-6 <= b <= hi]
+            start, end = (min(beats) if beats else lo), donor.end
+        else:
+            lo, hi = donor.start + 1.0, donor.start + target
+            beats = [b for b in analysis.beats if lo <= b <= hi + 1e-6]
+            start, end = donor.start, (max(beats) if beats else hi)
+        length = end - start
+        if used + length > budget + 1e-6 or broll_used + length > broll_cap + 1e-6:
+            out.append(cur)
+            continue
+        base_id = f"{cur.id}_pc"
+        shot_id, n = base_id, 2
+        while shot_id in taken_ids:
+            shot_id, n = f"{base_id}{n}", n + 1
+        shot_id = validate_safe_id(shot_id, "shot id")
+        taken_ids.add(shot_id)
+        pc = _palate_cleanser_shot(manifest, donor, start, end, shot_id)
+        if from_prev:
+            _recompute_shot_timing(prev, prev.start, start, config.video, analysis.duration)
+        else:
+            _recompute_shot_timing(cur, end, cur.end, config.video, analysis.duration)
+            pc.transition_in = cur.transition_in
+            cur.transition_in = None
+        # The boundary now belongs to the cutaway; cur no longer follows its old neighbor,
+        # so it must not reframe from or chain against an uninhabited b-roll plate.
+        cur.continuity = ContinuityMode.CUT
+        if timed_lyrics:
+            donor.lyrics = _lyrics_between(analysis, donor.start, donor.end)
+        out.extend([pc, cur])
+        created.append(pc)
+        used += length
+        broll_used += length
+        log.debug("Palate cleanser %s (%.2fs, from %s)", shot_id, length, donor.id)
+    if created:
+        for i, shot in enumerate(out):
+            shot.index = i
+        for pc in created:
+            _recompute_shot_timing(pc, pc.start, pc.end, config.video, analysis.duration)
+        manifest.shots = out
+    return len(created)
 
 
 def _clean_companion_character_name(raw_name: str) -> str:
@@ -5749,8 +6246,10 @@ def _direct_shots(
     voice_map: dict[str, str] | None = None,
     style_text: str = "",
     solo_vocals: bool | None = None,
+    lyrics_text: str = "",
+    polyphonic_guard_active: bool | None = None,
     prompt_event_sink: PromptEventSink | None = None,
-) -> None:
+) -> int:
     effective_solo_vocals = (
         solo_vocals
         if solo_vocals is not None
@@ -5779,6 +6278,27 @@ def _direct_shots(
     )
     broll_limit_dur = (max_broll_cfg * total_plan_dur) if max_broll_cfg is not None else None
     no_empty_cutaways = broll_limit_dur is not None and broll_limit_dur <= 0.0
+    poly_spans = (
+        _polyphonic_vocal_spans(analysis, lyrics_text)
+        if config.planning.video_style is VideoStyle.LIPSYNC
+        else []
+    )
+    enforce_polyphony = (
+        polyphonic_guard_active
+        if (
+            config.planning.video_style is VideoStyle.LIPSYNC
+            and poly_spans
+            and polyphonic_guard_active is not None
+        )
+        else (
+            _should_enforce_polyphonic_demotion(
+                manifest.shots, analysis, poly_spans, lyrics_text=lyrics_text
+            )
+            if config.planning.video_style is VideoStyle.LIPSYNC and poly_spans
+            else False
+        )
+    )
+    polyphonic_backstop_demoted = 0
     size = config.llm.shots_per_request if llm else max(1, len(manifest.shots))
     creative_by_id: dict[str, ShotCreative] = {}
     unavailable_exc: LLMUnavailableError | None = None
@@ -5894,7 +6414,30 @@ def _direct_shots(
                 shot.character_wardrobes = {}
                 continue
             if not manifest.characters:
+                if (
+                    shot.type is ShotType.LIPSYNC
+                    and config.planning.palate_cleanser
+                    and config.planning.video_style is not VideoStyle.VISUAL
+                    and _anchor_hero_vocal_angle(
+                        shot,
+                        config.planning.hero_vocal_max_extreme_angle_seconds,
+                        is_duet=False,
+                    )
+                ):
+                    log.info("%s: hero vocal anchored to a frontal/three-quarter view", shot.id)
                 shot.singers = []
+                if enforce_polyphony and shot.type is ShotType.LIPSYNC:
+                    other_lipsync = any(
+                        s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                    )
+                    if reconcile_polyphonic_solo_lipsync_shot(
+                        shot,
+                        analysis=analysis,
+                        poly_spans=poly_spans,
+                        has_other_lipsync=other_lipsync,
+                        lyrics_text=lyrics_text,
+                    ):
+                        polyphonic_backstop_demoted += 1
                 shot.wardrobe = wardrobe.assign(
                     item.wardrobe if item else None,
                     shot.id,
@@ -5990,6 +6533,26 @@ def _direct_shots(
                 if mentioned_id not in visible_ids:
                     visible_ids.append(mentioned_id)
 
+            if (
+                shot.type is ShotType.LIPSYNC
+                and config.planning.palate_cleanser
+                and config.planning.video_style is not VideoStyle.VISUAL
+            ):
+                duet_vocal = is_together or (
+                    not enforced_singers
+                    and len(visible_ids) >= 2
+                    and bool(
+                        _TOGETHER_PROMPT_RE.search(f"{shot.still_prompt} {shot.motion_prompt}")
+                    )
+                )
+                if _anchor_hero_vocal_angle(
+                    shot,
+                    config.planning.hero_vocal_max_extreme_angle_seconds,
+                    is_duet=duet_vocal,
+                ):
+                    # Before the non-facial demotion below: an anchored hero take is facial again.
+                    log.info("%s: hero vocal anchored to a frontal/three-quarter view", shot.id)
+
             if shot.type is ShotType.LIPSYNC:
                 other_lipsync = any(
                     s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
@@ -6075,6 +6638,22 @@ def _direct_shots(
                             shot.requires_audio_input = False
                         else:
                             visible_ids = [primary_id]
+                    if (
+                        enforce_polyphony
+                        and shot.type is ShotType.LIPSYNC
+                        and len(shot.singers) <= 1
+                    ):
+                        other_lipsync = any(
+                            s is not shot and s.type is ShotType.LIPSYNC for s in manifest.shots
+                        )
+                        if reconcile_polyphonic_solo_lipsync_shot(
+                            shot,
+                            analysis=analysis,
+                            poly_spans=poly_spans,
+                            has_other_lipsync=other_lipsync,
+                            lyrics_text=lyrics_text,
+                        ):
+                            polyphonic_backstop_demoted += 1
             else:
                 shot.singers = []
 
@@ -6180,6 +6759,15 @@ def _direct_shots(
         creative_by_id,
         synthetic_ids=split_companion_ids,
     )
+    if (
+        config.planning.palate_cleanser
+        and config.planning.video_style is not VideoStyle.VISUAL
+        and analysis is not None
+    ):
+        # Before role inference and prompt repair/lint, so the cutaways get both.
+        inserted = _insert_palate_cleansers(manifest, config, analysis)
+        if inserted:
+            log.info("Palate cleansers: %d cutaway(s) inserted.", inserted)
     has_anchors = bool(manifest.character.default_reference or manifest.characters)
     for shot in manifest.shots:
         if shot.type is ShotType.LIPSYNC:
@@ -6237,6 +6825,7 @@ def _direct_shots(
         log.info("Camera 180-degree axis auto-repaired: %s", repair_note)
     for warning in check_axis_continuity(manifest.shots):
         log.warning("Camera 180-degree axis: %s", warning)
+    return polyphonic_backstop_demoted
 
 
 def _motion_summary(motion_prompt: str, max_chars: int = 96) -> str:
@@ -7171,8 +7760,52 @@ def reconcile_empty_scene_lipsync_shot(
     shot.character_wardrobes = {}
     shot.lock_mouth = False
     shot.requires_audio_input = False
-    update_shot_spec(shot, face_visibility=FaceVisibilityMode.NONE, mouth_state=MouthStateMode.NONE)
+    update_shot_spec(
+        shot,
+        face_visibility=FaceVisibilityMode.NONE,
+        mouth_state=MouthStateMode.NONE,
+        smile_intended=None,
+    )
     reconcile_shot_framing_from_prompt(shot, lipsync_widest=None, raw_still=check_still)
+    return True
+
+
+def reconcile_polyphonic_solo_lipsync_shot(
+    shot: Shot,
+    *,
+    analysis: Analysis | None = None,
+    poly_spans: Sequence[TimeSpan] | None = None,
+    has_other_lipsync: bool = True,
+    lyrics_text: str = "",
+) -> bool:
+    """Backstop: demote a solo ``LIPSYNC`` shot on a polyphonic window to ``PERFORMANCE``.
+
+    Preserves ``LIPSYNC`` when ``user_locked_type`` is True, when 2+ singers are assigned
+    (duet two-shot), or when ``has_other_lipsync`` is False so a vocal track never drops to
+    zero lip-sync shots.
+    """
+    if (
+        shot.type is not ShotType.LIPSYNC
+        or not has_other_lipsync
+        or shot.user_locked_type
+        or len(shot.singers) >= 2
+    ):
+        return False
+    spans = poly_spans if poly_spans is not None else _polyphonic_vocal_spans(analysis, lyrics_text)
+    poly_overlap, poly_shot_ratio, _poly_sung_ratio, is_poly = _shot_polyphony_metrics(
+        shot, analysis, spans
+    )
+    if not is_poly:
+        return False
+    log.info(
+        "%s: backstop demoting solo LIPSYNC shot to mouth-locked PERFORMANCE due to vocal "
+        "polyphony (overlap=%.2fs, %.0f%% of shot)",
+        shot.id,
+        poly_overlap,
+        100.0 * poly_shot_ratio,
+    )
+    _demote_shot_for_polyphony(shot)
+    reconcile_shot_framing_from_prompt(shot, lipsync_widest=None)
     return True
 
 
@@ -8185,6 +8818,7 @@ def _apply_creative(
         creative.background_crowd_receding
         and allows_receding_rear_crowd(shot.type, parsed_vis, parsed_angle, shot.ots_shoulder or "")
     )
+    smile_intended = creative.smile_intended if shot.type.shows_singer else None
     update_shot_spec(
         shot,
         framing=chosen_framing,
@@ -8194,6 +8828,7 @@ def _apply_creative(
         still_scene=clean_still_scene,
         motion_action=clean_motion_action,
         diegetic_text=creative.diegetic_text,
+        smile_intended=smile_intended,
         is_tight_insert=is_tight_insert,
         background_crowd_receding=background_crowd_receding,
     )
@@ -9722,6 +10357,14 @@ def _collect_shot_musical_cues(shot: Shot, analysis: Analysis | None) -> _ShotCu
             ):
                 in_fatigue_zone = True
                 _add("fatigue_zone_escalation: perspective flip and setup shift")
+
+    if shot.type is ShotType.PERFORMANCE:
+        poly_spans = _polyphonic_vocal_spans(analysis)
+        if poly_spans and _shot_polyphony_metrics(shot, analysis, poly_spans)[3]:
+            _add(
+                "vocal_polyphony: overlapping voices — stage physical performance, "
+                "reaction, or wide movement with mouth closed"
+            )
 
     belt_ov = regime_overlap["belt"]
     whisper_ov = regime_overlap["whisper"]
