@@ -81,6 +81,7 @@ _XFADE_MAP = {
     "dip_black": "fadeblack",
 }
 _MIN_STATIC_MICRO_PUSH_FRAMES = 12
+_STATIC_MICRO_PUSH_SUPERSAMPLE = 4
 _FPS_EXPR_RE = re.compile(r"^[1-9]\d*(?:/[1-9]\d*)?$")
 _SAME_SET_MAX_MATRIX_DEVIATION = 0.14
 _SAME_SET_MAX_BIAS = 0.08
@@ -273,7 +274,12 @@ def static_micro_push_filter(
         return None
     clamped = max(0.0, min(0.10, float(push)))
     denom = max(1, frames - 1)
+    # zoompan crops at whole-pixel x/y, so a slow push on a native-size frame steps and shakes
+    # (~1.6 px frame-to-frame at 720p). Supersampling first gives the crop sub-pixel precision
+    # (~0.4 px at 4x); 2x keeps 4K inputs within FFmpeg's 16384 px frame limit.
+    supersample = _STATIC_MICRO_PUSH_SUPERSAMPLE if max(width, height) <= 2048 else 2
     return (
+        f"scale={width * supersample}:{height * supersample}:flags=bicubic,"
         f"zoompan=z='1+{clamped:.4f}*0.5*(1-cos(PI*min(on/{denom},1)))':d=1:"
         f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
         f"s={width}x{height}:fps={fps_expr},setsar=1"

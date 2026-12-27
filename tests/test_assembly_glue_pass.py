@@ -1099,3 +1099,64 @@ def test_qa_adversarial_filter_inputs_rejected_cleanly() -> None:
         )  # type: ignore[arg-type]
     assert halation_filter(0.2, width=True, height=360) is None  # type: ignore[arg-type]
     assert static_micro_push_filter(0.05, frames=True, width=640, height=360, fps_expr="24") is None  # type: ignore[arg-type]
+
+
+def _push_blob_track(tmp_path: Path, vf: str, *, width: int = 640, height: int = 360) -> np.ndarray:
+    """Render a static off-centre Gaussian blob through ``vf``; return its per-frame centroid."""
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float64)
+    cx0, cy0 = width * 0.2, height * 0.25
+    blob = np.exp(-(((xx - cx0) ** 2) + ((yy - cy0) ** 2)) / (2.0 * 6.0**2))
+    img = np.clip(blob * 255.0, 0, 255).astype(np.uint8)
+    still = tmp_path / "blob.png"
+    Image.fromarray(np.stack([img] * 3, axis=-1)).save(still)
+    out = tmp_path / "push.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            str(still),
+            "-frames:v",
+            "48",
+            "-vf",
+            f"{vf},format=gray",
+            "-c:v",
+            "ffv1",
+            str(out),
+        ],
+        check=True,
+    )
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width).astype(np.float64)
+    weights = frames.sum(axis=(1, 2))
+    return np.stack(
+        [(frames * xx).sum(axis=(1, 2)) / weights, (frames * yy).sum(axis=(1, 2)) / weights],
+        axis=1,
+    )
+
+
+@needs_ffmpeg
+def test_static_micro_push_moves_smoothly_without_integer_crop_jitter(tmp_path: Path) -> None:
+    # Review fix: zoompan crops at whole pixels, so an unsupersampled slow push steps back and
+    # forth. The supersampled filter must move an off-centre point outward monotonically.
+    vf = static_micro_push_filter(0.04, frames=48, width=640, height=360, fps_expr="24")
+    assert vf is not None and vf.startswith("scale=2560:1440:flags=bicubic,zoompan=")
+    track = _push_blob_track(tmp_path, vf)
+    steps = np.diff(track, axis=0)
+    # The blob sits up-left of centre, so a push-in moves it further up-left every frame.
+    # (Measured: supersampled max backward step ~0.07 px, step-to-step change ~0.28 px.)
+    assert np.all(steps[:, 0] <= 0.1) and np.all(steps[:, 1] <= 0.1)
+    assert float(np.abs(np.diff(steps, axis=0)).max()) < 0.4
+
+    naive = vf.split(",", 1)[1]
+    naive_steps = np.diff(_push_blob_track(tmp_path, naive), axis=0)
+    # The un-supersampled crop jitters (~1.0 px step-to-step change on the same input).
+    assert float(np.abs(np.diff(naive_steps, axis=0)).max()) > 0.6
