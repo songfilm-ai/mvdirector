@@ -41,6 +41,7 @@ _CHECK_ORDER = [
     "vision_spec",
     "vision_artifacts",
     "vision_character",
+    "hand_anatomy_crop",
 ]
 
 

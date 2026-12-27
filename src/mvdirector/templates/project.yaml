@@ -137,8 +137,10 @@ planning:
   allow_multicut_shots: false    # allow the planner to emit multi-angle montage cuts (allow_cuts)
   # audit_composed_prompts: log  # off (default) | log | rewrite: LLM-extract claims from composed prompts, flag contradictions
   lipsync_widest_framing: medium_close  # close_up | medium_close | medium | wide (widest framing for singing shots)
-  max_lipsync_share: 0.45        # cap on screen time the singer sings to camera: 0.7 performance,
-                                 #   0.45 hybrid, 0.2 narrative; the rest becomes cutaways (null = no cap)
+  max_lipsync_share: 0.35        # cap on screen time the singer sings to camera: 0.7 performance,
+                                 #   0.35 hybrid/narrative (default), 0.2 story-first (null = no cap)
+  cap_sustained_lipsync: true    # cut away after sustained_lipsync_max_seconds on long held notes
+  sustained_lipsync_max_seconds: 2.5  # max frontal lip-sync hold (1.0-6.0s) before cutting away on sustained notes
   audio_listen: auto             # auto | always | never: run a 1-call Gemini MP3 listen when planner is text-only
   max_props: 3                   # max recurring hero props in the visual bible (0-30)
   opening_seconds: 8.0           # seconds from song start treated as the opening hook window (0 disables)

@@ -45,6 +45,7 @@ METRIC_CONFIG: dict[str, tuple[str, bool]] = {
         True,
     ),
     "cross_shot_score": ("qc.cross_shot_hard_min", True),
+    "min_hand_score": ("qc.image.hand_crop_hard_min", True),
 }
 # Measurements with no threshold to fit: dimensions, lags, and advisory telemetry.
 _IGNORED_METRICS = {
@@ -71,6 +72,8 @@ _IGNORED_METRICS = {
     "structural_defect",
     "frame1_defect",
     "cross_shot_outliers",
+    "hand_crops_checked",
+    "hand_crops_failed",
 }
 
 

@@ -163,7 +163,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     2. Eyelines & blink physics: dead glassy stare, asymmetric/desynchronized blinks, drifting
        pupils, or wandering gaze.
     3. Contact physics, footing & biomechanics: feet, hands, or props hovering, sliding, or clipping
-       through floors, tables, rails, or fingers without weight transfer; physically impossible or
+       through floors, tables, rails, or fingers without weight transfer; hands, fingers, or tools
+       hovering or gliding across musical instrument keys, strings, drums, or mechanical controls
+       without physically depressing or engaging them; physically impossible or
        absurd footing where a walking/standing subject is perched ON TOP OF a narrow railing,
        handrail, guardrail, or thin elevated parapet edge instead of grounded on the floor, deck,
        or walkway beside it (unless the specification explicitly asks for balancing on a ledge);
@@ -204,7 +206,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
        a b-roll cutaway. Do not penalize normal camera-edge framing crops.
    10. Mirror & reflection consistency: when a mirror or reflective surface shows a subject, the
        reflection contradicts the foreground subject's pose, raised/lowered arms or hands,
-       facing, clothing, or identity (ignore normal optical left-right mirror reversal).
+       facing, clothing, or identity (ignore normal optical left-right mirror reversal), or on
+       video clips the reflection's hand, arm, head, or gaze movement lags behind or moves
+       independently of the foreground performer across frames 2 -> N.
    11. Unprompted living beings: prominent or foreground animals, pets, birds, or extra people
        that the specification does not ask for, and cloned crowd poses where background figures
        repeat the identical pose, outfit, or face (do NOT penalize deliberate
@@ -222,6 +226,10 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
    14. Close-up face seams (close-up and medium close-up only): a vertical seam or symmetry split
        down the center of the face, white or grey smudges under the nose or along the lip line,
        or eye color or iris shape drifting from the reference.
+   15. Pause-test hand structure: fused featureless "bread-roll" fingers lacking distinct knuckles
+       or nail beds, thumb-only/stub hands missing remaining fingers, wrong-side thumbs,
+       fingernails rendered on the palm side, or unnaturally elongated/cramped finger grips
+       (inspect especially closely on stylized or non-human characters).
     A single subtle tell warrants noting; a severe tell (teeth collapse, contact clipping or
     hovering, impossible footing on top of a narrow railing/parapet, unnatural liquid stream
     pouring from face/chin, shadow pop, extra or vanishing handheld prop, prop-to-prop or
@@ -229,7 +237,9 @@ _FORENSIC_TELLS_RUBRIC = """  * Cluster-of-Tells Forensic Rubric — inspect exp
     duplication of a singular focal prop, wrong/severely malformed focal prop geometry, implausible
     prop scale, extra deformed figure in b-roll, chirality flip, incomplete/gutted vehicle or
     impossible physical containment, impossible vehicle light/steering or backward neck/joint
-    orientation, mirror-reflection pose/identity mismatch, a prominent or foreground unprompted
+    orientation, mirror-reflection pose/identity mismatch or reflection motion lag,
+    pause-test hand-anatomy defect (fused/featureless fingers, palm-side nails, wrong-side thumb,
+    or cramped/unnatural grip), a prominent or foreground unprompted
     animal or extra person, a human body part replacing a described non-human one, or a
     center-face seam) or a cluster of 2+ simultaneous tells MUST be named in 'issues' and
     penalized clearly in artifact_free (<= 0.40) or character_match."""
@@ -531,7 +541,9 @@ Describe concretely:
   contact hovering/clipping, lockstep crowds, shadow pops, waxy plastic skin, extra handheld props,
   prop-to-prop fusion, unrequested prop duplication, implausible prop scale, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors/wheels/halves or
-  floating seats outside a vehicle), or mirror-reflection pose/identity mismatches, plus
+  floating seats outside a vehicle), mirror-reflection pose/identity mismatches or reflection
+  motion lag, or pause-test hand-anatomy defects (fused/featureless fingers lacking knuckles,
+  palm-side nails, wrong-side thumbs, stub hands, or cramped/unnatural grips), plus
   any typography overlaid on the picture (title cards, opening credits, subtitles, captions, logos,
   watermarks) even when it is clean and legible. Say for each piece of text whether it is overlaid
   on the picture, inherited from the REFERENCE SET PLATE (when a set plate image is provided—such
@@ -581,8 +593,10 @@ Score from 0 to 1:
   of a singular focal prop, wrong/severely malformed focal prop geometry, grossly implausible prop
   scale, extra deformed figures in b-roll, chirality flips,
   incomplete/gutted vehicles or impossible physical containment (missing doors, wheels, or halves
-  unless explicitly requested; detached/floating seats outside a cabin), or mirror-reflection
-  pose/identity mismatches. Any observed overlaid typography (title cards, opening credits,
+  unless explicitly requested; detached/floating seats outside a cabin), mirror-reflection
+  pose/identity mismatches or reflection motion lag, or pause-test hand-anatomy defects
+  (fused/featureless fingers, palm-side nails, wrong-side thumbs, or cramped/unnatural grips). Any
+  observed overlaid typography (title cards, opening credits,
   subtitles, captions, logos, watermarks), even clean and legible, MUST score artifact_free <= 0.2
   unless the specification explicitly asks for text. Background signage, posters, whiteboards,
   displays, or fixtures reported as inherited from the REFERENCE SET PLATE are physical location
@@ -1128,6 +1142,115 @@ Compare TILE 2..N against TILE 1 (ANCHOR) and each other for REAL physical scale
 - 'character_scale': a character's stature shifting sharply vs doorway, furniture, or co-stars.
 List only genuine outliers using the EXACT shot_id from the tile banner. If all tiles stay coherent,
 return consistent=true, score >= 0.85, and outliers=[]."""
+
+
+class HandCropVerdict(BaseModel):
+    """Structured 4-point pause-test anatomy trace for one native-resolution hand crop."""
+
+    model_config = ConfigDict(extra="ignore")
+    hand_visible: bool = True
+    handedness: Literal["left", "right", "unclear"] = "unclear"
+    surface: Literal["palm", "back", "side", "unclear"] = "unclear"
+    finger_count: int | None = Field(default=None, ge=0, le=12)
+    thumb_and_fingers_valid: bool = True
+    nails_and_knuckles_valid: bool = True
+    natural_grip: bool = True
+    passed: bool = True
+    score: float = Field(default=1.0, ge=0.0, le=1.0)
+    issue: str = ""
+    fix: str = ""
+
+    @field_validator("handedness", mode="before")
+    @classmethod
+    def _coerce_handedness(cls, value: Any) -> str:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("left", "right", "unclear"):
+                return norm
+        return "unclear"
+
+    @field_validator("surface", mode="before")
+    @classmethod
+    def _coerce_surface(cls, value: Any) -> str:
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("palm", "back", "side", "unclear"):
+                return norm
+        return "unclear"
+
+    @field_validator("finger_count", mode="before")
+    @classmethod
+    def _coerce_finger_count(cls, value: Any) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            iv = int(round(float(value)))
+            return iv if 0 <= iv <= 12 else None
+        return None
+
+    @field_validator("score", mode="before")
+    @classmethod
+    def _validate_score(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("score must be a finite number in [0, 1], not a boolean")
+        fval = float(value)
+        if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+            raise ValueError(f"score {fval!r} must be a finite number in [0, 1]")
+        return fval
+
+    @field_validator("issue", "fix", mode="before")
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        text = str(value)
+        # Strip non-whitespace ASCII control characters (e.g. NUL, ESC).
+        text = "".join(ch if (ch >= " " and ch != "\x7f") or ch in "\t\n\r" else " " for ch in text)
+        return text
+
+    @field_validator("issue", "fix", mode="after")
+    @classmethod
+    def _truncate_text(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if len(cleaned) <= _MAX_IDENTITY_REASON_CHARS:
+            return cleaned
+        return cleaned[: _MAX_IDENTITY_REASON_CHARS - 1].rstrip() + "…"
+
+
+class HandCropBatchVerdict(BaseModel):
+    """Batched pause-test hand anatomy verdicts matching each numbered hand crop in order."""
+
+    model_config = ConfigDict(extra="ignore")
+    verdicts: list[HandCropVerdict] = Field(default_factory=list)
+
+
+_HAND_CROP_BATCH_SYSTEM = """\
+You are a strict hand-anatomy QC auditor performing a 100%-zoom pause test on cropped hands from
+a still frame before it enters video generation.
+
+You receive N numbered full-resolution HAND crops (HAND 1 .. HAND N). Trace EVERY hand
+independently and return a 'verdicts' list of length N in exact order (index 0 = HAND 1, etc.).
+Inspect the centered primary hand in each crop; ignore partially visible adjacent hands at crop
+edges. If a crop is a detector false positive containing no actual hand (e.g. fabric, collar,
+hair, or prop only), set 'hand_visible' to false and 'passed' to true.
+
+For each visible hand, trace all four anatomical checks:
+1. handedness: which hand is it ('left', 'right', or 'unclear').
+2. surface: are we seeing the 'palm', the 'back', 'side', or 'unclear'.
+3. thumb_and_fingers_valid & finger_count: verify the thumb sits on the anatomically correct side
+   with natural finger count (1 thumb + 4 fingers when fully visible; naturally occluded fingers
+   behind an object or curl are fine — NEVER fail normal occlusion, ONLY fail extra fingers,
+   thumb-only/stub hands missing the rest of the hand, or wrong-side thumbs).
+4. nails_and_knuckles_valid & natural_grip: check for distinct joints/knuckles and realistic grip
+   or surface contact. Nails must appear ONLY on the back of fingers (NEVER on palm pads). Fail
+   smooth featureless 'bread-roll' or melted/fused fingers lacking knuckles/structure, cramped or
+   impossibly twisted grips, or objects fused through fingers. Exempt gloved/mittened hands and
+   deep backlit silhouettes from requiring visible bare-skin nails or knuckles (still check clean
+   finger separation and silhouette contour).
+
+Set 'passed' to false and score <= 0.40 whenever thumb_and_fingers_valid, nails_and_knuckles_valid,
+or natural_grip fails on a visible hand. Keep 'issue' concrete and 'fix' a short affirmative
+repair instruction."""
 
 
 MAX_UNAVAILABLE_IN_A_ROW = 3
@@ -1788,10 +1911,13 @@ def hero_prop_rubric(names: Sequence[str]) -> str:
     """Silhouette and scale consistency audit against attached prop references."""
     return (
         f"Hero prop continuity ({', '.join(names)}): compare each against its attached prop "
-        "REFERENCE image, if one is attached. Its silhouette, proportions, scale relative to the "
-        "performer and the surface it rests on must match; only the state named in the "
+        "REFERENCE image (if attached) AND against hand/body proportions appropriate to the "
+        "project's visual style. Its silhouette, proportions, scale relative to human "
+        "hands/performer, and resting surface must match; only the state named in the "
         "specification may change. List in 'prop_drift' the name of each hero prop whose "
-        "geometry, scale or support was reinvented (empty when consistent or not attached)."
+        "geometry, scale or support was reinvented or drawn implausibly oversized/undersized "
+        "next to hands or body (empty when consistent). Scale that is deliberately stylized or "
+        "exaggerated to match the project's look is not drift."
     )
 
 
@@ -1973,6 +2099,42 @@ class VisionJudge:
         if len(batch.verdicts) != len(face_crops):
             raise LLMError(
                 f"Expected {len(face_crops)} face identity verdicts, got {len(batch.verdicts)}"
+            )
+        self.record_success()
+        return list(batch.verdicts)
+
+    def judge_hand_crops(
+        self, hand_crops: Sequence[np.ndarray], *, stylized: bool = False
+    ) -> list[HandCropVerdict]:
+        """Trace native-resolution cropped hands in one batched VLM call."""
+        if not hand_crops:
+            return []
+        content: list[dict[str, Any]] = []
+        if stylized:
+            content.append(
+                text_block(
+                    "Note: this character is stylized or non-human; allow stylized material "
+                    "texture while still enforcing clean finger separation, correct thumb side, "
+                    "and consistent non-fused digit anatomy."
+                )
+            )
+        for idx, crop in enumerate(hand_crops, start=1):
+            content += [
+                text_block(f"HAND {idx}:"),
+                image_block(crop, detail="high", max_side=2048),
+            ]
+        batch = call_complete_json(
+            self._llm,
+            system=_HAND_CROP_BATCH_SYSTEM,
+            content=content,
+            schema=HandCropBatchVerdict,
+            cache_system=True,
+            max_tokens=max(512, 220 * len(hand_crops)),
+            reasoning_effort="none",
+        )
+        if len(batch.verdicts) != len(hand_crops):
+            raise LLMError(
+                f"Expected {len(hand_crops)} hand crop verdicts, got {len(batch.verdicts)}"
             )
         self.record_success()
         return list(batch.verdicts)

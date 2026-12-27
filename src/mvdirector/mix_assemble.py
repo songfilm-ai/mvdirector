@@ -1104,7 +1104,9 @@ def assemble_mix(
     reused_count = 0
     concat_entries: list[str] = []
 
+    video_seconds = 0.0
     for plan in plans:
+        video_seconds += plan.frames / float(plan.fps)
         if plan.is_cached:
             reused_count += 1
             log.info("Chapter %s: reusing cached segment (%s)", plan.chapter_id, plan.seg_path.name)
@@ -1193,7 +1195,11 @@ def assemble_mix(
                 "aac",
                 "-b:a",
                 "320k",
+                # -shortest alone is not reliable with stream-copied video on FFmpeg 7/8; the
+                # exact video length caps the output deterministically.
                 "-shortest",
+                "-t",
+                f"{video_seconds:.6f}",
                 "-movflags",
                 "+faststart",
                 str(out_part.resolve()),
