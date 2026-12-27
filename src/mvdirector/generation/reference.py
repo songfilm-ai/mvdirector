@@ -52,6 +52,12 @@ from mvdirector.planning import prompts
 from mvdirector.planning.segmenter import frames_for
 from mvdirector.planning.wardrobe import compute_state_sheet_negative_terms
 from mvdirector.project import Project, require_safe_id
+from mvdirector.qc.vision import (
+    MAX_AUDIT_SOURCE_PHOTOS as MAX_AUDIT_SOURCE_PHOTOS,
+)
+from mvdirector.qc.vision import (
+    validate_audit_source_photos,
+)
 from mvdirector.store import atomic_write, path_is_file
 
 if TYPE_CHECKING:
@@ -1475,11 +1481,13 @@ def audit_reference_sheet(
     state_id: str | None = None,
     layout: str = "row",
     min_score: float = 0.70,
+    source_photos: Sequence[Path] | None = None,
 ) -> tuple[bool, VisionVerdict]:
-    """Audit a candidate multi-panel character reference sheet for cross-panel continuity.
+    """Audit a candidate character reference sheet for cross-panel and source-photo continuity.
 
     Catches headwear/hood contradictions (e.g. hood up on profile panels and off on front/close-up
-    panels), mismatched accessories, garment-layer drift, and panel artifacts before locking.
+    panels), mismatched accessories, garment-layer drift, panel artifacts, and (when uploaded
+    ``source_photos`` are supplied) facial identity drift against the ground-truth source photo(s).
     """
     if (
         isinstance(min_score, bool)
@@ -1495,15 +1503,21 @@ def audit_reference_sheet(
         raise ConfigError(f"Refusing to audit symlinked reference sheet: {sheet_path}")
     if not path_is_file(sheet_path):
         raise ConfigError(f"Reference sheet image not found: {sheet_path}")
-    # Verify the candidate is a real, decodable image before sending bytes to an external LLM.
-    load_rgb_candidate(sheet_path, "Reference sheet")
+    # Verify the candidate and any source photos are real, decodable images before calling an LLM.
+    load_rgb_candidate(sheet_path, "Reference sheet").close()
+    validated_sources = validate_audit_source_photos(source_photos)
     _, character = _resolve_character(manifest, character_id)
+    judge_kwargs: dict[str, Any] = {
+        "state_id": state_id,
+        "layout": layout,
+    }
+    if validated_sources:
+        judge_kwargs["source_photos"] = validated_sources
     verdict = judge.judge_reference_sheet(
         sheet_path,
         character,
         manifest,
-        state_id=state_id,
-        layout=layout,
+        **judge_kwargs,
     )
     threshold = float(min_score)
     char_ok = verdict.character_match is None or verdict.character_match >= threshold

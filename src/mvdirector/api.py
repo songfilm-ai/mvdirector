@@ -1407,8 +1407,9 @@ def audit_reference_sheet(
     character: str | None = None,
     min_score: float = 0.70,
     llm_client: LLMClient | None = None,
+    source_photos: Sequence[Path] | None = None,
 ) -> tuple[bool, VisionVerdict]:
-    """Audit a candidate character reference sheet for cross-panel continuity before locking."""
+    """Audit a candidate character reference sheet for cross-panel and source-photo continuity."""
     project = open_project(project_dir)
     manifest = project.load_manifest()
     if llm_client is not None:
@@ -1421,6 +1422,7 @@ def audit_reference_sheet(
             state_id=state,
             layout=project.config.reference.layout,
             min_score=min_score,
+            source_photos=source_photos,
         )
     with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
         if qc_llm is None:
@@ -1434,6 +1436,7 @@ def audit_reference_sheet(
             state_id=state,
             layout=project.config.reference.layout,
             min_score=min_score,
+            source_photos=source_photos,
         )
 
 
