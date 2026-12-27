@@ -249,6 +249,12 @@ class CharacterReply(_Reply):
             "them out of invariants."
         ),
     )
+    scale_anchor: str = Field(
+        default="",
+        description=(
+            "Comparative stature/build anchor relative to doorways, furniture, or co-stars."
+        ),
+    )
     wardrobe: list[WardrobeReply] = Field(default_factory=list)
 
     @field_validator("id", mode="before")
@@ -256,7 +262,7 @@ class CharacterReply(_Reply):
     def _check_id(cls, value: object) -> str:
         return _slug_id(value, "character id", "char")
 
-    @field_validator("invariants", "hand_invariants", "name", mode="before")
+    @field_validator("invariants", "hand_invariants", "scale_anchor", "name", mode="before")
     @classmethod
     def _coerce_char_text(cls, value: object) -> object:
         return _coerce_text(value)
@@ -276,6 +282,12 @@ class SetReply(_Reply):
     description: str = Field(
         default="",
         description="Single camera vantage (interior OR exterior) and ONE fixed time of day.",
+    )
+    scale_bounds: str = Field(
+        default="",
+        description=(
+            "Spatial volume and fixed-fixture proportions relative to a standing performer."
+        ),
     )
     set_dressing: list[str] = Field(
         default_factory=list,
@@ -317,7 +329,7 @@ class SetReply(_Reply):
     def _coerce_set_weather(cls, value: object) -> object:
         return coerce_enum_value(SetWeather, value)
 
-    @field_validator("lighting", mode="before")
+    @field_validator("lighting", "scale_bounds", mode="before")
     @classmethod
     def _coerce_set_lighting(cls, value: object) -> object:
         return _coerce_text(value)
@@ -345,12 +357,21 @@ class PropReply(_Reply):
             "Affirmative physical form, materials, and scale; unmarked unless text is essential."
         ),
     )
+    scale_anchor: str = Field(
+        default="",
+        description="Comparative physical size relative to a human hand, body, or resting surface.",
+    )
     is_plural: bool = False
     sections: list[str] = Field(default_factory=list)
     states: list[PropStateReply] = Field(
         default_factory=list,
         description="Chronological looks of a transforming prop, earliest first; empty if static.",
     )
+
+    @field_validator("scale_anchor", mode="before")
+    @classmethod
+    def _coerce_prop_scale(cls, value: object) -> object:
+        return _coerce_text(value)
 
     @field_validator("id", mode="before")
     @classmethod
@@ -645,6 +666,7 @@ class BibleReply(_Reply):
     age: str = ""
     appearance: str = ""
     invariants: str = ""
+    scale_anchor: str = ""
     style: str
     is_realistic_style: bool | None = None
     palette: str
@@ -694,6 +716,7 @@ class BibleReply(_Reply):
     @field_validator(
         "appearance",
         "invariants",
+        "scale_anchor",
         "style",
         "palette",
         "lighting",
@@ -1641,6 +1664,24 @@ def direct_manifest_shots(
             lyrics_text=lyrics_text,
             solo_vocals=solo_vocals,
         )
+    if (
+        video_style is VideoStyle.LIPSYNC
+        and config.planning.cap_sustained_lipsync
+        and analysis.vocal_sustains
+    ):
+        sustain_cutaways = _cap_sustained_lipsync(
+            manifest,
+            config,
+            analysis,
+            voice_map=voice_map,
+            solo_vocals=solo_vocals,
+        )
+        if sustain_cutaways:
+            log.info(
+                "Sustained-note lip-sync cap adjusted %d shot(s) across %d held vocal span(s).",
+                sustain_cutaways,
+                len(analysis.vocal_sustains),
+            )
     if video_style is VideoStyle.LIPSYNC and config.planning.max_lipsync_share is not None:
         # After the bible and polyphonic demotion, so max_lipsync_share goes to clean
         # monophonic vocal shots rather than polyphonic windows.
@@ -2032,6 +2073,7 @@ def _write_bible(
                 appearance=item.appearance,
                 invariants=item.invariants,
                 hand_invariants=item.hand_invariants.strip(),
+                scale_anchor=item.scale_anchor.strip(),
                 wardrobe=_dedup_wardrobe(item.wardrobe),
             )
         if len(characters) > 1:
@@ -2046,6 +2088,8 @@ def _write_bible(
                 primary.wardrobe = _dedup_wardrobe(bible.wardrobe)
             if not primary.invariants and bible.invariants:
                 primary.invariants = bible.invariants
+            if not primary.scale_anchor and bible.scale_anchor:
+                primary.scale_anchor = bible.scale_anchor.strip()
             manifest.characters = characters
             manifest.primary_character = next(iter(characters))
             manifest.character = primary
@@ -2055,6 +2099,8 @@ def _write_bible(
                 single.wardrobe = _dedup_wardrobe(bible.wardrobe)
             if not single.invariants and bible.invariants:
                 single.invariants = bible.invariants
+            if not single.scale_anchor and bible.scale_anchor:
+                single.scale_anchor = bible.scale_anchor.strip()
             manifest.characters = {}
             manifest.primary_character = None
             manifest.character = single
@@ -2065,6 +2111,7 @@ def _write_bible(
                 age=bible.age.strip(),
                 appearance=bible.appearance,
                 invariants=bible.invariants,
+                scale_anchor=bible.scale_anchor.strip(),
                 wardrobe=_dedup_wardrobe(bible.wardrobe),
             )
     seen_prop_ids: set[str] = set()
@@ -2073,6 +2120,7 @@ def _write_bible(
             id=_unique_id(p.id, seen_prop_ids),
             name=p.name,
             description=p.description,
+            scale_anchor=p.scale_anchor.strip(),
             is_plural=bool(p.is_plural),
             sections=p.sections,
             states=_unique_prop_states(p.states),
@@ -2148,6 +2196,13 @@ _SHORT_HARD_CUT_HEAD_FRACTION = 0.15
 _SHORT_HARD_CUT_MIN_HEAD_SECONDS = 0.10
 
 
+def _is_section_boundary_for_handles(curr_section: str | None, next_section: str | None) -> bool:
+    """True when adjacent shots cross base song sections (ignoring ``': <singer>'`` suffixes)."""
+    a = (curr_section or "").split(":", 1)[0].strip().lower()
+    b = (next_section or "").split(":", 1)[0].strip().lower()
+    return bool(a and b and a != b)
+
+
 def _shot_handles(
     duration: float,
     handle_seconds: float,
@@ -2155,13 +2210,14 @@ def _shot_handles(
     transition_in: str | None = None,
     transition_out: str | None = None,
     default_transition: str = "cut",
+    keep_tail_handle: bool = False,
 ) -> tuple[float, float]:
     """Compute ``(head_handle, tail_handle)`` in seconds, trimming waste on short hard cuts.
 
-    Non-cut transitions (``blend``, ``flash``, ``whip``) always retain full ``handle_seconds``
-    on their active side so assembly crossfades never starve. Short hard-cut shots (< 1.5 s)
-    scale the head handle down and drop the unused tail handle to avoid generating excessive
-    throwaway frames.
+    Non-cut transitions (``blend``, ``flash``, ``whip``, ``whip_right``, ``dip_black``) and
+    section-transition boundaries always retain full ``handle_seconds`` on their active side so
+    assembly crossfades never starve. Short hard-cut shots (< 1.5 s) scale the head handle down
+    and drop the unused tail handle to avoid generating excessive throwaway frames.
     """
     base = max(0.0, float(handle_seconds))
     if base <= 0.0 or duration >= _SHORT_HARD_CUT_SECONDS:
@@ -2179,7 +2235,7 @@ def _shot_handles(
             ),
         )
     )
-    tail = base if eff_out != "cut" else 0.0
+    tail = base if (keep_tail_handle or eff_out != "cut") else 0.0
     return head, tail
 
 
@@ -2196,13 +2252,20 @@ def _timed_shots(
     )
     for index, seg in enumerate(segments):
         shot_id = f"s{index + 1:03d}"
-        next_trans = segments[index + 1].transition if index + 1 < len(segments) else "cut"
+        next_seg = segments[index + 1] if index + 1 < len(segments) else None
+        next_trans = next_seg.transition if next_seg is not None else "cut"
+        keep_tail = (
+            video.section_transition != "none"
+            and next_seg is not None
+            and _is_section_boundary_for_handles(seg.section, next_seg.section)
+        )
         head_h, tail_h = _shot_handles(
             seg.duration,
             video.handle_seconds,
             transition_in=seg.transition,
             transition_out=next_trans,
             default_transition=video.transition,
+            keep_tail_handle=keep_tail,
         )
         slice_start = max(0.0, seg.start - head_h)
         slice_end = min(analysis.duration, seg.end + tail_h)
@@ -2325,11 +2388,10 @@ def _resolve_lipsync_budget(
     gprof = genre_mod.profile_for(genre_name)
 
     default_cap = PlanningConfig.model_fields["max_lipsync_share"].default
-    if (
-        default_cap is not None
-        and abs(max_share - float(default_cap)) <= 1e-9
-        and gprof.lipsync_max_share_floor is not None
-    ):
+    is_stock_default = (
+        default_cap is not None and abs(max_share - float(default_cap)) <= 1e-9
+    ) or tuning_mod.is_legacy_default("planning.max_lipsync_share", max_share)
+    if is_stock_default and gprof.lipsync_max_share_floor is not None:
         max_share = max(max_share, gprof.lipsync_max_share_floor)
 
     verse_min_share = gprof.lipsync_verse_min_share if allow_action_performance else 0.0
@@ -3903,6 +3965,243 @@ def _palate_media_locked(shot: Shot) -> bool:
         or shot.end_frame_path
         or shot.requires_first_last_frame
     )
+
+
+def _overlapping_lyrics(analysis: Analysis, start: float, end: float, *, fallback: str = "") -> str:
+    """Return timed lyric lines overlapping ``[start, end)`` (falling back to ``fallback``)."""
+    parts = [
+        ln.text.strip()
+        for ln in analysis.lyric_lines
+        if (
+            ln.start is not None
+            and ln.end is not None
+            and min(end, ln.end) > max(start, ln.start)
+            and ln.text.strip()
+        )
+    ]
+    return " / ".join(parts) if parts else fallback
+
+
+def _cap_sustained_lipsync(
+    manifest: Manifest,
+    config: ProjectConfig,
+    analysis: Analysis,
+    *,
+    voice_map: Mapping[str, str] | None = None,
+    solo_vocals: bool = False,
+) -> int:
+    """Cap frontal ``LIPSYNC`` duration on long held vocal notes by cutting away on the tail.
+
+    For each eligible ``LIPSYNC`` shot overlapping a detected ``analysis.vocal_sustains`` span:
+    - When the shot is long enough to keep an opening articulated head (>= ``min_head``) AND a
+      sustained cutaway tail (>= ``min_tail``), splits on a beat anchored to the sustain start
+      into the opening ``LIPSYNC`` clip plus a tail cutaway (``BROLL`` if ``max_broll_share`` and
+      the 2-cutaway run guard allow, otherwise mouth-locked ``PERFORMANCE``).
+    - When the shot cannot be cleanly split but >= 65% of its duration is covered by a held note
+      (and at least one other ``LIPSYNC`` shot remains in the manifest), demotes the shot to
+      mouth-locked ``PERFORMANCE`` so the held vowel plays over expressive acting instead of a
+      stiff frontal mouth hold.
+    """
+    sustains = analysis.vocal_sustains
+    if not sustains or not manifest.shots:
+        return 0
+    planning = config.planning
+    video = config.video
+    max_hold = float(planning.sustained_lipsync_max_seconds)
+    min_head = min(
+        max_hold,
+        max(0.75, min(1.5, float(video.min_clip_seconds) * 0.75), round(max_hold * 0.6, 3)),
+    )
+    if max_hold < 1.5:
+        min_head = min(max_hold, max(0.75, round(max_hold * 0.6, 3)))
+    min_tail = max(1.5, float(video.broll_min_clip_seconds or 1.5))
+    raw_spans = [TimeSpan(start=sp.start, end=sp.end) for sp in sustains if sp.end > sp.start]
+    if not raw_spans:
+        return 0
+    merged_sustains = _merge_time_spans(raw_spans)
+    song_dur = max(0.0, float(analysis.duration))
+    broll_cap = (
+        planning.max_broll_share * song_dur
+        if planning.max_broll_share is not None
+        else float("inf")
+    )
+    broll_used = sum(s.duration for s in manifest.shots if s.type is ShotType.BROLL)
+    lipsync_remaining = sum(1 for s in manifest.shots if s.type is ShotType.LIPSYNC)
+    timed_lyrics = any(line.start is not None for line in analysis.lyric_lines)
+    taken_ids = {s.id for s in manifest.shots}
+    vmap = dict(voice_map) if voice_map else {}
+
+    def _sustain_overlap(shot_start: float, shot_end: float) -> float:
+        return _span_overlap_total(merged_sustains, shot_start, shot_end)
+
+    out: list[Shot] = []
+    adjusted = 0
+    shots = manifest.shots
+    # Like _thin_lipsync, the song's final sung shot always stays on camera, and hook/chorus shots
+    # are never fully demoted (Option B): at most their held tail cuts away (Option A keeps the
+    # articulated head lip-synced). Those held notes are the money notes the video is built on.
+    last_sung_id = next((s.id for s in reversed(shots) if s.type is ShotType.LIPSYNC), None)
+    for idx, shot in enumerate(shots):
+        next_is_continue = (
+            idx + 1 < len(shots) and shots[idx + 1].continuity is ContinuityMode.CONTINUE
+        )
+        resolved_singers = _resolve_shot_singers(
+            shot,
+            analysis,
+            manifest.characters,
+            vmap,
+            solo_vocals=solo_vocals,
+        )
+        if (
+            shot.type is not ShotType.LIPSYNC
+            or shot.user_locked_type
+            or shot.id == last_sung_id
+            or shot.coverage_group
+            or shot.continuity is ContinuityMode.CONTINUE
+            or next_is_continue
+            or _palate_media_locked(shot)
+            or len(shot.singers) >= 2
+            or len(resolved_singers) >= 2
+        ):
+            out.append(shot)
+            continue
+
+        ov = _sustain_overlap(shot.start, shot.end)
+        if ov < 1.5:
+            out.append(shot)
+            continue
+
+        overlapping_spans = [
+            sp for sp in merged_sustains if min(shot.end, sp.end) > max(shot.start, sp.start)
+        ]
+        primary = max(
+            overlapping_spans,
+            key=lambda sp: min(shot.end, sp.end) - max(shot.start, sp.start),
+        )
+        sustain_start = max(shot.start, primary.start)
+
+        # Option A: split on a musical beat anchored to the sustain start so opening articulated
+        # lyrics stay lip-synced and the sustained vowel tail cuts away to B-roll or mouth-locked
+        # performance.
+        if shot.duration >= (min_head + min_tail) and shot.duration > max_hold + 0.25:
+            lo = (
+                max(shot.start + min_head, sustain_start - 0.25)
+                if sustain_start > shot.start + 0.5
+                else shot.start + min_head
+            )
+            hi = min(
+                max(sustain_start + 0.5, shot.start + max_hold),
+                sustain_start + max_hold,
+                shot.end - min_tail,
+            )
+            if hi >= lo - 1e-6:
+                beat_cands = [b for b in analysis.beats if lo <= b <= hi + 1e-6]
+                cut_t = round(max(beat_cands) if beat_cands else hi, 3)
+                tail_dur = shot.end - cut_t
+                tail_sustain = _sustain_overlap(cut_t, shot.end)
+                if (
+                    (cut_t - shot.start) >= min_head - 1e-3
+                    and tail_dur >= min_tail - 1e-3
+                    and tail_sustain >= max(1.0, 0.4 * tail_dur)
+                ):
+                    # Tail sits immediately AFTER the kept LIPSYNC head, so only consecutive BROLL
+                    # shots following this shot contribute to the 2-cutaway run guard.
+                    following_brolls = 0
+                    for nxt in shots[idx + 1 :]:
+                        if nxt.type is ShotType.BROLL:
+                            following_brolls += 1
+                        else:
+                            break
+                    use_broll = (
+                        (planning.max_broll_share is None or planning.max_broll_share > 0.0)
+                        and following_brolls < 2
+                        and (broll_used + tail_dur) <= broll_cap + 1e-6
+                    )
+                    base_id = f"{shot.id}_sc"
+                    tail_id, seq = base_id, 2
+                    while tail_id in taken_ids:
+                        tail_id, seq = f"{base_id}{seq}", seq + 1
+                    tail_id = validate_safe_id(tail_id, "shot id")
+                    taken_ids.add(tail_id)
+
+                    orig_end = shot.end
+                    orig_lyrics = shot.lyrics
+                    _recompute_shot_timing(shot, shot.start, cut_t, video, analysis.duration)
+                    if timed_lyrics:
+                        shot.lyrics = _overlapping_lyrics(
+                            analysis, shot.start, shot.end, fallback=orig_lyrics
+                        )
+                    tail_lyrics = (
+                        _overlapping_lyrics(analysis, cut_t, orig_end, fallback="")
+                        if timed_lyrics
+                        else ""
+                    )
+                    tail_type = ShotType.BROLL if use_broll else ShotType.PERFORMANCE
+                    # A mouth-locked PERFORMANCE tail keeps the singer on screen while their held
+                    # note plays, so stage it WIDE where the closed mouth is not readable.
+                    tail_framing = (
+                        (Framing.MEDIUM if tail_dur >= 2.0 else Framing.MEDIUM_CLOSE)
+                        if use_broll
+                        else Framing.WIDE
+                    )
+                    tail_shot = Shot(
+                        id=tail_id,
+                        index=shot.index + 1,
+                        start=cut_t,
+                        end=orig_end,
+                        type=tail_type,
+                        framing=tail_framing,
+                        section=shot.section,
+                        setting=shot.setting,
+                        character=None if use_broll else shot.character,
+                        characters=[] if use_broll else list(shot.characters),
+                        singers=[],
+                        lock_mouth=not use_broll,
+                        requires_audio_input=False,
+                        wardrobe=None if use_broll else shot.wardrobe,
+                        character_wardrobes={} if use_broll else dict(shot.character_wardrobes),
+                        lyrics=tail_lyrics,
+                        visual_setup=shot.visual_setup,
+                        intensity=shot.intensity,
+                        continuity=ContinuityMode.CUT,
+                        audio_slice=AudioSlice(
+                            path=f"assets/audio_slices/{tail_id}.wav",
+                            start=round(cut_t, 3),
+                            end=round(orig_end, 3),
+                            head_handle=0.0,
+                        ),
+                        still=AssetState(
+                            attempts_allowed=config.attempt_budget(cut_t, kind=AssetKind.STILL)
+                        ),
+                        video=AssetState(
+                            attempts_allowed=config.attempt_budget(cut_t, kind=AssetKind.VIDEO)
+                        ),
+                        num_frames=max(1, round((orig_end - cut_t) * video.fps)),
+                    )
+                    _recompute_shot_timing(tail_shot, cut_t, orig_end, video, analysis.duration)
+                    out.extend([shot, tail_shot])
+                    if use_broll:
+                        broll_used += tail_dur
+                    adjusted += 1
+                    continue
+
+        # Option B: shot is mostly a held sustained note and cannot be cleanly split -> demote to
+        # mouth-locked performance while keeping at least one LIPSYNC shot in the manifest.
+        sustain_frac = ov / max(shot.duration, 1e-6)
+        if sustain_frac >= 0.65 and lipsync_remaining > 1 and not _is_hook_section(shot.section):
+            _demote_shot_for_polyphony(shot)
+            # The singer stays on screen with a locked mouth during the held note: widen so the
+            # closed mouth never reads as a missed lip-sync.
+            update_shot_spec(shot, framing=Framing.WIDE)
+            lipsync_remaining -= 1
+            adjusted += 1
+        out.append(shot)
+
+    if adjusted:
+        for i, s in enumerate(out):
+            s.index = i
+        manifest.shots = out
+    return adjusted
 
 
 def _palate_cleanser_shot(
@@ -10141,6 +10440,10 @@ def _finalize_visual_bible(
     from_llm: bool,
 ) -> None:
     bible = manifest.visual_bible
+    if bible.scale_intimate_to_massive is None and analysis.blind_gut is not None:
+        bible.scale_intimate_to_massive = (
+            analysis.blind_gut.physical_temperature.sensory_coordinates.scale_intimate_to_massive
+        )
     bible.dominant_hues = _normalize_dominant_hues(
         bible.dominant_hues, bible.palette, style_text, analysis
     )
@@ -10335,13 +10638,22 @@ def _retime_shots_for_section_asl(
         return
     for idx, shot in enumerate(new_shots):
         shot_id = f"s{idx + 1:03d}"
-        next_trans = new_shots[idx + 1].transition_in if idx + 1 < len(new_shots) else "cut"
+        next_shot = new_shots[idx + 1] if idx + 1 < len(new_shots) else None
+        next_trans = next_shot.transition_in if next_shot is not None else "cut"
+        keep_tail = (
+            video.section_transition != "none"
+            and next_shot is not None
+            and next_shot.continuity is not ContinuityMode.CONTINUE
+            and not (shot.end_frame_path or shot.requires_first_last_frame)
+            and _is_section_boundary_for_handles(shot.section, next_shot.section)
+        )
         head_h, tail_h = _shot_handles(
             shot.duration,
             video.handle_seconds,
             transition_in=shot.transition_in,
             transition_out=next_trans,
             default_transition=video.transition,
+            keep_tail_handle=keep_tail,
         )
         slice_start = max(0.0, shot.start - head_h)
         slice_end = min(analysis.duration, shot.end + tail_h)

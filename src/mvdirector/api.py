@@ -62,6 +62,7 @@ from mvdirector.config import (
     ProjectConfig,
     ReviewMode,
     load_config,
+    resolve_qc_profile_preset,
     validate_max_concurrency,
 )
 from mvdirector.errors import BudgetExceeded, ConfigError, LLMError, MVDError
@@ -123,6 +124,12 @@ from mvdirector.post import (
     run_post_assemble_hooks,
 )
 from mvdirector.project import Project, require_safe_id
+from mvdirector.qc.cross_shot import (
+    CrossShotScaleAuditReport,
+    apply_cross_shot_audit_report,
+    run_cross_shot_scale_audit,
+    run_post_stills_scale_audit,
+)
 from mvdirector.qc.factory import build_quality_gates
 from mvdirector.qc.tiebreaker import TieBreakerHook
 from mvdirector.qc.vision import VisionJudge, VisionVerdict
@@ -170,6 +177,7 @@ __all__ = [
     "attach_shot_sketch",
     "attempt_stats",
     "audio_qc",
+    "audit_cross_shot_stills",
     "audit_reference_sheet",
     "brief",
     "calibrate",
@@ -405,17 +413,132 @@ def _ignore_junk_files(_directory: str, names: list[str]) -> set[str]:
     }
 
 
+def _patch_nested_yaml_section(
+    text: str, section: str, subsection: str, updates: Mapping[str, Any]
+) -> str:
+    """Merge ``updates`` into ``section.subsection`` preserving comments, CRLF, and YAML scalars."""
+    lines = text.splitlines(keepends=True)
+    sec_start: int | None = None
+    sec_end = len(lines)
+    for idx, raw in enumerate(lines):
+        stripped = raw.rstrip("\r\n")
+        if sec_start is None:
+            m = tuning_mod._TOP_SECTION_HEADER_RE.match(stripped)
+            if m and m.group(1) == section:
+                sec_start = idx
+        elif tuning_mod._TOP_LEVEL_KEY_RE.match(stripped):
+            sec_end = idx
+            break
+    if sec_start is None:
+        raise ConfigError(f"Starter project.yaml is missing a top-level '{section}:' section.")
+
+    # Locate direct-child subsection inside `section:` (e.g. `  image:` or `  video:`).
+    indent = "  "
+    sub_prefix = f"{indent}{subsection}:"
+    sub_start: int | None = None
+    sub_end = sec_end
+    for idx in range(sec_start + 1, sec_end):
+        body, _ = tuning_mod._split_line_ending(lines[idx])
+        if sub_start is None:
+            if body.startswith(sub_prefix) and (
+                len(body) == len(sub_prefix) or body[len(sub_prefix)] in (" ", "\t", "#")
+            ):
+                sub_start = idx
+        else:
+            s = body.strip()
+            if s and not s.startswith("#"):
+                lead = body[: len(body) - len(body.lstrip(" \t"))]
+                if len(lead) <= len(indent):
+                    sub_end = idx
+                    break
+
+    sub_indent = f"{indent}  "
+    if sub_start is not None:
+        # Update existing keys in place and insert missing ones at the end of the subsection.
+        seen: set[str] = set()
+        for idx in range(sub_start + 1, sub_end):
+            body, nl = tuning_mod._split_line_ending(lines[idx])
+            for key, val in updates.items():
+                kp = f"{sub_indent}{key}:"
+                if body.startswith(kp) and (len(body) == len(kp) or body[len(kp)] in (" ", "\t")):
+                    _, comment = tuning_mod._split_yaml_inline_comment(body[len(kp) :])
+                    fmt = tuning_mod.format_yaml_scalar(val)
+                    lines[idx] = (
+                        f"{sub_indent}{key}: {fmt}{tuning_mod._format_comment_suffix(comment)}{nl}"
+                    )
+                    seen.add(key)
+                    break
+        insert_at = sub_end
+        while insert_at > sub_start + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        missing = [
+            f"{sub_indent}{k}: {tuning_mod.format_yaml_scalar(v)}\n"
+            for k, v in updates.items()
+            if k not in seen
+        ]
+        lines[insert_at:insert_at] = missing
+        return "".join(lines)
+
+    # Subsection absent: append cleanly before trailing blank lines of `section:`.
+    insert_at = sec_end
+    while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    block = [f"{indent}{subsection}:\n"] + [
+        f"{sub_indent}{k}: {tuning_mod.format_yaml_scalar(v)}\n" for k, v in updates.items()
+    ]
+    lines[insert_at:insert_at] = block
+    return "".join(lines)
+
+
+def _patch_qc_profile_yaml(cfg_text: str, qc_preset: Mapping[str, Any]) -> str:
+    """Apply a QC baseline profile to starter ``project.yaml`` while preserving all comments."""
+    updated = cfg_text
+    for key, val in qc_preset.items():
+        if isinstance(val, Mapping):
+            updated = _patch_nested_yaml_section(updated, "qc", key, val)
+        else:
+            updated = tuning_mod.update_yaml_scalar(
+                updated, "qc", key, tuning_mod.format_yaml_scalar(val)
+            )
+    return updated
+
+
 def init_project(
     directory: Path,
     *,
     mode: ProjectMode = ProjectMode.STANDARD,
+    qc_profile: str | None = None,
 ) -> Path:
     """Create a project folder with a starter config and workflow binding examples."""
+    qc_preset = resolve_qc_profile_preset(qc_profile) if qc_profile is not None else None
     if directory.exists() and not directory.is_dir():
         raise MVDError(f"{directory} already exists and is not a directory")
     if os.path.lexists(directory / CONFIG_FILENAME):
         raise MVDError(f"{directory} already contains {CONFIG_FILENAME}")
     template_root = resources.files("mvdirector") / "templates"
+
+    # Pre-validate patched starter YAML in memory (strictly isolated from ambient os.environ)
+    # BEFORE creating any folders or files on disk so a bad preset never leaves a partial project.
+    patched_cfg_text: str | None = None
+    if qc_preset is not None or mode is ProjectMode.MIX:
+        import yaml
+        from pydantic import ValidationError
+
+        starter_text = (template_root / CONFIG_FILENAME).read_text(encoding="utf-8")
+        if mode is ProjectMode.MIX:
+            starter_text = starter_text.replace("mode: standard", "mode: mix", 1)
+            starter_text = starter_text.replace(
+                "tracklist: null", "tracklist: inputs/tracklist.json", 1
+            )
+        if qc_preset is not None:
+            starter_text = _patch_qc_profile_yaml(starter_text, qc_preset)
+            parsed = yaml.safe_load(starter_text) or {}
+            try:
+                ProjectConfig.model_validate(parsed, context={"environ": {}})
+            except ValidationError as exc:
+                raise ConfigError(f"Invalid QC profile configuration:\n{exc}") from exc
+        patched_cfg_text = starter_text
+
     kept: list[str] = []
 
     def _copy_unless_present(src: str, dst: str) -> str:
@@ -439,12 +562,9 @@ def init_project(
         log.info("Kept existing file(s) instead of the starter template: %s", ", ".join(kept))
     for folder in ("inputs", "assets", "output"):
         (directory / folder).mkdir(exist_ok=True)
+    if patched_cfg_text is not None:
+        (directory / CONFIG_FILENAME).write_text(patched_cfg_text, encoding="utf-8")
     if mode is ProjectMode.MIX:
-        cfg_file = directory / CONFIG_FILENAME
-        cfg_text = cfg_file.read_text(encoding="utf-8")
-        cfg_text = cfg_text.replace("mode: standard", "mode: mix", 1)
-        cfg_text = cfg_text.replace("tracklist: null", "tracklist: inputs/tracklist.json", 1)
-        cfg_file.write_text(cfg_text, encoding="utf-8")
         tracklist_file = directory / "inputs" / "tracklist.json"
         if not os.path.lexists(tracklist_file):
             tracklist_file.write_text(
@@ -1228,6 +1348,55 @@ def lock_reference(
             panel_bounds=panel_bounds,
             inset=inset,
         )
+
+
+def audit_cross_shot_stills(
+    project_dir: ProjectRef,
+    *,
+    settings: Sequence[str] | None = None,
+    props: Sequence[str] | None = None,
+    require_approved: bool = True,
+    apply_qc_checks: bool = False,
+    attach_director_notes: bool = False,
+    save_sheets_dir: Path | None = None,
+    llm_client: LLMClient | None = None,
+    cancel_event: threading.Event | None = None,
+) -> CrossShotScaleAuditReport:
+    """Audit approved stills grouped by setting and recurring prop for cross-shot scale drift."""
+    project = open_project(project_dir)
+    snapshot, qc_cfg = project.load_manifest(), project.config.qc
+    with (
+        (
+            nullcontext(llm_client)
+            if llm_client is not None
+            else _close_llm(_build_project_llm(project))
+        ) as llm,
+        nullcontext(llm_client) if llm_client is not None else _open_qc_llm(project, llm) as qc_llm,
+    ):
+        if qc_llm is None:
+            raise ConfigError("A vision-capable LLM is required for cross-shot scale auditing.")
+        report = run_cross_shot_scale_audit(
+            snapshot,
+            project.root,
+            VisionJudge(qc_llm),
+            settings=settings,
+            props=props,
+            require_approved=require_approved,
+            hard_min=qc_cfg.cross_shot_hard_min,
+            transient_retries=qc_cfg.vision_transient_retries,
+            save_sheets_dir=save_sheets_dir,
+            cancel_event=cancel_event,
+        )
+    if (apply_qc_checks or attach_director_notes) and report.has_audited_groups:
+        with project.edit_manifest_metadata(lock_wait_seconds=15.0) as fresh:
+            apply_cross_shot_audit_report(
+                fresh,
+                report,
+                hard_min=qc_cfg.cross_shot_hard_min,
+                apply_qc_checks=apply_qc_checks,
+                attach_director_notes=attach_director_notes,
+            )
+    return report
 
 
 def audit_reference_sheet(
@@ -2398,6 +2567,35 @@ def generate(
                     else _resolve_target_shots(manifest, shots, chapters)
                 )
                 comfy.ping()
+                on_phase_complete = None
+                if (
+                    project.config.qc.cross_shot_continuity
+                    and AssetKind.STILL in effective_kinds
+                    and not draft
+                    and not canary
+                    and qc_llm is not None
+                    and project.config.qc.vision_enabled
+                ):
+                    shared = getattr(gates.image, "_vision", None)
+                    judge = shared if isinstance(shared, VisionJudge) else VisionJudge(qc_llm)
+                    sigs: set[tuple[str, str, tuple[tuple[str, int], ...]]] = set()
+                    on_phase_complete = lambda k, ids, persist: (  # noqa: E731
+                        run_post_stills_scale_audit(
+                            project,
+                            manifest,
+                            judge,
+                            wave_shot_ids=ids,
+                            locked_shots=locked_shots,
+                            hold_project_lock=hold_project_lock,
+                            persist_fn=persist,
+                            emit_warning=lambda m: emit(RunEvent("warning", message=m)),
+                            audited_sigs=sigs,
+                            cancel_event=cancel_event,
+                        )
+                        if k is AssetKind.STILL
+                        else None
+                    )
+
                 runner = ShotRunner(
                     project,
                     manifest,
@@ -2420,6 +2618,7 @@ def generate(
                     pre_escalation_tie_breaker=pre_escalation_tie_breaker,
                     merge_on_save=not hold_project_lock,
                     shot_video_profiles=shot_video_profiles or None,
+                    on_phase_complete=on_phase_complete,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)

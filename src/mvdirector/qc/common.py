@@ -42,6 +42,7 @@ from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats, requeste
 if TYPE_CHECKING:  # faces.py imports this module, so only import its types for checking
     from mvdirector.planning.compiled import CompiledAttempt
     from mvdirector.qc.faces import Face, IdentityReference
+    from mvdirector.qc.hands import HandBox
 
 log = logging.getLogger(__name__)
 
@@ -933,7 +934,7 @@ def mirror_physics_failures(
     shot: Shot, defects: list[MirrorDefect], kind: AssetKind
 ) -> list[MirrorDefect]:
     """Reflection defects that fail a mirror-staged shot (motion decoupling only for video)."""
-    if shot.spec is None or not shot.spec.mirror_staging:
+    if shot.composited_surface == "mirror" or shot.spec is None or not shot.spec.mirror_staging:
         return []
     return [
         d
@@ -954,7 +955,7 @@ def mirror_check(
     Returns ``None`` on shots without ``mirror_staging=true``. Advisory (weight 0, not hard)
     unless ``hard`` is set, which promotes defects to a hard structural restage failure.
     """
-    if shot.spec is None or not shot.spec.mirror_staging:
+    if shot.composited_surface == "mirror" or shot.spec is None or not shot.spec.mirror_staging:
         return None
     active = mirror_physics_failures(shot, defects, kind)
     if not active:
@@ -1204,6 +1205,160 @@ def trademark_check(
         weight=0.0,
         detail="unrequested marks: " + "; ".join(remaining),
         fix_hint=("Keep every surface plain and unbranded, with clean unmarked frame corners."),
+        metrics=metrics,
+    )
+
+
+def hand_crop_check(
+    judge: VisionJudge | None,
+    image: np.ndarray,
+    hand_boxes: Sequence[HandBox],
+    *,
+    stylized: bool = False,
+    hard: bool = True,
+    hard_min: float = 0.60,
+    min_box_px: int = 32,
+    max_crops: int = 4,
+    transient_retries: int = 2,
+    fallback_full_frame: bool = False,
+    unavailable_reason: str | None = None,
+) -> CheckResult:
+    """Run a batched 100% native-resolution hand-crop anatomy trace via ``VisionJudge``."""
+    from mvdirector.qc.hands import HandBox as _HandBox
+    from mvdirector.qc.hands import crop_hand_boxes, enlarge_crop_for_judge
+
+    if judge is None:
+        return skipped("hand_anatomy_crop", "no vision judge configured")
+    if judge.disabled_reason:
+        return skipped("hand_anatomy_crop", f"vision judge disabled: {judge.disabled_reason}")
+
+    pairs = crop_hand_boxes(
+        image,
+        hand_boxes,
+        min_box_px=min_box_px,
+        max_crops=max_crops,
+    )
+    if (
+        not pairs
+        and fallback_full_frame
+        and image.ndim == 3
+        and image.shape[0] > 0
+        and image.shape[1] > 0
+    ):
+        h, w = int(image.shape[0]), int(image.shape[1])
+        pairs = [
+            (
+                _HandBox(x1=0, y1=0, x2=w, y2=h, source="hands_detail_frame"),
+                np.ascontiguousarray(image),
+            )
+        ]
+    if not pairs:
+        if unavailable_reason:
+            return skipped("hand_anatomy_crop", f"hand detector unavailable: {unavailable_reason}")
+        return skipped("hand_anatomy_crop", "no hands large enough to inspect")
+
+    crops = [enlarge_crop_for_judge(crop) for _, crop in pairs]
+    max_attempts = max(1, 1 + max(0, transient_retries))
+    verdicts = None
+    last_exc: Exception | None = None
+    for attempt_idx in range(max_attempts):
+        try:
+            verdicts = judge.judge_hand_crops(crops, stylized=stylized)
+            break
+        except ImagesNotSupportedError as exc:
+            reason = _disable_for_unsupported_images(judge, exc)
+            return skipped("hand_anatomy_crop", reason)
+        except (*_IMAGE_ERRORS, TypeError) as exc:
+            return skipped("hand_anatomy_crop", f"could not encode hand crop: {exc}")
+        except LLMError as exc:
+            last_exc = exc
+            if is_transient_vision_error(exc) and attempt_idx + 1 < max_attempts:
+                delay = _VISION_TRANSIENT_RETRY_DELAYS[
+                    min(attempt_idx, len(_VISION_TRANSIENT_RETRY_DELAYS) - 1)
+                ]
+                time.sleep(delay)
+                continue
+            _record_vision_unavailable(judge, exc)
+            return skipped(
+                "hand_anatomy_crop",
+                f"hand-crop judge unavailable: {_format_vision_error_reason(str(exc))}",
+            )
+
+    if not verdicts:
+        return skipped(
+            "hand_anatomy_crop",
+            f"hand-crop judge returned no verdicts: {last_exc}",
+        )
+
+    failures: list[str] = []
+    fixes: list[str] = []
+    scores: list[float] = []
+    visible_count = 0
+    for idx, v in enumerate(verdicts, start=1):
+        if not v.hand_visible:
+            continue
+        visible_count += 1
+        bool_failed = (
+            not v.passed
+            or not v.thumb_and_fingers_valid
+            or not v.nails_and_knuckles_valid
+            or not v.natural_grip
+        )
+        eff_score = min(v.score, max(0.0, hard_min - 0.15)) if bool_failed else v.score
+        scores.append(eff_score)
+        if bool_failed or eff_score < hard_min:
+            parts: list[str] = []
+            if v.issue:
+                parts.append(v.issue)
+            else:
+                if not v.thumb_and_fingers_valid:
+                    parts.append("invalid thumb/finger layout")
+                if not v.nails_and_knuckles_valid:
+                    parts.append("featureless fingers or misplaced nails")
+                if not v.natural_grip:
+                    parts.append("unnatural or cramped grip")
+                if not parts:
+                    parts.append(f"score {eff_score:.2f} below {hard_min:.2f}")
+            failures.append(f"hand {idx} ({v.handedness}/{v.surface}): {', '.join(parts)}")
+            if v.fix:
+                fixes.append(v.fix)
+
+    if visible_count == 0:
+        return skipped("hand_anatomy_crop", "no visible hands in detected crops")
+
+    min_score = round(min(scores), 4)
+    metrics = {
+        "hand_crops_checked": float(visible_count),
+        "hand_crops_failed": float(len(failures)),
+        "min_hand_score": min_score,
+    }
+    if not failures:
+        return CheckResult(
+            name="hand_anatomy_crop",
+            status=CheckStatus.PASSED,
+            hard=hard,
+            weight=0.0,
+            score=min_score,
+            metrics=metrics,
+        )
+    default_fix = (
+        "Repair hands in place with clean finger separation, anatomically placed thumb, "
+        "and consistent natural digit structure."
+        if stylized
+        else (
+            "Repair hands in place with five clearly separated natural fingers, anatomically "
+            "placed thumb, distinct knuckles, and nails only on the backs of the fingers."
+        )
+    )
+    fix_hint = "; ".join(dict.fromkeys(fixes)) if fixes else default_fix
+    return CheckResult(
+        name="hand_anatomy_crop",
+        status=CheckStatus.FAILED,
+        hard=hard,
+        weight=0.0,
+        score=min_score,
+        detail="; ".join(failures),
+        fix_hint=fix_hint,
         metrics=metrics,
     )
 

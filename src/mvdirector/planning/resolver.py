@@ -228,6 +228,7 @@ class CharacterRenderInfo(StrictModel):
     accessories: list[str] = Field(default_factory=list)
     invariants: str = ""
     demeanor: str = ""
+    scale_anchor: str = ""
 
 
 class PropRenderInfo(StrictModel):
@@ -236,6 +237,7 @@ class PropRenderInfo(StrictModel):
     id: str
     name: str
     description: str = ""
+    scale_anchor: str = ""
     is_plural: bool = False
     state: str = ""
 
@@ -261,6 +263,8 @@ class ResolvedShotIntent(StrictModel):
     plate_attached: bool = False
     set_name: str = ""
     set_description: str = ""
+    set_scale_bounds: str = ""
+    monumental_scale: bool = False
     set_weather: SetWeather | None = None
     style: str = ""
     palette: str = ""
@@ -291,6 +295,7 @@ class ResolvedShotIntent(StrictModel):
     is_overhead_wide: bool = False
     background_crowd_receding: bool = False
     mirror_reflection_view: str = ""
+    composited_surface: Literal["screen", "mirror", "sign"] | None = None
     background_crowd_silhouetted: bool = False
     is_uninhabited_broll: bool = False
     is_face_obscured: bool = False
@@ -1415,6 +1420,7 @@ def _resolve_characters(
                 accessories=active_accessories,
                 invariants=invariants,
                 demeanor=(demeanor_override or "").strip(),
+                scale_anchor=char.scale_anchor.strip(),
             )
         )
     return out
@@ -1448,6 +1454,7 @@ def _resolve_props(
                 id=prop.id,
                 name=prop.name.strip(),
                 description=prop.description.strip(),
+                scale_anchor=prop.scale_anchor.strip(),
                 is_plural=prop.is_plural,
                 state=(state.description or state.id.replace("_", " ")).strip() if state else "",
             )
@@ -1796,9 +1803,13 @@ def resolve_shot_intent(
         [(ov.priority, ov.source, ov.diegetic_text) for ov in all_overlays]
     )
     diegetic_text: str | None = (
-        str(ov_diegetic[0])
-        if ov_diegetic is not None
-        else (spec.diegetic_text if spec is not None else None)
+        None
+        if shot.composited_surface in ("screen", "sign")
+        else (
+            str(ov_diegetic[0])
+            if ov_diegetic is not None
+            else (spec.diegetic_text if spec is not None else None)
+        )
     )
 
     ov_style = _pick_highest_priority(
@@ -2059,6 +2070,19 @@ def resolve_shot_intent(
         if set_design and set_design.description.strip()
         else (chapter.environment.strip() if chapter and chapter.environment.strip() else "")
     )
+    set_scale_bounds = set_design.scale_bounds.strip() if set_design else ""
+    bible_scale = manifest.visual_bible.scale_intimate_to_massive
+    # Gate monumental exterior depth cues so interiors never receive atmospheric haze & vast
+    # depth contradicting their scale_bounds. A set with no is_exterior flag uses the same
+    # inference as the rest of the resolver (name/description), so an unflagged "workshop" set
+    # stays intimate.
+    allow_monumental_env = set_design is None or is_exterior
+    monumental_scale = bool(
+        bible_scale is not None
+        and bible_scale >= 0.7
+        and allow_monumental_env
+        and (framing is Framing.WIDE or (is_exterior and framing is Framing.MEDIUM))
+    )
     palette = (
         chapter.palette.strip()
         if chapter and chapter.palette.strip()
@@ -2142,6 +2166,7 @@ def resolve_shot_intent(
             beat_rest_note,
             set_name_for_safety,
             set_description,
+            set_scale_bounds,
             palette,
             lyrics,
             previz_mapping,
@@ -2153,10 +2178,15 @@ def resolve_shot_intent(
                     char.appearance,
                     char.wardrobe,
                     char.invariants,
+                    char.scale_anchor,
                     *char.accessories,
                 )
             ),
-            *(piece for prop in props for piece in (prop.name, prop.description)),
+            *(
+                piece
+                for prop in props
+                for piece in (prop.name, prop.description, prop.scale_anchor)
+            ),
             *active_rules,
             *negative_terms,
         ):
@@ -2188,7 +2218,11 @@ def resolve_shot_intent(
         )
 
     mirror_reflection_view = ""
-    if spec.mirror_staging is True and (shot.type.shows_singer or bool(shot.characters)):
+    if (
+        spec.mirror_staging is True
+        and shot.composited_surface != "mirror"
+        and (shot.type.shows_singer or bool(shot.characters))
+    ):
         mirror_reflection_view = reflected_view(face_visibility) or ""
 
     wants_receding_crowd = spec.background_crowd_receding is True
@@ -2243,6 +2277,8 @@ def resolve_shot_intent(
         plate_attached=False if drop_plate else ctx.plate_attached,
         set_name=set_design.name if set_design else (shot.setting or ""),
         set_description=set_description,
+        set_scale_bounds=set_scale_bounds,
+        monumental_scale=monumental_scale,
         set_weather=(
             set_design.weather
             if set_design is not None and set_design.is_exterior is not False
@@ -2279,6 +2315,7 @@ def resolve_shot_intent(
         is_overhead_wide=is_overhead_wide,
         background_crowd_receding=background_crowd_receding,
         mirror_reflection_view=mirror_reflection_view,
+        composited_surface=shot.composited_surface,
         background_crowd_silhouetted=background_crowd_silhouetted,
         is_uninhabited_broll=is_uninhabited_broll,
         is_face_obscured=is_face_obscured,

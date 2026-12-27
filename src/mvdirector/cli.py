@@ -150,10 +150,18 @@ def init(
         "--mode",
         help="Pipeline mode: 'standard' (single track) or 'mix' (long-form continuous mix).",
     ),
+    qc_profile: str | None = typer.Option(
+        None,
+        "--qc-profile",
+        help=(
+            "Optional starting QC profile: balanced (defaults) | strict | lenient | stylized."
+            " Hand-set starting points; tune per project."
+        ),
+    ),
 ) -> None:
     """Create a project folder with a starter config and workflow binding examples."""
     try:
-        api.init_project(directory, mode=mode)
+        api.init_project(directory, mode=mode, qc_profile=qc_profile)
     except MVDError as exc:
         raise _fail(exc) from exc
     next_hint = (
@@ -161,7 +169,9 @@ def init(
         if mode is ProjectMode.MIX
         else "add your audio to inputs/, then read workflows/README.md."
     )
-    typer.echo(f"Created {mode.value} project in {directory}. Next: {next_hint}")
+    normalized_profile = qc_profile.strip().lower() if qc_profile is not None else ""
+    profile_note = f" (QC profile: {normalized_profile})" if normalized_profile else ""
+    typer.echo(f"Created {mode.value} project in {directory}{profile_note}. Next: {next_hint}")
 
 
 _VALID_SETUP_PROVIDERS = ("ollama", "openai", "anthropic", "gemini", "openai_compatible", "none")

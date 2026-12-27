@@ -922,6 +922,8 @@ class ShotRunner:
         merge_on_save: bool = False,
         content_safety_checker: Callable[[str], None] | None = None,
         shot_video_profiles: Mapping[str, ResolvedProfile] | None = None,
+        on_phase_complete: Callable[[AssetKind, Sequence[str], Callable[[], Any]], None]
+        | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -941,6 +943,7 @@ class ShotRunner:
         self._overlay_hook = overlay_hook
         self._content_safety_checker = content_safety_checker
         self._prompt_event_sink = prompt_event_sink
+        self._on_phase_complete = on_phase_complete
         self._attempt_cost_estimator = attempt_cost_estimator
         self._qc_llm_cost_estimator = qc_llm_cost_estimator
         self._pre_escalation_tie_breaker = pre_escalation_tie_breaker
@@ -1244,6 +1247,13 @@ class ShotRunner:
                                     self._set_abort()
                                     raise ComfyCancelledError("Run cancelled.")
                                 self._run_asset(shot, kind, client=self._comfy)
+                            if (
+                                self._on_phase_complete is not None
+                                and not self._is_caller_cancelled()
+                            ):
+                                self._on_phase_complete(
+                                    kind, [s.id for s in wave_shots], self._persist_manifest
+                                )
                 else:
                     # For parallel runs, CONTINUE chains run dynamically inside the VIDEO DAG ready
                     # queue (their handoff still is extracted via FFmpeg without switching GPU
@@ -1281,6 +1291,13 @@ class ShotRunner:
                             if kind is AssetKind.VIDEO and allow_still_fallback and fallback_roots:
                                 previous_kind = self._run_continue_fallback_passes(
                                     wave_shots, fallback_roots, previous_kind
+                                )
+                            if (
+                                self._on_phase_complete is not None
+                                and not self._is_caller_cancelled()
+                            ):
+                                self._on_phase_complete(
+                                    kind, [s.id for s in wave_shots], self._persist_manifest
                                 )
         finally:
             with self._upload_lock:

@@ -42,6 +42,7 @@ DEFAULT_STILL_FIELD_ORDER: tuple[str, ...] = (
     "scene",
     "rear_crowd",
     "mirror",
+    "composited_surface",
     "refs",
     "character",
     "props",
@@ -1084,6 +1085,15 @@ def _render_character_clause(
                 pieces.append(label)
             if char.invariants and not face_hidden:
                 pieces.append(f"Always: {char.invariants}")
+        emitted_char_text = f"{' '.join(pieces)} {scene_text}".lower()
+        if (
+            char.scale_anchor
+            and resolved.framing in (Framing.MEDIUM, Framing.WIDE)
+            and not resolved.is_tight_insert
+            and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+            and char.scale_anchor.lower() not in emitted_char_text
+        ):
+            pieces.append(f"scale: {char.scale_anchor}")
         if char.demeanor and not is_silhouette:
             pieces.append(f"demeanor: {char.demeanor}")
         if pieces:
@@ -1244,24 +1254,48 @@ def _render_props_clause(
         has_bound_ref = bool(named_in_refs or (not named_bound and idx < len(bound_prop_roles)))
         in_scene = _prop_mentioned_in_scene(prop.name, prop.id, scene_text)
         anchor = _prop_with_article(prop.name, prop.is_plural)
+        raw_scale_note = prop.scale_anchor.strip()
+
+        def _scale_for(emitted_detail: str, note: str = raw_scale_note) -> str:
+            if not note:
+                return ""
+            needle = note.lower()
+            if needle in emitted_detail.lower() or needle in scene_text.lower():
+                return ""
+            return note
+
         if prop.state:
             # A transforming hero prop: hold the reference's silhouette and scale, change only
             # its state, so the generator never reinvents the object between cuts.
-            items.append(
-                f"{anchor}, now {prop.state}, same silhouette, scale and resting surface"
-                if has_bound_ref
-                else f"{anchor} ({prop.description}), now {prop.state}"
-                if prop.description
-                else f"{anchor}, now {prop.state}"
-            )
+            if has_bound_ref:
+                sn = _scale_for("")
+                scale_part = f" ({sn})" if sn else ""
+                items.append(
+                    f"{anchor}{scale_part}, now {prop.state}, same silhouette, scale and resting "
+                    "surface"
+                )
+            else:
+                sn = _scale_for(prop.description)
+                detail_parts = [p for p in (prop.description, sn) if p]
+                detail_str = "; ".join(detail_parts)
+                items.append(
+                    f"{anchor} ({detail_str}), now {prop.state}"
+                    if detail_str
+                    else f"{anchor}, now {prop.state}"
+                )
             continue
         if named_in_refs and in_scene:
+            sn = _scale_for("")
+            if sn:
+                items.append(f"{anchor} ({sn})")
             continue
         if has_bound_ref:
-            items.append(anchor)
+            sn = _scale_for("")
+            items.append(f"{anchor} ({sn})" if sn else anchor)
         elif in_scene:
             if not prop.description:
-                items.append(anchor)
+                sn = _scale_for("")
+                items.append(f"{anchor} ({sn})" if sn else anchor)
             else:
                 name_toks = set(_word_tokens(prop.name))
                 desc_toks = [
@@ -1271,16 +1305,24 @@ def _render_props_clause(
                 ]
                 overlap = sum(1 for t in set(desc_toks) if _token_matches(t, scene_toks))
                 if overlap >= 2:
-                    items.append(anchor)
+                    sn = _scale_for("")
+                    items.append(f"{anchor} ({sn})" if sn else anchor)
                 elif len(prop.description.split()) > 8:
                     short_desc = _condense_appearance_anchor(prop.description, max_words=8)
-                    items.append(f"{anchor} ({short_desc})" if short_desc else anchor)
+                    sn = _scale_for(short_desc)
+                    parts_in = [p for p in (short_desc, sn) if p]
+                    items.append(f"{anchor} ({'; '.join(parts_in)})" if parts_in else anchor)
                 else:
-                    items.append(f"{anchor} ({prop.description})")
+                    sn = _scale_for(prop.description)
+                    parts_in = [p for p in (prop.description, sn) if p]
+                    items.append(f"{anchor} ({'; '.join(parts_in)})")
         elif prop.description:
-            items.append(f"{anchor} ({prop.description})")
+            sn = _scale_for(prop.description)
+            parts_in = [p for p in (prop.description, sn) if p]
+            items.append(f"{anchor} ({'; '.join(parts_in)})")
         else:
-            items.append(prop.name)
+            sn = _scale_for("")
+            items.append(f"{prop.name} ({sn})" if sn else prop.name)
     return ("Featured props: " + "; ".join(items)) if items else ""
 
 
@@ -1386,6 +1428,7 @@ _STILL_SECTION_TIERS: dict[str, BudgetTier] = {
     "framing": "governed",
     "rear_crowd": "governed",
     "mirror": "governed",
+    "composited_surface": "governed",
     "diegetic": "governed",
     "preservation": "governed",
     "refs": "refs",
@@ -1408,6 +1451,37 @@ def _should_align_receding_rear_crowd(resolved: ResolvedShotIntent) -> bool:
         resolved.camera_angle,
         resolved.ots_shoulder,
     )
+
+
+def composited_surface_clause(
+    surface: Literal["screen", "mirror", "sign"] | None, *, video: bool = False
+) -> str:
+    """Keep a designated surface blank/neutral using purely visual, diegetic wording."""
+    if surface == "screen":
+        return (
+            "Keep the display or screen surface cleanly blank and unlit (smooth dark neutral "
+            "glass with no text, UI, or graphics) throughout the shot."
+            if video
+            else "The visible monitor, phone, or display glass is powered off, cleanly blank, "
+            "and unlit (smooth dark neutral glass with no text, UI, or graphics)."
+        )
+    if surface == "mirror":
+        return (
+            "Keep the mirror glass smooth, clean, and blank with no painted figure or baked "
+            "reflection inside the frame throughout the shot."
+            if video
+            else "The visible mirror glass is clean, smooth, and neutral dark glass with no "
+            "painted figure or visible reflection inside the frame."
+        )
+    if surface == "sign":
+        return (
+            "Keep the sign or board surface cleanly blank and unmarked with no letters or "
+            "graphics appearing throughout the shot."
+            if video
+            else "The visible sign, placard, or board surface is completely blank and unmarked "
+            "(plain empty background with no letters, symbols, or graphics)."
+        )
+    return ""
 
 
 def mirror_staging_clause(reflection_view: str, *, video: bool) -> str:
@@ -1544,6 +1618,31 @@ def render_still_prompt_with_report(
             setting_clause = f"Setting: {resolved.set_description}"
         elif resolved.set_name:
             setting_clause = f"Setting: {resolved.set_name}"
+    if (
+        resolved.set_scale_bounds
+        and resolved.framing in (Framing.MEDIUM, Framing.WIDE)
+        and not resolved.is_tight_insert
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    ):
+        if setting_clause:
+            if resolved.set_scale_bounds.lower() not in setting_clause.lower():
+                setting_clause = f"{setting_clause}; scale bounds: {resolved.set_scale_bounds}"
+        elif has_set_plate:
+            setting_clause = f"Scale bounds: {resolved.set_scale_bounds}"
+    if (
+        resolved.monumental_scale
+        and not resolved.is_tight_insert
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    ):
+        monumental_note = (
+            "vast spatial depth with subtle atmospheric perspective haze and clear "
+            "foreground-to-background scale references"
+        )
+        setting_clause = (
+            f"{setting_clause}; {monumental_note}"
+            if setting_clause
+            else f"Scale depth: {monumental_note}"
+        )
 
     lighting_clause = f"Lighting: {resolved.lighting_text}" if resolved.lighting_text else ""
     weather_text = weather_clause_text(
@@ -1634,8 +1733,11 @@ def render_still_prompt_with_report(
             unplated_reserve += 10
     max_words += unplated_reserve
 
+    # Blank screen/sign reservation takes precedence over diegetic_text so prompts never
+    # simultaneously ask for quoted lettering and a blank unmarked surface.
+    suppress_diegetic = resolved.composited_surface in ("screen", "sign")
     diegetic_clause = ""
-    if resolved.diegetic_text:
+    if resolved.diegetic_text and not suppress_diegetic:
         diegetic_clause = (
             f"Diegetic environmental typography: physically render the exact quoted text "
             f'"{resolved.diegetic_text}" integrated naturally into the physical set.'
@@ -1647,7 +1749,9 @@ def render_still_prompt_with_report(
         else (dialect.still_cue if dialect is not None else None)
     )
     frame_suffix = _render_frame_suffix(
-        dialect, aspect=aspect, has_diegetic_text=bool(resolved.diegetic_text)
+        dialect,
+        aspect=aspect,
+        has_diegetic_text=bool(resolved.diegetic_text and not suppress_diegetic),
     )
     cue_clause = " ".join(p for p in (effective_cue, frame_suffix) if p)
 
@@ -1666,7 +1770,12 @@ def render_still_prompt_with_report(
         "framing": framing_clause,
         "scene": scene_text,
         "rear_crowd": rear_crowd_clause,
-        "mirror": mirror_staging_clause(resolved.mirror_reflection_view, video=False),
+        "mirror": (
+            ""
+            if resolved.composited_surface == "mirror"
+            else mirror_staging_clause(resolved.mirror_reflection_view, video=False)
+        ),
+        "composited_surface": composited_surface_clause(resolved.composited_surface, video=False),
         "character": character_clause,
         "props": props_clause,
         "setting": setting_clause,
@@ -1927,12 +2036,20 @@ def render_motion_prompt_with_report(
                     label="broll_prop_lock",
                 )
             )
-    if resolved.mirror_reflection_view:
+    if resolved.mirror_reflection_view and resolved.composited_surface != "mirror":
         clauses.append(
             BudgetClause(
                 text=mirror_staging_clause(resolved.mirror_reflection_view, video=True),
                 tier="governed",
                 label="mirror_reflection_sync",
+            )
+        )
+    if resolved.composited_surface is not None:
+        clauses.append(
+            BudgetClause(
+                text=composited_surface_clause(resolved.composited_surface, video=True),
+                tier="governed",
+                label="composited_surface",
             )
         )
     if _should_align_receding_rear_crowd(resolved):
@@ -2106,6 +2223,18 @@ def render_motion_prompt_with_report(
                 label="palette_mode",
             )
         )
+    if (
+        resolved.monumental_scale
+        and resolved.framing is Framing.WIDE
+        and resolved.shot_type is not ShotType.LIPSYNC
+    ):
+        clauses.append(
+            BudgetClause(
+                text="Measured, weighty motion proportional to the monumental scale.",
+                tier="flavor",
+                label="monumental_scale",
+            )
+        )
 
     if (
         resolved.shot_type.shows_singer
@@ -2231,7 +2360,7 @@ def render_semantic_qc_prompt(
                 cam_phrase = ""
             if cam_phrase:
                 parts.append(_ensure_period(cam_phrase))
-    if resolved.diegetic_text:
+    if resolved.diegetic_text and resolved.composited_surface not in ("screen", "sign"):
         parts.append(f'Diegetic text: "{resolved.diegetic_text}".')
     return _polish_hygiene(" ".join(parts))
 
@@ -2278,7 +2407,9 @@ def render_negative_prompt(
     terms: list[str] = []
     seen: set[str] = set()
     suppress_text = bool(
-        resolved.diegetic_text and (dialect is None or dialect.suppress_no_text_when_diegetic)
+        resolved.diegetic_text
+        and resolved.composited_surface not in ("screen", "sign")
+        and (dialect is None or dialect.suppress_no_text_when_diegetic)
     )
 
     for raw in (*resolved.negative_terms, *extra_terms):

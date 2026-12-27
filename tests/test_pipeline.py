@@ -260,7 +260,9 @@ def test_full_pipeline_from_audio_to_final_video(
     assert all(line.start is not None for line in analysis.lyric_lines)
 
     manifest = build_manifest(project.config, analysis, "lyrics", "style", llm=None)
-    assert {s.type for s in manifest.shots} == {ShotType.LIPSYNC, ShotType.PERFORMANCE}
+    shot_types = {s.type for s in manifest.shots}
+    assert {ShotType.LIPSYNC, ShotType.PERFORMANCE}.issubset(shot_types)
+    assert shot_types <= {ShotType.LIPSYNC, ShotType.PERFORMANCE, ShotType.BROLL}
     portrait = tmp_path / "portrait.png"
     portrait.write_bytes(sample_png)
     reference.lock_reference(project, manifest, portrait)

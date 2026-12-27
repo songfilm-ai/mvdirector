@@ -407,7 +407,7 @@ def test_report_mix_warns_below_three_sets_only_for_bible_plans_with_enough_shot
 
 def test_capping_the_singing_share_is_on_by_default_and_validates_bounds():
     default_cap = ProjectConfig().planning.max_lipsync_share
-    assert default_cap == 0.45
+    assert default_cap == 0.35
     assert PlanningConfig(max_lipsync_share=None).max_lipsync_share is None
     assert PlanningConfig(max_lipsync_share=0.0).max_lipsync_share == 0.0
     assert PlanningConfig(max_lipsync_share=1.0).max_lipsync_share == 1.0

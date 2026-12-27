@@ -11,6 +11,7 @@ Connection and workflow-default strings may reference allowed environment variab
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import os
@@ -658,7 +659,16 @@ class VideoConfig(_Section):
             "shots during assembly (clean-room concept inspired by ComfyUI-Sonder-Editor)."
         ),
     )
-    transition: Literal["cut", "blend", "whip", "flash"] = Field(
+    same_set_color_match: bool = Field(
+        default=False,
+        description=(
+            "Normalize exposure and white balance across generated clips sharing the same "
+            "setting toward that set's median-luminance clean clip before global grading "
+            "(leaves live-action footage, CONTINUE boundary matches, and grade-salvaged takes "
+            "untouched)."
+        ),
+    )
+    transition: Literal["cut", "blend", "whip", "whip_right", "flash", "dip_black"] = Field(
         default="cut",
         description=(
             "Standard-mode transition between shots; non-'cut' values borrow spare tail handle "
@@ -671,6 +681,16 @@ class VideoConfig(_Section):
         le=1.0,
         allow_inf_nan=False,
         description="Overlap duration in seconds for beat-preserving xfade transitions.",
+    )
+    section_transition: Literal[
+        "none", "auto", "blend", "dip_black", "whip", "whip_right", "flash"
+    ] = Field(
+        default="none",
+        description=(
+            "Optional transition applied at structural song-section boundaries while keeping "
+            "intra-section cuts hard ('none' disables; 'auto' picks dip_black, flash, whip, or "
+            "blend from section energy and genre)."
+        ),
     )
     color_grade: Literal[
         "none",
@@ -696,6 +716,26 @@ class VideoConfig(_Section):
         le=25.0,
         allow_inf_nan=False,
         description="Optional subtle film grain strength applied during assembly (0 disables).",
+    )
+    halation_strength: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description=(
+            "Optional subtle warm highlight halation bloom applied post-concat in RGB space "
+            "(0 disables)."
+        ),
+    )
+    static_micro_push: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.10,
+        allow_inf_nan=False,
+        description=(
+            "Optional smooth cosine-eased centered push-in zoom ratio (e.g. 0.04 for 100% -> "
+            "104%) applied at assembly to eligible static-camera video clips (0 disables)."
+        ),
     )
     strip_metadata: bool = Field(
         default=True,
@@ -955,6 +995,8 @@ class VideoConfig(_Section):
         "audio_vae_offset_seconds",
         "transition_seconds",
         "film_grain",
+        "halation_strength",
+        "static_micro_push",
         "assembly_workers",
         "assembly_intercut_min_intensity",
         "assembly_intercut_anticipation_frames",
@@ -1477,7 +1519,7 @@ class PlanningConfig(_Section):
         ),
     )
     max_lipsync_share: float | None = Field(
-        default=0.45,
+        default=0.35,
         ge=0.0,
         le=1.0,
         allow_inf_nan=False,
@@ -1486,9 +1528,30 @@ class PlanningConfig(_Section):
             "camera. Sung shots over the budget become cutaways (no singer, the vocal plays over "
             "them), starting with the quietest non-chorus/non-hook shots; chorus, hook and "
             "final-line shots stay, and in a duet each singer keeps at least half of their sung "
-            "shots on camera. Rough guide: 0.7 for a performance video, 0.45 for a hybrid, 0.2 "
-            "for a narrative one. The default is the hybrid mix. None leaves every sung shot on "
-            "camera."
+            "shots on camera. Rough guide: 0.7 for a performance video, 0.35 for a hybrid/"
+            "narrative mix (default), 0.2 for a story-first narrative video. None leaves every "
+            "sung shot on camera."
+        ),
+    )
+    cap_sustained_lipsync: bool = Field(
+        default=True,
+        strict=True,
+        description=(
+            "Cap tight frontal lip-sync duration during long sustained belted notes "
+            "(analysis.vocal_sustains) by splitting the tail onto a beat as a cutaway "
+            "(or demoting fully sustained holds to mouth-locked performance) while keeping "
+            "opening consonant attacks on camera. Enabled by default; set false to hold "
+            "frontal lip-sync across entire sustained notes."
+        ),
+    )
+    sustained_lipsync_max_seconds: float = Field(
+        default=2.5,
+        ge=1.0,
+        le=6.0,
+        allow_inf_nan=False,
+        description=(
+            "Maximum frontal lip-sync hold (seconds) before cutting away on the tail of a "
+            "detected sustained vocal note when planning.cap_sustained_lipsync is enabled."
         ),
     )
     max_broll_share: float | None = Field(
@@ -1598,6 +1661,7 @@ class PlanningConfig(_Section):
         "max_props",
         "opening_seconds",
         "max_lipsync_share",
+        "sustained_lipsync_max_seconds",
         "max_broll_share",
         "palate_cleanser_seconds",
         "palate_cleanser_max_share",
@@ -1740,6 +1804,50 @@ class ImageQCConfig(_Section):
     vision_hard_min: float = Field(default=0.50, ge=0.0, le=1.0)
     vision_spec_hard_min: float = Field(default=0.70, ge=0.0, le=1.0)
     vision_character_hard_min: float = Field(default=0.40, ge=0.0, le=1.0)
+    hand_crop_check: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Run a native-resolution 100% hand-crop VLM anatomy trace (handedness, palm/back, "
+            "thumb side, finger count, knuckles/nails) on still frames before spending video GPU."
+        ),
+    )
+    hand_crop_hard: bool = Field(
+        default=True,
+        strict=True,
+        description="Treat a failed 100% hand-crop anatomy trace as a hard still QC gate.",
+    )
+    hand_crop_hard_min: float = Field(
+        default=0.60,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Minimum per-hand anatomy score required to pass hand_anatomy_crop.",
+    )
+    hand_crop_min_box_px: int = Field(
+        default=32,
+        ge=16,
+        le=512,
+        description="Minimum native-pixel hand bounding-box side inspected by hand_anatomy_crop.",
+    )
+    hand_crop_max_crops: int = Field(
+        default=4,
+        ge=1,
+        le=8,
+        description="Maximum native-resolution hand crops batched per still check.",
+    )
+
+    @field_validator(
+        "hand_crop_hard_min",
+        "hand_crop_min_box_px",
+        "hand_crop_max_crops",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_for_hand_crop_number(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(f"qc.image.{info.field_name} must be a number, not a boolean.")
+        return value
 
 
 class VideoQCConfig(_Section):
@@ -2013,6 +2121,18 @@ class QCConfig(_Section):
             "check is advisory and only reported until calibrated."
         ),
     )
+    cross_shot_continuity: bool = Field(
+        default=False,
+        strict=True,
+        description="Opt-in post-stills contact-sheet scale continuity QC before video spend.",
+    )
+    cross_shot_hard_min: float = Field(
+        default=0.65,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Minimum cross-shot scale consistency score [0, 1] per contact-sheet group.",
+    )
     salvage_by_grade: bool = Field(
         default=True,
         description=(
@@ -2049,6 +2169,13 @@ class QCConfig(_Section):
             "(0 disables outer retries so a host fallback client can fail over immediately)."
         ),
     )
+
+    @field_validator("cross_shot_hard_min", mode="before")
+    @classmethod
+    def _reject_bool_cross_shot_hard_min(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("qc.cross_shot_hard_min must be a number, not a boolean.")
+        return value
 
     @field_validator("vision_transient_retries", mode="before")
     @classmethod
@@ -2793,6 +2920,110 @@ class UpscaleConfig(_Section):
         if isinstance(value, bool):
             raise ValueError("upscale.trim_margin_frames must be an integer, not a boolean.")
         return value
+
+
+QCProfileName = Literal["balanced", "strict", "lenient", "stylized"]
+
+# Model-agnostic starting QC profiles for `mvd init --qc-profile <name>`. `balanced` equals the
+# defaults; the others are hand-set starting points (not fitted to data), kept consistent with
+# ImageQCConfig / VideoQCConfig invariants (including
+# `vision_identity_hard_min` for default MediaPipe face_backend and `lipsync_min >= lipsync_bad`).
+QC_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
+    "balanced": {
+        "pass_score": 0.70,
+        "opening_threshold_margin": 0.0,
+        "image": {
+            "vision_hard_min": 0.50,
+            "vision_spec_hard_min": 0.70,
+            "vision_character_hard_min": 0.40,
+            "identity_hard_min": 0.30,
+            "vision_identity_hard_min": 0.50,
+        },
+        "video": {
+            "vision_hard_min": 0.70,
+            "vision_spec_hard_min": 0.70,
+            "vision_spec_soft_pass_min": 0.60,
+            "vision_character_hard_min": 0.65,
+            "identity_hard_min": 0.25,
+            "vision_identity_hard_min": 0.50,
+            "lipsync_min": 0.40,
+            "lipsync_severe_hard_min": 0.35,
+        },
+    },
+    "strict": {
+        "pass_score": 0.76,
+        "opening_threshold_margin": 0.05,
+        "image": {
+            "vision_hard_min": 0.65,
+            "vision_spec_hard_min": 0.78,
+            "vision_character_hard_min": 0.60,
+            "identity_hard_min": 0.42,
+            "vision_identity_hard_min": 0.65,
+        },
+        "video": {
+            "vision_hard_min": 0.78,
+            "vision_spec_hard_min": 0.78,
+            "vision_spec_soft_pass_min": 0.72,
+            "vision_character_hard_min": 0.74,
+            "identity_hard_min": 0.35,
+            "vision_identity_hard_min": 0.65,
+            "lipsync_min": 0.48,
+            "lipsync_severe_hard_min": 0.42,
+        },
+    },
+    "lenient": {
+        "pass_score": 0.62,
+        "opening_threshold_margin": 0.0,
+        "image": {
+            "vision_hard_min": 0.40,
+            "vision_spec_hard_min": 0.58,
+            "vision_character_hard_min": 0.35,
+            "identity_hard_min": 0.22,
+            "vision_identity_hard_min": 0.40,
+        },
+        "video": {
+            "vision_hard_min": 0.58,
+            "vision_spec_hard_min": 0.58,
+            "vision_spec_soft_pass_min": 0.50,
+            "vision_character_hard_min": 0.52,
+            "identity_hard_min": 0.18,
+            "vision_identity_hard_min": 0.40,
+            "lipsync_min": 0.28,
+            "lipsync_severe_hard_min": 0.25,
+        },
+    },
+    "stylized": {
+        "pass_score": 0.66,
+        "opening_threshold_margin": 0.0,
+        "image": {
+            "sharpness_bad": 12.0,
+            "vision_hard_min": 0.45,
+            "vision_spec_hard_min": 0.65,
+            "vision_character_hard_min": 0.40,
+            "identity_hard_min": 0.20,
+            "vision_identity_hard_min": 0.35,
+        },
+        "video": {
+            "vision_hard_min": 0.62,
+            "vision_spec_hard_min": 0.65,
+            "vision_spec_soft_pass_min": 0.56,
+            "vision_character_hard_min": 0.58,
+            "identity_hard_min": 0.16,
+            "vision_identity_hard_min": 0.35,
+            "lipsync_min": 0.32,
+            "lipsync_severe_hard_min": 0.26,
+        },
+    },
+}
+
+
+def resolve_qc_profile_preset(profile_name: str) -> dict[str, Any]:
+    """Return a deep copy of a named model-agnostic QC calibration profile preset."""
+    key = (profile_name or "").strip().lower()
+    if key not in QC_PROFILE_PRESETS:
+        allowed = ", ".join(sorted(QC_PROFILE_PRESETS))
+        raise ConfigError(f"Unknown QC profile {profile_name!r}; choose one of: {allowed}.")
+    return copy.deepcopy(QC_PROFILE_PRESETS[key])
 
 
 class ProjectConfig(_Section):
