@@ -1225,7 +1225,7 @@ def hand_crop_check(
 ) -> CheckResult:
     """Run a batched 100% native-resolution hand-crop anatomy trace via ``VisionJudge``."""
     from mvdirector.qc.hands import HandBox as _HandBox
-    from mvdirector.qc.hands import crop_hand_boxes
+    from mvdirector.qc.hands import crop_hand_boxes, enlarge_crop_for_judge
 
     if judge is None:
         return skipped("hand_anatomy_crop", "no vision judge configured")
@@ -1257,7 +1257,7 @@ def hand_crop_check(
             return skipped("hand_anatomy_crop", f"hand detector unavailable: {unavailable_reason}")
         return skipped("hand_anatomy_crop", "no hands large enough to inspect")
 
-    crops = [crop for _, crop in pairs]
+    crops = [enlarge_crop_for_judge(crop) for _, crop in pairs]
     max_attempts = max(1, 1 + max(0, transient_retries))
     verdicts = None
     last_exc: Exception | None = None

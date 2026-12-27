@@ -36,6 +36,10 @@ _HAND_LANDMARKER_MODEL = (
 )
 _DEFAULT_PAD_RATIO = 0.45
 _DEFAULT_DEDUP_IOU = 0.55
+# Frames at least this large are also scanned as overlapping tiles (small hands on wide shots).
+_TILE_MIN_SIDE = 640
+# Crops are enlarged to at least this side before the VLM sees them (see enlarge_crop_for_judge).
+_JUDGE_MIN_CROP_SIDE = 448
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,26 @@ class HandDetector(Protocol):
     """Protocol for detecting pixel-space hand boxes on an HxWx3 RGB still."""
 
     def detect(self, image: np.ndarray) -> list[HandBox]: ...
+
+
+def _contained_fraction(inner: HandBox, outer: HandBox) -> float:
+    """Fraction of ``inner``'s area that lies inside ``outer``."""
+    ix = max(0, min(inner.x2, outer.x2) - max(inner.x1, outer.x1))
+    iy = max(0, min(inner.y2, outer.y2) - max(inner.y1, outer.y1))
+    return (ix * iy) / float(inner.area) if inner.area > 0 else 0.0
+
+
+def _touches_interior_tile_edge(
+    box: HandBox, ox: int, oy: int, tile_w: int, tile_h: int, img_w: int, img_h: int
+) -> bool:
+    """True when ``box`` touches a tile edge that is not also the frame edge (likely truncated)."""
+    margin = 2
+    return (
+        (ox > 0 and box.x1 <= ox + margin)
+        or (oy > 0 and box.y1 <= oy + margin)
+        or (ox + tile_w < img_w and box.x2 >= ox + tile_w - margin)
+        or (oy + tile_h < img_h and box.y2 >= oy + tile_h - margin)
+    )
 
 
 def _box_iou(a: HandBox, b: HandBox) -> float:
@@ -240,17 +264,52 @@ class MediaPipeHandDetector:
             return self._landmarker
 
     def detect(self, image: np.ndarray) -> list[HandBox]:
+        """Detect hands on the full frame, then on overlapping tiles for small hands.
+
+        MediaPipe's palm detector runs on a small resize of whatever it is given, so hands that
+        are only a few percent of a wide frame are often missed on the full image. Large frames
+        are therefore also scanned as a 2x2 grid of overlapping 2/3-size tiles (any hand smaller
+        than a third of the frame fits whole inside one tile); tile hits that touch an interior
+        tile edge or are already covered by a kept box are dropped.
+        """
         if not _validate_rgb_image(image):
             return []
         if self._ensure_landmarker() is None:
             return []
+        rgb = np.ascontiguousarray(image, dtype=np.uint8)
+        img_h, img_w = int(rgb.shape[0]), int(rgb.shape[1])
+        found = self._detect_region(rgb, 0, 0)
+        if found is None:
+            return []
+        boxes = list(found)
+        if max(img_w, img_h) < _TILE_MIN_SIDE:
+            return boxes
+        tile_w, tile_h = (2 * img_w) // 3, (2 * img_h) // 3
+        for oy in (0, img_h - tile_h):
+            for ox in (0, img_w - tile_w):
+                tile = np.ascontiguousarray(rgb[oy : oy + tile_h, ox : ox + tile_w])
+                tile_boxes = self._detect_region(tile, ox, oy)
+                if tile_boxes is None:
+                    return boxes
+                for cand in tile_boxes:
+                    if _touches_interior_tile_edge(cand, ox, oy, tile_w, tile_h, img_w, img_h):
+                        continue
+                    if any(_contained_fraction(cand, kept) >= 0.6 for kept in boxes):
+                        continue
+                    boxes.append(cand)
+        return boxes
+
+    def _detect_region(self, rgb: np.ndarray, ox: int, oy: int) -> list[HandBox] | None:
+        """Run the landmarker on ``rgb`` and return boxes offset by ``(ox, oy)``.
+
+        Returns ``None`` once the detector is closed so callers stop scanning tiles.
+        """
         import mediapipe as mp
 
-        rgb = np.ascontiguousarray(image, dtype=np.uint8)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         with self._lock:
             if self._closed or self._landmarker is None:
-                return []
+                return None
             try:
                 result = self._landmarker.detect(mp_img)
             except (RuntimeError, ValueError) as exc:
@@ -276,7 +335,7 @@ class MediaPipeHandDetector:
                 raw_score = getattr(handedness_list[idx][0], "score", None)
                 if isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)):
                     conf = round(float(raw_score), 4)
-            boxes.append(HandBox(x1=x1, y1=y1, x2=x2, y2=y2, confidence=conf))
+            boxes.append(HandBox(x1=x1 + ox, y1=y1 + oy, x2=x2 + ox, y2=y2 + oy, confidence=conf))
         return boxes
 
     def close(self) -> None:
@@ -286,3 +345,27 @@ class MediaPipeHandDetector:
                 with contextlib.suppress(Exception):
                     self._landmarker.close()
                 self._landmarker = None
+
+
+def enlarge_crop_for_judge(crop: np.ndarray, *, min_side: int = _JUDGE_MIN_CROP_SIDE) -> np.ndarray:
+    """Upscale a small native-resolution hand crop (Lanczos) so its longer side is ``min_side``.
+
+    Image encoding only ever downscales, so a 32 px hand would otherwise reach the vision judge
+    as a ~50 px thumbnail with too few pixels to judge knuckles, nails or finger count.
+    """
+    arr = np.asarray(crop)
+    if arr.ndim != 3 or arr.shape[0] < 1 or arr.shape[1] < 1:
+        return arr
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    longest = max(h, w)
+    if longest >= min_side:
+        return arr
+    scale = min_side / float(longest)
+    from PIL import Image
+
+    pil = Image.fromarray(np.ascontiguousarray(arr, dtype=np.uint8)).convert("RGB")
+    resized = pil.resize(
+        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+        Image.Resampling.LANCZOS,
+    )
+    return np.asarray(resized, dtype=np.uint8)

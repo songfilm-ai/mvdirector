@@ -639,3 +639,98 @@ def test_qa_sliver_adversarial_and_telemetry_integration() -> None:
     assert "hand_crops_failed" in calibrate._IGNORED_METRICS
     assert "min_hand_score" in calibrate.METRIC_CONFIG
     assert "hand_anatomy_crop" in report._CHECK_ORDER
+
+
+def test_enlarge_crop_for_judge_upscales_small_crops_and_keeps_large_ones() -> None:
+    # Review fix: image encoding only downscales, so small hand crops must be enlarged first.
+    from mvdirector.qc.hands import enlarge_crop_for_judge
+
+    small = np.zeros((40, 30, 3), dtype=np.uint8)
+    small[10:30, 5:25] = 200
+    big = enlarge_crop_for_judge(small)
+    assert big.shape == (448, 336, 3) and big.dtype == np.uint8
+    assert int(big[224, 168, 0]) > 150  # content preserved, not padded
+    large = np.zeros((600, 500, 3), dtype=np.uint8)
+    assert enlarge_crop_for_judge(large) is large or enlarge_crop_for_judge(large).shape == (
+        600,
+        500,
+        3,
+    )
+    assert enlarge_crop_for_judge(np.zeros((0, 0, 3), dtype=np.uint8)).shape == (0, 0, 3)
+
+
+def test_hand_crop_check_sends_enlarged_crops_to_the_judge() -> None:
+    from mvdirector.qc.common import hand_crop_check
+
+    seen: list[tuple[int, int]] = []
+
+    class _Judge:
+        disabled_reason: str | None = None
+
+        def judge_hand_crops(
+            self, crops: list[np.ndarray], *, stylized: bool = False
+        ) -> list[HandCropVerdict]:
+            seen.extend((c.shape[0], c.shape[1]) for c in crops)
+            return [HandCropVerdict() for _ in crops]
+
+    img = np.full((360, 640, 3), 90, dtype=np.uint8)
+    box = HandBox(x1=100, y1=100, x2=136, y2=140, confidence=0.9)
+    result = hand_crop_check(_Judge(), img, [box])  # type: ignore[arg-type]
+    assert result.status.value == "passed"
+    assert seen and min(max(h, w) for h, w in seen) >= 448
+
+
+def test_mediapipe_detector_tiles_large_frames_for_small_hands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Review fix: a hand too small for the full-frame palm detector is found on a tile,
+    # mapped back to frame coordinates, deduplicated, and tile-edge truncations are dropped.
+    import sys
+    import types
+
+    class _Lm:
+        def __init__(self, x: float, y: float) -> None:
+            self.x, self.y = x, y
+
+    calls: list[tuple[int, int]] = []
+
+    class _Landmarker:
+        def detect(self, mp_img: tuple[str, np.ndarray]) -> object:
+            data = mp_img[1]
+            h, w = data.shape[:2]
+            calls.append((w, h))
+            if (w, h) == (1280, 720):  # full frame: only the large hand
+                hands = [[_Lm(0.70, 0.60), _Lm(0.85, 0.90)]]
+            elif data[0, 0, 0] == 1:  # top-left tile (marked pixel): small hand + an edge hit
+                hands = [[_Lm(0.10, 0.10), _Lm(0.14, 0.16)], [_Lm(0.95, 0.40), _Lm(1.0, 0.5)]]
+            else:  # other tiles re-see the large hand (dedup) or nothing
+                hands = [[_Lm(0.55, 0.40), _Lm(0.78, 0.85)]] if data[-1, -1, 0] == 2 else []
+            return types.SimpleNamespace(
+                hand_landmarks=hands,
+                handedness=[[types.SimpleNamespace(score=0.9)] for _ in hands],
+            )
+
+        def close(self) -> None:
+            pass
+
+    fake_mp = types.ModuleType("mediapipe")
+    fake_mp.Image = lambda image_format, data: (image_format, data)  # type: ignore[attr-defined]
+    fake_mp.ImageFormat = types.SimpleNamespace(SRGB="SRGB")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mediapipe", fake_mp)
+    det = MediaPipeHandDetector(max_hands=4)
+    det._landmarker = _Landmarker()
+
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    img[0, 0, 0] = 1
+    img[-1, -1, 0] = 2
+    boxes = det.detect(img)
+    assert len(calls) == 5  # full frame + 2x2 tiles of 853x480
+    assert (1280, 720) in calls and (853, 480) in calls
+    coords = sorted((b.x1, b.y1, b.x2, b.y2) for b in boxes)
+    # Large hand from the full frame, plus the small top-left hand mapped from tile coords.
+    assert coords == [(85, 48, 120, 77), (896, 432, 1088, 648)]
+
+    small = np.zeros((400, 600, 3), dtype=np.uint8)
+    calls.clear()
+    det.detect(small)
+    assert len(calls) == 1  # small frames are not tiled
