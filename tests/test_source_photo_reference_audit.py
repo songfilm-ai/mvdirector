@@ -480,3 +480,38 @@ def test_source_photos_parent_symlink_fifo_bomb_nul_and_deduplication(
     assert len(llm.calls) == 1
     assert llm.calls[0]["content"][0]["text"] == "UPLOADED SOURCE PHOTO (ground truth identity):"
     assert len([b for b in llm.calls[0]["content"] if b["type"] == "image"]) == 2
+
+
+def test_source_photo_audit_fails_closed_when_character_match_omitted(tmp_path: Path) -> None:
+    """With source_photos attached, omitted character_match=None must fail closed (not pass)."""
+    sheet = _write_png(tmp_path / "sheet.png", size=(640, 160))
+    portrait = _write_png(tmp_path / "portrait.png", size=(128, 128))
+    manifest = _make_manifest()
+    omitted_verdict = VisionVerdict(
+        observed_summary="Clean studio sheet.",
+        spec_match=0.95,
+        artifact_free=0.94,
+        character_match=None,
+    )
+
+    llm_with_source = _RecordingLLM(omitted_verdict)
+    passed_with_source, verdict_with_source = reference_mod.audit_reference_sheet(
+        sheet,
+        manifest,
+        judge=VisionJudge(llm_with_source),  # type: ignore[arg-type]
+        character_id="lead",
+        source_photos=[portrait],
+    )
+    assert passed_with_source is False
+    assert verdict_with_source.character_match is None
+
+    # Without source_photos, backward-compatible handling of character_match=None is preserved.
+    llm_no_source = _RecordingLLM(omitted_verdict)
+    passed_no_source, _ = reference_mod.audit_reference_sheet(
+        sheet,
+        manifest,
+        judge=VisionJudge(llm_no_source),  # type: ignore[arg-type]
+        character_id="lead",
+        source_photos=None,
+    )
+    assert passed_no_source is True

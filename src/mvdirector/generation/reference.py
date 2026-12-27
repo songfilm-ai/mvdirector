@@ -1522,7 +1522,11 @@ def audit_reference_sheet(
         **judge_kwargs,
     )
     threshold = float(min_score)
-    char_ok = verdict.character_match is None or verdict.character_match >= threshold
+    char_ok = (
+        verdict.character_match is not None and verdict.character_match >= threshold
+        if validated_sources
+        else (verdict.character_match is None or verdict.character_match >= threshold)
+    )
     passed = verdict.spec_match >= threshold and verdict.artifact_free >= threshold and char_ok
     return passed, verdict
 
