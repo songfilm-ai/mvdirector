@@ -654,11 +654,6 @@ def migrate_legacy_shot(shot: Shot) -> ShotSpec:
         else None
     )
 
-    smile_intended: bool | None = None
-    combined = f"{raw_still} {raw_motion}".strip()
-    if combined and _prompts._SMILE_RE.search(_prompts._NEGATED_UPBEAT_RE.sub("", combined)):
-        smile_intended = True
-
     return ShotSpec(
         framing=framing,
         camera_angle=camera_angle,
@@ -666,7 +661,7 @@ def migrate_legacy_shot(shot: Shot) -> ShotSpec:
         face_visibility=fv,
         still_scene=raw_still,
         motion_action=raw_motion,
-        smile_intended=smile_intended,
+        smile_intended=None,
         is_tight_insert=is_tight_insert,
         is_distant_subject=is_distant_subject,
     )

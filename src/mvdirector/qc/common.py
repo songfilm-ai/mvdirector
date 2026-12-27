@@ -877,8 +877,14 @@ def vision_checks(
     supports_camera_motion: bool = True,
     compiled: CompiledAttempt | None = None,
     transient_retries: int | None = None,
+    salvage_by_grade: bool = False,
 ) -> list[CheckResult]:
-    """Three results from one model call: shot spec, artifacts and the character's identity."""
+    """Three results from one model call: shot spec, artifacts and the character's identity.
+
+    With ``salvage_by_grade`` on a video clip, a failed ``vision_spec`` that the judge marks
+    ``grade_only_mismatch`` carries ``metrics.grade_only_mismatch`` (and ``spec_min``);
+    ``VideoQC.evaluate`` decides whether to salvage it, with every other check in view.
+    """
     names = ("vision_spec", "vision_artifacts", "vision_character")
     if judge is None:
         return [skipped(name, "vision check disabled") for name in names]
@@ -960,6 +966,11 @@ def vision_checks(
         ("vision_character", verdict.character_match, True, character_hard_min),
     ]
     results = []
+    grade_only = (
+        salvage_by_grade
+        and kind is AssetKind.VIDEO
+        and bool(getattr(verdict, "grade_only_mismatch", False))
+    )
     structural_defect = getattr(verdict, "defect_scope", None) == "structural"
     frame1_defect = kind is AssetKind.VIDEO and bool(getattr(verdict, "frame1_defect", False))
     for name, value, is_hard, minimum in scored:
@@ -975,6 +986,11 @@ def vision_checks(
             check_metrics["structural_defect"] = 1.0
         if failed and frame1_defect:
             check_metrics["frame1_defect"] = 1.0
+        if failed and grade_only and name == "vision_spec":
+            # The judge says only exposure/white balance is off. VideoQC.evaluate decides
+            # whether to salvage, once every other check is known.
+            check_metrics["grade_only_mismatch"] = 1.0
+            check_metrics["spec_min"] = round(minimum, 4)
         soft_warning = not failed and value < 0.85 and bool(issues)
         results.append(
             CheckResult(
@@ -988,3 +1004,19 @@ def vision_checks(
             )
         )
     return results
+
+
+SALVAGE_BY_GRADE_CHECK = "salvage_by_grade"
+# A salvaged take must still be within this share of the bar: far below it, a
+# grade_only_mismatch flag is more likely a judge slip than a gradeable take.
+SALVAGE_MIN_SPEC_FRACTION = 0.60
+
+
+def report_salvaged_by_grade(report: Any) -> bool:
+    """True when a QC report accepted its take on the promise of an assembly color match."""
+    checks = getattr(report, "checks", None) or []
+    return any(
+        getattr(c, "name", None) == SALVAGE_BY_GRADE_CHECK
+        and getattr(c, "status", None) is CheckStatus.PASSED
+        for c in checks
+    )
