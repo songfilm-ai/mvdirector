@@ -141,32 +141,30 @@ def test_hard_mode_rejects(manifest: Manifest, png: Any) -> None:
 def test_requested_mark_from_prop_design_is_allowed_and_passed_to_judge(manifest: Manifest) -> None:
     shot = _shot(props=["cup"])
     marks = requested_marks(shot, manifest)
-    assert marks == ["Moonbrew logo"]
+    assert marks == ["Moonbrew cup"]
     spec = _build_shot_dynamic_spec(shot, manifest, kind=AssetKind.STILL)
-    assert "Requested brands/marks" in spec and "Moonbrew logo" in spec
-    check = trademark_check(["moonbrew logo"], allowed_marks=marks)
+    assert "Requested brands/marks" in spec and "Moonbrew cup" in spec
+    check = trademark_check(["the Moonbrew cup"], allowed_marks=marks)
     assert check.status is CheckStatus.PASSED
     assert check.metrics["trademark_allowed"] == 1.0
 
 
-def test_requested_mark_from_user_override_bible_and_diegetic_text(manifest: Manifest) -> None:
+def test_requested_marks_come_from_typed_fields_never_prose(manifest: Manifest) -> None:
+    # Free prose (user overrides, bible style) is judged in context by the Vision judge; it is
+    # never parsed for brand names.
     override_shot = _shot(
         still=AssetState(prompt_override="a vintage Pepsi logo glows above the counter")
     )
-    marks = requested_marks(override_shot, manifest)
-    assert marks == ["Pepsi logo"]
-    assert trademark_check(["Pepsi logo"], allowed_marks=marks).status is CheckStatus.PASSED
+    assert requested_marks(override_shot, manifest) == []
+    styled = manifest.model_copy(deep=True)
+    styled.visual_bible.style = "1990s MTV corner bug broadcast aesthetic"
+    assert requested_marks(_shot(), styled) == []
 
     diegetic_shot = _shot(spec=ShotSpec(framing=Framing.WIDE, diegetic_text="Moonbrew"))
     d_marks = requested_marks(diegetic_shot, manifest)
     assert d_marks == ["Moonbrew"]
     assert trademark_check(["Moonbrew"], allowed_marks=d_marks).status is CheckStatus.PASSED
-
-    styled = manifest.model_copy(deep=True)
-    styled.visual_bible.style = "1990s MTV corner bug broadcast aesthetic"
-    s_marks = requested_marks(_shot(), styled)
-    assert s_marks == ["MTV corner bug"]
-    assert trademark_check(["MTV corner bug"], allowed_marks=s_marks).status is CheckStatus.PASSED
+    assert trademark_check(["Moonbrew logo"], allowed_marks=d_marks).status is CheckStatus.PASSED
 
 
 def test_common_prose_words_never_wave_through_real_brand_marks(manifest: Manifest) -> None:
@@ -213,7 +211,7 @@ def test_whole_mark_matching_rejects_partial_or_negated_matches(manifest: Manife
         spec=ShotSpec(framing=Framing.WIDE, diegetic_text="Apple Orchard"),
     )
     marks = requested_marks(shot, apple_manifest)
-    assert marks == ["Apple Orchard"]
+    assert marks == ["Apple Orchard", "Red apple"]
     assert trademark_check(["Apple logo"], allowed_marks=marks).status is CheckStatus.FAILED
 
     negated = _shot(
@@ -226,7 +224,7 @@ def test_whole_mark_matching_rejects_partial_or_negated_matches(manifest: Manife
     assert requested_marks(negated, manifest) == []
     assert (
         trademark_check(
-            ["Nike logo", "Pepsi logo", "Clean logo"],
+            ["Nike logo", "Pepsi logo"],
             allowed_marks=requested_marks(negated, manifest),
         ).status
         is CheckStatus.FAILED

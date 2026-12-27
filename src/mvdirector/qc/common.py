@@ -1016,8 +1016,22 @@ def vision_checks(
     return results
 
 
-def _normalize_mark(value: str) -> str:
-    return " ".join(value.split()).casefold()
+def _mark_tokens(value: str) -> tuple[str, ...]:
+    return tuple(value.casefold().split())
+
+
+def _mark_is_requested(mark: str, requested: Sequence[tuple[str, ...]]) -> bool:
+    """True when a requested name appears as a whole, contiguous token run in ``mark``.
+
+    ``Moonbrew`` (a typed diegetic sign or prop name) covers the judge's ``Moonbrew logo``;
+    ``Red apple`` never covers ``Apple logo``.
+    """
+    tokens = _mark_tokens(mark)
+    for name in requested:
+        n = len(name)
+        if n and any(tokens[i : i + n] == name for i in range(len(tokens) - n + 1)):
+            return True
+    return False
 
 
 def trademark_check(
@@ -1028,11 +1042,12 @@ def trademark_check(
 ) -> CheckResult:
     """``vision_trademark``: fail on brand logos, network marks or watermarks nobody asked for.
 
-    Deterministic backstop matches only the whole mark string (case-insensitive) against explicit
-    requested brand/mark names; contextual disambiguation happens inside the Vision judge.
+    The deterministic backstop allows a mark only when an explicitly requested name (typed
+    ``diegetic_text`` or a bound prop's name) appears in it as a whole token run; contextual
+    judgement on everything else happens inside the Vision judge.
     """
-    allowed_set = {_normalize_mark(m) for m in allowed_marks if m and m.strip()}
-    remaining = [m for m in marks if _normalize_mark(m) not in allowed_set]
+    requested = [_mark_tokens(m) for m in allowed_marks if m and m.strip()]
+    remaining = [m for m in marks if not _mark_is_requested(m, requested)]
     allowed = len(marks) - len(remaining)
     metrics = {"trademark_marks": float(len(remaining))}
     if allowed:
