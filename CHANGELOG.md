@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Grid turnaround panels bound by content** (`generation/reference.py`): `assign_grid_panels_by_content()` runs the face analyzer on each 2x2 crop and rebinds slots by what they show, instead of trusting quadrant position. `face` takes the single-figure crop with the largest face (re-cropped head-and-shoulders from the front figure when there is no close-up, dropped when no face is found), `back` takes a faceless crop, multi-figure crops never bind to an identity slot, and a multi-figure `front` rejects the sheet. Image models often put the back or a profile+back figure in the face quadrant, which fed back-of-head crops into face identity slots. `seed_from_photos` applies it to grid sheets; if no analyzer is available or no face is detected in any crop, panels are unchanged.
 - **Assembly intercut no longer scrambles intro/outro sequences:** with `video.assembly_intercut` on, a run of high-intensity non-lip-sync shots in an Outro (e.g. final strike → lay the sticks down → stand beside the drum) was beat-sliced and re-ordered A/B/C, so the resolution played out of order. Shots in intro/outro/coda/ending/prologue/epilogue sections now keep their planned order unless they are explicit multi-take coverage of one moment (`coverage_group`).
 ### Added
 

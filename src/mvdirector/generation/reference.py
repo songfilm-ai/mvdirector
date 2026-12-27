@@ -55,6 +55,7 @@ from mvdirector.store import atomic_write, path_is_file
 
 if TYPE_CHECKING:
     from mvdirector.generation.runner import RunBudget
+    from mvdirector.qc.faces import Face, FaceAnalyzer
     from mvdirector.qc.vision import VisionJudge, VisionVerdict
 
 log = logging.getLogger(__name__)
@@ -399,6 +400,151 @@ def split_sheet(
             cl, ct, cr, cb = cl + tx0, ct + ty0, cl + tx1, ct + ty1
         panels[name] = image.crop((cl, ct, cr, cb))
     return panels
+
+
+# A dedicated face/headshot panel shows a face at least this tall relative to the panel.
+_MIN_FACE_PANEL_HEIGHT_FRACTION = 0.18
+# Head-and-shoulders box used when the face panel must be re-cropped from the front figure.
+_FACE_RECROP_WIDTH_SCALE = 2.2
+_FACE_RECROP_HEIGHT_SCALE = 2.6
+
+
+@dataclass(frozen=True)
+class _PanelFaces:
+    count: int
+    largest: Face | None
+
+
+def assign_grid_panels_by_content(
+    panels: Mapping[str, Image.Image],
+    *,
+    analyzer: FaceAnalyzer | None = None,
+) -> tuple[dict[str, Image.Image], list[str]]:
+    """Rebind positionally split grid panels to their slots by what each crop shows.
+
+    Image models do not reliably place the angles where the layout asks (a back or profile+back
+    figure in the face quadrant, two figures in one cell), and a blind positional split then feeds
+    back-of-head crops into identity slots. Using face detection on each crop:
+
+    * ``face`` takes the single-figure crop with the largest face (at least
+      ``_MIN_FACE_PANEL_HEIGHT_FRACTION`` of the panel). With no such crop it is re-cropped
+      head-and-shoulders from the front figure, or dropped when no face is found at all.
+    * ``back`` (when the layout has one) takes a crop with no detectable face.
+    * ``front`` takes a remaining crop that shows a face; other slots keep their order.
+    * A crop with more than one face is never bound to an identity slot; a multi-figure ``front``
+      rejects the sheet with ``ConfigError``.
+
+    Returns the rebound panels and human-readable warnings. When no analyzer can be built, or no
+    face is found in any crop (for example a stylized character the detector cannot read), the
+    panels are returned unchanged with a warning, so this never makes a sheet worse.
+    """
+    names = list(panels)
+    if len(names) < 2 or "face" not in names:
+        return dict(panels), []
+    owned_analyzer = None
+    if analyzer is None:
+        try:
+            from mvdirector.qc.faces import MediaPipeFaceAnalyzer
+
+            owned_analyzer = MediaPipeFaceAnalyzer()
+        except Exception as exc:  # noqa: BLE001 - optional dependency or model download failure
+            return dict(panels), [f"panel check skipped: face analyzer unavailable ({exc})"]
+        analyzer = owned_analyzer
+    try:
+        found: dict[str, _PanelFaces] = {}
+        for name in names:
+            faces = analyzer.faces(np.asarray(panels[name].convert("RGB")))
+            found[name] = _PanelFaces(count=len(faces), largest=faces[0] if faces else None)
+    finally:
+        if owned_analyzer is not None:
+            owned_analyzer.close()
+
+    if all(f.count == 0 for f in found.values()):
+        return dict(panels), ["panel check skipped: no face detected in any panel"]
+
+    warnings: list[str] = []
+    multi = {n for n, f in found.items() if f.count > 1}
+    for n in names:
+        if n in multi:
+            warnings.append(f"'{n}' quadrant shows {found[n].count} figures")
+
+    def _hf(n: str) -> float:
+        largest = found[n].largest
+        return largest.height_fraction if largest is not None else 0.0
+
+    unassigned = [n for n in names if n not in multi]
+    assigned: dict[str, str] = {}  # slot -> source quadrant
+
+    face_candidates = [
+        n for n in unassigned if found[n].count == 1 and _hf(n) >= _MIN_FACE_PANEL_HEIGHT_FRACTION
+    ]
+    if face_candidates:
+        best = max(face_candidates, key=_hf)
+        assigned["face"] = best
+        unassigned.remove(best)
+
+    if "back" in names:
+        faceless = [n for n in unassigned if found[n].count == 0]
+        if faceless:
+            # Prefer the quadrant the layout intended, then the profile cell, then any.
+            order = {"back": 0, "profile": 1}
+            pick = min(faceless, key=lambda n: (order.get(n, 2), names.index(n)))
+            assigned["back"] = pick
+            unassigned.remove(pick)
+
+    if "front" in names:
+        with_face = [n for n in unassigned if found[n].count == 1]
+        if with_face:
+            pick = "front" if "front" in with_face else max(with_face, key=_hf)
+            assigned["front"] = pick
+            unassigned.remove(pick)
+        elif "front" in multi:
+            raise ConfigError(
+                "The turnaround sheet's front panel shows more than one figure; regenerate it."
+            )
+
+    for slot in names:
+        if slot in assigned or slot == "face":
+            continue
+        if slot in unassigned:
+            assigned[slot] = slot
+            unassigned.remove(slot)
+        elif unassigned:
+            assigned[slot] = unassigned.pop(0)
+
+    out: dict[str, Image.Image] = {}
+    for slot in names:
+        if slot == "face" and "face" not in assigned:
+            front_src = assigned.get("front")
+            front_face = found[front_src].largest if front_src is not None else None
+            if front_src is not None and front_face is not None and front_face.bbox is not None:
+                out["face"] = _recrop_head(panels[front_src], front_face.bbox)
+                warnings.append(f"'face' re-cropped from the '{front_src}' quadrant figure")
+            else:
+                warnings.append("'face' dropped: no single-figure close-up face found")
+            continue
+        src = assigned.get(slot)
+        if src is None:
+            warnings.append(f"'{slot}' dropped: no usable single-figure quadrant")
+            continue
+        if src != slot:
+            warnings.append(f"'{slot}' rebound from the '{src}' quadrant")
+        out[slot] = panels[src]
+    return {slot: out[slot] for slot in names if slot in out}, warnings
+
+
+def _recrop_head(image: Image.Image, bbox: tuple[int, int, int, int]) -> Image.Image:
+    x1, y1, x2, y2 = bbox
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    half_w = (x2 - x1) * _FACE_RECROP_WIDTH_SCALE / 2.0
+    half_h = (y2 - y1) * _FACE_RECROP_HEIGHT_SCALE / 2.0
+    left = max(0, int(round(cx - half_w)))
+    top = max(0, int(round(cy - half_h * 0.8)))
+    right = min(image.width, int(round(cx + half_w)))
+    bottom = min(image.height, int(round(cy + half_h * 1.2)))
+    if right - left < 16 or bottom - top < 16:
+        return image.copy()
+    return image.crop((left, top, right, bottom))
 
 
 def _resolve_character(manifest: Manifest, character_id: str | None) -> tuple[str | None, Any]:
@@ -1567,9 +1713,14 @@ def seed_from_photos(
     panel_dir.mkdir(parents=True, exist_ok=True)
     panel_rel_map = {}
     panel_paths = {}
-    for name, crop in split_sheet(
+    split_panels = split_sheet(
         chosen, effective_layout, config.panel_inset, panel_names=panel_names
-    ).items():
+    )
+    if effective_layout == "grid":
+        split_panels, panel_warnings = assign_grid_panels_by_content(split_panels)
+        for warning in panel_warnings:
+            log.warning("Seeded reference %s: %s", prefix, warning)
+    for name, crop in split_panels.items():
         path = project.path(Path("assets") / "reference" / prefix / f"{prefix}_{name}.png")
         atomic_save_png(crop, path)
         panel_rel_map[name] = project.rel(path)
