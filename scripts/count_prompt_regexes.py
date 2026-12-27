@@ -32,6 +32,7 @@ DEFAULT_MVD_PROMPT_MODULES: tuple[str, ...] = (
     "src/mvdirector/planning/renderer.py",
     "src/mvdirector/planning/glitch_guard.py",
     "src/mvdirector/planning/age.py",
+    "src/mvdirector/planning/wardrobe.py",
     "src/mvdirector/planning/world_state.py",
     "src/mvdirector/planning/multicut.py",
     "src/mvdirector/planning/coverage.py",

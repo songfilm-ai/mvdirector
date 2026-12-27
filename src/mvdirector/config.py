@@ -1975,6 +1975,14 @@ class QCConfig(_Section):
             "advisory (weight 0) and only reported until calibrated."
         ),
     )
+    trademark_bleed_hard: bool = Field(
+        default=False,
+        description=(
+            "Make the vision_trademark check (unrequested brand logos, network marks or "
+            "generator watermarks named by the vision judge) a hard failure. Off by default: the "
+            "check is advisory and only reported until calibrated."
+        ),
+    )
     salvage_by_grade: bool = Field(
         default=True,
         description=(

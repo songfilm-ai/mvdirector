@@ -1046,6 +1046,27 @@ def lint_visual_bible(manifest: Manifest) -> list[LintIssue]:
                     )
                 )
 
+    # 4. Permanent character invariants must not claim state-bound removable accessories.
+    from mvdirector.planning.wardrobe import find_invariant_accessory_conflicts
+
+    for cid, char in characters:
+        for c in find_invariant_accessory_conflicts(char):
+            msg = (
+                f"Character {cid!r} invariants claim state-bound accessory {c.accessory!r} "
+                f"(present={list(c.present_states)}, absent={list(c.absent_states)}); "
+                "move removable items to wardrobe[].accessories."
+            )
+            issues.append(
+                LintIssue(
+                    "bible_invariant_wardrobe_accessory_conflict",
+                    "warning",
+                    f"char_{cid}",
+                    "bible",
+                    msg,
+                    c.accessory[:80],
+                )
+            )
+
     return issues
 
 

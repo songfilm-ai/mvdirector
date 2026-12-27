@@ -29,6 +29,7 @@ from mvdirector.models import (
     IdentityAnchorMode,
     LightingPolarity,
     Manifest,
+    MotionFacts,
     MouthStateMode,
     PaletteMode,
     PlateAngle,
@@ -42,6 +43,7 @@ from mvdirector.models import (
     VocalDynamics,
     allows_receding_rear_crowd,
     bound_prose,
+    current_motion_facts,
     migrate_legacy_shot,
     reflected_view,
     sanitize_prompt_text,
@@ -221,6 +223,8 @@ class CharacterRenderInfo(StrictModel):
     name: str
     appearance: str = ""
     wardrobe: str = ""
+    wardrobe_id: str = ""
+    accessories: list[str] = Field(default_factory=list)
     invariants: str = ""
     demeanor: str = ""
 
@@ -291,6 +295,7 @@ class ResolvedShotIntent(StrictModel):
     plate_angle: PlateAngle | None = None
     unbind_props: list[str] = Field(default_factory=list)
     user_owned: bool = False
+    motion_facts: MotionFacts | None = None
     clamps: list[ClampRecord] = Field(default_factory=list)
     trace: list[TraceEntry] = Field(default_factory=list)
 
@@ -1362,14 +1367,25 @@ def _resolve_characters(
     *,
     framing: Framing,
     pin_character_details: bool = False,
+    hands_in_frame: bool = True,
 ) -> list[CharacterRenderInfo]:
     if not shot.type.shows_singer:
         return []
     visible = manifest.visible_characters(shot)
     out: list[CharacterRenderInfo] = []
+    from mvdirector.planning.wardrobe import (
+        merge_active_accessories_into_description,
+        resolve_character_state,
+    )
+
     for cid, char, wid in visible:
-        wardrobe_obj = char.state(wid) or (char.wardrobe[0] if char.wardrobe else None)
+        wardrobe_obj = resolve_character_state(char, wid)
         wardrobe_desc = wardrobe_obj.description.strip() if wardrobe_obj else ""
+        active_accessories = list(wardrobe_obj.accessories) if wardrobe_obj else []
+        if active_accessories:
+            wardrobe_desc = merge_active_accessories_into_description(
+                wardrobe_desc, active_accessories
+            )
         if wardrobe_desc and framing in (Framing.CLOSE_UP, Framing.MEDIUM_CLOSE):
             from mvdirector.planning.prompts import scrub_lower_body_wardrobe
 
@@ -1383,12 +1399,17 @@ def _resolve_characters(
             if (pin_character_details and appearance)
             else ""
         )
+        hand_marks = char.hand_invariants.strip().rstrip(".;:, ")
+        if hand_marks and hands_in_frame and pin_character_details and appearance:
+            invariants = "; ".join(p for p in (invariants.rstrip(".;:, "), hand_marks) if p)
         out.append(
             CharacterRenderInfo(
                 id=cid_str,
                 name=_clean_character_name(char.name, cid_str),
                 appearance=appearance,
                 wardrobe=wardrobe_desc,
+                wardrobe_id=wardrobe_obj.id if wardrobe_obj else "",
+                accessories=active_accessories,
                 invariants=invariants,
                 demeanor=(demeanor_override or "").strip(),
             )
@@ -1761,6 +1782,9 @@ def resolve_shot_intent(
         if ov.motion_action_append:
             motion_base = _merge_prose(motion_base, ov.motion_action_append, motion_char_limit)
 
+    # Planner-reported facts apply only while the rendered prose is exactly what they describe.
+    motion_facts = current_motion_facts(spec, still_scene=still_base, motion_action=motion_base)
+
     # --- 8. Diegetic text, style, demeanor, preservation, beat rest, negatives ---
     ov_diegetic = _pick_highest_priority(
         [(ov.priority, ov.source, ov.diegetic_text) for ov in all_overlays]
@@ -2008,9 +2032,17 @@ def resolve_shot_intent(
             from mvdirector.planning.prompts import (
                 constrain_stationary_lipsync_motion,
                 has_camera_or_subject_travel,
+                motion_facts_bypass_travel_guard,
             )
 
-            if has_camera_or_subject_travel(motion_base):
+            if not motion_facts_bypass_travel_guard(
+                spec,
+                motion_base,
+                still_text=still_base,
+                shot_id=shot.id,
+                shot_type=shot.type.value,
+                source="resolver",
+            ) and has_camera_or_subject_travel(motion_base):
                 constrained = constrain_stationary_lipsync_motion(motion_base)
                 # Renderer appends CameraMove.STATIC phrase separately; avoid duplicating it.
                 motion_base = constrained.removesuffix(" Steady locked-off camera.").strip()
@@ -2032,6 +2064,7 @@ def resolve_shot_intent(
         demeanor,
         framing=framing,
         pin_character_details=ctx.pin_character_details,
+        hands_in_frame=not (motion_facts is not None and motion_facts.hands_in_frame is False),
     )
     drop_plate = bool(eff_override.drop_plate) if eff_override is not None else False
     plate_angle = (
@@ -2064,6 +2097,26 @@ def resolve_shot_intent(
     lyrics = sanitize_prompt_text(shot.lyrics or "", max_chars=240)
     previz_mapping = (shot.previz_mapping or "").strip()
 
+    # Wardrobe transition negatives (computed at the single-compiler boundary before Tier 0
+    # content safety so stills, QC compilation, and Studio previews share one guarded set).
+    from mvdirector.planning.wardrobe import compute_transition_negative_terms
+
+    active_prop_designs = [
+        prop
+        for prop in manifest.visual_bible.resolve_props(shot.props)
+        if prop.id.strip().lower() not in unbound_lower
+    ]
+    for trans_neg in compute_transition_negative_terms(
+        manifest,
+        shot,
+        props=active_prop_designs,
+        still_text=still_base,
+        motion_text=motion_base,
+        raw_still_override=raw_still_override,
+        raw_motion_override=raw_motion_override,
+    ):
+        _add_neg(trans_neg)
+
     # 3. Content safety policy (NEVER bypassed by raw_override or overlays!). Screens every
     # text field the renderer can emit into a still, motion, end-frame or negative prompt.
     atmosphere_cue = spec.atmosphere_cue if spec is not None else ""
@@ -2089,7 +2142,13 @@ def resolve_shot_intent(
             *(
                 piece
                 for char in characters
-                for piece in (char.name, char.appearance, char.wardrobe, char.invariants)
+                for piece in (
+                    char.name,
+                    char.appearance,
+                    char.wardrobe,
+                    char.invariants,
+                    *char.accessories,
+                )
             ),
             *(piece for prop in props for piece in (prop.name, prop.description)),
             *active_rules,
@@ -2212,6 +2271,7 @@ def resolve_shot_intent(
         background_crowd_silhouetted=background_crowd_silhouetted,
         is_uninhabited_broll=is_uninhabited_broll,
         is_face_obscured=is_face_obscured,
+        motion_facts=motion_facts,
         drop_plate=drop_plate,
         plate_angle=plate_angle,
         unbind_props=unbind_props,

@@ -37,7 +37,7 @@ from mvdirector.models import (
     Shot,
 )
 from mvdirector.qc.scoring import floor_passing_score, linear_score, skipped
-from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats
+from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats, requested_marks
 
 if TYPE_CHECKING:  # faces.py imports this module, so only import its types for checking
     from mvdirector.planning.compiled import CompiledAttempt
@@ -943,12 +943,14 @@ def vision_checks(
     compiled: CompiledAttempt | None = None,
     transient_retries: int | None = None,
     mirror_hard: bool = False,
+    trademark_hard: bool = False,
     salvage_by_grade: bool = False,
 ) -> list[CheckResult]:
-    """Results from one model call: shot spec, artifacts, character identity, and mirror check.
+    """Results from one model call: shot spec, artifacts, character identity, marks and mirror.
 
-    ``vision_mirror`` is appended on mirror-staged shots; it is advisory (weight 0, not hard)
-    unless ``mirror_hard`` is set. With ``salvage_by_grade`` on a video clip, a failed
+    ``vision_trademark`` is appended when the judge answered and ``vision_mirror`` on
+    mirror-staged shots; both are advisory (weight 0, not hard) unless ``trademark_hard`` /
+    ``mirror_hard`` is set. With ``salvage_by_grade`` on a video clip, a failed
     ``vision_spec`` that the judge marks ``grade_only_mismatch`` carries
     ``metrics.grade_only_mismatch`` (and ``spec_min``); ``VideoQC.evaluate`` decides whether to
     salvage it, with every other check in view.
@@ -1079,7 +1081,69 @@ def vision_checks(
     )
     if mirror_result is not None:
         results.append(mirror_result)
+    results.append(
+        trademark_check(
+            getattr(verdict, "trademark_bleed", None) or [],
+            allowed_marks=requested_marks(shot, manifest, compiled=compiled),
+            hard=trademark_hard,
+        )
+    )
     return results
+
+
+def _mark_tokens(value: str) -> tuple[str, ...]:
+    return tuple(value.casefold().split())
+
+
+def _mark_is_requested(mark: str, requested: Sequence[tuple[str, ...]]) -> bool:
+    """True when a requested name appears as a whole, contiguous token run in ``mark``.
+
+    ``Moonbrew`` (a typed diegetic sign or prop name) covers the judge's ``Moonbrew logo``;
+    ``Red apple`` never covers ``Apple logo``.
+    """
+    tokens = _mark_tokens(mark)
+    for name in requested:
+        n = len(name)
+        if n and any(tokens[i : i + n] == name for i in range(len(tokens) - n + 1)):
+            return True
+    return False
+
+
+def trademark_check(
+    marks: Sequence[str],
+    *,
+    allowed_marks: Sequence[str] = (),
+    hard: bool = False,
+) -> CheckResult:
+    """``vision_trademark``: fail on brand logos, network marks or watermarks nobody asked for.
+
+    The deterministic backstop allows a mark only when an explicitly requested name (typed
+    ``diegetic_text`` or a bound prop's name) appears in it as a whole token run; contextual
+    judgement on everything else happens inside the Vision judge.
+    """
+    requested = [_mark_tokens(m) for m in allowed_marks if m and m.strip()]
+    remaining = [m for m in marks if not _mark_is_requested(m, requested)]
+    allowed = len(marks) - len(remaining)
+    metrics = {"trademark_marks": float(len(remaining))}
+    if allowed:
+        metrics["trademark_allowed"] = float(allowed)
+    if not remaining:
+        return CheckResult(
+            name="vision_trademark",
+            status=CheckStatus.PASSED,
+            hard=hard,
+            weight=0.0,
+            metrics=metrics,
+        )
+    return CheckResult(
+        name="vision_trademark",
+        status=CheckStatus.FAILED,
+        hard=hard,
+        weight=0.0,
+        detail="unrequested marks: " + "; ".join(remaining),
+        fix_hint=("Keep every surface plain and unbranded, with clean unmarked frame corners."),
+        metrics=metrics,
+    )
 
 
 SALVAGE_BY_GRADE_CHECK = "salvage_by_grade"
