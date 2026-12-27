@@ -1884,21 +1884,27 @@ def detect_vocal_sustains(
 ) -> list[VocalSustainSpan]:
     """Detect sustained held vocal notes (steady vocal energy with low articulation onset rate).
 
-    Combines vocal-stem RMS continuity and spectral-flux onset spacing with optional timed-word
-    spans so long belted vowels (>= ``min_duration``) are flagged while rapid articulated lyrics
-    are excluded.
+    Combines vocal-stem RMS continuity and vibrato-invariant coarse spectral/RMS articulation
+    flux with optional timed-word spans so long belted vowels (>= ``min_duration``) are flagged
+    while rapid articulated lyrics and silent/low-level stem bleed are excluded.
     """
     if (
         isinstance(min_duration, bool)
         or not math.isfinite(min_duration)
         or min_duration <= 0.0
+        or isinstance(sr, bool)
         or sr <= 0
     ):
         return []
-    clean = np.asarray(vocals, dtype=np.float32).reshape(-1)
+    arr = np.asarray(vocals, dtype=np.float32)
+    if arr.ndim > 2:
+        return []
+    if arr.ndim == 2:
+        axis = 0 if arr.shape[0] <= arr.shape[-1] else -1
+        arr = np.mean(arr, axis=axis, dtype=np.float32)
+    clean = np.nan_to_num(arr.reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
     if clean.size < 512:
         return []
-    clean = np.nan_to_num(clean, nan=0.0, posinf=0.0, neginf=0.0)
     duration = clean.size / float(sr)
     if duration < min_duration:
         return []
@@ -1906,17 +1912,24 @@ def detect_vocal_sustains(
     rms, times = rms_envelope(clean, sr=sr)
     if rms.size < 4:
         return []
-    peak_rms = float(np.percentile(rms, 98))
-    if not math.isfinite(peak_rms) or peak_rms < 1e-4:
-        return []
 
     frame_dt = HOP_LENGTH / float(sr)
-    active = rms >= max(peak_rms * 0.16, 1e-4)
+    win_mask = np.ones_like(rms, dtype=bool)
     if active_windows is not None:
-        win_mask = np.zeros_like(active, dtype=bool)
+        win_mask = np.zeros_like(rms, dtype=bool)
         for win in active_windows:
             win_mask |= (times >= win.start - frame_dt) & (times <= win.end + frame_dt)
-        active &= win_mask
+
+    # -60 dBFS (1e-3) floor matches detect_vocal_windows and rejects Demucs stem bleed;
+    # compute peak_rms over active audible frames so sparse vocal hooks stay detectable.
+    audible = (rms >= 1e-3) & win_mask
+    if not audible.any():
+        return []
+    peak_rms = float(np.percentile(rms[audible], 95))
+    if not math.isfinite(peak_rms) or peak_rms < 1e-3:
+        return []
+
+    active = (rms >= max(peak_rms * 0.16, 1e-3)) & win_mask
 
     # Bridge brief vibrato micro-dips <= _SUSTAIN_MAX_DIP_SECONDS.
     max_dip_frames = max(1, int(round(_SUSTAIN_MAX_DIP_SECONDS / frame_dt)))
@@ -1931,15 +1944,55 @@ def detect_vocal_sustains(
             gap_start = idx
 
     import librosa
+    from scipy.ndimage import uniform_filter1d
 
-    onset_env = librosa.onset.onset_strength(y=clean, sr=sr, hop_length=HOP_LENGTH)
-    if onset_env.size != rms.size:
-        n_common = min(onset_env.size, rms.size)
-        onset_env = onset_env[:n_common]
-        rms = rms[:n_common]
-        times = times[:n_common]
-        bridged = bridged[:n_common]
-    onset_ref = float(np.percentile(onset_env[bridged], 95)) if bridged.any() else 0.0
+    # Gain-normalize to a consistent active RMS (~0.25) and measure articulation on coarse
+    # 16-mel bands smoothed over ~115ms (~1 vibrato half-cycle). Wide mel bins absorb normal
+    # +-50-90 cent vocal vibrato without shattering sustained notes while preserving syllable
+    # consonants, vowel shifts, and re-attacks.
+    norm_clean = np.clip(clean * (0.25 / max(peak_rms, 1e-6)), -4.0, 4.0).astype(np.float32)
+    fmax = min(8000.0, float(sr) * 0.49)
+    fmin = min(100.0, fmax * 0.25)
+    n_fft = min(2048, max(256, 1 << (clean.size.bit_length() - 1)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=UserWarning)
+        mel_s = librosa.feature.melspectrogram(
+            y=norm_clean,
+            sr=sr,
+            n_fft=n_fft,
+            hop_length=HOP_LENGTH,
+            n_mels=16,
+            fmin=fmin,
+            fmax=fmax,
+        )
+        rms_norm = librosa.feature.rms(y=norm_clean, frame_length=n_fft, hop_length=HOP_LENGTH)[0]
+
+    smooth_frames = max(3, int(round(0.115 / frame_dt)))
+    lag = max(1, int(round(0.046 / frame_dt)))
+    log_s = np.log1p(10.0 * mel_s)
+    smooth_s = uniform_filter1d(log_s, size=smooth_frames, axis=1, mode="nearest")
+    if smooth_s.shape[1] > lag:
+        mel_flux = np.pad(
+            np.mean(np.maximum(0.0, smooth_s[:, lag:] - smooth_s[:, :-lag]), axis=0),
+            (lag, 0),
+        )
+    else:
+        mel_flux = np.zeros(smooth_s.shape[1], dtype=np.float64)
+    log_r = np.log1p(25.0 * rms_norm)
+    if log_r.size > lag:
+        rms_flux = np.pad(np.maximum(0.0, log_r[lag:] - log_r[:-lag]), (lag, 0))
+    else:
+        rms_flux = np.zeros(log_r.size, dtype=np.float64)
+
+    n_common = min(mel_flux.size, rms_flux.size, rms.size)
+    onset_env = mel_flux[:n_common] + 0.8 * rms_flux[:n_common]
+    rms = rms[:n_common]
+    times = times[:n_common]
+    bridged = bridged[:n_common]
+    if not bridged.any():
+        return []
+
+    onset_ref = float(np.percentile(onset_env[bridged], 95))
     onset_thresh = max(onset_ref * 0.45, 0.35)
     min_gap_frames = max(1, int(round(_SUSTAIN_ONSET_MIN_GAP_SECONDS / frame_dt)))
 
@@ -1962,7 +2015,9 @@ def detect_vocal_sustains(
         wt = str(getattr(w, "word", "") or "").strip()
         if (
             isinstance(ws, (int, float))
+            and not isinstance(ws, bool)
             and isinstance(we, (int, float))
+            and not isinstance(we, bool)
             and math.isfinite(float(ws))
             and math.isfinite(float(we))
             and float(we) > float(ws)
@@ -1974,6 +2029,10 @@ def detect_vocal_sustains(
         if not mask.any():
             return 0.0
         return round(min(1.0, max(0.0, float(np.max(rms[mask])) / max(peak_rms, 1e-6))), 4)
+
+    def _is_dense_words(a: float, b: float) -> bool:
+        interior_words = [w for w in parsed_words if (a + 0.15) <= w[0] <= (b - 0.15)]
+        return len(interior_words) >= 3 and (len(interior_words) / max(b - a, 1e-6)) > 1.0
 
     candidates: list[tuple[float, float, float, str]] = []
 
@@ -1997,10 +2056,7 @@ def detect_vocal_sustains(
                             split_points.append(t_pk)
                 split_points.append(t_run_end)
                 for a, b in zip(split_points[:-1], split_points[1:]):
-                    if (b - a) < min_duration:
-                        continue
-                    interior_words = [w for w in parsed_words if (a + 0.15) <= w[0] <= (b - 0.15)]
-                    if len(interior_words) >= 3 and (len(interior_words) / (b - a)) > 1.0:
+                    if (b - a) < min_duration or _is_dense_words(a, b):
                         continue
                     overlapping = [w for w in parsed_words if w[1] > a and w[0] < b]
                     best_word = (
@@ -2013,14 +2069,32 @@ def detect_vocal_sustains(
                         candidates.append((a, b, energy, best_word))
             run_start = None
 
-    # 2. Direct single-word sustained holds from word alignment.
+    # 2. Direct single-word sustained holds from word alignment, trimmed to continuous audible
+    # vocal runs inside ``bridged`` so stretched Whisper timestamps over trailing silence never
+    # trigger false sustains.
     for ws, we, wt in parsed_words:
-        if (we - ws) >= min_duration:
-            c0 = max(0.0, ws)
-            c1 = min(duration, we)
-            energy = _span_energy(c0, c1)
-            if (c1 - c0) >= min_duration and energy >= 0.15:
-                candidates.append((c0, c1, energy, wt))
+        if (we - ws) < min_duration:
+            continue
+        c0 = max(0.0, ws)
+        c1 = min(duration, we)
+        if (c1 - c0) < min_duration:
+            continue
+        i0 = int(np.searchsorted(times, c0 - frame_dt * 0.5, side="left"))
+        i1 = int(np.searchsorted(times, c1 + frame_dt * 0.5, side="right"))
+        w_start: int | None = None
+        for idx in range(i0, i1 + 1):
+            is_on = idx < i1 and idx < bridged.size and bool(bridged[idx])
+            if is_on and w_start is None:
+                w_start = idx
+            elif not is_on and w_start is not None:
+                w_end = idx - 1
+                a = max(c0, float(times[w_start]))
+                b = min(c1, float(times[w_end]) + frame_dt)
+                if (b - a) >= min_duration and not _is_dense_words(a, b):
+                    energy = _span_energy(a, b)
+                    if energy >= 0.15:
+                        candidates.append((a, b, energy, wt))
+                w_start = None
 
     if not candidates:
         return []
@@ -2507,7 +2581,7 @@ def analyze_project(
             vocals,
             ANALYSIS_SR,
             words=words,
-            active_windows=windows if words else None,
+            active_windows=windows,
         )
         if vocals is not None
         else []

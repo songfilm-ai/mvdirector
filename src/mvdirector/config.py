@@ -1489,7 +1489,7 @@ class PlanningConfig(_Section):
         description=(
             "Cap tight frontal lip-sync duration during long sustained belted notes "
             "(analysis.vocal_sustains) by splitting the tail onto a beat as a cutaway "
-            "(or demoting fully sustained holds to non-frontal performance) while keeping "
+            "(or demoting fully sustained holds to mouth-locked performance) while keeping "
             "opening consonant attacks on camera."
         ),
     )
