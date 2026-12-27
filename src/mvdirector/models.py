@@ -3578,6 +3578,16 @@ class ReferenceSet(StrictModel):
         return paths or ([self.sheet] if self.sheet else [])
 
 
+def _normalize_scale_text(value: Any, *, max_len: int, field_name: str) -> str:
+    """Validate and sanitize a comparative scale anchor or bounds string."""
+    if value is None:
+        return ""
+    if isinstance(value, (bool, dict, list, tuple, set)):
+        raise ValueError(f"{field_name} must be a string, not {type(value).__name__}.")
+    text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
+    return " ".join(text.split())[:max_len]
+
+
 class Character(StrictModel):
     name: str = Field(default="", description="Display name or role of the character.")
     appearance: str = Field(
@@ -3630,10 +3640,7 @@ class Character(StrictModel):
     @field_validator("scale_anchor", mode="before")
     @classmethod
     def _normalize_scale_anchor(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
-        return " ".join(text.split())[:160]
+        return _normalize_scale_text(value, max_len=160, field_name="Character.scale_anchor")
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -3811,10 +3818,7 @@ class SetDesign(StrictModel):
     @field_validator("scale_bounds", mode="before")
     @classmethod
     def _normalize_scale_bounds(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
-        return " ".join(text.split())[:200]
+        return _normalize_scale_text(value, max_len=200, field_name="SetDesign.scale_bounds")
 
     @model_serializer(mode="wrap")
     def _serialize_weather(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -3929,10 +3933,7 @@ class PropDesign(StrictModel):
     @field_validator("scale_anchor", mode="before")
     @classmethod
     def _normalize_prop_scale_anchor(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
-        return " ".join(text.split())[:160]
+        return _normalize_scale_text(value, max_len=160, field_name="PropDesign.scale_anchor")
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:

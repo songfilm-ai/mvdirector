@@ -1084,10 +1084,13 @@ def _render_character_clause(
                 pieces.append(label)
             if char.invariants and not face_hidden:
                 pieces.append(f"Always: {char.invariants}")
+        emitted_char_text = f"{' '.join(pieces)} {scene_text}".lower()
         if (
             char.scale_anchor
             and resolved.framing in (Framing.MEDIUM, Framing.WIDE)
-            and char.scale_anchor.lower() not in (char.appearance or "").lower()
+            and not resolved.is_tight_insert
+            and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+            and char.scale_anchor.lower() not in emitted_char_text
         ):
             pieces.append(f"scale: {char.scale_anchor}")
         if char.demeanor and not is_silhouette:
@@ -1250,23 +1253,29 @@ def _render_props_clause(
         has_bound_ref = bool(named_in_refs or (not named_bound and idx < len(bound_prop_roles)))
         in_scene = _prop_mentioned_in_scene(prop.name, prop.id, scene_text)
         anchor = _prop_with_article(prop.name, prop.is_plural)
-        scale_note = prop.scale_anchor.strip()
-        if scale_note and (
-            scale_note.lower() in (prop.description or "").lower()
-            or scale_note.lower() in scene_text.lower()
-        ):
-            scale_note = ""
+        raw_scale_note = prop.scale_anchor.strip()
+
+        def _scale_for(emitted_detail: str, note: str = raw_scale_note) -> str:
+            if not note:
+                return ""
+            needle = note.lower()
+            if needle in emitted_detail.lower() or needle in scene_text.lower():
+                return ""
+            return note
+
         if prop.state:
             # A transforming hero prop: hold the reference's silhouette and scale, change only
             # its state, so the generator never reinvents the object between cuts.
             if has_bound_ref:
-                scale_part = f" ({scale_note})" if scale_note else ""
+                sn = _scale_for("")
+                scale_part = f" ({sn})" if sn else ""
                 items.append(
                     f"{anchor}{scale_part}, now {prop.state}, same silhouette, scale and resting "
                     "surface"
                 )
             else:
-                detail_parts = [p for p in (prop.description, scale_note) if p]
+                sn = _scale_for(prop.description)
+                detail_parts = [p for p in (prop.description, sn) if p]
                 detail_str = "; ".join(detail_parts)
                 items.append(
                     f"{anchor} ({detail_str}), now {prop.state}"
@@ -1275,14 +1284,17 @@ def _render_props_clause(
                 )
             continue
         if named_in_refs and in_scene:
-            if scale_note:
-                items.append(f"{anchor} ({scale_note})")
+            sn = _scale_for("")
+            if sn:
+                items.append(f"{anchor} ({sn})")
             continue
         if has_bound_ref:
-            items.append(f"{anchor} ({scale_note})" if scale_note else anchor)
+            sn = _scale_for("")
+            items.append(f"{anchor} ({sn})" if sn else anchor)
         elif in_scene:
             if not prop.description:
-                items.append(f"{anchor} ({scale_note})" if scale_note else anchor)
+                sn = _scale_for("")
+                items.append(f"{anchor} ({sn})" if sn else anchor)
             else:
                 name_toks = set(_word_tokens(prop.name))
                 desc_toks = [
@@ -1292,19 +1304,24 @@ def _render_props_clause(
                 ]
                 overlap = sum(1 for t in set(desc_toks) if _token_matches(t, scene_toks))
                 if overlap >= 2:
-                    items.append(f"{anchor} ({scale_note})" if scale_note else anchor)
+                    sn = _scale_for("")
+                    items.append(f"{anchor} ({sn})" if sn else anchor)
                 elif len(prop.description.split()) > 8:
                     short_desc = _condense_appearance_anchor(prop.description, max_words=8)
-                    parts_in = [p for p in (short_desc, scale_note) if p]
+                    sn = _scale_for(short_desc)
+                    parts_in = [p for p in (short_desc, sn) if p]
                     items.append(f"{anchor} ({'; '.join(parts_in)})" if parts_in else anchor)
                 else:
-                    parts_in = [p for p in (prop.description, scale_note) if p]
+                    sn = _scale_for(prop.description)
+                    parts_in = [p for p in (prop.description, sn) if p]
                     items.append(f"{anchor} ({'; '.join(parts_in)})")
         elif prop.description:
-            parts_in = [p for p in (prop.description, scale_note) if p]
+            sn = _scale_for(prop.description)
+            parts_in = [p for p in (prop.description, sn) if p]
             items.append(f"{anchor} ({'; '.join(parts_in)})")
         else:
-            items.append(f"{prop.name} ({scale_note})" if scale_note else prop.name)
+            sn = _scale_for("")
+            items.append(f"{prop.name} ({sn})" if sn else prop.name)
     return ("Featured props: " + "; ".join(items)) if items else ""
 
 
@@ -1568,13 +1585,22 @@ def render_still_prompt_with_report(
             setting_clause = f"Setting: {resolved.set_description}"
         elif resolved.set_name:
             setting_clause = f"Setting: {resolved.set_name}"
-    if resolved.set_scale_bounds and resolved.framing in (Framing.MEDIUM, Framing.WIDE):
+    if (
+        resolved.set_scale_bounds
+        and resolved.framing in (Framing.MEDIUM, Framing.WIDE)
+        and not resolved.is_tight_insert
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    ):
         if setting_clause:
             if resolved.set_scale_bounds.lower() not in setting_clause.lower():
                 setting_clause = f"{setting_clause}; scale bounds: {resolved.set_scale_bounds}"
         elif has_set_plate:
             setting_clause = f"Scale bounds: {resolved.set_scale_bounds}"
-    if resolved.monumental_scale and not resolved.is_tight_insert:
+    if (
+        resolved.monumental_scale
+        and not resolved.is_tight_insert
+        and resolved.face_visibility is not FaceVisibilityMode.HANDS_DETAIL
+    ):
         monumental_note = (
             "vast spatial depth with subtle atmospheric perspective haze and clear "
             "foreground-to-background scale references"

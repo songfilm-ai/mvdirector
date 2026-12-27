@@ -117,7 +117,6 @@ from mvdirector.planning.planner import (
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.telemetry import PromptEventSink
 from mvdirector.project import Project, require_safe_id
-from mvdirector.qc.cross_shot import CrossShotScaleAuditReport, run_cross_shot_scale_audit
 from mvdirector.qc.factory import build_quality_gates
 from mvdirector.qc.tiebreaker import TieBreakerHook
 from mvdirector.qc.vision import VisionJudge, VisionVerdict
@@ -157,7 +156,6 @@ __all__ = [
     "attach_shot_sketch",
     "attempt_stats",
     "audio_qc",
-    "audit_cross_shot_stills",
     "audit_reference_sheet",
     "brief",
     "calibrate",
@@ -1209,51 +1207,6 @@ def lock_reference(
             character_id=character,
             panel_bounds=panel_bounds,
             inset=inset,
-        )
-
-
-def audit_cross_shot_stills(
-    project_dir: ProjectRef,
-    *,
-    settings: Sequence[str] | None = None,
-    props: Sequence[str] | None = None,
-    require_approved: bool = True,
-    apply_qc_checks: bool = False,
-    attach_director_notes: bool = False,
-    save_sheets_dir: Path | None = None,
-    llm_client: LLMClient | None = None,
-) -> CrossShotScaleAuditReport:
-    """Audit approved stills grouped by setting and recurring prop for cross-shot scale drift."""
-    project = open_project(project_dir)
-    manifest = project.load_manifest()
-
-    def _run_with(judge: VisionJudge) -> CrossShotScaleAuditReport:
-        report = run_cross_shot_scale_audit(
-            manifest,
-            project.root,
-            judge,
-            settings=settings,
-            props=props,
-            require_approved=require_approved,
-            hard_min=project.config.qc.cross_shot_hard_min,
-            transient_retries=project.config.qc.vision_transient_retries,
-            apply_qc_checks=apply_qc_checks,
-            attach_director_notes=attach_director_notes,
-            save_sheets_dir=save_sheets_dir,
-        )
-        if (apply_qc_checks or attach_director_notes) and report.groups:
-            project.save_manifest(manifest)
-        return report
-
-    if llm_client is not None:
-        return _run_with(
-            VisionJudge(llm_client, extra_learned_rules=project.config.planning.learned_rules)
-        )
-    with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
-        if qc_llm is None:
-            raise ConfigError("A vision-capable LLM is required for cross-shot scale auditing.")
-        return _run_with(
-            VisionJudge(qc_llm, extra_learned_rules=project.config.planning.learned_rules)
         )
 
 
@@ -2448,52 +2401,15 @@ def generate(
                     merge_on_save=not hold_project_lock,
                     shot_video_profiles=shot_video_profiles or None,
                 )
-                audited_shot_ids: list[str] = []
                 try:
                     runner.run(effective_kinds, locked_shots)
-                    if (
-                        project.config.qc.cross_shot_continuity
-                        and AssetKind.STILL in effective_kinds
-                        and not draft
-                        and qc_llm is not None
-                        and project.config.qc.vision_enabled
-                        and (cancel_event is None or not cancel_event.is_set())
-                    ):
-                        scale_judge = VisionJudge(
-                            qc_llm,
-                            extra_learned_rules=project.config.planning.learned_rules,
-                        )
-                        scale_report = run_cross_shot_scale_audit(
-                            manifest,
-                            project.root,
-                            scale_judge,
-                            hard_min=project.config.qc.cross_shot_hard_min,
-                            transient_retries=project.config.qc.vision_transient_retries,
-                            apply_qc_checks=True,
-                        )
-                        audited_shot_ids = list(
-                            dict.fromkeys(
-                                sid for grp in scale_report.groups for sid in grp.shot_ids
-                            )
-                        )
-                        if scale_report.flagged_shot_ids:
-                            log.warning(
-                                "Cross-shot scale continuity flagged %d outlier still(s): %s",
-                                len(scale_report.flagged_shot_ids),
-                                ", ".join(scale_report.flagged_shot_ids),
-                            )
                 except BudgetExceeded as exc:
                     result.budget_message = str(exc)
                 finally:
                     if hold_project_lock:
                         _save_after_run(project, manifest)
                     else:
-                        merge_ids = (
-                            list(dict.fromkeys([*locked_shots, *audited_shot_ids]))
-                            if locked_shots is not None
-                            else None
-                        )
-                        _flush_merged_after_run(runner, result, shot_ids=merge_ids)
+                        _flush_merged_after_run(runner, result, shot_ids=locked_shots)
         finally:
             gates.close()
         return result

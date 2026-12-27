@@ -44,7 +44,6 @@ METRIC_CONFIG: dict[str, tuple[str, bool]] = {
         "qc.image.vision_character_hard_min / qc.video.vision_character_hard_min",
         True,
     ),
-    "cross_shot_score": ("qc.cross_shot_hard_min", True),
 }
 # Measurements with no threshold to fit: dimensions, lags, and advisory telemetry.
 _IGNORED_METRICS = {
@@ -70,7 +69,6 @@ _IGNORED_METRICS = {
     "beats_reversed",
     "structural_defect",
     "frame1_defect",
-    "cross_shot_outliers",
 }
 
 

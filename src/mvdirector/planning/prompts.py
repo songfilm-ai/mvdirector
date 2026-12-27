@@ -118,14 +118,16 @@ Structured fields you MUST populate accurately:
   * description, scale_bounds & set_dressing: ONE camera vantage (interior OR exterior, never
     mixing hull and interior), lock room/fixture proportions in scale_bounds, and describe empty
     architecture and fixed dressing only — never people or blocking.
-- props[]: up to 3 concrete hero props with material and comparative scale_anchor (size vs. human
-  hand/body). Keep paper/books unmarked unless text is central. Set is_plural=true for pairs/sets
-  (gloves, boots, drumsticks). Transforming props list states[] earliest first.
+- props[]: up to 3 concrete, physically grounded hero props with material and comparative
+  scale_anchor (size vs. hand/body). Keep paper/books unmarked (no child-like scribbles or text)
+  unless text is central. Set is_plural=true for pairs/sets (gloves, boots, drumsticks).
+  Transforming props list states[] earliest first.
 - dominant_hues: 2-3 clear color names reflecting the song's palette (never raw hex codes).
 - rules: short, affirmative visual, camera, and continuity rules (<= 20 words each).
 - exclusions: short visual nouns to keep out of frame (<= 20 words each; avoid graphic or
   policy-trigger phrasing).
-- characters: create original fictional personas with consistent appearance, ONE locked apparent age
+- characters: create original fictional personas with consistent appearance, comparative
+  scale_anchor (stature vs. doorway/co-stars), ONE locked apparent age
   (never depict or label a character as a real living or historical person, and never span decades
   on one sheet), invariants (ONLY permanent physical traits retained across ALL wardrobe states —
   scars, freckles, eye color, tattoos, base hair/build; never habitual gestures; put rings, hand

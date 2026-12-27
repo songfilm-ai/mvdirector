@@ -1052,86 +1052,6 @@ shape, lips, jaw and chin, cheekbones, skin undertone, and permanent marks. Igno
 lighting, expression, mouth shape (the person may be singing), head angle, and image quality."""
 
 
-class CrossShotScaleOutlier(BaseModel):
-    """One shot flagged for cross-shot scale drift within a setting or prop contact sheet."""
-
-    model_config = ConfigDict(extra="ignore")
-    shot_id: str = ""
-    drift_kind: Literal["prop_scale", "room_volume", "fixture_scale", "character_scale"] = (
-        "prop_scale"
-    )
-    reason: str = ""
-    fix: str = ""
-
-    @field_validator("shot_id", "reason", "fix", mode="before")
-    @classmethod
-    def _coerce_text(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
-        return " ".join(text.split())[:_MAX_IDENTITY_REASON_CHARS]
-
-    @field_validator("drift_kind", mode="before")
-    @classmethod
-    def _coerce_drift_kind(cls, value: Any) -> str:
-        if isinstance(value, str):
-            norm = value.strip().lower().replace("-", "_").replace(" ", "_")
-            if norm in ("prop_scale", "room_volume", "fixture_scale", "character_scale"):
-                return norm
-        return "prop_scale"
-
-
-class CrossShotScaleVerdict(BaseModel):
-    """Structured cross-shot scale continuity verdict over a labeled contact sheet."""
-
-    model_config = ConfigDict(extra="ignore")
-    consistent: bool = True
-    score: float = Field(default=1.0, ge=0.0, le=1.0)
-    summary: str = ""
-    outliers: list[CrossShotScaleOutlier] = Field(default_factory=list)
-
-    @field_validator("score", mode="before")
-    @classmethod
-    def _validate_score(cls, value: Any) -> Any:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError("score must be a finite number in [0, 1], not a boolean")
-        fval = float(value)
-        if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
-            raise ValueError(f"score {fval!r} must be a finite number in [0, 1]")
-        return fval
-
-    @field_validator("summary", mode="before")
-    @classmethod
-    def _coerce_summary(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
-        return " ".join(text.split())[:_MAX_IDENTITY_REASON_CHARS]
-
-
-_CROSS_SHOT_SCALE_SYSTEM = """\
-You are a film continuity supervisor auditing a labeled contact sheet of stills that belong to the
-SAME physical setting or feature the SAME recurring hero prop across cuts.
-
-Each tile has a top banner showing its exact shot id (e.g. 'TILE 1: s001 (ANCHOR)', 'TILE 2: s004').
-Compare TILE 2..N against TILE 1 (ANCHOR) and against each other for REAL physical scale drift:
-- 'room_volume': an intimate room expanding into a cavernous hall or shrinking drastically across
-  cuts (ignore normal camera focal length / close-up vs wide framing changes when the underlying
-  room proportions remain consistent).
-- 'fixture_scale': recurring architectural fixtures (mirrors, doors, tables, windows, columns,
-  instruments) doubling in height or shrinking relative to a standing performer.
-- 'prop_scale': a recurring handheld or tabletop prop inflating or shrinking noticeably relative
-  to human hands, furniture, or body proportions across shots (do NOT flag intentional prop state
-  progression such as lit vs burned unless the object's base physical scale jumped unrealistically).
-- 'character_scale': a recurring character's stature or age-proportional height shifting sharply
-  relative to the same doorway, furniture, or co-star.
-
-Only list genuine, visually obvious scale outliers in 'outliers' using the EXACT shot_id printed on
-that tile's banner. Never flag normal framing distance differences (close-up vs wide shot) or
-camera angle changes as scale drift. If all tiles maintain coherent physical scale, return
-consistent=true, score >= 0.85, and outliers=[]."""
-
-
 MAX_UNAVAILABLE_IN_A_ROW = 3
 
 
@@ -1790,11 +1710,12 @@ def hero_prop_rubric(names: Sequence[str]) -> str:
     """Silhouette and scale consistency audit against attached prop references."""
     return (
         f"Hero prop continuity ({', '.join(names)}): compare each against its attached prop "
-        "REFERENCE image (if attached) AND against real-world hand/body proportions. Its "
-        "silhouette, proportions, scale relative to human hands/performer, and resting surface "
-        "must match; only the state named in the specification may change. List in 'prop_drift' "
-        "the name of each hero prop whose geometry, scale or support was reinvented or drawn "
-        "implausibly oversized/undersized next to hands or body (empty when consistent)."
+        "REFERENCE image (if attached) AND against hand/body proportions appropriate to the "
+        "project's visual style. Its silhouette, proportions, scale relative to human "
+        "hands/performer, and resting surface must match; only the state named in the "
+        "specification may change. List in 'prop_drift' the name of each hero prop whose "
+        "geometry, scale or support was reinvented or drawn implausibly oversized/undersized "
+        "next to hands or body (empty when consistent)."
     )
 
 
@@ -2039,55 +1960,6 @@ class VisionJudge:
                     image_block(ref_path, cacheable=True),
                 ]
         return attached_set_plate
-
-    def judge_cross_shot_scale(
-        self,
-        contact_sheet: np.ndarray,
-        *,
-        group_kind: Literal["setting", "prop"],
-        group_label: str,
-        shot_ids: Sequence[str],
-        scale_anchor: str = "",
-    ) -> CrossShotScaleVerdict:
-        """Audit a labeled contact sheet of stills for cross-shot room/fixture/prop scale drift."""
-        valid_ids = [sid for sid in shot_ids if sid]
-        if len(valid_ids) < 2:
-            return CrossShotScaleVerdict(consistent=True, score=1.0)
-        allowed = set(valid_ids)
-        clean_label = _sanitize_ref_label(group_label) or group_kind
-        header = (
-            f"Audit cross-shot scale continuity for {group_kind} '{clean_label}'. "
-            f"Tiles in order: {', '.join(valid_ids)} (first tile '{valid_ids[0]}' is the anchor)."
-        )
-        if scale_anchor.strip():
-            header += f" Expected scale anchor/bounds: {scale_anchor.strip()[:240]}."
-        content: list[dict[str, Any]] = [
-            text_block(header),
-            image_block(contact_sheet, detail="high"),
-        ]
-        verdict = call_complete_json(
-            self._llm,
-            system=_CROSS_SHOT_SCALE_SYSTEM,
-            content=content,
-            schema=CrossShotScaleVerdict,
-            cache_system=True,
-            max_tokens=768,
-            reasoning_effort="none",
-        )
-        # Drop hallucinated shot IDs that do not belong to the audited tile cohort.
-        filtered = [o for o in verdict.outliers if o.shot_id in allowed]
-        if filtered:
-            verdict = verdict.model_copy(
-                update={
-                    "consistent": False,
-                    "score": min(verdict.score, 0.50),
-                    "outliers": filtered,
-                }
-            )
-        else:
-            verdict = verdict.model_copy(update={"outliers": []})
-        self.record_success()
-        return verdict
 
     def judge_face_identity_matrix(
         self,
