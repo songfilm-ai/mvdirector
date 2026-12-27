@@ -79,6 +79,11 @@ from mvdirector.planning.prompt_lint import (
     lint_shot_prompts,
     scrub_closed_mouth_vocal_leaks,
 )
+from mvdirector.planning.prop_continuity import (
+    clear_held_prop_regressions,
+    restore_held_prop_regressions,
+    shot_held_prop_regressions,
+)
 from mvdirector.planning.renderer import _CLOSEUP_LOWER_BODY_STAGING_RE
 from mvdirector.planning.telemetry import (
     PromptEventModality,
@@ -185,6 +190,7 @@ class _ShotSnapshot:
     framing: Framing
     shot_type: ShotType
     lock_mouth: bool
+    held_prop_regressions: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -423,6 +429,7 @@ def _snapshot_shot(shot: Shot) -> _ShotSnapshot:
         framing=shot.framing,
         shot_type=shot.type,
         lock_mouth=shot.lock_mouth,
+        held_prop_regressions=shot_held_prop_regressions(shot),
     )
 
 
@@ -444,6 +451,7 @@ def _restore_shot(shot: Shot, snap: _ShotSnapshot) -> None:
         )
     shot.type = snap.shot_type
     shot.lock_mouth = snap.lock_mouth
+    restore_held_prop_regressions(shot, snap.held_prop_regressions)
 
 
 def _tier0_fields_mutated(before: _ShotSnapshot, after: Shot) -> bool:
@@ -916,6 +924,7 @@ def repair_manifest_prompts(
             if not targets:
                 break
 
+            target_findings_by_id = {shot.id: fs for shot, fs in targets}
             snapshots = {shot.id: _snapshot_shot(shot) for shot, _ in targets}
             labels_by_id = prompt_labels or {}
             pre_counts = {
@@ -929,7 +938,8 @@ def repair_manifest_prompts(
                         max_still_words=max_still_words,
                         max_motion_words=max_motion_words,
                         max_prompt_chars=max_prompt_chars,
-                    ),
+                    )
+                    + sum(1 for f in fs if f.rule_id == "prop_state_regression"),
                     len(fs),
                 )
                 for shot, fs in targets
@@ -990,6 +1000,10 @@ def repair_manifest_prompts(
                         pass_b_rolled_back.append(sid)
                     continue
 
+                if any(
+                    f.rule_id == "prop_state_regression" for f in target_findings_by_id.get(sid, ())
+                ):
+                    clear_held_prop_regressions(shot)
                 if sid not in pass_b_repaired:
                     pass_b_repaired.append(sid)
                 if post_err > 0:

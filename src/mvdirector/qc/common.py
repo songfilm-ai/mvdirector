@@ -869,6 +869,59 @@ def identity_check(similarity: float | None, hard_min: float, good: float) -> Ch
     )
 
 
+def prop_drift_failures(manifest: Manifest, shot: Shot, reported: list[str]) -> list[str]:
+    """Reported drifting props that are hero props of this shot (unknown names are ignored)."""
+    from mvdirector.qc.vision import hero_prop_names
+
+    heroes = {n.casefold(): n for n in hero_prop_names(manifest, shot)}
+    out: list[str] = []
+    for name in reported:
+        prop = manifest.visual_bible.find_prop(name)
+        canonical = heroes.get((prop.name if prop else name).casefold())
+        if canonical and canonical not in out:
+            out.append(canonical)
+    return out
+
+
+def prop_drift_check(
+    manifest: Manifest,
+    shot: Shot,
+    reported: list[str],
+    *,
+    hard: bool = False,
+) -> CheckResult | None:
+    """``vision_prop_drift``: hero-prop geometry/scale/support continuity check.
+
+    Returns ``None`` when ``shot`` has no hero props. Advisory (weight 0, not hard) unless
+    ``hard`` is set, which promotes reported hero-prop drift to a blocking failure.
+    """
+    from mvdirector.qc.vision import hero_prop_names
+
+    if not hero_prop_names(manifest, shot):
+        return None
+    drifted = prop_drift_failures(manifest, shot, reported)
+    if not drifted:
+        return CheckResult(
+            name="vision_prop_drift",
+            status=CheckStatus.PASSED,
+            hard=hard,
+            weight=0.0,
+            metrics={"prop_drift": 0.0},
+        )
+    return CheckResult(
+        name="vision_prop_drift",
+        status=CheckStatus.FAILED,
+        hard=hard,
+        weight=0.0,
+        detail="Hero prop drift: " + ", ".join(drifted),
+        fix_hint=(
+            f"Match the {', '.join(drifted)} to its reference: same silhouette, proportions, "
+            "scale relative to the performer and resting surface; change only its state."
+        ),
+        metrics={"prop_drift": float(len(drifted))},
+    )
+
+
 MIRROR_RESTAGE_FIX = (
     "Re-stage at a clear oblique three-quarter angle to the mirror: the performer stands in "
     "front of the glass, outside its frame, and the mirror shows their reflection left-right "
@@ -943,14 +996,15 @@ def vision_checks(
     compiled: CompiledAttempt | None = None,
     transient_retries: int | None = None,
     mirror_hard: bool = False,
+    prop_drift_hard: bool = False,
     trademark_hard: bool = False,
     salvage_by_grade: bool = False,
 ) -> list[CheckResult]:
-    """Results from one model call: shot spec, artifacts, character identity, marks and mirror.
+    """Results from one model call: shot spec, artifacts, character identity and extra checks.
 
-    ``vision_trademark`` is appended when the judge answered and ``vision_mirror`` on
-    mirror-staged shots; both are advisory (weight 0, not hard) unless ``trademark_hard`` /
-    ``mirror_hard`` is set. With ``salvage_by_grade`` on a video clip, a failed
+    ``vision_trademark`` (when the judge answered), ``vision_mirror`` (mirror-staged shots) and
+    ``vision_prop_drift`` (shots with hero props) are appended as advisory checks (weight 0, not
+    hard) unless their ``*_hard`` flag is set. With ``salvage_by_grade`` on a video clip, a failed
     ``vision_spec`` that the judge marks ``grade_only_mismatch`` carries
     ``metrics.grade_only_mismatch`` (and ``spec_min``); ``VideoQC.evaluate`` decides whether to
     salvage it, with every other check in view.
@@ -1073,6 +1127,14 @@ def vision_checks(
                 metrics=check_metrics,
             )
         )
+    drift_result = prop_drift_check(
+        manifest,
+        shot,
+        getattr(verdict, "prop_drift", None) or [],
+        hard=prop_drift_hard,
+    )
+    if drift_result is not None:
+        results.append(drift_result)
     mirror_result = mirror_check(
         shot,
         getattr(verdict, "mirror_defects", None) or [],

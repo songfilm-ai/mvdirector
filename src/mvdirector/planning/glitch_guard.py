@@ -935,6 +935,8 @@ def lint_manifest_glitches(
     prompt_labels: Mapping[str, PromptLabels] | None = None,
 ) -> list[GlitchFinding]:
     """Scan every shot in ``manifest`` for known glitch triggers and prose/intent mismatches."""
+    from mvdirector.planning.prop_continuity import held_regression_glitch_findings
+
     mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
     char_names = _manifest_character_names(manifest)
     labels_by_id = prompt_labels or {}
@@ -946,6 +948,7 @@ def lint_manifest_glitches(
             )
         )
         findings.extend(lint_shot_intent(manifest, shot, labels_by_id.get(shot.id)))
+    findings.extend(held_regression_glitch_findings(manifest))
     return findings
 
 
@@ -1054,9 +1057,17 @@ def guard_manifest_glitches(
     Clean shots trigger zero LLM calls. When ``llm`` is ``None`` or temporarily fails,
     the findings are logged and returned without aborting planning.
     """
+    from mvdirector.planning.prop_continuity import (
+        clear_held_prop_regressions,
+        held_regression_glitch_findings,
+    )
+
     mirror_allowed = _bible_centers_on_mirror(manifest.visual_bible)
     char_names = _manifest_character_names(manifest)
     labels_by_id = prompt_labels or {}
+    held_by_shot: dict[str, list[GlitchFinding]] = {}
+    for gf in held_regression_glitch_findings(manifest):
+        held_by_shot.setdefault(gf.shot_id, []).append(gf)
     findings_by_shot: list[tuple[Shot, list[GlitchFinding]]] = []
     all_findings: list[GlitchFinding] = []
     for shot in manifest.shots:
@@ -1064,6 +1075,7 @@ def guard_manifest_glitches(
             shot, mirror_motif_allowed=mirror_allowed, character_names=char_names
         )
         shot_findings += lint_shot_intent(manifest, shot, labels_by_id.get(shot.id))
+        shot_findings += held_by_shot.get(shot.id, [])
         if shot_findings:
             findings_by_shot.append((shot, shot_findings))
             all_findings.extend(shot_findings)
@@ -1090,6 +1102,11 @@ def guard_manifest_glitches(
     # Labels are the planner's self-report about the prose it wrote; once a shot's prose has been
     # rewritten they describe text that no longer exists, so re-lint those shots without them.
     rewritten_set = set(rewritten_ids)
+    for shot, shot_findings in findings_by_shot:
+        if shot.id in rewritten_set and any(
+            f.rule_id == "prop_state_regression" for f in shot_findings
+        ):
+            clear_held_prop_regressions(shot)
     current_labels = {sid: lab for sid, lab in labels_by_id.items() if sid not in rewritten_set}
     remaining = lint_manifest_glitches(manifest, current_labels)
     if remaining:

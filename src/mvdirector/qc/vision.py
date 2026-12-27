@@ -754,6 +754,20 @@ class VisionVerdict(BaseModel):
     frame1_defect: bool = Field(default=False)
     grade_only_mismatch: bool = Field(default=False)
     direction_beats: list[DirectionBeatCheck] = Field(default_factory=list)
+    prop_drift: list[str] = Field(default_factory=list)
+
+    @field_validator("prop_drift", mode="before")
+    @classmethod
+    def _coerce_prop_drift(cls, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        names: list[str] = []
+        for item in value:
+            name = " ".join(str(item).split())[:60] if isinstance(item, str) else ""
+            if name and name not in names:
+                names.append(name)
+        return names[:3]
+
     mirror_defects: list[MirrorDefect] = Field(default_factory=list)
 
     @field_validator("mirror_defects", mode="before")
@@ -1668,6 +1682,9 @@ def _build_shot_dynamic_spec(
                 "smudges) and tiny distant environmental markings (far-off storefronts, wide-shot "
                 f"vehicle plates/badges, far-background bokeh) are acceptable.{set_plate_clause}"
             )
+    hero_props = hero_prop_names(manifest, shot)
+    if hero_props:
+        lines.append(hero_prop_rubric(hero_props))
     mirror_view = mirror_reflection_expectation(shot, eff_compiled.face_visibility)
     if mirror_view:
         lines.append(mirror_physics_rubric(mirror_view, video=eff_kind is AssetKind.VIDEO))
@@ -1678,6 +1695,26 @@ def _build_shot_dynamic_spec(
             + ", ".join(explicit_marks)
         )
     return "\n".join(lines)
+
+
+def hero_prop_names(manifest: Manifest, shot: Shot) -> list[str]:
+    """Props in ``shot`` that carry a locked plate or typed states (recurring hero props)."""
+    return [
+        p.name
+        for p in manifest.visual_bible.resolve_props(shot.props)
+        if p.plate or p.states or shot.prop_states.get(p.id)
+    ]
+
+
+def hero_prop_rubric(names: Sequence[str]) -> str:
+    """Silhouette and scale consistency audit against attached prop references."""
+    return (
+        f"Hero prop continuity ({', '.join(names)}): compare each against its attached prop "
+        "REFERENCE image, if one is attached. Its silhouette, proportions, scale relative to the "
+        "performer and the surface it rests on must match; only the state named in the "
+        "specification may change. List in 'prop_drift' the name of each hero prop whose "
+        "geometry, scale or support was reinvented (empty when consistent or not attached)."
+    )
 
 
 def mirror_reflection_expectation(shot: Shot, face_visibility: FaceVisibilityMode) -> str:
