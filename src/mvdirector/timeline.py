@@ -187,6 +187,32 @@ class TimelineAudioTrack(StrictModel):
     bars: Annotated[list[float], BeforeValidator(_nonneg_ts_list)] = Field(default_factory=list)
 
 
+class TimelineSourceVideo(StrictModel):
+    """Fingerprint of the rendered video a timeline describes (size + modification time)."""
+
+    size_bytes: _NumInt = Field(ge=0)
+    mtime_ns: _NumInt = Field(ge=0)
+
+
+def video_fingerprint(path: Path) -> TimelineSourceVideo | None:
+    """Return the size/mtime fingerprint of ``path``, or ``None`` when it cannot be read."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return TimelineSourceVideo(size_bytes=int(st.st_size), mtime_ns=int(st.st_mtime_ns))
+
+
+def timeline_is_stale_for(timeline: Timeline, video: Path) -> bool:
+    """True when ``timeline`` is bound to a render and ``video`` is not that render.
+
+    Timelines without a fingerprint (hand exports, older sidecars) are never reported stale.
+    """
+    if timeline.source_video is None:
+        return False
+    return video_fingerprint(video) != timeline.source_video
+
+
 class Timeline(StrictModel):
     """Versioned declarative timeline emitted between video generation and post-production."""
 
@@ -202,6 +228,13 @@ class Timeline(StrictModel):
     audio: TimelineAudioTrack
     clips: list[TimelineClip] = Field(default_factory=list)
     overlays: list[TimelineOverlay] = Field(default_factory=list)
+    source_video: TimelineSourceVideo | None = Field(
+        default=None,
+        description=(
+            "Size/mtime of the render this timeline was written for. `mvd post` rebuilds a "
+            "sidecar whose fingerprint no longer matches the input video."
+        ),
+    )
 
     @field_validator("schema_version")
     @classmethod

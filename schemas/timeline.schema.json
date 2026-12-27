@@ -359,6 +359,28 @@
       "title": "TimelineOverlay",
       "type": "object"
     },
+    "TimelineSourceVideo": {
+      "additionalProperties": false,
+      "description": "Fingerprint of the rendered video a timeline describes (size + modification time).",
+      "properties": {
+        "size_bytes": {
+          "minimum": 0,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "mtime_ns": {
+          "minimum": 0,
+          "title": "Mtime Ns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size_bytes",
+        "mtime_ns"
+      ],
+      "title": "TimelineSourceVideo",
+      "type": "object"
+    },
     "TimelineTransition": {
       "additionalProperties": false,
       "description": "Transition joining the preceding clip into this clip.",
@@ -458,6 +480,18 @@
       },
       "title": "Overlays",
       "type": "array"
+    },
+    "source_video": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TimelineSourceVideo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Size/mtime of the render this timeline was written for. `mvd post` rebuilds a sidecar whose fingerprint no longer matches the input video."
     }
   },
   "required": [

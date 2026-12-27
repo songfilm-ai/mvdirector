@@ -531,3 +531,42 @@ def test_stress_50_shot_timeline_and_5_hook_chain(tmp_path: Path) -> None:
     assert out_vid.read_bytes() == b"BASE+H0+H1+H2+H3+H4"
     assert [p.name for p in project.output_dir.iterdir() if p.name.startswith(".")] == []
     assert POST_ASSEMBLE_GROUP == "mvdirector.post_assemble"
+
+
+def test_post_assemble_rebuilds_sidecar_bound_to_a_different_render(tmp_path: Path) -> None:
+    # Review fix: a sidecar written for an earlier render must not drive hooks for a re-assembled
+    # video; unbound sidecars (hand-edited exports) are still preserved.
+    import os
+
+    from mvdirector.timeline import video_fingerprint
+
+    project, manifest, analysis = _make_project(tmp_path)
+    in_vid = project.output_dir / "Neon_Horizon.mp4"
+    sidecar = timeline_sidecar_path(in_vid)
+    in_vid.write_bytes(b"FIRST_RENDER")
+    stale = build_timeline(project, manifest, analysis)
+    stale.overlays.append(
+        TimelineOverlay(id="old_edit", kind="title", start=0.0, end=1.0, text="old")
+    )
+    stale = stale.model_copy(update={"source_video": video_fingerprint(in_vid)})
+    write_timeline(stale, sidecar, project_root=project.root)
+
+    seen: list[list[str]] = []
+
+    def _hook(ctx: PostAssembleContext) -> Path | None:
+        seen.append([ov.id for ov in ctx.timeline.overlays])
+        shutil.copy2(ctx.input_video, ctx.output_video)
+        return None
+
+    # Same render: the bound sidecar is reused as-is.
+    api.post_assemble(project.root, hook_callables=[("h", _hook)])
+    assert seen[-1] == ["old_edit"]
+
+    # Re-assembled (different size and mtime): the stale sidecar is rebuilt and re-bound.
+    in_vid.write_bytes(b"SECOND_RENDER_IS_LONGER")
+    st = in_vid.stat()
+    os.utime(in_vid, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    api.post_assemble(project.root, hook_callables=[("h", _hook)])
+    assert "old_edit" not in seen[-1]
+    rebuilt = Timeline.model_validate_json(sidecar.read_text(encoding="utf-8"))
+    assert rebuilt.source_video == video_fingerprint(in_vid)

@@ -133,7 +133,9 @@ from mvdirector.store import path_is_file
 from mvdirector.timeline import (
     Timeline,
     build_timeline,
+    timeline_is_stale_for,
     timeline_sidecar_path,
+    video_fingerprint,
     write_timeline,
 )
 
@@ -3391,12 +3393,25 @@ def post_assemble(
 
     if timeline_path is not None:
         timeline, tl_path = _load_existing_timeline(timeline_path, "timeline_path")
+        if timeline_is_stale_for(timeline, in_resolved):
+            log.warning(
+                "Timeline %s was written for a different render than %s; hooks may misalign.",
+                tl_path,
+                in_resolved,
+            )
     else:
         tl_target = timeline_sidecar_path(in_resolved)
+        reuse: tuple[Timeline, Path] | None = None
         if not rebuild_timeline and path_is_file(tl_target):
-            timeline, tl_path = _load_existing_timeline(tl_target, "timeline sidecar")
+            reuse = _load_existing_timeline(tl_target, "timeline sidecar")
+            if timeline_is_stale_for(reuse[0], in_resolved):
+                log.info("Timeline sidecar %s is stale for %s; rebuilding.", tl_target, in_resolved)
+                reuse = None
+        if reuse is not None:
+            timeline, tl_path = reuse
         else:
             timeline = build_timeline(project, manifest, analysis, force=force, draft=draft)
+            timeline = timeline.model_copy(update={"source_video": video_fingerprint(in_resolved)})
             tl_path = write_timeline(timeline, tl_target, project_root=project.root)
 
     active_hook_names = (

@@ -3008,11 +3008,13 @@ def assemble(
         from mvdirector.timeline import (
             build_timeline_from_plan,
             timeline_sidecar_path,
+            video_fingerprint,
             write_timeline,
         )
 
         try:
             tl = build_timeline_from_plan(project, manifest, resolved)
+            tl = tl.model_copy(update={"source_video": video_fingerprint(output)})
             write_timeline(tl, timeline_sidecar_path(output))
         except (MVDError, OSError, ValidationError) as exc:
             log.warning("Could not write timeline sidecar for %s: %s", output, exc)
