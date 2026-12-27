@@ -2628,24 +2628,6 @@
           "description": "Optional '#RRGGBB' target tint color for assembly-time masked recoloring.",
           "title": "Post Recolor Hex"
         },
-        "composited_surface": {
-          "anyOf": [
-            {
-              "enum": [
-                "screen",
-                "mirror",
-                "sign"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Reserve a visible screen, mirror, or sign surface as cleanly blank/neutral for downstream 4-corner planar post-production compositing.",
-          "title": "Composited Surface"
-        },
         "audio_slice": {
           "$ref": "#/$defs/AudioSlice"
         },

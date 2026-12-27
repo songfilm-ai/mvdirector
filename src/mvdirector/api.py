@@ -62,7 +62,6 @@ from mvdirector.config import (
     ProjectConfig,
     ReviewMode,
     load_config,
-    resolve_qc_profile_preset,
     validate_max_concurrency,
 )
 from mvdirector.errors import BudgetExceeded, ConfigError, LLMError, MVDError
@@ -404,22 +403,12 @@ def _ignore_junk_files(_directory: str, names: list[str]) -> set[str]:
     }
 
 
-def _deep_merge_dict(base: dict[str, Any], updates: Mapping[str, Any]) -> None:
-    for key, val in updates.items():
-        if isinstance(val, Mapping) and isinstance(base.get(key), dict):
-            _deep_merge_dict(base[key], val)
-        else:
-            base[key] = val
-
-
 def init_project(
     directory: Path,
     *,
     mode: ProjectMode = ProjectMode.STANDARD,
-    qc_profile: str | None = None,
 ) -> Path:
     """Create a project folder with a starter config and workflow binding examples."""
-    qc_preset = resolve_qc_profile_preset(qc_profile) if qc_profile is not None else None
     if directory.exists() and not directory.is_dir():
         raise MVDError(f"{directory} already exists and is not a directory")
     if os.path.lexists(directory / CONFIG_FILENAME):
@@ -448,8 +437,8 @@ def init_project(
         log.info("Kept existing file(s) instead of the starter template: %s", ", ".join(kept))
     for folder in ("inputs", "assets", "output"):
         (directory / folder).mkdir(exist_ok=True)
-    cfg_file = directory / CONFIG_FILENAME
     if mode is ProjectMode.MIX:
+        cfg_file = directory / CONFIG_FILENAME
         cfg_text = cfg_file.read_text(encoding="utf-8")
         cfg_text = cfg_text.replace("mode: standard", "mode: mix", 1)
         cfg_text = cfg_text.replace("tracklist: null", "tracklist: inputs/tracklist.json", 1)
@@ -459,20 +448,6 @@ def init_project(
             tracklist_file.write_text(
                 json.dumps(_STARTER_MIX_TRACKLIST, indent=2) + "\n", encoding="utf-8"
             )
-    if qc_preset is not None:
-        import yaml
-
-        raw_cfg = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
-        if not isinstance(raw_cfg, dict):
-            raise ConfigError(f"Starter config {cfg_file} is not a YAML mapping.")
-        qc_section = raw_cfg.setdefault("qc", {})
-        if not isinstance(qc_section, dict):
-            qc_section = {}
-            raw_cfg["qc"] = qc_section
-        _deep_merge_dict(qc_section, qc_preset)
-        cfg_file.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
-        # Validate immediately so malformed presets can never produce broken project.yaml files.
-        load_config(cfg_file)
     return directory
 
 
@@ -3310,6 +3285,11 @@ def assemble(
         project, output or project.output_dir / f"{safe_title}{suffix}.mp4"
     )
     if manifest.mode is ProjectMode.MIX:
+        if project.config.video.emit_timeline:
+            log.info(
+                "video.emit_timeline is ignored in mix mode (declarative timeline export currently "
+                "applies to standard-mode projects)."
+            )
         result = mix_assemble.assemble_mix(
             project,
             manifest,
@@ -3368,6 +3348,7 @@ def post_assemble(
     input_video: Path | None = None,
     output: Path | None = None,
     timeline_path: Path | None = None,
+    rebuild_timeline: bool = False,
     hooks: Sequence[str] | None = None,
     hook_callables: Sequence[tuple[str, PostAssembleHook | PostAssembleCallable]] = (),
     options: Mapping[str, Any] | None = None,
@@ -3376,6 +3357,10 @@ def post_assemble(
     review_mode: ReviewMode | None = None,
 ) -> PostAssembleResult:
     """Run registered ``mvdirector.post_assemble`` hooks using the exported ``timeline.json``."""
+    from pydantic import ValidationError
+
+    from mvdirector.post import _ensure_inside_root
+
     project = open_project(project_dir, review_mode, pull=False)
     manifest = project.load_manifest()
     analysis: Analysis | None = None
@@ -3386,18 +3371,33 @@ def post_assemble(
     in_video = input_video or (project.output_dir / f"{safe_title}{suffix}.mp4")
     out_video = output or (project.output_dir / f"{safe_title}{suffix}_post.mp4")
 
+    # Validate input_video confinement & existence before creating or touching timeline sidecars.
+    in_resolved = _ensure_inside_root(project.root, in_video, "input_video")
+    if not path_is_file(in_resolved):
+        raise MVDError(f"Post-assembly input video not found: {in_resolved}")
+
+    def _load_existing_timeline(candidate: Path, label: str) -> tuple[Timeline, Path]:
+        tl_resolved = _ensure_inside_root(project.root, candidate, label)
+        if not path_is_file(tl_resolved):
+            raise ConfigError(f"{label} not found: {tl_resolved}")
+        try:
+            raw_json = tl_resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"Could not read {label} {tl_resolved}: {exc}") from exc
+        try:
+            return Timeline.model_validate_json(raw_json), tl_resolved
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid timeline JSON in {tl_resolved}:\n{exc}") from exc
+
     if timeline_path is not None:
-        tl_resolved = timeline_path.resolve()
-        if not tl_resolved.is_relative_to(project.root.resolve()):
-            raise ConfigError(
-                f"timeline_path {timeline_path!r} must stay inside project root {project.root}."
-            )
-        timeline = Timeline.model_validate_json(tl_resolved.read_text(encoding="utf-8"))
-        tl_path = tl_resolved
+        timeline, tl_path = _load_existing_timeline(timeline_path, "timeline_path")
     else:
-        tl_target = timeline_sidecar_path(in_video)
-        timeline = build_timeline(project, manifest, analysis, force=force, draft=draft)
-        tl_path = write_timeline(timeline, tl_target, project_root=project.root)
+        tl_target = timeline_sidecar_path(in_resolved)
+        if not rebuild_timeline and path_is_file(tl_target):
+            timeline, tl_path = _load_existing_timeline(tl_target, "timeline sidecar")
+        else:
+            timeline = build_timeline(project, manifest, analysis, force=force, draft=draft)
+            tl_path = write_timeline(timeline, tl_target, project_root=project.root)
 
     active_hook_names = (
         list(hooks) if hooks is not None else list(project.config.plugins.post_assemble)
@@ -3406,7 +3406,7 @@ def post_assemble(
         project_root=project.root,
         timeline=timeline,
         timeline_path=tl_path,
-        input_video=in_video,
+        input_video=in_resolved,
         output_video=out_video,
         manifest=manifest,
         analysis=analysis,

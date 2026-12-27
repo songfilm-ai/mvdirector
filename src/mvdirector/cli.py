@@ -150,15 +150,10 @@ def init(
         "--mode",
         help="Pipeline mode: 'standard' (single track) or 'mix' (long-form continuous mix).",
     ),
-    qc_profile: str | None = typer.Option(
-        None,
-        "--qc-profile",
-        help="Optional model-agnostic QC baseline profile: balanced | strict | lenient | stylized.",
-    ),
 ) -> None:
     """Create a project folder with a starter config and workflow binding examples."""
     try:
-        api.init_project(directory, mode=mode, qc_profile=qc_profile)
+        api.init_project(directory, mode=mode)
     except MVDError as exc:
         raise _fail(exc) from exc
     next_hint = (
@@ -166,8 +161,7 @@ def init(
         if mode is ProjectMode.MIX
         else "add your audio to inputs/, then read workflows/README.md."
     )
-    profile_note = f" (QC profile: {qc_profile})" if qc_profile else ""
-    typer.echo(f"Created {mode.value} project in {directory}{profile_note}. Next: {next_hint}")
+    typer.echo(f"Created {mode.value} project in {directory}. Next: {next_hint}")
 
 
 _VALID_SETUP_PROVIDERS = ("ollama", "openai", "anthropic", "gemini", "openai_compatible", "none")
@@ -2170,6 +2164,11 @@ def assemble(
     sidecar = mix_assemble.chapters_sidecar_path(result)
     if sidecar.is_file():
         typer.echo(f"Wrote {sidecar}")
+    from mvdirector.timeline import timeline_sidecar_path
+
+    tl_sidecar = timeline_sidecar_path(result)
+    if tl_sidecar.is_file():
+        typer.echo(f"Wrote {tl_sidecar}")
 
 
 @app.command()
@@ -2212,6 +2211,11 @@ def post(
     timeline_path: Path | None = typer.Option(
         None, "--timeline", help="Existing timeline.json to pass to post hooks."
     ),
+    rebuild_timeline: bool = typer.Option(
+        False,
+        "--rebuild-timeline",
+        help="Rebuild and overwrite an existing timeline.json sidecar before running hooks.",
+    ),
     hook: list[str] = typer.Option(
         [], "--hook", help="Registered mvdirector.post_assemble plugin name(s) to run in order."
     ),
@@ -2226,6 +2230,7 @@ def post(
             input_video=input_video,
             output=output,
             timeline_path=timeline_path,
+            rebuild_timeline=rebuild_timeline,
             hooks=hook or None,
             force=force,
             draft=draft,

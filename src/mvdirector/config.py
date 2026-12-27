@@ -11,7 +11,6 @@ Connection and workflow-default strings may reference allowed environment variab
 
 from __future__ import annotations
 
-import copy
 import logging
 import math
 import os
@@ -2794,85 +2793,6 @@ class UpscaleConfig(_Section):
         if isinstance(value, bool):
             raise ValueError("upscale.trim_margin_frames must be an integer, not a boolean.")
         return value
-
-
-QCProfileName = Literal["balanced", "strict", "lenient", "stylized"]
-
-# Model-agnostic baseline QC calibration profiles for `mvd init --qc-profile <name>`.
-# Expresses project aesthetic and strictness goals without referencing any vendor or model.
-QC_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
-    "balanced": {
-        "pass_score": 0.70,
-        "image": {
-            "vision_hard_min": 0.60,
-            "vision_spec_hard_min": 0.60,
-            "vision_character_hard_min": 0.55,
-            "identity_hard_min": 0.40,
-        },
-        "video": {
-            "vision_hard_min": 0.60,
-            "vision_spec_hard_min": 0.60,
-            "vision_character_hard_min": 0.55,
-            "lipsync_min": 0.25,
-        },
-    },
-    "strict": {
-        "pass_score": 0.76,
-        "opening_threshold_margin": 0.05,
-        "image": {
-            "vision_hard_min": 0.70,
-            "vision_spec_hard_min": 0.70,
-            "vision_character_hard_min": 0.68,
-            "identity_hard_min": 0.48,
-        },
-        "video": {
-            "vision_hard_min": 0.70,
-            "vision_spec_hard_min": 0.70,
-            "vision_character_hard_min": 0.65,
-            "lipsync_min": 0.32,
-        },
-    },
-    "lenient": {
-        "pass_score": 0.62,
-        "image": {
-            "vision_hard_min": 0.50,
-            "vision_spec_hard_min": 0.50,
-            "vision_character_hard_min": 0.45,
-            "identity_hard_min": 0.32,
-        },
-        "video": {
-            "vision_hard_min": 0.50,
-            "vision_spec_hard_min": 0.50,
-            "vision_character_hard_min": 0.45,
-            "lipsync_min": 0.18,
-        },
-    },
-    "stylized": {
-        "pass_score": 0.66,
-        "image": {
-            "sharpness_bad": 12.0,
-            "vision_hard_min": 0.55,
-            "vision_spec_hard_min": 0.60,
-            "vision_character_hard_min": 0.58,
-            "identity_hard_min": 0.25,
-        },
-        "video": {
-            "vision_hard_min": 0.55,
-            "vision_spec_hard_min": 0.60,
-            "vision_character_hard_min": 0.55,
-            "lipsync_min": 0.20,
-        },
-    },
-}
-
-
-def resolve_qc_profile_preset(profile_name: str) -> dict[str, Any]:
-    """Return a deep copy of a named model-agnostic QC calibration profile preset."""
-    key = (profile_name or "").strip().lower()
-    if key not in QC_PROFILE_PRESETS:
-        allowed = ", ".join(sorted(QC_PROFILE_PRESETS))
-        raise ConfigError(f"Unknown QC profile {profile_name!r}; choose one of: {allowed}.")
-    return copy.deepcopy(QC_PROFILE_PRESETS[key])
 
 
 class ProjectConfig(_Section):

@@ -291,7 +291,6 @@ class ResolvedShotIntent(StrictModel):
     is_overhead_wide: bool = False
     background_crowd_receding: bool = False
     mirror_reflection_view: str = ""
-    composited_surface: Literal["screen", "mirror", "sign"] | None = None
     background_crowd_silhouetted: bool = False
     is_uninhabited_broll: bool = False
     is_face_obscured: bool = False
@@ -2189,11 +2188,7 @@ def resolve_shot_intent(
         )
 
     mirror_reflection_view = ""
-    if (
-        spec.mirror_staging is True
-        and shot.composited_surface != "mirror"
-        and (shot.type.shows_singer or bool(shot.characters))
-    ):
+    if spec.mirror_staging is True and (shot.type.shows_singer or bool(shot.characters)):
         mirror_reflection_view = reflected_view(face_visibility) or ""
 
     wants_receding_crowd = spec.background_crowd_receding is True
@@ -2284,7 +2279,6 @@ def resolve_shot_intent(
         is_overhead_wide=is_overhead_wide,
         background_crowd_receding=background_crowd_receding,
         mirror_reflection_view=mirror_reflection_view,
-        composited_surface=shot.composited_surface,
         background_crowd_silhouetted=background_crowd_silhouetted,
         is_uninhabited_broll=is_uninhabited_broll,
         is_face_obscured=is_face_obscured,

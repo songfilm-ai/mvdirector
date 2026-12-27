@@ -2,24 +2,25 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Framework-independent, versioned declarative timeline schema and exporter.
-
-Emits ``timeline.json`` between video generation and final post-production so both FFmpeg and any
-external motion-graphics, overlay, or studio compositor can consume exact clip trim points,
-rational frame counts, transitions, look-dev settings, beat markers, and reserved blank
-compositing surfaces without re-parsing ``manifest.json`` or duplicating assembly timing math.
-"""
+"""Framework-independent, versioned declarative timeline schema and exporter."""
 
 from __future__ import annotations
 
 import json
-import os
-import tempfile
+import math
+import re
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from mvdirector.errors import ConfigError, MVDError
 from mvdirector.models import (
@@ -32,148 +33,171 @@ from mvdirector.models import (
     validate_safe_id,
 )
 from mvdirector.project import Project
+from mvdirector.store import atomic_write
 from mvdirector.timebase import ffmpeg_fps_expr
+
+if TYPE_CHECKING:
+    from mvdirector.assemble import ResolvedAssemblyPlan
 
 TIMELINE_SCHEMA_VERSION = 1
 
 CompositedSurfaceKind = Literal["screen", "mirror", "sign"]
 OverlayKind = Literal["title", "lyric_callout", "hud", "composited_surface", "atmosphere", "custom"]
 
+_FPS_RATIONAL_RE = re.compile(r"^[1-9]\d*(?:/[1-9]\d*)?$")
 
-def _reject_bool_num(value: Any, info: ValidationInfo) -> Any:
+
+def _no_bool(value: Any, info: ValidationInfo) -> Any:
     if isinstance(value, bool):
         raise ValueError(f"{info.field_name} must be a number, not a boolean.")
     return value
+
+
+def _rel_posix(value: str, label: str) -> str:
+    clean = value.strip()
+    if (
+        not clean
+        or clean.startswith("/")
+        or "\\" in clean
+        or any(ch in clean for ch in ("\x00", "\r", "\n"))
+        or any(p in ("", ".", "..") for p in clean.split("/"))
+    ):
+        raise ValueError(f"{label} must be a safe project-relative POSIX path, got {value!r}.")
+    return clean
+
+
+def _nonneg_ts_list(values: Any, info: ValidationInfo) -> list[float]:
+    if not isinstance(values, list):
+        raise ValueError(f"{info.field_name} must be a list of timestamps.")
+    out: list[float] = []
+    for item in values:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"{info.field_name} entries must be finite non-negative numbers.")
+        fval = float(item)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(f"{info.field_name} entries must be finite non-negative numbers.")
+        out.append(fval)
+    return out
+
+
+def _safe_id(value: str, info: ValidationInfo) -> str:
+    return validate_safe_id(value, str(info.field_name or "id"))
+
+
+def _opt_safe_id(value: str | None, info: ValidationInfo) -> str | None:
+    return validate_safe_id(value, str(info.field_name or "id")) if value is not None else None
+
+
+def _rel_posix_v(value: str, info: ValidationInfo) -> str:
+    return _rel_posix(value, str(info.field_name or "path"))
+
+
+def _opt_rel_posix_v(value: str | None, info: ValidationInfo) -> str | None:
+    return _rel_posix(value, str(info.field_name or "path")) if value is not None else None
+
+
+_NumFloat = Annotated[float, BeforeValidator(_no_bool)]
+_NumInt = Annotated[int, BeforeValidator(_no_bool)]
+_OptNumFloat = Annotated[float | None, BeforeValidator(_no_bool)]
+_SafeId = Annotated[str, AfterValidator(_safe_id)]
+_OptSafeId = Annotated[str | None, AfterValidator(_opt_safe_id)]
+_RelPosix = Annotated[str, AfterValidator(_rel_posix_v)]
+_OptRelPosix = Annotated[str | None, AfterValidator(_opt_rel_posix_v)]
 
 
 class TimelineTransition(StrictModel):
     """Transition joining the preceding clip into this clip."""
 
     kind: str = Field(min_length=1, description="Transition kind (e.g. 'blend', 'whip', 'flash').")
-    duration_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    overlap_frames: int = Field(default=0, ge=0)
-
-    @field_validator("duration_seconds", "overlap_frames", mode="before")
-    @classmethod
-    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
-        return _reject_bool_num(value, info)
+    duration_seconds: _NumFloat = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    overlap_frames: _NumInt = Field(default=0, ge=0)
 
 
 class TimelineOverlay(StrictModel):
     """Declarative overlay, motion-graphic, or reserved compositing surface time window."""
 
-    id: str
+    id: _SafeId
     kind: OverlayKind
-    start: float = Field(ge=0.0, allow_inf_nan=False)
-    end: float = Field(ge=0.0, allow_inf_nan=False)
-    shot_id: str | None = None
+    start: _NumFloat = Field(ge=0.0, allow_inf_nan=False)
+    end: _NumFloat = Field(ge=0.0, allow_inf_nan=False)
+    shot_id: _OptSafeId = None
     surface: CompositedSurfaceKind | None = None
     text: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("id")
-    @classmethod
-    def _check_id(cls, value: str) -> str:
-        return validate_safe_id(value, "overlay id")
-
-    @field_validator("start", "end", mode="before")
-    @classmethod
-    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
-        return _reject_bool_num(value, info)
+    @model_validator(mode="after")
+    def _check_interval(self) -> TimelineOverlay:
+        if self.end < self.start:
+            raise ValueError(f"Overlay {self.id!r} end ({self.end}) must be >= start.")
+        return self
 
 
 class TimelineClip(StrictModel):
     """One frame-exact clip placement on the assembled timeline."""
 
-    shot_id: str
-    source_shot_id: str | None = None
-    index: int = Field(ge=0)
-    start: float = Field(ge=0.0, allow_inf_nan=False)
-    end: float = Field(gt=0.0, allow_inf_nan=False)
-    frames: int = Field(ge=1)
-    source_path: str | None = Field(
+    shot_id: _SafeId
+    source_shot_id: _OptSafeId = None
+    index: _NumInt = Field(ge=0)
+    start: _NumFloat = Field(ge=0.0, allow_inf_nan=False)
+    end: _NumFloat = Field(gt=0.0, allow_inf_nan=False)
+    frames: _NumInt = Field(ge=1)
+    source_path: _OptRelPosix = Field(
         default=None,
         description="Project-relative POSIX path to the source video clip or still image.",
     )
     is_video: bool = True
-    in_point_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    sync_delay_seconds: float = Field(default=0.0, allow_inf_nan=False)
+    in_point_seconds: _NumFloat = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    sync_delay_seconds: _NumFloat = Field(default=0.0, allow_inf_nan=False)
     drop_first_frame: bool = False
-    tail_handle_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    tail_handle_seconds: _NumFloat = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     continuity: ContinuityMode = ContinuityMode.CUT
     shot_type: ShotType = ShotType.PERFORMANCE
     framing: Framing = Framing.MEDIUM
     section: str | None = None
     setting: str = ""
-    intensity: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
+    intensity: _NumFloat = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
     lyrics: str = ""
     composited_surface: CompositedSurfaceKind | None = None
     transition_in: TimelineTransition | None = None
 
-    @field_validator("shot_id")
-    @classmethod
-    def _check_shot_id(cls, value: str) -> str:
-        return validate_safe_id(value, "shot id")
-
-    @field_validator(
-        "index",
-        "start",
-        "end",
-        "frames",
-        "in_point_seconds",
-        "sync_delay_seconds",
-        "tail_handle_seconds",
-        "intensity",
-        mode="before",
-    )
-    @classmethod
-    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
-        return _reject_bool_num(value, info)
+    @model_validator(mode="after")
+    def _check_interval(self) -> TimelineClip:
+        if self.end <= self.start:
+            raise ValueError(f"Clip {self.shot_id!r} end ({self.end}) must be > start.")
+        return self
 
 
 class TimelineLook(StrictModel):
     """Project-wide color, grain, and aspect finishing settings."""
 
     color_grade: str = "none"
-    film_grain: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
-    paper_grain: float = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    film_grain: _NumFloat = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
+    paper_grain: _NumFloat = Field(default=0.0, ge=0.0, le=25.0, allow_inf_nan=False)
     letterbox_aspect: str = "none"
     live_action_color_match: bool = True
-
-    @field_validator("film_grain", "paper_grain", mode="before")
-    @classmethod
-    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
-        return _reject_bool_num(value, info)
 
 
 class TimelineAudioTrack(StrictModel):
     """Soundtrack metadata and musical grid shared with downstream post-production tools."""
 
-    mix_path: str
-    vocals_path: str | None = None
-    tempo_bpm: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
-    beats: list[float] = Field(default_factory=list)
-    bars: list[float] = Field(default_factory=list)
-
-    @field_validator("tempo_bpm", mode="before")
-    @classmethod
-    def _no_bool_bpm(cls, value: Any, info: ValidationInfo) -> Any:
-        if value is None:
-            return None
-        return _reject_bool_num(value, info)
+    mix_path: _RelPosix
+    vocals_path: _OptRelPosix = None
+    tempo_bpm: _OptNumFloat = Field(default=None, gt=0.0, allow_inf_nan=False)
+    beats: Annotated[list[float], BeforeValidator(_nonneg_ts_list)] = Field(default_factory=list)
+    bars: Annotated[list[float], BeforeValidator(_nonneg_ts_list)] = Field(default_factory=list)
 
 
 class Timeline(StrictModel):
     """Versioned declarative timeline emitted between video generation and post-production."""
 
-    schema_version: int = Field(default=TIMELINE_SCHEMA_VERSION, ge=1)
+    schema_version: _NumInt = Field(default=TIMELINE_SCHEMA_VERSION, ge=1)
     title: str
-    width: int = Field(ge=64)
-    height: int = Field(ge=64)
-    fps: int = Field(ge=1)
+    width: _NumInt = Field(ge=64)
+    height: _NumInt = Field(ge=64)
+    fps: _NumInt = Field(ge=1)
     fps_rational: str | None = None
-    duration: float = Field(ge=0.0, allow_inf_nan=False)
-    total_frames: int = Field(ge=0)
+    duration: _NumFloat = Field(ge=0.0, allow_inf_nan=False)
+    total_frames: _NumInt = Field(ge=0)
     look: TimelineLook = Field(default_factory=TimelineLook)
     audio: TimelineAudioTrack
     clips: list[TimelineClip] = Field(default_factory=list)
@@ -183,17 +207,15 @@ class Timeline(StrictModel):
     @classmethod
     def _check_schema_version(cls, value: int) -> int:
         if value != TIMELINE_SCHEMA_VERSION:
-            raise ValueError(
-                f"Unsupported timeline schema_version {value} (expected {TIMELINE_SCHEMA_VERSION})."
-            )
+            raise ValueError(f"Unsupported timeline schema_version {value}.")
         return value
 
-    @field_validator(
-        "schema_version", "width", "height", "fps", "duration", "total_frames", mode="before"
-    )
+    @field_validator("fps_rational")
     @classmethod
-    def _no_bool(cls, value: Any, info: ValidationInfo) -> Any:
-        return _reject_bool_num(value, info)
+    def _check_fps_rational(cls, value: str | None) -> str | None:
+        if value is not None and not _FPS_RATIONAL_RE.match(value):
+            raise ValueError(f"fps_rational must be a positive N or N/D rational, got {value!r}.")
+        return value
 
 
 def _to_project_relative(project_root: Path, candidate: Path | None) -> str | None:
@@ -202,63 +224,33 @@ def _to_project_relative(project_root: Path, candidate: Path | None) -> str | No
     root = project_root.resolve()
     try:
         resolved = candidate.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return None
-    if not resolved.is_relative_to(root):
+    if resolved == root or not resolved.is_relative_to(root):
         return None
     return resolved.relative_to(root).as_posix()
 
 
-def build_timeline(
+def _project_relative_input(project: Project, raw: str, label: str) -> str:
+    root = project.root.resolve()
+    try:
+        resolved = project.path(raw).resolve()
+    except (OSError, RuntimeError, ConfigError) as exc:
+        raise ConfigError(f"Timeline {label} path {raw!r} is invalid: {exc}") from exc
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ConfigError(f"Timeline {label} path {raw!r} must stay inside project root {root}.")
+    return resolved.relative_to(root).as_posix()
+
+
+def build_timeline_from_plan(
     project: Project,
     manifest: Manifest,
-    analysis: Analysis | None = None,
-    *,
-    force: bool = False,
-    draft: bool = False,
-    width: int | None = None,
-    height: int | None = None,
+    resolved: ResolvedAssemblyPlan,
 ) -> Timeline:
-    """Build a frame-exact declarative :class:`Timeline` matching ``mvd assemble``."""
-    from mvdirector import assemble as assemble_mod
-    from mvdirector.audio import genre as genre_mod
-
+    """Serialize a pre-resolved :class:`ResolvedAssemblyPlan` into a :class:`Timeline`."""
     video_cfg = project.config.video
-    timeline_rate = assemble_mod.effective_frame_rate(manifest, video_cfg)
-    plans = assemble_mod.plan_clips(project, manifest, force=force, draft=draft)
-    if (
-        not draft
-        and video_cfg.assembly_intercut
-        and analysis is not None
-        and len(plans) == len(manifest.shots)
-    ):
-        plans = assemble_mod.intercut_plans(
-            plans,
-            manifest,
-            analysis,
-            min_intensity=video_cfg.assembly_intercut_min_intensity,
-            anticipation_frames=video_cfg.assembly_intercut_anticipation_frames,
-            fps_rate=timeline_rate,
-        )
-
-    out_w, out_h = assemble_mod._resolve_output_size(
-        project, draft=draft, width=width, height=height, plans=plans
-    )
-    assembly_tempo = (
-        float(analysis.tempo_bpm) if analysis is not None and analysis.tempo_bpm > 0.0 else None
-    )
-    assembly_genre = (
-        genre_mod.resolve_genre_name(analysis, project.config.music.genre)
-        if analysis is not None or project.config.music.genre != "auto"
-        else None
-    )
-    overlap_pairs = assemble_mod._compute_xfade_overlaps(
-        plans,
-        video_cfg,
-        timeline_rate,
-        assembly_tempo=assembly_tempo,
-        assembly_genre=assembly_genre,
-    )
+    timeline_rate = resolved.timeline_rate
+    analysis = resolved.analysis
     shots_by_id = {s.id: s for s in manifest.shots}
 
     clips: list[TimelineClip] = []
@@ -266,9 +258,8 @@ def build_timeline(
     cursor_frames = 0
     fps_f = float(timeline_rate)
 
-    for idx, plan in enumerate(plans):
-        src_key = plan.source_shot_id or plan.shot_id
-        shot = shots_by_id.get(src_key)
+    for idx, plan in enumerate(resolved.plans):
+        shot = shots_by_id.get(plan.source_shot_id or plan.shot_id)
         start_s = round(float(Fraction(cursor_frames, 1) / timeline_rate), 4)
         end_frames = cursor_frames + plan.frames
         end_s = round(float(Fraction(end_frames, 1) / timeline_rate), 4)
@@ -277,16 +268,18 @@ def build_timeline(
 
         trans_in: TimelineTransition | None = None
         if idx > 0:
-            ov_frames, pair_name = overlap_pairs[idx - 1]
+            ov_frames, pair_name = resolved.overlaps[idx - 1]
             if ov_frames > 0:
-                t_kind = pair_name or video_cfg.transition or "blend"
                 trans_in = TimelineTransition(
-                    kind=t_kind,
+                    kind=pair_name or video_cfg.transition or "blend",
                     duration_seconds=round(float(Fraction(ov_frames, 1) / timeline_rate), 4),
                     overlap_frames=ov_frames,
                 )
 
-        surface = shot.composited_surface if shot is not None else None
+        raw_surface = getattr(shot, "composited_surface", None) if shot is not None else None
+        surface: CompositedSurfaceKind | None = (
+            raw_surface if raw_surface in ("screen", "mirror", "sign") else None
+        )
         clips.append(
             TimelineClip(
                 shot_id=plan.shot_id,
@@ -327,16 +320,24 @@ def build_timeline(
             )
         cursor_frames = end_frames
 
-    total_frames = cursor_frames
-    duration = round(float(Fraction(total_frames, 1) / timeline_rate), 4)
-    mix_rel = project.config.inputs.mix
-    vocals_rel = project.config.inputs.vocals
+    valid_bpm = (
+        round(float(analysis.tempo_bpm), 3)
+        if analysis is not None and math.isfinite(analysis.tempo_bpm) and analysis.tempo_bpm > 0.0
+        else None
+    )
+    finite_ts = lambda seq: [  # noqa: E731
+        round(float(v), 4) for v in seq if math.isfinite(float(v)) and float(v) >= 0.0
+    ]
     audio = TimelineAudioTrack(
-        mix_path=mix_rel,
-        vocals_path=vocals_rel,
-        tempo_bpm=round(float(analysis.tempo_bpm), 3) if analysis is not None else None,
-        beats=[round(float(b), 4) for b in analysis.beats] if analysis is not None else [],
-        bars=[round(float(b), 4) for b in analysis.bars] if analysis is not None else [],
+        mix_path=_project_relative_input(project, project.config.inputs.mix, "mix"),
+        vocals_path=(
+            _project_relative_input(project, project.config.inputs.vocals, "vocals")
+            if project.config.inputs.vocals
+            else None
+        ),
+        tempo_bpm=valid_bpm,
+        beats=finite_ts(analysis.beats) if analysis is not None else [],
+        bars=finite_ts(analysis.bars) if analysis is not None else [],
     )
     look = TimelineLook(
         color_grade=video_cfg.color_grade,
@@ -348,17 +349,43 @@ def build_timeline(
     fps_rat_str = ffmpeg_fps_expr(timeline_rate) if timeline_rate.denominator != 1 else None
     return Timeline(
         title=manifest.title,
-        width=out_w,
-        height=out_h,
+        width=resolved.width,
+        height=resolved.height,
         fps=manifest.fps,
         fps_rational=fps_rat_str,
-        duration=duration,
-        total_frames=total_frames,
+        duration=round(float(Fraction(cursor_frames, 1) / timeline_rate), 4),
+        total_frames=cursor_frames,
         look=look,
         audio=audio,
         clips=clips,
         overlays=overlays,
     )
+
+
+def build_timeline(
+    project: Project,
+    manifest: Manifest,
+    analysis: Analysis | None = None,
+    *,
+    force: bool = False,
+    draft: bool = False,
+    width: int | None = None,
+    height: int | None = None,
+) -> Timeline:
+    """Build a frame-exact declarative :class:`Timeline` matching ``mvd assemble``."""
+    from mvdirector import assemble as assemble_mod
+
+    resolved = assemble_mod.resolve_assembly_plan(
+        project,
+        manifest,
+        force=force,
+        draft=draft,
+        width=width,
+        height=height,
+        analysis=analysis,
+        require_mix=False,
+    )
+    return build_timeline_from_plan(project, manifest, resolved)
 
 
 def timeline_sidecar_path(video_output: Path) -> Path:
@@ -373,22 +400,24 @@ def write_timeline(
     project_root: Path | None = None,
 ) -> Path:
     """Write ``timeline`` atomically as formatted JSON, enforcing ``project_root`` confinement."""
-    target = output_path.resolve()
+    try:
+        target = output_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"Invalid timeline output path {output_path!r}: {exc}") from exc
     if project_root is not None:
-        root = project_root.resolve()
-        if not target.is_relative_to(root):
+        try:
+            root = project_root.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ConfigError(f"Invalid project root {project_root!r}: {exc}") from exc
+        if target == root or not target.is_relative_to(root):
             raise ConfigError(
                 f"Timeline output path {output_path!r} must stay inside project root {root}."
             )
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_dir():
+        raise ConfigError(f"Timeline output path {output_path!r} must be a file, not a directory.")
     payload = json.dumps(timeline.model_dump(mode="json"), indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".timeline_", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        tmp_path.replace(target)
+        atomic_write(target, payload)
     except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
         raise MVDError(f"Could not write timeline file {target}: {exc}") from exc
     return target
