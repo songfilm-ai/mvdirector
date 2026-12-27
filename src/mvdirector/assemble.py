@@ -82,6 +82,7 @@ _XFADE_MAP = {
 }
 _MIN_STATIC_MICRO_PUSH_FRAMES = 12
 _STATIC_MICRO_PUSH_SUPERSAMPLE = 4
+_MAX_FFMPEG_THREADS = 64
 _FPS_EXPR_RE = re.compile(r"^[1-9]\d*(?:/[1-9]\d*)?$")
 _SAME_SET_MAX_MATRIX_DEVIATION = 0.14
 _SAME_SET_MAX_BIAS = 0.08
@@ -2215,6 +2216,59 @@ def _format_seek_seconds(seconds: float) -> str:
     return f"{_truncate_seek_seconds(seconds):.4f}"
 
 
+def _normalize_ffmpeg_threads(ffmpeg_threads: int | None) -> int | None:
+    """Validate an optional FFmpeg thread cap, returning ``None`` when unconstrained."""
+    if ffmpeg_threads is None:
+        return None
+    if (
+        isinstance(ffmpeg_threads, bool)
+        or not isinstance(ffmpeg_threads, int)
+        or ffmpeg_threads < 1
+        or ffmpeg_threads > _MAX_FFMPEG_THREADS
+    ):
+        raise ConfigError(
+            f"video.ffmpeg_threads must be an integer between 1 and {_MAX_FFMPEG_THREADS}, "
+            f"got {ffmpeg_threads!r}."
+        )
+    return ffmpeg_threads
+
+
+def _resolve_ffmpeg_threads(project: Project) -> int | None:
+    """Resolve FFmpeg thread cap from ``video.ffmpeg_threads`` or ``MVD_FFMPEG_THREADS``."""
+    configured = project.config.video.ffmpeg_threads
+    if configured is not None:
+        return _normalize_ffmpeg_threads(configured)
+    raw_env = project.environ().get("MVD_FFMPEG_THREADS", "").strip()
+    if not raw_env:
+        return None
+    try:
+        parsed = int(raw_env) if raw_env.isascii() else -1
+    except ValueError as exc:
+        raise ConfigError(
+            f"MVD_FFMPEG_THREADS must be an integer between 1 and {_MAX_FFMPEG_THREADS}, "
+            f"got {raw_env!r}."
+        ) from exc
+    if parsed < 1 or parsed > _MAX_FFMPEG_THREADS:
+        raise ConfigError(
+            f"MVD_FFMPEG_THREADS must be an integer between 1 and {_MAX_FFMPEG_THREADS}, "
+            f"got {raw_env!r}."
+        )
+    return parsed
+
+
+def _ffmpeg_thread_args(ffmpeg_threads: int | None) -> list[str]:
+    resolved = _normalize_ffmpeg_threads(ffmpeg_threads)
+    return ["-threads", str(resolved)] if resolved is not None else []
+
+
+def _ffmpeg_filter_thread_args(ffmpeg_threads: int | None) -> list[str]:
+    resolved = _normalize_ffmpeg_threads(ffmpeg_threads)
+    if resolved is None:
+        return []
+    count = str(resolved)
+    return ["-filter_threads", count, "-filter_complex_threads", count]
+
+
 def clip_command(
     plan: ClipPlan,
     output: Path,
@@ -2229,6 +2283,7 @@ def clip_command(
     step_down_fps: int | None = None,
     source_color_space: str | None = None,
     static_micro_push: float = 0.0,
+    ffmpeg_threads: int | None = None,
 ) -> list[str]:
     """ffmpeg command that conforms one source to ``plan.frames + extra_frames`` frames.
 
@@ -2248,6 +2303,8 @@ def clip_command(
     fps_expr = ffmpeg_fps_expr(rate)
     tb_expr = ffmpeg_timebase_expr(rate)
     timescale = mp4_video_track_timescale(rate)
+    thread_args = _ffmpeg_thread_args(ffmpeg_threads)
+    filter_thread_args = _ffmpeg_filter_thread_args(ffmpeg_threads)
     rational_out_args = (
         ["-r", fps_expr, "-video_track_timescale", str(timescale)] if timescale is not None else []
     )
@@ -2272,6 +2329,7 @@ def clip_command(
         source = [
             "-protocol_whitelist",
             "file",
+            *thread_args,
             "-ss",
             _format_seek_seconds(effective_ss),
             "-i",
@@ -2349,6 +2407,7 @@ def clip_command(
             "-y",
             "-v",
             "error",
+            *filter_thread_args,
             *source,
             "-protocol_whitelist",
             "file",
@@ -2364,6 +2423,7 @@ def clip_command(
             "[out]",
             "-frames:v",
             str(target_frames),
+            *thread_args,
             *(encode_args if encode_args is not None else _ENCODE),
             *rational_out_args,
             str(output.resolve()),
@@ -2380,11 +2440,13 @@ def clip_command(
         "-y",
         "-v",
         "error",
+        *filter_thread_args,
         *source,
         "-vf",
         filters,
         "-frames:v",
         str(target_frames),
+        *thread_args,
         *(encode_args if encode_args is not None else _ENCODE),
         *rational_out_args,
         str(output.resolve()),
@@ -2524,9 +2586,12 @@ def _transition_pieces_with_frames(
     *,
     encode_args: list[str] | None = None,
     workers: int = 1,
+    ffmpeg_threads: int | None = None,
 ) -> list[tuple[Path, int]]:
     """Build body and crossfade pieces with exact integer frame counts per piece."""
     codec_flags = encode_args if encode_args is not None else _ENCODE
+    thread_args = _ffmpeg_thread_args(ffmpeg_threads)
+    filter_thread_args = _ffmpeg_filter_thread_args(ffmpeg_threads)
     rate = as_frame_rate(fps)
     fps_expr = ffmpeg_fps_expr(rate)
     tb = ffmpeg_timebase_expr(rate)
@@ -2549,8 +2614,10 @@ def _transition_pieces_with_frames(
                         "-y",
                         "-v",
                         "error",
+                        *filter_thread_args,
                         "-protocol_whitelist",
                         "file",
+                        *thread_args,
                         "-i",
                         str(clip_path.resolve()),
                         "-vf",
@@ -2558,6 +2625,7 @@ def _transition_pieces_with_frames(
                         f"setpts=PTS-STARTPTS,settb={tb}",
                         "-frames:v",
                         str(body_frames),
+                        *thread_args,
                         *codec_flags,
                         *rational_out_args,
                         str(body.resolve()),
@@ -2586,12 +2654,15 @@ def _transition_pieces_with_frames(
                         "-y",
                         "-v",
                         "error",
+                        *filter_thread_args,
                         "-protocol_whitelist",
                         "file",
+                        *thread_args,
                         "-i",
                         str(clip_path.resolve()),
                         "-protocol_whitelist",
                         "file",
+                        *thread_args,
                         "-i",
                         str(clips[idx + 1][1].resolve()),
                         "-filter_complex",
@@ -2600,6 +2671,7 @@ def _transition_pieces_with_frames(
                         "[v]",
                         "-frames:v",
                         str(overlap),
+                        *thread_args,
                         *codec_flags,
                         *rational_out_args,
                         str(blend.resolve()),
@@ -2624,12 +2696,19 @@ def _transition_pieces(
     *,
     encode_args: list[str] | None = None,
     workers: int = 1,
+    ffmpeg_threads: int | None = None,
 ) -> list[Path]:
     """Body and crossfade pieces that concatenate into the frame-exact, beat-locked timeline."""
     return [
         piece
         for piece, _ in _transition_pieces_with_frames(
-            clips, work, fps, transition, encode_args=encode_args, workers=workers
+            clips,
+            work,
+            fps,
+            transition,
+            encode_args=encode_args,
+            workers=workers,
+            ffmpeg_threads=ffmpeg_threads,
         )
     ]
 
@@ -2643,8 +2722,10 @@ _TRUE_PEAK_TARGET_DBTP = -1.2
 _TRUE_PEAK_PASS2_MIN_TRIM_DB = 0.5
 
 
-def _measure_true_peak_dbtp(audio_path: Path) -> float | None:
+def _measure_true_peak_dbtp(audio_path: Path, *, ffmpeg_threads: int | None = None) -> float | None:
     """Measure true peak (dBTP) of an encoded audio file via FFmpeg ``ebur128=peak=true``."""
+    thread_args = _ffmpeg_thread_args(ffmpeg_threads)
+    filter_thread_args = _ffmpeg_filter_thread_args(ffmpeg_threads)
     try:
         res = media.run(
             [
@@ -2652,12 +2733,15 @@ def _measure_true_peak_dbtp(audio_path: Path) -> float | None:
                 "-nostats",
                 "-v",
                 "info",
+                *filter_thread_args,
                 "-protocol_whitelist",
                 "file",
+                *thread_args,
                 "-i",
                 str(audio_path.resolve()),
                 "-filter_complex",
                 "ebur128=peak=true",
+                *thread_args,
                 "-f",
                 "null",
                 os.devnull,
@@ -2685,16 +2769,24 @@ def _measure_true_peak_dbtp(audio_path: Path) -> float | None:
 
 
 def _encode_aac_from_source(
-    source_audio: Path, dst_m4a: Path, *, gain_db: float | None = None
+    source_audio: Path,
+    dst_m4a: Path,
+    *,
+    gain_db: float | None = None,
+    ffmpeg_threads: int | None = None,
 ) -> Path:
     """Encode original PCM/master audio directly to AAC 320k with optional fixed linear gain."""
+    thread_args = _ffmpeg_thread_args(ffmpeg_threads)
+    filter_thread_args = _ffmpeg_filter_thread_args(ffmpeg_threads)
     cmd = [
         "ffmpeg",
         "-y",
         "-v",
         "error",
+        *filter_thread_args,
         "-protocol_whitelist",
         "file",
+        *thread_args,
         "-i",
         str(source_audio.resolve()),
         "-map",
@@ -2704,7 +2796,7 @@ def _encode_aac_from_source(
     ]
     if gain_db is not None and math.isfinite(gain_db) and gain_db < 0.0:
         cmd.extend(["-af", f"volume={gain_db:.3f}dB"])
-    cmd.extend(["-c:a", "aac", "-b:a", "320k", str(dst_m4a.resolve())])
+    cmd.extend([*thread_args, "-c:a", "aac", "-b:a", "320k", str(dst_m4a.resolve())])
     media.run(cmd)
     return dst_m4a
 
@@ -2715,6 +2807,7 @@ def _encode_guarded_aac(
     *,
     max_true_peak_dbtp: float = _TRUE_PEAK_CEILING_DBTP,
     target_dbtp: float = _TRUE_PEAK_TARGET_DBTP,
+    ffmpeg_threads: int | None = None,
 ) -> Path:
     """Encode ``mux_audio`` to AAC 320k and keep post-encode true peak <= ``max_true_peak_dbtp``.
 
@@ -2722,15 +2815,21 @@ def _encode_guarded_aac(
     generation loss) with a bounded maximum of 2 linear gain trims (preserving artist dynamics).
     """
     work_dir.mkdir(parents=True, exist_ok=True)
-    pass0 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass0.m4a")
-    tp0 = _measure_true_peak_dbtp(pass0)
+    thread_kw = {"ffmpeg_threads": ffmpeg_threads} if ffmpeg_threads is not None else {}
+    pass0 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass0.m4a", **thread_kw)
+    tp0 = _measure_true_peak_dbtp(pass0, **thread_kw)
     if tp0 is None or tp0 <= max_true_peak_dbtp:
         return pass0
 
     # Pass 1 trim directly from original PCM source: -(tp0 - target_dbtp), e.g. +0.2 -> -1.4 dB
     gain1 = min(-0.1, -(tp0 - target_dbtp))
-    pass1 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass1.m4a", gain_db=gain1)
-    tp1 = _measure_true_peak_dbtp(pass1)
+    pass1 = _encode_aac_from_source(
+        mux_audio,
+        work_dir / "mix_aac_pass1.m4a",
+        gain_db=gain1,
+        **thread_kw,
+    )
+    tp1 = _measure_true_peak_dbtp(pass1, **thread_kw)
     if tp1 is None or tp1 <= max_true_peak_dbtp:
         if tp1 is None:
             log.info(
@@ -2750,8 +2849,13 @@ def _encode_guarded_aac(
     # Pass 2 bounded corrective trim (still from original PCM source)
     extra_trim = max(_TRUE_PEAK_PASS2_MIN_TRIM_DB, tp1 - target_dbtp)
     gain2 = gain1 - extra_trim
-    pass2 = _encode_aac_from_source(mux_audio, work_dir / "mix_aac_pass2.m4a", gain_db=gain2)
-    tp2 = _measure_true_peak_dbtp(pass2)
+    pass2 = _encode_aac_from_source(
+        mux_audio,
+        work_dir / "mix_aac_pass2.m4a",
+        gain_db=gain2,
+        **thread_kw,
+    )
+    tp2 = _measure_true_peak_dbtp(pass2, **thread_kw)
     if tp2 is not None and tp2 > max_true_peak_dbtp:
         log.warning(
             "Post-AAC true peak remained %.2f dBTP (> %.1f dBTP) after max 2 PCM gain trims "
@@ -2946,6 +3050,10 @@ def assemble(
         encoder = media.resolve_video_encoder(video_cfg.encoder)
         encode_args = media.encode_args_for(encoder, draft=draft)
         workers = max(1, min(8, video_cfg.assembly_workers))
+        ffmpeg_threads = _resolve_ffmpeg_threads(project)
+        thread_args = _ffmpeg_thread_args(ffmpeg_threads)
+        filter_thread_args = _ffmpeg_filter_thread_args(ffmpeg_threads)
+        thread_kw = {"ffmpeg_threads": ffmpeg_threads} if ffmpeg_threads is not None else {}
 
         duplicate_pairs: list[dedup_mod.DuplicateClipPair] = []
         if video_cfg.duplicate_clip_guard:
@@ -3255,6 +3363,7 @@ def assemble(
                             else None
                         ),
                         static_micro_push=video_cfg.static_micro_push,
+                        **thread_kw,
                     )
                 )
                 prev_clip_info = (
@@ -3294,6 +3403,7 @@ def assemble(
                 [name or "fade" for name in pair_names],
                 encode_args=encode_args,
                 workers=workers,
+                **thread_kw,
             )
             if has_any_xfade
             else [(clip_path, plan.frames) for plan, clip_path, _ in clips]
@@ -3316,9 +3426,9 @@ def assemble(
             ["-video_track_timescale", str(timescale)] if timescale is not None else []
         )
         concat_codec = (
-            ["-vf", post_vf, *encode_args, *rational_post_args]
+            ["-vf", post_vf, *thread_args, *encode_args, *rational_post_args]
             if post_vf
-            else ["-c", "copy", *copy_timescale_args]
+            else [*thread_args, "-c", "copy", *copy_timescale_args]
         )
         media.run(
             [
@@ -3326,6 +3436,7 @@ def assemble(
                 "-y",
                 "-v",
                 "error",
+                *(filter_thread_args if post_vf else []),
                 "-protocol_whitelist",
                 "file",
                 "-f",
@@ -3399,7 +3510,7 @@ def assemble(
             audio_input = mux_audio
             audio_codec_args = ["-c:a", "aac", "-b:a", "320k"]
             if video_cfg.audio_true_peak_guard:
-                audio_input = _encode_guarded_aac(mux_audio, work)
+                audio_input = _encode_guarded_aac(mux_audio, work, **thread_kw)
                 audio_codec_args = ["-c:a", "copy"]
             mux_cmd = [
                 "ffmpeg",
@@ -3418,6 +3529,7 @@ def assemble(
                 "0:v:0",
                 "-map",
                 "1:a:0",
+                *thread_args,
                 "-c:v",
                 "copy",
                 *audio_codec_args,
