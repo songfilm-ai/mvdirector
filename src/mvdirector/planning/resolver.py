@@ -36,6 +36,7 @@ from mvdirector.models import (
     RetryOverride,
     RuleProposal,
     SetDesign,
+    SetWeather,
     Shot,
     ShotSpec,
     ShotType,
@@ -259,6 +260,7 @@ class ResolvedShotIntent(StrictModel):
     plate_attached: bool = False
     set_name: str = ""
     set_description: str = ""
+    set_weather: SetWeather | None = None
     style: str = ""
     palette: str = ""
     palette_mode_cue: str = ""
@@ -2237,6 +2239,11 @@ def resolve_shot_intent(
         plate_attached=False if drop_plate else ctx.plate_attached,
         set_name=set_design.name if set_design else (shot.setting or ""),
         set_description=set_description,
+        set_weather=(
+            set_design.weather
+            if set_design is not None and set_design.is_exterior is not False
+            else None
+        ),
         style=style,
         palette=palette,
         palette_mode_cue=(

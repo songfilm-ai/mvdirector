@@ -103,18 +103,22 @@ Structured fields you MUST populate accurately:
 - visual_bible.is_realistic_style: true for live-action/photographic styles, false for animation,
   illustration, puppetry, or stylized art.
 - visual_bible.lighting_polarity: choose the closest typed lighting polarity for the project.
-- settings[]: design 2-6 distinct, memorable locations matching the song's chapters (use separate
-  sets rather than cramming indoor rooms into an exterior set; when a distinct song section's lyrics
-  clearly establish its own primary interior or exterior location, dedicate a set to it within the
-  2-6 budget rather than staging an interior narrative beat on an unrelated exterior set). For EVERY
-  set, explicitly set:
+- settings[]: design 2-6 distinct, memorable locations matching the song's chapters (never cram
+  indoor rooms into an exterior set; when a section's lyrics establish its own interior or exterior
+  location, dedicate a set to it within the budget). For EVERY set, explicitly set:
   * is_exterior: true for outdoor/open-sky locations, false for interiors.
   * lighting: ONE fixed time of day and lighting state (never mix day/dusk/night in one set;
     outdoor sets MUST use outdoor sky/sun/moon/street light, never indoor fixtures).
+  * lighting_polarity, and for exteriors ONE weather (realistic styles: prefer post_rain_wet
+    over falling rain); both hold on every shot of the set.
+  * sections: the exact song sections staged there; give each section ONE set unless two are
+    deliberately intercut.
+  * Realistic styles: shootable real-world scale (finite objects, natural depth, no endless
+    identical rows), fixed landmarks on one screen side.
   * description & set_dressing: commit to ONE camera vantage (interior OR exterior, never mixing
-    outer hull and full interior of an enclosed vehicle/building), map sections to the exact
-    song sections staged there, and describe ONLY empty physical architecture, terrain, and fixed
-    set dressing inside that vantage — never people, crowds, performers, or character blocking.
+    outer hull and full interior of an enclosed vehicle/building), and describe ONLY empty
+    physical architecture, terrain, and fixed set dressing inside that vantage — never people,
+    crowds, performers, or character blocking.
 - props[]: up to 3 concrete, physically grounded hero props with scale and material. Describe
   paper, books, or placards affirmatively as clean unmarked pages, blank covers, or weathered
   plain leather/cloth (avoid child-like scribbles, readable text, or handwriting) unless readable
@@ -137,7 +141,7 @@ Structured fields you MUST populate accurately:
   needed).
 - section_beats: mark flashback or memory beats with is_flashback=true where appropriate.
 - Keep every description tight and concrete (1-2 sentences per field, 1-2 wardrobe states per
-  character, concise section_beats) so the complete JSON stays compact.
+  character, concise section_beats).
 - Write all visual descriptions in English.
 
 Return strictly valid JSON matching the requested schema."""
@@ -147,7 +151,8 @@ atmospheric, non-narrative film focused on iconography, lighting choreography, m
 performance spaces matching the song's true genre and energy. Keep style strictly to photographic
 medium, stock, lens, and texture craft (no performer framing or action verbs), and keep palette
 strictly to color and tonal relationships (no cast garments or specific props/instruments).
-Populate is_realistic_style, per-set is_exterior, per-set lighting, and up to 3 concrete hero
+Populate is_realistic_style, per-set is_exterior, lighting, lighting_polarity and (exterior)
+weather, the exact sections each set stages, and up to 3 concrete hero
 props (with is_plural where appropriate). Keep every description tight and concrete (1-2 sentences
 per field) so the JSON stays compact. Never force dark or gothic motifs onto upbeat, bright, or
 non-gothic songs.
