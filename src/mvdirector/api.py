@@ -117,6 +117,11 @@ from mvdirector.planning.planner import (
 from mvdirector.planning.prompt_repair import repair_manifest_prompts
 from mvdirector.planning.telemetry import PromptEventSink
 from mvdirector.project import Project, require_safe_id
+from mvdirector.qc.cross_shot import (
+    CrossShotScaleAuditReport,
+    apply_cross_shot_audit_report,
+    run_cross_shot_scale_audit,
+)
 from mvdirector.qc.factory import build_quality_gates
 from mvdirector.qc.tiebreaker import TieBreakerHook
 from mvdirector.qc.vision import VisionJudge, VisionVerdict
@@ -156,6 +161,7 @@ __all__ = [
     "attach_shot_sketch",
     "attempt_stats",
     "audio_qc",
+    "audit_cross_shot_stills",
     "audit_reference_sheet",
     "brief",
     "calibrate",
@@ -1207,6 +1213,60 @@ def lock_reference(
             character_id=character,
             panel_bounds=panel_bounds,
             inset=inset,
+        )
+
+
+def audit_cross_shot_stills(
+    project_dir: ProjectRef,
+    *,
+    settings: Sequence[str] | None = None,
+    props: Sequence[str] | None = None,
+    require_approved: bool = True,
+    apply_qc_checks: bool = False,
+    attach_director_notes: bool = False,
+    save_sheets_dir: Path | None = None,
+    llm_client: LLMClient | None = None,
+    cancel_event: threading.Event | None = None,
+) -> CrossShotScaleAuditReport:
+    """Audit approved stills grouped by setting and recurring prop for cross-shot scale drift."""
+    project = open_project(project_dir)
+    manifest_snapshot = project.load_manifest()
+
+    def _run_with(judge: VisionJudge) -> CrossShotScaleAuditReport:
+        report = run_cross_shot_scale_audit(
+            manifest_snapshot,
+            project.root,
+            judge,
+            settings=settings,
+            props=props,
+            require_approved=require_approved,
+            hard_min=project.config.qc.cross_shot_hard_min,
+            transient_retries=project.config.qc.vision_transient_retries,
+            apply_qc_checks=False,
+            attach_director_notes=False,
+            save_sheets_dir=save_sheets_dir,
+            cancel_event=cancel_event,
+        )
+        if (apply_qc_checks or attach_director_notes) and report.has_audited_groups:
+            with project.edit_manifest_metadata(lock_wait_seconds=15.0) as fresh_manifest:
+                apply_cross_shot_audit_report(
+                    fresh_manifest,
+                    report,
+                    hard_min=project.config.qc.cross_shot_hard_min,
+                    apply_qc_checks=apply_qc_checks,
+                    attach_director_notes=attach_director_notes,
+                )
+        return report
+
+    if llm_client is not None:
+        return _run_with(
+            VisionJudge(llm_client, extra_learned_rules=project.config.planning.learned_rules)
+        )
+    with _close_llm(_build_project_llm(project)) as llm, _open_qc_llm(project, llm) as qc_llm:
+        if qc_llm is None:
+            raise ConfigError("A vision-capable LLM is required for cross-shot scale auditing.")
+        return _run_with(
+            VisionJudge(qc_llm, extra_learned_rules=project.config.planning.learned_rules)
         )
 
 
@@ -2378,6 +2438,60 @@ def generate(
                     else _resolve_target_shots(manifest, shots, chapters)
                 )
                 comfy.ping()
+                scale_judge: VisionJudge | None = None
+                on_phase_complete: Callable[[AssetKind], None] | None = None
+                if (
+                    project.config.qc.cross_shot_continuity
+                    and AssetKind.STILL in effective_kinds
+                    and not draft
+                    and not canary
+                    and qc_llm is not None
+                    and project.config.qc.vision_enabled
+                ):
+                    scale_judge = VisionJudge(
+                        qc_llm,
+                        extra_learned_rules=project.config.planning.learned_rules,
+                    )
+
+                    def _audit_after_stills(phase_kind: AssetKind) -> None:
+                        if phase_kind is not AssetKind.STILL or scale_judge is None:
+                            return
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        scale_report = run_cross_shot_scale_audit(
+                            manifest,
+                            project.root,
+                            scale_judge,
+                            focus_shot_ids=locked_shots,
+                            target_shot_ids=(locked_shots if not hold_project_lock else None),
+                            hard_min=project.config.qc.cross_shot_hard_min,
+                            transient_retries=project.config.qc.vision_transient_retries,
+                            apply_qc_checks=True,
+                            cancel_event=cancel_event,
+                        )
+                        if scale_report.flagged_shot_ids:
+                            msg = (
+                                f"Cross-shot scale continuity flagged "
+                                f"{len(scale_report.flagged_shot_ids)} outlier still(s): "
+                                f"{', '.join(scale_report.flagged_shot_ids)}"
+                            )
+                            log.warning("%s", msg)
+                            emit(RunEvent("warning", message=msg))
+                        elif not scale_report.passed:
+                            inconsistent_labels = [
+                                f"{g.kind} '{g.label}'"
+                                for g in scale_report.groups
+                                if not g.consistent
+                            ]
+                            msg = (
+                                "Cross-shot scale continuity flagged inconsistent cohort(s): "
+                                + ", ".join(inconsistent_labels)
+                            )
+                            log.warning("%s", msg)
+                            emit(RunEvent("warning", message=msg))
+
+                    on_phase_complete = _audit_after_stills
+
                 runner = ShotRunner(
                     project,
                     manifest,
@@ -2400,6 +2514,7 @@ def generate(
                     pre_escalation_tie_breaker=pre_escalation_tie_breaker,
                     merge_on_save=not hold_project_lock,
                     shot_video_profiles=shot_video_profiles or None,
+                    on_phase_complete=on_phase_complete,
                 )
                 try:
                     runner.run(effective_kinds, locked_shots)
