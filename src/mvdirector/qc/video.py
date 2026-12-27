@@ -1002,6 +1002,7 @@ class VideoQC:
             supports_camera_motion=eff_supports_cam,
             compiled=eff_compiled,
             transient_retries=self._qc.vision_transient_retries,
+            trademark_hard=self._qc.trademark_bleed_hard,
             salvage_by_grade=self._qc.salvage_by_grade,
         )
         if self._qc.salvage_by_grade:
