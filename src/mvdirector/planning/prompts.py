@@ -155,9 +155,7 @@ Hard ShotSpec rules:
    Reserve bulky waist-, hip-, or floor-level carried props for medium or wide shots rather than
    close_up/medium_close lip-sync frames, never place a second prop-carrying figure directly beside
    the lead's shoulder in close_up or medium_close portraits, keep each shot's wardrobe tag aligned
-   with the garments described in still_scene (reusing canonical Visual Bible garment and accessory
-   terms verbatim rather than paraphrasing strap widths, necklines, colors, or fabrics), and specify
-   grounded floor/deck/walkway footing
+   with the garments described in still_scene, and specify grounded floor/deck/walkway footing
    beside railings or parapets (never "paces the rail" or "walks the ledge"). If a
    shot lists required_framing (coverage take), keep that exact framing. Match each shot's setting
    to its lyric's location and time of day, advancing across planned chapter locations rather than

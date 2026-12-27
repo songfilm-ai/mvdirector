@@ -8,11 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **State-bound wardrobe accessories, compiler transition negatives, accessory-bleed QC, and token-drift lint** (`models.py`, `planning/wardrobe.py`, `planning/resolver.py`, `planning/planner.py`, `planning/prompts.py`, `generation/reference.py`, `generation/runner.py`, `qc/vision.py`, `planning/prompt_lint.py`, `schemas/manifest.schema.json`):
+- **State-bound wardrobe accessories, compiler transition negatives, and accessory-bleed QC** (`models.py`, `planning/wardrobe.py`, `planning/resolver.py`, `planning/planner.py`, `planning/prompts.py`, `generation/reference.py`, `generation/runner.py`, `qc/vision.py`, `planning/prompt_lint.py`, `schemas/manifest.schema.json`, `scripts/count_prompt_regexes.py`):
   - `WardrobeState.accessories` separates removable state-specific items from permanent `Character.invariants`; validated via `sanitize_rule_list`, merged positively into character/sheet prompts when omitted from `description`, and backward-compatible with existing manifests.
-  - Pure `planning/wardrobe.py` computes previous-state-first, capped (`MAX_TRANSITION_NEGATIVE_TERMS = 6`) transition negatives with negation-aware word-boundary/head-noun matching, default-state resolution, same-noun replacement handling, and self-negation/co-star/prop guards, wired into `resolve_shot_intent` (before Tier 0 `content_safety_checker`), reference-sheet generation (`reference.py`), and `ShotRunner` fallbacks.
+  - Pure, regex-free `planning/wardrobe.py` (monitored by `scripts/count_prompt_regexes.py`) computes previous-state-first, capped (`MAX_TRANSITION_NEGATIVE_TERMS = 6`) transition negatives via pure set difference over typed wardrobe states with default-state resolution (`wardrobe=None` -> `wardrobe[0]`), co-star protection, and plain case-insensitive whole-phrase prose/prop suppression, wired into `resolve_shot_intent` (before Tier 0 `content_safety_checker`), reference-sheet generation (`reference.py`), and `ShotRunner` fallbacks.
   - Vision QC (`qc/vision.py`) audits absent accessories per character (with `approved_frame1_video` temporal-delta compliance) and on turnaround sheets/videos (`judge_reference_sheet`, `judge_turnaround_video`).
-  - Static linter (`prompt_lint.py`) adds `bible_invariant_wardrobe_accessory_conflict`, clause-bounded synonym-bucketed `wardrobe_token_drift` (canonical + cross-shot), and `self_negated_prompt_item` invariant enforcement.
+  - Static bible linter (`prompt_lint.py`) adds `bible_invariant_wardrobe_accessory_conflict`.
 
 ### Changed
 

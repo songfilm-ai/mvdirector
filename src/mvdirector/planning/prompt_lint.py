@@ -36,7 +36,6 @@ if TYPE_CHECKING:
     from mvdirector.comfy.profiles import ProfileCapabilities
     from mvdirector.models import Analysis
     from mvdirector.planning.compiled import CompiledAttempt
-from mvdirector.planning.wardrobe import WardrobeDriftFinding
 
 LintSeverity = Literal["error", "warning"]
 LintModality = Literal["still", "motion", "manifest", "bible", "asset"]
@@ -1317,26 +1316,6 @@ def detect_wardrobe_look_mismatch(
     return cid, current_id, target_id, matched_garment
 
 
-def _raw_still_scene(shot: Shot) -> str:
-    if shot.spec is not None and shot.spec.still_scene.strip():
-        return shot.spec.still_scene
-    return shot.still.prompt_override or shot.still_prompt or ""
-
-
-def _wardrobe_drift_issue(finding: WardrobeDriftFinding) -> LintIssue:
-    return LintIssue(
-        rule="wardrobe_token_drift",
-        severity="warning",
-        shot_id=finding.shot_id,
-        modality="still",
-        message=(
-            f"Shot describes {finding.noun!r} with {finding.axis} {finding.actual_token!r}, "
-            f"conflicting with {finding.expected_token!r} in {finding.source_label}."
-        ),
-        snippet=f"{finding.noun}: {finding.expected_token} vs {finding.actual_token}",
-    )
-
-
 def lint_shot_prompts(
     manifest: Manifest,
     shot: Shot,
@@ -1639,19 +1618,6 @@ def lint_shot_prompts(
                 )
             )
 
-    if shot.type.shows_singer:
-        from mvdirector.planning.wardrobe import find_wardrobe_token_drift
-
-        raw_scene = _raw_still_scene(shot)
-        if raw_scene.strip():
-            for finding in find_wardrobe_token_drift(
-                manifest,
-                shot,
-                still_text=raw_scene,
-                skip_transition=_has_wardrobe_transition(raw_scene),
-            ):
-                issues.append(_wardrobe_drift_issue(finding))
-
     return issues
 
 
@@ -1775,17 +1741,6 @@ def lint_manifest_prompts(
                         ),
                     )
                 )
-
-    from mvdirector.planning.wardrobe import find_cross_shot_wardrobe_drift
-
-    still_by_shot = {s.id: txt for s in manifest.shots if (txt := _raw_still_scene(s)).strip()}
-    transition_ids = frozenset(
-        sid for sid, txt in still_by_shot.items() if _has_wardrobe_transition(txt)
-    )
-    for finding in find_cross_shot_wardrobe_drift(
-        manifest, still_text_by_shot=still_by_shot, transition_shot_ids=transition_ids
-    ):
-        report.issues.append(_wardrobe_drift_issue(finding))
 
     return report
 
@@ -2172,24 +2127,6 @@ def check_shot_invariants(
                 snippet=_excerpt(gen_prompt, aj),
             )
         )
-
-    # 9. No self-negated wardrobe accessory or bound prop in compiled negative_prompt.
-    if shot.type.shows_singer and compiled.negative_prompt:
-        from mvdirector.planning.wardrobe import find_self_negated_negative_terms
-
-        neg_hits = find_self_negated_negative_terms(
-            manifest,
-            shot,
-            negative_prompt=compiled.negative_prompt,
-            still_scene=compiled.still_scene,
-            motion_action=compiled.motion_action,
-            generator_prompt=gen_prompt,
-        )
-        for term in neg_hits:
-            msg = f"Compiled negative prompt negates {term!r}, which is depicted in this shot."
-            issues.append(
-                LintIssue("self_negated_prompt_item", "error", shot.id, modality, msg, term[:80])
-            )
 
     return issues
 

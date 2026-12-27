@@ -6823,9 +6823,9 @@ class ShotRunner:
             if shot.type is not ShotType.LIPSYNC and staging.is_rear:
                 parts.extend(["frontal face", "looking at camera"])
             from mvdirector.planning.wardrobe import (
-                is_accessory_affirmatively_mentioned,
+                contains_whole_phrase,
                 resolve_character_state,
-                shot_affirmative_context,
+                shot_prose_context,
             )
 
             char = self._manifest.character_for(shot.character)
@@ -6833,21 +6833,20 @@ class ShotRunner:
             combined_wardrobe = (
                 f"{state.id} {state.description} {raw_still}" if state else raw_still
             )
-            affirmative_ctx = shot_affirmative_context(
+            prose_ctx = shot_prose_context(
                 self._manifest,
                 shot,
                 still=raw_still,
                 motion=resolved.motion_action if resolved is not None else "",
-                include_characters=True,
+                include_active_accessories=True,
             )
             hat_terms = ("hat", "cap", "beanie", "fedora", "headwear")
             if self._HAT_OFF_RE.search(combined_wardrobe) and not any(
-                is_accessory_affirmatively_mentioned(t, affirmative_ctx, match_head_noun=False)
-                for t in hat_terms
+                contains_whole_phrase(t, prose_ctx) for t in hat_terms
             ):
                 parts.extend(hat_terms)
-            if self._HOOD_DOWN_RE.search(combined_wardrobe) and not (
-                is_accessory_affirmatively_mentioned("hood", affirmative_ctx, match_head_noun=False)
+            if self._HOOD_DOWN_RE.search(combined_wardrobe) and not contains_whole_phrase(
+                "hood", prose_ctx
             ):
                 parts.extend(["raised hood", "hood up", "hooded head"])
         return parts
