@@ -1703,6 +1703,18 @@
           "default": null,
           "description": "Typed lighting polarity for this set."
         },
+        "weather": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SetWeather"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed weather and wetness state for exterior sets, rendered identically on wide shots and close-ups (e.g. post_rain_wet: wet ground, no falling rain, damp hair)."
+        },
         "set_dressing": {
           "description": "Static environmental or tabletop set-dressing items physically inside this exact camera vantage only (never indoor inserts in an exterior set or movable hero props).",
           "items": {
@@ -1789,6 +1801,18 @@
       ],
       "title": "SetDesign",
       "type": "object"
+    },
+    "SetWeather": {
+      "description": "Typed weather and wetness of a set, held identically on its wide shots and close-ups.",
+      "enum": [
+        "dry",
+        "post_rain_wet",
+        "raining",
+        "snowing",
+        "foggy"
+      ],
+      "title": "SetWeather",
+      "type": "string"
     },
     "SetupBlueprintSlot": {
       "additionalProperties": false,
@@ -2727,6 +2751,12 @@
             }
           ],
           "default": null
+        },
+        "lighting_override_user_owned": {
+          "default": false,
+          "description": "True when lighting_override was explicitly set by a user or Co-Director edit (preserved by section_continuity_lock instead of dropped as a planner clash).",
+          "title": "Lighting Override User Owned",
+          "type": "boolean"
         },
         "identity_anchor_mode": {
           "anyOf": [

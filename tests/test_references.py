@@ -479,10 +479,12 @@ def test_a_plate_replaces_the_text_description_in_the_prompt(project, staged, tm
     assert "Picture 5 defines the location environment" in prompt
     assert "fifth reference image shows" not in prompt
     assert "a narrow black corridor" not in prompt
-    # A set without a plate keeps its text description.
+    # A set without a plate keeps a text Setting clause (a face-led close-up names the set).
     lock(project, staged, tmp_path, "bare")
     run_still(project, staged, FakeComfy(png=sample_png), "s004")
-    assert "Setting: a large black stage" in staged.shot("s004").still.attempts[0].prompt
+    unplated = staged.shot("s004").still.attempts[0].prompt
+    assert "Setting: The Stage, background softly out of focus" in unplated
+    assert "defines the location environment" not in unplated
 
 
 def test_a_missing_costume_sheet_falls_back_to_the_base_sheet_with_a_warning(
