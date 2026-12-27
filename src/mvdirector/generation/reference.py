@@ -56,6 +56,7 @@ from mvdirector.qc.vision import (
     MAX_AUDIT_SOURCE_PHOTOS as MAX_AUDIT_SOURCE_PHOTOS,
 )
 from mvdirector.qc.vision import (
+    reject_symlink_ancestors,
     validate_audit_source_photos,
 )
 from mvdirector.store import atomic_write, path_is_file
@@ -1499,6 +1500,7 @@ def audit_reference_sheet(
     if layout not in _ASPECT_RANGE:
         allowed = ", ".join(sorted(_ASPECT_RANGE))
         raise ConfigError(f"Unsupported reference sheet layout {layout!r} (expected: {allowed}).")
+    reject_symlink_ancestors(sheet_path, "reference sheet")
     if sheet_path.is_symlink():
         raise ConfigError(f"Refusing to audit symlinked reference sheet: {sheet_path}")
     if not path_is_file(sheet_path):

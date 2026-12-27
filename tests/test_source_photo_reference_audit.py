@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -356,3 +357,126 @@ def test_api_audit_reference_sheet_forwards_source_photos(tmp_path: Path) -> Non
     assert verdict.character_match == 0.93
     assert len(llm.calls) == 1
     assert llm.calls[0]["content"][0]["text"] == "UPLOADED SOURCE PHOTO (ground truth identity):"
+
+
+def test_source_photos_parent_symlink_fifo_bomb_nul_and_deduplication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject parent symlinks, FIFOs, bombs, NULs, and buffers; deduplicate identical files."""
+    sheet = _write_png(tmp_path / "sheet.png", size=(640, 160))
+    real_dir = tmp_path / "real_dir"
+    real_photo = _write_png(real_dir / "portrait.png", size=(64, 64))
+    manifest = _make_manifest()
+    llm = _RecordingLLM(VisionVerdict(spec_match=0.92, artifact_free=0.91, character_match=0.93))
+    judge = VisionJudge(llm)  # type: ignore[arg-type]
+
+    # 1. Symlinked parent directory (direct & nested) rejected for both source_photos and sheet_path
+    link_dir = tmp_path / "evil_link_dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(ConfigError, match="symlink"):
+        reference_mod.audit_reference_sheet(
+            sheet,
+            manifest,
+            judge=judge,
+            character_id="lead",
+            source_photos=[link_dir / "portrait.png"],
+        )
+    nested_dir = real_dir / "sub"
+    nested_photo = _write_png(nested_dir / "nested.png", size=(64, 64))
+    assert nested_photo.is_file()
+    with pytest.raises(ConfigError, match="symlink"):
+        reference_mod.audit_reference_sheet(
+            sheet,
+            manifest,
+            judge=judge,
+            character_id="lead",
+            source_photos=[link_dir / "sub" / "nested.png"],
+        )
+    with pytest.raises(ConfigError, match="symlink"):
+        reference_mod.audit_reference_sheet(
+            link_dir / "portrait.png",
+            manifest,
+            judge=judge,
+            character_id="lead",
+        )
+
+    # 2. FIFO / named pipe rejected without blocking
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.fifo"
+        os.mkfifo(fifo)
+        with pytest.raises(ConfigError, match="not a regular file"):
+            reference_mod.audit_reference_sheet(
+                sheet, manifest, judge=judge, character_id="lead", source_photos=[fifo]
+            )
+
+    # 3. 0-byte empty file and truncated PNG rejected
+    empty_file = tmp_path / "empty.png"
+    empty_file.write_bytes(b"")
+    with pytest.raises(ConfigError, match="empty"):
+        reference_mod.audit_reference_sheet(
+            sheet, manifest, judge=judge, character_id="lead", source_photos=[empty_file]
+        )
+    truncated = tmp_path / "truncated.png"
+    raw_bytes = real_photo.read_bytes()
+    truncated.write_bytes(raw_bytes[: len(raw_bytes) // 2])
+    with pytest.raises(ConfigError, match="could not be decoded"):
+        reference_mod.audit_reference_sheet(
+            sheet, manifest, judge=judge, character_id="lead", source_photos=[truncated]
+        )
+
+    # 4. Embedded NUL byte raises ConfigError (not unhandled ValueError)
+    with pytest.raises(ConfigError, match="NUL"):
+        reference_mod.audit_reference_sheet(
+            sheet,
+            manifest,
+            judge=judge,
+            character_id="lead",
+            source_photos=[Path("bad\x00photo.png")],
+        )
+    with pytest.raises(ConfigError, match="NUL"):
+        reference_mod.audit_reference_sheet(
+            Path("bad\x00sheet.png"),
+            manifest,
+            judge=judge,
+            character_id="lead",
+        )
+
+    # 5. Empty bytearray / memoryview rejected as non-sequence containers
+    for bad_buf in (bytearray(b""), memoryview(b"")):
+        with pytest.raises(ConfigError, match="sequence"):
+            reference_mod.audit_reference_sheet(
+                sheet,
+                manifest,
+                judge=judge,
+                character_id="lead",
+                source_photos=bad_buf,  # type: ignore[arg-type]
+            )
+
+    # 6. DecompressionBombWarning (between 1x and 2x MAX_IMAGE_PIXELS) rejected as ConfigError
+    small_sheet = _write_png(tmp_path / "small_sheet.png", size=(32, 8))
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 2500)
+    with pytest.raises(ConfigError, match="could not be decoded"):
+        reference_mod.audit_reference_sheet(
+            small_sheet,
+            manifest,
+            judge=judge,
+            character_id="lead",
+            source_photos=[real_photo],
+        )
+    monkeypatch.undo()
+
+    # Zero LLM calls fired on any rejected input above!
+    assert llm.calls == []
+
+    # 7. Duplicate identical source photos deduplicate cleanly (single photo sent to LLM)
+    passed, _ = reference_mod.audit_reference_sheet(
+        sheet,
+        manifest,
+        judge=judge,
+        character_id="lead",
+        source_photos=[real_photo, real_photo],
+    )
+    assert passed is True
+    assert len(llm.calls) == 1
+    assert llm.calls[0]["content"][0]["text"] == "UPLOADED SOURCE PHOTO (ground truth identity):"
+    assert len([b for b in llm.calls[0]["content"] if b["type"] == "image"]) == 2
