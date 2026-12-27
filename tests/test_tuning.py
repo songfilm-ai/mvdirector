@@ -322,10 +322,13 @@ def test_yaml_persistence_preserves_comments_env_vars_and_custom_settings(tmp_pa
     assert load_config(yaml_path).planning.max_lipsync_share == 0.35
 
     # YAML 1.1 reserved word language code 'no' (Norwegian) is safely quoted, not boolean False!
+    # Seed legacy default 0.45 so planning.max_lipsync_share -> 0.35 expands `planning: {}`.
     no_profile = TrackProfile(languages=["no"], multilingual=False, drop_or_chop_heavy=True)
     no_cfg = ProjectConfig()
     no_cfg.prepare.whisper_model = "small"
+    no_cfg.planning.max_lipsync_share = 0.45
     no_adj = tuning.recommend_adjustments(no_cfg, no_profile, force=True)
+    assert any(a.key == "planning.max_lipsync_share" and a.recommended == 0.35 for a in no_adj)
     minimal_yaml = tmp_path / "minimal.yaml"
     minimal_yaml.write_text(
         "prepare:\n  whisper_language:\n  whisper_model: small\n"
@@ -334,11 +337,63 @@ def test_yaml_persistence_preserves_comments_env_vars_and_custom_settings(tmp_pa
         encoding="utf-8",
     )
     tuning.apply_adjustments_to_yaml(minimal_yaml, no_adj)
+    minimal_text = minimal_yaml.read_text(encoding="utf-8")
+    assert "max_lipsync_share:" in minimal_text
+    assert minimal_text.count("planning:") == 1
     reloaded = load_config(minimal_yaml)
     assert reloaded.prepare.whisper_language == "no"
     assert reloaded.prepare.whisper_model == "large-v3-turbo"
     assert reloaded.planning.max_lipsync_share == 0.35
-    assert minimal_yaml.read_text(encoding="utf-8").count("planning:") == 1
+
+
+def test_legacy_045_max_lipsync_share_keeps_autotune_and_preserves_pop_ballad() -> None:
+    """Pre-v2.7 projects saved with legacy template default 0.45 still receive auto-tune."""
+    legacy_cfg = ProjectConfig()
+    legacy_cfg.planning.max_lipsync_share = 0.45
+
+    def _analysis(tempo_bpm: float, profile: TrackProfile) -> Analysis:
+        return Analysis(
+            duration=30.0,
+            tempo_bpm=tempo_bpm,
+            beats=[],
+            bars=[],
+            bar_intensity=[],
+            vocal_windows=[],
+            track_profile=profile,
+        )
+
+    hiphop_cfg, hiphop_adj = tuning.tune_config_for_planning(
+        legacy_cfg,
+        _analysis(92.0, TrackProfile(rap_or_fast_vocal=True)),
+    )
+    assert hiphop_cfg.planning.max_lipsync_share == pytest.approx(0.60)
+    assert any(a.key == "planning.max_lipsync_share" and a.applied for a in hiphop_adj)
+
+    inst_cfg, _ = tuning.tune_config_for_planning(
+        legacy_cfg,
+        _analysis(120.0, TrackProfile(vocal_mode="instrumental")),
+    )
+    assert inst_cfg.planning.max_lipsync_share == pytest.approx(0.0)
+
+    extreme_cfg, _ = tuning.tune_config_for_planning(
+        legacy_cfg,
+        _analysis(140.0, TrackProfile(extreme_vocals=True)),
+    )
+    assert extreme_cfg.planning.max_lipsync_share == pytest.approx(0.30)
+
+    drop_cfg, _ = tuning.tune_config_for_planning(
+        legacy_cfg,
+        _analysis(128.0, TrackProfile(drop_or_chop_heavy=True)),
+    )
+    assert drop_cfg.planning.max_lipsync_share == pytest.approx(0.35)
+
+    # Ordinary pop/ballad projects saved at legacy 0.45 are NOT overwritten silently.
+    pop_cfg, pop_adj = tuning.tune_config_for_planning(
+        legacy_cfg,
+        _analysis(82.0, TrackProfile()),
+    )
+    assert pop_cfg.planning.max_lipsync_share == pytest.approx(0.45)
+    assert not any(a.key == "planning.max_lipsync_share" for a in pop_adj)
 
 
 def test_cli_analyze_with_tune_flag_persists_profile_and_config(project: Project) -> None:
@@ -355,7 +410,7 @@ def test_cli_analyze_with_tune_flag_persists_profile_and_config(project: Project
     raw = (
         yaml_path.read_text(encoding="utf-8")
         .replace("word_timestamps: null", "word_timestamps: inputs/word_timestamps.json")
-        .replace("max_lipsync_share: null", "max_lipsync_share: 0.35")
+        .replace("max_lipsync_share: null", "max_lipsync_share: 0.45")
     )
     yaml_path.write_text(raw, encoding="utf-8")
 

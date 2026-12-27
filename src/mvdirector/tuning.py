@@ -439,7 +439,30 @@ _LATIN_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ\u0100-\u024F']+")
 
 # Former built-in defaults still written verbatim in projects created from older templates.
 # Auto-tune treats them like the current default so those projects keep their upgrades.
-_LEGACY_DEFAULTS: dict[str, tuple[str, ...]] = {"prepare.whisper_model": ("small",)}
+_LEGACY_DEFAULTS: dict[str, tuple[str | float, ...]] = {
+    "prepare.whisper_model": ("small",),
+    "planning.max_lipsync_share": (0.45,),
+}
+
+
+def is_legacy_default(key: str, value: Any) -> bool:
+    """Return True when ``value`` matches a former built-in template default for ``key``."""
+    legacy_vals = _LEGACY_DEFAULTS.get(key, ())
+    if not legacy_vals or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        low = value.lower()
+        return any(isinstance(v, str) and low == v for v in legacy_vals)
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        fval = float(value)
+        return any(
+            not isinstance(v, bool)
+            and isinstance(v, (int, float))
+            and math.isclose(fval, float(v), rel_tol=0.0, abs_tol=1e-9)
+            for v in legacy_vals
+        )
+    return False
+
 
 # Lower-case letters that set a Cyrillic language apart from Russian, checked most specific
 # first because several are shared (see _cyrillic_language). Locking Whisper to 'ru' for these
@@ -1269,9 +1292,7 @@ def recommend_adjustments(
         multilingual_lang_conflict = (
             key == "prepare.whisper_language" and recommended is None and profile.multilingual
         )
-        legacy_default = isinstance(current, str) and current.lower() in _LEGACY_DEFAULTS.get(
-            key, ()
-        )
+        legacy_default = is_legacy_default(key, current)
         can_apply = (
             force
             or current == default_val

@@ -2343,11 +2343,10 @@ def _resolve_lipsync_budget(
     gprof = genre_mod.profile_for(genre_name)
 
     default_cap = PlanningConfig.model_fields["max_lipsync_share"].default
-    if (
-        default_cap is not None
-        and abs(max_share - float(default_cap)) <= 1e-9
-        and gprof.lipsync_max_share_floor is not None
-    ):
+    is_stock_default = (
+        default_cap is not None and abs(max_share - float(default_cap)) <= 1e-9
+    ) or tuning_mod.is_legacy_default("planning.max_lipsync_share", max_share)
+    if is_stock_default and gprof.lipsync_max_share_floor is not None:
         max_share = max(max_share, gprof.lipsync_max_share_floor)
 
     verse_min_share = gprof.lipsync_verse_min_share if allow_action_performance else 0.0
