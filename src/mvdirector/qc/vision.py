@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -1066,6 +1067,83 @@ shape, lips, jaw and chin, cheekbones, skin undertone, and permanent marks. Igno
 lighting, expression, mouth shape (the person may be singing), head angle, and image quality."""
 
 
+class CrossShotScaleOutlier(BaseModel):
+    """One shot flagged for cross-shot scale drift within a setting or prop contact sheet."""
+
+    model_config = ConfigDict(extra="ignore")
+    shot_id: str = ""
+    drift_kind: Literal["prop_scale", "room_volume", "fixture_scale", "character_scale"] = (
+        "prop_scale"
+    )
+    reason: str = ""
+    fix: str = ""
+
+    @field_validator("shot_id", "reason", "fix", mode="before")
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return _sanitize_ref_label(value, max_len=_MAX_IDENTITY_REASON_CHARS) if value else ""
+
+    @field_validator("drift_kind", mode="before")
+    @classmethod
+    def _coerce_drift_kind(cls, value: Any) -> str:
+        norm = (
+            str(value).strip().lower().replace("-", "_").replace(" ", "_")
+            if isinstance(value, str)
+            else ""
+        )
+        return (
+            norm
+            if norm in ("prop_scale", "room_volume", "fixture_scale", "character_scale")
+            else "prop_scale"
+        )
+
+
+class CrossShotScaleVerdict(BaseModel):
+    """Structured cross-shot scale continuity verdict over a labeled contact sheet."""
+
+    model_config = ConfigDict(extra="ignore")
+    consistent: bool = True
+    score: float = Field(default=1.0, ge=0.0, le=1.0)
+    summary: str = ""
+    outliers: list[CrossShotScaleOutlier] = Field(default_factory=list)
+
+    @field_validator("score", mode="before")
+    @classmethod
+    def _validate_score(cls, value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("score must be a finite number in [0, 1], not a boolean")
+        fval = float(value)
+        if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+            raise ValueError(f"score {fval!r} must be a finite number in [0, 1]")
+        return fval
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _coerce_summary(cls, value: Any) -> str:
+        return _sanitize_ref_label(value, max_len=_MAX_IDENTITY_REASON_CHARS) if value else ""
+
+    @field_validator("outliers", mode="before")
+    @classmethod
+    def _coerce_outliers(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+
+_CROSS_SHOT_SCALE_SYSTEM = """\
+You are a film continuity supervisor auditing a labeled contact sheet of stills from the SAME
+physical setting or featuring the SAME recurring hero prop across cuts.
+Each tile banner prints its exact shot id (e.g. 'TILE 1: s001 (ANCHOR)', 'TILE 2: s004').
+Compare TILE 2..N against TILE 1 (ANCHOR) and each other for REAL physical scale drift:
+- 'room_volume': an intimate room expanding into a huge hall or shrinking drastically (ignore normal
+  close-up vs wide framing differences when underlying room proportions hold).
+- 'fixture_scale': recurring fixtures (mirrors, doors, tables, windows, columns, instruments)
+  doubling in height or shrinking relative to a standing performer.
+- 'prop_scale': a recurring prop inflating or shrinking noticeably next to hands, furniture, or body
+  (do NOT flag intentional state changes unless base physical scale jumped unrealistically).
+- 'character_scale': a character's stature shifting sharply vs doorway, furniture, or co-stars.
+List only genuine outliers using the EXACT shot_id from the tile banner. If all tiles stay coherent,
+return consistent=true, score >= 0.85, and outliers=[]."""
+
+
 class HandCropVerdict(BaseModel):
     """Structured 4-point pause-test anatomy trace for one native-resolution hand crop."""
 
@@ -2120,6 +2198,53 @@ class VisionJudge:
                     image_block(ref_path, cacheable=True),
                 ]
         return attached_set_plate
+
+    def judge_cross_shot_scale(
+        self,
+        contact_sheet: np.ndarray,
+        *,
+        group_kind: Literal["setting", "prop"],
+        group_label: str,
+        shot_ids: Sequence[str],
+        scale_anchor: str = "",
+    ) -> CrossShotScaleVerdict:
+        """Audit a labeled contact sheet of stills for cross-shot room/fixture/prop scale drift."""
+        valid_ids = [sid for sid in shot_ids if sid]
+        if len(valid_ids) < 2:
+            return CrossShotScaleVerdict(consistent=True, score=1.0)
+        allowed = set(valid_ids)
+        clean_label = _sanitize_ref_label(group_label) or group_kind
+        header = (
+            f"Audit cross-shot scale continuity for {group_kind} '{clean_label}'. "
+            f"Tiles in order: {', '.join(valid_ids)} (first tile '{valid_ids[0]}' is the anchor)."
+        )
+        if clean_anchor := _sanitize_ref_label(scale_anchor, max_len=240):
+            header += f" Expected scale anchor/bounds: {clean_anchor}."
+        verdict = call_complete_json(
+            self._llm,
+            system=_CROSS_SHOT_SCALE_SYSTEM,
+            content=[text_block(header), image_block(contact_sheet, detail="high")],
+            schema=CrossShotScaleVerdict,
+            cache_system=True,
+            max_tokens=768,
+            reasoning_effort="none",
+        )
+        filtered: list[CrossShotScaleOutlier] = []
+        for outlier in verdict.outliers:
+            cleaned_id = outlier.shot_id.strip().strip("'\"`").strip()
+            norm_id = re.sub(r"(?i)^\s*tile\s+\d+\s*:\s*", "", cleaned_id)
+            norm_id = re.sub(r"(?i)\s*\(\s*anchor\s*\)\s*$", "", norm_id).strip(" '\"`")
+            if norm_id in allowed:
+                filtered.append(
+                    outlier
+                    if outlier.shot_id == norm_id
+                    else outlier.model_copy(update={"shot_id": norm_id})
+                )
+        updates: dict[str, Any] = {"outliers": filtered}
+        if filtered:
+            updates.update(consistent=False, score=min(verdict.score, 0.50))
+        self.record_success()
+        return verdict.model_copy(update=updates)
 
     def judge_face_identity_matrix(
         self,
