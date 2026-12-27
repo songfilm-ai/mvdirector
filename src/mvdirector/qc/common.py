@@ -28,7 +28,14 @@ from mvdirector.errors import (
     LLMQuotaError,
     LLMUnavailableError,
 )
-from mvdirector.models import AssetKind, CheckResult, CheckStatus, Manifest, Shot
+from mvdirector.models import (
+    AssetKind,
+    CheckResult,
+    CheckStatus,
+    Manifest,
+    MirrorDefect,
+    Shot,
+)
 from mvdirector.qc.scoring import floor_passing_score, linear_score, skipped
 from mvdirector.qc.vision import VisionJudge, evaluate_direction_beats, requested_marks
 
@@ -862,6 +869,64 @@ def identity_check(similarity: float | None, hard_min: float, good: float) -> Ch
     )
 
 
+MIRROR_RESTAGE_FIX = (
+    "Re-stage at a clear oblique three-quarter angle to the mirror: the performer stands in "
+    "front of the glass, outside its frame, and the mirror shows their reflection left-right "
+    "reversed, matching their pose and moving in sync with them."
+)
+
+
+def mirror_physics_failures(
+    shot: Shot, defects: list[MirrorDefect], kind: AssetKind
+) -> list[MirrorDefect]:
+    """Reflection defects that fail a mirror-staged shot (motion decoupling only for video)."""
+    if shot.spec is None or not shot.spec.mirror_staging:
+        return []
+    return [
+        d
+        for d in defects
+        if kind is AssetKind.VIDEO or d is not MirrorDefect.REFLECTION_MOTION_DECOUPLED
+    ]
+
+
+def mirror_check(
+    shot: Shot,
+    defects: list[MirrorDefect],
+    kind: AssetKind,
+    *,
+    hard: bool = False,
+) -> CheckResult | None:
+    """``vision_mirror``: reflection-physics check for mirror-staged shots.
+
+    Returns ``None`` on shots without ``mirror_staging=true``. Advisory (weight 0, not hard)
+    unless ``hard`` is set, which promotes defects to a hard structural restage failure.
+    """
+    if shot.spec is None or not shot.spec.mirror_staging:
+        return None
+    active = mirror_physics_failures(shot, defects, kind)
+    if not active:
+        return CheckResult(
+            name="vision_mirror",
+            status=CheckStatus.PASSED,
+            hard=hard,
+            weight=0.0,
+            metrics={"mirror_defect": 0.0},
+        )
+    metrics: dict[str, float] = {"mirror_defect": 1.0}
+    if hard:
+        # Reflection physics fails need fresh staging, not an in-place edit.
+        metrics["structural_defect"] = 1.0
+    return CheckResult(
+        name="vision_mirror",
+        status=CheckStatus.FAILED,
+        hard=hard,
+        weight=0.0,
+        detail="Mirror physics: " + ", ".join(d.value.replace("_", " ") for d in active),
+        fix_hint=MIRROR_RESTAGE_FIX,
+        metrics=metrics,
+    )
+
+
 def vision_checks(
     judge: VisionJudge | None,
     images: list[Path | np.ndarray],
@@ -877,13 +942,15 @@ def vision_checks(
     supports_camera_motion: bool = True,
     compiled: CompiledAttempt | None = None,
     transient_retries: int | None = None,
+    mirror_hard: bool = False,
     trademark_hard: bool = False,
     salvage_by_grade: bool = False,
 ) -> list[CheckResult]:
-    """Results from one model call: shot spec, artifacts, the character's identity and marks.
+    """Results from one model call: shot spec, artifacts, character identity, marks and mirror.
 
-    ``vision_trademark`` is appended when the judge answered; it is advisory (weight 0, not hard)
-    unless ``trademark_hard`` is set. With ``salvage_by_grade`` on a video clip, a failed
+    ``vision_trademark`` is appended when the judge answered and ``vision_mirror`` on
+    mirror-staged shots; both are advisory (weight 0, not hard) unless ``trademark_hard`` /
+    ``mirror_hard`` is set. With ``salvage_by_grade`` on a video clip, a failed
     ``vision_spec`` that the judge marks ``grade_only_mismatch`` carries
     ``metrics.grade_only_mismatch`` (and ``spec_min``); ``VideoQC.evaluate`` decides whether to
     salvage it, with every other check in view.
@@ -1006,6 +1073,14 @@ def vision_checks(
                 metrics=check_metrics,
             )
         )
+    mirror_result = mirror_check(
+        shot,
+        getattr(verdict, "mirror_defects", None) or [],
+        kind,
+        hard=mirror_hard,
+    )
+    if mirror_result is not None:
+        results.append(mirror_result)
     results.append(
         trademark_check(
             getattr(verdict, "trademark_bleed", None) or [],

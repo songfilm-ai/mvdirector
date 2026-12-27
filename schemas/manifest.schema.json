@@ -2885,6 +2885,12 @@
           ],
           "default": null,
           "description": "Planner-reported typed facts about still_scene/motion_action, valid only while the prose still matches their prose_hash (see current_motion_facts)."
+        },
+        "mirror_staging": {
+          "default": false,
+          "description": "Typed flag: the performer stands before, faces or touches a mirror or large reflective surface, so prompts pair the foreground pose with its reflection and vision QC checks reflection physics.",
+          "title": "Mirror Staging",
+          "type": "boolean"
         }
       },
       "title": "ShotSpec",

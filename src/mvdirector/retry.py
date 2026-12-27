@@ -1618,19 +1618,18 @@ class RetryPolicy:
         last = next((a for a in reversed(prior) if a.error is None), None)
         if last is None or last.path is None or last.qc is None or last.qc.passed:
             return False
-        if any(is_vision_unverified_check(c) for c in last.qc.failed_checks):
+        blocking_failed = [c for c in last.qc.failed_checks if c.hard or c.weight > 0.0]
+        if any(is_vision_unverified_check(c) for c in blocking_failed):
             return False
-        failed_names = {c.name for c in last.qc.failed_checks}
+        failed_names = {c.name for c in blocking_failed}
         if not failed_names or not failed_names.issubset(_REPAIRABLE_STILL_CHECKS):
             return False
-        if _has_structural_still_failure(last.qc.failed_checks):
+        if _has_structural_still_failure(blocking_failed):
             return False
-        if _is_unactionable_score_only_failure(last.qc.failed_checks):
+        if _is_unactionable_score_only_failure(blocking_failed):
             return False
         if "vision_character" in failed_names:
-            char_check = next(
-                (c for c in last.qc.failed_checks if c.name == "vision_character"), None
-            )
+            char_check = next((c for c in blocking_failed if c.name == "vision_character"), None)
             if (
                 char_check is not None
                 and char_check.score is not None
