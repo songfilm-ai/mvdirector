@@ -249,6 +249,12 @@ class CharacterReply(_Reply):
             "them out of invariants."
         ),
     )
+    scale_anchor: str = Field(
+        default="",
+        description=(
+            "Comparative stature/build anchor relative to doorways, furniture, or co-stars."
+        ),
+    )
     wardrobe: list[WardrobeReply] = Field(default_factory=list)
 
     @field_validator("id", mode="before")
@@ -256,7 +262,7 @@ class CharacterReply(_Reply):
     def _check_id(cls, value: object) -> str:
         return _slug_id(value, "character id", "char")
 
-    @field_validator("invariants", "hand_invariants", "name", mode="before")
+    @field_validator("invariants", "hand_invariants", "scale_anchor", "name", mode="before")
     @classmethod
     def _coerce_char_text(cls, value: object) -> object:
         return _coerce_text(value)
@@ -276,6 +282,12 @@ class SetReply(_Reply):
     description: str = Field(
         default="",
         description="Single camera vantage (interior OR exterior) and ONE fixed time of day.",
+    )
+    scale_bounds: str = Field(
+        default="",
+        description=(
+            "Spatial volume and fixed-fixture proportions relative to a standing performer."
+        ),
     )
     set_dressing: list[str] = Field(
         default_factory=list,
@@ -317,7 +329,7 @@ class SetReply(_Reply):
     def _coerce_set_weather(cls, value: object) -> object:
         return coerce_enum_value(SetWeather, value)
 
-    @field_validator("lighting", mode="before")
+    @field_validator("lighting", "scale_bounds", mode="before")
     @classmethod
     def _coerce_set_lighting(cls, value: object) -> object:
         return _coerce_text(value)
@@ -345,12 +357,21 @@ class PropReply(_Reply):
             "Affirmative physical form, materials, and scale; unmarked unless text is essential."
         ),
     )
+    scale_anchor: str = Field(
+        default="",
+        description="Comparative physical size relative to a human hand, body, or resting surface.",
+    )
     is_plural: bool = False
     sections: list[str] = Field(default_factory=list)
     states: list[PropStateReply] = Field(
         default_factory=list,
         description="Chronological looks of a transforming prop, earliest first; empty if static.",
     )
+
+    @field_validator("scale_anchor", mode="before")
+    @classmethod
+    def _coerce_prop_scale(cls, value: object) -> object:
+        return _coerce_text(value)
 
     @field_validator("id", mode="before")
     @classmethod
@@ -645,6 +666,7 @@ class BibleReply(_Reply):
     age: str = ""
     appearance: str = ""
     invariants: str = ""
+    scale_anchor: str = ""
     style: str
     is_realistic_style: bool | None = None
     palette: str
@@ -694,6 +716,7 @@ class BibleReply(_Reply):
     @field_validator(
         "appearance",
         "invariants",
+        "scale_anchor",
         "style",
         "palette",
         "lighting",
@@ -2050,6 +2073,7 @@ def _write_bible(
                 appearance=item.appearance,
                 invariants=item.invariants,
                 hand_invariants=item.hand_invariants.strip(),
+                scale_anchor=item.scale_anchor.strip(),
                 wardrobe=_dedup_wardrobe(item.wardrobe),
             )
         if len(characters) > 1:
@@ -2064,6 +2088,8 @@ def _write_bible(
                 primary.wardrobe = _dedup_wardrobe(bible.wardrobe)
             if not primary.invariants and bible.invariants:
                 primary.invariants = bible.invariants
+            if not primary.scale_anchor and bible.scale_anchor:
+                primary.scale_anchor = bible.scale_anchor.strip()
             manifest.characters = characters
             manifest.primary_character = next(iter(characters))
             manifest.character = primary
@@ -2073,6 +2099,8 @@ def _write_bible(
                 single.wardrobe = _dedup_wardrobe(bible.wardrobe)
             if not single.invariants and bible.invariants:
                 single.invariants = bible.invariants
+            if not single.scale_anchor and bible.scale_anchor:
+                single.scale_anchor = bible.scale_anchor.strip()
             manifest.characters = {}
             manifest.primary_character = None
             manifest.character = single
@@ -2083,6 +2111,7 @@ def _write_bible(
                 age=bible.age.strip(),
                 appearance=bible.appearance,
                 invariants=bible.invariants,
+                scale_anchor=bible.scale_anchor.strip(),
                 wardrobe=_dedup_wardrobe(bible.wardrobe),
             )
     seen_prop_ids: set[str] = set()
@@ -2091,6 +2120,7 @@ def _write_bible(
             id=_unique_id(p.id, seen_prop_ids),
             name=p.name,
             description=p.description,
+            scale_anchor=p.scale_anchor.strip(),
             is_plural=bool(p.is_plural),
             sections=p.sections,
             states=_unique_prop_states(p.states),
@@ -10410,6 +10440,10 @@ def _finalize_visual_bible(
     from_llm: bool,
 ) -> None:
     bible = manifest.visual_bible
+    if bible.scale_intimate_to_massive is None and analysis.blind_gut is not None:
+        bible.scale_intimate_to_massive = (
+            analysis.blind_gut.physical_temperature.sensory_coordinates.scale_intimate_to_massive
+        )
     bible.dominant_hues = _normalize_dominant_hues(
         bible.dominant_hues, bible.palette, style_text, analysis
     )

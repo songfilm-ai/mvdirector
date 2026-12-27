@@ -649,6 +649,12 @@
           "title": "Hand Invariants",
           "type": "string"
         },
+        "scale_anchor": {
+          "default": "",
+          "description": "Comparative stature/build anchor relative to doorways, furniture, or co-stars (e.g. 'compact child stature reaching adult waist height').",
+          "title": "Scale Anchor",
+          "type": "string"
+        },
         "parent_character": {
           "anyOf": [
             {
@@ -1196,6 +1202,12 @@
           "title": "Description",
           "type": "string"
         },
+        "scale_anchor": {
+          "default": "",
+          "description": "Comparative physical size relative to a human hand, body, or resting surface (e.g. 'fits in one palm, roughly 5 cm wide' or 'shoulder-height standing frame').",
+          "title": "Scale Anchor",
+          "type": "string"
+        },
         "is_plural": {
           "default": false,
           "description": "Whether this prop is naturally plural (e.g. gloves, boots) for clean grammar.",
@@ -1699,6 +1711,12 @@
           "default": "",
           "description": "Single-vantage visual description of the set (either interior OR exterior, never mixing both outer hull and full interior of an enclosed vehicle or building).",
           "title": "Description",
+          "type": "string"
+        },
+        "scale_bounds": {
+          "default": "",
+          "description": "Spatial volume and fixed-fixture scale bounds relative to a standing performer (e.g. 'compact 4m x 5m room with low 2.6m ceiling and waist-high workbench').",
+          "title": "Scale Bounds",
           "type": "string"
         },
         "is_exterior": {
@@ -3258,6 +3276,21 @@
           "default": null,
           "description": "Step 2/6 90-second slump escalation anchor timestamp (<=90s on tracks >=90s).",
           "title": "Escalation Anchor Sec"
+        },
+        "scale_intimate_to_massive": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional spatial scale coordinate (-1.0 intimate -> +1.0 monumental); values >= 0.7 inject atmospheric depth and monumental motion cues on wide shots.",
+          "title": "Scale Intimate To Massive"
         },
         "negative_prompt": {
           "default": "",

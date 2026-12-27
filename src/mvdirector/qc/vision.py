@@ -1833,10 +1833,13 @@ def hero_prop_rubric(names: Sequence[str]) -> str:
     """Silhouette and scale consistency audit against attached prop references."""
     return (
         f"Hero prop continuity ({', '.join(names)}): compare each against its attached prop "
-        "REFERENCE image, if one is attached. Its silhouette, proportions, scale relative to the "
-        "performer and the surface it rests on must match; only the state named in the "
+        "REFERENCE image (if attached) AND against hand/body proportions appropriate to the "
+        "project's visual style. Its silhouette, proportions, scale relative to human "
+        "hands/performer, and resting surface must match; only the state named in the "
         "specification may change. List in 'prop_drift' the name of each hero prop whose "
-        "geometry, scale or support was reinvented (empty when consistent or not attached)."
+        "geometry, scale or support was reinvented or drawn implausibly oversized/undersized "
+        "next to hands or body (empty when consistent). Scale that is deliberately stylized or "
+        "exaggerated to match the project's look is not drift."
     )
 
 
