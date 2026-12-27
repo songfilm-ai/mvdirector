@@ -31,6 +31,7 @@ from mvdirector import tuning as tuning_mod
 from mvdirector.audio import broadcast_qa as broadcast_qa_mod
 from mvdirector.audio import foley as foley_mod
 from mvdirector.audio import genre as genre_mod
+from mvdirector.audio import lyrics as lyrics_mod
 from mvdirector.config import VideoConfig
 from mvdirector.errors import ConfigError, MediaToolError, MVDError
 from mvdirector.models import (
@@ -50,6 +51,7 @@ from mvdirector.planning.scored_cutter import auto_transition_seconds
 from mvdirector.project import Project, require_safe_id
 from mvdirector.qc import dedup as dedup_mod
 from mvdirector.qc.color_drift import (
+    ColorAffine,
     fit_color_drift_affine,
     fit_live_action_color_and_grain_match,
     fit_optimal_transport_color_match,
@@ -79,19 +81,23 @@ _XFADE_MAP = {
     "dip_black": "fadeblack",
 }
 _MIN_STATIC_MICRO_PUSH_FRAMES = 12
+_FPS_EXPR_RE = re.compile(r"^[1-9]\d*(?:/[1-9]\d*)?$")
 _SAME_SET_MAX_MATRIX_DEVIATION = 0.14
 _SAME_SET_MAX_BIAS = 0.08
 _OUTRO_SECTION_RE = re.compile(
     r"(?:\b(?:outro|coda|ending|finale|epilogue)\b|(?:尾声|尾聲|アウトロ|아웃트로))",
     re.IGNORECASE,
 )
-_HIGH_ENERGY_SECTION_RE = re.compile(
-    r"(?:\b(?:chorus|hook|drop|refrain|soneo|estribillo|ritornello|refrão|refrao|"
-    r"припев|хук)\b|(?:副歌|高潮|サビ|후렴|코러스))",
-    re.IGNORECASE,
+_DROP_SECTION_RE = re.compile(r"\bdrop\b", re.IGNORECASE)
+_FLASH_GENRES = frozenset(
+    {"edm", "electronic", "pop", "dance_pop", "rock", "metal", "punk", "dance", "club"}
 )
-_FLASH_GENRES = frozenset({"edm", "electronic", "pop", "rock", "metal", "punk", "dance", "club"})
 _WHIP_GENRES = frozenset({"hiphop", "rap", "trap"})
+
+
+def _base_section_name(section: str | None) -> str:
+    """Return normalized base section name with any ``': <singer>'`` qualifier stripped."""
+    return (section or "").split(":", 1)[0].strip().lower()
 
 
 _LETTERBOX_ASPECT_RATIOS: dict[str, float] = {
@@ -261,6 +267,8 @@ def static_micro_push_filter(
         or frames < _MIN_STATIC_MICRO_PUSH_FRAMES
         or width < 2
         or height < 2
+        or not isinstance(fps_expr, str)
+        or not _FPS_EXPR_RE.fullmatch(fps_expr)
     ):
         return None
     clamped = max(0.0, min(0.10, float(push)))
@@ -274,11 +282,22 @@ def static_micro_push_filter(
 
 def _shot_has_static_camera(shot: Shot) -> bool:
     """True when ``shot`` is staged with a static camera eligible for gentle micro-push-in."""
-    if shot.previz_video:
+    if (
+        shot.previz_video
+        or shot.driving_video
+        or shot.end_frame_path
+        or shot.requires_first_last_frame
+    ):
         return False
     override = shot.video.retry_override
     if override is not None and override.camera_move is not None:
         return override.camera_move is CameraMove.STATIC
+    raw_override = (shot.video.prompt_override or "").strip()
+    if raw_override:
+        inferred_override = _infer_camera_move_from_text_optional(shot, motion_text=raw_override)
+        if inferred_override is not None:
+            return inferred_override is CameraMove.STATIC
+        return shot.type is ShotType.LIPSYNC
     if shot.spec is not None and shot.spec.camera_move is not None:
         return shot.spec.camera_move is CameraMove.STATIC
     inferred = _infer_camera_move_from_text_optional(shot, motion_text=shot.motion_prompt)
@@ -465,7 +484,13 @@ def same_set_color_references(
     eligible_by_setting: dict[str, list[tuple[int, str]]] = {}
 
     for idx, plan in enumerate(plans):
-        if not plan.is_video or plan.source is None or plan.is_live_action or plan.grade_match:
+        if (
+            not plan.is_video
+            or plan.source is None
+            or plan.is_live_action
+            or plan.grade_match
+            or plan.continuity is ContinuityMode.CONTINUE
+        ):
             continue
         source_key = plan.source_shot_id or plan.shot_id
         setting = settings.get(source_key, "")
@@ -1144,8 +1169,8 @@ def resolve_section_transition(
         return None
     if next_plan.transition_in not in (None, "cut"):
         return None
-    prev_sec = (prev_plan.section or "").strip().lower()
-    next_sec = (next_plan.section or "").strip().lower()
+    prev_sec = _base_section_name(prev_plan.section)
+    next_sec = _base_section_name(next_plan.section)
     if not prev_sec or not next_sec or prev_sec == next_sec:
         return None
     if mode != "auto":
@@ -1157,8 +1182,10 @@ def resolve_section_transition(
         energy_delta <= -0.25 and next_plan.intensity <= 0.45
     ):
         return "dip_black"
-    if _HIGH_ENERGY_SECTION_RE.search(next_sec) or (
-        energy_delta >= 0.20 and next_plan.intensity >= 0.65
+    if (
+        lyrics_mod.is_hook_section(next_sec)
+        or _DROP_SECTION_RE.search(next_sec)
+        or (energy_delta >= 0.20 and next_plan.intensity >= 0.65)
     ):
         if genre_key in _FLASH_GENRES:
             return "flash"
@@ -2874,7 +2901,12 @@ def assemble(
             pair_names.append(pair_name)
 
         has_any_xfade = len(clips) > 1 and any(ov > 0 for _, _, ov in clips[:-1])
-        defer_letterbox = bool(letterbox_vf) and (use_post_grade or has_any_xfade)
+        has_post_visual_vf = bool(
+            (color_lut_vf and use_post_grade) or halation_vf or film_grain_vf or paper_grain_vf
+        )
+        defer_letterbox = bool(letterbox_vf) and (
+            video_cfg.color_drift_correction or has_post_visual_vf or has_any_xfade
+        )
 
         # Pre-sample live-action camera clips once so AI cutaways can non-destructively match
         # their exposure, white balance, black floor, and sensor grain while leaving camera
@@ -2922,6 +2954,7 @@ def assemble(
                         or s_plan.source is None
                         or s_plan.is_live_action
                         or s_plan.grade_match
+                        or s_plan.continuity is ContinuityMode.CONTINUE
                     ):
                         continue
                     src_key = s_plan.source_shot_id or s_plan.shot_id
@@ -2948,12 +2981,13 @@ def assemble(
                         g_plan.shot_id,
                     )
 
-        # Partition clips into independent chains so CONTINUE color-drift joins run sequentially
-        # while all independent CUT clips conform in parallel.
+        # Partition clips into independent chains so CONTINUE joins run sequentially (carrying
+        # boundary drift or propagating the chain head's same-set color transform with zero seam
+        # pops) while independent CUT clips conform in parallel.
         chains: list[list[int]] = []
         for idx, (plan, _, _) in enumerate(clips):
             needs_prev = (
-                video_cfg.color_drift_correction
+                (video_cfg.color_drift_correction or video_cfg.same_set_color_match)
                 and not plan.is_live_action
                 and plan.continuity is ContinuityMode.CONTINUE
                 and plan.is_video
@@ -2967,12 +3001,18 @@ def assemble(
 
         def _conform_chain(indices: list[int]) -> None:
             prev_clip_info: tuple[Path, int] | None = None
+            prev_was_color_matched = False
+            chain_same_set_affine: ColorAffine | None = None
+            chain_same_set_mixer: str | None = None
             for c_idx in indices:
                 plan, clip, overlap = clips[c_idx]
                 safe_id = require_safe_id(plan.shot_id, "shot id")
                 vf_parts: list[str] = []
                 applied_continue_drift = False
                 handled_continue_boundary = False
+                if plan.continuity is not ContinuityMode.CONTINUE:
+                    chain_same_set_affine = None
+                    chain_same_set_mixer = None
                 if (
                     video_cfg.color_drift_correction
                     and not plan.is_live_action
@@ -2999,12 +3039,21 @@ def assemble(
                     media.extract_frame_at_index(plan.source, start_idx, curr_png)
                     with Image.open(prev_png) as p_img, Image.open(curr_png) as c_img:
                         prev_arr, curr_arr = _fit_active_pair(p_img, c_img, out_w, out_h)
-                    # When live-action color matching is active, the preceding conformed clip may
-                    # already carry a larger live-action exposure/white-balance shift than normal
-                    # VAE drift; widen the boundary affine bounds so CONTINUE seams stay seamless.
-                    # A salvaged-by-grade CONTINUE clip only gets this boundary match (the
-                    # setting grade is skipped below), so it gets the same wider bounds.
-                    if live_action_frames_by_idx or plan.grade_match:
+                    # When the chain head received a same-set color match, propagate its exact
+                    # transform first so ridge-regularized boundary drift only removes residual
+                    # VAE drift instead of damping the full setting shift.
+                    if (
+                        chain_same_set_affine is not None
+                        and chain_same_set_mixer is not None
+                        and not live_action_frames_by_idx
+                    ):
+                        vf_parts.append(chain_same_set_mixer)
+                        curr_arr = chain_same_set_affine.apply(curr_arr)
+                    # When live-action color matching or a predecessor setting grade/same-set
+                    # match is active, the preceding conformed clip may carry a larger exposure or
+                    # white-balance shift than normal VAE drift; widen boundary affine bounds so
+                    # CONTINUE seams never saturate and pop.
+                    if live_action_frames_by_idx or plan.grade_match or prev_was_color_matched:
                         affine = fit_color_drift_affine(
                             [curr_arr],
                             [prev_arr],
@@ -3043,6 +3092,7 @@ def assemble(
                                     vf_parts.append(la_vf)
                 ref_for_grade = grade_refs.get(c_idx)
                 applied_setting_grade = False
+                applied_same_set = False
                 if (
                     ref_for_grade is not None
                     and not handled_continue_boundary
@@ -3069,6 +3119,17 @@ def assemble(
                             )
                 anchor_for_set = same_set_refs.get(c_idx)
                 if (
+                    plan.continuity is ContinuityMode.CONTINUE
+                    and not handled_continue_boundary
+                    and not applied_setting_grade
+                    and not live_action_frames_by_idx
+                    and chain_same_set_mixer is not None
+                ):
+                    # Propagate the CONTINUE chain head's exact same-set affine so one-take seams
+                    # stay pixel-continuous without independent follower shifts.
+                    vf_parts.append(chain_same_set_mixer)
+                    applied_same_set = True
+                elif (
                     anchor_for_set is not None
                     and not applied_setting_grade
                     and not handled_continue_boundary
@@ -3088,6 +3149,9 @@ def assemble(
                         )
                         if set_mixer := set_affine.to_ffmpeg_colorchannelmixer():
                             vf_parts.append(set_mixer)
+                            applied_same_set = True
+                            chain_same_set_affine = set_affine
+                            chain_same_set_mixer = set_mixer
                             log.info(
                                 "Color-matched %s to setting anchor %s (same-set glue)",
                                 plan.shot_id,
@@ -3118,6 +3182,9 @@ def assemble(
                 )
                 prev_clip_info = (
                     (clip, plan.frames - 1) if (plan.is_video and plan.source is not None) else None
+                )
+                prev_was_color_matched = bool(
+                    applied_setting_grade or applied_same_set or applied_continue_drift
                 )
 
         if workers > 1 and len(chains) > 1:

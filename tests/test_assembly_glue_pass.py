@@ -831,3 +831,271 @@ def test_e2e_section_transition_dip_black_applies_only_on_section_boundary(
         float(np.mean(_extract_frame_rgb(out, f, tmp_path, "dip"))) for f in range(70, 82)
     )
     assert boundary_min < 40.0, boundary_min
+
+
+# ---------------------------------------------------------------------------
+# 6. Blind peer review & QA audit regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_section_transition_strips_duet_singer_qualifiers_and_handles_pre_chorus_and_dance_pop(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "x.mp4"
+    src.write_bytes(b"0")
+    duet_a = ClipPlan("s001", 48, src, True, 0.0, section="Chorus: Singer A", intensity=0.8)
+    duet_b = ClipPlan("s002", 48, src, True, 0.0, section="Chorus: Singer B", intensity=0.8)
+    assert (
+        resolve_section_transition(duet_a, duet_b, VideoConfig(section_transition="dip_black"))
+        is None
+    )
+    assert (
+        resolve_section_transition(
+            duet_a, duet_b, VideoConfig(section_transition="auto"), assembly_genre="pop"
+        )
+        is None
+    )
+
+    verse = ClipPlan("s003", 48, src, True, 0.0, section="Verse 1", intensity=0.45)
+    pre_chorus = ClipPlan("s004", 48, src, True, 0.0, section="Pre-Chorus", intensity=0.55)
+    chorus = ClipPlan("s005", 48, src, True, 0.0, section="Chorus", intensity=0.90)
+    auto_cfg = VideoConfig(section_transition="auto")
+    # Pre-Chorus must NOT trigger a premature chorus flash
+    assert resolve_section_transition(verse, pre_chorus, auto_cfg, assembly_genre="pop") != "flash"
+    # Canonical dance_pop genre triggers flash on Chorus
+    assert (
+        resolve_section_transition(pre_chorus, chorus, auto_cfg, assembly_genre="dance_pop")
+        == "flash"
+    )
+
+
+def test_static_micro_push_rejects_hostile_fps_and_excludes_driving_override_and_flf2v(
+    tmp_path: Path,
+) -> None:
+    assert (
+        static_micro_push_filter(0.04, frames=48, width=160, height=90, fps_expr="24,drawtext=x=1")
+        is None
+    )
+    clip = tmp_path / "clips" / "a.mp4"
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    clip.write_bytes(b"0")
+    s_driving = _make_shot(
+        "s001", 0, 0.0, 2.0, video_path="clips/a.mp4", camera_move=CameraMove.STATIC
+    )
+    s_driving.driving_video = "inputs/drive.mp4"
+    s_override = _make_shot(
+        "s002", 1, 2.0, 4.0, video_path="clips/a.mp4", camera_move=CameraMove.STATIC
+    )
+    s_override.video.prompt_override = "Fast handheld tracking pan across the stage."
+    s_flf = _make_shot(
+        "s003",
+        2,
+        4.0,
+        6.0,
+        video_path="clips/a.mp4",
+        camera_move=CameraMove.STATIC,
+        end_frame_path="assets/stills/s003_end.png",
+    )
+    manifest = Manifest(title="Guards", duration=6.0, fps=24, shots=[s_driving, s_override, s_flf])
+    plans = plan_clips(Project(root=tmp_path, config=ProjectConfig(title="Guards")), manifest, True)
+    assert [p.static_camera for p in plans] == [False, False, False]
+
+
+def test_same_set_color_references_never_selects_or_independently_shifts_continue_clip(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "x.mp4"
+    src.write_bytes(b"0")
+    shots = [
+        _make_shot("s001", 0, 0.0, 2.0, setting="Hall", video_path="x.mp4"),
+        _make_shot("s002", 1, 2.0, 4.0, setting="Hall", video_path="x.mp4"),
+        _make_shot(
+            "s003",
+            2,
+            4.0,
+            6.0,
+            setting="Hall",
+            video_path="x.mp4",
+            continuity=ContinuityMode.CONTINUE,
+        ),
+    ]
+    manifest = Manifest(title="Cont", duration=6.0, fps=24, shots=shots)
+    plans = [
+        ClipPlan("s001", 48, src, True, 0.0),
+        ClipPlan("s002", 48, src, True, 0.0),
+        ClipPlan("s003", 48, src, True, 0.0, continuity=ContinuityMode.CONTINUE),
+    ]
+    samples = {
+        "s001": [np.full((16, 16, 3), 60, dtype=np.uint8)],
+        "s002": [np.full((16, 16, 3), 180, dtype=np.uint8)],
+        "s003": [np.full((16, 16, 3), 120, dtype=np.uint8)],
+    }
+    refs = same_set_color_references(plans, manifest, samples)
+    # s003 (CONTINUE) must neither be picked as anchor nor receive an independent match entry
+    assert refs == {1: 0}
+    assert 2 not in refs
+
+
+def test_short_section_ending_shot_retains_tail_handle_when_section_transition_enabled() -> None:
+    from mvdirector.planning.planner import _is_section_boundary_for_handles, _shot_handles
+
+    assert _is_section_boundary_for_handles("Verse 1", "Chorus") is True
+    assert _is_section_boundary_for_handles("Chorus: Singer A", "Chorus: Singer B") is False
+    _, tail_off = _shot_handles(1.2, 0.5, transition_in="cut", transition_out="cut")
+    _, tail_on = _shot_handles(
+        1.2, 0.5, transition_in="cut", transition_out="cut", keep_tail_handle=True
+    )
+    assert tail_off == 0.0
+    assert tail_on == 0.5
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("drift_corr", [False, True])
+def test_e2e_same_set_color_match_preserves_continue_seam_without_pop(
+    tmp_path: Path, drift_corr: bool
+) -> None:
+    _write_silent_wav(tmp_path / "inputs" / "mix.wav", duration=4.5)
+    _make_solid_mp4(tmp_path / "clips" / "s1.mp4", (125, 125, 125), frames=36)
+    _make_solid_mp4(tmp_path / "clips" / "s2.mp4", (85, 85, 85), frames=36)
+    _make_solid_mp4(tmp_path / "clips" / "s3.mp4", (85, 85, 85), frames=36)
+
+    s3 = _make_shot(
+        "s003",
+        2,
+        3.0,
+        4.5,
+        setting="Hall",
+        video_path="clips/s3.mp4",
+        continuity=ContinuityMode.CONTINUE,
+    )
+    # Real CONTINUE handoff shots carry a HANDOFF still so clip_timing preserves CONTINUE.
+    s3.still = AssetState(
+        status=AssetStatus.PASSED,
+        selected_attempt=1,
+        attempts=[
+            Attempt(
+                number=1,
+                strategy=RetryStrategy.HANDOFF,
+                seed=1,
+                prompt="handoff",
+                path="clips/s3_handoff.png",
+            )
+        ],
+    )
+    shots = [
+        _make_shot("s001", 0, 0.0, 1.5, setting="Hall", video_path="clips/s1.mp4"),
+        _make_shot("s002", 1, 1.5, 3.0, setting="Hall", video_path="clips/s2.mp4"),
+        s3,
+    ]
+    manifest = Manifest(title="ContE2E", duration=4.5, fps=24, shots=shots)
+    cfg = ProjectConfig(
+        title="ContE2E",
+        video=VideoConfig(
+            width=64,
+            height=64,
+            fps=24,
+            encoder="libx264",
+            same_set_color_match=True,
+            color_drift_correction=drift_corr,
+            duplicate_clip_guard=False,
+        ),
+    )
+    project = Project(root=tmp_path, config=cfg)
+    out = tmp_path / "output" / "out.mp4"
+    assemble(project, manifest, out, force=True)
+
+    # Last frame of s002 (frame 71) and first frame of CONTINUE s003 (frame 72) must match tightly
+    end_s2 = float(np.mean(_extract_frame_rgb(out, 71, tmp_path, f"c_{drift_corr}")))
+    start_s3 = float(np.mean(_extract_frame_rgb(out, 72, tmp_path, f"c_{drift_corr}")))
+    assert end_s2 > 98.0  # s002 shifted up toward s001 anchor (125)
+    assert abs(start_s3 - end_s2) <= 3.0, (end_s2, start_s3)
+
+
+@needs_ffmpeg
+def test_qa_stress_parallel_assembly_glue_all_features_enabled(tmp_path: Path) -> None:
+    """Stress test: 16 shots across 3 sets, CONTINUE chains, 4 workers, all glue passes active."""
+    n_shots = 16
+    shot_dur = 1.25  # 30 frames @ 24fps
+    total_dur = n_shots * shot_dur
+    _write_silent_wav(tmp_path / "inputs" / "mix.wav", duration=total_dur)
+
+    sets = ["Studio A", "Hall B", "Rooftop C"]
+    sections = ["Verse 1", "Verse 1", "Chorus", "Chorus"]
+    shots: list[Shot] = []
+    for i in range(n_shots):
+        sid = f"s{i + 1:03d}"
+        luma = 90 + ((i * 23) % 85)
+        clip_rel = f"clips/{sid}.mp4"
+        _make_solid_mp4(tmp_path / clip_rel, (luma, luma, luma), frames=45)
+        is_cont = i in (3, 7)
+        s = _make_shot(
+            sid,
+            i,
+            round(i * shot_dur, 3),
+            round((i + 1) * shot_dur, 3),
+            setting=sets[i % len(sets)],
+            section=sections[(i // 4) % len(sections)],
+            intensity=0.85 if "Chorus" in sections[(i // 4) % len(sections)] else 0.4,
+            video_path=clip_rel,
+            tail_handle=0.5,
+            continuity=ContinuityMode.CONTINUE if is_cont else ContinuityMode.CUT,
+            camera_move=CameraMove.STATIC if i % 2 == 0 else CameraMove.PAN_LEFT,
+        )
+        if is_cont:
+            s.still = AssetState(
+                status=AssetStatus.PASSED,
+                selected_attempt=1,
+                attempts=[
+                    Attempt(
+                        number=1,
+                        strategy=RetryStrategy.HANDOFF,
+                        seed=1,
+                        prompt="handoff",
+                        path=f"clips/{sid}_handoff.png",
+                    )
+                ],
+            )
+        shots.append(s)
+
+    manifest = Manifest(title="StressGlue", duration=total_dur, fps=24, shots=shots)
+    cfg = ProjectConfig(
+        title="StressGlue",
+        video=VideoConfig(
+            width=64,
+            height=64,
+            fps=24,
+            encoder="libx264",
+            same_set_color_match=True,
+            halation_strength=0.20,
+            film_grain=3.0,
+            static_micro_push=0.04,
+            section_transition="auto",
+            transition_seconds=0.25,
+            color_grade="neutral_film",
+            assembly_workers=4,
+            duplicate_clip_guard=False,
+        ),
+    )
+    project = Project(root=tmp_path, config=cfg)
+    out = tmp_path / "output" / "stress.mp4"
+    assemble(project, manifest, out, force=True)
+
+    assert out.exists() and out.stat().st_size > 0
+    assert _frame_count(out) == n_shots * 30
+
+
+def test_qa_adversarial_filter_inputs_rejected_cleanly() -> None:
+    """Adversarial / malformed values for glue filters never emit unsafe filtergraph tokens."""
+    for bad_fps in ("24;system(id)", "24,scale=1:1", "0", "-24", "24/0", ""):
+        assert (
+            static_micro_push_filter(0.05, frames=60, width=640, height=360, fps_expr=bad_fps)
+            is None
+        )
+    for bad_val in (float("nan"), float("inf"), float("-inf"), -0.5, True, False):
+        assert halation_filter(bad_val, width=640, height=360) is None  # type: ignore[arg-type]
+        assert (
+            static_micro_push_filter(bad_val, frames=60, width=640, height=360, fps_expr="24")
+            is None
+        )  # type: ignore[arg-type]
+    assert halation_filter(0.2, width=True, height=360) is None  # type: ignore[arg-type]
+    assert static_micro_push_filter(0.05, frames=True, width=640, height=360, fps_expr="24") is None  # type: ignore[arg-type]
