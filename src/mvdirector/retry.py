@@ -18,7 +18,8 @@ import random
 import re
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -27,6 +28,7 @@ from mvdirector.config import ProfileEscalationRule, RetryConfig
 from mvdirector.errors import ConfigError, LLMError, LLMUnavailableError, MVDError
 from mvdirector.llm import LLMClient, text_block
 from mvdirector.models import (
+    BOTH_VOICES,
     AssetKind,
     AssetState,
     Attempt,
@@ -79,6 +81,127 @@ _LIPSYNC_FORBIDDEN_FACE_VISIBILITY: frozenset[FaceVisibilityMode] = frozenset(
 )
 
 
+STRUCTURAL_SIMPLIFY_DIRECTIVE = (
+    "STRUCTURAL SIMPLIFICATION (required): the same motion prompt has failed repeatedly, so a "
+    "new seed will not fix it. Rewrite motion_action as ONE continuous physical action that is "
+    "consistent with the opening frame. Collapse any cause and its effect (someone spills, "
+    "throws, breaks or changes something) into one continuous movement; never describe a "
+    "state the opening frame does not already show. Keep camera wording out of motion_action: "
+    "calm the camera with camera_move (static or one slow move) instead."
+)
+
+# Who the simplified action is about, by shot class (appended to the directive above).
+_STRUCTURAL_SUBJECT_SOLO = "Give that action to the one subject in frame."
+_STRUCTURAL_SUBJECT_GROUP = (
+    "Keep EVERY staged performer in frame and in the action: simplify to one calm, shared, "
+    "synchronized beat; never remove, merge or hide a performer."
+)
+_STRUCTURAL_SUBJECT_EMPTY = (
+    "This is an uninhabited cutaway: one subtle ambient motion of the environment; add no "
+    "people, hands or silhouettes."
+)
+_STRUCTURAL_RESTART_NOTE = (
+    "If the shot truly needs a changed state in its first frame, use restart_still with a "
+    "restart_note instead of motion prose."
+)
+
+# Deterministic rewrite when no retry model is available or its rewrite is rejected.
+_STRUCTURAL_FALLBACK_PROSE = {
+    "solo": "One slow, continuous, natural movement that holds the opening frame's pose.",
+    "group": "Everyone in frame holds their place and moves together in one calm, steady beat.",
+    "empty": "Subtle ambient motion of the environment only.",
+}
+
+
+def _shot_subject_class(shot: Shot, manifest: Manifest | None = None) -> str:
+    """'empty', 'solo' or 'group': how many people the shot stages (cast, singers, wardrobes)."""
+    ids: set[str] = set()
+    collective = False
+
+    def _canonical_id(raw: str) -> str:
+        cleaned = raw.strip()
+        if not cleaned:
+            return ""
+        if manifest is not None and manifest.characters:
+            with suppress(Exception):
+                resolved = manifest.resolve_character_id(cleaned)
+                if resolved:
+                    return resolved.casefold()
+        return cleaned.casefold()
+
+    for raw in [shot.character or "", *shot.characters, *shot.singers, *shot.character_wardrobes]:
+        key = raw.strip().casefold()
+        if not key:
+            continue
+        if key == BOTH_VOICES:
+            collective = True
+            continue
+        ids.add(_canonical_id(raw))
+    if manifest is not None and shot.type.shows_singer and manifest.characters:
+        with suppress(Exception):
+            visible = manifest.visible_characters(shot)
+            ids.update(cid.casefold() for cid, _, _ in visible if cid)
+            if len(visible) >= 2:
+                collective = True
+    if collective or len(ids) >= 2:
+        return "group"
+    if not ids and shot.type is ShotType.BROLL:
+        return "empty"
+    return "solo"
+
+
+def structural_simplify_directive(
+    shot: Shot, manifest: Manifest | None = None, *, can_restart_still: bool = True
+) -> str:
+    """The structural-simplification directive, worded for who the shot stages."""
+    subject = {
+        "solo": _STRUCTURAL_SUBJECT_SOLO,
+        "group": _STRUCTURAL_SUBJECT_GROUP,
+        "empty": _STRUCTURAL_SUBJECT_EMPTY,
+    }[_shot_subject_class(shot, manifest)]
+    parts = [STRUCTURAL_SIMPLIFY_DIRECTIVE, subject]
+    if can_restart_still:
+        parts.append(_STRUCTURAL_RESTART_NOTE)
+    return " ".join(parts)
+
+
+def _only_vision_unverified_failures(attempt: Attempt) -> bool:
+    failed = attempt.qc.failed_checks if attempt.qc is not None else []
+    return bool(failed) and all(is_vision_unverified_check(c) for c in failed)
+
+
+def _identical_failed_prompt_run(cycle_prior: Sequence[Attempt]) -> int:
+    """Length of the trailing run of failed attempts that share one motion prompt.
+
+    Attempts that errored before producing a take, or failed only because vision could not be
+    verified, are skipped. The run ends at a passing take, a blank prompt, a change of workflow
+    profile (an escalation is a new model, not a reroll), or a prompt rewrite (counted, then
+    stop: what came before it was a different prompt).
+    """
+    run = 0
+    fingerprint: str | None = None
+    profile: str | None = None
+    for attempt in reversed(cycle_prior):
+        if attempt.error is not None:
+            continue
+        if attempt.qc is None or attempt.qc.passed:
+            break
+        if _only_vision_unverified_failures(attempt):
+            continue
+        prompt = (attempt.prompt or "").strip()
+        if not prompt:
+            break
+        current = _edit_fingerprint("motion", prompt)
+        if fingerprint is None:
+            fingerprint, profile = current, attempt.profile_id
+        elif current != fingerprint or attempt.profile_id != profile:
+            break
+        run += 1
+        if attempt.strategy is RetryStrategy.REWRITE_PROMPT:
+            break
+    return run
+
+
 @dataclass(frozen=True)
 class AttemptPlan:
     number: int
@@ -87,6 +210,7 @@ class AttemptPlan:
     target_profile_id: str | None = None
     restart_still: bool = False
     restart_note: str | None = None
+    structural_simplify: bool = False
 
 
 _CONTENT_REFUSAL_ERROR_RE = re.compile(
@@ -1141,6 +1265,42 @@ class RetryPolicy:
         strategy = self._strategy_for(state, after_fallback=after_fallback)
         if user_owned and not has_note and strategy is RetryStrategy.REWRITE_PROMPT:
             strategy = RetryStrategy.NEW_SEED
+        identical_limit = self._config.max_identical_prompt_attempts
+        if (
+            kind is AssetKind.VIDEO
+            and identical_limit is not None
+            and strategy
+            in (RetryStrategy.NEW_SEED, RetryStrategy.REWRITE_PROMPT, RetryStrategy.ADJUST_PARAMS)
+            and pending is None
+            and not user_owned
+            and not has_note
+            # The ladder is the user's: a project that left rewrites out gets no rewrites.
+            and RetryStrategy.REWRITE_PROMPT in self._config.strategies
+            # A driving video sets its own motion.
+            and not shot.driving_video
+            and sum(
+                1
+                for a in cycle_prior
+                if a.strategy is RetryStrategy.REWRITE_PROMPT and a.error is None
+            )
+            < 2
+            and sum(shot.field_edit_counts.values()) < self._config.max_qc_retries_per_shot
+        ):
+            identical_run = _identical_failed_prompt_run(cycle_prior)
+            if identical_run >= identical_limit:
+                log.info(
+                    "%s video: %d failed attempts reused one motion prompt; rewriting with a "
+                    "structural simplification instead of %s",
+                    shot.id,
+                    identical_run,
+                    strategy.value,
+                )
+                return AttemptPlan(
+                    number=number,
+                    strategy=RetryStrategy.REWRITE_PROMPT,
+                    seed=self.seed_for(shot, kind, number),
+                    structural_simplify=True,
+                )
         return AttemptPlan(number=number, strategy=strategy, seed=self.seed_for(shot, kind, number))
 
     def prepare(
@@ -1222,7 +1382,9 @@ class RetryPolicy:
                 manifest=manifest,
                 clean_slate=clean_slate,
                 can_restart_still=can_restart_still,
+                structural_simplify=plan.structural_simplify,
             )
+            structural = plan.structural_simplify
             plan = self._apply_retry_action(
                 shot,
                 kind,
@@ -1239,6 +1401,27 @@ class RetryPolicy:
                 content_safety_checker=content_safety_checker,
                 lipsync_widest_framing=lipsync_widest_framing,
             )
+            if structural and plan.strategy is RetryStrategy.NEW_SEED:
+                # The rewrite was rejected (trespass, invariants, safety): a third reroll of the
+                # same prompt is what this rule exists to prevent, so apply the plain fallback.
+                plan = self._apply_retry_action(
+                    shot,
+                    kind,
+                    state,
+                    replace(plan, strategy=RetryStrategy.REWRITE_PROMPT),
+                    self.structural_fallback_action(shot, manifest),
+                    autonomous=autonomous,
+                    clean_slate=clean_slate,
+                    can_restart_still=can_restart_still,
+                    available_escalation=available_escalation,
+                    estimated_cost_usd=estimated_cost_usd,
+                    manifest=manifest,
+                    capabilities=capabilities,
+                    content_safety_checker=content_safety_checker,
+                    lipsync_widest_framing=lipsync_widest_framing,
+                )
+            if structural and plan.strategy is RetryStrategy.REWRITE_PROMPT:
+                plan = replace(plan, structural_simplify=True)
             state.director_note = None
         elif plan.strategy is RetryStrategy.ESCALATE_PROFILE and autonomous and not user_owned:
             # When profile escalation preempts REWRITE_PROMPT on a lipsync/face-only failure
@@ -1581,6 +1764,7 @@ class RetryPolicy:
         manifest: Manifest | None = None,
         clean_slate: bool = False,
         can_restart_still: bool = True,
+        structural_simplify: bool = False,
     ) -> RetryAction:
         """Propose a structured ``RetryAction`` via the retry LLM or deterministic fallback."""
         prior = [
@@ -1690,6 +1874,12 @@ class RetryPolicy:
             if available_escalation:
                 allowed += f", escalate_profile (next: {available_escalation})"
             extra_sections.append(f"ALLOWED LEVERS:\n{allowed}")
+            if structural_simplify and kind is AssetKind.VIDEO:
+                extra_sections.append(
+                    structural_simplify_directive(
+                        shot, manifest, can_restart_still=can_restart_still
+                    )
+                )
 
             invariants: list[str] = []
             if kind is AssetKind.STILL and shot.type.shows_singer and staging.is_silhouette:
@@ -1746,6 +1936,8 @@ class RetryPolicy:
                     exc,
                 )
 
+        if structural_simplify and kind is AssetKind.VIDEO:
+            return self.structural_fallback_action(shot, manifest)
         return self._deterministic_retry_action(
             shot,
             kind,
@@ -1758,6 +1950,15 @@ class RetryPolicy:
             current_prose=current_prose,
             clean_slate=clean_slate,
             can_restart_still=can_restart_still,
+        )
+
+    @staticmethod
+    def structural_fallback_action(shot: Shot, manifest: Manifest | None) -> RetryAction:
+        """Deterministic structural rewrite: a calm camera and one plain continuous movement."""
+        return RetryAction(
+            camera_move=CameraMove.STATIC,
+            motion_action=_STRUCTURAL_FALLBACK_PROSE[_shot_subject_class(shot, manifest)],
+            reason="structural_simplify_fallback",
         )
 
     def _deterministic_retry_action(
