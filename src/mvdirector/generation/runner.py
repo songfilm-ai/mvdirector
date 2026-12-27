@@ -922,7 +922,8 @@ class ShotRunner:
         merge_on_save: bool = False,
         content_safety_checker: Callable[[str], None] | None = None,
         shot_video_profiles: Mapping[str, ResolvedProfile] | None = None,
-        on_phase_complete: Callable[[AssetKind], None] | None = None,
+        on_phase_complete: Callable[[AssetKind, Sequence[str], Callable[[], Any]], None]
+        | None = None,
     ) -> None:
         raw_concurrency = (
             project.config.comfy.max_concurrency if max_concurrency is None else max_concurrency
@@ -1250,7 +1251,9 @@ class ShotRunner:
                                 self._on_phase_complete is not None
                                 and not self._is_caller_cancelled()
                             ):
-                                self._on_phase_complete(kind)
+                                self._on_phase_complete(
+                                    kind, [s.id for s in wave_shots], self._persist_manifest
+                                )
                 else:
                     # For parallel runs, CONTINUE chains run dynamically inside the VIDEO DAG ready
                     # queue (their handoff still is extracted via FFmpeg without switching GPU
@@ -1293,7 +1296,9 @@ class ShotRunner:
                                 self._on_phase_complete is not None
                                 and not self._is_caller_cancelled()
                             ):
-                                self._on_phase_complete(kind)
+                                self._on_phase_complete(
+                                    kind, [s.id for s in wave_shots], self._persist_manifest
+                                )
         finally:
             with self._upload_lock:
                 self._unweakref_upload_tables.clear()

@@ -579,6 +579,7 @@ def test_api_audit_cross_shot_stills_preserves_concurrent_edits_and_skips_save_w
 
 def test_shot_runner_on_phase_complete_fires_between_stills_and_videos(project: Project) -> None:
     """Verify ShotRunner invokes on_phase_complete(STILL) strictly BEFORE VIDEO phase starts."""
+    # Also verify ShotRunner passes wave_shot_ids + persist_fn to on_phase_complete
     events: list[str] = []
     manifest = _make_manifest([_make_shot("s001", 0)])
 
@@ -591,7 +592,9 @@ def test_shot_runner_on_phase_complete_fires_between_stills_and_videos(project: 
         {},
         MagicMock(used=0),
         observer=lambda ev: events.append(f"{ev.kind}:{ev.asset}"),
-        on_phase_complete=lambda kind: events.append(f"phase_done:{kind.value}"),
+        on_phase_complete=lambda kind, wave_ids, persist: events.append(
+            f"phase_done:{kind.value}:{','.join(wave_ids)}:{callable(persist)}"
+        ),
     )
     runner._run_asset = MagicMock()  # type: ignore[method-assign]
     runner._free_phase_memory = MagicMock()  # type: ignore[method-assign]
@@ -599,10 +602,10 @@ def test_shot_runner_on_phase_complete_fires_between_stills_and_videos(project: 
 
     runner.run([AssetKind.STILL, AssetKind.VIDEO])
 
-    assert events.index("phase_started:still") < events.index("phase_done:still")
-    assert events.index("phase_done:still") < events.index("phase_started:video")
-    assert events.index("phase_started:video") < events.index("phase_done:video")
-    assert events.index("phase_done:video") < events.index("run_finished:")
+    assert events.index("phase_started:still") < events.index("phase_done:still:s001:True")
+    assert events.index("phase_done:still:s001:True") < events.index("phase_started:video")
+    assert events.index("phase_started:video") < events.index("phase_done:video:s001:True")
+    assert events.index("phase_done:video:s001:True") < events.index("run_finished:")
 
 
 def test_apply_report_target_shot_ids_isolates_concurrent_worker_shots(tmp_path: Path) -> None:
@@ -660,3 +663,239 @@ def test_chunk_group_tiles_pins_anchor_across_large_cohorts(tmp_path: Path) -> N
     # Emit warning event type check sanity
     ev = RunEvent("warning", message="Cross-shot scale continuity flagged 1 outlier still(s): s002")
     assert ev.kind == "warning"
+
+
+def test_pass1_chunk_pass_then_chunk2_error_keeps_chunk1_passed(tmp_path: Path) -> None:
+    """H1: Trailing chunk failure/cancel never turns passing chunk 1 shots into FAILED."""
+    shots = []
+    for i in range(8):
+        sid = f"s{i + 1:03d}"
+        rel = f"assets/stills/{sid}_a01.png"
+        _write_png(tmp_path / rel)
+        shots.append(_make_shot(sid, i, setting="Workshop", still_rel=rel))
+    manifest = _make_manifest(shots)
+
+    llm = _ScriptedScaleLLM(
+        [
+            {"consistent": True, "score": 0.94, "summary": "Chunk 1 matches", "outliers": []},
+            LLMUnavailableError("permanent 500"),
+        ]
+    )
+    rep = run_cross_shot_scale_audit(
+        manifest,
+        tmp_path,
+        VisionJudge(llm),  # type: ignore[arg-type]
+        transient_retries=0,
+        apply_qc_checks=True,
+        attach_director_notes=True,
+    )
+    assert rep.passed is True
+    assert rep.groups[0].consistent is True
+    for sid in ("s001", "s002", "s006"):
+        sh = next(s for s in manifest.shots if s.id == sid)
+        chk = next(c for c in sh.still.selected.qc.checks if c.name == "cross_shot_scale")  # type: ignore[union-attr]
+        assert chk.status is CheckStatus.PASSED
+        assert sh.still.director_note is None
+    for sid in ("s007", "s008"):
+        sh = next(s for s in manifest.shots if s.id == sid)
+        chk = next(c for c in sh.still.selected.qc.checks if c.name == "cross_shot_scale")  # type: ignore[union-attr]
+        assert chk.status is CheckStatus.SKIPPED
+
+
+def test_filtered_audit_preserves_unaudited_cohort_failures_and_notes(tmp_path: Path) -> None:
+    """H2: Filtering props=[] preserves prior prop-scale failure & note on the shot."""
+    for sid in ("s001", "s002"):
+        _write_png(tmp_path / f"assets/stills/{sid}_a01.png")
+    s1 = _make_shot("s001", 0, props=["brass_lantern"], still_rel="assets/stills/s001_a01.png")
+    s2 = _make_shot("s002", 1, props=["brass_lantern"], still_rel="assets/stills/s002_a01.png")
+    manifest = _make_manifest([s1, s2])
+
+    # Full run: Workshop passes, Brass Lantern fails on s002
+    llm_full = _ScriptedScaleLLM(
+        [
+            {"consistent": True, "score": 0.93, "summary": "Room ok", "outliers": []},
+            {
+                "consistent": False,
+                "score": 0.35,
+                "summary": "Lantern huge",
+                "outliers": [
+                    {"shot_id": "s002", "drift_kind": "prop_scale", "reason": "Oversized"}
+                ],
+            },
+        ]
+    )
+    run_cross_shot_scale_audit(
+        manifest,
+        tmp_path,
+        VisionJudge(llm_full),
+        apply_qc_checks=True,
+        attach_director_notes=True,  # type: ignore[arg-type]
+    )
+    # Filtered re-run (settings only, props=[]): must NOT wipe s002's prop-scale failure/note!
+    llm_settings_only = _ScriptedScaleLLM(
+        [{"consistent": True, "score": 0.96, "summary": "Room still ok", "outliers": []}]
+    )
+    run_cross_shot_scale_audit(
+        manifest,
+        tmp_path,
+        VisionJudge(llm_settings_only),  # type: ignore[arg-type]
+        props=[],
+        apply_qc_checks=True,
+        attach_director_notes=True,
+    )
+    s2_chk = next(c for c in s2.still.selected.qc.checks if c.name == "cross_shot_scale")  # type: ignore[union-attr]
+    assert s2_chk.status is CheckStatus.FAILED
+    assert "Brass Lantern" in s2_chk.detail
+    assert s2.still.director_note and "Brass Lantern" in s2.still.director_note
+    # M2: Clean peer s001 in Brass Lantern group keeps non-penalized score >= hard_min!
+    s1_chk = next(c for c in s1.still.selected.qc.checks if c.name == "cross_shot_scale")  # type: ignore[union-attr]
+    assert s1_chk.status is CheckStatus.PASSED
+    assert s1_chk.metrics["cross_shot_score"] >= 0.65
+
+
+def test_pipe_delimiter_idempotency_stale_attempt_note_and_quoted_tile_ids(tmp_path: Path) -> None:
+    """M1/M3/L1/M4: pipe reasons stay idempotent; stale attempt skips note; focus skips chunks."""
+    shots = []
+    for i in range(12):
+        sid = f"s{i + 1:03d}"
+        rel = f"assets/stills/{sid}_a01.png"
+        _write_png(tmp_path / rel)
+        shots.append(_make_shot(sid, i, setting="Workshop", still_rel=rel))
+    manifest = _make_manifest(shots)
+
+    # M4: focus_shot_ids=['s012'] on 12-shot cohort only calls VLM on the 1 chunk containing s012!
+    llm_focus = _ScriptedScaleLLM(
+        [
+            {
+                "consistent": False,
+                "score": 0.4,
+                "summary": "Part A | Part B",
+                "outliers": [
+                    {
+                        "shot_id": "'TILE 2: s012'",  # L1: quoted banner label!
+                        "drift_kind": "room_volume",
+                        "reason": "Too tall | wide",
+                        "fix": "Shrink | lower",
+                    }
+                ],
+            }
+        ]
+    )
+    rep = run_cross_shot_scale_audit(
+        manifest,
+        tmp_path,
+        VisionJudge(llm_focus),  # type: ignore[arg-type]
+        focus_shot_ids=["s012"],
+        apply_qc_checks=True,
+        attach_director_notes=True,
+    )
+    assert len(llm_focus.calls) == 1
+    assert rep.flagged_shot_ids == ["s012"]
+    assert manifest.shots[11].still.director_note is not None
+    # Re-run cleanly -> note clears completely (no orphaned '| wide' fragment!)
+    run_cross_shot_scale_audit(
+        manifest,
+        tmp_path,
+        VisionJudge(_ScriptedScaleLLM([{"consistent": True, "score": 0.95, "outliers": []}])),  # type: ignore[arg-type]
+        focus_shot_ids=["s012"],
+        apply_qc_checks=True,
+        attach_director_notes=True,
+    )
+    assert manifest.shots[11].still.director_note is None
+
+    # M3: Historical attempt #1 report must NOT stamp director_note onto newer selected attempt #2
+    target = manifest.shots[11]
+    target.still.attempts.append(
+        Attempt(
+            number=2,
+            strategy=RetryStrategy.INITIAL,
+            seed=99,
+            prompt="new",
+            path="assets/stills/s012_a01.png",
+        )
+    )
+    target.still.selected_attempt = 2
+    target.still.director_note = "Keep manual note"
+    apply_cross_shot_audit_report(manifest, rep, apply_qc_checks=True, attach_director_notes=True)
+    assert target.still.director_note == "Keep manual note"
+
+
+def test_post_stills_hook_dedups_waves_persists_before_warning_and_isolates_errors(
+    project: Project,
+) -> None:
+    """H3/M5: Multi-wave dedup skips unchanged cohorts; persists before warning; isolates errors."""
+    from mvdirector.qc.cross_shot import run_post_stills_scale_audit
+
+    for sid in ("s001", "s002"):
+        _write_png(project.root / f"assets/stills/{sid}_a01.png")
+    manifest = _make_manifest(
+        [
+            _make_shot("s001", 0, setting="Workshop", still_rel="assets/stills/s001_a01.png"),
+            _make_shot("s002", 1, setting="Workshop", still_rel="assets/stills/s002_a01.png"),
+        ]
+    )
+    project.save_manifest(manifest)
+
+    order: list[str] = []
+    llm = _ScriptedScaleLLM(
+        [
+            {
+                "consistent": False,
+                "score": 0.4,
+                "summary": "Drift",
+                "outliers": [{"shot_id": "s002", "drift_kind": "room_volume", "reason": "Huge"}],
+            }
+        ]
+    )
+    judge = VisionJudge(llm)  # type: ignore[arg-type]
+    sigs: set[tuple[str, str, tuple[tuple[str, int], ...]]] = set()
+
+    # Wave 0 audits and persists BEFORE warning fires
+    run_post_stills_scale_audit(
+        project,
+        manifest,
+        judge,
+        wave_shot_ids=["s001", "s002"],
+        locked_shots=None,
+        hold_project_lock=True,
+        persist_fn=lambda: order.append("persist"),
+        emit_warning=lambda m: order.append(f"warn:{m}"),
+        audited_sigs=sigs,
+    )
+    assert len(llm.calls) == 1
+    assert order[0] == "persist" and order[1].startswith("warn:")
+
+    # Wave 1 with unchanged cohort signature skips VLM cleanly (0 extra calls!)
+    run_post_stills_scale_audit(
+        project,
+        manifest,
+        judge,
+        wave_shot_ids=["s002"],
+        locked_shots=None,
+        hold_project_lock=True,
+        persist_fn=lambda: order.append("persist2"),
+        emit_warning=lambda m: order.append(f"warn2:{m}"),
+        audited_sigs=sigs,
+    )
+    assert len(llm.calls) == 1
+
+    # M5: Unexpected runtime error in advisory audit never aborts caller; emits warning instead
+    bad_project = MagicMock()
+    bad_project.root = project.root
+    bad_project.config = project.config
+    bad_judge = MagicMock()
+    bad_judge.disabled_reason = None
+    bad_judge.judge_cross_shot_scale.side_effect = RuntimeError("unexpected boom")
+    warns: list[str] = []
+    run_post_stills_scale_audit(
+        bad_project,
+        manifest,
+        bad_judge,
+        wave_shot_ids=["s001", "s002"],
+        locked_shots=None,
+        hold_project_lock=True,
+        persist_fn=lambda: None,
+        emit_warning=warns.append,
+        audited_sigs=set(),
+    )
+    assert warns and "skipped" in warns[0]

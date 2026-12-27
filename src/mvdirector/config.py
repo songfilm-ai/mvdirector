@@ -2008,21 +2008,14 @@ class QCConfig(_Section):
     cross_shot_continuity: bool = Field(
         default=False,
         strict=True,
-        description=(
-            "Enable opt-in post-stills cross-shot scale continuity QC via labeled contact sheets "
-            "grouped by setting and recurring prop to flag room-volume, fixture, or prop-scale "
-            "drift before video spend."
-        ),
+        description="Opt-in post-stills contact-sheet scale continuity QC before video spend.",
     )
     cross_shot_hard_min: float = Field(
         default=0.65,
         ge=0.0,
         le=1.0,
         allow_inf_nan=False,
-        description=(
-            "Minimum cross-shot scale consistency score [0, 1] required before flagging a "
-            "setting or prop contact-sheet group as inconsistent."
-        ),
+        description="Minimum cross-shot scale consistency score [0, 1] per contact-sheet group.",
     )
     salvage_by_grade: bool = Field(
         default=True,

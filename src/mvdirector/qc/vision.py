@@ -1067,19 +1067,21 @@ class CrossShotScaleOutlier(BaseModel):
     @field_validator("shot_id", "reason", "fix", mode="before")
     @classmethod
     def _coerce_text(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
-        return " ".join(text.split())[:_MAX_IDENTITY_REASON_CHARS]
+        return _sanitize_ref_label(value, max_len=_MAX_IDENTITY_REASON_CHARS) if value else ""
 
     @field_validator("drift_kind", mode="before")
     @classmethod
     def _coerce_drift_kind(cls, value: Any) -> str:
-        if isinstance(value, str):
-            norm = value.strip().lower().replace("-", "_").replace(" ", "_")
-            if norm in ("prop_scale", "room_volume", "fixture_scale", "character_scale"):
-                return norm
-        return "prop_scale"
+        norm = (
+            str(value).strip().lower().replace("-", "_").replace(" ", "_")
+            if isinstance(value, str)
+            else ""
+        )
+        return (
+            norm
+            if norm in ("prop_scale", "room_volume", "fixture_scale", "character_scale")
+            else "prop_scale"
+        )
 
 
 class CrossShotScaleVerdict(BaseModel):
@@ -1093,51 +1095,39 @@ class CrossShotScaleVerdict(BaseModel):
 
     @field_validator("score", mode="before")
     @classmethod
-    def _validate_score(cls, value: Any) -> Any:
+    def _validate_score(cls, value: Any) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("score must be a finite number in [0, 1], not a boolean")
         fval = float(value)
-        if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
             raise ValueError(f"score {fval!r} must be a finite number in [0, 1]")
         return fval
 
     @field_validator("summary", mode="before")
     @classmethod
     def _coerce_summary(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(value))
-        return " ".join(text.split())[:_MAX_IDENTITY_REASON_CHARS]
+        return _sanitize_ref_label(value, max_len=_MAX_IDENTITY_REASON_CHARS) if value else ""
 
     @field_validator("outliers", mode="before")
     @classmethod
     def _coerce_outliers(cls, value: Any) -> Any:
-        if value is None:
-            return []
-        return value
+        return [] if value is None else value
 
 
 _CROSS_SHOT_SCALE_SYSTEM = """\
-You are a film continuity supervisor auditing a labeled contact sheet of stills that belong to the
-SAME physical setting or feature the SAME recurring hero prop across cuts.
-
-Each tile has a top banner showing its exact shot id (e.g. 'TILE 1: s001 (ANCHOR)', 'TILE 2: s004').
-Compare TILE 2..N against TILE 1 (ANCHOR) and against each other for REAL physical scale drift:
-- 'room_volume': an intimate room expanding into a cavernous hall or shrinking drastically across
-  cuts (ignore normal camera focal length / close-up vs wide framing changes when the underlying
-  room proportions remain consistent).
-- 'fixture_scale': recurring architectural fixtures (mirrors, doors, tables, windows, columns,
-  instruments) doubling in height or shrinking relative to a standing performer.
-- 'prop_scale': a recurring handheld or tabletop prop inflating or shrinking noticeably relative
-  to human hands, furniture, or body proportions across shots (do NOT flag intentional prop state
-  progression such as lit vs burned unless the object's base physical scale jumped unrealistically).
-- 'character_scale': a recurring character's stature or age-proportional height shifting sharply
-  relative to the same doorway, furniture, or co-star.
-
-Only list genuine, visually obvious scale outliers in 'outliers' using the EXACT shot_id printed on
-that tile's banner. Never flag normal framing distance differences (close-up vs wide shot) or
-camera angle changes as scale drift. If all tiles maintain coherent physical scale, return
-consistent=true, score >= 0.85, and outliers=[]."""
+You are a film continuity supervisor auditing a labeled contact sheet of stills from the SAME
+physical setting or featuring the SAME recurring hero prop across cuts.
+Each tile banner prints its exact shot id (e.g. 'TILE 1: s001 (ANCHOR)', 'TILE 2: s004').
+Compare TILE 2..N against TILE 1 (ANCHOR) and each other for REAL physical scale drift:
+- 'room_volume': an intimate room expanding into a huge hall or shrinking drastically (ignore normal
+  close-up vs wide framing differences when underlying room proportions hold).
+- 'fixture_scale': recurring fixtures (mirrors, doors, tables, windows, columns, instruments)
+  doubling in height or shrinking relative to a standing performer.
+- 'prop_scale': a recurring prop inflating or shrinking noticeably next to hands, furniture, or body
+  (do NOT flag intentional state changes unless base physical scale jumped unrealistically).
+- 'character_scale': a character's stature shifting sharply vs doorway, furniture, or co-stars.
+List only genuine outliers using the EXACT shot_id from the tile banner. If all tiles stay coherent,
+return consistent=true, score >= 0.85, and outliers=[]."""
 
 
 MAX_UNAVAILABLE_IN_A_ROW = 3
@@ -2066,27 +2056,21 @@ class VisionJudge:
             f"Audit cross-shot scale continuity for {group_kind} '{clean_label}'. "
             f"Tiles in order: {', '.join(valid_ids)} (first tile '{valid_ids[0]}' is the anchor)."
         )
-        clean_anchor = _sanitize_ref_label(scale_anchor, max_len=240)
-        if clean_anchor:
+        if clean_anchor := _sanitize_ref_label(scale_anchor, max_len=240):
             header += f" Expected scale anchor/bounds: {clean_anchor}."
-        content: list[dict[str, Any]] = [
-            text_block(header),
-            image_block(contact_sheet, detail="high"),
-        ]
         verdict = call_complete_json(
             self._llm,
             system=_CROSS_SHOT_SCALE_SYSTEM,
-            content=content,
+            content=[text_block(header), image_block(contact_sheet, detail="high")],
             schema=CrossShotScaleVerdict,
             cache_system=True,
             max_tokens=768,
             reasoning_effort="none",
         )
-        # Normalize banner-prefixed tile labels (e.g. "TILE 2: s004 (ANCHOR)") before allowlist
-        # matching so valid outliers are never silently dropped while hallucinated IDs stay ignored.
         filtered: list[CrossShotScaleOutlier] = []
         for outlier in verdict.outliers:
-            norm_id = re.sub(r"(?i)^\s*tile\s+\d+\s*:\s*", "", outlier.shot_id.strip())
+            cleaned_id = outlier.shot_id.strip().strip("'\"`").strip()
+            norm_id = re.sub(r"(?i)^\s*tile\s+\d+\s*:\s*", "", cleaned_id)
             norm_id = re.sub(r"(?i)\s*\(\s*anchor\s*\)\s*$", "", norm_id).strip(" '\"`")
             if norm_id in allowed:
                 filtered.append(
@@ -2094,18 +2078,11 @@ class VisionJudge:
                     if outlier.shot_id == norm_id
                     else outlier.model_copy(update={"shot_id": norm_id})
                 )
+        updates: dict[str, Any] = {"outliers": filtered}
         if filtered:
-            verdict = verdict.model_copy(
-                update={
-                    "consistent": False,
-                    "score": min(verdict.score, 0.50),
-                    "outliers": filtered,
-                }
-            )
-        else:
-            verdict = verdict.model_copy(update={"outliers": []})
+            updates.update(consistent=False, score=min(verdict.score, 0.50))
         self.record_success()
-        return verdict
+        return verdict.model_copy(update=updates)
 
     def judge_face_identity_matrix(
         self,
