@@ -167,19 +167,17 @@ concise creative scene/action detail.
 Hard ShotSpec rules:
 1. Framing & setting: choose close_up, medium_close, medium, or wide, varying framing scale across
    consecutive shots (avoid back-to-back identical framings on the same character). Lip-sync shots
-   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed.
-   Reserve bulky waist-, hip-, or floor-level carried props for medium or wide shots rather than
-   close_up/medium_close lip-sync frames, never place a second prop-carrying figure directly beside
-   the lead's shoulder in close_up or medium_close portraits, keep each shot's wardrobe tag aligned
-   with the garments described in still_scene, and specify grounded floor/deck/walkway footing
-   beside railings or parapets (never "paces the rail" or "walks the ledge"). If a
-   shot lists required_framing (coverage take), keep that exact framing. Match each shot's setting
-   to its lyric's location and time of day, advancing across planned chapter locations rather than
-   parking consecutive verses on one set while another planned set goes unused. In close-ups,
-   describe rain-damp skin or mist on shoulders rather than literal liquid streams dripping off a
-   beard or chin. Keep architectural B-roll outer left/right frame edges unobstructed by flush
-   foreground pillars or columns, and when staging stair ascents pair camera_angle=high_angle with
-   upper-landing perspective when upward travel direction needs clear reading.
+   MUST be close_up or medium_close with face_visibility=frontal so the mouth is unobstructed. Keep
+   bulky waist-, hip-, or floor-level props to medium or wide shots, never place a second
+   prop-carrying figure directly beside the lead's shoulder in close_up or medium_close portraits,
+   keep each shot's wardrobe tag aligned with the garments described in still_scene, and specify
+   grounded floor/deck/walkway footing beside railings or parapets (never "paces the rail" or "walks
+   the ledge"). If a shot lists required_framing (coverage take), keep that exact framing.
+   Match each shot's setting to its lyric's location and time of day, using every planned chapter
+   location rather than parking consecutive verses on one set. In close-ups, show rain as damp skin
+   or mist, never streams dripping off a beard or chin. Keep architectural B-roll outer left/right
+   frame edges unobstructed by flush foreground pillars or columns, and stage stair ascents with
+   camera_angle=high_angle from the upper landing.
 2. camera_angle: eye_level, low_angle, high_angle, over_the_shoulder, dutch_tilt, overhead, or
    worms_eye.
 3. camera_move: choose ONE clean typed move (static, slow_push_in, slow_pull_back, pan_left,
@@ -196,17 +194,16 @@ Hard ShotSpec rules:
    interaction. NEVER repeat framing labels ("close-up", "wide shot"), camera moves, or global
    lighting polarity inside still_scene.
 6. motion_action: <= 25 words describing ONE continuous physical action matching the song's actual
-   energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves
-   ("camera orbits", "locked-off camera", "gentle lateral glide") or mouth-state instructions inside
+   energy (dynamic for high-energy songs, restrained for ballads). NEVER write camera moves ("camera
+   orbits", "locked-off camera", "gentle lateral glide") or mouth-state instructions inside
    motion_action — typed fields render those cleanly without contradiction. NEVER quote or cite
-   lyric words or phrases inside motion_action (e.g., never write "on 'word'" or "during 'phrase'");
-   cue timing by musical beat or phrasing instead so video generation does not act out a quoted word
-   literally. Scale motion complexity to shot duration: on
-   ultra-short clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium
-   framing and write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential
-   phases or slow extended camera travel. On close_up/medium_close vocal shots default to composed
-   stillness: hands relaxed and out of frame, no rhythmic hand chops or garment fiddling; keep a
-   deliberate gesture for an occasional accent beat only.
+   lyric words inside motion_action (never "on 'word'"); cue timing by musical beat or phrasing so
+   video never acts out a quoted word. Scale motion complexity to shot duration: on ultra-short
+   clips (<= 1.5s, marked short_clip=true), prefer close_up, medium_close, or medium framing and
+   write ONE concise instantaneous beat (<= 15 words, 1 sentence) with no sequential phases or slow
+   extended camera travel. On close_up/medium_close vocal shots default to composed stillness: hands
+   relaxed and out of frame, no rhythmic hand chops or garment fiddling; keep a deliberate gesture
+   for an occasional accent beat only.
 7. Never emit bracketed tags, raw snake_case identifiers, or text overlays unless setting
    diegetic_text for an intentional in-world physical sign/note. Set is_flashback=true on
    flashback shots, populate character_wardrobes for multi-character wardrobe states, leave
